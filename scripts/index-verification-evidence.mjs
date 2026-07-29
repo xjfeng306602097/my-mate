@@ -42,7 +42,9 @@ if (!artifacts.length) throw new Error(`No indexable evidence files found under 
 
 const git = (...gitArgs) => execFileSync("git", gitArgs, { cwd: repoRoot, encoding: "utf8" }).trim();
 const commit = git("rev-parse", "HEAD");
-const dirty = Boolean(git("status", "--porcelain"));
+// Updating the durable index must not make the next scenario look dirty.
+// Only source/evidence changes outside the index count against the baseline.
+const dirty = Boolean(git("status", "--porcelain", "--", ".", ":(exclude)docs/verification-evidence-index.json"));
 const manifestSha256 = createHash("sha256").update(JSON.stringify(artifacts)).digest("hex");
 const existing = fs.existsSync(indexPath)
   ? JSON.parse(fs.readFileSync(indexPath, "utf8"))
