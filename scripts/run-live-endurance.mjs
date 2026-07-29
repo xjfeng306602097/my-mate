@@ -1,6 +1,7 @@
 import { spawnSync } from "node:child_process";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { skippedLiveEnduranceResults } from "./live-endurance-ladder.mjs";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const targets = process.argv.slice(2).length
@@ -13,7 +14,8 @@ if (targets.some((target) => !Number.isSafeInteger(target) || target < 1)) {
 }
 
 const results = [];
-for (const target of targets) {
+for (let index = 0; index < targets.length; index += 1) {
+  const target = targets[index];
   console.log(`\n=== Live endurance target: ${target.toLocaleString()} provider input tokens ===\n`);
   const result = spawnSync(process.execPath, [
     "scripts/run-control-plane-script.mjs",
@@ -22,9 +24,12 @@ for (const target of targets) {
   ], { cwd: root, env: process.env, stdio: "inherit" });
   const status = result.status ?? 1;
   results.push({ target, status });
-  // A 3 is a deliberate "reported acceptance blocked" result. Continue to the
-  // next requested target so the final report still contains the 1M -> 2M
-  // evidence ladder. Other failures are also recorded but do not hide it.
+  if (status !== 0) {
+    // A blocked reported-token result is still a failed acceptance gate.  Do
+    // not spend another 2M request on a Provider that has not passed 1M.
+    results.push(...skippedLiveEnduranceResults(targets, target, status));
+    break;
+  }
 }
 
 console.log(JSON.stringify({ kind: "my-mate.live-endurance.batch", results }, null, 2));

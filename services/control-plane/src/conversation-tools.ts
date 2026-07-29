@@ -902,15 +902,22 @@ function validateToolArguments(toolName: string, args: Record<string, unknown>, 
     return;
   }
   if (toolName === "workspace_run_command") {
-    if (keys.some((key) => !["idempotency_key", "command", "args", "cwd", "timeout_seconds", "env", "network"].includes(key)) ||
-        typeof args.idempotency_key !== "string" || !args.idempotency_key.trim() ||
+    const allowed = ["idempotency_key", "command", "args", "cwd", "timeout_seconds", "env", "network"];
+    const unknown = keys.filter((key) => !allowed.includes(key));
+    if (unknown.length) {
+      throw new ConversationToolError(
+        "invalid_arguments",
+        `workspace_run_command does not accept ${unknown.join(", ")}. Allowed fields: ${allowed.join(", ")}. Schema keywords such as maxItems are not command arguments.`,
+      );
+    }
+    if (typeof args.idempotency_key !== "string" || !args.idempotency_key.trim() ||
         typeof args.command !== "string" || !args.command.trim() ||
         (args.args !== undefined && (!Array.isArray(args.args) || !args.args.every((value) => typeof value === "string"))) ||
         (args.cwd !== undefined && typeof args.cwd !== "string") ||
         (args.timeout_seconds !== undefined && (typeof args.timeout_seconds !== "number" || !Number.isInteger(args.timeout_seconds))) ||
         (args.env !== undefined && (!args.env || typeof args.env !== "object" || Array.isArray(args.env))) ||
         (args.network !== undefined && args.network !== "none" && args.network !== "public")) {
-      throw new ConversationToolError("invalid_arguments", "workspace_run_command arguments do not match its schema.");
+      throw new ConversationToolError("invalid_arguments", "workspace_run_command requires a stable idempotency_key and one executable in command; pass command arguments separately in args.");
     }
     return;
   }
@@ -1654,6 +1661,7 @@ export async function executeConversationTool(input: {
   onDesktopCapability?: (request: ConversationDesktopCapabilityRequest) => void | Promise<void>;
   webTurnState?: ConversationWebTurnState;
   internalBrowserFallback?: boolean;
+  runWorkspaceCommand?: typeof runConversationWorkspaceCommand;
 }): Promise<ConversationToolResult> {
   const workspaceId = input.session.workspace_id || "default";
   const riskLevel = toolRiskLevel(input.call.name, workspaceId);
@@ -1950,7 +1958,7 @@ export async function executeConversationTool(input: {
       idempotencyKey: String(input.call.arguments.idempotency_key || ""),
       operations: input.call.arguments.operations as WorkspaceOperation[],
     });
-    else if (input.call.name === "workspace_run_command") result = await runConversationWorkspaceCommand({
+    else if (input.call.name === "workspace_run_command") result = await (input.runWorkspaceCommand || runConversationWorkspaceCommand)({
       session: input.session,
       idempotencyKey: String(input.call.arguments.idempotency_key || ""),
       command: String(input.call.arguments.command || ""),
@@ -2077,6 +2085,29 @@ export async function executeConversationTool(input: {
     if (input.call.name === "web_fetch" && input.webTurnState) {
       const target = normalizedWebTarget(input.call.arguments.url);
       if (target) input.webTurnState.fetched_pages.set(target.url, structuredClone(result));
+    }
+    const resultFailed = result.ok === false ||
+      (input.call.name === "workspace_run_command" && result.exit_code !== 0);
+    if (resultFailed) {
+      const errorCode = typeof result.error_code === "string" && result.error_code.trim()
+        ? result.error_code.trim()
+        : input.call.name === "workspace_run_command"
+          ? "workspace_command_exit_nonzero"
+          : "tool_result_failed";
+      const failedResult = {
+        ...result,
+        code: errorCode,
+        message: String(result.error || result.message || "The tool reported an unsuccessful result."),
+      };
+      const completed = completeConversationAction({ action, result: failedResult, errorCode });
+      await emit(completed, "failed");
+      return {
+        tool_call_id: input.call.id,
+        tool_name: input.call.name,
+        action_id: action.action_id,
+        is_error: true,
+        content: failedResult,
+      };
     }
     const completed = completeConversationAction({ action, result });
     await emit(completed, "succeeded");

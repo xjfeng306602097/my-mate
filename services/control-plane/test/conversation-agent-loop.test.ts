@@ -181,6 +181,121 @@ test("Conversation Agent converts a natural recurring request into a durable cro
   }
 });
 
+test("Conversation Provider honors a caller tool-round ceiling below the Connection limit", async () => {
+  resetTestRoot();
+  let round = 0;
+  const providerFetch: typeof fetch = async (_url, init) => {
+    const body = JSON.parse(String(init?.body || "{}")) as Record<string, any>;
+    if (Number(body.max_tokens) === 1) {
+      return new Response(JSON.stringify({ model: "glm-5.2", stop_reason: "end_turn", content: [{ type: "text", text: "OK" }] }), { status: 200, headers: { "content-type": "application/json" } });
+    }
+    round += 1;
+    return new Response(JSON.stringify(Array.isArray(body.tools) ? {
+      model: "glm-5.2",
+      stop_reason: "tool_use",
+      content: [{ type: "tool_use", id: `bounded_${round}`, name: "system_clock_read", input: {} }],
+      usage: { input_tokens: 4, output_tokens: 2 },
+    } : {
+      model: "glm-5.2",
+      stop_reason: "end_turn",
+      content: [{ type: "text", text: "Stopped at the caller budget." }],
+      usage: { input_tokens: 6, output_tokens: 6 },
+    }), { status: 200, headers: { "content-type": "application/json" } });
+  };
+  const server = await startTestServer({ doctor: { fetchImpl: providerFetch }, conversation: { fetchImpl: providerFetch } });
+  try {
+    await registerVerifiedConnection({
+      baseUrl: server.baseUrl,
+      connectionId: "caller-tool-budget",
+      protocol: "anthropic-messages",
+      provider: "anthropic-compatible",
+      model: "glm-5.2",
+    });
+    const session = createSession({ title: "Caller tool budget", provider_connection_id: "caller-tool-budget", model: "glm-5.2" });
+    const reply = await generateProviderConversationReply({
+      session,
+      messages: [],
+      fetchImpl: providerFetch,
+      maxToolRounds: 1,
+    });
+    assert.equal(reply.text, "Stopped at the caller budget.");
+    assert.equal(reply.evidence.tool_rounds, 1);
+    assert.equal(reply.evidence.tool_round_limit_reached, true);
+    assert.equal(listConversationActions(session.session_id).length, 1);
+    assert.equal(round, 2);
+  } finally {
+    await server.close();
+  }
+});
+
+test("Conversation Provider caps persisted actions inside a batched tool round", async () => {
+  resetTestRoot();
+  let round = 0;
+  const providerFetch: typeof fetch = async (_url, init) => {
+    const body = JSON.parse(String(init?.body || "{}")) as Record<string, any>;
+    if (Number(body.max_tokens) === 1) return new Response(JSON.stringify({ model: "glm-5.2", stop_reason: "end_turn", content: [{ type: "text", text: "OK" }] }), { status: 200, headers: { "content-type": "application/json" } });
+    round += 1;
+    return new Response(JSON.stringify(Array.isArray(body.tools) ? {
+      model: "glm-5.2",
+      stop_reason: "tool_use",
+      content: [1, 2, 3].map((index) => ({ type: "tool_use", id: `batched_budget_${index}`, name: "system_clock_read", input: {} })),
+      usage: { input_tokens: 4, output_tokens: 3 },
+    } : {
+      model: "glm-5.2",
+      stop_reason: "end_turn",
+      content: [{ type: "text", text: "Stopped after the persisted action ceiling." }],
+      usage: { input_tokens: 6, output_tokens: 6 },
+    }), { status: 200, headers: { "content-type": "application/json" } });
+  };
+  const server = await startTestServer({ doctor: { fetchImpl: providerFetch }, conversation: { fetchImpl: providerFetch } });
+  try {
+    await registerVerifiedConnection({ baseUrl: server.baseUrl, connectionId: "caller-action-budget", protocol: "anthropic-messages", provider: "anthropic-compatible", model: "glm-5.2" });
+    const session = createSession({ title: "Caller action budget", provider_connection_id: "caller-action-budget", model: "glm-5.2" });
+    const reply = await generateProviderConversationReply({ session, messages: [], fetchImpl: providerFetch, maxToolRounds: 3, maxToolCalls: 2 });
+    assert.equal(reply.evidence.tool_round_limit_reached, true);
+    assert.equal(listConversationActions(session.session_id).length, 2);
+    assert.equal(reply.evidence.action_ids.length, 2);
+    assert.equal(round, 2);
+  } finally {
+    await server.close();
+  }
+});
+
+test("a missing optional Workspace path is observational evidence, not an unresolved completion failure", async () => {
+  resetTestRoot();
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "my-mate-observation-"));
+  let round = 0;
+  const providerFetch: typeof fetch = async (_url, init) => {
+    const body = JSON.parse(String(init?.body || "{}")) as Record<string, any>;
+    if (Number(body.max_tokens) === 1) return new Response(JSON.stringify({ model: "glm-5.2", stop_reason: "end_turn", content: [{ type: "text", text: "OK" }] }), { status: 200, headers: { "content-type": "application/json" } });
+    round += 1;
+    return new Response(JSON.stringify(round === 1 ? {
+      model: "glm-5.2",
+      stop_reason: "tool_use",
+      content: [{ type: "tool_use", id: "missing_optional_path", name: "workspace_list", input: { path: "web" } }],
+      usage: { input_tokens: 4, output_tokens: 2 },
+    } : {
+      model: "glm-5.2",
+      stop_reason: "end_turn",
+      content: [{ type: "text", text: "The optional directory is absent; the requested inspection is complete." }],
+      usage: { input_tokens: 6, output_tokens: 8 },
+    }), { status: 200, headers: { "content-type": "application/json" } });
+  };
+  const server = await startTestServer({ doctor: { fetchImpl: providerFetch }, conversation: { fetchImpl: providerFetch } });
+  try {
+    await registerVerifiedConnection({ baseUrl: server.baseUrl, connectionId: "observation-provider", protocol: "anthropic-messages", provider: "anthropic-compatible", model: "glm-5.2" });
+    const session = createSession({ title: "Observe optional path", provider_connection_id: "observation-provider", model: "glm-5.2" });
+    registerWorkspaceBinding({ workspaceId: "default", sessionId: session.session_id, desktopInstanceId: "observation-test", capabilityId: "observation-capability", rootPath: root, access: "snapshot-read", scope: "session" });
+    const reply = await generateProviderConversationReply({ session, messages: [], fetchImpl: providerFetch });
+    assert.equal(reply.evidence.completion_contract.status, "satisfied");
+    assert.equal(reply.evidence.completion_contract.failed_action_ids.length, 1);
+    assert.equal(listConversationActions(session.session_id)[0]?.error_code, "workspace_path_not_found");
+  } finally {
+    await server.close();
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
 test("Anthropic Conversation Agent executes a clock tool and automatically resumes to a final answer", async () => {
   resetTestRoot();
   const conversationRequests: Array<Record<string, any>> = [];

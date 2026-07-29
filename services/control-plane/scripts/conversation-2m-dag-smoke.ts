@@ -6,6 +6,8 @@ import path from "node:path";
 import { promisify } from "node:util";
 import WebSocket from "ws";
 
+import { providerFetch } from "../src/provider-fetch.js";
+
 const execFileAsync = promisify(execFile);
 const startedAt = Date.now();
 const serviceRoot = path.resolve(import.meta.dirname, "..");
@@ -16,6 +18,8 @@ const reportRoot = path.join(repoRoot, "tmp", "conversation-2m-dag", stamp);
 const dataRoot = path.join(reportRoot, "data");
 const workspaceRoot = path.join(reportRoot, "workspace");
 const requestedConnectionId = (process.env.MY_MATE_2M_DAG_CONNECTION_ID || "openai-default").trim();
+const liveAgentDag = (process.env.MY_MATE_2M_DAG_LIVE_PROVIDER || "").trim() === "1";
+const requestedModel = (process.env.MY_MATE_2M_DAG_MODEL || "").trim();
 
 function findVerifiedConnection(): { connectionId: string; connection: Record<string, any> } {
   const requested = path.join(sourceDataRoot, "provider-connections", `${requestedConnectionId}.json`);
@@ -36,7 +40,11 @@ function findVerifiedConnection(): { connectionId: string; connection: Record<st
 
 const source = findVerifiedConnection();
 const connectionId = source.connectionId;
-const model = String(source.connection.default_model);
+const model = requestedModel || String(source.connection.default_model);
+if (liveAgentDag) {
+  assert.equal(connectionId, requestedConnectionId, "Live AgentDag must not fall back to another Provider Connection.");
+  assert.ok(Array.isArray(source.connection.models) && source.connection.models.includes(model), `Model ${model} is not declared by ${connectionId}.`);
+}
 fs.mkdirSync(path.join(dataRoot, "provider-connections"), { recursive: true });
 fs.mkdirSync(workspaceRoot, { recursive: true });
 if (fs.existsSync(path.join(sourceDataRoot, "provider-secrets"))) {
@@ -44,9 +52,9 @@ if (fs.existsSync(path.join(sourceDataRoot, "provider-secrets"))) {
 }
 fs.writeFileSync(path.join(dataRoot, "provider-connections", `${connectionId}.json`), `${JSON.stringify({
   ...source.connection,
-  provider: "anthropic-compatible",
-  protocol: "anthropic-messages",
-  base_url: "https://deterministic-provider.invalid",
+  provider: liveAgentDag ? source.connection.provider : "anthropic-compatible",
+  protocol: liveAgentDag ? source.connection.protocol : "anthropic-messages",
+  base_url: liveAgentDag ? source.connection.base_url : "https://deterministic-provider.invalid",
   models: [model],
   default_model: model,
   max_input_tokens: 256_000,
@@ -59,14 +67,14 @@ fs.writeFileSync(path.join(dataRoot, "provider-connections", `${connectionId}.js
 
 process.env.MY_MATE_DATA_DIR = dataRoot;
 process.env.MY_MATE_CONVERSATION_TIMEOUT_MS = String(15 * 60_000);
-process.env.MY_MATE_AGENT_DAG_LEASE_TTL_MS = "3000";
+process.env.MY_MATE_AGENT_DAG_LEASE_TTL_MS = "30000";
 
 const [
   { createApp },
   { ConversationWebSocketHub },
   { executeConversationTool },
   { getAgentDefinition, listAgentRuns, upsertAgentDefinition },
-  { getAgentDag, listAgentMessages, listAgentResults, listAgentTasks },
+  { getAgentDag, listAgentDagGates, listAgentMessages, listAgentResults, listAgentTasks, resolveAgentDagGate },
   { getAgentDagLease },
   { listAgentRunEvents },
   { getDagProposal, listSessionDagProposals },
@@ -115,6 +123,7 @@ function ensureAgent(input: {
   tools: string[];
   write: boolean;
   prompt: string;
+  maxToolRounds?: number;
 }) {
   const existing = getAgentDefinition(input.agentId);
   if (existing) return existing;
@@ -135,7 +144,7 @@ function ensureAgent(input: {
       tool_policy: {
         allowed_tools: input.tools,
         denied_tools: [],
-        max_tool_rounds: 12,
+        max_tool_rounds: input.maxToolRounds || 12,
       },
       workspace_policy: {
         read: true,
@@ -152,11 +161,11 @@ function ensureAgent(input: {
   });
 }
 
-ensureAgent({ agentId: agentIds.orchestrator, name: "2M Delivery Orchestrator", role: "orchestrator", write: true, tools: ["agent_list", "workflow_recommend", "dag_propose", "dag_status", "dag_run", "workspace_status", "workspace_list", "workspace_read_text", "workspace_apply_operations"], prompt: "Prefer a matching published Workflow, convert the confirmed proposal into one durable AgentDag, and supervise every result." });
-ensureAgent({ agentId: agentIds.product, name: "Product Manager", role: "specialist", write: true, tools: ["workspace_list", "workspace_read_text", "workspace_apply_operations"], prompt: "Turn the mission into an explicit product contract and acceptance plan." });
+ensureAgent({ agentId: agentIds.orchestrator, name: "2M Delivery Orchestrator", role: "orchestrator", write: true, tools: ["agent_list", "workflow_recommend", "dag_propose", "dag_status", "dag_run", "workspace_status", "workspace_list", "workspace_read_text", "workspace_search", "workspace_apply_operations", "workspace_run_command"], prompt: "Prefer a matching published Workflow, convert the confirmed proposal into one durable AgentDag, and supervise every result." });
+ensureAgent({ agentId: agentIds.product, name: "Product Manager", role: "specialist", write: true, tools: ["workspace_list", "workspace_read_text", "workspace_apply_operations"], prompt: "Turn the mission into an explicit product contract, shared API schema, and acceptance plan." });
 ensureAgent({ agentId: agentIds.frontend, name: "Frontend Engineer", role: "specialist", write: true, tools: ["workspace_list", "workspace_read_text", "workspace_apply_operations"], prompt: "Implement the accessible browser client in the shared Task workspace." });
 ensureAgent({ agentId: agentIds.backend, name: "Backend Engineer", role: "specialist", write: true, tools: ["workspace_list", "workspace_read_text", "workspace_apply_operations"], prompt: "Implement the bounded Node.js service in the shared Task workspace." });
-ensureAgent({ agentId: agentIds.test, name: "Test Engineer", role: "specialist", write: true, tools: ["workspace_list", "workspace_read_text", "workspace_search", "workspace_apply_operations"], prompt: "Add executable integration coverage after implementation completes." });
+ensureAgent({ agentId: agentIds.test, name: "Test Engineer", role: "specialist", write: true, tools: ["workspace_list", "workspace_read_text", "workspace_search", "workspace_apply_operations", "workspace_run_command"], prompt: "Add and run executable integration coverage after implementation completes. You own only test/** and must never edit or repair product, frontend, backend, or package files. Inspect only the files needed for the contract, avoid rereading unchanged files, and reserve tool actions for writing tests and running workspace_run_command. Report implementation failures for rework by the owning Agent. Never claim a pass without successful command evidence.", maxToolRounds: 20 });
 ensureAgent({ agentId: agentIds.reviewer, name: "Independent Reviewer", role: "reviewer", write: false, tools: ["workspace_list", "workspace_read_text", "workspace_search"], prompt: "Accept only results supported by durable workspace and test evidence." });
 ensureAgent({ agentId: agentIds.deployment, name: "Deployment Engineer", role: "specialist", write: true, tools: ["workspace_list", "workspace_read_text", "workspace_apply_operations"], prompt: "Create a deterministic local release package only after Reviewer acceptance." });
 
@@ -178,11 +187,12 @@ const reusableWorkflow = createTemplate({
     approval_policy: { require_reviewer: true },
   },
   nodes: [
-    { id: "product", name: "Product planning", type: "agent_task", agent_id: agentIds.product, allowed_skills: [], config: { objective: "Create docs/product-plan.md with the mission boundary, delivery stages, and acceptance contract. Return JSON with product_plan and files.", allowed_tools: ["workspace_list", "workspace_read_text", "workspace_apply_operations"], output_contract: { product_plan: "string", files: "array" } }, retry_policy: { max_attempts: 2, backoff_seconds: 1 }, timeout_seconds: 600, parallelism: 1, approval_kind: null, human_input_schema: null },
-    { id: "frontend", name: "Frontend implementation", type: "agent_task", agent_id: agentIds.frontend, allowed_skills: [], config: { objective: "After product planning, create the accessible dependency-free browser client in web/index.html, web/styles.css, and web/app.js. Return JSON with frontend_summary and files.", allowed_tools: ["workspace_list", "workspace_read_text", "workspace_apply_operations"], output_contract: { frontend_summary: "string", files: "array" } }, retry_policy: { max_attempts: 2, backoff_seconds: 1 }, timeout_seconds: 600, parallelism: 1, approval_kind: null, human_input_schema: null },
-    { id: "backend", name: "Backend implementation", type: "agent_task", agent_id: agentIds.backend, allowed_skills: [], config: { objective: "After product planning, create package.json, server/store.js, and server/server.js implementing the ticket API. Return JSON with backend_summary and files.", allowed_tools: ["workspace_list", "workspace_read_text", "workspace_apply_operations"], output_contract: { backend_summary: "string", files: "array" } }, retry_policy: { max_attempts: 2, backoff_seconds: 1 }, timeout_seconds: 600, parallelism: 1, approval_kind: null, human_input_schema: null },
-    { id: "tests", name: "System verification", type: "agent_task", agent_id: agentIds.test, allowed_skills: [], config: { objective: "After frontend and backend finish, create test/system.test.js with executable store and HTTP contract tests. Return JSON with test_summary and files.", allowed_tools: ["workspace_list", "workspace_read_text", "workspace_search", "workspace_apply_operations"], output_contract: { test_summary: "string", files: "array" } }, retry_policy: { max_attempts: 2, backoff_seconds: 1 }, timeout_seconds: 600, parallelism: 1, approval_kind: null, human_input_schema: null },
+    { id: "product", name: "Product planning", type: "agent_task", agent_id: agentIds.product, allowed_skills: [], config: { objective: "Create docs/product-plan.md and docs/ticket-api.schema.json with the mission boundary, canonical Ticket fields (id, title, status), endpoints, allowed status values, delivery stages, and acceptance contract. Return JSON with product_plan and files.", allowed_tools: ["workspace_list", "workspace_read_text", "workspace_apply_operations"], output_contract: { product_plan: "string", files: "array" } }, retry_policy: { max_attempts: 2, backoff_seconds: 1 }, timeout_seconds: 600, parallelism: 1, approval_kind: null, human_input_schema: null },
+    { id: "frontend", name: "Frontend implementation", type: "agent_task", agent_id: agentIds.frontend, allowed_skills: [], config: { objective: "After product planning, read docs/ticket-api.schema.json and create the accessible dependency-free browser client in web/index.html, web/styles.css, and web/app.js against that exact API. Do not add localStorage or demo fallbacks. Return JSON with frontend_summary and files.", allowed_tools: ["workspace_list", "workspace_read_text", "workspace_apply_operations"], output_contract: { frontend_summary: "string", files: "array" } }, retry_policy: { max_attempts: 2, backoff_seconds: 1 }, timeout_seconds: 600, parallelism: 1, approval_kind: null, human_input_schema: null },
+    { id: "backend", name: "Backend implementation", type: "agent_task", agent_id: agentIds.backend, allowed_skills: [], config: { objective: "After product planning, read docs/ticket-api.schema.json and create package.json, server/store.js, and server/server.js implementing that exact ticket API contract. package.json must be dependency-free, use type=module, and define the deterministic test script `node --test test/system.test.js` plus start script `node server/server.js`. Return JSON with backend_summary and files.", allowed_tools: ["workspace_list", "workspace_read_text", "workspace_apply_operations"], output_contract: { backend_summary: "string", files: "array" } }, retry_policy: { max_attempts: 2, backoff_seconds: 1 }, timeout_seconds: 600, parallelism: 1, approval_kind: null, human_input_schema: null },
+    { id: "tests", name: "System verification", type: "agent_task", agent_id: agentIds.test, allowed_skills: [], config: { objective: "After frontend and backend finish, inspect only the files required by the shared contract, create only test/system.test.js with executable store, HTTP, and frontend-to-API contract tests, then run the existing npm test script through workspace_run_command. Never modify package.json, docs/**, web/**, or server/**; report failures so the owning Agent can repair them. Reserve at least two tool actions for writing and running the test. Return JSON with test_summary, command, passed, and files only after the command exits successfully.", allowed_tools: ["workspace_list", "workspace_read_text", "workspace_search", "workspace_apply_operations", "workspace_run_command"], max_tool_rounds: 20, output_contract: { test_summary: "string", command: "string", passed: "boolean", files: "array" } }, retry_policy: { max_attempts: 2, backoff_seconds: 1 }, timeout_seconds: 600, parallelism: 1, approval_kind: null, human_input_schema: null },
     { id: "review", name: "Independent acceptance review", type: "agent_task", agent_id: agentIds.reviewer, allowed_skills: [], config: { objective: "Inspect product, frontend, backend, and test evidence. Accept only when implementation and executable tests satisfy the mission. Return Reviewer JSON plus review_summary.", allowed_tools: ["workspace_list", "workspace_read_text", "workspace_search"], output_contract: { review_summary: "string" } }, retry_policy: { max_attempts: 1, backoff_seconds: 0 }, timeout_seconds: 600, parallelism: 1, approval_kind: null, human_input_schema: null },
+    { id: "release_approval", name: "Release approval", type: "approval", agent_id: null, allowed_skills: [], config: { human_gate: { gate_type: "approval", prompt: "The Reviewer accepted the implementation. Approve release packaging?", input_schema: {}, auto_resume: false } }, retry_policy: { max_attempts: 1, backoff_seconds: 0 }, timeout_seconds: 600, parallelism: 1, approval_kind: "prod_release", human_input_schema: null },
     { id: "deployment", name: "Release packaging", type: "agent_task", agent_id: agentIds.deployment, allowed_skills: [], config: { objective: "Only after independent acceptance, create deploy/release.json and deploy/README.md with deterministic test, start, and health instructions. Return JSON with deployment_summary and files.", allowed_tools: ["workspace_list", "workspace_read_text", "workspace_apply_operations"], output_contract: { deployment_summary: "string", files: "array" } }, retry_policy: { max_attempts: 2, backoff_seconds: 1 }, timeout_seconds: 600, parallelism: 1, approval_kind: null, human_input_schema: null },
   ],
   edges: [
@@ -191,7 +201,8 @@ const reusableWorkflow = createTemplate({
     { from: "frontend", to: "tests", condition: null, label: null },
     { from: "backend", to: "tests", condition: null, label: null },
     { from: "tests", to: "review", condition: null, label: null },
-    { from: "review", to: "deployment", condition: null, label: null },
+    { from: "review", to: "release_approval", condition: null, label: null },
+    { from: "release_approval", to: "deployment", condition: null, label: null },
   ],
   metadata: { domains: ["coding", "full-stack", "test", "review", "deployment"], stress_fixture: true },
 });
@@ -237,7 +248,10 @@ const longWriteOperations = [{
   path: "LONG_TASK_NOTES.md",
   content: `# Durable long-task evidence\n\nRun: ${stamp}\n\nThis file proves that a side effect survived context compaction, a client reconnect, explicit Desktop authorization, and idempotent replay.\n`,
 }];
-const productFiles = [{ kind: "write", path: "docs/product-plan.md", content: "# Delivery plan\n\nBuild frontend and backend in parallel, integrate them through one ticket contract, run tests, obtain independent review, then package the release.\n" }];
+const productFiles = [
+  { kind: "write", path: "docs/product-plan.md", content: "# Delivery plan\n\nBuild frontend and backend in parallel against docs/ticket-api.schema.json, run executable tests, obtain independent review, then package the release.\n" },
+  { kind: "write", path: "docs/ticket-api.schema.json", content: `${JSON.stringify({ version: 1, resource: "Ticket", fields: { id: "string", title: "string", status: { enum: ["open", "closed"] } }, endpoints: { list: "GET /api/tickets", create: "POST /api/tickets" } }, null, 2)}\n` },
+];
 const frontendFiles = [
   { kind: "write", path: "web/index.html", content: "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>Release Desk</title><link rel=\"stylesheet\" href=\"styles.css\"></head><body><main><h1>Release Desk</h1><form id=\"ticket-form\"><label for=\"title\">Ticket title</label><input id=\"title\" required><button>Create</button></form><p id=\"status\" role=\"status\">Loading</p><ul id=\"tickets\"></ul></main><script type=\"module\" src=\"app.js\"></script></body></html>" },
   { kind: "write", path: "web/styles.css", content: ":root{font-family:Segoe UI,sans-serif;color:#16202a;background:#edf2f4}body{margin:0}main{max-width:720px;margin:auto;padding:32px 20px}form{display:grid;gap:8px}input,button{font:inherit;padding:10px}button{background:#176b64;color:white;border:0}li{background:white;margin:8px 0;padding:12px;list-style:none}ul{padding:0}" },
@@ -248,7 +262,7 @@ const backendFiles = [
   { kind: "write", path: "server/store.js", content: "export class TicketStore { #items=[]; list(){return this.#items.map(item=>({...item}))} create(input){const title=String(input?.title||'').trim();if(!title)throw new Error('title is required');const item={id:String(this.#items.length+1),title,status:'open'};this.#items.push(item);return {...item}} }\n" },
   { kind: "write", path: "server/server.js", content: "import http from 'node:http';import{TicketStore}from'./store.js';export function createServer(store=new TicketStore()){return http.createServer(async(req,res)=>{res.setHeader('content-type','application/json');if(req.method==='GET'&&req.url==='/api/tickets')return res.end(JSON.stringify({items:store.list()}));if(req.method==='POST'&&req.url==='/api/tickets'){let body='';for await(const chunk of req)body+=chunk;try{res.statusCode=201;return res.end(JSON.stringify(store.create(JSON.parse(body||'{}'))))}catch(error){res.statusCode=400;return res.end(JSON.stringify({message:error.message}))}}res.statusCode=404;res.end(JSON.stringify({message:'not found'}))})}\n" },
 ];
-const testFiles = [{ kind: "write", path: "test/system.test.js", content: "import assert from 'node:assert/strict';import test from 'node:test';import{TicketStore}from'../server/store.js';import{createServer}from'../server/server.js';test('store validates and persists tickets',()=>{const store=new TicketStore();assert.throws(()=>store.create({title:' '}),/required/);assert.equal(store.create({title:'Ship release'}).status,'open');assert.equal(store.list().length,1)});test('HTTP contract creates and lists tickets',async()=>{const server=createServer();await new Promise(resolve=>server.listen(0,'127.0.0.1',resolve));const address=server.address();const base=`http://127.0.0.1:${address.port}`;try{const created=await fetch(base+'/api/tickets',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({title:'Verify DAG'})});assert.equal(created.status,201);const listed=await fetch(base+'/api/tickets');assert.deepEqual((await listed.json()).items.map(item=>item.title),['Verify DAG'])}finally{await new Promise(resolve=>server.close(resolve))}});\n" }];
+const testFiles = [{ kind: "write", path: "test/system.test.js", content: "import assert from 'node:assert/strict';import{readFile}from'node:fs/promises';import test from'node:test';import{TicketStore}from'../server/store.js';import{createServer}from'../server/server.js';test('store validates the shared Ticket contract',()=>{const store=new TicketStore();assert.throws(()=>store.create({title:' '}),/required/);assert.deepEqual(store.create({title:'Ship release'}),{id:'1',title:'Ship release',status:'open'});assert.equal(store.list().length,1)});test('HTTP and frontend use the canonical API',async()=>{const schema=JSON.parse(await readFile(new URL('../docs/ticket-api.schema.json',import.meta.url)));const client=await readFile(new URL('../web/app.js',import.meta.url),'utf8');assert.equal(schema.endpoints.create,'POST /api/tickets');assert.ok(client.includes(\"fetch('/api/tickets'\"));assert.doesNotMatch(client,/localStorage|demo/i);const server=createServer();await new Promise(resolve=>server.listen(0,'127.0.0.1',resolve));const address=server.address();const base=`http://127.0.0.1:${address.port}`;try{const created=await fetch(base+'/api/tickets',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({title:'Verify DAG'})});assert.equal(created.status,201);assert.deepEqual(await created.json(),{id:'1',title:'Verify DAG',status:'open'});const listed=await fetch(base+'/api/tickets');assert.deepEqual((await listed.json()).items,[{id:'1',title:'Verify DAG',status:'open'}])}finally{await new Promise(resolve=>server.close(resolve))}});\n" }];
 const deploymentFiles = [
   { kind: "write", path: "deploy/release.json", content: `${JSON.stringify({ name: "two-million-dag-release", command: "npm test", health: "/api/tickets", immutable: true }, null, 2)}\n` },
   { kind: "write", path: "deploy/README.md", content: "# Release\n\nRun `npm test`, then start with `npm start`. The service exposes `/api/tickets`; serve `web/` from the same origin in production.\n" },
@@ -267,6 +281,27 @@ function anthropicStream(input: {
   return new Response(events.join(""), { status: 200, headers: { "content-type": "text/event-stream" } });
 }
 
+function openAiStream(input: {
+  inputTokens: number;
+  stopReason: "tool_use" | "end_turn";
+  text?: string;
+  toolCall?: { id: string; name: string; arguments: Record<string, unknown> };
+}): Response {
+  const delta = input.toolCall
+    ? {
+        ...(input.text ? { content: input.text } : {}),
+        tool_calls: [{ index: 0, id: input.toolCall.id, type: "function", function: { name: input.toolCall.name, arguments: JSON.stringify(input.toolCall.arguments) } }],
+      }
+    : { content: input.text || "" };
+  return new Response(`data: ${JSON.stringify({
+    model,
+    choices: [{ delta, finish_reason: input.stopReason === "tool_use" ? "tool_calls" : "stop" }],
+    usage: { prompt_tokens: input.inputTokens, completion_tokens: 180 },
+  })}\n\ndata: [DONE]\n\n`, { status: 200, headers: { "content-type": "text/event-stream" } });
+}
+
+const fixtureStream = liveAgentDag ? openAiStream : anthropicStream;
+
 const dagProposalArguments = {
   title: "Production full-stack delivery",
   objective: "Plan, build, test, independently review, and package a dependency-free ticket workspace.",
@@ -274,12 +309,13 @@ const dagProposalArguments = {
   risk_level: "medium",
   policy: { max_concurrency: 2, max_delegation_depth: 1, max_total_agent_runs: 12, max_total_tool_rounds: 72, max_runtime_seconds: 1800, require_reviewer: true },
   nodes: [
-    { node_id: "product", name: "Product planning", kind: "agent_task", objective: "Create docs/product-plan.md with the mission boundary, delivery stages, and acceptance contract. Return JSON with product_plan and files.", agent_id: agentIds.product, role: "specialist", depends_on: [], allowed_tools: ["workspace_list", "workspace_read_text", "workspace_apply_operations"], autonomy_mode: "assisted", max_tool_rounds: 8, output_contract: { product_plan: "string", files: "array" } },
-    { node_id: "frontend", name: "Frontend implementation", kind: "agent_task", objective: "After product planning, create the accessible dependency-free browser client in web/index.html, web/styles.css, and web/app.js. Return JSON with frontend_summary and files.", agent_id: agentIds.frontend, role: "specialist", depends_on: ["product"], allowed_tools: ["workspace_list", "workspace_read_text", "workspace_apply_operations"], autonomy_mode: "assisted", max_tool_rounds: 8, output_contract: { frontend_summary: "string", files: "array" } },
-    { node_id: "backend", name: "Backend implementation", kind: "agent_task", objective: "After product planning, create package.json, server/store.js, and server/server.js implementing the ticket API. Return JSON with backend_summary and files.", agent_id: agentIds.backend, role: "specialist", depends_on: ["product"], allowed_tools: ["workspace_list", "workspace_read_text", "workspace_apply_operations"], autonomy_mode: "assisted", max_tool_rounds: 8, output_contract: { backend_summary: "string", files: "array" } },
-    { node_id: "tests", name: "System verification", kind: "agent_task", objective: "After frontend and backend finish, create test/system.test.js with executable store and HTTP contract tests. Return JSON with test_summary and files.", agent_id: agentIds.test, role: "specialist", depends_on: ["frontend", "backend"], join_policy: "all", allowed_tools: ["workspace_list", "workspace_read_text", "workspace_search", "workspace_apply_operations"], autonomy_mode: "assisted", max_tool_rounds: 8, output_contract: { test_summary: "string", files: "array" } },
+    { node_id: "product", name: "Product planning", kind: "agent_task", objective: "Create docs/product-plan.md and docs/ticket-api.schema.json with the mission boundary, canonical Ticket fields (id, title, status), endpoints, allowed status values, delivery stages, and acceptance contract. Return JSON with product_plan and files.", agent_id: agentIds.product, role: "specialist", depends_on: [], allowed_tools: ["workspace_list", "workspace_read_text", "workspace_apply_operations"], autonomy_mode: "assisted", max_tool_rounds: 8, output_contract: { product_plan: "string", files: "array" } },
+    { node_id: "frontend", name: "Frontend implementation", kind: "agent_task", objective: "After product planning, read docs/ticket-api.schema.json and create the accessible dependency-free browser client in web/index.html, web/styles.css, and web/app.js against that exact API. Do not add localStorage or demo fallbacks. Return JSON with frontend_summary and files.", agent_id: agentIds.frontend, role: "specialist", depends_on: ["product"], allowed_tools: ["workspace_list", "workspace_read_text", "workspace_apply_operations"], autonomy_mode: "assisted", max_tool_rounds: 8, output_contract: { frontend_summary: "string", files: "array" } },
+    { node_id: "backend", name: "Backend implementation", kind: "agent_task", objective: "After product planning, read docs/ticket-api.schema.json and create package.json, server/store.js, and server/server.js implementing that exact ticket API contract. package.json must be dependency-free, use type=module, and define the deterministic test script `node --test test/system.test.js` plus start script `node server/server.js`. Return JSON with backend_summary and files.", agent_id: agentIds.backend, role: "specialist", depends_on: ["product"], allowed_tools: ["workspace_list", "workspace_read_text", "workspace_apply_operations"], autonomy_mode: "assisted", max_tool_rounds: 8, output_contract: { backend_summary: "string", files: "array" } },
+    { node_id: "tests", name: "System verification", kind: "agent_task", objective: "After frontend and backend finish, inspect only the files required by the shared contract, create only test/system.test.js with executable store, HTTP, and frontend-to-API contract tests, then run the existing npm test script through workspace_run_command. Never modify package.json, docs/**, web/**, or server/**; report failures so the owning Agent can repair them. Reserve at least two tool actions for writing and running the test. Return JSON with test_summary, command, passed, and files only after the command exits successfully.", agent_id: agentIds.test, role: "specialist", depends_on: ["frontend", "backend"], join_policy: "all", allowed_tools: ["workspace_list", "workspace_read_text", "workspace_search", "workspace_apply_operations", "workspace_run_command"], autonomy_mode: "assisted", max_tool_rounds: 20, output_contract: { test_summary: "string", command: "string", passed: "boolean", files: "array" } },
     { node_id: "review", name: "Independent acceptance review", kind: "reviewer", objective: "Inspect product, frontend, backend, and test evidence. Accept only when the implementation and executable tests satisfy the mission. Return the required Reviewer JSON plus review_summary.", agent_id: agentIds.reviewer, role: "reviewer", depends_on: ["tests"], allowed_tools: ["workspace_list", "workspace_read_text", "workspace_search"], autonomy_mode: "review_first", max_tool_rounds: 8, output_contract: { review_summary: "string" } },
-    { node_id: "deployment", name: "Release packaging", kind: "agent_task", objective: "Only after independent acceptance, create deploy/release.json and deploy/README.md with deterministic test, start, and health instructions. Return JSON with deployment_summary and files.", agent_id: agentIds.deployment, role: "specialist", depends_on: ["review"], allowed_tools: ["workspace_list", "workspace_read_text", "workspace_apply_operations"], autonomy_mode: "assisted", max_tool_rounds: 8, output_contract: { deployment_summary: "string", files: "array" } },
+    { node_id: "release_approval", name: "Release approval", kind: "human_gate", objective: "Require explicit human approval before release packaging.", role: "specialist", depends_on: ["review"], allowed_tools: [], autonomy_mode: "review_first", max_tool_rounds: 0, output_contract: {} },
+    { node_id: "deployment", name: "Release packaging", kind: "agent_task", objective: "Only after independent acceptance, create deploy/release.json and deploy/README.md with deterministic test, start, and health instructions. Return JSON with deployment_summary and files.", agent_id: agentIds.deployment, role: "specialist", depends_on: ["release_approval"], allowed_tools: ["workspace_list", "workspace_read_text", "workspace_apply_operations"], autonomy_mode: "assisted", max_tool_rounds: 8, output_contract: { deployment_summary: "string", files: "array" } },
   ],
 };
 const reusableDagProposalArguments = {
@@ -294,7 +330,9 @@ const reusableDagProposalArguments = {
 let longRound = 0;
 let providerRounds = 0;
 let compactionCalls = 0;
+let liveDagProviderRequests = 0;
 let dagProposalCompleted = false;
+let deterministicTesterStage = 0;
 let releaseReconnectBarrier!: () => void;
 const reconnectBarrier = new Promise<void>((resolve) => { releaseReconnectBarrier = resolve; });
 const syntheticFetch: typeof fetch = async (_url, init) => {
@@ -302,6 +340,13 @@ const syntheticFetch: typeof fetch = async (_url, init) => {
   const serialized = JSON.stringify(body);
   if (serialized.includes("Compress a long-running task conversation")) {
     compactionCalls += 1;
+    if (liveAgentDag) {
+      return new Response(JSON.stringify({
+        model,
+        choices: [{ message: { role: "assistant", content: "Preserve every completed tool action, the immutable acceptance contract, the reconnect cursor, and continue from the next unfinished verification step." }, finish_reason: "stop" }],
+        usage: { prompt_tokens: 1_200, completion_tokens: 80 },
+      }), { status: 200, headers: { "content-type": "application/json" } });
+    }
     return new Response(JSON.stringify({
       model,
       stop_reason: "end_turn",
@@ -309,22 +354,44 @@ const syntheticFetch: typeof fetch = async (_url, init) => {
       usage: { input_tokens: 1_200, output_tokens: 80 },
     }), { status: 200, headers: { "content-type": "application/json" } });
   }
+  const liveDagMarkers = [
+    "Create docs/product-plan.md",
+    "accessible dependency-free browser client",
+    "implementing that exact ticket API contract",
+    "frontend-to-API contract tests",
+    "Inspect product, frontend, backend, and test evidence",
+    "Only after independent acceptance",
+  ];
+  if (liveAgentDag && liveDagMarkers.some((marker) => serialized.includes(marker))) {
+    liveDagProviderRequests += 1;
+    return providerFetch(_url, init);
+  }
   providerRounds += 1;
   const prompt = serialized;
   const respondForNode = (marker: string, toolName: string, toolArguments: Record<string, unknown>, finalText: string) => {
-    if (!prompt.includes(marker)) return anthropicStream({ inputTokens: 4_500, stopReason: "tool_use", toolCall: { id: marker, name: toolName, arguments: toolArguments } });
-    return anthropicStream({ inputTokens: 5_000, stopReason: "end_turn", text: finalText });
+    if (!prompt.includes(marker)) return fixtureStream({ inputTokens: 4_500, stopReason: "tool_use", toolCall: { id: marker, name: toolName, arguments: toolArguments } });
+    return fixtureStream({ inputTokens: 5_000, stopReason: "end_turn", text: finalText });
   };
   if (prompt.includes("PROPOSE_PRODUCTION_DAG_V1") && !dagProposalCompleted) {
-    if (!prompt.includes("workflow-recommend-call")) return anthropicStream({ inputTokens: 11_000, stopReason: "tool_use", toolCall: { id: "workflow-recommend-call", name: "workflow_recommend", arguments: { intent: reusableDagProposalArguments.objective } } });
-    if (!prompt.includes("dag-proposal-call")) return anthropicStream({ inputTokens: 12_000, stopReason: "tool_use", toolCall: { id: "dag-proposal-call", name: "dag_propose", arguments: reusableDagProposalArguments } });
+    if (!prompt.includes("workflow-recommend-call")) return fixtureStream({ inputTokens: 11_000, stopReason: "tool_use", toolCall: { id: "workflow-recommend-call", name: "workflow_recommend", arguments: { intent: reusableDagProposalArguments.objective } } });
+    if (!prompt.includes("dag-proposal-call")) return fixtureStream({ inputTokens: 12_000, stopReason: "tool_use", toolCall: { id: "dag-proposal-call", name: "dag_propose", arguments: reusableDagProposalArguments } });
     dagProposalCompleted = true;
-    return anthropicStream({ inputTokens: 13_000, stopReason: "end_turn", text: "The existing published production Workflow was reused for this Task. Its six-role AgentDag proposal is ready for confirmation; no new Workflow definition or version was created." });
+    return fixtureStream({ inputTokens: 13_000, stopReason: "end_turn", text: "The existing published production Workflow was reused for this Task. Its six-role AgentDag proposal is ready for confirmation; no new Workflow definition or version was created." });
   }
   if (prompt.includes("Create docs/product-plan.md")) return respondForNode("subagent-product-call", "workspace_apply_operations", { idempotency_key: `dag-product-${stamp}`, operations: productFiles }, JSON.stringify({ product_plan: "Mission, parallel implementation, verification, review, and release boundaries recorded.", files: productFiles.map((item) => item.path) }));
   if (prompt.includes("accessible dependency-free browser client")) return respondForNode("subagent-frontend-call", "workspace_apply_operations", { idempotency_key: `dag-frontend-${stamp}`, operations: frontendFiles }, JSON.stringify({ frontend_summary: "Accessible ticket client completed.", files: frontendFiles.map((item) => item.path) }));
-  if (prompt.includes("implementing the ticket API")) return respondForNode("subagent-backend-call", "workspace_apply_operations", { idempotency_key: `dag-backend-${stamp}`, operations: backendFiles }, JSON.stringify({ backend_summary: "Bounded ticket service completed.", files: backendFiles.map((item) => item.path) }));
-  if (prompt.includes("executable store and HTTP contract tests")) return respondForNode("subagent-tests-call", "workspace_apply_operations", { idempotency_key: `dag-tests-${stamp}`, operations: testFiles }, JSON.stringify({ test_summary: "Executable store and HTTP tests completed.", files: testFiles.map((item) => item.path) }));
+  if (prompt.includes("implementing that exact ticket API contract")) return respondForNode("subagent-backend-call", "workspace_apply_operations", { idempotency_key: `dag-backend-${stamp}`, operations: backendFiles }, JSON.stringify({ backend_summary: "Bounded ticket service completed against the shared schema.", files: backendFiles.map((item) => item.path) }));
+  if (prompt.includes("frontend-to-API contract tests")) {
+    if (deterministicTesterStage === 0) {
+      deterministicTesterStage = 1;
+      return fixtureStream({ inputTokens: 4_500, stopReason: "tool_use", toolCall: { id: "subagent-tests-write", name: "workspace_apply_operations", arguments: { idempotency_key: `dag-tests-${stamp}`, operations: testFiles } } });
+    }
+    if (deterministicTesterStage === 1) {
+      deterministicTesterStage = 2;
+      return fixtureStream({ inputTokens: 4_800, stopReason: "tool_use", toolCall: { id: "subagent-tests-run", name: "workspace_run_command", arguments: { idempotency_key: `dag-tests-run-${stamp}`, command: "npm", args: ["test"], timeout_seconds: 120 } } });
+    }
+    return fixtureStream({ inputTokens: 5_000, stopReason: "end_turn", text: JSON.stringify({ test_summary: "Executable store, HTTP, and frontend API contract tests passed.", command: "npm test", passed: true, files: testFiles.map((item) => item.path) }) });
+  }
   if (prompt.includes("Inspect product, frontend, backend, and test evidence")) return respondForNode("subagent-review-call", "workspace_search", { query: "TicketStore", path: ".", max_results: 20 }, JSON.stringify({ verdict: "accepted", review_summary: "All required layers and executable verification evidence are present.", criteria: [{ name: "delivery contract", passed: true, detail: "Product, frontend, backend, and tests are durable workspace outputs." }, { name: "verification", passed: true, detail: "The test suite covers store validation and the HTTP create/list contract." }], issues: [], required_revisions: [] }));
   if (prompt.includes("Only after independent acceptance")) return respondForNode("subagent-deployment-call", "workspace_apply_operations", { idempotency_key: `dag-deployment-${stamp}`, operations: deploymentFiles }, JSON.stringify({ deployment_summary: "Deterministic local release package completed after Reviewer acceptance.", files: deploymentFiles.map((item) => item.path) }));
   // Hold the second Provider round until the replacement Desktop client has
@@ -351,8 +418,8 @@ const syntheticFetch: typeof fetch = async (_url, init) => {
     { id: "long-list-5", name: "workspace_list", arguments: {} },
   ];
   const next = verificationCalls[longRound - 1];
-  if (next) return anthropicStream({ inputTokens, stopReason: "tool_use", text: longRound === 1 ? "Starting the durable long task and preserving progress across reconnects. " : undefined, toolCall: next });
-  return anthropicStream({ inputTokens, stopReason: "end_turn", text: "The two-million-token durable Conversation completed. Workspace authorization, persisted verification actions, compaction, reconnect recovery, and final readback all succeeded." });
+  if (next) return fixtureStream({ inputTokens, stopReason: "tool_use", text: longRound === 1 ? "Starting the durable long task and preserving progress across reconnects. " : undefined, toolCall: next });
+  return fixtureStream({ inputTokens, stopReason: "end_turn", text: "The two-million-token durable Conversation completed. Workspace authorization, persisted verification actions, compaction, reconnect recovery, and final readback all succeeded." });
 };
 
 const app = createApp({ conversation: { fetchImpl: syntheticFetch }, productIntelligenceWatchdog: false });
@@ -569,6 +636,23 @@ assert.equal(duplicateRun.already_running, true, "A duplicate DAG start did not 
 await primaryRun;
 
 let dag = getAgentDag(session.workspace_id || "default", dagId);
+assert.equal(dag?.status, "waiting_human", `The DAG did not stop at the release Human Gate: ${JSON.stringify(dag)}`);
+const pendingReleaseGates = listAgentDagGates(session.workspace_id || "default", dagId).filter((gate) => gate.status === "pending");
+assert.equal(pendingReleaseGates.length, 1, "The release Human Gate was not persisted exactly once.");
+const releaseGate = pendingReleaseGates[0]!;
+const preApprovalReview = dag?.nodes.find((node) => node.metadata.definition_node_id === "review");
+const preApprovalDeployment = dag?.nodes.find((node) => node.metadata.definition_node_id === "deployment");
+assert.equal(preApprovalReview?.metadata.review_verdict, "accepted", "The Human Gate opened before Reviewer acceptance.");
+assert.notEqual(preApprovalDeployment?.status, "completed", "Deployment completed before Human Gate approval.");
+resolveAgentDagGate({
+  workspaceId: session.workspace_id || "default",
+  gateId: releaseGate.gate_id,
+  approved: true,
+  response: { approved: true, note: "Production acceptance fixture approved release packaging." },
+  resolvedBy: "desktop-e2e-user",
+});
+await app.locals.runAgentDag(session.workspace_id || "default", dagId);
+dag = getAgentDag(session.workspace_id || "default", dagId);
 const dagDeadline = Date.now() + 120_000;
 while (dag && !["completed", "failed", "waiting_human", "cancelled"].includes(dag.status)) {
   assert.ok(Date.now() < dagDeadline, `Timed out waiting for ${dagId}; status=${dag.status}`);
@@ -576,26 +660,47 @@ while (dag && !["completed", "failed", "waiting_human", "cancelled"].includes(da
   dag = getAgentDag(session.workspace_id || "default", dagId);
 }
 assert.equal(dag?.status, "completed", JSON.stringify(dag));
-assert.equal(dag?.nodes.length, 6);
+assert.equal(dag?.nodes.length, 7);
 assert.equal(dag?.nodes.every((node) => node.status === "completed"), true);
 assert.equal(dag?.nodes.find((node) => node.role === "reviewer")?.metadata.review_verdict, "accepted");
 const reviewNode = dag?.nodes.find((node) => node.metadata.definition_node_id === "review");
+const releaseApprovalNode = dag?.nodes.find((node) => node.metadata.definition_node_id === "release_approval");
 const deploymentNode = dag?.nodes.find((node) => node.metadata.definition_node_id === "deployment");
-assert.ok(reviewNode && deploymentNode?.depends_on.includes(reviewNode.node_id), "Deployment is not gated by the compiled Reviewer node.");
+assert.ok(reviewNode && releaseApprovalNode?.depends_on.includes(reviewNode.node_id), "Release approval is not gated by the compiled Reviewer node.");
+assert.ok(releaseApprovalNode && deploymentNode?.depends_on.includes(releaseApprovalNode.node_id), "Deployment is not gated by the compiled Release Approval node.");
 
 const tasks = listAgentTasks(session.workspace_id || "default", dagId);
 const agentRuns = listAgentRuns(session.workspace_id || "default").filter((run) => run.workflow_run_id === dagId);
 const childRuns = agentRuns.filter((run) => run.node_run_id);
-assert.equal(tasks.length, 6);
+assert.ok(tasks.length >= 6, "The DAG did not persist all six Agent tasks.");
 assert.equal(childRuns.length, 6);
 assert.equal(childRuns.every((run) => run.status === "completed" && !!run.session_id && !!run.parent_agent_run_id), true, "Child AgentRun lifecycle or parent relation is incomplete.");
+const liveProviderEvidence = childRuns.flatMap((run) => listSessionMessages(String(run.session_id || ""))
+  .filter((message) => message.content.response_source === "provider")
+  .map((message) => ({
+    agent_run_id: run.agent_run_id,
+    child_session_id: run.session_id,
+    requested_model: typeof message.content.requested_model === "string" ? message.content.requested_model : null,
+    response_model: typeof message.content.response_model === "string" ? message.content.response_model : null,
+    input_tokens: typeof message.content.usage?.input_tokens === "number" ? message.content.usage.input_tokens : 0,
+    output_tokens: typeof message.content.usage?.output_tokens === "number" ? message.content.usage.output_tokens : 0,
+    input_token_accounting: typeof message.content.usage?.input_token_accounting === "string" ? message.content.usage.input_token_accounting : null,
+  })));
+if (liveAgentDag) {
+  assert.ok(liveProviderEvidence.length >= childRuns.length, "One or more Luna child AgentRuns have no persisted Provider evidence.");
+  assert.equal(liveProviderEvidence.every((item) => item.requested_model === model && item.response_model === model), true, "A child AgentRun drifted away from the requested Luna model.");
+  assert.equal(liveProviderEvidence.every((item) => item.input_tokens > 0 && item.input_token_accounting === "reported"), true, "A Luna child AgentRun lacks Provider-reported usage.");
+}
 const runEventEvidence = childRuns.map((run) => {
   const events = listAgentRunEvents({ workspaceId: session.workspace_id || "default", agentRunId: run.agent_run_id, afterSequence: 0, limit: 1_000 });
   assert.ok(events.length >= 5, `AgentRun ${run.agent_run_id} has insufficient observable events.`);
   assert.equal(events.every((event, index) => index === 0 || event.sequence > events[index - 1]!.sequence), true, `AgentRun ${run.agent_run_id} event sequence is not monotonic.`);
   return { agent_run_id: run.agent_run_id, child_session_id: run.session_id, node_id: run.node_run_id, event_count: events.length, last_sequence: events.at(-1)?.sequence || 0 };
 });
-assert.equal(tasks.every((task) => listAgentResults(task.task_id).length >= 1), true, "One or more Agent tasks have no durable result.");
+const executableAgentTasks = tasks.filter((task) => task.task_id !== releaseApprovalNode?.task_id);
+assert.equal(executableAgentTasks.length, 6, "The DAG did not preserve exactly six executable Agent tasks.");
+assert.equal(executableAgentTasks.every((task) => listAgentResults(task.task_id).length >= 1), true, "One or more executable Agent tasks have no durable result.");
+assert.equal(releaseApprovalNode ? listAgentResults(releaseApprovalNode.task_id).length : -1, 0, "The Human Gate unexpectedly produced an AgentResult.");
 assert.ok(listAgentMessages(session.workspace_id || "default", dagId).length >= 18, "The A2A protocol trail is incomplete.");
 
 let finalSession = getSession(session.session_id)!;
@@ -616,12 +721,15 @@ for (const expected of ["docs/product-plan.md", "web/index.html", "server/server
 }
 applyRuntimeWorkspaceChangeSet({ changeSetId, actor: "conversation-2m-dag-smoke", comment: "Apply the user-requested accepted 2M Conversation and AgentDag output." });
 const testRun = await execFileAsync(process.execPath, ["--test", "test/system.test.js"], { cwd: workspaceRoot, timeout: 30_000, windowsHide: true });
-assert.match(testRun.stdout, /pass 2/u);
+const passedTests = Number(/# pass (\d+)/u.exec(testRun.stdout)?.[1] || 0);
+const failedTests = Number(/# fail (\d+)/u.exec(testRun.stdout)?.[1] || 0);
+assert.ok(passedTests >= 2, `The applied Workspace must retain at least two executable tests; observed ${passedTests}.`);
+assert.equal(failedTests, 0, `The applied Workspace test suite reported ${failedTests} failures.`);
 
 const report = {
   ok: true,
-  mode: "deterministic-provider-production-path",
-  context_measurement: "cumulative_reported_model_input_tokens",
+  mode: liveAgentDag ? "live-luna-agentdag-with-deterministic-root-fixture" : "deterministic-provider-production-path",
+  context_measurement: liveAgentDag ? "synthetic_root_fixture_not_used_for_live_acceptance" : "cumulative_reported_model_input_tokens",
   required_context_tokens: 2_000_000,
   cumulative_reported_input_tokens: checkpoint.long_task_runtime.cumulative_reported_input_tokens,
   cumulative_total_tokens: checkpoint.long_task_runtime.cumulative_total_tokens,
@@ -630,6 +738,11 @@ const report = {
   compaction_count: checkpoint.provider_state?.compaction_count,
   compression_provider_calls: compactionCalls,
   provider_rounds: providerRounds,
+  live_agentdag_provider_requests: liveDagProviderRequests,
+  live_agentdag_model: liveAgentDag ? model : null,
+  live_agentdag_provider_evidence: liveProviderEvidence,
+  live_agentdag_reported_input_tokens: liveProviderEvidence.reduce((total, item) => total + item.input_tokens, 0),
+  live_agentdag_reported_output_tokens: liveProviderEvidence.reduce((total, item) => total + item.output_tokens, 0),
   session_id: session.session_id,
   checkpoint_id: checkpoint.checkpoint_id,
   checkpoint_status: checkpoint.status,
@@ -662,11 +775,14 @@ const report = {
   dag_budget_usage: dag.budget_usage,
   persistent_lease_observed: observedLease?.status === "active",
   duplicate_start_converged: duplicateRun.already_running === true,
+  release_human_gate: { gate_id: releaseGate.gate_id, status: "submitted", approved_by: "desktop-e2e-user", deployment_blocked_before_approval: preApprovalDeployment?.status !== "completed" },
   child_agent_runs: runEventEvidence,
   a2a_message_count: listAgentMessages(session.workspace_id || "default", dagId).length,
   workspace_change_set_id: changeSetId,
   changed_files: ["LONG_TASK_NOTES.md", ...changeSet.changes.map((change) => change.relative_path)],
   executable_test_stdout: testRun.stdout,
+  executable_test_passed: passedTests,
+  executable_test_failed: failedTests,
   workspace_root: workspaceRoot,
   isolated_data_root: dataRoot,
   report_root: reportRoot,

@@ -3506,6 +3506,8 @@ export interface ConversationStreamTurnInput {
   targetArtifactId?: string;
   signal?: AbortSignal;
   accumulatedToolRounds?: number;
+  /** Internal caller ceiling used by bounded AgentDag nodes. */
+  maxToolRounds?: number;
   /** Internal execution identity; callers should normally omit these fields. */
   turnLease?: ConversationTurnLease;
   turnOwnerId?: string;
@@ -7039,6 +7041,17 @@ export function createApp(options?: {
           };
         }
       } else {
+        const remainingToolRounds = typeof input.maxToolRounds === "number"
+          ? Math.max(0, Math.floor(input.maxToolRounds) - (input.accumulatedToolRounds || 0))
+          : undefined;
+        const remainingToolActions = typeof input.maxToolRounds === "number"
+          ? Math.max(0, Math.floor(input.maxToolRounds) - listConversationActions(input.sessionId).length)
+          : undefined;
+        if (remainingToolRounds === 0 || remainingToolActions === 0) {
+          throw Object.assign(new Error("Conversation Agent reached the caller tool round limit."), {
+            code: "conversation_tool_round_limit",
+          });
+        }
         const reply = await streamProviderConversationReply({
           session,
           messages: listSessionMessages(input.sessionId),
@@ -7047,6 +7060,8 @@ export function createApp(options?: {
           responseContract: resumeContract,
           allowedToolNames: input.allowedToolNames,
           skillActivation: input.skillActivation,
+          maxToolRounds: remainingToolRounds,
+          maxToolCalls: remainingToolActions,
           onBeforeContextCompaction: async (event) => {
             await runBackgroundMemoryReviewFailOpen(input.sessionId, {
               fetchImpl: options?.conversation?.fetchImpl,
@@ -7086,7 +7101,13 @@ export function createApp(options?: {
       const transientAuthorizationFailure = /HTTP 401/iu.test(fallbackReason) &&
         Boolean(partialProviderEvidence?.action_ids.length);
       const resumable = interrupted || toolBudgetInterrupted || transientAuthorizationFailure;
-      const willAutoResume = resumable && checkpoint.auto_resume_eligible &&
+      const partialToolRounds = partialProviderEvidence?.tool_rounds || 0;
+      const toolBudgetAfterAttempt = (input.accumulatedToolRounds || 0) + partialToolRounds;
+      const callerToolBudgetAvailable = typeof input.maxToolRounds !== "number" || (
+        toolBudgetAfterAttempt < input.maxToolRounds &&
+        listConversationActions(input.sessionId).length < input.maxToolRounds
+      );
+      const willAutoResume = resumable && callerToolBudgetAvailable && checkpoint.auto_resume_eligible &&
         checkpoint.resume_attempts < checkpoint.max_resume_attempts;
       transitionTaskCheckpoint(checkpoint, {
         status: resumable ? "resumable" : "failed",
@@ -7432,6 +7453,10 @@ export function createApp(options?: {
         sourceMessageId: assistantMessage.message_id,
       });
     }
+    const callerToolBudgetAvailable = typeof input.maxToolRounds !== "number" || (
+      accumulatedToolRounds < input.maxToolRounds &&
+      listConversationActions(input.sessionId).length < input.maxToolRounds
+    );
     if (
       finalCheckpoint.status === "resumable" &&
       (finalCheckpoint.reason === "continuation_limit" ||
@@ -7439,6 +7464,7 @@ export function createApp(options?: {
         finalCheckpoint.reason === "completion_contract_incomplete" ||
         finalCheckpoint.reason === "provider_interrupted") &&
       finalCheckpoint.auto_resume_eligible &&
+      callerToolBudgetAvailable &&
       finalCheckpoint.resume_attempts < finalCheckpoint.max_resume_attempts
     ) {
       return await runSessionConversationTurn({

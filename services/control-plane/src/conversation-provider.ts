@@ -97,6 +97,10 @@ export interface StreamConversationProviderInput {
   toolsEnabled?: boolean;
   allowedToolNames?: Iterable<string>;
   skillActivation?: boolean;
+  /** Optional caller ceiling. It may only tighten the Connection policy. */
+  maxToolRounds?: number;
+  /** Maximum persisted tool actions for this Provider invocation. */
+  maxToolCalls?: number;
   onBeforeContextCompaction?: (event: ConversationContextCompactionEvent) => void | Promise<void>;
   onDelta: (text: string) => void | Promise<void>;
   onToolProgress?: (progress: ConversationToolProgress) => void | Promise<void>;
@@ -1401,6 +1405,12 @@ function completionContractForReply(input: {
     .map((result) => result.action_id);
   const failed = input.toolResults.filter((result) => result.is_error);
   const failedActionIds = failed.map((result) => result.action_id);
+  const nonBlockingObservationCodes = new Set(["workspace_path_not_found", "workspace_not_file"]);
+  const observationTools = new Set(["workspace_list", "workspace_read_text", "workspace_search"]);
+  const unresolvedFailures = failed.filter((result) => !(
+    observationTools.has(result.tool_name) &&
+    nonBlockingObservationCodes.has(String(result.content.code || ""))
+  ));
   const blockingCodes = new Set([
     "workspace_not_bound",
     "workspace_write_not_authorized",
@@ -1410,7 +1420,7 @@ function completionContractForReply(input: {
     "desktop_capability_timeout",
     "workspace_review_pending",
   ]);
-  const blockingFailure = failed.find((result) => blockingCodes.has(String(result.content.code || "")));
+  const blockingFailure = unresolvedFailures.find((result) => blockingCodes.has(String(result.content.code || "")));
   if (blockingFailure) {
     return {
       status: "blocked",
@@ -1419,10 +1429,10 @@ function completionContractForReply(input: {
       failed_action_ids: failedActionIds,
     };
   }
-  if (failed.length) {
+  if (unresolvedFailures.length) {
     return {
       status: "incomplete",
-      reason: `The Provider returned ${failed.length} failed tool action(s); the task is not complete until they are resolved.`,
+      reason: `The Provider returned ${unresolvedFailures.length} unresolved tool action failure(s); the task is not complete until they are resolved.`,
       successful_action_ids: successfulActionIds,
       failed_action_ids: failedActionIds,
     };
@@ -1454,7 +1464,7 @@ function completionContractForReply(input: {
 }
 
 function toolBudgetWarningPrompt(remainingRounds: number): string {
-  return `Tool budget: ${remainingRounds} round remains. Use it only if essential; otherwise answer now from the evidence already collected.`;
+  return `Tool budget: ${remainingRounds} action unit(s) remain. Use them only for essential unfinished work; reserve required write or verification actions, avoid rereading unchanged files, and otherwise answer now from collected evidence.`;
 }
 
 function toolBudgetFinalizationPrompt(): string {
@@ -1578,10 +1588,14 @@ async function runConversationToolCalls(input: {
   onProgress?: (progress: ConversationToolProgress) => void | Promise<void>;
   onDesktopCapability?: (request: ConversationDesktopCapabilityRequest) => void | Promise<void>;
   webTurnState: ConversationWebTurnState;
+  maxExecutableCalls?: number;
 }): Promise<ConversationToolResult[]> {
   const results: ConversationToolResult[] = [];
   const allowed = input.allowedToolNames ? new Set(input.allowedToolNames) : null;
-  const executableCalls = input.calls.slice(0, MAX_CONVERSATION_TOOL_CALLS_PER_ROUND);
+  const executableLimit = typeof input.maxExecutableCalls === "number"
+    ? Math.max(0, Math.min(MAX_CONVERSATION_TOOL_CALLS_PER_ROUND, Math.floor(input.maxExecutableCalls)))
+    : MAX_CONVERSATION_TOOL_CALLS_PER_ROUND;
+  const executableCalls = input.calls.slice(0, executableLimit);
   for (const call of executableCalls) {
     if (allowed && !allowed.has(call.name)) {
       results.push({ tool_call_id: call.id, tool_name: call.name, action_id: "", is_error: true, content: { ok: false, code: "tool_not_allowed", message: "This tool is not allowed by the active Skill." } });
@@ -1595,7 +1609,7 @@ async function runConversationToolCalls(input: {
       webTurnState: input.webTurnState,
     }));
   }
-  for (const call of input.calls.slice(MAX_CONVERSATION_TOOL_CALLS_PER_ROUND)) {
+  for (const call of input.calls.slice(executableLimit)) {
     results.push({
       tool_call_id: call.id,
       tool_name: call.name,
@@ -1603,8 +1617,10 @@ async function runConversationToolCalls(input: {
       is_error: true,
       content: {
         ok: false,
-        code: "tool_call_batch_limit",
-        message: `This round executed the first ${MAX_CONVERSATION_TOOL_CALLS_PER_ROUND} tool calls. Retry this unfinished call in the next round.`,
+        code: executableLimit < MAX_CONVERSATION_TOOL_CALLS_PER_ROUND ? "tool_call_budget_limit" : "tool_call_batch_limit",
+        message: executableLimit < MAX_CONVERSATION_TOOL_CALLS_PER_ROUND
+          ? `This invocation executed only the ${executableLimit} tool calls remaining in the caller budget.`
+          : `This round executed the first ${MAX_CONVERSATION_TOOL_CALLS_PER_ROUND} tool calls. Retry this unfinished call in the next round.`,
       },
     });
   }
@@ -1885,6 +1901,12 @@ export async function streamProviderConversationReply(
     contextAssembly,
   } = await conversationRequestContext(input);
   const fetchImpl = input.fetchImpl || providerFetch;
+  const maxToolRounds = typeof input.maxToolRounds === "number" && Number.isFinite(input.maxToolRounds)
+    ? Math.max(1, Math.min(connection.max_tool_rounds, Math.floor(input.maxToolRounds)))
+    : connection.max_tool_rounds;
+  const maxToolCalls = typeof input.maxToolCalls === "number" && Number.isFinite(input.maxToolCalls)
+    ? Math.max(1, Math.floor(input.maxToolCalls))
+    : null;
   let responseModel: string | null = null;
   let inputTokens: number | null = null;
   let reportedInputTokens = 0;
@@ -1896,6 +1918,7 @@ export async function streamProviderConversationReply(
   let semanticRepairRounds = 0;
   let continuationLimitReached = false;
   let toolRounds = 0;
+  let executedToolCalls = 0;
   let toolRoundLimitReached = false;
   let toolFinalizationRequested = false;
   let semanticFinalizationRequested = false;
@@ -1925,12 +1948,14 @@ export async function streamProviderConversationReply(
   try {
     while (true) {
     const toolsEnabled = input.toolsEnabled !== false && !toolFinalizationRequested && !semanticFinalizationRequested;
-    const remainingToolRounds = connection.max_tool_rounds - toolRounds;
+    const remainingToolRounds = maxToolRounds - toolRounds;
+    const remainingToolCalls = maxToolCalls === null ? Number.POSITIVE_INFINITY : maxToolCalls - executedToolCalls;
+    const remainingToolBudget = Math.min(remainingToolRounds, remainingToolCalls);
     const systemAdditions = [
       ...(toolFinalizationRequested ? [toolBudgetFinalizationPrompt()] : []),
       ...(semanticFinalizationRequested ? [semanticFinalizationPrompt()] : []),
-      ...(!toolFinalizationRequested && !semanticFinalizationRequested && toolsEnabled && remainingToolRounds === 1
-        ? [toolBudgetWarningPrompt(remainingToolRounds)]
+      ...(!toolFinalizationRequested && !semanticFinalizationRequested && toolsEnabled && remainingToolBudget <= 3
+        ? [toolBudgetWarningPrompt(remainingToolBudget)]
         : []),
       ...(webTurnState.budget_exhausted ? [webResearchFinalizationPrompt()] : []),
     ];
@@ -2036,7 +2061,9 @@ export async function streamProviderConversationReply(
         onProgress: input.onToolProgress,
         onDesktopCapability: input.onDesktopCapability,
         webTurnState,
+        maxExecutableCalls: maxToolCalls === null ? undefined : maxToolCalls - executedToolCalls,
       });
+      executedToolCalls += results.filter((result) => Boolean(result.action_id)).length;
       toolResults.push(...results);
       appendUniqueActionIds(actionIds, results);
       allowedToolNames = enforceAgentMemoryToolPolicy(
@@ -2045,7 +2072,11 @@ export async function streamProviderConversationReply(
       );
       recordLoadedSkills(activeSkills, results);
       requestHistory.push({ role: "tool_results", results });
-      if (toolRounds >= connection.max_tool_rounds) {
+      if (toolRounds >= maxToolRounds) {
+        toolRoundLimitReached = true;
+        toolFinalizationRequested = true;
+      }
+      if (maxToolCalls !== null && executedToolCalls >= maxToolCalls) {
         toolRoundLimitReached = true;
         toolFinalizationRequested = true;
       }
@@ -2214,6 +2245,10 @@ export async function generateProviderConversationReply(input: {
   memoryRecall?: boolean;
   toolsEnabled?: boolean;
   allowedToolNames?: Iterable<string>;
+  /** Optional caller ceiling. It may only tighten the Connection policy. */
+  maxToolRounds?: number;
+  /** Maximum persisted tool actions for this Provider invocation. */
+  maxToolCalls?: number;
   onBeforeContextCompaction?: (event: ConversationContextCompactionEvent) => void | Promise<void>;
   signal?: AbortSignal;
   onToolProgress?: (progress: ConversationToolProgress) => void | Promise<void>;
@@ -2233,6 +2268,12 @@ export async function generateProviderConversationReply(input: {
     contextAssembly,
   } = await conversationRequestContext(input);
   const fetchImpl = input.fetchImpl || providerFetch;
+  const maxToolRounds = typeof input.maxToolRounds === "number" && Number.isFinite(input.maxToolRounds)
+    ? Math.max(1, Math.min(connection.max_tool_rounds, Math.floor(input.maxToolRounds)))
+    : connection.max_tool_rounds;
+  const maxToolCalls = typeof input.maxToolCalls === "number" && Number.isFinite(input.maxToolCalls)
+    ? Math.max(1, Math.floor(input.maxToolCalls))
+    : null;
   let responseModel: string | null = null;
   let inputTokens: number | null = null;
   let outputTokens: number | null = null;
@@ -2241,6 +2282,7 @@ export async function generateProviderConversationReply(input: {
   let semanticRepairRounds = 0;
   let continuationLimitReached = false;
   let toolRounds = 0;
+  let executedToolCalls = 0;
   let toolRoundLimitReached = false;
   let toolFinalizationRequested = false;
   let semanticFinalizationRequested = false;
@@ -2270,12 +2312,14 @@ export async function generateProviderConversationReply(input: {
   try {
     while (true) {
     const toolsEnabled = input.toolsEnabled !== false && !toolFinalizationRequested && !semanticFinalizationRequested;
-    const remainingToolRounds = connection.max_tool_rounds - toolRounds;
+    const remainingToolRounds = maxToolRounds - toolRounds;
+    const remainingToolCalls = maxToolCalls === null ? Number.POSITIVE_INFINITY : maxToolCalls - executedToolCalls;
+    const remainingToolBudget = Math.min(remainingToolRounds, remainingToolCalls);
     const systemAdditions = [
       ...(toolFinalizationRequested ? [toolBudgetFinalizationPrompt()] : []),
       ...(semanticFinalizationRequested ? [semanticFinalizationPrompt()] : []),
-      ...(!toolFinalizationRequested && !semanticFinalizationRequested && toolsEnabled && remainingToolRounds === 1
-        ? [toolBudgetWarningPrompt(remainingToolRounds)]
+      ...(!toolFinalizationRequested && !semanticFinalizationRequested && toolsEnabled && remainingToolBudget <= 3
+        ? [toolBudgetWarningPrompt(remainingToolBudget)]
         : []),
       ...(webTurnState.budget_exhausted ? [webResearchFinalizationPrompt()] : []),
     ];
@@ -2366,7 +2410,9 @@ export async function generateProviderConversationReply(input: {
         onProgress: input.onToolProgress,
         onDesktopCapability: input.onDesktopCapability,
         webTurnState,
+        maxExecutableCalls: maxToolCalls === null ? undefined : maxToolCalls - executedToolCalls,
       });
+      executedToolCalls += results.filter((result) => Boolean(result.action_id)).length;
       toolResults.push(...results);
       appendUniqueActionIds(actionIds, results);
       allowedToolNames = enforceAgentMemoryToolPolicy(
@@ -2375,7 +2421,11 @@ export async function generateProviderConversationReply(input: {
       );
       recordLoadedSkills(activeSkills, results);
       requestHistory.push({ role: "tool_results", results });
-      if (toolRounds >= connection.max_tool_rounds) {
+      if (toolRounds >= maxToolRounds) {
+        toolRoundLimitReached = true;
+        toolFinalizationRequested = true;
+      }
+      if (maxToolCalls !== null && executedToolCalls >= maxToolCalls) {
         toolRoundLimitReached = true;
         toolFinalizationRequested = true;
       }

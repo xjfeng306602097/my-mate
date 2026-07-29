@@ -366,7 +366,7 @@ function retryNotBefore(node: AgentDagNode): number {
 function isRetryableNodeFailure(errorCode: string): boolean {
   if (!errorCode) return true;
   if (/cancel|abort|rejected/iu.test(errorCode)) return false;
-  if (/contract|schema|permission|unauthori[sz]ed|forbidden|invalid|missing|not_found|unavailable_tool|role_binding/iu.test(errorCode)) return false;
+  if (/budget|contract|schema|permission|unauthori[sz]ed|forbidden|invalid|missing|not_found|unavailable_tool|role_binding/iu.test(errorCode)) return false;
   return true;
 }
 
@@ -488,7 +488,12 @@ function assertExecutionEvidence(task: AgentTaskRecord, sessionId: string, outpu
   const requiresCommandEvidence = allowed.has("workspace_run_command")
     && [...(task.acceptance_criteria || []), ...(task.verification_steps || [])].some((item) => /\b(?:run|command|execute)\b/iu.test(item));
   if (requiresCommandEvidence) {
-    const ranCommand = actions.some((action) => action.tool_name === "workspace_run_command" && action.status === "succeeded");
+    const ranCommand = actions.some((action) =>
+      action.tool_name === "workspace_run_command" &&
+      action.status === "succeeded" &&
+      action.result?.ok === true &&
+      action.result?.exit_code === 0,
+    );
     if (!ranCommand) {
       fail(`Node ${task.title} requires command evidence but no workspace_run_command action succeeded.`);
     }
@@ -1504,20 +1509,52 @@ export class AgentDagRunner {
       const review = reviewerNode.metadata.review && typeof reviewerNode.metadata.review === "object"
         ? reviewerNode.metadata.review as AgentReviewerVerdict
         : null;
-      reviewedTask.context = {
-        ...reviewedTask.context,
-        review_feedback: {
-          issues: review?.issues || [],
-          required_revisions: review?.required_revisions || [],
-          reviewer_node_id: reviewerNode.node_id,
-          previous_attempt: completedAttempts,
-        },
+      const ancestorIds = new Set<string>();
+      const pendingIds = [reviewedNode.node_id];
+      while (pendingIds.length) {
+        const nodeId = pendingIds.pop()!;
+        if (ancestorIds.has(nodeId)) continue;
+        ancestorIds.add(nodeId);
+        const candidate = dag.nodes.find((node) => node.node_id === nodeId);
+        if (candidate) pendingIds.push(...candidate.depends_on);
+      }
+      const reworkNodes = dag.nodes.filter((candidate) =>
+        ancestorIds.has(candidate.node_id) &&
+        requiresAgentExecution(candidate) &&
+        candidate.role !== "reviewer",
+      );
+      const reworkTasks = reworkNodes.flatMap((candidate) => {
+        const candidateTask = getAgentTask(dag.workspace_id, candidate.task_id);
+        return candidateTask ? [{ node: candidate, task: candidateTask }] : [];
+      });
+      if (!reworkTasks.length || reworkTasks.some(({ task: candidateTask }) => candidateTask.permission_ceiling.autonomy_mode === "review_first")) continue;
+      const reviewFeedback = {
+        issues: review?.issues || [],
+        required_revisions: review?.required_revisions || [],
+        reviewer_node_id: reviewerNode.node_id,
+        previous_attempt: completedAttempts,
+        rework_node_ids: reworkNodes.map((candidate) => candidate.node_id),
       };
-      reviewedTask.status = "queued";
-      reviewedTask.assigned_agent_run_id = null;
+      for (const { node: candidate, task: candidateTask } of reworkTasks) {
+        candidateTask.context = { ...candidateTask.context, review_feedback: reviewFeedback };
+        candidateTask.status = "queued";
+        candidateTask.assigned_agent_run_id = null;
+        candidate.status = "queued";
+        candidate.metadata = { ...candidate.metadata, next_execution_origin: "revision" };
+        saveAgentTask(candidateTask, { recovery: true });
+        appendAgentMessage({
+          workspaceId: dag.workspace_id,
+          dagId: dag.dag_id,
+          taskId: candidateTask.task_id,
+          messageType: "task.steer",
+          correlationId: candidateTask.task_id,
+          idempotencyKey: `review.rework:${reviewerNode.node_id}:${completedAttempts}:${candidate.node_id}`,
+          payload: { reason: "reviewer_rejected", feedback: reviewFeedback },
+          artifactRefs: [],
+        });
+      }
       reviewerTask.status = "queued";
       reviewerTask.assigned_agent_run_id = null;
-      reviewedNode.status = "queued";
       reviewerNode.status = "queued";
       reviewerNode.metadata = {
         ...reviewerNode.metadata,
@@ -1528,18 +1565,7 @@ export class AgentDagRunner {
         review_verdict: "rework",
         auto_rework_round: completedAttempts,
       };
-      saveAgentTask(reviewedTask, { recovery: true });
       saveAgentTask(reviewerTask, { recovery: true });
-      appendAgentMessage({
-        workspaceId: dag.workspace_id,
-        dagId: dag.dag_id,
-        taskId: reviewedTask.task_id,
-        messageType: "task.steer",
-        correlationId: reviewedTask.task_id,
-        idempotencyKey: `review.rework:${reviewerNode.node_id}:${completedAttempts}`,
-        payload: { reason: "reviewer_rejected", feedback: reviewedTask.context.review_feedback },
-        artifactRefs: [],
-      });
       requeued = true;
     }
     return requeued;
@@ -1780,6 +1806,8 @@ export class AgentDagRunner {
         sessionId: session.session_id,
         content,
         allowedToolNames: allowedTools(dag, task, node),
+        maxToolRounds: task.budget.max_tool_rounds,
+        accumulatedToolRounds: 0,
         signal: nodeController.signal,
         onStarted: ({ checkpointId }) => {
           recordRunEvent(
@@ -1847,6 +1875,13 @@ export class AgentDagRunner {
       });
       flushNarrativeDelta();
       usedToolRounds = result.toolRoundsUsed || 0;
+      const persistedToolActions = listConversationActions(session.session_id).length;
+      if (Math.max(usedToolRounds, persistedToolActions) >= task.budget.max_tool_rounds) {
+        throw Object.assign(
+          new Error(`Agent Task reached its ${task.budget.max_tool_rounds}-round tool budget.`),
+          { code: "agent_task_tool_budget_exhausted" },
+        );
+      }
       if (nodeController.signal.aborted || getAgentDag(dag.workspace_id, dag.dag_id)?.status === "cancelled") {
         throw Object.assign(new Error("Agent DAG was cancelled."), { code: "agent_dag_cancelled" });
       }
@@ -1857,6 +1892,8 @@ export class AgentDagRunner {
           sessionId: session.session_id,
           content: "Your previous Reviewer response did not match the required wire format. Return the same verdict again as exactly one raw JSON object, with no Markdown fence, introduction, explanation, tool request, or trailing text. Use this shape exactly: {\"verdict\":\"accepted\",\"criteria\":[{\"name\":\"criterion\",\"passed\":true,\"detail\":\"evidence\"}],\"issues\":[\"issue text\"],\"required_revisions\":[\"revision text\"]}. Every issues and required_revisions item must be a JSON string, never an object.",
           allowedToolNames: [],
+          maxToolRounds: task.budget.max_tool_rounds,
+          accumulatedToolRounds: usedToolRounds,
           signal: nodeController.signal,
           onDelta: () => {},
         });

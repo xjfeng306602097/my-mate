@@ -21,7 +21,7 @@ import {
   setJsonStorageBackend,
 } from "../src/storage-backend.js";
 import { executeConversationTool } from "../src/conversation-tools.js";
-import { completeConversationAction, createConversationAction } from "../src/conversation-action-store.js";
+import { completeConversationAction, createConversationAction, getConversationAction } from "../src/conversation-action-store.js";
 import { createSession, getSession, saveSession } from "../src/session-store.js";
 import { createSessionMessage } from "../src/session-message-store.js";
 import { registerWorkspaceBinding } from "../src/workspace-binding-store.js";
@@ -185,6 +185,74 @@ test("Conversation sandbox commands are network-isolated and idempotent", async 
     assert.ok(capturedArgs.includes("--cap-drop"));
     assert.ok(capturedArgs.includes("--mount"));
     assert.equal(getConversationCodingTransaction(session.session_id)?.operation_ledger.length, 1);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("Conversation command failures preserve classification and fail the persisted Action", async () => {
+  const { root, session } = fixture();
+  try {
+    const invalid = await executeConversationTool({
+      session,
+      call: {
+        id: "schema-keyword-command",
+        name: "workspace_run_command",
+        arguments: { idempotency_key: "schema-keyword-command", command: "npm", args: ["test"], maxItems: 200 },
+      },
+    });
+    assert.equal(invalid.is_error, true);
+    assert.equal(invalid.content.code, "invalid_arguments");
+    assert.match(String(invalid.content.message), /does not accept maxItems/u);
+
+    const unavailable = await runConversationWorkspaceCommand({
+      session,
+      idempotencyKey: "docker-unavailable",
+      command: "npm",
+      args: ["test"],
+      execDocker: async () => {
+        throw Object.assign(new Error("Docker Desktop is not running"), {
+          code: "ENOENT",
+          stderr: "failed to connect to the docker API at npipe:////./pipe/dockerDesktopLinuxEngine",
+        });
+      },
+    });
+    assert.equal(unavailable.ok, false);
+    assert.equal(unavailable.error_code, "workspace_command_docker_unavailable");
+
+    const failed = await executeConversationTool({
+      session,
+      call: {
+        id: "nonzero-command",
+        name: "workspace_run_command",
+        arguments: { idempotency_key: "nonzero-command", command: "npm", args: ["test"] },
+      },
+      runWorkspaceCommand: async () => ({
+        ok: false,
+        error_code: "workspace_command_exit_nonzero",
+        command: "npm",
+        exit_code: 7,
+        stdout: "",
+        stderr: "tests failed",
+      }),
+    });
+    assert.equal(failed.is_error, true);
+    assert.equal(failed.content.code, "workspace_command_exit_nonzero");
+    assert.equal(getConversationAction(session.session_id, failed.action_id)?.status, "failed");
+    assert.equal(getConversationAction(session.session_id, failed.action_id)?.error_code, "workspace_command_exit_nonzero");
+
+    const passed = await executeConversationTool({
+      session,
+      call: {
+        id: "successful-command",
+        name: "workspace_run_command",
+        arguments: { idempotency_key: "successful-command", command: "npm", args: ["test"] },
+      },
+      runWorkspaceCommand: async () => ({ ok: true, command: "npm", exit_code: 0, stdout: "PASS\n", stderr: "" }),
+    });
+    assert.equal(passed.is_error, false);
+    assert.equal(getConversationAction(session.session_id, passed.action_id)?.status, "succeeded");
+    assert.equal(getConversationAction(session.session_id, passed.action_id)?.result?.exit_code, 0);
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }

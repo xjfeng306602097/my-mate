@@ -1,6 +1,14 @@
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
+import v8 from "node:v8";
+import {
+  classifyLiveEnduranceEvidence,
+  classifyLiveEnduranceFunctionalStatus,
+  classifyLiveEnduranceOverallStatus,
+  classifyPersistedProviderModelIdentity,
+  resolveLiveProviderModel,
+} from "../src/live-endurance-evidence.js";
 
 const startedAt = Date.now();
 const serviceRoot = path.resolve(import.meta.dirname, "..");
@@ -9,7 +17,7 @@ const sourceDataRoot = path.join(serviceRoot, "data");
 const connectionId = (process.env.MY_MATE_LIVE_PROVIDER_CONNECTION_ID || "openai-default").trim();
 const synthetic = (process.env.MY_MATE_MILLION_TOKEN_MODE || "real").trim().toLowerCase() === "synthetic";
 const targetInputTokens = Math.max(1, Math.floor(Number(process.env.MY_MATE_LONG_TASK_TARGET_INPUT_TOKENS || 1_000_000)));
-const requiredToolRounds = Math.max(14, Math.min(60, Math.floor(Number(process.env.MY_MATE_LONG_TASK_REQUIRED_TOOL_ROUNDS || Math.ceil(targetInputTokens / 55_000)))));
+const requiredToolRounds = Math.max(14, Math.min(60, Math.floor(Number(process.env.MY_MATE_LONG_TASK_REQUIRED_TOOL_ROUNDS || Math.ceil(targetInputTokens / 50_000)))));
 const sourceConnectionPath = path.join(sourceDataRoot, "provider-connections", `${connectionId}.json`);
 if (!synthetic) assert.ok(fs.existsSync(sourceConnectionPath), `Provider Connection ${connectionId} does not exist.`);
 
@@ -24,14 +32,21 @@ const sourceConnection = fs.existsSync(sourceConnectionPath)
     protocol: "anthropic-messages",
     base_url: "https://synthetic-provider.invalid",
   };
+const declaredModels = Array.isArray(sourceConnection.models)
+  ? sourceConnection.models.filter((value): value is string => typeof value === "string")
+  : [];
+const modelSelection = resolveLiveProviderModel({
+  defaultModel: typeof sourceConnection.default_model === "string" ? sourceConnection.default_model : null,
+  declaredModels,
+  modelOverride: process.env.MY_MATE_LIVE_PROVIDER_MODEL,
+});
 assert.equal(sourceConnection.status, "active", `Provider Connection ${connectionId} is not active.`);
 assert.equal(
   (sourceConnection.verification as Record<string, unknown> | undefined)?.status,
   "verified",
   `Provider Connection ${connectionId} is not verified.`,
 );
-const model = String(sourceConnection.default_model || "");
-assert.ok(model, `Provider Connection ${connectionId} has no default model.`);
+const model = modelSelection.requested_model;
 
 const runId = new Date().toISOString().replaceAll(":", "-").replaceAll(".", "-");
 const reportRoot = path.join(repoRoot, "output", "live-endurance", runId);
@@ -49,6 +64,11 @@ const testConnection = {
   provider: synthetic ? "anthropic-compatible" : sourceConnection.provider,
   protocol: synthetic ? "anthropic-messages" : sourceConnection.protocol,
   base_url: synthetic ? "https://synthetic-provider.invalid" : sourceConnection.base_url,
+  // The isolated fixture is intentionally pinned.  A Session-level model
+  // override alone is insufficient because Agent binding fallback may select
+  // the Connection default on a resumed turn.
+  models: [model],
+  default_model: model,
   max_input_tokens: 160_000,
   max_output_tokens: 8_192,
   context_compression_enabled: true,
@@ -70,12 +90,11 @@ const [
   { createApp },
   { createSession, getSession, saveSession },
   { createSessionMessage, listSessionMessages },
-  { getLatestTaskCheckpoint },
+  { getLatestTaskCheckpoint, getTaskCheckpointSessionAggregate },
   { registerWorkspaceBinding },
   { getRuntimeWorkspaceChangeSet, applyRuntimeWorkspaceChangeSet },
   { getConversationEventRetentionStatus },
   { CONVERSATION_EVENTS_DIR, SESSION_MESSAGES_DIR },
-  { classifyLiveEnduranceEvidence },
 ] = await Promise.all([
   import("../src/app.js"),
   import("../src/session-store.js"),
@@ -85,7 +104,6 @@ const [
   import("../src/runtime/workspace-change-set.js"),
   import("../src/conversation-event-store.js"),
   import("../src/config.js"),
-  import("../src/live-endurance-evidence.js"),
 ]);
 
 const session = createSession({
@@ -230,11 +248,35 @@ function captureEnduranceSample(): void {
   });
 }
 
+function buildOomMemoryEvidence(samples: readonly EnduranceSample[]) {
+  const initial = samples[0]?.memory || process.memoryUsage();
+  const final = samples.at(-1)?.memory || process.memoryUsage();
+  const peak = samples.reduce((maximum, sample) => ({
+    rss: Math.max(maximum.rss, sample.memory.rss),
+    heapUsed: Math.max(maximum.heapUsed, sample.memory.heapUsed),
+    heapTotal: Math.max(maximum.heapTotal, sample.memory.heapTotal),
+  }), { rss: initial.rss, heapUsed: initial.heapUsed, heapTotal: initial.heapTotal });
+  const elapsedMs = Math.max(1, (samples.at(-1)?.elapsed_ms || 0) - (samples[0]?.elapsed_ms || 0));
+  const heapLimit = v8.getHeapStatistics().heap_size_limit;
+  return {
+    sample_count: samples.length,
+    heap_limit_bytes: heapLimit,
+    initial: initial,
+    final,
+    peak,
+    heap_used_slope_bytes_per_minute: Math.round(((final.heapUsed - initial.heapUsed) / elapsedMs) * 60_000),
+    heap_headroom_bytes_at_peak: Math.max(0, heapLimit - peak.heapUsed),
+    peak_heap_fraction_of_limit: Number((peak.heapUsed / Math.max(1, heapLimit)).toFixed(6)),
+  };
+}
+
 captureEnduranceSample();
 const enduranceSampler = setInterval(captureEnduranceSample, 5_000);
 enduranceSampler.unref?.();
 
 let authorizationRequests = 0;
+let verificationFollowupTurns = 0;
+const maxVerificationFollowupTurns = Math.max(3, Math.min(32, Math.ceil(targetInputTokens / 100_000) + 4));
 const progress: Array<Record<string, unknown>> = [];
 let streamedText = "";
 function sseRound(input: { inputTokens: number; stopReason: "tool_use" | "end_turn"; text?: string; toolCall?: { id: string; name: string; arguments: Record<string, unknown> } }): Response {
@@ -287,33 +329,70 @@ const turnController = new AbortController();
 const turnTimeout = setTimeout(() => turnController.abort(new Error("Live endurance task timed out.")), Number(process.env.MY_MATE_LONG_TASK_TIMEOUT_MS || 30 * 60_000));
 turnTimeout.unref?.();
 let turnError: string | null = null;
+const streamEnduranceTurn = () => app.locals.streamConversationTurn({
+  sessionId: session.session_id,
+  resumeLatestUser: true,
+  signal: turnController.signal,
+  allowedToolNames: [
+    "workspace_status",
+    "workspace_apply_operations",
+    "workspace_list",
+    "workspace_read_text",
+  ],
+  onDelta: (delta: string) => { streamedText += delta; },
+  onToolProgress: (event: Record<string, unknown>) => { progress.push(structuredClone(event)); },
+  onDesktopCapability: async (request: { type: string }) => {
+    assert.equal(request.type, "workspace.authorize");
+    authorizationRequests += 1;
+    registerWorkspaceBinding({
+      workspaceId: session.workspace_id || "default",
+      sessionId: session.session_id,
+      desktopInstanceId: "million-token-game-desktop",
+      capabilityId: "million-token-game-capability",
+      rootPath: workspaceRoot,
+      access: "sandbox-write",
+      scope: "session",
+    });
+  },
+});
 try {
-  await app.locals.streamConversationTurn({
-    sessionId: session.session_id,
-    resumeLatestUser: true,
-    signal: turnController.signal,
-    allowedToolNames: [
-      "workspace_status",
-      "workspace_apply_operations",
-      "workspace_list",
-      "workspace_read_text",
-    ],
-    onDelta: (delta: string) => { streamedText += delta; },
-    onToolProgress: (event: Record<string, unknown>) => { progress.push(structuredClone(event)); },
-    onDesktopCapability: async (request: { type: string }) => {
-      assert.equal(request.type, "workspace.authorize");
-      authorizationRequests += 1;
-      registerWorkspaceBinding({
-        workspaceId: session.workspace_id || "default",
-        sessionId: session.session_id,
-        desktopInstanceId: "million-token-game-desktop",
-        capabilityId: "million-token-game-capability",
-        rootPath: workspaceRoot,
-        access: "sandbox-write",
-        scope: "session",
-      });
-    },
-  });
+  await streamEnduranceTurn();
+  let aggregate = getTaskCheckpointSessionAggregate(session.session_id);
+  while (
+    !synthetic &&
+    (
+      (aggregate?.tool_rounds || 0) < requiredToolRounds ||
+      (aggregate?.cumulative_reported_input_tokens || 0) < targetInputTokens
+    ) &&
+    verificationFollowupTurns < maxVerificationFollowupTurns
+  ) {
+    const completedRounds = aggregate?.tool_rounds || 0;
+    const completedReportedTokens = aggregate?.cumulative_reported_input_tokens || 0;
+    const remainingRounds = Math.max(0, requiredToolRounds - completedRounds);
+    const remainingReportedTokens = Math.max(0, targetInputTokens - completedReportedTokens);
+    verificationFollowupTurns += 1;
+    createSessionMessage({
+      session_id: session.session_id,
+      role: "user",
+      kind: "text",
+      content: {
+        text: [
+          `Endurance verification continuation ${verificationFollowupTurns}.`,
+          `The durable Session has completed ${completedRounds} Provider tool rounds; strict acceptance requires at least ${requiredToolRounds}.`,
+          `Provider-reported input usage is ${completedReportedTokens}; strict acceptance requires at least ${targetInputTokens}, leaving ${remainingReportedTokens}.`,
+          remainingRounds > 0
+            ? `Make at least ${remainingRounds} additional verification tool calls now, exactly one tool call per Provider response.`
+            : "Make one additional verification tool call now, then report the observed result.",
+          "Rotate workspace_read_text for README.md and game.js, workspace_list, and workspace_status.",
+          "Do not modify the completed files and do not stop before the required verification calls have succeeded.",
+          "The following repeated verification dossier is intentional context endurance load. Do not reproduce it in output; use it only to verify that the completed project still satisfies the shared constraints:",
+          acceptanceMatrix,
+        ].join(" "),
+      },
+    });
+    await streamEnduranceTurn();
+    aggregate = getTaskCheckpointSessionAggregate(session.session_id);
+  }
 } catch (error) {
   turnError = error instanceof Error ? error.message : String(error);
 }
@@ -329,24 +408,47 @@ function writeEnduranceArtifacts(report: Record<string, unknown>, manifest: Reco
 }
 
 if (turnError) {
+  const failureEvidence = classifyLiveEnduranceEvidence({
+    mode: synthetic ? "synthetic" : "live",
+    targetInputTokens,
+    reportedInputTokens: 0,
+    estimatedInputTokens: 0,
+    accounting: "unavailable",
+  });
+  const failureModelIdentity = classifyPersistedProviderModelIdentity({ requestedModel: model, evidence: [] });
+  const failureOverallStatus = classifyLiveEnduranceOverallStatus({
+    mode: synthetic ? "synthetic" : "live",
+    functionalStatus: "failed",
+    modelIdentityStatus: failureModelIdentity.status,
+    reportedAcceptanceStatus: failureEvidence.reported_acceptance.status,
+  });
   const failureReport = {
     ok: false,
     mode: synthetic ? "synthetic" : "live",
     target_input_tokens: targetInputTokens,
     required_tool_rounds: requiredToolRounds,
     provider_connection_id: connectionId,
-    model,
+    requested_model: model,
+    isolated_connection_model_lock: { models: [model], default_model: model },
+    model_selection: modelSelection,
+    evidence: failureEvidence,
+    functional_status: { status: "failed", reasons: [turnError] },
+    overall_status: failureOverallStatus,
+    capacity_status: failureEvidence.capacity_status,
+    reported_acceptance: failureEvidence.reported_acceptance,
+    model_identity: failureModelIdentity,
     session_id: session.session_id,
     failure_reason: turnError,
     authorization_requests: authorizationRequests,
     provider_progress_events: progress.length,
     duration_ms: Date.now() - startedAt,
+    oom_memory_evidence: buildOomMemoryEvidence(enduranceSamples),
   };
   writeEnduranceArtifacts(failureReport, {
     schema_version: 1,
     kind: "my-mate.live-endurance",
     mode: synthetic ? "synthetic" : "live",
-    status: "failed",
+    status: failureOverallStatus.status,
     target_input_tokens: targetInputTokens,
     report: "report.json",
     samples: "samples.json",
@@ -358,67 +460,124 @@ if (turnError) {
 }
 
 const finalSession = getSession(session.session_id)!;
-const checkpoint = getLatestTaskCheckpoint(session.session_id)!;
+const checkpoint = getLatestTaskCheckpoint(session.session_id);
+const checkpointAggregate = getTaskCheckpointSessionAggregate(session.session_id);
 const changeSetId = String(finalSession.metadata.latest_workspace_change_set_id || "");
 const changeSet = changeSetId ? getRuntimeWorkspaceChangeSet(changeSetId) : null;
+const expectedFiles = ["index.html", "styles.css", "game.js", "README.md"];
+const persistedProviderEvidence = listSessionMessages(session.session_id)
+  .filter((message) => message.content.response_source === "provider")
+  .map((message) => {
+    const usage = message.content.usage;
+    return {
+      message_id: message.message_id,
+      requested_model: typeof message.content.requested_model === "string" ? message.content.requested_model : null,
+      response_model: typeof message.content.response_model === "string" ? message.content.response_model : null,
+      usage: usage && typeof usage === "object"
+        ? {
+            input_tokens: typeof (usage as Record<string, unknown>).input_tokens === "number" ? (usage as Record<string, number>).input_tokens : null,
+            output_tokens: typeof (usage as Record<string, unknown>).output_tokens === "number" ? (usage as Record<string, number>).output_tokens : null,
+            input_tokens_reported: typeof (usage as Record<string, unknown>).input_tokens_reported === "number" ? (usage as Record<string, number>).input_tokens_reported : undefined,
+            input_tokens_estimated: typeof (usage as Record<string, unknown>).input_tokens_estimated === "number" ? (usage as Record<string, number>).input_tokens_estimated : undefined,
+            input_token_accounting: typeof (usage as Record<string, unknown>).input_token_accounting === "string" ? (usage as Record<string, string>).input_token_accounting : undefined,
+          }
+        : null,
+    };
+  });
+const modelIdentity = classifyPersistedProviderModelIdentity({ requestedModel: model, evidence: persistedProviderEvidence });
+const outputValidationFailures: string[] = [];
+if (!checkpoint) outputValidationFailures.push("No TaskCheckpoint was persisted.");
+if (!changeSet) outputValidationFailures.push("The model did not produce a verified Workspace Change Set.");
+if (changeSet && changeSet.status !== "pending") outputValidationFailures.push(`Workspace Change Set has status ${changeSet.status}, expected pending.`);
+if (changeSet && changeSet.changes.length < expectedFiles.length) outputValidationFailures.push(`Workspace Change Set contains ${changeSet.changes.length} files, expected at least ${expectedFiles.length}.`);
 
-if (!synthetic) assert.equal(authorizationRequests, 1, "Workspace write authorization was not exercised exactly once.");
-assert.equal(checkpoint.provider_state?.completion_contract.status, "satisfied");
-assert.ok((checkpoint.provider_state?.tool_rounds || 0) >= 4, "The model did not execute enough real tool rounds.");
-assert.ok((checkpoint.provider_state?.compaction_count || 0) >= 1, "The long context was not compacted.");
-assert.ok(checkpoint.long_task_runtime.cumulative_total_tokens > 0, "The Provider did not persist any token usage.");
-assert.ok(changeSet, "The model did not produce a verified Workspace Change Set.");
-assert.equal(changeSet!.status, "pending");
-assert.ok(changeSet!.changes.length >= 4, "The Change Set is missing game files.");
-
-applyRuntimeWorkspaceChangeSet({
-  changeSetId,
-  actor: "million-token-game-live",
-  comment: "Apply the explicitly requested million-token game acceptance output.",
-});
-for (const relativePath of ["index.html", "styles.css", "game.js", "README.md"]) {
-  const file = path.join(workspaceRoot, relativePath);
-  assert.ok(fs.existsSync(file), `${relativePath} was not created.`);
-  assert.ok(fs.statSync(file).size > 200, `${relativePath} is unexpectedly small.`);
+if (!outputValidationFailures.length) {
+  try {
+    applyRuntimeWorkspaceChangeSet({
+      changeSetId,
+      actor: "million-token-game-live",
+      comment: "Apply the explicitly requested million-token game acceptance output.",
+    });
+    for (const relativePath of expectedFiles) {
+      const file = path.join(workspaceRoot, relativePath);
+      if (!fs.existsSync(file) || fs.statSync(file).size <= 200) outputValidationFailures.push(`${relativePath} was not created with substantive content.`);
+    }
+    if (fs.existsSync(path.join(workspaceRoot, "index.html")) && !/canvas/iu.test(fs.readFileSync(path.join(workspaceRoot, "index.html"), "utf8"))) outputValidationFailures.push("index.html does not contain the required canvas.");
+    if (fs.existsSync(path.join(workspaceRoot, "game.js")) && !/requestAnimationFrame/u.test(fs.readFileSync(path.join(workspaceRoot, "game.js"), "utf8"))) outputValidationFailures.push("game.js does not contain the required render loop.");
+  } catch (error) {
+    outputValidationFailures.push(error instanceof Error ? error.message : String(error));
+  }
 }
-assert.match(fs.readFileSync(path.join(workspaceRoot, "index.html"), "utf8"), /canvas/iu);
-assert.match(fs.readFileSync(path.join(workspaceRoot, "game.js"), "utf8"), /requestAnimationFrame/u);
 
 const evidence = classifyLiveEnduranceEvidence({
   mode: synthetic ? "synthetic" : "live",
   targetInputTokens,
-  reportedInputTokens: checkpoint.long_task_runtime.cumulative_reported_input_tokens,
-  estimatedInputTokens: checkpoint.long_task_runtime.cumulative_estimated_input_tokens,
-  accounting: checkpoint.long_task_runtime.input_token_accounting,
+  reportedInputTokens: checkpointAggregate?.cumulative_reported_input_tokens || 0,
+  estimatedInputTokens: checkpointAggregate?.cumulative_estimated_input_tokens || 0,
+  accounting: checkpointAggregate?.input_token_accounting || "unavailable",
 });
+const functionalBase = classifyLiveEnduranceFunctionalStatus({
+  completionContract: checkpoint?.provider_state?.completion_contract.status,
+  providerToolRounds: checkpointAggregate?.tool_rounds || 0,
+  requiredToolRounds,
+  authorizationRequests,
+  expectedChangedFiles: expectedFiles.length,
+  changedFiles: changeSet?.changes.length || 0,
+});
+const functionalReasons = [
+  ...functionalBase.reasons,
+  ...outputValidationFailures,
+  ...(checkpoint && (checkpoint.provider_state?.compaction_count || 0) < 1 ? ["The long context did not trigger compaction."] : []),
+  ...(checkpoint && checkpoint.long_task_runtime.cumulative_total_tokens <= 0 ? ["The Provider did not persist token usage."] : []),
+];
+const functionalStatus = { status: functionalReasons.length ? "failed" as const : "passed" as const, reasons: functionalReasons };
+const overallStatus = classifyLiveEnduranceOverallStatus({
+  mode: synthetic ? "synthetic" : "live",
+  functionalStatus: functionalStatus.status,
+  modelIdentityStatus: modelIdentity.status,
+  reportedAcceptanceStatus: evidence.reported_acceptance.status,
+});
+const oomMemoryEvidence = buildOomMemoryEvidence(enduranceSamples);
 const report = {
-  ok: true,
+  ok: overallStatus.status === "passed",
   schema_version: 1,
   evidence,
+  functional_status: functionalStatus,
+  overall_status: overallStatus,
+  capacity_status: evidence.capacity_status,
+  reported_acceptance: evidence.reported_acceptance,
+  model_identity: modelIdentity,
+  persisted_provider_evidence: persistedProviderEvidence,
+  oom_memory_evidence: oomMemoryEvidence,
   target_input_tokens: targetInputTokens,
   required_tool_rounds: requiredToolRounds,
   provider_connection_id: connectionId,
-  model,
+  requested_model: model,
+  isolated_connection_model_lock: { models: [model], default_model: model },
+  model_selection: modelSelection,
   session_id: session.session_id,
-  checkpoint_id: checkpoint.checkpoint_id,
-  checkpoint_status: checkpoint.status,
-  completion_contract: checkpoint.provider_state?.completion_contract.status,
-  provider_tool_rounds: checkpoint.provider_state?.tool_rounds,
-  continuation_rounds: checkpoint.provider_state?.continuation_rounds,
-  compaction_count: checkpoint.provider_state?.compaction_count,
-  turn_attempts: checkpoint.long_task_runtime.turn_attempts,
-  resume_attempts: checkpoint.resume_attempts,
-  cumulative_input_tokens: checkpoint.long_task_runtime.cumulative_input_tokens,
-  cumulative_reported_input_tokens: checkpoint.long_task_runtime.cumulative_reported_input_tokens,
-  cumulative_estimated_input_tokens: checkpoint.long_task_runtime.cumulative_estimated_input_tokens,
-  input_token_accounting: checkpoint.long_task_runtime.input_token_accounting,
-  cumulative_output_tokens: checkpoint.long_task_runtime.cumulative_output_tokens,
-  cumulative_total_tokens: checkpoint.long_task_runtime.cumulative_total_tokens,
+  checkpoint_id: checkpoint?.checkpoint_id || null,
+  checkpoint_status: checkpoint?.status || null,
+  completion_contract: checkpoint?.provider_state?.completion_contract.status || null,
+  provider_tool_rounds: checkpointAggregate?.tool_rounds || 0,
+  verification_followup_turns: verificationFollowupTurns,
+  max_verification_followup_turns: maxVerificationFollowupTurns,
+  final_checkpoint_tool_rounds: checkpoint?.provider_state?.tool_rounds || 0,
+  continuation_rounds: checkpoint?.provider_state?.continuation_rounds || 0,
+  compaction_count: checkpoint?.provider_state?.compaction_count || 0,
+  turn_attempts: checkpointAggregate?.turn_attempts || 0,
+  resume_attempts: checkpointAggregate?.resume_attempts || 0,
+  cumulative_input_tokens: checkpointAggregate?.cumulative_input_tokens || 0,
+  cumulative_reported_input_tokens: checkpointAggregate?.cumulative_reported_input_tokens || 0,
+  cumulative_estimated_input_tokens: checkpointAggregate?.cumulative_estimated_input_tokens || 0,
+  input_token_accounting: checkpointAggregate?.input_token_accounting || "unavailable",
+  cumulative_output_tokens: checkpointAggregate?.cumulative_output_tokens || 0,
+  cumulative_total_tokens: checkpointAggregate?.cumulative_total_tokens || 0,
   authorization_requests: authorizationRequests,
   tool_progress_events: progress.length,
   response_characters: streamedText.length,
   change_set_id: changeSetId,
-  changed_files: changeSet!.changes.length,
+  changed_files: changeSet?.changes.length || 0,
   mode: synthetic ? "synthetic" : "live",
   workload: {
     name: "neon-circuit-arena",
@@ -433,7 +592,11 @@ const manifest = {
   kind: "my-mate.live-endurance",
   run_id: runId,
   mode: synthetic ? "synthetic" : "live",
+  status: overallStatus.status,
   evidence,
+  functional_status: functionalStatus,
+  overall_status: overallStatus,
+  model_identity: modelIdentity,
   target_input_tokens: targetInputTokens,
   report: "report.json",
   samples: "samples.json",
@@ -443,7 +606,13 @@ const manifest = {
 writeEnduranceArtifacts(report, manifest);
 console.log(JSON.stringify(report, null, 2));
 
-if (evidence.reported_acceptance.status === "blocked") {
-  console.error(`Reported-token acceptance is blocked: ${evidence.reported_acceptance.reason}`);
+if (functionalStatus.status !== "passed") {
+  console.error(`Functional acceptance failed: ${functionalStatus.reasons.join(" ")}`);
+  process.exitCode = 2;
+} else if (overallStatus.status === "failed") {
+  console.error(`Live endurance acceptance failed: ${overallStatus.reasons.join(" ")}`);
+  process.exitCode = 2;
+} else if (overallStatus.status === "blocked") {
+  console.error(`Live endurance acceptance is blocked: ${overallStatus.reasons.join(" ")} ${evidence.reported_acceptance.reason || modelIdentity.reason || ""}`.trim());
   process.exitCode = 3;
 }

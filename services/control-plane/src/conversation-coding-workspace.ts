@@ -424,6 +424,23 @@ export function conversationWorkspaceStatus(session: SessionRecord): Record<stri
 
 type DockerExec = (executable: string, args: string[], options: Record<string, unknown>) => Promise<{ stdout: string; stderr: string }>;
 
+function workspaceCommandFailureCode(error: unknown): string {
+  const detail = error && typeof error === "object" ? error as Record<string, unknown> : {};
+  const code = String(detail.code || "");
+  const diagnostic = [detail.stderr, detail.stdout, detail.message]
+    .map((part) => String(part || ""))
+    .join("\n");
+  if (
+    code === "ENOENT" ||
+    /cannot connect|failed to connect to the docker api|daemon is not running|docker engine|dockerdesktoplinuxengine|docker_engine|(?:named\s+)?pipe[\s\S]{0,160}(?:cannot find|not found|does not exist)/iu.test(diagnostic)
+  ) return "workspace_command_docker_unavailable";
+  if (code === "ETIMEDOUT" || detail.killed === true || /timed?\s*out|timeout/iu.test(diagnostic)) {
+    return "workspace_command_timeout";
+  }
+  if (typeof detail.code === "number" && detail.code !== 0) return "workspace_command_exit_nonzero";
+  return "workspace_command_execution_failed";
+}
+
 export async function runConversationWorkspaceCommand(input: {
   session: SessionRecord;
   idempotencyKey: string;
@@ -477,7 +494,8 @@ export async function runConversationWorkspaceCommand(input: {
   } catch (error) {
     const detail = error && typeof error === "object" ? error as Record<string, unknown> : {};
     const message = String(detail.message || "Sandbox command failed.");
-    const result = { ok: false, transaction_id: transaction.transaction_id, command: input.command, exit_code: typeof detail.code === "number" ? detail.code : null, stdout: String(detail.stdout || "").slice(-MAX_COMMAND_OUTPUT_BYTES), stderr: String(detail.stderr || "").slice(-MAX_COMMAND_OUTPUT_BYTES), duration_ms: Date.now() - started, network: input.network === "public" ? "public" : "disabled", error: message, idempotent_replay: false };
+    const errorCode = workspaceCommandFailureCode(error);
+    const result = { ok: false, error_code: errorCode, transaction_id: transaction.transaction_id, command: input.command, exit_code: typeof detail.code === "number" ? detail.code : null, stdout: String(detail.stdout || "").slice(-MAX_COMMAND_OUTPUT_BYTES), stderr: String(detail.stderr || "").slice(-MAX_COMMAND_OUTPUT_BYTES), duration_ms: Date.now() - started, network: input.network === "public" ? "public" : "disabled", error: message, idempotent_replay: false };
     transaction.operation_ledger.push({ idempotency_key: key, kind: "command", status: "failed", summary: message, result, created_at: nowIso() });
     transaction.updated_at = nowIso();
     saveTransaction(transaction);
