@@ -15686,6 +15686,7 @@ export function createApp(options?: {
     return res.json({
       dag,
       tasks: listAgentTasks(workspaceId, dag.dag_id),
+      agent_runs: listAgentRuns(workspaceId).filter((run) => run.workflow_run_id === dag.dag_id),
       messages: listAgentMessages(workspaceId, dag.dag_id),
       gates: listAgentDagGates(workspaceId, dag.dag_id),
       aggregation: agentDagAggregationProjection(workspaceId, dag),
@@ -16896,12 +16897,20 @@ export function createApp(options?: {
     if (connection.status !== "active") {
       return res.status(409).json({ code: "connection_disabled", message: "Enable the Provider Connection before testing it." });
     }
+    const requestedModel = typeof req.body?.model === "string" ? req.body.model.trim() : "";
+    if (requestedModel && !connection.models.includes(requestedModel)) {
+      return res.status(400).json({
+        code: "provider_model_not_declared",
+        message: `Model ${requestedModel} is not declared by this Provider Connection.`,
+      });
+    }
 
     const report = await runDoctor({
       mode: "model",
       runtime: connection.agent_runtime as DoctorRuntime,
       provider_connection_id: connection.connection_id,
       model_probe: true,
+      ...(requestedModel ? { model: requestedModel } : {}),
     }, {
       ...(options?.doctor || {}),
       runtimeStatus: runtimeEngine.getRuntimeStatus(),
@@ -16913,7 +16922,7 @@ export function createApp(options?: {
       tested_at: report.generated_at,
       detail: liveProbe?.detail || liveProbe?.summary || "Provider test did not return a diagnostic detail.",
       duration_ms: liveProbe?.duration_ms || 0,
-      model: connection.default_model,
+      model: requestedModel || connection.default_model,
     };
     const updated = recordProviderConnectionVerification(connection.connection_id, verification);
     return res.json({

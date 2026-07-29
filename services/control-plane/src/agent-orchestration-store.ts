@@ -42,6 +42,7 @@ import {
   parseLifecycleStatus,
 } from "@my-mate/shared-types/domain-lifecycle";
 import { assertSchemaValid, validateAgentDag, validateAgentTask } from "./validators.js";
+import { normalizeWorkspacePathScope } from "./workspace-scope-policy.js";
 
 const storage = () => getJsonStorageBackend();
 const target = (dir: string, id: string) => path.join(dir, `${encodeURIComponent(id)}.json`);
@@ -95,7 +96,7 @@ function normalizeDagEdge(edge: AgentDagEdge): AgentDagEdge {
 }
 
 function normalizeDagRecord(dag: AgentDagRecord): AgentDagRecord {
-  const normalized = {
+  const normalized: AgentDagRecord = {
     ...dag,
     workspace_binding_id:
       typeof dag.workspace_binding_id === "string" && dag.workspace_binding_id.trim()
@@ -114,6 +115,9 @@ function normalizeDagRecord(dag: AgentDagRecord): AgentDagRecord {
       runtime_seconds: Math.max(0, Number(dag.budget_usage?.runtime_seconds || 0)),
       tokens: Math.max(0, Number(dag.budget_usage?.tokens || 0)),
       estimated_cost_usd: Math.max(0, Number(dag.budget_usage?.estimated_cost_usd || 0)),
+      cost_status: dag.budget_usage?.cost_status === "complete" || dag.budget_usage?.cost_status === "partial" || dag.budget_usage?.cost_status === "unavailable"
+        ? dag.budget_usage.cost_status
+        : "legacy_aggregate",
     },
   };
   assertSchemaValid(validateAgentDag, normalized, "AgentDag");
@@ -290,7 +294,7 @@ export function createAgentDag(input: {
     state: input.initialState || {},
     state_revision: 0,
     policy,
-    budget_usage: { agent_runs: 0, tool_rounds: 0, runtime_seconds: 0, tokens: 0, estimated_cost_usd: 0 },
+    budget_usage: { agent_runs: 0, tool_rounds: 0, runtime_seconds: 0, tokens: 0, estimated_cost_usd: 0, cost_status: "unavailable" },
     revision: 1,
     created_by: input.createdBy,
     created_at: timestamp,
@@ -459,6 +463,10 @@ export function addAgentDagTask(input: {
   const timestamp = nowIso();
   const previousDagStatus = input.dag.status;
   const nodeId = `node_${randomUUID()}`;
+  const bindingWorkspaceScope = normalizeWorkspacePathScope(input.binding.workspace_policy, {
+    read: input.binding.workspace_policy.read,
+    write: requestsWorkspaceWrite && input.binding.workspace_policy.write,
+  });
   const task: AgentTaskRecord = {
     task_id: `agent_task_${randomUUID()}`,
     workspace_id: input.dag.workspace_id,
@@ -482,6 +490,9 @@ export function addAgentDagTask(input: {
       workspace_write: requestsWorkspaceWrite
         && input.binding.workspace_policy.write
         && (parentTask?.permission_ceiling.workspace_write ?? input.dag.orchestrator_binding.workspace_policy.write),
+      read_globs: bindingWorkspaceScope.read_globs,
+      write_globs: bindingWorkspaceScope.write_globs,
+      deny_globs: bindingWorkspaceScope.deny_globs,
     },
     budget: { max_tool_rounds: Math.max(1, Math.min(input.maxToolRounds || input.binding.tool_policy.max_tool_rounds || 32, input.dag.policy.max_total_tool_rounds)), max_runtime_seconds: Math.max(30, Math.min(input.maxRuntimeSeconds || input.binding.runtime_policy.timeout_seconds, input.dag.policy.max_runtime_seconds)), max_output_tokens: null },
     assigned_agent_run_id: null,
@@ -529,10 +540,21 @@ export function addAgentDagTask(input: {
 }
 
 function normalizeAgentTask(task: AgentTaskRecord): AgentTaskRecord {
+  // Validate the persisted lifecycle before applying compatibility defaults so
+  // corrupt records fail with the stable lifecycle error contract.
+  const status = parseLifecycleStatus(AGENT_TASK_LIFECYCLE, task.status);
+  const workspaceScope = normalizeWorkspacePathScope(task.permission_ceiling, {
+    read: task.permission_ceiling.workspace_read,
+    write: task.permission_ceiling.workspace_write,
+  });
   const normalized = {
     ...task,
-    status: parseLifecycleStatus(AGENT_TASK_LIFECYCLE, task.status),
+    status,
     binding_snapshot: normalizeAgentBindingSnapshot(task.binding_snapshot),
+    permission_ceiling: {
+      ...task.permission_ceiling,
+      ...workspaceScope,
+    },
   };
   assertSchemaValid(validateAgentTask, normalized, "AgentTask");
   return normalized;

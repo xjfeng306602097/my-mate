@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import v8 from "node:v8";
@@ -9,21 +10,24 @@ import {
   classifyPersistedProviderModelIdentity,
   resolveLiveProviderModel,
 } from "../src/live-endurance-evidence.js";
+import { evaluateLiveEndurancePreflight } from "../src/live-endurance-preflight.js";
 
 const startedAt = Date.now();
 const serviceRoot = path.resolve(import.meta.dirname, "..");
 const repoRoot = path.resolve(serviceRoot, "..", "..");
+const runtimeWorkerVersion = String(JSON.parse(fs.readFileSync(path.join(repoRoot, "services", "runtime-worker", "package.json"), "utf8")).version || "0.1.0");
+const runtimeWorkerImageName = process.env.MY_MATE_RUNTIME_WORKER_IMAGE
+  || `${process.env.MY_MATE_RUNTIME_WORKER_IMAGE_REPOSITORY || "my-mate-runtime-worker"}:${process.env.MY_MATE_RUNTIME_WORKER_RELEASE_VERSION || runtimeWorkerVersion}`;
 const sourceDataRoot = path.join(serviceRoot, "data");
 const connectionId = (process.env.MY_MATE_LIVE_PROVIDER_CONNECTION_ID || "openai-default").trim();
 const synthetic = (process.env.MY_MATE_MILLION_TOKEN_MODE || "real").trim().toLowerCase() === "synthetic";
 const targetInputTokens = Math.max(1, Math.floor(Number(process.env.MY_MATE_LONG_TASK_TARGET_INPUT_TOKENS || 1_000_000)));
 const requiredToolRounds = Math.max(14, Math.min(60, Math.floor(Number(process.env.MY_MATE_LONG_TASK_REQUIRED_TOOL_ROUNDS || Math.ceil(targetInputTokens / 50_000)))));
 const sourceConnectionPath = path.join(sourceDataRoot, "provider-connections", `${connectionId}.json`);
-if (!synthetic) assert.ok(fs.existsSync(sourceConnectionPath), `Provider Connection ${connectionId} does not exist.`);
-
-const sourceConnection = fs.existsSync(sourceConnectionPath)
+const sourceConnectionExists = fs.existsSync(sourceConnectionPath);
+const sourceConnection = sourceConnectionExists
   ? JSON.parse(fs.readFileSync(sourceConnectionPath, "utf8")) as Record<string, unknown>
-  : {
+  : synthetic ? {
     connection_id: connectionId,
     status: "active",
     verification: { status: "verified" },
@@ -31,25 +35,102 @@ const sourceConnection = fs.existsSync(sourceConnectionPath)
     provider: "anthropic-compatible",
     protocol: "anthropic-messages",
     base_url: "https://synthetic-provider.invalid",
+  } : {
+    connection_id: connectionId,
+    status: null,
+    verification: null,
+    default_model: null,
+    models: [],
   };
 const declaredModels = Array.isArray(sourceConnection.models)
   ? sourceConnection.models.filter((value): value is string => typeof value === "string")
   : [];
-const modelSelection = resolveLiveProviderModel({
-  defaultModel: typeof sourceConnection.default_model === "string" ? sourceConnection.default_model : null,
-  declaredModels,
-  modelOverride: process.env.MY_MATE_LIVE_PROVIDER_MODEL,
-});
-assert.equal(sourceConnection.status, "active", `Provider Connection ${connectionId} is not active.`);
-assert.equal(
-  (sourceConnection.verification as Record<string, unknown> | undefined)?.status,
-  "verified",
-  `Provider Connection ${connectionId} is not verified.`,
-);
-const model = modelSelection.requested_model;
-
 const runId = new Date().toISOString().replaceAll(":", "-").replaceAll(".", "-");
 const reportRoot = path.join(repoRoot, "output", "live-endurance", runId);
+let modelSelection: ReturnType<typeof resolveLiveProviderModel> | null = null;
+let modelSelectionError: string | null = null;
+try {
+  modelSelection = resolveLiveProviderModel({
+    defaultModel: typeof sourceConnection.default_model === "string" ? sourceConnection.default_model : null,
+    declaredModels,
+    modelOverride: process.env.MY_MATE_LIVE_PROVIDER_MODEL,
+  });
+} catch (error) {
+  modelSelectionError = error instanceof Error ? error.message : String(error);
+}
+
+function dockerProbe(args: string[]): { available: boolean; detail: string } {
+  const dockerBin = process.env.MY_MATE_RUNTIME_DOCKER_BIN || "docker";
+  try {
+    const result = spawnSync(dockerBin, args, { encoding: "utf8", windowsHide: true, timeout: 10_000 });
+    if (result.error) return { available: false, detail: `${dockerBin} ${args.join(" ")}: ${result.error.message}` };
+    if (result.status !== 0) return { available: false, detail: `${dockerBin} ${args.join(" ")}: ${(result.stderr || result.stdout || `exit ${result.status}`).trim().slice(0, 500)}` };
+    return { available: true, detail: (result.stdout || "Docker command succeeded.").trim().slice(0, 500) };
+  } catch (error) {
+    return { available: false, detail: error instanceof Error ? error.message : String(error) };
+  }
+}
+
+const dockerDaemon = synthetic
+  ? { available: false, detail: "Synthetic mode does not probe Docker." }
+  : dockerProbe(["version", "--format", "{{.Server.Version}}"]);
+const runtimeWorkerImage = synthetic
+  ? { available: false, image: runtimeWorkerImageName, detail: "Synthetic mode does not inspect the Runtime Worker image." }
+  : dockerDaemon.available
+    ? { ...dockerProbe(["image", "inspect", runtimeWorkerImageName, "--format", "{{.Id}}"]), image: runtimeWorkerImageName }
+    : { available: false, image: runtimeWorkerImageName, detail: "Skipped image inspection because the Docker daemon is unavailable." };
+const verification = sourceConnection.verification && typeof sourceConnection.verification === "object"
+  ? sourceConnection.verification as Record<string, unknown>
+  : null;
+const preflight = evaluateLiveEndurancePreflight({
+  synthetic,
+  dockerDaemon,
+  runtimeWorkerImage,
+  connection: {
+    exists: sourceConnectionExists || synthetic,
+    active: sourceConnection.status === "active",
+    verificationStatus: typeof verification?.status === "string" ? verification.status : null,
+    verificationModel: typeof verification?.model === "string" ? verification.model : null,
+  },
+  requestedModel: modelSelection?.requested_model || null,
+  declaredModels: modelSelection?.declared_models || declaredModels,
+  modelSelectionError,
+});
+if (!preflight.provider_request_allowed) {
+  const preflightReport = {
+    ok: false,
+    schema_version: 1,
+    kind: "my-mate.live-endurance",
+    phase: "preflight",
+    mode: "live",
+    provider_request_started: false,
+    provider_connection_id: connectionId,
+    requested_model: modelSelection?.requested_model || process.env.MY_MATE_LIVE_PROVIDER_MODEL || null,
+    target_input_tokens: targetInputTokens,
+    required_tool_rounds: requiredToolRounds,
+    runtime_worker_image: runtimeWorkerImageName,
+    preflight,
+    generated_at: new Date().toISOString(),
+    secrets_included: false,
+  };
+  fs.mkdirSync(reportRoot, { recursive: true });
+  fs.writeFileSync(path.join(reportRoot, "report.json"), `${JSON.stringify(preflightReport, null, 2)}\n`, "utf8");
+  fs.writeFileSync(path.join(reportRoot, "manifest.json"), `${JSON.stringify({
+    schema_version: 1,
+    kind: "my-mate.live-endurance",
+    run_id: runId,
+    mode: "live",
+    status: "preflight_failed",
+    provider_request_started: false,
+    report: "report.json",
+    secrets_included: false,
+    generated_at: preflightReport.generated_at,
+  }, null, 2)}\n`, "utf8");
+  console.error(JSON.stringify(preflightReport, null, 2));
+  process.exit(2);
+}
+const model = modelSelection!.requested_model;
+
 const runtimeRoot = path.join(repoRoot, "tmp", "live-endurance", runId);
 const dataRoot = path.join(runtimeRoot, "data");
 const workspaceRoot = path.join(runtimeRoot, "workspace");

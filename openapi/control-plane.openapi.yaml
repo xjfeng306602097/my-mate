@@ -304,7 +304,8 @@ components:
             runtime_seconds: { type: integer, minimum: 0 }
             tokens: { type: integer, minimum: 0 }
             estimated_cost_usd: { type: number, minimum: 0 }
-          required: [agent_runs, tool_rounds, runtime_seconds, tokens, estimated_cost_usd]
+            cost_status: { type: string, enum: [complete, partial, unavailable, legacy_aggregate] }
+          required: [agent_runs, tool_rounds, runtime_seconds, tokens, estimated_cost_usd, cost_status]
           additionalProperties: false
         revision: { type: integer, minimum: 1 }
       required: [schema_version, dag_id, workspace_id, session_id, team_id, title, objective, status, orchestrator_binding, parent_dag_id, delegation_depth, nodes, edges, state_schema, state, state_revision, policy, budget_usage, revision]
@@ -2866,6 +2867,8 @@ components:
           type: boolean
           default: false
         provider_connection_id:
+          type: string
+        model:
           type: string
     DoctorCheck:
       type: object
@@ -6174,6 +6177,17 @@ paths:
           name: connectionId
           required: true
           schema: { type: string }
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                model:
+                  type: string
+                  description: Declared model to verify instead of the Connection default.
+              additionalProperties: false
       responses:
         "200":
           description: Provider Connection

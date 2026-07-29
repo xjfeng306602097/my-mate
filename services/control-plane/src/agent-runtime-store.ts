@@ -33,6 +33,7 @@ import {
   parseLifecycleStatus,
 } from "@my-mate/shared-types/domain-lifecycle";
 import { assertSchemaValid, validateAgentRun } from "./validators.js";
+import { normalizeWorkspacePathScope } from "./workspace-scope-policy.js";
 
 const storage = () => getJsonStorageBackend();
 const file = (dir: string, id: string) => path.join(dir, `${encodeURIComponent(id)}.json`);
@@ -127,6 +128,13 @@ export function normalizeAgentBindingSnapshot(snapshot: AgentBindingSnapshot): A
       timeout_seconds: typeof runtimePolicy?.timeout_seconds === "number" && Number.isFinite(runtimePolicy.timeout_seconds)
         ? runtimePolicy.timeout_seconds
         : 1800,
+    },
+    workspace_policy: {
+      ...snapshot.workspace_policy,
+      ...normalizeWorkspacePathScope(snapshot.workspace_policy, {
+        read: snapshot.workspace_policy?.read !== false,
+        write: snapshot.workspace_policy?.write === true,
+      }),
     },
   } satisfies Omit<AgentBindingSnapshot, "snapshot_digest">;
   return { ...normalized, snapshot_digest: digest(normalized) };
@@ -288,7 +296,7 @@ function defaultVersion(profile: LegacyAgentSeed | null, workspaceId: string, ve
     memory_policy: { enabled: true, automatic_recall: true, write_mode: "review" },
     context_policy: { compression_enabled: true, compression_threshold_percent: 80, max_continuation_rounds: null },
     runtime_policy: { runtime: "native", sandbox: "auto", timeout_seconds: 1800 },
-    workspace_policy: { read: true, write: true, allowed_project_ids: [] },
+    workspace_policy: { read: true, write: true, allowed_project_ids: [], read_globs: ["**/*"], write_globs: ["**/*"], deny_globs: [] },
     autonomy_ceiling: profileValue.policy_tags.includes("autopilot") ? "autopilot" : "assisted",
     artifact_policy: {},
     delivery_policy: {},
@@ -550,7 +558,17 @@ export function upsertAgentDefinition(input: {
         ? requestedRuntimePolicy.timeout_seconds
         : base.runtime_policy.timeout_seconds,
     },
-    workspace_policy: { ...base.workspace_policy, ...requestedWorkspacePolicy, allowed_project_ids: normalizeStrings(requestedWorkspacePolicy.allowed_project_ids) },
+    workspace_policy: (() => {
+      const merged = {
+        ...base.workspace_policy,
+        ...requestedWorkspacePolicy,
+        allowed_project_ids: normalizeStrings(requestedWorkspacePolicy.allowed_project_ids ?? base.workspace_policy.allowed_project_ids),
+      } as AgentVersionRecord["workspace_policy"];
+      return {
+        ...merged,
+        ...normalizeWorkspacePathScope(merged, { read: merged.read !== false, write: merged.write === true }),
+      };
+    })(),
     autonomy_ceiling: requested.autonomy_ceiling === "review_first" || requested.autonomy_ceiling === "assisted" || requested.autonomy_ceiling === "autopilot" ? requested.autonomy_ceiling : base.autonomy_ceiling,
     metadata: requested.metadata && typeof requested.metadata === "object" && !Array.isArray(requested.metadata)
       ? { ...normalizeAgentMetadata(base.metadata), ...normalizeAgentMetadata(requested.metadata) }

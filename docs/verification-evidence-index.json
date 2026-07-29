@@ -1,0 +1,380 @@
+{
+  "schema_version": 1,
+  "entries": [
+    {
+      "scenario": "desktop-workflow-editor-2026-07-29",
+      "recorded_at": "2026-07-29T16:35:52.972Z",
+      "git_commit": "d8ac0b5a006d3e13684132c2e6c92a3d490ba8cb",
+      "working_tree_dirty": true,
+      "evidence_root": "output/desktop-workflow-e2e",
+      "manifest_sha256": "d0f7b7b5cf84889ccb1c6a888e11fc0afeb5b3beb3d3a16573f6c8aaac3afb73",
+      "artifacts": [
+        {
+          "path": "output/desktop-workflow-e2e/01-condition.png",
+          "sha256": "8f5247f84496ed02bfdc460f7e48577d8e0637f6937e5f9e882ec5eb59dfde1a",
+          "size_bytes": 213341
+        },
+        {
+          "path": "output/desktop-workflow-e2e/01-condition.txt",
+          "sha256": "b72fa0cc41b0815777460170b026865f89eacccfd39919868f9462d471d12a6f",
+          "size_bytes": 1775
+        },
+        {
+          "path": "output/desktop-workflow-e2e/02-loop.png",
+          "sha256": "d916adae1518bf781b14be627f2d5074e0f1bc2bbd1baa92493e7abdcd4695e4",
+          "size_bytes": 273950
+        },
+        {
+          "path": "output/desktop-workflow-e2e/02-loop.txt",
+          "sha256": "5ab12cfde1f917e5bf1c2b3455c71139c066f4cf225519a9be88a2f2a9322509",
+          "size_bytes": 3362
+        },
+        {
+          "path": "output/desktop-workflow-e2e/03-connected-dag.png",
+          "sha256": "e8232f72a6e9fb413e77ae6a21d2ac4cc2ca0dd8513d23c57387c41bd70e243a",
+          "size_bytes": 251488
+        },
+        {
+          "path": "output/desktop-workflow-e2e/03-connected-dag.txt",
+          "sha256": "a6d9d889b98ef6b7de135456852ac85666a9e9b0a72c8d8135c33567df484413",
+          "size_bytes": 2169
+        },
+        {
+          "path": "output/desktop-workflow-e2e/03a-marquee-selection.png",
+          "sha256": "2fc8dd8b754240b1b7e78255b930083a0aa0b3fa6b06c9bb5d501c6d639cb1ce",
+          "size_bytes": 222000
+        },
+        {
+          "path": "output/desktop-workflow-e2e/03a-marquee-selection.txt",
+          "sha256": "9ffff67e63e6918c794aaacc05134605fa7669bdc19922411b262a46106c7f22",
+          "size_bytes": 1838
+        },
+        {
+          "path": "output/desktop-workflow-e2e/04-validation.png",
+          "sha256": "fa9f8395e0281f85c0bf091afba5ec24e07be7131669dee383d561888667d73f",
+          "size_bytes": 169409
+        },
+        {
+          "path": "output/desktop-workflow-e2e/04-validation.txt",
+          "sha256": "99c3cac26cea28e272c8e99314c3992403a0a39b8db9399b8342f0bf6904fb87",
+          "size_bytes": 1687
+        },
+        {
+          "path": "output/desktop-workflow-e2e/05-saved.png",
+          "sha256": "57e801bcbe123f0f24f62072c941816a37f21b1564468c84d700357a0973240f",
+          "size_bytes": 222002
+        },
+        {
+          "path": "output/desktop-workflow-e2e/05-saved.txt",
+          "sha256": "5fbf06d971abbf6aa7580967068903e9541ee0f900c0ac3d4b7cdacdde0421a6",
+          "size_bytes": 1909
+        },
+        {
+          "path": "output/desktop-workflow-e2e/06-protected-edit-draft.png",
+          "sha256": "3e7d9a80dfe8276d58df5ad737b566505e61701c66ff1e08a8567c15ac438292",
+          "size_bytes": 280474
+        },
+        {
+          "path": "output/desktop-workflow-e2e/06-protected-edit-draft.txt",
+          "sha256": "66c07017a7beb8fd2974714bedbb11081610a89bfa6506d73bd27505d62c6ced",
+          "size_bytes": 2237
+        },
+        {
+          "path": "output/desktop-workflow-e2e/07-version-history.png",
+          "sha256": "c52160d339da5a9191daf90f2aac6a513ad191a73a01b3176e0d1b6d412bb4ac",
+          "size_bytes": 259347
+        },
+        {
+          "path": "output/desktop-workflow-e2e/07-version-history.txt",
+          "sha256": "0b3b251412efc1834ffe68242f7f92ffa0f191914b4e2ceb2be0f4d3a17dba8a",
+          "size_bytes": 2310
+        },
+        {
+          "path": "output/desktop-workflow-e2e/99-failure.png",
+          "sha256": "04704d332285fc38add27a6ef31fa543e475216abeab8925309c3dfa956a3978",
+          "size_bytes": 147761
+        },
+        {
+          "path": "output/desktop-workflow-e2e/evidence.json",
+          "sha256": "241bdf679f2604b9a025c56e48a5b2afbbb01fffbc758eed834526ed6874431c",
+          "size_bytes": 3998
+        },
+        {
+          "path": "output/desktop-workflow-e2e/progress.json",
+          "sha256": "aeedcb761fad0f13bccc29bc374a091b3be104cf211b069208e188bce61c075a",
+          "size_bytes": 3098
+        }
+      ]
+    },
+    {
+      "scenario": "full-verification-2026-07-29",
+      "recorded_at": "2026-07-29T16:53:49.279Z",
+      "git_commit": "d8ac0b5a006d3e13684132c2e6c92a3d490ba8cb",
+      "working_tree_dirty": true,
+      "evidence_root": "output/verification",
+      "manifest_sha256": "b8d2b375c462b61b091354fb53eb596c71b323cc45748c0e9bf76326ac363af3",
+      "artifacts": [
+        {
+          "path": "output/verification/command-results.json",
+          "sha256": "450f6b035f1668c5adbfedb451096b2451ab8925d6fd15428da12c66d0617747",
+          "size_bytes": 594
+        },
+        {
+          "path": "output/verification/verification-report.json",
+          "sha256": "943c8d8c3bfe5bb9900164376f83840c895aa6dbb550102411aa5522d0e3e917",
+          "size_bytes": 1765
+        },
+        {
+          "path": "output/verification/verification-report.md",
+          "sha256": "e03b07ed0b384a5f47481908ac4d2076da59c602343e0031a4708fd9029a1ad5",
+          "size_bytes": 1082
+        }
+      ]
+    },
+    {
+      "scenario": "luna-live-endurance-preflight-2026-07-29",
+      "recorded_at": "2026-07-29T16:55:11.143Z",
+      "git_commit": "d8ac0b5a006d3e13684132c2e6c92a3d490ba8cb",
+      "working_tree_dirty": true,
+      "evidence_root": "output/live-endurance/2026-07-29T16-54-55-507Z",
+      "manifest_sha256": "23ddb286bcbe391a57d38fcebe696ebb4d5b7dc495281e818325587c57766115",
+      "artifacts": [
+        {
+          "path": "output/live-endurance/2026-07-29T16-54-55-507Z/manifest.json",
+          "sha256": "8a09fc7a2871111b6330a76183833b0a02ca22576dd982a81eb89e39e6e9c74a",
+          "size_bytes": 291
+        },
+        {
+          "path": "output/live-endurance/2026-07-29T16-54-55-507Z/report.json",
+          "sha256": "33c6303e294e861bcb5207f84d9b35fe96266f86c590422b8dd74e6548fc24be",
+          "size_bytes": 1358
+        }
+      ]
+    },
+    {
+      "scenario": "luna-live-endurance-100k-2026-07-29",
+      "recorded_at": "2026-07-29T17:29:45.997Z",
+      "git_commit": "d8ac0b5a006d3e13684132c2e6c92a3d490ba8cb",
+      "working_tree_dirty": true,
+      "evidence_root": "output/live-endurance/2026-07-29T17-08-00-703Z",
+      "manifest_sha256": "4e7ffb68ff434103c357544baf4ec6391f7ccbd7bd6f4c515df56fc073bc7347",
+      "artifacts": [
+        {
+          "path": "output/live-endurance/2026-07-29T17-08-00-703Z/manifest.json",
+          "sha256": "9537cdbd2b9791a97ff191eea7ed5ed2feb7a3f870f751c134c762247605e809",
+          "size_bytes": 883
+        },
+        {
+          "path": "output/live-endurance/2026-07-29T17-08-00-703Z/report.json",
+          "sha256": "bcba59991d764567909b5b8b5a38770230d8dc07c3931a74d921ad4c90a1b530",
+          "size_bytes": 3816
+        },
+        {
+          "path": "output/live-endurance/2026-07-29T17-08-00-703Z/samples.json",
+          "sha256": "218aa88f1aa6499a8f227067b1182f5f59600401e52fb2136d7a3254aaaf719c",
+          "size_bytes": 30804
+        }
+      ]
+    },
+    {
+      "scenario": "luna-live-endurance-250k-2026-07-29",
+      "recorded_at": "2026-07-29T17:29:46.694Z",
+      "git_commit": "d8ac0b5a006d3e13684132c2e6c92a3d490ba8cb",
+      "working_tree_dirty": true,
+      "evidence_root": "output/live-endurance/2026-07-29T17-12-33-764Z",
+      "manifest_sha256": "5720edc68175359e7394593de5fa0c7c04cae2761dbef16645fde839e291a491",
+      "artifacts": [
+        {
+          "path": "output/live-endurance/2026-07-29T17-12-33-764Z/manifest.json",
+          "sha256": "a00f40fc794481a4b06c84efe53bf442ecc2ddb508918d657913132624b89aeb",
+          "size_bytes": 883
+        },
+        {
+          "path": "output/live-endurance/2026-07-29T17-12-33-764Z/report.json",
+          "sha256": "4506311d83f41aff058c215ae9f25d508522e9efea2486eeebbbf29e91e60906",
+          "size_bytes": 3454
+        },
+        {
+          "path": "output/live-endurance/2026-07-29T17-12-33-764Z/samples.json",
+          "sha256": "aec7e73cb21cc6d8b31890b786b8baad6a6f307af26bfc21282830d029029874",
+          "size_bytes": 24613
+        }
+      ]
+    },
+    {
+      "scenario": "luna-live-endurance-1m-2026-07-29",
+      "recorded_at": "2026-07-29T17:29:47.320Z",
+      "git_commit": "d8ac0b5a006d3e13684132c2e6c92a3d490ba8cb",
+      "working_tree_dirty": true,
+      "evidence_root": "output/live-endurance/2026-07-29T17-15-56-707Z",
+      "manifest_sha256": "5b8ec27acc756f9c74f71042db4743e04cddf2ae58b7ea149cc5b1f8d499bc4b",
+      "artifacts": [
+        {
+          "path": "output/live-endurance/2026-07-29T17-15-56-707Z/manifest.json",
+          "sha256": "80b10bbe93779007ce608cf8f399caf52f1fb9c1a577911404f131243416bbe0",
+          "size_bytes": 884
+        },
+        {
+          "path": "output/live-endurance/2026-07-29T17-15-56-707Z/report.json",
+          "sha256": "91056fdb0c9f518ccc44473167288250538841cc0f20d12c91578fd5d7511626",
+          "size_bytes": 3822
+        },
+        {
+          "path": "output/live-endurance/2026-07-29T17-15-56-707Z/samples.json",
+          "sha256": "f188f5f5c53b0967629d3ce31bb987d27f18fa8cc6736de830cbe6f6a2e21789",
+          "size_bytes": 36308
+        }
+      ]
+    },
+    {
+      "scenario": "luna-live-endurance-2m-2026-07-29",
+      "recorded_at": "2026-07-29T17:29:48.268Z",
+      "git_commit": "d8ac0b5a006d3e13684132c2e6c92a3d490ba8cb",
+      "working_tree_dirty": true,
+      "evidence_root": "output/live-endurance/2026-07-29T17-20-58-101Z",
+      "manifest_sha256": "f64d7360ce6215313b2b78105308fd81b87a9b0d174fbdc8d3c176a0a8936bf0",
+      "artifacts": [
+        {
+          "path": "output/live-endurance/2026-07-29T17-20-58-101Z/manifest.json",
+          "sha256": "e993f197b6a58de894f5527dfee857ada2bb639b0d2512c4df694abc975c3c80",
+          "size_bytes": 884
+        },
+        {
+          "path": "output/live-endurance/2026-07-29T17-20-58-101Z/report.json",
+          "sha256": "e0cdbd0d13bbe955ae8552d1b00e1fd2d16004d0310d2289fbe0728babc828d4",
+          "size_bytes": 4545
+        },
+        {
+          "path": "output/live-endurance/2026-07-29T17-20-58-101Z/samples.json",
+          "sha256": "8e5720ad4f135fc1f089e8bfb2c77f5310f98ef48d195df36981873a1c5f0c18",
+          "size_bytes": 54233
+        }
+      ]
+    },
+    {
+      "scenario": "desktop-production-incident",
+      "recorded_at": "2026-07-29T18:54:37.501Z",
+      "git_commit": "d8ac0b5a006d3e13684132c2e6c92a3d490ba8cb",
+      "working_tree_dirty": true,
+      "evidence_root": "output/desktop-workflow-production-e2e",
+      "manifest_sha256": "3bc815fb14c40a6de4ad933c0cb0b8c5319b83c36990a0fe25e662f9290963b5",
+      "artifacts": [
+        {
+          "path": "output/desktop-workflow-production-e2e/14-incident-recovered-child-conversation-drawer.png",
+          "sha256": "9cb4255eccfdbeea3eb4d6c759145ef7193966777c88cd88a4e57c70a379530d",
+          "size_bytes": 327372
+        },
+        {
+          "path": "output/desktop-workflow-production-e2e/14-incident-recovered-child-conversation-drawer.txt",
+          "sha256": "883e46060eed9b0d574ab249f54b9cbc63c72d3b4d44e3ca95726937a0dbbf57",
+          "size_bytes": 12514
+        },
+        {
+          "path": "output/desktop-workflow-production-e2e/14-incident-recovered-full-child-task.png",
+          "sha256": "f860f504ae073d0f30cd6191ad3b3f8bfe33fdc1c2e6f519ea862ac3d8f554b7",
+          "size_bytes": 291893
+        },
+        {
+          "path": "output/desktop-workflow-production-e2e/14-incident-recovered-full-child-task.txt",
+          "sha256": "7e2b874b0dc7973a5cb2c4ea032ae7027c0c553dcdf65be8cf5a60f2781b98d4",
+          "size_bytes": 17327
+        },
+        {
+          "path": "output/desktop-workflow-production-e2e/14-incident-recovered-parent-agent-activity.png",
+          "sha256": "6a5570abab401678dfbb3bf4a9eac18b024725d06cd9977b8508812d917cc77c",
+          "size_bytes": 338579
+        },
+        {
+          "path": "output/desktop-workflow-production-e2e/14-incident-recovered-parent-agent-activity.txt",
+          "sha256": "3aa537662528f072d0259549f59fb2a8c8bec77504698487c8609311555ed631",
+          "size_bytes": 11663
+        },
+        {
+          "path": "output/desktop-workflow-production-e2e/15-incident-reviewer-rejected-1.png",
+          "sha256": "6a5570abab401678dfbb3bf4a9eac18b024725d06cd9977b8508812d917cc77c",
+          "size_bytes": 338579
+        },
+        {
+          "path": "output/desktop-workflow-production-e2e/15-incident-reviewer-rejected-1.txt",
+          "sha256": "3aa537662528f072d0259549f59fb2a8c8bec77504698487c8609311555ed631",
+          "size_bytes": 11663
+        },
+        {
+          "path": "output/desktop-workflow-production-e2e/16-incident-human-gate.png",
+          "sha256": "1c51930fdde1b4e222f9f70e475719bab4e0f656d4e9f50a96b666d1d0af6612",
+          "size_bytes": 389767
+        },
+        {
+          "path": "output/desktop-workflow-production-e2e/16-incident-human-gate.txt",
+          "sha256": "a990993a61549fe873ef780a1c06f61e6f8cf488fc496dcdcc57f9fcd29c5a92",
+          "size_bytes": 6966
+        },
+        {
+          "path": "output/desktop-workflow-production-e2e/17-incident-completed.png",
+          "sha256": "d9c827957f150e19b855653fb9e79fed41a1217b5d48179aca61dfda075efc34",
+          "size_bytes": 410014
+        },
+        {
+          "path": "output/desktop-workflow-production-e2e/17-incident-completed.txt",
+          "sha256": "77f4e4bf322140db1bf36fdf0773eaeac9c52cb3988cf3c73f5f4929f4bd3303",
+          "size_bytes": 7011
+        },
+        {
+          "path": "output/desktop-workflow-production-e2e/18-incident-final-summary.png",
+          "sha256": "7cf94f3c4d0ad84d789532d775863761f349c2338692a322ca21c056f10be3b8",
+          "size_bytes": 330658
+        },
+        {
+          "path": "output/desktop-workflow-production-e2e/18-incident-final-summary.txt",
+          "sha256": "cda59e699daeaa0d74bda1f9358b3d8eec372adc17730d985312fe34757d3c4c",
+          "size_bytes": 22748
+        },
+        {
+          "path": "output/desktop-workflow-production-e2e/99-incident-failure.png",
+          "sha256": "f3140a1ff6928516f7c28616edd5db63eb2a780e4b4b2bdee61d36752d6b0ef8",
+          "size_bytes": 123660
+        },
+        {
+          "path": "output/desktop-workflow-production-e2e/99-incident-failure.txt",
+          "sha256": "051fd94ed84c7d49030ba22e72261d85b3571966c794f4c4355ba829b7acd203",
+          "size_bytes": 654
+        },
+        {
+          "path": "output/desktop-workflow-production-e2e/incident-evidence.json",
+          "sha256": "f0a7b8fa4c716fb68e7220f8cb0fd7260646ca78e2e71d4465c1286475c55889",
+          "size_bytes": 6773
+        },
+        {
+          "path": "output/desktop-workflow-production-e2e/incident-progress.json",
+          "sha256": "ea8cb68e0c19f4c5bc06802a6e05bbd08d89dc8e8b83d957d14d4428d85808c4",
+          "size_bytes": 4218
+        }
+      ]
+    },
+    {
+      "scenario": "verification-baseline",
+      "recorded_at": "2026-07-29T18:54:38.676Z",
+      "git_commit": "d8ac0b5a006d3e13684132c2e6c92a3d490ba8cb",
+      "working_tree_dirty": true,
+      "evidence_root": "output/verification",
+      "manifest_sha256": "620d7632dbb99a8cb06797626c82b350b19bcce7ebb75854802b460cf20da466",
+      "artifacts": [
+        {
+          "path": "output/verification/command-results.json",
+          "sha256": "1a0651f70d766a8e4676a4c788362942b1d7a02aeea4b31be4ba1fd05367545a",
+          "size_bytes": 594
+        },
+        {
+          "path": "output/verification/verification-report.json",
+          "sha256": "515d9dc92283af0171c333140b286f1e7cec97cb32d905ca9028bf3fe6acc8d6",
+          "size_bytes": 1765
+        },
+        {
+          "path": "output/verification/verification-report.md",
+          "sha256": "532f5bd2cfdc2ebeeb8f2cffba8983ed8c39142c464ed6d332d9f72bf75d1950",
+          "size_bytes": 1082
+        }
+      ]
+    }
+  ]
+}

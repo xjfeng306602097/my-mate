@@ -10,6 +10,7 @@
     "workspace:status": "node scripts/workspace-status.mjs",
     "verification": "node scripts/run-verification.mjs",
     "verification:report": "node scripts/generate-verification-report.mjs",
+    "verification:evidence-index": "node scripts/index-verification-evidence.mjs --scenario desktop-production-incident --root output/desktop-workflow-production-e2e",
     "check:release": "node --test scripts/runtime-worker-release.test.mjs scripts/live-acceptance.test.mjs && node --check scripts/live-acceptance.mjs && node --check scripts/user-schedule-live-smoke.mjs && node --check scripts/build-runtime-worker-image.mjs && node --check scripts/build-artifact-worker-image.mjs && node --check scripts/artifact-worker-smoke.mjs && node --check scripts/verify-runtime-worker-image.mjs && node --check scripts/generate-runtime-worker-sbom.mjs && node --check scripts/scan-runtime-worker-image.mjs && node --check scripts/runtime-worker-local-smoke.mjs && node --check scripts/runtime-worker-docker-smoke.mjs && node --check scripts/runtime-worker-agent-harness-smoke.mjs && node --check scripts/runtime-worker-recovery-smoke.mjs && node --check scripts/start-docker-runtime.mjs",
     "build:protocol": "npm --prefix packages/shared-types run build",
     "build:runtime": "npm run build:protocol && npm --prefix services/runtime-worker run build && npm --prefix services/control-plane run build && npm --prefix apps/cli run build",

@@ -297,6 +297,99 @@ test("runtime worker command harness executes configured backend and writes outp
   }
 });
 
+test("runtime worker materializes a scoped file view and merges only allowed writes", async () => {
+  const workspaceRoot = fs.mkdtempSync(path.join(os.tmpdir(), "my-mate-worker-scope-allowed-"));
+  const harnessRoot = fs.mkdtempSync(path.join(os.tmpdir(), "my-mate-worker-scope-harness-"));
+  const scriptPath = path.join(harnessRoot, "allowed.mjs");
+  fs.mkdirSync(path.join(workspaceRoot, "src"), { recursive: true });
+  fs.mkdirSync(path.join(workspaceRoot, "test"), { recursive: true });
+  fs.writeFileSync(path.join(workspaceRoot, "src", "app.ts"), "export const stable = true;\n", "utf-8");
+  fs.writeFileSync(path.join(workspaceRoot, "test", "existing.txt"), "existing\n", "utf-8");
+  fs.writeFileSync(path.join(workspaceRoot, ".env"), "SECRET=hidden\n", "utf-8");
+  fs.writeFileSync(scriptPath, [
+    "import fs from 'node:fs';",
+    "fs.mkdirSync('test', { recursive: true });",
+    "fs.writeFileSync('test/result.txt', 'scoped write\\n');",
+    "if (fs.existsSync('.env')) throw new Error('denied file leaked into scoped view');",
+    "process.stdout.write('scoped write completed');",
+  ].join("\n"), "utf-8");
+  const previousWorkspace = process.env.MY_MATE_WORKSPACE;
+  const previousCommand = process.env.MY_MATE_CODEX_COMMAND;
+  const previousHarness = process.env.MY_MATE_CODEX_HARNESS;
+  process.env.MY_MATE_WORKSPACE = workspaceRoot;
+  process.env.MY_MATE_CODEX_COMMAND = `"${process.execPath}" "${scriptPath}"`;
+  process.env.MY_MATE_CODEX_HARNESS = "command";
+  try {
+    const job = buildJob();
+    job.harness.agent_runtime = "codex";
+    job.harness.runtime_agent_ref = "scope-test";
+    job.provision.target_kind = "docker-worker";
+    job.provision.required = true;
+    job.provision.workspace.project_local_repo = workspaceRoot;
+    job.provision.workspace.path_scope = {
+      read_globs: ["**/*"],
+      write_globs: ["test/**"],
+      deny_globs: ["**/.env"],
+    };
+    await runRuntimeWorkerJob(job, { workerId: "worker-scope-allowed" });
+    assert.equal(fs.readFileSync(path.join(workspaceRoot, "test", "result.txt"), "utf-8"), "scoped write\n");
+    assert.equal(fs.readFileSync(path.join(workspaceRoot, "src", "app.ts"), "utf-8"), "export const stable = true;\n");
+    assert.equal(job.provision.workspace.metadata.workspace_scope_enforced, true);
+  } finally {
+    if (previousWorkspace === undefined) delete process.env.MY_MATE_WORKSPACE;
+    else process.env.MY_MATE_WORKSPACE = previousWorkspace;
+    if (previousCommand === undefined) delete process.env.MY_MATE_CODEX_COMMAND;
+    else process.env.MY_MATE_CODEX_COMMAND = previousCommand;
+    if (previousHarness === undefined) delete process.env.MY_MATE_CODEX_HARNESS;
+    else process.env.MY_MATE_CODEX_HARNESS = previousHarness;
+    fs.rmSync(workspaceRoot, { recursive: true, force: true });
+    fs.rmSync(harnessRoot, { recursive: true, force: true });
+  }
+});
+
+test("runtime worker rejects and rolls back writes outside the frozen scope", async () => {
+  const workspaceRoot = fs.mkdtempSync(path.join(os.tmpdir(), "my-mate-worker-scope-denied-"));
+  const harnessRoot = fs.mkdtempSync(path.join(os.tmpdir(), "my-mate-worker-scope-harness-"));
+  const scriptPath = path.join(harnessRoot, "denied.mjs");
+  fs.mkdirSync(path.join(workspaceRoot, "src"), { recursive: true });
+  fs.mkdirSync(path.join(workspaceRoot, "test"), { recursive: true });
+  fs.writeFileSync(path.join(workspaceRoot, "src", "app.ts"), "original\n", "utf-8");
+  fs.writeFileSync(scriptPath, "import fs from 'node:fs'; fs.writeFileSync('src/app.ts', 'forbidden\\n'); process.stdout.write('attempted');\n", "utf-8");
+  const previousWorkspace = process.env.MY_MATE_WORKSPACE;
+  const previousCommand = process.env.MY_MATE_CODEX_COMMAND;
+  const previousHarness = process.env.MY_MATE_CODEX_HARNESS;
+  process.env.MY_MATE_WORKSPACE = workspaceRoot;
+  process.env.MY_MATE_CODEX_COMMAND = `"${process.execPath}" "${scriptPath}"`;
+  process.env.MY_MATE_CODEX_HARNESS = "command";
+  try {
+    const job = buildJob();
+    job.harness.agent_runtime = "codex";
+    job.harness.runtime_agent_ref = "scope-test";
+    job.provision.target_kind = "docker-worker";
+    job.provision.required = true;
+    job.provision.workspace.project_local_repo = workspaceRoot;
+    job.provision.workspace.path_scope = {
+      read_globs: ["**/*"],
+      write_globs: ["test/**"],
+      deny_globs: [],
+    };
+    await assert.rejects(
+      runRuntimeWorkerJob(job, { workerId: "worker-scope-denied" }),
+      (error: unknown) => (error as { code?: string }).code === "workspace_scope_denied",
+    );
+    assert.equal(fs.readFileSync(path.join(workspaceRoot, "src", "app.ts"), "utf-8"), "original\n");
+  } finally {
+    if (previousWorkspace === undefined) delete process.env.MY_MATE_WORKSPACE;
+    else process.env.MY_MATE_WORKSPACE = previousWorkspace;
+    if (previousCommand === undefined) delete process.env.MY_MATE_CODEX_COMMAND;
+    else process.env.MY_MATE_CODEX_COMMAND = previousCommand;
+    if (previousHarness === undefined) delete process.env.MY_MATE_CODEX_HARNESS;
+    else process.env.MY_MATE_CODEX_HARNESS = previousHarness;
+    fs.rmSync(workspaceRoot, { recursive: true, force: true });
+    fs.rmSync(harnessRoot, { recursive: true, force: true });
+  }
+});
+
 test("runtime worker command harness streams recognized provider JSONL as native evidence", async () => {
   const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), "my-mate-native-command-"));
   const scriptPath = path.join(tempRoot, "native-backend.mjs");

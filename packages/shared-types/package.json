@@ -25,6 +25,10 @@
     "./domain-lifecycle": {
       "types": "./dist/domain-lifecycle.d.ts",
       "import": "./dist/domain-lifecycle.js"
+    },
+    "./workspace-path-scope": {
+      "types": "./dist/workspace-path-scope.d.ts",
+      "import": "./dist/workspace-path-scope.js"
     }
   },
   "files": [

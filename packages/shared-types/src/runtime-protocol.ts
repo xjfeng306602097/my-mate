@@ -147,6 +147,11 @@ export interface WorkerWorkspaceSpec {
   project_local_repo: string | null;
   container_path?: string | null;
   context?: WorkerWorkspaceContext | null;
+  path_scope?: {
+    read_globs: string[];
+    write_globs: string[];
+    deny_globs: string[];
+  } | null;
   metadata: Record<string, unknown>;
 }
 

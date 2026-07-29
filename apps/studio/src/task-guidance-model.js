@@ -96,6 +96,30 @@ function effectiveExecutionStatus(detail, fallbackStatus) {
   return fallbackStatus;
 }
 
+function rejectedReviewer(detail) {
+  const nodes = Array.isArray(detail?.agent_dag?.nodes) ? detail.agent_dag.nodes : [];
+  return nodes.find((node) =>
+    node?.role === "reviewer" &&
+    node?.status === "blocked" &&
+    node?.metadata?.review_verdict === "rejected",
+  ) || null;
+}
+
+function reviewerRejectionDetail(node) {
+  const review = node?.metadata?.review && typeof node.metadata.review === "object"
+    ? node.metadata.review
+    : null;
+  const revisions = Array.isArray(review?.required_revisions)
+    ? review.required_revisions.filter((item) => typeof item === "string" && item.trim())
+    : [];
+  const issues = Array.isArray(review?.issues)
+    ? review.issues.filter((item) => typeof item === "string" && item.trim())
+    : [];
+  const reason = revisions[0] || issues[0] || "The independent review found evidence or quality issues that must be corrected.";
+  const remaining = Math.max(0, revisions.length + issues.length - 1);
+  return remaining ? `${reason} ${remaining} more review item${remaining === 1 ? "" : "s"} will be passed into the retry.` : reason;
+}
+
 function deriveTaskGuidanceBase(detail, options = {}) {
   const session = detail?.session || null;
   if (!session) {
@@ -129,6 +153,24 @@ function deriveTaskGuidanceBase(detail, options = {}) {
   const repair = options.repair || null;
   const quality = options.quality || null;
   const autonomyMode = options.autonomyMode || "assisted";
+
+  const rejectedReview = rejectedReviewer(detail);
+  if (
+    !decisionCount &&
+    rejectedReview &&
+    (runStatus === "waiting_human" || normalizedStatus(detail?.agent_dag?.status) === "waiting_human")
+  ) {
+    return {
+      phase: "recovery",
+      tone: "danger",
+      statusLabel: "Revision requested",
+      title: "The Reviewer requested changes",
+      detail: reviewerRejectionDetail(rejectedReview),
+      primaryAction: "retry-task-agent-dag",
+      primaryLabel: "Revise and retry",
+      signals,
+    };
+  }
 
   if (decisionCount || runStatus === "waiting_human" || sessionStatus === "blocked") {
     return {

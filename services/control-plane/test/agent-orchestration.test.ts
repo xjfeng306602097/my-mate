@@ -22,6 +22,7 @@ import { createSessionAttachment } from "../src/session-attachment-store.js";
 import { AGENT_TASKS_DIR } from "../src/config.js";
 import { getNodeExecutionEvidenceView } from "../src/agent-dag-evidence-view.js";
 import { listAgentDagEvents } from "../src/agent-dag-event-store.js";
+import { beginTaskCheckpoint, getLatestTaskCheckpoint, transitionTaskCheckpoint, updateTaskCheckpointLongTaskRuntime } from "../src/task-checkpoint-store.js";
 
 function configureAgents() {
   const connection = upsertProviderConnection({ connection_id: "orchestration-provider", name: "Orchestration Provider", agent_runtime: "glm", provider: "glm", protocol: "openai-compatible", base_url: "https://provider.example", models: ["orchestration-model"], default_model: "orchestration-model", api_key: "orchestration-secret", credential_source: "managed", credential_env: "GLM_API_KEY", status: "active", metadata: {} });
@@ -1518,6 +1519,70 @@ test("Agent DAG automatically retries a transient node failure within its durabl
   assert.equal(calls, 2);
   assert.deepEqual(listAgentRuns("default").filter((run) => run.node_run_id === added.node.node_id).map((run) => run.attempt).sort(), [1, 2]);
   assert.ok(listAgentMessages("default", dag.dag_id).some((message) => message.idempotency_key === `task.auto-retry:${added.node.node_id}:2`));
+});
+
+test("Agent DAG reconciles every child Session turn across retries without double counting", async () => {
+  resetTestRoot();
+  configureAgents();
+  const main = createAgentBindingSnapshot({ agentId: "default-agent" });
+  const worker = createAgentBindingSnapshot({ agentId: "worker-agent" });
+  const session = createSession({ title: "Usage reconciliation", provider_connection_id: main.provider_connection_id, model: main.model });
+  const dag = createAgentDag({
+    workspaceId: "default",
+    sessionId: session.session_id,
+    idempotencyKey: "usage-reconciliation",
+    title: "Usage reconciliation",
+    objective: "Account for every paid Provider turn",
+    orchestratorBinding: main,
+    createdBy: "test",
+  });
+  const added = addAgentDagTask({
+    dag,
+    name: "Retrying worker",
+    objective: "Use multiple turns and recover once",
+    binding: worker,
+    retryPolicy: { max_attempts: 2, backoff_seconds: 0 },
+    idempotencyKey: "usage-reconciliation-worker",
+  });
+  const recordTurn = (childSessionId: string, inputTokens: number, outputTokens: number) => {
+    const child = getSession(childSessionId)!;
+    const user = createSessionMessage({ session_id: childSessionId, role: "user", kind: "text", content: { text: `Usage turn ${inputTokens}` } });
+    const checkpoint = beginTaskCheckpoint({ session: child, sourceUserMessageId: user.message_id });
+    updateTaskCheckpointLongTaskRuntime(checkpoint, {
+      ...checkpoint.long_task_runtime,
+      cumulative_input_tokens: inputTokens,
+      cumulative_reported_input_tokens: inputTokens,
+      cumulative_output_tokens: outputTokens,
+      cumulative_total_tokens: inputTokens + outputTokens,
+      input_token_accounting: "reported",
+    });
+    transitionTaskCheckpoint(getLatestTaskCheckpoint(childSessionId)!, { status: "completed", reason: "turn_completed" });
+  };
+  let calls = 0;
+  const runner = new AgentDagRunner({ turnHandler: async (input) => {
+    calls += 1;
+    if (calls === 1) {
+      recordTurn(input.sessionId, 100, 10);
+      recordTurn(input.sessionId, 50, 5);
+      throw Object.assign(new Error("Provider disconnected after two billed turns"), { code: "provider_network_error" });
+    }
+    recordTurn(input.sessionId, 200, 20);
+    const child = getSession(input.sessionId)!;
+    return { session: child, assistantMessage: createSessionMessage({ session_id: child.session_id, role: "orchestrator", kind: "text", content: { text: "Recovered with complete evidence." } }) };
+  } });
+
+  assert.equal((await runner.run({ workspaceId: "default", dagId: dag.dag_id })).status, "completed");
+  const completed = getAgentDag("default", dag.dag_id)!;
+  assert.equal(completed.budget_usage.tokens, 385);
+  assert.equal(completed.budget_usage.cost_status, "unavailable");
+  assert.equal(completed.budget_usage.estimated_cost_usd, 0);
+  const attempts = listAgentRuns("default")
+    .filter((run) => run.node_run_id === added.node.node_id)
+    .sort((left, right) => left.attempt - right.attempt);
+  assert.deepEqual(attempts.map((run) => (run.metadata.usage_summary as { total_tokens?: number } | undefined)?.total_tokens), [165, 220]);
+
+  assert.equal((await runner.run({ workspaceId: "default", dagId: dag.dag_id })).status, "completed");
+  assert.equal(getAgentDag("default", dag.dag_id)?.budget_usage.tokens, 385);
 });
 
 test("Agent DAG stops automatic retry after max attempts", async () => {

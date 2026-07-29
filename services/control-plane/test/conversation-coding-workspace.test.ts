@@ -190,6 +190,63 @@ test("Conversation sandbox commands are network-isolated and idempotent", async 
   }
 });
 
+test("Agent Workspace scopes block direct writes and isolate command changes", async () => {
+  const { root, session } = fixture();
+  const scope = [{ read_globs: ["**/*"], write_globs: ["test/**"], deny_globs: [] }];
+  try {
+    assert.throws(() => applyConversationWorkspaceOperations({
+      session,
+      idempotencyKey: "scope-direct-denied",
+      operations: [{ kind: "write", path: "src/forbidden.ts", content: "forbidden\n" }],
+      workspaceScopes: scope,
+    }), (error: unknown) => (error as { code?: string }).code === "workspace_scope_denied");
+
+    const mountedWorkspace = (args: string[]) => {
+      const mount = args.find((value) => value.startsWith("type=bind,source=") && value.endsWith(",target=/workspace"));
+      assert.ok(mount);
+      return mount.slice("type=bind,source=".length, -",target=/workspace".length);
+    };
+    const denied = await runConversationWorkspaceCommand({
+      session,
+      idempotencyKey: "scope-command-denied",
+      command: "npm",
+      args: ["test"],
+      workspaceScopes: scope,
+      execDocker: async (_executable, args) => {
+        const commandRoot = mountedWorkspace(args);
+        fs.mkdirSync(path.join(commandRoot, "test"), { recursive: true });
+        fs.writeFileSync(path.join(commandRoot, "test", "generated.test.ts"), "allowed\n", "utf8");
+        fs.writeFileSync(path.join(commandRoot, "src", "edit.ts"), "forbidden\n", "utf8");
+        return { stdout: "", stderr: "" };
+      },
+    });
+    assert.equal(denied.ok, false);
+    assert.equal(denied.error_code, "workspace_scope_denied");
+    const transaction = getConversationCodingTransaction(session.session_id)!;
+    assert.equal(fs.existsSync(path.join(transaction.sandbox_root, "test", "generated.test.ts")), false);
+    assert.equal(fs.readFileSync(path.join(transaction.sandbox_root, "src", "edit.ts"), "utf8"), "export const value = 1;\n");
+
+    const allowed = await runConversationWorkspaceCommand({
+      session,
+      idempotencyKey: "scope-command-allowed",
+      command: "npm",
+      args: ["test"],
+      workspaceScopes: scope,
+      execDocker: async (_executable, args) => {
+        const commandRoot = mountedWorkspace(args);
+        fs.mkdirSync(path.join(commandRoot, "test"), { recursive: true });
+        fs.writeFileSync(path.join(commandRoot, "test", "generated.test.ts"), "allowed\n", "utf8");
+        return { stdout: "tests passed\n", stderr: "" };
+      },
+    });
+    assert.equal(allowed.ok, true);
+    assert.deepEqual(allowed.changed_paths, ["test/generated.test.ts"]);
+    assert.equal(fs.readFileSync(path.join(transaction.sandbox_root, "test", "generated.test.ts"), "utf8"), "allowed\n");
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
 test("Conversation command failures preserve classification and fail the persisted Action", async () => {
   const { root, session } = fixture();
   try {

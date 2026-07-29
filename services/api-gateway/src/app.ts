@@ -311,7 +311,8 @@ function proxyTimeoutMs(req: Request, config: GatewayConfig): number {
     req.method.toUpperCase() === "POST" &&
     (
       /^\/api\/sessions\/[^/]+\/messages$/.test(getOriginalPath(req)) ||
-      /^\/api\/schedules\/[^/]+\/run$/.test(getOriginalPath(req))
+      /^\/api\/schedules\/[^/]+\/run$/.test(getOriginalPath(req)) ||
+      /^\/api\/sessions\/[^/]+\/dag-proposals\/[^/]+\/confirm$/.test(getOriginalPath(req))
     )
   ) {
     return Math.max(config.requestTimeoutMs, 600_000);

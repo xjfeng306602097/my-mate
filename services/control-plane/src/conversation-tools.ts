@@ -46,6 +46,7 @@ import {
   createAgentDag,
   ensureDefaultExecutionPolicy,
   getAgentDag,
+  getAgentTask,
   listAgentDags,
   listAgentDagGates,
   listAgentMessages,
@@ -65,6 +66,13 @@ import { recommendTemplate } from "./planner/index.js";
 import { getSession, saveSession } from "./session-store.js";
 import { getTemplate } from "./template-store.js";
 import { nowIso } from "./utils.js";
+import {
+  assertWorkspacePathAllowed,
+  normalizeWorkspacePathScope,
+  workspacePathAllowed,
+  workspacePathCanTraverse,
+  type WorkspacePathScope,
+} from "./workspace-scope-policy.js";
 
 export type AgentDagExecutionHandler = (input: { workspaceId: string; dagId: string; operation?: "run" | "cancel" | "retry"; reason?: string }) => Promise<Record<string, unknown>>;
 let agentDagExecutionHandler: AgentDagExecutionHandler | null = null;
@@ -753,8 +761,43 @@ async function inspectRecycleBin(args: Record<string, unknown>): Promise<Record<
   }
 }
 
-function listWorkspace(sessionId: string, args: Record<string, unknown>): Record<string, unknown> {
+function workspaceScopesForSession(session: SessionRecord): WorkspacePathScope[] {
+  const taskId = typeof session.metadata?.agent_task_id === "string" ? session.metadata.agent_task_id : null;
+  if (taskId) {
+    const task = getAgentTask(session.workspace_id || "default", taskId);
+    if (task) {
+      const scopes: WorkspacePathScope[] = [];
+      const dag = getAgentDag(task.workspace_id, task.dag_id);
+      if (dag) scopes.push(normalizeWorkspacePathScope(dag.orchestrator_binding.workspace_policy, {
+        read: dag.orchestrator_binding.workspace_policy.read,
+        write: dag.orchestrator_binding.workspace_policy.write,
+      }));
+      const lineage = [];
+      let cursor: ReturnType<typeof getAgentTask> = task;
+      while (cursor) {
+        lineage.unshift(cursor.permission_ceiling);
+        cursor = cursor.parent_task_id ? getAgentTask(task.workspace_id, cursor.parent_task_id) : null;
+      }
+      scopes.push(...lineage.map((scope) => normalizeWorkspacePathScope(scope, {
+        read: scope.workspace_read,
+        write: scope.workspace_write,
+      })));
+      return scopes;
+    }
+  }
+  const snapshot = session.metadata?.agent_binding_snapshot;
+  if (snapshot && typeof snapshot === "object" && !Array.isArray(snapshot)) {
+    const policy = (snapshot as { workspace_policy?: { read?: boolean; write?: boolean } & WorkspacePathScope }).workspace_policy;
+    if (policy) return [normalizeWorkspacePathScope(policy, { read: policy.read !== false, write: policy.write === true })];
+  }
+  return [normalizeWorkspacePathScope(null, { read: true, write: true })];
+}
+
+function listWorkspace(sessionId: string, args: Record<string, unknown>, scopes: WorkspacePathScope[]): Record<string, unknown> {
   const relativePath = normalizedRelativePath(args.path, true);
+  if (relativePath !== "." && !workspacePathCanTraverse(relativePath, scopes)) {
+    throw new ConversationToolError("workspace_scope_denied", `Agent Workspace read access is not allowed for ${relativePath}.`);
+  }
   const requestedLimit = typeof args.max_entries === "number" && Number.isInteger(args.max_entries)
     ? args.max_entries
     : 200;
@@ -767,7 +810,13 @@ function listWorkspace(sessionId: string, args: Record<string, unknown>): Record
   const stat = fs.statSync(target);
   if (!stat.isDirectory()) throw new ConversationToolError("workspace_not_directory", "The requested Workspace path is not a directory.");
   const entries = fs.readdirSync(target, { withFileTypes: true })
-    .filter((entry) => !SENSITIVE_SEGMENTS.has(entry.name.toLowerCase()) && !SENSITIVE_NAMES.test(entry.name))
+    .filter((entry) => {
+      if (SENSITIVE_SEGMENTS.has(entry.name.toLowerCase()) || SENSITIVE_NAMES.test(entry.name)) return false;
+      const childRelative = relativePath === "." ? entry.name : `${relativePath}/${entry.name}`;
+      return entry.isDirectory()
+        ? workspacePathCanTraverse(childRelative, scopes)
+        : workspacePathAllowed(childRelative, "read", scopes);
+    })
     .sort((left, right) => left.name.localeCompare(right.name))
     .slice(0, maxEntries)
     .map((entry) => {
@@ -795,8 +844,9 @@ function listWorkspace(sessionId: string, args: Record<string, unknown>): Record
   };
 }
 
-function readWorkspaceText(sessionId: string, args: Record<string, unknown>): Record<string, unknown> {
+function readWorkspaceText(sessionId: string, args: Record<string, unknown>, scopes: WorkspacePathScope[]): Record<string, unknown> {
   const relativePath = normalizedRelativePath(args.path, false);
+  assertWorkspacePathAllowed(relativePath, "read", scopes);
   const binding = activeBinding(sessionId);
   const target = resolvedWorkspacePath({
     ...binding,
@@ -1910,6 +1960,7 @@ export async function executeConversationTool(input: {
       await emit(attested, "running");
     }
     let result: Record<string, unknown>;
+    const workspaceScopes = workspaceScopesForSession(input.session);
     if (input.call.name === "system_clock_read") result = readClock();
     else if (input.call.name === "system_host_info") result = readHostInfo();
     else if (input.call.name === "system_hardware_info") result = await readHardwareInfo();
@@ -1945,18 +1996,20 @@ export async function executeConversationTool(input: {
         content: attested.result,
       };
     }
-    else if (input.call.name === "workspace_list") result = listWorkspace(conversationWorkspaceSessionId(input.session), input.call.arguments);
-    else if (input.call.name === "workspace_read_text") result = readWorkspaceText(conversationWorkspaceSessionId(input.session), input.call.arguments);
+    else if (input.call.name === "workspace_list") result = listWorkspace(conversationWorkspaceSessionId(input.session), input.call.arguments, workspaceScopes);
+    else if (input.call.name === "workspace_read_text") result = readWorkspaceText(conversationWorkspaceSessionId(input.session), input.call.arguments, workspaceScopes);
     else if (input.call.name === "workspace_search") result = searchConversationWorkspace({
       session: input.session,
       query: String(input.call.arguments.query || ""),
       path: typeof input.call.arguments.path === "string" ? input.call.arguments.path : undefined,
       maxResults: typeof input.call.arguments.max_results === "number" ? input.call.arguments.max_results : undefined,
+      workspaceScopes,
     });
     else if (input.call.name === "workspace_apply_operations") result = applyConversationWorkspaceOperations({
       session: input.session,
       idempotencyKey: String(input.call.arguments.idempotency_key || ""),
       operations: input.call.arguments.operations as WorkspaceOperation[],
+      workspaceScopes,
     });
     else if (input.call.name === "workspace_run_command") result = await (input.runWorkspaceCommand || runConversationWorkspaceCommand)({
       session: input.session,
@@ -1969,8 +2022,9 @@ export async function executeConversationTool(input: {
         ? input.call.arguments.env as Record<string, string>
         : undefined,
       network: input.call.arguments.network === "public" ? "public" : "none",
+      workspaceScopes,
     });
-    else if (input.call.name === "workspace_status") result = conversationWorkspaceStatus(input.session);
+    else if (input.call.name === "workspace_status") result = conversationWorkspaceStatus(input.session, workspaceScopes);
     else if (input.call.name.startsWith("schedule_")) result = scheduleToolResult(input.session, input.call.name, input.call.arguments);
     else if (["agent_list", "agent_team_list", "workflow_recommend", "dag_propose", "dag_status", "dag_run", "dag_cancel", "delegate_task"].includes(input.call.name)) result = await agentOrchestrationToolResult(input.session, input.call.name, input.call.arguments);
     else if (capabilityExecutor === "desktop" || capabilityExecutor === "browser") {

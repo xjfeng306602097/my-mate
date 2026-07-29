@@ -129,7 +129,7 @@ export async function runDoctor(
       const managedCredential = getManagedProviderCredential(providerConnection.connection_id);
       if (managedCredential) providerEnv[providerConnection.credential_env] = managedCredential;
     }
-    const model = providerConnection.default_model || undefined;
+    const model = request.model?.trim() || providerConnection.default_model || undefined;
     if (providerRuntime === "glm") {
       if (providerConnection.base_url) providerEnv.MY_MATE_GLM_ANTHROPIC_BASE_URL = providerConnection.base_url;
       if (model) providerEnv.MY_MATE_GLM_MODEL = model;
@@ -532,7 +532,12 @@ export async function runDoctor(
   if (request.model_probe) {
     const start = performance.now();
     try {
-      await runLiveProviderProbe({ runtime: providerRuntime, env: providerEnv, fetchImpl: options.fetchImpl });
+      await runLiveProviderProbe({
+        runtime: providerRuntime,
+        env: providerEnv,
+        fetchImpl: options.fetchImpl,
+        requiredModel: request.model?.trim() || undefined,
+      });
       modelVerified = true;
       add({
         id: "provider.live_probe",

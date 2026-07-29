@@ -22,6 +22,7 @@ import { captureAgentDagEvidence } from "./agent-dag-evidence-store.js";
 import { getConversationToolDefinitions } from "./conversation-tools.js";
 import { listSessionAttachments } from "./session-attachment-store.js";
 import { createSession, getSession, saveSession } from "./session-store.js";
+import { getTaskCheckpointSessionAggregate } from "./task-checkpoint-store.js";
 import { runJsonStorageTransaction } from "./storage-backend.js";
 import type { AgentArtifactReference, AgentDagCondition, AgentDagEventRecord, AgentDagEventType, AgentDagLoopConfig, AgentDagNode, AgentDagRecord, AgentDagRouteDecision, AgentReviewerVerdict, AgentRunRecord, AgentTaskRecord } from "./types.js";
 import { isPlainObject, nowIso } from "./utils.js";
@@ -779,6 +780,109 @@ function loopUsage(result: ConversationStreamTurnResult, content: string, summar
   };
 }
 
+interface AgentRunUsageProjection {
+  source: "session_checkpoint_aggregate" | "provider_evidence_fallback";
+  input_tokens: number;
+  reported_input_tokens: number;
+  estimated_input_tokens: number;
+  output_tokens: number;
+  total_tokens: number;
+  tool_rounds: number;
+  input_token_accounting: "reported" | "estimated" | "mixed" | "unavailable";
+  estimated_cost_usd: number | null;
+  cost_status: "complete" | "unavailable";
+}
+
+function projectedAgentRunUsage(run: AgentRunRecord): AgentRunUsageProjection | null {
+  const aggregate = run.session_id ? getTaskCheckpointSessionAggregate(run.session_id, run.workspace_id) : null;
+  if (aggregate) {
+    const usage: UsageSummary = {
+      availability: aggregate.input_token_accounting === "unavailable" ? "unavailable" : "partial",
+      input_tokens: aggregate.cumulative_input_tokens,
+      output_tokens: aggregate.cumulative_output_tokens,
+      cache_read_tokens: null,
+      cache_write_tokens: null,
+      reasoning_tokens: null,
+      total_tokens: aggregate.cumulative_total_tokens,
+      duration_ms: null,
+      turn_count: aggregate.turn_attempts,
+      provider_reported_cost: null,
+      estimated_cost: null,
+    };
+    const estimated = estimateUsageCost(usage, run.binding_snapshot.provider_id, run.binding_snapshot.model);
+    const estimatedCostUsd = estimated?.currency.toUpperCase() === "USD"
+      ? Math.max(0, Number(estimated.amount_decimal))
+      : null;
+    return {
+      source: "session_checkpoint_aggregate",
+      input_tokens: aggregate.cumulative_input_tokens,
+      reported_input_tokens: aggregate.cumulative_reported_input_tokens,
+      estimated_input_tokens: aggregate.cumulative_estimated_input_tokens,
+      output_tokens: aggregate.cumulative_output_tokens,
+      total_tokens: aggregate.cumulative_total_tokens,
+      tool_rounds: aggregate.tool_rounds,
+      input_token_accounting: aggregate.input_token_accounting,
+      estimated_cost_usd: estimatedCostUsd,
+      cost_status: estimatedCostUsd === null ? "unavailable" : "complete",
+    };
+  }
+  const fallback = run.metadata.usage_summary;
+  if (!fallback || typeof fallback !== "object" || Array.isArray(fallback)) return null;
+  const value = fallback as Record<string, unknown>;
+  return {
+    source: "provider_evidence_fallback",
+    input_tokens: Math.max(0, Number(value.input_tokens || 0)),
+    reported_input_tokens: Math.max(0, Number(value.reported_input_tokens || 0)),
+    estimated_input_tokens: Math.max(0, Number(value.estimated_input_tokens || 0)),
+    output_tokens: Math.max(0, Number(value.output_tokens || 0)),
+    total_tokens: Math.max(0, Number(value.total_tokens || 0)),
+    tool_rounds: Math.max(0, Number(value.tool_rounds || 0)),
+    input_token_accounting: value.input_token_accounting === "reported" || value.input_token_accounting === "estimated" || value.input_token_accounting === "mixed"
+      ? value.input_token_accounting
+      : "unavailable",
+    estimated_cost_usd: typeof value.estimated_cost_usd === "number" ? Math.max(0, value.estimated_cost_usd) : null,
+    cost_status: value.cost_status === "complete" ? "complete" : "unavailable",
+  };
+}
+
+function reconcileAgentDagUsage(dag: AgentDagRecord): void {
+  const nodeIds = new Set(dag.nodes.map((node) => node.node_id));
+  const runs = listAgentRuns(dag.workspace_id).filter((run) =>
+    run.workflow_run_id === dag.dag_id && Boolean(run.node_run_id) && nodeIds.has(run.node_run_id!),
+  );
+  let tokens = 0;
+  let toolRounds = 0;
+  let estimatedCostUsd = 0;
+  let pricedRuns = 0;
+  let usageRuns = 0;
+  for (const run of runs) {
+    const usage = projectedAgentRunUsage(run);
+    if (!usage) continue;
+    usageRuns += 1;
+    tokens += usage.total_tokens;
+    const persistedActions = run.session_id ? listConversationActions(run.session_id).length : 0;
+    toolRounds += Math.max(usage.tool_rounds, persistedActions);
+    if (usage.estimated_cost_usd !== null) {
+      estimatedCostUsd += usage.estimated_cost_usd;
+      pricedRuns += 1;
+    }
+    const prior = run.metadata.usage_summary;
+    if (JSON.stringify(prior) !== JSON.stringify(usage)) {
+      run.metadata = { ...run.metadata, usage_summary: usage };
+      saveAgentRun(run, { recovery: run.status !== "running" });
+    }
+  }
+  dag.budget_usage.agent_runs = Math.max(dag.budget_usage.agent_runs, runs.length);
+  dag.budget_usage.tokens = tokens;
+  dag.budget_usage.tool_rounds = toolRounds;
+  dag.budget_usage.estimated_cost_usd = Number(estimatedCostUsd.toFixed(8));
+  dag.budget_usage.cost_status = usageRuns > 0 && pricedRuns === usageRuns
+    ? "complete"
+    : pricedRuns > 0
+      ? "partial"
+      : "unavailable";
+}
+
 function controlledLoopLimit(config: AgentDagLoopConfig, state: ControlledLoopRuntimeState): string | null {
   if (state.iteration >= config.max_iterations) return "max_iterations";
   if (state.tokens >= config.max_tokens) return "max_tokens";
@@ -1158,6 +1262,7 @@ export class AgentDagRunner {
     heartbeat.unref?.();
     try {
       reconcileCompletedNodeState(dag);
+      reconcileAgentDagUsage(dag);
       assertContractValue(dag.state, dag.state_schema, "AgentDag state", true);
       runJsonStorageTransaction(() => {
         let mainAgentRun = latestMainAgentRun(dag);
@@ -1928,6 +2033,14 @@ export class AgentDagRunner {
       const measuredUsage = loopUsage(result, content, summary, task);
       usedTokens = measuredUsage.tokens;
       usedEstimatedCostUsd = measuredUsage.estimatedCostUsd;
+      const sessionAggregate = getTaskCheckpointSessionAggregate(session.session_id, dag.workspace_id);
+      if (sessionAggregate) {
+        const aggregateUsage = projectedAgentRunUsage({ ...agentRun, session_id: session.session_id });
+        if (aggregateUsage) {
+          usedTokens = aggregateUsage.total_tokens;
+          usedEstimatedCostUsd = aggregateUsage.estimated_cost_usd || 0;
+        }
+      }
       const loopActions = loopConfig ? listConversationActions(session.session_id) : [];
       if (loopConfig?.side_effect_policy === "require_idempotency") {
         const unsafeAction = loopActions.find((action) => (action.risk_level === "T2" || action.risk_level === "T3") && !action.idempotency_key);
@@ -2132,10 +2245,29 @@ export class AgentDagRunner {
       clearTimeout(timeout);
       dagSignal.removeEventListener("abort", cancelNode);
       dag.budget_usage.runtime_seconds += Math.ceil((Date.now() - startedAt) / 1000);
-      const persistedActionCount = subAgentSessionId ? listConversationActions(subAgentSessionId).length : 0;
-      dag.budget_usage.tool_rounds += Math.max(usedToolRounds, persistedActionCount);
-      dag.budget_usage.tokens += usedTokens;
-      dag.budget_usage.estimated_cost_usd = Number((dag.budget_usage.estimated_cost_usd + usedEstimatedCostUsd).toFixed(8));
+      if (!projectedAgentRunUsage(agentRun) && (usedTokens > 0 || usedToolRounds > 0)) {
+        const evidence = agentRun.metadata.usage_summary && typeof agentRun.metadata.usage_summary === "object"
+          ? agentRun.metadata.usage_summary as Record<string, unknown>
+          : {};
+        agentRun.metadata = {
+          ...agentRun.metadata,
+          usage_summary: {
+            ...evidence,
+            source: "provider_evidence_fallback",
+            input_tokens: Math.max(0, usedTokens),
+            reported_input_tokens: 0,
+            estimated_input_tokens: Math.max(0, usedTokens),
+            output_tokens: 0,
+            total_tokens: Math.max(0, usedTokens),
+            tool_rounds: Math.max(0, usedToolRounds),
+            input_token_accounting: "estimated",
+            estimated_cost_usd: usedEstimatedCostUsd > 0 ? usedEstimatedCostUsd : null,
+            cost_status: usedEstimatedCostUsd > 0 ? "complete" : "unavailable",
+          } satisfies AgentRunUsageProjection,
+        };
+        saveAgentRun(agentRun, { recovery: agentRun.status !== "running" });
+      }
+      reconcileAgentDagUsage(dag);
       dag.updated_at = nowIso();
       const persisted = getAgentDag(dag.workspace_id, dag.dag_id);
       if (persisted?.status === "cancelled") {

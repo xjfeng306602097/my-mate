@@ -17,6 +17,7 @@ import type {
   WorkerWorkspaceContext as SharedWorkerWorkspaceContext,
   WorkerWorkspaceContextFile as SharedWorkerWorkspaceContextFile,
 } from "@my-mate/shared-types/runtime-protocol";
+import { normalizeWorkspacePathScope } from "@my-mate/shared-types/workspace-path-scope";
 
 export {
   RUNTIME_PROTOCOL_VERSION,
@@ -173,6 +174,13 @@ function buildWorkspaceSpec(
   const nodeConfig = getNodeConfig(envelope);
   const workspace = isRecord(nodeConfig.workspace) ? nodeConfig.workspace : {};
   const mode = asNonEmptyString(workspace.mode);
+  const workspacePolicy = envelope.agent_binding_snapshot?.workspace_policy;
+  const pathScope = workspacePolicy
+    ? normalizeWorkspacePathScope(workspacePolicy, {
+        read: workspacePolicy.read === true,
+        write: workspacePolicy.write === true,
+      })
+    : null;
 
   return {
     workspace_id: envelope.workspace_id,
@@ -185,6 +193,7 @@ function buildWorkspaceSpec(
     project_slug: projectSlug,
     project_local_repo: projectLocalRepo,
     context: context || null,
+    path_scope: pathScope,
     metadata: workspace,
   };
 }

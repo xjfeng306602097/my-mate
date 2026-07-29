@@ -1653,13 +1653,16 @@ async function startUpstreamServer() {
     });
   });
 
-  app.post("/api/sessions/sess_gateway_test/dag-proposals/prop_gateway_test/confirm", (req, res) => {
+  app.post("/api/sessions/sess_gateway_test/dag-proposals/prop_gateway_test/confirm", async (req, res) => {
     requests.push({
       method: req.method,
       path: req.path,
       body: req.body,
       gatewayHeader: req.header("x-my-mate-gateway"),
     });
+    if (req.body?.confirmed_by === "slow-tester") {
+      await new Promise((resolve) => setTimeout(resolve, 50));
+    }
     res.json({
       proposal: { proposal_id: "prop_gateway_test", status: "confirmed" },
       session: { session_id: "sess_gateway_test", confirmed_proposal_id: "prop_gateway_test" },
@@ -3169,6 +3172,25 @@ test("keeps Session message generation alive beyond the default proxy timeout", 
     );
     assert.equal(response.status, 201);
     assert.equal(response.body.user_message.content.text, "slow file delivery");
+  } finally {
+    await server.close();
+    await upstream.close();
+  }
+});
+
+test("keeps Proposal confirmation and start alive beyond the default proxy timeout", async () => {
+  const upstream = await startUpstreamServer();
+  const server = await startTestServer({
+    controlPlaneBaseUrl: upstream.baseUrl,
+    requestTimeoutMs: 10,
+  });
+  try {
+    const response = await postJson(
+      `${server.baseUrl}/api/sessions/sess_gateway_test/dag-proposals/prop_gateway_test/confirm`,
+      { confirmed_by: "slow-tester", start: true },
+    );
+    assert.equal(response.status, 200);
+    assert.equal(response.body.proposal.status, "confirmed");
   } finally {
     await server.close();
     await upstream.close();

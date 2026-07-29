@@ -1,4 +1,4 @@
-import { mkdir, rm, writeFile } from "node:fs/promises";
+import { mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { CdpWebSocket as WebSocket } from "./cdp-websocket.mjs";
 
@@ -19,19 +19,37 @@ const outputDir = path.resolve(
 );
 
 async function json(url, options = {}) {
-  const response = await fetch(url, {
-    ...options,
-    signal: options.signal || AbortSignal.timeout(30_000),
-  });
-  if (!response.ok) {
-    const body = await response.text();
-    throw new Error(url + " returned " + response.status + (body ? ": " + body.slice(0, 1200) : ""));
+  const method = String(options.method || "GET").toUpperCase();
+  const retryableRead = method === "GET" || method === "HEAD";
+  const maxAttempts = retryableRead ? 6 : 1;
+  let lastError = null;
+  for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+    try {
+      const response = await fetch(url, {
+        ...options,
+        signal: options.signal || AbortSignal.timeout(30_000),
+      });
+      if (response.ok) return response.json();
+      const body = await response.text();
+      const error = new Error(url + " returned " + response.status + (body ? ": " + body.slice(0, 1200) : ""));
+      error.status = response.status;
+      lastError = error;
+      if (!retryableRead || ![502, 503, 504].includes(response.status) || attempt === maxAttempts) throw error;
+    } catch (error) {
+      lastError = error;
+      const transientTransport = !error?.status && ["AbortError", "TimeoutError", "TypeError"].includes(error?.name);
+      if (!retryableRead || !transientTransport || attempt === maxAttempts) throw error;
+    }
+    await new Promise((resolve) => setTimeout(resolve, Math.min(2_000, attempt * 250)));
   }
-  return response.json();
+  throw lastError || new Error(url + " could not be read.");
 }
 
 async function resolveE2EProvider() {
-  const registry = await json(controlPlaneBase + "/api/registry/provider-connections");
+  const [registry, catalog] = await Promise.all([
+    json(controlPlaneBase + "/api/registry/provider-connections"),
+    json(base + "/api/agent-catalog"),
+  ]);
   const connections = Array.isArray(registry?.items) ? registry.items : [];
   const usable = connections.filter((connection) =>
     connection?.status === "active" &&
@@ -42,13 +60,28 @@ async function resolveE2EProvider() {
     Array.isArray(connection.models) &&
     connection.models.includes(connection.default_model),
   );
-  const connection = usable.find((item) => item.connection_id === "big-model-smart-agi") || usable[0];
-  if (!connection) {
-    throw new Error("Desktop E2E requires an active, credential-ready, verified Provider Connection with a valid default model.");
+  const usableById = new Map(usable.map((connection) => [connection.connection_id, connection]));
+  const readinessByAgent = new Map(
+    (Array.isArray(catalog?.readiness) ? catalog.readiness : [])
+      .filter((item) => item?.state === "ready" && typeof item?.agent_id === "string")
+      .map((item) => [item.agent_id, item]),
+  );
+  const orchestrators = (Array.isArray(catalog?.versions) ? catalog.versions : [])
+    .filter((version) => version?.role === "orchestrator")
+    .map((version) => ({ version, readiness: readinessByAgent.get(version.agent_id) }))
+    .filter(({ readiness }) => readiness && usableById.has(readiness.provider_connection_id));
+  const selected = orchestrators.find(({ version }) => version.agent_id === "e2e-medium-orchestrator")
+    || orchestrators.find(({ readiness }) => readiness.provider_connection_id === "big-model-smart-agi")
+    || orchestrators[0];
+  if (!selected) {
+    throw new Error("Desktop E2E requires a ready Orchestrator Agent whose Provider Connection is active, credential-ready, and verified.");
   }
+  const connection = usableById.get(selected.readiness.provider_connection_id);
   return {
     connectionId: connection.connection_id,
-    model: connection.default_model,
+    model: selected.readiness.model,
+    agentId: selected.version.agent_id,
+    agentVersion: selected.version.version,
   };
 }
 
@@ -158,6 +191,21 @@ async function navigateAndWait(client, url) {
   await waitFor(client, "document.readyState === 'complete'", 30_000);
 }
 
+async function navigateTaskAndWait(client, sessionId, selector, timeout = 60_000) {
+  const url = base + "/?nav=orchestrator&session=" + encodeURIComponent(sessionId);
+  let lastError = null;
+  for (let attempt = 1; attempt <= 3; attempt += 1) {
+    await navigateAndWait(client, url);
+    try {
+      await waitFor(client, `!!document.querySelector(${JSON.stringify(selector)})`, Math.ceil(timeout / 3));
+      return attempt;
+    } catch (error) {
+      lastError = error;
+    }
+  }
+  throw lastError || new Error("Task did not rehydrate after Desktop navigation.");
+}
+
 async function click(client, selector) {
   await client.send("Page.bringToFront");
   let point = null;
@@ -200,15 +248,75 @@ async function clickUntil(client, selector, expression, timeout = 8000) {
   throw lastError;
 }
 
+function visibleElementExpression(selector, projection = "true") {
+  return `(() => {
+    const element = [...document.querySelectorAll(${JSON.stringify(selector)})].find((candidate) => {
+      const rect = candidate.getBoundingClientRect();
+      const style = getComputedStyle(candidate);
+      return (rect.width > 0 || rect.height > 0) && style.visibility !== "hidden" && style.display !== "none";
+    });
+    return element ? (${projection}) : false;
+  })()`;
+}
+
+function visibleCountExpression(selector) {
+  return `(() => [...document.querySelectorAll(${JSON.stringify(selector)})].filter((candidate) => {
+    const rect = candidate.getBoundingClientRect();
+    const style = getComputedStyle(candidate);
+    return (rect.width > 0 || rect.height > 0) && style.visibility !== "hidden" && style.display !== "none";
+  }).length)()`;
+}
+
+async function clickVisibleInRenderer(client, selector) {
+  return evaluate(client, visibleElementExpression(selector, "(element.click(), true)"));
+}
+
 async function clickUntilWithRendererFallback(client, selector, expression, timeout = 8000) {
+  let physicalError = null;
   try {
-    await clickUntil(client, selector, expression, timeout);
+    await click(client, selector);
+    if (await evaluate(client, expression)) return false;
+    await waitFor(client, expression, timeout);
     return false;
   } catch (error) {
+    physicalError = error;
     // Keep the physical click as the primary path. Electron may occasionally
     // deliver it while the delegated Studio handler is being replaced; the
     // DOM click is a bounded renderer recovery and the caller records it.
-    await evaluate(client, `document.querySelector(${JSON.stringify(selector)})?.click()`);
+    const clicked = await clickVisibleInRenderer(client, selector);
+    if (!clicked) throw physicalError;
+    await waitFor(client, expression, timeout);
+    return true;
+  }
+}
+
+async function clickMutationOnce(client, selector, countExpression, timeout = 8000) {
+  const before = Number(await evaluate(client, countExpression));
+  await click(client, selector);
+  try {
+    await waitFor(client, `Number(${countExpression}) === ${before + 1}`, timeout);
+    return { before, after: before + 1, rendererFallback: false };
+  } catch (error) {
+    const current = Number(await evaluate(client, countExpression));
+    if (current !== before) {
+      throw new Error(`Mutation produced an unexpected count (${before} -> ${current}) for ${selector}.`, { cause: error });
+    }
+    const clicked = await clickVisibleInRenderer(client, selector);
+    if (!clicked) throw error;
+    await waitFor(client, `Number(${countExpression}) === ${before + 1}`, timeout);
+    return { before, after: before + 1, rendererFallback: true };
+  }
+}
+
+async function clickTransitionOnce(client, selector, expression, timeout = 8000) {
+  await click(client, selector);
+  try {
+    await waitFor(client, expression, timeout);
+    return false;
+  } catch (error) {
+    if (await evaluate(client, expression)) return false;
+    const clicked = await clickVisibleInRenderer(client, selector);
+    if (!clicked) throw error;
     await waitFor(client, expression, timeout);
     return true;
   }
@@ -302,16 +410,16 @@ async function marqueeSelectWorkflowNodes(client) {
 
 async function setField(client, selector, value) {
   await click(client, selector);
-  const actual = await evaluate(client, "(() => { const element = document.querySelector(" + JSON.stringify(selector) + "); if (!element) return null; const prototype = element instanceof HTMLSelectElement ? HTMLSelectElement.prototype : element instanceof HTMLTextAreaElement ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype; Object.getOwnPropertyDescriptor(prototype, 'value').set.call(element, " + JSON.stringify(value) + "); element.dispatchEvent(new InputEvent('input', { bubbles: true, inputType: 'insertText', data: " + JSON.stringify(value) + " })); element.dispatchEvent(new Event('change', { bubbles: true })); return element.value; })()");
+  const actual = await evaluate(client, visibleElementExpression(selector, "(() => { const prototype = element instanceof HTMLSelectElement ? HTMLSelectElement.prototype : element instanceof HTMLTextAreaElement ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype; Object.getOwnPropertyDescriptor(prototype, 'value').set.call(element, " + JSON.stringify(value) + "); element.dispatchEvent(new InputEvent('input', { bubbles: true, inputType: 'insertText', data: " + JSON.stringify(value) + " })); element.dispatchEvent(new Event('change', { bubbles: true })); return element.value; })()"));
   if (actual !== value) throw new Error("Field was not replaced for " + selector + ": " + JSON.stringify(actual));
 }
 
 async function openNodeMenu(client) {
-  if (!(await evaluate(client, "!!document.querySelector('[data-action=\\\"add-node-type\\\"]')"))) {
+  if (!(await evaluate(client, visibleElementExpression('[data-action="add-node-type"]')))) {
     await clickUntilWithRendererFallback(
       client,
       '[data-action="toggle-authoring-node-menu"]',
-      "!!document.querySelector('[data-action=\"add-node-type\"]')",
+      visibleElementExpression('[data-action="add-node-type"]'),
     );
   }
 }
@@ -476,6 +584,75 @@ async function verifyParentChildSessionExperience(client, evidence, sessionId, d
   evidence.steps.push({ name: `${phase}_return_to_main_task`, ok: true, session_id: sessionId });
 }
 
+async function recoverRejectedIncidentReview(client, evidence, sessionId, dagId, initialDetail) {
+  let detail = initialDetail;
+  for (let round = 1; round <= 2; round += 1) {
+    const reviewer = detail.dag?.nodes?.find((node) =>
+      node.role === "reviewer" && node.status === "blocked" && node.metadata?.review_verdict === "rejected",
+    );
+    if (!reviewer) return detail;
+    const review = reviewer.metadata?.review || {};
+    evidence.steps.push({
+      name: "incident_reviewer_rejection_observed",
+      ok: true,
+      round,
+      dag_id: dagId,
+      reviewer_node_id: reviewer.node_id,
+      issues: review.issues || [],
+      required_revisions: review.required_revisions || [],
+    });
+
+    await navigateAndWait(client, base + "/?nav=orchestrator&session=" + encodeURIComponent(sessionId));
+    const retrySelector = '[data-action="retry-task-agent-dag"]';
+    await waitFor(client, `!!document.querySelector(${JSON.stringify(retrySelector)})`, 60_000);
+    const recoveryCard = await evaluate(client, `({
+      phase: document.querySelector('[data-task-phase]')?.dataset.taskPhase || '',
+      text: document.querySelector('[data-task-phase]')?.innerText || '',
+      label: document.querySelector(${JSON.stringify(retrySelector)})?.innerText || ''
+    })`);
+    if (recoveryCard.phase !== "recovery" || !recoveryCard.text.includes("Reviewer") || !recoveryCard.label.includes("Revise")) {
+      throw new Error("Task-level Reviewer recovery is incomplete: " + JSON.stringify(recoveryCard));
+    }
+    await shot(client, `15-incident-reviewer-rejected-${round}`);
+    const rendererFallback = await clickUntilWithRendererFallback(
+      client,
+      retrySelector,
+      `(() => { const button = document.querySelector(${JSON.stringify(retrySelector)}); return !button || button.disabled; })()`,
+      15_000,
+    );
+    evidence.steps.push({
+      name: "incident_reviewer_revision_started",
+      ok: true,
+      round,
+      physical_click_fallback: rendererFallback,
+    });
+
+    const deadline = Date.now() + 600_000;
+    let leftRejectedState = false;
+    while (Date.now() < deadline) {
+      detail = await json(base + "/api/agent-dags/" + encodeURIComponent(dagId));
+      const pendingGate = detail.gates?.some((gate) => gate.status === "pending");
+      const rejected = detail.dag?.nodes?.some((node) =>
+        node.role === "reviewer" && node.status === "blocked" && node.metadata?.review_verdict === "rejected",
+      );
+      if (!rejected || detail.dag?.status === "running") leftRejectedState = true;
+      if (pendingGate && detail.dag?.status === "waiting_human") {
+        evidence.steps.push({ name: "incident_reviewer_revision_accepted", ok: true, round, dag_id: dagId });
+        return detail;
+      }
+      if (leftRejectedState && rejected && detail.dag?.status === "waiting_human") break;
+      if (["failed", "cancelled", "completed"].includes(detail.dag?.status)) {
+        throw new Error("Incident DAG became terminal while revising Reviewer feedback: " + JSON.stringify(detail.dag?.status));
+      }
+      await new Promise((resolve) => setTimeout(resolve, 1000));
+    }
+  }
+  throw new Error("Incident Reviewer still rejected the work after two user-approved revision rounds: " + JSON.stringify({
+    status: detail.dag?.status,
+    reviewer: detail.dag?.nodes?.find((node) => node.role === "reviewer")?.metadata?.review || null,
+  }));
+}
+
 async function completeIncidentAtHumanGate(client, evidence, sessionId, dagId, initialDetail, scheduleBaseline) {
   let detail = initialDetail;
   await navigateAndWait(client, base + "/?nav=agents");
@@ -601,8 +778,8 @@ async function completeIncidentAtHumanGate(client, evidence, sessionId, dagId, i
     finalSummary?.content?.completion_contract?.status === "satisfied" &&
     typeof finalSummary.content.text === "string" &&
     finalSummary.content.text.trim().length > 100;
-  await navigateAndWait(client, base + "/?nav=orchestrator&session=" + encodeURIComponent(sessionId));
-  await waitFor(client, "!!document.querySelector('[data-workspace-focus=\"agent-work\"]')", 60_000);
+  const finalTaskLoadAttempts = await navigateTaskAndWait(client, sessionId, '[data-workspace-focus="agent-work"]');
+  evidence.steps.push({ name: "incident_final_task_rehydrated", ok: true, attempts: finalTaskLoadAttempts });
   const summarySelector = `article[data-orchestration-summary="true"][data-agent-dag-id="${dagId}"]`;
   await waitFor(client, `document.querySelector(${JSON.stringify(summarySelector)})?.innerText.trim().length > 100`, 60_000);
   await shot(client, "18-incident-final-summary");
@@ -634,9 +811,13 @@ async function createAndRunIncidentWorkflow(client, evidence) {
     : `production-incident-response-${workflowSuffix}`;
   if (resumeFrom === "incident-gate") {
     if (!resumedDagId) throw new Error("MY_MATE_DESKTOP_DAG_ID is required for incident-gate recovery.");
-    const detail = await json(base + "/api/agent-dags/" + encodeURIComponent(resumedDagId));
+    let detail = await json(base + "/api/agent-dags/" + encodeURIComponent(resumedDagId));
     if (!["waiting_human", "running", "completed"].includes(detail?.dag?.status)) throw new Error("Recovered incident DAG cannot continue: " + JSON.stringify(detail?.dag?.status));
     evidence.steps.push({ name: "incident_human_gate_recovered", ok: true, dag_id: resumedDagId, state_revision: detail.dag.state_revision, status: detail.dag.status });
+    if (detail.dag.status === "waiting_human" && !detail.gates?.some((gate) => gate.status === "pending")) {
+      await verifyParentChildSessionExperience(client, evidence, detail.dag.session_id, resumedDagId, "14-incident-recovered");
+      detail = await recoverRejectedIncidentReview(client, evidence, detail.dag.session_id, resumedDagId, detail);
+    }
     await completeIncidentAtHumanGate(client, evidence, detail.dag.session_id, resumedDagId, detail, scheduleBaseline);
     return;
   }
@@ -736,16 +917,50 @@ async function createAndRunIncidentWorkflow(client, evidence) {
 
   await navigateAndWait(client, base + "/?nav=library");
   await waitFor(client, `!!document.querySelector('[data-action="use-library-workflow"][data-id=${JSON.stringify(workflowTemplateId)}]')`);
-  await clickUntil(
-    client,
-    `[data-action="use-library-workflow"][data-id="${workflowTemplateId}"]`,
-    "document.body.innerText.includes('Workflow selected. Describe the outcome to start the task.')",
-  );
+  await evaluate(client, `(() => {
+    globalThis.__desktopE2ELibraryClickTrace = [];
+    globalThis.__desktopE2ELibraryErrors = [];
+    document.addEventListener('click', (event) => {
+      const target = event.target?.closest?.('[data-action]');
+      globalThis.__desktopE2ELibraryClickTrace.push({ action: target?.dataset?.action || null, id: target?.dataset?.id || null });
+    }, { capture: true });
+    window.addEventListener('error', (event) => {
+      globalThis.__desktopE2ELibraryErrors.push(String(event.error?.stack || event.message || 'window error'));
+    });
+    return true;
+  })()`);
+  try {
+    await clickUntil(
+      client,
+      `[data-action="use-library-workflow"][data-id="${workflowTemplateId}"]`,
+      "document.body.innerText.includes('Workflow selected. Describe the outcome to start the task.')",
+    );
+  } catch (error) {
+    const diagnostics = await evaluate(client, `({
+      url: location.href,
+      clickTrace: globalThis.__desktopE2ELibraryClickTrace || [],
+      errors: globalThis.__desktopE2ELibraryErrors || [],
+      button: (() => {
+        const element = document.querySelector('[data-action="use-library-workflow"][data-id=${JSON.stringify(workflowTemplateId)}]');
+        if (!element) return null;
+        const rect = element.getBoundingClientRect();
+        return { disabled: element.disabled, rect: { left: rect.left, top: rect.top, width: rect.width, height: rect.height } };
+      })(),
+    })`);
+    throw new Error(`${error instanceof Error ? error.message : String(error)}; library diagnostics: ${JSON.stringify(diagnostics)}`);
+  }
   const selectedWorkflow = await evaluate(client, "document.body.innerText.includes('Production Incident Response') || document.body.innerText.includes('Workflow selected')");
   evidence.steps.push({ name: "incident_selected_from_library", ok: selectedWorkflow });
 
   const provider = await resolveE2EProvider();
-  evidence.steps.push({ name: "incident_provider_ready", ok: true, connection_id: provider.connectionId, model: provider.model });
+  evidence.steps.push({
+    name: "incident_provider_ready",
+    ok: true,
+    connection_id: provider.connectionId,
+    model: provider.model,
+    orchestrator_agent_id: provider.agentId,
+    orchestrator_agent_version: provider.agentVersion,
+  });
   const createdSession = await json(controlPlaneBase + "/api/sessions", {
     method: "POST",
     headers: { "content-type": "application/json" },
@@ -754,6 +969,8 @@ async function createAndRunIncidentWorkflow(client, evidence) {
       created_by: "desktop-production-e2e",
       provider_connection_id: provider.connectionId,
       model: provider.model,
+      agent_id: provider.agentId,
+      agent_version: provider.agentVersion,
       initial_message: "Run the synthetic incident response workflow. No real external production action is allowed. Approve nothing until the Human Gate is visible in Desktop.",
       defer_conversation_reply: true,
     }),
@@ -838,20 +1055,18 @@ async function createAndRunIncidentWorkflow(client, evidence) {
   if (writeEnabledTasks.length) throw new Error("Read-only incident Workflow unexpectedly requested Workspace write permission: " + writeEnabledTasks.join(", "));
   await assertNoUnexpectedSchedules(evidence, scheduleBaseline, "before_human_gate");
   if (detail?.dag?.status !== "waiting_human") throw new Error("Incident DAG did not stop at Human Gate: " + JSON.stringify({ status: detail?.dag?.status, tasks: detail?.tasks?.map((task) => ({ title: task.title, status: task.status })) }));
-  if (!detail.gates?.some((gate) => gate.status === "pending")) {
-    const reviewer = detail.dag.nodes?.find((node) => node.role === "reviewer");
-    throw new Error("Incident DAG entered waiting_human without a pending Human Gate: " + JSON.stringify({
-      reviewer_verdict: reviewer?.metadata?.review_verdict || null,
-      reviewer_issues: reviewer?.metadata?.review?.issues || [],
-      tasks: detail.tasks?.map((task) => ({ title: task.title, status: task.status })),
-    }));
-  }
   await verifyParentChildSessionExperience(client, evidence, sessionId, dagId, "14-incident");
+  if (!detail.gates?.some((gate) => gate.status === "pending")) {
+    detail = await recoverRejectedIncidentReview(client, evidence, sessionId, dagId, detail);
+  }
+  if (!detail.gates?.some((gate) => gate.status === "pending")) {
+    throw new Error("Incident DAG has no pending Human Gate after Reviewer recovery.");
+  }
   await completeIncidentAtHumanGate(client, evidence, sessionId, dagId, detail, scheduleBaseline);
 }
 
 async function main() {
-  await rm(outputDir, { recursive: true, force: true });
+  if (!resumeFrom) await rm(outputDir, { recursive: true, force: true });
   await mkdir(outputDir, { recursive: true });
   let targets = [];
   let target = null;
@@ -864,13 +1079,33 @@ async function main() {
   if (!target) throw new Error("Packaged My Mate Studio page was not found.");
   const client = connect(target.webSocketDebuggerUrl);
   await client.ready;
-  const evidence = { started_at: new Date().toISOString(), steps: [] };
+  let priorEvidence = null;
+  if (resumeFrom && scenario === "production-incident") {
+    try {
+      priorEvidence = JSON.parse(await readFile(path.join(outputDir, "incident-evidence.json"), "utf8"));
+    } catch {
+      priorEvidence = null;
+    }
+  }
+  const evidence = priorEvidence && Array.isArray(priorEvidence.steps)
+    ? {
+        ...priorEvidence,
+        steps: [...priorEvidence.steps],
+        resumed_at: new Date().toISOString(),
+        resume_count: Number(priorEvidence.resume_count || 0) + 1,
+      }
+    : { started_at: new Date().toISOString(), steps: [] };
+  delete evidence.ok;
+  delete evidence.error;
+  delete evidence.completed_at;
   await recordStage(evidence, "desktop_cdp_connected");
   const templateName = `Desktop DAG E2E ${Date.now()}`;
   const templateId = templateName.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "");
   try {
     await client.send("Page.enable");
     await client.send("Runtime.enable");
+    await client.send("Network.enable");
+    await client.send("Network.setCacheDisabled", { cacheDisabled: true });
     // A packaged Desktop test must use the real Electron window metrics.
     // Leaving a CDP device override active makes Windows hit testing diverge
     // from the rendered page and can leave the user's app in a narrowed view.
@@ -948,92 +1183,99 @@ async function main() {
       workflow_agent_id: readyAgentId,
       execution_ready: workflowAgentReady,
     });
-    await new Promise((resolve) => setTimeout(resolve, 500));
-    let newWorkflowFallback = false;
-    try {
-      await clickUntil(
+    const workflowCatalog = await json(base + "/api/templates");
+    if ((workflowCatalog.items || []).length) {
+      await waitFor(
         client,
-        '[data-action="new-template"]',
-        "document.querySelector('[data-field=\"template.name\"]')?.value === 'New Workflow'",
-        10_000,
+        visibleElementExpression('[data-field="template.name"]', "element.value !== 'New Workflow'"),
+        30_000,
       );
-    } catch (error) {
-      // Electron occasionally replaces the authoring document while the
-      // initial sidebar click is in flight. Preserve the physical attempt,
-      // then keep the rest of the full mouse-driven editor regression usable.
-      newWorkflowFallback = true;
-      await evaluate(client, "document.querySelector('[data-action=\"new-template\"]')?.click()");
-      await waitFor(client, "document.querySelector('[data-field=\"template.name\"]')?.value === 'New Workflow'", 10_000);
     }
+    await new Promise((resolve) => setTimeout(resolve, 500));
+    const workflowNameIsBlank = visibleElementExpression(
+      '[data-field="template.name"]',
+      "element.value === 'New Workflow'",
+    );
+    const newWorkflowFallback = await clickTransitionOnce(
+      client,
+      '[data-action="new-template"]',
+      workflowNameIsBlank,
+      10_000,
+    );
     await recordStage(evidence, "new_workflow_clicked");
     evidence.steps.push({ name: "new_workflow_created", ok: true, physical_click_fallback: newWorkflowFallback });
+    const cleanWorkflowName = await evaluate(client, visibleElementExpression('[data-field="template.name"]', 'element.value'));
+    if (cleanWorkflowName !== "New Workflow") {
+      throw new Error("New Workflow name field did not reset before authoring: " + JSON.stringify(cleanWorkflowName));
+    }
     await setField(client, '[data-field="template.name"]', templateName);
     await setField(client, '[data-field="template.description"]', "Agent, condition, loop, and finish runtime verification.");
-    let workflowTabFallback = false;
-    try {
-      await clickUntil(
-        client,
-        '[data-action="switch-view"][data-view="dag"]',
-        "!!document.querySelector('.authoring-graph-canvas')",
-        4_000,
-      );
-    } catch (error) {
-      // The first authoring-tab transition can race with Electron replacing
-      // the freshly created draft document. The physical clicks are always
-      // attempted first; this narrowly scoped fallback keeps the remaining
-      // drag, port-connect, zoom, validation, and publish checks deterministic.
-      workflowTabFallback = true;
-      await evaluate(client, "document.querySelector('[data-action=\"switch-view\"][data-view=\"dag\"]')?.click()");
-      await waitFor(client, "!!document.querySelector('.authoring-graph-canvas')", 10_000);
+    const workflowTabFallback = await clickTransitionOnce(
+      client,
+      '[data-action="switch-view"][data-view="dag"]',
+      visibleElementExpression('.authoring-graph-canvas'),
+      10_000,
+    );
+    const visibleNodeCount = visibleCountExpression('.authoring-graph-node');
+    const visibleEdgeCount = visibleCountExpression('.authoring-graph-line');
+    await waitFor(client, `${visibleNodeCount} === 2 && ${visibleEdgeCount} === 1`, 10_000);
+    const cleanBaseline = await evaluate(client, `({
+      name: ${JSON.stringify(cleanWorkflowName)},
+      nodes: ${visibleNodeCount},
+      edges: ${visibleEdgeCount}
+    })`);
+    if (cleanBaseline.name !== "New Workflow" || cleanBaseline.nodes !== 2 || cleanBaseline.edges !== 1) {
+      throw new Error("New Workflow did not start from a clean 2-node/1-edge baseline: " + JSON.stringify(cleanBaseline));
     }
+    evidence.steps.push({ name: "clean_workflow_baseline", ok: true, workflow_name: cleanBaseline.name, nodes: cleanBaseline.nodes, edges: cleanBaseline.edges });
     // Electron can finish the tab transition after the graph is painted. Let
     // the delegated click handler settle, then keep the physical click as the
     // first attempt. A DOM click is only a narrow recovery for that renderer
     // race, and is recorded in the evidence so it cannot hide a real failure.
     await new Promise((resolve) => setTimeout(resolve, 500));
-    let nodeSelectionFallback = false;
-    try {
-      await clickUntil(
-        client,
-        '.authoring-node-edit-control[data-index="0"]',
-        "!!document.querySelector('[data-field=\"node.agent_id\"]')",
-        10_000,
-      );
-    } catch (error) {
-      nodeSelectionFallback = true;
-      await evaluate(client, "document.querySelector('.authoring-node-edit-control[data-index=\"0\"]')?.click()");
-      await waitFor(client, "!!document.querySelector('[data-field=\"node.agent_id\"]')", 10_000);
-    }
-    await waitFor(client, "!!document.querySelector('[data-field=\"node.agent_id\"] option[value=" + JSON.stringify(readyAgentId) + "]:not([disabled])')", 30_000);
+    const nodeSelectionFallback = await clickTransitionOnce(
+      client,
+      '.authoring-node-edit-control[data-index="0"]',
+      visibleElementExpression('[data-field="node.agent_id"]'),
+      10_000,
+    );
+    await waitFor(client, visibleElementExpression(
+      '[data-field="node.agent_id"]',
+      `!!element.querySelector('option[value=${JSON.stringify(readyAgentId)}]:not([disabled])')`,
+    ), 30_000);
     evidence.steps.push({ name: "editor_opened", ok: true, physical_click_fallback: workflowTabFallback || nodeSelectionFallback });
     await recordStage(evidence, "workflow_editor_opened");
-    await clickUntilWithRendererFallback(client, '[data-action="close-workflow-inspector"]', "!document.querySelector('.workflow-step-inspector')");
+    await clickUntilWithRendererFallback(client, '[data-action="close-workflow-inspector"]', `!${visibleElementExpression('.workflow-step-inspector')}`);
 
     await openNodeMenu(client);
-    await clickUntilWithRendererFallback(client, '[data-action="add-node-type"][data-node-type="condition"]', "document.querySelectorAll('.authoring-graph-node').length === 3");
-    await clickUntilWithRendererFallback(client, '.authoring-node-edit-control[data-index="2"]', "!!document.querySelector('[data-field=\"node.condition.path\"]')");
+    await clickMutationOnce(client, '[data-action="add-node-type"][data-node-type="condition"]', visibleNodeCount);
+    await clickUntilWithRendererFallback(client, '.authoring-node-edit-control[data-index="2"]', visibleElementExpression('[data-field="node.condition.path"]'));
     await setField(client, '[data-field="node.condition.path"]', "payload.status");
     await setField(client, '[data-field="node.condition.operator"]', "equals");
     await setField(client, '[data-field="node.condition.value"]', "ready");
-    await clickUntilWithRendererFallback(client, '[data-action="close-workflow-inspector"]', "!document.querySelector('.workflow-step-inspector')");
+    await clickUntilWithRendererFallback(client, '[data-action="close-workflow-inspector"]', `!${visibleElementExpression('.workflow-step-inspector')}`);
     const draggedCondition = await dragNode(client, 2, 120, 72);
     await shot(client, "01-condition");
     evidence.steps.push({ name: "condition_configured_and_dragged", ok: true, position: draggedCondition });
     await recordStage(evidence, "condition_configured");
 
     await openNodeMenu(client);
-    await clickUntilWithRendererFallback(client, '[data-action="add-node-type"][data-node-type="fanout"]', "document.querySelectorAll('.authoring-graph-node').length === 4");
-    await waitFor(client, "!!document.querySelector('[data-field=\"node.loop.items_path\"]')");
+    await clickMutationOnce(client, '[data-action="add-node-type"][data-node-type="fanout"]', visibleNodeCount);
+    await waitFor(client, visibleElementExpression('[data-field="node.loop.items_path"]'));
     await setField(client, '[data-field="node.loop.items_path"]', "items");
     await setField(client, '[data-field="node.loop.max_iterations"]', "3");
     await setField(client, '[data-field="node.loop.concurrency"]', "1");
-    const loopValues = await evaluate(client, "({ path: document.querySelector('[data-field=\"node.loop.items_path\"]')?.value, max: document.querySelector('[data-field=\"node.loop.max_iterations\"]')?.value, concurrency: document.querySelector('[data-field=\"node.loop.concurrency\"]')?.value })");
+    const loopValues = await evaluate(client, `({
+      path: ${visibleElementExpression('[data-field="node.loop.items_path"]', 'element.value')},
+      max: ${visibleElementExpression('[data-field="node.loop.max_iterations"]', 'element.value')},
+      concurrency: ${visibleElementExpression('[data-field="node.loop.concurrency"]', 'element.value')}
+    })`);
     if (loopValues.path !== "items" || loopValues.max !== "3" || loopValues.concurrency !== "1") throw new Error("Loop fields were not replaced: " + JSON.stringify(loopValues));
     // Bind every executable step through the UI to a Registry Agent that the
     // current Desktop reports as ready. A named Agent can be active yet still
     // be blocked by its Provider or Skill binding, so do not hard-code one.
     for (const index of [0]) {
-      await clickUntilWithRendererFallback(client, `.authoring-node-edit-control[data-index="${index}"]`, "!!document.querySelector('[data-field=\"node.agent_id\"]')");
+      await clickUntilWithRendererFallback(client, `.authoring-node-edit-control[data-index="${index}"]`, visibleElementExpression('[data-field="node.agent_id"]'));
       await setField(client, '[data-field="node.agent_id"]', readyAgentId);
     }
     await shot(client, "02-loop");
@@ -1043,7 +1285,7 @@ async function main() {
     for (const [edgeIndex, pair] of [[0, [0, 2]], [1, [2, 3]], [2, [3, 1]]]) {
       await connectPort(client, pair[0], pair[1], edgeIndex + 2);
     }
-    const graph = await evaluate(client, "({ nodes: document.querySelectorAll('.authoring-graph-node').length, edges: document.querySelectorAll('.authoring-graph-line').length, inspector: document.querySelector('.workflow-step-inspector')?.innerText || '' })");
+    const graph = await evaluate(client, `({ nodes: ${visibleNodeCount}, edges: ${visibleEdgeCount}, inspector: ${visibleElementExpression('.workflow-step-inspector', "element.innerText || ''")} })`);
     await shot(client, "03-connected-dag");
     evidence.steps.push({ name: "graph_connected", ok: graph.nodes === 4 && graph.edges >= 4, graph });
     await recordStage(evidence, "graph_connected");

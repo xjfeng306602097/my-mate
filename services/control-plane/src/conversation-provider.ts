@@ -80,6 +80,25 @@ export interface ConversationProviderReply {
   evidence: ConversationProviderEvidence;
 }
 
+export function recordInvalidToolArgumentFailures(
+  calls: ConversationToolCall[],
+  results: ConversationToolResult[],
+  counts: Map<string, number>,
+  limit = 2,
+): boolean {
+  let exhausted = false;
+  for (const result of results) {
+    if (!result.is_error || result.content?.code !== "invalid_arguments") continue;
+    const call = calls.find((item) => item.id === result.tool_call_id);
+    if (!call) continue;
+    const signature = `${call.name}:${JSON.stringify(call.arguments)}`;
+    const count = (counts.get(signature) || 0) + 1;
+    counts.set(signature, count);
+    if (count >= limit) exhausted = true;
+  }
+  return exhausted;
+}
+
 export interface ConversationContextCompactionEvent {
   source_text: string;
   message_ids: string[];
@@ -1933,6 +1952,7 @@ export async function streamProviderConversationReply(
   let prunedToolResultCount = 0;
   let repeatedToolCallLimitReached = false;
   const toolCallCounts = new Map<string, number>();
+  const invalidToolCallCounts = new Map<string, number>();
   const actionIds: string[] = [];
   const toolResults: ConversationToolResult[] = [];
   const webTurnState = createConversationWebTurnState();
@@ -2063,6 +2083,7 @@ export async function streamProviderConversationReply(
         webTurnState,
         maxExecutableCalls: maxToolCalls === null ? undefined : maxToolCalls - executedToolCalls,
       });
+      if (recordInvalidToolArgumentFailures(round.toolCalls, results, invalidToolCallCounts)) repeatedToolCallLimitReached = true;
       executedToolCalls += results.filter((result) => Boolean(result.action_id)).length;
       toolResults.push(...results);
       appendUniqueActionIds(actionIds, results);
@@ -2296,6 +2317,7 @@ export async function generateProviderConversationReply(input: {
   let prunedToolResultCount = 0;
   let repeatedToolCallLimitReached = false;
   const toolCallCounts = new Map<string, number>();
+  const invalidToolCallCounts = new Map<string, number>();
   const actionIds: string[] = [];
   const toolResults: ConversationToolResult[] = [];
   const webTurnState = createConversationWebTurnState();
@@ -2412,6 +2434,7 @@ export async function generateProviderConversationReply(input: {
         webTurnState,
         maxExecutableCalls: maxToolCalls === null ? undefined : maxToolCalls - executedToolCalls,
       });
+      if (recordInvalidToolArgumentFailures(round.toolCalls, results, invalidToolCallCounts)) repeatedToolCallLimitReached = true;
       executedToolCalls += results.filter((result) => Boolean(result.action_id)).length;
       toolResults.push(...results);
       appendUniqueActionIds(actionIds, results);

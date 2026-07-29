@@ -93,6 +93,26 @@ test("runtime worker job maps generic harness fields to docker worker provisioni
   assert.equal(job.created_at, "2026-07-09T00:00:00.000Z");
 });
 
+test("runtime worker job freezes the Agent Workspace path scope", () => {
+  const job = buildRuntimeWorkerJob(buildEnvelope({
+    agent_binding_snapshot: {
+      workspace_policy: {
+        read: true,
+        write: true,
+        allowed_project_ids: [],
+        read_globs: ["src/**", "test/**"],
+        write_globs: ["test/**"],
+        deny_globs: ["src/private/**"],
+      },
+    } as unknown as DispatchEnvelope["agent_binding_snapshot"],
+  }));
+
+  assert.deepEqual(job.provision.workspace.path_scope?.read_globs, ["src/**", "test/**"]);
+  assert.deepEqual(job.provision.workspace.path_scope?.write_globs, ["test/**"]);
+  assert.ok(job.provision.workspace.path_scope?.deny_globs.includes("src/private/**"));
+  assert.ok(job.provision.workspace.path_scope?.deny_globs.includes("**/.env"));
+});
+
 test("runtime worker job carries an optional verified workspace context snapshot", () => {
   const workspaceContext = {
     schema_version: 1 as const,

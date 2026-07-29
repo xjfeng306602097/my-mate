@@ -58,6 +58,35 @@ Each evidence directory contains `manifest.json`, `report.json`, and
   network/usage/identity gap is `blocked`; synthetic execution is
   `not_applicable` and cannot become a real-provider success baseline.
 
+### 2026-07-29 Endurance Ladder Result
+
+The complete real-Provider ladder passed in order. These figures come from
+persisted Luna usage evidence, not the deterministic root fixture:
+
+| Gate | Reported input | Tool rounds | Compactions | Peak heap | Evidence |
+| --- | ---: | ---: | ---: | ---: | --- |
+| 100K | 639,716 | 14 | 3 | 281 MB | `output/live-endurance/2026-07-29T17-08-00-703Z` |
+| 250K | 426,831 | 14 | 2 | 227 MB | `output/live-endurance/2026-07-29T17-12-33-764Z` |
+| 1M | 1,052,236 | 23 | 4 | 334 MB | `output/live-endurance/2026-07-29T17-15-56-707Z` |
+| 2M | 2,401,742 | 40 | 8 | 556 MB | `output/live-endurance/2026-07-29T17-20-58-101Z` |
+
+Every gate verified the requested and response model as `gpt-5.6-luna`, one
+governed Workspace authorization, four changed files, Change Set creation,
+and the completion contract. The 2M run retained about 3.79 GB of V8 heap
+headroom at its 556 MB peak and did not OOM.
+
+This is a Provider-capacity and bounded-run result. The 2M run lasted about
+eight minutes and ended with a positive short-run heap slope, so it does not
+prove multi-hour memory stability. A multi-hour soak remains a separate P2
+acceptance gate.
+
+The production Desktop AgentDag run on the same date also reconciled the DAG
+token ledger against every child AgentRun Session aggregate. Fourteen run
+attempts, including Reviewer rejection and revision attempts, summed to
+189,392 tokens; `AgentDag.budget_usage.tokens` was also 189,392. This is the
+acceptance check that prevents a last-Evidence-only ledger from silently
+dropping earlier tool-call turns.
+
 ## AgentDag Acceptance
 
 `conversation-2m-dag-smoke.ts` exercises the canonical AgentDag APIs with

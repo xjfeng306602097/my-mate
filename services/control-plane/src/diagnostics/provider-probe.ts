@@ -90,16 +90,26 @@ export async function runLiveProviderProbe(input: {
   runtime: DoctorRuntime;
   env: NodeJS.ProcessEnv;
   fetchImpl?: typeof fetch;
+  requiredModel?: string;
 }): Promise<void> {
   const fetchImpl = input.fetchImpl || providerFetch;
   if (input.runtime === "codex") {
     const key = input.env.OPENAI_API_KEY || input.env.CODEX_API_KEY;
     if (!key) throw new Error("No OpenAI API credential is available for a live probe.");
     const base = input.env.OPENAI_BASE_URL || "https://api.openai.com";
-    await fetchOk(fetchImpl, providerUrl(base, "/v1/models"), {
+    const response = await fetchOk(fetchImpl, providerUrl(base, "/v1/models"), {
       headers: { authorization: `Bearer ${key}` },
       signal: AbortSignal.timeout(10_000),
     });
+    if (input.requiredModel) {
+      const body = await response.json() as { data?: Array<{ id?: unknown }> };
+      const availableModels = Array.isArray(body.data)
+        ? body.data.map((item) => typeof item.id === "string" ? item.id : "").filter(Boolean)
+        : [];
+      if (!availableModels.includes(input.requiredModel)) {
+        throw new Error(`Model ${input.requiredModel} is not available from this endpoint.`);
+      }
+    }
     return;
   }
   if (input.runtime === "kimi") {
@@ -110,7 +120,7 @@ export async function runLiveProviderProbe(input: {
       headers: { authorization: `Bearer ${key}` },
       signal: AbortSignal.timeout(10_000),
     });
-    const selectedModel = input.env.MY_MATE_KIMI_MODEL?.trim();
+    const selectedModel = input.requiredModel || input.env.MY_MATE_KIMI_MODEL?.trim();
     if (selectedModel) {
       const body = await response.json() as { data?: Array<{ id?: unknown }> };
       const availableModels = Array.isArray(body.data)

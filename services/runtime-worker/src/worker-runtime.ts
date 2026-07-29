@@ -2,6 +2,8 @@ import { getHarness } from "./harness/factory.js";
 import { buildWorkerEvidenceV2 } from "./evidence-normalizer.js";
 import {
   runtimeEventIdempotencyKey,
+  type ExecutionArtifactRecord,
+  type HarnessResult,
   type HarnessEvidenceEvent,
   type NormalizedExecutionReport,
   type RuntimeWorkerJob,
@@ -13,6 +15,11 @@ import {
   collectArtifactOutputs,
   prepareArtifactOutputDirectory,
 } from "./artifact-collector.js";
+import {
+  commitScopedWorkspace,
+  disposeScopedWorkspace,
+  prepareScopedWorkspace,
+} from "./scoped-workspace.js";
 
 function nowIso(): string {
   return new Date().toISOString();
@@ -59,6 +66,7 @@ export async function runRuntimeWorkerJob(
   },
 ): Promise<RuntimeWorkerRunResult> {
   const workerId = options?.workerId || "runtime-worker-local";
+  const scopedWorkspace = prepareScopedWorkspace(job);
   prepareArtifactOutputDirectory(job);
   const materializedContext = materializeWorkspaceContext(job);
   const harness = getHarness(job);
@@ -101,8 +109,23 @@ export async function runRuntimeWorkerJob(
         : null,
     },
   });
-  const result = await harness.execute(job, emitEvidence, signal);
-  const deliverables = collectArtifactOutputs(job);
+  let result: HarnessResult;
+  let deliverables: ExecutionArtifactRecord[];
+  try {
+    result = await harness.execute(job, emitEvidence, signal);
+    deliverables = collectArtifactOutputs(job);
+    if (scopedWorkspace) commitScopedWorkspace(job, scopedWorkspace);
+  } catch (error) {
+    if (scopedWorkspace && /\b(?:EACCES|EPERM)\b|operation not permitted|permission denied/iu.test(error instanceof Error ? error.message : String(error))) {
+      throw Object.assign(new Error("Runtime Worker file access was denied by the Agent Workspace scope."), {
+        code: "workspace_scope_denied",
+        cause: error,
+      });
+    }
+    throw error;
+  } finally {
+    if (scopedWorkspace) disposeScopedWorkspace(job, scopedWorkspace);
+  }
   if (deliverables.length) {
     for (const report of result.reports) {
       if (report.status === "completed") report.artifacts = deliverables;

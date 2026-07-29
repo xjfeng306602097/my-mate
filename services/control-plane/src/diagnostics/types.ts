@@ -15,6 +15,7 @@ export interface DoctorRequest {
   runtime?: DoctorRuntime;
   model_probe?: boolean;
   provider_connection_id?: string;
+  model?: string;
 }
 
 export interface DoctorCheck {

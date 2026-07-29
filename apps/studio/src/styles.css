@@ -14890,6 +14890,27 @@ pre {
   overflow-wrap: anywhere;
 }
 
+.agent-dag-node .agent-node-usage {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 6px;
+  margin: 9px 0;
+  padding: 8px 0;
+  border-block: 1px solid var(--border-subtle, #d9dee8);
+}
+
+.agent-node-usage span {
+  min-width: 0;
+}
+
+.agent-node-usage strong,
+.agent-node-usage small {
+  display: block;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
 .agent-dag-node .compact-button {
   margin-top: 10px;
 }

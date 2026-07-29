@@ -19,6 +19,7 @@ function detail(input = {}) {
     mission_spec: input.mission_spec || null,
     runtime_graph: input.runtime_graph || null,
     agent_delegations: input.agent_delegations || [],
+    agent_dag: input.agent_dag || null,
   };
 }
 
@@ -32,6 +33,35 @@ test("task guidance prioritizes blocking human decisions", () => {
   assert.equal(guidance.phase, "decision");
   assert.equal(guidance.primaryAction, "open-task-inbox");
   assert.equal(guidance.signals[1].value, "1");
+});
+
+test("task guidance exposes Reviewer rejection recovery without sending users to an empty Inbox", () => {
+  const guidance = deriveTaskGuidance(
+    detail({
+      session: { status: "waiting_human" },
+      agent_dag: {
+        dag_id: "dag-review-rejected",
+        status: "waiting_human",
+        nodes: [{
+          node_id: "review",
+          role: "reviewer",
+          status: "blocked",
+          metadata: {
+            review_verdict: "rejected",
+            review: {
+              issues: ["A diagnosis cites the wrong upstream evidence."],
+              required_revisions: ["Correct the evidence reference and lower the confidence level."],
+            },
+          },
+        }],
+      },
+      agent_delegations: [{ node_id: "review", status: "blocked" }],
+    }),
+  );
+  assert.equal(guidance.phase, "recovery");
+  assert.equal(guidance.primaryAction, "retry-task-agent-dag");
+  assert.equal(guidance.primaryLabel, "Revise and retry");
+  assert.match(guidance.detail, /Correct the evidence reference/);
 });
 
 test("task guidance treats a pending Conversation Change Set as a review decision", () => {

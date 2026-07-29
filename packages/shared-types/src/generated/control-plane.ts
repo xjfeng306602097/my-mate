@@ -3204,7 +3204,14 @@ export type paths = {
                 };
                 readonly cookie?: never;
             };
-            readonly requestBody?: never;
+            readonly requestBody?: {
+                readonly content: {
+                    readonly "application/json": {
+                        /** @description Declared model to verify instead of the Connection default. */
+                        readonly model?: string;
+                    };
+                };
+            };
             readonly responses: {
                 /** @description Provider Connection */
                 readonly 200: {
@@ -6667,6 +6674,8 @@ export type components = {
         readonly AgentDag: {
             readonly budget_usage: {
                 readonly agent_runs: number;
+                /** @enum {string} */
+                readonly cost_status: "complete" | "partial" | "unavailable" | "legacy_aggregate";
                 readonly estimated_cost_usd: number;
                 readonly runtime_seconds: number;
                 readonly tokens: number;
@@ -7685,6 +7694,7 @@ export type components = {
              * @enum {string}
              */
             readonly mode?: "quick" | "docker" | "model";
+            readonly model?: string;
             /** @default false */
             readonly model_probe?: boolean;
             readonly provider_connection_id?: string;

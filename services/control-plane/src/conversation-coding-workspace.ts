@@ -19,6 +19,13 @@ import { getJsonStorageBackend } from "./storage-backend.js";
 import type { SessionRecord, WorkspaceBindingRecord } from "./types.js";
 import { ensureDir, nowIso, writeJsonAtomic } from "./utils.js";
 import { getActiveSessionWorkspaceBinding } from "./workspace-binding-store.js";
+import {
+  assertWorkspacePathAllowed,
+  normalizeWorkspacePathScope,
+  workspacePathAllowed,
+  workspacePathCanTraverse,
+  type WorkspacePathScope,
+} from "./workspace-scope-policy.js";
 
 const execFileAsync = promisify(execFile);
 const MAX_BATCH_OPERATIONS = 200;
@@ -256,12 +263,18 @@ export function applyConversationWorkspaceOperations(input: {
   session: SessionRecord;
   idempotencyKey: string;
   operations: WorkspaceOperation[];
+  workspaceScopes?: WorkspacePathScope[];
 }): Record<string, unknown> {
   const key = input.idempotencyKey.trim();
   if (!key || key.length > 160) throw new ConversationCodingError("invalid_arguments", "A bounded idempotency_key is required.");
   const transaction = ensureConversationCodingTransaction(input.session);
   const prior = transaction.operation_ledger.find((entry) => entry.idempotency_key === key);
   if (prior) return { ...prior.result, idempotent_replay: true };
+  const scopes = input.workspaceScopes || [normalizeWorkspacePathScope(null, { read: true, write: true })];
+  for (const operation of input.operations) {
+    assertWorkspacePathAllowed(operation.path, "write", scopes);
+    if (operation.kind === "move") assertWorkspacePathAllowed(operation.destination, "write", scopes);
+  }
   const operations = validateOperations(transaction.sandbox_root, input.operations);
   const actorTaskId = typeof input.session.metadata?.agent_task_id === "string"
     ? input.session.metadata.agent_task_id
@@ -370,12 +383,18 @@ export function searchConversationWorkspace(input: {
   query: string;
   path?: string;
   maxResults?: number;
+  workspaceScopes?: WorkspacePathScope[];
 }): Record<string, unknown> {
   const ownerSessionId = conversationWorkspaceSessionId(input.session);
   const binding = getActiveSessionWorkspaceBinding(ownerSessionId);
   if (!binding) throw new ConversationCodingError("workspace_not_bound", "This Session has no active Workspace.");
   const root = conversationWorkspaceRoot(ownerSessionId, binding);
-  const start = input.path && input.path !== "." ? targetPath(root, input.path).absolute : root;
+  const scopes = input.workspaceScopes || [normalizeWorkspacePathScope(null, { read: true, write: true })];
+  const requestedPath = input.path && input.path !== "." ? relativePath(input.path) : ".";
+  if (requestedPath !== "." && !workspacePathCanTraverse(requestedPath, scopes)) {
+    throw new ConversationCodingError("workspace_scope_denied", `Agent Workspace read access is not allowed for ${requestedPath}.`);
+  }
+  const start = requestedPath !== "." ? targetPath(root, requestedPath).absolute : root;
   const query = input.query.trim().toLowerCase();
   if (!query || query.length > 500) throw new ConversationCodingError("invalid_arguments", "A bounded search query is required.");
   const maxResults = Math.min(MAX_SEARCH_RESULTS, Math.max(1, input.maxResults || 100));
@@ -388,7 +407,11 @@ export function searchConversationWorkspace(input: {
       if (entry.isSymbolicLink()) continue;
       const absolute = path.join(directory, entry.name);
       const relative = path.relative(root, absolute).split(path.sep).join("/");
-      if (entry.isDirectory()) { queue.push(absolute); continue; }
+      if (entry.isDirectory()) {
+        if (workspacePathCanTraverse(relative, scopes)) queue.push(absolute);
+        continue;
+      }
+      if (!workspacePathAllowed(relative, "read", scopes)) continue;
       if (!entry.isFile() || ++scanned > MAX_SEARCH_FILES) break;
       if (entry.name.toLowerCase().includes(query)) results.push({ path: relative, line: null, preview: entry.name });
       const stat = fs.statSync(absolute);
@@ -404,11 +427,15 @@ export function searchConversationWorkspace(input: {
   return { ok: true, root: ".", query: input.query, scanned_files: scanned, truncated: results.length >= maxResults || scanned >= MAX_SEARCH_FILES, results };
 }
 
-export function conversationWorkspaceStatus(session: SessionRecord): Record<string, unknown> {
+export function conversationWorkspaceStatus(session: SessionRecord, workspaceScopes?: WorkspacePathScope[]): Record<string, unknown> {
   const transaction = getConversationCodingTransaction(conversationWorkspaceSessionId(session));
   if (!transaction) return { ok: true, transaction: null, changes: [], operation_ledger: [] };
   const preview = fs.existsSync(transaction.sandbox_root) ? inspectSandboxWorkspace(transaction.sandbox_root) : null;
   const changeSet = transaction.change_set_id ? getRuntimeWorkspaceChangeSet(transaction.change_set_id) : null;
+  const scopes = workspaceScopes || [normalizeWorkspacePathScope(null, { read: true, write: true })];
+  const changes = preview?.changes
+    .filter((change) => workspacePathAllowed(change.relative_path, "read", scopes) || workspacePathAllowed(change.relative_path, "write", scopes))
+    .map((change) => ({ path: change.relative_path, kind: change.kind, before_sha256: change.before_sha256, after_sha256: change.after_sha256 })) || [];
   return {
     ok: true,
     transaction: {
@@ -417,12 +444,87 @@ export function conversationWorkspaceStatus(session: SessionRecord): Record<stri
       change_set_id: transaction.change_set_id,
       change_set_status: changeSet?.status || null,
     },
-    changes: preview?.changes.map((change) => ({ path: change.relative_path, kind: change.kind, before_sha256: change.before_sha256, after_sha256: change.after_sha256 })) || [],
-    operation_ledger: transaction.operation_ledger,
+    changes,
+    operation_ledger: workspaceScopes ? [] : transaction.operation_ledger,
   };
 }
 
 type DockerExec = (executable: string, args: string[], options: Record<string, unknown>) => Promise<{ stdout: string; stderr: string }>;
+
+function scopeCanTraverse(relative: string, scopes: WorkspacePathScope[]): boolean {
+  return workspacePathCanTraverse(relative, scopes) || workspacePathCanTraverse(relative, scopes.map((scope) => ({
+    read_globs: scope.write_globs,
+    write_globs: scope.write_globs,
+    deny_globs: scope.deny_globs,
+  })));
+}
+
+function workspaceFileState(root: string): Map<string, string> {
+  const state = new Map<string, string>();
+  const queue = [root];
+  while (queue.length) {
+    const directory = queue.pop()!;
+    if (!fs.existsSync(directory)) continue;
+    for (const entry of fs.readdirSync(directory, { withFileTypes: true })) {
+      const absolute = path.join(directory, entry.name);
+      if (entry.isSymbolicLink()) continue;
+      if (entry.isDirectory()) queue.push(absolute);
+      else if (entry.isFile()) state.set(path.relative(root, absolute).split(path.sep).join("/"), sha256File(absolute));
+    }
+  }
+  return state;
+}
+
+function prepareScopedCommandWorkspace(sourceRoot: string, scopes: WorkspacePathScope[]): { root: string; before: Map<string, string> } {
+  const root = path.join(path.dirname(sourceRoot), `agent-command-${randomUUID()}`);
+  fs.mkdirSync(root, { recursive: true });
+  const queue = [sourceRoot];
+  while (queue.length) {
+    const directory = queue.pop()!;
+    for (const entry of fs.readdirSync(directory, { withFileTypes: true })) {
+      const absolute = path.join(directory, entry.name);
+      const relative = path.relative(sourceRoot, absolute).split(path.sep).join("/");
+      if (entry.isSymbolicLink()) continue;
+      if (entry.isDirectory()) {
+        if (scopeCanTraverse(relative, scopes)) queue.push(absolute);
+        continue;
+      }
+      if (!entry.isFile() || (!workspacePathAllowed(relative, "read", scopes) && !workspacePathAllowed(relative, "write", scopes))) continue;
+      const destination = path.join(root, ...relative.split("/"));
+      fs.mkdirSync(path.dirname(destination), { recursive: true });
+      fs.copyFileSync(absolute, destination);
+    }
+  }
+  return { root, before: workspaceFileState(root) };
+}
+
+function commandWorkspaceChanges(root: string, before: Map<string, string>): Array<{ path: string; kind: "write" | "delete" }> {
+  const after = workspaceFileState(root);
+  const changes: Array<{ path: string; kind: "write" | "delete" }> = [];
+  for (const [relative, hash] of after) {
+    if (before.get(relative) !== hash) changes.push({ path: relative, kind: "write" });
+  }
+  for (const relative of before.keys()) {
+    if (!after.has(relative)) changes.push({ path: relative, kind: "delete" });
+  }
+  return changes;
+}
+
+function mergeScopedCommandChanges(sourceRoot: string, targetRoot: string, changes: Array<{ path: string; kind: "write" | "delete" }>): void {
+  for (const change of changes) {
+    const source = path.join(sourceRoot, ...change.path.split("/"));
+    const target = path.join(targetRoot, ...change.path.split("/"));
+    if (change.kind === "delete") fs.rmSync(target, { recursive: true, force: true });
+    else {
+      fs.mkdirSync(path.dirname(target), { recursive: true });
+      fs.copyFileSync(source, target);
+    }
+  }
+}
+
+function isUnrestrictedCommandScope(scopes: WorkspacePathScope[]): boolean {
+  return scopes.every((scope) => scope.read_globs?.includes("**/*") && scope.write_globs?.includes("**/*"));
+}
 
 function workspaceCommandFailureCode(error: unknown): string {
   const detail = error && typeof error === "object" ? error as Record<string, unknown> : {};
@@ -451,6 +553,7 @@ export async function runConversationWorkspaceCommand(input: {
   env?: Record<string, string>;
   network?: "none" | "public";
   execDocker?: DockerExec;
+  workspaceScopes?: WorkspacePathScope[];
 }): Promise<Record<string, unknown>> {
   const key = input.idempotencyKey.trim();
   if (!key || key.length > 160) throw new ConversationCodingError("invalid_arguments", "A bounded idempotency_key is required.");
@@ -461,15 +564,24 @@ export async function runConversationWorkspaceCommand(input: {
   const transaction = ensureConversationCodingTransaction(input.session);
   const prior = transaction.operation_ledger.find((entry) => entry.idempotency_key === key);
   if (prior) return { ...prior.result, idempotent_replay: true };
-  const cwd = !input.cwd || input.cwd === "." ? "/workspace" : `/workspace/${relativePath(input.cwd)}`;
+  const scopes = input.workspaceScopes || [normalizeWorkspacePathScope(null, { read: true, write: true })];
+  const relativeCwd = !input.cwd || input.cwd === "." ? "." : relativePath(input.cwd);
+  if (relativeCwd !== "." && !workspacePathCanTraverse(relativeCwd, scopes)) {
+    throw new ConversationCodingError("workspace_scope_denied", `Agent Workspace command access is not allowed for ${relativeCwd}.`);
+  }
+  const cwd = relativeCwd === "." ? "/workspace" : `/workspace/${relativeCwd}`;
   const timeoutSeconds = Math.min(900, Math.max(1, input.timeoutSeconds || 120));
   const network = input.network === "public" ? "bridge" : "none";
   const dependencyCache = path.join(path.dirname(transaction.sandbox_root), "dependency-cache", "npm");
   fs.mkdirSync(dependencyCache, { recursive: true });
+  const scopedWorkspace = isUnrestrictedCommandScope(scopes)
+    ? null
+    : prepareScopedCommandWorkspace(transaction.sandbox_root, scopes);
+  const commandWorkspaceRoot = scopedWorkspace?.root || transaction.sandbox_root;
   const dockerArgs = [
     "run", "--rm", "--network", network, "--cap-drop", "ALL", "--security-opt", "no-new-privileges",
     "--pids-limit", "512", "--memory", "2g", "--cpus", "2", "--workdir", cwd,
-    "--mount", `type=bind,source=${transaction.sandbox_root},target=/workspace`,
+    "--mount", `type=bind,source=${commandWorkspaceRoot},target=/workspace`,
     "--mount", `type=bind,source=${dependencyCache},target=/root/.npm`,
   ];
   for (const [name, value] of Object.entries(input.env || {})) {
@@ -486,19 +598,30 @@ export async function runConversationWorkspaceCommand(input: {
       maxBuffer: MAX_COMMAND_OUTPUT_BYTES,
       env: { ...process.env },
     });
-    const result = { ok: true, transaction_id: transaction.transaction_id, command: input.command, exit_code: 0, stdout: output.stdout.slice(-MAX_COMMAND_OUTPUT_BYTES), stderr: output.stderr.slice(-MAX_COMMAND_OUTPUT_BYTES), duration_ms: Date.now() - started, network: input.network === "public" ? "public" : "disabled", idempotent_replay: false };
+    const changes = scopedWorkspace ? commandWorkspaceChanges(scopedWorkspace.root, scopedWorkspace.before) : [];
+    const deniedChanges = changes.filter((change) => !workspacePathAllowed(change.path, "write", scopes));
+    if (deniedChanges.length) {
+      throw Object.assign(new Error(`Sandbox command attempted changes outside the Agent write scope: ${deniedChanges.slice(0, 10).map((change) => change.path).join(", ")}`), {
+        code: "workspace_scope_denied",
+        denied_paths: deniedChanges.map((change) => change.path),
+      });
+    }
+    if (scopedWorkspace) mergeScopedCommandChanges(scopedWorkspace.root, transaction.sandbox_root, changes);
+    const result = { ok: true, transaction_id: transaction.transaction_id, command: input.command, exit_code: 0, stdout: output.stdout.slice(-MAX_COMMAND_OUTPUT_BYTES), stderr: output.stderr.slice(-MAX_COMMAND_OUTPUT_BYTES), duration_ms: Date.now() - started, network: input.network === "public" ? "public" : "disabled", changed_paths: changes.map((change) => change.path), idempotent_replay: false };
     transaction.operation_ledger.push({ idempotency_key: key, kind: "command", status: "succeeded", summary: `${input.command} completed successfully.`, result, created_at: nowIso() });
     transaction.updated_at = nowIso();
     saveTransaction(transaction);
+    if (scopedWorkspace) fs.rmSync(scopedWorkspace.root, { recursive: true, force: true });
     return result;
   } catch (error) {
     const detail = error && typeof error === "object" ? error as Record<string, unknown> : {};
     const message = String(detail.message || "Sandbox command failed.");
-    const errorCode = workspaceCommandFailureCode(error);
+    const errorCode = detail.code === "workspace_scope_denied" ? "workspace_scope_denied" : workspaceCommandFailureCode(error);
     const result = { ok: false, error_code: errorCode, transaction_id: transaction.transaction_id, command: input.command, exit_code: typeof detail.code === "number" ? detail.code : null, stdout: String(detail.stdout || "").slice(-MAX_COMMAND_OUTPUT_BYTES), stderr: String(detail.stderr || "").slice(-MAX_COMMAND_OUTPUT_BYTES), duration_ms: Date.now() - started, network: input.network === "public" ? "public" : "disabled", error: message, idempotent_replay: false };
     transaction.operation_ledger.push({ idempotency_key: key, kind: "command", status: "failed", summary: message, result, created_at: nowIso() });
     transaction.updated_at = nowIso();
     saveTransaction(transaction);
+    if (scopedWorkspace) fs.rmSync(scopedWorkspace.root, { recursive: true, force: true });
     return result;
   }
 }

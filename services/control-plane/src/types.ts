@@ -2126,6 +2126,9 @@ export interface AgentVersionRecord {
     read: boolean;
     write: boolean;
     allowed_project_ids: string[];
+    read_globs?: string[];
+    write_globs?: string[];
+    deny_globs?: string[];
   };
   autonomy_ceiling: AgentAutonomyMode;
   artifact_policy: Record<string, unknown>;
@@ -2394,6 +2397,9 @@ export interface AgentTaskRecord {
     allowed_tools: string[];
     workspace_read: boolean;
     workspace_write: boolean;
+    read_globs?: string[];
+    write_globs?: string[];
+    deny_globs?: string[];
   };
   budget: {
     max_tool_rounds: number;
@@ -2509,6 +2515,7 @@ export interface AgentDagRecord {
     runtime_seconds: number;
     tokens: number;
     estimated_cost_usd: number;
+    cost_status: "complete" | "partial" | "unavailable" | "legacy_aggregate";
   };
   revision: number;
   created_by: string;

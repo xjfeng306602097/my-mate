@@ -4722,6 +4722,7 @@ test("Provider Connections close the Studio-to-RunPlan path without persisting s
   const managedSecret = "managed-provider-secret-value";
   let providerProbeStatus = 200;
   let providerProbeUrl = "";
+  let providerProbeBody = "";
   process.env.GLM_API_KEY = secret;
   seedTemplate(
     buildPublishedTemplate({
@@ -4749,6 +4750,7 @@ test("Provider Connections close the Studio-to-RunPlan path without persisting s
     doctor: {
       fetchImpl: async (input, init) => {
         providerProbeUrl = String(input);
+        providerProbeBody = String(init?.body || "");
         const headers = new Headers(init?.headers);
         assert.equal(headers.get("x-api-key"), managedSecret);
         return new Response(providerProbeStatus === 200 ? "{}" : "invalid key", {
@@ -4822,10 +4824,27 @@ test("Provider Connections close the Studio-to-RunPlan path without persisting s
     assert.equal(providerProbeUrl, "https://glm.example.test/anthropic/v1/messages");
     assert.equal(JSON.stringify(verified.body).includes(managedSecret), false);
 
+    const alternateModel = await postJson(
+      `${server.baseUrl}/api/registry/provider-connections/glm-managed/test`,
+      { model: "glm-5.2-air" },
+    );
+    assert.equal(alternateModel.status, 200);
+    assert.equal(alternateModel.body.verification.status, "verified");
+    assert.equal(alternateModel.body.verification.model, "glm-5.2-air");
+    assert.match(providerProbeBody, /"model":"glm-5.2-air"/u);
+
+    const undeclaredModel = await postJson(
+      `${server.baseUrl}/api/registry/provider-connections/glm-managed/test`,
+      { model: "glm-unknown" },
+    );
+    assert.equal(undeclaredModel.status, 400);
+    assert.equal(undeclaredModel.body.code, "provider_model_not_declared");
+
     const persistedVerification = await getJson(
       `${server.baseUrl}/api/registry/provider-connections/glm-managed`,
     );
     assert.equal(persistedVerification.body.verification.status, "verified");
+    assert.equal(persistedVerification.body.verification.model, "glm-5.2-air");
 
     providerProbeStatus = 401;
     const failed = await postJson(

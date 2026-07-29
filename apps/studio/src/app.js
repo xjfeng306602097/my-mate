@@ -410,6 +410,9 @@ function emptyAgentDefinitionDraft() {
     autonomyMode: "assisted",
     workspaceRead: true,
     workspaceWrite: false,
+    workspaceReadGlobs: "**/*",
+    workspaceWriteGlobs: "",
+    workspaceDenyGlobs: ".git/**, **/.env, **/.env.*, **/*.pem, **/*.key",
   };
 }
 
@@ -457,6 +460,9 @@ function agentDefinitionDraftFromRecords(definition, version) {
     autonomyMode: version?.autonomy_ceiling || draft.autonomyMode,
     workspaceRead: version?.workspace_policy?.read !== false,
     workspaceWrite: version?.workspace_policy?.write === true,
+    workspaceReadGlobs: (version?.workspace_policy?.read_globs || (version?.workspace_policy?.read !== false ? ["**/*"] : [])).join(", "),
+    workspaceWriteGlobs: (version?.workspace_policy?.write_globs || (version?.workspace_policy?.write === true ? ["**/*"] : [])).join(", "),
+    workspaceDenyGlobs: (version?.workspace_policy?.deny_globs || []).join(", "),
   };
 }
 
@@ -866,6 +872,9 @@ let authoringGraphMarquee = null;
 let restoreWorkspaceFocusFromLocation = false;
 let workspaceLoadSeq = 0;
 let templateLoadSeq = 0;
+let templateListLoadSeq = 0;
+let unsavedBlankWorkflowActive = false;
+let templateLoadController = null;
 let workspaceLoadController = null;
 let missionSearchTimer = null;
 let sessionSearchTimer = null;
@@ -7566,11 +7575,13 @@ function validateGraph() {
 }
 
 async function loadTemplates(nextSelectedId = state.selectedId) {
+  const listLoadSeq = ++templateListLoadSeq;
   state.loading = true;
   state.error = null;
   render();
   try {
     const response = await request("/api/templates");
+    if (listLoadSeq !== templateListLoadSeq) return;
     state.templates = response.items || [];
     const visibleTemplates = visibleWorkflowTemplates(state.templates);
     const requestedFamily = workflowFamilyForTemplate(state.templates, nextSelectedId);
@@ -7579,17 +7590,20 @@ async function loadTemplates(nextSelectedId = state.selectedId) {
       visibleTemplates.find((item) => item.status === "draft")?.template_id ||
       visibleTemplates[0]?.template_id ||
       null;
-    if (nextSelected) {
+    if (nextSelected && !unsavedBlankWorkflowActive) {
       await selectTemplate(nextSelected, false);
-    } else {
+    } else if (!unsavedBlankWorkflowActive) {
       state.selectedId = null;
       state.editor = emptyEditor();
     }
   } catch (error) {
+    if (listLoadSeq !== templateListLoadSeq) return;
     state.error = error.message || "Failed to load templates.";
   } finally {
-    state.loading = false;
-    render();
+    if (listLoadSeq === templateListLoadSeq) {
+      state.loading = false;
+      render();
+    }
   }
 }
 
@@ -7926,7 +7940,7 @@ async function createAgentFromEditor() {
           memory_policy: { enabled: draft.memoryEnabled, automatic_recall: draft.automaticRecall, write_mode: draft.memoryWriteMode },
           context_policy: { compression_enabled: draft.compressionEnabled, compression_threshold_percent: Number(draft.compressionThreshold), max_continuation_rounds: Number(draft.continuationRounds) },
           runtime_policy: { runtime: "native", sandbox: draft.sandbox, timeout_seconds: Number(draft.timeoutSeconds) },
-          workspace_policy: { read: draft.workspaceRead, write: draft.workspaceWrite, allowed_project_ids: [] },
+          workspace_policy: { read: draft.workspaceRead, write: draft.workspaceWrite, allowed_project_ids: [], read_globs: parseCsv(draft.workspaceReadGlobs), write_globs: parseCsv(draft.workspaceWriteGlobs), deny_globs: parseCsv(draft.workspaceDenyGlobs) },
           autonomy_ceiling: draft.autonomyMode,
         },
       },
@@ -7953,7 +7967,7 @@ async function createAgentFromEditor() {
         memory_policy: { enabled: draft.memoryEnabled, automatic_recall: draft.automaticRecall, write_mode: draft.memoryWriteMode },
         context_policy: { compression_enabled: draft.compressionEnabled, compression_threshold_percent: Number(draft.compressionThreshold), max_continuation_rounds: Number(draft.continuationRounds) },
         runtime_policy: { runtime: "native", sandbox: draft.sandbox, timeout_seconds: Number(draft.timeoutSeconds) },
-        workspace_policy: { read: draft.workspaceRead, write: draft.workspaceWrite, allowed_project_ids: [] },
+        workspace_policy: { read: draft.workspaceRead, write: draft.workspaceWrite, allowed_project_ids: [], read_globs: parseCsv(draft.workspaceReadGlobs), write_globs: parseCsv(draft.workspaceWriteGlobs), deny_globs: parseCsv(draft.workspaceDenyGlobs) },
         autonomy_ceiling: draft.autonomyMode,
       },
     }) });
@@ -8175,6 +8189,39 @@ async function applyAgentDagAction(dagId, action) {
     state.agentOrchestration.error = error.message || `Agent DAG ${action} failed.`;
   } finally {
     state.agentOrchestration.saving = false;
+    render();
+  }
+}
+
+async function retryTaskAgentDag() {
+  const detail = state.workspaceDetail || null;
+  const dagId = detail?.agent_dag?.dag_id || "";
+  const sessionId = detail?.session?.session_id || state.selectedSessionId || "";
+  if (!dagId || !sessionId) return;
+  setActionLoading("task-agent-dag-retry", dagId, true);
+  state.error = null;
+  state.notice = null;
+  render();
+  try {
+    await request(`/api/agent-dags/${encodeURIComponent(dagId)}/retry`, {
+      method: "POST",
+      body: JSON.stringify({ reason: "Reviewer revisions accepted from the Task workspace." }),
+    });
+    await request(`/api/agent-dags/${encodeURIComponent(dagId)}/run`, {
+      method: "POST",
+      body: "{}",
+    });
+    await Promise.all([
+      loadSessionWorkspace(sessionId, false),
+      loadMissions(false),
+      loadSessions(false),
+      loadWorkspaceTaskInventory(false),
+    ]);
+    state.notice = "Reviewer feedback was passed to the affected Agents. Revision is running.";
+  } catch (error) {
+    state.error = error.message || "The rejected Agent work could not be retried.";
+  } finally {
+    setActionLoading("task-agent-dag-retry", dagId, false);
     render();
   }
 }
@@ -9825,6 +9872,9 @@ async function loadLineage(templateId) {
 }
 
 async function selectTemplate(templateId, shouldRender = true) {
+  templateLoadController?.abort();
+  const controller = new AbortController();
+  templateLoadController = controller;
   const loadSeq = ++templateLoadSeq;
   if (shouldRender) {
     state.loading = true;
@@ -9832,18 +9882,23 @@ async function selectTemplate(templateId, shouldRender = true) {
   }
   try {
     state.error = null;
-    const template = await request(`/api/templates/${encodeURIComponent(templateId)}`);
+    const template = await request(`/api/templates/${encodeURIComponent(templateId)}`, { signal: controller.signal });
+    if (loadSeq !== templateLoadSeq || unsavedBlankWorkflowActive) {
+      return;
+    }
     const lineage = await loadLineage(templateId);
-    if (loadSeq !== templateLoadSeq) return;
+    if (loadSeq !== templateLoadSeq || unsavedBlankWorkflowActive) return;
     state.selectedId = templateId;
     resetAuthoringGraphSelection();
     state.editor = editorFromTemplate(template);
     resetAuthoringEditorState();
     state.lineage = lineage;
   } catch (error) {
+    if (controller.signal.aborted) return;
     if (loadSeq !== templateLoadSeq) return;
     state.error = error.message || "Failed to load template.";
   } finally {
+    if (templateLoadController === controller) templateLoadController = null;
     if (loadSeq === templateLoadSeq) {
       state.loading = false;
       if (shouldRender) render();
@@ -9901,6 +9956,7 @@ async function saveDraft() {
       : await createDraftTemplate(state.editor, slugify(state.editor.name));
     state.notice = `Saved ${saved.template_id}`;
     pushStudioFeedback("success", `${saved.name || saved.template_id} is saved as a draft.`, { title: "Workflow saved", scope: "workflow" });
+    unsavedBlankWorkflowActive = false;
     await loadTemplates(saved.template_id);
   } catch (error) {
     state.error = error.message || "Failed to save template.";
@@ -17063,7 +17119,7 @@ function renderAgentDefinitionEditor() {
         </div>
         <details class="agent-model-routing-advanced"><summary><span><strong>Advanced routing</strong><small>Cost, quality, fallback, and escalation policy.</small></span></summary><div class="form-grid compact"><label>Preference<select data-field="agentDefinition.routingPreference">${["quality", "balanced", "cost", "latency"].map((preference) => `<option value="${preference}" ${draft.routingPreference === preference ? "selected" : ""}>${preference}</option>`).join("")}</select></label><label>Fallback models<input data-field="agentDefinition.fallbackModels" value="${escapeHtml(draft.fallbackModels)}" placeholder="model-b, model-c" /></label></div><label class="agent-toggle-row"><input type="checkbox" data-field="agentDefinition.allowModelEscalation" ${draft.allowModelEscalation ? "checked" : ""} /><span><strong>Model escalation</strong><small>Reviewer failure may promote a later attempt.</small></span></label></details>
       </section>
-      <details class="agent-advanced-orchestration"><summary><span><strong>Advanced policy overrides</strong><small>Memory, continuation, sandbox, budget, and permission ceilings.</small></span></summary><div class="agent-editor-section"><div class="form-grid compact"><label>Autonomy ceiling<select data-field="agentDefinition.autonomyMode">${["review_first", "assisted", "autopilot"].map((mode) => `<option value="${mode}" ${draft.autonomyMode === mode ? "selected" : ""}>${mode.replace("_", " ")}</option>`).join("")}</select></label><label>Memory writes<select data-field="agentDefinition.memoryWriteMode">${["disabled", "review", "automatic"].map((mode) => `<option value="${mode}" ${draft.memoryWriteMode === mode ? "selected" : ""}>${mode}</option>`).join("")}</select></label><label>Compress at %<input type="number" min="50" max="95" data-field="agentDefinition.compressionThreshold" value="${escapeHtml(String(draft.compressionThreshold))}" /></label><label>Continuation rounds<input type="number" min="0" max="32" data-field="agentDefinition.continuationRounds" value="${escapeHtml(String(draft.continuationRounds))}" /></label><label>Sandbox<select data-field="agentDefinition.sandbox">${["auto", "docker", "isolated", "local"].map((mode) => `<option value="${mode}" ${draft.sandbox === mode ? "selected" : ""}>${mode}</option>`).join("")}</select></label><label>Timeout seconds<input type="number" min="30" max="86400" data-field="agentDefinition.timeoutSeconds" value="${escapeHtml(String(draft.timeoutSeconds))}" /></label><label>Maximum tool rounds<input type="number" min="1" max="128" data-field="agentDefinition.maxToolRounds" value="${escapeHtml(String(draft.maxToolRounds))}" /></label><label>Denied capabilities<input data-field="agentDefinition.deniedTools" value="${escapeHtml(draft.deniedTools)}" /></label></div><div class="agent-toggle-grid"><label class="agent-toggle-row"><input type="checkbox" data-field="agentDefinition.memoryEnabled" ${draft.memoryEnabled ? "checked" : ""} /><span><strong>Memory</strong><small>Durable task memory.</small></span></label><label class="agent-toggle-row"><input type="checkbox" data-field="agentDefinition.automaticRecall" ${draft.automaticRecall ? "checked" : ""} /><span><strong>Automatic recall</strong><small>Retrieve before turns.</small></span></label><label class="agent-toggle-row"><input type="checkbox" data-field="agentDefinition.compressionEnabled" ${draft.compressionEnabled ? "checked" : ""} /><span><strong>Context compression</strong><small>Compact before limits.</small></span></label><label class="agent-toggle-row"><input type="checkbox" data-field="agentDefinition.workspaceRead" ${draft.workspaceRead ? "checked" : ""} /><span><strong>Workspace read</strong><small>Capability ceiling.</small></span></label><label class="agent-toggle-row"><input type="checkbox" data-field="agentDefinition.workspaceWrite" ${draft.workspaceWrite ? "checked" : ""} /><span><strong>Workspace write</strong><small>Still subject to user authorization.</small></span></label></div></div></details>
+      <details class="agent-advanced-orchestration"><summary><span><strong>Advanced policy overrides</strong><small>Memory, continuation, sandbox, budget, and permission ceilings.</small></span></summary><div class="agent-editor-section"><div class="form-grid compact"><label>Autonomy ceiling<select data-field="agentDefinition.autonomyMode">${["review_first", "assisted", "autopilot"].map((mode) => `<option value="${mode}" ${draft.autonomyMode === mode ? "selected" : ""}>${mode.replace("_", " ")}</option>`).join("")}</select></label><label>Memory writes<select data-field="agentDefinition.memoryWriteMode">${["disabled", "review", "automatic"].map((mode) => `<option value="${mode}" ${draft.memoryWriteMode === mode ? "selected" : ""}>${mode}</option>`).join("")}</select></label><label>Compress at %<input type="number" min="50" max="95" data-field="agentDefinition.compressionThreshold" value="${escapeHtml(String(draft.compressionThreshold))}" /></label><label>Continuation rounds<input type="number" min="0" max="32" data-field="agentDefinition.continuationRounds" value="${escapeHtml(String(draft.continuationRounds))}" /></label><label>Sandbox<select data-field="agentDefinition.sandbox">${["auto", "docker", "isolated", "local"].map((mode) => `<option value="${mode}" ${draft.sandbox === mode ? "selected" : ""}>${mode}</option>`).join("")}</select></label><label>Timeout seconds<input type="number" min="30" max="86400" data-field="agentDefinition.timeoutSeconds" value="${escapeHtml(String(draft.timeoutSeconds))}" /></label><label>Maximum tool rounds<input type="number" min="1" max="128" data-field="agentDefinition.maxToolRounds" value="${escapeHtml(String(draft.maxToolRounds))}" /></label><label>Denied capabilities<input data-field="agentDefinition.deniedTools" value="${escapeHtml(draft.deniedTools)}" /></label><label>Readable paths<input data-field="agentDefinition.workspaceReadGlobs" value="${escapeHtml(draft.workspaceReadGlobs)}" placeholder="src/**, docs/**" /></label><label>Writable paths<input data-field="agentDefinition.workspaceWriteGlobs" value="${escapeHtml(draft.workspaceWriteGlobs)}" placeholder="test/**" /></label><label class="wide">Always denied paths<input data-field="agentDefinition.workspaceDenyGlobs" value="${escapeHtml(draft.workspaceDenyGlobs)}" placeholder=".git/**, **/.env" /></label></div><div class="agent-toggle-grid"><label class="agent-toggle-row"><input type="checkbox" data-field="agentDefinition.memoryEnabled" ${draft.memoryEnabled ? "checked" : ""} /><span><strong>Memory</strong><small>Durable task memory.</small></span></label><label class="agent-toggle-row"><input type="checkbox" data-field="agentDefinition.automaticRecall" ${draft.automaticRecall ? "checked" : ""} /><span><strong>Automatic recall</strong><small>Retrieve before turns.</small></span></label><label class="agent-toggle-row"><input type="checkbox" data-field="agentDefinition.compressionEnabled" ${draft.compressionEnabled ? "checked" : ""} /><span><strong>Context compression</strong><small>Compact before limits.</small></span></label><label class="agent-toggle-row"><input type="checkbox" data-field="agentDefinition.workspaceRead" ${draft.workspaceRead ? "checked" : ""} /><span><strong>Workspace read</strong><small>Capability ceiling.</small></span></label><label class="agent-toggle-row"><input type="checkbox" data-field="agentDefinition.workspaceWrite" ${draft.workspaceWrite ? "checked" : ""} /><span><strong>Workspace write</strong><small>Still subject to user authorization.</small></span></label></div></div></details>
     </div>
     <footer class="agent-editor-actions"><span>${editing ? `Next version: v${escapeHtml(String((state.agentDefinitions.find((item) => item.agent_id === orchestration.editingAgentId)?.latest_version || 0) + 1))}` : "New draft"}${orchestration.agentDraftSavedAt ? ` / saved ${escapeHtml(formatWorkspaceTimestamp(orchestration.agentDraftSavedAt))}` : ""}</span><div class="agent-editor-action-group">${editing ? `<button class="secondary danger-action" data-action="disable-agent-definition" ${orchestration.saving ? "disabled" : ""}>Disable</button>` : ""}<button class="secondary" data-action="close-agent-creator" type="button">Cancel</button><button class="secondary" data-action="save-agent-draft" type="button" ${orchestration.saving ? "disabled" : ""}>Save draft</button><button class="primary" data-action="create-agent-definition" type="button" ${orchestration.saving ? "disabled" : ""}>${orchestration.saving ? "Publishing..." : editing ? "Review and publish" : "Publish Agent"}</button></div></footer>
   </section>`;
@@ -17240,6 +17296,7 @@ function renderAgentRuns() {
   const selectedDag = selected?.dag || null;
   const aggregation = selected?.aggregation || null;
   const selectedTasks = selected?.tasks || [];
+  const selectedAgentRuns = selected?.agent_runs || [];
   const selectedMessages = selected?.messages || [];
   const selectedGates = selected?.gates || [];
   const stateEdits = orchestration.stateEdits || [];
@@ -17251,7 +17308,7 @@ function renderAgentRuns() {
   const aggregationNeedsRecovery = !!selectedDag
     && ["completed", "failed", "cancelled"].includes(selectedDag.status)
     && aggregation?.status !== "completed";
-  const nodes = `<div class="agent-dag-node-grid">${selectedDag?.nodes?.map((node) => { const task = selectedTasks.find((item) => item.task_id === node.task_id); const condition = node.condition ? `${node.condition.path} ${node.condition.operator}` : "Always"; return `<article class="agent-dag-node ${escapeHtml(node.status)}"><div><span class="status-dot ${node.status === "completed" ? "success" : node.status === "failed" ? "danger" : node.status === "blocked" ? "warn" : "neutral"}"></span><strong>${escapeHtml(node.name)}</strong><span class="badge neutral">${escapeHtml(node.kind || node.role)}</span></div><small>${escapeHtml(`${node.binding_snapshot.agent_name}@${node.binding_snapshot.agent_version}`)}</small><p>${escapeHtml(task?.objective || "")}</p><small>${escapeHtml(node.depends_on.length ? `${node.join_policy || "all"}: ${node.depends_on.join(", ")}` : "Root node")}</small><small>${escapeHtml(`Condition: ${condition}`)}</small><button class="secondary compact-button" type="button" data-action="open-agent-dag-node-evidence" data-dag-id="${escapeHtml(selectedDag.dag_id)}" data-node-id="${escapeHtml(node.node_id)}">Inspect evidence</button></article>`; }).join("") || '<p class="muted">No nodes have been added.</p>'}</div>`;
+  const nodes = `<div class="agent-dag-node-grid">${selectedDag?.nodes?.map((node) => { const task = selectedTasks.find((item) => item.task_id === node.task_id); const condition = node.condition ? `${node.condition.path} ${node.condition.operator}` : "Always"; const runs = selectedAgentRuns.filter((run) => run.node_run_id === node.node_id).sort((left, right) => Number(right.attempt || 0) - Number(left.attempt || 0)); const run = runs[0] || null; const usage = run?.metadata?.usage_summary || null; const usedToolRounds = Number(usage?.tool_rounds || 0); const maxToolRounds = Number(task?.budget?.max_tool_rounds || 0); const remainingToolRounds = Math.max(0, maxToolRounds - usedToolRounds); const cost = usage?.estimated_cost_usd; const costKnown = usage?.cost_status === "complete" && typeof cost === "number"; const costLabel = costKnown ? `$${cost.toFixed(4)}` : "Cost unknown"; const costStatusLabel = usage?.cost_status === "partial" ? "partial" : costKnown ? "priced" : "unknown"; return `<article class="agent-dag-node ${escapeHtml(node.status)}"><div><span class="status-dot ${node.status === "completed" ? "success" : node.status === "failed" ? "danger" : node.status === "blocked" ? "warn" : "neutral"}"></span><strong>${escapeHtml(node.name)}</strong><span class="badge neutral">${escapeHtml(node.kind || node.role)}</span></div><small>${escapeHtml(`${node.binding_snapshot.agent_name}@${node.binding_snapshot.agent_version}`)}</small><p>${escapeHtml(task?.objective || "")}</p>${run ? `<div class="agent-node-usage"><span><strong>${escapeHtml(formatTokenCount(usage?.total_tokens ?? null))}</strong><small>tokens</small></span><span><strong>${escapeHtml(`${usedToolRounds}/${maxToolRounds || "-"}`)}</strong><small>${escapeHtml(`${remainingToolRounds} tools left`)}</small></span><span><strong>${escapeHtml(costLabel)}</strong><small>${escapeHtml(costStatusLabel)}</small></span></div>` : ""}${run?.error_code ? `<small class="danger-text">${escapeHtml(`${run.error_code}: ${run.error_message || "Agent run failed"}`)}</small>` : ""}<small>${escapeHtml(node.depends_on.length ? `${node.join_policy || "all"}: ${node.depends_on.join(", ")}` : "Root node")}</small><small>${escapeHtml(`Condition: ${condition}`)}</small><button class="secondary compact-button" type="button" data-action="open-agent-dag-node-evidence" data-dag-id="${escapeHtml(selectedDag.dag_id)}" data-node-id="${escapeHtml(node.node_id)}">Inspect evidence</button></article>`; }).join("") || '<p class="muted">No nodes have been added.</p>'}</div>`;
   const gates = pendingGates.length ? `<section class="agent-gate-list"><div class="section-heading"><strong>Human gates</strong><small>${pendingGates.length} pending</small></div>${pendingGates.map((gate) => `<article class="agent-gate-row"><div><strong>${escapeHtml(gate.prompt)}</strong><small>${escapeHtml(`${gate.gate_type} / ${gate.node_id}`)}</small></div>${gate.gate_type === "input" ? `<label class="sr-only" for="agent-gate-${escapeHtml(gate.gate_id)}">Response for ${escapeHtml(gate.prompt)}</label><textarea id="agent-gate-${escapeHtml(gate.gate_id)}" rows="2" aria-label="Response for ${escapeHtml(gate.prompt)}" data-agent-gate-response="${escapeHtml(gate.gate_id)}" placeholder='Structured JSON or plain text'></textarea>` : ""}<div class="agent-gate-actions"><button class="secondary danger-action" data-action="resolve-agent-dag-gate" data-dag-id="${escapeHtml(selectedDag.dag_id)}" data-gate-id="${escapeHtml(gate.gate_id)}" data-approved="false">Reject</button><button class="primary" data-action="resolve-agent-dag-gate" data-dag-id="${escapeHtml(selectedDag.dag_id)}" data-gate-id="${escapeHtml(gate.gate_id)}" data-approved="true">${gate.gate_type === "input" ? "Submit" : "Approve"}</button></div></article>`).join("")}</section>` : "";
   const stateView = `<details class="agent-dag-state"><summary>DAG state <span>revision ${selectedDag?.state_revision || 0}</span></summary><pre>${escapeHtml(JSON.stringify(selectedDag?.state || {}, null, 2).slice(0, 12000))}</pre></details>`;
   const messages = `<details class="agent-protocol-log"><summary>Agent communication <span>${selectedMessages.length}</span></summary>${selectedMessages.map((message) => `<div class="agent-message-row"><span class="badge neutral">${escapeHtml(message.message_type)}</span><span><strong>${escapeHtml(message.task_id)}</strong><small>${escapeHtml(message.created_at)}</small></span><p>${escapeHtml(String(message.payload?.summary || message.payload?.message || message.payload?.objective || message.payload?.prompt || ""))}</p></div>`).join("") || '<p class="muted">No Agent messages yet.</p>'}</details>`;
@@ -18119,7 +18176,9 @@ function buildTaskExperience(detail = state.workspaceDetail) {
 function renderTaskGuidance(detail, experience = buildTaskExperience(detail)) {
   const guidance = experience.guidance;
   const signals = guidance.signals || [];
-  const guidanceBusy = state.planning || isActionLoading("task-quality", getWorkspaceSelectedRunId(detail) || "");
+  const guidanceBusy = state.planning ||
+    isActionLoading("task-quality", getWorkspaceSelectedRunId(detail) || "") ||
+    isActionLoading("task-agent-dag-retry", detail?.agent_dag?.dag_id || "");
   const workspaceAuthorizationFailure = [...(detail?.messages || [])]
     .reverse()
     .find((message) => message?.content?.error_code === "workspace_authorization_required");
@@ -21968,6 +22027,9 @@ document.addEventListener("click", (event) => {
   if (action === "review-task-generated-files") {
     openTaskWorkspaceChangeReview();
   }
+  if (action === "retry-task-agent-dag") {
+    void retryTaskAgentDag();
+  }
   if (action === "set-task-timeline-filter") {
     state.ui.taskTimelineFilter = button.dataset.filter || "all";
     state.ui.taskTimelineExpanded = false;
@@ -22428,6 +22490,10 @@ document.addEventListener("click", (event) => {
   if (action === "select-skill-package") void selectSkillPackage(button.dataset.id || "");
   if (action === "toggle-skill-package") void toggleSkillPackage(button.dataset.id || "", button.dataset.enabled === "true");
   if (action === "new-template") {
+    templateLoadController?.abort();
+    templateLoadController = null;
+    unsavedBlankWorkflowActive = true;
+    templateListLoadSeq += 1;
     templateLoadSeq += 1;
     state.loading = false;
     state.activeNav = "templates";
@@ -22444,6 +22510,7 @@ document.addEventListener("click", (event) => {
     render();
   }
   if (action === "open-workflow-generator") {
+    templateListLoadSeq += 1;
     templateLoadSeq += 1;
     state.loading = false;
     state.activeNav = "templates";
@@ -22460,6 +22527,8 @@ document.addEventListener("click", (event) => {
     render();
   }
   if (action === "select-template") {
+    unsavedBlankWorkflowActive = false;
+    templateListLoadSeq += 1;
     state.ui.workflowHistoryOpen = false;
     void selectTemplate(button.dataset.id);
   }

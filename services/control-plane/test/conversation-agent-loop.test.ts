@@ -12,9 +12,11 @@ import {
 import {
   executeConversationTool,
   type ConversationToolCall,
+  type ConversationToolResult,
 } from "../src/conversation-tools.js";
 import {
   generateProviderConversationReply,
+  recordInvalidToolArgumentFailures,
   streamProviderConversationReply,
 } from "../src/conversation-provider.js";
 import { listSessionMessages } from "../src/session-message-store.js";
@@ -25,6 +27,21 @@ import { getSkillHost } from "../src/skill-host.js";
 import { listSkillEvaluations, updateSkillWorkspaceProfile } from "../src/skill-platform-store.js";
 import { listUserSchedules } from "../src/user-schedule-store.js";
 import { postJson, resetTestRoot, startTestServer } from "./helpers.js";
+
+test("repeated invalid tool arguments trip the fast fuse on the second identical failure", () => {
+  const call: ConversationToolCall = { id: "call-1", name: "workspace_read_text", arguments: { path: "" } };
+  const failure = (id: string): ConversationToolResult => ({
+    tool_call_id: id,
+    tool_name: call.name,
+    action_id: "",
+    is_error: true,
+    content: { ok: false, code: "invalid_arguments", message: "path is required" },
+  });
+  const counts = new Map<string, number>();
+  assert.equal(recordInvalidToolArgumentFailures([call], [failure(call.id)], counts), false);
+  assert.equal(recordInvalidToolArgumentFailures([{ ...call, id: "call-2" }], [failure("call-2")], counts), true);
+  assert.equal(recordInvalidToolArgumentFailures([{ ...call, id: "call-3", arguments: { path: "src/index.ts" } }], [failure("call-3")], counts), false);
+});
 
 async function registerVerifiedConnection(input: {
   baseUrl: string;
