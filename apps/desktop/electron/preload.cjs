@@ -5,6 +5,11 @@ const desktopApi = Object.freeze({
   getServiceStatus: () => ipcRenderer.invoke("my-mate:services:status"),
   restartServices: () => ipcRenderer.invoke("my-mate:services:restart"),
   getServiceLogs: (request) => ipcRenderer.invoke("my-mate:services:logs", request),
+  credentials: Object.freeze({
+    getStudioBearerStatus: () => ipcRenderer.invoke("my-mate:credentials:get-studio-bearer-status"),
+    setStudioBearer: (token) => ipcRenderer.invoke("my-mate:credentials:set-studio-bearer", token),
+    clearStudioBearer: () => ipcRenderer.invoke("my-mate:credentials:clear-studio-bearer"),
+  }),
   onServiceStatus: (callback) => {
     if (typeof callback !== "function") return () => {};
     const listener = (_event, status) => callback(status);

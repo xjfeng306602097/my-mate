@@ -3,6 +3,7 @@ import http from "node:http";
 import test from "node:test";
 import WebSocket from "ws";
 import { createApp } from "../src/app.js";
+import { appendConversationEvent } from "../src/conversation-event-store.js";
 import { ConversationWebSocketHub } from "../src/conversation-websocket.js";
 import { getJson, postJson, resetTestRoot } from "./helpers.js";
 
@@ -378,6 +379,7 @@ test("conversation WebSocket keeps a turn running across disconnect and reattach
       await completed;
       assert.equal(streamStarted, true);
       assert.equal(events.some((event) => event.type === "conversation.active"), true);
+      assert.equal(events.some((event) => event.type === "conversation.replay"), true);
       assert.equal(events.filter((event) => typeof event.sequence === "number").every((event) => Number(event.sequence) > firstCursor), true);
       const completedEvent = events.find((event) => event.type === "conversation.completed");
       assert.equal(completedEvent?.assistant_message?.content?.text, "Still running");
@@ -388,6 +390,78 @@ test("conversation WebSocket keeps a turn running across disconnect and reattach
       second.close();
     }
   } finally {
+    hub.close();
+    await close(server);
+  }
+});
+
+test("conversation WebSocket replay exposes pagination until more than 1000 events are caught up", async () => {
+  resetTestRoot();
+  const app = createApp();
+  const server = http.createServer(app);
+  const hub = new ConversationWebSocketHub({
+    security: app.locals.conversationSecurity,
+    turnHandler: app.locals.streamConversationTurn,
+  });
+  hub.attach(server);
+  const port = await listen(server);
+  const sessionId = "ws-replay-pagination";
+  for (let index = 1; index <= 1_005; index += 1) {
+    appendConversationEvent({
+      workspaceId: "default",
+      sessionId,
+      type: "conversation.delta",
+      payload: { type: "conversation.delta", session_id: sessionId, request_id: "history", delta: String(index) },
+    });
+  }
+  const socket = new WebSocket(`ws://127.0.0.1:${port}/api/sessions/${sessionId}/conversation`);
+  const events: Array<Record<string, any>> = [];
+  try {
+    await new Promise<void>((resolve, reject) => {
+      socket.once("open", resolve);
+      socket.once("error", reject);
+    });
+    const firstPage = new Promise<Record<string, any>>((resolve) => {
+      const listener = (data: WebSocket.RawData) => {
+        const event = JSON.parse(data.toString()) as Record<string, any>;
+        events.push(event);
+        if (event.type === "conversation.replay") {
+          socket.off("message", listener);
+          resolve(event);
+        }
+      };
+      socket.on("message", listener);
+    });
+    socket.send(JSON.stringify({ type: "conversation.attach", after_sequence: 0 }));
+    const first = await firstPage;
+    assert.equal(first.has_more, true);
+    assert.equal(first.next_after_sequence, 1_000);
+    assert.equal(first.latest_sequence, 1_005);
+    assert.equal(first.sequence_gap, null);
+    assert.equal(events.filter((event) => typeof event.sequence === "number").length, 1_000);
+
+    const secondPage = new Promise<Record<string, any>>((resolve) => {
+      const listener = (data: WebSocket.RawData) => {
+        const event = JSON.parse(data.toString()) as Record<string, any>;
+        events.push(event);
+        if (event.type === "conversation.replay") {
+          socket.off("message", listener);
+          resolve(event);
+        }
+      };
+      socket.on("message", listener);
+    });
+    socket.send(JSON.stringify({ type: "conversation.attach", after_sequence: first.next_after_sequence }));
+    const second = await secondPage;
+    assert.equal(second.has_more, false);
+    assert.equal(second.next_after_sequence, 1_005);
+    assert.equal(second.sequence_gap, null);
+    assert.deepEqual(
+      events.filter((event) => typeof event.sequence === "number").slice(-5).map((event) => event.sequence),
+      [1_001, 1_002, 1_003, 1_004, 1_005],
+    );
+  } finally {
+    socket.close();
     hub.close();
     await close(server);
   }

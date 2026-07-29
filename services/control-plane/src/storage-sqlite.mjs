@@ -38,6 +38,7 @@ function ensureSchema(database) {
       parent_path TEXT NOT NULL,
       name TEXT NOT NULL
     );
+    CREATE INDEX IF NOT EXISTS json_records_parent_name_idx ON json_records(parent_path, name);
     INSERT OR IGNORE INTO logical_dirs(path, parent_path, name) VALUES('', '', '');
   `);
 }
@@ -108,6 +109,15 @@ function execute(database, request) {
           database.prepare("SELECT path FROM json_records WHERE parent_path = ? ORDER BY path").all(target),
         ),
       };
+    case "list_json_files_page": {
+      ensureDir(database, target);
+      const limit = Math.max(1, Math.min(10_000, Number(request.limit) || 250));
+      const descending = request.descending === true;
+      const rows = descending
+        ? database.prepare("SELECT path FROM json_records WHERE parent_path = ? ORDER BY name DESC LIMIT ?").all(target, limit)
+        : database.prepare("SELECT path FROM json_records WHERE parent_path = ? AND name > ? ORDER BY name ASC LIMIT ?").all(target, String(request.after_name || ""), limit);
+      return { ok: true, paths: absolutePaths(request.data_dir, rows) };
+    }
     case "read_json": {
       const row = database.prepare("SELECT json_text FROM json_records WHERE path = ?").get(target);
       if (!row) throw new Error(`Storage record not found: ${target}`);

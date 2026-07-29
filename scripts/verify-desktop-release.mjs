@@ -3,6 +3,9 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+if (String(process.env.MY_MATE_ENABLE_LEGACY_RUN_CREATION || "").trim() === "1") {
+  throw new Error("MY_MATE_ENABLE_LEGACY_RUN_CREATION=1 is test-only and cannot be used for a Desktop release.");
+}
 const desktopPackage = JSON.parse(fs.readFileSync(path.join(repoRoot, "apps", "desktop", "package.json"), "utf8"));
 const rootPackage = JSON.parse(fs.readFileSync(path.join(repoRoot, "package.json"), "utf8"));
 if (desktopPackage.version !== rootPackage.version) {

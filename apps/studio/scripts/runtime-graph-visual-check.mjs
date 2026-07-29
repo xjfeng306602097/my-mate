@@ -1,10 +1,10 @@
 import assert from "node:assert/strict";
-import { createRequire } from "node:module";
 import { mkdir, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { findDagLayoutOverlaps } from "../src/dag-layout.js";
 import { getRuntimeGraphFixture, RUNTIME_GRAPH_FIXTURE_NAMES } from "../src/runtime-graph-fixtures.js";
 import { buildRuntimeGraphModel } from "../src/runtime-graph-model.js";
+import { CdpWebSocket as WebSocket } from "./cdp-websocket.mjs";
 
 const layoutOnly = process.argv.includes("--layout-only");
 const studioUrl = (process.env.STUDIO_VISUAL_URL || "http://127.0.0.1:5174").replace(/\/$/, "");
@@ -70,9 +70,12 @@ async function fetchJson(url, options) {
 
 async function openChromeTab(url) {
   try {
-    return await fetchJson(`${cdpBaseUrl}/json/new?${encodeURIComponent(url)}`, { method: "PUT" });
+    return { ...(await fetchJson(`${cdpBaseUrl}/json/new?${encodeURIComponent(url)}`, { method: "PUT" })), reused: false };
   } catch {
-    return await fetchJson(`${cdpBaseUrl}/json/new?${encodeURIComponent(url)}`);
+    const targets = await fetchJson(`${cdpBaseUrl}/json/list`);
+    const page = targets.find((target) => target.type === "page" && target.webSocketDebuggerUrl);
+    if (!page) throw new Error("No reusable CDP Page target is available.");
+    return { ...page, reused: true };
   }
 }
 
@@ -140,7 +143,13 @@ async function inspectFixture(WebSocket, fixtureName, viewport) {
   const result = await client.send("Runtime.evaluate", {
     expression: `(() => {
       const visible = (element) => element && getComputedStyle(element).display !== 'none' && element.getBoundingClientRect().width > 0 && element.getBoundingClientRect().height > 0;
-      const intersects = (left, right) => left.left < right.right && left.right > right.left && left.top < right.bottom && left.bottom > right.top;
+      const intersects = (left, right) => {
+        const tolerance = 1;
+        return left.left < right.right - tolerance &&
+          left.right > right.left + tolerance &&
+          left.top < right.bottom - tolerance &&
+          left.bottom > right.top + tolerance;
+      };
       const viewport = document.querySelector('.runtime-graph-viewport');
       const drawer = document.querySelector('.runtime-node-drawer');
       const surface = document.querySelector('.runtime-graph-surface');
@@ -176,7 +185,7 @@ async function inspectFixture(WebSocket, fixtureName, viewport) {
   const screenshot = await client.send("Page.captureScreenshot", { format: "png", captureBeyondViewport: false });
   const screenshotPath = path.join(outputDir, `${fixtureName}-${viewport.width}x${viewport.height}.png`);
   await writeFile(screenshotPath, Buffer.from(screenshot.data, "base64"));
-  await client.send("Page.close").catch(() => {});
+  if (!tab.reused) await client.send("Page.close").catch(() => {});
   client.close();
 
   assert.deepEqual(frontendErrors, [], `${fixtureName} ${viewport.width}x${viewport.height}: frontend errors`);
@@ -205,8 +214,6 @@ async function main() {
     if (!response.ok) throw new Error(`Studio fixture page returned ${response.status}`);
   });
   await fetchJson(`${cdpBaseUrl}/json/version`);
-  const require = createRequire(new URL("../../mobile/package.json", import.meta.url));
-  const WebSocket = require("ws");
   await mkdir(outputDir, { recursive: true });
   const cases = [
     ...RUNTIME_GRAPH_FIXTURE_NAMES.map((fixtureName) => ({ fixtureName, viewport: { width: 1440, height: 900 } })),

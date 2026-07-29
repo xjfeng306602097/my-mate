@@ -3,6 +3,7 @@ import test from "node:test";
 
 import {
   agentConnectionOptions,
+  agentRoutingMode,
   modelOptionsForConnection,
   preferredAgentBinding,
   validateAgentModelBinding,
@@ -14,8 +15,8 @@ const connections = [
   { connection_id: "pending", name: "Pending", status: "active", verification: null, models: ["pending-model"], default_model: "pending-model" },
 ];
 
-test("Agent model options are scoped to the selected verified Connection", () => {
-  assert.deepEqual(agentConnectionOptions(connections).map((item) => item.connection_id), ["alpha", "beta"]);
+test("Agent model options expose active Connections and preserve verification state", () => {
+  assert.deepEqual(agentConnectionOptions(connections).map((item) => item.connection_id), ["alpha", "beta", "pending"]);
   assert.deepEqual(modelOptionsForConnection(connections, "alpha").models, ["alpha-pro", "alpha-fast"]);
   assert.deepEqual(modelOptionsForConnection(connections, "beta").models, ["beta-one"]);
 });
@@ -33,7 +34,13 @@ test("legacy unavailable values remain visible for repair but cannot publish", (
 });
 
 test("an Agent may be published unbound for workflow design but partial bindings remain invalid", () => {
-  assert.deepEqual(validateAgentModelBinding({ connectionId: "", model: "" }, connections), []);
-  assert.match(validateAgentModelBinding({ connectionId: "", model: "alpha-pro" }, connections)[0], /verified Provider Connection/);
-  assert.match(validateAgentModelBinding({ connectionId: "alpha", model: "" }, connections)[0], /Select a model/);
+  assert.deepEqual(validateAgentModelBinding({ routingMode: "inherit", connectionId: "", model: "" }, connections), []);
+  assert.match(validateAgentModelBinding({ routingMode: "preferred", connectionId: "", model: "alpha-pro" }, connections)[0], /verified Provider Connection/);
+  assert.match(validateAgentModelBinding({ routingMode: "pinned", connectionId: "alpha", model: "" }, connections)[0], /Select a model/);
+});
+
+test("legacy Agent bindings infer routing mode without changing behavior", () => {
+  assert.equal(agentRoutingMode({ connectionId: "", model: "" }), "inherit");
+  assert.equal(agentRoutingMode({ connectionId: "alpha", model: "alpha-pro", allowRuntimeOverride: true }), "preferred");
+  assert.equal(agentRoutingMode({ connectionId: "alpha", model: "alpha-pro", allowRuntimeOverride: false }), "pinned");
 });

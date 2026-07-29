@@ -3,8 +3,9 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
-import { publishTaskArtifact } from "../src/durable-artifact-publisher.js";
-import { getSession } from "../src/session-store.js";
+import { publishTaskArtifact, stageTaskArtifact } from "../src/durable-artifact-publisher.js";
+import { createSessionAttachment, listSessionAttachments } from "../src/session-attachment-store.js";
+import { getSession, saveSession } from "../src/session-store.js";
 import { getTaskWorkspace } from "../src/task-workspace-store.js";
 import { listSessionWorkspaceBindings } from "../src/workspace-binding-store.js";
 import { getJson, postJson, resetTestRoot, startTestServer } from "./helpers.js";
@@ -86,6 +87,138 @@ test("Desktop Projects bind Tasks and publish durable outputs without exposing h
     assert.equal(projectArchived.status, 200);
     assert.equal(projectArchived.body.removed_local_directory, false);
     assert.equal(fs.existsSync(projectRoot), true);
+  } finally {
+    await server.close();
+    fs.rmSync(projectRoot, { recursive: true, force: true });
+  }
+});
+
+test("Assisted generated artifacts stay staged until one Desktop Inbox confirmation", async () => {
+  resetTestRoot();
+  const projectRoot = fs.mkdtempSync(path.join(os.tmpdir(), "my-mate-assisted-output-"));
+  const server = await startTestServer({ desktopBridgeToken: "desktop-artifact-review-secret" });
+  try {
+    const created = await postJson(`${server.baseUrl}/api/sessions`, {
+      initial_message: "Generate Word and PDF files",
+      created_by: "test",
+      autonomy_mode: "assisted",
+      defer_conversation_reply: true,
+    });
+    const sessionId = created.body.session.session_id as string;
+    const bound = await postJson(
+      `${server.baseUrl}/api/internal/desktop/workspace-bindings`,
+      {
+        session_id: sessionId,
+        desktop_instance_id: "desktop-artifact-review",
+        capability_id: "artifact-review-capability",
+        root_path: projectRoot,
+        display_name: "Artifact review",
+        output_relative_path: "outputs",
+        access: "snapshot-read",
+        scope: "session",
+      },
+      { authorization: "Bearer desktop-artifact-review-secret" },
+    );
+    assert.equal(bound.status, 201);
+
+    const first = stageTaskArtifact({
+      sessionId,
+      fileName: "solar-terms.docx",
+      content: Buffer.from("word-bytes", "utf8"),
+      batchId: "artifact-batch-one",
+      overwrite: false,
+    });
+    const second = stageTaskArtifact({
+      sessionId,
+      fileName: "solar-terms.pdf",
+      content: Buffer.from("pdf-bytes", "utf8"),
+      batchId: "artifact-batch-one",
+      overwrite: false,
+      reservedFileNames: ["solar-terms.docx"],
+    });
+    assert.ok(first);
+    assert.equal(second?.change_set_id, first?.change_set_id);
+    assert.equal(fs.existsSync(path.join(projectRoot, "outputs", "solar-terms.docx")), false);
+    assert.equal(fs.existsSync(path.join(projectRoot, "outputs", "solar-terms.pdf")), false);
+
+    createSessionAttachment({
+      sessionId,
+      request: {
+        name: "solar-terms.docx",
+        storage_uri: `session-output://${sessionId}/solar-terms.docx`,
+        kind: "generated_output",
+        metadata: {
+          publication_status: "pending_review",
+          pending_relative_path: first?.pending_relative_path,
+          pending_change_set_id: first?.change_set_id,
+        },
+      },
+    });
+    createSessionAttachment({
+      sessionId,
+      request: {
+        name: "solar-terms.pdf",
+        storage_uri: `session-output://${sessionId}/solar-terms.pdf`,
+        kind: "generated_output",
+        metadata: {
+          publication_status: "pending_review",
+          pending_relative_path: second?.pending_relative_path,
+          pending_change_set_id: second?.change_set_id,
+        },
+      },
+    });
+    const session = getSession(sessionId)!;
+    session.status = "waiting_human";
+    session.metadata = {
+      ...session.metadata,
+      requested_artifact_names: ["solar-terms.docx", "solar-terms.pdf"],
+      completed_artifact_names: ["solar-terms.docx", "solar-terms.pdf"],
+      missing_artifact_names: [],
+      pending_artifact_review_names: ["solar-terms.docx", "solar-terms.pdf"],
+      latest_workspace_change_set_id: first?.change_set_id,
+    };
+    saveSession(session);
+
+    const inbox = await getJson(`${server.baseUrl}/api/runtime/workspace-change-sets?status=pending`);
+    const review = (inbox.body.items as Array<Record<string, unknown>>).find(
+      (item) => item.change_set_id === first?.change_set_id,
+    );
+    assert.equal(review?.origin, "artifact");
+    assert.equal((review?.changes as unknown[]).length, 2);
+
+    const publicApply = await postJson(
+      `${server.baseUrl}/api/runtime/workspace-change-sets/${first?.change_set_id}/apply`,
+      {},
+    );
+    assert.equal(publicApply.status, 409);
+    assert.equal(publicApply.body.code, "desktop_apply_required");
+
+    const desktopApply = await postJson(
+      `${server.baseUrl}/api/internal/desktop/workspace-change-sets/${first?.change_set_id}/apply`,
+      {
+        desktop_instance_id: "desktop-artifact-review",
+        capability_id: "artifact-review-capability",
+      },
+      { authorization: "Bearer desktop-artifact-review-secret" },
+    );
+    assert.equal(desktopApply.status, 200);
+    assert.equal(desktopApply.body.status, "applied");
+    assert.equal(fs.readFileSync(path.join(projectRoot, "outputs", "solar-terms.docx"), "utf8"), "word-bytes");
+    assert.equal(fs.readFileSync(path.join(projectRoot, "outputs", "solar-terms.pdf"), "utf8"), "pdf-bytes");
+    assert.deepEqual(
+      listSessionAttachments(sessionId).map((item) => item.metadata.publication_status),
+      ["published", "published"],
+    );
+    assert.equal(getSession(sessionId)?.status, "completed");
+    assert.deepEqual(getSession(sessionId)?.metadata?.pending_artifact_review_names, []);
+    const detailResponse = await fetch(`${server.baseUrl}/api/sessions/${sessionId}`);
+    const detail = await detailResponse.json() as Record<string, any>;
+    assert.equal(detailResponse.status, 200);
+    assert.equal(detail.workspace_files.length, 2);
+    assert.deepEqual(
+      detail.workspace_files.map((file: Record<string, unknown>) => file.origin),
+      ["artifact", "artifact"],
+    );
   } finally {
     await server.close();
     fs.rmSync(projectRoot, { recursive: true, force: true });

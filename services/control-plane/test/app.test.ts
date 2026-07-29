@@ -3425,6 +3425,8 @@ test("session DAG proposal can be confirmed and used as run source", async () =>
     assert.equal(runCreated.body.execution_kind, "agent_dag");
     assert.equal(runCreated.body.status, "queued");
     assert.equal(runCreated.body.session.confirmed_proposal_id, proposalId);
+    assert.equal(runCreated.body.session.latest_run_id, null);
+    assert.deepEqual(runCreated.body.session.active_run_ids, []);
     assert.equal(runCreated.body.agent_dag_id, confirmed.body.proposal.compiled_agent_dag_id);
     assert.equal(getAgentDag("default", runCreated.body.agent_dag_id)?.idempotency_key, `proposal:${proposalId}`);
     assert.equal(getRun(runCreated.body.agent_dag_id), null);
@@ -4666,7 +4668,7 @@ test("orchestrator Agents persist and drive planner invocation context", async (
       version: {
         role: "orchestrator",
         system_prompt: "Prefer coding-domain templates and review assignments before execution.",
-        model_policy: { provider_connection_id: null, model: "semantic-planner-test", allow_runtime_override: true },
+        model_policy: { routing_mode: "inherit", provider_connection_id: null, model: null, allow_runtime_override: true },
         tool_policy: { allowed_tools: ["read", "write"], denied_tools: [], max_tool_rounds: null },
         metadata: {
           planner_provider_id: "local_semantic_v1",
@@ -4693,7 +4695,7 @@ test("orchestrator Agents persist and drive planner invocation context", async (
     assert.equal(draft.status, 200);
     assert.equal(draft.body.planner_context.provider_id, "local_semantic_v1");
     assert.equal(draft.body.planner_context.requested_provider_id, "local_semantic_v1");
-    assert.equal(draft.body.planner_context.requested_model, "semantic-planner-test");
+    assert.equal(draft.body.planner_context.requested_model, undefined);
     assert.equal(draft.body.planner_context.orchestrator_agent_id, "studio-coding-orchestrator");
     assert.deepEqual(draft.body.planner_context.preferred_agent_ids, ["backend"]);
     assert.equal(draft.body.planner_context.prefer_domain_match, true);
@@ -5014,7 +5016,7 @@ test("orchestrator Agent policy drives registry synthesis defaults", async () =>
       version: {
         role: "orchestrator",
         system_prompt: "Use the default roster and require review.",
-        model_policy: { provider_connection_id: null, model: "rule-based-test", allow_runtime_override: true },
+        model_policy: { routing_mode: "inherit", provider_connection_id: null, model: null, allow_runtime_override: true },
         tool_policy: { allowed_tools: ["read", "write"], denied_tools: [], max_tool_rounds: null },
         metadata: {
           planner_provider_id: "rule_based_v1",
@@ -5084,7 +5086,7 @@ test("session-native planning inherits orchestrator Agent planner context", asyn
       version: {
         role: "orchestrator",
         system_prompt: "Bias session-native planning toward coding templates and explicit review.",
-        model_policy: { provider_connection_id: null, model: "semantic-session-model", allow_runtime_override: true },
+        model_policy: { routing_mode: "inherit", provider_connection_id: null, model: null, allow_runtime_override: true },
         tool_policy: { allowed_tools: ["read", "write"], denied_tools: [], max_tool_rounds: null },
         metadata: { planner_provider_id: "local_semantic_v1", preferred_agent_ids: ["backend"] },
       },
@@ -5111,7 +5113,7 @@ test("session-native planning inherits orchestrator Agent planner context", asyn
     assert.equal(draft.status, 200);
     assert.equal(draft.body.planner_context.provider_id, "local_semantic_v1");
     assert.equal(draft.body.planner_context.requested_provider_id, "local_semantic_v1");
-    assert.equal(draft.body.planner_context.requested_model, "semantic-session-model");
+    assert.equal(draft.body.planner_context.requested_model, undefined);
     assert.equal(draft.body.planner_context.orchestrator_agent_id, "studio-session-orchestrator");
     assert.equal(
       draft.body.planner_context.orchestrator_system_prompt,
@@ -5130,7 +5132,7 @@ test("session-native planning inherits orchestrator Agent planner context", asyn
       planned.body.recommendation?.planner_context?.requested_provider_id,
       "local_semantic_v1",
     );
-    assert.equal(planned.body.recommendation?.planner_context?.requested_model, "semantic-session-model");
+    assert.equal(planned.body.recommendation?.planner_context?.requested_model, undefined);
     assert.equal(
       planned.body.recommendation?.planner_context?.orchestrator_agent_id,
       "studio-session-orchestrator",
@@ -5143,7 +5145,7 @@ test("session-native planning inherits orchestrator Agent planner context", asyn
       planned.body.candidate_plan.planner_context.requested_provider_id,
       "local_semantic_v1",
     );
-    assert.equal(planned.body.candidate_plan.planner_context.requested_model, "semantic-session-model");
+    assert.equal(planned.body.candidate_plan.planner_context.requested_model, undefined);
     assert.equal(
       planned.body.candidate_plan.planner_context.orchestrator_agent_id,
       "studio-session-orchestrator",
@@ -6521,6 +6523,101 @@ test("session and mission lists support search archive and direct open", async (
         sessionId: betaSessionId,
       });
     }
+  }
+});
+
+test("bulk session archive deduplicates ids and reports partial failures", async () => {
+  resetTestRoot();
+  configureEnv();
+  seedTemplate();
+  const server = await startTestServer({
+    executionAdapter: createStubExecutionAdapter(),
+  });
+
+  try {
+    const emptyArchive = await postJson(`${server.baseUrl}/api/sessions/bulk-archive`, {
+      session_ids: [],
+    });
+    assert.equal(emptyArchive.status, 400);
+    assert.equal(emptyArchive.body.code, "invalid_request");
+
+    const oversizedArchive = await postJson(`${server.baseUrl}/api/sessions/bulk-archive`, {
+      session_ids: Array.from({ length: 101 }, (_, index) => `session-${index}`),
+    });
+    assert.equal(oversizedArchive.status, 400);
+    assert.equal(oversizedArchive.body.code, "bulk_archive_limit_exceeded");
+
+    const alpha = await postJson(`${server.baseUrl}/api/sessions`, {
+      initial_message: "Prepare bulk archive alpha",
+    });
+    const beta = await postJson(`${server.baseUrl}/api/sessions`, {
+      initial_message: "Prepare bulk archive beta",
+    });
+    assert.equal(alpha.status, 201);
+    assert.equal(beta.status, 201);
+    const alphaSessionId = alpha.body.session.session_id;
+    const betaSessionId = beta.body.session.session_id;
+
+    const missingIdempotencyKey = await postJson(`${server.baseUrl}/api/sessions/bulk-archive`, {
+      session_ids: [alphaSessionId],
+    });
+    assert.equal(missingIdempotencyKey.status, 400);
+    assert.equal(missingIdempotencyKey.body.code, "idempotency_key_required");
+
+    const archive = await postJson(`${server.baseUrl}/api/sessions/bulk-archive`, {
+      session_ids: [alphaSessionId, betaSessionId, alphaSessionId, "missing-session"],
+      requested_by: "bulk-tester",
+      reason: "Bulk archive regression test.",
+    }, { "idempotency-key": "bulk-archive-regression" });
+    assert.equal(archive.status, 200, JSON.stringify(archive.body));
+    assert.equal(archive.body.archived_count, 2);
+    assert.equal(archive.body.failed_count, 1);
+    assert.equal(archive.body.results.length, 3);
+    assert.equal(
+      archive.body.results.find((item: { session_id: string }) => item.session_id === "missing-session")?.code,
+      "not_found",
+    );
+    assert.ok(Array.isArray(archive.body.task_tree));
+    assert.equal(
+      archive.body.task_tree.find((item: { session_id: string }) => item.session_id === alphaSessionId)?.archived,
+      true,
+    );
+    assert.equal(getSession(alphaSessionId)?.archived_by, "bulk-tester");
+    assert.equal(getSession(betaSessionId)?.metadata.archived_reason, "Bulk archive regression test.");
+
+    const alphaArchivedAt = getSession(alphaSessionId)?.archived_at;
+    const replay = await postJson(`${server.baseUrl}/api/sessions/bulk-archive`, {
+      session_ids: ["missing-session", betaSessionId, alphaSessionId],
+      requested_by: "different-actor-is-ignored-on-replay",
+    }, { "idempotency-key": "bulk-archive-regression" });
+    assert.equal(replay.status, 200, JSON.stringify(replay.body));
+    assert.equal(replay.body.idempotent_replay, true);
+    assert.equal(replay.body.archived_count, 2);
+    assert.equal(getSession(alphaSessionId)?.archived_at, alphaArchivedAt);
+    assert.equal(getSession(alphaSessionId)?.archived_by, "bulk-tester");
+
+    const conflict = await postJson(`${server.baseUrl}/api/sessions/bulk-archive`, {
+      session_ids: [alphaSessionId],
+    }, { "idempotency-key": "bulk-archive-regression" });
+    assert.equal(conflict.status, 409);
+    assert.equal(conflict.body.code, "idempotency_key_conflict");
+
+    const missingOnly = await postJson(`${server.baseUrl}/api/sessions/bulk-archive`, {
+      session_ids: ["another-missing-session"],
+    }, { "idempotency-key": "bulk-archive-missing-only" });
+    assert.equal(missingOnly.status, 200);
+    assert.equal(missingOnly.body.archived_count, 0);
+    assert.equal(missingOnly.body.failed_count, 1);
+
+    const active = await getJson(`${server.baseUrl}/api/sessions?projection=task_tree`);
+    assert.equal(active.status, 200);
+    assert.ok(!active.body.items.some((item: { session_id: string }) => item.session_id === alphaSessionId));
+    assert.ok(!active.body.items.some((item: { session_id: string }) => item.session_id === betaSessionId));
+  } finally {
+    await server.close();
+    cleanupTestArtifacts({
+      templateId: "mobile-test-template",
+    });
   }
 });
 

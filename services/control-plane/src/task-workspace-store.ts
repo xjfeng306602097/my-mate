@@ -69,6 +69,7 @@ export function bindTaskWorkspace(input: {
 export function archiveTaskWorkspace(sessionId: string): TaskWorkspaceRecord | null {
   const record = getTaskWorkspace(sessionId);
   if (!record) return null;
+  if (record.status === "archived") return record;
   const timestamp = nowIso();
   record.status = "archived";
   record.archived_at = timestamp;

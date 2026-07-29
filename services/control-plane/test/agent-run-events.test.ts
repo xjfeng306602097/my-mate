@@ -16,6 +16,7 @@ function eventInput(agentRunId: string, index: number, idempotencyKey: string | 
     status: "running" as const,
     summary: `Progress ${index}`,
     payload: { index },
+    orchestrationEventId: "orchestration-parent-1",
     idempotencyKey,
   };
 }
@@ -60,6 +61,7 @@ test("AgentRun events preserve sequence and idempotency beyond 1000 records", ()
   assert.deepEqual(tail.map((event) => event.sequence), [999, 1000, 1001, 1002, 1003, 1004, 1005]);
   const duplicate = appendAgentRunEvent(eventInput(runId, 9_999, "first-event"));
   assert.equal(duplicate.sequence, 1);
+  assert.equal(duplicate.orchestration_event_id, "orchestration-parent-1");
   assert.equal(listAgentRunEvents({ workspaceId: "default", agentRunId: runId, afterSequence: 1_000, limit: 20 }).length, 5);
 });
 

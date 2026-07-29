@@ -63,9 +63,21 @@ Default upstream:
 
 `MY_MATE_API_GATEWAY_BASE_URL=http://127.0.0.1:4030`
 
-Studio stores the bearer token and selected workspace in browser local storage.
-Its static proxy forwards `Authorization`, `X-My-Mate-Workspace-Id`, and
-`X-Request-Id` to API Gateway. Saving a new token, refreshing identity, or
+Studio's selected workspace remains browser-local. In My Mate Desktop, the
+bearer token is persisted by the main process using Electron `safeStorage`
+(Windows DPAPI, macOS Keychain, and the platform's supported Linux secret
+service) and an encrypted file in the application user-data directory. The
+renderer receives only configured/storage status; it cannot read the bearer,
+vault file, or encryption key. Electron injects the bearer into same-origin
+`/api` fetches and WebSocket upgrades in the main process. Existing
+`my-mate.studio.api-key` values migrate once after a successful encrypted write,
+then are removed from `localStorage`.
+
+The browser-only development server retains `localStorage` token persistence so
+it remains usable without Electron. If a Desktop host cannot provide OS-backed
+encryption, including Electron's Linux `basic_text` fallback, new Desktop token
+writes fail rather than creating a plaintext fallback. Its static proxy forwards `Authorization`, `X-My-Mate-Workspace-Id`,
+and `X-Request-Id` to API Gateway. Saving a new token, refreshing identity, or
 switching workspaces reloads all workspace-scoped data and clears stale tenant
 projections.
 

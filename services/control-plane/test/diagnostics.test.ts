@@ -290,6 +290,24 @@ test("Kimi live probe accepts an official base URL that already includes v1", as
   assert.deepEqual(requests, ["https://api.moonshot.cn/v1/models"]);
 });
 
+test("OpenAI-compatible live probe accepts a base URL that already includes v1", async () => {
+  const requests: string[] = [];
+  await runLiveProviderProbe({
+    runtime: "codex",
+    env: {
+      OPENAI_API_KEY: "openai-secret-value",
+      OPENAI_BASE_URL: "https://openai.example.test/v1/",
+      MY_MATE_CODEX_MODEL: "gpt-5.6-sol",
+    },
+    fetchImpl: (async (input) => {
+      requests.push(String(input));
+      return Response.json({ data: [] });
+    }) as typeof fetch,
+  });
+
+  assert.deepEqual(requests, ["https://openai.example.test/v1/models"]);
+});
+
 test("Kimi live probe supports the Kimi Coding endpoint and validates its model id", async () => {
   const requests: string[] = [];
   await runLiveProviderProbe({

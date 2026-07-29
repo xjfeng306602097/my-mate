@@ -26,7 +26,23 @@ function sanitizedServiceEnvironment(environment = process.env) {
   if (next.NODE_EXTRA_CA_CERTS && !fs.existsSync(path.resolve(next.NODE_EXTRA_CA_CERTS))) {
     delete next.NODE_EXTRA_CA_CERTS;
   }
+  // Historical Run creation is an isolated control-plane fixture. It must
+  // never be inherited by a Desktop-managed service, even after validation.
+  delete next.MY_MATE_ENABLE_LEGACY_RUN_CREATION;
   return next;
+}
+
+function assertDesktopRuntimeEnvironment(environment = process.env) {
+  if (String(environment.MY_MATE_ENABLE_LEGACY_RUN_CREATION || "").trim() === "1") {
+    throw new Error(
+      "MY_MATE_ENABLE_LEGACY_RUN_CREATION=1 is a test-only fixture and cannot start My Mate Desktop.",
+    );
+  }
+}
+
+function controlPlaneMaxOldSpaceMb(environment = process.env, fallback = 1536) {
+  const configured = Number(environment.MY_MATE_CONTROL_PLANE_MAX_OLD_SPACE_MB || fallback);
+  return Math.max(512, Math.min(4096, Number.isFinite(configured) ? Math.floor(configured) : fallback));
 }
 
 class ServiceSupervisor extends EventEmitter {
@@ -35,6 +51,8 @@ class ServiceSupervisor extends EventEmitter {
     this.repoRoot = path.resolve(options.repoRoot || path.join(__dirname, "..", "..", ".."));
     this.spawnImpl = options.spawnImpl || spawn;
     this.fetchImpl = options.fetchImpl || fetch;
+    this.environment = options.environment || process.env;
+    this.controlPlaneMaxOldSpaceMb = controlPlaneMaxOldSpaceMb(this.environment, options.controlPlaneMaxOldSpaceMb || 1536);
     this.packaged = options.packaged === true;
     this.startTimeoutMs = options.startTimeoutMs || (this.packaged ? 180_000 : 45_000);
     this.desktopBridgeToken = options.desktopBridgeToken || process.env.MY_MATE_DESKTOP_BRIDGE_TOKEN || "";
@@ -62,8 +80,8 @@ class ServiceSupervisor extends EventEmitter {
     const gatewayDir = path.join(this.repoRoot, "services", "api-gateway");
     const studioDir = path.join(this.repoRoot, "apps", "studio");
     const controlPlaneArgs = this.packaged
-      ? [path.join(controlPlaneDir, "dist", "src", "server.js")]
-      : [path.join(controlPlaneDir, "node_modules", "tsx", "dist", "cli.mjs"), "src/server.ts"];
+      ? [`--max-old-space-size=${this.controlPlaneMaxOldSpaceMb}`, path.join(controlPlaneDir, "dist", "src", "server.js")]
+      : [`--max-old-space-size=${this.controlPlaneMaxOldSpaceMb}`, path.join(controlPlaneDir, "node_modules", "tsx", "dist", "cli.mjs"), "src/server.ts"];
     const gatewayArgs = this.packaged
       ? [path.join(gatewayDir, "dist", "src", "server.js")]
       : [path.join(gatewayDir, "node_modules", "tsx", "dist", "cli.mjs"), "src/server.ts"];
@@ -78,6 +96,7 @@ class ServiceSupervisor extends EventEmitter {
           MY_MATE_PUBLIC_BASE_URL: "http://127.0.0.1:6372",
           MY_MATE_DESKTOP_BRIDGE_TOKEN: this.desktopBridgeToken,
           MY_MATE_DESKTOP_INSTANCE_ID: this.desktopInstanceId,
+          MY_MATE_DESKTOP_RUNTIME: "1",
           ...(this.runtimeDataDir ? {
             MY_MATE_DATA_DIR: this.runtimeDataDir,
             MY_MATE_STORAGE_BACKEND: "sqlite",
@@ -132,6 +151,7 @@ class ServiceSupervisor extends EventEmitter {
   }
 
   async startAll() {
+    assertDesktopRuntimeEnvironment(this.environment);
     this.stopping = false;
     this.autoRestartArmed = false;
     try {
@@ -164,7 +184,7 @@ class ServiceSupervisor extends EventEmitter {
     const child = this.spawnImpl(definition.command, definition.args, {
       cwd: definition.cwd,
       env: {
-        ...sanitizedServiceEnvironment(),
+        ...sanitizedServiceEnvironment(this.environment),
         ...(process.versions.electron ? { ELECTRON_RUN_AS_NODE: "1" } : {}),
         ...definition.env,
       },
@@ -375,4 +395,10 @@ class ServiceSupervisor extends EventEmitter {
   }
 }
 
-module.exports = { ServiceSupervisor, isHealthy, sanitizedServiceEnvironment };
+module.exports = {
+  ServiceSupervisor,
+  assertDesktopRuntimeEnvironment,
+  controlPlaneMaxOldSpaceMb,
+  isHealthy,
+  sanitizedServiceEnvironment,
+};

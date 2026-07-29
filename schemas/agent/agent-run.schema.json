@@ -14,10 +14,11 @@
     "node_run_id": { "type": ["string", "null"] },
     "parent_agent_run_id": { "type": ["string", "null"] },
     "attempt": { "type": "integer", "minimum": 1 },
+    "execution_origin": { "enum": ["initial", "retry", "revision", "replay", "fork"] },
     "created_at": { "$ref": "../common/timestamps.schema.json#/$defs/dateTime" },
     "started_at": { "oneOf": [{ "$ref": "../common/timestamps.schema.json#/$defs/dateTime" }, { "type": "null" }] },
     "finished_at": { "oneOf": [{ "$ref": "../common/timestamps.schema.json#/$defs/dateTime" }, { "type": "null" }] }
   },
-  "required": ["agent_run_id", "workspace_id", "kind", "status", "binding_snapshot", "session_id", "workflow_run_id", "node_run_id", "parent_agent_run_id", "attempt", "created_at", "started_at", "finished_at"],
+  "required": ["agent_run_id", "workspace_id", "kind", "status", "binding_snapshot", "session_id", "workflow_run_id", "node_run_id", "parent_agent_run_id", "attempt", "execution_origin", "created_at", "started_at", "finished_at"],
   "additionalProperties": true
 }

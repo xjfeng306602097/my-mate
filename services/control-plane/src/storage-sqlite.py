@@ -52,6 +52,9 @@ def ensure_schema(connection: sqlite3.Connection) -> None:
         """
     )
     connection.execute(
+        "CREATE INDEX IF NOT EXISTS json_records_parent_name_idx ON json_records(parent_path, name)"
+    )
+    connection.execute(
         """
         CREATE TABLE IF NOT EXISTS logical_dirs (
           path TEXT PRIMARY KEY,
@@ -121,6 +124,28 @@ def list_json_files(connection: sqlite3.Connection, relative_dir: str) -> list[s
         """,
         (normalized,),
     ).fetchall()
+    return [row[0] for row in rows]
+
+
+def list_json_files_page(
+    connection: sqlite3.Connection,
+    relative_dir: str,
+    after_name: str = "",
+    limit: int = 250,
+    descending: bool = False,
+) -> list[str]:
+    normalized = normalize_relative_path(relative_dir)
+    bounded_limit = max(1, min(10000, int(limit)))
+    if descending:
+        rows = connection.execute(
+            "SELECT path FROM json_records WHERE parent_path = ? ORDER BY name DESC LIMIT ?",
+            (normalized, bounded_limit),
+        ).fetchall()
+    else:
+        rows = connection.execute(
+            "SELECT path FROM json_records WHERE parent_path = ? AND name > ? ORDER BY name ASC LIMIT ?",
+            (normalized, str(after_name or ""), bounded_limit),
+        ).fetchall()
     return [row[0] for row in rows]
 
 
@@ -236,6 +261,21 @@ def main() -> None:
             response = {
                 "ok": True,
                 "paths": absolute_result_paths(list_json_files(connection, normalized), data_dir),
+            }
+        elif action == "list_json_files_page":
+            ensure_dir(connection, normalized)
+            response = {
+                "ok": True,
+                "paths": absolute_result_paths(
+                    list_json_files_page(
+                        connection,
+                        normalized,
+                        request.get("after_name", ""),
+                        request.get("limit", 250),
+                        request.get("descending") is True,
+                    ),
+                    data_dir,
+                ),
             }
         elif action == "read_json":
             response = {"ok": True, "data": read_json(connection, normalized)}

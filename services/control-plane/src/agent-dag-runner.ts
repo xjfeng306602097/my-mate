@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import type { ConversationStreamTurnInput, ConversationStreamTurnResult } from "./app.js";
 import {
   appendAgentMessage,
@@ -16,11 +17,13 @@ import {
 import { createAgentRun, listAgentRuns, saveAgentRun } from "./agent-runtime-store.js";
 import { listConversationActions } from "./conversation-action-store.js";
 import { appendAgentRunEvent } from "./agent-run-event-store.js";
+import { appendAgentDagEvent, appendAgentDagRouteDecision, listLatestAgentDagRouteEvents } from "./agent-dag-event-store.js";
+import { captureAgentDagEvidence } from "./agent-dag-evidence-store.js";
 import { getConversationToolDefinitions } from "./conversation-tools.js";
 import { listSessionAttachments } from "./session-attachment-store.js";
 import { createSession, getSession, saveSession } from "./session-store.js";
 import { runJsonStorageTransaction } from "./storage-backend.js";
-import type { AgentArtifactReference, AgentDagCondition, AgentDagNode, AgentDagRecord, AgentReviewerVerdict, AgentRunRecord, AgentTaskRecord } from "./types.js";
+import type { AgentArtifactReference, AgentDagCondition, AgentDagEventRecord, AgentDagEventType, AgentDagLoopConfig, AgentDagNode, AgentDagRecord, AgentDagRouteDecision, AgentReviewerVerdict, AgentRunRecord, AgentTaskRecord } from "./types.js";
 import { isPlainObject, nowIso } from "./utils.js";
 import { assertContractValue, expectedContractArtifacts, normalizeContractSchema } from "./dag-state-contract.js";
 import {
@@ -29,6 +32,9 @@ import {
   renewAgentDagLease,
   type AgentDagExecutionLease,
 } from "./agent-dag-lease-store.js";
+import { evaluateEdgeCondition, routingPortsMatch, type EdgeConditionContext, type EdgeConditionEvaluation } from "./runtime/edge-condition.js";
+import { estimateUsageCost } from "./evaluation/pricing/estimator.js";
+import type { UsageSummary } from "@my-mate/shared-types/runtime-protocol";
 
 type TurnHandler = (input: ConversationStreamTurnInput) => Promise<ConversationStreamTurnResult>;
 
@@ -39,6 +45,12 @@ const ALWAYS_BLOCKED_CHILD_TOOLS = new Set([
 ]);
 const DELEGATION_TOOLS = new Set(["dag_create", "dag_add_task", "dag_run", "dag_cancel", "delegate_task"]);
 const WRITE_TOOLS = new Set(["workspace_apply_operations", "workspace_run_command"]);
+const activeLeaseByDagId = new Map<string, AgentDagExecutionLease>();
+
+function activeLeaseFence(dagId: string): { lease_id: string; fencing_token: number } | undefined {
+  const lease = activeLeaseByDagId.get(dagId);
+  return lease ? { lease_id: lease.lease_id, fencing_token: lease.fencing_token } : undefined;
+}
 
 function resultText(result: ConversationStreamTurnResult): string {
   const content = result.assistantMessage.content || {};
@@ -197,6 +209,151 @@ function evaluateCondition(condition: AgentDagCondition | null, state: Record<st
     return typeof actual === "string" && actual.includes(String(condition.value ?? ""));
   }
   return false;
+}
+
+function edgeConditionEvaluation(
+  condition: Record<string, unknown> | null,
+  context: EdgeConditionContext,
+): EdgeConditionEvaluation {
+  if (!condition || !("operator" in condition)) return evaluateEdgeCondition(condition, context);
+  const path = typeof condition.path === "string" ? condition.path.trim().replace(/^\$\.?/u, "") : "";
+  const operator = typeof condition.operator === "string" ? condition.operator : "";
+  if (!path || !["exists", "truthy", "equals", "not_equals", "contains"].includes(operator)) {
+    return { matched: false, valid: false, reason: "invalid_legacy_condition", observed_path: null, observed_value: null };
+  }
+  const contextPath = /^(?:outcome|handoff|error|source|run)\./u.test(path) ? path : `handoff.content.${path}`;
+  if (operator === "truthy") {
+    const observed = valueAtPath(context, contextPath);
+    return { matched: Boolean(observed), valid: true, reason: "legacy_predicate:truthy", observed_path: contextPath, observed_value: observed ?? null };
+  }
+  return evaluateEdgeCondition({
+    path: contextPath,
+    op: operator === "equals" ? "eq" : operator === "not_equals" ? "neq" : operator,
+    ...(Object.hasOwn(condition, "value") ? { value: condition.value } : {}),
+  }, context);
+}
+
+function terminalRouteStatus(status: AgentDagNode["status"]): boolean {
+  return status === "completed" || status === "failed" || status === "skipped" || status === "cancelled";
+}
+
+function routeObservedValue(value: unknown): unknown {
+  if (typeof value === "string") return value.length > 500 ? `${value.slice(0, 500)}...[truncated]` : value;
+  if (typeof value === "number" || typeof value === "boolean" || value === null || value === undefined) return value ?? null;
+  if (Array.isArray(value)) return `[array:${value.length}]`;
+  return "[object]";
+}
+
+function sourceRoutingPort(dag: AgentDagRecord, node: AgentDagNode): string {
+  if (node.status === "failed") return "failure";
+  if (node.status === "skipped") return "skipped";
+  if (node.status === "cancelled") return "cancelled";
+  if (node.kind === "condition" || node.kind === "branch") {
+    const outgoingPorts = dag.edges.filter((edge) => edge.from_node_id === node.node_id).map((edge) => edge.from_port);
+    if (outgoingPorts.some((port) => port === "true" || port === "false")) {
+      return (node.metadata.control_output as { passed?: unknown } | undefined)?.passed ? "true" : "false";
+    }
+  }
+  return "success";
+}
+
+function routeDecisionForSource(dag: AgentDagRecord, node: AgentDagNode): AgentDagRouteDecision | null {
+  const outgoing = dag.edges.filter((edge) => edge.from_node_id === node.node_id).sort((left, right) => left.priority - right.priority);
+  if (!outgoing.length || !terminalRouteStatus(node.status)) return null;
+  const sourcePort = sourceRoutingPort(dag, node);
+  const content = valueAtPath(dag.state, `nodes.${node.node_id}.output`) ?? node.metadata.control_output ?? null;
+  const context: EdgeConditionContext = {
+    outcome: { status: node.status === "failed" ? "failed" : node.status === "cancelled" ? "cancelled" : "completed" },
+    handoff: { port: sourcePort, content, content_ref: null, summary: null },
+    error: node.status === "failed" ? { code: node.metadata.error_code || "agent_node_failed", message: node.metadata.error_message || null } : null,
+    source: { node_id: node.node_id, node_run_id: node.node_id, name: node.name, attempt: Number(node.metadata.attempt || 0) },
+    run: { run_id: dag.dag_id, status: dag.status },
+  };
+  const candidates = outgoing.map((edge) => {
+    const portMatched = routingPortsMatch(edge.from_port, sourcePort);
+    const evaluated = !edge.condition && node.status === "failed" && edge.from_port === "failure"
+      ? { matched: true, valid: true, reason: "default_on_failure_port", observed_path: "outcome.status", observed_value: "failed" }
+      : edgeConditionEvaluation(edge.condition, context);
+    return {
+      edge_id: edge.edge_id,
+      from_node_id: edge.from_node_id,
+      to_node_id: edge.to_node_id,
+      from_port: edge.from_port,
+      to_port: edge.to_port,
+      port_matched: portMatched,
+      condition_matched: evaluated.matched,
+      condition_valid: evaluated.valid,
+      selected: portMatched && evaluated.valid && evaluated.matched,
+      reason: !portMatched ? "port_mismatch" : evaluated.reason,
+      observed_path: evaluated.observed_path,
+      observed_value: routeObservedValue(evaluated.observed_value),
+    };
+  });
+  const selectedEdgeIds = candidates.filter((candidate) => candidate.selected).map((candidate) => candidate.edge_id);
+  return {
+    source_node_id: node.node_id,
+    source_status: node.status,
+    source_execution_generation: Number(node.metadata.execution_generation || 0),
+    source_port: sourcePort,
+    state_revision: dag.state_revision,
+    candidates,
+    selected_edge_ids: selectedEdgeIds,
+    reason: selectedEdgeIds.length ? "route_selected" : "no_matching_edge",
+  };
+}
+
+function latestRouteEvents(dag: AgentDagRecord): Map<string, AgentDagEventRecord<AgentDagRouteDecision>> {
+  const result = new Map<string, AgentDagEventRecord<AgentDagRouteDecision>>();
+  for (const event of listLatestAgentDagRouteEvents({ workspaceId: dag.workspace_id, dagId: dag.dag_id })) {
+    result.set(event.node_id, event);
+  }
+  return result;
+}
+
+function persistResolvedRoutes(dag: AgentDagRecord): Map<string, AgentDagEventRecord<AgentDagRouteDecision>> {
+  const latest = latestRouteEvents(dag);
+  for (const node of dag.nodes) {
+    const decision = routeDecisionForSource(dag, node);
+    if (!decision) continue;
+    const existing = latest.get(node.node_id);
+    if (existing?.payload.source_status === decision.source_status
+      && existing.payload.source_execution_generation === decision.source_execution_generation) continue;
+    const event = appendAgentDagRouteDecision({
+      workspaceId: dag.workspace_id,
+      dagId: dag.dag_id,
+      decision,
+      idempotencyKey: `route:${node.node_id}:${decision.source_execution_generation}:${decision.source_status}`,
+      fence: activeLeaseFence(dag.dag_id),
+    });
+    latest.set(node.node_id, event);
+    if (node.status === "failed" && decision.selected_edge_ids.length) {
+      node.metadata = { ...node.metadata, failure_routed: true, failure_route_event_id: event.event_id };
+    }
+  }
+  return latest;
+}
+
+function explicitRouteState(
+  dag: AgentDagRecord,
+  node: AgentDagNode,
+  routeEvents: Map<string, AgentDagEventRecord<AgentDagRouteDecision>>,
+): { explicit: boolean; satisfied: boolean; resolved: boolean } {
+  const incoming = dag.edges.filter((edge) => edge.to_node_id === node.node_id);
+  if (!incoming.length) return { explicit: false, satisfied: false, resolved: false };
+  const sourceIds = [...new Set(incoming.map((edge) => edge.from_node_id))];
+  const dependencies = new Set(node.depends_on);
+  if (sourceIds.length !== dependencies.size || sourceIds.some((sourceId) => !dependencies.has(sourceId))) {
+    return { explicit: false, satisfied: false, resolved: false };
+  }
+  const resolved = sourceIds.every((sourceId) => routeEvents.has(sourceId));
+  const selected = incoming.filter((edge) => routeEvents.get(edge.from_node_id)?.payload.selected_edge_ids.includes(edge.edge_id));
+  const selectedSources = new Set(selected.map((edge) => edge.from_node_id));
+  const satisfied = node.join_policy === "any"
+    ? selected.length >= 1
+    : node.join_policy === "quorum"
+      ? selectedSources.size >= (node.join_quorum || sourceIds.length)
+      : resolved && selectedSources.size === sourceIds.length;
+  return { explicit: true, satisfied, resolved };
 }
 
 function retryNotBefore(node: AgentDagNode): number {
@@ -477,6 +634,57 @@ function dependencyResultBundle(dag: AgentDagRecord, node: AgentDagNode): Record
   };
 }
 
+function appendDagNodeEvent(input: {
+  dag: AgentDagRecord;
+  node: AgentDagNode;
+  type: AgentDagEventType;
+  payload?: Record<string, unknown>;
+  idempotencySuffix?: string;
+}): AgentDagEventRecord {
+  const generation = Number(input.node.metadata.execution_generation || 0);
+  return appendAgentDagEvent({
+    workspaceId: input.dag.workspace_id,
+    dagId: input.dag.dag_id,
+    nodeId: input.node.node_id,
+    stateRevision: input.dag.state_revision,
+    type: input.type,
+    payload: { execution_generation: generation, ...(input.payload || {}) },
+    idempotencyKey: `${input.type}:${input.node.node_id}:${generation}${input.idempotencySuffix ? `:${input.idempotencySuffix}` : ""}`,
+    fence: activeLeaseFence(input.dag.dag_id),
+  });
+}
+
+function nodeExecutionInput(dag: AgentDagRecord, node: AgentDagNode, task: AgentTaskRecord): Record<string, unknown> {
+  return {
+    state_revision: dag.state_revision,
+    state_input: Object.fromEntries(Object.entries(node.state_input).map(([name, statePath]) => [name, valueAtPath(dag.state, statePath)])),
+    mission_inputs: isPlainObject(task.context.mission_inputs) ? task.context.mission_inputs : {},
+    dependency_results: node.depends_on.length ? dependencyResultBundle(dag, node) : { dag_id: dag.dag_id, state_revision: dag.state_revision, dependencies: [] },
+    human_gate_response: valueAtPath(dag.state, `human_gates.${node.node_id}`) ?? null,
+  };
+}
+
+function captureDagNodeEvidence(input: {
+  dag: AgentDagRecord;
+  node: AgentDagNode;
+  kind: "input" | "output";
+  value: unknown;
+}): AgentDagEventRecord {
+  const evidence = captureAgentDagEvidence({
+    workspaceId: input.dag.workspace_id,
+    dagId: input.dag.dag_id,
+    nodeId: input.node.node_id,
+    kind: input.kind,
+    value: input.value,
+  });
+  return appendDagNodeEvent({
+    dag: input.dag,
+    node: input.node,
+    type: input.kind === "input" ? "node.input.captured" : "node.output.captured",
+    payload: { evidence },
+  });
+}
+
 function resolvedDependencyStatus(status: AgentDagNode["status"]): boolean {
   return status === "completed" || status === "skipped" || status === "failed" || status === "cancelled";
 }
@@ -500,7 +708,94 @@ function dependenciesResolved(dag: AgentDagRecord, node: AgentDagNode): boolean 
 }
 
 function requiresAgentExecution(node: AgentDagNode): boolean {
-  return node.kind === "agent_task" || node.kind === "reviewer";
+  return node.kind === "agent_task" || node.kind === "reviewer" || node.kind === "repeat_until" || node.kind === "review_loop" || node.kind === "subworkflow";
+}
+
+interface ControlledLoopRuntimeState {
+  iteration: number;
+  tokens: number;
+  estimated_cost_usd: number;
+  runtime_seconds: number;
+  tool_rounds: number;
+  no_progress_count: number;
+  repeated_tool_call_count: number;
+  last_output_digest: string | null;
+  action_signature_counts: Record<string, number>;
+  limit_reason: string | null;
+}
+
+function controlledLoopConfig(node: AgentDagNode): AgentDagLoopConfig | null {
+  return node.kind === "repeat_until" || node.kind === "review_loop" ? node.loop : null;
+}
+
+function controlledLoopState(node: AgentDagNode): ControlledLoopRuntimeState {
+  const raw = node.metadata.controlled_loop;
+  const value = raw && typeof raw === "object" && !Array.isArray(raw) ? raw as Record<string, unknown> : {};
+  const counts = value.action_signature_counts && typeof value.action_signature_counts === "object" && !Array.isArray(value.action_signature_counts)
+    ? value.action_signature_counts as Record<string, number>
+    : {};
+  return {
+    iteration: Math.max(0, Number(value.iteration || 0)),
+    tokens: Math.max(0, Number(value.tokens || 0)),
+    estimated_cost_usd: Math.max(0, Number(value.estimated_cost_usd || 0)),
+    runtime_seconds: Math.max(0, Number(value.runtime_seconds || 0)),
+    tool_rounds: Math.max(0, Number(value.tool_rounds || 0)),
+    no_progress_count: Math.max(0, Number(value.no_progress_count || 0)),
+    repeated_tool_call_count: Math.max(0, Number(value.repeated_tool_call_count || 0)),
+    last_output_digest: typeof value.last_output_digest === "string" ? value.last_output_digest : null,
+    action_signature_counts: { ...counts },
+    limit_reason: typeof value.limit_reason === "string" ? value.limit_reason : null,
+  };
+}
+
+function loopUsage(result: ConversationStreamTurnResult, content: string, summary: string, task: AgentTaskRecord): { tokens: number; estimatedCostUsd: number } {
+  const evidence = result.providerEvidence;
+  const reportedInput = evidence?.usage.input_tokens;
+  const reportedOutput = evidence?.usage.output_tokens;
+  const inputTokens = typeof reportedInput === "number" ? reportedInput : Math.ceil(content.length / 4);
+  const outputTokens = typeof reportedOutput === "number" ? reportedOutput : Math.ceil(summary.length / 4);
+  const usage: UsageSummary = {
+    availability: evidence ? "partial" : "unavailable",
+    input_tokens: inputTokens,
+    output_tokens: outputTokens,
+    cache_read_tokens: null,
+    cache_write_tokens: null,
+    reasoning_tokens: null,
+    total_tokens: inputTokens + outputTokens,
+    duration_ms: null,
+    turn_count: 1,
+    provider_reported_cost: null,
+    estimated_cost: null,
+  };
+  const estimated = estimateUsageCost(usage, evidence?.provider || task.binding_snapshot.provider_id, evidence?.model || task.binding_snapshot.model);
+  return {
+    tokens: inputTokens + outputTokens,
+    estimatedCostUsd: estimated?.currency.toUpperCase() === "USD" ? Math.max(0, Number(estimated.amount_decimal)) : 0,
+  };
+}
+
+function controlledLoopLimit(config: AgentDagLoopConfig, state: ControlledLoopRuntimeState): string | null {
+  if (state.iteration >= config.max_iterations) return "max_iterations";
+  if (state.tokens >= config.max_tokens) return "max_tokens";
+  if (state.estimated_cost_usd >= config.max_cost_usd) return "max_cost";
+  if (state.runtime_seconds >= config.max_runtime_seconds) return "max_runtime";
+  if (state.tool_rounds >= config.max_tool_rounds) return "max_tool_rounds";
+  if (state.no_progress_count >= config.no_progress_limit) return "no_progress";
+  if (state.repeated_tool_call_count >= config.repeated_tool_call_limit) return "repeated_tool_call";
+  return null;
+}
+
+function extendControlledLoopBudget(config: AgentDagLoopConfig, state: ControlledLoopRuntimeState, response: Record<string, unknown>): AgentDagLoopConfig {
+  const next = structuredClone(config);
+  const requestedIterations = Number(response.max_iterations || 0);
+  next.max_iterations = Math.min(100, Math.max(next.max_iterations + 1, Number.isInteger(requestedIterations) ? requestedIterations : 0));
+  next.max_tokens = Math.max(next.max_tokens + 1_000, state.tokens + 1_000);
+  next.max_cost_usd = Math.max(next.max_cost_usd + 0.01, state.estimated_cost_usd + 0.01);
+  next.max_runtime_seconds = Math.min(604_800, Math.max(next.max_runtime_seconds + 60, state.runtime_seconds + 60));
+  next.max_tool_rounds = Math.min(100_000, Math.max(next.max_tool_rounds + 4, state.tool_rounds + 4));
+  next.no_progress_limit = Math.min(20, Math.max(next.no_progress_limit + 1, state.no_progress_count + 1));
+  next.repeated_tool_call_limit = Math.min(20, Math.max(next.repeated_tool_call_limit + 1, state.repeated_tool_call_count + 1));
+  return next;
 }
 
 interface AgentDagFanoutConfig {
@@ -762,6 +1057,11 @@ export class AgentDagRunner {
   private readonly ownerId: string;
   private readonly leaseTtlMs: number;
 
+  private saveDag(dag: AgentDagRecord, options: { recovery?: boolean; fork?: boolean } = {}): AgentDagRecord {
+    const fence = activeLeaseFence(dag.dag_id);
+    return saveAgentDag(dag, fence ? { ...options, fence } : options);
+  }
+
   constructor(private readonly options: {
     turnHandler: TurnHandler;
     onNodeCompleted?: (input: { sessionId: string; dagId: string; nodeId: string; summary: string; reviewerAccepted: boolean }) => void | Promise<void>;
@@ -840,10 +1140,13 @@ export class AgentDagRunner {
     const controller = new AbortController();
     this.controllers.set(dag.dag_id, controller);
     let activeLease: AgentDagExecutionLease | null = lease;
+    activeLeaseByDagId.set(dag.dag_id, activeLease);
     const heartbeat = setInterval(() => {
       if (!activeLease) return;
       activeLease = renewAgentDagLease(activeLease, this.leaseTtlMs);
+      if (activeLease) activeLeaseByDagId.set(dag.dag_id, activeLease);
       if (!activeLease && !controller.signal.aborted) {
+        activeLeaseByDagId.delete(dag.dag_id);
         controller.abort(new Error("Agent DAG execution lease was lost."));
       }
     }, Math.max(50, Math.floor(this.leaseTtlMs / 3)));
@@ -878,32 +1181,43 @@ export class AgentDagRunner {
         }
         dag.status = "running";
         dag.updated_at = nowIso();
-        saveAgentDag(dag);
+        this.saveDag(dag);
       });
       while (true) {
         this.applyResolvedHumanGates(dag);
+        const routeEvents = persistResolvedRoutes(dag);
         const dependencySkipped = dag.nodes.filter((node) =>
-          node.status === "queued"
-          && dependenciesResolved(dag, node)
-          && !dependenciesSatisfied(dag, node));
+          {
+            if (node.status !== "queued") return false;
+            const route = explicitRouteState(dag, node, routeEvents);
+            return route.explicit
+              ? route.resolved && !route.satisfied
+              : dependenciesResolved(dag, node) && !dependenciesSatisfied(dag, node);
+          });
         for (const node of dependencySkipped) {
           const task = getAgentTask(dag.workspace_id, node.task_id);
           node.status = "skipped";
           node.metadata = { ...node.metadata, skipped_reason: "dependency_not_satisfied", skipped_at: nowIso() };
           if (task) { task.status = "skipped"; saveAgentTask(task); }
           appendAgentMessage({ workspaceId: dag.workspace_id, dagId: dag.dag_id, taskId: node.task_id, messageType: "task.progress", correlationId: node.task_id, idempotencyKey: `task.skipped:${node.node_id}`, payload: { state: "skipped", reason: "dependency_not_satisfied" }, artifactRefs: [] });
+          appendDagNodeEvent({ dag, node, type: "node.skipped", payload: { reason: "dependency_not_satisfied" }, idempotencySuffix: String(dag.state_revision) });
         }
-        const candidates = dag.nodes.filter((node) => node.status === "queued" && dependenciesSatisfied(dag, node));
+        const candidates = dag.nodes.filter((node) => {
+          if (node.status !== "queued") return false;
+          const route = explicitRouteState(dag, node, routeEvents);
+          return route.explicit ? route.satisfied : dependenciesSatisfied(dag, node);
+        });
         const now = Date.now();
         const waitingForRetry = candidates.filter((candidate) => retryNotBefore(candidate) > now);
         const availableCandidates = candidates.filter((candidate) => retryNotBefore(candidate) <= now);
-        const skipped = availableCandidates.filter((candidate) => !evaluateCondition(candidate.condition, dag.state));
+        const skipped = availableCandidates.filter((candidate) => candidate.kind !== "condition" && candidate.kind !== "branch" && !evaluateCondition(candidate.condition, dag.state));
         for (const node of skipped) {
           const task = getAgentTask(dag.workspace_id, node.task_id);
           node.status = "skipped";
           node.metadata = { ...node.metadata, skipped_reason: "condition_false", skipped_at: nowIso() };
           if (task) { task.status = "skipped"; saveAgentTask(task); }
           appendAgentMessage({ workspaceId: dag.workspace_id, dagId: dag.dag_id, taskId: node.task_id, messageType: "task.progress", correlationId: node.task_id, idempotencyKey: `task.skipped:${node.node_id}`, payload: { state: "skipped", reason: "condition_false" }, artifactRefs: [] });
+          appendDagNodeEvent({ dag, node, type: "node.skipped", payload: { reason: "condition_false" }, idempotencySuffix: String(dag.state_revision) });
         }
         const ready = availableCandidates.filter((node) => node.status === "queued");
         if (!ready.length) {
@@ -949,7 +1263,7 @@ export class AgentDagRunner {
           const changed = this.requeueRetryableFailures(dag);
           if (changed) {
             dag.updated_at = nowIso();
-            saveAgentDag(dag, { recovery: true });
+            this.saveDag(dag, { recovery: true });
           }
           return changed;
         });
@@ -958,7 +1272,7 @@ export class AgentDagRunner {
           const changed = this.requeueRejectedReviews(dag);
           if (changed) {
             dag.updated_at = nowIso();
-            saveAgentDag(dag, { recovery: true });
+            this.saveDag(dag, { recovery: true });
           }
           return changed;
         });
@@ -970,7 +1284,8 @@ export class AgentDagRunner {
           break;
         }
       }
-      const hasFailed = dag.nodes.some((node) => node.status === "failed");
+      persistResolvedRoutes(dag);
+      const hasFailed = dag.nodes.some((node) => node.status === "failed" && node.metadata.failure_routed !== true);
       const allTerminal = dag.nodes.length > 0 && dag.nodes.every((node) => ["completed", "skipped", "failed", "cancelled", "blocked"].includes(node.status));
       const hasBlocked = dag.nodes.some((node) => node.status === "blocked");
       const hasPendingHumanGate = listAgentDagGates(dag.workspace_id, dag.dag_id).some((gate) => gate.status === "pending");
@@ -999,7 +1314,7 @@ export class AgentDagRunner {
       }
       runJsonStorageTransaction(() => {
         dag.updated_at = nowIso();
-        saveAgentDag(dag);
+        this.saveDag(dag);
         const terminalMainAgentRun = latestMainAgentRun(dag);
         if (terminalMainAgentRun) {
           const finalDagStatus = dag.status as AgentDagRecord["status"];
@@ -1019,6 +1334,16 @@ export class AgentDagRunner {
         }
       });
       if (["completed", "failed", "cancelled"].includes(dag.status)) {
+        appendAgentDagEvent({
+          workspaceId: dag.workspace_id,
+          dagId: dag.dag_id,
+          nodeId: dag.dag_id,
+          stateRevision: dag.state_revision,
+          type: "run.completed",
+          payload: { status: dag.status, budget_usage: dag.budget_usage, node_count: dag.nodes.length },
+          idempotencyKey: `run.completed:${dag.status}:${dag.revision}:${dag.state_revision}`,
+          fence: activeLeaseFence(dag.dag_id),
+        });
         await this.options.onDagFinished?.({
           workspaceId: dag.workspace_id,
           sessionId: rootSessionIdForDag(dag),
@@ -1029,6 +1354,7 @@ export class AgentDagRunner {
       return { ok: true, dag_id: dag.dag_id, status: dag.status, nodes: dag.nodes, state: dag.state, state_revision: dag.state_revision, budget_usage: dag.budget_usage };
     } finally {
       clearInterval(heartbeat);
+      activeLeaseByDagId.delete(dag.dag_id);
       if (activeLease) releaseAgentDagLease(activeLease);
       this.running.delete(dag.dag_id);
       this.controllers.delete(dag.dag_id);
@@ -1037,10 +1363,49 @@ export class AgentDagRunner {
 
   private applyResolvedHumanGates(dag: AgentDagRecord): void {
     const gates = listAgentDagGates(dag.workspace_id, dag.dag_id);
-    for (const node of dag.nodes.filter((candidate) => candidate.kind === "human_gate" && candidate.status === "blocked")) {
-      const gate = gates.find((candidate) => candidate.node_id === node.node_id);
+    for (const node of dag.nodes.filter((candidate) => candidate.status === "blocked" && (candidate.kind === "human_gate" || typeof candidate.metadata.loop_limit_gate_id === "string"))) {
+      const gate = gates.find((candidate) => candidate.gate_id === node.metadata.loop_limit_gate_id || candidate.node_id === node.node_id);
       if (!gate || gate.status === "pending") continue;
       const task = getAgentTask(dag.workspace_id, node.task_id);
+      const loopConfig = controlledLoopConfig(node);
+      if (loopConfig && node.metadata.loop_limit_gate_id === gate.gate_id) {
+        const response = gate.response || {};
+        const decision = gate.status === "rejected" ? "stop" : typeof response.decision === "string" ? response.decision : "continue";
+        const loopState = controlledLoopState(node);
+        if (decision === "continue") {
+          node.loop = extendControlledLoopBudget(loopConfig, loopState, response);
+          node.status = "queued";
+          const { loop_limit_gate_id: _gateId, ...metadata } = node.metadata;
+          node.metadata = {
+            ...metadata,
+            next_execution_origin: "revision",
+            controlled_loop: { ...loopState, limit_reason: null },
+          };
+          if (task) {
+            task.status = "queued";
+            task.assigned_agent_run_id = null;
+            task.context = { ...task.context, controlled_loop_decision: { decision, gate_id: gate.gate_id, response } };
+            saveAgentTask(task, { recovery: true });
+          }
+          appendDagNodeEvent({ dag, node, type: "loop.decision.applied", payload: { gate_id: gate.gate_id, decision, next_iteration: loopState.iteration + 1, loop: node.loop }, idempotencySuffix: gate.gate_id });
+          this.saveDag(dag, { recovery: true });
+          continue;
+        }
+        if (decision === "accept_partial") {
+          node.status = "completed";
+          node.metadata = { ...node.metadata, loop_partial_accepted: true, loop_decision_gate_id: gate.gate_id };
+          if (task) { task.status = "completed"; saveAgentTask(task); }
+          appendDagNodeEvent({ dag, node, type: "loop.decision.applied", payload: { gate_id: gate.gate_id, decision, iteration: loopState.iteration }, idempotencySuffix: gate.gate_id });
+          appendDagNodeEvent({ dag, node, type: "node.completed", payload: { gate_id: gate.gate_id, partial: true }, idempotencySuffix: gate.gate_id });
+          continue;
+        }
+        node.status = "failed";
+        node.metadata = { ...node.metadata, loop_stopped: true, loop_decision_gate_id: gate.gate_id, error_code: "controlled_loop_stopped" };
+        if (task) { task.status = "failed"; saveAgentTask(task); }
+        appendDagNodeEvent({ dag, node, type: "loop.decision.applied", payload: { gate_id: gate.gate_id, decision: "stop", iteration: loopState.iteration }, idempotencySuffix: gate.gate_id });
+        appendDagNodeEvent({ dag, node, type: "node.failed", payload: { gate_id: gate.gate_id, error_code: "controlled_loop_stopped" }, idempotencySuffix: gate.gate_id });
+        continue;
+      }
       if (gate.status === "approved" || gate.status === "submitted") {
         node.status = "completed";
         node.metadata = { ...node.metadata, gate_id: gate.gate_id, gate_status: gate.status, gate_response: gate.response || {} };
@@ -1049,16 +1414,31 @@ export class AgentDagRunner {
           ...(gate.response || {}),
           ...(gate.status === "approved" && gate.response?.approved === undefined ? { approved: true } : {}),
         };
+        captureDagNodeEvidence({ dag, node, kind: "output", value: gateResponse });
         assignAtPath(dag.state, `gates.${node.node_id}`, gateResponse);
         assignAtPath(dag.state, `nodes.${node.node_id}.output`, gateResponse);
         const definitionNodeId = typeof node.metadata.definition_node_id === "string" ? node.metadata.definition_node_id : "";
         if (definitionNodeId) assignAtPath(dag.state, definitionNodeId, gateResponse);
         projectNodeStateOutput(dag, node, gateResponse);
         dag.state_revision += 1;
+        appendDagNodeEvent({ dag, node, type: "node.completed", payload: { gate_id: gate.gate_id, gate_status: gate.status } });
       } else if (gate.status === "rejected") {
         node.status = "failed";
-        node.metadata = { ...node.metadata, gate_id: gate.gate_id, gate_status: gate.status };
+        const gateResponse = {
+          ...(gate.response || {}),
+          approved: false,
+          error_code: "human_gate_rejected",
+        };
+        node.metadata = { ...node.metadata, gate_id: gate.gate_id, gate_status: gate.status, gate_response: gateResponse };
         if (task) { task.status = "failed"; saveAgentTask(task); }
+        captureDagNodeEvidence({ dag, node, kind: "output", value: gateResponse });
+        assignAtPath(dag.state, `gates.${node.node_id}`, gateResponse);
+        assignAtPath(dag.state, `nodes.${node.node_id}.output`, gateResponse);
+        const definitionNodeId = typeof node.metadata.definition_node_id === "string" ? node.metadata.definition_node_id : "";
+        if (definitionNodeId) assignAtPath(dag.state, definitionNodeId, gateResponse);
+        projectNodeStateOutput(dag, node, gateResponse);
+        dag.state_revision += 1;
+        appendDagNodeEvent({ dag, node, type: "node.failed", payload: { gate_id: gate.gate_id, gate_status: gate.status, error_code: "human_gate_rejected" } });
       }
     }
   }
@@ -1077,6 +1457,7 @@ export class AgentDagRunner {
       node.status = "queued";
       node.metadata = {
         ...node.metadata,
+        next_execution_origin: "retry",
         retry_attempts_completed: attempts.length,
         retry_next_attempt: attempts.length + 1,
         retry_reason: errorCode,
@@ -1167,6 +1548,24 @@ export class AgentDagRunner {
   private async executeNode(dag: AgentDagRecord, node: AgentDagNode, dagSignal: AbortSignal): Promise<void> {
     const task = getAgentTask(dag.workspace_id, node.task_id);
     if (!task || task.status === "cancelled") return;
+    const requestedOrigin = typeof node.metadata.next_execution_origin === "string" ? node.metadata.next_execution_origin : null;
+    const executionOrigin: AgentRunRecord["execution_origin"] = requestedOrigin === "retry" || requestedOrigin === "revision" || requestedOrigin === "replay" || requestedOrigin === "fork"
+      ? requestedOrigin
+      : Number(node.metadata.execution_generation || 0) > 0 ? "retry" : "initial";
+    const { next_execution_origin: _nextExecutionOrigin, ...previousMetadata } = node.metadata;
+    node.metadata = {
+      ...previousMetadata,
+      execution_generation: Number(node.metadata.execution_generation || 0) + 1,
+      execution_origin: executionOrigin,
+    };
+    captureDagNodeEvidence({ dag, node, kind: "input", value: nodeExecutionInput(dag, node, task) });
+    const orchestrationEvent = appendDagNodeEvent({
+      dag,
+      node,
+      type: "node.started",
+      payload: { node_kind: node.kind, task_id: task.task_id, agent_id: task.binding_snapshot.agent_id, execution_origin: executionOrigin },
+    });
+    node.metadata = { ...node.metadata, orchestration_event_id: orchestrationEvent.event_id };
     if (node.kind === "human_gate") {
       const gate = runJsonStorageTransaction(() => {
         const createdGate = createAgentDagGate({ dag, node, task });
@@ -1174,9 +1573,10 @@ export class AgentDagRunner {
         task.status = "blocked";
         node.metadata = { ...node.metadata, gate_id: createdGate.gate_id };
         saveAgentTask(task);
-        saveAgentDag(dag);
+        this.saveDag(dag);
         return createdGate;
       });
+      appendDagNodeEvent({ dag, node, type: "node.waiting_human", payload: { gate_id: gate.gate_id, gate_type: gate.gate_type, prompt: gate.prompt } });
       await this.emitNodeActivity(dag, node, task, {
         status: "waiting_human",
         summary: gate.prompt,
@@ -1189,10 +1589,10 @@ export class AgentDagRunner {
       task.status = "running";
       node.metadata = { ...node.metadata, control_started_at: nowIso() };
       saveAgentTask(task);
-      saveAgentDag(dag);
+      this.saveDag(dag);
       let materialized: { itemCount: number; generatedNodeCount: number; branchCount: number } | null = null;
       try {
-        const config = node.kind === "fanout" ? fanoutConfig(node) : null;
+        const config = node.kind === "fanout" || node.kind === "foreach" ? fanoutConfig(node) : null;
         if (config) materialized = materializeAgentDagFanout({ dag, sourceNode: node, sourceTask: task, config });
       } catch (cause) {
         const error = cause instanceof Error ? cause : new Error(String(cause));
@@ -1202,16 +1602,18 @@ export class AgentDagRunner {
         task.status = "failed";
         node.status = "failed";
         node.metadata = { ...node.metadata, error_code: errorCode, error_message: error.message, failed_at: nowIso() };
+        captureDagNodeEvidence({ dag, node, kind: "output", value: { error_code: errorCode, message: error.message } });
         saveAgentTask(task);
         appendAgentMessage({ workspaceId: dag.workspace_id, dagId: dag.dag_id, taskId: task.task_id, messageType: "task.failed", correlationId: task.task_id, idempotencyKey: `task.failed:${node.node_id}:fanout`, payload: { error_code: errorCode, message: error.message }, artifactRefs: [] });
-        saveAgentDag(dag);
+        appendDagNodeEvent({ dag, node, type: "node.failed", payload: { error_code: errorCode, message: error.message } });
+        this.saveDag(dag);
         return;
       }
-      const output = node.kind === "condition"
-        ? { passed: true, evaluated_condition: node.condition }
-        : node.kind === "combine"
+      const output = node.kind === "condition" || node.kind === "branch"
+        ? { passed: evaluateCondition(node.condition, dag.state), evaluated_condition: node.condition }
+        : node.kind === "combine" || node.kind === "join"
           ? { combined: true, dependency_count: node.depends_on.length }
-          : node.kind === "fanout"
+          : node.kind === "fanout" || node.kind === "foreach"
             ? {
                 fanout_ready: true,
                 item_count: materialized?.itemCount ?? 0,
@@ -1219,6 +1621,10 @@ export class AgentDagRunner {
                 branch_count: materialized?.branchCount ?? dag.nodes.filter((candidate) => candidate.depends_on.includes(node.node_id)).length,
               }
             : { finished: true };
+      captureDagNodeEvidence({ dag, node, kind: "output", value: output });
+      if (node.kind === "fanout" && materialized) {
+        appendDagNodeEvent({ dag, node, type: "fanout.materialized", payload: materialized });
+      }
       node.status = "completed";
       task.status = "completed";
       node.metadata = { ...node.metadata, control_completed_at: nowIso(), control_output: output };
@@ -1228,7 +1634,8 @@ export class AgentDagRunner {
       dag.state_revision += 1;
       saveAgentTask(task);
       appendAgentMessage({ workspaceId: dag.workspace_id, dagId: dag.dag_id, taskId: task.task_id, messageType: "task.result", correlationId: task.task_id, idempotencyKey: `task.result:${node.node_id}:control`, payload: { summary: `${node.kind} control step completed.`, output }, artifactRefs: [] });
-      saveAgentDag(dag);
+      appendDagNodeEvent({ dag, node, type: "node.completed", payload: { node_kind: node.kind } });
+      this.saveDag(dag);
       return;
       });
     }
@@ -1241,16 +1648,18 @@ export class AgentDagRunner {
       : latestMainAgentRun(dag);
     const attempt = listAgentRuns(dag.workspace_id).filter((run) => run.workflow_run_id === dag.dag_id && run.node_run_id === node.node_id).length + 1;
     const agentRun = runJsonStorageTransaction(() => {
-      const createdRun = createAgentRun({ workspaceId: dag.workspace_id, kind: node.role === "reviewer" ? "review" : "delegation", bindingSnapshot: task.binding_snapshot, workflowRunId: dag.dag_id, nodeRunId: node.node_id, parentAgentRunId: parentRun?.agent_run_id || null, attempt, metadata: { agent_task_id: task.task_id, dag_id: dag.dag_id, agent_dag_id: dag.dag_id, depth: task.depth, node_id: node.node_id, node_name: node.name, agent_role: node.role } });
+      const createdRun = createAgentRun({ workspaceId: dag.workspace_id, kind: node.role === "reviewer" ? "review" : "delegation", bindingSnapshot: task.binding_snapshot, workflowRunId: dag.dag_id, nodeRunId: node.node_id, parentAgentRunId: parentRun?.agent_run_id || null, attempt, executionOrigin, metadata: { agent_task_id: task.task_id, dag_id: dag.dag_id, agent_dag_id: dag.dag_id, orchestration_event_id: orchestrationEvent.event_id, execution_origin: executionOrigin, depth: task.depth, node_id: node.node_id, node_name: node.name, agent_role: node.role } });
       task.assigned_agent_run_id = createdRun.agent_run_id;
       saveAgentTask(task);
       dag.budget_usage.agent_runs += 1;
-      saveAgentDag(dag);
+      this.saveDag(dag);
       appendAgentMessage({ workspaceId: dag.workspace_id, dagId: dag.dag_id, taskId: task.task_id, messageType: "task.accepted", fromAgentRunId: createdRun.agent_run_id, toAgentRunId: parentRun?.agent_run_id || null, correlationId: task.task_id, causationId: null, idempotencyKey: `task.accepted:${createdRun.agent_run_id}`, payload: { node_id: node.node_id }, artifactRefs: [] });
       return createdRun;
     });
     const startedAt = Date.now();
     let usedToolRounds = 0;
+    let usedTokens = 0;
+    let usedEstimatedCostUsd = 0;
     let subAgentSessionId: string | null = null;
     let deltaBuffer = "";
     let lastDeltaFlushAt = Date.now();
@@ -1272,6 +1681,7 @@ export class AgentDagRunner {
       taskId: task.task_id,
       agentRunId: agentRun.agent_run_id,
       childSessionId: subAgentSessionId,
+      orchestrationEventId: orchestrationEvent.event_id,
       type,
       status,
       summary,
@@ -1300,7 +1710,7 @@ export class AgentDagRunner {
       const codingWorkspaceOwnerSessionId = typeof dagOwnerSession?.metadata?.coding_workspace_owner_session_id === "string"
         ? dagOwnerSession.metadata.coding_workspace_owner_session_id
         : dag.session_id;
-      session.metadata = { ...(session.metadata || {}), agent_binding_snapshot: task.binding_snapshot, parent_agent_run_id: agentRun.agent_run_id, parent_session_id: dag.session_id, agent_dag_id: dag.dag_id, agent_task_id: task.task_id, subagent: true, hidden_from_task_list: true, delegation_depth: task.depth, coding_workspace_owner_session_id: codingWorkspaceOwnerSessionId, defer_workspace_finalization: true };
+      session.metadata = { ...(session.metadata || {}), agent_binding_snapshot: task.binding_snapshot, parent_agent_run_id: agentRun.agent_run_id, parent_session_id: dag.session_id, agent_dag_id: dag.dag_id, agent_task_id: task.task_id, orchestration_event_id: orchestrationEvent.event_id, subagent: true, hidden_from_task_list: true, delegation_depth: task.depth, coding_workspace_owner_session_id: codingWorkspaceOwnerSessionId, defer_workspace_finalization: true };
       saveSession(session);
       updateSubAgentSessionLifecycle({
         sessionId: session.session_id,
@@ -1356,12 +1766,15 @@ export class AgentDagRunner {
       const reviewFeedback = task.context.review_feedback
         ? `\n\nReviewer feedback from the previous attempt:\n${JSON.stringify(task.context.review_feedback, null, 2)}\nResolve every required revision before returning.`
         : "";
+      const controlledLoopFeedback = task.context.controlled_loop_feedback
+        ? `\n\nControlled loop feedback from the previous iteration:\n${JSON.stringify(task.context.controlled_loop_feedback, null, 2)}\nProduce a materially improved result and satisfy the loop completion condition.`
+        : "";
       const upstreamEvidence = node.role === "reviewer"
         ? `\n\nUpstream execution evidence (durable Control Plane records, not model claims):\n${JSON.stringify(reviewerEvidenceBundle(dag, node), null, 2)}`
         : "";
       const content = node.role === "reviewer"
         ? `${task.objective}${missionContext}${stateContext}${outputContract}${deliverableContract}${acceptanceContract}${upstreamEvidence}\n\nReturn exactly one raw JSON object with: verdict ('accepted' or 'rejected'), criteria [{name, passed, detail}], issues (an array of strings), and required_revisions (an array of strings). Include every field declared by the output schema using its exact field name. Treat the upstream execution evidence above as authoritative Control Plane evidence. The evidence_snapshot_revision is the bundle assembly version and naturally advances after node completion; do not reject solely because an upstream result cites an earlier revision. Do not use Markdown or add prose before or after the JSON.`
-        : `${task.objective}${missionContext}${stateContext}${dependencyContext}${outputContract}${deliverableContract}${acceptanceContract}${reviewFeedback}`;
+        : `${task.objective}${missionContext}${stateContext}${dependencyContext}${outputContract}${deliverableContract}${acceptanceContract}${reviewFeedback}${controlledLoopFeedback}`;
       const structuredResultExpected = node.role === "reviewer" || Boolean(executableOutputContract);
       const result = await this.options.turnHandler({
         sessionId: session.session_id,
@@ -1376,6 +1789,13 @@ export class AgentDagRunner {
             { checkpoint_available: Boolean(checkpointId) },
             `checkpoint.saved:${checkpointId}`,
           );
+          appendDagNodeEvent({
+            dag,
+            node,
+            type: "checkpoint.saved",
+            payload: { checkpoint_id: checkpointId || null, agent_run_id: agentRun.agent_run_id },
+            idempotencySuffix: checkpointId || agentRun.agent_run_id,
+          });
         },
         onDelta: (text) => {
           if (!text) return;
@@ -1465,23 +1885,84 @@ export class AgentDagRunner {
       assertExecutionEvidence(task, session.session_id, structuredOutput);
       const verdict = reviewerOutput?.verdict || null;
       const accepted = verdict?.verdict !== "rejected";
+      const output = { session_id: session.session_id, ...structuredOutput, ...(verdict ? { review: verdict } : {}) };
+      const loopConfig = controlledLoopConfig(node);
+      const iterationRuntimeSeconds = Math.max(1, Math.ceil((Date.now() - startedAt) / 1_000));
+      const measuredUsage = loopUsage(result, content, summary, task);
+      usedTokens = measuredUsage.tokens;
+      usedEstimatedCostUsd = measuredUsage.estimatedCostUsd;
+      const loopActions = loopConfig ? listConversationActions(session.session_id) : [];
+      if (loopConfig?.side_effect_policy === "require_idempotency") {
+        const unsafeAction = loopActions.find((action) => (action.risk_level === "T2" || action.risk_level === "T3") && !action.idempotency_key);
+        if (unsafeAction) {
+          throw Object.assign(new Error(`Controlled loop side effect ${unsafeAction.tool_name} has no stable idempotency key.`), { code: "loop_side_effect_idempotency_required" });
+        }
+      }
+      const previousLoopState = controlledLoopState(node);
+      // Attempt-local transport fields such as the child session id change on
+      // every revision and must not count as business progress.
+      const outputDigest = createHash("sha256").update(JSON.stringify(structuredOutput)).digest("hex");
+      const actionSignatureCounts = { ...previousLoopState.action_signature_counts };
+      for (const action of loopActions) {
+        const signature = `${action.tool_name}:${action.arguments_digest}`;
+        actionSignatureCounts[signature] = (actionSignatureCounts[signature] || 0) + 1;
+      }
+      const loopState: ControlledLoopRuntimeState = {
+        iteration: previousLoopState.iteration + 1,
+        tokens: previousLoopState.tokens + usedTokens,
+        estimated_cost_usd: Number((previousLoopState.estimated_cost_usd + usedEstimatedCostUsd).toFixed(8)),
+        runtime_seconds: previousLoopState.runtime_seconds + iterationRuntimeSeconds,
+        tool_rounds: previousLoopState.tool_rounds + Math.max(usedToolRounds, loopActions.length),
+        no_progress_count: previousLoopState.last_output_digest === outputDigest ? previousLoopState.no_progress_count + 1 : 0,
+        repeated_tool_call_count: Math.max(0, ...Object.values(actionSignatureCounts).map((count) => count - 1)),
+        last_output_digest: outputDigest,
+        action_signature_counts: actionSignatureCounts,
+        limit_reason: null,
+      };
+      const loopSatisfied = loopConfig ? evaluateCondition(loopConfig.until, { ...dag.state, ...output, output }) : true;
+      const loopLimitReason = loopConfig && !loopSatisfied ? controlledLoopLimit(loopConfig, loopState) : null;
+      loopState.limit_reason = loopLimitReason;
+      const loopOutcome: "none" | "completed" | "repeat" | "limit" = !loopConfig
+        ? "none"
+        : loopSatisfied
+          ? "completed"
+          : loopLimitReason
+            ? "limit"
+            : "repeat";
+      captureDagNodeEvidence({ dag, node, kind: "output", value: { output, artifact_refs: artifacts } });
       runJsonStorageTransaction(() => {
-      task.status = accepted ? "completed" : "blocked";
-      node.status = accepted ? "completed" : "blocked";
+      task.status = loopOutcome === "repeat" ? "queued" : loopOutcome === "limit" ? "blocked" : accepted ? "completed" : "blocked";
+      node.status = task.status;
+      if (loopConfig) {
+        node.metadata = {
+          ...node.metadata,
+          controlled_loop: loopState,
+          loop_condition_satisfied: loopSatisfied,
+          loop_last_output: output,
+          ...(loopOutcome === "repeat" ? { next_execution_origin: "revision" } : {}),
+        };
+        task.context = {
+          ...task.context,
+          controlled_loop_feedback: {
+            iteration: loopState.iteration,
+            previous_output: output,
+            completion_condition: loopConfig.until,
+          },
+        };
+      }
       if (node.role === "reviewer") node.metadata = { ...node.metadata, review_verdict: verdict!.verdict, review: verdict };
       agentRun.status = "completed";
       agentRun.session_id = session.session_id;
       agentRun.finished_at = nowIso();
       saveAgentRun(agentRun);
-      saveAgentTask(task);
+      saveAgentTask(task, { recovery: loopOutcome === "repeat" });
       updateSubAgentSessionLifecycle({
         sessionId: session.session_id,
-        status: accepted ? "completed" : "waiting_human",
+        status: loopOutcome === "repeat" ? "running" : loopOutcome === "limit" || !accepted ? "waiting_human" : "completed",
         objective: task.objective,
         summary,
         taskStatus: task.status,
       });
-      const output = { session_id: session.session_id, ...structuredOutput, ...(verdict ? { review: verdict } : {}) };
       const executionEvidence = executionEvidenceForSession(session.session_id);
       const savedResult = saveAgentResult({ task_id: task.task_id, agent_run_id: agentRun.agent_run_id, status: "completed", summary, output, artifact_refs: artifacts, verification: { status: node.role === "reviewer" ? "verified" : "unverified", reviewer_agent_run_id: node.role === "reviewer" ? agentRun.agent_run_id : null, evidence: node.role === "reviewer" ? { review: verdict, execution: executionEvidence } : { execution: executionEvidence } }, error_code: null });
       for (const artifact of artifacts) {
@@ -1505,29 +1986,59 @@ export class AgentDagRunner {
       appendAgentMessage({ workspaceId: dag.workspace_id, dagId: dag.dag_id, taskId: task.task_id, messageType: "task.result", fromAgentRunId: agentRun.agent_run_id, toAgentRunId: parentRun?.agent_run_id || null, correlationId: task.task_id, causationId: null, idempotencyKey: `task.result:${agentRun.agent_run_id}`, payload: { summary, result_id: savedResult.result_id }, artifactRefs: artifacts });
       recordRunEvent(
         "handoff.returned",
-        accepted ? "succeeded" : "waiting",
-        accepted
+        loopOutcome === "limit" || !accepted ? "waiting" : "succeeded",
+        loopOutcome === "repeat"
+          ? `${task.binding_snapshot.agent_name} completed loop iteration ${loopState.iteration}.`
+          : accepted
           ? `${task.binding_snapshot.agent_name} returned the result to the Orchestrator.`
           : `${task.binding_snapshot.agent_name} returned a result that needs revision.`,
-        { artifact_count: artifacts.length, accepted },
+        { artifact_count: artifacts.length, accepted, loop_outcome: loopOutcome, iteration: loopState.iteration },
         `handoff.returned:${agentRun.agent_run_id}`,
       );
       recordRunEvent(
         "agent.completed",
-        accepted ? "succeeded" : "waiting",
-        accepted ? `${task.title} completed.` : `${task.title} needs revision.`,
-        { artifact_count: artifacts.length, accepted },
+        loopOutcome === "limit" || !accepted ? "waiting" : "succeeded",
+        loopOutcome === "repeat" ? `${task.title} iteration ${loopState.iteration} completed; revision scheduled.` : accepted ? `${task.title} completed.` : `${task.title} needs revision.`,
+        { artifact_count: artifacts.length, accepted, loop_outcome: loopOutcome, iteration: loopState.iteration },
         `agent.completed:${agentRun.agent_run_id}`,
       );
-      saveAgentDag(dag);
+      if (loopConfig) {
+        appendDagNodeEvent({ dag, node, type: "loop.iteration.completed", payload: { agent_run_id: agentRun.agent_run_id, iteration: loopState.iteration, execution_origin: agentRun.execution_origin, condition_satisfied: loopSatisfied, metrics: loopState } });
+      }
+      if (loopOutcome === "repeat") {
+        appendDagNodeEvent({ dag, node, type: "loop.iteration.scheduled", payload: { next_iteration: loopState.iteration + 1, execution_origin: "revision" } });
+      } else if (loopOutcome === "limit") {
+        const gate = createAgentDagGate({
+          dag,
+          node,
+          task,
+          config: {
+            gate_type: "input",
+            prompt: `Controlled loop stopped at ${loopLimitReason}. Choose continue, accept_partial, or stop.`,
+            input_schema: { type: "object", properties: { decision: { enum: ["continue", "accept_partial", "stop"] }, max_iterations: { type: "integer", minimum: loopState.iteration + 1 } }, required: ["decision"] },
+            auto_resume: true,
+          },
+        });
+        node.metadata = { ...node.metadata, loop_limit_gate_id: gate.gate_id };
+        appendDagNodeEvent({ dag, node, type: "loop.limit.reached", payload: { gate_id: gate.gate_id, reason: loopLimitReason, iteration: loopState.iteration, metrics: loopState } });
+        appendDagNodeEvent({ dag, node, type: "node.waiting_human", payload: { gate_id: gate.gate_id, gate_type: gate.gate_type, prompt: gate.prompt, reason: loopLimitReason } });
+      } else {
+        appendDagNodeEvent({
+          dag,
+          node,
+          type: accepted ? "node.completed" : "node.waiting_human",
+          payload: { agent_run_id: agentRun.agent_run_id, child_session_id: session.session_id, accepted, artifact_count: artifacts.length },
+        });
+      }
+      this.saveDag(dag, { recovery: loopOutcome === "repeat" });
       });
       await this.emitNodeActivity(dag, node, task, {
         agentRunId: agentRun.agent_run_id,
         childSessionId: session.session_id,
-        status: "completed",
-        summary,
+        status: loopOutcome === "limit" ? "waiting_human" : "completed",
+        summary: loopOutcome === "repeat" ? `Loop iteration ${loopState.iteration} completed; revision scheduled.` : summary,
       });
-      await this.options.onNodeCompleted?.({
+      if (loopOutcome !== "repeat" && loopOutcome !== "limit") await this.options.onNodeCompleted?.({
         sessionId: session.session_id,
         dagId: dag.dag_id,
         nodeId: node.node_id,
@@ -1542,11 +2053,13 @@ export class AgentDagRunner {
         const cancelledDag = getAgentDag(dag.workspace_id, dag.dag_id);
         if (cancelledDag?.status === "cancelled") Object.assign(dag, cancelledDag);
       }
+      const failureErrorCode = cancelled ? "agent_dag_cancelled" : nodeController.signal.aborted ? "agent_task_timeout" : (error as { code?: string })?.code || "subagent_execution_failed";
+      captureDagNodeEvidence({ dag, node, kind: "output", value: { error_code: failureErrorCode, message, cancelled } });
       runJsonStorageTransaction(() => {
       task.status = cancelled ? "cancelled" : "failed";
       node.status = cancelled ? "cancelled" : "failed";
       agentRun.status = cancelled ? "cancelled" : "failed";
-      agentRun.error_code = cancelled ? "agent_dag_cancelled" : nodeController.signal.aborted ? "agent_task_timeout" : (error as { code?: string })?.code || "subagent_execution_failed";
+      agentRun.error_code = failureErrorCode;
       agentRun.error_message = message.slice(0, 2_000);
       agentRun.finished_at = nowIso();
       saveAgentRun(agentRun);
@@ -1569,7 +2082,8 @@ export class AgentDagRunner {
       );
       saveAgentResult({ task_id: task.task_id, agent_run_id: agentRun.agent_run_id, status: cancelled ? "cancelled" : "failed", summary: message, output: {}, artifact_refs: [], verification: { status: "unverified", reviewer_agent_run_id: null, evidence: {} }, error_code: agentRun.error_code });
       appendAgentMessage({ workspaceId: dag.workspace_id, dagId: dag.dag_id, taskId: task.task_id, messageType: cancelled ? "task.cancel" : "task.failed", fromAgentRunId: agentRun.agent_run_id, toAgentRunId: parentRun?.agent_run_id || null, correlationId: task.task_id, causationId: null, idempotencyKey: `${cancelled ? "task.cancel" : "task.failed"}:${agentRun.agent_run_id}`, payload: { error_code: agentRun.error_code, message }, artifactRefs: [] });
-      saveAgentDag(dag);
+      appendDagNodeEvent({ dag, node, type: "node.failed", payload: { agent_run_id: agentRun.agent_run_id, error_code: agentRun.error_code, cancelled, message } });
+      this.saveDag(dag);
       });
       await this.emitNodeActivity(dag, node, task, {
         agentRunId: agentRun.agent_run_id,
@@ -1583,6 +2097,8 @@ export class AgentDagRunner {
       dag.budget_usage.runtime_seconds += Math.ceil((Date.now() - startedAt) / 1000);
       const persistedActionCount = subAgentSessionId ? listConversationActions(subAgentSessionId).length : 0;
       dag.budget_usage.tool_rounds += Math.max(usedToolRounds, persistedActionCount);
+      dag.budget_usage.tokens += usedTokens;
+      dag.budget_usage.estimated_cost_usd = Number((dag.budget_usage.estimated_cost_usd + usedEstimatedCostUsd).toFixed(8));
       dag.updated_at = nowIso();
       const persisted = getAgentDag(dag.workspace_id, dag.dag_id);
       if (persisted?.status === "cancelled") {
@@ -1590,7 +2106,7 @@ export class AgentDagRunner {
         persisted.updated_at = dag.updated_at;
         Object.assign(dag, persisted);
       }
-      saveAgentDag(dag);
+      this.saveDag(dag);
     }
   }
 }

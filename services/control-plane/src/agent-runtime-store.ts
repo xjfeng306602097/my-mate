@@ -47,6 +47,22 @@ function providerConnectionModels(connection: ProviderConnectionRecord): string[
   return normalizeStrings([connection.default_model, ...connection.models]);
 }
 
+function agentModelRoutingMode(policy: AgentVersionRecord["model_policy"]): "inherit" | "preferred" | "pinned" {
+  if (policy.routing_mode === "inherit" || policy.routing_mode === "preferred" || policy.routing_mode === "pinned") {
+    return policy.routing_mode;
+  }
+  if (!policy.provider_connection_id && !policy.model) return "inherit";
+  return policy.allow_runtime_override === false ? "pinned" : "preferred";
+}
+
+function verifiedWorkspaceConnections(workspaceId: string): ProviderConnectionRecord[] {
+  return listProviderConnections("active").filter((connection) => (
+    (connection.workspace_id || "default") === workspaceId &&
+    connection.verification?.status === "verified" &&
+    providerConnectionStatus(connection).credential_configured
+  ));
+}
+
 function validateAgentProviderBinding(
   connection: ProviderConnectionRecord | null,
   workspaceId: string,
@@ -121,6 +137,9 @@ function normalizeAgentRun(run: AgentRunRecord): AgentRunRecord {
     ...run,
     status: parseLifecycleStatus(AGENT_RUN_LIFECYCLE, run.status),
     binding_snapshot: normalizeAgentBindingSnapshot(run.binding_snapshot),
+    execution_origin: ["initial", "retry", "revision", "replay", "fork"].includes(run.execution_origin)
+      ? run.execution_origin
+      : run.attempt > 1 ? "retry" : "initial",
   };
   assertSchemaValid(validateAgentRun, normalized, "AgentRun");
   return normalized;
@@ -258,7 +277,7 @@ function defaultVersion(profile: LegacyAgentSeed | null, workspaceId: string, ve
     role: profileValue.profile_id === "default-agent" ? "orchestrator" : "worker",
     responsibility: profileValue.description || "Complete focused delegated work and return verifiable results.",
     system_prompt: "You are a reliable My Mate task agent. Complete the user's objective using available tools and report verified results.",
-    model_policy: { deployment_id: null, provider_connection_id: profileValue.provider_connection_id || null, model: null, allow_runtime_override: true, routing_preference: "balanced", fallback_models: [], allow_model_escalation: true },
+    model_policy: { routing_mode: profileValue.provider_connection_id ? "preferred" : "inherit", deployment_id: null, provider_connection_id: profileValue.provider_connection_id || null, model: null, allow_runtime_override: true, routing_preference: "balanced", fallback_models: [], allow_model_escalation: true },
     capability_policy: { capability_tags: [], allow_delegation: profileValue.profile_id === "default-agent", input_contract: {}, output_contract: {}, acceptance_criteria: ["Return a complete result with verifiable evidence."], verification_steps: [] },
     tool_policy: { allowed_tools: normalizedAgentTools(profileValue.allowed_tools), denied_tools: [], max_tool_rounds: null },
     skill_policy: {
@@ -353,6 +372,7 @@ export function getAgentVersion(agentId: string, version: number, workspaceId = 
         responsibility: item.responsibility || "Complete focused delegated work and return verifiable results.",
         model_policy: {
           ...item.model_policy,
+          routing_mode: agentModelRoutingMode(item.model_policy),
           routing_preference: item.model_policy.routing_preference || "balanced",
           fallback_models: normalizeStrings(item.model_policy.fallback_models),
           allow_model_escalation: item.model_policy.allow_model_escalation !== false,
@@ -409,10 +429,22 @@ export function evaluateAgentVersionReadiness(
     : [];
   const activeConnections = listProviderConnections("active")
     .filter((connection) => (connection.workspace_id || "default") === workspaceId);
-  const connection = version.model_policy.provider_connection_id
+  const verifiedConnections = verifiedWorkspaceConnections(workspaceId);
+  const routingMode = agentModelRoutingMode(version.model_policy);
+  const preferredConnection = version.model_policy.provider_connection_id
     ? activeConnections.find((item) => item.connection_id === version.model_policy.provider_connection_id) || null
-    : activeConnections[0] || null;
-  const model = version.model_policy.model || connection?.default_model || connection?.models[0] || null;
+    : null;
+  const connection = routingMode === "pinned"
+    ? preferredConnection
+    : preferredConnection && preferredConnection.verification?.status === "verified" && providerConnectionStatus(preferredConnection).credential_configured
+      ? preferredConnection
+      : verifiedConnections[0] || null;
+  const preferredModel = version.model_policy.model;
+  const model = routingMode === "pinned"
+    ? preferredModel || connection?.default_model || connection?.models[0] || null
+    : preferredConnection?.connection_id === connection?.connection_id && preferredModel && connection && providerConnectionModels(connection).includes(preferredModel)
+      ? preferredModel
+      : connection?.default_model || connection?.models[0] || null;
   const credentialConfigured = connection ? providerConnectionStatus(connection).credential_configured : false;
   const issues = [
     ...missingSkills.map((skillId) => `Missing Skill: ${skillId}`),
@@ -461,6 +493,15 @@ export function upsertAgentDefinition(input: {
     : defaultVersion(null, workspaceId, versionNumber, agentId);
   const requested = input.version || {};
   const requestedModelPolicy = requested.model_policy && typeof requested.model_policy === "object" ? requested.model_policy as Record<string, unknown> : {};
+  const mergedModelPolicy = {
+    ...base.model_policy,
+    ...requestedModelPolicy,
+  } as AgentVersionRecord["model_policy"];
+  const requestedRoutingMode = requestedModelPolicy.routing_mode === "inherit" || requestedModelPolicy.routing_mode === "preferred" || requestedModelPolicy.routing_mode === "pinned"
+    ? requestedModelPolicy.routing_mode
+    : ["provider_connection_id", "model", "allow_runtime_override"].some((key) => Object.prototype.hasOwnProperty.call(requestedModelPolicy, key))
+      ? agentModelRoutingMode({ ...mergedModelPolicy, routing_mode: undefined })
+      : agentModelRoutingMode(base.model_policy);
   const requestedCapabilityPolicy = requested.capability_policy && typeof requested.capability_policy === "object" ? requested.capability_policy as Record<string, unknown> : {};
   const requestedToolPolicy = requested.tool_policy && typeof requested.tool_policy === "object" ? requested.tool_policy as Record<string, unknown> : {};
   const requestedSkillPolicy = requested.skill_policy && typeof requested.skill_policy === "object" ? requested.skill_policy as Record<string, unknown> : {};
@@ -473,8 +514,8 @@ export function upsertAgentDefinition(input: {
     responsibility: typeof requested.responsibility === "string" ? requested.responsibility.trim().slice(0, 4_000) : base.responsibility,
     system_prompt: typeof requested.system_prompt === "string" ? requested.system_prompt.slice(0, 64_000) : base.system_prompt,
     model_policy: {
-      ...base.model_policy,
-      ...requestedModelPolicy,
+      ...mergedModelPolicy,
+      routing_mode: requestedRoutingMode,
       routing_preference: ["quality", "balanced", "cost", "latency"].includes(String(requestedModelPolicy.routing_preference))
         ? requestedModelPolicy.routing_preference as NonNullable<AgentVersionRecord["model_policy"]["routing_preference"]>
         : base.model_policy.routing_preference,
@@ -538,12 +579,22 @@ export function upsertAgentDefinition(input: {
     updated_at: timestamp,
   };
   validateLockedSkills(workspaceId, version.skill_policy.locked_skills);
-  if (version.model_policy.provider_connection_id) {
+  const routingMode = agentModelRoutingMode(version.model_policy);
+  if (routingMode === "inherit") {
+    version.model_policy.provider_connection_id = null;
+    version.model_policy.model = null;
+    version.model_policy.allow_runtime_override = true;
+  } else {
+    if (!version.model_policy.provider_connection_id) {
+      throw Object.assign(new Error(`${routingMode === "pinned" ? "Pinned" : "Preferred"} model routing requires a Provider Connection.`), {
+        code: "agent_provider_required",
+      });
+    }
     const connection = getProviderConnection(version.model_policy.provider_connection_id);
     if (connection && !version.model_policy.model) {
       version.model_policy.model = connection.default_model || connection.models[0] || null;
     }
-    version.model_policy.allow_runtime_override = false;
+    version.model_policy.allow_runtime_override = routingMode !== "pinned";
     validateAgentProviderBinding(connection, workspaceId, version.model_policy.model);
   }
   write(file(AGENT_DEFINITIONS_DIR, agentId), definition);
@@ -603,6 +654,7 @@ export function createAgentBindingSnapshot(input: {
     definition = { agent_id: agentId, workspace_id: workspaceId, name: "My Mate Agent", description: "Compatibility Agent generated from the existing Provider Connection.", latest_version: 1, published_version: 1, status: "active", metadata: { migrated_from: "connection" }, created_at: timestamp, updated_at: timestamp };
     write(file(AGENT_DEFINITIONS_DIR, agentId), definition);
     const compatibilityVersion = defaultVersion(null, workspaceId, 1, agentId);
+    compatibilityVersion.model_policy.routing_mode = "preferred";
     compatibilityVersion.model_policy.provider_connection_id = connection.connection_id;
     compatibilityVersion.metadata = { migrated_from: "connection", capability_policy_migration: "canonical_v1" };
     write(versionFile(agentId, 1), compatibilityVersion);
@@ -616,9 +668,10 @@ export function createAgentBindingSnapshot(input: {
   const agent = getAgentVersion(definition.agent_id, version, workspaceId);
   if (!agent || agent.status === "retired") throw Object.assign(new Error(`Agent version ${definition.agent_id}@${version} is unavailable.`), { code: "agent_version_not_found" });
   validateLockedSkills(workspaceId, agent.skill_policy.locked_skills);
+  const routingMode = agentModelRoutingMode(agent.model_policy);
   const pinnedConnectionId = agent.model_policy.provider_connection_id;
   const pinnedModel = agent.model_policy.model;
-  const runtimeOverrideAllowed = agent.model_policy.allow_runtime_override === true;
+  const runtimeOverrideAllowed = routingMode !== "pinned";
   if (!runtimeOverrideAllowed && input.providerConnectionId && pinnedConnectionId && input.providerConnectionId !== pinnedConnectionId) {
     throw Object.assign(new Error(`Agent ${definition.agent_id}@${agent.version} is pinned to Provider Connection ${pinnedConnectionId}.`), {
       code: "agent_provider_override_forbidden",
@@ -629,14 +682,28 @@ export function createAgentBindingSnapshot(input: {
       code: "agent_model_override_forbidden",
     });
   }
-  const connectionId = runtimeOverrideAllowed || !pinnedConnectionId
-    ? input.providerConnectionId || pinnedConnectionId
-    : pinnedConnectionId;
-  const connection = connectionId ? getProviderConnection(connectionId) : listProviderConnections("active").find((item) => (item.workspace_id || "default") === workspaceId);
+  const preferredConnection = pinnedConnectionId ? getProviderConnection(pinnedConnectionId) : null;
+  const preferredConnectionUsable = Boolean(
+    preferredConnection &&
+    preferredConnection.status === "active" &&
+    (preferredConnection.workspace_id || "default") === workspaceId &&
+    preferredConnection.verification?.status === "verified" &&
+    providerConnectionStatus(preferredConnection).credential_configured,
+  );
+  const connectionId = routingMode === "pinned"
+    ? pinnedConnectionId
+    : input.providerConnectionId || (preferredConnectionUsable ? pinnedConnectionId : null);
+  const connection = connectionId ? getProviderConnection(connectionId) : verifiedWorkspaceConnections(workspaceId)[0] || null;
   if (!connection) throw Object.assign(new Error("No Provider Connection is available for the Agent."), { code: "agent_provider_unavailable" });
-  const model = runtimeOverrideAllowed || !pinnedModel
-    ? input.model || pinnedModel || connection.default_model || connection.models[0]
-    : pinnedModel;
+  const preferredModelAvailable = Boolean(pinnedModel && providerConnectionModels(connection).includes(pinnedModel));
+  const model = routingMode === "pinned"
+    ? pinnedModel
+    : input.model || (preferredModelAvailable ? pinnedModel : null) || connection.default_model || connection.models[0];
+  if (!model) {
+    throw Object.assign(new Error(`Provider Connection ${connection.connection_id} does not expose a model for this Agent.`), {
+      code: "agent_model_required",
+    });
+  }
   validateAgentProviderBinding(connection, workspaceId, model);
   const provider = providerDefinitionFromConnection(connection);
   const deployment = deploymentFromConnection(connection, provider, model);
@@ -655,6 +722,7 @@ export function createAgentBindingSnapshot(input: {
     model_deployment_id: deployment.deployment_id,
     model: deployment.model,
     model_routing_policy: {
+      routing_mode: routingMode,
       routing_preference: agent.model_policy.routing_preference || "balanced",
       fallback_models: normalizeStrings(agent.model_policy.fallback_models),
       allow_model_escalation: agent.model_policy.allow_model_escalation !== false,
@@ -727,9 +795,9 @@ export function resolveSessionAgentBinding(session: { workspace_id?: string; met
   return snapshot;
 }
 
-export function createAgentRun(input: { workspaceId: string; kind: AgentRunKind; bindingSnapshot: AgentBindingSnapshot; sessionId?: string | null; workflowRunId?: string | null; nodeRunId?: string | null; scheduleId?: string | null; scheduleRunId?: string | null; parentAgentRunId?: string | null; attempt?: number; metadata?: Record<string, unknown> }): AgentRunRecord {
+export function createAgentRun(input: { workspaceId: string; kind: AgentRunKind; bindingSnapshot: AgentBindingSnapshot; sessionId?: string | null; workflowRunId?: string | null; nodeRunId?: string | null; scheduleId?: string | null; scheduleRunId?: string | null; parentAgentRunId?: string | null; attempt?: number; executionOrigin?: AgentRunRecord["execution_origin"]; metadata?: Record<string, unknown> }): AgentRunRecord {
   const timestamp = nowIso();
-  const run: AgentRunRecord = { agent_run_id: `agent_run_${randomUUID()}`, workspace_id: input.workspaceId, kind: input.kind, status: "running", binding_snapshot: normalizeAgentBindingSnapshot(input.bindingSnapshot), session_id: input.sessionId || null, workflow_run_id: input.workflowRunId || null, node_run_id: input.nodeRunId || null, schedule_id: input.scheduleId || null, schedule_run_id: input.scheduleRunId || null, parent_agent_run_id: input.parentAgentRunId || null, attempt: Math.max(1, Math.floor(input.attempt || 1)), input_digest: null, output_digest: null, error_code: null, error_message: null, created_at: timestamp, started_at: timestamp, finished_at: null, metadata: input.metadata || {} };
+  const run: AgentRunRecord = { agent_run_id: `agent_run_${randomUUID()}`, workspace_id: input.workspaceId, kind: input.kind, status: "running", binding_snapshot: normalizeAgentBindingSnapshot(input.bindingSnapshot), session_id: input.sessionId || null, workflow_run_id: input.workflowRunId || null, node_run_id: input.nodeRunId || null, schedule_id: input.scheduleId || null, schedule_run_id: input.scheduleRunId || null, parent_agent_run_id: input.parentAgentRunId || null, attempt: Math.max(1, Math.floor(input.attempt || 1)), execution_origin: input.executionOrigin || "initial", input_digest: null, output_digest: null, error_code: null, error_message: null, created_at: timestamp, started_at: timestamp, finished_at: null, metadata: input.metadata || {} };
   return write(file(AGENT_RUNS_DIR, run.agent_run_id), normalizeAgentRun(run));
 }
 export function saveAgentRun(run: AgentRunRecord, options: { recovery?: boolean } = {}): AgentRunRecord {

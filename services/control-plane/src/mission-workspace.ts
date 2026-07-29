@@ -1426,11 +1426,10 @@ function buildMissionSpecSummaryFromSession(
   const persistedRouteState = getPersistedRouteState(session);
   const persistedRevisionLineage = getPersistedRevisionLineage(session);
   const persistedRequestedOutputs = getPersistedRequestedOutputs(session);
-  const stableRequestedOutputs = activePlanContent
-    ? requestedOutputs
-    : persistedRequestedOutputs.length > 0
-      ? persistedRequestedOutputs
-      : requestedOutputs;
+  const stableRequestedOutputs = uniqueStrings([
+    ...persistedRequestedOutputs,
+    ...requestedOutputs,
+  ]);
 
   const openQuestions = uniqueStrings([
     ...(Array.isArray(latestGoalUpdate?.content.open_questions)

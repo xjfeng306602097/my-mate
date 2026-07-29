@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 
 import {
+  agentActivityDisplayStatus,
   agentDelegationStatusFromEvent,
   isAgentDelegationRunning,
 } from "../src/agent-run-status-model.js";
@@ -25,4 +26,11 @@ test("Agent delegation stops breathing for approval and terminal states", () => 
 test("Assignment alone does not claim that the Agent is already working", () => {
   assert.equal(agentDelegationStatusFromEvent("queued", { type: "task.assigned", status: "info" }), "accepted");
   assert.equal(agentDelegationStatusFromEvent("waiting_human", { type: "task.assigned", status: "info" }), "waiting_human");
+});
+
+test("historical Agent start events stop presenting as active work", () => {
+  assert.equal(agentActivityDisplayStatus("started", "running"), "running");
+  assert.equal(agentActivityDisplayStatus("started", "completed"), "started");
+  assert.equal(agentActivityDisplayStatus("started", "failed"), "started");
+  assert.equal(agentActivityDisplayStatus("completed", "completed"), "completed");
 });

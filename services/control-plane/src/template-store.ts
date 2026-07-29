@@ -18,6 +18,7 @@ import {
   normalizeAgentBindingSnapshot,
   rebindAgentBindingSnapshot,
 } from "./agent-runtime-store.js";
+import { recordLegacyCompatibilityReads, type LegacyCompatibilityReadInput } from "./legacy-compatibility-telemetry.js";
 
 function templatePath(templateId: string): string {
   return path.join(TEMPLATES_DIR, `${templateId}.json`);
@@ -34,19 +35,38 @@ function canonicalizeTemplate(template: WorkflowTemplateRecord): WorkflowTemplat
     agent_profile_bindings?: Record<string, unknown>;
   };
   const { agent_profile_bindings: _legacyBindings, ...canonicalTemplate } = legacy;
+  const compatibilityReads: LegacyCompatibilityReadInput[] = [];
+  const nodes = template.nodes.map((node) => {
+    const legacyNode = node as typeof node & { agent_profile?: string | null; openclaw_agent_id?: string | null };
+    if (legacyNode.agent_profile?.trim()) {
+      compatibilityReads.push({
+        workspaceId: template.workspace_scope,
+        kind: "workflow_agent_profile",
+        resourceId: template.template_id,
+        field: "nodes.agent_profile",
+      });
+    }
+    if (legacyNode.openclaw_agent_id) {
+      compatibilityReads.push({
+        workspaceId: template.workspace_scope,
+        kind: "workflow_openclaw_agent_id",
+        resourceId: template.template_id,
+        field: "nodes.openclaw_agent_id",
+      });
+    }
+    const { agent_profile: legacyAgentId, openclaw_agent_id: _legacyRuntimeAgentId, ...canonicalNode } = legacyNode;
+    return {
+      ...canonicalNode,
+      agent_id: canonicalNode.agent_id || legacyAgentId || null,
+      agent_binding_snapshot: canonicalNode.agent_binding_snapshot
+        ? normalizeAgentBindingSnapshot(canonicalNode.agent_binding_snapshot)
+        : null,
+    };
+  });
+  recordLegacyCompatibilityReads(compatibilityReads);
   return {
     ...canonicalTemplate,
-    nodes: template.nodes.map((node) => {
-      const legacyNode = node as typeof node & { agent_profile?: string | null; openclaw_agent_id?: string | null };
-      const { agent_profile: legacyAgentId, openclaw_agent_id: _legacyRuntimeAgentId, ...canonicalNode } = legacyNode;
-      return {
-        ...canonicalNode,
-        agent_id: canonicalNode.agent_id || legacyAgentId || null,
-        agent_binding_snapshot: canonicalNode.agent_binding_snapshot
-          ? normalizeAgentBindingSnapshot(canonicalNode.agent_binding_snapshot)
-          : null,
-      };
-    }),
+    nodes,
   };
 }
 

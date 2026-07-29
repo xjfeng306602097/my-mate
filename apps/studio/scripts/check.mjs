@@ -13,22 +13,30 @@ const files = [
   "src/runtime-evaluation-view.js",
   "src/runtime-node-drawer.js",
   "src/task-guidance-model.js",
+  "src/task-timeline-model.js",
   "src/task-intelligence-model.js",
   "src/workspace-change-diff-model.js",
   "src/workboard-files-model.js",
   "src/agent-model-binding-model.js",
   "src/agent-conversation-presenter.js",
   "src/agent-run-status-model.js",
+  "src/agent-run-grid-model.js",
   "src/agent-dag-polling-model.js",
   "src/authoring-graph-interaction-model.js",
   "src/proposal-presentation-model.js",
   "src/workflow-version-model.js",
   "src/workspace-task-tree-model.js",
+  "src/task-multi-selection-model.js",
+  "src/async-resource-model.js",
+  "src/feedback-center-model.js",
+  "src/task-execution-route-model.js",
+  "src/conversation-usage-model.js",
   "src/runtime-graph-fixtures.js",
   "src/runtime-graph-fixture.js",
   "scripts/visual-check.mjs",
   "scripts/conversation-ui-regression.mjs",
   "scripts/desktop-workflow-e2e.mjs",
+  "scripts/agent-run-grid-desktop-check.mjs",
   "scripts/authoring-graph-visual-check.mjs",
   "scripts/runtime-graph-visual-check.mjs",
 ];
@@ -57,6 +65,11 @@ const taskGuidanceTests = spawnSync(process.execPath, ["--test", "test/task-guid
 });
 if (taskGuidanceTests.status !== 0) process.exit(taskGuidanceTests.status || 1);
 
+const taskTimelineTests = spawnSync(process.execPath, ["--test", "test/task-timeline-model.test.mjs"], {
+  stdio: "inherit",
+});
+if (taskTimelineTests.status !== 0) process.exit(taskTimelineTests.status || 1);
+
 const taskIntelligenceTests = spawnSync(process.execPath, ["--test", "test/task-intelligence-model.test.mjs"], {
   stdio: "inherit",
 });
@@ -77,6 +90,31 @@ const workspaceTaskTreeTests = spawnSync(process.execPath, ["--test", "test/work
 });
 if (workspaceTaskTreeTests.status !== 0) process.exit(workspaceTaskTreeTests.status || 1);
 
+const taskMultiSelectionTests = spawnSync(process.execPath, ["--test", "test/task-multi-selection-model.test.mjs"], {
+  stdio: "inherit",
+});
+if (taskMultiSelectionTests.status !== 0) process.exit(taskMultiSelectionTests.status || 1);
+
+const asyncResourceTests = spawnSync(process.execPath, ["--test", "test/async-resource-model.test.mjs"], {
+  stdio: "inherit",
+});
+if (asyncResourceTests.status !== 0) process.exit(asyncResourceTests.status || 1);
+
+const feedbackCenterTests = spawnSync(process.execPath, ["--test", "test/feedback-center-model.test.mjs"], {
+  stdio: "inherit",
+});
+if (feedbackCenterTests.status !== 0) process.exit(feedbackCenterTests.status || 1);
+
+const taskExecutionRouteTests = spawnSync(process.execPath, ["--test", "test/task-execution-route-model.test.mjs"], {
+  stdio: "inherit",
+});
+if (taskExecutionRouteTests.status !== 0) process.exit(taskExecutionRouteTests.status || 1);
+
+const conversationUsageTests = spawnSync(process.execPath, ["--test", "test/conversation-usage-model.test.mjs"], {
+  stdio: "inherit",
+});
+if (conversationUsageTests.status !== 0) process.exit(conversationUsageTests.status || 1);
+
 const workboardFilesTests = spawnSync(process.execPath, ["--test", "test/workboard-files-model.test.mjs"], {
   stdio: "inherit",
 });
@@ -96,6 +134,11 @@ const agentRunStatusModelTests = spawnSync(process.execPath, ["--test", "test/ag
   stdio: "inherit",
 });
 if (agentRunStatusModelTests.status !== 0) process.exit(agentRunStatusModelTests.status || 1);
+
+const agentRunGridModelTests = spawnSync(process.execPath, ["--test", "test/agent-run-grid-model.test.mjs"], {
+  stdio: "inherit",
+});
+if (agentRunGridModelTests.status !== 0) process.exit(agentRunGridModelTests.status || 1);
 
 const agentDagPollingModelTests = spawnSync(process.execPath, ["--test", "test/agent-dag-polling-model.test.mjs"], {
   stdio: "inherit",
@@ -144,6 +187,13 @@ const smokeMarkers = [
   ["desktop workspace bridge", appSource, "globalThis.myMateDesktop"],
   ["workspace-first sidebar tree", appSource, "function renderDesktopWorkspaceTree"],
   ["workspace task grouping model", appSource, "groupWorkspaceTasks"],
+  ["workspace task multi-selection model", appSource, "toggleTaskMultiSelection"],
+  ["workspace task Ctrl/Cmd selection", appSource, "event.ctrlKey || event.metaKey"],
+  ["workspace task bulk archive", appSource, "async function archiveSelectedWorkspaceTasks"],
+  ["workspace task bulk archive API", appSource, "/api/sessions/bulk-archive"],
+  ["Studio JSON request headers preserve defaults", appSource, "const { headers: optionHeaders = {}, ...fetchOptions } = options"],
+  ["Studio bulk archive idempotency proxy", studioServerSource, 'req.headers["idempotency-key"]'],
+  ["workspace task selection local refresh", appSource, "if (!renderDesktopWorkspaceTreeSurface()) render();"],
   ["workspace task startup session hydration", appSource, "loadSessions(false)"],
   ["workspace creator modal", appSource, "function renderWorkspaceCreator"],
   ["workspace modal global overlay", appSource, "${renderWorkspaceCreator()}"],
@@ -151,14 +201,17 @@ const smokeMarkers = [
   ["workspace task drop target", appSource, "data-workspace-drop-project-id"],
   ["workspace task durable reassignment", appSource, "async function moveTaskToDesktopProject"],
   ["workspace task local tree refresh", appSource, "function renderDesktopWorkspaceTreeSurface"],
+  ["workspace task scroll preservation", appSource, '.orchestrator-sidebar .workspace-tree-list'],
   ["workspace task move performance metric", appSource, "fullRenderDelta"],
-  ["Tasks, Build, Operate, and System navigation tabs", appSource, 'data-action="switch-navigation-tab"'],
+  ["workspace task bulk action styles", styleSource, ".workspace-task-bulk-bar"],
+  ["Tasks, Scheduled, Inbox, and Advanced navigation tabs", appSource, 'data-action="switch-navigation-tab"'],
   ["Task navigation default", appSource, 'navigationTab: "task"'],
-  ["Build navigation group", appSource, 'data-tab="build"'],
-  ["Operate navigation group", appSource, 'data-tab="operate"'],
-  ["System navigation group", appSource, 'data-tab="system"'],
+  ["Advanced navigation group", appSource, 'data-tab="advanced"'],
+  ["Advanced Build section", appSource, 'renderAdvancedGroup("Build"'],
+  ["Advanced Operate section", appSource, 'renderAdvancedGroup("Operate"'],
+  ["Advanced System section", appSource, 'renderAdvancedGroup("System"'],
   ["navigation tab ownership", appSource, 'aria-controls="nav-panel-task"'],
-  ["Mission Workspace entry", appSource, 'label: "Mission Workspace"'],
+  ["Task-first primary navigation", appSource, '>Tasks</button>'],
   ["conversation-first task CTA", appSource, "Start conversation"],
   ["Control Plane status recovery", appSource, "function controlPlaneBanner"],
   ["Workflow editor default view", appSource, 'if (nav === "templates") state.activeView = "template"'],
@@ -171,6 +224,10 @@ const smokeMarkers = [
   ["delegation drawer cleared across task navigation", appSource, "delegationDrawerWasOpen"],
   ["Agent activity event stream", appSource, "function openAgentEventStream"],
   ["Agent event stream protocol", appSource, 'source.addEventListener("agent.event"'],
+  ["parallel Agent collaboration surface", appSource, "Parallel Agent work"],
+  ["parallel Agent card grid", styleSource, ".agent-delegation-grid"],
+  ["parallel Agent progress strip", styleSource, ".agent-delegation-progress"],
+  ["mobile Agent card layout isolation", styleSource, ".agent-delegation-row.agent-delegation-card"],
   ["Agent activity timeline", appSource, "data-agent-activity-timeline"],
   ["Agent activity, conversation, and outputs tabs", appSource, '["activity", "Activity"], ["conversation", "Conversation"], ["outputs", "Outputs"]'],
   ["Agent event stream cleanup", appSource, "closeAgentEventStream();"],
@@ -179,11 +236,15 @@ const smokeMarkers = [
   ["Studio Agent event SSE proxy", studioServerSource, "agent-runs"],
   ["Studio SSE resume cursor forwarding", studioServerSource, 'req.headers["last-event-id"]'],
   ["workflow authoring steps", appSource, "Workflow authoring steps"],
+  ["workflow canvas node palette", appSource, "authoring-node-menu-canvas"],
+  ["workflow canvas wheel zoom", appSource, 'document.addEventListener("wheel"'],
   ["workflow step inspector", appSource, "function renderWorkflowSelectionInspector"],
   ["workflow authoring no mission rail", appSource, "workflow-authoring-layout"],
   ["workspace-scoped new task", appSource, "beginNewTaskInProject"],
   ["new task automatic workspace binding", appSource, 'await ensureDesktopWorkspaceBinding(sessionId, "snapshot-read")'],
   ["desktop workspace picker", appSource, 'data-action="choose-desktop-workspace"'],
+  ["Workspace onboarding step", appSource, 'id="setup-tab-workspace"'],
+  ["mobile fixed primary navigation", styleSource, "bottom: max(10px, env(safe-area-inset-bottom))"],
   ["desktop workspace browser fallback", appSource, 'class="task-desktop-required"'],
   ["desktop workspace file context", appSource, "desktop_text_content"],
   ["runtime evidence timestamp formatter", appSource, "formatWorkspaceTimestamp(item.created_at)"],
@@ -195,12 +256,16 @@ const smokeMarkers = [
   ["memory workspace renderer", appSource, "function renderMemoryWorkspace"],
   ["conversation memory activation evidence", appSource, "conversation-memory-context"],
   ["memory empty activation guidance", appSource, "Memory is not influencing replies yet"],
-  ["human-side primary navigation", appSource, '{ id: "inbox", label: "Inbox"'],
+  ["human-side primary navigation", appSource, 'data-tab="inbox"'],
   ["task one-action entry", appSource, 'data-action="orchestrator-send-message"'],
   ["adaptive task guidance", appSource, "function renderTaskGuidance"],
   ["task recommended advance", appSource, 'data-action="${escapeHtml(guidance.primaryAction)}"'],
   ["task proactive decision action", appSource, 'action === "open-task-inbox"'],
   ["task results first surface", appSource, "function renderTaskResults"],
+  ["unified task activity timeline", appSource, "function renderTaskActivityTimeline"],
+  ["task activity timeline filters", appSource, 'data-action="set-task-timeline-filter"'],
+  ["task-local change review", appSource, "Review & apply"],
+  ["task execution overview", appSource, 'component: "execution_overview"'],
   ["compact task result row", appSource, 'class="task-result-file"'],
   ["task result preview action", appSource, 'data-action="open-artifact-preview"'],
   ["session artifact download", appSource, 'class="task-result-download'],
@@ -577,6 +642,19 @@ const autonomySaveEnd = appSource.indexOf("async function loadGovernance", auton
 const autonomySaveSource = appSource.slice(autonomySaveStart, autonomySaveEnd);
 if (autonomySaveStart < 0 || autonomySaveEnd < 0 || autonomySaveSource.includes("/autopilot")) {
   console.error("Studio smoke check failed: global autonomy settings must not mutate a selected Session controller.");
+  process.exit(1);
+}
+
+const agentRunGridStart = appSource.indexOf("function renderAgentRunGrid()");
+const agentRunGridEnd = appSource.indexOf("function renderAgentHostingPanel", agentRunGridStart);
+const agentRunGridSource = appSource.slice(agentRunGridStart, agentRunGridEnd);
+if (
+  agentRunGridStart < 0 ||
+  agentRunGridEnd < 0 ||
+  !agentRunGridSource.includes("formatWorkspaceTimestamp(run.updated_at)") ||
+  agentRunGridSource.includes("formatTimestamp(")
+) {
+  console.error("Studio smoke check failed: Agent run comparison must use the shared workspace timestamp formatter.");
   process.exit(1);
 }
 

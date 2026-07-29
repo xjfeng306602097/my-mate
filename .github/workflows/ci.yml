@@ -18,7 +18,7 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
-          node-version: 22
+          node-version: 22.12.0
           cache: npm
           cache-dependency-path: |
             packages/shared-types/package-lock.json
@@ -39,7 +39,11 @@ jobs:
           npm ci --prefix apps/mobile
           npm ci --prefix apps/studio
           npm ci --prefix apps/desktop
-      - name: Check generated contracts and types
-        run: npm run check
-      - name: Run deterministic test suite
-        run: npm test
+      - name: Run verification and generate report
+        run: npm run verification
+      - name: Upload verification report
+        uses: actions/upload-artifact@v4
+        with:
+          name: verification-report-${{ github.sha }}
+          path: output/verification/
+          retention-days: 30

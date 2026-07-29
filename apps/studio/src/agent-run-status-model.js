@@ -15,6 +15,12 @@ export function isAgentDelegationRunning(status) {
   return String(status || "").toLowerCase() === "running";
 }
 
+export function agentActivityDisplayStatus(eventStatus, delegationStatus) {
+  const event = String(eventStatus || "started").toLowerCase();
+  if (event !== "started") return event;
+  return isAgentDelegationRunning(delegationStatus) ? "running" : "started";
+}
+
 export function agentDelegationStatusFromEvent(currentStatus, event = {}) {
   const type = String(event.type || "");
   if (type === "agent.completed") return event.status === "waiting" ? "blocked" : "completed";
@@ -25,4 +31,3 @@ export function agentDelegationStatusFromEvent(currentStatus, event = {}) {
   if (type === "task.assigned" && ["", "draft", "queued"].includes(String(currentStatus || ""))) return "accepted";
   return String(currentStatus || "queued");
 }
-

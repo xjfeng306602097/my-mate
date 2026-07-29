@@ -18,9 +18,12 @@ import {
   scanRuntimeTimeouts,
 } from "./runtime/runtime-recovery-service.js";
 import { runMemoryMaintenanceSweep } from "./memory-lifecycle.js";
+import { assertDesktopRuntimeConfiguration } from "./desktop-runtime-guard.js";
+import { RuntimeMemoryMonitor } from "./runtime-memory-monitor.js";
 
 export function createControlPlaneRuntimeServer() {
   initializeCapabilityPluginHost();
+  const runtimeMemoryMonitor = new RuntimeMemoryMonitor();
   const executionAdapter = getExecutionAdapter();
   const workerMode = ["docker", "docker-worker", "runtime-worker", "worker"].includes(
     RUNTIME_DISPATCHER_KIND,
@@ -44,6 +47,7 @@ export function createControlPlaneRuntimeServer() {
       runtimeEngine = engine;
     },
     productIntelligenceWatchdog: true,
+    runtimeMemoryMonitor,
   });
   const server = http.createServer(app);
   workerHub?.attach(server);
@@ -60,9 +64,11 @@ export function createControlPlaneRuntimeServer() {
     dispatcher,
     runtimeEngine,
     conversationHub,
+    runtimeMemoryMonitor,
   };
 }
 
+assertDesktopRuntimeConfiguration();
 const dataDirectoryLease = acquireDataDirectoryLease(DATA_DIR, PORT);
 let runtime: ReturnType<typeof createControlPlaneRuntimeServer>;
 try {
@@ -122,6 +128,8 @@ async function startControlPlane(): Promise<void> {
     console.log(
       `Runtime dispatcher: ${runtime.dispatcher?.kind || "legacy-execution-adapter"}`,
     );
+    const memory = runtime.runtimeMemoryMonitor.start();
+    console.log(`Runtime memory monitor: ${memory.pressure}, heap ${(memory.sample.heap_used_ratio * 100).toFixed(1)}%.`);
     void runtime.app.locals.recoverConversationCheckpoints?.().then((summary: {
       recovered?: number;
       results?: unknown[];
@@ -195,6 +203,7 @@ async function shutdown(): Promise<void> {
   if (recoveryWatchdog) clearInterval(recoveryWatchdog);
   if (memoryMaintenanceWatchdog) clearInterval(memoryMaintenanceWatchdog);
   if (userScheduleWatchdog) clearInterval(userScheduleWatchdog);
+  runtime.runtimeMemoryMonitor.stop();
   if (runtime.app.locals.productIntelligenceWatchdog) {
     clearInterval(runtime.app.locals.productIntelligenceWatchdog);
   }

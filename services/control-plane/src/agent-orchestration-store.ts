@@ -14,8 +14,10 @@ import type {
   AgentAutonomyMode,
   AgentBindingSnapshot,
   AgentDagCondition,
+  AgentDagEdge,
   AgentDagGateRecord,
   AgentDagJoinPolicy,
+  AgentDagLoopConfig,
   AgentDagNode,
   AgentDagRecord,
   AgentDagStateMapping,
@@ -32,7 +34,7 @@ import type {
 } from "./types.js";
 import { nowIso, slugify } from "./utils.js";
 import { getAgentRun, getAgentVersion, getPublishedAgentVersion, listAgentDefinitions, listAgentRuns, normalizeAgentBindingSnapshot, saveAgentRun } from "./agent-runtime-store.js";
-import { getAgentDagLease, reclaimExpiredAgentDagLease } from "./agent-dag-lease-store.js";
+import { assertAgentDagLeaseFence, getAgentDagLease, reclaimExpiredAgentDagLease } from "./agent-dag-lease-store.js";
 import {
   AGENT_DAG_LIFECYCLE,
   AGENT_TASK_LIFECYCLE,
@@ -65,6 +67,7 @@ function normalizeDagNode(node: AgentDagNode): AgentDagNode {
     state_input: node.state_input || {},
     state_output: Array.isArray(node.state_output) ? node.state_output : [],
     human_gate: node.human_gate || null,
+    loop: node.loop || null,
     retry_policy: {
       max_attempts: Number.isInteger(node.retry_policy?.max_attempts) && node.retry_policy.max_attempts > 0
         ? Math.min(10, node.retry_policy.max_attempts)
@@ -76,15 +79,42 @@ function normalizeDagNode(node: AgentDagNode): AgentDagNode {
   };
 }
 
+function normalizeDagEdge(edge: AgentDagEdge): AgentDagEdge {
+  return {
+    ...edge,
+    edge_id: edge.edge_id?.trim() || `edge_${randomUUID()}`,
+    from_node_id: edge.from_node_id?.trim() || "",
+    from_port: edge.from_port?.trim().toLowerCase() || "success",
+    to_node_id: edge.to_node_id?.trim() || "",
+    to_port: edge.to_port?.trim().toLowerCase() || "input",
+    condition: edge.condition && typeof edge.condition === "object" && !Array.isArray(edge.condition) ? edge.condition : null,
+    label: edge.label?.trim() || null,
+    priority: Number.isInteger(edge.priority) ? edge.priority : 0,
+    metadata: edge.metadata || {},
+  };
+}
+
 function normalizeDagRecord(dag: AgentDagRecord): AgentDagRecord {
   const normalized = {
     ...dag,
+    workspace_binding_id:
+      typeof dag.workspace_binding_id === "string" && dag.workspace_binding_id.trim()
+        ? dag.workspace_binding_id.trim()
+        : null,
     status: parseLifecycleStatus(AGENT_DAG_LIFECYCLE, dag.status),
     orchestrator_binding: normalizeAgentBindingSnapshot(dag.orchestrator_binding),
     nodes: (dag.nodes || []).map(normalizeDagNode),
+    edges: (dag.edges || []).map(normalizeDagEdge),
     state_schema: dag.state_schema || {},
     state: dag.state || {},
     state_revision: Number.isInteger(dag.state_revision) ? dag.state_revision : 0,
+    budget_usage: {
+      agent_runs: Math.max(0, Number(dag.budget_usage?.agent_runs || 0)),
+      tool_rounds: Math.max(0, Number(dag.budget_usage?.tool_rounds || 0)),
+      runtime_seconds: Math.max(0, Number(dag.budget_usage?.runtime_seconds || 0)),
+      tokens: Math.max(0, Number(dag.budget_usage?.tokens || 0)),
+      estimated_cost_usd: Math.max(0, Number(dag.budget_usage?.estimated_cost_usd || 0)),
+    },
   };
   assertSchemaValid(validateAgentDag, normalized, "AgentDag");
   return normalized;
@@ -216,6 +246,7 @@ export function getAgentTeam(workspaceId: string, teamId: string): AgentTeamReco
 export function createAgentDag(input: {
   workspaceId: string;
   sessionId: string;
+  workspaceBindingId?: string | null;
   sourceMessageId?: string | null;
   idempotencyKey: string;
   teamId?: string | null;
@@ -242,6 +273,7 @@ export function createAgentDag(input: {
     dag_id: `agent_dag_${randomUUID()}`,
     workspace_id: input.workspaceId,
     session_id: input.sessionId,
+    workspace_binding_id: input.workspaceBindingId?.trim() || null,
     source_message_id: input.sourceMessageId || null,
     idempotency_key: input.idempotencyKey,
     team_id: team?.team_id || null,
@@ -253,11 +285,12 @@ export function createAgentDag(input: {
     parent_dag_id: input.parentDagId || null,
     delegation_depth: depth,
     nodes: [],
+    edges: [],
     state_schema: input.stateSchema || {},
     state: input.initialState || {},
     state_revision: 0,
     policy,
-    budget_usage: { agent_runs: 0, tool_rounds: 0, runtime_seconds: 0 },
+    budget_usage: { agent_runs: 0, tool_rounds: 0, runtime_seconds: 0, tokens: 0, estimated_cost_usd: 0 },
     revision: 1,
     created_by: input.createdBy,
     created_at: timestamp,
@@ -266,17 +299,41 @@ export function createAgentDag(input: {
   return saveAgentDag(dag);
 }
 
-export function saveAgentDag(dag: AgentDagRecord, options: { recovery?: boolean } = {}): AgentDagRecord {
+export function saveAgentDag(dag: AgentDagRecord, options: {
+  recovery?: boolean;
+  fork?: boolean;
+  fence?: { lease_id: string; fencing_token: number };
+} = {}): AgentDagRecord {
   const normalized = normalizeDagRecord(dag);
   const targetFile = scopedTarget(AGENT_DAGS_DIR, normalized.workspace_id, normalized.dag_id);
   const previousRaw = read<AgentDagRecord>(targetFile);
+  if (options.fence) {
+    const validFence = assertAgentDagLeaseFence({
+      workspace_id: normalized.workspace_id,
+      dag_id: normalized.dag_id,
+      lease_id: options.fence.lease_id,
+      fencing_token: options.fence.fencing_token,
+    });
+    if (!validFence) {
+      throw Object.assign(new Error("Agent DAG execution lease was fenced by a newer owner."), { code: "agent_dag_lease_fenced" });
+    }
+    const previousToken = Number(previousRaw?.lease_fencing_token || 0);
+    if (previousToken > options.fence.fencing_token) {
+      throw Object.assign(new Error("Agent DAG write was rejected because a newer lease generation already persisted state."), { code: "agent_dag_lease_fenced" });
+    }
+    normalized.lease_fencing_token = options.fence.fencing_token;
+  } else if (previousRaw?.lease_fencing_token) {
+    normalized.lease_fencing_token = previousRaw.lease_fencing_token;
+  }
   if (previousRaw) {
     const previous = normalizeDagRecord(previousRaw);
     assertLifecycleTransition(AGENT_DAG_LIFECYCLE, previous.status, normalized.status, options);
     const previousNodes = new Map(previous.nodes.map((node) => [node.node_id, node]));
     for (const node of normalized.nodes) {
       const previousNode = previousNodes.get(node.node_id);
-      if (previousNode) assertLifecycleTransition(AGENT_TASK_LIFECYCLE, previousNode.status, node.status, options);
+      if (previousNode && !(options.fork && previousNode.status === "queued" && node.status === "completed")) {
+        assertLifecycleTransition(AGENT_TASK_LIFECYCLE, previousNode.status, node.status, options);
+      }
     }
   }
   for (const node of normalized.nodes) {
@@ -298,6 +355,17 @@ export function saveAgentDag(dag: AgentDagRecord, options: { recovery?: boolean 
           code: "agent_task_run_reference_mismatch",
         });
       }
+    }
+  }
+  const nodeIds = new Set(normalized.nodes.map((node) => node.node_id));
+  const edgeIds = new Set<string>();
+  for (const edge of normalized.edges) {
+    if (!edge.edge_id || edgeIds.has(edge.edge_id)) {
+      throw Object.assign(new Error("Every Agent DAG edge requires a unique edge_id."), { code: "agent_dag_edge_duplicate" });
+    }
+    edgeIds.add(edge.edge_id);
+    if (!nodeIds.has(edge.from_node_id) || !nodeIds.has(edge.to_node_id) || edge.from_node_id === edge.to_node_id) {
+      throw Object.assign(new Error(`Agent DAG edge ${edge.edge_id} has invalid endpoints.`), { code: "agent_dag_edge_invalid" });
     }
   }
   return write(targetFile, normalized);
@@ -352,6 +420,7 @@ export function addAgentDagTask(input: {
   stateInput?: Record<string, string>;
   stateOutput?: AgentDagStateMapping[];
   humanGate?: AgentHumanGateConfig | null;
+  loop?: AgentDagLoopConfig | null;
   retryPolicy?: RetryPolicy;
 }): { dag: AgentDagRecord; task: AgentTaskRecord; node: AgentDagNode } {
   const existing = input.dag.nodes.find((node) => {
@@ -434,6 +503,7 @@ export function addAgentDagTask(input: {
     state_input: input.stateInput || {},
     state_output: input.stateOutput || [],
     human_gate: input.humanGate || null,
+    loop: input.loop || null,
     retry_policy: {
       max_attempts: Number.isInteger(input.retryPolicy?.max_attempts) && Number(input.retryPolicy?.max_attempts) > 0
         ? Math.min(10, Number(input.retryPolicy?.max_attempts))
@@ -467,14 +537,16 @@ function normalizeAgentTask(task: AgentTaskRecord): AgentTaskRecord {
   assertSchemaValid(validateAgentTask, normalized, "AgentTask");
   return normalized;
 }
-export function saveAgentTask(task: AgentTaskRecord, options: { recovery?: boolean } = {}): AgentTaskRecord {
+export function saveAgentTask(task: AgentTaskRecord, options: { recovery?: boolean; fork?: boolean } = {}): AgentTaskRecord {
   task.updated_at = nowIso();
   const normalized = normalizeAgentTask(task);
   const targetFile = scopedTarget(AGENT_TASKS_DIR, normalized.workspace_id, normalized.task_id);
   const previousRaw = read<AgentTaskRecord>(targetFile);
   if (previousRaw) {
     const previous = normalizeAgentTask(previousRaw);
-    assertLifecycleTransition(AGENT_TASK_LIFECYCLE, previous.status, normalized.status, options);
+    if (!(options.fork && previous.status === "queued" && normalized.status === "completed")) {
+      assertLifecycleTransition(AGENT_TASK_LIFECYCLE, previous.status, normalized.status, options);
+    }
   }
   return write(targetFile, normalized);
 }
@@ -494,11 +566,12 @@ export function createAgentDagGate(input: {
   dag: AgentDagRecord;
   node: AgentDagNode;
   task: AgentTaskRecord;
+  config?: AgentHumanGateConfig;
 }): AgentDagGateRecord {
   const existing = listAgentDagGates(input.dag.workspace_id, input.dag.dag_id)
     .find((gate) => gate.node_id === input.node.node_id && gate.status === "pending");
   if (existing) return existing;
-  const config = input.node.human_gate;
+  const config = input.config || input.node.human_gate;
   if (!config) throw Object.assign(new Error("Human Gate configuration is missing."), { code: "agent_dag_gate_invalid" });
   const gate: AgentDagGateRecord = {
     gate_id: `agent_gate_${randomUUID()}`,
@@ -640,6 +713,7 @@ export function retryAgentDag(workspaceId: string, dagId: string, reason: string
     delete metadata.retry_not_before;
     node.metadata = {
       ...metadata,
+      next_execution_origin: "retry",
       recovery_reason: reason,
       retried_at: timestamp,
       ...(dependencyRecovery ? { recovered_downstream: true } : {}),
@@ -672,7 +746,7 @@ export function recoverInterruptedAgentDags(workspaceId?: string): AgentDagRecor
       for (const node of dag.nodes) {
         if (node.status !== "running" && node.status !== "accepted") continue;
         node.status = "queued";
-        node.metadata = { ...node.metadata, recovered_after_restart: true, recovered_at: timestamp };
+        node.metadata = { ...node.metadata, next_execution_origin: "replay", recovered_after_restart: true, recovered_at: timestamp };
         const task = getAgentTask(currentWorkspaceId, node.task_id);
         if (task) {
           task.status = "queued";

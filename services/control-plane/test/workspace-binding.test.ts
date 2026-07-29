@@ -210,9 +210,9 @@ test("a read-only Desktop Binding gates mutable Runs and a write Binding routes 
     });
     assert.equal(started.status, 202, JSON.stringify(started.body));
     assert.equal(started.body.execution_kind, "agent_dag");
-    const run = await getJson(`${server.baseUrl}/api/runs/${started.body.run_id}`);
-    assert.equal(run.body.workspace_binding_id, writeBinding.binding_id);
-    assert.equal(run.body.inputs.project_local_repo, undefined);
+    const dag = await getJson(`${server.baseUrl}/api/agent-dags/${started.body.agent_dag_id}`);
+    assert.equal(dag.body.dag.workspace_binding_id, writeBinding.binding_id);
+    assert.equal(dag.body.dag.state.project_local_repo, undefined);
   } finally {
     await server.close();
     fs.rmSync(root, { recursive: true, force: true });

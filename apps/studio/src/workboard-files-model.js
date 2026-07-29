@@ -25,6 +25,47 @@ export function filterWorkboardFileDeliverables(items) {
   ));
 }
 
+function normalizedFileName(value) {
+  return String(value || "")
+    .replaceAll("\\", "/")
+    .split("/")
+    .at(-1)
+    ?.trim()
+    .toLocaleLowerCase() || "";
+}
+
+export function mergeArtifactWorkspaceItems(artifactItems, workspaceItems) {
+  const artifacts = Array.isArray(artifactItems) ? artifactItems : [];
+  const workspace = Array.isArray(workspaceItems) ? workspaceItems : [];
+  const consumedArtifacts = new Set();
+  const mergedWorkspace = workspace.map((workspaceItem) => {
+    if (workspaceItem?.origin !== "artifact") return workspaceItem;
+    const workspaceName = normalizedFileName(workspaceItem.relativePath || workspaceItem.title);
+    const artifactIndex = artifacts.findIndex((artifact, index) => (
+      !consumedArtifacts.has(index) &&
+      workspaceName &&
+      normalizedFileName(artifact?.title) === workspaceName
+    ));
+    if (artifactIndex < 0) return workspaceItem;
+    consumedArtifacts.add(artifactIndex);
+    const artifact = artifacts[artifactIndex];
+    return {
+      ...workspaceItem,
+      kind: "artifact-workspace",
+      title: artifact.title || workspaceItem.title,
+      detail: artifact.detail || workspaceItem.detail,
+      uri: artifact.uri || "",
+      artifactId: artifact.artifactId || "",
+      mimeType: artifact.mimeType || "",
+      hasPreviousVersion: artifact.hasPreviousVersion === true,
+    };
+  });
+  return [
+    ...mergedWorkspace,
+    ...artifacts.filter((_, index) => !consumedArtifacts.has(index)),
+  ];
+}
+
 export function mergeWorkspaceChangeSetHistory(changeSets, fallbackChangeSet = null, workspaceFiles = null) {
   if (Array.isArray(workspaceFiles) && workspaceFiles.length) {
     return workspaceFiles
@@ -41,6 +82,7 @@ export function mergeWorkspaceChangeSetHistory(changeSets, fallbackChangeSet = n
         changeSet: {
           change_set_id: file.change_set_id || "",
           status: file.status || "applied",
+          origin: file.origin || "runtime",
           source_root: file.source_root || "",
           created_at: file.created_at || "",
         },

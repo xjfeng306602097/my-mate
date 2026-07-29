@@ -6,8 +6,10 @@ import { archiveSession, createSession, getSession, saveSession } from "../src/s
 import {
   beginTaskCheckpoint,
   getLatestTaskCheckpoint,
+  getTaskCheckpointSessionAggregate,
   markInterruptedCheckpointsForRecovery,
   transitionTaskCheckpoint,
+  updateTaskCheckpointLongTaskRuntime,
 } from "../src/task-checkpoint-store.js";
 import { getJson, postJson, resetTestRoot, startTestServer } from "./helpers.js";
 
@@ -73,6 +75,38 @@ test("Task checkpoints enforce bounded mode-aware resume transitions", () => {
   assert.equal(recoveredAutopilot?.status, "resumable");
   assert.equal(recoveredAutopilot?.reason, "server_restart");
   assert.equal(recoveredAutopilot?.auto_resume_eligible, true);
+});
+
+test("Task checkpoint Session aggregate keeps multi-turn token evidence visible", () => {
+  resetTestRoot();
+  const session = createSession({ initial_message: "Aggregate a long task", created_by: "checkpoint-user" });
+  const firstUser = createSessionMessage({ session_id: session.session_id, role: "user", kind: "text", content: { text: "First turn" } });
+  const first = beginTaskCheckpoint({ session, sourceUserMessageId: firstUser.message_id });
+  updateTaskCheckpointLongTaskRuntime(first, {
+    ...first.long_task_runtime,
+    cumulative_input_tokens: 1_100_000,
+    cumulative_reported_input_tokens: 1_100_000,
+    cumulative_output_tokens: 2_000,
+    cumulative_total_tokens: 1_102_000,
+    input_token_accounting: "reported",
+  });
+  transitionTaskCheckpoint(getLatestTaskCheckpoint(session.session_id)!, { status: "completed", reason: "turn_completed" });
+  const secondUser = createSessionMessage({ session_id: session.session_id, role: "user", kind: "text", content: { text: "Second turn" } });
+  const second = beginTaskCheckpoint({ session, sourceUserMessageId: secondUser.message_id });
+  updateTaskCheckpointLongTaskRuntime(second, {
+    ...second.long_task_runtime,
+    cumulative_input_tokens: 250_000,
+    cumulative_reported_input_tokens: 250_000,
+    cumulative_output_tokens: 1_000,
+    cumulative_total_tokens: 251_000,
+    input_token_accounting: "reported",
+  });
+  const aggregate = getTaskCheckpointSessionAggregate(session.session_id);
+  assert.equal(aggregate?.checkpoint_count, 2);
+  assert.equal(aggregate?.cumulative_reported_input_tokens, 1_350_000);
+  assert.equal(aggregate?.cumulative_total_tokens, 1_353_000);
+  assert.equal(aggregate?.input_token_accounting, "reported");
+  assert.equal(aggregate?.max_turn_attempts, second.long_task_runtime.max_turn_attempts);
 });
 
 test("Autopilot and Assisted continue across safe checkpoints while Review First defers", async () => {

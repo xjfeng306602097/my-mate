@@ -13,15 +13,11 @@ import { spawn } from "node:child_process";
 // They must run without parallel CPU contention to stay meaningful.
 const SERIAL_FILES = new Set(["memory-m9.test.ts"]);
 
-// Legacy single-process aggregate kept for reference. Running it inside the
-// parallel lane would re-execute every imported suite in one process.
-const EXCLUDED_FILES = new Set(["all.test.ts"]);
-
 const testDir = new URL(".", import.meta.url);
 const packageRoot = new URL("..", testDir);
 
 const files = readdirSync(testDir)
-  .filter((name) => name.endsWith(".test.ts") && !EXCLUDED_FILES.has(name))
+  .filter((name) => name.endsWith(".test.ts"))
   .sort();
 
 const parallelFiles = files

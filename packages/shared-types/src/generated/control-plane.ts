@@ -144,6 +144,158 @@ export type paths = {
         readonly patch?: never;
         readonly trace?: never;
     };
+    readonly "/api/agent-dags/{dagId}/events": {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path?: never;
+            readonly cookie?: never;
+        };
+        /** List the durable DAG-level orchestration timeline */
+        readonly get: {
+            readonly parameters: {
+                readonly query?: {
+                    readonly after_sequence?: number;
+                    readonly limit?: number;
+                };
+                readonly header?: never;
+                readonly path: {
+                    readonly dagId: string;
+                };
+                readonly cookie?: never;
+            };
+            readonly requestBody?: never;
+            readonly responses: {
+                /** @description Ordered orchestration events */
+                readonly 200: {
+                    headers: {
+                        readonly [name: string]: unknown;
+                    };
+                    content: {
+                        readonly "application/json": {
+                            readonly after_sequence: number;
+                            readonly has_more: boolean;
+                            readonly items: readonly components["schemas"]["AgentDagEvent"][];
+                            readonly next_after_sequence: number;
+                        };
+                    };
+                };
+                /** @description Agent DAG not found */
+                readonly 404: {
+                    headers: {
+                        readonly [name: string]: unknown;
+                    };
+                    content?: never;
+                };
+            };
+        };
+        readonly put?: never;
+        readonly post?: never;
+        readonly delete?: never;
+        readonly options?: never;
+        readonly head?: never;
+        readonly patch?: never;
+        readonly trace?: never;
+    };
+    readonly "/api/agent-dags/{dagId}/events/stream": {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path?: never;
+            readonly cookie?: never;
+        };
+        /** Stream the resumable DAG-level orchestration timeline */
+        readonly get: {
+            readonly parameters: {
+                readonly query?: {
+                    readonly after_sequence?: number;
+                };
+                readonly header?: {
+                    readonly "Last-Event-ID"?: number;
+                };
+                readonly path: {
+                    readonly dagId: string;
+                };
+                readonly cookie?: never;
+            };
+            readonly requestBody?: never;
+            readonly responses: {
+                /** @description SSE stream using durable orchestration sequence ids */
+                readonly 200: {
+                    headers: {
+                        readonly [name: string]: unknown;
+                    };
+                    content: {
+                        readonly "text/event-stream": string;
+                    };
+                };
+                /** @description Agent DAG not found */
+                readonly 404: {
+                    headers: {
+                        readonly [name: string]: unknown;
+                    };
+                    content?: never;
+                };
+            };
+        };
+        readonly put?: never;
+        readonly post?: never;
+        readonly delete?: never;
+        readonly options?: never;
+        readonly head?: never;
+        readonly patch?: never;
+        readonly trace?: never;
+    };
+    readonly "/api/agent-dags/{dagId}/fork": {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path?: never;
+            readonly cookie?: never;
+        };
+        readonly get?: never;
+        readonly put?: never;
+        /** Fork a new Agent DAG timeline from a durable checkpoint */
+        readonly post: {
+            readonly parameters: {
+                readonly query?: never;
+                readonly header?: never;
+                readonly path: {
+                    readonly dagId: string;
+                };
+                readonly cookie?: never;
+            };
+            readonly requestBody?: {
+                readonly content: {
+                    readonly "application/json": {
+                        readonly checkpoint_id?: string | null;
+                        readonly idempotency_key?: string;
+                        readonly state?: {
+                            readonly [key: string]: unknown;
+                        };
+                    };
+                };
+            };
+            readonly responses: {
+                /** @description Forked Agent DAG */
+                readonly 201: {
+                    headers: {
+                        readonly [name: string]: unknown;
+                    };
+                    content: {
+                        readonly "application/json": {
+                            readonly fork: components["schemas"]["AgentDag"];
+                        };
+                    };
+                };
+            };
+        };
+        readonly delete?: never;
+        readonly options?: never;
+        readonly head?: never;
+        readonly patch?: never;
+        readonly trace?: never;
+    };
     readonly "/api/agent-dags/{dagId}/gates": {
         readonly parameters: {
             readonly query?: never;
@@ -230,6 +382,101 @@ export type paths = {
         readonly patch?: never;
         readonly trace?: never;
     };
+    readonly "/api/agent-dags/{dagId}/grid": {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path?: never;
+            readonly cookie?: never;
+        };
+        /** Compare stable workflow nodes across durable Agent DAG runs */
+        readonly get: {
+            readonly parameters: {
+                readonly query?: {
+                    readonly max_runs?: number;
+                };
+                readonly header?: never;
+                readonly path: {
+                    readonly dagId: string;
+                };
+                readonly cookie?: never;
+            };
+            readonly requestBody?: never;
+            readonly responses: {
+                /** @description Agent DAG run comparison grid */
+                readonly 200: {
+                    headers: {
+                        readonly [name: string]: unknown;
+                    };
+                    content: {
+                        readonly "application/json": {
+                            readonly [key: string]: unknown;
+                        };
+                    };
+                };
+                /** @description Agent DAG not found */
+                readonly 404: {
+                    headers: {
+                        readonly [name: string]: unknown;
+                    };
+                    content?: never;
+                };
+            };
+        };
+        readonly put?: never;
+        readonly post?: never;
+        readonly delete?: never;
+        readonly options?: never;
+        readonly head?: never;
+        readonly patch?: never;
+        readonly trace?: never;
+    };
+    readonly "/api/agent-dags/{dagId}/nodes/{nodeId}/evidence": {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path?: never;
+            readonly cookie?: never;
+        };
+        /** Get the verified input, output, execution, and routing evidence for one DAG node */
+        readonly get: {
+            readonly parameters: {
+                readonly query?: never;
+                readonly header?: never;
+                readonly path: {
+                    readonly dagId: string;
+                    readonly nodeId: string;
+                };
+                readonly cookie?: never;
+            };
+            readonly requestBody?: never;
+            readonly responses: {
+                /** @description Node execution evidence */
+                readonly 200: {
+                    headers: {
+                        readonly [name: string]: unknown;
+                    };
+                    content: {
+                        readonly "application/json": components["schemas"]["NodeExecutionEvidence"];
+                    };
+                };
+                /** @description Agent DAG node not found */
+                readonly 404: {
+                    headers: {
+                        readonly [name: string]: unknown;
+                    };
+                    content?: never;
+                };
+            };
+        };
+        readonly put?: never;
+        readonly post?: never;
+        readonly delete?: never;
+        readonly options?: never;
+        readonly head?: never;
+        readonly patch?: never;
+        readonly trace?: never;
+    };
     readonly "/api/agent-dags/{dagId}/retry": {
         readonly parameters: {
             readonly query?: never;
@@ -288,6 +535,170 @@ export type paths = {
             readonly requestBody?: never;
             readonly responses: {
                 /** @description Agent DAG run result */
+                readonly 200: {
+                    headers: {
+                        readonly [name: string]: unknown;
+                    };
+                    content?: never;
+                };
+            };
+        };
+        readonly delete?: never;
+        readonly options?: never;
+        readonly head?: never;
+        readonly patch?: never;
+        readonly trace?: never;
+    };
+    readonly "/api/agent-dags/{dagId}/state-edits": {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path?: never;
+            readonly cookie?: never;
+        };
+        /** List durable state edit proposals for an Agent DAG */
+        readonly get: {
+            readonly parameters: {
+                readonly query?: never;
+                readonly header?: never;
+                readonly path: {
+                    readonly dagId: string;
+                };
+                readonly cookie?: never;
+            };
+            readonly requestBody?: never;
+            readonly responses: {
+                /** @description State edit proposals */
+                readonly 200: {
+                    headers: {
+                        readonly [name: string]: unknown;
+                    };
+                    content: {
+                        readonly "application/json": {
+                            readonly items: readonly components["schemas"]["AgentDagStateEdit"][];
+                        };
+                    };
+                };
+            };
+        };
+        readonly put?: never;
+        /** Propose a reviewed edit to explicitly editable checkpoint state */
+        readonly post: {
+            readonly parameters: {
+                readonly query?: never;
+                readonly header?: never;
+                readonly path: {
+                    readonly dagId: string;
+                };
+                readonly cookie?: never;
+            };
+            readonly requestBody: {
+                readonly content: {
+                    readonly "application/json": {
+                        /** @description Map of dot paths to proposed values. */
+                        readonly changes: {
+                            readonly [key: string]: unknown;
+                        };
+                        readonly checkpoint_id?: string | null;
+                        readonly expected_state_revision?: number;
+                        readonly node_id?: string | null;
+                        readonly reason: string;
+                        /** @enum {string} */
+                        readonly resume_strategy?: "resume" | "fork" | "none";
+                    };
+                };
+            };
+            readonly responses: {
+                /** @description Pending state edit proposal with before/after digests */
+                readonly 201: {
+                    headers: {
+                        readonly [name: string]: unknown;
+                    };
+                    content: {
+                        readonly "application/json": {
+                            readonly edit: components["schemas"]["AgentDagStateEdit"];
+                        };
+                    };
+                };
+            };
+        };
+        readonly delete?: never;
+        readonly options?: never;
+        readonly head?: never;
+        readonly patch?: never;
+        readonly trace?: never;
+    };
+    readonly "/api/agent-dags/{dagId}/state-edits/{editId}/apply": {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path?: never;
+            readonly cookie?: never;
+        };
+        readonly get?: never;
+        readonly put?: never;
+        /** Apply a reviewed state edit and resume or fork the DAG */
+        readonly post: {
+            readonly parameters: {
+                readonly query?: never;
+                readonly header?: never;
+                readonly path: {
+                    readonly dagId: string;
+                    readonly editId: string;
+                };
+                readonly cookie?: never;
+            };
+            readonly requestBody?: never;
+            readonly responses: {
+                /** @description Applied state edit */
+                readonly 200: {
+                    headers: {
+                        readonly [name: string]: unknown;
+                    };
+                    content: {
+                        readonly "application/json": {
+                            readonly edit: components["schemas"]["AgentDagStateEdit"];
+                            readonly resume_started: boolean;
+                        };
+                    };
+                };
+            };
+        };
+        readonly delete?: never;
+        readonly options?: never;
+        readonly head?: never;
+        readonly patch?: never;
+        readonly trace?: never;
+    };
+    readonly "/api/agent-dags/{dagId}/state-edits/{editId}/reject": {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path?: never;
+            readonly cookie?: never;
+        };
+        readonly get?: never;
+        readonly put?: never;
+        /** Reject a pending state edit without changing the source DAG */
+        readonly post: {
+            readonly parameters: {
+                readonly query?: never;
+                readonly header?: never;
+                readonly path: {
+                    readonly dagId: string;
+                    readonly editId: string;
+                };
+                readonly cookie?: never;
+            };
+            readonly requestBody?: {
+                readonly content: {
+                    readonly "application/json": {
+                        readonly reason?: string;
+                    };
+                };
+            };
+            readonly responses: {
+                /** @description Rejected state edit */
                 readonly 200: {
                     headers: {
                         readonly [name: string]: unknown;
@@ -3190,7 +3601,10 @@ export type paths = {
             };
         };
         readonly put?: never;
-        /** Create run */
+        /**
+         * Retired direct legacy Run creation endpoint
+         * @description New production executions are AgentDag-only and this endpoint returns 410. It remains enabled solely in the isolated legacy fixture harness when MY_MATE_ENABLE_LEGACY_RUN_CREATION=1.
+         */
         readonly post: {
             readonly parameters: {
                 readonly query?: never;
@@ -3204,7 +3618,7 @@ export type paths = {
                 };
             };
             readonly responses: {
-                /** @description Created */
+                /** @description Created only by the legacy test fixture harness */
                 readonly 201: {
                     headers: {
                         readonly [name: string]: unknown;
@@ -3220,6 +3634,15 @@ export type paths = {
                     };
                     content: {
                         readonly "application/json": components["schemas"]["Error"] | components["schemas"]["RunValidationFailure"];
+                    };
+                };
+                /** @description Direct legacy Run creation has been retired for production callers */
+                readonly 410: {
+                    headers: {
+                        readonly [name: string]: unknown;
+                    };
+                    content: {
+                        readonly "application/json": components["schemas"]["Error"];
                     };
                 };
             };
@@ -4783,6 +5206,23 @@ export type paths = {
         readonly patch?: never;
         readonly trace?: never;
     };
+    readonly "/api/sessions/{sessionId}/execution-route": {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path?: never;
+            readonly cookie?: never;
+        };
+        readonly get?: never;
+        /** Select the Task execution path before its Proposal or Run is fixed */
+        readonly put: operations["updateTaskExecutionRoute"];
+        readonly post?: never;
+        readonly delete?: never;
+        readonly options?: never;
+        readonly head?: never;
+        readonly patch?: never;
+        readonly trace?: never;
+    };
     readonly "/api/sessions/{sessionId}/memory-contexts": {
         readonly parameters: {
             readonly query?: never;
@@ -5525,6 +5965,23 @@ export type paths = {
         readonly patch?: never;
         readonly trace?: never;
     };
+    readonly "/api/skill-host/procedures": {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path?: never;
+            readonly cookie?: never;
+        };
+        readonly get?: never;
+        readonly put?: never;
+        /** Create and enable a versioned no-code Procedure Skill */
+        readonly post: operations["createProcedureSkill"];
+        readonly delete?: never;
+        readonly options?: never;
+        readonly head?: never;
+        readonly patch?: never;
+        readonly trace?: never;
+    };
     readonly "/api/skill-host/profile": {
         readonly parameters: {
             readonly query?: never;
@@ -6042,6 +6499,65 @@ export type paths = {
         readonly patch?: never;
         readonly trace?: never;
     };
+    readonly "/api/templates/{templateId}/test": {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path?: never;
+            readonly cookie?: never;
+        };
+        readonly get?: never;
+        readonly put?: never;
+        /** Validate and canonically compile workflow mock input without executing it */
+        readonly post: {
+            readonly parameters: {
+                readonly query?: never;
+                readonly header?: never;
+                readonly path: {
+                    readonly templateId: string;
+                };
+                readonly cookie?: never;
+            };
+            readonly requestBody?: {
+                readonly content: {
+                    readonly "application/json": {
+                        readonly intent?: string;
+                        readonly mock_input?: Record<string, never>;
+                    };
+                };
+            };
+            readonly responses: {
+                /** @description Dry-run validation and compilation result. No agent, tool, or workspace execution is started. */
+                readonly 200: {
+                    headers: {
+                        readonly [name: string]: unknown;
+                    };
+                    content: {
+                        readonly "application/json": {
+                            readonly compilation: {
+                                readonly definition_id?: string;
+                                readonly edge_count?: number;
+                                /** @constant */
+                                readonly execution_started: false;
+                                readonly node_count?: number;
+                                readonly root_nodes?: readonly string[];
+                            };
+                            readonly mock_input: Record<string, never>;
+                            /** @constant */
+                            readonly mode: "dry_run";
+                            readonly passed: boolean;
+                            readonly validation: Record<string, never>;
+                        };
+                    };
+                };
+            };
+        };
+        readonly delete?: never;
+        readonly options?: never;
+        readonly head?: never;
+        readonly patch?: never;
+        readonly trace?: never;
+    };
     readonly "/api/workspaces": {
         readonly parameters: {
             readonly query?: never;
@@ -6150,13 +6666,16 @@ export type components = {
         };
         readonly AgentDag: {
             readonly budget_usage: {
-                readonly [key: string]: unknown;
+                readonly agent_runs: number;
+                readonly estimated_cost_usd: number;
+                readonly runtime_seconds: number;
+                readonly tokens: number;
+                readonly tool_rounds: number;
             };
             readonly dag_id: string;
             readonly delegation_depth: number;
-            readonly nodes: readonly {
-                readonly [key: string]: unknown;
-            }[];
+            readonly edges: readonly components["schemas"]["DagDefinitionEdge"][];
+            readonly nodes: readonly components["schemas"]["AgentDagNode"][];
             readonly objective: string;
             readonly orchestrator_binding: components["schemas"]["AgentBindingSnapshot"];
             readonly parent_dag_id: string | null;
@@ -6181,11 +6700,46 @@ export type components = {
         } & {
             readonly [key: string]: unknown;
         };
+        readonly AgentDagCondition: {
+            /** @enum {string} */
+            readonly operator: "exists" | "truthy" | "equals" | "not_equals" | "contains";
+            readonly path: string;
+            readonly value?: unknown;
+        };
+        readonly AgentDagEvent: {
+            /** Format: date-time */
+            readonly created_at: string;
+            readonly dag_id: string;
+            readonly event_id: string;
+            readonly idempotency_key: string;
+            readonly node_id: string;
+            readonly payload: {
+                readonly [key: string]: unknown;
+            };
+            readonly sequence: number;
+            readonly state_revision: number;
+            /** @enum {string} */
+            readonly type: "node.input.captured" | "node.started" | "node.output.captured" | "route.evaluated" | "fanout.materialized" | "node.waiting_human" | "node.completed" | "node.failed" | "node.skipped" | "checkpoint.saved" | "loop.iteration.completed" | "loop.iteration.scheduled" | "loop.limit.reached" | "loop.decision.applied" | "state.edit.proposed" | "state.edit.applied" | "state.edit.rejected" | "dag.forked" | "runtime.patch.applied" | "run.completed";
+            readonly workspace_id: string;
+        };
+        readonly AgentDagEvidenceValue: {
+            /** @enum {string} */
+            readonly capture_status: "captured" | "externalized" | "not_captured" | "corrupt";
+            /** Format: date-time */
+            readonly captured_at: string | null;
+            readonly content_digest: string | null;
+            readonly content_ref: string | null;
+            readonly inline_value: unknown;
+            /** @enum {string} */
+            readonly redaction_status: "not_required" | "redacted" | "blocked";
+            readonly size_bytes: number | null;
+        };
         readonly AgentDagGate: {
             readonly auto_resume: boolean;
             /** Format: date-time */
             readonly created_at: string;
             readonly dag_id: string;
+            readonly editable_paths?: readonly string[];
             readonly gate_id: string;
             /** @enum {string} */
             readonly gate_type: "approval" | "input";
@@ -6203,6 +6757,93 @@ export type components = {
             /** @enum {string} */
             readonly status: "pending" | "approved" | "rejected" | "submitted" | "cancelled";
             readonly task_id: string;
+            readonly workspace_id: string;
+        };
+        readonly AgentDagLoopConfig: {
+            /** @constant */
+            readonly concurrency: 1;
+            readonly max_cost_usd: number;
+            readonly max_iterations: number;
+            readonly max_runtime_seconds: number;
+            readonly max_tokens: number;
+            readonly max_tool_rounds: number;
+            /** @enum {string} */
+            readonly mode: "repeat_until" | "review_loop";
+            readonly no_progress_limit: number;
+            /** @constant */
+            readonly on_limit: "human_gate";
+            readonly repeated_tool_call_limit: number;
+            /** @constant */
+            readonly side_effect_policy: "require_idempotency";
+            readonly until: components["schemas"]["AgentDagCondition"];
+        };
+        readonly AgentDagNode: {
+            readonly acceptance_criteria?: readonly string[];
+            readonly binding_snapshot: components["schemas"]["AgentBindingSnapshot"];
+            readonly condition: components["schemas"]["AgentDagCondition"] | null;
+            readonly depends_on: readonly string[];
+            readonly human_gate: {
+                readonly [key: string]: unknown;
+            } | null;
+            /** @enum {string} */
+            readonly join_policy: "all" | "any" | "quorum";
+            readonly join_quorum: number | null;
+            /** @enum {string} */
+            readonly kind: "agent_task" | "reviewer" | "human_gate" | "condition" | "fanout" | "combine" | "foreach" | "branch" | "join" | "repeat_until" | "review_loop" | "wait" | "subworkflow" | "end";
+            readonly loop: components["schemas"]["AgentDagLoopConfig"] | null;
+            readonly metadata: {
+                readonly [key: string]: unknown;
+            };
+            readonly name: string;
+            readonly node_id: string;
+            readonly retry_policy: {
+                readonly [key: string]: unknown;
+            };
+            readonly reviewer_node_id: string | null;
+            readonly role: components["schemas"]["AgentRole"];
+            readonly state_input: {
+                readonly [key: string]: string;
+            };
+            readonly state_output: readonly {
+                readonly [key: string]: unknown;
+            }[];
+            readonly status: components["schemas"]["AgentTaskStatus"];
+            readonly task_id: string;
+            readonly verification_steps?: readonly string[];
+        };
+        readonly AgentDagStateEdit: {
+            readonly affected_nodes: readonly string[];
+            readonly after_digest: string;
+            /** Format: date-time */
+            readonly applied_at: string | null;
+            readonly applied_by: string | null;
+            readonly before_digest: string;
+            readonly before_state: {
+                readonly [key: string]: unknown;
+            };
+            readonly changed_paths: readonly string[];
+            readonly checkpoint_id: string | null;
+            /** Format: date-time */
+            readonly created_at: string;
+            readonly dag_id: string;
+            readonly edit_id: string;
+            readonly expected_state_revision: number;
+            readonly forked_dag_id?: string | null;
+            readonly node_id: string | null;
+            readonly proposed_state: {
+                readonly [key: string]: unknown;
+            };
+            readonly reason: string;
+            readonly requested_by: string;
+            /** @enum {string} */
+            readonly resume_strategy: "resume" | "fork" | "none";
+            /** Format: date-time */
+            readonly reviewed_at: string | null;
+            readonly reviewed_by: string | null;
+            /** @constant */
+            readonly schema_version: 1;
+            /** @enum {string} */
+            readonly status: "pending" | "approved" | "rejected" | "applied";
             readonly workspace_id: string;
         };
         /** @enum {string} */
@@ -6254,6 +6895,8 @@ export type components = {
             readonly attempt: number;
             readonly binding_snapshot: components["schemas"]["AgentBindingSnapshot"];
             /** @enum {string} */
+            readonly execution_origin: "initial" | "retry" | "revision" | "replay" | "fork";
+            /** @enum {string} */
             readonly kind: "conversation" | "workflow_node" | "schedule" | "continuation" | "delegation" | "review";
             readonly node_run_id: string | null;
             readonly parent_agent_run_id: string | null;
@@ -6273,6 +6916,7 @@ export type components = {
             readonly event_id: string;
             readonly idempotency_key: string | null;
             readonly node_id: string;
+            readonly orchestration_event_id: string | null;
             readonly payload: {
                 readonly [key: string]: unknown;
             };
@@ -6590,6 +7234,32 @@ export type components = {
             readonly risk?: components["schemas"]["MemoryCandidateRisk"];
         };
         readonly CreateMemoryRequest: components["schemas"]["MemoryWriteFields"] & Record<string, never>;
+        readonly CreateProcedureSkillRequest: {
+            readonly activation_keywords?: readonly string[];
+            /**
+             * @default explicit_only
+             * @enum {string}
+             */
+            readonly activation_policy?: "explicit_only" | "advisory";
+            readonly description: string;
+            readonly id: string;
+            readonly input_schema?: {
+                readonly [key: string]: unknown;
+            };
+            readonly instructions: string;
+            readonly name: string;
+            readonly output_contract?: {
+                readonly [key: string]: unknown;
+            };
+            readonly source_session_id?: string | null;
+            readonly version?: string | null;
+        };
+        readonly CreateProcedureSkillResponse: {
+            readonly item: components["schemas"]["SkillPackageStatus"];
+            readonly registry_skill: {
+                readonly [key: string]: unknown;
+            };
+        };
         readonly CreateReplayPlanRequest: {
             readonly evaluation_id?: string;
             readonly scorecard_id?: string;
@@ -6647,6 +7317,7 @@ export type components = {
             /** Format: date-time */
             readonly created_at: string;
             readonly definition_id: string;
+            readonly edges: readonly components["schemas"]["DagDefinitionEdge"][];
             readonly initial_state: {
                 readonly [key: string]: unknown;
             };
@@ -6678,6 +7349,21 @@ export type components = {
             readonly capability_tags: readonly string[];
             readonly role: components["schemas"]["AgentRole"] | null;
         };
+        readonly DagDefinitionEdge: {
+            readonly condition: {
+                readonly [key: string]: unknown;
+            } | null;
+            readonly edge_id: string;
+            readonly from_node_id: string;
+            readonly from_port: string;
+            readonly label: string | null;
+            readonly metadata: {
+                readonly [key: string]: unknown;
+            };
+            readonly priority: number;
+            readonly to_node_id: string;
+            readonly to_port: string;
+        };
         readonly DagDefinitionNode: {
             readonly acceptance_criteria?: readonly string[];
             readonly agent_selector: components["schemas"]["DagDefinitionAgentSelector"] | null;
@@ -6685,15 +7371,11 @@ export type components = {
             readonly allowed_tools: readonly string[];
             /** @enum {string} */
             readonly autonomy_mode: "review_first" | "assisted" | "autopilot";
-            readonly condition: {
-                /** @enum {string} */
-                readonly operator: "exists" | "truthy" | "equals" | "not_equals" | "contains";
-                readonly path: string;
-                readonly value?: unknown;
-            } | null;
+            readonly condition: components["schemas"]["AgentDagCondition"] | null;
             readonly depends_on: readonly string[];
             readonly human_gate: {
                 readonly auto_resume: boolean;
+                readonly editable_paths: readonly string[];
                 /** @enum {string} */
                 readonly gate_type: "approval" | "input";
                 readonly input_schema: {
@@ -6708,7 +7390,8 @@ export type components = {
             readonly join_policy: "all" | "any" | "quorum";
             readonly join_quorum: number | null;
             /** @enum {string} */
-            readonly kind: "agent_task" | "reviewer" | "human_gate" | "condition" | "fanout" | "combine" | "end";
+            readonly kind: "agent_task" | "reviewer" | "human_gate" | "condition" | "fanout" | "combine" | "foreach" | "branch" | "join" | "repeat_until" | "review_loop" | "wait" | "subworkflow" | "end";
+            readonly loop: components["schemas"]["AgentDagLoopConfig"] | null;
             readonly max_runtime_seconds: number | null;
             readonly max_tool_rounds: number | null;
             readonly metadata: {
@@ -8274,6 +8957,44 @@ export type components = {
             readonly status: string;
             readonly type: string;
         };
+        readonly NodeExecutionEvidence: {
+            readonly agent_events: readonly components["schemas"]["AgentRunEvent"][];
+            readonly agent_run_id: string | null;
+            readonly artifacts: readonly {
+                readonly [key: string]: unknown;
+            }[];
+            readonly attempt_evidence: readonly {
+                readonly agent_run_id: string | null;
+                readonly attempt: number;
+                readonly execution_generation: number;
+                readonly input: components["schemas"]["AgentDagEvidenceValue"];
+                readonly orchestration_event_id: string | null;
+                readonly output: components["schemas"]["AgentDagEvidenceValue"];
+            }[];
+            readonly attempts: readonly components["schemas"]["AgentRun"][];
+            readonly binding_snapshot: components["schemas"]["AgentBindingSnapshot"];
+            readonly child_session_id: string | null;
+            readonly context: {
+                readonly [key: string]: unknown;
+            };
+            readonly contracts: {
+                readonly [key: string]: unknown;
+            };
+            readonly dag_id: string;
+            readonly execution: {
+                readonly [key: string]: unknown;
+            };
+            readonly input: components["schemas"]["AgentDagEvidenceValue"];
+            readonly node_id: string;
+            /** @enum {string} */
+            readonly node_kind: "agent_task" | "reviewer" | "human_gate" | "condition" | "fanout" | "combine" | "foreach" | "branch" | "join" | "repeat_until" | "review_loop" | "wait" | "subworkflow" | "end";
+            readonly node_name: string;
+            readonly node_status: components["schemas"]["AgentTaskStatus"];
+            readonly orchestration_events: readonly components["schemas"]["AgentDagEvent"][];
+            readonly output: components["schemas"]["AgentDagEvidenceValue"];
+            readonly route_events: readonly components["schemas"]["AgentDagEvent"][];
+            readonly task_id: string;
+        };
         readonly NodeHandoffRecord: {
             readonly content: unknown;
             readonly content_ref?: string | null;
@@ -9251,6 +9972,7 @@ export type components = {
         };
         readonly TaskCheckpointProviderState: {
             readonly action_ids: readonly string[];
+            readonly active_context_tokens: number | null;
             readonly compaction_count: number;
             readonly completion_contract: {
                 readonly failed_action_ids: readonly string[];
@@ -9283,6 +10005,26 @@ export type components = {
             readonly reason: components["schemas"]["TaskCheckpointReason"];
             readonly status: components["schemas"]["TaskCheckpointStatus"];
             readonly version: number;
+        };
+        readonly TaskExecutionRoutePreference: components["schemas"]["TaskExecutionRoutePreferenceInput"] & {
+            readonly reason: string | null;
+            /** @constant */
+            readonly schema_version: 1;
+            /** @enum {string} */
+            readonly source: "default" | "user" | "library" | "command";
+            readonly template_id: string | null;
+            readonly template_version: number | null;
+            /** Format: date-time */
+            readonly updated_at: string;
+        };
+        readonly TaskExecutionRoutePreferenceInput: {
+            /** @enum {string} */
+            readonly mode: "auto" | "direct" | "template";
+            readonly reason?: string | null;
+            /** @enum {string} */
+            readonly source?: "default" | "user" | "library" | "command";
+            readonly template_id?: string | null;
+            readonly template_version?: number | null;
         };
         readonly TaskWorkspace: {
             /** Format: date-time */
@@ -9596,7 +10338,13 @@ export type components = {
 };
 export type SchemaAgentBindingSnapshot = components['schemas']['AgentBindingSnapshot'];
 export type SchemaAgentDag = components['schemas']['AgentDag'];
+export type SchemaAgentDagCondition = components['schemas']['AgentDagCondition'];
+export type SchemaAgentDagEvent = components['schemas']['AgentDagEvent'];
+export type SchemaAgentDagEvidenceValue = components['schemas']['AgentDagEvidenceValue'];
 export type SchemaAgentDagGate = components['schemas']['AgentDagGate'];
+export type SchemaAgentDagLoopConfig = components['schemas']['AgentDagLoopConfig'];
+export type SchemaAgentDagNode = components['schemas']['AgentDagNode'];
+export type SchemaAgentDagStateEdit = components['schemas']['AgentDagStateEdit'];
 export type SchemaAgentDagStatus = components['schemas']['AgentDagStatus'];
 export type SchemaAgentDefinition = components['schemas']['AgentDefinition'];
 export type SchemaAgentMessage = components['schemas']['AgentMessage'];
@@ -9626,6 +10374,8 @@ export type SchemaCreateEvaluationRequest = components['schemas']['CreateEvaluat
 export type SchemaCreateGovernanceChangeRequest = components['schemas']['CreateGovernanceChangeRequest'];
 export type SchemaCreateMemoryCandidateRequest = components['schemas']['CreateMemoryCandidateRequest'];
 export type SchemaCreateMemoryRequest = components['schemas']['CreateMemoryRequest'];
+export type SchemaCreateProcedureSkillRequest = components['schemas']['CreateProcedureSkillRequest'];
+export type SchemaCreateProcedureSkillResponse = components['schemas']['CreateProcedureSkillResponse'];
 export type SchemaCreateReplayPlanRequest = components['schemas']['CreateReplayPlanRequest'];
 export type SchemaCreateRerunRequest = components['schemas']['CreateRerunRequest'];
 export type SchemaCreateRerunResponse = components['schemas']['CreateRerunResponse'];
@@ -9636,6 +10386,7 @@ export type SchemaCreateTemplateRequest = components['schemas']['CreateTemplateR
 export type SchemaCreateWorkspaceRequest = components['schemas']['CreateWorkspaceRequest'];
 export type SchemaDagDefinition = components['schemas']['DagDefinition'];
 export type SchemaDagDefinitionAgentSelector = components['schemas']['DagDefinitionAgentSelector'];
+export type SchemaDagDefinitionEdge = components['schemas']['DagDefinitionEdge'];
 export type SchemaDagDefinitionNode = components['schemas']['DagDefinitionNode'];
 export type SchemaDagProposalAssignment = components['schemas']['DagProposalAssignment'];
 export type SchemaDagProposalPlannerContext = components['schemas']['DagProposalPlannerContext'];
@@ -9751,6 +10502,7 @@ export type SchemaMobileRunDetail = components['schemas']['MobileRunDetail'];
 export type SchemaMobileRunFollowUp = components['schemas']['MobileRunFollowUp'];
 export type SchemaMobileRunSummary = components['schemas']['MobileRunSummary'];
 export type SchemaMobileTask = components['schemas']['MobileTask'];
+export type SchemaNodeExecutionEvidence = components['schemas']['NodeExecutionEvidence'];
 export type SchemaNodeHandoffRecord = components['schemas']['NodeHandoffRecord'];
 export type SchemaNodeStatus = components['schemas']['NodeStatus'];
 export type SchemaNotification = components['schemas']['Notification'];
@@ -9824,6 +10576,8 @@ export type SchemaTaskCheckpointProviderState = components['schemas']['TaskCheck
 export type SchemaTaskCheckpointReason = components['schemas']['TaskCheckpointReason'];
 export type SchemaTaskCheckpointStatus = components['schemas']['TaskCheckpointStatus'];
 export type SchemaTaskCheckpointTransition = components['schemas']['TaskCheckpointTransition'];
+export type SchemaTaskExecutionRoutePreference = components['schemas']['TaskExecutionRoutePreference'];
+export type SchemaTaskExecutionRoutePreferenceInput = components['schemas']['TaskExecutionRoutePreferenceInput'];
 export type SchemaTaskWorkspace = components['schemas']['TaskWorkspace'];
 export type SchemaTaskWorkspaceResponse = components['schemas']['TaskWorkspaceResponse'];
 export type SchemaTemplateLineageResponse = components['schemas']['TemplateLineageResponse'];
@@ -12512,6 +13266,64 @@ export interface operations {
             };
         };
     };
+    readonly updateTaskExecutionRoute: {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path: {
+                readonly sessionId: string;
+            };
+            readonly cookie?: never;
+        };
+        readonly requestBody: {
+            readonly content: {
+                readonly "application/json": components["schemas"]["TaskExecutionRoutePreferenceInput"];
+            };
+        };
+        readonly responses: {
+            /** @description Updated execution route */
+            readonly 200: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": {
+                        readonly execution_route: components["schemas"]["TaskExecutionRoutePreference"];
+                        readonly session: {
+                            readonly [key: string]: unknown;
+                        };
+                    };
+                };
+            };
+            /** @description Invalid execution route */
+            readonly 400: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": components["schemas"]["Error"];
+                };
+            };
+            /** @description Task not found */
+            readonly 404: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": components["schemas"]["Error"];
+                };
+            };
+            /** @description Route is locked or the requested Workflow is unavailable */
+            readonly 409: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": components["schemas"]["Error"];
+                };
+            };
+        };
+    };
     readonly listSessionTurnMemoryContexts: {
         readonly parameters: {
             readonly query?: never;
@@ -12805,6 +13617,48 @@ export interface operations {
                 };
                 content: {
                     readonly "application/json": components["schemas"]["WorkspaceBindingResponse"];
+                };
+            };
+        };
+    };
+    readonly createProcedureSkill: {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path?: never;
+            readonly cookie?: never;
+        };
+        readonly requestBody: {
+            readonly content: {
+                readonly "application/json": components["schemas"]["CreateProcedureSkillRequest"];
+            };
+        };
+        readonly responses: {
+            /** @description Procedure Skill created and synchronized to the Agent Skill Registry */
+            readonly 201: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": components["schemas"]["CreateProcedureSkillResponse"];
+                };
+            };
+            /** @description Procedure validation failed */
+            readonly 400: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": components["schemas"]["Error"];
+                };
+            };
+            /** @description Skill id conflict or invalid version advance */
+            readonly 409: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": components["schemas"]["Error"];
                 };
             };
         };

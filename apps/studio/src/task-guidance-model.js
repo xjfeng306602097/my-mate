@@ -1,4 +1,4 @@
-import { mergeWorkspaceChangeSetHistory } from "./workboard-files-model.js";
+import { mergeArtifactWorkspaceItems, mergeWorkspaceChangeSetHistory } from "./workboard-files-model.js";
 
 const ACTIVE_RUN_STATUSES = new Set(["queued", "running", "provisioning", "dispatching"]);
 const TERMINAL_SUCCESS_STATUSES = new Set(["completed", "succeeded", "success"]);
@@ -24,15 +24,23 @@ function latestTransitionFailure(messages) {
 
 function resultCount(detail) {
   const outputs = Array.isArray(detail?.mission_snapshot?.outputs) ? detail.mission_snapshot.outputs : [];
-  const returnedOutputs = outputs.filter((item) => item?.status === "returned" || item?.status === "completed").length;
-  const artifacts = Array.isArray(detail?.artifacts) ? detail.artifacts.length : 0;
+  const returnedOutputs = outputs
+    .filter((item) => item?.status === "returned" || item?.status === "completed")
+    .map((item) => ({ title: item.title || item.name || item.key || "" }));
+  const artifacts = (Array.isArray(detail?.artifacts) ? detail.artifacts : [])
+    .map((item) => ({ title: item.name || item.kind || item.artifact_id || "" }));
   const agentDagArtifacts = Array.isArray(detail?.agent_dag_artifacts) ? detail.agent_dag_artifacts.length : 0;
   const workspaceChanges = mergeWorkspaceChangeSetHistory(
     detail?.workspace_change_sets,
     detail?.workspace_change_set,
     detail?.workspace_files,
-  ).length;
-  return Math.max(returnedOutputs, artifacts) + agentDagArtifacts + workspaceChanges;
+  ).map(({ change, changeSet }) => ({
+    title: change.relative_path,
+    relativePath: change.relative_path,
+    origin: changeSet.origin || "runtime",
+  }));
+  const artifactResults = returnedOutputs.length ? returnedOutputs : artifacts;
+  return mergeArtifactWorkspaceItems(artifactResults, workspaceChanges).length + agentDagArtifacts;
 }
 
 function routeIsStale(detail) {
@@ -69,7 +77,26 @@ function buildSignals(runStatus, decisionCount, results) {
   ];
 }
 
-export function deriveTaskGuidance(detail, options = {}) {
+function executionNodes(detail) {
+  if (Array.isArray(detail?.runtime_graph?.nodes) && detail.runtime_graph.nodes.length) {
+    return detail.runtime_graph.nodes;
+  }
+  return Array.isArray(detail?.agent_delegations) ? detail.agent_delegations : [];
+}
+
+function effectiveExecutionStatus(detail, fallbackStatus) {
+  const nodes = executionNodes(detail);
+  if (!nodes.length) return fallbackStatus;
+  const statuses = nodes.map((node) => normalizedStatus(node?.status, "queued"));
+  if (statuses.some((status) => ACTIVE_RUN_STATUSES.has(status))) return "running";
+  if (statuses.some((status) => TERMINAL_FAILURE_STATUSES.has(status))) return "failed";
+  if (statuses.some((status) => status === "waiting_human" || status === "blocked")) return "waiting_human";
+  if (statuses.some((status) => status === "paused")) return "paused";
+  if (statuses.every((status) => TERMINAL_SUCCESS_STATUSES.has(status))) return "completed";
+  return fallbackStatus;
+}
+
+function deriveTaskGuidanceBase(detail, options = {}) {
   const session = detail?.session || null;
   if (!session) {
     return {
@@ -87,12 +114,14 @@ export function deriveTaskGuidance(detail, options = {}) {
   const approvals = Array.isArray(detail?.pending_approvals) ? detail.pending_approvals : [];
   const humanInputs = Array.isArray(detail?.pending_human_inputs) ? detail.pending_human_inputs : [];
   const pendingWorkspaceChangeSet = detail?.workspace_change_set?.status === "pending";
+  const pendingGeneratedFiles = pendingWorkspaceChangeSet && detail?.workspace_change_set?.origin === "artifact";
   const decisionCount = approvals.length + humanInputs.length + (pendingWorkspaceChangeSet ? 1 : 0);
-  const runStatus = normalizedStatus(
+  const reportedRunStatus = normalizedStatus(
     detail?.latest_run?.status ||
       detail?.workspace_state?.run_status ||
       session?.workspace_state?.run_status,
   );
+  const runStatus = effectiveExecutionStatus(detail, reportedRunStatus);
   const sessionStatus = normalizedStatus(session?.status, "draft");
   const results = resultCount(detail);
   const transitionFailure = latestTransitionFailure(detail?.messages);
@@ -108,8 +137,8 @@ export function deriveTaskGuidance(detail, options = {}) {
       statusLabel: "Needs you",
       title: decisionCount === 1 ? "One decision is blocking this task" : `${Math.max(1, decisionCount)} decisions need you`,
       detail: "My Mate paused the affected work and collected only the decisions that can change risk, cost, permission, or the result.",
-      primaryAction: "open-task-inbox",
-      primaryLabel: "Review decision",
+      primaryAction: pendingGeneratedFiles ? "review-task-generated-files" : "open-task-inbox",
+      primaryLabel: pendingGeneratedFiles ? "Review & save" : "Review decision",
       signals,
     };
   }
@@ -130,11 +159,14 @@ export function deriveTaskGuidance(detail, options = {}) {
   if (TERMINAL_SUCCESS_STATUSES.has(runStatus) || TERMINAL_SUCCESS_STATUSES.has(sessionStatus)) {
     const qualityNeedsCheck = quality?.state === "unchecked";
     const qualityNeedsReview = quality?.state === "review" || quality?.state === "partial";
+    const qualityTrusted = quality?.state === "trusted";
     return {
       phase: "result",
-      tone: "success",
-      statusLabel: "Complete",
-      title: results ? `${results} result${results === 1 ? " is" : "s are"} ready` : "The task is complete",
+      tone: qualityTrusted ? "success" : qualityNeedsReview ? "danger" : "warn",
+      statusLabel: qualityTrusted ? "Done" : "Review required",
+      title: qualityTrusted
+        ? results ? `${results} trusted result${results === 1 ? " is" : "s are"} ready` : "The task is done"
+        : results ? `Review ${results} result${results === 1 ? "" : "s"}` : "Review the execution evidence",
       detail: results
         ? "Review the returned deliverables first. Quality, evidence, and technical history remain available below."
         : "Execution completed. Review the evidence before treating the outcome as delivered.",
@@ -265,6 +297,48 @@ export function deriveTaskGuidance(detail, options = {}) {
     primaryAction: "start-task-work",
     primaryLabel: "Start work",
     signals,
+  };
+}
+
+const TASK_LIFECYCLE = [
+  { id: "understand", label: "Understand" },
+  { id: "plan", label: "Plan" },
+  { id: "confirm", label: "Confirm" },
+  { id: "run", label: "Run" },
+  { id: "review", label: "Review" },
+  { id: "done", label: "Done" },
+];
+
+function lifecycleIndex(guidance, quality) {
+  if (guidance.phase === "intake" || guidance.phase === "clarify") return 0;
+  if (guidance.phase === "prepare") return 1;
+  if (guidance.phase === "decision" || (guidance.phase === "ready" && guidance.primaryAction === "review-task-plan")) return 2;
+  if (["running", "paused", "recovery"].includes(guidance.phase)) return 3;
+  if (guidance.phase === "result") return quality?.state === "trusted" ? 5 : 4;
+  return 1;
+}
+
+function executionProgress(detail) {
+  const nodes = executionNodes(detail);
+  if (!nodes.length) return null;
+  const completed = nodes.filter((node) => TERMINAL_SUCCESS_STATUSES.has(normalizedStatus(node.status))).length;
+  const active = nodes.find((node) => ACTIVE_RUN_STATUSES.has(normalizedStatus(node.status)));
+  return {
+    label: `${completed}/${nodes.length} steps`,
+    active: active?.title || active?.name || active?.label || active?.node_id || null,
+  };
+}
+
+export function deriveTaskGuidance(detail, options = {}) {
+  const guidance = deriveTaskGuidanceBase(detail, options);
+  const index = lifecycleIndex(guidance, options.quality);
+  const progress = executionProgress(detail);
+  return {
+    ...guidance,
+    stage: { ...TASK_LIFECYCLE[index], index, total: TASK_LIFECYCLE.length, steps: TASK_LIFECYCLE },
+    reason: guidance.detail,
+    progressLabel: progress?.label || guidance.signals?.[0]?.value || null,
+    activeWorkLabel: progress?.active || null,
   };
 }
 

@@ -5,10 +5,14 @@ import WebSocket, { WebSocketServer, type RawData } from "ws";
 import {
   appendConversationEvent,
   latestConversationEventSequence,
-  listConversationEvents,
+  listConversationEventPage,
   subscribeConversationEvents,
   type ConversationEventRecord,
 } from "./conversation-event-store.js";
+import {
+  getConversationTurnLease,
+  isConversationTurnLeaseActive,
+} from "./conversation-turn-lease-store.js";
 import type {
   ConversationStreamTurnInput,
   ConversationStreamTurnResult,
@@ -18,6 +22,7 @@ import {
   runWithRequestContext,
   type SecurityOptions,
 } from "./request-security.js";
+import { getSession } from "./session-store.js";
 
 interface ConversationCommand {
   type: "conversation.send";
@@ -70,6 +75,7 @@ interface ConversationSessionRuntime {
   sockets: Set<WebSocket>;
   commandChain: Promise<void>;
   activeTurn: ActiveConversationTurn | null;
+  queuedTurnRequestIds: Set<string>;
   terminalEvent: Record<string, unknown> | null;
   cleanupTimer: NodeJS.Timeout | null;
   eventUnsubscribe: (() => void) | null;
@@ -194,6 +200,7 @@ export class ConversationWebSocketHub {
       sockets: new Set(),
       commandChain: Promise.resolve(),
       activeTurn: null,
+      queuedTurnRequestIds: new Set(),
       terminalEvent: null,
       cleanupTimer: null,
       eventUnsubscribe: null,
@@ -211,12 +218,14 @@ export class ConversationWebSocketHub {
   }
 
   private publish(sessionId: string, payload: Record<string, unknown>, idempotencyKey?: string | null): void {
+    const orchestrationEventId = getSession(sessionId)?.metadata?.orchestration_event_id;
     appendConversationEvent({
       workspaceId: this.sessionRuntime(sessionId).workspaceId,
       sessionId,
       type: String(payload.type || "conversation.event"),
       payload,
       idempotencyKey,
+      orchestrationEventId: typeof orchestrationEventId === "string" ? orchestrationEventId : null,
     });
   }
 
@@ -228,12 +237,23 @@ export class ConversationWebSocketHub {
   }
 
   private replay(sessionId: string, socket: WebSocket, afterSequence: number): void {
-    for (const event of listConversationEvents({
+    const page = listConversationEventPage({
       workspaceId: this.sessionRuntime(sessionId).workspaceId,
       sessionId,
       afterSequence,
       limit: 1_000,
-    })) this.sendPersisted(socket, event);
+    });
+    for (const event of page.events) this.sendPersisted(socket, event);
+    send(socket, {
+      type: "conversation.replay",
+      session_id: sessionId,
+      after_sequence: page.after_sequence,
+      next_after_sequence: page.next_after_sequence,
+      latest_sequence: page.latest_sequence,
+      has_more: page.has_more,
+      sequence_gap: page.sequence_gap,
+      retention_gap: page.retention_gap,
+    });
   }
 
   private sendActiveSnapshot(sessionId: string, socket: WebSocket): void {
@@ -319,7 +339,22 @@ export class ConversationWebSocketHub {
         return;
       }
 
+      const persistentLease = getConversationTurnLease(runtime.workspaceId, sessionId);
+      if (runtime.activeTurn || runtime.queuedTurnRequestIds.size || isConversationTurnLeaseActive(persistentLease)) {
+        send(socket, {
+          type: "conversation.error",
+          request_id: command.request_id,
+          session_id: sessionId,
+          code: "conversation_turn_in_progress",
+          message: "Another Conversation turn is already running for this Task.",
+          active_request_id: persistentLease?.request_id || runtime.activeTurn?.requestId || null,
+          lease_id: persistentLease?.lease_id || null,
+        });
+        return;
+      }
+
       const run = async () => {
+        runtime.queuedTurnRequestIds.delete(command.request_id);
         if (runtime.cleanupTimer) {
           clearTimeout(runtime.cleanupTimer);
           runtime.cleanupTimer = null;
@@ -345,6 +380,8 @@ export class ConversationWebSocketHub {
               providerConnectionId: command.provider_connection_id,
               model: command.model,
               targetArtifactId: command.target_artifact_id,
+              turnOwnerId: `conversation-websocket:${process.pid}:${command.request_id}`,
+              turnRequestId: command.request_id,
               signal: activeTurn.controller.signal,
               onStarted: ({ userMessage, providerConnectionId, model, checkpointId }) => {
                 activeTurn.providerConnectionId = providerConnectionId || "";
@@ -452,6 +489,7 @@ export class ConversationWebSocketHub {
           }
         }
       };
+      runtime.queuedTurnRequestIds.add(command.request_id);
       runtime.commandChain = runtime.commandChain.then(run, run);
     });
 

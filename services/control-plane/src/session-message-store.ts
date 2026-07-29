@@ -77,3 +77,17 @@ export function listSessionMessages(sessionId: string): SessionMessageRecord[] {
   });
   return messages;
 }
+
+export function listRecentSessionMessages(sessionId: string, limit = 250): SessionMessageRecord[] {
+  if (!getSession(sessionId)) return [];
+  const boundedLimit = Math.max(1, Math.min(1_000, Math.floor(limit)));
+  const storage = getJsonStorageBackend();
+  const messages = storage
+    .listJsonFilesPage(sessionMessageDir(sessionId), { descending: true, limit: boundedLimit })
+    .map((filePath) => storage.readJson<SessionMessageRecord>(filePath));
+  messages.sort((left, right) => {
+    if (left.created_at === right.created_at) return left.message_id.localeCompare(right.message_id);
+    return left.created_at.localeCompare(right.created_at);
+  });
+  return messages;
+}

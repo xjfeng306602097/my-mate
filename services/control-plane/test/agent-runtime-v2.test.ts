@@ -148,6 +148,51 @@ test("Agent binding snapshots preserve and enforce the published Connection and 
   }), (error: unknown) => (error as { code?: string }).code === "agent_provider_override_forbidden");
 });
 
+test("Agent routing modes separate identity from runtime Provider selection", () => {
+  resetTestRoot();
+  configure();
+  const alternate = upsertProviderConnection({
+    connection_id: "routing-alternate",
+    name: "Routing Alternate",
+    agent_runtime: "glm",
+    provider: "glm",
+    protocol: "openai-compatible",
+    base_url: "https://routing-alternate.example",
+    models: ["alternate-model"],
+    default_model: "alternate-model",
+    api_key: "routing-secret",
+    credential_source: "managed",
+    credential_env: "GLM_API_KEY",
+    status: "active",
+    metadata: {},
+  });
+  recordProviderConnectionVerification(alternate.connection_id, { status: "verified", tested_at: new Date().toISOString(), detail: "test", duration_ms: 1, model: "alternate-model" });
+
+  const inherited = upsertAgentDefinition({
+    agentId: "inherited-model-agent",
+    name: "Inherited Model Agent",
+    createdBy: "test",
+    version: { model_policy: { routing_mode: "inherit", deployment_id: null, provider_connection_id: alternate.connection_id, model: "alternate-model", allow_runtime_override: false } },
+  });
+  assert.equal(inherited.version.model_policy.provider_connection_id, null);
+  assert.equal(inherited.version.model_policy.model, null);
+  const inheritedSnapshot = createAgentBindingSnapshot({ agentId: inherited.definition.agent_id, providerConnectionId: alternate.connection_id, model: "alternate-model" });
+  assert.equal(inheritedSnapshot.provider_connection_id, alternate.connection_id);
+  assert.equal(inheritedSnapshot.model_routing_policy?.routing_mode, "inherit");
+
+  const preferred = upsertAgentDefinition({
+    agentId: "preferred-model-agent",
+    name: "Preferred Model Agent",
+    createdBy: "test",
+    version: { model_policy: { routing_mode: "preferred", deployment_id: null, provider_connection_id: alternate.connection_id, model: "alternate-model", allow_runtime_override: true } },
+  });
+  assert.equal(createAgentBindingSnapshot({ agentId: preferred.definition.agent_id }).provider_connection_id, alternate.connection_id);
+  upsertProviderConnection({ ...alternate, status: "disabled", api_key: "routing-secret" });
+  const fallbackSnapshot = createAgentBindingSnapshot({ agentId: preferred.definition.agent_id });
+  assert.equal(fallbackSnapshot.provider_connection_id, "v2-connection");
+  assert.equal(fallbackSnapshot.model_routing_policy?.routing_mode, "preferred");
+});
+
 test("legacy Agent routing metadata is normalized at the registry boundary", () => {
   resetTestRoot();
   configure();
@@ -420,8 +465,9 @@ test("versioned Agent and AgentRun APIs expose the unified registry surface", as
     assert.ok(response.body.capabilities.some((item: { capability_id: string }) => item.capability_id === "workspace_status"));
     assert.equal(response.body.readiness.find((item: { agent_id: string }) => item.agent_id === "default-agent")?.state, "ready");
     assert.equal(response.body.workflow_migration.compatibility_mode, "canonical_v2");
-    assert.equal(response.body.workflow_migration.removal_ready, true);
+    assert.equal(response.body.workflow_migration.removal_ready, false);
     assert.equal(response.body.workflow_migration.fallback_read_telemetry.fallback_reads, 0);
+    assert.equal(response.body.workflow_migration.removal_gate.checks.backup_restore_rehearsal_passed, false);
     const runs = await getJson(`${server.baseUrl}/api/agent-runs`);
     assert.equal(runs.status, 200);
     assert.ok(Array.isArray(runs.body.items));

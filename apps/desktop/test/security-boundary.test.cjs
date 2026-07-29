@@ -25,6 +25,20 @@ test("preload exposes named operations without arbitrary IPC or shell access", (
   assert.doesNotMatch(preloadSource, /child_process|shell\.open|require\("node:fs/u);
 });
 
+test("Studio bearer credentials stay behind the typed encrypted Desktop vault bridge", () => {
+  assert.match(preloadSource, /credentials: Object\.freeze/u);
+  assert.match(preloadSource, /getStudioBearerStatus: \(\) => ipcRenderer\.invoke\("my-mate:credentials:get-studio-bearer-status"\)/u);
+  assert.match(preloadSource, /setStudioBearer: \(token\) => ipcRenderer\.invoke\("my-mate:credentials:set-studio-bearer", token\)/u);
+  assert.match(preloadSource, /clearStudioBearer: \(\) => ipcRenderer\.invoke\("my-mate:credentials:clear-studio-bearer"\)/u);
+  assert.doesNotMatch(preloadSource, /getStudioBearer:\s*\(/u);
+  assert.match(mainSource, /safeStorage/u);
+  assert.match(mainSource, /new StudioCredentialVault/u);
+  assert.match(mainSource, /my-mate:credentials:get-studio-bearer-status/u);
+  assert.match(mainSource, /webRequest\.onBeforeSendHeaders/u);
+  assert.match(mainSource, /injectStudioBearerAuthorization/u);
+  assert.match(mainSource, /assertTrustedSender\(event\)/u);
+});
+
 test("browser capabilities stay behind the typed Desktop host", () => {
   assert.match(mainSource, /new BrowserCapabilityHost/u);
   assert.match(mainSource, /my-mate:capability:execute/u);

@@ -19,6 +19,14 @@ const CREDENTIAL_ENVS: Partial<Record<DoctorRuntime, string[]>> = {
   glm: ["GLM_API_KEY", "ZAI_API_KEY", "ZHIPU_API_KEY"],
 };
 
+function providerUrl(baseUrl: string, path: string): string {
+  const base = baseUrl.replace(/\/+$/, "");
+  if (base.endsWith("/v1") && path.startsWith("/v1/")) {
+    return `${base}${path.slice(3)}`;
+  }
+  return `${base}${path}`;
+}
+
 export function inspectProviderConfiguration(
   runtime: DoctorRuntime,
   env: NodeJS.ProcessEnv,
@@ -87,8 +95,8 @@ export async function runLiveProviderProbe(input: {
   if (input.runtime === "codex") {
     const key = input.env.OPENAI_API_KEY || input.env.CODEX_API_KEY;
     if (!key) throw new Error("No OpenAI API credential is available for a live probe.");
-    const base = (input.env.OPENAI_BASE_URL || "https://api.openai.com").replace(/\/$/, "");
-    await fetchOk(fetchImpl, `${base}/v1/models`, {
+    const base = input.env.OPENAI_BASE_URL || "https://api.openai.com";
+    await fetchOk(fetchImpl, providerUrl(base, "/v1/models"), {
       headers: { authorization: `Bearer ${key}` },
       signal: AbortSignal.timeout(10_000),
     });
@@ -97,9 +105,8 @@ export async function runLiveProviderProbe(input: {
   if (input.runtime === "kimi") {
     const key = input.env.KIMI_API_KEY || input.env.MOONSHOT_API_KEY;
     if (!key) throw new Error("No Kimi API credential is available for a live probe.");
-    const base = (input.env.KIMI_BASE_URL || "https://api.moonshot.cn").replace(/\/$/, "");
-    const apiBase = base.endsWith("/v1") ? base : `${base}/v1`;
-    const response = await fetchOk(fetchImpl, `${apiBase}/models`, {
+    const base = input.env.KIMI_BASE_URL || "https://api.moonshot.cn";
+    const response = await fetchOk(fetchImpl, providerUrl(base, "/v1/models"), {
       headers: { authorization: `Bearer ${key}` },
       signal: AbortSignal.timeout(10_000),
     });

@@ -1,4 +1,4 @@
-const { app, BrowserWindow, dialog, ipcMain, Notification, session, shell } = require("electron");
+const { app, BrowserWindow, dialog, ipcMain, Notification, safeStorage, session, shell } = require("electron");
 const fs = require("node:fs");
 const path = require("node:path");
 const { randomBytes, randomUUID } = require("node:crypto");
@@ -7,6 +7,8 @@ const { promisify } = require("node:util");
 const { ServiceSupervisor } = require("../src/service-supervisor.cjs");
 const { RuntimeProvisioner } = require("../src/runtime-provisioner.cjs");
 const { DesktopNotificationHost } = require("../src/notification-host.cjs");
+const { StudioCredentialVault } = require("../src/studio-credential-vault.cjs");
+const { injectStudioBearerAuthorization } = require("../src/studio-request-auth.cjs");
 const { WorkspacePreviewHost } = require("../src/workspace-preview.cjs");
 const { autoUpdater } = require("electron-updater");
 const { BrowserCapabilityHost } = require("../src/browser-capability.cjs");
@@ -33,6 +35,9 @@ let runtimeProvisioner = null;
 let mainWindow = null;
 let browserCapabilityHost = null;
 let notificationHost = null;
+let studioCredentialVault = null;
+let studioBearerToken = "";
+let studioCredentialStorage = "unavailable";
 const workspacePreviewHost = new WorkspacePreviewHost();
 let workspaceGrant = null;
 let workspaceProjects = [];
@@ -328,6 +333,43 @@ function assertTrustedSender(event) {
   let origin = "";
   try { origin = new URL(senderUrl).origin; } catch {}
   if (origin !== STUDIO_ORIGIN) throw new Error("Desktop capability request came from an untrusted origin.");
+}
+
+function publicStudioCredentialStatus() {
+  return {
+    storage: studioCredentialStorage,
+    configured: Boolean(studioBearerToken),
+  };
+}
+
+async function loadStudioBearerCredential() {
+  if (!studioCredentialVault) return publicStudioCredentialStatus();
+  try {
+    const stored = await studioCredentialVault.read();
+    studioBearerToken = stored.token || "";
+    studioCredentialStorage = stored.storage || "unavailable";
+  } catch (error) {
+    studioBearerToken = "";
+    studioCredentialStorage = "error";
+    appendStartupLog("studio-credential-vault-read-failed", error);
+  }
+  return publicStudioCredentialStatus();
+}
+
+async function writeStudioBearerCredential(token) {
+  if (!studioCredentialVault) throw new Error("Studio credential vault is unavailable.");
+  const stored = await studioCredentialVault.write(token);
+  studioBearerToken = stored.token || "";
+  studioCredentialStorage = stored.storage || "unavailable";
+  return publicStudioCredentialStatus();
+}
+
+async function clearStudioBearerCredential() {
+  if (!studioCredentialVault) throw new Error("Studio credential vault is unavailable.");
+  const stored = await studioCredentialVault.clear();
+  studioBearerToken = "";
+  studioCredentialStorage = stored.storage || "unavailable";
+  return publicStudioCredentialStatus();
 }
 
 function requireWorkspace(event, request) {
@@ -799,6 +841,19 @@ function registerIpcHandlers() {
     assertTrustedSender(event);
     return { platform: process.platform, desktop: true, version: app.getVersion(), workspaceMode: "read-only" };
   });
+  ipcMain.handle("my-mate:credentials:get-studio-bearer-status", async (event) => {
+    assertTrustedSender(event);
+    return publicStudioCredentialStatus();
+  });
+  ipcMain.handle("my-mate:credentials:set-studio-bearer", async (event, token) => {
+    assertTrustedSender(event);
+    if (typeof token !== "string") throw new Error("Studio bearer token must be a string.");
+    return await writeStudioBearerCredential(token);
+  });
+  ipcMain.handle("my-mate:credentials:clear-studio-bearer", async (event) => {
+    assertTrustedSender(event);
+    return await clearStudioBearerCredential();
+  });
   ipcMain.handle("my-mate:services:status", (event) => {
     assertTrustedSender(event);
     return supervisor?.snapshot() || [];
@@ -1063,6 +1118,16 @@ function registerIpcHandlers() {
 function configureSessionSecurity() {
   session.defaultSession.setPermissionCheckHandler(() => false);
   session.defaultSession.setPermissionRequestHandler((_webContents, _permission, callback) => callback(false));
+  session.defaultSession.webRequest.onBeforeSendHeaders((details, callback) => {
+    callback({
+      requestHeaders: injectStudioBearerAuthorization({
+        requestUrl: details.url,
+        requestHeaders: details.requestHeaders,
+        studioUrl: STUDIO_URL,
+        bearerToken: studioBearerToken,
+      }),
+    });
+  });
 }
 
 function createMainWindow() {
@@ -1109,6 +1174,11 @@ app.whenReady().then(async () => {
   appendStartupLog("app-ready");
   await restoreDesktopIdentity();
   appendStartupLog("identity-ready");
+  studioCredentialVault = new StudioCredentialVault({
+    userDataPath: app.getPath("userData"),
+    safeStorage,
+  });
+  await loadStudioBearerCredential();
   browserCapabilityHost = new BrowserCapabilityHost({
     app,
     BrowserWindow,

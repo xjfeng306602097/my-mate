@@ -88,6 +88,56 @@ test("Artifact Worker preflight reports a missing image without attempting a pul
   );
 });
 
+test("Artifact Worker classifies the Windows Docker API named-pipe failure as unavailable", async () => {
+  await assert.rejects(
+    () => checkArtifactWorkerAvailability({
+      execDocker: async () => {
+        throw Object.assign(new Error("docker failed"), {
+          stderr: "failed to connect to the docker API at npipe:////./pipe/dockerDesktopLinuxEngine; the system cannot find the file specified",
+        });
+      },
+    }),
+    (error: unknown) => (error as { code?: string }).code === "artifact_worker_docker_unavailable",
+  );
+});
+
+test("Artifact Worker preserves a safe structured worker error", async () => {
+  await assert.rejects(
+    () => runArtifactWorker({ outputName: "report.pdf", content: "content" }, {
+      execDocker: async () => {
+        throw Object.assign(new Error("worker exited"), {
+          stdout: '{"ok":false,"code":"artifact_font_missing","message":"A CJK font is required."}\n',
+        });
+      },
+    }),
+    (error: unknown) =>
+      (error as { code?: string; message?: string }).code === "artifact_font_missing" &&
+      (error as { message?: string }).message === "A CJK font is required.",
+  );
+});
+
+test("Artifact Worker reports a missing declared output as a structured validation error", async () => {
+  await assert.rejects(
+    () => runArtifactWorker({ outputName: "missing.pdf", content: "content" }, {
+      execDocker: async (_executable, args) => {
+        const outputRoot = mountSource(args, "/output");
+        fs.writeFileSync(path.join(outputRoot, "extracted.txt"), "Nothing generated.");
+        fs.writeFileSync(path.join(outputRoot, "manifest.json"), JSON.stringify({
+          ok: true,
+          output_file: "missing.pdf",
+          mime_type: "application/pdf",
+          size_bytes: 1,
+          sha256: "0".repeat(64),
+          extracted_text_file: "extracted.txt",
+          worker_version: "test",
+        }));
+        return { stdout: "", stderr: "" };
+      },
+    }),
+    (error: unknown) => (error as { code?: string }).code === "artifact_output_invalid",
+  );
+});
+
 test("Artifact Worker runner rejects a manifest digest mismatch", async () => {
   await assert.rejects(
     () => runArtifactWorker({ outputName: "bad.pdf", content: "content" }, {

@@ -1,5 +1,5 @@
 ﻿import express from "express";
-import { createHash, timingSafeEqual } from "node:crypto";
+import { createHash, randomUUID, timingSafeEqual } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { strToU8, zipSync } from "fflate";
@@ -23,11 +23,24 @@ import {
   publishTaskArtifact,
   resolvePublishedRuntimeArtifactPath,
   resolvePublishedSessionArtifactPath,
+  stageTaskArtifact,
   versionedArtifactFileName,
 } from "./durable-artifact-publisher.js";
 import { applyNodeAction, applyRunAction } from "./control-actions.js";
 import { appendRunEvent, listRunEvents } from "./event-store.js";
-import { appendConversationEvent } from "./conversation-event-store.js";
+import {
+  appendConversationEvent,
+  getConversationEventRetentionStatus,
+  getConversationEventTierMetrics,
+} from "./conversation-event-store.js";
+import { LatestOnlySseWriter, formatSseEvent } from "./latest-only-sse-writer.js";
+import {
+  acquireConversationTurnLease,
+  assertConversationTurnLeaseFence,
+  releaseConversationTurnLease,
+  renewConversationTurnLease,
+  type ConversationTurnLease,
+} from "./conversation-turn-lease-store.js";
 import { getRuntimeHumanGate } from "./runtime/human-gate-store.js";
 import { createEmptyExecutionRef } from "./execution-ref.js";
 import {
@@ -99,7 +112,7 @@ import {
 } from "./planner.js";
 import type { PlannerInvocationOptions } from "./planner.js";
 import { listOrchestratorProfiles } from "./orchestrator-profile-store.js";
-import { createSessionMessage, listSessionMessages, saveSessionMessage } from "./session-message-store.js";
+import { createSessionMessage, listRecentSessionMessages, listSessionMessages, saveSessionMessage } from "./session-message-store.js";
 import {
   completeConversationAction,
   createConversationAction,
@@ -122,6 +135,7 @@ import {
   saveSessionAttachment,
 } from "./session-attachment-store.js";
 import { getJsonStorageBackendKind } from "./storage-backend.js";
+import type { RuntimeMemoryMonitor } from "./runtime-memory-monitor.js";
 import {
   generateProviderConversationReply,
   streamProviderConversationReply,
@@ -133,6 +147,7 @@ import type {
 } from "./conversation-tools.js";
 import { configureAgentDagExecutionHandler, getConversationToolDefinitions } from "./conversation-tools.js";
 import { AgentDagRunner } from "./agent-dag-runner.js";
+import { getAgentDagRunGridView } from "./agent-dag-grid-view.js";
 import { appendAuditEvent, listAuditEvents, verifyWorkspaceAuditChain } from "./audit-store.js";
 import {
   approveMemoryCandidate,
@@ -219,6 +234,7 @@ import {
 import {
   beginTaskCheckpoint,
   getLatestTaskCheckpoint,
+  getTaskCheckpointSessionAggregate,
   getTaskCheckpoint,
   listTaskCheckpoints,
   markInterruptedCheckpointsForRecovery,
@@ -374,9 +390,22 @@ import {
   unarchiveSession,
   unhideSession,
 } from "./session-store.js";
+import {
+  beginSessionBulkArchiveOperation,
+  completeSessionBulkArchiveOperation,
+  getSessionBulkArchiveOperation,
+  saveSessionBulkArchiveProgress,
+  sessionBulkArchiveRequestDigest,
+  type SessionBulkArchiveResult,
+} from "./session-bulk-operation-store.js";
 import { buildRunRecord, getRun, listRuns, saveRun } from "./run-store.js";
 import { compileRunPlan } from "./run-plan-compiler.js";
 import { getRunPlan, listRunPlans, saveRunPlan } from "./run-plan-store.js";
+import {
+  getLegacyCompatibilityTelemetry,
+  markLegacyCompatibilityBackupRestoreRehearsal,
+  startLegacyCompatibilityObservation,
+} from "./legacy-compatibility-telemetry.js";
 import { buildRunRouteSnapshot } from "./run-route.js";
 import { getRunRouteOrLegacy } from "./run-route-store.js";
 import { persistRunBundle } from "./run-bundle-writer.js";
@@ -394,6 +423,12 @@ import {
   updateTemplateDraft,
 } from "./template-store.js";
 import { disableSkill, getSkill, listSkills, upsertSkill } from "./registry-store.js";
+import {
+  getTaskExecutionRoutePreference,
+  isTaskExecutionRoutePreferenceInput,
+  setTaskExecutionRoutePreference,
+  taskExecutionRouteLocked,
+} from "./task-execution-route.js";
 import { getCapabilityRegistry } from "./capability-registry.js";
 import { getCapabilityPluginHost } from "./plugin-host.js";
 import { getMcpHost } from "./mcp-host.js";
@@ -416,6 +451,16 @@ import {
   upsertAgentDefinition,
 } from "./agent-runtime-store.js";
 import { listAgentRunEvents } from "./agent-run-event-store.js";
+import { appendAgentDagEvent, listAgentDagEvents } from "./agent-dag-event-store.js";
+import { getNodeExecutionEvidenceView } from "./agent-dag-evidence-view.js";
+import {
+  applyAgentDagStateEdit,
+  createAgentDagStateEdit,
+  forkAgentDag,
+  getAgentDagStateEdit,
+  listAgentDagStateEdits,
+  rejectAgentDagStateEdit,
+} from "./agent-dag-state-edit-store.js";
 import {
   addAgentDagTask,
   createAgentDag,
@@ -534,6 +579,7 @@ import type {
   RunRouteSource,
   RouteCompareOption,
   SessionDagDraftRequest,
+  SessionAttachmentRecord,
   SessionInterventionKind,
   SessionInterventionStatus,
   SessionRecord,
@@ -1103,6 +1149,46 @@ function summarizeConversationWorkspaceChangeSet(
   };
 }
 
+function resolveConversationArtifactChangeSet(
+  changeSet: NonNullable<ReturnType<typeof getRuntimeWorkspaceChangeSet>>,
+  resolution: "published" | "rejected",
+): SessionAttachmentRecord[] {
+  if (changeSet.origin !== "artifact" || !changeSet.session_id) return [];
+  const resolved = listSessionAttachments(changeSet.session_id)
+    .filter((attachment) => attachment.metadata?.pending_change_set_id === changeSet.change_set_id)
+    .map((attachment) => saveSessionAttachment({
+      ...attachment,
+      metadata: {
+        ...attachment.metadata,
+        publication_status: resolution,
+        published_relative_path: resolution === "published"
+          ? attachment.metadata?.pending_relative_path || null
+          : null,
+        applied_change_set_id: resolution === "published" ? changeSet.change_set_id : null,
+        rejected_change_set_id: resolution === "rejected" ? changeSet.change_set_id : null,
+        pending_change_set_id: null,
+      },
+    }));
+  const resolvedById = new Map(resolved.map((attachment) => [attachment.attachment_id, attachment]));
+  for (const message of listSessionMessages(changeSet.session_id)) {
+    if (message.kind !== "artifact_card") continue;
+    const artifactId = typeof message.content.artifact_id === "string" ? message.content.artifact_id : "";
+    const attachment = resolvedById.get(artifactId);
+    if (!attachment) continue;
+    saveSessionMessage({
+      ...message,
+      content: {
+        ...message.content,
+        publication_status: resolution,
+        published_relative_path: attachment.metadata.published_relative_path || null,
+        pending_relative_path: attachment.metadata.pending_relative_path || null,
+        pending_change_set_id: null,
+      },
+    });
+  }
+  return resolved;
+}
+
 async function runBackgroundMemoryReviewFailOpen(
   sessionId: string,
   options: {
@@ -1187,7 +1273,9 @@ function generatedBusinessArtifactName(userText: string, extension: string): str
     .replace(/https?:\/\/\S+/giu, " ")
     .replace(/[“”"'`《》<>]/gu, " ")
     .replace(/(?:pdf|word|docx?|excel|xlsx?|powerpoint|pptx?|markdown|md|csv|json|xml|html|python|java|properties)(?:\s*(?:文档|文件|表格|工作簿|演示文稿))?/giu, " ")
-    .replace(/(?:帮我|请|麻烦|能否|可以|我想|我需要|需要|给我|生成|创建|制作|新建|导出|输出|转换|转成|转为|整理|记录|写一份|写一个|做一份|做一个|一个|一份|文档|文件|表格|工作簿|内容)/gu, " ")
+    .replace(/(?:两个|两份|多个|多份)?(?:文档|文件|表格|工作簿)/gu, " ")
+    .replace(/(?:另一个|一个|一份)\s*是|(?:两个|两份|多个|多份)\s*都|分别|各自/gu, " ")
+    .replace(/(?:能帮我|可以帮我|帮我|请|麻烦|能否|可以|我想|我需要|需要|给我|生成|创建|制作|新建|导出|输出|转换|转成|转为|整理|记录|写一份|写一个|做一份|做一个|一个|一份|文档|文件|表格|工作簿|内容)/gu, " ")
     .replace(/\b(?:please|could you|can you|i need|i want|generate|create|make|build|export|convert|write|prepare|produce|a|an|the|file|document|spreadsheet|workbook|presentation)\b/giu, " ")
     .replace(/\b(?:about|on|for|of)\b/giu, " ")
     .replace(/(?:的|和|与|及|以及)(?=\s|$)/gu, " ")
@@ -1244,11 +1332,13 @@ function requestedArtifactExtension(userText: string, requestedOutputName: strin
   return aliases.find(([pattern]) => pattern.test(userText))?.[1] || null;
 }
 
-const MULTI_ARTIFACT_OUTPUT_PATTERN =
-  /(?:\b(?:pdf|word|docx?|excel|xlsx?|powerpoint|pptx?|markdown|md)\b|(?:PDF|Word|Excel|PowerPoint|Markdown|\u8868\u683c|\u5de5\u4f5c\u7c3f|\u6587\u6863|\u6f14\u793a\u6587\u7a3f|\u5e7b\u706f\u7247))(?:\s*\u6587\u6863)?\s*(?:\u3001|\uff0c|,|\u548c|\u4e0e|\u53ca|\u4ee5\u53ca|and|&|\+)\s*(?:\b(?:pdf|word|docx?|excel|xlsx?|powerpoint|pptx?|markdown|md)\b|(?:PDF|Word|Excel|PowerPoint|Markdown|\u8868\u683c|\u5de5\u4f5c\u7c3f|\u6587\u6863|\u6f14\u793a\u6587\u7a3f|\u5e7b\u706f\u7247))/iu;
+const MULTI_ARTIFACT_OUTPUT_HINT_PATTERN =
+  /(?:\u4e24\u4e2a|\u4e24\u4efd|\u591a\u4e2a|\u591a\u4efd|\u5206\u522b|\u5404\u81ea|\u4e00\u4e2a\s*\u662f|\u4e00\u4efd[\s\S]{0,80}\u4e00\u4efd|both|multiple|separate(?:ly)?|respectively)/iu;
+const MULTI_ARTIFACT_OUTPUT_SEPARATOR_PATTERN =
+  /(?:\u3001|\uff0c|,|\u548c|\u4e0e|\u53ca|\u4ee5\u53ca|and|&|\+|\u53e6\u4e00\u4e2a\s*\u662f|\u4e00\u4e2a\s*\u662f|\u4e00\u4efd)/iu;
 
 function requestedArtifactExtensions(userText: string): string[] {
-  if (!MULTI_ARTIFACT_OUTPUT_PATTERN.test(userText)) return [];
+  if (FILE_CONVERSION_ACTION_PATTERN.test(userText)) return [];
   const aliases: Array<[RegExp, string]> = [
     [/(?:\bpdf\b)/iu, "pdf"],
     [/(?:\bword\b|\bdocx?\b|word\s*\u6587\u6863|docx?\s*\u6587\u6863)/iu, "docx"],
@@ -1256,12 +1346,22 @@ function requestedArtifactExtensions(userText: string): string[] {
     [/(?:\bexcel\b|\bxlsx?\b|\bspreadsheet\b|\bworkbook\b|\u8868\u683c|\u5de5\u4f5c\u7c3f)/iu, "xlsx"],
     [/(?:\bmarkdown\b|\bmd\b)/iu, "md"],
   ];
-  return aliases
-    .map(([pattern, extension]) => ({ extension, index: pattern.exec(userText)?.index ?? -1 }))
+  const mentions = aliases
+    .map(([pattern, extension]) => {
+      const match = pattern.exec(userText);
+      return { extension, index: match?.index ?? -1, length: match?.[0]?.length || 0 };
+    })
     .filter((item) => item.index >= 0)
     .sort((left, right) => left.index - right.index)
-    .filter((item, index, items) => items.findIndex((candidate) => candidate.extension === item.extension) === index)
-    .map((item) => item.extension);
+    .filter((item, index, items) => items.findIndex((candidate) => candidate.extension === item.extension) === index);
+  if (mentions.length < 2) return [];
+  const first = mentions[0];
+  const last = mentions.at(-1)!;
+  const bridge = userText.slice(first.index + first.length, last.index);
+  if (!MULTI_ARTIFACT_OUTPUT_HINT_PATTERN.test(userText) && !MULTI_ARTIFACT_OUTPUT_SEPARATOR_PATTERN.test(bridge)) {
+    return [];
+  }
+  return mentions.map((item) => item.extension);
 }
 
 function expandConversationFileDeliverableRequests(
@@ -1290,6 +1390,99 @@ function expandConversationFileDeliverableRequests(
   });
 }
 
+const MISSING_ARTIFACT_CONTINUATION_PATTERN =
+  /(?:\u4e3a\u4ec0\u4e48\u4e0d\u662f|\u4e3a\u4ec0\u4e48\u6ca1\u6709|\u600e\u4e48\u5c11\u4e86|\u8fd8\u7f3a|\u7f3a\u5c11|\u6f0f\u4e86|\u8865\u9f50|\u8865\u4e0a|\u7ee7\u7eed\u751f\u6210|missing|left\s+out|where(?:'s|\s+is)|complete\s+the\s+remaining)/iu;
+
+function metadataStringList(session: SessionRecord, key: string): string[] {
+  const metadata = isPlainObject(session.metadata) ? session.metadata : {};
+  return Array.isArray(metadata[key])
+    ? [...new Set(metadata[key]
+        .filter((value): value is string => typeof value === "string" && !!value.trim())
+        .map((value) => value.trim()))]
+    : [];
+}
+
+function artifactNameWithoutVersion(value: string): string {
+  const extension = path.extname(value);
+  const base = path.basename(value, extension).replace(/_v\d+$/iu, "");
+  return `${base}${extension}`.toLocaleLowerCase();
+}
+
+function completedRequestedArtifactNames(
+  sessionId: string,
+  session: SessionRecord,
+  requestedNames: string[],
+): string[] {
+  const completed = new Set(metadataStringList(session, "completed_artifact_names"));
+  const actualNames = listSessionAttachments(sessionId)
+    .filter((attachment) => attachment.kind === "generated_output")
+    .map((attachment) => artifactNameWithoutVersion(attachment.name));
+  for (const requestedName of requestedNames) {
+    if (actualNames.includes(artifactNameWithoutVersion(requestedName))) completed.add(requestedName);
+  }
+  return requestedNames.filter((name) => completed.has(name));
+}
+
+function resolveConversationFileDeliverableRequests(input: {
+  session: SessionRecord;
+  sessionId: string;
+  userText: string;
+  currentRequest: ConversationFileDeliverableRequest | null;
+}): ConversationFileDeliverableRequest[] {
+  const currentRequests = input.currentRequest
+    ? expandConversationFileDeliverableRequests(input.userText, input.currentRequest)
+    : [];
+  if (!MISSING_ARTIFACT_CONTINUATION_PATTERN.test(input.userText)) return currentRequests;
+
+  const previousRequestText = listSessionMessages(input.sessionId)
+    .filter((message) => message.role === "user" && message.kind === "text")
+    .slice(0, -1)
+    .reverse()
+    .map((message) => String(message.content.text || ""))
+    .find((text) => requestedArtifactExtensions(text).length > 1 && FILE_DELIVERABLE_ACTION_PATTERN.test(text));
+  const historicalIntent = previousRequestText
+    ? detectConversationFileDeliverableIntent(previousRequestText)
+    : null;
+  const historicalBaseRequest = historicalIntent
+    ? buildConversationNewFileDeliverableRequest(historicalIntent)
+    : null;
+  const historicalRequests = historicalBaseRequest && previousRequestText
+    ? expandConversationFileDeliverableRequests(previousRequestText, historicalBaseRequest)
+    : [];
+  const requestTemplates = historicalRequests.length ? historicalRequests : currentRequests;
+  const persistedExpected = [
+    ...metadataStringList(input.session, "requested_artifact_names"),
+    ...metadataStringList(input.session, "mission_requested_outputs"),
+  ];
+  const expectedNames = [...new Set([
+    ...persistedExpected,
+    ...historicalRequests.map((request) => request.outputName),
+  ])];
+  if (!expectedNames.length) return currentRequests;
+  const completedNames = completedRequestedArtifactNames(input.sessionId, input.session, expectedNames);
+  const missingNames = expectedNames.filter((name) => !completedNames.includes(name));
+  if (!missingNames.length) return [];
+
+  return missingNames.map((outputName) => {
+    const template = requestTemplates.find((request) =>
+      path.extname(request.outputName).toLocaleLowerCase() === path.extname(outputName).toLocaleLowerCase(),
+    ) || input.currentRequest || historicalBaseRequest;
+    if (!template) return null;
+    const extension = path.extname(outputName).slice(1).toLocaleLowerCase();
+    return {
+      ...template,
+      outputName,
+      outputFormat: extension === "xlsx"
+        ? "xlsx" as const
+        : DIRECT_TEXT_OUTPUT_EXTENSIONS.has(extension)
+          ? "text" as const
+          : "worker" as const,
+      mimeType: generatedFileMimeType(outputName),
+      userInstruction: previousRequestText || template.userInstruction,
+    };
+  }).filter((request): request is ConversationFileDeliverableRequest => request !== null);
+}
+
 function generatedDerivedArtifactName(sourceName: string, extension: string): string {
   const safeSource = sanitizeGeneratedFileName(sourceName, `generated-output.${extension}`);
   const dot = safeSource.lastIndexOf(".");
@@ -1306,11 +1499,13 @@ function generatedConvertedArtifactName(sourceName: string, extension: string): 
 
 function publishVersionedConversationArtifact(input: {
   sessionId: string;
+  session: SessionRecord;
   requestedName: string;
   content: Buffer;
 }): {
   outputName: string;
   published: ReturnType<typeof publishTaskArtifact>;
+  staged: ReturnType<typeof stageTaskArtifact>;
 } {
   const reservedFileNames = listSessionAttachments(input.sessionId)
     .filter((attachment) =>
@@ -1318,16 +1513,43 @@ function publishVersionedConversationArtifact(input: {
       attachment.metadata?.source === "conversation_generated_output")
     .map((attachment) => attachment.name);
   const sessionOutputName = versionedArtifactFileName(input.requestedName, reservedFileNames);
-  const published = publishTaskArtifact({
-    sessionId: input.sessionId,
-    fileName: input.requestedName,
-    content: input.content,
-    overwrite: false,
-    reservedFileNames,
-  });
+  const metadata = isPlainObject(input.session.metadata) ? input.session.metadata : {};
+  const autonomyMode = metadata.autonomy_mode === "autopilot"
+    ? "autopilot"
+    : metadata.autonomy_mode === "review_first"
+      ? "review_first"
+      : "assisted";
+  const latestUserMessage = [...listSessionMessages(input.sessionId)]
+    .reverse()
+    .find((message) => message.role === "user" && message.kind === "text");
+  const batchId = latestUserMessage?.message_id || `artifact-batch:${input.sessionId}:${input.session.updated_at}`;
+  const published = autonomyMode === "autopilot"
+    ? publishTaskArtifact({
+        sessionId: input.sessionId,
+        fileName: input.requestedName,
+        content: input.content,
+        overwrite: false,
+        reservedFileNames,
+      })
+    : null;
+  const staged = autonomyMode !== "autopilot"
+    ? stageTaskArtifact({
+        sessionId: input.sessionId,
+        fileName: input.requestedName,
+        content: input.content,
+        batchId,
+        overwrite: false,
+        reservedFileNames,
+      })
+    : null;
   return {
-    outputName: published ? path.basename(published.absolute_path) : sessionOutputName,
+    outputName: published
+      ? path.basename(published.absolute_path)
+      : staged
+        ? path.basename(staged.pending_relative_path)
+        : sessionOutputName,
     published,
+    staged,
   };
 }
 
@@ -2692,6 +2914,9 @@ function isCreateSessionBody(value: unknown): value is CreateSessionRequest {
   if ("agent_binding_mode" in value && value.agent_binding_mode !== undefined && value.agent_binding_mode !== "pinned" && value.agent_binding_mode !== "follow_latest") {
     return false;
   }
+  if ("execution_route" in value && value.execution_route !== undefined && !isTaskExecutionRoutePreferenceInput(value.execution_route)) {
+    return false;
+  }
   if (
     "defer_conversation_reply" in value &&
     value.defer_conversation_reply !== undefined &&
@@ -3281,6 +3506,10 @@ export interface ConversationStreamTurnInput {
   targetArtifactId?: string;
   signal?: AbortSignal;
   accumulatedToolRounds?: number;
+  /** Internal execution identity; callers should normally omit these fields. */
+  turnLease?: ConversationTurnLease;
+  turnOwnerId?: string;
+  turnRequestId?: string;
   onStarted?: (input: {
     userMessage: SessionMessageRecord;
     providerConnectionId: string | null;
@@ -3296,6 +3525,7 @@ export interface ConversationStreamTurnResult {
   session: SessionRecord;
   assistantMessage: SessionMessageRecord;
   toolRoundsUsed?: number;
+  providerEvidence?: ConversationProviderEvidence;
 }
 
 function positiveInteger(value: unknown, fallback: number, minimum: number, maximum: number): number {
@@ -3393,6 +3623,7 @@ export function createApp(options?: {
     preflight?: typeof checkArtifactWorkerAvailability;
     run?: typeof runArtifactWorker;
   };
+  runtimeMemoryMonitor?: RuntimeMemoryMonitor;
 }) {
   migrateLegacyWorkspaceRecords();
   migrateLegacyConversationArtifacts();
@@ -3400,6 +3631,20 @@ export function createApp(options?: {
   const app = express();
   const desktopBridgeToken = options?.desktopBridgeToken ?? DESKTOP_BRIDGE_TOKEN;
   app.use(express.json({ limit: "12mb" }));
+  app.use("/api", (req: Request, res: Response, next) => {
+    if (req.path.startsWith("/internal/") || req.method.toUpperCase() !== "POST") return next();
+    const isHeavyStart = /^\/sessions(?:\/[^/]+\/(?:messages|runs))?$/u.test(req.path)
+      || /^\/(?:dag-proposals|agent-dags)\/[^/]+\/(?:confirm|start|run|retry)$/u.test(req.path);
+    if (!isHeavyStart) return next();
+    const admission = options?.runtimeMemoryMonitor?.admission();
+    if (!admission || admission.allowed) return next();
+    return res.status(503).json({
+      code: "runtime_memory_pressure",
+      message: "Control Plane memory pressure is high. New heavy tasks are paused while existing work reaches a safe checkpoint.",
+      retry_after_seconds: 30,
+      memory: admission.status,
+    });
+  });
   app.use("/api", (req: Request, res: Response, next) => {
     if (req.path.startsWith("/internal/")) return next();
     const resolution = resolveTrustedRequestContext(req, {
@@ -3468,7 +3713,8 @@ export function createApp(options?: {
       return res.status(404).json({ code: "not_found", message: "Run not found." });
     }
     const sessionMatch = /^\/(?:sessions|missions)\/([^/]+)/.exec(req.path);
-    if (sessionMatch && !getSession(decodeURIComponent(sessionMatch[1]))) {
+    const sessionCollectionAction = req.path === "/sessions/bulk-archive";
+    if (!sessionCollectionAction && sessionMatch && !getSession(decodeURIComponent(sessionMatch[1]))) {
       return res.status(404).json({ code: "not_found", message: "Mission not found." });
     }
     const templateMatch = /^\/templates\/([^/]+)/.exec(req.path);
@@ -4779,11 +5025,13 @@ export function createApp(options?: {
       const autonomyMode = metadata.autonomy_mode === "review_first" || metadata.autonomy_mode === "autopilot"
         ? metadata.autonomy_mode
         : "assisted";
+      const routePreference = getTaskExecutionRoutePreference(session);
       const executionShape = synchronizeExecutionShapeDecision({
         revision: evolution.revision,
         interviewDecision: interview.decision,
         autonomyMode,
         selectedTemplateId: missionProjection.missionSpecContract.route.selectedTemplateId,
+        userSelectedShape: routePreference.mode === "direct" ? "direct" : null,
         confirmedDag: !!session.confirmed_proposal_id,
       });
       session.metadata = {
@@ -5323,6 +5571,107 @@ export function createApp(options?: {
     return Buffer.from(zipSync(files, { level: 6 }));
   }
 
+  function updateConversationArtifactDeliveryState(input: {
+    sessionId: string;
+    session: SessionRecord;
+    requestedNames?: string[];
+    completedNames?: string[];
+    metadata?: Record<string, unknown>;
+  }): {
+    requestedNames: string[];
+    completedNames: string[];
+    missingNames: string[];
+    pendingReviewNames: string[];
+    complete: boolean;
+  } {
+    const existingRequested = [
+      ...metadataStringList(input.session, "requested_artifact_names"),
+      ...metadataStringList(input.session, "mission_requested_outputs"),
+    ];
+    const requestedNames = [...new Set([
+      ...existingRequested,
+      ...(input.requestedNames || []).map((name) => name.trim()).filter(Boolean),
+    ])];
+    const completedNames = [...new Set([
+      ...completedRequestedArtifactNames(input.sessionId, input.session, requestedNames),
+      ...(input.completedNames || []).map((name) => name.trim()).filter(Boolean),
+    ])].filter((name) => requestedNames.includes(name));
+    const missingNames = requestedNames.filter((name) => !completedNames.includes(name));
+    const pendingReviewNames = listSessionAttachments(input.sessionId)
+      .filter((attachment) =>
+        attachment.kind === "generated_output" &&
+        attachment.metadata?.publication_status === "pending_review")
+      .map((attachment) => attachment.name);
+    const complete = requestedNames.length > 0 && missingNames.length === 0 && pendingReviewNames.length === 0;
+    input.session.status = complete ? "completed" : "waiting_human";
+    input.session.metadata = {
+      ...getSessionMetadataObject(input.session),
+      ...input.metadata,
+      requested_artifact_names: requestedNames,
+      mission_requested_outputs: requestedNames,
+      completed_artifact_names: completedNames,
+      missing_artifact_names: missingNames,
+      pending_artifact_review_names: pendingReviewNames,
+      pending_decision: complete
+        ? input.metadata?.pending_decision || `Review or download ${requestedNames.join(", ")}.`
+        : missingNames.length
+          ? `Complete the remaining requested files: ${missingNames.join(", ")}.`
+          : `Review and save the generated files from the Task or Inbox: ${pendingReviewNames.join(", ")}.`,
+      latest_orchestrator_intent: complete
+        ? requestedNames.length > 1 ? "deliver_files" : "deliver_file"
+        : missingNames.length ? "deliver_files_incomplete" : "artifact_publication_review",
+    };
+    syncSessionWorkingState(input.sessionId, input.session);
+    input.session.updated_at = nowIso();
+    saveSession(input.session);
+    return { requestedNames, completedNames, missingNames, pendingReviewNames, complete };
+  }
+
+  function registerConversationArtifactRequests(
+    sessionId: string,
+    session: SessionRecord,
+    requests: ConversationFileDeliverableRequest[],
+  ): void {
+    if (!requests.length) return;
+    updateConversationArtifactDeliveryState({
+      sessionId,
+      session,
+      requestedNames: requests.map((request) => request.outputName),
+    });
+  }
+
+  function transitionArtifactDeliveryCheckpoint(input: {
+    checkpoint: import("./types.js").TaskCheckpointRecord;
+    session: SessionRecord;
+    sourceAssistantMessageId: string;
+    progressSummary: string;
+    completedDetail: string;
+    providerEvidence?: ConversationProviderEvidence;
+  }): import("./types.js").TaskCheckpointRecord {
+    const missingNames = metadataStringList(input.session, "missing_artifact_names");
+    const pendingReviewNames = metadataStringList(input.session, "pending_artifact_review_names");
+    const complete = input.session.status === "completed" && missingNames.length === 0 && pendingReviewNames.length === 0;
+    return transitionTaskCheckpoint(input.checkpoint, {
+      status: complete ? "completed" : "waiting_human",
+      reason: complete
+        ? "turn_completed"
+        : pendingReviewNames.length && !missingNames.length ? "waiting_approval" : "completion_contract_incomplete",
+      detail: complete
+        ? input.completedDetail
+        : missingNames.length
+          ? `The Task remains open because these requested files are missing: ${missingNames.join(", ")}.`
+          : `The Task is waiting for confirmation before saving: ${pendingReviewNames.join(", ")}.`,
+      sourceAssistantMessageId: input.sourceAssistantMessageId,
+      progressSummary: input.progressSummary,
+      nextAction: complete
+        ? "Review the generated artifacts."
+        : missingNames.length
+          ? `Generate and verify the remaining files: ${missingNames.join(", ")}.`
+          : "Review and save the generated files from the Task or Inbox.",
+      providerEvidence: input.providerEvidence,
+    });
+  }
+
   async function persistConversationFileDeliverable(input: {
     session: SessionRecord;
     sessionId: string;
@@ -5347,10 +5696,11 @@ export function createApp(options?: {
     );
     const publication = publishVersionedConversationArtifact({
       sessionId: input.sessionId,
+      session: input.session,
       requestedName: requestedOutputName,
       content: binaryContent || Buffer.from(previewContent, "utf8"),
     });
-    const { outputName, published } = publication;
+    const { outputName, published, staged } = publication;
     const output = createSessionAttachment({
       sessionId: input.sessionId,
       request: {
@@ -5378,8 +5728,10 @@ export function createApp(options?: {
           generated_binary_content_base64: binaryContent?.toString("base64") || null,
           generated_spreadsheet_preview_json: spreadsheet ? JSON.stringify(spreadsheet) : null,
           encoding: binaryContent ? "base64" : "utf-8",
-          publication_status: published ? "published" : "unpublished",
+          publication_status: published ? "published" : staged ? "pending_review" : "unpublished",
           published_relative_path: published?.published_relative_path || null,
+          pending_relative_path: staged?.pending_relative_path || null,
+          pending_change_set_id: staged?.change_set_id || null,
         },
       },
     });
@@ -5389,8 +5741,12 @@ export function createApp(options?: {
 
     const usesChinese = /[\u3400-\u9fff]/u.test(input.userText);
     const assistantText = usesChinese
-      ? `完整文件已经生成：[下载 ${outputName}](${output.storage_uri})`
-      : `The complete file is ready: [Download ${outputName}](${output.storage_uri})`;
+      ? staged
+        ? `完整文件已经生成并通过校验：[下载 ${outputName}](${output.storage_uri})。文件尚未写入工作目录，可直接在当前任务或 Inbox 中确认保存到 ${staged.pending_relative_path}。`
+        : `完整文件已经生成：[下载 ${outputName}](${output.storage_uri})`
+      : staged
+        ? `The complete file is generated and verified: [Download ${outputName}](${output.storage_uri}). It has not been written to the Workspace; review it from this Task or Inbox to save it to ${staged.pending_relative_path}.`
+        : `The complete file is ready: [Download ${outputName}](${output.storage_uri})`;
     const assistantMessage = appendSessionMessage({
       sessionId: input.sessionId,
       role: "orchestrator",
@@ -5417,8 +5773,10 @@ export function createApp(options?: {
       role: "system",
       kind: "decision_card",
       content: {
-        pending_decision: `Review or download ${outputName}.`,
-        latest_orchestrator_intent: "deliver_file",
+        pending_decision: staged
+          ? `Review and save ${outputName} to the Task Workspace.`
+          : `Review or download ${outputName}.`,
+        latest_orchestrator_intent: staged ? "artifact_publication_review" : "deliver_file",
       },
     });
     const artifactMessage = appendSessionMessage({
@@ -5439,37 +5797,59 @@ export function createApp(options?: {
         artifact_family_id: artifactFamilyId,
         version: outputVersion,
         has_previous_version: outputVersion > 1,
+        publication_status: published ? "published" : staged ? "pending_review" : "unpublished",
+        published_relative_path: published?.published_relative_path || null,
+        pending_relative_path: staged?.pending_relative_path || null,
+        pending_change_set_id: staged?.change_set_id || null,
         created_at: output.created_at,
       },
     });
 
-    input.session.status = "completed";
-    input.session.metadata = {
-      ...getSessionMetadataObject(input.session),
-      open_questions: [],
-      pending_decision: `Review or download ${outputName}.`,
-      latest_orchestrator_intent: "deliver_file",
-      latest_generated_artifact_message_id: artifactMessage.message_id,
-      latest_generated_artifact_id: output.attachment_id,
-    };
-    syncSessionWorkingState(input.sessionId, input.session);
+    const deliveryState = updateConversationArtifactDeliveryState({
+      sessionId: input.sessionId,
+      session: input.session,
+      requestedNames: [input.request.outputName],
+      completedNames: [input.request.outputName],
+      metadata: {
+        open_questions: [],
+        pending_decision: staged
+          ? `Review and save ${outputName} to the Task Workspace.`
+          : `Review or download ${outputName}.`,
+        latest_generated_artifact_message_id: artifactMessage.message_id,
+        latest_generated_artifact_id: output.attachment_id,
+        latest_workspace_change_set_id: staged?.change_set_id,
+        latest_workspace_change_set_status: staged ? "pending" : undefined,
+      },
+    });
     const workspaceState = getSessionMetadataObject(input.session).workspace_state as Record<string, unknown>;
     appendSessionMessage({
       sessionId: input.sessionId,
       role: "orchestrator",
       kind: "orchestrator_turn",
       content: {
-        intent: "deliver_file",
+        intent: deliveryState.complete
+          ? "deliver_file"
+          : deliveryState.pendingReviewNames.length ? "artifact_publication_review" : "deliver_files_incomplete",
         summary: `Generated ${outputName} from ${input.request.sourceName}.`,
         narrative_reply: assistantText,
         user_text: input.userText,
         user_read: `You requested a generated file based on ${input.request.sourceName}.`,
-        workspace_impact: "The requested file is persisted as a downloadable Session artifact.",
-        next_action_label: "Review output",
-        next_action_detail: `Download or review ${outputName}.`,
+        workspace_impact: staged
+          ? `The file is downloadable now and staged for review from the Task or Inbox before writing to ${staged.pending_relative_path}.`
+          : "The requested file is persisted as a downloadable Session artifact.",
+        next_action_label: deliveryState.complete
+          ? "Review output"
+          : deliveryState.pendingReviewNames.length ? "Review generated files" : "Complete remaining files",
+        next_action_detail: deliveryState.complete
+          ? `Download or review ${outputName}.`
+          : deliveryState.pendingReviewNames.length
+            ? `Review and save ${deliveryState.pendingReviewNames.join(", ")} to the Task Workspace.`
+            : `Still required: ${deliveryState.missingNames.join(", ")}.`,
         generated_outputs: [outputName],
         workspace_stage: typeof workspaceState.stage === "string" ? workspaceState.stage : "execution",
-        auto_transition: "deliver_file",
+        auto_transition: deliveryState.complete
+          ? "deliver_file"
+          : deliveryState.pendingReviewNames.length ? "artifact_publication_review" : "deliver_files_incomplete",
       },
     });
     appendSessionMessage({
@@ -5510,10 +5890,11 @@ export function createApp(options?: {
     );
     const publication = publishVersionedConversationArtifact({
       sessionId: input.sessionId,
+      session: input.session,
       requestedName: requestedOutputName,
       content: input.result.content,
     });
-    const { outputName, published } = publication;
+    const { outputName, published, staged } = publication;
     const output = createSessionAttachment({
       sessionId: input.sessionId,
       request: {
@@ -5545,8 +5926,10 @@ export function createApp(options?: {
           artifact_worker_version: input.result.workerVersion,
           artifact_worker_validation: input.result.validation,
           encoding: "base64",
-          publication_status: published ? "published" : "unpublished",
+          publication_status: published ? "published" : staged ? "pending_review" : "unpublished",
           published_relative_path: published?.published_relative_path || null,
+          pending_relative_path: staged?.pending_relative_path || null,
+          pending_change_set_id: staged?.change_set_id || null,
         },
       },
     });
@@ -5556,8 +5939,12 @@ export function createApp(options?: {
 
     const usesChinese = /[\u3400-\u9fff]/u.test(input.userText);
     const assistantText = usesChinese
-      ? `沙盒 Artifact Worker 已生成并验证完整文件：[下载 ${outputName}](${output.storage_uri})`
-      : `The sandboxed Artifact Worker generated and verified the complete file: [Download ${outputName}](${output.storage_uri})`;
+      ? staged
+        ? `沙盒 Artifact Worker 已生成并验证完整文件：[下载 ${outputName}](${output.storage_uri})。文件尚未写入工作目录，可直接在当前任务或 Inbox 中确认保存到 ${staged.pending_relative_path}。`
+        : `沙盒 Artifact Worker 已生成并验证完整文件：[下载 ${outputName}](${output.storage_uri})`
+      : staged
+        ? `The sandboxed Artifact Worker generated and verified the complete file: [Download ${outputName}](${output.storage_uri}). It has not been written to the Workspace; review it from this Task or Inbox to save it to ${staged.pending_relative_path}.`
+        : `The sandboxed Artifact Worker generated and verified the complete file: [Download ${outputName}](${output.storage_uri})`;
     const assistantMessage = appendSessionMessage({
       sessionId: input.sessionId,
       role: "orchestrator",
@@ -5586,8 +5973,10 @@ export function createApp(options?: {
       role: "system",
       kind: "decision_card",
       content: {
-        pending_decision: `Review or download ${outputName}.`,
-        latest_orchestrator_intent: "deliver_file",
+        pending_decision: staged
+          ? `Review and save ${outputName} to the Task Workspace.`
+          : `Review or download ${outputName}.`,
+        latest_orchestrator_intent: staged ? "artifact_publication_review" : "deliver_file",
       },
     });
     const artifactMessage = appendSessionMessage({
@@ -5610,40 +5999,62 @@ export function createApp(options?: {
         artifact_family_id: artifactFamilyId,
         version: outputVersion,
         has_previous_version: outputVersion > 1,
+        publication_status: published ? "published" : staged ? "pending_review" : "unpublished",
+        published_relative_path: published?.published_relative_path || null,
+        pending_relative_path: staged?.pending_relative_path || null,
+        pending_change_set_id: staged?.change_set_id || null,
         created_at: output.created_at,
       },
     });
-    input.session.status = "completed";
-    input.session.metadata = {
-      ...getSessionMetadataObject(input.session),
-      open_questions: [],
-      pending_decision: `Review or download ${outputName}.`,
-      latest_orchestrator_intent: "deliver_file",
-      latest_generated_artifact_message_id: artifactMessage.message_id,
-      latest_generated_artifact_id: output.attachment_id,
-      requested_artifact_worker_status: "completed",
-      latest_artifact_worker_action_id: input.actionId,
-    };
-    syncSessionWorkingState(input.sessionId, input.session);
+    const deliveryState = updateConversationArtifactDeliveryState({
+      sessionId: input.sessionId,
+      session: input.session,
+      requestedNames: [input.request.outputName],
+      completedNames: [input.request.outputName],
+      metadata: {
+        open_questions: [],
+        pending_decision: staged
+          ? `Review and save ${outputName} to the Task Workspace.`
+          : `Review or download ${outputName}.`,
+        latest_generated_artifact_message_id: artifactMessage.message_id,
+        latest_generated_artifact_id: output.attachment_id,
+        requested_artifact_worker_status: "completed",
+        latest_artifact_worker_action_id: input.actionId,
+        latest_workspace_change_set_id: staged?.change_set_id,
+        latest_workspace_change_set_status: staged ? "pending" : undefined,
+      },
+    });
     const workspaceState = getSessionMetadataObject(input.session).workspace_state as Record<string, unknown>;
     appendSessionMessage({
       sessionId: input.sessionId,
       role: "orchestrator",
       kind: "orchestrator_turn",
       content: {
-        intent: "deliver_file",
+        intent: deliveryState.complete
+          ? "deliver_file"
+          : deliveryState.pendingReviewNames.length ? "artifact_publication_review" : "deliver_files_incomplete",
         summary: `Generated and verified ${outputName} in the Artifact Worker.`,
         narrative_reply: assistantText,
         user_text: input.userText,
         user_read: input.request.sourceName
           ? `You requested a binary file based on ${input.request.sourceName}.`
           : "You requested a new binary file.",
-        workspace_impact: "A verified binary file and preview are persisted as a downloadable Session artifact.",
-        next_action_label: "Review output",
-        next_action_detail: `Preview or download ${outputName}.`,
+        workspace_impact: staged
+          ? `A verified binary file is downloadable now and staged for review from the Task or Inbox before writing to ${staged.pending_relative_path}.`
+          : "A verified binary file and preview are persisted as a downloadable Session artifact.",
+        next_action_label: deliveryState.complete
+          ? "Review output"
+          : deliveryState.pendingReviewNames.length ? "Review generated files" : "Complete remaining files",
+        next_action_detail: deliveryState.complete
+          ? `Preview or download ${outputName}.`
+          : deliveryState.pendingReviewNames.length
+            ? `Review and save ${deliveryState.pendingReviewNames.join(", ")} to the Task Workspace.`
+            : `Still required: ${deliveryState.missingNames.join(", ")}.`,
         generated_outputs: [outputName],
         workspace_stage: typeof workspaceState.stage === "string" ? workspaceState.stage : "execution",
-        auto_transition: "deliver_file",
+        auto_transition: deliveryState.complete
+          ? "deliver_file"
+          : deliveryState.pendingReviewNames.length ? "artifact_publication_review" : "deliver_files_incomplete",
       },
     });
     appendSessionMessage({
@@ -5668,6 +6079,14 @@ export function createApp(options?: {
       response_source: "deterministic_fallback";
       fallback_reason: string;
     };
+    sharedGeneratedContent?: {
+      content: string;
+      evidence: ConversationProviderEvidence | {
+        response_source: "deterministic_fallback";
+        fallback_reason: string;
+      };
+      semanticRepairRounds: number;
+    } | null;
     onProgress?: (summary: string) => Promise<void>;
   }): Promise<{
     result: ArtifactWorkerResult;
@@ -5676,6 +6095,7 @@ export function createApp(options?: {
       fallback_reason: string;
     };
     semanticRepairRounds: number;
+    generatedContent: string;
   }> {
     const sourceAttachment = input.request.sourceAttachmentId
       ? listSessionAttachments(input.sessionId).find(
@@ -5696,12 +6116,12 @@ export function createApp(options?: {
       ? conversationFileContent(sourceAttachment).replaceAll("\0", "").trim()
       : "";
     const deterministicRerender = rerenderRequested && persistedSourceText.length >= 16;
-    let generatedContent = persistedSourceText;
+    let generatedContent = input.sharedGeneratedContent?.content || persistedSourceText;
     const executeArtifactWorker = options?.artifactWorker?.run || runArtifactWorker;
     let extractedSourceContent: string | null = null;
-    let semanticRepairRounds = 0;
-    let evidence = input.initialEvidence;
-    if (!deterministicConversion && !deterministicRerender) {
+    let semanticRepairRounds = input.sharedGeneratedContent?.semanticRepairRounds || 0;
+    let evidence = input.sharedGeneratedContent?.evidence || input.initialEvidence;
+    if (!input.sharedGeneratedContent && !deterministicConversion && !deterministicRerender) {
       if (sourceAttachment && !rerenderRequested && !generatedContent.trim() && sourceContent?.length) {
         await input.onProgress?.(`Extracting source content for ${input.request.outputName}`);
         const extracted = await executeArtifactWorker({
@@ -5720,13 +6140,31 @@ export function createApp(options?: {
         }
       }
       await input.onProgress?.(`Generating structured content for ${input.request.outputName}`);
-      const generated = await generateConversationFileDeliverable({
-        session: input.session,
-        sessionId: input.sessionId,
-        request: input.request,
-        sourceContentOverride: extractedSourceContent,
-        signal: input.signal,
-      });
+      const contentTimeout = new AbortController();
+      const timeout = setTimeout(() => contentTimeout.abort(), 120_000);
+      const contentSignal = input.signal
+        ? AbortSignal.any([input.signal, contentTimeout.signal])
+        : contentTimeout.signal;
+      let generated: Awaited<ReturnType<typeof generateConversationFileDeliverable>>;
+      try {
+        generated = await generateConversationFileDeliverable({
+          session: input.session,
+          sessionId: input.sessionId,
+          request: input.request,
+          sourceContentOverride: extractedSourceContent,
+          signal: contentSignal,
+        });
+      } catch (error) {
+        if (contentTimeout.signal.aborted && !input.signal?.aborted) {
+          throw new ArtifactWorkerError(
+            "artifact_content_generation_timeout",
+            `The model did not provide source content for ${input.request.outputName} within 120 seconds.`,
+          );
+        }
+        throw error;
+      } finally {
+        clearTimeout(timeout);
+      }
       if (!generated.file) {
         throw new ArtifactWorkerError(
           "artifact_content_incomplete",
@@ -5746,7 +6184,7 @@ export function createApp(options?: {
       preferSourceConversion,
       title: path.basename(input.request.outputName, path.extname(input.request.outputName)),
     });
-    return { result, evidence, semanticRepairRounds };
+    return { result, evidence, semanticRepairRounds, generatedContent };
   }
 
   async function buildModelBackedSessionConversationReply(input: {
@@ -5801,11 +6239,27 @@ export function createApp(options?: {
     }
   }
 
-  async function streamSessionConversationTurn(
+  async function runSessionConversationTurn(
     input: ConversationStreamTurnInput,
   ): Promise<ConversationStreamTurnResult> {
     const session = getSession(input.sessionId);
     if (!session) throw Object.assign(new Error("Mission not found."), { code: "not_found" });
+    const turnLease = input.turnLease;
+    const assertTurnLease = () => {
+      if (!turnLease || !assertConversationTurnLeaseFence(turnLease)) {
+        throw Object.assign(new Error("Conversation turn lease was fenced by another owner."), {
+          code: "conversation_turn_lease_fenced",
+        });
+      }
+    };
+    assertTurnLease();
+    const memoryAdmission = options?.runtimeMemoryMonitor?.admission();
+    if (memoryAdmission && !memoryAdmission.allowed) {
+      throw Object.assign(
+        new Error("Control Plane memory pressure is high. New conversation turns are paused while existing work reaches a safe checkpoint."),
+        { code: "runtime_memory_pressure", retry_after_seconds: 30 },
+      );
+    }
 
     const conversationSelection = validateConversationSelection({
       provider_connection_id: input.providerConnectionId,
@@ -5856,6 +6310,7 @@ export function createApp(options?: {
     } else {
       const content = input.content?.trim() || "";
       if (!content) throw Object.assign(new Error("content is required."), { code: "invalid_request" });
+      assertTurnLease();
       userMessage = appendSessionMessage({
         sessionId: input.sessionId,
         role: "user",
@@ -5922,6 +6377,7 @@ export function createApp(options?: {
           ? metadataBeforePersist.stale_reason
           : null,
     };
+    assertTurnLease();
     syncSessionWorkingState(input.sessionId, session);
     saveSession(session);
     await input.onStarted?.({
@@ -5947,15 +6403,24 @@ export function createApp(options?: {
           fetchImpl: options?.conversation?.fetchImpl,
           signal: input.signal,
         });
-    const fileDeliverableRequest = fileDeliverableResolution?.kind === "request"
+    const initialFileDeliverableRequest = fileDeliverableResolution?.kind === "request"
       ? fileDeliverableResolution.request
       : null;
-    const fileDeliverableRequests = fileDeliverableRequest
-      ? expandConversationFileDeliverableRequests(userText, fileDeliverableRequest)
-      : [];
+    const fileDeliverableRequests = resolveConversationFileDeliverableRequests({
+      session,
+      sessionId: input.sessionId,
+      userText,
+      currentRequest: initialFileDeliverableRequest,
+    });
+    const fileDeliverableRequest = fileDeliverableRequests.length === 1
+      ? fileDeliverableRequests[0]
+      : MISSING_ARTIFACT_CONTINUATION_PATTERN.test(userText) && fileDeliverableRequests.length === 0
+        ? null
+        : initialFileDeliverableRequest;
     const fileClarification = fileDeliverableResolution?.kind === "clarification"
       ? fileDeliverableResolution
       : null;
+    registerConversationArtifactRequests(input.sessionId, session, fileDeliverableRequests);
     if (
       fileDeliverableRequest?.sourceSelectionSource === "latest_generated" &&
       goalBeforeInterpretation &&
@@ -6096,30 +6561,29 @@ export function createApp(options?: {
         }
         if (batchCanExecute) {
           try {
-            if (workerRequests.length) {
-              await emitBatchProgress("running", "Checking Docker and Artifact Worker image");
-              const preflightArtifactWorker = options?.artifactWorker?.preflight ||
-                (options?.artifactWorker?.run ? async () => {} : checkArtifactWorkerAvailability);
-              await preflightArtifactWorker();
-            }
-            const prepared: Array<
-              | {
-                  kind: "direct";
-                  request: ConversationFileDeliverableRequest;
-                  file: ParsedConversationFile;
-                  evidence: ConversationProviderEvidence;
-                  semanticRepairRounds: number;
-                }
-              | {
-                  kind: "worker";
-                  request: ConversationFileDeliverableRequest;
-                  result: ArtifactWorkerResult;
-                  evidence: ConversationProviderEvidence | typeof initialEvidence;
-                  semanticRepairRounds: number;
-                }
-            > = [];
+            const assistantMessages: SessionMessageRecord[] = [];
+            const workerArtifactIds: string[] = [];
+            let workerPreflightComplete = false;
+            let latestProviderEvidence: ConversationProviderEvidence | undefined;
+            const shareDocumentContent = workerRequests.length > 1 && workerRequests.every((request) =>
+              !request.sourceAttachmentId &&
+              request.operation === "transform" &&
+              ["doc", "docx", "pdf"].includes(path.extname(request.outputName).slice(1).toLocaleLowerCase()),
+            );
+            let sharedGeneratedContent: {
+              content: string;
+              evidence: ConversationProviderEvidence | typeof initialEvidence;
+              semanticRepairRounds: number;
+            } | null = null;
             for (const request of fileDeliverableRequests) {
               if (request.outputFormat === "worker") {
+                if (!workerPreflightComplete) {
+                  await emitBatchProgress("running", "Checking Docker and Artifact Worker image");
+                  const preflightArtifactWorker = options?.artifactWorker?.preflight ||
+                    (options?.artifactWorker?.run ? async () => {} : checkArtifactWorkerAvailability);
+                  await preflightArtifactWorker();
+                  workerPreflightComplete = true;
+                }
                 const generated = await prepareConversationArtifactWorkerDeliverable({
                   session,
                   sessionId: input.sessionId,
@@ -6127,9 +6591,33 @@ export function createApp(options?: {
                   request,
                   signal: input.signal,
                   initialEvidence,
+                  sharedGeneratedContent: shareDocumentContent ? sharedGeneratedContent : null,
                   onProgress: async (summary) => emitBatchProgress("running", summary),
                 });
-                prepared.push({ kind: "worker", request, ...generated });
+                if (shareDocumentContent && !sharedGeneratedContent) {
+                  sharedGeneratedContent = {
+                    content: generated.generatedContent,
+                    evidence: generated.evidence,
+                    semanticRepairRounds: generated.semanticRepairRounds,
+                  };
+                }
+                assertTurnLease();
+                const persisted = await persistConversationArtifactWorkerDeliverable({
+                  session,
+                  sessionId: input.sessionId,
+                  userText,
+                  request,
+                  result: generated.result,
+                  actionId: workerAction?.action_id || `artifact_worker_batch_${checkpoint.checkpoint_id}`,
+                  evidence: generated.evidence,
+                  semanticRepairRounds: generated.semanticRepairRounds,
+                });
+                assistantMessages.push(persisted.assistantMessage);
+                await input.onDelta(
+                  `${assistantMessages.length > 1 ? "\n\n" : ""}${String(persisted.assistantMessage.content.text || "")}`,
+                );
+                workerArtifactIds.push(persisted.artifactId);
+                if (generated.evidence.response_source === "provider") latestProviderEvidence = generated.evidence;
               } else {
                 const generated = await generateConversationFileDeliverable({
                   session,
@@ -6143,44 +6631,25 @@ export function createApp(options?: {
                     `The model did not provide complete content for ${request.outputName}.`,
                   );
                 }
-                prepared.push({
-                  kind: "direct",
+                assertTurnLease();
+                const persisted = await persistConversationFileDeliverable({
+                  session,
+                  sessionId: input.sessionId,
+                  userText,
                   request,
                   file: generated.file,
                   evidence: generated.evidence,
                   semanticRepairRounds: generated.semanticRepairRounds,
                 });
-              }
-            }
-            const assistantMessages: SessionMessageRecord[] = [];
-            const workerArtifactIds: string[] = [];
-            for (const item of prepared) {
-              if (item.kind === "worker") {
-                const persisted = await persistConversationArtifactWorkerDeliverable({
-                  session,
-                  sessionId: input.sessionId,
-                  userText,
-                  request: item.request,
-                  result: item.result,
-                  actionId: workerAction?.action_id || `artifact_worker_batch_${checkpoint.checkpoint_id}`,
-                  evidence: item.evidence,
-                  semanticRepairRounds: item.semanticRepairRounds,
-                });
-                assistantMessages.push(persisted.assistantMessage);
-                workerArtifactIds.push(persisted.artifactId);
-              } else {
-                assistantMessages.push(await persistConversationFileDeliverable({
-                  session,
-                  sessionId: input.sessionId,
-                  userText,
-                  request: item.request,
-                  file: item.file,
-                  evidence: item.evidence,
-                  semanticRepairRounds: item.semanticRepairRounds,
-                }));
+                assistantMessages.push(persisted);
+                await input.onDelta(
+                  `${assistantMessages.length > 1 ? "\n\n" : ""}${String(persisted.content.text || "")}`,
+                );
+                latestProviderEvidence = generated.evidence;
               }
             }
             if (workerAction && approvedAction) {
+              assertTurnLease();
               completeConversationAction({
                 action: approvedAction,
                 result: {
@@ -6196,35 +6665,30 @@ export function createApp(options?: {
             }
             const lastAssistantMessage = assistantMessages.at(-1)!;
             const combinedText = assistantMessages.map((message) => String(message.content.text || "")).join("\n\n");
-            session.status = "completed";
-            session.metadata = {
-              ...getSessionMetadataObject(session),
-              open_questions: [],
-              pending_decision: `Review or download ${batchNames.join(", ")}.`,
-              latest_orchestrator_intent: "deliver_files",
-              requested_artifact_names: batchNames,
-              completed_artifact_names: batchNames,
-              requested_artifact_worker_status: workerRequests.length ? "completed" : undefined,
-              latest_artifact_worker_action_id: workerAction?.action_id || undefined,
-            };
-            session.updated_at = nowIso();
-            saveSession(session);
-            const completedCheckpoint = transitionTaskCheckpoint(checkpoint, {
-              status: "completed",
-              reason: "turn_completed",
-              detail: `All ${batchNames.length} requested file deliverables were persisted.`,
+            updateConversationArtifactDeliveryState({
+              sessionId: input.sessionId,
+              session,
+              requestedNames: batchNames,
+              metadata: {
+                open_questions: [],
+                pending_decision: `Review or download ${batchNames.join(", ")}.`,
+                requested_artifact_worker_status: workerRequests.length ? "completed" : undefined,
+                latest_artifact_worker_action_id: workerAction?.action_id || undefined,
+              },
+            });
+            assertTurnLease();
+            const completedCheckpoint = transitionArtifactDeliveryCheckpoint({
+              checkpoint,
+              session,
               sourceAssistantMessageId: lastAssistantMessage.message_id,
               progressSummary: combinedText,
-              nextAction: "Review the generated artifacts.",
-              providerEvidence: prepared.at(-1)?.evidence.response_source === "provider"
-                ? prepared.at(-1)?.evidence as ConversationProviderEvidence
-                : undefined,
+              completedDetail: `All ${batchNames.length} requested file deliverables were persisted.`,
+              providerEvidence: latestProviderEvidence,
             });
             updateTaskCheckpointLongTaskRuntime(
               completedCheckpoint,
               buildLongTaskRuntimeState(session, completedCheckpoint),
             );
-            await input.onDelta(combinedText);
             return {
               session: buildSessionSummary(input.sessionId) || session,
               assistantMessage: lastAssistantMessage,
@@ -6437,6 +6901,7 @@ export function createApp(options?: {
                     path.extname(fileDeliverableRequest.outputName),
                   ),
                 });
+                assertTurnLease();
                 const persisted = await persistConversationArtifactWorkerDeliverable({
                   session,
                   sessionId: input.sessionId,
@@ -6447,6 +6912,7 @@ export function createApp(options?: {
                   evidence: workerEvidence,
                   semanticRepairRounds,
                 });
+                assertTurnLease();
                 completeConversationAction({
                   action: approvedAction,
                   result: {
@@ -6463,13 +6929,13 @@ export function createApp(options?: {
                   },
                 });
                 await emitWorkerProgress("succeeded", "Artifact generated and verified");
-                const completedCheckpoint = transitionTaskCheckpoint(checkpoint, {
-                  status: "completed",
-                  reason: "turn_completed",
-                  detail: "The sandboxed Artifact Worker generated and verified the requested file.",
+                assertTurnLease();
+                const completedCheckpoint = transitionArtifactDeliveryCheckpoint({
+                  checkpoint,
+                  session,
                   sourceAssistantMessageId: persisted.assistantMessage.message_id,
                   progressSummary: String(persisted.assistantMessage.content.text || "Artifact Worker completed."),
-                  nextAction: "Preview or download the generated artifact.",
+                  completedDetail: "The sandboxed Artifact Worker generated and verified the requested file.",
                   providerEvidence: workerEvidence.response_source === "provider" ? workerEvidence : undefined,
                 });
                 updateTaskCheckpointLongTaskRuntime(
@@ -6523,6 +6989,7 @@ export function createApp(options?: {
             signal: input.signal,
           });
           if (generated.file) {
+            assertTurnLease();
             const assistantMessage = await persistConversationFileDeliverable({
               session,
               sessionId: input.sessionId,
@@ -6532,13 +6999,13 @@ export function createApp(options?: {
               evidence: generated.evidence,
               semanticRepairRounds: generated.semanticRepairRounds,
             });
-            const completedCheckpoint = transitionTaskCheckpoint(checkpoint, {
-              status: "completed",
-              reason: "turn_completed",
-              detail: "The requested file deliverable was persisted.",
+            assertTurnLease();
+            const completedCheckpoint = transitionArtifactDeliveryCheckpoint({
+              checkpoint,
+              session,
               sourceAssistantMessageId: assistantMessage.message_id,
               progressSummary: String(assistantMessage.content.text || "File deliverable completed."),
-              nextAction: "Review the generated artifact.",
+              completedDetail: "The requested file deliverable was persisted.",
               providerEvidence: generated.evidence,
             });
             updateTaskCheckpointLongTaskRuntime(
@@ -6609,6 +7076,8 @@ export function createApp(options?: {
       const errorCode = error && typeof error === "object" && "code" in error
         ? String((error as { code?: unknown }).code || "conversation_failed")
         : "conversation_failed";
+      if (errorCode === "conversation_turn_lease_fenced") throw error;
+      assertTurnLease();
       const interrupted = input.signal?.aborted === true ||
         (error instanceof Error && error.name === "AbortError") ||
         /aborted|terminated|network|fetch failed|socket|timed out|DNS lookup|ENOTFOUND|EAI_AGAIN|HTTP (?:429|5\d\d)/iu.test(fallbackReason);
@@ -6771,6 +7240,7 @@ export function createApp(options?: {
       };
     }
 
+    assertTurnLease();
     const assistantMessage = persistSessionDecisionArtifacts({
       session,
       sessionId: input.sessionId,
@@ -6790,6 +7260,7 @@ export function createApp(options?: {
       checkpoint.checkpoint_id,
       session.workspace_id,
     ) || checkpoint;
+    assertTurnLease();
     const longTaskRuntime = buildLongTaskRuntimeState(session, latestCheckpoint);
     latestCheckpoint = updateTaskCheckpointLongTaskRuntime(latestCheckpoint, longTaskRuntime);
     if (providerEvidence?.context_compacted && latestCheckpoint.status === "in_progress") {
@@ -6901,6 +7372,34 @@ export function createApp(options?: {
         pending_decision: providerEvidence.completion_contract.reason,
         latest_orchestrator_intent: "task_completion_blocked",
       };
+    } else if (
+      latestCheckpoint.status === "in_progress" &&
+      metadataStringList(session, "missing_artifact_names").length > 0
+    ) {
+      const missingNames = metadataStringList(session, "missing_artifact_names");
+      finalCheckpoint = transitionTaskCheckpoint(latestCheckpoint, {
+        status: "waiting_human",
+        reason: "completion_contract_incomplete",
+        detail: `The Task cannot complete while requested files are missing: ${missingNames.join(", ")}.`,
+        sourceAssistantMessageId: assistantMessage.message_id,
+        progressSummary: checkpointProgress,
+        contextSummary: taskCheckpointContextSummary(session),
+        nextAction: `Generate and verify the remaining files: ${missingNames.join(", ")}.`,
+        providerEvidence,
+      });
+      session.status = "waiting_human";
+      const artifactMetadata = getSessionMetadataObject(session);
+      session.metadata = {
+        ...artifactMetadata,
+        pending_decision: typeof artifactMetadata.pending_decision === "string" && artifactMetadata.pending_decision.trim()
+          ? artifactMetadata.pending_decision
+          : `Complete the remaining requested files: ${missingNames.join(", ")}.`,
+        latest_orchestrator_intent: typeof artifactMetadata.latest_orchestrator_intent === "string" &&
+          artifactMetadata.latest_orchestrator_intent !== "deliver_file" &&
+          artifactMetadata.latest_orchestrator_intent !== "deliver_files"
+          ? artifactMetadata.latest_orchestrator_intent
+          : "deliver_files_incomplete",
+      };
     } else if (latestCheckpoint.status === "in_progress") {
       const waitingHuman = session.status === "waiting_human";
       finalCheckpoint = transitionTaskCheckpoint(latestCheckpoint, {
@@ -6921,6 +7420,7 @@ export function createApp(options?: {
       session.status = "draft";
       syncSessionWorkingState(input.sessionId, session);
     }
+    assertTurnLease();
     saveSession(session);
     if (providerEvidence && (finalCheckpoint.status === "resumable" || finalCheckpoint.status === "waiting_human")) {
       await runBackgroundMemoryReviewFailOpen(input.sessionId, {
@@ -6941,12 +7441,13 @@ export function createApp(options?: {
       finalCheckpoint.auto_resume_eligible &&
       finalCheckpoint.resume_attempts < finalCheckpoint.max_resume_attempts
     ) {
-      return await streamSessionConversationTurn({
+      return await runSessionConversationTurn({
         ...input,
         content: undefined,
         resumeLatestUser: true,
         automaticResume: true,
         accumulatedToolRounds,
+        turnLease,
       });
     }
     if (
@@ -6954,6 +7455,7 @@ export function createApp(options?: {
       finalCheckpoint.auto_resume_eligible &&
       finalCheckpoint.resume_attempts >= finalCheckpoint.max_resume_attempts
     ) {
+      assertTurnLease();
       finalCheckpoint = transitionTaskCheckpoint(finalCheckpoint, {
         status: "failed",
         reason: "resume_limit",
@@ -6966,6 +7468,7 @@ export function createApp(options?: {
         pending_decision: "Review the interrupted result before explicitly retrying.",
         latest_orchestrator_intent: "task_checkpoint_resume_limit",
       };
+      assertTurnLease();
       saveSession(session);
     }
     if (!conversationTurnFailed && finalCheckpoint.status === "completed") {
@@ -6986,7 +7489,75 @@ export function createApp(options?: {
       session: buildSessionSummary(input.sessionId) || session,
       assistantMessage,
       toolRoundsUsed: accumulatedToolRounds,
+      providerEvidence: providerEvidence || undefined,
     };
+  }
+
+  async function streamSessionConversationTurn(
+    input: ConversationStreamTurnInput,
+  ): Promise<ConversationStreamTurnResult> {
+    const session = getSession(input.sessionId);
+    if (!session) throw Object.assign(new Error("Mission not found."), { code: "not_found" });
+    const ownsLease = !input.turnLease;
+    const lease = input.turnLease || acquireConversationTurnLease({
+      workspaceId: session.workspace_id || "default",
+      sessionId: input.sessionId,
+      ownerId: input.turnOwnerId || `conversation:${process.pid}:${randomUUID()}`,
+      requestId: input.turnRequestId || null,
+    });
+    if (!lease) {
+      throw Object.assign(new Error("Another Conversation turn is already running for this Task."), {
+        code: "conversation_turn_in_progress",
+      });
+    }
+    if (!assertConversationTurnLeaseFence(lease)) {
+      if (ownsLease) releaseConversationTurnLease(lease);
+      throw Object.assign(new Error("Conversation turn lease was fenced before execution started."), {
+        code: "conversation_turn_lease_fenced",
+      });
+    }
+    const leaseAbort = new AbortController();
+    const inputSignal = input.signal && typeof AbortSignal.any === "function"
+      ? AbortSignal.any([input.signal, leaseAbort.signal])
+      : input.signal || leaseAbort.signal;
+    const ttlMs = Math.max(1_000, Number(process.env.MY_MATE_CONVERSATION_TURN_LEASE_TTL_MS || 120_000));
+    const heartbeat = setInterval(() => {
+      if (renewConversationTurnLease(lease, ttlMs) === null) {
+        leaseAbort.abort(Object.assign(new Error("Conversation turn lease was lost."), {
+          code: "conversation_turn_lease_fenced",
+        }));
+      }
+    }, Math.max(1_000, Math.floor(ttlMs / 3)));
+    heartbeat.unref?.();
+    try {
+      const guardedInput: ConversationStreamTurnInput = {
+        ...input,
+        turnLease: lease,
+        signal: inputSignal,
+        onStarted: input.onStarted ? async (started) => {
+          if (!assertConversationTurnLeaseFence(lease)) throw Object.assign(new Error("Conversation turn lease was fenced."), { code: "conversation_turn_lease_fenced" });
+          await input.onStarted!(started);
+        } : undefined,
+        onDelta: async (delta) => {
+          if (!assertConversationTurnLeaseFence(lease)) throw Object.assign(new Error("Conversation turn lease was fenced."), { code: "conversation_turn_lease_fenced" });
+          await input.onDelta(delta);
+        },
+        onToolProgress: input.onToolProgress ? async (progress) => {
+          if (!assertConversationTurnLeaseFence(lease)) throw Object.assign(new Error("Conversation turn lease was fenced."), { code: "conversation_turn_lease_fenced" });
+          await input.onToolProgress!(progress);
+        } : undefined,
+        onDesktopCapability: input.onDesktopCapability ? async (request) => {
+          if (!assertConversationTurnLeaseFence(lease)) throw Object.assign(new Error("Conversation turn lease was fenced."), { code: "conversation_turn_lease_fenced" });
+          await input.onDesktopCapability!(request);
+        } : undefined,
+      };
+      return await runSessionConversationTurn({
+        ...guardedInput,
+      });
+    } finally {
+      clearInterval(heartbeat);
+      if (ownsLease) releaseConversationTurnLease(lease);
+    }
   }
 
   function agentDagAggregationProjection(workspaceId: string, dag: AgentDagRecord) {
@@ -7385,14 +7956,21 @@ export function createApp(options?: {
         }, `conversation.completed:${recoveryRequestId}`);
         results.push({ checkpoint_id: checkpoint.checkpoint_id, status: "resumed" });
       } catch (error) {
+        const recoveryErrorCode = error && typeof error === "object" && "code" in error
+          ? String((error as { code?: unknown }).code || "conversation_failed")
+          : "conversation_failed";
         recoveryEvent({
           type: "conversation.error",
           request_id: recoveryRequestId,
           session_id: checkpoint.session_id,
-          code: error && typeof error === "object" && "code" in error ? String((error as { code?: unknown }).code || "conversation_failed") : "conversation_failed",
+          code: recoveryErrorCode,
           message: error instanceof Error ? error.message : "Conversation recovery failed.",
           recovery: true,
         }, `conversation.error:${recoveryRequestId}`);
+        if (recoveryErrorCode === "conversation_turn_in_progress") {
+          results.push({ checkpoint_id: checkpoint.checkpoint_id, status: "deferred", error: "Another Conversation turn currently owns the Session lease." });
+          continue;
+        }
         results.push({
           checkpoint_id: checkpoint.checkpoint_id,
           status: "failed",
@@ -9341,8 +9919,10 @@ export function createApp(options?: {
     return projectionMessages;
   }
 
-  function buildSessionThreadMessages(sessionId: string): SessionMessageRecord[] {
-    const persistedMessages = listSessionMessages(sessionId);
+  function buildSessionThreadMessages(sessionId: string, options?: { persistedMessageLimit?: number }): SessionMessageRecord[] {
+    const persistedMessages = options?.persistedMessageLimit
+      ? listRecentSessionMessages(sessionId, options.persistedMessageLimit)
+      : listSessionMessages(sessionId);
     const projectionMessages = projectRunToSessionMessages(sessionId);
     const interventionMessages = projectSessionInterventionsToMessages(sessionId);
     const dagPatchMessages = projectSessionDagPatchesToMessages(sessionId);
@@ -9760,6 +10340,34 @@ export function createApp(options?: {
       });
   }
 
+  function listTaskTreeSessionSummaries(filters: SessionListFilters) {
+    return listSessions()
+      .filter((session) => sessionMatchesVisibility(session, filters))
+      .filter((session) => !filters.status || session.status === filters.status)
+      .filter((session) => !filters.query || [session.session_id, session.title, session.status]
+        .some((value) => typeof value === "string" && value.toLowerCase().includes(filters.query!.toLowerCase())))
+      .map((session) => {
+        const metadata = getSessionMetadataObject(session);
+        const localProjectId = typeof metadata.local_project_id === "string" ? metadata.local_project_id : "";
+        const workspaceState = isPlainObject(metadata.workspace_state) ? metadata.workspace_state : {};
+        return {
+          session_id: session.session_id,
+          title: session.title,
+          status: session.status,
+          updated_at: session.updated_at,
+          archived: session.archived,
+          archived_at: session.archived_at,
+          hidden: session.hidden,
+          metadata: { local_project_id: localProjectId },
+          workspace_state: {
+            stage: typeof workspaceState.stage === "string" ? workspaceState.stage : null,
+            run_status: typeof workspaceState.run_status === "string" ? workspaceState.run_status : null,
+            next_recommended_action: typeof workspaceState.next_recommended_action === "string" ? workspaceState.next_recommended_action : null,
+          },
+        };
+      });
+  }
+
   function getDefaultSessionListFilters(): SessionListFilters {
     return {
       query: null,
@@ -9980,6 +10588,7 @@ export function createApp(options?: {
       relative_path: file.relative_path,
       kind: file.kind,
       status: file.status,
+      origin: file.origin || "runtime",
       change_set_id: file.change_set_id,
       source_root: file.source_root,
       before_size_bytes: file.before_size_bytes,
@@ -9991,12 +10600,16 @@ export function createApp(options?: {
     const effectiveWorkspaceChanges = new Map<string, SessionWorkspaceChangeProjection>(
       workspaceFiles.map((file) => [file.relative_path, file]),
     );
+    const workspaceId = mission.session.workspace_id || "default";
+    const sessionAgentDags = listAgentDags(workspaceId, sessionId);
     const latestAgentDagId = typeof mission.session.metadata?.latest_agent_dag_id === "string"
       ? mission.session.metadata.latest_agent_dag_id
       : "";
-    const candidateAgentDag = latestAgentDagId ? getAgentDag(mission.session.workspace_id || "default", latestAgentDagId) : null;
-    const agentDag = candidateAgentDag?.session_id === sessionId ? candidateAgentDag : null;
-    const workspaceAgentDags = listAgentDags(mission.session.workspace_id || "default");
+    const candidateAgentDag = latestAgentDagId ? getAgentDag(workspaceId, latestAgentDagId) : null;
+    const agentDag = candidateAgentDag?.session_id === sessionId
+      ? candidateAgentDag
+      : sessionAgentDags.find((item) => !item.parent_dag_id) || sessionAgentDags[0] || null;
+    const workspaceAgentDags = listAgentDags(workspaceId);
     const projectedAgentDags = agentDag
       ? (() => {
           const projected = [agentDag];
@@ -10013,7 +10626,6 @@ export function createApp(options?: {
       : [];
     const agentDelegations = projectedAgentDags.length
       ? (() => {
-          const workspaceId = mission.session.workspace_id || "default";
           return projectedAgentDags.flatMap((projectedDag) => {
             const tasks = listAgentTasks(workspaceId, projectedDag.dag_id);
             const runs = listAgentRuns(workspaceId).filter((item) => item.workflow_run_id === projectedDag.dag_id);
@@ -10078,7 +10690,20 @@ export function createApp(options?: {
         })()
       : [];
     const agentDagArtifacts = projectedAgentDags.length
-      ? [...new Map(projectedAgentDags.flatMap((projectedDag) => projectedDag.nodes).flatMap((node) => listAgentResults(node.task_id)).flatMap((result) => result.artifact_refs).map((artifact) => [artifact.artifact_id, artifact])).values()]
+      ? [...new Map(projectedAgentDags.flatMap((projectedDag) => projectedDag.nodes.flatMap((node) => {
+          const upstreamNames = node.depends_on.map((dependency) => projectedDag.nodes.find((candidate) => candidate.node_id === dependency)?.name).filter((name): name is string => Boolean(name));
+          return listAgentResults(node.task_id).flatMap((result) => result.artifact_refs.map((artifact) => [artifact.artifact_id, {
+            ...artifact,
+            source_dag_id: projectedDag.dag_id,
+            source_node_id: node.node_id,
+            source_node_name: node.name,
+            source_agent_id: node.binding_snapshot.agent_id,
+            source_agent_name: node.binding_snapshot.agent_name,
+            verification_status: result.verification.status,
+            produced_at: result.created_at,
+            upstream_node_names: upstreamNames,
+          }] as const));
+        })).map((entry) => entry)).values()]
       : [];
     const alerts = listSupervisionAlerts({ sessionId, status: "open" });
     const autopilot = getAutopilotController(sessionId);
@@ -10097,7 +10722,21 @@ export function createApp(options?: {
         : scorecard || evaluation
           ? "partial"
           : "unchecked";
-    const resultCount = artifacts.length + agentDagArtifacts.length + effectiveWorkspaceChanges.size;
+    const runtimeArtifactNameCounts = artifacts.reduce((counts, artifact) => {
+      const name = normalizeGeneratedArtifactName(artifact.name);
+      if (name) counts.set(name, (counts.get(name) || 0) + 1);
+      return counts;
+    }, new Map<string, number>());
+    let duplicatedArtifactWorkspaceFiles = 0;
+    for (const file of workspaceFiles) {
+      if (file.origin !== "artifact") continue;
+      const name = normalizeGeneratedArtifactName(file.relative_path);
+      const remaining = runtimeArtifactNameCounts.get(name) || 0;
+      if (!remaining) continue;
+      duplicatedArtifactWorkspaceFiles += 1;
+      runtimeArtifactNameCounts.set(name, remaining - 1);
+    }
+    const resultCount = artifacts.length + agentDagArtifacts.length + effectiveWorkspaceChanges.size - duplicatedArtifactWorkspaceFiles;
     const uiPlan = buildMissionUiPlan({
       session: mission.session,
       run,
@@ -10278,7 +10917,54 @@ export function createApp(options?: {
   }
 
   function buildSessionWorkspaceStreamSignature(snapshot: ReturnType<typeof buildSessionWorkspaceStreamSnapshot>): string {
-    return JSON.stringify(snapshot);
+    if (!snapshot) return "missing";
+    const recordStamp = (value: unknown): string => {
+      if (!value || typeof value !== "object" || Array.isArray(value)) return "-";
+      const record = value as Record<string, unknown>;
+      return [
+        record.session_id, record.mission_id, record.run_id, record.dag_id, record.change_set_id, record.artifact_id,
+        record.message_id, record.updated_at, record.created_at, record.status, record.revision, record.state_revision,
+        record.version, record.sequence,
+      ].map((part) => String(part ?? "")).join("|");
+    };
+    const collectionStamp = (items: unknown): string => {
+      if (!Array.isArray(items)) return "0";
+      const digest = createHash("sha256");
+      for (const item of items) digest.update(`${recordStamp(item)}\n`);
+      return `${items.length}:${digest.digest("hex").slice(0, 16)}`;
+    };
+    const latestMessage = snapshot.messages.at(-1) || null;
+    // Deliberately never stringify the Workspace snapshot. A stream poll can
+    // include multi-megabyte files/change sets; only revisions that affect the
+    // renderer participate in the invalidation version.
+    return JSON.stringify({
+      session: recordStamp(snapshot.session),
+      mission: recordStamp(snapshot.mission),
+      latest_run: recordStamp(snapshot.latest_run),
+      selected_run_id: snapshot.selected_run_id || "",
+      latest_message: recordStamp(latestMessage),
+      messages: collectionStamp(snapshot.messages),
+      workspace_state: recordStamp(snapshot.workspace_state),
+      mission_snapshot: recordStamp(snapshot.mission_snapshot),
+      mission_spec: recordStamp(snapshot.mission_spec),
+      mission_view: recordStamp(snapshot.mission_view),
+      workspace_change_set: recordStamp(snapshot.workspace_change_set),
+      workspace_change_sets: collectionStamp(snapshot.workspace_change_sets),
+      workspace_files: collectionStamp(snapshot.workspace_files),
+      artifacts: collectionStamp(snapshot.artifacts),
+      attachments: collectionStamp(snapshot.attachments),
+      agent_dag: recordStamp(snapshot.agent_dag),
+      agent_delegations: collectionStamp(snapshot.agent_delegations),
+      approvals: collectionStamp(snapshot.pending_approvals),
+      human_inputs: collectionStamp(snapshot.pending_human_inputs),
+      interventions: collectionStamp(snapshot.interventions),
+      dag_patches: collectionStamp(snapshot.dag_patches),
+      supervision: collectionStamp(snapshot.supervision_alerts),
+      autopilot: recordStamp(snapshot.autopilot),
+      ui_plan: recordStamp(snapshot.ui_plan),
+      workspace_binding: recordStamp(snapshot.workspace_binding),
+      task_workspace: recordStamp(snapshot.task_workspace),
+    });
   }
 
   function buildSessionWorkspaceStreamEvent(input: {
@@ -12311,6 +12997,7 @@ export function createApp(options?: {
     latestGoal: string;
     templateId: string;
     inputs: Record<string, unknown>;
+    workspaceBindingId?: string | null;
     sourceRevision?: number | null;
     sourceOption?: "primary" | "alternative" | null;
   }): Promise<{ proposal: DagProposalRecord; dag: AgentDagRecord } | null> {
@@ -12370,6 +13057,7 @@ export function createApp(options?: {
         workspaceId: input.session.workspace_id || "default",
         proposal,
         orchestratorBinding,
+        workspaceBindingId: input.workspaceBindingId,
         createdBy: "session-template-compiler",
         availableToolNames: getConversationToolDefinitions(input.session.workspace_id || "default").map((tool) => tool.name),
       });
@@ -12408,14 +13096,6 @@ export function createApp(options?: {
       // Keep the compatibility runner available until its binding is migrated.
       return null;
     }
-  }
-
-  function permitsLegacyWorkflowCompatibility(template: WorkflowTemplateRecord): boolean {
-    const migration = isPlainObject(template.metadata.agent_binding_migration)
-      ? template.metadata.agent_binding_migration
-      : null;
-    return template.metadata.legacy_workflow_compatibility === true ||
-      migration?.compatibility_fields_retained === true;
   }
 
   async function performSessionRun(input: {
@@ -12744,6 +13424,16 @@ export function createApp(options?: {
             kind: "direct_template",
             session_id: input.sessionId,
           };
+    const canonicalValidation = executionTemplate
+      ? validateRunRequestForTemplate({ intent: runIntent, template_id: templateId, inputs: requestedInputs }, executionTemplate)
+      : { passed: false, warnings: [`Template ${templateId} was not found.`], details: [] };
+    if (!canonicalValidation.passed && validationMode === "strict") {
+      return {
+        ok: false as const,
+        status: 409,
+        body: { code: "agent_dag_validation_failed", message: canonicalValidation.warnings.join(" "), validation: canonicalValidation },
+      };
+    }
     const canonicalTemplateDag = executionTemplate
       ? await tryCompileTemplateAgentDag({
           sessionId: input.sessionId,
@@ -12751,29 +13441,19 @@ export function createApp(options?: {
           latestGoal: runIntent,
           templateId,
           inputs: requestedInputs,
+          workspaceBindingId: workspaceBinding?.binding_id || null,
           sourceRevision: resolvedPlanRevision,
           sourceOption: selectedOption,
         })
       : null;
     if (canonicalTemplateDag) {
-      const shadowRun = createRunAndPersist({
-        intent: runIntent,
-        templateId,
-        inputs: requestedInputs,
-        validationMode,
-        proposalId: canonicalTemplateDag.proposal.proposal_id,
-        routeSource: { ...routeSource, kind: "proposal", proposal_id: canonicalTemplateDag.proposal.proposal_id },
-        workspaceBindingId: workspaceBinding?.access === "sandbox-write" ? workspaceBinding.binding_id : null,
-        enqueue: false,
-      });
-      if (!shadowRun.ok) return shadowRun;
       const runCard = appendSessionMessage({
         sessionId: input.sessionId,
         role: "system",
         kind: "run_card",
         content: {
           execution_kind: "agent_dag",
-          run_id: shadowRun.body.run_id,
+          run_id: null,
           agent_dag_id: canonicalTemplateDag.dag.dag_id,
           proposal_id: canonicalTemplateDag.proposal.proposal_id,
           template_id: templateId,
@@ -12781,16 +13461,16 @@ export function createApp(options?: {
           plan_option: selectedOption,
           status: "queued",
           summary: `Template ${templateId} was compiled into Agent DAG ${canonicalTemplateDag.dag.dag_id}.`,
-          validation: shadowRun.body.validation,
+          validation: canonicalValidation,
         },
-        linkedRunId: shadowRun.body.run_id,
+        linkedRunId: null,
       });
       const refreshedSession = getSession(input.sessionId);
       if (refreshedSession) {
         refreshedSession.current_goal = runIntent;
         refreshedSession.current_plan_summary = `Agent DAG ${canonicalTemplateDag.dag.dag_id} is running.`;
-        refreshedSession.latest_run_id = shadowRun.body.run_id;
-        refreshedSession.active_run_ids = [shadowRun.body.run_id];
+        refreshedSession.latest_run_id = null;
+        refreshedSession.active_run_ids = [];
         refreshedSession.confirmed_proposal_id = canonicalTemplateDag.proposal.proposal_id;
         refreshedSession.metadata = {
           ...clearSessionRouteStaleState(refreshedSession),
@@ -12814,7 +13494,7 @@ export function createApp(options?: {
           session.current_plan_summary = `Agent DAG ${dag.dag_id} ${dag.status}.`;
           session.metadata = { ...getSessionMetadataObject(session), active_agent_dag_ids: ["completed", "failed", "cancelled"].includes(dag.status) ? [] : [dag.dag_id], latest_orchestrator_intent: `agent_dag_${dag.status}` };
           saveSession(session);
-          appendSessionMessage({ sessionId: input.sessionId, role: "system", kind: "run_card", content: { execution_kind: "agent_dag", run_id: shadowRun.body.run_id, agent_dag_id: dag.dag_id, proposal_id: canonicalTemplateDag.proposal.proposal_id, status: dag.status, nodes: outcome.nodes, budget_usage: outcome.budget_usage }, linkedRunId: shadowRun.body.run_id });
+          appendSessionMessage({ sessionId: input.sessionId, role: "system", kind: "run_card", content: { execution_kind: "agent_dag", run_id: null, agent_dag_id: dag.dag_id, proposal_id: canonicalTemplateDag.proposal.proposal_id, status: dag.status, nodes: outcome.nodes, budget_usage: outcome.budget_usage }, linkedRunId: null });
           await synthesizeAgentDagOutcome(input.session.workspace_id || "default", dag.dag_id);
         })
         .catch(() => {});
@@ -12823,12 +13503,12 @@ export function createApp(options?: {
         status: 202,
         body: {
           execution_kind: "agent_dag",
-          run_id: shadowRun.body.run_id,
+          run_id: null,
           agent_dag_id: canonicalTemplateDag.dag.dag_id,
           proposal_id: canonicalTemplateDag.proposal.proposal_id,
           status: "queued",
-          route: shadowRun.body.route,
-          validation: shadowRun.body.validation,
+          route: routeSource,
+          validation: canonicalValidation,
           agent_dag: canonicalTemplateDag.dag,
           session: buildSessionSummary(input.sessionId),
           messages: [runCard],
@@ -12836,115 +13516,90 @@ export function createApp(options?: {
         runMessage: runCard,
       };
     }
-    if (!executionTemplate || !permitsLegacyWorkflowCompatibility(executionTemplate)) {
-      return {
-        ok: false as const,
-        status: 409,
-        body: {
-          code: "canonical_agent_dag_compilation_failed",
-          message: `Template ${templateId} could not be compiled into a Proposal-backed AgentDag. Repair its Agent bindings instead of bypassing the canonical orchestration path.`,
-          template_id: templateId,
-          required_path: "DagProposal -> AgentBindingSnapshot -> AgentDag",
-        },
-      };
-    }
-    const result = createRunAndPersist({
-      intent: runIntent,
-      templateId,
-      inputs: requestedInputs,
-      validationMode,
-      proposalId: null,
-      routeSource,
-      workspaceBindingId:
-        workspaceBinding?.access === "sandbox-write" ? workspaceBinding.binding_id : null,
-    });
-    if (!result.ok) {
-      return result;
-    }
 
-    const refreshedSession = getSession(input.sessionId);
-    const runMessage = appendSessionMessage({
-      sessionId: input.sessionId,
-      role: "system",
-      kind: "run_card",
-      content: {
-        execution_kind: "legacy_workflow",
-        compatibility_mode: "legacy_workflow_compatibility",
-        warning: "This run uses the temporary legacy Workflow compatibility runtime and must be migrated to AgentDag.",
-        run_id: result.body.run_id,
-        status: result.body.status,
-        template_id: templateId,
-        validation: result.body.validation,
-        plan_revision: resolvedPlanRevision,
-        plan_option: selectedOption,
-        proposal_id: null,
-      },
-      linkedRunId: result.body.run_id,
-    });
-    const orchestratorMessage = appendSessionMessage({
-      sessionId: input.sessionId,
-      role: "orchestrator",
-      kind: "text",
-      content: {
-        text: `Opened run ${result.body.run_id} from the current session context.`,
-      },
-      linkedRunId: result.body.run_id,
-    });
-
-    if (refreshedSession) {
-      refreshedSession.current_goal = runIntent;
-      refreshedSession.current_plan_summary = `Run ${result.body.run_id} created from session.`;
-      refreshedSession.latest_run_id = result.body.run_id;
-      refreshedSession.last_orchestrator_message_id = orchestratorMessage.message_id;
-      refreshedSession.confirmed_plan_revision =
-        selectedPlanConfig?.revision ??
-        input.session.confirmed_plan_revision;
-      refreshedSession.confirmed_plan_option = selectedOption;
-      refreshedSession.metadata = {
-        ...clearSessionRouteStaleState(refreshedSession),
-        working_goal: runIntent,
-        latest_proposal_id: null,
-        legacy_workflow_compatibility: {
-          active: true,
-          template_id: templateId,
-          reason: "Canonical AgentDag compilation failed for a template explicitly marked for migration compatibility.",
-        },
-        pending_decision: "Monitor the run, intervene if needed, or prepare the next revision.",
-        latest_orchestrator_intent: "run_started",
-      };
-      syncSessionWorkingState(input.sessionId, refreshedSession);
-      appendAutoOrchestratorTurn({
-        session: refreshedSession,
-        sessionId: input.sessionId,
-        intent: "ask_run",
-        summary: `I opened a real run from route v${selectedPlanConfig?.revision ?? input.session.confirmed_plan_revision ?? "?"} / ${selectedOption}.`,
-        narrativeReply: orchestratorMessage.content.text as string,
-        userText: runIntent,
-        userRead: `You want the selected route moved into real execution: ${compactText(runIntent, 120)}`,
-        workspaceImpact:
-          "The workspace is now tracking a live run, its current node, and any future approvals, interventions, or artifacts.",
-        generatedOutputs: [
-          `Run ${result.body.run_id}`,
-          `Validation: ${result.body.validation.passed ? "passed" : "review needed"}`,
-        ],
-        autoTransition: "run",
-        nextActionLabel: "Monitor execution",
-        nextActionDetail: "Stay in the mission thread for node progress, approvals, and runtime interventions.",
-        createdAt: runMessage.created_at,
+    // The historical RuntimeEngine suite still needs to materialize legacy
+    // Runs while P6 parity fixtures exist. This is an explicit test-harness
+    // escape hatch: production processes never set this flag and therefore
+    // cannot create a Run through a Session.
+    if (process.env.MY_MATE_ENABLE_LEGACY_RUN_CREATION === "1") {
+      const legacyRun = createRunAndPersist({
+        intent: runIntent,
+        templateId,
+        inputs: requestedInputs,
+        validationMode,
+        proposalId: null,
+        routeSource,
+        workspaceBindingId: workspaceBinding?.access === "sandbox-write" ? workspaceBinding.binding_id : null,
       });
-      refreshedSession.updated_at = runMessage.created_at;
-      saveSession(refreshedSession);
-    }
+      if (!legacyRun.ok) return legacyRun;
 
+      const refreshedSession = getSession(input.sessionId);
+      const runMessage = appendSessionMessage({
+        sessionId: input.sessionId,
+        role: "system",
+        kind: "run_card",
+        content: {
+          execution_kind: "legacy_test_harness",
+          compatibility_mode: "isolated_legacy_run_fixture",
+          run_id: legacyRun.body.run_id,
+          status: legacyRun.body.status,
+          template_id: templateId,
+          validation: legacyRun.body.validation,
+          plan_revision: resolvedPlanRevision,
+          plan_option: selectedOption,
+          proposal_id: null,
+        },
+        linkedRunId: legacyRun.body.run_id,
+      });
+      const orchestratorMessage = appendSessionMessage({
+        sessionId: input.sessionId,
+        role: "orchestrator",
+        kind: "text",
+        content: {
+          text: `Opened legacy test Run ${legacyRun.body.run_id} from the current Session context.`,
+        },
+        linkedRunId: legacyRun.body.run_id,
+      });
+      if (refreshedSession) {
+        refreshedSession.current_goal = runIntent;
+        refreshedSession.current_plan_summary = `Legacy test Run ${legacyRun.body.run_id} created from Session.`;
+        refreshedSession.latest_run_id = legacyRun.body.run_id;
+        refreshedSession.active_run_ids = [legacyRun.body.run_id];
+        refreshedSession.last_orchestrator_message_id = orchestratorMessage.message_id;
+        refreshedSession.confirmed_plan_revision = selectedPlanConfig?.revision ?? input.session.confirmed_plan_revision;
+        refreshedSession.confirmed_plan_option = selectedOption;
+        refreshedSession.metadata = {
+          ...clearSessionRouteStaleState(refreshedSession),
+          working_goal: runIntent,
+          legacy_test_harness: true,
+          pending_decision: "Historical RuntimeEngine fixture is active for this isolated test.",
+          latest_orchestrator_intent: "legacy_test_run_started",
+        };
+        refreshedSession.status = "running";
+        refreshedSession.updated_at = runMessage.created_at;
+        syncSessionWorkingState(input.sessionId, refreshedSession);
+        saveSession(refreshedSession);
+      }
+      return {
+        ok: true as const,
+        status: 201,
+        body: {
+          ...legacyRun.body,
+          session: buildSessionSummary(input.sessionId),
+          messages: [orchestratorMessage, runMessage],
+        },
+        runMessage,
+      };
+    }
     return {
-      ok: true as const,
-      status: 201,
+      ok: false as const,
+      status: 409,
       body: {
-        ...result.body,
-        session: buildSessionSummary(input.sessionId),
-        messages: [orchestratorMessage, runMessage],
+        code: "canonical_agent_dag_compilation_failed",
+        message: `Template ${templateId} could not be compiled into a Proposal-backed AgentDag. Repair its Agent bindings instead of bypassing the canonical orchestration path.`,
+        template_id: templateId,
+        required_path: "DagProposal -> AgentBindingSnapshot -> AgentDag",
       },
-      runMessage,
     };
   }
 
@@ -13221,7 +13876,12 @@ export function createApp(options?: {
         dispatch_mainline: runtimeStatus.dispatch_mainline,
         node_provisioner_kind: runtimeStatus.node_provisioner_kind,
       },
+      memory: options?.runtimeMemoryMonitor?.getStatus() || null,
     });
+  });
+
+  app.get("/api/diagnostics/runtime-memory", (_req: Request, res: Response) => {
+    return res.json({ memory: options?.runtimeMemoryMonitor?.getStatus() || null });
   });
 
   app.get("/api/supervision/alerts", (req: Request, res: Response) => {
@@ -13361,6 +14021,65 @@ export function createApp(options?: {
       return res.status(201).json({ item: getSkillHost().install(workspaceId, sourcePath), scan, permission_delta: permissionDelta });
     }
     catch (error) { return res.status(400).json({ code: "skill_install_failed", message: error instanceof Error ? error.message : "Skill installation failed." }); }
+  });
+
+  app.post("/api/skill-host/procedures", (req: Request, res: Response) => {
+    if (rejectGovernanceProtectedMutation(res, "skill.upsert")) return;
+    const workspaceId = getRequestAuthContext()?.selected_workspace.workspace_id || "default";
+    const body = isPlainObject(req.body) ? req.body : {};
+    const id = typeof body.id === "string" ? slugify(body.id) : "";
+    const name = typeof body.name === "string" ? body.name.trim() : "";
+    const description = typeof body.description === "string" ? body.description.trim() : "";
+    const instructions = typeof body.instructions === "string" ? body.instructions.trim() : "";
+    if (!id || !name || !description || !instructions) {
+      return res.status(400).json({ code: "invalid_request", message: "Procedure Skill id, name, description, and instructions are required." });
+    }
+    try {
+      const item = getSkillHost().createProcedure(workspaceId, {
+        id,
+        name,
+        description,
+        instructions,
+        activationKeywords: Array.isArray(body.activation_keywords)
+          ? body.activation_keywords.filter((item): item is string => typeof item === "string")
+          : [],
+        activationPolicy: body.activation_policy === "advisory" ? "advisory" : "explicit_only",
+        inputSchema: isPlainObject(body.input_schema) ? body.input_schema : {},
+        outputContract: isPlainObject(body.output_contract) ? body.output_contract : {},
+        sourceSessionId: typeof body.source_session_id === "string" ? body.source_session_id : null,
+        version: typeof body.version === "string" ? body.version : null,
+      });
+      const registrySkill = upsertSkill({
+        skill_id: item.skill_id,
+        name: item.name,
+        description: item.description,
+        category: item.category,
+        allowed_tools: item.allowed_tools,
+        input_schema: item.input_schema,
+        output_contract: item.output_contract,
+        tags: ["procedure", item.activation_policy],
+        status: "active",
+        metadata: {
+          executable_package: true,
+          package_version: item.version,
+          procedure_skill: true,
+          source_session_id: typeof body.source_session_id === "string" ? body.source_session_id : null,
+        },
+      });
+      syncSkillLockfile(workspaceId, getSkillHost().listPackages(workspaceId));
+      return res.status(201).json({ item, registry_skill: registrySkill });
+    } catch (error) {
+      const code = error instanceof Error ? error.message : "procedure_skill_creation_failed";
+      const conflict = code === "SKILL_ID_CONFLICT" || code === "PROCEDURE_SKILL_VERSION_INVALID";
+      return res.status(conflict ? 409 : 400).json({
+        code: code.toLocaleLowerCase(),
+        message: code === "SKILL_ID_CONFLICT"
+          ? "That Skill id belongs to a non-Procedure package. Choose another id."
+          : code === "PROCEDURE_SKILL_VERSION_INVALID"
+            ? "The Procedure Skill version must advance."
+            : "Procedure Skill creation failed validation.",
+      });
+    }
   });
 
   for (const enabled of [true, false]) {
@@ -14370,6 +15089,45 @@ export function createApp(options?: {
     return res.json(lineage);
   });
 
+  // A dry-run is deliberately limited to validation and canonical compilation.
+  // It never starts Agents, tools, or workspace writes from a Builder draft.
+  app.post("/api/templates/:templateId/test", (req: Request, res: Response) => {
+    const templateId = getSingleParam(req.params.templateId);
+    if (!templateId) return res.status(400).json({ code: "invalid_request", message: "templateId is required." });
+    const template = getTemplate(templateId);
+    if (!template) return res.status(404).json({ code: "not_found", message: "Template not found." });
+    const mockInput = isPlainObject(req.body?.mock_input) ? req.body.mock_input : {};
+    const intent = typeof req.body?.intent === "string" && req.body.intent.trim()
+      ? req.body.intent.trim()
+      : template.description;
+    try {
+      const validation = validateRunRequestForTemplate({ intent, template_id: template.template_id, inputs: mockInput }, template);
+      const definition = dagDefinitionFromWorkflowTemplate({ template, objective: intent });
+      const roots = definition.nodes.filter((node) => !node.depends_on.length).map((node) => node.node_id);
+      return res.json({
+        mode: "dry_run",
+        passed: validation.passed,
+        mock_input: mockInput,
+        validation,
+        compilation: {
+          definition_id: definition.definition_id,
+          node_count: definition.nodes.length,
+          edge_count: definition.edges.length,
+          root_nodes: roots,
+          execution_started: false,
+        },
+      });
+    } catch (error) {
+      return res.json({
+        mode: "dry_run",
+        passed: false,
+        mock_input: mockInput,
+        validation: { passed: false, warnings: [error instanceof Error ? error.message : "Workflow compilation failed."], details: [] },
+        compilation: { execution_started: false },
+      });
+    }
+  });
+
   app.put("/api/templates/:templateId", (req: Request, res: Response) => {
     const templateId = getSingleParam(req.params.templateId);
     if (!templateId) {
@@ -14599,43 +15357,122 @@ export function createApp(options?: {
     return [...registered, ...builtIn];
   };
 
-  // Versioned Native Agent registry.
-  app.get("/api/agents", (req: Request, res: Response) => {
-    const workspaceId = getActiveWorkspaceId() || "default";
-    listOrchestratorProfiles();
-    migrateLegacyAgentRegistry(workspaceId);
+  const buildCanonicalAgentCatalog = (workspaceId: string) => {
     const items = listAgentDefinitions(workspaceId);
-    const workflowMigration = migrateWorkflowAgentBindings(workspaceId);
-    const observedRunPlans = listRunPlans(workspaceId);
-    const fallbackReads = observedRunPlans.reduce((total, plan) => {
-      const count = plan.planner_context?.legacy_profile_fallback_reads;
-      return total + (typeof count === "number" && Number.isFinite(count) ? Math.max(0, count) : 0);
-    }, 0);
-    const removalReady = workflowMigration.unresolved_nodes.length === 0 &&
-      !workflowMigration.compatibility_fields_retained && fallbackReads === 0;
-    const versions = items.map((definition) => getPublishedAgentVersion(definition.agent_id, workspaceId)).filter((item): item is NonNullable<typeof item> => Boolean(item));
+    const versions = items
+      .map((definition) => getPublishedAgentVersion(definition.agent_id, workspaceId))
+      .filter((item): item is NonNullable<typeof item> => Boolean(item));
     const registeredTools = getConversationToolDefinitions(workspaceId).map((tool) => tool.name);
     const readiness = versions.map((version) => ({
       agent_id: version.agent_id,
       agent_version: version.version,
       ...evaluateAgentVersionReadiness(version, { workspaceId, availableToolNames: registeredTools }),
     }));
-    return res.json({
+    return {
       items,
       versions,
       deployments: listModelDeployments(workspaceId),
       capabilities: listUnifiedAgentCapabilities(workspaceId),
       readiness,
+    };
+  };
+
+  // This read path intentionally avoids legacy Profile/Workflow migration and
+  // compatibility telemetry. Studio and production E2E use it during the
+  // AgentDag-only observation window.
+  app.get("/api/agent-catalog", (_req: Request, res: Response) => {
+    return res.json(buildCanonicalAgentCatalog(getActiveWorkspaceId() || "default"));
+  });
+
+  // Versioned Native Agent registry.
+  app.get("/api/agents", (req: Request, res: Response) => {
+    const workspaceId = getActiveWorkspaceId() || "default";
+    listOrchestratorProfiles();
+    migrateLegacyAgentRegistry(workspaceId);
+    const catalog = buildCanonicalAgentCatalog(workspaceId);
+    const items = catalog.items;
+    const workflowMigration = migrateWorkflowAgentBindings(workspaceId);
+    const observedRunPlans = listRunPlans(workspaceId);
+    const compatibilityTelemetry = getLegacyCompatibilityTelemetry(workspaceId);
+    const removalChecks = {
+      unresolved_workflow_nodes_cleared: workflowMigration.unresolved_nodes.length === 0,
+      compatibility_fields_cleared: !workflowMigration.compatibility_fields_retained,
+      observation_window_satisfied: compatibilityTelemetry.observation_window_satisfied,
+      backup_restore_rehearsal_passed: Boolean(compatibilityTelemetry.backup_restore_rehearsal_at),
+      openclaw_provider_retired: true,
+    };
+    const canonicalReady = removalChecks.unresolved_workflow_nodes_cleared &&
+      removalChecks.compatibility_fields_cleared;
+    const removalReady = Object.values(removalChecks).every(Boolean);
+    return res.json({
+      ...catalog,
       workflow_migration: {
         ...workflowMigration,
-        compatibility_mode: removalReady ? "canonical_v2" : "dual_read",
+        compatibility_mode: canonicalReady ? "canonical_v2" : "dual_read",
         removal_ready: removalReady,
         fallback_read_telemetry: {
           observed_run_plans: observedRunPlans.length,
-          fallback_reads: fallbackReads,
-          source: "RunPlan.planner_context.legacy_profile_fallback_reads",
+          fallback_reads: compatibilityTelemetry.fallback_reads,
+          last_fallback_read_at: compatibilityTelemetry.last_observed_at,
+          days_since_last_read: compatibilityTelemetry.days_since_last_read,
+          observation_window_days: compatibilityTelemetry.observation_window_days,
+          agent_dag_only_observation_started_at: compatibilityTelemetry.agent_dag_only_observation_started_at,
+          agent_dag_only_observation_days_elapsed: compatibilityTelemetry.agent_dag_only_observation_days_elapsed,
+          agent_dag_only_observation_read_count: compatibilityTelemetry.agent_dag_only_observation_read_count,
+          recent_events: compatibilityTelemetry.recent_events,
+          source: "durable compatibility-telemetry records",
+        },
+        removal_gate: {
+          ready: removalReady,
+          checks: removalChecks,
+          backup_restore_rehearsal_at: compatibilityTelemetry.backup_restore_rehearsal_at,
         },
       },
+    });
+  });
+
+  app.post("/api/agents/workflow-migration/compatibility-observation/start", (req: Request, res: Response) => {
+    if (rejectGovernanceProtectedMutation(res, "agent.upsert")) return;
+    const workspaceId = getActiveWorkspaceId() || "default";
+    const record = startLegacyCompatibilityObservation(workspaceId);
+    appendAuditEvent({
+      workspaceId,
+      principalId: requestActor(req),
+      action: "compatibility.observation_started",
+      method: req.method,
+      path: req.path,
+      resourceType: "workflow_migration",
+      resourceId: workspaceId,
+      outcome: "allowed",
+      statusCode: 201,
+      metadata: { started_at: record.agent_dag_only_observation_started_at },
+    });
+    return res.status(201).json({
+      workspace_id: workspaceId,
+      agent_dag_only_observation_started_at: record.agent_dag_only_observation_started_at,
+      agent_dag_only_observation_read_count: record.agent_dag_only_observation_reads,
+    });
+  });
+
+  app.post("/api/agents/workflow-migration/backup-restore-rehearsal", (req: Request, res: Response) => {
+    if (rejectGovernanceProtectedMutation(res, "agent.upsert")) return;
+    const workspaceId = getActiveWorkspaceId() || "default";
+    const record = markLegacyCompatibilityBackupRestoreRehearsal(workspaceId);
+    appendAuditEvent({
+      workspaceId,
+      principalId: requestActor(req),
+      action: "compatibility.backup_restore_rehearsal",
+      method: req.method,
+      path: req.path,
+      resourceType: "workflow_migration",
+      resourceId: workspaceId,
+      outcome: "allowed",
+      statusCode: 201,
+      metadata: { rehearsed_at: record.backup_restore_rehearsal_at },
+    });
+    return res.status(201).json({
+      workspace_id: workspaceId,
+      backup_restore_rehearsal_at: record.backup_restore_rehearsal_at,
     });
   });
 
@@ -14776,7 +15613,7 @@ export function createApp(options?: {
     const dag = dagId ? getAgentDag(workspaceId, dagId) : null;
     if (!dag) throw Object.assign(new Error("Agent DAG not found."), { code: "agent_dag_not_found" });
     const proposal = requestedProposal || getConfirmedProposalForAgentDag(dag.session_id, dag.dag_id);
-    if (!proposal && !dag.idempotency_key.startsWith("delegate:")) {
+    if (!proposal && !dag.idempotency_key.startsWith("delegate:") && !dag.idempotency_key.startsWith("fork:")) {
       throw Object.assign(
         new Error("This AgentDag was not compiled from a confirmed DagProposal."),
         { code: "agent_dag_proposal_required" },
@@ -14827,6 +15664,150 @@ export function createApp(options?: {
       gates: listAgentDagGates(workspaceId, dag.dag_id),
       aggregation: agentDagAggregationProjection(workspaceId, dag),
     });
+  });
+
+  app.get("/api/agent-dags/:dagId/grid", (req: Request, res: Response) => {
+    const workspaceId = getActiveWorkspaceId() || "default";
+    const dagId = getSingleParam(req.params.dagId);
+    const maxRuns = Number.parseInt(String(req.query.max_runs || "12"), 10);
+    const grid = dagId ? getAgentDagRunGridView({
+      workspaceId,
+      dagId,
+      maxRuns: Number.isInteger(maxRuns) ? maxRuns : 12,
+    }) : null;
+    if (!grid) return res.status(404).json({ code: "agent_dag_not_found", message: "Agent DAG not found." });
+    return res.json(grid);
+  });
+
+  app.get("/api/agent-dags/:dagId/events", (req: Request, res: Response) => {
+    const workspaceId = getActiveWorkspaceId() || "default";
+    const dagId = getSingleParam(req.params.dagId);
+    const dag = dagId ? getAgentDag(workspaceId, dagId) : null;
+    if (!dag) return res.status(404).json({ code: "agent_dag_not_found", message: "Agent DAG not found." });
+    const afterSequence = parseAgentEventCursor(req.query.after_sequence);
+    const limit = Math.max(1, Math.min(500, parseAgentEventCursor(req.query.limit) || 250));
+    const page = listAgentDagEvents({ workspaceId, dagId: dag.dag_id, afterSequence, limit: limit + 1 });
+    const items = page.slice(0, limit);
+    return res.json({
+      items,
+      after_sequence: afterSequence,
+      next_after_sequence: items.at(-1)?.sequence || afterSequence,
+      has_more: page.length > limit,
+    });
+  });
+
+  app.get("/api/agent-dags/:dagId/events/stream", (req: Request, res: Response) => {
+    const workspaceId = getActiveWorkspaceId() || "default";
+    const dagId = getSingleParam(req.params.dagId);
+    const dag = dagId ? getAgentDag(workspaceId, dagId) : null;
+    if (!dag) return res.status(404).json({ code: "agent_dag_not_found", message: "Agent DAG not found." });
+    let cursor = Math.max(parseAgentEventCursor(req.query.after_sequence), parseAgentEventCursor(req.headers["last-event-id"]));
+    res.status(200);
+    res.setHeader("content-type", "text/event-stream; charset=utf-8");
+    res.setHeader("cache-control", "no-cache, no-transform");
+    res.setHeader("connection", "keep-alive");
+    res.setHeader("x-accel-buffering", "no");
+    res.flushHeaders();
+    const writeAvailableEvents = () => {
+      const events = listAgentDagEvents({ workspaceId, dagId: dag.dag_id, afterSequence: cursor, limit: 250 });
+      for (const event of events) {
+        cursor = event.sequence;
+        res.write(`id: ${event.sequence}\n`);
+        res.write("event: orchestration.event\n");
+        res.write(`data: ${JSON.stringify(event)}\n\n`);
+      }
+    };
+    writeAvailableEvents();
+    const poller = setInterval(writeAvailableEvents, 250);
+    const heartbeat = setInterval(() => res.write(`event: heartbeat\ndata: ${JSON.stringify({ dag_id: dag.dag_id, sequence: cursor })}\n\n`), 15_000);
+    req.on("close", () => { clearInterval(poller); clearInterval(heartbeat); });
+  });
+
+  app.get("/api/agent-dags/:dagId/nodes/:nodeId/evidence", (req: Request, res: Response) => {
+    const workspaceId = getActiveWorkspaceId() || "default";
+    const dagId = getSingleParam(req.params.dagId);
+    const nodeId = getSingleParam(req.params.nodeId);
+    const evidence = dagId && nodeId ? getNodeExecutionEvidenceView({ workspaceId, dagId, nodeId }) : null;
+    if (!evidence) return res.status(404).json({ code: "agent_dag_node_not_found", message: "Agent DAG node not found." });
+    return res.json(evidence);
+  });
+
+  app.get("/api/agent-dags/:dagId/state-edits", (req: Request, res: Response) => {
+    const workspaceId = getActiveWorkspaceId() || "default";
+    const dagId = getSingleParam(req.params.dagId);
+    if (!dagId || !getAgentDag(workspaceId, dagId)) return res.status(404).json({ code: "agent_dag_not_found", message: "Agent DAG not found." });
+    return res.json({ items: listAgentDagStateEdits(workspaceId, dagId) });
+  });
+
+  app.post("/api/agent-dags/:dagId/state-edits", (req: Request, res: Response) => {
+    try {
+      const workspaceId = getActiveWorkspaceId() || "default";
+      const dagId = getSingleParam(req.params.dagId);
+      if (!dagId) throw Object.assign(new Error("Agent DAG id is required."), { code: "agent_dag_not_found" });
+      const edit = createAgentDagStateEdit({
+        workspaceId,
+        dagId,
+        nodeId: typeof req.body?.node_id === "string" ? req.body.node_id : null,
+        checkpointId: typeof req.body?.checkpoint_id === "string" ? req.body.checkpoint_id : null,
+        changes: isPlainObject(req.body?.changes) ? req.body.changes : {},
+        reason: typeof req.body?.reason === "string" ? req.body.reason : "State edit requested by user.",
+        requestedBy: requestActor(req),
+        expectedStateRevision: Number.isInteger(req.body?.expected_state_revision) ? req.body.expected_state_revision : undefined,
+        resumeStrategy: req.body?.resume_strategy === "fork" || req.body?.resume_strategy === "none" ? req.body.resume_strategy : "resume",
+      });
+      appendAuditEvent({ workspaceId, principalId: requestActor(req), action: "agent_dag.state_edit.proposed", method: req.method, path: req.path, resourceType: "agent_dag_state_edit", resourceId: edit.edit_id, outcome: "allowed", statusCode: 201, metadata: { dag_id: edit.dag_id, before_digest: edit.before_digest, after_digest: edit.after_digest, changed_paths: JSON.stringify(edit.changed_paths), affected_nodes: JSON.stringify(edit.affected_nodes), resume_strategy: edit.resume_strategy } });
+      return res.status(201).json({ edit });
+    } catch (error) {
+      return sendDomainError(res, error, { code: "agent_dag_state_edit_failed", message: "Agent DAG state edit could not be created.", httpStatus: 409, retryable: false, severity: "error", remediation: "Refresh the checkpoint and edit only paths explicitly allowed by the Human Gate.", domain: "orchestration" });
+    }
+  });
+
+  app.post("/api/agent-dags/:dagId/state-edits/:editId/apply", (req: Request, res: Response) => {
+    try {
+      const workspaceId = getActiveWorkspaceId() || "default";
+      const dagId = getSingleParam(req.params.dagId);
+      const editId = getSingleParam(req.params.editId);
+      const edit = editId ? getAgentDagStateEdit(workspaceId, editId) : null;
+      if (!dagId || !edit || edit.dag_id !== dagId) return res.status(404).json({ code: "agent_dag_state_edit_not_found", message: "State edit not found." });
+      const applied = applyAgentDagStateEdit({ workspaceId, editId: edit.edit_id, appliedBy: requestActor(req) });
+      appendAuditEvent({ workspaceId, principalId: requestActor(req), action: "agent_dag.state_edit.applied", method: req.method, path: req.path, resourceType: "agent_dag_state_edit", resourceId: applied.edit_id, outcome: "allowed", statusCode: 200, metadata: { dag_id: applied.dag_id, before_digest: applied.before_digest, after_digest: applied.after_digest, changed_paths: JSON.stringify(applied.changed_paths), affected_nodes: JSON.stringify(applied.affected_nodes), resume_strategy: applied.resume_strategy } });
+      if (applied.resume_strategy === "resume") void agentDagRunner.run({ workspaceId, dagId }).catch(() => {});
+      return res.json({ edit: applied, resume_started: applied.resume_strategy === "resume" });
+    } catch (error) {
+      return sendDomainError(res, error, { code: "agent_dag_state_edit_apply_failed", message: "Agent DAG state edit could not be applied.", httpStatus: 409, retryable: false, severity: "error", remediation: "Refresh the checkpoint and verify that no newer state edit has been applied.", domain: "orchestration" });
+    }
+  });
+
+  app.post("/api/agent-dags/:dagId/state-edits/:editId/reject", (req: Request, res: Response) => {
+    try {
+      const workspaceId = getActiveWorkspaceId() || "default";
+      const dagId = getSingleParam(req.params.dagId);
+      const editId = getSingleParam(req.params.editId);
+      const edit = editId ? getAgentDagStateEdit(workspaceId, editId) : null;
+      if (!dagId || !edit || edit.dag_id !== dagId) return res.status(404).json({ code: "agent_dag_state_edit_not_found", message: "State edit not found." });
+      const rejected = rejectAgentDagStateEdit({ workspaceId, editId: edit.edit_id, reviewedBy: requestActor(req), reason: typeof req.body?.reason === "string" ? req.body.reason : undefined });
+      appendAuditEvent({ workspaceId, principalId: requestActor(req), action: "agent_dag.state_edit.rejected", method: req.method, path: req.path, resourceType: "agent_dag_state_edit", resourceId: rejected.edit_id, outcome: "allowed", statusCode: 200, metadata: { dag_id: rejected.dag_id, reason: rejected.reason, changed_paths: JSON.stringify(rejected.changed_paths) } });
+      return res.json({ edit: rejected });
+    } catch (error) {
+      return sendDomainError(res, error, { code: "agent_dag_state_edit_reject_failed", message: "Agent DAG state edit could not be rejected.", httpStatus: 409, retryable: false, severity: "error", remediation: "Refresh the pending state edit before rejecting it.", domain: "orchestration" });
+    }
+  });
+
+  app.post("/api/agent-dags/:dagId/fork", (req: Request, res: Response) => {
+    try {
+      const workspaceId = getActiveWorkspaceId() || "default";
+      const dagId = getSingleParam(req.params.dagId);
+      if (!dagId) throw Object.assign(new Error("Agent DAG id is required."), { code: "agent_dag_not_found" });
+      const checkpointId = typeof req.body?.checkpoint_id === "string" ? req.body.checkpoint_id : null;
+      const idempotencyKey = typeof req.body?.idempotency_key === "string" && req.body.idempotency_key.trim()
+        ? `fork:${req.body.idempotency_key.trim()}`
+        : `fork:${dagId}:${checkpointId || "latest"}`;
+      const fork = forkAgentDag({ workspaceId, dagId, checkpointId, state: isPlainObject(req.body?.state) ? req.body.state : undefined, idempotencyKey, createdBy: requestActor(req) });
+      appendAuditEvent({ workspaceId, principalId: requestActor(req), action: "agent_dag.fork", method: req.method, path: req.path, resourceType: "agent_dag", resourceId: fork.dag_id, outcome: "allowed", statusCode: 201, metadata: { source_dag_id: dagId, checkpoint_id: checkpointId, idempotency_key: idempotencyKey } });
+      return res.status(201).json({ fork });
+    } catch (error) {
+      return sendDomainError(res, error, { code: "agent_dag_fork_failed", message: "Agent DAG fork could not be created.", httpStatus: 409, retryable: false, severity: "error", remediation: "Fork only an existing DAG from a durable checkpoint or its latest state.", domain: "orchestration" });
+    }
   });
 
   app.post("/api/agent-dags/:dagId/aggregate", async (req: Request, res: Response) => {
@@ -15607,9 +16588,12 @@ export function createApp(options?: {
 
   app.get("/api/sessions", (req: Request, res: Response) => {
     const filters = buildSessionListFilters(req.query);
-    const items = getSingleParam(req.query.projection) === "compact"
-      ? listCompactSessionSummaries(filters)
-      : listSessionSummaries(filters);
+    const projection = getSingleParam(req.query.projection);
+    const items = projection === "task_tree"
+      ? listTaskTreeSessionSummaries(filters)
+      : projection === "compact"
+        ? listCompactSessionSummaries(filters)
+        : listSessionSummaries(filters);
     return res.json({
       items,
       filters,
@@ -15666,6 +16650,110 @@ export function createApp(options?: {
   app.post("/api/sessions/:sessionId/archive", (req: Request, res: Response) =>
     updateSessionVisibility(req, res, "archive"),
   );
+
+  app.post("/api/sessions/bulk-archive", (req: Request, res: Response) => {
+    const requestedSessionIds: unknown[] = Array.isArray(req.body?.session_ids)
+      ? req.body.session_ids as unknown[]
+      : [];
+    const sessionIds: string[] = [...new Set<string>(requestedSessionIds
+      .filter((value: unknown): value is string => typeof value === "string")
+      .map((value: string) => value.trim())
+      .filter(Boolean))];
+    if (!sessionIds.length) {
+      return res.status(400).json({
+        code: "invalid_request",
+        message: "session_ids must contain at least one Session ID.",
+      });
+    }
+    if (sessionIds.length > 100) {
+      return res.status(400).json({
+        code: "bulk_archive_limit_exceeded",
+        message: "A maximum of 100 Sessions can be archived at once.",
+      });
+    }
+
+    const idempotencyKey = req.header("idempotency-key")?.trim() || "";
+    if (!idempotencyKey || idempotencyKey.length > 160) {
+      return res.status(400).json({
+        code: "idempotency_key_required",
+        message: "A bounded Idempotency-Key header is required for bulk archive.",
+      });
+    }
+    const workspaceId = getActiveWorkspaceId() || "default";
+    const requestDigest = sessionBulkArchiveRequestDigest(sessionIds);
+    const existingOperation = getSessionBulkArchiveOperation(workspaceId, idempotencyKey);
+    if (existingOperation && existingOperation.request_digest !== requestDigest) {
+      return res.status(409).json({
+        code: "idempotency_key_conflict",
+        message: "Idempotency-Key is already bound to a different bulk archive request.",
+      });
+    }
+    if (existingOperation?.status === "completed" && existingOperation.response) {
+      return res.json({ ...existingOperation.response, idempotent_replay: true });
+    }
+
+    const requestedBy = requestActor(req);
+    const reason =
+      typeof req.body?.reason === "string" && req.body.reason.trim()
+        ? req.body.reason.trim()
+        : null;
+    let operation = existingOperation || beginSessionBulkArchiveOperation({
+      workspaceId,
+      idempotencyKey,
+      sessionIds,
+    });
+    const resultBySessionId = new Map(operation.results.map((item) => [item.session_id, item]));
+    for (const sessionId of sessionIds) {
+      if (resultBySessionId.has(sessionId)) continue;
+      let result: SessionBulkArchiveResult;
+      try {
+        const updated = archiveSession(sessionId, requestedBy, reason);
+        if (!updated) {
+          result = {
+            session_id: sessionId,
+            status: "failed" as const,
+            code: "not_found",
+            message: "Session not found.",
+          };
+        } else {
+          archiveTaskWorkspace(sessionId);
+          result = {
+            session_id: sessionId,
+            status: "archived" as const,
+            title: updated.title,
+            archived_at: updated.archived_at,
+            archived_by: updated.archived_by,
+            updated_at: updated.updated_at,
+          };
+        }
+      } catch (error) {
+        result = {
+          session_id: sessionId,
+          status: "failed" as const,
+          code: "archive_failed",
+          message: error instanceof Error ? error.message : "Session could not be archived.",
+        };
+      }
+      operation = saveSessionBulkArchiveProgress(operation, result);
+      resultBySessionId.set(sessionId, result);
+    }
+    const results = sessionIds.map((sessionId) => resultBySessionId.get(sessionId)!);
+    const archivedCount = results.filter((item) => item.status === "archived").length;
+    const response = {
+      results,
+      archived_count: archivedCount,
+      failed_count: results.length - archivedCount,
+      task_tree: listTaskTreeSessionSummaries({
+        ...getDefaultSessionListFilters(),
+        visibility: "all",
+        includeArchived: true,
+        includeHidden: true,
+      }),
+      idempotent_replay: false,
+    };
+    completeSessionBulkArchiveOperation(operation, response);
+    return res.json(response);
+  });
 
   app.post("/api/sessions/:sessionId/unarchive", (req: Request, res: Response) =>
     updateSessionVisibility(req, res, "unarchive"),
@@ -15992,6 +17080,56 @@ export function createApp(options?: {
       interventions: listSessionInterventions(sessionId),
       dag_patches: listSessionDagPatches(sessionId),
       task_checkpoint: getLatestTaskCheckpoint(sessionId),
+      task_checkpoint_session_aggregate: getTaskCheckpointSessionAggregate(sessionId),
+    });
+  });
+
+  app.put("/api/sessions/:sessionId/execution-route", (req: Request, res: Response) => {
+    const sessionId = getSingleParam(req.params.sessionId);
+    const session = sessionId ? getSession(sessionId) : null;
+    if (!session) return res.status(404).json({ code: "not_found", message: "Task not found." });
+    if (!isTaskExecutionRoutePreferenceInput(req.body)) {
+      return res.status(400).json({ code: "invalid_request", message: "A valid auto, direct, or template execution route is required." });
+    }
+    if (taskExecutionRouteLocked(session)) {
+      return res.status(409).json({
+        code: "execution_route_locked",
+        message: "The execution route is pinned because this Task already has a confirmed Proposal or Run. Revise the plan instead.",
+      });
+    }
+    const requestedTemplateId = req.body.mode === "template" ? req.body.template_id?.trim() || "" : "";
+    const template = requestedTemplateId ? getTemplate(requestedTemplateId) : null;
+    if (req.body.mode === "template" && (!template || template.status !== "published")) {
+      return res.status(409).json({ code: "workflow_unavailable", message: "Choose a published Workflow." });
+    }
+    const preference = setTaskExecutionRoutePreference(session, req.body, template);
+    syncSessionWorkingState(session.session_id, session);
+    saveSession(session);
+    appendConversationEvent({
+      workspaceId: session.workspace_id || "default",
+      sessionId: session.session_id,
+      type: "route.changed",
+      payload: {
+        mode: preference.mode,
+        template_id: preference.template_id,
+        template_version: preference.template_version,
+        source: preference.source,
+        reason: preference.reason,
+      },
+    });
+    return res.json({ session: buildSessionSummary(session.session_id), execution_route: preference });
+  });
+
+  app.get("/api/sessions/:sessionId/conversation-events/retention", (req: Request, res: Response) => {
+    const sessionId = getSingleParam(req.params.sessionId);
+    const session = sessionId ? getSession(sessionId) : null;
+    if (!session) return res.status(404).json({ code: "not_found", message: "Session not found." });
+    return res.json({
+      status: getConversationEventRetentionStatus({
+        workspaceId: session.workspace_id || "default",
+        sessionId: session.session_id,
+      }),
+      metrics: getConversationEventTierMetrics(),
     });
   });
 
@@ -16224,7 +17362,10 @@ export function createApp(options?: {
       const code = error && typeof error === "object" && "code" in error
         ? String((error as { code?: unknown }).code || "task_checkpoint_resume_failed")
         : "task_checkpoint_resume_failed";
-      return res.status(code === "task_checkpoint_resume_limit" ? 409 : 503).json({
+      const conflict = code === "task_checkpoint_resume_limit" ||
+        code === "conversation_turn_in_progress" ||
+        code === "conversation_turn_lease_fenced";
+      return res.status(conflict ? 409 : 503).json({
         code,
         message: error instanceof Error ? error.message : "Task checkpoint resume failed.",
       });
@@ -16575,11 +17716,9 @@ export function createApp(options?: {
     res.setHeader("x-accel-buffering", "no");
     res.flushHeaders();
 
-    const writeEvent = (event: SessionWorkspaceStreamEvent): void => {
-      res.write(`id: ${event.event_id}\n`);
-      res.write(`event: ${event.type}\n`);
-      res.write(`data: ${JSON.stringify(event)}\n\n`);
-    };
+    const writer = new LatestOnlySseWriter(res);
+    const writeEvent = (event: SessionWorkspaceStreamEvent): boolean =>
+      writer.write(formatSseEvent(event.event_id, event.type, event));
 
     const snapshot = buildSessionWorkspaceStreamSnapshot(sessionId, selectedRunId || null);
     if (!snapshot) {
@@ -16604,6 +17743,7 @@ export function createApp(options?: {
     );
 
     const heartbeat = setInterval(() => {
+      if (writer.isBlocked) return;
       writeEvent(
         buildSessionWorkspaceStreamEvent({
           sessionId,
@@ -16613,28 +17753,37 @@ export function createApp(options?: {
       );
     }, 15000);
 
-    const poller = setInterval(() => {
+    const publishLatestWorkspaceInvalidation = (): boolean => writer.writeLatest(() => {
       const nextSnapshot = buildSessionWorkspaceStreamSnapshot(sessionId, selectedRunId || null);
-      if (!nextSnapshot) {
-        return;
-      }
+      if (!nextSnapshot) return null;
       const nextSignature = buildSessionWorkspaceStreamSignature(nextSnapshot);
-      if (nextSignature === lastSignature) {
-        return;
-      }
+      if (nextSignature === lastSignature) return null;
       lastSignature = nextSignature;
-      writeEvent(
+      return formatSseEvent(
+        generateNodeRunId("sess_evt"),
+        "workspace.updated",
         buildSessionWorkspaceStreamEvent({
           sessionId,
           type: "workspace.updated",
-          data: nextSnapshot as unknown as Record<string, unknown>,
+          data: {
+            invalidation: true,
+            version: nextSignature,
+            selected_run_id: selectedRunId || null,
+          },
         }),
       );
+    });
+
+    const poller = setInterval(() => {
+      // While the peer is slow, retain a single lazy invalidation factory. It
+      // will rebuild from current state on drain rather than queue snapshots.
+      publishLatestWorkspaceInvalidation();
     }, 2000);
 
     req.on("close", () => {
       clearInterval(heartbeat);
       clearInterval(poller);
+      writer.close();
     });
   });
 
@@ -16654,15 +17803,15 @@ export function createApp(options?: {
       });
     }
 
-    const allMessages = buildSessionThreadMessages(sessionId);
     const requestedLimit = Number(req.query.limit);
     const limit = Number.isFinite(requestedLimit) && requestedLimit > 0
       ? Math.min(500, Math.floor(requestedLimit))
-      : allMessages.length;
+      : 200;
+    const allMessages = buildSessionThreadMessages(sessionId, { persistedMessageLimit: limit + 1 });
     const items = limit >= allMessages.length ? allMessages : allMessages.slice(-limit);
     return res.json({
       items,
-      total: allMessages.length,
+      total: items.length === allMessages.length ? items.length : null,
       truncated: items.length < allMessages.length,
     });
   });
@@ -16798,15 +17947,24 @@ export function createApp(options?: {
           explicitTargetArtifactId: req.body.target_artifact_id,
           fetchImpl: options?.conversation?.fetchImpl,
         });
-    const fileDeliverableRequest = fileDeliverableResolution?.kind === "request"
+    const initialFileDeliverableRequest = fileDeliverableResolution?.kind === "request"
       ? fileDeliverableResolution.request
       : null;
-    const fileDeliverableRequests = fileDeliverableRequest
-      ? expandConversationFileDeliverableRequests(userText, fileDeliverableRequest)
-      : [];
+    const fileDeliverableRequests = resolveConversationFileDeliverableRequests({
+      session,
+      sessionId,
+      userText,
+      currentRequest: initialFileDeliverableRequest,
+    });
+    const fileDeliverableRequest = fileDeliverableRequests.length === 1
+      ? fileDeliverableRequests[0]
+      : MISSING_ARTIFACT_CONTINUATION_PATTERN.test(userText) && fileDeliverableRequests.length === 0
+        ? null
+        : initialFileDeliverableRequest;
     const fileClarification = fileDeliverableResolution?.kind === "clarification"
       ? fileDeliverableResolution
       : null;
+    registerConversationArtifactRequests(sessionId, session, fileDeliverableRequests);
     if (fileClarification) {
       fallbackText = fileClarification.message;
       session.status = "waiting_human";
@@ -16878,21 +18036,17 @@ export function createApp(options?: {
           }));
         }
         const lastMessage = messages.at(-1)!;
-        session.status = "completed";
-        session.metadata = {
-          ...getSessionMetadataObject(session),
-          latest_orchestrator_intent: "deliver_files",
-          requested_artifact_names: batchNames,
-          completed_artifact_names: batchNames,
-        };
-        saveSession(session);
-        const completedCheckpoint = transitionTaskCheckpoint(taskCheckpoint, {
-          status: "completed",
-          reason: "turn_completed",
-          detail: `All ${batchNames.length} requested file deliverables were persisted.`,
+        updateConversationArtifactDeliveryState({
+          sessionId,
+          session,
+          requestedNames: batchNames,
+        });
+        const completedCheckpoint = transitionArtifactDeliveryCheckpoint({
+          checkpoint: taskCheckpoint,
+          session,
           sourceAssistantMessageId: lastMessage.message_id,
           progressSummary: messages.map((item) => String(item.content.text || "")).join("\n\n"),
-          nextAction: "Review the generated artifacts.",
+          completedDetail: `All ${batchNames.length} requested file deliverables were persisted.`,
           providerEvidence: prepared.at(-1)?.evidence,
         });
         updateTaskCheckpointLongTaskRuntime(
@@ -16962,13 +18116,12 @@ export function createApp(options?: {
             evidence: generated.evidence,
             semanticRepairRounds: generated.semanticRepairRounds,
           });
-          const completedCheckpoint = transitionTaskCheckpoint(taskCheckpoint, {
-            status: "completed",
-            reason: "turn_completed",
-            detail: "The requested file deliverable was persisted.",
+          const completedCheckpoint = transitionArtifactDeliveryCheckpoint({
+            checkpoint: taskCheckpoint,
+            session,
             sourceAssistantMessageId: generatedMessage.message_id,
             progressSummary: String(generatedMessage.content.text || "File deliverable completed."),
-            nextAction: "Review the generated artifact.",
+            completedDetail: "The requested file deliverable was persisted.",
             providerEvidence: generated.evidence,
           });
           updateTaskCheckpointLongTaskRuntime(
@@ -17181,6 +18334,31 @@ export function createApp(options?: {
         ...getSessionMetadataObject(session),
         pending_decision: httpProviderEvidence.completion_contract.reason,
         latest_orchestrator_intent: "task_completion_blocked",
+      };
+    } else if (metadataStringList(session, "missing_artifact_names").length > 0) {
+      const missingNames = metadataStringList(session, "missing_artifact_names");
+      transitionTaskCheckpoint(currentHttpCheckpoint, {
+        status: "waiting_human",
+        reason: "completion_contract_incomplete",
+        detail: `The Task cannot complete while requested files are missing: ${missingNames.join(", ")}.`,
+        sourceAssistantMessageId: orchestratorMessage.message_id,
+        progressSummary: conversationReply.text,
+        contextSummary: taskCheckpointContextSummary(session),
+        nextAction: `Generate and verify the remaining files: ${missingNames.join(", ")}.`,
+        providerEvidence: httpProviderEvidence,
+      });
+      session.status = "waiting_human";
+      const artifactMetadata = getSessionMetadataObject(session);
+      session.metadata = {
+        ...artifactMetadata,
+        pending_decision: typeof artifactMetadata.pending_decision === "string" && artifactMetadata.pending_decision.trim()
+          ? artifactMetadata.pending_decision
+          : `Complete the remaining requested files: ${missingNames.join(", ")}.`,
+        latest_orchestrator_intent: typeof artifactMetadata.latest_orchestrator_intent === "string" &&
+          artifactMetadata.latest_orchestrator_intent !== "deliver_file" &&
+          artifactMetadata.latest_orchestrator_intent !== "deliver_files"
+          ? artifactMetadata.latest_orchestrator_intent
+          : "deliver_files_incomplete",
       };
     } else {
       const waitingHuman = session.status === "waiting_human";
@@ -18221,6 +19399,31 @@ export function createApp(options?: {
         message: "Patch could not be persisted.",
       });
     }
+    const sessionMetadata = getSessionMetadataObject(session);
+    const dagId = typeof updated.metadata.agent_dag_id === "string"
+      ? updated.metadata.agent_dag_id
+      : typeof sessionMetadata.latest_agent_dag_id === "string"
+        ? sessionMetadata.latest_agent_dag_id
+        : updated.run_id;
+    const agentDag = dagId ? getAgentDag(session.workspace_id || "default", dagId) : null;
+    if (agentDag) {
+      appendAgentDagEvent({
+        workspaceId: agentDag.workspace_id,
+        dagId: agentDag.dag_id,
+        nodeId: agentDag.dag_id,
+        stateRevision: agentDag.state_revision,
+        type: "runtime.patch.applied",
+        payload: {
+          patch_id: updated.patch_id,
+          status: updated.status,
+          applied_by: updated.applied_by,
+          applied_count: result.appliedCount,
+          failed_count: result.failedCount,
+          operation_types: updated.operations.map((operation) => operation.op),
+        },
+        idempotencyKey: `runtime.patch.applied:${updated.patch_id}`,
+      });
+    }
     const summaryText =
       result.failedCount === 0
         ? `Patch applied. ${result.appliedCount} operation(s) succeeded.`
@@ -18912,6 +20115,7 @@ export function createApp(options?: {
         workspaceId: session.workspace_id || "default",
         proposal: currentProposal,
         orchestratorBinding,
+        workspaceBindingId: getActiveSessionWorkspaceBinding(sessionId)?.binding_id || null,
         createdBy: typeof req.body.confirmed_by === "string" && req.body.confirmed_by.trim() ? req.body.confirmed_by.trim() : "user",
         availableToolNames: getConversationToolDefinitions(session.workspace_id || "default").map((tool) => tool.name),
       });
@@ -19245,8 +20449,16 @@ export function createApp(options?: {
   });
 
   app.post("/api/runs", (req: Request, res: Response) => {
+    // Historical Run readers remain supported. Creation is retained only for
+    // the isolated legacy test harness while parity fixtures are still kept.
+    if (process.env.MY_MATE_ENABLE_LEGACY_RUN_CREATION !== "1") {
+      return res.status(410).json({
+        code: "direct_legacy_run_creation_retired",
+        message: "New execution is AgentDag-only. Create a DagProposal for a Session and confirm it before running.",
+        required_path: "MissionSpec -> OrchestrationDecision -> DagProposal -> AgentDag",
+      });
+    }
     const body = req.body as Partial<CreateRunRequest>;
-
     if (
       typeof body.intent !== "string" ||
       !body.intent.trim() ||
@@ -19254,38 +20466,21 @@ export function createApp(options?: {
       !body.template_id.trim() ||
       !isPlainObject(body.inputs)
     ) {
-      return res.status(400).json({
-        code: "invalid_request",
-        message: "intent, template_id, and inputs are required.",
-      });
+      return res.status(400).json({ code: "invalid_request", message: "intent, template_id, and inputs are required." });
     }
-
     const validationMode = parseRunValidationMode(body.validation_mode);
     if (!validationMode) {
-      return res.status(400).json({
-        code: "invalid_request",
-        message: "validation_mode must be one of: warn, strict, bypass.",
-      });
+      return res.status(400).json({ code: "invalid_request", message: "validation_mode must be one of: warn, strict, bypass." });
     }
-
     const result = createRunAndPersist({
       intent: body.intent.trim(),
       templateId: body.template_id.trim(),
       inputs: body.inputs,
       validationMode,
-      proposalId:
-        typeof body.proposal_id === "string" && body.proposal_id.trim()
-          ? body.proposal_id.trim()
-          : null,
+      proposalId: typeof body.proposal_id === "string" && body.proposal_id.trim() ? body.proposal_id.trim() : null,
       routeSource: {
-        kind:
-          typeof body.proposal_id === "string" && body.proposal_id.trim()
-            ? "proposal"
-            : "direct_template",
-        proposal_id:
-          typeof body.proposal_id === "string" && body.proposal_id.trim()
-            ? body.proposal_id.trim()
-            : null,
+        kind: typeof body.proposal_id === "string" && body.proposal_id.trim() ? "proposal" : "direct_template",
+        proposal_id: typeof body.proposal_id === "string" && body.proposal_id.trim() ? body.proposal_id.trim() : null,
       },
     });
     return res.status(result.status).json(result.body);
@@ -20191,11 +21386,13 @@ export function createApp(options?: {
       });
     }
     try {
-      return res.json(applyRuntimeWorkspaceChangeSet({
+      const applied = applyRuntimeWorkspaceChangeSet({
         changeSetId,
         actor: requestActor(req),
         comment: isPlainObject(req.body) && typeof req.body.comment === "string" ? req.body.comment : undefined,
-      }));
+      });
+      resolveConversationArtifactChangeSet(applied, "published");
+      return res.json(applied);
     } catch (error) {
       const message = error instanceof Error ? error.message : "Workspace change set application failed.";
       if (message === "WORKSPACE_CHANGE_SET_NOT_FOUND") {
@@ -20226,7 +21423,9 @@ export function createApp(options?: {
     }
     if (
       binding.status !== "active" ||
-      binding.access !== "sandbox-write" ||
+      (changeSet.origin === "artifact"
+        ? binding.access !== "snapshot-read" && binding.access !== "sandbox-write"
+        : binding.access !== "sandbox-write") ||
       binding.root_path !== changeSet.source_root ||
       body.desktop_instance_id !== binding.desktop_instance_id ||
       workspaceCapabilityDigest(typeof body.capability_id === "string" ? body.capability_id : "") !== binding.capability_digest
@@ -20242,6 +21441,7 @@ export function createApp(options?: {
         actor: `desktop:${binding.desktop_instance_id}`,
         comment: typeof body.comment === "string" ? body.comment : "Reviewed in My Mate Desktop",
       });
+      resolveConversationArtifactChangeSet(applied, "published");
       const linkedSessionIds = changeSet.session_id
         ? [changeSet.session_id]
         : run
@@ -20257,13 +21457,27 @@ export function createApp(options?: {
           const existingRouteState = isPlainObject(metadata.mission_route_state)
             ? metadata.mission_route_state
             : {};
+          const pendingArtifactReviews = listSessionAttachments(sessionId).filter((attachment) =>
+            attachment.kind === "generated_output" &&
+            attachment.metadata?.publication_status === "pending_review");
+          const missingArtifactNames = metadataStringList(linkedSession, "missing_artifact_names");
           if (!["failed", "cancelled"].includes(linkedSession.status)) {
-            linkedSession.status = "completed";
+            linkedSession.status = pendingArtifactReviews.length || missingArtifactNames.length
+              ? "waiting_human"
+              : "completed";
           }
+          const artifactApplication = changeSet.origin === "artifact";
           linkedSession.metadata = {
             ...metadata,
-            pending_decision: null,
-            latest_orchestrator_intent: "workspace_changes_applied",
+            pending_decision: pendingArtifactReviews.length
+              ? `Review and save the remaining generated files: ${pendingArtifactReviews.map((item) => item.name).join(", ")}.`
+              : missingArtifactNames.length
+                ? `Complete the remaining requested files: ${missingArtifactNames.join(", ")}.`
+                : null,
+            pending_artifact_review_names: pendingArtifactReviews.map((item) => item.name),
+            latest_orchestrator_intent: artifactApplication
+              ? "generated_artifacts_saved"
+              : "workspace_changes_applied",
             mission_route_state: {
               ...existingRouteState,
               selected_template_id:
@@ -20281,7 +21495,9 @@ export function createApp(options?: {
             latest_workspace_change_set_status: "applied",
             latest_workspace_change_set_resolved_at: applied.resolved_at || nowIso(),
             latest_workspace_change_set_file_count: changeSet.changes.length,
-            latest_completion_summary: `${changeSet.changes.length} reviewed workspace file${changeSet.changes.length === 1 ? " was" : "s were"} applied successfully.`,
+            latest_completion_summary: artifactApplication
+              ? `${changeSet.changes.length} generated file${changeSet.changes.length === 1 ? " was" : "s were"} saved to the Task Workspace.`
+              : `${changeSet.changes.length} reviewed workspace file${changeSet.changes.length === 1 ? " was" : "s were"} applied successfully.`,
           };
           linkedSession.updated_at = nowIso();
           syncSessionWorkingState(sessionId, linkedSession);
@@ -20321,11 +21537,36 @@ export function createApp(options?: {
       return res.status(400).json({ code: "invalid_request", message: "changeSetId is required." });
     }
     try {
-      return res.json(rejectRuntimeWorkspaceChangeSet({
+      const rejected = rejectRuntimeWorkspaceChangeSet({
         changeSetId,
         actor: requestActor(req),
         comment: isPlainObject(req.body) && typeof req.body.comment === "string" ? req.body.comment : undefined,
-      }));
+      });
+      const rejectedArtifacts = resolveConversationArtifactChangeSet(rejected, "rejected");
+      if (rejected.session_id && rejectedArtifacts.length) {
+        const session = getSession(rejected.session_id);
+        if (session) {
+          const metadata = getSessionMetadataObject(session);
+          const pendingArtifactReviews = listSessionAttachments(session.session_id).filter((attachment) =>
+            attachment.kind === "generated_output" &&
+            attachment.metadata?.publication_status === "pending_review");
+          session.status = pendingArtifactReviews.length ? "waiting_human" : "completed";
+          session.metadata = {
+            ...metadata,
+            pending_decision: pendingArtifactReviews.length
+              ? `Review and save the remaining generated files: ${pendingArtifactReviews.map((item) => item.name).join(", ")}.`
+              : null,
+            pending_artifact_review_names: pendingArtifactReviews.map((item) => item.name),
+            latest_orchestrator_intent: "generated_artifacts_not_saved",
+            latest_workspace_change_set_id: rejected.change_set_id,
+            latest_workspace_change_set_status: "rejected",
+          };
+          session.updated_at = nowIso();
+          syncSessionWorkingState(session.session_id, session);
+          saveSession(session);
+        }
+      }
+      return res.json(rejected);
     } catch (error) {
       const message = error instanceof Error ? error.message : "Workspace change set rejection failed.";
       if (message === "WORKSPACE_CHANGE_SET_NOT_FOUND") {

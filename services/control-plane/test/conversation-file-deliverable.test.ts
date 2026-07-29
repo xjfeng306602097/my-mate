@@ -1316,7 +1316,7 @@ test("new Excel requests without attachments create a real XLSX artifact", async
   }
 });
 
-test("one conversation turn generates both Excel and Word artifacts before completing", async () => {
+test("one natural-language turn generates both Excel and PDF artifacts before completing", async () => {
   resetTestRoot();
   const generationSystems: string[] = [];
   const workerInputs: Array<Record<string, unknown>> = [];
@@ -1333,12 +1333,13 @@ test("one conversation turn generates both Excel and Word artifacts before compl
     }
     const system = String(body.system || "");
     generationSystems.push(system);
-    const isSpreadsheet = /Output file name: 十二节气\.xlsx/u.test(system);
+    const isSpreadsheet = /Output file name: 二十四节气和对应要吃的时蔬\.xlsx/u.test(system);
+    const outputName = /Output file name:\s*([^\n]+)/u.exec(system)?.[1]?.trim() || "二十四节气和对应要吃的时蔬.pdf";
     const text = isSpreadsheet
       ? [
-          '<my-mate-file name="十二节气.xlsx">',
+          '<my-mate-file name="二十四节气和对应要吃的时蔬.xlsx">',
           JSON.stringify({
-            sheet_name: "\u5341\u4e8c\u8282\u6c14",
+            sheet_name: "二十四节气",
             columns: ["\u5e8f\u53f7", "\u8282\u6c14", "\u542b\u4e49"],
             rows: [
               [1, "\u7acb\u6625", "\u6625\u5b63\u5f00\u59cb"],
@@ -1348,8 +1349,8 @@ test("one conversation turn generates both Excel and Word artifacts before compl
           "</my-mate-file>",
         ].join("\n")
       : [
-          '<my-mate-file name="十二节气.docx">',
-          "# \u5341\u4e8c\u8282\u6c14",
+          `<my-mate-file name="${outputName}">`,
+          "# 二十四节气和对应要吃的时蔬",
           "",
           "1. \u7acb\u6625 - \u6625\u5b63\u5f00\u59cb",
           "2. \u60ca\u86f0 - \u6625\u96f7\u60ca\u9192\u86f0\u866b",
@@ -1361,11 +1362,11 @@ test("one conversation turn generates both Excel and Word artifacts before compl
       'event: message_delta\ndata: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":80}}\n\n',
     ].join(""), { status: 200, headers: { "content-type": "text/event-stream" } });
   };
+  const pdf = Buffer.from("%PDF-1.4\n1 0 obj<</Type/Catalog>>endobj\n%%EOF\n", "ascii");
   const docx = Buffer.from(zipSync({
     "[Content_Types].xml": strToU8("<Types/>"),
-    "word/document.xml": strToU8("<document><p>\u5341\u4e8c\u8282\u6c14</p></document>"),
+    "word/document.xml": strToU8("<document><p>二十四节气和对应时蔬</p></document>"),
   }));
-  const previewPdf = Buffer.from("%PDF-1.4\n%%EOF\n", "ascii");
   const server = await startTestServer({
     desktopBridgeToken: "multi-artifact-approval",
     doctor: { fetchImpl: providerFetch },
@@ -1373,15 +1374,18 @@ test("one conversation turn generates both Excel and Word artifacts before compl
     artifactWorker: {
       run: async (input) => {
         workerInputs.push(input as unknown as Record<string, unknown>);
+        const isDocx = input.outputName.toLocaleLowerCase().endsWith(".docx");
         return {
           outputName: input.outputName,
-          mimeType: "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
-          content: docx,
-          extractedText: "\u5341\u4e8c\u8282\u6c14\n1. \u7acb\u6625\n2. \u60ca\u86f0",
-          previewPdf,
-          sha256: "multi-docx-digest",
+          mimeType: isDocx
+            ? "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+            : "application/pdf",
+          content: isDocx ? docx : pdf,
+          extractedText: "二十四节气和对应要吃的时蔬\n1. 立春\n2. 雨水",
+          previewPdf: pdf,
+          sha256: isDocx ? "shared-docx-digest" : "multi-pdf-digest",
           workerVersion: "test-worker",
-          validation: { paragraph_count: 3 },
+          validation: { page_count: 1 },
         };
       },
     },
@@ -1412,7 +1416,7 @@ test("one conversation turn generates both Excel and Word artifacts before compl
     const sessionId = String(created.body.session.session_id);
     const result = await server.app.locals.streamConversationTurn({
       sessionId,
-      content: "\u5e2e\u6211\u751f\u6210\u8bb0\u5f55\u5341\u4e8c\u8282\u6c14\u7684 Excel \u548c Word \u6587\u6863",
+      content: "帮我生成两个文档，一个是excel，一个是PDF，记录二十四节气和对应要吃的时蔬",
       providerConnectionId: "multi-artifact-glm",
       model: "glm-5.2",
       onDelta: () => {},
@@ -1431,33 +1435,248 @@ test("one conversation turn generates both Excel and Word artifacts before compl
         assert.equal(response.status, 200);
       },
     });
-    assert.match(String(result.assistantMessage.content.text), /十二节气\.docx/u);
+    assert.match(String(result.assistantMessage.content.text), /二十四节气和对应要吃的时蔬\.pdf/u);
     assert.equal(generationSystems.length, 2);
     assert.equal(workerInputs.length, 1);
-    assert.equal(workerInputs[0]?.outputName, "十二节气.docx");
+    assert.equal(workerInputs[0]?.outputName, "二十四节气和对应要吃的时蔬.pdf");
     assert.equal(approvalArguments.length, 1);
     assert.equal(approvalArguments[0]?.batch, true);
     assert.deepEqual(
       (approvalArguments[0]?.outputs as Array<Record<string, unknown>>).map((item) => item.output_name),
-      ["十二节气.docx"],
+      ["二十四节气和对应要吃的时蔬.pdf"],
     );
 
     const detail = await getJson(`${server.baseUrl}/api/sessions/${sessionId}`);
     assert.equal(detail.body.session.status, "completed");
     assert.equal(detail.body.session.metadata.latest_orchestrator_intent, "deliver_files");
     assert.deepEqual(detail.body.session.metadata.completed_artifact_names, [
-      "十二节气.xlsx",
-      "十二节气.docx",
+      "二十四节气和对应要吃的时蔬.xlsx",
+      "二十四节气和对应要吃的时蔬.pdf",
     ]);
+    assert.deepEqual(detail.body.session.metadata.mission_requested_outputs, [
+      "二十四节气和对应要吃的时蔬.xlsx",
+      "二十四节气和对应要吃的时蔬.pdf",
+    ]);
+    assert.deepEqual(detail.body.session.metadata.missing_artifact_names, []);
     assert.equal(detail.body.task_checkpoint.status, "completed");
     const artifacts = (detail.body.messages as Array<Record<string, any>>)
       .filter((message) => message.kind === "artifact_card");
     const artifactNames = artifacts.map((message) => message.content?.name);
-    assert.deepEqual(artifactNames, ["十二节气.xlsx", "十二节气.docx"]);
+    assert.deepEqual(artifactNames, [
+      "二十四节气和对应要吃的时蔬.xlsx",
+      "二十四节气和对应要吃的时蔬.pdf",
+    ]);
     for (const artifact of artifacts) {
       const download = await fetch(`${server.baseUrl}${artifact.content?.storage_uri}`);
       assert.equal(download.status, 200);
     }
+
+    const generationCountBeforeSharedBatch = generationSystems.length;
+    const workerCountBeforeSharedBatch = workerInputs.length;
+    const sharedCreated = await postJson(`${server.baseUrl}/api/sessions`, {
+      initial_message: "Create Word and PDF",
+      provider_connection_id: "multi-artifact-glm",
+      model: "glm-5.2",
+      defer_conversation_reply: true,
+    });
+    const sharedSessionId = String(sharedCreated.body.session.session_id);
+    const sharedDeltas: string[] = [];
+    await server.app.locals.streamConversationTurn({
+      sessionId: sharedSessionId,
+      content: "能帮我生成两个文件？\n一个word文档\n一个pdf文档\n两个都记录二十四节气和对应的时蔬使用建议",
+      providerConnectionId: "multi-artifact-glm",
+      model: "glm-5.2",
+      onDelta: (delta: string) => {
+        sharedDeltas.push(delta);
+      },
+      onDesktopCapability: async (request: {
+        session_id: string;
+        action_id: string;
+        capability_id?: string;
+      }) => {
+        const response = await postJson(
+          `${server.baseUrl}/api/internal/desktop/sessions/${request.session_id}/conversation-actions/${request.action_id}/result`,
+          { status: "approved", capability_id: request.capability_id },
+          { authorization: "Bearer multi-artifact-approval" },
+        );
+        assert.equal(response.status, 200);
+      },
+    });
+    assert.equal(
+      generationSystems.length - generationCountBeforeSharedBatch,
+      1,
+      "Word and PDF with the same business content must share one Provider generation.",
+    );
+    assert.equal(workerInputs.length - workerCountBeforeSharedBatch, 2);
+    assert.equal(workerInputs.at(-2)?.outputName, "二十四节气和对应的时蔬使用建议.docx");
+    assert.equal(workerInputs.at(-1)?.outputName, "二十四节气和对应的时蔬使用建议.pdf");
+    assert.equal(workerInputs.at(-2)?.content, workerInputs.at(-1)?.content);
+    assert.equal(sharedDeltas.length, 2, "Each completed artifact must stream to Desktop immediately.");
+    assert.match(sharedDeltas[0], /\.docx/u);
+    assert.match(sharedDeltas[1], /\.pdf/u);
+    const sharedDetail = await getJson(`${server.baseUrl}/api/sessions/${sharedSessionId}`);
+    assert.equal(sharedDetail.body.session.status, "completed");
+    assert.deepEqual(sharedDetail.body.session.metadata.completed_artifact_names, [
+      "二十四节气和对应的时蔬使用建议.docx",
+      "二十四节气和对应的时蔬使用建议.pdf",
+    ]);
+  } finally {
+    await server.close();
+  }
+});
+
+test("a completeness follow-up resumes only the missing artifact and keeps the Task open until then", async () => {
+  resetTestRoot();
+  let spreadsheetGenerations = 0;
+  let workerAttempts = 0;
+  const providerFetch: typeof fetch = async (_url, init) => {
+    const body = JSON.parse(String(init?.body || "{}")) as Record<string, unknown>;
+    if (Number(body.max_tokens) === 1) {
+      return new Response(JSON.stringify({
+        model: "glm-5.2",
+        stop_reason: "end_turn",
+        content: [{ type: "text", text: "OK" }],
+        usage: { input_tokens: 1, output_tokens: 1 },
+      }), { status: 200, headers: { "content-type": "application/json" } });
+    }
+    const system = String(body.system || "");
+    const isFileGeneration = /Output file name:/u.test(system);
+    const isSpreadsheet = /Output file name: 二十四节气和对应要吃的时蔬\.xlsx/u.test(system);
+    if (isSpreadsheet) spreadsheetGenerations += 1;
+    const text = !isFileGeneration
+      ? "你好，缺失的文件仍需要继续生成。"
+      : isSpreadsheet
+      ? [
+          '<my-mate-file name="二十四节气和对应要吃的时蔬.xlsx">',
+          JSON.stringify({
+            sheet_name: "二十四节气",
+            columns: ["序号", "节气", "时蔬"],
+            rows: [[1, "立春", "春笋"]],
+          }),
+          "</my-mate-file>",
+        ].join("\n")
+      : [
+          '<my-mate-file name="二十四节气和对应要吃的时蔬.pdf">',
+          "# 二十四节气和对应要吃的时蔬",
+          "1. 立春 - 春笋",
+          "</my-mate-file>",
+        ].join("\n");
+    return new Response([
+      'event: message_start\ndata: {"type":"message_start","message":{"model":"glm-5.2","usage":{"input_tokens":20}}}\n\n',
+      `event: content_block_delta\ndata: ${JSON.stringify({ type: "content_block_delta", delta: { type: "text_delta", text } })}\n\n`,
+      'event: message_delta\ndata: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":80}}\n\n',
+    ].join(""), { status: 200, headers: { "content-type": "text/event-stream" } });
+  };
+  const pdf = Buffer.from("%PDF-1.4\n1 0 obj<</Type/Catalog>>endobj\n%%EOF\n", "ascii");
+  const server = await startTestServer({
+    desktopBridgeToken: "missing-artifact-approval",
+    doctor: { fetchImpl: providerFetch },
+    conversation: { fetchImpl: providerFetch },
+    artifactWorker: {
+      run: async (input) => {
+        workerAttempts += 1;
+        if (workerAttempts === 1) {
+          throw new ArtifactWorkerError("artifact_worker_docker_unavailable", "Docker Desktop is not running.");
+        }
+        return {
+          outputName: input.outputName,
+          mimeType: "application/pdf",
+          content: pdf,
+          extractedText: "二十四节气和对应要吃的时蔬\n1. 立春 - 春笋",
+          previewPdf: pdf,
+          sha256: "continued-pdf-digest",
+          workerVersion: "test-worker",
+          validation: { page_count: 1 },
+        };
+      },
+    },
+  });
+  try {
+    await postJson(`${server.baseUrl}/api/registry/provider-connections`, {
+      connection_id: "missing-artifact-glm",
+      name: "Missing Artifact GLM",
+      agent_runtime: "glm",
+      provider: "anthropic-compatible",
+      protocol: "anthropic-messages",
+      base_url: "https://provider.example",
+      models: ["glm-5.2"],
+      default_model: "glm-5.2",
+      credential_source: "managed",
+      credential_env: "GLM_API_KEY",
+      api_key: "missing-artifact-secret",
+      status: "active",
+      metadata: {},
+    });
+    await postJson(`${server.baseUrl}/api/registry/provider-connections/missing-artifact-glm/test`, {});
+    const created = await postJson(`${server.baseUrl}/api/sessions`, {
+      initial_message: "Create two seasonal-term files",
+      provider_connection_id: "missing-artifact-glm",
+      model: "glm-5.2",
+      defer_conversation_reply: true,
+    });
+    const sessionId = String(created.body.session.session_id);
+    const approve = async (request: { session_id: string; action_id: string; capability_id?: string }) => {
+      const response = await postJson(
+        `${server.baseUrl}/api/internal/desktop/sessions/${request.session_id}/conversation-actions/${request.action_id}/result`,
+        { status: "approved", capability_id: request.capability_id },
+        { authorization: "Bearer missing-artifact-approval" },
+      );
+      assert.equal(response.status, 200);
+    };
+
+    await server.app.locals.streamConversationTurn({
+      sessionId,
+      content: "帮我生成两个文档，一个是excel，一个是PDF，记录二十四节气和对应要吃的时蔬",
+      providerConnectionId: "missing-artifact-glm",
+      model: "glm-5.2",
+      onDelta: () => {},
+      onDesktopCapability: approve,
+    });
+    const incomplete = await getJson(`${server.baseUrl}/api/sessions/${sessionId}`);
+    assert.equal(incomplete.body.session.status, "waiting_human");
+    assert.deepEqual(incomplete.body.session.metadata.requested_artifact_names, [
+      "二十四节气和对应要吃的时蔬.xlsx",
+      "二十四节气和对应要吃的时蔬.pdf",
+    ]);
+    assert.deepEqual(incomplete.body.session.metadata.completed_artifact_names, ["二十四节气和对应要吃的时蔬.xlsx"]);
+    assert.deepEqual(incomplete.body.session.metadata.missing_artifact_names, ["二十四节气和对应要吃的时蔬.pdf"]);
+    assert.equal(incomplete.body.task_checkpoint.status, "waiting_human");
+
+    await server.app.locals.streamConversationTurn({
+      sessionId,
+      content: "hi",
+      providerConnectionId: "missing-artifact-glm",
+      model: "glm-5.2",
+      onDelta: () => {},
+      onDesktopCapability: approve,
+    });
+    const stillIncomplete = await getJson(`${server.baseUrl}/api/sessions/${sessionId}`);
+    assert.equal(stillIncomplete.body.session.status, "waiting_human");
+    assert.deepEqual(stillIncomplete.body.session.metadata.missing_artifact_names, ["二十四节气和对应要吃的时蔬.pdf"]);
+    assert.equal(stillIncomplete.body.task_checkpoint.status, "waiting_human");
+
+    await server.app.locals.streamConversationTurn({
+      sessionId,
+      content: "为什么不是生成一份xlsx，一份pdf?",
+      providerConnectionId: "missing-artifact-glm",
+      model: "glm-5.2",
+      onDelta: () => {},
+      onDesktopCapability: approve,
+    });
+    const completed = await getJson(`${server.baseUrl}/api/sessions/${sessionId}`);
+    assert.equal(completed.body.session.status, "completed");
+    assert.deepEqual(completed.body.session.metadata.missing_artifact_names, []);
+    assert.equal(completed.body.task_checkpoint.status, "completed");
+    assert.equal(spreadsheetGenerations, 1, "The completed XLSX must not be generated again.");
+    assert.equal(workerAttempts, 2);
+    const artifactNames = (completed.body.messages as Array<Record<string, any>>)
+      .filter((message) => message.kind === "artifact_card")
+      .map((message) => message.content?.name);
+    assert.deepEqual(artifactNames, [
+      "二十四节气和对应要吃的时蔬.xlsx",
+      "二十四节气和对应要吃的时蔬.pdf",
+    ]);
+    assert.equal(artifactNames.includes("为什么不是.pdf"), false);
   } finally {
     await server.close();
   }

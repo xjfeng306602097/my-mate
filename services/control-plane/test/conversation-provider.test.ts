@@ -186,7 +186,9 @@ test("new task conversation uses the verified Provider Connection without auto-c
     assert.equal(providerRequests.filter((request) => Number(request.max_tokens) === 24_000).length, 2);
     const conversationSystem = String(providerRequests.find((request) => Number(request.max_tokens) === 24_000)?.system || "");
     assert.match(conversationSystem, /Do not ask the user to create or select a workflow/);
-    assert.match(conversationSystem, /use dag_propose as the default atomic planning tool/);
+    assert.match(conversationSystem, /use one atomic dag_propose/);
+    assert.match(conversationSystem, /call workflow_recommend once/);
+    assert.match(conversationSystem, /creates a Task execution instance, not a new Workflow definition/);
     assert.match(conversationSystem, /Design every proposed DAG around one shared JSON state/);
     assert.match(conversationSystem, /Use join_policy=all/);
     assert.match(conversationSystem, /Use kind=human_gate only for a real user approval/);

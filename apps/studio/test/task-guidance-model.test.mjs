@@ -17,6 +17,8 @@ function detail(input = {}) {
     workspace_state: input.workspace_state || {},
     mission_snapshot: input.mission_snapshot || null,
     mission_spec: input.mission_spec || null,
+    runtime_graph: input.runtime_graph || null,
+    agent_delegations: input.agent_delegations || [],
   };
 }
 
@@ -53,6 +55,27 @@ test("task guidance treats a pending Conversation Change Set as a review decisio
   assert.equal(guidance.signals[2].value, "2");
 });
 
+test("task guidance keeps generated file review inside the Task", () => {
+  const guidance = deriveTaskGuidance(
+    detail({
+      session: { status: "waiting_human" },
+      workspace_change_set: {
+        change_set_id: "change-set-artifact",
+        origin: "artifact",
+        status: "pending",
+        changes: [
+          { relative_path: "outputs/report.docx", kind: "added" },
+          { relative_path: "outputs/report.pdf", kind: "added" },
+        ],
+      },
+    }),
+  );
+  assert.equal(guidance.phase, "decision");
+  assert.equal(guidance.primaryAction, "review-task-generated-files");
+  assert.equal(guidance.primaryLabel, "Review & save");
+  assert.equal(guidance.signals[2].value, "2");
+});
+
 test("task guidance presents active execution as supervised progress", () => {
   const guidance = deriveTaskGuidance(
     detail({
@@ -61,6 +84,7 @@ test("task guidance presents active execution as supervised progress", () => {
     }),
   );
   assert.equal(guidance.phase, "running");
+  assert.equal(guidance.stage.id, "run");
   assert.equal(guidance.primaryAction, "view-task-progress");
   assert.match(guidance.detail, /Two of four/);
 });
@@ -75,6 +99,26 @@ test("task guidance leads completed tasks with returned results", () => {
   assert.equal(guidance.phase, "result");
   assert.equal(guidance.primaryAction, "review-task-results");
   assert.match(guidance.title, /2 results/);
+});
+
+test("task guidance counts a published artifact file only once", () => {
+  const guidance = deriveTaskGuidance(
+    detail({
+      session: { status: "completed" },
+      latest_run: { status: "completed" },
+      artifacts: [{ artifact_id: "artifact-pdf", name: "solar-terms.pdf" }],
+      workspace_files: [{
+        relative_path: "outputs/solar-terms.pdf",
+        kind: "added",
+        status: "applied",
+        origin: "artifact",
+        change_set_id: "change-set-pdf",
+      }],
+    }),
+  );
+  assert.equal(guidance.title, "Review 1 result");
+  assert.equal(guidance.stage.id, "review");
+  assert.equal(guidance.signals[2].value, "1");
 });
 
 test("task guidance counts the same final Workspace files as Workboard", () => {
@@ -102,7 +146,7 @@ test("task guidance counts the same final Workspace files as Workboard", () => {
       ],
     }),
   );
-  assert.equal(guidance.title, "3 results are ready");
+  assert.equal(guidance.title, "Review 3 results");
   assert.equal(guidance.signals[2].value, "3");
 });
 
@@ -162,6 +206,62 @@ test("unchecked completed results recommend one quality action", () => {
   );
   assert.equal(guidance.primaryAction, "check-task-quality");
   assert.equal(guidance.primaryLabel, "Check quality");
+  assert.equal(guidance.statusLabel, "Review required");
+  assert.equal(guidance.stage.id, "review");
+});
+
+test("only trusted completed results reach Done", () => {
+  const guidance = deriveTaskGuidance(
+    detail({ latest_run: { status: "completed" }, artifacts: [{ artifact_id: "artifact-1" }] }),
+    { quality: { state: "trusted" } },
+  );
+  assert.equal(guidance.statusLabel, "Done");
+  assert.equal(guidance.stage.id, "done");
+  assert.match(guidance.title, /trusted result/);
+});
+
+test("lifecycle progress reports completed DAG steps and active work", () => {
+  const guidance = deriveTaskGuidance(detail({
+    latest_run: { status: "running" },
+    runtime_graph: {
+      nodes: [
+        { node_id: "plan", status: "completed" },
+        { node_id: "frontend", title: "Build frontend", status: "running" },
+      ],
+    },
+  }));
+  assert.equal(guidance.progressLabel, "1/2 steps");
+  assert.equal(guidance.activeWorkLabel, "Build frontend");
+});
+
+test("completed Agent delegations override an idle top-level run", () => {
+  const guidance = deriveTaskGuidance(detail({
+    latest_run: { status: "idle" },
+    workspace_files: [{ relative_path: "web/index.html", kind: "added", status: "applied" }],
+    agent_delegations: [
+      { node_id: "product", status: "completed" },
+      { node_id: "frontend", status: "completed" },
+      { node_id: "review", status: "completed" },
+    ],
+  }));
+  assert.equal(guidance.phase, "result");
+  assert.equal(guidance.stage.id, "review");
+  assert.equal(guidance.statusLabel, "Review required");
+  assert.equal(guidance.progressLabel, "3/3 steps");
+});
+
+test("active Agent delegation overrides an idle top-level run", () => {
+  const guidance = deriveTaskGuidance(detail({
+    latest_run: { status: "idle" },
+    agent_delegations: [
+      { node_id: "product", status: "completed" },
+      { node_id: "frontend", title: "Build frontend", status: "running" },
+    ],
+  }));
+  assert.equal(guidance.phase, "running");
+  assert.equal(guidance.stage.id, "run");
+  assert.equal(guidance.progressLabel, "1/2 steps");
+  assert.equal(guidance.activeWorkLabel, "Build frontend");
 });
 
 test("repair guidance overrides a routine ready action", () => {

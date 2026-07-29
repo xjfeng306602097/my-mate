@@ -1,10 +1,8 @@
-import { createRequire } from "node:module";
 import { mkdir, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { CdpWebSocket as WebSocket } from "./cdp-websocket.mjs";
 
-const require = createRequire(new URL("../../mobile/package.json", import.meta.url));
-const WebSocket = require("ws");
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..", "..");
 
 function parseArgs(argv) {
@@ -57,9 +55,12 @@ async function fetchJson(url, options) {
 
 async function openChromeTab(url) {
   try {
-    return await fetchJson(`${cdpBaseUrl}/json/new?${encodeURIComponent(url)}`, { method: "PUT" });
+    return { ...(await fetchJson(`${cdpBaseUrl}/json/new?${encodeURIComponent(url)}`, { method: "PUT" })), reused: false };
   } catch {
-    return await fetchJson(`${cdpBaseUrl}/json/new?${encodeURIComponent(url)}`);
+    const targets = await fetchJson(`${cdpBaseUrl}/json/list`);
+    const page = targets.find((target) => target.type === "page" && target.webSocketDebuggerUrl);
+    if (!page) throw new Error("No reusable CDP Page target is available.");
+    return { ...page, reused: true };
   }
 }
 
@@ -143,6 +144,7 @@ async function main() {
       deviceScaleFactor: 1,
       mobile: false,
     });
+    await client.send("Page.navigate", { url: orchestratorUrl() });
 
     await waitForExpression(
       client,
@@ -160,27 +162,30 @@ async function main() {
       client,
       `(() => {
         const task = document.querySelector('[aria-label="Task description"]');
-        const model = document.querySelector('[aria-label="Conversation model"]');
-        return !!task && !!model && !!model.value && !!model.options[model.selectedIndex]?.value;
+        const button = document.querySelector('[data-action="orchestrator-send-message"]');
+        const readiness = document.querySelector('.task-readiness-strip');
+        return !!task && !!button && readiness?.textContent?.includes('Model verified');
       })()`,
     );
 
     const prepared = await client.send("Runtime.evaluate", {
       expression: `(() => {
         const textarea = document.querySelector('[aria-label="Task description"]');
-        const model = document.querySelector('[aria-label="Conversation model"]');
+        const readiness = document.querySelector('.task-readiness-strip');
         textarea.value = ${JSON.stringify(prompt)};
         textarea.dispatchEvent(new Event('input', { bubbles: true }));
         textarea.dispatchEvent(new Event('change', { bubbles: true }));
         return {
-          model: model.options[model.selectedIndex]?.textContent?.trim() || '',
-          modelValue: model.value,
+          model: readiness?.querySelector('small')?.textContent?.trim() || '',
+          verified: readiness?.textContent?.includes('Model verified') || false,
         };
       })()`,
       returnByValue: true,
     });
     const selectedModel = prepared.result?.value || {};
-    if (!selectedModel.modelValue) throw new Error("No verified conversation model is selected in New task.");
+    if (!selectedModel.verified || !selectedModel.model) {
+      throw new Error("No verified conversation model is available in New task.");
+    }
 
     await waitForExpression(
       client,
@@ -198,10 +203,11 @@ async function main() {
       client,
       `(() => {
         const articles = [...document.querySelectorAll('.orchestrator-message')];
-        const reply = [...articles].reverse().find((item) => item.querySelector('.conversation-source'));
+        const reply = [...articles].reverse().find((item) => item.querySelector('.conversation-source.provider'));
         const error = document.querySelector('.alert.danger')?.textContent?.trim() || '';
-        if (!reply && !error) return null;
         const source = reply?.querySelector('.conversation-source');
+        const replyText = reply?.querySelector('p')?.textContent?.trim() || '';
+        if ((!reply || !source?.textContent?.trim() || !source?.getAttribute('title') || !replyText) && !error) return null;
         const grid = document.querySelector('.task-workspace-grid');
         const center = grid?.querySelector(':scope > .desktop-center');
         const rail = grid?.querySelector(':scope > .task-conversation-rail-container');
@@ -211,7 +217,7 @@ async function main() {
         return {
           url: location.href,
           sessionId: new URL(location.href).searchParams.get('session') || '',
-          replyText: reply?.querySelector('p')?.textContent?.trim() || '',
+          replyText,
           sourceText: source?.textContent?.trim() || '',
           sourceTitle: source?.getAttribute('title') || '',
           sourceIsProvider: source?.classList.contains('provider') || false,
@@ -268,6 +274,9 @@ async function main() {
       throw new Error("The assistant reply is missing visible Provider/model evidence.");
     }
     if (!result.replyText) throw new Error("The Provider reply is empty.");
+    if (/Model connection failed|Conversation Provider returned HTTP/i.test(result.replyText)) {
+      throw new Error(`The Provider returned an error reply: ${result.replyText}`);
+    }
     if (!result.layout?.hasGrid || !result.layout?.hasWorkboard) {
       throw new Error(`The task Workboard layout is missing: ${JSON.stringify(result.layout)}`);
     }
@@ -331,10 +340,12 @@ async function main() {
     await writeFile(summaryPath, `${JSON.stringify(summary, null, 2)}\n`);
     console.log(JSON.stringify({ ...summary, summary_path: summaryPath }, null, 2));
   } finally {
-    try {
-      await client.send("Page.close");
-    } catch {
-      // Chrome may close the socket before acknowledging Page.close.
+    if (!chromeTab.reused) {
+      try {
+        await client.send("Page.close");
+      } catch {
+        // Chrome may close the socket before acknowledging Page.close.
+      }
     }
     client.close();
   }

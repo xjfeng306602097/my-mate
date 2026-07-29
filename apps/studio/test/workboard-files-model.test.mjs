@@ -3,6 +3,7 @@ import test from "node:test";
 import {
   buildWorkboardPage,
   filterWorkboardFileDeliverables,
+  mergeArtifactWorkspaceItems,
   mergeWorkspaceChangeSetHistory,
 } from "../src/workboard-files-model.js";
 
@@ -83,4 +84,42 @@ test("Workboard accepts the server-side final Workspace file projection", () => 
   ]);
   assert.deepEqual(merged.map((entry) => entry.change.relative_path), ["index.html", "src/app.js"]);
   assert.equal(merged[1].changeSet.status, "pending");
+});
+
+test("Workboard merges a generated artifact with its Workspace publication state", () => {
+  const artifacts = [{
+    kind: "artifact",
+    title: "solar-terms.pdf",
+    artifactId: "artifact-pdf",
+    uri: "/api/artifacts/artifact-pdf/download",
+    mimeType: "application/pdf",
+  }];
+  const workspace = [{
+    kind: "workspace-change",
+    title: "outputs/solar-terms.pdf",
+    relativePath: "outputs/solar-terms.pdf",
+    origin: "artifact",
+    changeSetId: "change-set-pdf",
+    changeSetStatus: "applied",
+  }];
+  const merged = mergeArtifactWorkspaceItems(artifacts, workspace);
+  assert.equal(merged.length, 1);
+  assert.equal(merged[0].kind, "artifact-workspace");
+  assert.equal(merged[0].artifactId, "artifact-pdf");
+  assert.equal(merged[0].changeSetId, "change-set-pdf");
+});
+
+test("Workboard counts DOCX and PDF once while retaining source-code changes", () => {
+  const artifacts = [
+    { title: "solar-terms.docx", artifactId: "artifact-docx" },
+    { title: "solar-terms.pdf", artifactId: "artifact-pdf" },
+  ];
+  const workspace = [
+    { title: "outputs/solar-terms.docx", relativePath: "outputs/solar-terms.docx", origin: "artifact" },
+    { title: "outputs/solar-terms.pdf", relativePath: "outputs/solar-terms.pdf", origin: "artifact" },
+    { title: "src/app.ts", relativePath: "src/app.ts", origin: "conversation" },
+  ];
+  const merged = mergeArtifactWorkspaceItems(artifacts, workspace);
+  assert.equal(merged.length, 3);
+  assert.deepEqual(merged.map((item) => item.title), ["solar-terms.docx", "solar-terms.pdf", "src/app.ts"]);
 });

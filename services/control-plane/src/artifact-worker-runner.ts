@@ -90,11 +90,20 @@ function validateMagic(content: Buffer, extension: string): void {
 }
 
 function readBoundedFile(filePath: string, maxBytes: number, code: string): Buffer {
-  const stats = fs.statSync(filePath);
+  let stats: fs.Stats;
+  try {
+    stats = fs.statSync(filePath);
+  } catch {
+    throw new ArtifactWorkerError(code, "Artifact Worker output is missing or cannot be read.");
+  }
   if (!stats.isFile() || stats.size <= 0 || stats.size > maxBytes) {
     throw new ArtifactWorkerError(code, "Artifact Worker output is missing or exceeds the configured size limit.");
   }
-  return fs.readFileSync(filePath);
+  try {
+    return fs.readFileSync(filePath);
+  } catch {
+    throw new ArtifactWorkerError(code, "Artifact Worker output is missing or cannot be read.");
+  }
 }
 
 function resolveOutputFile(root: string, value: unknown, expectedName?: string): string {
@@ -134,10 +143,31 @@ function dockerFailure(error: unknown): ArtifactWorkerError {
   const diagnostic = [value.stderr, value.stdout, value.message]
     .map((part) => String(part || ""))
     .join("\n");
+  for (const line of String(value.stdout || "").split(/\r?\n/gu).reverse()) {
+    try {
+      const parsed = JSON.parse(line) as unknown;
+      if (
+        parsed && typeof parsed === "object" && !Array.isArray(parsed) &&
+        (parsed as Record<string, unknown>).ok === false &&
+        typeof (parsed as Record<string, unknown>).code === "string" &&
+        /^artifact_[a-z0-9_]+$/u.test(String((parsed as Record<string, unknown>).code))
+      ) {
+        const workerCode = String((parsed as Record<string, unknown>).code);
+        const workerMessage = typeof (parsed as Record<string, unknown>).message === "string"
+          ? String((parsed as Record<string, unknown>).message).slice(0, 1_000)
+          : "Artifact Worker reported a structured execution failure.";
+        return new ArtifactWorkerError(workerCode, workerMessage);
+      }
+    } catch {
+      // Docker may mix progress output with the Worker's final JSON error.
+    }
+  }
   if (code === "ENOENT") {
     return new ArtifactWorkerError("artifact_worker_docker_unavailable", "Docker is unavailable, so the Artifact Worker could not start.");
   }
-  if (/cannot connect|daemon is not running|docker engine/iu.test(diagnostic)) {
+  if (
+    /cannot connect|failed to connect to the docker api|daemon is not running|docker engine|dockerdesktoplinuxengine|docker_engine|(?:named\s+)?pipe[\s\S]{0,160}(?:cannot find|not found|does not exist)/iu.test(diagnostic)
+  ) {
     return new ArtifactWorkerError("artifact_worker_docker_unavailable", "Docker Desktop is not running, so the Artifact Worker could not start.");
   }
   if (/no such image|pull access denied|unable to find image .* locally/iu.test(diagnostic)) {
@@ -234,7 +264,12 @@ export async function runArtifactWorker(
       throw new ArtifactWorkerError("artifact_digest_mismatch", "Artifact Worker output did not match its signed manifest metadata.");
     }
     const extractedPath = resolveOutputFile(outputRoot, manifest.extracted_text_file);
-    const extractedText = fs.readFileSync(extractedPath, "utf8").slice(0, 2_000_000);
+    let extractedText: string;
+    try {
+      extractedText = fs.readFileSync(extractedPath, "utf8").slice(0, 2_000_000);
+    } catch {
+      throw new ArtifactWorkerError("artifact_output_invalid", "Artifact Worker extracted text is missing or cannot be read.");
+    }
     let previewPdf: Buffer | null = null;
     if (typeof manifest.preview_file === "string" && manifest.preview_file) {
       const previewPath = resolveOutputFile(outputRoot, manifest.preview_file);

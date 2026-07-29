@@ -7,6 +7,7 @@ import { ensureDir, writeJsonAtomic } from "./utils.js";
 import { validateRunPlan } from "./validators.js";
 import { normalizeCompiledWorkPackage } from "./work-package.js";
 import { normalizeAgentBindingSnapshot } from "./agent-runtime-store.js";
+import { recordLegacyCompatibilityReads, type LegacyCompatibilityReadInput } from "./legacy-compatibility-telemetry.js";
 import {
   NODE_LIFECYCLE,
   RUN_LIFECYCLE,
@@ -71,32 +72,51 @@ function normalizeRegistryProvenance(node: CompiledNodeRecord): RegistryProvenan
 }
 
 function normalizeRunPlanRecord(plan: RunPlanRecord): RunPlanRecord {
+  const compatibilityReads: LegacyCompatibilityReadInput[] = [];
+  const compiledNodes = plan.compiled_nodes.map((node, index) => {
+    if (node.agent_profile?.trim()) {
+      compatibilityReads.push({
+        workspaceId: plan.workspace_id,
+        kind: "run_plan_agent_profile",
+        resourceId: plan.run_id,
+        field: "compiled_nodes.agent_profile",
+      });
+    }
+    if (node.openclaw_agent_id) {
+      compatibilityReads.push({
+        workspaceId: plan.workspace_id,
+        kind: "run_plan_openclaw_agent_id",
+        resourceId: plan.run_id,
+        field: "compiled_nodes.openclaw_agent_id",
+      });
+    }
+    const runtimeAgentRef = node.runtime_agent_ref ?? node.openclaw_agent_id ?? null;
+    const { agent_profile: _legacyProfile, openclaw_agent_id: _legacyOpenClawId, ...canonicalNode } = node;
+    const normalizedNode: CompiledNodeRecord = {
+      ...canonicalNode,
+      status: parseLifecycleStatus(NODE_LIFECYCLE, node.status),
+      agent_id: node.agent_id ?? node.agent_binding_snapshot?.agent_id ?? node.agent_profile?.trim() ?? null,
+      agent_version: node.agent_version ?? node.agent_binding_snapshot?.agent_version ?? null,
+      agent_binding_snapshot: node.agent_binding_snapshot ? normalizeAgentBindingSnapshot(node.agent_binding_snapshot) : null,
+      runtime_agent_ref: runtimeAgentRef,
+      agent_runtime: node.agent_runtime ?? null,
+      harness_profile: node.harness_profile ?? null,
+      allowed_skills: node.allowed_skills || [],
+      allowed_tools: node.allowed_tools || [],
+      approval_kind: node.approval_kind ?? null,
+      human_input_schema: node.human_input_schema ?? null,
+      execution_ref: normalizeExecutionRef(node.execution_ref),
+      work_package: normalizeCompiledWorkPackage(node, index),
+      registry_provenance: node.registry_provenance,
+    };
+    normalizedNode.registry_provenance = normalizeRegistryProvenance(normalizedNode);
+    return normalizedNode;
+  });
+  recordLegacyCompatibilityReads(compatibilityReads);
   return {
     ...plan,
     status: parseLifecycleStatus(RUN_LIFECYCLE, plan.status),
-    compiled_nodes: plan.compiled_nodes.map((node, index) => {
-      const runtimeAgentRef = node.runtime_agent_ref ?? node.openclaw_agent_id ?? null;
-      const { agent_profile: _legacyProfile, openclaw_agent_id: _legacyOpenClawId, ...canonicalNode } = node;
-      const normalizedNode: CompiledNodeRecord = {
-        ...canonicalNode,
-        status: parseLifecycleStatus(NODE_LIFECYCLE, node.status),
-        agent_id: node.agent_id ?? node.agent_binding_snapshot?.agent_id ?? node.agent_profile?.trim() ?? null,
-        agent_version: node.agent_version ?? node.agent_binding_snapshot?.agent_version ?? null,
-        agent_binding_snapshot: node.agent_binding_snapshot ? normalizeAgentBindingSnapshot(node.agent_binding_snapshot) : null,
-        runtime_agent_ref: runtimeAgentRef,
-        agent_runtime: node.agent_runtime ?? null,
-        harness_profile: node.harness_profile ?? null,
-        allowed_skills: node.allowed_skills || [],
-        allowed_tools: node.allowed_tools || [],
-        approval_kind: node.approval_kind ?? null,
-        human_input_schema: node.human_input_schema ?? null,
-        execution_ref: normalizeExecutionRef(node.execution_ref),
-        work_package: normalizeCompiledWorkPackage(node, index),
-        registry_provenance: node.registry_provenance,
-      };
-      normalizedNode.registry_provenance = normalizeRegistryProvenance(normalizedNode);
-      return normalizedNode;
-    }),
+    compiled_nodes: compiledNodes,
   };
 }
 

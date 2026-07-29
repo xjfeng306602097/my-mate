@@ -119,6 +119,7 @@ export function appendAgentRunEvent(input: {
   taskId: string;
   agentRunId: string;
   childSessionId?: string | null;
+  orchestrationEventId?: string | null;
   type: AgentRunEventType;
   status: AgentRunEventStatus;
   summary: string;
@@ -154,6 +155,7 @@ export function appendAgentRunEvent(input: {
     task_id: input.taskId,
     agent_run_id: input.agentRunId,
     child_session_id: input.childSessionId || null,
+    orchestration_event_id: input.orchestrationEventId || null,
     sequence,
     type: input.type,
     status: input.status,

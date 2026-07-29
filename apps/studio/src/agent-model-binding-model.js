@@ -13,8 +13,14 @@ export function isUsableAgentConnection(connection) {
 
 export function agentConnectionOptions(connections, currentConnectionId = "") {
   return (connections || []).filter((connection) =>
-    isUsableAgentConnection(connection) || connection.connection_id === currentConnectionId
+    connection?.status === "active" || connection.connection_id === currentConnectionId
   );
+}
+
+export function agentRoutingMode(draft = {}) {
+  if (["inherit", "preferred", "pinned"].includes(draft.routingMode)) return draft.routingMode;
+  if (!draft.connectionId && !draft.model) return "inherit";
+  return draft.allowRuntimeOverride === false ? "pinned" : "preferred";
 }
 
 export function preferredAgentBinding(connections, currentConnectionId = "", currentModel = "") {
@@ -37,7 +43,8 @@ export function modelOptionsForConnection(connections, connectionId, currentMode
 }
 
 export function validateAgentModelBinding(draft, connections) {
-  if (!draft.connectionId && !draft.model) return [];
+  const routingMode = agentRoutingMode(draft);
+  if (routingMode === "inherit") return [];
   if (!draft.connectionId) return ["Select a verified Provider Connection for the selected model."];
   const connection = (connections || []).find((item) => item.connection_id === draft.connectionId) || null;
   if (!connection) return ["The selected Provider Connection no longer exists."];

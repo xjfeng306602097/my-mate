@@ -1,9 +1,7 @@
-import { createRequire } from "node:module";
 import { mkdir, writeFile } from "node:fs/promises";
 import path from "node:path";
+import { CdpWebSocket as WebSocket } from "./cdp-websocket.mjs";
 
-const require = createRequire(new URL("../../mobile/package.json", import.meta.url));
-const WebSocket = require("ws");
 
 const studioUrl = process.env.STUDIO_VISUAL_URL || "http://127.0.0.1:5174";
 const cdpPort = Number(process.env.CHROME_CDP_PORT || 9223);
@@ -22,11 +20,14 @@ async function fetchJson(url, options) {
 
 async function openChromeTab(url) {
   try {
-    return await fetchJson(`${cdpBaseUrl}/json/new?${encodeURIComponent(url)}`, {
+    return { ...(await fetchJson(`${cdpBaseUrl}/json/new?${encodeURIComponent(url)}`, {
       method: "PUT",
-    });
+    })), reused: false };
   } catch {
-    return await fetchJson(`${cdpBaseUrl}/json/new?${encodeURIComponent(url)}`);
+    const targets = await fetchJson(`${cdpBaseUrl}/json/list`);
+    const page = targets.find((target) => target.type === "page" && target.webSocketDebuggerUrl);
+    if (!page) throw new Error("No reusable CDP Page target is available.");
+    return { ...page, reused: true };
   }
 }
 
@@ -103,30 +104,30 @@ async function waitForExpression(client, expression, timeoutMs = 15000) {
   throw new Error(`Timed out waiting for expression: ${expression}`);
 }
 
-async function ensureMissionWorkspaceReady(client, timeoutMs = 45000) {
+async function ensureTaskWorkspaceReady(client, timeoutMs = 45000) {
   const startedAt = Date.now();
   while (Date.now() - startedAt < timeoutMs) {
     const stateResult = await client.send("Runtime.evaluate", {
       expression: `(() => {
-        const surfaceCount = document.querySelectorAll('.mission-main-surface-card').length;
-        const firstMission = document.querySelector('[data-action="select-session"]');
+        const grid = document.querySelector('.task-workspace-grid');
+        const firstTask = document.querySelector('[data-action="select-session"]');
         return {
-          surfaceCount,
-          hasMissionList: !!firstMission,
+          ready: !!grid && !!grid.querySelector(':scope > .desktop-center'),
+          hasTaskList: !!firstTask,
         };
       })()`,
       returnByValue: true,
     });
     const snapshot = stateResult.result?.value || {};
-    if (snapshot.surfaceCount === 5) {
+    if (snapshot.ready) {
       return snapshot;
     }
-    if (snapshot.hasMissionList) {
+    if (snapshot.hasTaskList) {
       await client.send("Runtime.evaluate", {
         expression: `(() => {
-          const firstMission = document.querySelector('[data-action="select-session"]');
-          if (!firstMission) return false;
-          firstMission.click();
+          const firstTask = document.querySelector('[data-action="select-session"]');
+          if (!firstTask) return false;
+          firstTask.click();
           return true;
         })()`,
         returnByValue: true,
@@ -134,7 +135,7 @@ async function ensureMissionWorkspaceReady(client, timeoutMs = 45000) {
     }
     await new Promise((resolve) => setTimeout(resolve, 1000));
   }
-  throw new Error("Timed out waiting for mission workspace surfaces to render.");
+  throw new Error("Timed out waiting for the Task workspace to render.");
 }
 
 async function main() {
@@ -172,29 +173,38 @@ async function main() {
   await waitForExpression(client, "!!document.querySelector('.desktop-grid')");
   await waitForExpression(
     client,
-    "document.querySelectorAll('.mission-main-surface-card').length === 5 || !!document.querySelector('[data-action=\"select-session\"]')",
+    "!!document.querySelector('.task-workspace-grid') || !!document.querySelector('[data-action=\"select-session\"]')",
   );
-  await ensureMissionWorkspaceReady(client);
+  await ensureTaskWorkspaceReady(client);
 
   const domResult = await client.send("Runtime.evaluate", {
     expression: `(() => {
-      const surfaces = [...document.querySelectorAll('.mission-main-surface-card')];
-      const supportPanels = [...document.querySelectorAll('.mission-support-panel')];
-      const operationalPanels = [...document.querySelectorAll('.operational-context-panel')];
-      const railPanels = [...document.querySelectorAll('.desktop-rail > .rail-panel')];
-      const feedFilters = [...document.querySelectorAll('[data-action="set-workspace-feed-filter"]')];
-      const surfaceGrid = document.querySelector('.mission-main-surface-grid');
-      const contextStrip = document.querySelector('.mission-context-strip');
+      const grid = document.querySelector('.task-workspace-grid');
+      const center = grid?.querySelector(':scope > .desktop-center');
+      const rail = grid?.querySelector(':scope > .task-conversation-rail-container');
+      const workboard = center?.querySelector('.task-workboard-panel');
+      const activity = center?.querySelector('.task-activity-panel');
+      const conversation = rail?.querySelector('.task-conversation-rail');
+      const activityTabs = [...(activity?.querySelectorAll('[role="tab"]') || [])];
+      const selectedActivityTabs = activityTabs.filter((tab) => tab.getAttribute('aria-selected') === 'true');
+      const centerRect = center?.getBoundingClientRect();
+      const railRect = rail?.getBoundingClientRect();
+      const root = document.documentElement;
       return {
         title: document.title,
-        surfaceCount: surfaces.length,
-        supportPanelCount: supportPanels.length,
-        operationalPanelCount: operationalPanels.length,
-        railPanelCount: railPanels.length,
-        feedFilterCount: feedFilters.length,
-        hasMissionInspector: !!document.querySelector('.mission-inspector-panel'),
-        surfacesBeforeContext: !!surfaceGrid && !!contextStrip &&
-          surfaceGrid.getBoundingClientRect().top < contextStrip.getBoundingClientRect().top,
+        hasTaskGrid: !!grid,
+        hasWorkboard: !!workboard,
+        hasActivity: !!activity,
+        hasConversation: !!conversation,
+        activityTabCount: activityTabs.length,
+        selectedActivityTabCount: selectedActivityTabs.length,
+        splitColumns: !!centerRect && !!railRect && centerRect.right <= railRect.left,
+        centerOverflowY: center ? getComputedStyle(center).overflowY : '',
+        conversationOverflowY: conversation?.querySelector('.task-conversation-scroll')
+          ? getComputedStyle(conversation.querySelector('.task-conversation-scroll')).overflowY
+          : '',
+        horizontalOverflow: Math.max(0, root.scrollWidth - root.clientWidth),
+        documentOverflow: Math.max(0, root.scrollHeight - root.clientHeight),
         bodyTextLength: document.body.innerText.trim().length,
       };
     })()`,
@@ -216,17 +226,20 @@ async function main() {
   if (dom.bodyTextLength < 200) {
     throw new Error("Studio page appears blank or under-rendered.");
   }
-  if (dom.surfaceCount !== 5) {
-    throw new Error(`Expected 5 mission surface cards, found ${dom.surfaceCount}.`);
+  if (!dom.hasTaskGrid || !dom.hasWorkboard || !dom.hasActivity || !dom.hasConversation) {
+    throw new Error(`Task workspace is missing a primary surface: ${JSON.stringify(dom)}`);
   }
-  if (!dom.surfacesBeforeContext) {
-    throw new Error("Mission surfaces do not render before the context strip.");
+  if (!dom.splitColumns) {
+    throw new Error(`Task workboard and Conversation are not split into desktop columns: ${JSON.stringify(dom)}`);
   }
-  if (!dom.hasMissionInspector) {
-    throw new Error("Mission inspector rail panel is missing.");
+  if (dom.activityTabCount !== 6 || dom.selectedActivityTabCount !== 1) {
+    throw new Error(`Unified Task activity filters are incomplete: ${JSON.stringify(dom)}`);
   }
-  if (dom.feedFilterCount !== 5) {
-    throw new Error(`Expected 5 workspace feed filters, found ${dom.feedFilterCount}.`);
+  if (!["auto", "scroll"].includes(dom.centerOverflowY) || !["auto", "scroll"].includes(dom.conversationOverflowY)) {
+    throw new Error(`Task surfaces do not scroll independently: ${JSON.stringify(dom)}`);
+  }
+  if (dom.horizontalOverflow > 2 || dom.documentOverflow > 2) {
+    throw new Error(`Desktop Task workspace exceeds the viewport: ${JSON.stringify(dom)}`);
   }
 
   console.log(

@@ -52,6 +52,7 @@ const PROXY_RULES: RouteRule[] = [
   { method: "GET", pattern: /^\/api\/skill-host\/packages$/ },
   { method: "GET", pattern: /^\/api\/skill-host\/packages\/[^/]+$/ },
   { method: "POST", pattern: /^\/api\/skill-host\/(?:reload|install)$/ },
+  { method: "POST", pattern: /^\/api\/skill-host\/procedures$/ },
   { method: "POST", pattern: /^\/api\/skill-host\/packages\/[^/]+\/(?:enable|disable)$/ },
   { method: "GET", pattern: /^\/api\/skill-host\/invocations$/ },
   { method: "GET", pattern: /^\/api\/skill-host\/(?:profile|lockfile|sources|evaluations|observability)$/ },
@@ -70,6 +71,9 @@ const PROXY_RULES: RouteRule[] = [
   { method: "POST", pattern: /^\/api\/missions\/[^/]+\/materializer\/(?:rebuild|verify)$/ },
   { method: "GET", pattern: /^\/api\/runtime\/summary$/ },
   { method: "GET", pattern: /^\/api\/dashboard\/summary$/ },
+  // The Studio uses this lightweight catalog while rendering Agent selection
+  // so it does not trigger compatibility reads from the legacy /api/agents API.
+  { method: "GET", pattern: /^\/api\/agent-catalog$/ },
   { method: "GET", pattern: /^\/api\/agents$/ },
   { method: "GET", pattern: /^\/api\/agents\/[^/]+$/ },
   { method: "POST", pattern: /^\/api\/agents$/ },
@@ -83,6 +87,7 @@ const PROXY_RULES: RouteRule[] = [
   { method: "GET", pattern: /^\/api\/agent-dags$/ },
   { method: "POST", pattern: /^\/api\/agent-dags$/ },
   { method: "GET", pattern: /^\/api\/agent-dags\/[^/]+$/ },
+  { method: "GET", pattern: /^\/api\/agent-dags\/[^/]+\/grid$/ },
   { method: "POST", pattern: /^\/api\/agent-dags\/[^/]+\/tasks$/ },
   { method: "POST", pattern: /^\/api\/agent-dags\/[^/]+\/(?:run|cancel|retry|aggregate)$/ },
   { method: "GET", pattern: /^\/api\/agent-dags\/[^/]+\/gates$/ },
@@ -97,7 +102,9 @@ const PROXY_RULES: RouteRule[] = [
   { method: "GET", pattern: /^\/api\/notifications$/ },
   { method: "POST", pattern: /^\/api\/notifications\/[^/]+\/(?:read|dismiss)$/ },
   { method: "POST", pattern: /^\/api\/sessions$/ },
+  { method: "POST", pattern: /^\/api\/sessions\/bulk-archive$/ },
   { method: "GET", pattern: /^\/api\/sessions\/[^/]+$/ },
+  { method: "PUT", pattern: /^\/api\/sessions\/[^/]+\/execution-route$/ },
   { method: "GET", pattern: /^\/api\/sessions\/[^/]+\/autopilot$/ },
   { method: "GET", pattern: /^\/api\/sessions\/[^/]+\/workspace-binding$/ },
   { method: "GET", pattern: /^\/api\/sessions\/[^/]+\/task-workspace$/ },
@@ -283,7 +290,8 @@ function copyHeaders(
     idempotencyKey &&
     (
       /^\/api\/runs\/[^/]+\/reruns$/.test(getOriginalPath(req)) ||
-      /^\/api\/runs\/[^/]+\/nodes\/[^/]+\/recovery-replays$/.test(getOriginalPath(req))
+      /^\/api\/runs\/[^/]+\/nodes\/[^/]+\/recovery-replays$/.test(getOriginalPath(req)) ||
+      /^\/api\/sessions\/bulk-archive$/.test(getOriginalPath(req))
     )
   ) {
     headers.set("idempotency-key", idempotencyKey);

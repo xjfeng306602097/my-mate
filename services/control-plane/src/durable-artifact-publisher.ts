@@ -7,6 +7,7 @@ import { getTaskWorkspace } from "./task-workspace-store.js";
 import type { ArtifactRecord, SessionAttachmentRecord } from "./types.js";
 import { runWorkspaceHostPath } from "./runtime/run-workspace.js";
 import { listWorkerLeaseRecords } from "./runtime/worker-lease-store.js";
+import { stageWorkspaceArtifactChange } from "./runtime/workspace-change-set.js";
 
 function isInside(root: string, target: string): boolean {
   const relative = path.relative(root, target);
@@ -38,6 +39,27 @@ function ensureSafeOutputRoot(projectRoot: string, outputRoot: string): string {
   return realOutput;
 }
 
+function resolveSafeOutputRoot(projectRoot: string, outputRoot: string): string {
+  const relative = path.relative(projectRoot, outputRoot);
+  if (relative.startsWith("..") || path.isAbsolute(relative)) throw new Error("ARTIFACT_OUTPUT_ESCAPES_PROJECT");
+  let cursor = projectRoot;
+  for (const segment of relative.split(path.sep).filter(Boolean)) {
+    cursor = path.join(cursor, segment);
+    if (fs.existsSync(cursor) && fs.lstatSync(cursor).isSymbolicLink()) {
+      throw new Error("ARTIFACT_OUTPUT_SYMLINK_BLOCKED");
+    }
+  }
+  const realProject = fs.realpathSync(projectRoot);
+  if (fs.existsSync(outputRoot)) {
+    const realOutput = fs.realpathSync(outputRoot);
+    if (!isInside(realProject, realOutput)) throw new Error("ARTIFACT_OUTPUT_ESCAPES_PROJECT");
+    return realOutput;
+  }
+  const resolvedOutput = path.resolve(outputRoot);
+  if (!isInside(realProject, resolvedOutput)) throw new Error("ARTIFACT_OUTPUT_ESCAPES_PROJECT");
+  return resolvedOutput;
+}
+
 export function versionedArtifactFileName(fileName: string, existingFileNames: Iterable<string>): string {
   const leaf = safeFileName(fileName);
   const existing = new Set([...existingFileNames].map((item) => safeFileName(item).toLocaleLowerCase()));
@@ -62,9 +84,46 @@ function targetForFile(
 ): string {
   const leaf = safeFileName(fileName);
   if (overwrite) return path.join(outputRoot, leaf);
-  const existing = fs.readdirSync(outputRoot, { withFileTypes: true })
-    .map((entry) => entry.name);
+  const existing = fs.existsSync(outputRoot)
+    ? fs.readdirSync(outputRoot, { withFileTypes: true }).map((entry) => entry.name)
+    : [];
   return path.join(outputRoot, versionedArtifactFileName(leaf, [...existing, ...reservedFileNames]));
+}
+
+function taskArtifactDestination(input: {
+  sessionId: string;
+  fileName: string;
+  overwrite?: boolean;
+  reservedFileNames?: Iterable<string>;
+  createOutputRoot: boolean;
+}): {
+  projectRoot: string;
+  outputRoot: string;
+  target: string;
+  relativePath: string;
+  workspaceBindingId: string | null;
+} | null {
+  const taskWorkspace = getTaskWorkspace(input.sessionId);
+  if (!taskWorkspace || taskWorkspace.status !== "active") return null;
+  const project = getLocalProject(taskWorkspace.project_id);
+  if (!project || project.status !== "active") return null;
+  const requestedOutputRoot = resolveProjectOutputRoot(project, taskWorkspace.output_relative_path);
+  const outputRoot = input.createOutputRoot
+    ? ensureSafeOutputRoot(project.root_path, requestedOutputRoot)
+    : resolveSafeOutputRoot(project.root_path, requestedOutputRoot);
+  const target = targetForFile(
+    outputRoot,
+    input.fileName,
+    input.overwrite !== false,
+    input.reservedFileNames,
+  );
+  return {
+    projectRoot: project.root_path,
+    outputRoot,
+    target,
+    relativePath: path.relative(project.root_path, target).split(path.sep).join("/"),
+    workspaceBindingId: taskWorkspace.binding_id || null,
+  };
 }
 
 function atomicWrite(target: string, content: Buffer): void {
@@ -86,24 +145,37 @@ export function publishTaskArtifact(input: {
   overwrite?: boolean;
   reservedFileNames?: Iterable<string>;
 }): { published_relative_path: string; absolute_path: string } | null {
-  const taskWorkspace = getTaskWorkspace(input.sessionId);
-  if (!taskWorkspace || taskWorkspace.status !== "active") return null;
-  const project = getLocalProject(taskWorkspace.project_id);
-  if (!project || project.status !== "active") return null;
-  const outputRoot = ensureSafeOutputRoot(
-    project.root_path,
-    resolveProjectOutputRoot(project, taskWorkspace.output_relative_path),
-  );
-  const target = targetForFile(
-    outputRoot,
-    input.fileName,
-    input.overwrite !== false,
-    input.reservedFileNames,
-  );
-  atomicWrite(target, input.content);
+  const destination = taskArtifactDestination({ ...input, createOutputRoot: true });
+  if (!destination) return null;
+  atomicWrite(destination.target, input.content);
   return {
-    published_relative_path: path.relative(project.root_path, target).split(path.sep).join("/"),
-    absolute_path: target,
+    published_relative_path: destination.relativePath,
+    absolute_path: destination.target,
+  };
+}
+
+export function stageTaskArtifact(input: {
+  sessionId: string;
+  fileName: string;
+  content: Buffer;
+  batchId: string;
+  overwrite?: boolean;
+  reservedFileNames?: Iterable<string>;
+}): { pending_relative_path: string; change_set_id: string; staged_path: string } | null {
+  const destination = taskArtifactDestination({ ...input, createOutputRoot: false });
+  if (!destination) return null;
+  const changeSet = stageWorkspaceArtifactChange({
+    sessionId: input.sessionId,
+    workspaceBindingId: destination.workspaceBindingId,
+    sourceRoot: destination.projectRoot,
+    relativePath: destination.relativePath,
+    content: input.content,
+    batchId: input.batchId,
+  });
+  return {
+    pending_relative_path: destination.relativePath,
+    change_set_id: changeSet.change_set_id,
+    staged_path: path.join(changeSet.sandbox_root, ...destination.relativePath.split("/")),
   };
 }
 

@@ -1,10 +1,11 @@
-import { createRequire } from "node:module";
 import { mkdir, writeFile } from "node:fs/promises";
 import path from "node:path";
+import { CdpWebSocket as WebSocket } from "./cdp-websocket.mjs";
 
-const require = createRequire(new URL("../../mobile/package.json", import.meta.url));
-const WebSocket = require("ws");
-const studioUrl = process.env.STUDIO_VISUAL_URL || "http://127.0.0.1:5674/?nav=templates";
+const configuredStudioUrl = process.env.STUDIO_VISUAL_URL || "http://127.0.0.1:5674/";
+const authoringUrl = new URL(configuredStudioUrl);
+authoringUrl.searchParams.set("nav", "templates");
+const studioUrl = authoringUrl.toString();
 const cdpBase = `http://127.0.0.1:${process.env.CHROME_CDP_PORT || "9223"}`;
 const outputDir = path.resolve(process.cwd(), "tmp/authoring-graph");
 
@@ -17,9 +18,12 @@ async function json(url, options) {
 async function openTab() {
   const url = `${cdpBase}/json/new?${encodeURIComponent(studioUrl)}`;
   try {
-    return await json(url, { method: "PUT" });
+    return { ...(await json(url, { method: "PUT" })), reused: false };
   } catch {
-    return await json(url);
+    const targets = await json(`${cdpBase}/json/list`);
+    const page = targets.find((target) => target.type === "page" && target.webSocketDebuggerUrl);
+    if (!page) throw new Error("No reusable CDP Page target is available.");
+    return { ...page, reused: true };
   }
 }
 
@@ -132,7 +136,9 @@ async function main() {
     await openDag(client);
     const initialNodes = await evaluate(client, `document.querySelectorAll('.authoring-graph-node').length`);
     const initialEdges = await evaluate(client, `document.querySelectorAll('.authoring-graph-edge').length`);
-    await clickSelector(client, '[data-action="add-node"]');
+    await clickSelector(client, '[data-action="toggle-authoring-node-menu"]');
+    await waitFor(client, `!!document.querySelector('[data-action="add-node-type"][data-node-type="agent_task"]')`);
+    await clickSelector(client, '[data-action="add-node-type"][data-node-type="agent_task"]');
     await waitFor(client, `document.querySelectorAll('.authoring-graph-node').length === ${initialNodes + 1}`);
     await clickSelector(client, `.authoring-graph-node[data-index="${initialNodes - 1}"] .authoring-port-out`);
     await clickSelector(client, `.authoring-graph-node[data-index="${initialNodes}"] .authoring-port-in`);
@@ -166,7 +172,7 @@ async function main() {
     console.log(JSON.stringify({ ok: true, desktop, mobile, outputDir }, null, 2));
   } finally {
     client.close();
-    await fetch(`${cdpBase}/json/close/${tab.id}`);
+    if (!tab.reused) await fetch(`${cdpBase}/json/close/${tab.id}`);
   }
 }
 

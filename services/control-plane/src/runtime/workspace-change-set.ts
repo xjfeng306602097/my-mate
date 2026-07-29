@@ -3,6 +3,7 @@ import fs from "node:fs";
 import path from "node:path";
 import {
   DATA_DIR,
+  RUNTIME_WORKSPACES_DIR,
   RUNTIME_WORKSPACE_CHANGE_SETS_DIR,
   RUNTIME_WORKSPACE_FILE_PROJECTIONS_DIR,
 } from "../config.js";
@@ -78,7 +79,8 @@ export interface RuntimeWorkspaceChangeSet {
   run_id: string;
   node_run_id: string;
   job_id: string;
-  origin?: "runtime" | "conversation";
+  origin?: "runtime" | "conversation" | "artifact";
+  batch_id?: string | null;
   session_id?: string | null;
   workspace_binding_id?: string | null;
   source_root: string;
@@ -96,6 +98,7 @@ export interface RuntimeWorkspaceFileProjectionRecord {
   relative_path: string;
   kind: "added" | "modified" | "deleted";
   status: "pending" | "applied";
+  origin: "runtime" | "conversation" | "artifact";
   change_set_id: string;
   source_root: string;
   before_size_bytes: number | null;
@@ -117,7 +120,7 @@ export interface RuntimeWorkspaceFileProjection {
   recent_change_sets: Array<{
     change_set_id: string;
     status: RuntimeWorkspaceChangeSet["status"];
-    origin: "runtime" | "conversation";
+    origin: "runtime" | "conversation" | "artifact";
     source_root: string;
     changes: Array<{
       relative_path: string;
@@ -506,6 +509,106 @@ export function finalizeSandboxWorkspace(input: {
   return saveChangeSet(changeSet);
 }
 
+function assertNoSymlinkTraversal(root: string, target: string): void {
+  const relative = path.relative(root, target);
+  let cursor = root;
+  for (const segment of relative.split(path.sep).filter(Boolean).slice(0, -1)) {
+    cursor = path.join(cursor, segment);
+    if (fs.existsSync(cursor) && fs.lstatSync(cursor).isSymbolicLink()) {
+      throw new Error("WORKSPACE_ARTIFACT_SYMLINK_BLOCKED");
+    }
+  }
+}
+
+export function stageWorkspaceArtifactChange(input: {
+  sessionId: string;
+  workspaceBindingId: string | null;
+  sourceRoot: string;
+  relativePath: string;
+  content: Buffer;
+  batchId: string;
+}): RuntimeWorkspaceChangeSet {
+  if (input.content.byteLength > MAX_FILE_BYTES) {
+    throw new Error(`Workspace artifact exceeds ${MAX_FILE_BYTES} bytes.`);
+  }
+  const sourceRoot = fs.realpathSync(path.resolve(input.sourceRoot));
+  const sourceTarget = targetPath(sourceRoot, input.relativePath);
+  assertNoSymlinkTraversal(sourceRoot, sourceTarget);
+
+  const existing = listRuntimeWorkspaceChangeSets("pending").find((changeSet) =>
+    changeSet.origin === "artifact" &&
+    changeSet.session_id === input.sessionId &&
+    changeSet.batch_id === input.batchId &&
+    changeSet.source_root === sourceRoot,
+  );
+  const changeSetId = existing?.change_set_id || `wschange_${randomUUID()}`;
+  const sandboxRoot = existing?.sandbox_root || path.join(
+    RUNTIME_WORKSPACES_DIR,
+    "artifact-staging",
+    changeSetId,
+  );
+  const sandboxTarget = targetPath(sandboxRoot, input.relativePath);
+  fs.mkdirSync(path.dirname(sandboxTarget), { recursive: true });
+  const temporary = `${sandboxTarget}.my-mate-${randomUUID()}.tmp`;
+  fs.writeFileSync(temporary, input.content, { mode: 0o600 });
+  fs.renameSync(temporary, sandboxTarget);
+
+  const current = currentSnapshot(sourceTarget);
+  const before: WorkspaceFileSnapshot | undefined = current
+    ? {
+        ...current,
+        text_content: readTextContent(sourceTarget, current.size_bytes),
+      }
+    : undefined;
+  const staged = currentSnapshot(sandboxTarget);
+  if (!staged) throw new Error("WORKSPACE_ARTIFACT_STAGING_FAILED");
+  const after: WorkspaceFileSnapshot = {
+    ...staged,
+    text_content: readTextContent(sandboxTarget, staged.size_bytes),
+  };
+  const change: WorkspaceChange = {
+    relative_path: normalizedRelative(sourceRoot, sourceTarget),
+    kind: before ? "modified" : "added",
+    before_sha256: before?.sha256 || null,
+    after_sha256: after.sha256,
+    before_size_bytes: before?.size_bytes || null,
+    after_size_bytes: after.size_bytes,
+    mode: after.mode,
+    diff: buildTextDiff(before, after),
+  };
+  const timestamp = nowIso();
+  const changeSet: RuntimeWorkspaceChangeSet = existing
+    ? {
+        ...existing,
+        workspace_binding_id: input.workspaceBindingId || existing.workspace_binding_id,
+        changes: [
+          ...existing.changes.filter((item) => item.relative_path !== change.relative_path),
+          change,
+        ].sort((left, right) => left.relative_path.localeCompare(right.relative_path)),
+      }
+    : {
+        schema_version: 1,
+        change_set_id: changeSetId,
+        run_id: `conversation:${input.sessionId}`,
+        node_run_id: "artifact-worker",
+        job_id: input.batchId,
+        origin: "artifact",
+        batch_id: input.batchId,
+        session_id: input.sessionId,
+        workspace_binding_id: input.workspaceBindingId,
+        source_root: sourceRoot,
+        sandbox_root: sandboxRoot,
+        status: "pending",
+        changes: [change],
+        blocked_reason: null,
+        created_at: timestamp,
+        resolved_at: null,
+        resolved_by: null,
+        resolution_comment: null,
+      };
+  return saveChangeSet(changeSet);
+}
+
 export function getRuntimeWorkspaceChangeSet(changeSetId: string): RuntimeWorkspaceChangeSet | null {
   const filePath = changeSetPath(changeSetId);
   return getJsonStorageBackend().exists(filePath) ? readJson<RuntimeWorkspaceChangeSet>(filePath) : null;
@@ -550,6 +653,7 @@ export function rebuildRuntimeWorkspaceFileProjection(sessionId: string): Runtim
         relative_path: change.relative_path,
         kind: change.kind,
         status: changeSet.status,
+        origin: changeSet.origin || "runtime",
         change_set_id: changeSet.change_set_id,
         source_root: changeSet.source_root,
         before_size_bytes: change.before_size_bytes,
@@ -580,7 +684,11 @@ export function rebuildRuntimeWorkspaceFileProjection(sessionId: string): Runtim
 
 export function getRuntimeWorkspaceFileProjection(sessionId: string): RuntimeWorkspaceFileProjection | null {
   const filePath = workspaceFileProjectionPath(sessionId);
-  if (getJsonStorageBackend().exists(filePath)) return readJson<RuntimeWorkspaceFileProjection>(filePath);
+  if (getJsonStorageBackend().exists(filePath)) {
+    const projection = readJson<RuntimeWorkspaceFileProjection>(filePath);
+    const requiresOriginMigration = projection.files.some((file) => !file.origin);
+    return requiresOriginMigration ? rebuildRuntimeWorkspaceFileProjection(sessionId) : projection;
+  }
   const hasChangeSet = listRuntimeWorkspaceChangeSets().some((changeSet) => changeSet.session_id === sessionId);
   return hasChangeSet ? rebuildRuntimeWorkspaceFileProjection(sessionId) : null;
 }
@@ -613,6 +721,8 @@ export function applyRuntimeWorkspaceChangeSet(input: {
   const prepared = changeSet.changes.map((change) => {
     const source = targetPath(changeSet.source_root, change.relative_path);
     const sandbox = targetPath(changeSet.sandbox_root, change.relative_path);
+    assertNoSymlinkTraversal(changeSet.source_root, source);
+    assertNoSymlinkTraversal(changeSet.sandbox_root, sandbox);
     const current = currentSnapshot(source);
     if (change.kind === "added" && current) {
       throw new Error(`WORKSPACE_CONFLICT: ${change.relative_path} was created after sandbox dispatch.`);

@@ -81,6 +81,16 @@ class MemoryJsonStorageBackend implements JsonStorageBackend {
       .sort((a, b) => a.localeCompare(b));
   }
 
+  listJsonFilesPage(dirPath: string, options: { afterName?: string; limit?: number; descending?: boolean } = {}): string[] {
+    const afterName = options.afterName || "";
+    const descending = options.descending === true;
+    const limit = Math.max(1, Number(options.limit) || 250);
+    return this.listJsonFiles(dirPath)
+      .filter((file) => descending || path.basename(file) > afterName)
+      .sort((left, right) => descending ? right.localeCompare(left) : left.localeCompare(right))
+      .slice(0, limit);
+  }
+
   readJson<T>(filePath: string): T {
     const value = this.files.get(path.resolve(filePath));
     if (value === undefined) {

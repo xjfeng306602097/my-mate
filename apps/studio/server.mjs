@@ -39,11 +39,16 @@ async function proxyApi(req, res) {
   try {
     const target = `${GATEWAY_BASE_URL}${req.url}`;
     const pathname = new URL(req.url || "/", "http://studio.local").pathname;
-    const body = ["GET", "HEAD"].includes(req.method || "GET") ? undefined : await readRequestBody(req);
+    const hasBody = !["GET", "HEAD"].includes(req.method || "GET");
+    const body = hasBody ? await readRequestBody(req) : undefined;
+    const incomingContentType = String(req.headers["content-type"] || "");
+    const requestContentType = hasBody && !incomingContentType.toLowerCase().includes("application/json")
+      ? "application/json"
+      : incomingContentType || "application/json";
     const upstream = await fetch(target, {
       method: req.method,
       headers: {
-        "content-type": req.headers["content-type"] || "application/json",
+        "content-type": requestContentType,
         accept: req.headers.accept || "application/json",
         ...(req.headers.authorization ? { authorization: req.headers.authorization } : {}),
         ...(req.headers["x-my-mate-workspace-id"]
@@ -51,6 +56,7 @@ async function proxyApi(req, res) {
           : {}),
         ...(req.headers["x-request-id"] ? { "x-request-id": req.headers["x-request-id"] } : {}),
         ...(req.headers["last-event-id"] ? { "last-event-id": req.headers["last-event-id"] } : {}),
+        ...(req.headers["idempotency-key"] ? { "idempotency-key": req.headers["idempotency-key"] } : {}),
       },
       body,
     });

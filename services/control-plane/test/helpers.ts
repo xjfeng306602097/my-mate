@@ -6,6 +6,7 @@ import { createApp } from "../src/app.js";
 import type { RuntimeDispatcher } from "../src/runtime-dispatcher.js";
 import type { SecurityOptions } from "../src/request-security.js";
 import type { DoctorServiceOptions } from "../src/diagnostics/doctor-service.js";
+import type { RuntimeMemoryMonitor } from "../src/runtime-memory-monitor.js";
 import type { checkArtifactWorkerAvailability, runArtifactWorker } from "../src/artifact-worker-runner.js";
 import {
   APPROVALS_DIR,
@@ -60,6 +61,9 @@ export function resetTestRoot(): void {
   ensureDir(TEST_ROOT);
   const nextDataDir = path.join(TEST_ROOT, `case-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`);
   process.env.MY_MATE_DATA_DIR = nextDataDir;
+  // Legacy Run creation exists only for historical runtime fixture coverage.
+  // Production Studio never enables this switch and creates AgentDag runs.
+  process.env.MY_MATE_ENABLE_LEGACY_RUN_CREATION = "1";
   overrideDataDir(nextDataDir);
 }
 
@@ -341,6 +345,7 @@ export async function startTestServer(input?: {
     preflight?: typeof checkArtifactWorkerAvailability;
     run?: typeof runArtifactWorker;
   };
+  runtimeMemoryMonitor?: RuntimeMemoryMonitor;
 }) {
   const app = createApp(input);
   return await new Promise<{

@@ -35,6 +35,7 @@ export interface JsonStorageBackend {
   exists(filePath: string): boolean;
   listDirs(dirPath: string): string[];
   listJsonFiles(dirPath: string): string[];
+  listJsonFilesPage(dirPath: string, options?: { afterName?: string; limit?: number; descending?: boolean }): string[];
   readJson<T>(filePath: string): T;
   writeJson(filePath: string, data: unknown): void;
   removeJson(filePath: string): void;
@@ -94,6 +95,39 @@ class FileJsonStorageBackend implements JsonStorageBackend {
       else merged.delete(operation.filePath);
     }
     return [...merged].sort((left, right) => left.localeCompare(right));
+  }
+
+  listJsonFilesPage(dirPath: string, options: { afterName?: string; limit?: number; descending?: boolean } = {}): string[] {
+    if (this.pendingOperations) {
+      const afterName = options.afterName || "";
+      const descending = options.descending === true;
+      const limit = Math.max(1, Math.min(10_000, Number(options.limit) || 250));
+      return this.listJsonFiles(dirPath)
+        .filter((file) => descending || path.basename(file) > afterName)
+        .sort((left, right) => descending ? right.localeCompare(left) : left.localeCompare(right))
+        .slice(0, limit);
+    }
+    this.ensureDir(dirPath);
+    const afterName = options.afterName || "";
+    const descending = options.descending === true;
+    const limit = Math.max(1, Math.min(10_000, Number(options.limit) || 250));
+    const selected: string[] = [];
+    const compareName = (left: string, right: string) => left === right ? 0 : left < right ? -1 : 1;
+    const compare = (left: string, right: string) => descending ? compareName(right, left) : compareName(left, right);
+    const directory = fs.opendirSync(dirPath);
+    try {
+      for (let entry = directory.readSync(); entry; entry = directory.readSync()) {
+        if (!entry.isFile() || !entry.name.endsWith(".json") || (!descending && entry.name <= afterName)) continue;
+        let index = selected.findIndex((name) => compare(entry.name, name) < 0);
+        if (index < 0) index = selected.length;
+        if (index >= limit) continue;
+        selected.splice(index, 0, entry.name);
+        if (selected.length > limit) selected.pop();
+      }
+    } finally {
+      directory.closeSync();
+    }
+    return selected.map((name) => path.join(dirPath, name));
   }
 
   readJson<T>(filePath: string): T {
@@ -213,12 +247,15 @@ class FileJsonStorageBackend implements JsonStorageBackend {
 }
 
 interface PythonSqliteRequest {
-  action: "ensure_dir" | "exists" | "list_dirs" | "list_json_files" | "read_json" | "write_json" | "remove_json" | "apply_batch";
+  action: "ensure_dir" | "exists" | "list_dirs" | "list_json_files" | "list_json_files_page" | "read_json" | "write_json" | "remove_json" | "apply_batch";
   db_path: string;
   data_dir: string;
   target_path: string;
   payload?: unknown;
   operations?: Array<{ kind: "write" | "remove"; target_path: string; payload?: unknown }>;
+  after_name?: string;
+  limit?: number;
+  descending?: boolean;
 }
 
 interface PythonSqliteResponse {
@@ -261,6 +298,7 @@ function openNodeSqliteDatabase(dbPath: string): SqliteDatabase {
       parent_path TEXT NOT NULL,
       name TEXT NOT NULL
     );
+    CREATE INDEX IF NOT EXISTS json_records_parent_name_idx ON json_records(parent_path, name);
     INSERT OR IGNORE INTO logical_dirs(path, parent_path, name) VALUES('', '', '');
   `);
   return database;
@@ -336,6 +374,19 @@ function runNodeSqlite(
       const rows = database.prepare(
         "SELECT path FROM json_records WHERE parent_path = ? ORDER BY path",
       ).all(target) as Array<{ path: string }>;
+      return {
+        ok: true,
+        paths: rows.map((row) => path.normalize(path.join(request.data_dir, row.path))),
+      };
+    }
+    case "list_json_files_page": {
+      ensureSqliteDirectory(database, target);
+      const descending = request.descending === true;
+      const limit = Math.max(1, Math.min(10_000, Number(request.limit) || 250));
+      const afterName = String(request.after_name || "");
+      const rows = descending
+        ? database.prepare("SELECT path FROM json_records WHERE parent_path = ? ORDER BY name DESC LIMIT ?").all(target, limit) as Array<{ path: string }>
+        : database.prepare("SELECT path FROM json_records WHERE parent_path = ? AND name > ? ORDER BY name ASC LIMIT ?").all(target, afterName, limit) as Array<{ path: string }>;
       return {
         ok: true,
         paths: rows.map((row) => path.normalize(path.join(request.data_dir, row.path))),
@@ -599,6 +650,28 @@ class SqliteJsonStorageBackend implements JsonStorageBackend {
       else merged.delete(operation.filePath);
     }
     return [...merged].sort((left, right) => left.localeCompare(right));
+  }
+
+  listJsonFilesPage(dirPath: string, options: { afterName?: string; limit?: number; descending?: boolean } = {}): string[] {
+    if (this.pendingOperations) {
+      const afterName = options.afterName || "";
+      const descending = options.descending === true;
+      const limit = Math.max(1, Math.min(10_000, Number(options.limit) || 250));
+      return this.listJsonFiles(dirPath)
+        .filter((file) => descending || path.basename(file) > afterName)
+        .sort((left, right) => descending ? right.localeCompare(left) : left.localeCompare(right))
+        .slice(0, limit);
+    }
+    const response = this.run({
+      action: "list_json_files_page",
+      db_path: this.dbPath,
+      data_dir: path.resolve(DATA_DIR),
+      target_path: normalizeDirectoryPath(dirPath),
+      after_name: options.afterName || "",
+      limit: Math.max(1, Math.min(10_000, Number(options.limit) || 250)),
+      descending: options.descending === true,
+    });
+    return response.paths || [];
   }
 
   readJson<T>(filePath: string): T {

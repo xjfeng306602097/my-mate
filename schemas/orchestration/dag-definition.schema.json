@@ -71,9 +71,29 @@
         "gate_type": { "enum": ["approval", "input"] },
         "prompt": { "type": "string", "minLength": 1 },
         "input_schema": { "type": "object" },
-        "auto_resume": { "type": "boolean" }
+        "auto_resume": { "type": "boolean" },
+        "editable_paths": { "type": "array", "items": { "type": "string", "minLength": 1 }, "uniqueItems": true, "maxItems": 100 }
       },
-      "required": ["gate_type", "prompt", "input_schema", "auto_resume"],
+      "required": ["gate_type", "prompt", "input_schema", "auto_resume", "editable_paths"],
+      "additionalProperties": false
+    },
+    "loop": {
+      "type": "object",
+      "properties": {
+        "mode": { "enum": ["repeat_until", "review_loop"] },
+        "until": { "$ref": "#/$defs/condition" },
+        "max_iterations": { "type": "integer", "minimum": 1, "maximum": 100 },
+        "max_tokens": { "type": "integer", "minimum": 1 },
+        "max_cost_usd": { "type": "number", "exclusiveMinimum": 0 },
+        "max_runtime_seconds": { "type": "integer", "minimum": 30 },
+        "max_tool_rounds": { "type": "integer", "minimum": 1 },
+        "concurrency": { "type": "integer", "minimum": 1, "maximum": 32 },
+        "no_progress_limit": { "type": "integer", "minimum": 1, "maximum": 20 },
+        "repeated_tool_call_limit": { "type": "integer", "minimum": 1, "maximum": 20 },
+        "side_effect_policy": { "const": "require_idempotency" },
+        "on_limit": { "const": "human_gate" }
+      },
+      "required": ["mode", "until", "max_iterations", "max_tokens", "max_cost_usd", "max_runtime_seconds", "max_tool_rounds", "concurrency", "no_progress_limit", "repeated_tool_call_limit", "side_effect_policy", "on_limit"],
       "additionalProperties": false
     },
     "node": {
@@ -81,7 +101,7 @@
       "properties": {
         "node_id": { "type": "string", "minLength": 1 },
         "name": { "type": "string", "minLength": 1 },
-        "kind": { "enum": ["agent_task", "reviewer", "human_gate", "condition", "fanout", "combine", "end"] },
+        "kind": { "enum": ["agent_task", "reviewer", "human_gate", "condition", "fanout", "combine", "foreach", "branch", "join", "repeat_until", "review_loop", "wait", "subworkflow", "end"] },
         "objective": { "type": "string" },
         "agent_selector": { "oneOf": [{ "$ref": "#/$defs/agentSelector" }, { "type": "null" }] },
         "depends_on": { "type": "array", "items": { "type": "string" }, "uniqueItems": true },
@@ -91,6 +111,7 @@
         "state_input": { "type": "object", "additionalProperties": { "type": "string" } },
         "state_output": { "type": "array", "items": { "$ref": "#/$defs/stateMapping" } },
         "human_gate": { "oneOf": [{ "$ref": "#/$defs/humanGate" }, { "type": "null" }] },
+        "loop": { "oneOf": [{ "$ref": "#/$defs/loop" }, { "type": "null" }] },
         "retry_policy": {
           "type": "object",
           "properties": {
@@ -110,7 +131,7 @@
         "reviewer_node_id": { "type": ["string", "null"] },
         "metadata": { "type": "object" }
       },
-      "required": ["node_id", "name", "kind", "objective", "agent_selector", "depends_on", "retry_policy", "allowed_tools", "allowed_skills", "input_contract", "output_contract", "autonomy_mode", "max_tool_rounds", "max_runtime_seconds", "reviewer_node_id", "metadata"],
+      "required": ["node_id", "name", "kind", "objective", "agent_selector", "depends_on", "human_gate", "loop", "retry_policy", "allowed_tools", "allowed_skills", "input_contract", "output_contract", "autonomy_mode", "max_tool_rounds", "max_runtime_seconds", "reviewer_node_id", "metadata"],
       "additionalProperties": false
     }
   }

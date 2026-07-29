@@ -20,6 +20,8 @@ import { completeConversationAction, createConversationAction } from "../src/con
 import { listAgentRunEvents } from "../src/agent-run-event-store.js";
 import { createSessionAttachment } from "../src/session-attachment-store.js";
 import { AGENT_TASKS_DIR } from "../src/config.js";
+import { getNodeExecutionEvidenceView } from "../src/agent-dag-evidence-view.js";
+import { listAgentDagEvents } from "../src/agent-dag-event-store.js";
 
 function configureAgents() {
   const connection = upsertProviderConnection({ connection_id: "orchestration-provider", name: "Orchestration Provider", agent_runtime: "glm", provider: "glm", protocol: "openai-compatible", base_url: "https://provider.example", models: ["orchestration-model"], default_model: "orchestration-model", api_key: "orchestration-secret", credential_source: "managed", credential_env: "GLM_API_KEY", status: "active", metadata: {} });
@@ -219,13 +221,11 @@ test("Agent DAG Runner executes isolated worker and reviewer sessions with proto
   assert.equal(Object.hasOwn(reviewerCompletedMessage?.payload || {}, "text"), false, "Reviewer wire JSON must not be copied into a text event payload.");
   assert.equal(activities.filter((event) => event.status === "started" && event.childSessionId).length, 2);
   assert.equal(activities.filter((event) => event.status === "completed" && event.childSessionId).length, 2);
-  const parent = getSession(mainSession.session_id)!;
-  parent.metadata = { ...parent.metadata, latest_agent_dag_id: dag.dag_id };
-  saveSession(parent);
   const projectionServer = await startTestServer();
   try {
     const projection = await getJson(`${projectionServer.baseUrl}/api/sessions/${encodeURIComponent(mainSession.session_id)}`);
     assert.equal(projection.status, 200);
+    assert.equal(projection.body.agent_dag.dag_id, dag.dag_id, "Session projection must discover its latest DAG without metadata repair.");
     assert.equal(projection.body.agent_delegations.length, 2);
     assert.equal(projection.body.agent_delegations.every((item: { child_session_id?: string }) => Boolean(item.child_session_id)), true);
     assert.equal(projection.body.agent_delegations.every((item: { messages?: unknown[] }) => Array.isArray(item.messages) && item.messages.length > 0), true);
@@ -794,6 +794,12 @@ test("Agent DAG Human Gate pauses without invoking a model and resumes from a du
   assert.deepEqual((getAgentDag("default", dag.dag_id)?.state.gates as Record<string, unknown>)[gateNode.node.node_id], { approved: true, note: "ship it" });
   assert.deepEqual(getAgentDag("default", dag.dag_id)?.state["release-gate"], { approved: true, note: "ship it" });
   assert.deepEqual(getAgentDag("default", dag.dag_id)?.state.user_approval, { approved: true, note: "ship it" });
+  const gateEvidence = getNodeExecutionEvidenceView({ workspaceId: "default", dagId: dag.dag_id, nodeId: gateNode.node.node_id })!;
+  assert.equal(gateEvidence.output.capture_status, "captured");
+  assert.deepEqual(gateEvidence.output.inline_value, { approved: true, note: "ship it" });
+  assert.equal(listAgentDagEvents({ workspaceId: "default", dagId: dag.dag_id }).filter((event) => event.node_id === gateNode.node.node_id && event.type === "node.completed").length, 1);
+  assert.equal((await runner.run({ workspaceId: "default", dagId: dag.dag_id })).terminal, true);
+  assert.equal(listAgentDagEvents({ workspaceId: "default", dagId: dag.dag_id }).filter((event) => event.node_id === gateNode.node.node_id && event.type === "node.completed").length, 1);
 });
 
 test("Reviewer persists a structured verdict and verifies the reviewed result", async () => {
@@ -854,6 +860,7 @@ test("Main Agent exposes only canonical Proposal and delegation tools", async ()
     const definitions = getConversationToolDefinitions();
     assert.equal(definitions.some((tool) => tool.name === "dag_create"), false);
     assert.equal(definitions.some((tool) => tool.name === "dag_add_task"), false);
+    assert.equal(definitions.some((tool) => tool.name === "workflow_recommend"), true);
     assert.equal(definitions.some((tool) => tool.name === "dag_propose"), true);
     const retired = await executeConversationTool({ session, call: { id: "dag-create", name: "dag_create", arguments: { title: "Tool DAG", objective: "Build durable result", idempotency_key: "tool-dag" } } });
     assert.equal(retired.is_error, true);
@@ -865,6 +872,103 @@ test("Main Agent exposes only canonical Proposal and delegation tools", async ()
   } finally {
     configureAgentDagExecutionHandler(null);
   }
+});
+
+test("Main Agent reuses a confident published Workflow without creating a new definition", async () => {
+  resetTestRoot();
+  configureAgents();
+  seedTemplate(buildPublishedTemplate({
+    template_id: "production-full-stack-delivery",
+    name: "Production full-stack delivery",
+    description: "Plan product requirements, implement frontend and backend in parallel, test, independently review, and deploy a production web application.",
+    agent_profile_bindings: { worker: "worker-agent", review: "reviewer-agent" },
+    nodes: [
+      {
+        id: "worker",
+        name: "Implementation",
+        type: "agent_task",
+        agent_id: "worker-agent",
+        allowed_skills: [],
+        config: { allowed_tools: ["workspace_read_text", "workspace_search"], output_contract: { result: "string" } },
+        retry_policy: { max_attempts: 2, backoff_seconds: 1 },
+        timeout_seconds: 900,
+        parallelism: 1,
+        approval_kind: null,
+        human_input_schema: null,
+      },
+      {
+        id: "review",
+        name: "Independent review",
+        type: "agent_task",
+        agent_id: "reviewer-agent",
+        allowed_skills: [],
+        config: { allowed_tools: ["workspace_read_text"], output_contract: { verdict: "string" } },
+        retry_policy: { max_attempts: 1, backoff_seconds: 0 },
+        timeout_seconds: 600,
+        parallelism: 1,
+        approval_kind: null,
+        human_input_schema: null,
+      },
+    ],
+    edges: [{ from: "worker", to: "review", condition: null, label: "review" }],
+    metadata: { domains: ["coding", "full-stack", "deployment"] },
+  }));
+  const session = createSession({
+    title: "Reuse production delivery",
+    provider_connection_id: "orchestration-provider",
+    model: "orchestration-model",
+    agent_id: "default-agent",
+  });
+  const intent = "Plan and build a production full-stack web application with frontend, backend, tests, independent review, and deployment.";
+  const matched = await executeConversationTool({
+    session,
+    call: { id: "workflow-match", name: "workflow_recommend", arguments: { intent } },
+  });
+  assert.equal(matched.is_error, false, JSON.stringify(matched.content));
+  assert.equal(matched.content.confident_match, true);
+  assert.equal((matched.content.selected_template as { template_id?: string }).template_id, "production-full-stack-delivery");
+
+  const proposed = await executeConversationTool({
+    session,
+    call: {
+      id: "workflow-reuse-proposal",
+      name: "dag_propose",
+      arguments: {
+        title: "Production delivery for this Task",
+        objective: intent,
+        template_id: "production-full-stack-delivery",
+        idempotency_key: "reuse-production-delivery-v1",
+      },
+    },
+  });
+  assert.equal(proposed.is_error, false, JSON.stringify(proposed.content));
+  assert.equal(proposed.content.workflow_reused, true);
+  const proposalId = String((proposed.content.proposal as { proposal_id?: string }).proposal_id || "");
+  const stored = getDagProposal(session.session_id, proposalId)!;
+  assert.equal(stored.metadata.source_kind, "template");
+  assert.equal(stored.metadata.execution_template_id, "production-full-stack-delivery");
+  assert.equal(stored.metadata.execution_template_version, 1);
+  assert.equal(stored.dag_definition?.source.kind, "template");
+  assert.equal(stored.dag_definition?.source.template_id, "production-full-stack-delivery");
+  assert.equal(stored.dag_definition?.nodes.length, 2);
+
+  const repeated = await executeConversationTool({
+    session,
+    call: {
+      id: "workflow-reuse-proposal-repeat",
+      name: "dag_propose",
+      arguments: {
+        title: "Production delivery for this Task",
+        objective: intent,
+        template_id: "production-full-stack-delivery",
+        idempotency_key: "reuse-production-delivery-v1",
+      },
+    },
+  });
+  assert.equal(repeated.is_error, false, JSON.stringify(repeated.content));
+  assert.equal(repeated.content.created, false);
+  assert.equal(repeated.content.converged, true);
+  assert.equal(listSessionDagProposals(session.session_id).length, 1);
 });
 
 test("runtime ownership rejects arbitrary DAGs while preserving confirmed and delegated execution paths", async () => {
@@ -913,6 +1017,8 @@ test("runtime ownership rejects arbitrary DAGs while preserving confirmed and de
 
 test("an unmigrated template fails closed and records its rejected canonical Proposal", async () => {
   resetTestRoot();
+  const inheritedLegacyRunCreation = process.env.MY_MATE_ENABLE_LEGACY_RUN_CREATION;
+  process.env.MY_MATE_ENABLE_LEGACY_RUN_CREATION = "0";
   configureAgents();
   seedTemplate(buildPublishedTemplate({
     template_id: "unmigrated-template",
@@ -953,6 +1059,8 @@ test("an unmigrated template fails closed and records its rejected canonical Pro
     assert.equal((proposals[0]?.metadata.compilation_failure as { code?: string })?.code, "agent_not_found");
   } finally {
     await server.close();
+    if (inheritedLegacyRunCreation === undefined) delete process.env.MY_MATE_ENABLE_LEGACY_RUN_CREATION;
+    else process.env.MY_MATE_ENABLE_LEGACY_RUN_CREATION = inheritedLegacyRunCreation;
   }
 });
 

@@ -498,6 +498,75 @@ export class SkillHost {
     return this.getPackage(workspaceId, skillId)!.status;
   }
 
+  createProcedure(workspaceId: string, input: {
+    id: string;
+    name: string;
+    description: string;
+    instructions: string;
+    activationKeywords?: string[];
+    activationPolicy?: "explicit_only" | "advisory";
+    inputSchema?: Record<string, unknown>;
+    outputContract?: Record<string, unknown>;
+    sourceSessionId?: string | null;
+    version?: string | null;
+  }): SkillPackageStatus {
+    const id = input.id.trim();
+    const name = input.name.trim();
+    const description = input.description.trim();
+    const instructions = input.instructions.trim();
+    if (!SKILL_ID_PATTERN.test(id)) throw new Error("PROCEDURE_SKILL_ID_INVALID");
+    if (!name || !description || !instructions) throw new Error("PROCEDURE_SKILL_FIELDS_REQUIRED");
+    if (instructions.length > MAX_RESOURCE_BYTES) throw new Error("PROCEDURE_SKILL_INSTRUCTIONS_TOO_LARGE");
+    const current = this.getPackage(workspaceId, id)?.status || null;
+    if (current && current.metadata?.procedure_skill !== true) throw new Error("SKILL_ID_CONFLICT");
+    const version = (() => {
+      if (input.version?.trim()) return input.version.trim();
+      if (!current) return "1.0.0";
+      const match = current.version.match(/^(\d+)\.(\d+)\.(\d+)$/u);
+      return match ? `${match[1]}.${match[2]}.${Number(match[3]) + 1}` : "1.0.0";
+    })();
+    if (!VERSION_PATTERN.test(version) || version === current?.version) throw new Error("PROCEDURE_SKILL_VERSION_INVALID");
+    const authoringRoot = path.join(DATA_DIR, "skill-platform", "authoring", encodeURIComponent(workspaceId));
+    const sourceRoot = path.join(authoringRoot, `${id}-${randomUUID()}`);
+    fs.mkdirSync(sourceRoot, { recursive: true });
+    try {
+      const manifest: SkillPackageManifest = {
+        schema_version: 1,
+        id,
+        name,
+        version,
+        description,
+        category: "procedure",
+        risk_level: "T0",
+        allowed_tools: [],
+        required_capabilities: [],
+        permission_scopes: [],
+        activation_keywords: [...new Set((input.activationKeywords || []).map((item) => item.trim()).filter(Boolean))],
+        negative_keywords: [],
+        activation_policy: input.activationPolicy === "advisory" ? "advisory" : "explicit_only",
+        platforms: [],
+        resources: [],
+        scripts: [],
+        input_schema: isPlainObject(input.inputSchema) ? structuredClone(input.inputSchema) : {},
+        output_contract: isPlainObject(input.outputContract) ? structuredClone(input.outputContract) : {},
+        enabled_by_default: false,
+        publisher: "workspace-user",
+        license: null,
+        trust_level: "workspace",
+        metadata: {
+          procedure_skill: true,
+          authored_in: "studio",
+          source_session_id: input.sourceSessionId || null,
+        },
+      };
+      fs.writeFileSync(path.join(sourceRoot, MANIFEST_NAME), `${JSON.stringify(manifest, null, 2)}\n`, { encoding: "utf-8", mode: 0o600 });
+      fs.writeFileSync(path.join(sourceRoot, INSTRUCTIONS_NAME), `${instructions}\n`, { encoding: "utf-8", mode: 0o600 });
+      return this.install(workspaceId, sourceRoot);
+    } finally {
+      if (fs.existsSync(sourceRoot)) fs.rmSync(sourceRoot, { recursive: true, force: true });
+    }
+  }
+
   installPermissionDelta(workspaceId: string, sourcePath: string) {
     const sourceRoot = fs.realpathSync(path.resolve(sourcePath));
     const source = readPackage(sourceRoot, "installed", workspaceId);

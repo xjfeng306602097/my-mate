@@ -2,7 +2,12 @@ const assert = require("node:assert/strict");
 const { EventEmitter } = require("node:events");
 const path = require("node:path");
 const test = require("node:test");
-const { ServiceSupervisor, sanitizedServiceEnvironment } = require("../src/service-supervisor.cjs");
+const {
+  ServiceSupervisor,
+  assertDesktopRuntimeEnvironment,
+  controlPlaneMaxOldSpaceMb,
+  sanitizedServiceEnvironment,
+} = require("../src/service-supervisor.cjs");
 
 test("service supervisor removes only missing extra CA certificate paths", () => {
   const missing = sanitizedServiceEnvironment({ NODE_EXTRA_CA_CERTS: path.join(__dirname, "missing-ca.pem"), KEEP_ME: "yes" });
@@ -10,6 +15,27 @@ test("service supervisor removes only missing extra CA certificate paths", () =>
   assert.equal(missing.KEEP_ME, "yes");
   const present = sanitizedServiceEnvironment({ NODE_EXTRA_CA_CERTS: __filename });
   assert.equal(present.NODE_EXTRA_CA_CERTS, __filename);
+  const fixture = sanitizedServiceEnvironment({ MY_MATE_ENABLE_LEGACY_RUN_CREATION: "1" });
+  assert.equal(fixture.MY_MATE_ENABLE_LEGACY_RUN_CREATION, undefined);
+});
+
+test("Desktop refuses the legacy Run creation fixture before it launches services", async () => {
+  assert.throws(
+    () => assertDesktopRuntimeEnvironment({ MY_MATE_ENABLE_LEGACY_RUN_CREATION: "1" }),
+    /test-only fixture/,
+  );
+  const supervisor = new ServiceSupervisor({
+    environment: { MY_MATE_ENABLE_LEGACY_RUN_CREATION: "1" },
+    spawnImpl: () => { throw new Error("spawn must not run"); },
+  });
+  await assert.rejects(() => supervisor.startAll(), /test-only fixture/);
+});
+
+test("Desktop bounds the Control Plane V8 heap with a configurable safe limit", () => {
+  assert.equal(controlPlaneMaxOldSpaceMb({}), 1536);
+  assert.equal(controlPlaneMaxOldSpaceMb({ MY_MATE_CONTROL_PLANE_MAX_OLD_SPACE_MB: "2048" }), 2048);
+  assert.equal(controlPlaneMaxOldSpaceMb({ MY_MATE_CONTROL_PLANE_MAX_OLD_SPACE_MB: "64" }), 512);
+  assert.equal(controlPlaneMaxOldSpaceMb({ MY_MATE_CONTROL_PLANE_MAX_OLD_SPACE_MB: "10000" }), 4096);
 });
 
 test("service supervisor reuses healthy services without spawning", async () => {
@@ -107,13 +133,14 @@ test("packaged service definitions use compiled entrypoints and a user-data runt
   });
   const [controlPlane, gateway, studio] = supervisor.definitions();
   assert.equal(supervisor.startTimeoutMs, 180_000);
-  assert.deepEqual(controlPlane.args, [path.join(runtimeRoot, "services", "control-plane", "dist", "src", "server.js")]);
+  assert.deepEqual(controlPlane.args, ["--max-old-space-size=1536", path.join(runtimeRoot, "services", "control-plane", "dist", "src", "server.js")]);
   assert.deepEqual(gateway.args, [path.join(runtimeRoot, "services", "api-gateway", "dist", "src", "server.js")]);
   assert.deepEqual(studio.args, ["server.mjs"]);
   assert.equal(controlPlane.env.MY_MATE_DATA_DIR, runtimeDataDir);
   assert.equal(controlPlane.env.MY_MATE_STORAGE_BACKEND, "sqlite");
   assert.equal(controlPlane.env.MY_MATE_STORAGE_AUTO_MIGRATE, "true");
   assert.equal(controlPlane.env.MY_MATE_STORAGE_SQLITE_HELPER_RUNTIME, "node");
+  assert.equal(controlPlane.env.MY_MATE_DESKTOP_RUNTIME, "1");
   assert.equal(controlPlane.args.some((value) => value.includes("tsx")), false);
   assert.equal(gateway.args.some((value) => value.includes("tsx")), false);
 });

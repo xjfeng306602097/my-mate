@@ -116,7 +116,7 @@ async function startUpstreamServer() {
     });
   });
 
-  app.all(/^\/api\/(?:agents(?!\/hosting$)(?:\/[^/]+(?:\/(?:bind|disable))?)?|agent-runs|agent-teams|agent-dags(?:\/.*)?)$/u, (req, res) => {
+  app.all(/^\/api\/(?:agent-catalog|agents(?!\/hosting$)(?:\/[^/]+(?:\/(?:bind|disable))?)?|agent-runs|agent-teams|agent-dags(?:\/.*)?)$/u, (req, res) => {
     requests.push({
       method: req.method,
       path: req.path,
@@ -917,6 +917,23 @@ async function startUpstreamServer() {
   app.post("/api/sessions/sess_gateway_test/unarchive", (req, res) =>
     handleSessionVisibilityAction(req, res, false),
   );
+
+  app.post("/api/sessions/bulk-archive", (req, res) => {
+    requests.push({
+      method: req.method,
+      path: req.path,
+      body: req.body,
+      gatewayHeader: req.header("x-my-mate-gateway"),
+      idempotencyKey: req.header("idempotency-key"),
+    });
+    res.json({
+      results: (req.body?.session_ids || []).map((sessionId: string) => ({ session_id: sessionId, status: "archived" })),
+      archived_count: req.body?.session_ids?.length || 0,
+      failed_count: 0,
+      task_tree: [],
+      idempotent_replay: false,
+    });
+  });
 
   app.get("/api/sessions/sess_gateway_test/attachments", (req, res) => {
     requests.push({
@@ -2303,6 +2320,25 @@ test("proxies trace replay replay-plan and idempotent rerun routes", async () =>
   }
 });
 
+test("proxies bulk session archive with its idempotency key", async () => {
+  const upstream = await startUpstreamServer();
+  const server = await startTestServer({ controlPlaneBaseUrl: upstream.baseUrl });
+  try {
+    const response = await postJson(
+      `${server.baseUrl}/api/sessions/bulk-archive`,
+      { session_ids: ["sess_gateway_test"], requested_by: "gateway-user" },
+      { "idempotency-key": "gateway-bulk-archive-key" },
+    );
+    assert.equal(response.status, 200);
+    assert.equal(response.body.archived_count, 1);
+    assert.equal(upstream.requests.at(-1)?.path, "/api/sessions/bulk-archive");
+    assert.equal(upstream.requests.at(-1)?.idempotencyKey, "gateway-bulk-archive-key");
+  } finally {
+    await server.close();
+    await upstream.close();
+  }
+});
+
 test("proxies OC-02 recovery scan and failed-node replay routes", async () => {
   const upstream = await startUpstreamServer();
   const server = await startTestServer({ controlPlaneBaseUrl: upstream.baseUrl });
@@ -2840,6 +2876,7 @@ test("proxies versioned Agent, Team, DAG protocol, and recovery routes", async (
       await getJson(`${server.baseUrl}/api/agent-dags`),
       await postJson(`${server.baseUrl}/api/agent-dags`, { title: "DAG" }),
       await getJson(`${server.baseUrl}/api/agent-dags/${dagId}`),
+      await getJson(`${server.baseUrl}/api/agent-dags/${dagId}/grid?max_runs=12`),
       await postJson(`${server.baseUrl}/api/agent-dags/${dagId}/tasks`, { name: "Node" }),
       await postJson(`${server.baseUrl}/api/agent-dags/${dagId}/run`, {}),
       await postJson(`${server.baseUrl}/api/agent-dags/${dagId}/cancel`, {}),
@@ -2849,7 +2886,7 @@ test("proxies versioned Agent, Team, DAG protocol, and recovery routes", async (
       await postJson(`${server.baseUrl}/api/agent-dags/${dagId}/gates/${gateId}/resolve`, { approved: true }),
     ];
     assert.equal(responses.every((response) => response.status >= 200 && response.status < 300), true);
-    assert.deepEqual(upstream.requests.slice(-15).map((request) => `${request.method} ${request.path}`), [
+    assert.deepEqual(upstream.requests.slice(-16).map((request) => `${request.method} ${request.path}`), [
       "GET /api/agents",
       "POST /api/agents",
       "GET /api/agent-runs",
@@ -2858,6 +2895,7 @@ test("proxies versioned Agent, Team, DAG protocol, and recovery routes", async (
       "GET /api/agent-dags",
       "POST /api/agent-dags",
       `GET /api/agent-dags/${dagId}`,
+      `GET /api/agent-dags/${dagId}/grid`,
       `POST /api/agent-dags/${dagId}/tasks`,
       `POST /api/agent-dags/${dagId}/run`,
       `POST /api/agent-dags/${dagId}/cancel`,
@@ -3415,13 +3453,18 @@ test("proxies template versioning and Agent V2 while blocking retired profile ro
     assert.equal(agents.status, 200);
     assert.deepEqual(agents.body.items, []);
 
+    const catalog = await getJson(`${server.baseUrl}/api/agent-catalog`);
+    assert.equal(catalog.status, 200);
+    assert.deepEqual(catalog.body.items, []);
+
     const orchestrators = await getJson(`${server.baseUrl}/api/orchestrator-profiles`);
     assert.equal(orchestrators.status, 404);
     assert.equal(orchestrators.body.code, "route_not_found");
 
-    assert.equal(upstream.requests.at(-2)?.path, "/api/templates/template-source/derive");
-    assert.deepEqual(upstream.requests.at(-2)?.body, derivePayload);
-    assert.equal(upstream.requests.at(-1)?.path, "/api/agents");
+    assert.equal(upstream.requests.at(-3)?.path, "/api/templates/template-source/derive");
+    assert.deepEqual(upstream.requests.at(-3)?.body, derivePayload);
+    assert.equal(upstream.requests.at(-2)?.path, "/api/agents");
+    assert.equal(upstream.requests.at(-1)?.path, "/api/agent-catalog");
   } finally {
     await server.close();
     await upstream.close();

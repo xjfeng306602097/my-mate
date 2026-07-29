@@ -28,6 +28,7 @@ import { createAgentRun, saveAgentRun } from "./agent-runtime-store.js";
 import { getContextEngine, type ContextAssemblyResult } from "./context-engine.js";
 import { buildConversationWorldState } from "./context-world-state.js";
 import type { ProviderConnectionRecord, SessionMessageRecord, SessionRecord } from "./types.js";
+import { getTaskExecutionRoutePreference } from "./task-execution-route.js";
 
 export type ConversationFinishReason = "stop" | "length" | "tool_calls" | "content_filter" | "unknown";
 
@@ -55,6 +56,7 @@ export interface ConversationProviderEvidence {
   in_loop_compaction_count: number;
   context_snapshot_id: string | null;
   context_pressure_peak_tokens: number;
+  active_context_tokens: number | null;
   pruned_tool_result_count: number;
   repeated_tool_call_limit_reached: boolean;
   tool_rounds: number;
@@ -311,16 +313,24 @@ function baseSystemPrompt(session: SessionRecord, toolsEnabled = true, allowedTo
   const scheduleManagementAvailable = availableTools.has("schedule_create") && availableTools.has("schedule_list");
   const delegationAvailable = availableTools.has("delegate_task") && availableTools.has("dag_status");
   const dagProposalAvailable = availableTools.has("dag_propose") && availableTools.has("dag_status");
+  const workflowRecommendationAvailable = availableTools.has("workflow_recommend");
   const memorySettings = getMemorySettings(session.workspace_id || "default");
   const frozenMemory = memoryPolicy.enabled && memoryPolicy.automatic_recall
     ? renderCoreMemorySnapshot(ensureCoreMemorySnapshot(session))
     : null;
+  const executionRoute = getTaskExecutionRoutePreference(session);
   return [
     "You are My Mate, the conversational orchestrator for a task workspace.",
     "Talk directly to the user in concise, natural language.",
     "Understand the desired outcome, constraints, and missing context before execution.",
     "Do not ask the user to create or select a workflow, template, DAG, route, agent, or model.",
     "Those are internal implementation choices that My Mate will make when the task is ready.",
+    executionRoute.mode === "direct"
+      ? "The user explicitly selected Direct execution for this Task. Do not call workflow_recommend or dag_propose. Keep the work in the Main Agent; if this becomes unsafe or materially unsuitable, explain why and ask the user to change the execution route."
+      : null,
+    executionRoute.mode === "template" && executionRoute.template_id
+      ? `The user explicitly selected published Workflow ${executionRoute.template_id}. Reuse exactly this Workflow with dag_propose(template_id=${executionRoute.template_id}); do not recommend or silently substitute another Workflow.`
+      : null,
     "Do not claim that planning or execution has happened unless the conversation explicitly contains that evidence.",
     "Never invent file creation results, artifact identifiers, or download URLs. Only the server can create downloadable artifacts.",
     "After using tools, the final response must deliver the requested answer from the evidence already collected. Never end the turn with only a promise such as 'let me search more', 'I am processing this', 'please wait', or an equivalent progress update.",
@@ -329,7 +339,10 @@ function baseSystemPrompt(session: SessionRecord, toolsEnabled = true, allowedTo
       ? "When the user asks for future or recurring work, call schedule_create before doing the work. For recurring requests, convert the requested local time into a five-field cron_expression. For one-time relative requests such as 'in 5 minutes', first use system_clock_read when needed, then pass an exact ISO timestamp in run_at instead of creating a recurring cron. Never claim a schedule exists until the tool returns a real schedule_id and next_run_at. Use schedule_list before changing or deleting an existing schedule."
       : null,
     dagProposalAvailable
-      ? "You are the Main Agent. Before assigning nodes, call agent_list and optionally agent_team_list so every Agent id, Role, Skill, and tool policy comes from durable registry evidence. For multi-Agent work, use dag_propose as the default atomic planning tool and submit the complete workflow in one call. A proposal does not execute work. Report the editable proposal and wait for the server's explicit confirmation or compiled AgentDag evidence before using dag_run."
+      ? "You are the Main Agent. Before assigning nodes, call agent_list and optionally agent_team_list so every Agent id, Role, Skill, and tool policy comes from durable registry evidence. A small direct task must remain direct. For medium or large multi-Agent work, use one atomic dag_propose. A proposal does not execute work. Report the editable proposal and wait for the server's explicit confirmation or compiled AgentDag evidence before using dag_run."
+      : null,
+    dagProposalAvailable && workflowRecommendationAvailable
+      ? "Before synthesizing DAG nodes, call workflow_recommend once with the complete Task objective. When it returns confident_match=true, reuse that published Workflow by passing template_id to dag_propose and omit nodes. Generate dynamic nodes only when no confident Workflow match exists. Reusing a Workflow creates a Task execution instance, not a new Workflow definition or version."
       : null,
     dagProposalAvailable
       ? "Design every proposed DAG around one shared JSON state. Declare state_schema and initial_state when downstream routing depends on structured values. Use state_input to map shared-state paths into a node, and state_output to write verified node output back with replace, merge, or append reducers. Do not pass hidden state through prose."
@@ -936,7 +949,7 @@ async function conversationRequestContext(input: {
           ? ["schedule_create", "schedule_list", "schedule_update", "schedule_delete", "system_clock_read"]
           : []),
         ...(binding.agent_role === "orchestrator"
-          ? ["agent_list", "agent_team_list", "dag_propose", "dag_status", "dag_run", "dag_cancel", "delegate_task"]
+          ? ["agent_list", "agent_team_list", "workflow_recommend", "dag_propose", "dag_status", "dag_run", "dag_cancel", "delegate_task"]
           : ["dag_status"]),
       ],
   } : null,
@@ -1317,13 +1330,39 @@ function openAiMessages(messages: ProviderConversationMessage[]): Array<Record<s
   return result;
 }
 
-function openAiToolDefinitions(workspaceId?: string, allowedToolNames?: Iterable<string>): Array<Record<string, unknown>> {
+function moonshotCompatibleSchema(value: unknown): unknown {
+  if (Array.isArray(value)) return value.map(moonshotCompatibleSchema);
+  if (!value || typeof value !== "object") return value;
+  const source = value as Record<string, unknown>;
+  const result: Record<string, unknown> = {};
+  for (const [key, nested] of Object.entries(source)) {
+    if (key === "anyOf" && source.type !== undefined) continue;
+    if (key === "type" && Array.isArray(nested)) {
+      const concrete = nested.filter((item) => item !== "null");
+      result.type = concrete.length === 1 ? concrete[0] : concrete;
+      continue;
+    }
+    result[key] = moonshotCompatibleSchema(nested);
+  }
+  if (Array.isArray(result.enum) && !Array.isArray(result.type)) {
+    result.enum = result.enum.filter((item) => item !== null);
+    if (!(result.enum as unknown[]).length) delete result.enum;
+  }
+  if (result.default === null && result.type !== "null") delete result.default;
+  return result;
+}
+
+function openAiToolDefinitions(
+  workspaceId?: string,
+  allowedToolNames?: Iterable<string>,
+  moonshotCompatible = false,
+): Array<Record<string, unknown>> {
   return getConversationToolDefinitions(workspaceId, allowedToolNames).map((tool) => ({
     type: "function",
     function: {
       name: tool.name,
       description: tool.description,
-      parameters: tool.input_schema,
+      parameters: moonshotCompatible ? moonshotCompatibleSchema(tool.input_schema) : tool.input_schema,
     },
   }));
 }
@@ -1616,7 +1655,10 @@ async function streamProviderRound(input: {
       }),
       signal: conversationSignal(input.signal),
     });
-    if (!response.ok) throw new Error(`Conversation Provider returned HTTP ${response.status}.`);
+    if (!response.ok) {
+      const detail = (await response.text()).replace(/\s+/gu, " ").trim().slice(0, 500);
+      throw new Error(`Conversation Provider returned HTTP ${response.status}${detail ? `: ${detail}` : ""}.`);
+    }
     const toolCallParts = new Map<number, { id: string; name: string; argumentsJson: string; input: Record<string, unknown> }>();
     await readSseEvents(response, async (event) => {
       const type = typeof event.type === "string" ? event.type : "";
@@ -1683,18 +1725,30 @@ async function streamProviderRound(input: {
       },
       body: JSON.stringify({
         model: input.model,
-        max_tokens: input.connection.max_output_tokens,
+        max_tokens: input.connection.agent_runtime === "kimi"
+          ? Math.min(input.connection.max_output_tokens, 8_192)
+          : input.connection.max_output_tokens,
         stream: true,
-        stream_options: { include_usage: true },
+        // Kimi's Coding endpoint is OpenAI-compatible but rejects the optional
+        // stream_options extension. Token usage remains nullable and is estimated
+        // by the existing accounting path when a provider does not emit it.
+        stream_options: input.connection.agent_runtime === "kimi" ? undefined : { include_usage: true },
         messages: openAiMessages([
           { role: "system", content: input.system },
           ...input.history,
         ] as ProviderConversationMessage[]),
-        tools: input.toolsEnabled ? openAiToolDefinitions(input.workspaceId, input.allowedToolNames) : undefined,
+        tools: input.toolsEnabled ? openAiToolDefinitions(
+          input.workspaceId,
+          input.allowedToolNames,
+          input.connection.agent_runtime === "kimi",
+        ) : undefined,
       }),
       signal: conversationSignal(input.signal),
     });
-    if (!response.ok) throw new Error(`Conversation Provider returned HTTP ${response.status}.`);
+    if (!response.ok) {
+      const detail = (await response.text()).replace(/\s+/gu, " ").trim().slice(0, 500);
+      throw new Error(`Conversation Provider returned HTTP ${response.status}${detail ? `: ${detail}` : ""}.`);
+    }
     const toolCallParts = new Map<number, { id: string; name: string; argumentsJson: string }>();
     await readSseEvents(response, async (event) => {
       responseModel = typeof event.model === "string" ? event.model : responseModel;
@@ -1794,7 +1848,11 @@ async function generateProviderRound(input: {
           { role: "system", content: input.system },
           ...input.history,
         ] as ProviderConversationMessage[]),
-        tools: input.toolsEnabled ? openAiToolDefinitions(input.workspaceId, input.allowedToolNames) : undefined,
+        tools: input.toolsEnabled ? openAiToolDefinitions(
+          input.workspaceId,
+          input.allowedToolNames,
+          input.connection.agent_runtime === "kimi",
+        ) : undefined,
       }),
       signal: conversationSignal(input.signal),
     });
@@ -1848,6 +1906,7 @@ export async function streamProviderConversationReply(
   let inLoopCompactionCount = 0;
   let contextSnapshotId: string | null = null;
   let contextPressurePeakTokens = 0;
+  let activeContextTokens: number | null = null;
   let prunedToolResultCount = 0;
   let repeatedToolCallLimitReached = false;
   const toolCallCounts = new Map<string, number>();
@@ -1910,6 +1969,12 @@ export async function streamProviderConversationReply(
         summary: `Compacted long-task context (${loopSnapshot.estimatedTokensBefore} -> ${loopSnapshot.estimatedTokensAfter} estimated tokens)`,
       });
     }
+    activeContextTokens = providerHistoryTokenEstimate(
+      roundSystem,
+      requestHistory,
+      connection.max_input_tokens,
+      toolsEnabled,
+    );
     const roundAllowedToolNames = toolsAllowedForRound(
       input.session.workspace_id || "default",
       allowedToolNames,
@@ -1935,6 +2000,7 @@ export async function streamProviderConversationReply(
     if (typeof round.inputTokens === "number" && round.inputTokens > 0) {
       reportedInputTokens += round.inputTokens;
       estimatedInputTokens = Math.max(0, estimatedInputTokens - estimatedPressure);
+      activeContextTokens = round.inputTokens;
     }
     inputTokens = sumUsage(inputTokens, round.inputTokens);
     outputTokens = sumUsage(outputTokens, round.outputTokens);
@@ -2051,6 +2117,7 @@ export async function streamProviderConversationReply(
       in_loop_compaction_count: inLoopCompactionCount,
       context_snapshot_id: contextSnapshotId,
       context_pressure_peak_tokens: contextPressurePeakTokens,
+      active_context_tokens: activeContextTokens,
       pruned_tool_result_count: prunedToolResultCount,
       repeated_tool_call_limit_reached: repeatedToolCallLimitReached,
       tool_rounds: toolRounds,
@@ -2105,6 +2172,7 @@ export async function streamProviderConversationReply(
         in_loop_compaction_count: inLoopCompactionCount,
         context_snapshot_id: contextSnapshotId,
         context_pressure_peak_tokens: contextPressurePeakTokens,
+        active_context_tokens: activeContextTokens,
         pruned_tool_result_count: prunedToolResultCount,
         repeated_tool_call_limit_reached: repeatedToolCallLimitReached,
         tool_rounds: toolRounds,
@@ -2374,6 +2442,7 @@ export async function generateProviderConversationReply(input: {
       in_loop_compaction_count: inLoopCompactionCount,
       context_snapshot_id: contextSnapshotId,
       context_pressure_peak_tokens: contextPressurePeakTokens,
+      active_context_tokens: inputTokens,
       pruned_tool_result_count: prunedToolResultCount,
       repeated_tool_call_limit_reached: repeatedToolCallLimitReached,
       tool_rounds: toolRounds,

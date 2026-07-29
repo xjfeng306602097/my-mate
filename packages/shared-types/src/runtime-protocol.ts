@@ -274,6 +274,7 @@ export interface WorkerEvidence {
   node_run_id: string;
   job_id: string;
   worker_id: string;
+  orchestration_event_id?: string | null;
   sequence?: number;
   kind: WorkerEvidenceKind;
   source?: WorkerEvidenceSource;

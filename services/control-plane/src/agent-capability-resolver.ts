@@ -28,6 +28,13 @@ function normalized(values: string[]): string[] {
   return strings(values).map((value) => value.toLocaleLowerCase());
 }
 
+function modelRoutingMode(version: AgentVersionRecord): "inherit" | "preferred" | "pinned" {
+  const mode = version.model_policy.routing_mode;
+  if (mode === "inherit" || mode === "preferred" || mode === "pinned") return mode;
+  if (!version.model_policy.provider_connection_id && !version.model_policy.model) return "inherit";
+  return version.model_policy.allow_runtime_override === false ? "pinned" : "preferred";
+}
+
 function agentCapabilities(
   definitionMetadata: Record<string, unknown>,
   version: AgentVersionRecord,
@@ -89,25 +96,29 @@ function candidateFor(input: {
   ) {
     issues.push(`Required ${input.requirement.isolation_requirement} isolation is unavailable.`);
   }
-  if (
-    input.requirement.model_constraints.provider_connection_id &&
-    input.version.model_policy.provider_connection_id !== input.requirement.model_constraints.provider_connection_id
-  ) {
-    issues.push("The required Provider Connection is not bound to this Agent.");
-  }
-  if (
-    input.requirement.model_constraints.model &&
-    input.version.model_policy.model !== input.requirement.model_constraints.model
-  ) {
-    issues.push("The required model is not bound to this Agent.");
+  const routingMode = modelRoutingMode(input.version);
+  const deployments = listModelDeployments(input.version.workspace_id).filter((item) => item.status === "active");
+  const eligibleDeployments = deployments.filter((item) => {
+    if (routingMode === "pinned" && input.version.model_policy.provider_connection_id !== item.connection_id) return false;
+    if (routingMode === "pinned" && input.version.model_policy.model !== item.model) return false;
+    if (input.requirement.model_constraints.provider_connection_id && item.connection_id !== input.requirement.model_constraints.provider_connection_id) return false;
+    if (input.requirement.model_constraints.model && item.model !== input.requirement.model_constraints.model) return false;
+    return true;
+  });
+  if (input.requirement.model_constraints.provider_connection_id && !eligibleDeployments.length) {
+    issues.push(routingMode === "pinned"
+      ? "The pinned Provider Connection cannot satisfy the required Connection."
+      : "No active Provider Connection can satisfy the model requirement at runtime.");
+  } else if (input.requirement.model_constraints.model && !eligibleDeployments.length) {
+    issues.push(routingMode === "pinned"
+      ? "The pinned model cannot satisfy the required model."
+      : "No active model deployment can satisfy the model requirement at runtime.");
   }
   if (input.requirement.model_constraints.minimum_context_window) {
-    const deployment = listModelDeployments(input.version.workspace_id).find(
-      (item) =>
-        item.connection_id === input.version.model_policy.provider_connection_id &&
-        (!input.version.model_policy.model || item.model === input.version.model_policy.model),
+    const deployment = eligibleDeployments.find(
+      (item) => item.context_window >= input.requirement.model_constraints.minimum_context_window!,
     );
-    if (!deployment || deployment.context_window < input.requirement.model_constraints.minimum_context_window) {
+    if (!deployment) {
       issues.push(`The model context window is below ${input.requirement.model_constraints.minimum_context_window}.`);
     }
   }

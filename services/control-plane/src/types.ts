@@ -684,7 +684,7 @@ export interface SessionWorkspaceChangeProjection {
 export interface SessionWorkspaceChangeSetProjection {
   change_set_id: string;
   status: "pending" | "applied" | "rejected" | "blocked" | "apply_failed";
-  origin: "runtime" | "conversation";
+  origin: "runtime" | "conversation" | "artifact";
   source_root: string;
   changes: SessionWorkspaceChangeProjection[];
   blocked_reason: string | null;
@@ -696,6 +696,7 @@ export interface SessionWorkspaceFileProjection {
   relative_path: string;
   kind: "added" | "modified" | "deleted";
   status: "pending" | "applied";
+  origin: "runtime" | "conversation" | "artifact";
   change_set_id: string;
   source_root: string;
   before_size_bytes: number | null;
@@ -1614,6 +1615,7 @@ export interface TaskCheckpointProviderState {
   in_loop_compaction_count: number;
   context_snapshot_id: string | null;
   context_pressure_peak_tokens: number;
+  active_context_tokens: number | null;
   pruned_tool_result_count: number;
   repeated_tool_call_limit_reached: boolean;
   tool_rounds: number;
@@ -1999,6 +2001,25 @@ export interface SessionRecord {
   mission_snapshot?: MissionSnapshot | null;
 }
 
+export type TaskExecutionRoutePreferenceMode = "auto" | "direct" | "template";
+
+export interface TaskExecutionRoutePreferenceInput {
+  mode: TaskExecutionRoutePreferenceMode;
+  template_id?: string | null;
+  template_version?: number | null;
+  source?: "default" | "user" | "library" | "command";
+  reason?: string | null;
+}
+
+export interface TaskExecutionRoutePreference extends TaskExecutionRoutePreferenceInput {
+  schema_version: 1;
+  template_id: string | null;
+  template_version: number | null;
+  source: "default" | "user" | "library" | "command";
+  reason: string | null;
+  updated_at: string;
+}
+
 export type AgentAutonomyMode = SharedAutonomyMode;
 export type AgentBindingMode = "pinned" | "follow_latest";
 export type AgentRunKind = "conversation" | "workflow_node" | "schedule" | "continuation" | "delegation" | "review";
@@ -2059,6 +2080,7 @@ export interface AgentVersionRecord {
   responsibility?: string;
   system_prompt: string;
   model_policy: {
+    routing_mode?: "inherit" | "preferred" | "pinned";
     deployment_id: string | null;
     provider_connection_id: string | null;
     model: string | null;
@@ -2168,6 +2190,122 @@ export interface AgentDagCondition {
   value?: unknown;
 }
 
+export interface AgentDagEdge {
+  edge_id: string;
+  from_node_id: string;
+  from_port: string;
+  to_node_id: string;
+  to_port: string;
+  condition: Record<string, unknown> | null;
+  label: string | null;
+  priority: number;
+  metadata: Record<string, unknown>;
+}
+
+export interface AgentDagRouteCandidateDecision {
+  edge_id: string;
+  from_node_id: string;
+  to_node_id: string;
+  from_port: string;
+  to_port: string;
+  port_matched: boolean;
+  condition_matched: boolean;
+  condition_valid: boolean;
+  selected: boolean;
+  reason: string;
+  observed_path: string | null;
+  observed_value: unknown;
+}
+
+export interface AgentDagRouteDecision {
+  source_node_id: string;
+  source_status: AgentTaskStatus;
+  source_execution_generation: number;
+  source_port: string;
+  state_revision: number;
+  candidates: AgentDagRouteCandidateDecision[];
+  selected_edge_ids: string[];
+  reason: string;
+}
+
+export type AgentDagEventType =
+  | "node.input.captured"
+  | "node.started"
+  | "node.output.captured"
+  | "route.evaluated"
+  | "fanout.materialized"
+  | "node.waiting_human"
+  | "node.completed"
+  | "node.failed"
+  | "node.skipped"
+  | "checkpoint.saved"
+  | "loop.iteration.completed"
+  | "loop.iteration.scheduled"
+  | "loop.limit.reached"
+  | "loop.decision.applied"
+  | "state.edit.proposed"
+  | "state.edit.applied"
+  | "state.edit.rejected"
+  | "dag.forked"
+  | "runtime.patch.applied"
+  | "run.completed";
+
+export interface AgentDagEventRecord<TPayload = unknown> {
+  event_id: string;
+  workspace_id: string;
+  dag_id: string;
+  sequence: number;
+  type: AgentDagEventType;
+  node_id: string;
+  state_revision: number;
+  payload: TPayload;
+  idempotency_key: string;
+  created_at: string;
+}
+
+export interface AgentDagEvidenceValue {
+  capture_status: "captured" | "externalized" | "not_captured" | "corrupt";
+  inline_value: unknown | null;
+  content_ref: string | null;
+  content_digest: string | null;
+  size_bytes: number | null;
+  redaction_status: "not_required" | "redacted" | "blocked";
+  captured_at: string | null;
+}
+
+export interface NodeExecutionEvidenceView {
+  dag_id: string;
+  node_id: string;
+  node_name: string;
+  node_kind: DagDefinitionNodeKind;
+  node_status: AgentTaskStatus;
+  task_id: string;
+  agent_run_id: string | null;
+  child_session_id: string | null;
+  binding_snapshot: AgentBindingSnapshot;
+  input: AgentDagEvidenceValue;
+  output: AgentDagEvidenceValue;
+  attempt_evidence: Array<{
+    attempt: number;
+    execution_generation: number;
+    agent_run_id: string | null;
+    orchestration_event_id: string | null;
+    input: AgentDagEvidenceValue;
+    output: AgentDagEvidenceValue;
+  }>;
+  contracts: {
+    input: Record<string, unknown>;
+    output: Record<string, unknown>;
+  };
+  attempts: AgentRunRecord[];
+  route_events: AgentDagEventRecord<AgentDagRouteDecision>[];
+  orchestration_events: AgentDagEventRecord[];
+  agent_events: AgentRunEventRecord[];
+  artifacts: AgentArtifactReference[];
+  execution: Record<string, unknown>;
+  context: Record<string, unknown>;
+}
+
 export interface AgentDagStateMapping {
   source_path: string;
   target_path: string;
@@ -2186,6 +2324,54 @@ export interface AgentHumanGateConfig {
   prompt: string;
   input_schema: Record<string, unknown>;
   auto_resume: boolean;
+  /** Explicit state paths a Human Gate may edit; empty means read-only. */
+  editable_paths?: string[];
+}
+
+export type AgentDagStateEditStatus = "pending" | "approved" | "rejected" | "applied";
+export type AgentDagStateEditResumeStrategy = "resume" | "fork" | "none";
+
+export interface AgentDagStateEditRecord {
+  schema_version: 1;
+  edit_id: string;
+  workspace_id: string;
+  dag_id: string;
+  checkpoint_id: string | null;
+  node_id: string | null;
+  status: AgentDagStateEditStatus;
+  requested_by: string;
+  reason: string;
+  expected_state_revision: number;
+  before_digest: string;
+  after_digest: string;
+  before_state: Record<string, unknown>;
+  proposed_state: Record<string, unknown>;
+  changed_paths: string[];
+  affected_nodes: string[];
+  resume_strategy: AgentDagStateEditResumeStrategy;
+  created_at: string;
+  reviewed_at: string | null;
+  reviewed_by: string | null;
+  applied_at: string | null;
+  applied_by: string | null;
+  forked_dag_id?: string | null;
+}
+
+export type AgentDagExecutionOrigin = "initial" | "retry" | "revision" | "replay" | "fork";
+
+export interface AgentDagLoopConfig {
+  mode: "repeat_until" | "review_loop";
+  until: AgentDagCondition;
+  max_iterations: number;
+  max_tokens: number;
+  max_cost_usd: number;
+  max_runtime_seconds: number;
+  max_tool_rounds: number;
+  concurrency: number;
+  no_progress_limit: number;
+  repeated_tool_call_limit: number;
+  side_effect_policy: "require_idempotency";
+  on_limit: "human_gate";
 }
 export interface AgentTaskRecord {
   task_id: string;
@@ -2283,6 +2469,7 @@ export interface AgentDagNode {
   state_input: Record<string, string>;
   state_output: AgentDagStateMapping[];
   human_gate: AgentHumanGateConfig | null;
+  loop: AgentDagLoopConfig | null;
   retry_policy: RetryPolicy;
   status: AgentTaskStatus;
   reviewer_node_id: string | null;
@@ -2296,6 +2483,8 @@ export interface AgentDagRecord {
   dag_id: string;
   workspace_id: string;
   session_id: string;
+  /** Trusted Desktop workspace authorization pinned for this execution, if any. */
+  workspace_binding_id: string | null;
   source_message_id: string | null;
   idempotency_key: string;
   team_id: string | null;
@@ -2307,14 +2496,19 @@ export interface AgentDagRecord {
   parent_dag_id: string | null;
   delegation_depth: number;
   nodes: AgentDagNode[];
+  edges: AgentDagEdge[];
   state_schema: Record<string, unknown>;
   state: Record<string, unknown>;
   state_revision: number;
+  /** Monotonic execution lease generation that last wrote this DAG. */
+  lease_fencing_token?: number;
   policy: AgentTeamRecord["policy"];
   budget_usage: {
     agent_runs: number;
     tool_rounds: number;
     runtime_seconds: number;
+    tokens: number;
+    estimated_cost_usd: number;
   };
   revision: number;
   created_by: string;
@@ -2354,6 +2548,7 @@ export interface AgentBindingSnapshot {
   model_deployment_id: string;
   model: string;
   model_routing_policy?: {
+    routing_mode?: "inherit" | "preferred" | "pinned";
     routing_preference: "quality" | "balanced" | "cost" | "latency";
     fallback_models: string[];
     allow_model_escalation: boolean;
@@ -2386,6 +2581,7 @@ export interface AgentRunRecord {
   schedule_run_id: string | null;
   parent_agent_run_id: string | null;
   attempt: number;
+  execution_origin: AgentDagExecutionOrigin;
   input_digest: string | null;
   output_digest: string | null;
   error_code: string | null;
@@ -2429,6 +2625,7 @@ export interface AgentRunEventRecord {
   task_id: string;
   agent_run_id: string;
   child_session_id: string | null;
+  orchestration_event_id: string | null;
   sequence: number;
   type: AgentRunEventType;
   status: AgentRunEventStatus;
@@ -2484,6 +2681,7 @@ export interface CreateSessionRequest {
   agent_id?: string;
   agent_version?: number;
   agent_binding_mode?: AgentBindingMode;
+  execution_route?: TaskExecutionRoutePreferenceInput;
 }
 
 export type WorkspaceBindingAccess = "snapshot-read" | "sandbox-write";
@@ -3869,6 +4067,13 @@ export type DagDefinitionNodeKind =
   | "condition"
   | "fanout"
   | "combine"
+  | "foreach"
+  | "branch"
+  | "join"
+  | "repeat_until"
+  | "review_loop"
+  | "wait"
+  | "subworkflow"
   | "end";
 
 export interface DagDefinitionAgentSelector {
@@ -3891,6 +4096,7 @@ export interface DagDefinitionNode {
   state_input: Record<string, string>;
   state_output: AgentDagStateMapping[];
   human_gate: AgentHumanGateConfig | null;
+  loop?: AgentDagLoopConfig | null;
   retry_policy: RetryPolicy;
   allowed_tools: string[];
   allowed_skills: string[];
@@ -3902,6 +4108,18 @@ export interface DagDefinitionNode {
   max_tool_rounds: number | null;
   max_runtime_seconds: number | null;
   reviewer_node_id: string | null;
+  metadata: Record<string, unknown>;
+}
+
+export interface DagDefinitionEdge {
+  edge_id: string;
+  from_node_id: string;
+  from_port: string;
+  to_node_id: string;
+  to_port: string;
+  condition: Record<string, unknown> | null;
+  label: string | null;
+  priority: number;
   metadata: Record<string, unknown>;
 }
 
@@ -3917,6 +4135,7 @@ export interface DagDefinition {
   title: string;
   objective: string;
   nodes: DagDefinitionNode[];
+  edges: DagDefinitionEdge[];
   state_schema: Record<string, unknown>;
   initial_state: Record<string, unknown>;
   policy: Partial<AgentTeamRecord["policy"]>;

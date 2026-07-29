@@ -58,6 +58,7 @@
     "node_run_id": { "type": "string", "minLength": 1 },
     "job_id": { "type": "string", "minLength": 1 },
     "worker_id": { "type": "string", "minLength": 1 },
+    "orchestration_event_id": { "type": ["string", "null"], "minLength": 1 },
     "sequence": { "type": "integer", "minimum": 1 },
     "kind": {
       "type": "string",

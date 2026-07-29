@@ -64,6 +64,9 @@ export let AGENT_MESSAGES_DIR = path.join(DATA_DIR, "agent-messages");
 export let AGENT_DAGS_DIR = path.join(DATA_DIR, "agent-dags");
 export let AGENT_DAG_GATES_DIR = path.join(DATA_DIR, "agent-dag-gates");
 export let AGENT_DAG_LEASES_DIR = path.join(DATA_DIR, "agent-dag-leases");
+export let AGENT_DAG_EVENTS_DIR = path.join(DATA_DIR, "agent-dag-events");
+export let AGENT_DAG_EVIDENCE_DIR = path.join(DATA_DIR, "agent-dag-evidence");
+export let AGENT_DAG_STATE_EDITS_DIR = path.join(DATA_DIR, "agent-dag-state-edits");
 export let PROVIDER_CONNECTIONS_DIR = path.join(DATA_DIR, "provider-connections");
 export let PROVIDER_SECRETS_DIR = path.join(DATA_DIR, "provider-secrets");
 export let RUNTIME_SECRET_ENVS_DIR = path.join(DATA_DIR, "runtime-secret-envs");
@@ -114,6 +117,7 @@ export let LOCAL_PROJECTS_DIR = path.join(DATA_DIR, "local-projects");
 export let TASK_WORKSPACES_DIR = path.join(DATA_DIR, "task-workspaces");
 export let CONVERSATION_ACTIONS_DIR = path.join(DATA_DIR, "conversation-actions");
 export let CONVERSATION_EVENTS_DIR = path.join(DATA_DIR, "conversation-events");
+export let CONVERSATION_TURN_LEASES_DIR = path.join(DATA_DIR, "conversation-turn-leases");
 export let MCP_SERVERS_DIR = path.join(DATA_DIR, "mcp-servers");
 export let MCP_SECRETS_DIR = path.join(DATA_DIR, "mcp-secrets");
 export let MEMORIES_DIR = path.join(DATA_DIR, "memories");
@@ -145,6 +149,8 @@ export let TASK_CHECKPOINTS_DIR = path.join(DATA_DIR, "task-checkpoints");
 export let USER_SCHEDULES_DIR = path.join(DATA_DIR, "user-schedules");
 export let USER_SCHEDULE_RUNS_DIR = path.join(DATA_DIR, "user-schedule-runs");
 export let NOTIFICATIONS_DIR = path.join(DATA_DIR, "notifications");
+export let COMPATIBILITY_TELEMETRY_DIR = path.join(DATA_DIR, "compatibility-telemetry");
+export let SESSION_BULK_OPERATIONS_DIR = path.join(DATA_DIR, "session-bulk-operations");
 
 export function overrideDataDir(dataDir: string): void {
   DATA_DIR = dataDir;
@@ -173,6 +179,9 @@ export function overrideDataDir(dataDir: string): void {
   AGENT_DAGS_DIR = path.join(DATA_DIR, "agent-dags");
   AGENT_DAG_GATES_DIR = path.join(DATA_DIR, "agent-dag-gates");
   AGENT_DAG_LEASES_DIR = path.join(DATA_DIR, "agent-dag-leases");
+  AGENT_DAG_EVENTS_DIR = path.join(DATA_DIR, "agent-dag-events");
+  AGENT_DAG_EVIDENCE_DIR = path.join(DATA_DIR, "agent-dag-evidence");
+  AGENT_DAG_STATE_EDITS_DIR = path.join(DATA_DIR, "agent-dag-state-edits");
   PROVIDER_CONNECTIONS_DIR = path.join(DATA_DIR, "provider-connections");
   PROVIDER_SECRETS_DIR = path.join(DATA_DIR, "provider-secrets");
   RUNTIME_SECRET_ENVS_DIR = path.join(DATA_DIR, "runtime-secret-envs");
@@ -223,6 +232,7 @@ export function overrideDataDir(dataDir: string): void {
   TASK_WORKSPACES_DIR = path.join(DATA_DIR, "task-workspaces");
   CONVERSATION_ACTIONS_DIR = path.join(DATA_DIR, "conversation-actions");
   CONVERSATION_EVENTS_DIR = path.join(DATA_DIR, "conversation-events");
+  CONVERSATION_TURN_LEASES_DIR = path.join(DATA_DIR, "conversation-turn-leases");
   MCP_SERVERS_DIR = path.join(DATA_DIR, "mcp-servers");
   MCP_SECRETS_DIR = path.join(DATA_DIR, "mcp-secrets");
   MEMORIES_DIR = path.join(DATA_DIR, "memories");
@@ -254,6 +264,8 @@ export function overrideDataDir(dataDir: string): void {
   USER_SCHEDULES_DIR = path.join(DATA_DIR, "user-schedules");
   USER_SCHEDULE_RUNS_DIR = path.join(DATA_DIR, "user-schedule-runs");
   NOTIFICATIONS_DIR = path.join(DATA_DIR, "notifications");
+  COMPATIBILITY_TELEMETRY_DIR = path.join(DATA_DIR, "compatibility-telemetry");
+  SESSION_BULK_OPERATIONS_DIR = path.join(DATA_DIR, "session-bulk-operations");
 }
 export const PORT = Number(process.env.PORT || 4010);
 export const SCHEMAS_ROOT = path.join(REPO_ROOT, "schemas");
@@ -362,6 +374,38 @@ export function getObservabilityRetentionHours(): number | null {
   if (!Number.isFinite(parsed) || parsed < 0) return 90 * 24;
   if (parsed === 0) return null;
   return Math.max(1, Math.floor(parsed));
+}
+
+/**
+ * Conversation events are an audit/recovery log.  Keep a bounded hot tail for
+ * low-latency WebSocket replay and move older records into immutable cold
+ * segments.  Destructive expiry is intentionally opt-in: an operator must set
+ * both a retention window and the explicit purge switch.
+ */
+export function getConversationEventRetentionConfig(): {
+  hot_max_events: number;
+  hot_max_age_hours: number | null;
+  archive_batch_events: number;
+  cold_retention_hours: number | null;
+  allow_destructive_purge: boolean;
+} {
+  const positive = (name: string, fallback: number): number => {
+    const parsed = Number(process.env[name]);
+    return Number.isFinite(parsed) && parsed > 0 ? Math.max(1, Math.floor(parsed)) : fallback;
+  };
+  const optionalHours = (name: string): number | null => {
+    const raw = process.env[name];
+    if (raw === undefined || raw.trim() === "" || raw === "0") return null;
+    const parsed = Number(raw);
+    return Number.isFinite(parsed) && parsed > 0 ? Math.max(1, Math.floor(parsed)) : null;
+  };
+  return {
+    hot_max_events: positive("MY_MATE_CONVERSATION_EVENT_HOT_MAX_EVENTS", 2_000),
+    hot_max_age_hours: optionalHours("MY_MATE_CONVERSATION_EVENT_HOT_MAX_AGE_HOURS"),
+    archive_batch_events: positive("MY_MATE_CONVERSATION_EVENT_ARCHIVE_BATCH_EVENTS", 500),
+    cold_retention_hours: optionalHours("MY_MATE_CONVERSATION_EVENT_COLD_RETENTION_HOURS"),
+    allow_destructive_purge: (process.env.MY_MATE_CONVERSATION_EVENT_ALLOW_DESTRUCTIVE_PURGE || "false").toLowerCase() === "true",
+  };
 }
 
 export const PLANNER_LLM_MODEL =

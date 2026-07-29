@@ -160,7 +160,8 @@ components:
         node_run_id: { type: [string, "null"] }
         parent_agent_run_id: { type: [string, "null"] }
         attempt: { type: integer, minimum: 1 }
-      required: [agent_run_id, workspace_id, kind, status, binding_snapshot, session_id, workflow_run_id, node_run_id, parent_agent_run_id, attempt]
+        execution_origin: { type: string, enum: [initial, retry, revision, replay, fork] }
+      required: [agent_run_id, workspace_id, kind, status, binding_snapshot, session_id, workflow_run_id, node_run_id, parent_agent_run_id, attempt, execution_origin]
       additionalProperties: true
     AgentRunEvent:
       type: object
@@ -172,6 +173,7 @@ components:
         task_id: { type: string }
         agent_run_id: { type: string }
         child_session_id: { type: [string, "null"] }
+        orchestration_event_id: { type: [string, "null"] }
         sequence: { type: integer, minimum: 1 }
         type:
           type: string
@@ -181,7 +183,73 @@ components:
         payload: { type: object, additionalProperties: true }
         idempotency_key: { type: [string, "null"] }
         created_at: { type: string, format: date-time }
-      required: [event_id, workspace_id, dag_id, node_id, task_id, agent_run_id, child_session_id, sequence, type, status, summary, payload, idempotency_key, created_at]
+      required: [event_id, workspace_id, dag_id, node_id, task_id, agent_run_id, child_session_id, orchestration_event_id, sequence, type, status, summary, payload, idempotency_key, created_at]
+      additionalProperties: false
+    AgentDagEvent:
+      type: object
+      properties:
+        event_id: { type: string }
+        workspace_id: { type: string }
+        dag_id: { type: string }
+        sequence: { type: integer, minimum: 1 }
+        type:
+          type: string
+          enum: [node.input.captured, node.started, node.output.captured, route.evaluated, fanout.materialized, node.waiting_human, node.completed, node.failed, node.skipped, checkpoint.saved, loop.iteration.completed, loop.iteration.scheduled, loop.limit.reached, loop.decision.applied, state.edit.proposed, state.edit.applied, state.edit.rejected, dag.forked, runtime.patch.applied, run.completed]
+        node_id: { type: string }
+        state_revision: { type: integer, minimum: 0 }
+        payload: { type: object, additionalProperties: true }
+        idempotency_key: { type: string }
+        created_at: { type: string, format: date-time }
+      required: [event_id, workspace_id, dag_id, sequence, type, node_id, state_revision, payload, idempotency_key, created_at]
+      additionalProperties: false
+    AgentDagEvidenceValue:
+      type: object
+      properties:
+        capture_status: { type: string, enum: [captured, externalized, not_captured, corrupt] }
+        inline_value: {}
+        content_ref: { type: [string, "null"] }
+        content_digest: { type: [string, "null"] }
+        size_bytes: { type: [integer, "null"], minimum: 0 }
+        redaction_status: { type: string, enum: [not_required, redacted, blocked] }
+        captured_at: { type: [string, "null"], format: date-time }
+      required: [capture_status, inline_value, content_ref, content_digest, size_bytes, redaction_status, captured_at]
+      additionalProperties: false
+    NodeExecutionEvidence:
+      type: object
+      properties:
+        dag_id: { type: string }
+        node_id: { type: string }
+        node_name: { type: string }
+        node_kind: { type: string, enum: [agent_task, reviewer, human_gate, condition, fanout, combine, foreach, branch, join, repeat_until, review_loop, wait, subworkflow, end] }
+        node_status: { $ref: "#/components/schemas/AgentTaskStatus" }
+        task_id: { type: string }
+        agent_run_id: { type: [string, "null"] }
+        child_session_id: { type: [string, "null"] }
+        binding_snapshot: { $ref: "#/components/schemas/AgentBindingSnapshot" }
+        input: { $ref: "#/components/schemas/AgentDagEvidenceValue" }
+        output: { $ref: "#/components/schemas/AgentDagEvidenceValue" }
+        attempt_evidence:
+          type: array
+          items:
+            type: object
+            properties:
+              attempt: { type: integer, minimum: 1 }
+              execution_generation: { type: integer, minimum: 1 }
+              agent_run_id: { type: [string, "null"] }
+              orchestration_event_id: { type: [string, "null"] }
+              input: { $ref: "#/components/schemas/AgentDagEvidenceValue" }
+              output: { $ref: "#/components/schemas/AgentDagEvidenceValue" }
+            required: [attempt, execution_generation, agent_run_id, orchestration_event_id, input, output]
+            additionalProperties: false
+        contracts: { type: object, additionalProperties: true }
+        attempts: { type: array, items: { $ref: "#/components/schemas/AgentRun" } }
+        route_events: { type: array, items: { $ref: "#/components/schemas/AgentDagEvent" } }
+        orchestration_events: { type: array, items: { $ref: "#/components/schemas/AgentDagEvent" } }
+        agent_events: { type: array, items: { $ref: "#/components/schemas/AgentRunEvent" } }
+        artifacts: { type: array, items: { type: object, additionalProperties: true } }
+        execution: { type: object, additionalProperties: true }
+        context: { type: object, additionalProperties: true }
+      required: [dag_id, node_id, node_name, node_kind, node_status, task_id, agent_run_id, child_session_id, binding_snapshot, input, output, attempt_evidence, contracts, attempts, route_events, orchestration_events, agent_events, artifacts, execution, context]
       additionalProperties: false
     AgentTeam:
       type: object
@@ -222,15 +290,81 @@ components:
         orchestrator_binding: { $ref: "#/components/schemas/AgentBindingSnapshot" }
         parent_dag_id: { type: [string, "null"] }
         delegation_depth: { type: integer, minimum: 0 }
-        nodes: { type: array, items: { type: object, additionalProperties: true } }
+        nodes: { type: array, items: { $ref: "#/components/schemas/AgentDagNode" } }
+        edges: { type: array, items: { $ref: "#/components/schemas/DagDefinitionEdge" } }
         state_schema: { type: object, additionalProperties: true }
         state: { type: object, additionalProperties: true }
         state_revision: { type: integer, minimum: 0 }
         policy: { type: object, additionalProperties: true }
-        budget_usage: { type: object, additionalProperties: true }
+        budget_usage:
+          type: object
+          properties:
+            agent_runs: { type: integer, minimum: 0 }
+            tool_rounds: { type: integer, minimum: 0 }
+            runtime_seconds: { type: integer, minimum: 0 }
+            tokens: { type: integer, minimum: 0 }
+            estimated_cost_usd: { type: number, minimum: 0 }
+          required: [agent_runs, tool_rounds, runtime_seconds, tokens, estimated_cost_usd]
+          additionalProperties: false
         revision: { type: integer, minimum: 1 }
-      required: [schema_version, dag_id, workspace_id, session_id, team_id, title, objective, status, orchestrator_binding, parent_dag_id, delegation_depth, nodes, state_schema, state, state_revision, policy, budget_usage, revision]
+      required: [schema_version, dag_id, workspace_id, session_id, team_id, title, objective, status, orchestrator_binding, parent_dag_id, delegation_depth, nodes, edges, state_schema, state, state_revision, policy, budget_usage, revision]
       additionalProperties: true
+    AgentDagCondition:
+      type: object
+      properties:
+        path: { type: string, minLength: 1 }
+        operator: { type: string, enum: [exists, truthy, equals, not_equals, contains] }
+        value: {}
+      required: [path, operator]
+      additionalProperties: false
+    AgentDagLoopConfig:
+      type: object
+      properties:
+        mode: { type: string, enum: [repeat_until, review_loop] }
+        until: { $ref: "#/components/schemas/AgentDagCondition" }
+        max_iterations: { type: integer, minimum: 1, maximum: 100 }
+        max_tokens: { type: integer, minimum: 1, maximum: 100000000 }
+        max_cost_usd: { type: number, exclusiveMinimum: 0 }
+        max_runtime_seconds: { type: integer, minimum: 30, maximum: 604800 }
+        max_tool_rounds: { type: integer, minimum: 1, maximum: 100000 }
+        concurrency: { type: integer, const: 1 }
+        no_progress_limit: { type: integer, minimum: 1, maximum: 20 }
+        repeated_tool_call_limit: { type: integer, minimum: 1, maximum: 20 }
+        side_effect_policy: { type: string, const: require_idempotency }
+        on_limit: { type: string, const: human_gate }
+      required: [mode, until, max_iterations, max_tokens, max_cost_usd, max_runtime_seconds, max_tool_rounds, concurrency, no_progress_limit, repeated_tool_call_limit, side_effect_policy, on_limit]
+      additionalProperties: false
+    AgentDagNode:
+      type: object
+      properties:
+        node_id: { type: string }
+        name: { type: string }
+        task_id: { type: string }
+        binding_snapshot: { $ref: "#/components/schemas/AgentBindingSnapshot" }
+        role: { $ref: "#/components/schemas/AgentRole" }
+        kind: { type: string, enum: [agent_task, reviewer, human_gate, condition, fanout, combine, foreach, branch, join, repeat_until, review_loop, wait, subworkflow, end] }
+        depends_on: { type: array, items: { type: string } }
+        join_policy: { type: string, enum: [all, any, quorum] }
+        join_quorum: { type: [integer, "null"], minimum: 1 }
+        condition:
+          anyOf:
+            - $ref: "#/components/schemas/AgentDagCondition"
+            - type: "null"
+        state_input: { type: object, additionalProperties: { type: string } }
+        state_output: { type: array, items: { type: object, additionalProperties: true } }
+        human_gate: { type: [object, "null"], additionalProperties: true }
+        loop:
+          anyOf:
+            - $ref: "#/components/schemas/AgentDagLoopConfig"
+            - type: "null"
+        retry_policy: { type: object, additionalProperties: true }
+        status: { $ref: "#/components/schemas/AgentTaskStatus" }
+        reviewer_node_id: { type: [string, "null"] }
+        acceptance_criteria: { type: array, items: { type: string } }
+        verification_steps: { type: array, items: { type: string } }
+        metadata: { type: object, additionalProperties: true }
+      required: [node_id, name, task_id, binding_snapshot, role, kind, depends_on, join_policy, join_quorum, condition, state_input, state_output, human_gate, loop, retry_policy, status, reviewer_node_id, metadata]
+      additionalProperties: false
     AgentTask:
       type: object
       properties:
@@ -279,12 +413,41 @@ components:
         status: { type: string, enum: [pending, approved, rejected, submitted, cancelled] }
         prompt: { type: string }
         input_schema: { type: object, additionalProperties: true }
+        editable_paths: { type: array, items: { type: string } }
         response: { type: [object, "null"], additionalProperties: true }
         auto_resume: { type: boolean }
         created_at: { type: string, format: date-time }
         resolved_at: { type: [string, "null"], format: date-time }
         resolved_by: { type: [string, "null"] }
       required: [gate_id, workspace_id, dag_id, node_id, task_id, gate_type, status, prompt, input_schema, response, auto_resume, created_at, resolved_at, resolved_by]
+      additionalProperties: false
+    AgentDagStateEdit:
+      type: object
+      properties:
+        schema_version: { type: integer, const: 1 }
+        edit_id: { type: string }
+        workspace_id: { type: string }
+        dag_id: { type: string }
+        checkpoint_id: { type: [string, "null"] }
+        node_id: { type: [string, "null"] }
+        status: { type: string, enum: [pending, approved, rejected, applied] }
+        requested_by: { type: string }
+        reason: { type: string }
+        expected_state_revision: { type: integer, minimum: 0 }
+        before_digest: { type: string }
+        after_digest: { type: string }
+        before_state: { type: object, additionalProperties: true }
+        proposed_state: { type: object, additionalProperties: true }
+        changed_paths: { type: array, items: { type: string } }
+        affected_nodes: { type: array, items: { type: string } }
+        resume_strategy: { type: string, enum: [resume, fork, none] }
+        forked_dag_id: { type: [string, "null"] }
+        created_at: { type: string, format: date-time }
+        reviewed_at: { type: [string, "null"], format: date-time }
+        reviewed_by: { type: [string, "null"] }
+        applied_at: { type: [string, "null"], format: date-time }
+        applied_by: { type: [string, "null"] }
+      required: [schema_version, edit_id, workspace_id, dag_id, checkpoint_id, node_id, status, requested_by, reason, expected_state_revision, before_digest, after_digest, before_state, proposed_state, changed_paths, affected_nodes, resume_strategy, created_at, reviewed_at, reviewed_by, applied_at, applied_by]
       additionalProperties: false
     ScheduleRecurrence:
       oneOf:
@@ -1446,6 +1609,7 @@ components:
         in_loop_compaction_count: { type: integer, minimum: 0 }
         context_snapshot_id: { type: [string, "null"] }
         context_pressure_peak_tokens: { type: integer, minimum: 0 }
+        active_context_tokens: { type: [integer, "null"], minimum: 0 }
         pruned_tool_result_count: { type: integer, minimum: 0 }
         repeated_tool_call_limit_reached: { type: boolean }
         tool_rounds: { type: integer, minimum: 0 }
@@ -1465,7 +1629,30 @@ components:
               type: array
               items: { type: string }
           required: [status, reason, successful_action_ids, failed_action_ids]
-      required: [finish_reason, continuation_rounds, continuation_limit_reached, context_compacted, compaction_count, in_loop_compaction_count, context_snapshot_id, context_pressure_peak_tokens, pruned_tool_result_count, repeated_tool_call_limit_reached, tool_rounds, tool_round_limit_reached, action_ids, completion_contract]
+      required: [finish_reason, continuation_rounds, continuation_limit_reached, context_compacted, compaction_count, in_loop_compaction_count, context_snapshot_id, context_pressure_peak_tokens, active_context_tokens, pruned_tool_result_count, repeated_tool_call_limit_reached, tool_rounds, tool_round_limit_reached, action_ids, completion_contract]
+    TaskExecutionRoutePreferenceInput:
+      type: object
+      properties:
+        mode: { type: string, enum: [auto, direct, template] }
+        template_id: { type: [string, "null"] }
+        template_version: { type: [integer, "null"], minimum: 1 }
+        source: { type: string, enum: [default, user, library, command] }
+        reason: { type: [string, "null"] }
+      required: [mode]
+      additionalProperties: false
+    TaskExecutionRoutePreference:
+      allOf:
+        - $ref: "#/components/schemas/TaskExecutionRoutePreferenceInput"
+        - type: object
+          properties:
+            schema_version: { type: integer, const: 1 }
+            template_id: { type: [string, "null"] }
+            template_version: { type: [integer, "null"], minimum: 1 }
+            source: { type: string, enum: [default, user, library, command] }
+            reason: { type: [string, "null"] }
+            updated_at: { type: string, format: date-time }
+          required: [schema_version, mode, template_id, template_version, source, reason, updated_at]
+          additionalProperties: false
     LongTaskRuntimeState:
       type: object
       properties:
@@ -2473,6 +2660,28 @@ components:
         license: { type: [string, "null"] }
         trust_level: { type: string, enum: [bundled, official, workspace, community, unverified] }
       required: [skill_id, workspace_id, name, version, description, category, risk_level, allowed_tools, required_capabilities, permission_scopes, activation_keywords, negative_keywords, activation_policy, platforms, resources, scripts, input_schema, output_contract, source, enabled, status, compatibility, missing_requirements, error, instructions_digest, root_path, manifest_path, metadata, publisher, license, trust_level]
+    CreateProcedureSkillRequest:
+      type: object
+      properties:
+        id: { type: string, pattern: "^[a-z0-9]+(?:[._-][a-z0-9]+)*$" }
+        name: { type: string, minLength: 1 }
+        description: { type: string, minLength: 1 }
+        instructions: { type: string, minLength: 1 }
+        activation_policy: { type: string, enum: [explicit_only, advisory], default: explicit_only }
+        activation_keywords: { type: array, items: { type: string } }
+        input_schema: { type: object, additionalProperties: true }
+        output_contract: { type: object, additionalProperties: true }
+        source_session_id: { type: [string, "null"] }
+        version: { type: [string, "null"] }
+      required: [id, name, description, instructions]
+      additionalProperties: false
+    CreateProcedureSkillResponse:
+      type: object
+      properties:
+        item: { $ref: "#/components/schemas/SkillPackageStatus" }
+        registry_skill: { type: object, additionalProperties: true }
+      required: [item, registry_skill]
+      additionalProperties: false
     SkillInvocationRecord:
       type: object
       properties:
@@ -4297,7 +4506,7 @@ components:
       properties:
         node_id: { type: string }
         name: { type: string }
-        kind: { type: string, enum: [agent_task, reviewer, human_gate, condition, fanout, combine, end] }
+        kind: { type: string, enum: [agent_task, reviewer, human_gate, condition, fanout, combine, foreach, branch, join, repeat_until, review_loop, wait, subworkflow, end] }
         objective: { type: string }
         agent_selector:
           anyOf:
@@ -4308,13 +4517,7 @@ components:
         join_quorum: { type: [integer, "null"], minimum: 1 }
         condition:
           anyOf:
-            - type: object
-              properties:
-                path: { type: string }
-                operator: { type: string, enum: [exists, truthy, equals, not_equals, contains] }
-                value: {}
-              required: [path, operator]
-              additionalProperties: false
+            - $ref: "#/components/schemas/AgentDagCondition"
             - type: "null"
         state_input: { type: object, additionalProperties: { type: string } }
         state_output:
@@ -4335,8 +4538,13 @@ components:
                 prompt: { type: string }
                 input_schema: { type: object, additionalProperties: true }
                 auto_resume: { type: boolean }
-              required: [gate_type, prompt, input_schema, auto_resume]
+                editable_paths: { type: array, items: { type: string } }
+              required: [gate_type, prompt, input_schema, auto_resume, editable_paths]
               additionalProperties: false
+            - type: "null"
+        loop:
+          anyOf:
+            - $ref: "#/components/schemas/AgentDagLoopConfig"
             - type: "null"
         retry_policy:
           type: object
@@ -4356,7 +4564,21 @@ components:
         max_runtime_seconds: { type: [integer, "null"], minimum: 30 }
         reviewer_node_id: { type: [string, "null"] }
         metadata: { type: object, additionalProperties: true }
-      required: [node_id, name, kind, objective, agent_selector, depends_on, join_policy, join_quorum, condition, state_input, state_output, human_gate, retry_policy, allowed_tools, allowed_skills, input_contract, output_contract, autonomy_mode, max_tool_rounds, max_runtime_seconds, reviewer_node_id, metadata]
+      required: [node_id, name, kind, objective, agent_selector, depends_on, join_policy, join_quorum, condition, state_input, state_output, human_gate, loop, retry_policy, allowed_tools, allowed_skills, input_contract, output_contract, autonomy_mode, max_tool_rounds, max_runtime_seconds, reviewer_node_id, metadata]
+      additionalProperties: false
+    DagDefinitionEdge:
+      type: object
+      properties:
+        edge_id: { type: string }
+        from_node_id: { type: string }
+        from_port: { type: string }
+        to_node_id: { type: string }
+        to_port: { type: string }
+        condition: { type: [object, "null"], additionalProperties: true }
+        label: { type: [string, "null"] }
+        priority: { type: integer }
+        metadata: { type: object, additionalProperties: true }
+      required: [edge_id, from_node_id, from_port, to_node_id, to_port, condition, label, priority, metadata]
       additionalProperties: false
     DagDefinition:
       type: object
@@ -4375,12 +4597,13 @@ components:
         title: { type: string }
         objective: { type: string }
         nodes: { type: array, items: { $ref: "#/components/schemas/DagDefinitionNode" } }
+        edges: { type: array, items: { $ref: "#/components/schemas/DagDefinitionEdge" } }
         state_schema: { type: object, additionalProperties: true }
         initial_state: { type: object, additionalProperties: true }
         policy: { type: object, additionalProperties: true }
         metadata: { type: object, additionalProperties: true }
         created_at: { type: string, format: date-time }
-      required: [schema_version, definition_id, revision, source, title, objective, nodes, state_schema, initial_state, policy, metadata, created_at]
+      required: [schema_version, definition_id, revision, source, title, objective, nodes, edges, state_schema, initial_state, policy, metadata, created_at]
       additionalProperties: false
     DagProposalRecord:
       type: object
@@ -5175,6 +5398,47 @@ paths:
           content:
             application/json:
               schema: { $ref: "#/components/schemas/Error" }
+  /api/sessions/{sessionId}/execution-route:
+    put:
+      operationId: updateTaskExecutionRoute
+      tags: [Sessions]
+      summary: Select the Task execution path before its Proposal or Run is fixed
+      parameters:
+        - in: path
+          name: sessionId
+          required: true
+          schema: { type: string }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/TaskExecutionRoutePreferenceInput" }
+      responses:
+        "200":
+          description: Updated execution route
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  session: { type: object, additionalProperties: true }
+                  execution_route: { $ref: "#/components/schemas/TaskExecutionRoutePreference" }
+                required: [session, execution_route]
+        "400":
+          description: Invalid execution route
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
+        "404":
+          description: Task not found
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
+        "409":
+          description: Route is locked or the requested Workflow is unavailable
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
   /api/sessions/{sessionId}/artifacts/{artifactId}:
     get:
       operationId: getSessionGeneratedArtifact
@@ -5538,6 +5802,50 @@ paths:
               schema:
                 $ref: "#/components/schemas/PublishTemplateResponse"
 
+  /api/templates/{templateId}/test:
+    post:
+      tags: [Templates]
+      summary: Validate and canonically compile workflow mock input without executing it
+      parameters:
+        - in: path
+          name: templateId
+          required: true
+          schema:
+            type: string
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                mock_input:
+                  type: object
+                intent:
+                  type: string
+      responses:
+        "200":
+          description: Dry-run validation and compilation result. No agent, tool, or workspace execution is started.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  mode: { type: string, const: dry_run }
+                  passed: { type: boolean }
+                  mock_input: { type: object }
+                  validation: { type: object }
+                  compilation:
+                    type: object
+                    properties:
+                      definition_id: { type: string }
+                      node_count: { type: integer }
+                      edge_count: { type: integer }
+                      root_nodes: { type: array, items: { type: string } }
+                      execution_started: { type: boolean, const: false }
+                    required: [execution_started]
+                required: [mode, passed, mock_input, validation, compilation]
+
   /api/templates/{templateId}/lineage:
     get:
       tags: [Templates]
@@ -5628,6 +5936,32 @@ paths:
                 properties:
                   items: { type: array, items: { $ref: "#/components/schemas/SkillPackageStatus" } }
                 required: [items]
+  /api/skill-host/procedures:
+    post:
+      operationId: createProcedureSkill
+      tags: [SkillHost]
+      summary: Create and enable a versioned no-code Procedure Skill
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/CreateProcedureSkillRequest" }
+      responses:
+        "201":
+          description: Procedure Skill created and synchronized to the Agent Skill Registry
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/CreateProcedureSkillResponse" }
+        "400":
+          description: Procedure validation failed
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
+        "409":
+          description: Skill id conflict or invalid version advance
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
   /api/skill-host/packages/{skillId}:
     get:
       tags: [SkillHost]
@@ -6333,6 +6667,232 @@ paths:
             schema: { type: object, additionalProperties: true }
       responses:
         "201": { description: Agent DAG Task added }
+
+  /api/agent-dags/{dagId}/grid:
+    get:
+      tags: [Agents]
+      summary: Compare stable workflow nodes across durable Agent DAG runs
+      parameters:
+        - in: path
+          name: dagId
+          required: true
+          schema: { type: string }
+        - in: query
+          name: max_runs
+          schema: { type: integer, minimum: 1, maximum: 50, default: 12 }
+      responses:
+        "200":
+          description: Agent DAG run comparison grid
+          content:
+            application/json:
+              schema: { type: object, additionalProperties: true }
+        "404": { description: Agent DAG not found }
+
+  /api/agent-dags/{dagId}/events:
+    get:
+      tags: [Agents]
+      summary: List the durable DAG-level orchestration timeline
+      parameters:
+        - in: path
+          name: dagId
+          required: true
+          schema: { type: string }
+        - in: query
+          name: after_sequence
+          schema: { type: integer, minimum: 0, default: 0 }
+        - in: query
+          name: limit
+          schema: { type: integer, minimum: 1, maximum: 500, default: 250 }
+      responses:
+        "200":
+          description: Ordered orchestration events
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  items: { type: array, items: { $ref: "#/components/schemas/AgentDagEvent" } }
+                  after_sequence: { type: integer, minimum: 0 }
+                  next_after_sequence: { type: integer, minimum: 0 }
+                  has_more: { type: boolean }
+                required: [items, after_sequence, next_after_sequence, has_more]
+        "404": { description: Agent DAG not found }
+
+  /api/agent-dags/{dagId}/events/stream:
+    get:
+      tags: [Agents]
+      summary: Stream the resumable DAG-level orchestration timeline
+      parameters:
+        - in: path
+          name: dagId
+          required: true
+          schema: { type: string }
+        - in: query
+          name: after_sequence
+          schema: { type: integer, minimum: 0, default: 0 }
+        - in: header
+          name: Last-Event-ID
+          schema: { type: integer, minimum: 0 }
+      responses:
+        "200":
+          description: SSE stream using durable orchestration sequence ids
+          content:
+            text/event-stream:
+              schema: { type: string }
+        "404": { description: Agent DAG not found }
+
+  /api/agent-dags/{dagId}/nodes/{nodeId}/evidence:
+    get:
+      tags: [Agents]
+      summary: Get the verified input, output, execution, and routing evidence for one DAG node
+      parameters:
+        - in: path
+          name: dagId
+          required: true
+          schema: { type: string }
+        - in: path
+          name: nodeId
+          required: true
+          schema: { type: string }
+      responses:
+        "200":
+          description: Node execution evidence
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/NodeExecutionEvidence" }
+        "404": { description: Agent DAG node not found }
+
+  /api/agent-dags/{dagId}/state-edits:
+    get:
+      tags: [Agents]
+      summary: List durable state edit proposals for an Agent DAG
+      parameters:
+        - in: path
+          name: dagId
+          required: true
+          schema: { type: string }
+      responses:
+        "200":
+          description: State edit proposals
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  items: { type: array, items: { $ref: "#/components/schemas/AgentDagStateEdit" } }
+                required: [items]
+    post:
+      tags: [Agents]
+      summary: Propose a reviewed edit to explicitly editable checkpoint state
+      parameters:
+        - in: path
+          name: dagId
+          required: true
+          schema: { type: string }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                node_id: { type: [string, "null"] }
+                checkpoint_id: { type: [string, "null"] }
+                changes: { type: object, additionalProperties: true, description: "Map of dot paths to proposed values." }
+                reason: { type: string }
+                expected_state_revision: { type: integer, minimum: 0 }
+                resume_strategy: { type: string, enum: [resume, fork, none] }
+              required: [changes, reason]
+              additionalProperties: false
+      responses:
+        "201":
+          description: Pending state edit proposal with before/after digests
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  edit: { $ref: "#/components/schemas/AgentDagStateEdit" }
+                required: [edit]
+
+  /api/agent-dags/{dagId}/state-edits/{editId}/apply:
+    post:
+      tags: [Agents]
+      summary: Apply a reviewed state edit and resume or fork the DAG
+      parameters:
+        - in: path
+          name: dagId
+          required: true
+          schema: { type: string }
+        - in: path
+          name: editId
+          required: true
+          schema: { type: string }
+      responses:
+        "200":
+          description: Applied state edit
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  edit: { $ref: "#/components/schemas/AgentDagStateEdit" }
+                  resume_started: { type: boolean }
+                required: [edit, resume_started]
+
+  /api/agent-dags/{dagId}/state-edits/{editId}/reject:
+    post:
+      tags: [Agents]
+      summary: Reject a pending state edit without changing the source DAG
+      parameters:
+        - in: path
+          name: dagId
+          required: true
+          schema: { type: string }
+        - in: path
+          name: editId
+          required: true
+          schema: { type: string }
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                reason: { type: string }
+              additionalProperties: false
+      responses:
+        "200": { description: Rejected state edit }
+
+  /api/agent-dags/{dagId}/fork:
+    post:
+      tags: [Agents]
+      summary: Fork a new Agent DAG timeline from a durable checkpoint
+      parameters:
+        - in: path
+          name: dagId
+          required: true
+          schema: { type: string }
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                checkpoint_id: { type: [string, "null"] }
+                idempotency_key: { type: string }
+                state: { type: object, additionalProperties: true }
+              additionalProperties: false
+      responses:
+        "201":
+          description: Forked Agent DAG
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  fork: { $ref: "#/components/schemas/AgentDag" }
+                required: [fork]
 
   /api/agent-dags/{dagId}/run:
     post:
@@ -8331,7 +8891,11 @@ paths:
                 required: [items]
     post:
       tags: [Runs]
-      summary: Create run
+      summary: Retired direct legacy Run creation endpoint
+      description: >
+        New production executions are AgentDag-only and this endpoint returns 410.
+        It remains enabled solely in the isolated legacy fixture harness when
+        MY_MATE_ENABLE_LEGACY_RUN_CREATION=1.
       requestBody:
         required: true
         content:
@@ -8339,8 +8903,14 @@ paths:
             schema:
               $ref: "#/components/schemas/CreateRunRequest"
       responses:
+        "410":
+          description: Direct legacy Run creation has been retired for production callers
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
         "201":
-          description: Created
+          description: Created only by the legacy test fixture harness
           content:
             application/json:
               schema:

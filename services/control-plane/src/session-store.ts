@@ -17,6 +17,7 @@ import {
   parseLifecycleStatus,
 } from "@my-mate/shared-types/domain-lifecycle";
 import { assertSchemaValid, validateSession } from "./validators.js";
+import { setTaskExecutionRoutePreference } from "./task-execution-route.js";
 
 function sessionPath(sessionId: string): string {
   return path.join(SESSIONS_DIR, `${sessionId}.json`);
@@ -118,6 +119,8 @@ export function createSession(input: CreateSessionRequest): SessionRecord {
       workspace_state: null,
     },
   };
+
+  setTaskExecutionRoutePreference(session, input.execution_route || { mode: "auto", source: "default" });
 
   // Bind a complete Agent snapshot at session creation when a usable provider exists.
   // Draft sessions without a configured provider remain valid and are bound lazily on first execution.
@@ -243,6 +246,7 @@ export function archiveSession(
   if (!session) {
     return null;
   }
+  if (session.archived) return session;
   const timestamp = nowIso();
   session.archived = true;
   session.archived_at = timestamp;

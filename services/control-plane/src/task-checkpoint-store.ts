@@ -157,6 +157,30 @@ export function getLatestTaskCheckpoint(sessionId: string, workspaceId?: string)
   return listTaskCheckpoints(sessionId, workspaceId)[0] || null;
 }
 
+export function getTaskCheckpointSessionAggregate(sessionId: string, workspaceId?: string) {
+  const checkpoints = listTaskCheckpoints(sessionId, workspaceId);
+  if (!checkpoints.length) return null;
+  const runtimes = checkpoints.map((checkpoint) => checkpoint.long_task_runtime).filter(Boolean);
+  const latestRuntime = checkpoints[0]!.long_task_runtime;
+  const accountingKinds = new Set(runtimes.map((runtime) => runtime.input_token_accounting));
+  return {
+    checkpoint_count: checkpoints.length,
+    elapsed_ms: runtimes.reduce((total, runtime) => total + runtime.elapsed_ms, 0),
+    turn_attempts: runtimes.reduce((total, runtime) => total + runtime.turn_attempts, 0),
+    resume_attempts: runtimes.reduce((total, runtime) => total + runtime.resume_attempts, 0),
+    max_turn_attempts: latestRuntime.max_turn_attempts,
+    max_total_tokens: latestRuntime.max_total_tokens,
+    cumulative_input_tokens: runtimes.reduce((total, runtime) => total + runtime.cumulative_input_tokens, 0),
+    cumulative_reported_input_tokens: runtimes.reduce((total, runtime) => total + (runtime.cumulative_reported_input_tokens || 0), 0),
+    cumulative_estimated_input_tokens: runtimes.reduce((total, runtime) => total + (runtime.cumulative_estimated_input_tokens || 0), 0),
+    cumulative_output_tokens: runtimes.reduce((total, runtime) => total + runtime.cumulative_output_tokens, 0),
+    cumulative_total_tokens: runtimes.reduce((total, runtime) => total + runtime.cumulative_total_tokens, 0),
+    input_token_accounting: accountingKinds.size === 1 ? [...accountingKinds][0] : "mixed",
+    compaction_count: checkpoints.reduce((maximum, checkpoint) => Math.max(maximum, checkpoint.provider_state?.compaction_count || 0), 0),
+    tool_rounds: checkpoints.reduce((total, checkpoint) => total + (checkpoint.provider_state?.tool_rounds || 0), 0),
+  };
+}
+
 export function transitionTaskCheckpoint(
   checkpoint: TaskCheckpointRecord,
   input: {
@@ -200,6 +224,7 @@ export function transitionTaskCheckpoint(
           in_loop_compaction_count: provider.in_loop_compaction_count,
           context_snapshot_id: provider.context_snapshot_id,
           context_pressure_peak_tokens: provider.context_pressure_peak_tokens,
+          active_context_tokens: provider.active_context_tokens,
           pruned_tool_result_count: provider.pruned_tool_result_count,
           repeated_tool_call_limit_reached: provider.repeated_tool_call_limit_reached,
           tool_rounds: provider.tool_rounds,
