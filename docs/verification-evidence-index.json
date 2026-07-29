@@ -252,10 +252,35 @@
       ]
     },
     {
-      "scenario": "desktop-production-incident",
-      "recorded_at": "2026-07-29T18:54:37.501Z",
+      "scenario": "verification-baseline",
+      "recorded_at": "2026-07-29T18:54:38.676Z",
       "git_commit": "d8ac0b5a006d3e13684132c2e6c92a3d490ba8cb",
       "working_tree_dirty": true,
+      "evidence_root": "output/verification",
+      "manifest_sha256": "620d7632dbb99a8cb06797626c82b350b19bcce7ebb75854802b460cf20da466",
+      "artifacts": [
+        {
+          "path": "output/verification/command-results.json",
+          "sha256": "1a0651f70d766a8e4676a4c788362942b1d7a02aeea4b31be4ba1fd05367545a",
+          "size_bytes": 594
+        },
+        {
+          "path": "output/verification/verification-report.json",
+          "sha256": "515d9dc92283af0171c333140b286f1e7cec97cb32d905ca9028bf3fe6acc8d6",
+          "size_bytes": 1765
+        },
+        {
+          "path": "output/verification/verification-report.md",
+          "sha256": "532f5bd2cfdc2ebeeb8f2cffba8983ed8c39142c464ed6d332d9f72bf75d1950",
+          "size_bytes": 1082
+        }
+      ]
+    },
+    {
+      "scenario": "desktop-production-incident",
+      "recorded_at": "2026-07-29T18:59:37.847Z",
+      "git_commit": "9ce2f21ad1e6bb8978a07d62f2606df14aad6cb7",
+      "working_tree_dirty": false,
       "evidence_root": "output/desktop-workflow-production-e2e",
       "manifest_sha256": "3bc815fb14c40a6de4ad933c0cb0b8c5319b83c36990a0fe25e662f9290963b5",
       "artifacts": [
@@ -353,11 +378,11 @@
     },
     {
       "scenario": "verification-baseline",
-      "recorded_at": "2026-07-29T18:54:38.676Z",
-      "git_commit": "d8ac0b5a006d3e13684132c2e6c92a3d490ba8cb",
-      "working_tree_dirty": true,
+      "recorded_at": "2026-07-29T18:59:39.077Z",
+      "git_commit": "9ce2f21ad1e6bb8978a07d62f2606df14aad6cb7",
+      "working_tree_dirty": false,
       "evidence_root": "output/verification",
-      "manifest_sha256": "620d7632dbb99a8cb06797626c82b350b19bcce7ebb75854802b460cf20da466",
+      "manifest_sha256": "2c625a6a12e82e7389a7c1349c5e4195b192b1a70027a5734ac26b21df50499c",
       "artifacts": [
         {
           "path": "output/verification/command-results.json",
@@ -366,13 +391,13 @@
         },
         {
           "path": "output/verification/verification-report.json",
-          "sha256": "515d9dc92283af0171c333140b286f1e7cec97cb32d905ca9028bf3fe6acc8d6",
-          "size_bytes": 1765
+          "sha256": "1c15363ea6b57bbcd0012e8756b77b25bed7cea797a2afb127b1cefdd265bb0c",
+          "size_bytes": 1766
         },
         {
           "path": "output/verification/verification-report.md",
-          "sha256": "532f5bd2cfdc2ebeeb8f2cffba8983ed8c39142c464ed6d332d9f72bf75d1950",
-          "size_bytes": 1082
+          "sha256": "7ee4cd04f7d74e829a349ca0ba08bc98342177d774af52d1f44db3bcd8571b64",
+          "size_bytes": 1081
         }
       ]
     }
