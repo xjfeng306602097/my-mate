@@ -374,6 +374,9 @@ function baseSystemPrompt(session: SessionRecord, toolsEnabled = true, allowedTo
       ? "Use join_policy=all when every dependency is required, any when the first completed dependency is sufficient, and quorum with join_quorum for threshold joins. A condition is evaluated against shared state only after the join is satisfied; a false condition skips the node rather than failing the DAG. Keep the graph acyclic and express bounded rework through retries, a revised proposal, or a delegated child DAG."
       : null,
     dagProposalAvailable
+      ? "Treat DAG control flow as explicit data, never as an Agent-name convention. A node that audits, synthesizes, approves, deploys, or otherwise consumes prior execution evidence must declare depends_on and requires_upstream_evidence=true. For outcome-driven branches, declare output_contract fields such as outcome or decision, set outcome_path when needed, and provide explicit edges whose from_port values match the possible output values (for example continue, revise, escalate, or stop). Route unresolved outcomes to a Human Gate when user intervention is required."
+      : null,
+    dagProposalAvailable
       ? "Use kind=human_gate only for a real user approval or structured user input boundary. Supply human_gate.gate_type, prompt, input_schema, and auto_resume. Never approve, reject, or submit a Human Gate on the user's behalf, and never claim the DAG resumed until the gate tool or DAG status provides that evidence."
       : null,
     delegationAvailable

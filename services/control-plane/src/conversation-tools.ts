@@ -464,8 +464,29 @@ const BUILT_IN_CONVERSATION_TOOL_DEFINITIONS = [
               max_tool_rounds: { type: ["integer", "null"], minimum: 1, maximum: 128 },
               max_runtime_seconds: { type: ["integer", "null"], minimum: 30, maximum: 86400 },
               reviewer_node_id: { type: ["string", "null"], maxLength: 160 },
+              requires_upstream_evidence: { type: "boolean" },
+              outcome_path: { type: ["string", "null"], maxLength: 320 },
             },
             required: ["node_id", "name", "kind", "objective", "depends_on"],
+            additionalProperties: false,
+          },
+        },
+        edges: {
+          type: "array",
+          maxItems: 400,
+          items: {
+            type: "object",
+            properties: {
+              edge_id: { type: "string", maxLength: 160 },
+              from_node_id: { type: "string", minLength: 1, maxLength: 160 },
+              from_port: { type: "string", minLength: 1, maxLength: 80 },
+              to_node_id: { type: "string", minLength: 1, maxLength: 160 },
+              to_port: { type: "string", minLength: 1, maxLength: 80 },
+              condition: { type: ["object", "null"] },
+              label: { type: ["string", "null"], maxLength: 160 },
+              priority: { type: "integer", minimum: 0, maximum: 10000 },
+            },
+            required: ["from_node_id", "to_node_id"],
             additionalProperties: false,
           },
         },
@@ -1018,7 +1039,7 @@ function validateToolArguments(toolName: string, args: Record<string, unknown>, 
   if (toolName === "dag_propose") {
     const templateId = typeof args.template_id === "string" ? args.template_id.trim() : "";
     const nodes = Array.isArray(args.nodes) ? args.nodes : [];
-    if (keys.some((key) => !["title", "objective", "nodes", "policy", "team_id", "reason", "risk_level", "state_schema", "initial_state", "idempotency_key", "template_id"].includes(key)) ||
+    if (keys.some((key) => !["title", "objective", "nodes", "edges", "policy", "team_id", "reason", "risk_level", "state_schema", "initial_state", "idempotency_key", "template_id"].includes(key)) ||
         typeof args.title !== "string" || !args.title.trim() ||
         typeof args.objective !== "string" || !args.objective.trim() ||
         (!templateId && !nodes.length) ||
@@ -1540,10 +1561,29 @@ async function agentOrchestrationToolResult(session: SessionRecord, toolName: st
           max_tool_rounds: typeof node.max_tool_rounds === "number" ? node.max_tool_rounds : null,
           max_runtime_seconds: typeof node.max_runtime_seconds === "number" ? node.max_runtime_seconds : null,
           reviewer_node_id: typeof node.reviewer_node_id === "string" ? node.reviewer_node_id : null,
-          metadata: {},
+          metadata: {
+            requires_upstream_evidence: node.requires_upstream_evidence === true,
+            outcome_path: typeof node.outcome_path === "string" && node.outcome_path.trim()
+              ? node.outcome_path.trim()
+              : null,
+          },
         };
       }),
-      edges: [],
+      edges: Array.isArray(args.edges) ? (args.edges as Array<Record<string, unknown>>).map((edge, index) => ({
+        edge_id: typeof edge.edge_id === "string" && edge.edge_id.trim()
+          ? edge.edge_id.trim()
+          : `edge_${index + 1}_${String(edge.from_node_id || "")}_${String(edge.to_node_id || "")}`,
+        from_node_id: String(edge.from_node_id || ""),
+        from_port: typeof edge.from_port === "string" && edge.from_port.trim() ? edge.from_port.trim() : "success",
+        to_node_id: String(edge.to_node_id || ""),
+        to_port: typeof edge.to_port === "string" && edge.to_port.trim() ? edge.to_port.trim() : "input",
+        condition: edge.condition && typeof edge.condition === "object" && !Array.isArray(edge.condition)
+          ? edge.condition as Record<string, unknown>
+          : null,
+        label: typeof edge.label === "string" && edge.label.trim() ? edge.label.trim() : null,
+        priority: Number.isInteger(edge.priority) ? Number(edge.priority) : index,
+        metadata: {},
+      })) : [],
       state_schema: args.state_schema && typeof args.state_schema === "object" && !Array.isArray(args.state_schema) ? args.state_schema as Record<string, unknown> : {},
       initial_state: args.initial_state && typeof args.initial_state === "object" && !Array.isArray(args.initial_state) ? args.initial_state as Record<string, unknown> : {},
       policy: args.policy && typeof args.policy === "object" && !Array.isArray(args.policy) ? args.policy as DagDefinition["policy"] : {},

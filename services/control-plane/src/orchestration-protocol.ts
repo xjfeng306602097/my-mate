@@ -29,6 +29,7 @@ import type {
 } from "./types.js";
 import { isPlainObject, nowIso } from "./utils.js";
 import { assertContractValue, compileContractSchema } from "./dag-state-contract.js";
+import { reviewerOutputContract } from "./agent-reviewer-contract.js";
 
 const AGENT_ROLES = new Set<AgentRole>(["orchestrator", "supervisor", "worker", "reviewer", "specialist"]);
 const AUTONOMY_MODES = new Set<AgentAutonomyMode>(["review_first", "assisted", "autopilot"]);
@@ -551,8 +552,10 @@ export function compileDagProposalToAgentDag(input: {
     compileContractSchema(node.output_contract, `Node ${node.node_id} output_contract`);
   }
   const availableTools = input.availableToolNames ? new Set(input.availableToolNames) : null;
-  const executable = topologicalNodes(definition).filter((node) => node.kind !== "end");
-  if (!executable.length) throw Object.assign(new Error("DagDefinition has no executable Agent nodes."), { code: "dag_definition_empty" });
+  const executable = topologicalNodes(definition);
+  if (!executable.some((node) => node.kind !== "end")) {
+    throw Object.assign(new Error("DagDefinition has no executable nodes before End."), { code: "dag_definition_empty" });
+  }
   const executableIds = new Set(executable.map((node) => node.node_id));
   const planned = executable.map((node) => {
     if (node.depends_on.some((dependency) => !executableIds.has(dependency))) {
@@ -577,7 +580,15 @@ export function compileDagProposalToAgentDag(input: {
         missing_tools: missingTools,
       });
     }
-    return { node, binding };
+    const kind = binding.agent_role === "reviewer" ? "reviewer" : node.kind;
+    const requiresUpstreamEvidence = kind === "reviewer" || node.metadata.requires_upstream_evidence === true;
+    if (requiresUpstreamEvidence && node.depends_on.length === 0) {
+      throw Object.assign(new Error(`Node ${node.node_id} requires upstream execution evidence, but has no dependencies.`), {
+        code: "agent_node_entry_evidence_missing",
+        node_id: node.node_id,
+      });
+    }
+    return { node, binding, kind, requiresUpstreamEvidence };
   });
   let dag: AgentDagRecord | null = null;
   try {
@@ -604,19 +615,22 @@ export function compileDagProposalToAgentDag(input: {
     });
     const runtimeNodeIds = new Map<string, string>();
     const runtimeTaskIds = new Map<string, string>();
-    for (const { node, binding } of planned) {
-      const reviewedTaskId = node.kind === "reviewer" && node.depends_on.length
+    for (const { node, binding, kind, requiresUpstreamEvidence } of planned) {
+      const reviewedTaskId = kind === "reviewer" && node.depends_on.length
         ? runtimeTaskIds.get(node.depends_on[0]!) || null
         : null;
+      const expectedOutput = kind === "reviewer"
+        ? reviewerOutputContract(node.output_contract)
+        : node.output_contract;
       const added = addAgentDagTask({
         dag,
         name: node.name,
         objective: node.objective,
         binding,
-        role: node.kind === "reviewer" ? "reviewer" : binding.agent_role,
-        kind: node.kind,
+        role: kind === "reviewer" ? "reviewer" : binding.agent_role,
+        kind,
         dependsOn: node.depends_on.map((dependency) => runtimeNodeIds.get(dependency)!),
-        expectedOutput: node.output_contract,
+        expectedOutput,
         acceptanceCriteria: node.acceptance_criteria?.length
           ? node.acceptance_criteria
           : binding.capability_policy?.acceptance_criteria || [],
@@ -643,6 +657,7 @@ export function compileDagProposalToAgentDag(input: {
         humanGate: node.human_gate,
         loop: node.loop,
         retryPolicy: node.retry_policy,
+        requiresUpstreamEvidence,
         maxToolRounds: node.max_tool_rounds || undefined,
         maxRuntimeSeconds: node.max_runtime_seconds || undefined,
         idempotencyKey: `proposal:${input.proposal.proposal_id}:${node.node_id}`,
@@ -650,16 +665,21 @@ export function compileDagProposalToAgentDag(input: {
       added.node.metadata = {
         ...added.node.metadata,
         ...node.metadata,
+        entry_policy: {
+          ...(isPlainObject(added.node.metadata.entry_policy) ? added.node.metadata.entry_policy : {}),
+          ...(isPlainObject(node.metadata.entry_policy) ? node.metadata.entry_policy : {}),
+          requires_upstream_evidence: requiresUpstreamEvidence,
+        },
         definition_node_id: node.node_id,
         proposal_id: input.proposal.proposal_id,
       };
       runtimeNodeIds.set(node.node_id, added.node.node_id);
       runtimeTaskIds.set(node.node_id, added.task.task_id);
     }
-    for (const { node } of planned) {
+    for (const { node, kind } of planned) {
       const runtimeNode = dag.nodes.find((item) => item.node_id === runtimeNodeIds.get(node.node_id));
       if (runtimeNode && node.reviewer_node_id) runtimeNode.reviewer_node_id = runtimeNodeIds.get(node.reviewer_node_id) || null;
-      if (node.kind === "reviewer") {
+      if (kind === "reviewer") {
         for (const dependency of node.depends_on) {
           const reviewedNode = dag.nodes.find((item) => item.node_id === runtimeNodeIds.get(dependency));
           if (reviewedNode) reviewedNode.reviewer_node_id = runtimeNodeIds.get(node.node_id) || null;

@@ -1,6 +1,6 @@
 import { isDeepStrictEqual } from "node:util";
 
-export type EdgeOutcomeStatus = "completed" | "failed" | "cancelled" | "handoff";
+export type EdgeOutcomeStatus = "completed" | "blocked" | "failed" | "cancelled" | "handoff";
 
 export interface EdgeConditionContext {
   outcome: {

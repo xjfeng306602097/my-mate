@@ -400,6 +400,94 @@
           "size_bytes": 1081
         }
       ]
+    },
+    {
+      "scenario": "agent-dag-generic-control-flow-r5-2026-08-04",
+      "recorded_at": "2026-08-04T09:50:50.741Z",
+      "git_commit": "822df47b2e9784cd32e58b35c35640ac1608bf82",
+      "working_tree_dirty": true,
+      "evidence_root": "docs/evidence/agent-dag-control-flow-e2e-20260804",
+      "manifest_sha256": "9fa5e0ff59a46e1e723b866cd1e75395ff45872fef11abf2150ee9980a75c56c",
+      "artifacts": [
+        {
+          "path": "docs/evidence/agent-dag-control-flow-e2e-20260804/r5-proposal-review-ready.png",
+          "sha256": "c7911675b0378485e3a689fc22eea9ccbb249077dba1fdf5a55622c248d1073a",
+          "size_bytes": 204035
+        },
+        {
+          "path": "docs/evidence/agent-dag-control-flow-e2e-20260804/r5-human-gate-waiting.png",
+          "sha256": "8389316554428861cf52d17853c92bb1b0590c61f1e5c5bcb8017aed084fed10",
+          "size_bytes": 191757
+        },
+        {
+          "path": "docs/evidence/agent-dag-control-flow-e2e-20260804/r5-terminal-timeline.jpg",
+          "sha256": "4c0b1c4e5349aa4e4b451e64eccf7cbbfbd1c743f2ac524b85255ae21022e5f0",
+          "size_bytes": 179919
+        },
+        {
+          "path": "docs/evidence/agent-dag-control-flow-e2e-20260804/r5-evidence.md",
+          "sha256": "488d6124662207e2ff4f34a23b3e3575cfe6f1724be21c5587e7e712c4641173",
+          "size_bytes": 2478
+        },
+        {
+          "path": "docs/evidence/agent-dag-control-flow-e2e-20260804/r5-evidence.json",
+          "sha256": "9fa5e0ff59a46e1e723b866cd1e75395ff45872fef11abf2150ee9980a75c56c",
+          "size_bytes": 3357
+        }
+      ]
+    },
+    {
+      "scenario": "agent-dag-generic-control-flow-r6-restart-2026-08-04",
+      "recorded_at": "2026-08-04T12:00:05.281Z",
+      "git_commit": "822df47b2e9784cd32e58b35c35640ac1608bf82",
+      "working_tree_dirty": true,
+      "evidence_root": "docs/evidence/agent-dag-control-flow-e2e-20260804",
+      "manifest_sha256": "cc9e777878d0208f623812496aaef1a107a81c40a519116aa537b5d36a1d8214",
+      "artifacts": [
+        {
+          "path": "docs/evidence/agent-dag-control-flow-e2e-20260804/r6-proposal-review-ready.png",
+          "sha256": "13455f30a95e6488fc91c6089a3df38d13358d5318b04379b47f0f01ed0c7c7c",
+          "size_bytes": 193046
+        },
+        {
+          "path": "docs/evidence/agent-dag-control-flow-e2e-20260804/r6-human-gate-waiting.png",
+          "sha256": "5a5ff988622a3952fa270b2d472001578f2570003ae2ef14e345c11a342823c6",
+          "size_bytes": 194451
+        },
+        {
+          "path": "docs/evidence/agent-dag-control-flow-e2e-20260804/r6-recovered-waiting.png",
+          "sha256": "bbffe7f34c63af24f9dc0593cfdaa2a3daaee5b7ca3f62663b742a685b7a90ac",
+          "size_bytes": 151232
+        },
+        {
+          "path": "docs/evidence/agent-dag-control-flow-e2e-20260804/r6-gate-approved-auto-run.png",
+          "sha256": "824f01ddb25475020e7625892619f98e16049a2f41acdc05173b64476001dd56",
+          "size_bytes": 144991
+        },
+        {
+          "path": "docs/evidence/agent-dag-control-flow-e2e-20260804/r6-terminal-run-book.png",
+          "sha256": "75c6a647645c2031f04f13ef4ff88ca33fc01ece964ccd5326d7486697d7a871",
+          "size_bytes": 181836,
+          "evidence_role": "terminal_pass"
+        },
+        {
+          "path": "docs/evidence/agent-dag-control-flow-e2e-20260804/r6-first-preparing-conversation.png",
+          "sha256": "4162ea8ed111db09f70aad719d89dcf6c0f3bcba31cb6d9b776885f5a58a65c8",
+          "size_bytes": 111190,
+          "evidence_role": "historical_incomplete_attempt",
+          "used_as_pass_evidence": false
+        },
+        {
+          "path": "docs/evidence/agent-dag-control-flow-e2e-20260804/r6-evidence.md",
+          "sha256": "5319f34b3ef4b7398d766c9afe512386b27cd590bae3a61f12401d645fef17ee",
+          "size_bytes": 3048
+        },
+        {
+          "path": "docs/evidence/agent-dag-control-flow-e2e-20260804/r6-evidence.json",
+          "sha256": "cc9e777878d0208f623812496aaef1a107a81c40a519116aa537b5d36a1d8214",
+          "size_bytes": 3631
+        }
+      ]
     }
   ]
 }

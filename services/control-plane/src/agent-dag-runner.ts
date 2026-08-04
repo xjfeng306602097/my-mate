@@ -36,6 +36,7 @@ import {
 import { evaluateEdgeCondition, routingPortsMatch, type EdgeConditionContext, type EdgeConditionEvaluation } from "./runtime/edge-condition.js";
 import { estimateUsageCost } from "./evaluation/pricing/estimator.js";
 import type { UsageSummary } from "@my-mate/shared-types/runtime-protocol";
+import { reviewerOutputContract } from "./agent-reviewer-contract.js";
 
 type TurnHandler = (input: ConversationStreamTurnInput) => Promise<ConversationStreamTurnResult>;
 
@@ -235,7 +236,7 @@ function edgeConditionEvaluation(
 }
 
 function terminalRouteStatus(status: AgentDagNode["status"]): boolean {
-  return status === "completed" || status === "failed" || status === "skipped" || status === "cancelled";
+  return status === "completed" || status === "blocked" || status === "failed" || status === "skipped" || status === "cancelled";
 }
 
 function routeObservedValue(value: unknown): unknown {
@@ -249,11 +250,25 @@ function sourceRoutingPort(dag: AgentDagRecord, node: AgentDagNode): string {
   if (node.status === "failed") return "failure";
   if (node.status === "skipped") return "skipped";
   if (node.status === "cancelled") return "cancelled";
+  const outgoingPorts = dag.edges
+    .filter((edge) => edge.from_node_id === node.node_id)
+    .map((edge) => edge.from_port.trim().toLowerCase());
+  const output = valueAtPath(dag.state, `nodes.${node.node_id}.output`);
+  const configuredOutcomePath = typeof node.metadata.outcome_path === "string"
+    ? node.metadata.outcome_path.trim()
+    : "";
+  const outcomePaths = [configuredOutcomePath, "outcome", "route", "decision", "verdict"].filter(Boolean);
+  for (const path of outcomePaths) {
+    const value = valueAtPath(output, path);
+    if (typeof value !== "string") continue;
+    const port = value.trim().toLowerCase();
+    if (outgoingPorts.includes(port)) return port;
+  }
+  if (node.status === "blocked") return "blocked";
   if (node.kind === "condition" || node.kind === "branch") {
-    const outgoingPorts = dag.edges.filter((edge) => edge.from_node_id === node.node_id).map((edge) => edge.from_port);
-    if (outgoingPorts.some((port) => port === "true" || port === "false")) {
-      return (node.metadata.control_output as { passed?: unknown } | undefined)?.passed ? "true" : "false";
-    }
+    const passed = Boolean((node.metadata.control_output as { passed?: unknown } | undefined)?.passed);
+    if (!passed) return "false";
+    if (outgoingPorts.includes("true")) return "true";
   }
   return "success";
 }
@@ -264,7 +279,15 @@ function routeDecisionForSource(dag: AgentDagRecord, node: AgentDagNode): AgentD
   const sourcePort = sourceRoutingPort(dag, node);
   const content = valueAtPath(dag.state, `nodes.${node.node_id}.output`) ?? node.metadata.control_output ?? null;
   const context: EdgeConditionContext = {
-    outcome: { status: node.status === "failed" ? "failed" : node.status === "cancelled" ? "cancelled" : "completed" },
+    outcome: {
+      status: node.status === "failed"
+        ? "failed"
+        : node.status === "blocked"
+          ? "blocked"
+          : node.status === "cancelled"
+            ? "cancelled"
+            : "completed",
+    },
     handoff: { port: sourcePort, content, content_ref: null, summary: null },
     error: node.status === "failed" ? { code: node.metadata.error_code || "agent_node_failed", message: node.metadata.error_message || null } : null,
     source: { node_id: node.node_id, node_run_id: node.node_id, name: node.name, attempt: Number(node.metadata.attempt || 0) },
@@ -327,8 +350,10 @@ function persistResolvedRoutes(dag: AgentDagRecord): Map<string, AgentDagEventRe
       fence: activeLeaseFence(dag.dag_id),
     });
     latest.set(node.node_id, event);
-    if (node.status === "failed" && decision.selected_edge_ids.length) {
-      node.metadata = { ...node.metadata, failure_routed: true, failure_route_event_id: event.event_id };
+    if (decision.selected_edge_ids.length && (node.status === "failed" || node.status === "blocked")) {
+      node.metadata = node.status === "failed"
+        ? { ...node.metadata, failure_routed: true, failure_route_event_id: event.event_id }
+        : { ...node.metadata, block_routed: true, block_route_event_id: event.event_id };
     }
   }
   return latest;
@@ -346,7 +371,14 @@ function explicitRouteState(
   if (sourceIds.length !== dependencies.size || sourceIds.some((sourceId) => !dependencies.has(sourceId))) {
     return { explicit: false, satisfied: false, resolved: false };
   }
-  const resolved = sourceIds.every((sourceId) => routeEvents.has(sourceId));
+  const resolved = sourceIds.every((sourceId) => {
+    const event = routeEvents.get(sourceId);
+    if (!event) return false;
+    // A blocked source without a matching blocked route is waiting for
+    // intervention, not terminally routed. Keep its successors queued so a
+    // Human Gate or other recovery can later publish the real outcome port.
+    return event.payload.source_status !== "blocked" || event.payload.selected_edge_ids.length > 0;
+  });
   const selected = incoming.filter((edge) => routeEvents.get(edge.from_node_id)?.payload.selected_edge_ids.includes(edge.edge_id));
   const selectedSources = new Set(selected.map((edge) => edge.from_node_id));
   const satisfied = node.join_policy === "any"
@@ -444,7 +476,9 @@ function parseExpectedOutput(text: string, expectedOutput: Record<string, unknow
 }
 
 function parseReviewerOutput(summary: string): { output: Record<string, unknown>; verdict: AgentReviewerVerdict } | null {
-  const parsed = parseStrictJsonObject(summary);
+  const trimmed = summary.trim();
+  const fenced = trimmed.match(/^```(?:json)?\s*([\s\S]*?)\s*```$/iu)?.[1]?.trim() || null;
+  const parsed = parseStrictJsonObject(trimmed) || (fenced ? parseStrictJsonObject(fenced) : null);
   if (!parsed || (parsed.verdict !== "accepted" && parsed.verdict !== "rejected")) return null;
   if (!Array.isArray(parsed.criteria) || !Array.isArray(parsed.issues) || !Array.isArray(parsed.required_revisions)) return null;
   const criteria = parsed.criteria.flatMap((item) => {
@@ -1397,7 +1431,7 @@ export class AgentDagRunner {
       persistResolvedRoutes(dag);
       const hasFailed = dag.nodes.some((node) => node.status === "failed" && node.metadata.failure_routed !== true);
       const allTerminal = dag.nodes.length > 0 && dag.nodes.every((node) => ["completed", "skipped", "failed", "cancelled", "blocked"].includes(node.status));
-      const hasBlocked = dag.nodes.some((node) => node.status === "blocked");
+      const hasBlocked = dag.nodes.some((node) => node.status === "blocked" && node.metadata.block_routed !== true);
       const hasPendingHumanGate = listAgentDagGates(dag.workspace_id, dag.dag_id).some((gate) => gate.status === "pending");
       const reviewerNodes = dag.nodes.filter((node) => node.role === "reviewer");
       const reviewerSatisfied = !dag.policy.require_reviewer || (reviewerNodes.length > 0 && reviewerNodes.every((node) => node.status === "completed" && node.metadata.review_verdict === "accepted"));
@@ -1603,6 +1637,10 @@ export class AgentDagRunner {
   private requeueRejectedReviews(dag: AgentDagRecord): boolean {
     let requeued = false;
     for (const reviewerNode of dag.nodes.filter((node) => node.role === "reviewer" && node.status === "blocked" && node.metadata.review_verdict === "rejected")) {
+      // Explicit graph routing always wins. The legacy automatic Reviewer
+      // rework behavior is only a fallback when the DAG has no matching
+      // rejected/rework/escalation branch.
+      if (routeDecisionForSource(dag, reviewerNode)?.selected_edge_ids.length) continue;
       const reviewerTask = getAgentTask(dag.workspace_id, reviewerNode.task_id);
       const reviewedTaskId = typeof reviewerTask?.context.review_task_id === "string" ? reviewerTask.context.review_task_id : null;
       const reviewedTask = reviewedTaskId ? getAgentTask(dag.workspace_id, reviewedTaskId) : null;
@@ -1879,7 +1917,10 @@ export class AgentDagRunner {
       const dependencyContext = node.role !== "reviewer" && node.depends_on.length
         ? `\n\nDirect dependency results (durable Control Plane records):\n${JSON.stringify(dependencyResultBundle(dag, node), null, 2)}`
         : "";
-      const executableOutputContract = normalizeContractSchema(task.expected_output);
+      const effectiveOutputContract = node.role === "reviewer"
+        ? reviewerOutputContract(task.expected_output)
+        : task.expected_output;
+      const executableOutputContract = normalizeContractSchema(effectiveOutputContract);
       const expectedArtifacts = expectedContractArtifacts(task.expected_output);
       const outputContract = executableOutputContract
         ? `\n\nReturn a JSON object matching this output schema:\n${JSON.stringify(executableOutputContract, null, 2)}`
@@ -1995,7 +2036,7 @@ export class AgentDagRunner {
       if (node.role === "reviewer" && !reviewerOutput) {
         const correction = await this.options.turnHandler({
           sessionId: session.session_id,
-          content: "Your previous Reviewer response did not match the required wire format. Return the same verdict again as exactly one raw JSON object, with no Markdown fence, introduction, explanation, tool request, or trailing text. Use this shape exactly: {\"verdict\":\"accepted\",\"criteria\":[{\"name\":\"criterion\",\"passed\":true,\"detail\":\"evidence\"}],\"issues\":[\"issue text\"],\"required_revisions\":[\"revision text\"]}. Every issues and required_revisions item must be a JSON string, never an object.",
+          content: `Your previous Reviewer response did not match the required wire format. Return the same verdict again as exactly one raw JSON object matching this schema, with no Markdown fence, introduction, explanation, tool request, or trailing text:\n${JSON.stringify(executableOutputContract, null, 2)}\nEvery issues and required_revisions item must be a JSON string, never an object. Include every required field using its exact field name.`,
           allowedToolNames: [],
           maxToolRounds: task.budget.max_tool_rounds,
           accumulatedToolRounds: usedToolRounds,
@@ -2023,7 +2064,7 @@ export class AgentDagRunner {
       );
       const artifacts = artifactReferences(session.session_id, agentRun.agent_run_id);
       const structuredOutput = reviewerOutput?.output || parsedSummary || (executableOutputContract ? parseExpectedOutput(summary, task.expected_output) : null) || { text: summary };
-      assertContractValue(structuredOutput, task.expected_output, `Node ${node.name} output`);
+      assertContractValue(structuredOutput, effectiveOutputContract, `Node ${node.name} output`);
       assertExecutionEvidence(task, session.session_id, structuredOutput);
       const verdict = reviewerOutput?.verdict || null;
       const accepted = verdict?.verdict !== "rejected";

@@ -35,6 +35,7 @@ import type {
 import { nowIso, slugify } from "./utils.js";
 import { getAgentRun, getAgentVersion, getPublishedAgentVersion, listAgentDefinitions, listAgentRuns, normalizeAgentBindingSnapshot, saveAgentRun } from "./agent-runtime-store.js";
 import { assertAgentDagLeaseFence, getAgentDagLease, reclaimExpiredAgentDagLease } from "./agent-dag-lease-store.js";
+import { reviewerOutputContract } from "./agent-reviewer-contract.js";
 import {
   AGENT_DAG_LIFECYCLE,
   AGENT_TASK_LIFECYCLE,
@@ -426,6 +427,7 @@ export function addAgentDagTask(input: {
   humanGate?: AgentHumanGateConfig | null;
   loop?: AgentDagLoopConfig | null;
   retryPolicy?: RetryPolicy;
+  requiresUpstreamEvidence?: boolean;
 }): { dag: AgentDagRecord; task: AgentTaskRecord; node: AgentDagNode } {
   const existing = input.dag.nodes.find((node) => {
     const task = getAgentTask(input.dag.workspace_id, node.task_id);
@@ -448,6 +450,16 @@ export function addAgentDagTask(input: {
   const role = input.role || input.binding.agent_role;
   if (role !== input.binding.agent_role) {
     throw Object.assign(new Error(`DAG role ${role} does not match bound Agent role ${input.binding.agent_role}.`), { code: "agent_role_binding_mismatch" });
+  }
+  const kind = role === "reviewer" ? "reviewer" : input.kind || "agent_task";
+  if (kind === "reviewer" && role !== "reviewer") {
+    throw Object.assign(new Error("Reviewer DAG nodes must bind an Agent with the reviewer role."), { code: "agent_reviewer_binding_required" });
+  }
+  const requiresUpstreamEvidence = input.requiresUpstreamEvidence === true || kind === "reviewer";
+  if (requiresUpstreamEvidence && dependencies.length === 0) {
+    throw Object.assign(new Error(`${input.name} requires upstream execution evidence, but has no dependencies.`), {
+      code: "agent_node_entry_evidence_missing",
+    });
   }
   const depth = parentTask ? parentTask.depth + 1 : input.dag.delegation_depth + 1;
   if (depth > input.dag.policy.max_delegation_depth) throw Object.assign(new Error("Maximum Agent delegation depth exceeded."), { code: "agent_delegation_depth_exceeded" });
@@ -479,7 +491,7 @@ export function addAgentDagTask(input: {
     title: input.name.trim().slice(0, 160),
     objective: input.objective.trim().slice(0, 32_000),
     context: input.context || {},
-    expected_output: input.expectedOutput || {},
+    expected_output: kind === "reviewer" ? reviewerOutputContract(input.expectedOutput) : input.expectedOutput || {},
     acceptance_criteria: unique(input.acceptanceCriteria?.length ? input.acceptanceCriteria : input.binding.capability_policy?.acceptance_criteria),
     verification_steps: unique(input.verificationSteps?.length ? input.verificationSteps : input.binding.capability_policy?.verification_steps),
     binding_snapshot: input.binding,
@@ -506,7 +518,7 @@ export function addAgentDagTask(input: {
     task_id: task.task_id,
     binding_snapshot: input.binding,
     role,
-    kind: input.kind || (role === "reviewer" ? "reviewer" : "agent_task"),
+    kind,
     depends_on: dependencies,
     join_policy: input.joinPolicy || "all",
     join_quorum: input.joinPolicy === "quorum" ? Math.max(1, Math.min(input.joinQuorum || dependencies.length || 1, dependencies.length || 1)) : null,
@@ -527,7 +539,11 @@ export function addAgentDagTask(input: {
     reviewer_node_id: input.reviewerNodeId || null,
     acceptance_criteria: task.acceptance_criteria,
     verification_steps: task.verification_steps,
-    metadata: {},
+    metadata: {
+      entry_policy: {
+        requires_upstream_evidence: requiresUpstreamEvidence,
+      },
+    },
   };
   saveAgentTask(task);
   input.dag.nodes.push(node);

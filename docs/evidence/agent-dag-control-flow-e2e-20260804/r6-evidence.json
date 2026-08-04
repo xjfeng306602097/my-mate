@@ -1,0 +1,74 @@
+{
+  "run": "R6",
+  "captured_at": "2026-08-04T12:00:05.281Z",
+  "session_id": "sess_20260804T114555495Z_000_it5cnl",
+  "proposal_id": "prop_20260804T114749437Z_000_efq010",
+  "dag_id": "agent_dag_c1df1589-51a9-440d-bcff-527fc66694f4",
+  "terminal_status": "completed",
+  "proposal": {
+    "status": "confirmed",
+    "node_count": 7,
+    "edge_count": 6,
+    "unexpected_inferred_nodes": []
+  },
+  "gate": {
+    "gate_id": "agent_gate_77c78efe-1ad3-4a24-aa57-49182fd5f31b",
+    "type": "approval",
+    "status": "approved",
+    "auto_resume": true,
+    "resolution_source": "task_agent_drawer",
+    "resolved_by": "user",
+    "resolved_at": "2026-08-04T11:59:28.930Z"
+  },
+  "restart_recovery": {
+    "verified": true,
+    "evidence_screenshot": "r6-recovered-waiting.png",
+    "state_before_approval": "waiting_human",
+    "gate_status_after_restart": "blocked",
+    "successor_nodes_after_restart": "queued",
+    "decision_model_run_count_after_restart": 1,
+    "new_conversation_message_sent_after_restart": false
+  },
+  "nodes": [
+    { "name": "decision", "status": "completed", "model_run_count": 1, "outcome": "escalate" },
+    { "name": "fast_path", "status": "skipped", "model_run_count": 0, "reason": "port_mismatch" },
+    { "name": "approval_gate", "status": "completed", "model_run_count": 0, "outcome": "approved" },
+    { "name": "specialist_decision", "status": "completed", "model_run_count": 1, "outcome": "remediate" },
+    { "name": "direct_end", "status": "skipped", "model_run_count": 0, "reason": "port_mismatch" },
+    { "name": "remediation", "status": "completed", "model_run_count": 1, "outcome": "success" },
+    { "name": "final_end", "status": "completed", "model_run_count": 0, "outcome": "success" }
+  ],
+  "edges": [
+    "decision/fast_path -> fast_path/input",
+    "decision/escalate -> approval_gate/input",
+    "approval_gate/success -> specialist_decision/input",
+    "specialist_decision/direct -> direct_end/input",
+    "specialist_decision/remediate -> remediation/input",
+    "remediation/success -> final_end/input"
+  ],
+  "route_events": [
+    { "sequence": 6, "source": "decision", "source_port": "escalate", "selected_edge": "edge_2_decision_approval_gate", "result": "route_selected" },
+    { "sequence": 11, "source": "approval_gate", "source_port": "blocked", "selected_edge": null, "result": "no_matching_edge" },
+    { "sequence": 14, "source": "approval_gate", "source_port": "success", "selected_edge": "edge_3_approval_gate_specialist_decision", "result": "route_selected" },
+    { "sequence": 20, "source": "specialist_decision", "source_port": "remediate", "selected_edge": "edge_5_specialist_decision_remediation", "result": "route_selected" },
+    { "sequence": 27, "source": "remediation", "source_port": "success", "selected_edge": "edge_6_remediation_final_end", "result": "route_selected" },
+    { "sequence": 32, "source": "run", "selected_edge": null, "result": "completed" }
+  ],
+  "screenshots": [
+    "r6-proposal-review-ready.png",
+    "r6-human-gate-waiting.png",
+    "r6-recovered-waiting.png",
+    "r6-gate-approved-auto-run.png",
+    "r6-terminal-run-book.png"
+  ],
+  "historical_incomplete_attempt": {
+    "evidence_screenshot": "r6-first-preparing-conversation.png",
+    "result": "incomplete",
+    "used_as_pass_evidence": false
+  },
+  "notes": [
+    "The first incomplete R6 attempt is retained as r6-first-preparing-conversation.png and is not used as pass evidence.",
+    "This manifest was reconstructed from durable Control Plane records after the Terra evidence turn ended due model capacity; no runtime data was modified."
+  ],
+  "result": "passed"
+}

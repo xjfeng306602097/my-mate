@@ -855,7 +855,19 @@ test("Agent DAG Human Gate pauses without invoking a model and resumes from a du
   const gateNode = addAgentDagTask({ dag, name: "Approve release", objective: "Approve the release", binding: main, role: "orchestrator", kind: "human_gate", humanGate: { gate_type: "approval", prompt: "Approve release?", input_schema: {}, auto_resume: true }, stateOutput: [{ source_path: "$.human_gate.output", target_path: "$.user_approval", reducer: "replace" }], idempotencyKey: "release-gate" });
   gateNode.node.metadata = { ...gateNode.node.metadata, definition_node_id: "release-gate" };
   saveAgentDag(dag);
-  addAgentDagTask({ dag, name: "Release", objective: "Release after approval", binding: worker, dependsOn: [gateNode.node.node_id], condition: { path: "$.release-gate.approved", operator: "equals", value: true }, idempotencyKey: "release-worker" });
+  const releaseNode = addAgentDagTask({ dag, name: "Release", objective: "Release after approval", binding: worker, dependsOn: [gateNode.node.node_id], condition: { path: "$.release-gate.approved", operator: "equals", value: true }, idempotencyKey: "release-worker" });
+  dag.edges = [{
+    edge_id: "gate-release",
+    from_node_id: gateNode.node.node_id,
+    from_port: "success",
+    to_node_id: releaseNode.node.node_id,
+    to_port: "input",
+    condition: null,
+    label: "Approved",
+    priority: 0,
+    metadata: {},
+  }];
+  saveAgentDag(dag);
   let modelCalls = 0;
   const runner = new AgentDagRunner({ turnHandler: async (input) => {
     modelCalls += 1;
@@ -866,6 +878,7 @@ test("Agent DAG Human Gate pauses without invoking a model and resumes from a du
   const waiting = await runner.run({ workspaceId: "default", dagId: dag.dag_id });
   assert.equal(waiting.status, "waiting_human");
   assert.equal(modelCalls, 0);
+  assert.equal(getAgentDag("default", dag.dag_id)?.nodes.find((node) => node.node_id === releaseNode.node.node_id)?.status, "queued");
   const gate = listAgentDagGates("default", dag.dag_id)[0]!;
   assert.equal(gate.status, "pending");
   resolveAgentDagGate({ workspaceId: "default", gateId: gate.gate_id, approved: true, response: { approved: true, note: "ship it" }, resolvedBy: "test" });
@@ -930,6 +943,92 @@ test("Reviewer persists a structured verdict and verifies the reviewed result", 
   assert.match(reviewPrompt, /control_plane_verified/u);
   assert.match(reviewPrompt, /evidence_snapshot_revision/u);
   assert.equal(((listAgentResults(work.task.task_id)[0]?.verification.evidence.execution as { action_count?: number })?.action_count), 1);
+});
+
+test("Reviewer accepts one fenced JSON object without losing node-specific contract fields", async () => {
+  resetTestRoot();
+  configureAgents();
+  const main = createAgentBindingSnapshot({ agentId: "default-agent" });
+  const worker = createAgentBindingSnapshot({ agentId: "worker-agent" });
+  const reviewer = createAgentBindingSnapshot({ agentId: "reviewer-agent" });
+  const session = createSession({ title: "Fenced reviewer result", provider_connection_id: main.provider_connection_id, model: main.model });
+  const dag = createAgentDag({ workspaceId: "default", sessionId: session.session_id, idempotencyKey: "fenced-review", title: "Fenced review", objective: "Preserve the full Reviewer contract", orchestratorBinding: main, policy: { require_reviewer: true }, createdBy: "test" });
+  const work = addAgentDagTask({ dag, name: "Work", objective: "Produce evidence", binding: worker, idempotencyKey: "fenced-review-work" });
+  const review = addAgentDagTask({
+    dag,
+    name: "Review",
+    objective: "Review evidence",
+    binding: reviewer,
+    role: "reviewer",
+    dependsOn: [work.node.node_id],
+    context: { review_task_id: work.task.task_id },
+    expectedOutput: { summary: "string" },
+    idempotencyKey: "fenced-review-node",
+  });
+  let reviewerCalls = 0;
+  const runner = new AgentDagRunner({ turnHandler: async (input) => {
+    const child = getSession(input.sessionId)!;
+    const isReviewer = child.metadata.agent_task_id === review.task.task_id;
+    if (isReviewer) reviewerCalls += 1;
+    const text = isReviewer
+      ? '```json\n{"verdict":"accepted","summary":"Evidence verified.","criteria":[{"name":"evidence","passed":true,"detail":"present"}],"issues":[],"required_revisions":[]}\n```'
+      : '{"summary":"Evidence produced."}';
+    return { session: child, assistantMessage: createSessionMessage({ session_id: child.session_id, role: "orchestrator", kind: "text", content: { text } }) };
+  } });
+  assert.equal((await runner.run({ workspaceId: "default", dagId: dag.dag_id })).status, "completed");
+  assert.equal(reviewerCalls, 1, "a pure fenced JSON object must not require a lossy repair turn");
+  assert.equal(listAgentResults(review.task.task_id)[0]?.output.summary, "Evidence verified.");
+});
+
+test("Any blocked Agent can route through an explicit outcome port instead of freezing the DAG", async () => {
+  resetTestRoot();
+  configureAgents();
+  const main = createAgentBindingSnapshot({ agentId: "default-agent" });
+  const worker = createAgentBindingSnapshot({ agentId: "worker-agent" });
+  const session = createSession({ title: "Outcome routing", provider_connection_id: main.provider_connection_id, model: main.model });
+  const dag = createAgentDag({ workspaceId: "default", sessionId: session.session_id, idempotencyKey: "outcome-routing", title: "Outcome routing", objective: "Route a normal Agent decision", orchestratorBinding: main, createdBy: "test" });
+  const decision = addAgentDagTask({ dag, name: "Decision", objective: "Choose the next action", binding: worker, expectedOutput: { outcome: "string" }, idempotencyKey: "outcome-decision" });
+  const revise = addAgentDagTask({ dag, name: "Escalate", objective: "Resolve the blocked result", binding: worker, dependsOn: [decision.node.node_id], idempotencyKey: "outcome-revise" });
+  const publish = addAgentDagTask({ dag, name: "Publish", objective: "Publish the result", binding: worker, dependsOn: [decision.node.node_id], idempotencyKey: "outcome-publish" });
+  dag.edges = [
+    { edge_id: "decision-revise", from_node_id: decision.node.node_id, from_port: "escalate", to_node_id: revise.node.node_id, to_port: "input", condition: null, label: "Escalate", priority: 0, metadata: {} },
+    { edge_id: "decision-publish", from_node_id: decision.node.node_id, from_port: "publish", to_node_id: publish.node.node_id, to_port: "input", condition: null, label: "Publish", priority: 1, metadata: {} },
+  ];
+  decision.node.status = "blocked";
+  decision.task.status = "blocked";
+  dag.state = {
+    ...dag.state,
+    nodes: {
+      [decision.node.node_id]: {
+        summary: "A specialist decision is required.",
+        output: { outcome: "escalate" },
+        artifact_refs: [],
+      },
+    },
+  };
+  dag.state_revision += 1;
+  saveAgentTask(decision.task);
+  saveAgentDag(dag);
+  let decisionCalls = 0;
+  let reviseCalls = 0;
+  let publishCalls = 0;
+  const runner = new AgentDagRunner({ turnHandler: async (input) => {
+    const child = getSession(input.sessionId)!;
+    const taskId = String(child.metadata.agent_task_id || "");
+    if (taskId === decision.task.task_id) decisionCalls += 1;
+    if (taskId === revise.task.task_id) reviseCalls += 1;
+    if (taskId === publish.task.task_id) publishCalls += 1;
+    return {
+      session: child,
+      assistantMessage: createSessionMessage({ session_id: child.session_id, role: "orchestrator", kind: "text", content: { text: '{"summary":"done"}' } }),
+    };
+  } });
+  assert.equal((await runner.run({ workspaceId: "default", dagId: dag.dag_id })).status, "completed");
+  assert.equal(decisionCalls, 0, "the durable blocked Agent must not be executed again");
+  assert.equal(reviseCalls, 1);
+  assert.equal(publishCalls, 0);
+  assert.equal(getAgentDag("default", dag.dag_id)?.nodes.find((node) => node.node_id === decision.node.node_id)?.metadata.block_routed, true);
+  assert.equal(getAgentDag("default", dag.dag_id)?.nodes.find((node) => node.node_id === publish.node.node_id)?.status, "skipped");
 });
 
 test("Main Agent exposes only canonical Proposal and delegation tools", async () => {
@@ -1192,8 +1291,9 @@ test("Main Agent proposes a complete DAG atomically and confirmation compilation
       idempotency_key: "unified-proposal",
       nodes: [
         { node_id: "research", name: "Research", kind: "agent_task", objective: "Produce evidence", agent_id: "worker-agent", role: "worker", depends_on: [], allowed_tools: ["workspace_read_text"] },
-        { node_id: "review", name: "Review", kind: "reviewer", objective: "Verify evidence", agent_id: "reviewer-agent", role: "reviewer", depends_on: ["research"], allowed_tools: ["workspace_read_text"] },
+        { node_id: "review", name: "Review", kind: "agent_task", objective: "Verify evidence", agent_id: "reviewer-agent", role: "reviewer", depends_on: ["research"], allowed_tools: ["workspace_read_text"], output_contract: { summary: "string" }, requires_upstream_evidence: true, outcome_path: "verdict" },
       ],
+      edges: [{ edge_id: "research-review", from_node_id: "research", from_port: "success", to_node_id: "review", to_port: "input", label: "Review evidence" }],
     },
   };
   const proposed = await executeConversationTool({ session, call });
@@ -1203,6 +1303,9 @@ test("Main Agent proposes a complete DAG atomically and confirmation compilation
   assert.equal(proposal.protocol_version, 1);
   assert.equal(proposal.orchestration_decision?.mode, "dynamic");
   assert.equal(proposal.dag_definition?.nodes.length, 2);
+  assert.equal(proposal.dag_definition?.edges.length, 1);
+  assert.equal(proposal.dag_definition?.nodes[1]?.metadata.requires_upstream_evidence, true);
+  assert.equal(proposal.dag_definition?.nodes[1]?.metadata.outcome_path, "verdict");
   assert.equal(listAgentDags("default", session.session_id).length, 0);
 
   const duplicate = await executeConversationTool({ session, call: { ...call, id: "dag-propose-duplicate" } });
@@ -1230,10 +1333,105 @@ test("Main Agent proposes a complete DAG atomically and confirmation compilation
   assert.deepEqual(compiled.state, { project: "gomoku", stage: "draft", locale: "zh-CN" });
   assert.equal(compiled.nodes[0]?.binding_snapshot.agent_id, "worker-agent");
   assert.equal(compiled.nodes[1]?.binding_snapshot.agent_id, "reviewer-agent");
+  assert.equal(compiled.nodes[1]?.kind, "reviewer", "the bound Agent role must define the canonical runtime semantics");
   assert.deepEqual(compiled.nodes[1]?.depends_on, [compiled.nodes[0]?.node_id]);
   assert.equal(compiled.nodes[0]?.reviewer_node_id, compiled.nodes[1]?.node_id);
   assert.equal(getAgentTask("default", compiled.nodes[1]!.task_id)?.context.review_task_id, compiled.nodes[0]?.task_id);
+  const reviewerContract = getAgentTask("default", compiled.nodes[1]!.task_id)?.expected_output;
+  assert.deepEqual((reviewerContract?.required as string[]).sort(), ["criteria", "issues", "required_revisions", "summary", "verdict"]);
   assert.equal(getConversationToolDefinitions().some((tool) => tool.name === "dag_propose"), true);
+});
+
+test("Proposal compilation rejects any evidence-consuming root node before execution", async () => {
+  resetTestRoot();
+  configureAgents();
+  const session = createSession({ title: "Invalid evidence entry", provider_connection_id: "orchestration-provider", model: "orchestration-model", agent_id: "default-agent" });
+  const proposed = await executeConversationTool({
+    session,
+    call: {
+      id: "evidence-root-proposal",
+      name: "dag_propose",
+      arguments: {
+        title: "Invalid evidence root",
+        objective: "Do not run an evidence consumer before producers finish",
+        idempotency_key: "invalid-evidence-root",
+        nodes: [{
+          node_id: "audit",
+          name: "Evidence Auditor",
+          kind: "agent_task",
+          objective: "Audit upstream evidence",
+          agent_id: "worker-agent",
+          role: "worker",
+          depends_on: [],
+          requires_upstream_evidence: true,
+        }],
+      },
+    },
+  });
+  assert.equal(proposed.is_error, false, JSON.stringify(proposed.content));
+  const proposalId = String((proposed.content.proposal as { proposal_id?: string })?.proposal_id || "");
+  const proposal = getDagProposal(session.session_id, proposalId)!;
+  assert.equal(proposal.dag_definition!.nodes[0]!.metadata.requires_upstream_evidence, true);
+  assert.throws(
+    () => compileDagProposalToAgentDag({
+      workspaceId: "default",
+      proposal,
+      orchestratorBinding: createAgentBindingSnapshot({ agentId: "default-agent" }),
+      createdBy: "test",
+    }),
+    (error: unknown) => (error as { code?: string }).code === "agent_node_entry_evidence_missing",
+  );
+  assert.equal(listAgentDags("default", session.session_id).length, 0);
+});
+
+test("Proposal compilation preserves an explicit End node and routes into it", async () => {
+  resetTestRoot();
+  configureAgents();
+  const session = createSession({ title: "Explicit End", provider_connection_id: "orchestration-provider", model: "orchestration-model", agent_id: "default-agent" });
+  const proposed = await executeConversationTool({
+    session,
+    call: {
+      id: "explicit-end-proposal",
+      name: "dag_propose",
+      arguments: {
+        title: "Explicit End route",
+        objective: "Route a structured worker decision into a durable End node.",
+        idempotency_key: "explicit-end-route",
+        nodes: [
+          { node_id: "decision", name: "Release Decision", kind: "agent_task", objective: "Return finish", agent_id: "worker-agent", role: "worker", depends_on: [], outcome_path: "decision", output_contract: { type: "object", properties: { decision: { type: "string", enum: ["finish"] } }, required: ["decision"], additionalProperties: false } },
+          { node_id: "end", name: "End", kind: "end", objective: "Close the selected branch", depends_on: ["decision"] },
+        ],
+        edges: [{ edge_id: "decision-end", from_node_id: "decision", from_port: "finish", to_node_id: "end" }],
+      },
+    },
+  });
+  assert.equal(proposed.is_error, false, JSON.stringify(proposed.content));
+  const proposalId = String((proposed.content.proposal as { proposal_id?: string })?.proposal_id || "");
+  const proposal = getDagProposal(session.session_id, proposalId)!;
+  const compiled = compileDagProposalToAgentDag({
+    workspaceId: "default",
+    proposal,
+    orchestratorBinding: createAgentBindingSnapshot({ agentId: "default-agent" }),
+    createdBy: "test",
+  });
+  const endNode = compiled.nodes.find((node) => node.kind === "end")!;
+  assert.ok(endNode);
+  assert.equal(compiled.edges.find((edge) => edge.edge_id === "decision-end")?.to_node_id, endNode.node_id);
+  assert.equal(compiled.nodes.find((node) => node.metadata.definition_node_id === "decision")?.metadata.outcome_path, "decision");
+
+  let modelCalls = 0;
+  const runner = new AgentDagRunner({ turnHandler: async (input) => {
+    modelCalls += 1;
+    const child = getSession(input.sessionId)!;
+    return {
+      session: child,
+      assistantMessage: createSessionMessage({ session_id: child.session_id, role: "orchestrator", kind: "text", content: { text: '{"decision":"finish"}' } }),
+    };
+  } });
+  assert.equal((await runner.run({ workspaceId: "default", dagId: compiled.dag_id })).status, "completed");
+  assert.equal(modelCalls, 1, "End must complete as a control node without invoking a model");
+  assert.equal(getAgentDag("default", compiled.dag_id)?.nodes.find((node) => node.node_id === endNode.node_id)?.status, "completed");
+  assert.equal(listAgentDagEvents({ workspaceId: "default", dagId: compiled.dag_id }).some((event) => event.node_id === endNode.node_id && event.type === "node.completed"), true);
 });
 
 test("invalid atomic DAG proposal leaves no Proposal or AgentDag partial state", async () => {
