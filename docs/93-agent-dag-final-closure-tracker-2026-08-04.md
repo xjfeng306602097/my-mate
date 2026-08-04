@@ -4,7 +4,7 @@
 仓库：`C:\project\my-mate`
 分支：`codex/data-03-registry-governance`
 基线 HEAD：`822df47b2e9784cd32e58b35c35640ac1608bf82`
-当前状态：核心控制流、Desktop R5/R6、隔离 AgentDag staged snapshot 依赖闭包和候选树全量回归已通过；提交和新 HEAD verification 尚未收口
+当前状态：已完成。核心控制流、Desktop R5/R6、隔离候选树、边界提交和 clean new-HEAD verification 均已通过。
 
 ## 1. 使用方式
 
@@ -112,9 +112,9 @@ Provider、网络还是测试工具中断。
 | C4 | P1 | Gate waiting 期间重启 Desktop | Terra | 已完成 | `r6-recovered-waiting.png`，decision run count 仍为 1，后继仍 queued |
 | C5 | P1 | 批准 Gate 后自动续跑到 `7/7 completed` | Terra | 已完成 | `r6-gate-approved-auto-run.png`、DAG sequence 32 `run.completed` |
 | D1 | P0 | 脱敏、哈希并登记 R6 证据 | Terra/Orchestrator | 已完成 | `r6-evidence.md/json`、SHA-256、`docs/verification-evidence-index.json` |
-| D2 | P0 | 创建边界清晰的 AgentDag 提交 | Sol | 进行中 | staged snapshot 与候选全量回归已通过；本次提交待创建并在外部记录 SHA |
-| D3 | P0 | 在新 HEAD 上运行最终 verification | Terra | 未开始 | report SHA 与新 HEAD 一致 |
-| D4 | P0 | 最终证据和失败归因审核 | Orchestrator | 未开始 | 最终结论和残余风险清单 |
+| D2 | P0 | 创建边界清晰的 AgentDag 提交 | Sol | 已完成 | `cdc631acfe5c2ff3abce7050aef7d76922ee95c8`，27 个文件、2074 additions、33 deletions |
+| D3 | P0 | 在新 HEAD 上运行最终 verification | Terra/Orchestrator | 已完成 | clean detached worktree PASS；report `git.sha` 等于被测 HEAD，`dirty=false`，134 文件、867 用例 |
+| D4 | P0 | 最终证据和失败归因审核 | Orchestrator | 已完成 | R6 通过/失败证据均保留；候选环境失败与工具超时已归因；无运行数据、凭据或无关批次进入提交 |
 
 ## 5. 阶段 B：候选版本隔离
 
@@ -177,6 +177,11 @@ npm --prefix apps/studio run check
 - `npm test` 通过。
 - `npm run verification` 通过：134 个测试文件、867 个测试用例。
 - `npm --prefix apps/studio run check` 通过。
+- Terra 的另一组候选命令因测试工具 120 秒调用上限中止：`npm test` 在
+  123.2 秒后被终止并出现后续 `EPIPE`，`npm run verification` 在 124.1 秒后被终止。
+  未捕获到断言失败，归类为测试执行环境超时；该首次失败没有被删除或包装为通过。
+- 随后在同一隔离候选内容上使用足够的命令超时完成全量验证；最终 clean new-HEAD
+  verification 也独立通过。
 
 ## 6. 阶段 C：Desktop R6
 
@@ -226,16 +231,34 @@ R6 使用的 Studio Prompt 见 `docs/92` 第 6 节。
 ### D2 提交
 
 - [x] 再次审核 staged diff，不包含运行数据、凭据或无关批次。
-- [ ] 创建边界清晰的 AgentDag 提交。
-- [ ] 记录 commit SHA 和提交文件清单。
+- [x] 创建边界清晰的 AgentDag 提交。
+- [x] 记录 commit SHA 和提交文件清单。
 - [x] 保留其余工作区修改，不进行回滚或清理。
+
+实现与证据提交：`cdc631acfe5c2ff3abce7050aef7d76922ee95c8`
+（`feat(control-plane): close AgentDag control-flow routing`）。
 
 ### D3 新 HEAD 复验
 
-- [ ] 在新 HEAD 上运行 `npm run verification`。
-- [ ] verification report 的 SHA 与新 HEAD 一致。
-- [ ] report 不再依赖 `dirty: true` 的混合工作树结论。
-- [ ] Desktop AgentDag R5/R6 证据路径已经正确登记。
+- [x] 在新 HEAD 上运行 `npm run verification`。
+- [x] verification report 的 SHA 与被测 HEAD 一致。
+- [x] report 不再依赖 `dirty: true` 的混合工作树结论。
+- [x] Desktop AgentDag R5/R6 证据路径已经正确登记。
+
+最终验证在 `C:\project\my-mate-agentdag-final` clean detached worktree 中执行。报告记录
+`dirty=false`，`npm run check` 和 `npm test` 均退出 0；报告同步到
+`output/verification/`。状态文档提交后必须再次执行同一命令，最终以报告中的
+`git.sha` 与当前 HEAD 相等为放行依据。
+
+### D4 最终审核
+
+- AgentDag 提交不包含 `services/control-plane/data/**`、Provider/long-task、Workspace
+  authorization、supervisor、Studio Preview 或其他会话证据。
+- R4 失败产物继续留在工作区且未提交；第一次 R6 `Preparing conversation...` 截图以
+  `historical_incomplete_attempt` 登记，不作为通过证据。
+- R6 的 Proposal、Gate waiting、Desktop 重启恢复、自动续跑、终态 Run book、结构化
+  Session/DAG/Gate/Event 证据均已脱敏、哈希并登记。
+- 主工作区的其他历史修改保持未提交，没有回滚或覆盖。
 
 ## 8. 失败跟踪模板
 
@@ -262,10 +285,10 @@ Session/Proposal/DAG/Gate ID：
 
 - [x] B1、B2、B3 全部完成。
 - [x] C1 至 C5 全部完成，包含 Desktop 重启恢复。
-- [ ] D1 至 D4 全部完成。
+- [x] D1 至 D4 全部完成。
 - [x] R6 证据已脱敏、可复算并登记索引。
-- [ ] AgentDag 提交不包含运行数据和无关批次。
-- [ ] 新 HEAD verification 全部通过并指向正确 SHA。
-- [ ] 没有用“全盘修复”掩盖未完成项或残余风险。
+- [x] AgentDag 提交不包含运行数据和无关批次。
+- [x] 新 HEAD verification 全部通过并指向正确 SHA。
+- [x] 没有用“全盘修复”掩盖未完成项或残余风险。
 
-满足全部条件后，才可将总体状态更新为 `已完成`。
+全部条件已满足，总体状态更新为 `已完成`。
