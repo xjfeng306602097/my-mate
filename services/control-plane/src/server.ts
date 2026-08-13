@@ -1,5 +1,5 @@
 import http from "node:http";
-import { DATA_DIR, PORT, PUBLIC_BASE_URL } from "./config.js";
+import { BIND_HOST, DATA_DIR, PORT, PUBLIC_BASE_URL } from "./config.js";
 import { RUNTIME_DISPATCHER_KIND } from "./config.js";
 import { acquireDataDirectoryLease } from "./data-directory-lease.js";
 import { createApp } from "./app.js";
@@ -55,6 +55,10 @@ export function createControlPlaneRuntimeServer() {
     security: app.locals.conversationSecurity,
     turnHandler: app.locals.streamConversationTurn,
   });
+  app.locals.setConversationDesktopCapabilityHandler?.(
+    (request: import("./conversation-tools.js").ConversationDesktopCapabilityRequest) =>
+      conversationHub.requestDesktopCapability(request, `recovery:${request.action_id}`),
+  );
   conversationHub.attach(server);
   return {
     app,
@@ -83,6 +87,7 @@ let memoryMaintenanceWatchdog: NodeJS.Timeout | null = null;
 let memoryMaintenanceRunning = false;
 let userScheduleWatchdog: NodeJS.Timeout | null = null;
 let userScheduleScanRunning = false;
+let agentDagSupervisorWatchdog: NodeJS.Timeout | null = null;
 
 async function startControlPlane(): Promise<void> {
   await getMcpHost().initialize();
@@ -123,8 +128,8 @@ async function startControlPlane(): Promise<void> {
       console.error("Runtime recovery failed:", error);
     }
   }
-  runtime.server.listen(PORT, () => {
-    console.log(`My Mate control-plane listening on http://localhost:${PORT}`);
+  runtime.server.listen(PORT, BIND_HOST, () => {
+    console.log(`My Mate control-plane listening on http://${BIND_HOST}:${PORT}`);
     console.log(
       `Runtime dispatcher: ${runtime.dispatcher?.kind || "legacy-execution-adapter"}`,
     );
@@ -148,6 +153,21 @@ async function startControlPlane(): Promise<void> {
       }
     }).catch((error: unknown) => console.error("Agent DAG recovery failed:", error));
   });
+  const superviseAgentDags = () => {
+    try {
+      runtime.app.locals.superviseAgentDags?.();
+    } catch (error) {
+      console.error("Agent DAG supervision failed:", error);
+    }
+  };
+  const configuredAgentDagSupervisorIntervalMs = Number(
+    process.env.MY_MATE_AGENT_DAG_SUPERVISOR_INTERVAL_MS || 1_000,
+  );
+  const agentDagSupervisorIntervalMs = Number.isFinite(configuredAgentDagSupervisorIntervalMs)
+    ? Math.max(250, configuredAgentDagSupervisorIntervalMs)
+    : 1_000;
+  agentDagSupervisorWatchdog = setInterval(superviseAgentDags, agentDagSupervisorIntervalMs);
+  agentDagSupervisorWatchdog.unref();
   if (runtime.runtimeEngine) {
     const engine = runtime.runtimeEngine;
     const intervalMs = Math.max(250, Number(process.env.MY_MATE_RECOVERY_SCAN_INTERVAL_MS || 1000));
@@ -203,6 +223,7 @@ async function shutdown(): Promise<void> {
   if (recoveryWatchdog) clearInterval(recoveryWatchdog);
   if (memoryMaintenanceWatchdog) clearInterval(memoryMaintenanceWatchdog);
   if (userScheduleWatchdog) clearInterval(userScheduleWatchdog);
+  if (agentDagSupervisorWatchdog) clearInterval(agentDagSupervisorWatchdog);
   runtime.runtimeMemoryMonitor.stop();
   if (runtime.app.locals.productIntelligenceWatchdog) {
     clearInterval(runtime.app.locals.productIntelligenceWatchdog);

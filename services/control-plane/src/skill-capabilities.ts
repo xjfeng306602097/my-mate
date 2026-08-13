@@ -1,6 +1,55 @@
 import { CapabilityToolError } from "./capability-registry.js";
 import type { CapabilityPluginModule } from "./plugin-host.js";
 import { getSkillHost } from "./skill-host.js";
+import type { SessionRecord } from "./types.js";
+
+interface SessionAgentSkillPolicy {
+  denied_skills: Set<string>;
+  locked_skills: Set<string>;
+  dynamic_activation: boolean;
+}
+
+// Read-only extraction of the bound Agent's skill_policy from the session's
+// binding snapshot. Sessions without a snapshot (e.g. direct tool tests) are
+// unrestricted; resolveSessionAgentBinding is intentionally not used here to
+// avoid creating snapshot records as a side effect of a tool call.
+function sessionAgentSkillPolicy(session: SessionRecord): SessionAgentSkillPolicy | null {
+  const snapshot = session.metadata?.agent_binding_snapshot;
+  if (!snapshot || typeof snapshot !== "object" || Array.isArray(snapshot)) return null;
+  const record = snapshot as Record<string, unknown>;
+  if (record.schema_version !== 2) return null;
+  const policy = record.skill_policy;
+  if (!policy || typeof policy !== "object" || Array.isArray(policy)) return null;
+  const raw = policy as Record<string, unknown>;
+  const denied = Array.isArray(raw.denied_skills)
+    ? raw.denied_skills.filter((item): item is string => typeof item === "string" && !!item.trim()).map((item) => item.trim())
+    : [];
+  const locked = Array.isArray(raw.locked_skills)
+    ? raw.locked_skills.flatMap((item) => {
+        if (typeof item === "string" && item.trim()) return [item.trim()];
+        if (item && typeof item === "object" && !Array.isArray(item) && typeof (item as Record<string, unknown>).skill_id === "string") {
+          return [String((item as Record<string, unknown>).skill_id).trim()];
+        }
+        return [];
+      })
+    : [];
+  return {
+    denied_skills: new Set(denied),
+    locked_skills: new Set(locked),
+    dynamic_activation: raw.dynamic_activation !== false,
+  };
+}
+
+function assertSkillAllowedByAgentPolicy(session: SessionRecord, skillId: string): void {
+  const policy = sessionAgentSkillPolicy(session);
+  if (!policy) return;
+  if (policy.denied_skills.has(skillId)) {
+    throw new CapabilityToolError("skill_denied_by_agent_policy", `Skill ${skillId} is denied by the bound Agent's skill_policy.`);
+  }
+  if (!policy.dynamic_activation && !policy.locked_skills.has(skillId)) {
+    throw new CapabilityToolError("skill_activation_disabled_by_agent_policy", `Skill ${skillId} is not a locked Skill and the bound Agent disables dynamic Skill activation.`);
+  }
+}
 
 function fail(error: unknown): never {
   const message = error instanceof Error ? error.message : "Skill Host operation failed.";
@@ -13,7 +62,9 @@ export const skillsCorePlugin: CapabilityPluginModule = {
     context.registerTool("skill_search", ({ session, arguments: args }) => {
       try {
         const workspaceId = session.workspace_id || "default";
-        const items = getSkillHost().search(workspaceId, String(args.query || ""), Number(args.limit || 5));
+        const policy = sessionAgentSkillPolicy(session);
+        const items = getSkillHost().search(workspaceId, String(args.query || ""), Number(args.limit || 5))
+          .filter((item) => !policy || (!policy.denied_skills.has(item.skill_id) && (policy.dynamic_activation || policy.locked_skills.has(item.skill_id))));
         return {
           ok: true,
           count: items.length,
@@ -34,6 +85,7 @@ export const skillsCorePlugin: CapabilityPluginModule = {
       }
     });
     context.registerTool("skill_load", ({ session, arguments: args, action_id: actionId }) => {
+      assertSkillAllowedByAgentPolicy(session, String(args.skill_id || ""));
       try {
         const loaded = getSkillHost().load({
           workspaceId: session.workspace_id || "default",
@@ -60,6 +112,7 @@ export const skillsCorePlugin: CapabilityPluginModule = {
       }
     });
     context.registerTool("skill_resource_read", ({ session, arguments: args }) => {
+      assertSkillAllowedByAgentPolicy(session, String(args.skill_id || ""));
       try {
         const resource = getSkillHost().readResource(
           session.workspace_id || "default",

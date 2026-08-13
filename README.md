@@ -1,7 +1,9 @@
 # My Mate
 
-`My Mate` is a mobile-first agent control platform with one provider-neutral
-Native Agent Runtime. Provider harnesses run through local, Docker, or isolated
+`My Mate` is a Desktop/Studio-first agent control platform with one
+provider-neutral Native Agent Runtime. Mobile is a companion control surface;
+the complete authoring, workspace, and supervision experience lives in Studio
+and Electron Desktop. Provider harnesses run through local, Docker, or isolated
 workers without introducing a second Agent Runtime.
 
 This repository currently focuses on:
@@ -51,6 +53,7 @@ packages/
 - [Long-task runtime](docs/70-long-task-runtime-and-business-flow.md)
 - [DAG and long-task closeout](docs/71-dag-long-task-closeout.md)
 - [Native Agent Runtime](docs/72-native-agent-runtime.md)
+- [Kimi Provider resilience and two-hour soak](docs/85-kimi-provider-resilience-and-soak.md)
 
 Earlier numbered documents are historical design records. They are not current
 runtime contracts and may describe retired prototypes.

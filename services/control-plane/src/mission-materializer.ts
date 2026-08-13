@@ -45,6 +45,12 @@ export interface MissionMaterializerReducerState {
   run_route: RunRouteSnapshot | null;
 }
 
+interface MissionMaterializerPatchOperation {
+  path: string[];
+  value?: unknown;
+  remove?: true;
+}
+
 export interface MissionMaterializerCheckpoint {
   schema_version: 1;
   materializer_version: 1;
@@ -125,12 +131,21 @@ function projectionPath(sessionId: string): string {
   return path.join(MISSION_MATERIALIZER_PROJECTIONS_DIR, `${encodeURIComponent(sessionId)}.json`);
 }
 
+function eventSequence(file: string): number {
+  const parsed = Number.parseInt(path.basename(file, path.extname(file)), 10);
+  return Number.isFinite(parsed) ? parsed : 0;
+}
+
+function listMissionMaterializerEventFiles(sessionId: string): string[] {
+  return getJsonStorageBackend()
+    .listJsonFiles(sessionEventDir(sessionId))
+    .sort((left, right) => eventSequence(left) - eventSequence(right));
+}
+
 export function listMissionMaterializerEvents(sessionId: string): MissionMaterializerEvent[] {
   const storage = getJsonStorageBackend();
-  return storage
-    .listJsonFiles(sessionEventDir(sessionId))
-    .map((file) => storage.readJson<MissionMaterializerEvent>(file))
-    .sort((left, right) => left.sequence - right.sequence);
+  return listMissionMaterializerEventFiles(sessionId)
+    .map((file) => storage.readJson<MissionMaterializerEvent>(file));
 }
 
 export function getMissionMaterializerCheckpoint(
@@ -155,11 +170,102 @@ function emptyState(): MissionMaterializerReducerState {
   return { session: null, messages: {}, workspace_state: {}, run_route: null };
 }
 
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return !!value && typeof value === "object" && !Array.isArray(value);
+}
+
+function compactSessionSnapshot(session: SessionRecord): SessionRecord {
+  const {
+    mission_spec: _missionSpec,
+    mission_spec_contract: _missionSpecContract,
+    mission_snapshot: _missionSnapshot,
+    ...core
+  } = session;
+  const {
+    mission_spec: _metadataMissionSpec,
+    mission_spec_contract: _metadataMissionSpecContract,
+    mission_snapshot: _metadataMissionSnapshot,
+    workspace_state: _metadataWorkspaceState,
+    ...metadata
+  } = session.metadata;
+  return { ...core, metadata };
+}
+
+function diffValues(
+  previous: unknown,
+  next: unknown,
+  targetPath: string[],
+  operations: MissionMaterializerPatchOperation[],
+): void {
+  if (Object.is(previous, next)) return;
+  if (isRecord(previous) && isRecord(next)) {
+    const keys = new Set([...Object.keys(previous), ...Object.keys(next)]);
+    for (const key of [...keys].sort()) {
+      if (!Object.prototype.hasOwnProperty.call(next, key)) {
+        operations.push({ path: [...targetPath, key], remove: true });
+      } else if (!Object.prototype.hasOwnProperty.call(previous, key)) {
+        operations.push({ path: [...targetPath, key], value: next[key] });
+      } else {
+        diffValues(previous[key], next[key], [...targetPath, key], operations);
+      }
+    }
+    return;
+  }
+  if (Array.isArray(previous) && Array.isArray(next) && digest(previous) === digest(next)) return;
+  operations.push({ path: targetPath, value: next });
+}
+
+function sessionPatch(
+  previous: SessionRecord,
+  next: SessionRecord,
+): MissionMaterializerPatchOperation[] {
+  const operations: MissionMaterializerPatchOperation[] = [];
+  diffValues(previous, next, [], operations);
+  return operations;
+}
+
+function applyPatchOperation(
+  value: unknown,
+  operation: MissionMaterializerPatchOperation,
+  depth = 0,
+): unknown {
+  if (depth >= operation.path.length) return operation.remove ? undefined : operation.value;
+  const key = operation.path[depth]!;
+  const source = isRecord(value) ? value : {};
+  const next = { ...source };
+  if (depth === operation.path.length - 1 && operation.remove) {
+    delete next[key];
+  } else {
+    next[key] = applyPatchOperation(source[key], operation, depth + 1);
+  }
+  return next;
+}
+
+function applySessionPatch(
+  session: SessionRecord,
+  operations: MissionMaterializerPatchOperation[],
+): SessionRecord {
+  return operations.reduce(
+    (current, operation) => applyPatchOperation(current, operation) as SessionRecord,
+    session,
+  );
+}
+
 function applyEvent(
   state: MissionMaterializerReducerState,
   event: MissionMaterializerEvent,
 ): MissionMaterializerReducerState {
   if (event.kind === "session.replaced") {
+    if (Array.isArray(event.payload.session_patch)) {
+      if (!state.session) throw new Error("MISSION_MATERIALIZER_SESSION_PATCH_BASE_MISSING");
+      return {
+        ...state,
+        session: applySessionPatch(
+          state.session,
+          event.payload.session_patch as unknown as MissionMaterializerPatchOperation[],
+        ),
+      };
+    }
     return { ...state, session: event.payload.session as unknown as SessionRecord };
   }
   if (event.kind === "message.upserted") {
@@ -196,53 +302,82 @@ function projectState(state: MissionMaterializerReducerState): MissionWorkspaceP
   });
 }
 
-function sourceCandidates(source: MissionMaterializerSource): Array<{
+function sourceCandidates(
+  source: MissionMaterializerSource,
+  currentState: MissionMaterializerReducerState,
+): Array<{
   kind: MissionMaterializerEventKind;
   sourceKey: string;
   payload: Record<string, unknown>;
   occurredAt: string;
 }> {
-  const sessionPayload = { session: source.session };
+  const compactSession = compactSessionSnapshot(source.session);
+  const sessionPayload = currentState.session
+    ? { session_patch: sessionPatch(currentState.session, compactSession) }
+    : { session: compactSession };
+  const initialSnapshot = !currentState.session;
   const workspacePayload = { workspace_state: source.workspaceState };
   const routePayload = { run_route: source.runRoute || null };
-  return [
-    {
+  const candidates: Array<{
+    kind: MissionMaterializerEventKind;
+    sourceKey: string;
+    payload: Record<string, unknown>;
+    occurredAt: string;
+  }> = [];
+  if (!currentState.session || digest(currentState.session) !== digest(compactSession)) {
+    candidates.push({
       kind: "session.replaced",
-      sourceKey: `session:${digest(sessionPayload)}`,
+      sourceKey: `session:${digest(compactSession)}`,
       payload: sessionPayload,
       occurredAt: source.session.updated_at,
-    },
-    ...source.messages.map((message) => ({
+    });
+  }
+  for (const message of source.messages) {
+    const current = currentState.messages[message.message_id];
+    if (current && digest(current) === digest(message)) continue;
+    candidates.push({
       kind: "message.upserted" as const,
       sourceKey: `message:${message.message_id}:${digest(message)}`,
       payload: { message },
       occurredAt: message.created_at,
-    })),
-    {
+    });
+  }
+  if (initialSnapshot || digest(currentState.workspace_state) !== digest(source.workspaceState)) {
+    candidates.push({
       kind: "workspace_state.replaced",
       sourceKey: `workspace:${digest(workspacePayload)}`,
       payload: workspacePayload,
       occurredAt: source.session.updated_at,
-    },
-    {
+    });
+  }
+  if (initialSnapshot || digest(currentState.run_route) !== digest(source.runRoute || null)) {
+    candidates.push({
       kind: "run_route.replaced",
       sourceKey: `route:${digest(routePayload)}`,
       payload: routePayload,
       occurredAt: source.runRoute?.created_at || source.session.updated_at,
-    },
-  ];
+    });
+  }
+  return candidates;
 }
 
 export function synchronizeMissionMaterializerEvents(
   source: MissionMaterializerSource,
   appendedAt = nowIso(),
 ): MissionMaterializerEvent[] {
-  const existing = listMissionMaterializerEvents(source.session.session_id);
-  const existingKeys = new Set(existing.map((event) => event.source_key));
-  let sequence = existing.at(-1)?.sequence || 0;
+  const storage = getJsonStorageBackend();
+  const eventFiles = listMissionMaterializerEventFiles(source.session.session_id);
+  const checkpoint = getMissionMaterializerCheckpoint(source.session.session_id);
+  let currentState = checkpoint?.reducer_state || emptyState();
+  const checkpointSequence = checkpoint?.last_sequence || 0;
+  for (const file of eventFiles) {
+    if (eventSequence(file) <= checkpointSequence) continue;
+    currentState = applyEvent(currentState, storage.readJson<MissionMaterializerEvent>(file));
+  }
+  let sequence = eventSequence(eventFiles.at(-1) || "");
+  const appended: MissionMaterializerEvent[] = [];
   ensureDir(sessionEventDir(source.session.session_id));
-  for (const candidate of sourceCandidates(source)) {
-    if (existingKeys.has(candidate.sourceKey)) continue;
+  for (const candidate of sourceCandidates(source, currentState)) {
     const next: MissionMaterializerEvent = {
       schema_version: 1,
       event_id: `mission_evt_${digest(candidate.sourceKey).slice(7, 23)}`,
@@ -255,10 +390,10 @@ export function synchronizeMissionMaterializerEvents(
       appended_at: appendedAt,
     };
     writeJsonAtomic(eventPath(next.session_id, next.sequence), next);
-    existing.push(next);
-    existingKeys.add(next.source_key);
+    appended.push(next);
+    currentState = applyEvent(currentState, next);
   }
-  return existing;
+  return appended;
 }
 
 export function materializeMissionFromEvents(input: {
@@ -267,13 +402,15 @@ export function materializeMissionFromEvents(input: {
   checkpointInterval?: number;
   materializedAt?: string;
 }): MissionMaterializerProjectionRecord {
-  const events = listMissionMaterializerEvents(input.sessionId);
-  if (events.length === 0) throw new Error("MISSION_MATERIALIZER_EVENTS_MISSING");
+  const storage = getJsonStorageBackend();
+  const eventFiles = listMissionMaterializerEventFiles(input.sessionId);
+  if (eventFiles.length === 0) throw new Error("MISSION_MATERIALIZER_EVENTS_MISSING");
   const checkpoint = input.forceRebuild ? null : getMissionMaterializerCheckpoint(input.sessionId);
   let state = checkpoint?.reducer_state || emptyState();
   const startSequence = checkpoint?.last_sequence || 0;
-  for (const event of events) {
-    if (event.sequence > startSequence) state = applyEvent(state, event);
+  for (const file of eventFiles) {
+    if (eventSequence(file) <= startSequence) continue;
+    state = applyEvent(state, storage.readJson<MissionMaterializerEvent>(file));
   }
   const projection = projectState(state);
   const materializedAt = input.materializedAt || nowIso();
@@ -284,7 +421,7 @@ export function materializeMissionFromEvents(input: {
     runRoute: state.run_route,
   });
   const projectionDigest = digest(projection);
-  const lastSequence = events.at(-1)?.sequence || 0;
+  const lastSequence = eventSequence(eventFiles.at(-1) || "");
   const interval = Math.max(1, input.checkpointInterval || DEFAULT_CHECKPOINT_INTERVAL);
   const shouldCheckpoint =
     input.forceRebuild ||
@@ -297,7 +434,7 @@ export function materializeMissionFromEvents(input: {
       materializer_version: MISSION_MATERIALIZER_VERSION,
       session_id: input.sessionId,
       last_sequence: lastSequence,
-      event_count: events.length,
+      event_count: eventFiles.length,
       source_digest: sourceDigest,
       projection_digest: projectionDigest,
       reducer_state: state,
@@ -313,7 +450,7 @@ export function materializeMissionFromEvents(input: {
     materializer_version: MISSION_MATERIALIZER_VERSION,
     session_id: input.sessionId,
     last_sequence: lastSequence,
-    event_count: events.length,
+    event_count: eventFiles.length,
     source_digest: sourceDigest,
     projection_digest: projectionDigest,
     projection,

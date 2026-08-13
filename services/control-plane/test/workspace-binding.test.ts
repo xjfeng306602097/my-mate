@@ -8,6 +8,8 @@ import {
   upsertProviderConnection,
 } from "../src/provider-connection-store.js";
 import { createSession, getSession } from "../src/session-store.js";
+import { getBrowserPreview } from "../src/browser-preview-store.js";
+import { getRun } from "../src/run-store.js";
 import {
   getActiveSessionWorkspaceBinding,
   getWorkspaceBinding,
@@ -26,7 +28,7 @@ import {
   startTestServer,
 } from "./helpers.js";
 
-test("Desktop Workspace Bindings are session scoped and replace prior access", () => {
+test("Desktop Workspace Bindings upgrade access in place and never silently downgrade", () => {
   resetTestRoot();
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "my-mate-binding-"));
   try {
@@ -55,10 +57,71 @@ test("Desktop Workspace Bindings are session scoped and replace prior access", (
       access: "sandbox-write",
       scope: "session",
     });
+    assert.equal(writeBinding.binding_id, readBinding.binding_id);
+    assert.equal(writeBinding.access, "sandbox-write");
     assert.equal(getActiveSessionWorkspaceBinding(session.session_id)?.binding_id, writeBinding.binding_id);
-    assert.equal(getWorkspaceBinding(readBinding.binding_id)?.status, "revoked");
+    assert.equal(getWorkspaceBinding(readBinding.binding_id)?.status, "active");
+    const readAgain = registerWorkspaceBinding({
+      workspaceId: session.workspace_id || "default",
+      sessionId: session.session_id,
+      desktopInstanceId: "desktop-test",
+      capabilityId: "capability-test",
+      rootPath: root,
+      access: "snapshot-read",
+      scope: "session",
+    });
+    assert.equal(readAgain.binding_id, readBinding.binding_id);
+    assert.equal(readAgain.access, "sandbox-write");
     assert.equal(revokeWorkspaceBinding(writeBinding.binding_id).status, "revoked");
     assert.equal(getActiveSessionWorkspaceBinding(session.session_id), null);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("re-registering an identical Desktop Workspace Binding preserves the active authorization", () => {
+  resetTestRoot();
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "my-mate-binding-idempotent-"));
+  try {
+    const session = createSession({
+      initial_message: "Edit this project",
+      created_by: "test",
+    });
+    const first = registerWorkspaceBinding({
+      workspaceId: session.workspace_id || "default",
+      sessionId: session.session_id,
+      desktopInstanceId: "desktop-idempotent-test",
+      capabilityId: "capability-idempotent-test",
+      rootPath: root,
+      access: "sandbox-write",
+      scope: "session",
+    });
+    const repeated = registerWorkspaceBinding({
+      workspaceId: session.workspace_id || "default",
+      sessionId: session.session_id,
+      desktopInstanceId: "desktop-idempotent-test",
+      capabilityId: "capability-idempotent-test",
+      rootPath: root,
+      access: "sandbox-write",
+      scope: "session",
+    });
+
+    assert.equal(repeated.binding_id, first.binding_id);
+    assert.equal(getWorkspaceBinding(first.binding_id)?.status, "active");
+    assert.equal(getActiveSessionWorkspaceBinding(session.session_id)?.binding_id, first.binding_id);
+
+    const rotated = registerWorkspaceBinding({
+      workspaceId: session.workspace_id || "default",
+      sessionId: session.session_id,
+      desktopInstanceId: "desktop-idempotent-test",
+      capabilityId: "capability-rotated-test",
+      rootPath: root,
+      access: "sandbox-write",
+      scope: "session",
+    });
+    assert.notEqual(rotated.binding_id, first.binding_id);
+    assert.equal(getWorkspaceBinding(first.binding_id)?.status, "revoked");
+    assert.equal(getActiveSessionWorkspaceBinding(session.session_id)?.binding_id, rotated.binding_id);
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }
@@ -67,6 +130,8 @@ test("Desktop Workspace Bindings are session scoped and replace prior access", (
 test("Desktop bridge authentication registers a public Binding and Session mode remains stable", async () => {
   resetTestRoot();
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "my-mate-binding-api-"));
+  fs.mkdirSync(path.join(root, "dist"), { recursive: true });
+  fs.writeFileSync(path.join(root, "dist", "index.html"), "<!doctype html><title>Preview</title>");
   const server = await startTestServer({ desktopBridgeToken: "desktop-secret" });
   try {
     const created = await postJson(`${server.baseUrl}/api/sessions`, {
@@ -103,6 +168,86 @@ test("Desktop bridge authentication registers a public Binding and Session mode 
     const publicBinding = await getJson(`${server.baseUrl}/api/sessions/${sessionId}/workspace-binding`);
     assert.equal(publicBinding.body.binding.binding_id, registered.body.binding.binding_id);
     assert.equal(getSession(sessionId)?.metadata.autonomy_mode, "review_first");
+
+    const rejectedPreview = await postJson(
+      `${server.baseUrl}/api/internal/desktop/sessions/${sessionId}/browser-previews`,
+      {
+        preview_session_id: "preview_wrong_capability",
+        allowed_origin: "http://127.0.0.1:4321",
+        entry_relative_path: "dist/index.html",
+        root_relative_path: "dist",
+        desktop_instance_id: "desktop-test",
+        desktop_runtime_id: "runtime-test",
+        workspace_capability_id: "forged-capability",
+        status: "ready",
+      },
+      { authorization: "Bearer desktop-secret" },
+    );
+    assert.equal(rejectedPreview.status, 409);
+    assert.equal(rejectedPreview.body.code, "workspace_binding_invalid");
+
+    const registeredPreview = await postJson(
+      `${server.baseUrl}/api/internal/desktop/sessions/${sessionId}/browser-previews`,
+      {
+        preview_session_id: "preview_bound-workspace",
+        allowed_origin: "http://127.0.0.1:4321",
+        entry_relative_path: "dist/index.html",
+        root_relative_path: "dist",
+        desktop_instance_id: "desktop-test",
+        desktop_runtime_id: "runtime-test",
+        workspace_capability_id: "capability-test",
+        status: "ready",
+      },
+      { authorization: "Bearer desktop-secret" },
+    );
+    assert.equal(registeredPreview.status, 201);
+    assert.equal(registeredPreview.body.preview.session_id, sessionId);
+    assert.equal("source_root" in registeredPreview.body.preview, false);
+    assert.equal("workspace_capability_digest" in registeredPreview.body.preview, false);
+    assert.equal(getBrowserPreview(sessionId, "preview_bound-workspace")?.workspace_binding_id, registered.body.binding.binding_id);
+    assert.match(getBrowserPreview(sessionId, "preview_bound-workspace")?.preview_root_fingerprint || "", /^[a-f0-9]{64}$/u);
+
+    const patchUrl = `${server.baseUrl}/api/internal/desktop/sessions/${sessionId}/browser-previews/preview_bound-workspace`;
+    const missingAttestation = await fetch(patchUrl, {
+      method: "PATCH",
+      headers: { authorization: "Bearer desktop-secret", "content-type": "application/json" },
+      body: JSON.stringify({ status: "ready" }),
+    });
+    assert.equal(missingAttestation.status, 400);
+    const patched = await fetch(patchUrl, {
+      method: "PATCH",
+      headers: { authorization: "Bearer desktop-secret", "content-type": "application/json" },
+      body: JSON.stringify({
+        expected_revision: registeredPreview.body.desktop_preview.state_revision,
+        desktop_runtime_id: "runtime-test",
+        workspace_binding_id: registered.body.binding.binding_id,
+        workspace_capability_id: "capability-test",
+        status: "ready",
+        mounted: true,
+      }),
+    });
+    assert.equal(patched.status, 200);
+    const stalePatch = await fetch(patchUrl, {
+      method: "PATCH",
+      headers: { authorization: "Bearer desktop-secret", "content-type": "application/json" },
+      body: JSON.stringify({
+        expected_revision: registeredPreview.body.desktop_preview.state_revision,
+        desktop_runtime_id: "runtime-test",
+        workspace_binding_id: registered.body.binding.binding_id,
+        workspace_capability_id: "capability-test",
+        status: "loading",
+      }),
+    });
+    assert.equal(stalePatch.status, 409);
+
+    const revoked = await postJson(
+      `${server.baseUrl}/api/internal/desktop/workspace-bindings/${encodeURIComponent(registered.body.binding.binding_id)}/revoke`,
+      {},
+      { authorization: "Bearer desktop-secret" },
+    );
+    assert.equal(revoked.status, 200);
+    assert.deepEqual(revoked.body.closed_preview_session_ids, ["preview_bound-workspace"]);
+    assert.equal(getBrowserPreview(sessionId, "preview_bound-workspace")?.status, "closed");
 
     const updated = await putJson(`${server.baseUrl}/api/sessions/${sessionId}/autopilot`, {
       mode: "assisted",
@@ -208,11 +353,11 @@ test("a read-only Desktop Binding gates mutable Runs and a write Binding routes 
       inputs: { goal: "Modify the selected project", project_local_repo: "C:/forged/path" },
       validation_mode: "strict",
     });
-    assert.equal(started.status, 202, JSON.stringify(started.body));
-    assert.equal(started.body.execution_kind, "agent_dag");
-    const dag = await getJson(`${server.baseUrl}/api/agent-dags/${started.body.agent_dag_id}`);
-    assert.equal(dag.body.dag.workspace_binding_id, writeBinding.binding_id);
-    assert.equal(dag.body.dag.state.project_local_repo, undefined);
+    assert.equal(started.status, 201, JSON.stringify(started.body));
+    assert.equal(started.body.messages?.[1]?.content?.execution_kind, "legacy_test_harness");
+    const run = getRun(String(started.body.run_id));
+    assert.equal(run?.workspace_binding_id, writeBinding.binding_id);
+    assert.equal(run?.inputs.project_local_repo, undefined);
   } finally {
     await server.close();
     fs.rmSync(root, { recursive: true, force: true });

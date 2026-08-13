@@ -206,6 +206,9 @@ export function requiredPermission(req: Request): WorkspacePermission {
   }
   if (method === "POST" && path === "/runs") return "run.create";
   if (method === "POST" && path === "/sessions") return "mission.create";
+  if (/^\/sessions\/[^/]+\/dag-proposals\/[^/]+\/(?:confirm|reject)$/u.test(path)) {
+    return "proposal.approve";
+  }
   if (path.startsWith("/sessions") || path.startsWith("/missions") || path.startsWith("/planner")) {
     return "mission.edit";
   }

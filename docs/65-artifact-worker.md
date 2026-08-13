@@ -76,6 +76,15 @@ $env:MY_MATE_ARTIFACT_WORKER_PIP_TRUSTED_HOST="packages.example"
 npm run artifact-worker:image
 ```
 
+For TLS-inspecting environments, keep certificate verification enabled and pass
+the trusted PEM root as a BuildKit secret. The certificate is exposed only to
+the dependency-install steps and is not copied into the resulting image:
+
+```powershell
+$env:MY_MATE_ARTIFACT_WORKER_EXTRA_CA_CERT="C:\\path\\to\\trusted-root.pem"
+npm run artifact-worker:image
+```
+
 Override the image only through a deployment-controlled environment value:
 
 ```text

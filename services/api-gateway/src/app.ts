@@ -77,6 +77,7 @@ const PROXY_RULES: RouteRule[] = [
   { method: "GET", pattern: /^\/api\/agents$/ },
   { method: "GET", pattern: /^\/api\/agents\/[^/]+$/ },
   { method: "POST", pattern: /^\/api\/agents$/ },
+  { method: "POST", pattern: /^\/api\/agents\/repair-model-bindings$/ },
   { method: "POST", pattern: /^\/api\/agents\/[^/]+\/bind$/ },
   { method: "POST", pattern: /^\/api\/agents\/[^/]+\/disable$/ },
   { method: "GET", pattern: /^\/api\/agent-runs$/ },
@@ -312,7 +313,8 @@ function proxyTimeoutMs(req: Request, config: GatewayConfig): number {
     (
       /^\/api\/sessions\/[^/]+\/messages$/.test(getOriginalPath(req)) ||
       /^\/api\/schedules\/[^/]+\/run$/.test(getOriginalPath(req)) ||
-      /^\/api\/sessions\/[^/]+\/dag-proposals\/[^/]+\/confirm$/.test(getOriginalPath(req))
+      /^\/api\/sessions\/[^/]+\/dag-proposals\/[^/]+\/confirm$/.test(getOriginalPath(req)) ||
+      /^\/api\/sessions\/[^/]+\/checkpoints\/[^/]+\/resume$/.test(getOriginalPath(req))
     )
   ) {
     return Math.max(config.requestTimeoutMs, 600_000);
@@ -425,6 +427,15 @@ export function createApp(overrides: Partial<GatewayConfig> = {}) {
       auth_required: !!config.apiKey || config.identities.length > 0,
       identity_count: config.identities.length + (config.apiKey ? 1 : 0),
     });
+  });
+
+  app.get("/internal/desktop/health", (req: Request, res: Response) => {
+    const authorization = String(req.headers.authorization || "");
+    if (!config.desktopBridgeToken || authorization !== `Bearer ${config.desktopBridgeToken}`) {
+      res.status(401).json({ code: "desktop_bridge_unauthorized" });
+      return;
+    }
+    res.json({ status: "ok", service: "api-gateway" });
   });
 
   app.use("/api", (req: Request, res: Response) => {

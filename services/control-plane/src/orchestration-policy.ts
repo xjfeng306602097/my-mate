@@ -17,6 +17,7 @@ import type {
   OrchestrationDecisionMode,
 } from "./types.js";
 import { nowIso } from "./utils.js";
+import { parseParallelJoinIntent } from "./dag-intent-topology.js";
 
 export const EXECUTION_SHAPE_POLICY_VERSION = "execution-shape-policy-v1";
 
@@ -34,6 +35,10 @@ interface PolicySignals {
   scores: Record<ExecutionShape, number>;
 }
 
+const EXPLICIT_ORCHESTRATION_PATTERN = /\b(?:dag|workflow|orchestrat(?:e|ion))\b|(?:\u5de5\u4f5c\u6d41|\u7f16\u6392|\u6d41\u7a0b\u56fe|\u6301\u7eed\u4efb\u52a1\u6d41\u7a0b)/iu;
+const EXPLICIT_PARALLEL_AGENT_PATTERN = /(?:\b(?:parallel|concurrent|fan.?out)\b.{0,48}\b\d+\s+(?:agents?|workers?)\b|\b\d+\s+(?:agents?|workers?)\b.{0,48}\b(?:parallel|concurrent|fan.?out)\b|(?:\u5e76\u884c|\u5e76\u53d1|\u540c\u65f6|\u591a\u8def).{0,24}(?:\u5f00|\u542f|\u8fd0\u884c|\u8c03\u7528|\u59d4\u6d3e).{0,12}\d+\s*(?:\u4e2a|\u8def)?\s*(?:agent|\u5b50\s*agent|\u5de5\u4f5c\u8005))/iu;
+const NEGATED_ORCHESTRATION_PATTERN = /(?:\b(?:do not|don't|never|without|avoid)\b.{0,64}\b(?:dag|workflow|orchestrat(?:e|ion))\b|(?:\u4e0d\u8981|\u65e0\u9700|\u4e0d\u9700\u8981|\u7981\u6b62|\u52ff).{0,48}(?:dag|workflow|orchestrat(?:e|ion)|\u5de5\u4f5c\u6d41|\u7f16\u6392|\u6d41\u7a0b\u56fe|\u6301\u7eed\u4efb\u52a1\u6d41\u7a0b))/iu;
+
 function policyText(missionSpec: MissionSpecContract | null, userText?: string | null): string {
   return [userText, missionSpec?.title, missionSpec?.objective, missionSpec?.sourceBrief]
     .filter((value): value is string => typeof value === "string" && value.trim().length > 0)
@@ -43,6 +48,21 @@ function policyText(missionSpec: MissionSpecContract | null, userText?: string |
 
 function hasAny(value: string, patterns: RegExp[]): boolean {
   return patterns.some((pattern) => pattern.test(value));
+}
+
+function explicitlyRequestsOrchestration(value: string): boolean {
+  return EXPLICIT_ORCHESTRATION_PATTERN.test(value) && !NEGATED_ORCHESTRATION_PATTERN.test(value);
+}
+
+function explicitlyDeclinesOrchestration(value: string): boolean {
+  return NEGATED_ORCHESTRATION_PATTERN.test(value);
+}
+
+export function hasExplicitDurableWorkflowRequest(input: {
+  missionSpec: MissionSpecContract | null;
+  userText?: string | null;
+}): boolean {
+  return explicitlyRequestsOrchestration(policyText(input.missionSpec, input.userText));
 }
 
 function collectSignals(input: {
@@ -65,16 +85,31 @@ function collectSignals(input: {
     scores.durable_dag += 100;
     rationale.push("A graph was submitted through the manual editor.");
   }
-  if (hasAny(value, [/\b(dag|workflow|graph|orchestrat(?:e|ion))\b|多\s*agent|多智能体|编排|工作流|流程图|节点/iu])) {
+  if (explicitlyRequestsOrchestration(value)) {
     signals.push("explicit_orchestration_request");
     scores.durable_dag += 45;
     rationale.push("The request explicitly asks for orchestration, a workflow, or a graph.");
+  }
+  if (explicitlyDeclinesOrchestration(value)) {
+    signals.push("orchestration_declined");
+    scores.direct += 100;
+    rationale.push("The request explicitly declines durable orchestration.");
   }
   if (hasAny(value, [/\b(parallel|fan.?out|concurrent)\b|并行|同时处理|多个(?:角色|agent|智能体)|调研.*实现|研究.*开发/iu])) {
     signals.push("parallel_or_multi_role");
     scores.delegated += 35;
     scores.durable_dag += 25;
     rationale.push("The task contains parallel or multi-role work.");
+  }
+  if (EXPLICIT_PARALLEL_AGENT_PATTERN.test(value)) {
+    signals.push("explicit_parallel_agent_count");
+    scores.durable_dag += 50;
+    rationale.push("The request explicitly asks for a counted set of parallel Agents, which must be represented by one durable DAG.");
+  }
+  if (parseParallelJoinIntent(value).required) {
+    signals.push("parallel_join_or_synthesis");
+    scores.durable_dag += 50;
+    rationale.push("The counted parallel work must join before a synthesis or final report node.");
   }
   if (hasAny(value, [/\b(reviewer|review|human.?gate|approval|acceptance)\b|审核|验收|复核|评审|人工确认|审批/iu])) {
     signals.push("review_or_human_gate");
@@ -111,6 +146,10 @@ function collectSignals(input: {
 }
 
 function recommendedShape(signals: PolicySignals): ExecutionShape {
+  if (signals.signals.includes("template_selected") || signals.signals.includes("manual_graph_submitted")) {
+    return "durable_dag";
+  }
+  if (signals.signals.includes("orchestration_declined")) return "direct";
   if (signals.scores.durable_dag >= 40) return "durable_dag";
   if (signals.scores.delegated >= 25) return "delegated";
   return "direct";
@@ -141,7 +180,11 @@ export function evaluateExecutionShapePolicy(input: {
   }
 
   let recommended = recommendedShape(signals);
-  if (input.previousDecision?.recommended_shape === "durable_dag" && recommended !== "durable_dag") {
+  if (
+    input.previousDecision?.selected_shape === "durable_dag" &&
+    input.previousDecision.selection_status !== "recommended" &&
+    recommended !== "durable_dag"
+  ) {
     recommended = "durable_dag";
     signals.signals.push("durable_dag_hysteresis");
     signals.rationale.push("A durable DAG recommendation is retained until explicitly superseded.");
@@ -183,6 +226,14 @@ export function evaluateExecutionShapePolicy(input: {
       : "low";
   const approvalRequired = riskLevel === "high" || selectedShape === null;
   const timestamp = input.createdAt || nowIso();
+  const proposalAuthorized =
+    signals.signals.includes("explicit_orchestration_request") ||
+    signals.signals.includes("template_selected") ||
+    signals.signals.includes("manual_graph_submitted") ||
+    input.userSelectedShape === "durable_dag" ||
+    input.confirmedDag === true ||
+    (recommended === "durable_dag" && !signals.signals.includes("orchestration_declined")) ||
+    (autonomyMode === "autopilot" && input.durableDagPreauthorized === true);
   return {
     schema_version: 1,
     decision_id: orchestrationFactId("execution_shape_decision"),
@@ -191,7 +242,9 @@ export function evaluateExecutionShapePolicy(input: {
     mission_revision_id: input.revision.revision_id,
     recommended_shape: recommended,
     selected_shape: selectedShape,
-    proposal_source: input.proposalSource || (input.selectedTemplateId ? "template" : recommended === "durable_dag" ? "dynamic" : null),
+    proposal_source: proposalAuthorized
+      ? input.proposalSource || (input.selectedTemplateId ? "template" : "dynamic")
+      : null,
     selection_status: selectionStatus,
     decided_by: decidedBy,
     reason: signals.rationale[0] || "The mission remains suitable for direct execution.",
@@ -228,7 +281,20 @@ export function evaluateOrchestrationPolicy(input: OrchestrationPolicyInput): Or
   });
   const forced = input.forcedMode || null;
   const shape = recommendedShape(evidence);
-  const mode: OrchestrationDecisionMode = forced || (selectedTemplateId ? "template" : shape === "durable_dag" ? "dynamic" : "direct");
+  // Delegated is a real per-turn shape under Auto, not a synonym for direct.
+  // Keep `mode` for backward compatibility with persisted decisions, but expose
+  // the true shape so the capability projection can keep delegate tools.
+  const turnExecutionShape: ExecutionShape =
+    selectedTemplateId || (forced && forced !== "direct")
+      ? "durable_dag"
+      : shape;
+  const mode: OrchestrationDecisionMode = forced || (
+    selectedTemplateId
+      ? "template"
+      : shape === "durable_dag"
+        ? "dynamic"
+        : "direct"
+  );
   const requiresDag = mode !== "direct";
   const riskLevel: OrchestrationDecision["risk_level"] = evidence.signals.includes("high_risk_side_effect")
     ? "high"
@@ -242,6 +308,7 @@ export function evaluateOrchestrationPolicy(input: OrchestrationPolicyInput): Or
     requiredCapabilities: evidence.signals.filter((signal) => signal !== "template_selected"),
     reason: input.sourceReason?.trim() || evidence.rationale[0] || "No durable orchestration signal crossed the policy threshold.",
     requiresDag,
+    turnExecutionShape,
     riskLevel,
     approvalRequired: requiresDag || riskLevel !== "low",
     evidence: {

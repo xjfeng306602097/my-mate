@@ -17,6 +17,8 @@ import type {
 } from "../types.js";
 import { isPlainObject, nowIso, slugify } from "../utils.js";
 import type { PlannerInvocationOptions, PlannerProvider } from "./provider.js";
+import { buildPlannerNodeContract } from "./node-contract.js";
+import { narrowToolsToExplicitPermissionIntent } from "../permission-intent.js";
 import {
   collectRegistryValidation,
   listRegistryAgents,
@@ -169,14 +171,33 @@ function buildPreferredProfileRankMap(preferredProfileIds: string[] = []): Map<s
   return result;
 }
 
-function detectDomains(text: string): Map<string, number> {
+const ASCII_CUE = /^[a-z0-9][a-z0-9_-]*$/iu;
+
+function escapeRegExp(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/gu, "\\$&");
+}
+
+function hasDomainCue(haystack: string, cue: string): boolean {
+  if (!ASCII_CUE.test(cue)) {
+    return haystack.includes(cue);
+  }
+  // \b is ASCII-centric and treats many Unicode letters inconsistently. A
+  // Unicode-aware delimiter makes short cues such as pr, api, and test match
+  // real words while avoiding approve, capital, and interest.
+  return new RegExp(
+    `(?:^|[^\\p{L}\\p{N}_])${escapeRegExp(cue)}(?=$|[^\\p{L}\\p{N}_])`,
+    "u",
+  ).test(haystack);
+}
+
+export function detectDomains(text: string): Map<string, number> {
   const hits = new Map<string, number>();
   if (!text) {
     return hits;
   }
   const haystack = text.toLowerCase();
   for (const [cue, domainIds] of DOMAIN_INDEX) {
-    if (!cue || !haystack.includes(cue)) {
+    if (!cue || !hasDomainCue(haystack, cue)) {
       continue;
     }
     for (const domainId of domainIds) {
@@ -702,7 +723,7 @@ function generateRegistryRecommendations(
     const skillIds = uniqueStrings([...defaultSkills, ...rankedSkills]).filter(
       (skillId) => !disallowedSet.has(skillId) && !disallowedSet.has(slugify(skillId)),
     );
-    const allowedTools = uniqueStrings(agent.allowed_tools);
+    const allowedTools = narrowToolsToExplicitPermissionIntent(intent, uniqueStrings(agent.allowed_tools));
     const warnings: string[] = [];
     if (!runtimeReady) {
       warnings.push(`Agent ${agent.agent_id} is not available in the Native Runtime.`);
@@ -779,25 +800,47 @@ function dagPhaseForDomains(domains: string[]): number {
   return 50;
 }
 
-function buildRegistryTaskNode(recommendation: PlannerRegistryRecommendation, index: number): WorkflowNode {
+function buildRegistryTaskNode(
+  recommendation: PlannerRegistryRecommendation,
+  index: number,
+  missionObjective: string,
+): WorkflowNode {
+  const domains = recommendationDomains(recommendation);
+  const contract = buildPlannerNodeContract({
+    requiredRole: recommendation.evidence?.required_role,
+    domains,
+    nodeName: recommendation.node_name,
+    agentName: recommendation.agent_name,
+    missionObjective,
+    index,
+  });
   return {
     id: recommendation.node_id,
     name: recommendation.node_name,
-    type: "agent_task",
+    type: contract.role === "review" ? "reviewer" : "agent_task",
     agent_id: recommendation.agent_id,
     allowed_skills: recommendation.skill_ids,
     config: {
-      allowed_tools: recommendation.allowed_tools.length
-        ? recommendation.allowed_tools
-        : ["read", "write", "shell"],
-      output_contract: {
-        expected_artifacts: [`task-${index + 1}-report`],
-      },
+      objective: contract.objective,
+      allowed_tools: narrowToolsToExplicitPermissionIntent(
+        missionObjective,
+        recommendation.allowed_tools,
+      ),
+      input_contract: contract.input_contract,
+      output_contract: contract.output_contract,
+      acceptance_criteria: contract.acceptance_criteria,
+      verification_steps: contract.verification_steps,
       planner_recommendation: {
         score: recommendation.score,
         reason: recommendation.reason,
       },
-      planner_dag_phase: dagPhaseForDomains(recommendationDomains(recommendation)),
+      planner_node_role: contract.role,
+      // Semantic synthesis already groups independent peer domains into one
+      // parallel stage. Only an explicit requested role may impose the more
+      // specific product -> build -> test -> review ordering.
+      planner_dag_phase: recommendation.evidence?.required_role
+        ? contract.phase
+        : dagPhaseForDomains(domains),
     },
     retry_policy: { max_attempts: 1, backoff_seconds: 5 },
     timeout_seconds: 900,
@@ -847,12 +890,15 @@ function buildEndNode(): WorkflowNode {
 function buildDomainAwareRegistryDag(
   recommendations: PlannerRegistryRecommendation[],
   requireReview: boolean,
+  missionObjective: string,
 ): { nodes: WorkflowNode[]; edges: WorkflowEdge[]; shape: string } {
   const dagNodes: RegistryDagNode[] = recommendations.map((recommendation, index) => {
     const domains = recommendationDomains(recommendation);
+    const node = buildRegistryTaskNode(recommendation, index, missionObjective);
+    const configuredPhase = Number((node.config as Record<string, unknown>).planner_dag_phase);
     return {
-      node: buildRegistryTaskNode(recommendation, index),
-      phase: dagPhaseForDomains(domains),
+      node,
+      phase: Number.isFinite(configuredPhase) ? configuredPhase : dagPhaseForDomains(domains),
       domains,
       recommendationIndex: index,
     };
@@ -990,6 +1036,20 @@ function generateDagDraft(
     };
   }
 
+  // Explicit role requests are a user-authored assignment contract. The
+  // rule-based pass resolves role-specific and exact Agent IDs; semantic
+  // domain reranking must not replace those bindings with generic profiles.
+  if (ruleResult.registry_recommendations.some((item) => item.evidence?.requested_agent_id)) {
+    return {
+      ...ruleResult,
+      planner_context: {
+        ...ruleResult.planner_context,
+        planner_model: PROVIDER_ID,
+        intent_domains: [...intentDomains.keys()],
+      } as PlannerDagDraftResponse["planner_context"],
+    };
+  }
+
   // Registry-synthesis path: try to swap the registry recommendations for
   // domain-aligned ones when we can find any.
   const synthesizedRecommendations = generateRegistryRecommendations(
@@ -1002,7 +1062,11 @@ function generateDagDraft(
     options?.preferredAgentIds || [],
   );
 
-  if (synthesizedRecommendations.length === 0) {
+  if (
+    synthesizedRecommendations.length === 0 ||
+    ruleResult.registry_recommendations.some((item) => !item.agent_id) ||
+    synthesizedRecommendations.length < ruleResult.registry_recommendations.length
+  ) {
     return ruleResult;
   }
 
@@ -1010,7 +1074,7 @@ function generateDagDraft(
   // to keep the compiled DAG aligned with the new agent picks.
   const draftTemplate = ruleResult.draft_template;
   const requireReview = options?.requireReview === true;
-  const synthesizedDag = buildDomainAwareRegistryDag(synthesizedRecommendations, requireReview);
+  const synthesizedDag = buildDomainAwareRegistryDag(synthesizedRecommendations, requireReview, intent);
   const updatedDraft = {
     ...draftTemplate,
     name: draftTemplate.name,

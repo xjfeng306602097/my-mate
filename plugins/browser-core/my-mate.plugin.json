@@ -24,9 +24,10 @@
           "url": { "type": "string", "minLength": 8, "maxLength": 2048 },
           "mode": { "type": "string", "enum": ["isolated", "chrome", "edge"], "default": "isolated" },
           "read_only_extract": { "type": "boolean", "default": false, "description": "Stop nonessential loading after DOM readiness for a bounded read-only extraction." },
-          "browser_session_id": { "type": "string", "minLength": 8, "maxLength": 120 }
+          "browser_session_id": { "type": "string", "minLength": 8, "maxLength": 120 },
+          "preview_session_id": { "type": "string", "pattern": "^preview_[A-Za-z0-9-]+$", "maxLength": 160, "description": "Opaque registered local Preview Session. When supplied, navigation stays on its exact registered origin." }
         },
-        "required": ["url"],
+        "anyOf": [{ "required": ["url"] }, { "required": ["preview_session_id"] }],
         "additionalProperties": false
       }
     },
@@ -109,6 +110,112 @@
         "type": "object",
         "properties": { "browser_session_id": { "type": "string", "minLength": 8, "maxLength": 120 } },
         "required": ["browser_session_id"],
+        "additionalProperties": false
+      }
+    },
+    {
+      "id": "browser_reload",
+      "kind": "tool",
+      "name": "Reload the current browser page",
+      "description": "Reload the current task-owned browser page without changing its registered navigation policy.",
+      "risk_level": "T0",
+      "permission_scopes": ["browser.page.read"],
+      "executor": "browser",
+      "timeout_ms": 30000,
+      "execution_policy": { "side_effects": "none", "max_attempts": 2 },
+      "progress_label": "Reloading browser page",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "browser_session_id": { "type": "string", "minLength": 8, "maxLength": 160 },
+          "preview_session_id": { "type": "string", "pattern": "^preview_[A-Za-z0-9-]+$", "maxLength": 160, "description": "Opaque registered local Preview Session. Resolved to its root owner Task before routing." }
+        },
+        "anyOf": [{ "required": ["browser_session_id"] }, { "required": ["preview_session_id"] }],
+        "additionalProperties": false
+      }
+    },
+    {
+      "id": "browser_screenshot",
+      "kind": "tool",
+      "name": "Capture bounded browser evidence",
+      "description": "Capture the visible page as bounded task evidence. Returns an opaque evidence reference, never unbounded base64.",
+      "risk_level": "T0",
+      "permission_scopes": ["browser.page.read"],
+      "executor": "browser",
+      "timeout_ms": 30000,
+      "execution_policy": { "side_effects": "none", "max_attempts": 2 },
+      "progress_label": "Capturing browser evidence",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "browser_session_id": { "type": "string", "minLength": 8, "maxLength": 160 },
+          "preview_session_id": { "type": "string", "pattern": "^preview_[A-Za-z0-9-]+$", "maxLength": 160, "description": "Opaque registered local Preview Session. Resolved to its root owner Task before routing." }
+        },
+        "anyOf": [{ "required": ["browser_session_id"] }, { "required": ["preview_session_id"] }],
+        "additionalProperties": false
+      }
+    },
+    {
+      "id": "browser_console",
+      "kind": "tool",
+      "name": "Read bounded browser console output",
+      "description": "Return the latest bounded, credential-redacted console messages for the selected browser session.",
+      "risk_level": "T0",
+      "permission_scopes": ["browser.page.read"],
+      "executor": "browser",
+      "timeout_ms": 30000,
+      "execution_policy": { "side_effects": "none", "max_attempts": 2 },
+      "progress_label": "Reading browser console",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "browser_session_id": { "type": "string", "minLength": 8, "maxLength": 160 },
+          "preview_session_id": { "type": "string", "pattern": "^preview_[A-Za-z0-9-]+$", "maxLength": 160, "description": "Opaque registered local Preview Session. Resolved to its root owner Task before routing." }
+        },
+        "anyOf": [{ "required": ["browser_session_id"] }, { "required": ["preview_session_id"] }],
+        "additionalProperties": false
+      }
+    },
+    {
+      "id": "browser_network_failures",
+      "kind": "tool",
+      "name": "Read failed browser requests",
+      "description": "Return the latest bounded, credential-redacted failed requests for the selected browser session.",
+      "risk_level": "T0",
+      "permission_scopes": ["browser.page.read"],
+      "executor": "browser",
+      "timeout_ms": 30000,
+      "execution_policy": { "side_effects": "none", "max_attempts": 2 },
+      "progress_label": "Reading failed browser requests",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "browser_session_id": { "type": "string", "minLength": 8, "maxLength": 160 },
+          "preview_session_id": { "type": "string", "pattern": "^preview_[A-Za-z0-9-]+$", "maxLength": 160, "description": "Opaque registered local Preview Session. Resolved to its root owner Task before routing." }
+        },
+        "anyOf": [{ "required": ["browser_session_id"] }, { "required": ["preview_session_id"] }],
+        "additionalProperties": false
+      }
+    },
+    {
+      "id": "browser_set_viewport",
+      "kind": "tool",
+      "name": "Set browser viewport",
+      "description": "Switch the task-owned browser between bounded desktop and mobile viewport modes.",
+      "risk_level": "T0",
+      "permission_scopes": ["browser.page.read"],
+      "executor": "browser",
+      "timeout_ms": 30000,
+      "execution_policy": { "side_effects": "none", "max_attempts": 2 },
+      "progress_label": "Changing browser viewport",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "browser_session_id": { "type": "string", "minLength": 8, "maxLength": 160 },
+          "preview_session_id": { "type": "string", "pattern": "^preview_[A-Za-z0-9-]+$", "maxLength": 160, "description": "Opaque registered local Preview Session. Resolved to its root owner Task before routing." },
+          "mode": { "type": "string", "enum": ["desktop", "mobile"] }
+        },
+        "anyOf": [{ "required": ["browser_session_id", "mode"] }, { "required": ["preview_session_id", "mode"] }],
         "additionalProperties": false
       }
     },

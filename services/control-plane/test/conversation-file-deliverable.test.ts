@@ -662,8 +662,8 @@ test("web URLs are not misclassified as file extensions before the conversation 
       model: "glm-5.2",
     });
     assert.equal(turn.status, 201);
-    assert.equal(providerSystems.length, 1);
-    assert.doesNotMatch(providerSystems[0] || "", /FILE_OPERATION_CLASSIFICATION|SOURCE_FILE_SELECTION/u);
+    assert.ok(providerSystems.length > 1, "An unfinished Provider response should use the bounded semantic continuation path.");
+    assert.equal(providerSystems.every((system) => !/FILE_OPERATION_CLASSIFICATION|SOURCE_FILE_SELECTION/u.test(system)), true);
   } finally {
     await server.close();
   }

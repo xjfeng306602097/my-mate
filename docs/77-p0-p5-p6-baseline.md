@@ -1,6 +1,6 @@
 # P0-P5 Baseline and P6 Migration Gate
 
-Date: 2026-07-29
+Date: 2026-08-04
 
 ## Baseline
 
@@ -22,8 +22,25 @@ New production Session and Template execution writes only a Proposal-backed Agen
 - Desktop production E2E passed on 2026-07-28. The Electron-driven `production-incident` scenario created and published an 11-node Workflow, confirmed its Proposal, executed the canonical AgentDag with the verified Kimi `k3` Connection, paused and resumed at a Human Gate, completed all ten executable/control nodes, and satisfied the final completion contract. The durable-run recovery pass preserved the final evidence at `output/desktop-workflow-production-e2e/incident-evidence.json`, `17-incident-completed.png`, and `18-incident-final-summary.png`.
 - The scenario observed eight child Agent Sessions, read-only Workspace permission enforcement, no unexpected Schedule creation, and an accepted Reviewer verdict before final aggregation.
 - A 2026-07-28 Desktop restart verified that `6372` Control Plane, `6373` Gateway, `6374` Studio, and `9223` CDP all recover together. The Gateway explicitly proxies `GET /api/agent-catalog`, keeping Studio Agent selection off the legacy `/api/agents` compatibility-read path.
-- `npm run verification` passed on 2026-07-28. It discovered 142 test files and 873 test cases. Structured command evidence and the generated report are in `output/verification/command-results.json` and `output/verification/verification-report.{json,md}`.
+- The current `npm run verification` baseline passed on 2026-08-01. It
+  discovered 170 test files and 1,032 test cases. Structured command evidence
+  and the generated report are in `output/verification/command-results.json`
+  and `output/verification/verification-report.{json,md}`.
 - A live Control Plane backup/restore rehearsal was recorded at `2026-07-28T10:27:00.332Z`.
+- AgentDag generic control-flow Desktop R5 passed on 2026-08-04. The exact
+  7-node, 6-Edge dynamic Proposal routed a non-Reviewer decision into a visible
+  Human Gate, resumed from Studio approval without duplicating work, selected a
+  specialist remediation branch, skipped both unselected siblings, and
+  completed an explicit End node. Evidence is retained under
+  `docs/evidence/agent-dag-control-flow-e2e-20260804/`.
+- Conversation-first Task Workspace and static Electron Preview E2E passed on
+  2026-08-01 for `sess_20260801T101510972Z_000_hsud4t`. Evidence in
+  `output/tw01-tw04-electron-e2e-2026-08-01` covers non-index HTML, page
+  interaction, reload, mobile and expanded Preview, modal/task-switch native
+  surface unmounting, restart stale/reopen, `Results ready`, and Task-scoped
+  notice isolation. `TW-05` supervised development-server Preview remains not
+  started; the independent Luna regression remains pending because Luna is not
+  currently available.
 
 ## Recovery, Retention, and Credential Evidence
 
@@ -54,6 +71,14 @@ New production Session and Template execution writes only a Proposal-backed Agen
   both runs are capacity evidence with `reported_acceptance: blocked`, not
   false production passes. The 2M synthetic acceptance remains at
   `output/live-endurance/2026-07-29T01-54-30-787Z`.
+- Kimi Provider resilience was closed on 2026-07-31 with two complete 10/10
+  retry matrices for HTTP 429, 500, 502, 503, and 504. Two later live
+  `k3-256k` runs each exceeded two hours, passed functional, duration,
+  estimated-capacity, model-identity, and memory-stability gates, and retained
+  their honest overall `blocked` status because reported streaming usage was
+  unavailable. The offline memory reanalyses bind their result to the original
+  reports and samples with SHA-256 hashes. See
+  `docs/85-kimi-provider-resilience-and-soak.md`.
 
 ## Compatibility Observation
 

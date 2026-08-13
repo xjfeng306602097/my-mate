@@ -885,7 +885,17 @@ async function startUpstreamServer() {
 
   app.post("/api/sessions/sess_gateway_test/checkpoints/taskcp_gateway_test/resume", (req, res) => {
     requests.push({ method: req.method, path: req.path, body: req.body, gatewayHeader: req.header("x-my-mate-gateway") });
-    res.json({ checkpoint: { checkpoint_id: "taskcp_gateway_test", status: "completed" } });
+    const accepted = () => res.status(202).json({
+      accepted: true,
+      request_id: req.body?.request_id || "checkpoint-resume-gateway",
+      session_id: "sess_gateway_test",
+      checkpoint_id: "taskcp_gateway_test",
+    });
+    if (req.body?.request_id === "slow-checkpoint-resume") {
+      setTimeout(accepted, 50);
+      return;
+    }
+    accepted();
   });
 
   function handleSessionVisibilityAction(req: Request, res: Response, archived: boolean) {
@@ -2161,6 +2171,37 @@ test("health returns gateway metadata", async () => {
   }
 });
 
+test("Desktop ownership health requires the private bridge token", async () => {
+  const server = await startTestServer({ desktopBridgeToken: "desktop-private-token" });
+  try {
+    const rejected = await fetch(`${server.baseUrl}/internal/desktop/health`);
+    assert.equal(rejected.status, 401);
+    const accepted = await fetch(`${server.baseUrl}/internal/desktop/health`, {
+      headers: { authorization: "Bearer desktop-private-token" },
+    });
+    assert.equal(accepted.status, 200);
+    assert.equal((await accepted.json() as { service?: string }).service, "api-gateway");
+  } finally {
+    await server.close();
+  }
+});
+
+test("gateway rejects unauthenticated requests unless development identity is explicitly enabled", async () => {
+  const upstream = await startUpstreamServer();
+  const server = await startTestServer({
+    allowDevelopmentIdentity: false,
+    controlPlaneBaseUrl: upstream.baseUrl,
+  });
+  try {
+    const response = await getJson(`${server.baseUrl}/api/mobile/home`);
+    assert.equal(response.status, 401);
+    assert.equal(response.body.code, "unauthorized");
+  } finally {
+    await server.close();
+    await upstream.close();
+  }
+});
+
 test("proxies allowed mobile GET requests to control-plane", async () => {
   const upstream = await startUpstreamServer();
   const server = await startTestServer({ controlPlaneBaseUrl: upstream.baseUrl });
@@ -3109,13 +3150,33 @@ test("proxies Task checkpoint list, latest, and explicit resume routes", async (
 
     assert.equal(listed.status, 200);
     assert.equal(latest.status, 200);
-    assert.equal(resumed.status, 200);
+    assert.equal(resumed.status, 202);
     assert.deepEqual(upstream.requests.slice(-3).map((request) => request.path), [
       "/api/sessions/sess_gateway_test/checkpoints",
       "/api/sessions/sess_gateway_test/checkpoints/latest",
       "/api/sessions/sess_gateway_test/checkpoints/taskcp_gateway_test/resume",
     ]);
     assert.deepEqual(upstream.requests.at(-1)?.body, resumePayload);
+  } finally {
+    await server.close();
+    await upstream.close();
+  }
+});
+
+test("keeps Task checkpoint resume acceptance alive beyond the default proxy timeout", async () => {
+  const upstream = await startUpstreamServer();
+  const server = await startTestServer({
+    controlPlaneBaseUrl: upstream.baseUrl,
+    requestTimeoutMs: 10,
+  });
+  try {
+    const resumed = await postJson(
+      `${server.baseUrl}/api/sessions/sess_gateway_test/checkpoints/taskcp_gateway_test/resume`,
+      { request_id: "slow-checkpoint-resume" },
+    );
+    assert.equal(resumed.status, 202);
+    assert.equal(resumed.body.accepted, true);
+    assert.equal(resumed.body.request_id, "slow-checkpoint-resume");
   } finally {
     await server.close();
     await upstream.close();
@@ -3479,14 +3540,31 @@ test("proxies template versioning and Agent V2 while blocking retired profile ro
     assert.equal(catalog.status, 200);
     assert.deepEqual(catalog.body.items, []);
 
+    const repairPayload = {
+      source_connection_id: "retired-provider",
+      target_connection_id: "verified-provider",
+      target_model: "verified-model",
+      agent_ids: ["blocked-agent"],
+    };
+    const repaired = await postJson(`${server.baseUrl}/api/agents/repair-model-bindings`, repairPayload);
+    assert.equal(repaired.status, 201);
+    assert.deepEqual(repaired.body, {
+      ok: true,
+      method: "POST",
+      path: "/api/agents/repair-model-bindings",
+      items: [],
+    });
+
     const orchestrators = await getJson(`${server.baseUrl}/api/orchestrator-profiles`);
     assert.equal(orchestrators.status, 404);
     assert.equal(orchestrators.body.code, "route_not_found");
 
-    assert.equal(upstream.requests.at(-3)?.path, "/api/templates/template-source/derive");
-    assert.deepEqual(upstream.requests.at(-3)?.body, derivePayload);
-    assert.equal(upstream.requests.at(-2)?.path, "/api/agents");
-    assert.equal(upstream.requests.at(-1)?.path, "/api/agent-catalog");
+    assert.equal(upstream.requests.at(-4)?.path, "/api/templates/template-source/derive");
+    assert.deepEqual(upstream.requests.at(-4)?.body, derivePayload);
+    assert.equal(upstream.requests.at(-3)?.path, "/api/agents");
+    assert.equal(upstream.requests.at(-2)?.path, "/api/agent-catalog");
+    assert.equal(upstream.requests.at(-1)?.path, "/api/agents/repair-model-bindings");
+    assert.deepEqual(upstream.requests.at(-1)?.body, repairPayload);
   } finally {
     await server.close();
     await upstream.close();

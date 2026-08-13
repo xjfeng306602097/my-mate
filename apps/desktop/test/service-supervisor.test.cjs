@@ -49,6 +49,16 @@ test("service supervisor reuses healthy services without spawning", async () => 
   assert.equal(supervisor.snapshot().every((service) => service.status === "ready" && !service.managed), true);
 });
 
+test("all Desktop-managed services require the private ownership probe", () => {
+  const supervisor = new ServiceSupervisor({ desktopBridgeToken: "desktop-private-token" });
+  const definitions = supervisor.definitions();
+  assert.equal(definitions.length, 3);
+  for (const definition of definitions) {
+    assert.match(definition.bridgeHealthUrl, /\/internal\/desktop\/health$/u);
+    assert.equal(definition.bridgeHealthHeaders.authorization, "Bearer desktop-private-token");
+  }
+});
+
 test("service supervisor does not reuse a control plane with a mismatched Desktop bridge token", async () => {
   let bridgeChecks = 0;
   const supervisor = new ServiceSupervisor({
@@ -141,8 +151,21 @@ test("packaged service definitions use compiled entrypoints and a user-data runt
   assert.equal(controlPlane.env.MY_MATE_STORAGE_AUTO_MIGRATE, "true");
   assert.equal(controlPlane.env.MY_MATE_STORAGE_SQLITE_HELPER_RUNTIME, "node");
   assert.equal(controlPlane.env.MY_MATE_DESKTOP_RUNTIME, "1");
+  assert.equal(gateway.env.MY_MATE_ALLOW_DEV_IDENTITY, "1");
   assert.equal(controlPlane.args.some((value) => value.includes("tsx")), false);
   assert.equal(gateway.args.some((value) => value.includes("tsx")), false);
+});
+
+test("development can inspect the source lease without changing its storage mode", () => {
+  const leaseDataDir = path.join("C:\\", "project", "my-mate", "services", "control-plane", "data");
+  const supervisor = new ServiceSupervisor({
+    repoRoot: path.join("C:\\", "project", "my-mate"),
+    controlPlaneLeaseDataDir: leaseDataDir,
+  });
+  const [controlPlane] = supervisor.definitions();
+
+  assert.equal(controlPlane.env.MY_MATE_DATA_DIR, undefined);
+  assert.equal(supervisor.controlPlaneLeaseDataDir, path.resolve(leaseDataDir));
 });
 
 test("service supervisor keeps a shorter development timeout and honors explicit overrides", () => {

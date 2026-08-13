@@ -172,24 +172,24 @@ async function main() {
     await waitFor(client, `!!document.querySelector('[aria-label="Task description"]')`);
     await screenshot(client, "01-new-task-auto");
     evidence.screenshots.push("01-new-task-auto.png");
-    const initial = await evaluate(client, "document.querySelector('.task-route-trigger strong')?.textContent?.trim() || ''");
-    if (initial !== "Auto") throw new Error(`New Task did not default to Auto: ${initial}`);
-    evidence.steps.push({ name: "new_task_defaults_auto", ok: true, value: initial });
+    const initial = await evaluate(client, "({ visibleRoute: !!document.querySelector('.task-route-trigger'), visibleAutoChoice: !!document.querySelector('[data-action=\"select-task-route\"][data-mode=\"auto\"]'), options: !!document.querySelector('[data-action=\"toggle-task-execution-options\"]') })");
+    if (initial.visibleRoute || initial.visibleAutoChoice || !initial.options) throw new Error(`New Task did not keep automatic routing behind Task options: ${JSON.stringify(initial)}`);
+    evidence.steps.push({ name: "new_task_defaults_automatic_without_route_choice", ok: true, surface: initial });
 
-    const routeMenuClick = await clickUntil(client, '[data-action="toggle-task-route-menu"]', `!!document.querySelector('[data-action="select-task-route"][data-mode="direct"]')`);
-    const directClick = await clickUntil(client, '[data-action="select-task-route"][data-mode="direct"]', `document.querySelector('.task-route-trigger strong')?.textContent?.trim() === 'Direct'`);
-    await screenshot(client, "02-route-direct");
-    evidence.screenshots.push("02-route-direct.png");
-    evidence.steps.push({ name: "physical_direct_route_selection", ok: true, route_menu_click: routeMenuClick, direct_click: directClick });
+    const routeMenuClick = await clickUntil(client, '[data-action="toggle-task-execution-options"]', `!!document.querySelector('.task-execution-options[open] [data-action="select-task-route"][data-mode="direct"]')`);
+    const directClick = await clickUntil(client, '[data-action="select-task-route"][data-mode="direct"]', `!!document.querySelector('[data-action="select-task-route"][data-mode="direct"] .badge.success')`);
+    await screenshot(client, "02-route-single-agent");
+    evidence.screenshots.push("02-route-single-agent.png");
+    evidence.steps.push({ name: "physical_single_agent_route_selection", ok: true, options_click: routeMenuClick, single_agent_click: directClick });
 
     await typeInto(client, '[aria-label="Task description"]', "/workflow");
     await clickUntil(client, '[data-action="orchestrator-send-message"]', `!!document.querySelector('[data-action="select-task-route"][data-mode="auto"]')`);
-    const pickerOpen = await evaluate(client, "!!document.querySelector('.task-route-menu')");
+    const pickerOpen = await evaluate(client, "!!document.querySelector('.task-execution-options[open]')");
     if (!pickerOpen) throw new Error("/workflow did not open the execution path picker.");
     const workflowCount = await evaluate(client, "document.querySelectorAll('[data-action=\"select-task-route\"][data-mode=\"template\"]').length");
     evidence.steps.push({ name: "workflow_command_opens_picker", ok: true, published_workflow_count: workflowCount });
     if (workflowCount > 0) {
-      await clickUntil(client, '[data-action="select-task-route"][data-mode="template"]', `document.querySelector('.task-route-trigger strong')?.textContent?.trim() !== 'Direct'`);
+      await clickUntil(client, '[data-action="select-task-route"][data-mode="template"]', `!!document.querySelector('[data-action="select-task-route"][data-mode="template"] .badge.success')`);
       await screenshot(client, "03-published-workflow-selected");
       evidence.screenshots.push("03-published-workflow-selected.png");
       evidence.steps.push({ name: "physical_published_workflow_selection", ok: true });
@@ -201,12 +201,16 @@ async function main() {
     const completedSession = (sessions.items || []).find((item) => item.status === "completed") || (sessions.items || []).find((item) => item.session_id);
     if (completedSession) {
       await navigate(client, `${base}/?nav=orchestrator&session=${encodeURIComponent(completedSession.session_id)}`);
-      await waitFor(client, `!!document.querySelector('.task-conversation-summary-meta')`, 45_000);
-      const usageVisible = await evaluate(client, "!!document.querySelector('.conversation-usage-summary') && document.querySelector('.task-conversation-summary-meta')?.innerText.includes('Usage')");
+      await waitFor(
+        client,
+        `!!document.querySelector('.task-conversation-rail [data-action="copy-session-id"][data-session-id=${JSON.stringify(completedSession.session_id)}]')`,
+        45_000,
+      );
+      const usageVisible = await evaluate(client, "!!document.querySelector('.sidebar-conversation-usage') && !document.querySelector('.task-conversation-rail .sidebar-conversation-usage')");
       await screenshot(client, "04-conversation-usage");
       evidence.screenshots.push("04-conversation-usage.png");
       evidence.steps.push({ name: "conversation_usage_visible", ok: usageVisible, session_id: completedSession.session_id });
-      if (!usageVisible) throw new Error("Conversation Usage was not visible for the completed session.");
+      if (!usageVisible) throw new Error("Conversation Usage was not visible in the left sidebar for the completed session.");
     } else {
       evidence.steps.push({ name: "conversation_usage_visible", ok: false, skipped: true, reason: "No persisted session was available." });
     }

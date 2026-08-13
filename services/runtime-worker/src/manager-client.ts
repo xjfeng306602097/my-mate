@@ -264,13 +264,14 @@ export class RuntimeWorkerManagerClient {
       const sequence = lastSequence + 1;
       const kind = cancelled ? "worker.cancelled" as const : "worker.failed" as const;
       const message = error instanceof Error ? error.message : "Runtime worker failed.";
+      const paused = cancelled && this.activeAbortController.signal.reason === "run_pause";
       const report: NormalizedExecutionReport = {
         run_id: job.run_id,
         node_run_id: job.node_run_id,
         status: cancelled ? "cancelled" : "failed",
         progress: { percent: 100, message },
         artifacts: [],
-        error: { code: cancelled ? "worker_cancelled" : "worker_failed", message },
+        error: { code: paused ? "run_paused" : cancelled ? "worker_cancelled" : "worker_failed", message },
         raw_ref: {
           job_id: job.job_id,
           worker_id: this.options.workerId,
@@ -312,7 +313,7 @@ export class RuntimeWorkerManagerClient {
             native_event_id: null,
             synthetic: true,
           },
-          inline_payload: { cancelled },
+          inline_payload: { cancelled, paused },
           created_at: report.created_at,
         },
       });

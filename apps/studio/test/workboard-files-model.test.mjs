@@ -31,10 +31,12 @@ test("Workboard search matches names and metadata before pagination", () => {
 test("Workboard excludes runtime narrative cards from the file list", () => {
   const files = filterWorkboardFileDeliverables([
     { title: "Runtime handoff", source: "runtime", status: "returned" },
+    { title: "requested.xlsx", source: "artifact", status: "requested" },
+    { title: "review.xlsx", artifactId: "artifact-review", status: "waiting_human" },
     { title: "report.md", source: "artifact", uri: "/api/artifacts/report/download" },
     { title: "result.pdf", artifactId: "artifact-pdf", mimeType: "application/pdf" },
   ]);
-  assert.deepEqual(files.map((item) => item.title), ["report.md", "result.pdf"]);
+  assert.deepEqual(files.map((item) => item.title), ["review.xlsx", "report.md", "result.pdf"]);
 });
 
 test("Workboard keeps earlier files when a later Change Set modifies only one path", () => {

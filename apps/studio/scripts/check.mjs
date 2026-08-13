@@ -1,5 +1,5 @@
 import { spawnSync } from "node:child_process";
-import { readFileSync } from "node:fs";
+import { readFileSync, readdirSync } from "node:fs";
 
 const files = [
   "server.mjs",
@@ -14,16 +14,19 @@ const files = [
   "src/runtime-node-drawer.js",
   "src/task-guidance-model.js",
   "src/task-timeline-model.js",
+  "src/conversation-timeline-model.js",
   "src/task-intelligence-model.js",
   "src/workspace-change-diff-model.js",
   "src/workboard-files-model.js",
   "src/agent-model-binding-model.js",
+  "src/agent-editor-model.js",
   "src/agent-conversation-presenter.js",
   "src/agent-run-status-model.js",
   "src/agent-run-grid-model.js",
   "src/agent-dag-polling-model.js",
   "src/authoring-graph-interaction-model.js",
   "src/proposal-presentation-model.js",
+  "src/proposal-workspace-authorization.js",
   "src/workflow-version-model.js",
   "src/workspace-task-tree-model.js",
   "src/task-multi-selection-model.js",
@@ -31,6 +34,8 @@ const files = [
   "src/feedback-center-model.js",
   "src/task-execution-route-model.js",
   "src/conversation-usage-model.js",
+  "src/task-workspace-model.js",
+  "src/studio-sidebar-resize-model.js",
   "src/runtime-graph-fixtures.js",
   "src/runtime-graph-fixture.js",
   "scripts/visual-check.mjs",
@@ -50,115 +55,14 @@ for (const file of files) {
   }
 }
 
-const graphEditorTests = spawnSync(process.execPath, ["--test", "test/graph-editor-model.test.mjs"], {
+const testFiles = readdirSync("test", { withFileTypes: true })
+  .filter((entry) => entry.isFile() && entry.name.endsWith(".test.mjs"))
+  .map((entry) => `test/${entry.name}`)
+  .sort();
+const tests = spawnSync(process.execPath, ["--test", ...testFiles], {
   stdio: "inherit",
 });
-if (graphEditorTests.status !== 0) process.exit(graphEditorTests.status || 1);
-
-const lifecycleStatusTests = spawnSync(process.execPath, ["--test", "test/lifecycle-status-model.test.mjs"], {
-  stdio: "inherit",
-});
-if (lifecycleStatusTests.status !== 0) process.exit(lifecycleStatusTests.status || 1);
-
-const taskGuidanceTests = spawnSync(process.execPath, ["--test", "test/task-guidance-model.test.mjs"], {
-  stdio: "inherit",
-});
-if (taskGuidanceTests.status !== 0) process.exit(taskGuidanceTests.status || 1);
-
-const taskTimelineTests = spawnSync(process.execPath, ["--test", "test/task-timeline-model.test.mjs"], {
-  stdio: "inherit",
-});
-if (taskTimelineTests.status !== 0) process.exit(taskTimelineTests.status || 1);
-
-const taskIntelligenceTests = spawnSync(process.execPath, ["--test", "test/task-intelligence-model.test.mjs"], {
-  stdio: "inherit",
-});
-if (taskIntelligenceTests.status !== 0) process.exit(taskIntelligenceTests.status || 1);
-
-const setupConnectionTests = spawnSync(process.execPath, ["--test", "test/setup-connection-model.test.mjs"], {
-  stdio: "inherit",
-});
-if (setupConnectionTests.status !== 0) process.exit(setupConnectionTests.status || 1);
-
-const workspaceChangeDiffTests = spawnSync(process.execPath, ["--test", "test/workspace-change-diff-model.test.mjs"], {
-  stdio: "inherit",
-});
-if (workspaceChangeDiffTests.status !== 0) process.exit(workspaceChangeDiffTests.status || 1);
-
-const workspaceTaskTreeTests = spawnSync(process.execPath, ["--test", "test/workspace-task-tree-model.test.mjs"], {
-  stdio: "inherit",
-});
-if (workspaceTaskTreeTests.status !== 0) process.exit(workspaceTaskTreeTests.status || 1);
-
-const taskMultiSelectionTests = spawnSync(process.execPath, ["--test", "test/task-multi-selection-model.test.mjs"], {
-  stdio: "inherit",
-});
-if (taskMultiSelectionTests.status !== 0) process.exit(taskMultiSelectionTests.status || 1);
-
-const asyncResourceTests = spawnSync(process.execPath, ["--test", "test/async-resource-model.test.mjs"], {
-  stdio: "inherit",
-});
-if (asyncResourceTests.status !== 0) process.exit(asyncResourceTests.status || 1);
-
-const feedbackCenterTests = spawnSync(process.execPath, ["--test", "test/feedback-center-model.test.mjs"], {
-  stdio: "inherit",
-});
-if (feedbackCenterTests.status !== 0) process.exit(feedbackCenterTests.status || 1);
-
-const taskExecutionRouteTests = spawnSync(process.execPath, ["--test", "test/task-execution-route-model.test.mjs"], {
-  stdio: "inherit",
-});
-if (taskExecutionRouteTests.status !== 0) process.exit(taskExecutionRouteTests.status || 1);
-
-const conversationUsageTests = spawnSync(process.execPath, ["--test", "test/conversation-usage-model.test.mjs"], {
-  stdio: "inherit",
-});
-if (conversationUsageTests.status !== 0) process.exit(conversationUsageTests.status || 1);
-
-const workboardFilesTests = spawnSync(process.execPath, ["--test", "test/workboard-files-model.test.mjs"], {
-  stdio: "inherit",
-});
-if (workboardFilesTests.status !== 0) process.exit(workboardFilesTests.status || 1);
-
-const agentModelBindingTests = spawnSync(process.execPath, ["--test", "test/agent-model-binding-model.test.mjs"], {
-  stdio: "inherit",
-});
-if (agentModelBindingTests.status !== 0) process.exit(agentModelBindingTests.status || 1);
-
-const agentConversationPresenterTests = spawnSync(process.execPath, ["--test", "test/agent-conversation-presenter.test.mjs"], {
-  stdio: "inherit",
-});
-if (agentConversationPresenterTests.status !== 0) process.exit(agentConversationPresenterTests.status || 1);
-
-const agentRunStatusModelTests = spawnSync(process.execPath, ["--test", "test/agent-run-status-model.test.mjs"], {
-  stdio: "inherit",
-});
-if (agentRunStatusModelTests.status !== 0) process.exit(agentRunStatusModelTests.status || 1);
-
-const agentRunGridModelTests = spawnSync(process.execPath, ["--test", "test/agent-run-grid-model.test.mjs"], {
-  stdio: "inherit",
-});
-if (agentRunGridModelTests.status !== 0) process.exit(agentRunGridModelTests.status || 1);
-
-const agentDagPollingModelTests = spawnSync(process.execPath, ["--test", "test/agent-dag-polling-model.test.mjs"], {
-  stdio: "inherit",
-});
-if (agentDagPollingModelTests.status !== 0) process.exit(agentDagPollingModelTests.status || 1);
-
-const authoringGraphInteractionModelTests = spawnSync(process.execPath, ["--test", "test/authoring-graph-interaction-model.test.mjs"], {
-  stdio: "inherit",
-});
-if (authoringGraphInteractionModelTests.status !== 0) process.exit(authoringGraphInteractionModelTests.status || 1);
-
-const proposalPresentationModelTests = spawnSync(process.execPath, ["--test", "test/proposal-presentation-model.test.mjs"], {
-  stdio: "inherit",
-});
-if (proposalPresentationModelTests.status !== 0) process.exit(proposalPresentationModelTests.status || 1);
-
-const workflowVersionModelTests = spawnSync(process.execPath, ["--test", "test/workflow-version-model.test.mjs"], {
-  stdio: "inherit",
-});
-if (workflowVersionModelTests.status !== 0) process.exit(workflowVersionModelTests.status || 1);
+if (tests.status !== 0) process.exit(tests.status || 1);
 
 const appSource = readFileSync("src/app.js", "utf8");
 const styleSource = readFileSync("src/styles.css", "utf8");
@@ -169,6 +73,8 @@ const agentConversationPresenterSource = readFileSync("src/agent-conversation-pr
 const studioServerSource = readFileSync("server.mjs", "utf8");
 const desktopWorkflowE2eSource = readFileSync("scripts/desktop-workflow-e2e.mjs", "utf8");
 const smokeMarkers = [
+  ["WebSocket proxy downstream error containment", studioServerSource, 'socket.on("error", () => upstreamRequest.destroy())'],
+  ["WebSocket proxy upstream error containment", studioServerSource, 'upstreamSocket.on("error"'],
   ["command palette state", appSource, "commandPaletteOpen"],
   ["command palette renderer", appSource, "function renderCommandPalette"],
   ["command palette entry action", appSource, 'data-action="open-command-palette"'],
@@ -224,12 +130,16 @@ const smokeMarkers = [
   ["delegation drawer cleared across task navigation", appSource, "delegationDrawerWasOpen"],
   ["Agent activity event stream", appSource, "function openAgentEventStream"],
   ["Agent event stream protocol", appSource, 'source.addEventListener("agent.event"'],
-  ["parallel Agent collaboration surface", appSource, "Parallel Agent work"],
-  ["parallel Agent card grid", styleSource, ".agent-delegation-grid"],
-  ["parallel Agent progress strip", styleSource, ".agent-delegation-progress"],
+  ["inline task progress disclosure", appSource, "data-task-progress-disclosure"],
+  ["inline task step list", styleSource, ".task-progress-step-list"],
+  ["inline task progress segments", styleSource, ".task-progress-segments"],
+  ["Preview core toolbar controls", appSource, "task-preview-core-control task-preview-reload"],
+  ["Preview secondary controls stay expanded-only", appSource, "task-preview-secondary-control task-preview-back"],
+  ["Preview narrow rail core grid", styleSource, "grid-template-columns: 30px minmax(116px, 1fr) repeat(3, 30px)"],
+  ["Preview expanded toolbar accounts for five trailing controls", styleSource, "repeat(5, 32px)"],
   ["mobile Agent card layout isolation", styleSource, ".agent-delegation-row.agent-delegation-card"],
   ["Agent activity timeline", appSource, "data-agent-activity-timeline"],
-  ["Agent activity, conversation, and outputs tabs", appSource, '["activity", "Activity"], ["conversation", "Conversation"], ["outputs", "Outputs"]'],
+  ["Agent Conversation-first detail tabs", appSource, '["conversation", "Conversation"], ["outputs", "Outputs"]'],
   ["Agent event stream cleanup", appSource, "closeAgentEventStream();"],
   ["Agent running status projection", appSource, "agentDelegationStatusFromEvent"],
   ["Agent running breathing indicator", styleSource, "agent-running-breathe"],
@@ -241,7 +151,9 @@ const smokeMarkers = [
   ["workflow step inspector", appSource, "function renderWorkflowSelectionInspector"],
   ["workflow authoring no mission rail", appSource, "workflow-authoring-layout"],
   ["workspace-scoped new task", appSource, "beginNewTaskInProject"],
-  ["new task automatic workspace binding", appSource, 'await ensureDesktopWorkspaceBinding(sessionId, "snapshot-read")'],
+  ["new task automatic workspace binding", appSource, 'ensureDesktopWorkspaceBinding(sessionId, "snapshot-read")'],
+  ["conversation progress phase", appSource, 'payload.type === "conversation.phase"'],
+  ["reattached conversation keeps Session identity", appSource, 'sessionId: payload.session_id || conversationSocketSessionId'],
   ["desktop workspace picker", appSource, 'data-action="choose-desktop-workspace"'],
   ["Workspace onboarding step", appSource, 'id="setup-tab-workspace"'],
   ["mobile fixed primary navigation", styleSource, "bottom: max(10px, env(safe-area-inset-bottom))"],
@@ -291,10 +203,12 @@ const smokeMarkers = [
   ["workboard inline Diff preview", appSource, "function renderWorkspaceDiffPreviewModal"],
   ["workboard inline Diff action", appSource, 'data-action="open-workspace-diff-preview"'],
   ["conversation turn change receipt", appSource, "function renderConversationChangeReceipt"],
-  ["conversation action receipt", appSource, "function renderConversationActionReceipt"],
-  ["conversation action details", appSource, "conversation-action-details"],
-  ["conversation action expansion persistence", appSource, "conversationActionExpanded"],
-  ["conversation action detail expansion persistence", appSource, "conversationActionDetailsExpanded"],
+  ["conversation turn timeline", appSource, "function renderConversationTurnTimelineBlock"],
+  ["conversation turn timeline model", appSource, "buildConversationTurnTimeline"],
+  ["conversation turn timeline cache", appSource, "function cachedConversationLiveTurn"],
+  ["sub Agent conversation timeline", appSource, "turnTimeline.turns.map((turn) => renderConversationTurnTimelineBlock(turn))"],
+  ["conversation turn expansion persistence", appSource, "conversationTurnExpanded"],
+  ["conversation step expansion persistence", appSource, "conversationStepExpanded"],
   ["conversation change review file selector", appSource, 'data-action="select-workspace-diff-preview-file"'],
   ["workspace change review surface", appSource, "function renderWorkspaceChangeReview"],
   ["workspace change apply action", appSource, "async function resolveWorkspaceChangeSet"],
@@ -346,6 +260,8 @@ const smokeMarkers = [
   ["provider connection binding migration", appSource, "migrateProviderConnectionReferences"],
   ["provider migration target readiness", appSource, 'connection.verification?.status === "verified"'],
   ["provider connection permanent deletion", appSource, "deleteProviderConnectionPermanently"],
+  ["provider connection visible delete entry", appSource, 'data-action="open-provider-connection-removal"'],
+  ["provider connection active delete guidance", appSource, "Disable and review references"],
   ["provider connection removal review", appSource, 'data-action="inspect-provider-connection-references"'],
   ["provider connection deletion confirmation", appSource, 'data-action="confirm-delete-provider-connection"'],
   ["provider connection removal panel", styleSource, ".provider-removal-panel"],
@@ -371,6 +287,7 @@ const smokeMarkers = [
   ["workspace location session restore", appSource, "function restoreWorkspaceSessionFromLocation"],
   ["workspace drilldown reset", appSource, "function resetWorkspaceDrilldownState"],
   ["workspace session change preparation", appSource, "function prepareWorkspaceSessionChange"],
+  ["task switch clears transient notice", appSource, "// Transient success copy belongs to the task that produced it."],
   ["task switch request cancellation", appSource, "workspaceLoadController.abort()"],
   ["task workspace short-lived cache", appSource, "SESSION_WORKSPACE_CACHE_TTL_MS"],
   ["task workspace scoped renderer", appSource, "function renderTaskWorkspaceSurface"],
@@ -429,7 +346,7 @@ const smokeMarkers = [
   ["mission output history jump target", appSource, "data-output-history-key"],
   ["mission workspace support strip", appSource, "function renderMissionWorkspaceSupport"],
   ["mission support proposal trace", appSource, "renderProposalTracePanel(detail)"],
-  ["Sub Agent parent navigation rail", appSource, 'task-conversation-rail ${parentTaskId ? "has-parent-task" : ""}'],
+  ["Sub Agent parent navigation rail", appSource, 'task-conversation-rail ${options.center ? "task-conversation-center" : ""} ${parentTaskId ? "has-parent-task" : ""}'],
   ["Sub Agent parent navigation layout", styleSource, ".task-conversation-rail.has-parent-task"],
   ["Sub Agent readable conversation", appSource, "function renderSubAgentTaskConversation"],
   ["Sub Agent protocol prompt filter", agentConversationPresenterSource, "isAgentProtocolPrompt"],
@@ -446,6 +363,9 @@ const smokeMarkers = [
   ["task conversation unified scroll surface", appSource, "task-conversation-scroll"],
   ["task conversation scroll styles", styleSource, ".task-conversation-scroll"],
   ["task conversation visibility control", appSource, 'data-action="hide-task-conversation"'],
+  ["task conversation Session ID copy action", appSource, 'data-action="copy-session-id"'],
+  ["task conversation Session ID clipboard helper", appSource, "async function copySessionId"],
+  ["task conversation Session ID clipboard fallback", appSource, 'document.execCommand("copy")'],
   ["task conversation WebSocket transport", appSource, "sendConversationSocketTurn"],
   ["task conversation streaming delta", appSource, 'payload.type === "conversation.delta"'],
   ["task conversation plain message composer", appSource, 'placeholder="Message My Mate"'],
@@ -494,6 +414,12 @@ const smokeMarkers = [
   ["desktop workspace browser styles", styleSource, ".desktop-local-browser"],
   ["orchestrator styles", styleSource, ".orchestrator-workbench"],
   ["task workspace split styles", styleSource, ".task-workspace-grid"],
+  ["task workspace bounded rail resize", appSource, "clampTaskRailWidth(state.ui.taskRailWidth)"],
+  ["task workspace rail resize handle", styleSource, ".task-workspace-rail-resize-handle"],
+  ["Preview rail core toolbar grid", styleSource, "grid-template-columns: 32px auto minmax(0, 1fr) repeat(3, 32px);"],
+  ["expanded Preview toolbar grid", styleSource, ".task-preview-surface.is-expanded .task-preview-toolbar"],
+  ["Preview secondary controls limited to expanded center", appSource, 'location === "center" ? `<button class="icon-button task-preview-secondary-control task-preview-back"'],
+  ["task Preview modal occlusion guard", appSource, "PREVIEW_BLOCKING_OVERLAY_SELECTOR"],
   ["task workboard styles", styleSource, ".task-workboard-panel"],
   ["task conversation rail styles", styleSource, ".task-conversation-rail"],
   ["task conversation hidden scrollbar", styleSource, "scrollbar-width: none"],

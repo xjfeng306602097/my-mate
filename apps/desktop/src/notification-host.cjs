@@ -1,6 +1,19 @@
 const fs = require("node:fs");
 const path = require("node:path");
 
+function notificationNavigationTarget(item) {
+  const sessionId = typeof item?.session_id === "string" && item.session_id ? item.session_id : null;
+  const resourceType = typeof item?.resource_type === "string" && item.resource_type ? item.resource_type : null;
+  const resourceId = typeof item?.resource_id === "string" && item.resource_id ? item.resource_id : null;
+  if (item?.kind === "task_completed" || resourceType === "session") {
+    return { nav: "orchestrator", session_id: sessionId || resourceId, resource_type: resourceType, resource_id: resourceId };
+  }
+  if (item?.kind === "schedule_completed" || item?.kind === "schedule_failed" || resourceType === "schedule") {
+    return { nav: "scheduled", session_id: sessionId, resource_type: resourceType, resource_id: resourceId };
+  }
+  return { nav: "inbox", session_id: sessionId, resource_type: resourceType, resource_id: resourceId };
+}
+
 class DesktopNotificationHost {
   constructor(options = {}) {
     this.Notification = options.Notification;
@@ -8,7 +21,9 @@ class DesktopNotificationHost {
     this.statePath = options.statePath || "";
     this.onClick = options.onClick || (() => {});
     this.intervalMs = options.intervalMs || 15_000;
+    this.now = options.now || (() => new Date().toISOString());
     this.seen = new Set();
+    this.initializedAt = this.now();
     this.timer = null;
     this.polling = false;
   }
@@ -17,6 +32,9 @@ class DesktopNotificationHost {
     if (!this.statePath) return;
     try {
       const parsed = JSON.parse(await fs.promises.readFile(this.statePath, "utf8"));
+      if (typeof parsed?.initialized_at === "string" && parsed.initialized_at) {
+        this.initializedAt = parsed.initialized_at;
+      }
       for (const id of Array.isArray(parsed?.seen) ? parsed.seen.slice(-500) : []) {
         if (typeof id === "string" && id) this.seen.add(id);
       }
@@ -28,7 +46,7 @@ class DesktopNotificationHost {
     await fs.promises.mkdir(path.dirname(this.statePath), { recursive: true });
     await fs.promises.writeFile(
       this.statePath,
-      JSON.stringify({ seen: [...this.seen].slice(-500) }, null, 2),
+      JSON.stringify({ initialized_at: this.initializedAt, seen: [...this.seen].slice(-500) }, null, 2),
       { encoding: "utf8", mode: 0o600 },
     );
   }
@@ -38,22 +56,31 @@ class DesktopNotificationHost {
     if (typeof this.Notification.isSupported === "function" && !this.Notification.isSupported()) return [];
     this.polling = true;
     const shown = [];
+    let stateChanged = false;
     try {
       const response = await this.request();
       for (const item of Array.isArray(response?.items) ? response.items : []) {
         const id = typeof item?.notification_id === "string" ? item.notification_id : "";
-        if (!id || this.seen.has(id) || item.dismissed_at) continue;
+        if (!id || this.seen.has(id) || item.read_at || item.dismissed_at) continue;
+        const createdAt = typeof item.created_at === "string" ? item.created_at : "";
+        if (item.kind === "task_completed" && createdAt && createdAt < this.initializedAt) {
+          this.seen.add(id);
+          stateChanged = true;
+          continue;
+        }
         const notification = new this.Notification({
           title: String(item.title || "My Mate").slice(0, 160),
           body: String(item.body || "A scheduled task has an update.").slice(0, 1_000),
           silent: item.severity === "success",
         });
-        notification.on?.("click", () => this.onClick(item));
+        const navigationTarget = notificationNavigationTarget(item);
+        notification.on?.("click", () => this.onClick({ ...item, navigation_target: navigationTarget }, navigationTarget));
         notification.show();
         this.seen.add(id);
+        stateChanged = true;
         shown.push(id);
       }
-      if (shown.length) await this.persist();
+      if (stateChanged) await this.persist();
       return shown;
     } finally {
       this.polling = false;
@@ -62,6 +89,7 @@ class DesktopNotificationHost {
 
   async start() {
     await this.restore();
+    await this.persist();
     await this.poll().catch(() => []);
     this.timer = setInterval(() => void this.poll().catch(() => []), this.intervalMs);
     this.timer.unref?.();
@@ -73,4 +101,4 @@ class DesktopNotificationHost {
   }
 }
 
-module.exports = { DesktopNotificationHost };
+module.exports = { DesktopNotificationHost, notificationNavigationTarget };

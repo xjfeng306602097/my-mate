@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
+import { createHash } from "node:crypto";
 import test from "node:test";
 import { appendRunEvent, listRunEvents } from "../src/event-store.js";
 import {
@@ -633,6 +634,44 @@ test("file-json transaction rolls back every record when a later write fails", (
   assert.deepEqual(
     fs.existsSync(journalDirectory) ? fs.readdirSync(journalDirectory).filter((entry) => entry.endsWith(".json")) : [],
     [],
+  );
+});
+
+test("file-json recovery never lets a stale prepared journal overwrite newer data", () => {
+  resetTestRoot();
+  const directory = path.join(DATA_DIR, "transaction-recovery-test");
+  const recordPath = path.join(directory, "record.json");
+  const journalDirectory = path.join(DATA_DIR, "_storage", "transactions");
+  const staleSnapshot = { revision: 1 };
+  const interruptedWrite = { revision: 2, source: "interrupted-writer" };
+  const newerValue = { revision: 3, source: "later-writer" };
+  const digest = (value: unknown) => createHash("sha256").update(JSON.stringify(value), "utf8").digest("hex");
+  const backend = createJsonStorageBackend("file-json");
+  backend.writeJson(recordPath, staleSnapshot);
+  fs.mkdirSync(journalDirectory, { recursive: true });
+  fs.writeFileSync(path.join(journalDirectory, "stale-prepared.json"), `${JSON.stringify({
+    schema_version: 2,
+    transaction_id: "stale-prepared",
+    status: "prepared",
+    owner: { pid: 999_999_999, instance_epoch: "crashed-instance" },
+    snapshots: [{
+      file_path: recordPath,
+      existed: true,
+      data: staleSnapshot,
+      before_digest: digest(staleSnapshot),
+    }],
+    operations: [{ file_path: recordPath, after_digest: digest(interruptedWrite) }],
+    created_at: "2026-08-09T00:00:00.000Z",
+  }, null, 2)}\n`, "utf8");
+  // A later backend writes a value that belongs to neither the old snapshot
+  // nor the interrupted transaction.
+  backend.writeJson(recordPath, newerValue);
+
+  const recovered = createJsonStorageBackend("file-json");
+  assert.deepEqual(recovered.readJson(recordPath), newerValue);
+  assert.equal(
+    fs.readdirSync(journalDirectory).filter((entry) => entry.includes("stale-prepared") && entry.endsWith(".manual-recovery")).length,
+    1,
   );
 });
 

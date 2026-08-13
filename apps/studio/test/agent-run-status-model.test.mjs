@@ -11,6 +11,7 @@ test("Agent delegation becomes active when execution emits real work", () => {
   assert.equal(agentDelegationStatusFromEvent("accepted", { type: "agent.started", status: "running" }), "running");
   assert.equal(agentDelegationStatusFromEvent("running", { type: "tool.started", status: "running" }), "running");
   assert.equal(agentDelegationStatusFromEvent("running", { type: "tool.failed", status: "failed" }), "running");
+  assert.equal(agentDelegationStatusFromEvent("running", { type: "agent.reasoning.delta", status: "running" }), "running");
   assert.equal(isAgentDelegationRunning("running"), true);
   assert.equal(isAgentDelegationRunning("waiting_human"), false);
 });

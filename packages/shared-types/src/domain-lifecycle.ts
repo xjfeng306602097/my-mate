@@ -209,27 +209,28 @@ export const SESSION_LIFECYCLE = defineLifecycle<SessionStatus>({
   },
 });
 
-export const AGENT_DAG_STATUSES = ["draft", "ready", "running", "waiting_human", "completed", "failed", "cancelled"] as const;
+export const AGENT_DAG_STATUSES = ["draft", "ready", "running", "waiting_human", "paused", "completed", "failed", "cancelled"] as const;
 export type AgentDagStatus = (typeof AGENT_DAG_STATUSES)[number];
 export const AGENT_DAG_LIFECYCLE = defineLifecycle<AgentDagStatus>({
   name: "AgentDag",
   values: AGENT_DAG_STATUSES,
   initial: "draft",
   active: ["ready", "running"],
-  waiting: ["waiting_human"],
+  waiting: ["waiting_human", "paused"],
   successful: ["completed"],
   unsuccessful: ["failed", "cancelled"],
   terminal: ["completed", "failed", "cancelled"],
   transitions: {
     draft: ["ready", "cancelled"],
-    ready: ["running", "failed", "cancelled"],
-    running: ["waiting_human", "completed", "failed", "cancelled"],
-    waiting_human: ["running", "completed", "failed", "cancelled"],
+    ready: ["running", "paused", "failed", "cancelled"],
+    running: ["waiting_human", "paused", "completed", "failed", "cancelled"],
+    waiting_human: ["running", "paused", "completed", "failed", "cancelled"],
+    paused: ["ready", "running", "cancelled"],
     completed: [],
     failed: [],
     cancelled: [],
   },
-  recoveryTransitions: { running: ["ready"], waiting_human: ["ready"], failed: ["ready"] },
+  recoveryTransitions: { running: ["ready"], waiting_human: ["ready"], paused: ["ready"], failed: ["ready"] },
 });
 
 export const AGENT_TASK_STATUSES = ["queued", "accepted", "running", "blocked", "completed", "skipped", "failed", "cancelled"] as const;

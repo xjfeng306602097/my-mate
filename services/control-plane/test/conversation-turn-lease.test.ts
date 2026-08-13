@@ -9,10 +9,13 @@ import { CONVERSATION_TURN_LEASES_DIR } from "../src/config.js";
 import {
   acquireConversationTurnLease,
   assertConversationTurnLeaseFence,
+  DEFAULT_CONVERSATION_TURN_LEASE_TTL_MS,
   releaseConversationTurnLease,
   renewConversationTurnLease,
+  resolveConversationTurnLeaseTtlMs,
 } from "../src/conversation-turn-lease-store.js";
-import { postJson, resetTestRoot } from "./helpers.js";
+import { listTaskCheckpoints } from "../src/task-checkpoint-store.js";
+import { postJson, resetTestRoot, withSyntheticProviderToolProbe } from "./helpers.js";
 
 function seededLeasePath(workspaceId: string, sessionId: string): string {
   return path.join(CONVERSATION_TURN_LEASES_DIR, encodeURIComponent(workspaceId), `${encodeURIComponent(sessionId)}.json`);
@@ -21,6 +24,12 @@ function seededLeasePath(workspaceId: string, sessionId: string): string {
 function seededFencePath(workspaceId: string, sessionId: string): string {
   return path.join(CONVERSATION_TURN_LEASES_DIR, encodeURIComponent(workspaceId), `${encodeURIComponent(sessionId)}.fence.json`);
 }
+
+test("Conversation Turn Lease defaults to the long-task budget and preserves short test overrides", () => {
+  assert.equal(DEFAULT_CONVERSATION_TURN_LEASE_TTL_MS, 30 * 60_000);
+  assert.equal(resolveConversationTurnLeaseTtlMs(undefined), 30 * 60_000);
+  assert.equal(resolveConversationTurnLeaseTtlMs("4500"), 4_500);
+});
 
 function seedActiveLease(input: { workspaceId: string; sessionId: string; ownerHost: string; ownerPid: number; token: number }) {
   const target = seededLeasePath(input.workspaceId, input.sessionId);
@@ -65,6 +74,14 @@ test("Conversation Turn Lease fences an expired owner with a monotonic token", a
   });
   assert.ok(first);
   assert.equal(assertConversationTurnLeaseFence(first), true);
+  const wallClockJumpedLease = JSON.parse(fs.readFileSync(seededLeasePath("default", "turn-lease-session"), "utf8"));
+  wallClockJumpedLease.expires_at = "1970-01-01T00:00:00.000Z";
+  fs.writeFileSync(
+    seededLeasePath("default", "turn-lease-session"),
+    `${JSON.stringify(wallClockJumpedLease, null, 2)}\n`,
+    "utf8",
+  );
+  assert.equal(assertConversationTurnLeaseFence(first), true, "an absolute clock jump must not expire a v2 lease");
   assert.equal(acquireConversationTurnLease({ workspaceId: "default", sessionId: "turn-lease-session", ownerId: "owner-b" }), null);
   assert.ok(renewConversationTurnLease(first, 1_000));
   assert.equal(releaseConversationTurnLease(first), true);
@@ -131,7 +148,7 @@ test("concurrent Conversation Turn entries execute the Provider only once", asyn
       `data: ${JSON.stringify({ type: "message_stop" })}\n\n`,
     ].join(""), { status: 200, headers: { "content-type": "text/event-stream" } });
   };
-  const app = createApp({ doctor: { fetchImpl: providerFetch }, conversation: { fetchImpl: providerFetch } });
+  const app = createApp({ doctor: { fetchImpl: withSyntheticProviderToolProbe(providerFetch) }, conversation: { fetchImpl: providerFetch } });
   const server = app.listen(0);
   const address = server.address();
   assert.ok(address && typeof address !== "string");
@@ -179,6 +196,119 @@ test("concurrent Conversation Turn entries execute the Provider only once", asyn
     const completed = await first;
     assert.equal(completed.assistantMessage.content.text, "Completed once.");
     assert.equal(streamCalls, 1);
+  } finally {
+    await new Promise<void>((resolve, reject) => server.close((error) => error ? reject(error) : resolve()));
+  }
+});
+
+test("an HTTP message turn returns conflict while another entry owns the session lease", async () => {
+  resetTestRoot();
+  let streamCalls = 0;
+  const providerFetch: typeof fetch = async (_url, init) => {
+    const body = JSON.parse(String(init?.body || "{}")) as Record<string, unknown>;
+    if (body.stream !== true) {
+      return new Response(JSON.stringify({
+        model: "http-lease-model",
+        stop_reason: "end_turn",
+        content: [{ type: "text", text: "OK" }],
+        usage: { input_tokens: 1, output_tokens: 1 },
+      }), { status: 200, headers: { "content-type": "application/json" } });
+    }
+    streamCalls += 1;
+    return new Response([
+      `data: ${JSON.stringify({ type: "message_start", message: { model: "http-lease-model", usage: { input_tokens: 4 } } })}\n\n`,
+      `data: ${JSON.stringify({ type: "content_block_delta", delta: { type: "text_delta", text: "Completed once." } })}\n\n`,
+      `data: ${JSON.stringify({ type: "message_delta", delta: { stop_reason: "end_turn" }, usage: { output_tokens: 3 } })}\n\n`,
+      `data: ${JSON.stringify({ type: "message_stop" })}\n\n`,
+    ].join(""), { status: 200, headers: { "content-type": "text/event-stream" } });
+  };
+  const app = createApp({ doctor: { fetchImpl: withSyntheticProviderToolProbe(providerFetch) }, conversation: { fetchImpl: providerFetch } });
+  const server = app.listen(0);
+  const address = server.address();
+  assert.ok(address && typeof address !== "string");
+  const baseUrl = `http://127.0.0.1:${address.port}`;
+  try {
+    await postJson(`${baseUrl}/api/registry/provider-connections`, {
+      connection_id: "http-turn-lease-provider",
+      name: "HTTP Turn Lease Provider",
+      agent_runtime: "glm",
+      provider: "anthropic-compatible",
+      protocol: "anthropic-messages",
+      base_url: "https://provider.example",
+      models: ["http-lease-model"],
+      default_model: "http-lease-model",
+      credential_source: "managed",
+      api_key: "http-lease-secret",
+      status: "active",
+      metadata: {},
+    });
+    await postJson(`${baseUrl}/api/registry/provider-connections/http-turn-lease-provider/test`, {});
+    const created = await postJson(`${baseUrl}/api/sessions`, {
+      initial_message: "Run one HTTP turn",
+      provider_connection_id: "http-turn-lease-provider",
+      model: "http-lease-model",
+      defer_conversation_reply: true,
+    });
+    const sessionId = created.body.session.session_id as string;
+    const activeLease = acquireConversationTurnLease({
+      workspaceId: "default",
+      sessionId,
+      ownerId: "concurrent-entry",
+      requestId: "first-request",
+    });
+    assert.ok(activeLease);
+    const response = await postJson(`${baseUrl}/api/sessions/${sessionId}/messages`, { content: "Second request" });
+
+    assert.equal(response.status, 409);
+    assert.equal(response.body.code, "conversation_turn_in_progress");
+    assert.equal(streamCalls, 0);
+    assert.equal(listTaskCheckpoints(sessionId).length, 0);
+    assert.equal(releaseConversationTurnLease(activeLease), true);
+  } finally {
+    await new Promise<void>((resolve, reject) => server.close((error) => error ? reject(error) : resolve()));
+  }
+});
+
+test("HTTP conversation interrupt durably marks the active owner lease", async () => {
+  resetTestRoot();
+  const app = createApp();
+  const server = app.listen(0);
+  const address = server.address();
+  assert.ok(address && typeof address !== "string");
+  const baseUrl = `http://127.0.0.1:${address.port}`;
+  try {
+    const created = await postJson(`${baseUrl}/api/sessions`, {
+      initial_message: "Interrupt this remote turn",
+      defer_conversation_reply: true,
+    });
+    const sessionId = created.body.session.session_id as string;
+    const lease = acquireConversationTurnLease({
+      workspaceId: "default",
+      sessionId,
+      ownerId: "remote-control-plane",
+      requestId: "remote-turn-request",
+    });
+    assert.ok(lease);
+
+    const wrongRequest = await postJson(`${baseUrl}/api/sessions/${sessionId}/conversation/interrupt`, {
+      request_id: "different-turn-request",
+    });
+    assert.equal(wrongRequest.status, 409);
+    assert.equal(wrongRequest.body.code, "conversation_interrupt_not_active");
+
+    const interrupted = await postJson(`${baseUrl}/api/sessions/${sessionId}/conversation/interrupt`, {
+      request_id: "remote-turn-request",
+      reason: "Stop from another Control Plane instance.",
+    });
+    assert.equal(interrupted.status, 202);
+    assert.ok(interrupted.body.cancel_requested_at);
+    const renewed = renewConversationTurnLease(lease!, 1_000);
+    assert.equal(renewed?.cancel_reason, "Stop from another Control Plane instance.");
+    assert.ok(renewed?.cancel_requested_at);
+    assert.equal(releaseConversationTurnLease(lease!), true);
+
+    const inactive = await postJson(`${baseUrl}/api/sessions/${sessionId}/conversation/interrupt`, {});
+    assert.equal(inactive.status, 409);
   } finally {
     await new Promise<void>((resolve, reject) => server.close((error) => error ? reject(error) : resolve()));
   }

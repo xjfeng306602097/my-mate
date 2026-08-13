@@ -114,6 +114,41 @@ test("Web capability plugin searches, extracts HTML, and blocks local targets", 
   }
 });
 
+test("public URL resolution verifies proxy Fake-IP answers through trusted DNS without weakening SSRF blocks", async () => {
+  const fakeIpLookup = async () => [{ address: "198.18.0.44", family: 4 as const }];
+  const publicDoh = async (input: string | URL | Request) => {
+    const url = new URL(input instanceof Request ? input.url : input);
+    const type = url.searchParams.get("type");
+    return new Response(JSON.stringify({
+      Status: 0,
+      Answer: type === "A" ? [{ type: 1, data: "93.184.216.34" }] : [],
+    }), { status: 200, headers: { "content-type": "application/dns-json" } });
+  };
+  const resolved = await resolvePublicWebUrl("https://public.example.org/article", {
+    lookupImpl: fakeIpLookup,
+    dohFetchImpl: publicDoh as typeof fetch,
+  });
+  assert.deepEqual(resolved.addresses, [{ address: "93.184.216.34", family: 4 }]);
+
+  await assert.rejects(
+    resolvePublicWebUrl("https://public.example.org/private", {
+      lookupImpl: fakeIpLookup,
+      dohFetchImpl: (async (input: string | URL | Request) => {
+        const url = new URL(input instanceof Request ? input.url : input);
+        return new Response(JSON.stringify({
+          Status: 0,
+          Answer: url.searchParams.get("type") === "A" ? [{ type: 1, data: "127.0.0.1" }] : [],
+        }), { status: 200, headers: { "content-type": "application/dns-json" } });
+      }) as typeof fetch,
+    }),
+    (error: unknown) => error instanceof WebNetworkError && error.code === "web_url_private_blocked",
+  );
+  await assert.rejects(
+    resolvePublicWebUrl("https://198.18.0.44/"),
+    (error: unknown) => error instanceof WebNetworkError && error.code === "web_url_private_blocked",
+  );
+});
+
 test("Web Fetch falls back to the isolated browser without exposing an intermediate failure", async () => {
   resetTestRoot();
   const host = getCapabilityPluginHost();
@@ -180,6 +215,53 @@ test("Web Fetch falls back to the isolated browser without exposing an intermedi
     });
     assert.equal(secondDuplicate.content.skipped, true);
     assert.equal(webTurnState.budget_exhausted, true);
+  } finally {
+    setWebRequestForTests(null);
+    host.resetForTests();
+    registry.clear();
+  }
+});
+
+test("Web Fetch does not enter recursive browser fallback after its Turn is fenced", async () => {
+  resetTestRoot();
+  const host = getCapabilityPluginHost();
+  const registry = getCapabilityRegistry();
+  host.resetForTests();
+  registry.clear();
+  setWebRequestForTests(async (input) => await response({
+    url: String(input.url),
+    contentType: "text/html",
+    body: "blocked",
+    status: 403,
+  }));
+  try {
+    host.discover();
+    const session = createSession({ initial_message: "Read a protected article", created_by: "test" });
+    const controller = new AbortController();
+    const fenceError = Object.assign(new Error("Conversation turn lease was fenced."), {
+      code: "conversation_turn_lease_fenced",
+    });
+    let desktopCalls = 0;
+    await assert.rejects(
+      executeConversationTool({
+        session,
+        signal: controller.signal,
+        turnRequestId: "turn-request-browser-fence",
+        call: { id: "web-fetch-fenced-fallback", name: "web_fetch", arguments: { url: "https://example.com/protected" } },
+        webTurnState: createConversationWebTurnState(),
+        onDesktopCapability: async () => { desktopCalls += 1; },
+        onProgress: (event) => {
+          if (event.summary === "Direct read blocked; trying an isolated browser") controller.abort(fenceError);
+        },
+      }),
+      (error: unknown) => error === fenceError,
+    );
+    assert.equal(desktopCalls, 0);
+    const actions = listConversationActions(session.session_id);
+    assert.equal(actions.length, 1);
+    assert.equal(actions[0]?.tool_name, "web_fetch");
+    assert.equal(actions[0]?.turn_request_id, "turn-request-browser-fence");
+    assert.equal(actions[0]?.status, "running");
   } finally {
     setWebRequestForTests(null);
     host.resetForTests();

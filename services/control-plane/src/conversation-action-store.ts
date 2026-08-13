@@ -45,8 +45,14 @@ export function saveConversationAction(action: ConversationActionRecord): Conver
 function normalizeConversationAction(action: ConversationActionRecord): ConversationActionRecord {
   return {
     ...action,
+    turn_request_id: typeof action.turn_request_id === "string" && action.turn_request_id.trim()
+      ? action.turn_request_id.trim()
+      : null,
     idempotency_key: typeof action.idempotency_key === "string" && action.idempotency_key.trim()
       ? action.idempotency_key.trim()
+      : null,
+    approval_request: action.approval_request && action.approval_request.type === "capability.approve"
+      ? action.approval_request
       : null,
   };
 }
@@ -70,11 +76,32 @@ export function findConversationActionByIdempotencyKey(
     .find((action) => action.action_id !== excludeActionId && action.tool_name === toolName && action.idempotency_key === normalized) || null;
 }
 
+export function findSucceededConversationActionByDigest(input: {
+  sessionId: string;
+  toolName: string;
+  arguments: Record<string, unknown>;
+  allowedActionIds: Iterable<string>;
+}): ConversationActionRecord | null {
+  const allowed = new Set(input.allowedActionIds);
+  if (!allowed.size) return null;
+  const digest = conversationActionArgumentsDigest(input.arguments);
+  return listConversationActions(input.sessionId)
+    .reverse()
+    .find((action) =>
+      allowed.has(action.action_id) &&
+      action.tool_name === input.toolName &&
+      action.arguments_digest === digest &&
+      action.status === "succeeded" &&
+      action.result !== null
+    ) || null;
+}
+
 export function createConversationAction(input: {
   workspaceId: string;
   sessionId: string;
   toolCallId: string;
   toolName: string;
+  turnRequestId?: string | null;
   arguments: Record<string, unknown>;
   idempotencyKey?: string | null;
   riskLevel: ConversationActionRiskLevel;
@@ -87,6 +114,7 @@ export function createConversationAction(input: {
     session_id: input.sessionId,
     tool_call_id: input.toolCallId,
     tool_name: input.toolName,
+    turn_request_id: input.turnRequestId?.trim() || null,
     arguments: input.arguments,
     idempotency_key: input.idempotencyKey?.trim() || null,
     arguments_digest: conversationActionArgumentsDigest(input.arguments),
@@ -121,10 +149,13 @@ export function completeConversationAction(input: {
 
 export function markConversationActionPendingApproval(
   action: ConversationActionRecord,
+  approvalRequest?: NonNullable<ConversationActionRecord["approval_request"]>,
 ): ConversationActionRecord {
   return saveConversationAction({
     ...action,
     status: "pending_approval",
+    approval_id: action.approval_id || `conversation_${action.action_id}`,
+    approval_request: approvalRequest || action.approval_request || null,
     updated_at: nowIso(),
   });
 }

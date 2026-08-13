@@ -140,12 +140,50 @@ test("Execution Shape separates temporary delegation from a durable DAG and pres
   assert.equal(dag.decision.recommended_shape, "durable_dag");
   assert.equal(dag.decision.selected_shape, null);
   assert.equal(dag.decision.selection_status, "recommended");
+  assert.equal(dag.decision.proposal_source, "dynamic");
 
   const smallerRevision = synchronizeMissionEvolution({ missionSpec: missionSpec({ sourceBrief: "Finish the remaining work." }) }).revision;
   const retained = synchronizeExecutionShapeDecision({ revision: smallerRevision, interviewDecision: skipInterview(smallerRevision), autonomyMode: "assisted" });
-  assert.equal(retained.decision.recommended_shape, "durable_dag");
-  assert.ok(retained.decision.reason_codes.includes("durable_dag_hysteresis"));
+  assert.equal(retained.decision.recommended_shape, "direct");
+  assert.equal(retained.decision.selected_shape, "direct");
+  assert.equal(retained.decision.proposal_source, null);
+  assert.equal(retained.decision.reason_codes.includes("durable_dag_hysteresis"), false);
   assert.equal(listExecutionShapeDecisions("session-p0").length, 2);
+});
+
+test("Execution Shape exposes a dynamic Proposal source without confirming or launching it", () => {
+  const eligibleRevision = synchronizeMissionEvolution({
+    missionSpec: missionSpec({
+      sessionId: "session-workflow-suggestion",
+      missionId: "mission-workflow-suggestion",
+      sourceBrief: "Run research, implementation, and tests with checkpoints and independent review.",
+    }),
+  }).revision;
+  const suggested = evaluateExecutionShapePolicy({
+    revision: eligibleRevision,
+    interviewDecision: skipInterview(eligibleRevision),
+    autonomyMode: "assisted",
+  });
+  assert.equal(suggested.recommended_shape, "durable_dag");
+  assert.equal(suggested.selected_shape, null);
+  assert.equal(suggested.proposal_source, "dynamic");
+  assert.equal(suggested.selection_status, "recommended");
+
+  const explicitRevision = synchronizeMissionEvolution({
+    missionSpec: missionSpec({
+      sessionId: "session-workflow-request",
+      missionId: "mission-workflow-request",
+      sourceBrief: "Create a DAG Workflow for research, implementation, tests, and review.",
+    }),
+  }).revision;
+  const authorized = evaluateExecutionShapePolicy({
+    revision: explicitRevision,
+    interviewDecision: skipInterview(explicitRevision),
+    autonomyMode: "assisted",
+  });
+  assert.equal(authorized.recommended_shape, "durable_dag");
+  assert.equal(authorized.selected_shape, null);
+  assert.equal(authorized.proposal_source, "dynamic");
 });
 
 test("Agent Capability Resolver binds only a ready Agent and exposes real capability gaps", () => {
@@ -211,11 +249,12 @@ test("Agent Capability Resolver binds only a ready Agent and exposes real capabi
     requirements: [{ ...requirement, requirement_id: "worker-role-node", role: "worker", preferred_agent_id: "spreadsheet-specialist" }],
     availableToolNames: ["workspace_read_text"],
   });
-  assert.equal(roleBlocked.status, "blocked");
-  assert.equal(roleBlocked.selected_bindings["worker-role-node"], null);
-  assert.ok(roleBlocked.gaps.some((gap) =>
-    gap.kind === "agent" && gap.value === "Required role worker, but spreadsheet-specialist is specialist.",
-  ));
+  assert.equal(roleBlocked.status, "ready");
+  assert.deepEqual(roleBlocked.selected_bindings["worker-role-node"], {
+    agent_id: "spreadsheet-specialist",
+    agent_version: 1,
+  });
+  assert.equal(roleBlocked.gaps.length, 0);
 
   const pinnedV1 = getPublishedAgentVersion("spreadsheet-specialist")!;
   const publishedV2 = upsertAgentDefinition({

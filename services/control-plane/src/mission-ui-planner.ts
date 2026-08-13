@@ -1,5 +1,6 @@
 import type {
   AutopilotControllerRecord,
+  AgentDagRecord,
   MissionUiBlock,
   MissionUiPlan,
   RunRecord,
@@ -11,6 +12,7 @@ import { nowIso } from "./utils.js";
 export function buildMissionUiPlan(input: {
   session: SessionRecord;
   run: RunRecord | null;
+  executionStatus?: AgentDagRecord["status"] | RunRecord["status"] | null;
   pendingApprovals: number;
   pendingHumanInputs: number;
   pendingWorkspaceChanges?: number;
@@ -20,7 +22,7 @@ export function buildMissionUiPlan(input: {
   autopilot: AutopilotControllerRecord | null;
 }): MissionUiPlan {
   const decisions = input.pendingApprovals + input.pendingHumanInputs + (input.pendingWorkspaceChanges || 0);
-  const runStatus = input.run?.status || "idle";
+  const runStatus = input.executionStatus || input.run?.status || "idle";
   const failed = ["failed", "cancelled"].includes(runStatus);
   const completed = runStatus === "completed";
   const active = ["queued", "running", "paused", "waiting_human"].includes(runStatus);

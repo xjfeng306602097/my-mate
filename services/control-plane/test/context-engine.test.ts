@@ -1,5 +1,8 @@
 import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
 import test from "node:test";
+import { registerBrowserPreview, updateBrowserPreviewState } from "../src/browser-preview-store.js";
 import { DefaultContextEngine } from "../src/context-engine.js";
 import { buildConversationWorldState } from "../src/context-world-state.js";
 import {
@@ -9,7 +12,8 @@ import {
 } from "../src/memory-tier-store.js";
 import { createMemory } from "../src/memory-store.js";
 import { createSession } from "../src/session-store.js";
-import { resetTestRoot } from "./helpers.js";
+import { registerWorkspaceBinding } from "../src/workspace-binding-store.js";
+import { resetTestRoot, TEST_ROOT } from "./helpers.js";
 
 const estimate = (value: string): number => Math.ceil(value.length / 4);
 const truncate = (value: string, tokens: number): string => value.slice(0, tokens * 4);
@@ -89,4 +93,44 @@ test("World State remains authoritative and valid without a DAG or Checkpoint", 
   assert.match(state.text, /Inspect, implement, test, and review/u);
   assert.equal(state.dag_id, null);
   assert.equal(state.checkpoint_id, null);
+});
+
+test("World State exposes only ready browser Previews with an active Workspace Binding", () => {
+  resetTestRoot();
+  const workspaceRoot = path.join(TEST_ROOT, "world-state-preview");
+  fs.mkdirSync(workspaceRoot, { recursive: true });
+  const session = createSession({ initial_message: "Review the local site.", created_by: "world-owner" });
+  const capabilityId = "workspace-capability-world-state";
+  const binding = registerWorkspaceBinding({
+    workspaceId: session.workspace_id || "default",
+    sessionId: session.session_id,
+    desktopInstanceId: "desktop-world-state",
+    capabilityId,
+    rootPath: workspaceRoot,
+    access: "snapshot-read",
+    scope: "session",
+  });
+  const preview = registerBrowserPreview({
+    workspaceId: session.workspace_id || "default",
+    sessionId: session.session_id,
+    previewSessionId: "preview_world-state-ready",
+    allowedOrigin: "http://127.0.0.1:4321",
+    entryRelativePath: "dist/index.html",
+    rootRelativePath: "dist",
+    workspaceBindingId: binding.binding_id,
+    previewRootFingerprint: "a".repeat(64),
+    desktopInstanceId: "desktop-world-state",
+    desktopRuntimeId: "runtime-world-state",
+    workspaceCapabilityId: capabilityId,
+  });
+
+  assert.match(buildConversationWorldState(session).text, /preview_world-state-ready/u);
+  updateBrowserPreviewState({
+    sessionId: session.session_id,
+    previewSessionId: preview.preview_session_id,
+    status: "stale",
+    expectedRevision: preview.state_revision,
+    terminalReason: "desktop_heartbeat_timeout",
+  });
+  assert.doesNotMatch(buildConversationWorldState(session).text, /preview_world-state-ready/u);
 });

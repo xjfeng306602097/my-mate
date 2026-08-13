@@ -43,6 +43,85 @@ function runtimeStatus(overrides: Partial<DoctorRuntimeStatus> = {}): DoctorRunt
   };
 }
 
+function openAiProbeResponse(init: RequestInit, model: string): Response {
+  const body = JSON.parse(String(init.body || "{}")) as { messages?: Array<{ role?: string }>; tools?: unknown[] };
+  if (!Array.isArray(body.tools)) {
+    return Response.json({ model, choices: [{ message: { content: "OK" } }] });
+  }
+  if (body.messages?.some((message) => message.role === "tool")) {
+    return Response.json({ model, choices: [{ message: { content: "OK" } }] });
+  }
+  return Response.json({
+    model,
+    choices: [{ message: { content: null, tool_calls: [{
+      id: "probe_call",
+      type: "function",
+      function: { name: "my_mate_connection_probe", arguments: "{}" },
+    }] } }],
+  });
+}
+
+function responsesProbeResponse(init: RequestInit, model: string): Response {
+  const body = JSON.parse(String(init.body || "{}")) as { input?: unknown; tools?: unknown[] };
+  if (!Array.isArray(body.tools)) {
+    return Response.json({
+      id: "resp_probe_generation",
+      object: "response",
+      status: "completed",
+      model,
+      output: [{ type: "message", role: "assistant", content: [{ type: "output_text", text: "OK" }] }],
+    });
+  }
+  if (Array.isArray(body.input) && body.input.some((item) =>
+    item && typeof item === "object" && (item as { type?: unknown }).type === "function_call_output"
+  )) {
+    return Response.json({
+      id: "resp_probe_continuation",
+      object: "response",
+      status: "completed",
+      model,
+      output: [{
+        type: "message",
+        role: "assistant",
+        status: "completed",
+        content: [{ type: "output_text", text: "OK", annotations: [] }],
+      }],
+    });
+  }
+  return Response.json({
+    id: "resp_probe_tool",
+    object: "response",
+    status: "completed",
+    model,
+    output: [{
+      type: "function_call",
+      call_id: "probe_call",
+      name: "my_mate_connection_probe",
+      arguments: "{}",
+    }],
+  });
+}
+
+function anthropicProbeResponse(init: RequestInit, model: string): Response {
+  const body = JSON.parse(String(init.body || "{}")) as { messages?: Array<{ content?: unknown }>; tools?: unknown[] };
+  if (!Array.isArray(body.tools)) {
+    return Response.json({ model, stop_reason: "end_turn", content: [{ type: "text", text: "OK" }] });
+  }
+  const hasToolResult = body.messages?.some((message) =>
+    Array.isArray(message.content) && message.content.some((item) =>
+      item && typeof item === "object" && (item as { type?: unknown }).type === "tool_result"
+    )
+  );
+  return Response.json(hasToolResult
+    ? { model, stop_reason: "end_turn", content: [{ type: "text", text: "OK" }] }
+    : { model, stop_reason: "tool_use", content: [{
+      type: "tool_use",
+      id: "probe_call",
+      name: "my_mate_connection_probe",
+      input: {},
+    }] });
+}
+
 test("doctor quick mode separates deterministic and model readiness", async () => {
   resetTestRoot();
   const report = await runDoctor(
@@ -259,21 +338,24 @@ test("doctor GLM live probe uses the Anthropic-compatible messages endpoint", as
       },
       fetchImpl: (async (input, init = {}) => {
         requests.push({ url: String(input), init });
-        return new Response("{}", { status: 200 });
+        return anthropicProbeResponse(init, "glm-5.2");
       }) as typeof fetch,
     },
   );
 
   assert.equal(report.model_verified, true);
-  assert.equal(requests.length, 1);
+  assert.equal(requests.length, 2);
   assert.equal(requests[0]?.url, "https://glm.example.test/anthropic/v1/messages");
   assert.equal((requests[0]?.init.headers as Record<string, string>)["x-api-key"], "glm-secret-value");
   assert.match(String(requests[0]?.init.body), /"model":"glm-5.2"/);
+  assert.equal(report.provider_probe_timings?.model_catalog_ms, null);
+  assert.equal(typeof report.provider_probe_timings?.tool_call_ms, "number");
+  assert.equal(typeof report.provider_probe_timings?.tool_continuation_ms, "number");
   assert.equal(JSON.stringify(report).includes("glm-secret-value"), false);
 });
 
 test("Kimi live probe accepts an official base URL that already includes v1", async () => {
-  const requests: string[] = [];
+  const requests: Array<{ url: string; init: RequestInit }> = [];
   await runLiveProviderProbe({
     runtime: "kimi",
     env: {
@@ -281,31 +363,238 @@ test("Kimi live probe accepts an official base URL that already includes v1", as
       KIMI_BASE_URL: "https://api.moonshot.cn/v1/",
       MY_MATE_KIMI_MODEL: "kimi-k3",
     },
-    fetchImpl: (async (input) => {
-      requests.push(String(input));
-      return Response.json({ data: [{ id: "kimi-k3" }] });
+    fetchImpl: (async (input, init = {}) => {
+      requests.push({ url: String(input), init });
+      return String(input).endsWith("/v1/models")
+        ? Response.json({ data: [{ id: "kimi-k3" }] })
+        : openAiProbeResponse(init, "kimi-k3");
     }) as typeof fetch,
   });
 
-  assert.deepEqual(requests, ["https://api.moonshot.cn/v1/models"]);
+  assert.deepEqual(requests.map((request) => request.url), [
+    "https://api.moonshot.cn/v1/models",
+    "https://api.moonshot.cn/v1/chat/completions",
+    "https://api.moonshot.cn/v1/chat/completions",
+  ]);
+  const generationBody = JSON.parse(String(requests[1]?.init.body || "{}"));
+  assert.equal(generationBody.model, "kimi-k3");
+  assert.equal(generationBody.max_tokens, 32);
+  assert.equal(generationBody.stream, false);
+  assert.equal(generationBody.tool_choice.function.name, "my_mate_connection_probe");
+  assert.equal(generationBody.tools?.[0]?.function?.name, "my_mate_connection_probe");
+  assert.equal("additionalProperties" in generationBody.tools[0].function.parameters, false);
 });
 
-test("OpenAI-compatible live probe accepts a base URL that already includes v1", async () => {
-  const requests: string[] = [];
-  await runLiveProviderProbe({
+test("OpenAI-compatible live probe validates the declared model with an optimized two-stage request", async () => {
+  const requests: Array<{ url: string; init: RequestInit }> = [];
+  const result = await runLiveProviderProbe({
     runtime: "codex",
     env: {
       OPENAI_API_KEY: "openai-secret-value",
       OPENAI_BASE_URL: "https://openai.example.test/v1/",
       MY_MATE_CODEX_MODEL: "gpt-5.6-sol",
     },
-    fetchImpl: (async (input) => {
-      requests.push(String(input));
-      return Response.json({ data: [] });
+    fetchImpl: (async (input, init = {}) => {
+      requests.push({ url: String(input), init });
+      return String(input).endsWith("/v1/models")
+        ? Response.json({ data: [{ id: "gpt-5.6-sol" }] })
+        : openAiProbeResponse(init, "gpt-5.6-sol");
     }) as typeof fetch,
   });
 
-  assert.deepEqual(requests, ["https://openai.example.test/v1/models"]);
+  assert.deepEqual(requests.map((request) => request.url), [
+    "https://openai.example.test/v1/models",
+    "https://openai.example.test/v1/chat/completions",
+    "https://openai.example.test/v1/chat/completions",
+  ]);
+  const generationBody = JSON.parse(String(requests[1]?.init.body || "{}"));
+  assert.equal(generationBody.model, "gpt-5.6-sol");
+  assert.equal(generationBody.max_tokens, 128);
+  assert.equal(generationBody.stream, false);
+  assert.equal(generationBody.tool_choice.function.name, "my_mate_connection_probe");
+  assert.equal(generationBody.tools?.[0]?.function?.name, "my_mate_connection_probe");
+  assert.equal(typeof result.timings.model_catalog_ms, "number");
+  assert.equal(typeof result.timings.tool_call_ms, "number");
+  assert.equal(typeof result.timings.tool_continuation_ms, "number");
+});
+
+test("OpenAI-compatible live probe starts model catalog and tool-call checks in parallel", async () => {
+  let firstStageCalls = 0;
+  let releaseFirstStage!: () => void;
+  const bothStarted = new Promise<void>((resolve) => {
+    releaseFirstStage = resolve;
+  });
+  const markFirstStageStarted = async () => {
+    firstStageCalls += 1;
+    if (firstStageCalls === 2) releaseFirstStage();
+    await bothStarted;
+  };
+
+  const result = await runLiveProviderProbe({
+    runtime: "codex",
+    env: {
+      OPENAI_API_KEY: "openai-secret-value",
+      OPENAI_BASE_URL: "https://parallel.example.test/v1/",
+      MY_MATE_CODEX_MODEL: "gpt-parallel",
+    },
+    fetchImpl: (async (input, init = {}) => {
+      if (String(input).endsWith("/v1/models")) {
+        await markFirstStageStarted();
+        return Response.json({ data: [{ id: "gpt-parallel" }] });
+      }
+      const body = JSON.parse(String(init.body || "{}")) as { messages?: Array<{ role?: string }> };
+      if (!body.messages?.some((message) => message.role === "tool")) {
+        await markFirstStageStarted();
+      }
+      return openAiProbeResponse(init, "gpt-parallel");
+    }) as typeof fetch,
+  });
+
+  assert.equal(firstStageCalls, 2);
+  assert.deepEqual(result.capabilities, {
+    generation: true,
+    tool_definitions: true,
+    tool_continuation: true,
+  });
+});
+
+test("OpenAI-compatible live probe retries without forced tool choice for thinking models", async () => {
+  const requests: Array<Record<string, unknown>> = [];
+  const result = await runLiveProviderProbe({
+    runtime: "codex",
+    env: {
+      OPENAI_API_KEY: "openai-secret-value",
+      OPENAI_BASE_URL: "https://thinking.example.test/v1/",
+      MY_MATE_CODEX_MODEL: "thinking-model",
+    },
+    fetchImpl: (async (input, init = {}) => {
+      if (String(input).endsWith("/v1/models")) {
+        return Response.json({ data: [{ id: "thinking-model" }] });
+      }
+      const body = JSON.parse(String(init.body || "{}")) as Record<string, unknown>;
+      requests.push(body);
+      if (body.tool_choice) {
+        return Response.json({ error: { message: "Thinking mode does not support this tool_choice" } }, { status: 400 });
+      }
+      return openAiProbeResponse(init, "thinking-model");
+    }) as typeof fetch,
+  });
+
+  assert.equal(requests.length, 3);
+  assert.equal(Boolean(requests[0]?.tool_choice), true);
+  assert.equal("tool_choice" in requests[1]!, false);
+  assert.deepEqual(result.capabilities, {
+    generation: true,
+    tool_definitions: true,
+    tool_continuation: true,
+  });
+});
+
+test("OpenAI Responses live probe uses the native Responses request shape", async () => {
+  const requests: Array<{ url: string; init: RequestInit }> = [];
+  await runLiveProviderProbe({
+    runtime: "codex",
+    protocol: "openai-responses",
+    env: {
+      OPENAI_API_KEY: "openai-secret-value",
+      OPENAI_BASE_URL: "https://responses.example.test/codex",
+      MY_MATE_CODEX_MODEL: "gpt-5.6-sol",
+    },
+    fetchImpl: (async (input, init = {}) => {
+      requests.push({ url: String(input), init });
+      return String(input).endsWith("/v1/models")
+        ? Response.json({ data: [{ id: "gpt-5.6-sol" }] })
+        : responsesProbeResponse(init, "gpt-5.6-sol");
+    }) as typeof fetch,
+  });
+
+  assert.deepEqual(requests.map((request) => request.url), [
+    "https://responses.example.test/codex/v1/models",
+    "https://responses.example.test/codex/v1/responses",
+    "https://responses.example.test/codex/v1/responses",
+  ]);
+  const generationBody = JSON.parse(String(requests[1]?.init.body || "{}"));
+  assert.equal(generationBody.model, "gpt-5.6-sol");
+  assert.match(generationBody.input, /my_mate_connection_probe/u);
+  assert.equal(generationBody.max_output_tokens, 128);
+  assert.equal(generationBody.stream, false);
+  assert.equal(generationBody.tool_choice.name, "my_mate_connection_probe");
+  assert.equal(generationBody.tools?.[0]?.name, "my_mate_connection_probe");
+  assert.equal("function" in generationBody.tools[0], false);
+});
+
+test("OpenAI-compatible live probe rejects catalog-only access when generation is forbidden", async () => {
+  await assert.rejects(() => runLiveProviderProbe({
+    runtime: "codex",
+    env: {
+      OPENAI_API_KEY: "openai-secret-value",
+      OPENAI_BASE_URL: "https://openai.example.test/v1/",
+    },
+    requiredModel: "gpt-5.6-sol",
+    fetchImpl: (async (input) => String(input).endsWith("/v1/models")
+      ? Response.json({ data: [{ id: "gpt-5.6-sol" }] })
+      : Response.json({ error: "Codex is not enabled" }, { status: 403 })) as typeof fetch,
+  }), /HTTP 403.*Codex is not enabled/u);
+});
+
+test("provider probe preserves generation evidence when the model ignores the required tool", async () => {
+  resetTestRoot();
+  const report = await runDoctor(
+    { mode: "model", runtime: "codex", model_probe: true, model: "gpt-5.6-sol" },
+    {
+      storage: createJsonStorageBackend("file-json"),
+      runtimeStatus: runtimeStatus(),
+      executionAdapterKind: "codex",
+      env: {
+        OPENAI_API_KEY: "openai-secret-value",
+        OPENAI_BASE_URL: "https://openai.example.test/v1/",
+      },
+      fetchImpl: (async (input) => String(input).endsWith("/v1/models")
+        ? Response.json({ data: [{ id: "gpt-5.6-sol" }] })
+        : Response.json({ model: "gpt-5.6-sol", choices: [{ message: { content: "OK" } }] })) as typeof fetch,
+    },
+  );
+
+  assert.equal(report.model_verified, false);
+  assert.deepEqual(report.provider_capabilities, {
+    generation: true,
+    tool_definitions: false,
+    tool_continuation: false,
+  });
+  assert.equal(typeof report.provider_probe_timings?.tool_call_ms, "number");
+  assert.match(report.checks.find((check) => check.id === "provider.live_probe")?.detail || "", /did not honor/u);
+});
+
+test("provider probe reports a failed tool-result continuation separately from generation", async () => {
+  resetTestRoot();
+  let generationCalls = 0;
+  const report = await runDoctor(
+    { mode: "model", runtime: "codex", model_probe: true, model: "gpt-5.6-sol" },
+    {
+      storage: createJsonStorageBackend("file-json"),
+      runtimeStatus: runtimeStatus(),
+      executionAdapterKind: "codex",
+      env: {
+        OPENAI_API_KEY: "openai-secret-value",
+        OPENAI_BASE_URL: "https://openai.example.test/v1/",
+      },
+      fetchImpl: (async (input, init = {}) => {
+        if (String(input).endsWith("/v1/models")) {
+          return Response.json({ data: [{ id: "gpt-5.6-sol" }] });
+        }
+        generationCalls += 1;
+        if (generationCalls <= 1) return openAiProbeResponse(init, "gpt-5.6-sol");
+        return Response.json({ error: "tool continuation rejected" }, { status: 400 });
+      }) as typeof fetch,
+    },
+  );
+  assert.equal(report.model_verified, false);
+  assert.deepEqual(report.provider_capabilities, {
+    generation: true,
+    tool_definitions: true,
+    tool_continuation: false,
+  });
+  assert.match(report.checks.find((check) => check.id === "provider.live_probe")?.detail || "", /HTTP 400/u);
 });
 
 test("Kimi live probe supports the Kimi Coding endpoint and validates its model id", async () => {
@@ -317,13 +606,19 @@ test("Kimi live probe supports the Kimi Coding endpoint and validates its model 
       KIMI_BASE_URL: "https://api.kimi.com/coding/v1",
       MY_MATE_KIMI_MODEL: "k3",
     },
-    fetchImpl: (async (input) => {
+    fetchImpl: (async (input, init = {}) => {
       requests.push(String(input));
-      return Response.json({ data: [{ id: "k3" }, { id: "kimi-for-coding" }] });
+      return String(input).endsWith("/models")
+        ? Response.json({ data: [{ id: "k3" }, { id: "kimi-for-coding" }] })
+        : openAiProbeResponse(init, "k3");
     }) as typeof fetch,
   });
 
-  assert.deepEqual(requests, ["https://api.kimi.com/coding/v1/models"]);
+  assert.deepEqual(requests, [
+    "https://api.kimi.com/coding/v1/models",
+    "https://api.kimi.com/coding/v1/chat/completions",
+    "https://api.kimi.com/coding/v1/chat/completions",
+  ]);
 });
 
 test("doctor recognizes the GLM Agent Harness and Anthropic-compatible endpoint", async () => {
@@ -373,6 +668,38 @@ test("doctor API validates mode and exposes the readiness contract", async () =>
   } finally {
     await server.close();
   }
+});
+
+test("doctor live Web Search probe reports the complete capability path", async () => {
+  resetTestRoot();
+  const pass = await runDoctor(
+    { mode: "quick", runtime: "local", web_probe: true },
+    {
+      storage: createJsonStorageBackend("file-json"),
+      runtimeStatus: runtimeStatus(),
+      executionAdapterKind: "local",
+      env: {},
+      webSearchProbe: async () => ({ ok: true, provider: "test", result_count: 1 }),
+    },
+  );
+  assert.equal(pass.checks.find((check) => check.id === "web.search_live_probe")?.status, "pass");
+
+  const failed = await runDoctor(
+    { mode: "quick", runtime: "local", web_probe: true },
+    {
+      storage: createJsonStorageBackend("file-json"),
+      runtimeStatus: runtimeStatus(),
+      executionAdapterKind: "local",
+      env: {},
+      webSearchProbe: async () => {
+        throw new Error("web_url_private_blocked: Fake-IP conflict");
+      },
+    },
+  );
+  const check = failed.checks.find((item) => item.id === "web.search_live_probe");
+  assert.equal(check?.status, "fail");
+  assert.match(check?.detail || "", /Fake-IP conflict/u);
+  assert.match(check?.remediation || "", /Fake-IP filtering/u);
 });
 
 test("doctor resolves a Provider Connection without returning its credential value", async () => {

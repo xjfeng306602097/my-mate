@@ -153,6 +153,56 @@ function deriveTaskGuidanceBase(detail, options = {}) {
   const repair = options.repair || null;
   const quality = options.quality || null;
   const autonomyMode = options.autonomyMode || "assisted";
+  const orchestrationDecision = session?.metadata?.orchestration_decision || null;
+  const checkpointContract = detail?.task_checkpoint?.provider_state?.completion_contract || null;
+  const checkpointStatus = normalizedStatus(detail?.task_checkpoint?.status, "");
+  const checkpointFailed = checkpointStatus === "failed" || checkpointStatus === "error";
+  const directSteps = Array.isArray(detail?.task_guide) ? detail.task_guide : [];
+  const directCheckpointCompleted =
+    normalizedStatus(detail?.task_checkpoint?.status) === "completed" &&
+    normalizedStatus(checkpointContract?.status) === "satisfied" &&
+    orchestrationDecision?.mode === "direct" &&
+    orchestrationDecision?.requires_dag === false &&
+    !detail?.agent_dag &&
+    !detail?.workspace_state?.latest_proposal_id &&
+    reportedRunStatus === "idle" &&
+    directSteps.length > 0 &&
+    directSteps.every((step) => ["completed", "skipped"].includes(normalizedStatus(step?.status)));
+
+  // A bounded provider/resume failure is terminal evidence even when the
+  // session remains waiting_human so that an operator can explicitly retry.
+  // It must take precedence over the generic decision copy below.
+  if (checkpointFailed) {
+    return {
+      phase: "recovery",
+      tone: "danger",
+      statusLabel: "Failed",
+      title: "The task stopped before completion",
+      detail: detail?.task_checkpoint?.detail ||
+        detail?.task_checkpoint?.next_action ||
+        "The selected model or provider could not finish this task after the allowed retries. Review the saved state before retrying.",
+      primaryAction: "review-task-recovery",
+      primaryLabel: "Review failure",
+      signals,
+    };
+  }
+
+  // Durable terminal execution state is authoritative. Stale decision cards
+  // from an earlier Proposal or Gate must not make a failed DAG look as if it
+  // is still awaiting confirmation.
+  if (TERMINAL_FAILURE_STATUSES.has(runStatus) || TERMINAL_FAILURE_STATUSES.has(sessionStatus)) {
+    const retryableDag = detail?.agent_dag_retry?.retryable === true;
+    return {
+      phase: "recovery",
+      tone: "danger",
+      statusLabel: "Needs recovery",
+      title: repair?.title || "The task stopped before completion",
+      detail: repair?.detail || detail?.agent_dag_retry?.reason || "Failure evidence and available recovery actions are preserved. Review the failure before retrying or changing the task.",
+      primaryAction: repair?.action || (retryableDag ? "retry-task-agent-dag" : "review-task-recovery"),
+      primaryLabel: repair?.actionLabel || (retryableDag ? "Retry workflow" : "Review recovery"),
+      signals,
+    };
+  }
 
   const rejectedReview = rejectedReviewer(detail);
   if (
@@ -160,6 +210,19 @@ function deriveTaskGuidanceBase(detail, options = {}) {
     rejectedReview &&
     (runStatus === "waiting_human" || normalizedStatus(detail?.agent_dag?.status) === "waiting_human")
   ) {
+    const retryPlan = detail?.agent_dag_retry || null;
+    if (retryPlan?.retryable === false) {
+      return {
+        phase: "recovery",
+        tone: "danger",
+        statusLabel: "Revision blocked",
+        title: "The Reviewer needs new material",
+        detail: retryPlan.reason || reviewerRejectionDetail(rejectedReview),
+        primaryAction: "review-task-recovery",
+        primaryLabel: "Review blocker",
+        signals,
+      };
+    }
     return {
       phase: "recovery",
       tone: "danger",
@@ -172,11 +235,51 @@ function deriveTaskGuidanceBase(detail, options = {}) {
     };
   }
 
-  if (decisionCount || runStatus === "waiting_human" || sessionStatus === "blocked") {
+  if (pendingWorkspaceChangeSet) {
+    const changeCount = detail.workspace_change_set?.changes?.length || 0;
     return {
       phase: "decision",
       tone: "warn",
-      statusLabel: "Needs you",
+      statusLabel: "Waiting for your decision",
+      title: changeCount
+        ? `${changeCount} file${changeCount === 1 ? " is" : "s are"} ready for review`
+        : "Changes are ready for review",
+      detail: "Review the Diff, then apply or reject the Change Set before this task can be completed.",
+      primaryAction: "review-task-workspace-change",
+      primaryLabel: pendingGeneratedFiles ? "Review & save" : "Review changes",
+      signals,
+    };
+  }
+
+  const proposalNeedsConfirmation = detail?.workspace_state?.needs_confirmation === true ||
+    (
+      normalizedStatus(detail?.workspace_state?.stage) === "confirm" &&
+      normalizedStatus(detail?.workspace_state?.next_recommended_action) === "confirm"
+    );
+  if (proposalNeedsConfirmation) {
+    return {
+      phase: "decision",
+      tone: "warn",
+      statusLabel: "Waiting for your decision",
+      title: "Execution plan needs your review",
+      detail:
+        detail?.workspace_state?.next_recommended_detail ||
+        "Review the execution plan before starting the Agent DAG.",
+      primaryAction: "review-task-plan",
+      primaryLabel: "Review plan",
+      signals,
+    };
+  }
+
+  if (
+    decisionCount ||
+    runStatus === "waiting_human" ||
+    ["blocked", "waiting_human", "waiting_input", "awaiting_approval"].includes(sessionStatus)
+  ) {
+    return {
+      phase: "decision",
+      tone: "warn",
+      statusLabel: "Awaiting confirmation",
       title: decisionCount === 1 ? "One decision is blocking this task" : `${Math.max(1, decisionCount)} decisions need you`,
       detail: "My Mate paused the affected work and collected only the decisions that can change risk, cost, permission, or the result.",
       primaryAction: pendingGeneratedFiles ? "review-task-generated-files" : "open-task-inbox",
@@ -185,33 +288,30 @@ function deriveTaskGuidanceBase(detail, options = {}) {
     };
   }
 
-  if (TERMINAL_FAILURE_STATUSES.has(runStatus) || TERMINAL_FAILURE_STATUSES.has(sessionStatus)) {
-    return {
-      phase: "recovery",
-      tone: "danger",
-      statusLabel: "Needs recovery",
-      title: repair?.title || "The task stopped before completion",
-      detail: repair?.detail || "Failure evidence and available recovery actions are preserved. Review the failure before retrying or changing the task.",
-      primaryAction: repair?.action || "review-task-recovery",
-      primaryLabel: repair?.actionLabel || "Review recovery",
-      signals,
-    };
-  }
-
-  if (TERMINAL_SUCCESS_STATUSES.has(runStatus) || TERMINAL_SUCCESS_STATUSES.has(sessionStatus)) {
+  if (TERMINAL_SUCCESS_STATUSES.has(runStatus) || TERMINAL_SUCCESS_STATUSES.has(sessionStatus) || directCheckpointCompleted) {
     const qualityNeedsCheck = quality?.state === "unchecked";
     const qualityNeedsReview = quality?.state === "review" || quality?.state === "partial";
-    const qualityTrusted = quality?.state === "trusted";
+    const qualityExplicitlyTrusted = quality?.state === "trusted";
+    // Execution completion is the task state. Quality evidence controls the
+    // follow-up action, but an unchecked optional check must not make a
+    // delivered task look unfinished.
+    const qualityTrusted = !qualityNeedsReview;
     return {
-      phase: "result",
-      tone: qualityTrusted ? "success" : qualityNeedsReview ? "danger" : "warn",
-      statusLabel: qualityTrusted ? "Done" : "Review required",
+      phase: qualityTrusted ? "result" : "verification",
+      tone: qualityNeedsReview ? "warn" : qualityTrusted ? "success" : "info",
+      statusLabel: qualityNeedsReview ? "Review needed" : "Completed",
       title: qualityTrusted
-        ? results ? `${results} trusted result${results === 1 ? " is" : "s are"} ready` : "The task is done"
-        : results ? `Review ${results} result${results === 1 ? "" : "s"}` : "Review the execution evidence",
-      detail: results
-        ? "Review the returned deliverables first. Quality, evidence, and technical history remain available below."
-        : "Execution completed. Review the evidence before treating the outcome as delivered.",
+        ? results ? `${results}${qualityExplicitlyTrusted ? " trusted" : ""} result${results === 1 ? " is" : "s are"} ready` : "The task is done"
+        : qualityNeedsReview
+          ? results ? `Review ${results} result${results === 1 ? "" : "s"}` : "Review the execution evidence"
+          : results ? `${results} result${results === 1 ? " is" : "s are"} ready` : "The task is complete",
+      detail: qualityNeedsReview
+        ? "Quality evidence needs review before the result can be trusted. Returned deliverables and technical history remain available below."
+        : qualityNeedsCheck
+          ? "Execution completed and the results are ready. A quality check is available, but it does not block delivery."
+          : results
+            ? "Execution completed and the returned deliverables are ready. Quality and technical history remain available below."
+            : "Execution completed. The final evidence is ready to inspect.",
       primaryAction: qualityNeedsCheck
         ? "check-task-quality"
         : qualityNeedsReview
@@ -226,6 +326,7 @@ function deriveTaskGuidanceBase(detail, options = {}) {
           : results
             ? "Review results"
             : "Review evidence",
+      actionTone: qualityNeedsCheck ? "secondary" : "primary",
       signals,
     };
   }
@@ -300,6 +401,21 @@ function deriveTaskGuidanceBase(detail, options = {}) {
     };
   }
 
+  const proposalReadyToLaunch = options.proposalStatus === "confirmed" &&
+    ["draft", "ready"].includes(normalizedStatus(detail?.agent_dag?.status));
+  if (proposalReadyToLaunch) {
+    return {
+      phase: "ready",
+      tone: "success",
+      statusLabel: "Ready",
+      title: "The approved workflow is ready to start",
+      detail: "The execution plan is confirmed. Start the workflow when you are ready.",
+      primaryAction: "launch-proposal-run",
+      primaryLabel: "Start workflow",
+      signals,
+    };
+  }
+
   if (detail?.workspace_state?.stage === "understand") {
     return {
       phase: "clarify",
@@ -356,7 +472,8 @@ function lifecycleIndex(guidance, quality) {
   if (guidance.phase === "prepare") return 1;
   if (guidance.phase === "decision" || (guidance.phase === "ready" && guidance.primaryAction === "review-task-plan")) return 2;
   if (["running", "paused", "recovery"].includes(guidance.phase)) return 3;
-  if (guidance.phase === "result") return quality?.state === "trusted" ? 5 : 4;
+  if (guidance.phase === "verification") return 4;
+  if (guidance.phase === "result") return quality?.state === "review" || quality?.state === "partial" ? 4 : 5;
   return 1;
 }
 

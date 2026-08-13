@@ -99,6 +99,9 @@ function catalogFor(code: string): Pick<DomainErrorOptions, "httpStatus" | "retr
   if (code === "permission_denied" || code === "unauthorized") {
     return { httpStatus: code === "unauthorized" ? 401 : 403, retryable: false, severity: "warning", remediation: "Verify the active identity, workspace, and required permission before retrying.", domain: "security" };
   }
+  if (code === "single_agent_route_enforced") {
+    return { httpStatus: 403, retryable: false, severity: "warning", remediation: "Switch the execution strategy to Auto before creating, confirming, or running DAG orchestration.", domain: "orchestration" };
+  }
   if (/network|timeout|temporar|unavailable/u.test(code)) {
     return { httpStatus: 503, retryable: true, severity: "warning", remediation: "Check the provider connection and retry after the configured backoff.", domain: "integration" };
   }

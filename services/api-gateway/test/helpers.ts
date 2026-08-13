@@ -2,7 +2,9 @@ import { createApp } from "../src/app.js";
 import type { GatewayConfig } from "../src/config.js";
 
 export async function startTestServer(overrides: Partial<GatewayConfig> = {}) {
-  const app = createApp(overrides);
+  // The production default is fail-closed. Test fixtures that exercise the
+  // local direct gateway deliberately opt into the development identity.
+  const app = createApp({ allowDevelopmentIdentity: true, ...overrides });
   return await new Promise<{
     baseUrl: string;
     close: () => Promise<void>;

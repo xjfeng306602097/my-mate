@@ -52,7 +52,9 @@ export function resolveRequestIdentity(req: HeaderRequest, config: GatewayConfig
   const token = bearerToken(req);
   const identity = identities.length > 0
     ? identities.find((candidate) => candidate.token === token)
-    : developmentIdentity;
+    : config.allowDevelopmentIdentity
+      ? developmentIdentity
+      : null;
   if (!identity) {
     return { ok: false, status: 401, code: "unauthorized", message: "Invalid API gateway token." };
   }

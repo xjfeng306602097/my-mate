@@ -1,4 +1,5 @@
 import { query } from "@anthropic-ai/claude-agent-sdk";
+import { getProviderDescriptor } from "@my-mate/shared-types/provider-descriptor";
 import { buildAgentHarnessResult } from "./agent-result.js";
 import { ClaudeSdkProviderSession } from "../provider-adapters/claude-sdk.js";
 import type { HarnessClient, RuntimeWorkerJob } from "../types.js";
@@ -38,17 +39,16 @@ function allowedTools(job: RuntimeWorkerJob): string[] {
 function providerEnv(job: RuntimeWorkerJob, model: string): NodeJS.ProcessEnv {
   const env = { ...process.env, ...job.provision.env };
   const runtime = job.harness.agent_runtime;
-  const apiKey = runtime === "glm"
-    ? env.GLM_API_KEY || env.ZAI_API_KEY || env.ZHIPU_API_KEY
-    : env.ANTHROPIC_API_KEY;
-  const baseUrl = runtime === "glm"
-    ? env.MY_MATE_GLM_ANTHROPIC_BASE_URL
-    : env.ANTHROPIC_BASE_URL;
-  if (runtime === "glm" && !baseUrl) {
-    throw new Error("GLM Agent Harness requires MY_MATE_GLM_ANTHROPIC_BASE_URL.");
+  const descriptor = getProviderDescriptor(runtime);
+  const apiKey = descriptor?.credential_envs
+    .map((name) => env[name]?.trim() || "")
+    .find(Boolean);
+  const baseUrl = descriptor?.base_url_env ? env[descriptor.base_url_env] : null;
+  if (descriptor?.requires_base_url && !baseUrl) {
+    throw new Error(`${runtime} Agent Harness requires ${descriptor.base_url_env}.`);
   }
-  if (runtime === "glm" && !apiKey) {
-    throw new Error("GLM Agent Harness requires GLM_API_KEY, ZAI_API_KEY, or ZHIPU_API_KEY.");
+  if (descriptor?.requires_base_url && !apiKey) {
+    throw new Error(`${runtime} Agent Harness requires one of ${descriptor.credential_envs.join(", ")}.`);
   }
   if (runtime === "glm") {
     delete env.CLAUDE_CODE_USE_BEDROCK;

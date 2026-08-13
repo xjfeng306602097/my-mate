@@ -50,6 +50,17 @@ function isProcessAlive(pid: number): boolean {
   }
 }
 
+function isReusedCurrentProcessPid(owner: LeaseOwner): boolean {
+  if (owner.pid !== process.pid) return false;
+  const ownerStartedAt = Date.parse(owner.started_at);
+  if (!Number.isFinite(ownerStartedAt)) return false;
+
+  // Windows can reuse a recently exited Control Plane PID. The new process
+  // must not treat an older lease bearing its own recycled PID as live.
+  const currentProcessStartedAt = Date.now() - (process.uptime() * 1_000);
+  return ownerStartedAt < currentProcessStartedAt;
+}
+
 export function acquireDataDirectoryLease(dataDir: string, port: number): DataDirectoryLease {
   const resolvedDataDir = path.resolve(dataDir);
   const lockDir = path.join(resolvedDataDir, LOCK_DIRECTORY_NAME);
@@ -87,7 +98,7 @@ export function acquireDataDirectoryLease(dataDir: string, port: number): DataDi
       if (code !== "EEXIST") throw error;
 
       const existingOwner = readOwner(ownerPath);
-      if (!existingOwner || isProcessAlive(existingOwner.pid)) {
+      if (!existingOwner || (isProcessAlive(existingOwner.pid) && !isReusedCurrentProcessPid(existingOwner))) {
         const detail = existingOwner
           ? `pid=${existingOwner.pid}, port=${existingOwner.port}, started_at=${existingOwner.started_at}`
           : "owner metadata is not yet available";

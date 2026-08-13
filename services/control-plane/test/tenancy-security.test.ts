@@ -91,6 +91,20 @@ test("schedule and notification routes use the intended workspace permissions", 
   }
 });
 
+test("Proposal approval is a distinct owner/admin permission and never inherits mission edit", () => {
+  assert.equal(
+    permissionFor("POST", "/sessions/session-test/dag-proposals/proposal-test/confirm"),
+    "proposal.approve",
+  );
+  assert.equal(
+    permissionFor("POST", "/sessions/session-test/dag-proposals/proposal-test/reject"),
+    "proposal.approve",
+  );
+  assert.equal(ROLE_PERMISSIONS.owner.includes("proposal.approve"), true);
+  assert.equal(ROLE_PERMISSIONS.admin.includes("proposal.approve"), true);
+  assert.equal(ROLE_PERMISSIONS.operator.includes("proposal.approve"), false);
+});
+
 test("legacy workspace records migrate deterministically to default", () => {
   resetTestRoot();
   const storage = getJsonStorageBackend();

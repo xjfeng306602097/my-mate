@@ -4,6 +4,7 @@ import fs from "node:fs";
 import path from "node:path";
 import test from "node:test";
 import { getCapabilityPluginHost } from "../src/plugin-host.js";
+import { CapabilityToolError, getCapabilityRegistry } from "../src/capability-registry.js";
 import { getSkillHost, renderSkillCatalog, skillControlToolNames } from "../src/skill-host.js";
 import { executeConversationTool, getConversationToolDefinitions } from "../src/conversation-tools.js";
 import { createSession } from "../src/session-store.js";
@@ -37,7 +38,7 @@ test("M12 discovers, searches, loads, constrains, and completes a bundled Skill"
   getCapabilityPluginHost().discover();
   const host = getSkillHost();
   const packages = host.discover();
-  assert.equal(packages.filter((item) => item.status === "ready").length, 15);
+  assert.equal(packages.filter((item) => item.status === "ready").length, 20);
   const webResearch = packages.find((item) => item.skill_id === "web-research");
   assert.equal(webResearch?.status, "ready");
   assert.match(renderSkillCatalog("default") || "", /web-research v1\.0\.0/u);
@@ -58,6 +59,53 @@ test("M12 discovers, searches, loads, constrains, and completes a bundled Skill"
   assert.deepEqual(invocation?.tool_action_ids, ["action-skill-load", "action-web-search"]);
 });
 
+test("Agent skill_policy hard gate filters catalog/search and blocks skill_load", async () => {
+  resetTestRoot();
+  getCapabilityPluginHost().resetForTests();
+  getCapabilityPluginHost().discover();
+  getSkillHost().discover();
+
+  assert.match(renderSkillCatalog("default") || "", /web-research v1\.0\.0/u);
+  const filteredCatalog = renderSkillCatalog("default", { deniedSkills: ["web-research"] }) || "";
+  assert.equal(filteredCatalog.includes("web-research"), false);
+
+  const deniedSession = createSession({ initial_message: "research", created_by: "test" });
+  deniedSession.metadata = {
+    ...(deniedSession.metadata || {}),
+    agent_binding_snapshot: {
+      schema_version: 2,
+      skill_policy: { locked_skills: [], denied_skills: ["web-research"], dynamic_activation: true },
+    },
+  };
+  await assert.rejects(
+    () => getCapabilityRegistry().executeTool({ toolName: "skill_load", session: deniedSession, arguments: { skill_id: "web-research" }, actionId: null }),
+    (error: unknown) => error instanceof CapabilityToolError && error.code === "skill_denied_by_agent_policy",
+  );
+  const deniedSearch = await getCapabilityRegistry().executeTool({ toolName: "skill_search", session: deniedSession, arguments: { query: "current research", limit: 5 }, actionId: null });
+  assert.equal((deniedSearch.skills as Array<{ skill_id: string }>).some((item) => item.skill_id === "web-research"), false);
+
+  // Sessions without a binding snapshot stay unrestricted.
+  const openSession = createSession({ initial_message: "research", created_by: "test" });
+  const openLoad = await getCapabilityRegistry().executeTool({ toolName: "skill_load", session: openSession, arguments: { skill_id: "web-research" }, actionId: "action-open-load" });
+  assert.equal(openLoad.ok, true);
+
+  // dynamic_activation disabled: only locked Skills may be loaded.
+  const lockedOnlySession = createSession({ initial_message: "review", created_by: "test" });
+  lockedOnlySession.metadata = {
+    ...(lockedOnlySession.metadata || {}),
+    agent_binding_snapshot: {
+      schema_version: 2,
+      skill_policy: { locked_skills: [{ skill_id: "code-review", version: null }], denied_skills: [], dynamic_activation: false },
+    },
+  };
+  await assert.rejects(
+    () => getCapabilityRegistry().executeTool({ toolName: "skill_load", session: lockedOnlySession, arguments: { skill_id: "web-research" }, actionId: null }),
+    (error: unknown) => error instanceof CapabilityToolError && error.code === "skill_activation_disabled_by_agent_policy",
+  );
+  const lockedLoad = await getCapabilityRegistry().executeTool({ toolName: "skill_load", session: lockedOnlySession, arguments: { skill_id: "code-review" }, actionId: "action-locked-load" });
+  assert.equal(lockedLoad.ok, true);
+});
+
 test("M13 separates catalog visibility from explicit and automatic activation", () => {
   resetTestRoot();
   getCapabilityPluginHost().resetForTests();
@@ -67,6 +115,20 @@ test("M13 separates catalog visibility from explicit and automatic activation", 
   assert.equal(host.recommend("default", "What skills are available?"), null);
   assert.equal(host.recommend("default", "我们当前有哪些 skill"), null);
   assert.equal(host.recommend("default", "Please use web-research to investigate current browser standards")?.source, "explicit");
+  assert.equal(
+    host.recommend(
+      "default",
+      "Call workspace_run_command in the current turn and wait for Continue if the runtime exits.",
+    )?.status.skill_id,
+    "artifact-code",
+  );
+  assert.equal(
+    host.recommend(
+      "default",
+      "Use Workspace operations to write recovery.txt, then read the file back.",
+    )?.status.skill_id,
+    "artifact-code",
+  );
   assert.equal(host.recommend("default", "帮我创建一个十二节气 Excel 文件")?.status.skill_id, "artifact-spreadsheet");
   updateSkillWorkspaceProfile("default", { auto_activation: false });
   assert.equal(host.recommend("default", "帮我创建一个 Excel 文件"), null);
@@ -82,7 +144,7 @@ test("M13 persists Workspace policy and a deterministic Skill lockfile", () => {
   assert.deepEqual(profile.enabled_categories, ["artifact", "coding"]);
   assert.equal(getSkillWorkspaceProfile("default").update_policy, "manual");
   const lock = syncSkillLockfile("default", packages);
-  assert.equal(lock.entries.length, 15);
+  assert.equal(lock.entries.length, 20);
   assert.equal(getSkillLockfile("default").entries.some((item) => item.skill_id === "artifact-spreadsheet"), true);
 });
 
@@ -290,7 +352,7 @@ test("M12 exposes package management and invocation APIs", async () => {
     const packages = await getJson(`${server.baseUrl}/api/skill-host/packages`);
     assert.equal(packages.status, 200);
     assert.equal(packages.body.items.some((item: { skill_id: string }) => item.skill_id === "web-research"), true);
-    assert.equal(packages.body.items.length, 15);
+    assert.equal(packages.body.items.length, 20);
     const detail = await getJson(`${server.baseUrl}/api/skill-host/packages/web-research`);
     assert.equal(detail.status, 200);
     assert.match(detail.body.instructions, /^# Web Research/u);
@@ -304,10 +366,10 @@ test("M12 exposes package management and invocation APIs", async () => {
     assert.equal(profile.status, 200);
     assert.equal(profile.body.auto_activation, false);
     const lock = await postJson(`${server.baseUrl}/api/skill-host/lockfile/sync`, {});
-    assert.equal(lock.body.entries.length, 15);
+    assert.equal(lock.body.entries.length, 20);
     const observed = await getJson(`${server.baseUrl}/api/skill-host/observability`);
     assert.equal(observed.status, 200);
-    assert.equal(observed.body.package_count, 15);
+    assert.equal(observed.body.package_count, 20);
 
     const marketplaceRoot = path.join(TEST_ROOT, `marketplace-${Date.now()}`);
     const marketplacePackage = path.join(marketplaceRoot, "versioned-test");

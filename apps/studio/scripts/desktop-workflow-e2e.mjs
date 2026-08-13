@@ -13,9 +13,11 @@ const manualHumanGate = process.env.MY_MATE_DESKTOP_MANUAL_GATE === "1";
 const editorOnly = process.env.MY_MATE_DESKTOP_E2E_EDITOR_ONLY === "1";
 const outputDir = path.resolve(
   process.cwd(),
-  scenario === "production-incident"
-    ? "output/desktop-workflow-production-e2e"
-    : "output/desktop-workflow-e2e",
+  process.env.MY_MATE_DESKTOP_WORKFLOW_E2E_OUT || (
+    scenario === "production-incident"
+      ? "output/desktop-workflow-production-e2e"
+      : "output/desktop-workflow-e2e"
+  ),
 );
 
 async function json(url, options = {}) {
@@ -99,9 +101,9 @@ async function resolveReadyIncidentAgents() {
   };
   return {
     operations: pick(["ops-runner", "backend", "research-analyst"], "incident operations"),
-    service: pick(["backend", "ops-runner", "research-analyst"], "service diagnosis"),
+    service: pick(["e2e-medium-backend", "ops-runner", "backend", "research-analyst"], "service diagnosis"),
     reviewer: pick(["acceptance-review-agent", "release-approver", "ops-runner"], "independent review"),
-    verification: pick(["backend", "ops-runner", "research-worker"], "recovery verification"),
+    verification: pick(["e2e-medium-test", "ops-runner", "backend", "research-worker"], "recovery verification"),
     postmortem: pick(["content-writer", "acceptance-writer-agent", "ops-runner"], "postmortem"),
   };
 }
@@ -559,7 +561,8 @@ async function verifyParentChildSessionExperience(client, evidence, sessionId, d
     childSessionId: document.querySelector('[data-action="open-agent-delegation-task"]')?.dataset.sessionId || ''
   })`);
   const drawerText = drawer.text.toLocaleLowerCase();
-  if (!drawer.childSessionId || !drawerText.includes("agent conversation") || !drawerText.includes("open full task")) {
+  const hasAgentWorkSurface = drawerText.includes("agent work") || drawerText.includes("agent conversation");
+  if (!drawer.childSessionId || !hasAgentWorkSurface || !drawerText.includes("open full task")) {
     throw new Error("Child Agent conversation drawer is incomplete: " + JSON.stringify(drawer));
   }
   evidence.steps.push({ name: `${phase}_child_conversation_drawer`, ok: true, child_session_id: drawer.childSessionId });
@@ -607,10 +610,14 @@ async function recoverRejectedIncidentReview(client, evidence, sessionId, dagId,
     await waitFor(client, `!!document.querySelector(${JSON.stringify(retrySelector)})`, 60_000);
     const recoveryCard = await evaluate(client, `({
       phase: document.querySelector('[data-task-phase]')?.dataset.taskPhase || '',
-      text: document.querySelector('[data-task-phase]')?.innerText || '',
+      surface: document.querySelector(${JSON.stringify(retrySelector)})?.closest('.task-workspace-rail') ? 'task-rail' : 'page',
+      status: document.querySelector('.topbar .badge')?.innerText || '',
+      text: document.querySelector('[data-task-phase]')?.innerText || document.querySelector('.task-workspace-rail')?.innerText || '',
       label: document.querySelector(${JSON.stringify(retrySelector)})?.innerText || ''
     })`);
-    if (recoveryCard.phase !== "recovery" || !recoveryCard.text.includes("Reviewer") || !recoveryCard.label.includes("Revise")) {
+    const recoverySurfaceVisible = recoveryCard.phase === "recovery" || recoveryCard.surface === "task-rail";
+    const recoveryStatusVisible = recoveryCard.phase === "recovery" || recoveryCard.status.includes("Revision requested");
+    if (!recoverySurfaceVisible || !recoveryStatusVisible || !recoveryCard.text.includes("Review") || !recoveryCard.label.includes("Revise")) {
       throw new Error("Task-level Reviewer recovery is incomplete: " + JSON.stringify(recoveryCard));
     }
     await shot(client, `15-incident-reviewer-rejected-${round}`);
@@ -814,7 +821,10 @@ async function createAndRunIncidentWorkflow(client, evidence) {
     let detail = await json(base + "/api/agent-dags/" + encodeURIComponent(resumedDagId));
     if (!["waiting_human", "running", "completed"].includes(detail?.dag?.status)) throw new Error("Recovered incident DAG cannot continue: " + JSON.stringify(detail?.dag?.status));
     evidence.steps.push({ name: "incident_human_gate_recovered", ok: true, dag_id: resumedDagId, state_revision: detail.dag.state_revision, status: detail.dag.status });
-    if (detail.dag.status === "waiting_human" && !detail.gates?.some((gate) => gate.status === "pending")) {
+    const rejectedReviewer = detail.dag?.nodes?.some((node) =>
+      node.role === "reviewer" && node.status === "blocked" && node.metadata?.review_verdict === "rejected",
+    );
+    if (rejectedReviewer) {
       await verifyParentChildSessionExperience(client, evidence, detail.dag.session_id, resumedDagId, "14-incident-recovered");
       detail = await recoverRejectedIncidentReview(client, evidence, detail.dag.session_id, resumedDagId, detail);
     }
@@ -913,6 +923,16 @@ async function createAndRunIncidentWorkflow(client, evidence) {
   template = await json(base + "/api/templates/" + encodeURIComponent(workflowTemplateId));
   await shot(client, "12-incident-published");
   evidence.steps.push({ name: "incident_published", ok: template.status === "published" && template.nodes.length === 11 && template.edges.length === 11, template_id: template.template_id, status: template.status, node_count: template.nodes.length, edge_count: template.edges.length });
+  const triageNode = template.nodes.find((node) => node.name === "Alert Triage");
+  const triageExpectedArtifacts = triageNode?.config?.output_contract?.expected_artifacts || [];
+  evidence.steps.push({
+    name: "incident_text_step_has_no_invented_file_contract",
+    ok: triageExpectedArtifacts.length === 0,
+    expected_artifacts: triageExpectedArtifacts,
+  });
+  if (triageExpectedArtifacts.length) {
+    throw new Error("Text-only incident triage inherited an unexpected file deliverable contract.");
+  }
   }
 
   await navigateAndWait(client, base + "/?nav=library");
@@ -1017,6 +1037,16 @@ async function createAndRunIncidentWorkflow(client, evidence) {
   if (proposal?.status !== "review_ready") throw new Error("Incident Proposal did not reach review_ready: " + JSON.stringify(proposal?.warnings || []));
   await navigateAndWait(client, base + "/?nav=orchestrator&session=" + encodeURIComponent(sessionId));
   const confirmSelector = `[data-action="confirm-dag-proposal"][data-proposal-id="${proposal.proposal_id}"]`;
+  const reviewSelector = '[data-action="review-task-plan"]';
+  if (!await evaluate(client, `!!document.querySelector(${JSON.stringify(confirmSelector)})`)) {
+    await waitFor(client, `!!document.querySelector(${JSON.stringify(reviewSelector)})`, 60_000);
+    await clickUntil(
+      client,
+      reviewSelector,
+      `!!document.querySelector(${JSON.stringify(confirmSelector)})`,
+      60_000,
+    );
+  }
   await waitFor(client, `!!document.querySelector(${JSON.stringify(confirmSelector)})`, 60_000);
   const confirmLabel = await evaluate(client, `document.querySelector(${JSON.stringify(confirmSelector)})?.innerText || ''`);
   await shot(client, "13-incident-confirm-and-start");

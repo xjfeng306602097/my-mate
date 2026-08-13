@@ -49,7 +49,7 @@ Important reasons include context compaction, Provider continuation limit, clien
 | Assisted | Persist and stop | Persist and defer | Allowed after user action |
 | Autopilot | Automatically resume | Automatically resume | Allowed |
 
-Automatic continuation is bounded to three checkpoint resume attempts. Exhaustion becomes `failed` and moves the Session to `waiting_human`; it never claims completion.
+Automatic continuation is bounded to eight checkpoint resume attempts (the runtime default `DEFAULT_MAX_RESUME_ATTEMPTS`). Exhaustion becomes `failed` and moves the Session to `waiting_human`; it never claims completion.
 
 ## Recovery Flow
 

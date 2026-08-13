@@ -14,6 +14,7 @@ export interface DoctorRequest {
   mode: DoctorMode;
   runtime?: DoctorRuntime;
   model_probe?: boolean;
+  web_probe?: boolean;
   provider_connection_id?: string;
   model?: string;
 }
@@ -28,7 +29,8 @@ export interface DoctorCheck {
     | "worker"
     | "workspace"
     | "harness"
-    | "provider";
+    | "provider"
+    | "web";
   status: "pass" | "warn" | "fail" | "skipped";
   required_for: DoctorReadinessTarget[];
   summary: string;
@@ -45,6 +47,16 @@ export interface DoctorReport {
   deterministic_ready: boolean;
   model_ready: boolean;
   model_verified: boolean | null;
+  provider_capabilities: {
+    generation: boolean;
+    tool_definitions: boolean;
+    tool_continuation: boolean;
+  } | null;
+  provider_probe_timings: {
+    model_catalog_ms: number | null;
+    tool_call_ms: number | null;
+    tool_continuation_ms: number | null;
+  } | null;
   storage_backend: string;
   runtime_dispatcher: string;
   checks: DoctorCheck[];

@@ -1,6 +1,21 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { createControlPlaneClient } from "../dist/control-plane.js";
+import {
+  getProviderDescriptor,
+  PROVIDER_DESCRIPTORS,
+  providerCredentialEnvNames,
+} from "../dist/provider-descriptor.js";
+
+test("provider descriptors keep shared connection, transport, and harness facts coherent", () => {
+  assert.equal(getProviderDescriptor("unknown"), null);
+  assert.deepEqual(providerCredentialEnvNames("glm"), ["GLM_API_KEY", "ZAI_API_KEY", "ZHIPU_API_KEY"]);
+  assert.equal(PROVIDER_DESCRIPTORS.kimi.default_protocol, "openai-compatible");
+  assert.equal(PROVIDER_DESCRIPTORS.kimi.openai_tool_schema_dialect, "moonshot");
+  assert.equal(PROVIDER_DESCRIPTORS.kimi.stream_usage, false);
+  assert.equal(PROVIDER_DESCRIPTORS.glm.requires_base_url, true);
+  assert.equal(PROVIDER_DESCRIPTORS.glm.base_url_env, "MY_MATE_GLM_ANTHROPIC_BASE_URL");
+});
 
 test("generated Control Plane client sends typed path, body, and authentication", async () => {
   const observed = [];

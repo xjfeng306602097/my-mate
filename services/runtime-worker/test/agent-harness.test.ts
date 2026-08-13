@@ -28,9 +28,11 @@ test("Codex app-server harness preserves native tool, text, and usage evidence",
   const previous = {
     workspace: process.env.MY_MATE_WORKSPACE,
     mode: process.env.MY_MATE_CODEX_HARNESS,
+    openaiApiKey: process.env.OPENAI_API_KEY,
   };
   process.env.MY_MATE_WORKSPACE = root;
   process.env.MY_MATE_CODEX_HARNESS = "app-server";
+  process.env.OPENAI_API_KEY = "ambient-key-that-must-not-override-the-job";
   try {
     const job = buildJob();
     job.harness.agent_runtime = "codex";
@@ -50,7 +52,8 @@ test("Codex app-server harness preserves native tool, text, and usage evidence",
   } finally {
     for (const [key, value] of Object.entries(previous)) {
       const envName = key === "workspace" ? "MY_MATE_WORKSPACE"
-        : "MY_MATE_CODEX_HARNESS";
+        : key === "mode" ? "MY_MATE_CODEX_HARNESS"
+          : "OPENAI_API_KEY";
       if (value === undefined) delete process.env[envName];
       else process.env[envName] = value;
     }

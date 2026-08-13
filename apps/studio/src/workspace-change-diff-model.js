@@ -24,6 +24,55 @@ export function selectWorkspaceFile(changeSet, selectedPath = "") {
   return changes.find((item) => item.relative_path === selectedPath) || changes[0] || null;
 }
 
+function mergeWorkspaceChange(previous, incoming) {
+  if (!previous) return incoming;
+  if (!incoming) return previous;
+  return {
+    ...previous,
+    ...incoming,
+    diff: incoming.diff || previous.diff,
+  };
+}
+
+export function mergeWorkspaceChangeSet(previous, incoming) {
+  if (!previous) return incoming;
+  if (!incoming) return previous;
+  const previousChanges = new Map(
+    (Array.isArray(previous.changes) ? previous.changes : [])
+      .map((change) => [change.relative_path, change]),
+  );
+  const incomingChanges = Array.isArray(incoming.changes) ? incoming.changes : null;
+  return {
+    ...previous,
+    ...incoming,
+    changes: incomingChanges
+      ? incomingChanges.map((change) => mergeWorkspaceChange(previousChanges.get(change.relative_path), change))
+      : previous.changes,
+  };
+}
+
+export function mergeWorkspaceChangeSets(previousItems, incomingItems) {
+  const previous = new Map(
+    (Array.isArray(previousItems) ? previousItems : [])
+      .map((item) => [item.change_set_id, item]),
+  );
+  return (Array.isArray(incomingItems) ? incomingItems : [])
+    .map((item) => mergeWorkspaceChangeSet(previous.get(item.change_set_id), item));
+}
+
+export function reconcileWorkspaceChangeSelection(items, selection = {}) {
+  const selected = selectWorkspaceChangeSet(items, selection.changeSetId || "");
+  const changeSetChanged = selected?.change_set_id !== (selection.changeSetId || "");
+  const selectedFile = selectWorkspaceFile(
+    selected,
+    changeSetChanged ? "" : selection.relativePath || "",
+  );
+  return {
+    changeSetId: selected?.change_set_id || "",
+    relativePath: selectedFile?.relative_path || "",
+  };
+}
+
 export function workspaceChangeTone(status) {
   if (status === "blocked" || status === "apply_failed") return "danger";
   if (status === "pending") return "warn";

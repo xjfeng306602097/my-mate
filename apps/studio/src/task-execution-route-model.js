@@ -1,5 +1,21 @@
 export const TASK_EXECUTION_ROUTE_MODES = ["auto", "direct", "template"];
 
+const NON_EXECUTABLE_NODE_KINDS = new Set([
+  "end", "condition", "join", "combine", "wait", "human_gate", "approval", "human_input", "fanout",
+]);
+
+function countExecutableDelegations(detail) {
+  const delegations = Array.isArray(detail?.agent_delegations) ? detail.agent_delegations : [];
+  const dagNodes = Array.isArray(detail?.agent_dag?.nodes) ? detail.agent_dag.nodes : [];
+  if (!dagNodes.length) return delegations.length;
+  const kindByNode = new Map(dagNodes.map((node) => [node.node_id, node]));
+  return delegations.filter((item) => {
+    const node = kindByNode.get(item?.node_id);
+    const kind = String(node?.kind ?? node?.node_kind ?? "").toLowerCase();
+    return !NON_EXECUTABLE_NODE_KINDS.has(kind);
+  }).length;
+}
+
 export function normalizeTaskExecutionRoutePreference(value = {}) {
   const mode = TASK_EXECUTION_ROUTE_MODES.includes(value?.mode) ? value.mode : "auto";
   const templateId = mode === "template" && typeof value?.template_id === "string"
@@ -36,9 +52,22 @@ export function taskExecutionRoutePreference(detail, planner = {}) {
 
 export function buildTaskExecutionRouteModel({ detail = null, planner = {}, templates = [] } = {}) {
   const preference = taskExecutionRoutePreference(detail, planner);
+  const sessionMetadata = detail?.session?.metadata || {};
+  const persistedOrchestrationDecision = sessionMetadata.orchestration_decision || null;
+  const persistedExecutionShape = typeof sessionMetadata.execution_shape_recommended === "string"
+    ? {
+        recommended_shape: sessionMetadata.execution_shape_recommended,
+        selected_shape: sessionMetadata.execution_shape_selected || null,
+        selection_status: sessionMetadata.execution_shape_status || "recommended",
+        proposal_source: persistedOrchestrationDecision?.requires_dag
+          ? persistedOrchestrationDecision?.mode || "dynamic"
+          : null,
+        reason: persistedOrchestrationDecision?.reason || null,
+      }
+    : null;
   const decision = detail?.execution_shape_decision ||
     detail?.orchestration_state?.current_decision ||
-    null;
+    persistedExecutionShape;
   const proposalDecision = detail?.dag_proposal?.orchestration_decision || null;
   const selectedTemplateId = proposalDecision?.selected_template_id ||
     detail?.mission_spec?.route?.selectedTemplateId ||
@@ -59,6 +88,12 @@ export function buildTaskExecutionRouteModel({ detail = null, planner = {}, temp
   );
   const recommended = decision?.selection_status === "recommended" ||
     (actualMode === "pending" && decision?.recommended_shape && decision.recommended_shape !== "direct");
+  const workflowSuggested = Boolean(
+    decision?.recommended_shape === "durable_dag" &&
+    decision?.selection_status === "recommended" &&
+    !decision?.proposal_source &&
+    !proposalDecision,
+  );
   const reason = proposalDecision?.reason || decision?.reason || preference.reason || (
     preference.mode === "template"
       ? "This Task is pinned to a published Workflow selected by the user."
@@ -66,6 +101,7 @@ export function buildTaskExecutionRouteModel({ detail = null, planner = {}, temp
         ? "The user asked the Main Agent to keep this Task direct."
         : "My Mate will choose the smallest suitable execution path."
   );
+  const delegatedAgentCount = countExecutableDelegations(detail);
   return {
     preference,
     actualMode,
@@ -74,12 +110,16 @@ export function buildTaskExecutionRouteModel({ detail = null, planner = {}, temp
     selectedTemplateName: template?.name || selectedTemplateId || null,
     locked,
     recommended,
+    recommendedShape: decision?.recommended_shape || null,
+    workflowSuggested,
     reason,
+    delegatedAgentCount,
     canChange: !locked,
   };
 }
 
 export function taskExecutionRouteLabel(model) {
+  if (model.workflowSuggested) return "Workflow suggested";
   if (model.actualMode === "template") {
     const version = model.selectedTemplateVersion ? ` v${model.selectedTemplateVersion}` : "";
     return model.recommended
@@ -87,19 +127,79 @@ export function taskExecutionRouteLabel(model) {
       : `Workflow: ${model.selectedTemplateName || "Selected"}${version}`;
   }
   if (model.actualMode === "dynamic") return "Dynamic DAG";
-  if (model.actualMode === "delegated") return "Delegated";
-  if (model.actualMode === "direct") return "Direct";
+  if (model.actualMode === "delegated") {
+    const count = Number(model.delegatedAgentCount) || 0;
+    return count > 0 ? `Delegated · ${count} ${count === 1 ? "agent" : "agents"}` : "Delegated";
+  }
+  if (model.actualMode === "direct") return "Main Agent";
   return "Auto";
+}
+
+export function taskExecutionRoutePreferenceLabel(model) {
+  if (model?.preference?.mode === "direct") return "Main Agent only";
+  if (model?.preference?.mode === "template") {
+    const version = model.selectedTemplateVersion ? ` v${model.selectedTemplateVersion}` : "";
+    return `Workflow: ${model.selectedTemplateName || "Selected"}${version}`;
+  }
+  return "Auto";
+}
+
+export function taskExecutionRouteHasOverride(model) {
+  return model?.preference?.mode === "direct" || model?.preference?.mode === "template";
+}
+
+function firstNonEmptyString(values) {
+  for (const value of values) {
+    if (typeof value === "string" && value.trim()) return value.trim();
+  }
+  return "";
+}
+
+export function currentPlannerTemplateId({ planner = {}, detail = null } = {}) {
+  const proposal = planner.activeProposal || null;
+  return firstNonEmptyString([
+    planner.templateId,
+    planner.dagDraft?.template_recommendation?.selected_template?.template_id,
+    planner.dagDraft?.planner_context?.source_template_id,
+    detail?.mission_spec?.route?.selectedTemplateId,
+    detail?.mission_spec_contract?.route?.selectedTemplateId,
+    detail?.session?.metadata?.task_execution_route?.template_id,
+    proposal?.metadata?.execution_template_id,
+    proposal?.dag_definition?.source?.template_id,
+  ]);
+}
+
+export function buildDurableProposalCreateRequest({
+  sessionId,
+  inputs = {},
+  templateId = "",
+  planRevision = null,
+  conformanceStatus = "",
+} = {}) {
+  const normalizedTemplateId = typeof templateId === "string" ? templateId.trim() : "";
+  const useDynamicDraft = conformanceStatus === "failed" && !normalizedTemplateId;
+  const body = { inputs };
+  if (normalizedTemplateId) body.template_id = normalizedTemplateId;
+  if (planRevision?.revision) {
+    body.source_revision = planRevision.revision;
+    body.source_option = planRevision.option;
+  }
+  return {
+    path: `/api/sessions/${encodeURIComponent(sessionId || "")}/${useDynamicDraft ? "dag-draft" : "dag-proposals"}`,
+    body: useDynamicDraft ? { inputs } : body,
+  };
 }
 
 export function parseWorkflowCommand(input, templates = []) {
   const text = typeof input === "string" ? input.trim() : "";
+  if (/^\/single$/iu.test(text)) return { kind: "select", mode: "direct", templateId: null };
+  if (/^\/auto$/iu.test(text)) return { kind: "select", mode: "auto", templateId: null };
   const match = text.match(/^\/workflow(?:\s+(.+))?$/iu);
   if (!match) return null;
   const argument = String(match[1] || "").trim();
   if (!argument) return { kind: "open_picker" };
   if (/^auto$/iu.test(argument)) return { kind: "select", mode: "auto", templateId: null };
-  if (/^(?:none|direct)$/iu.test(argument)) return { kind: "select", mode: "direct", templateId: null };
+  if (/^(?:none|direct|single)$/iu.test(argument)) return { kind: "select", mode: "direct", templateId: null };
   const normalized = argument.toLocaleLowerCase();
   const published = templates.filter((item) => item.status === "published");
   const exact = published.find((item) =>

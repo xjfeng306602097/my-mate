@@ -3,6 +3,10 @@ import { SESSION_MESSAGES_DIR } from "./config.js";
 import { getJsonStorageBackend } from "./storage-backend.js";
 import { getSession } from "./session-store.js";
 import { appendSessionRecallJournal } from "./session-recall-store.js";
+import {
+  normalizePersistedCompletionContract,
+  type PersistedConversationCompletionContract,
+} from "./conversation-completion-contract.js";
 import type {
   SessionMessageKind,
   SessionMessageRecord,
@@ -21,6 +25,24 @@ function sessionMessageDir(sessionId: string): string {
 
 function sessionMessagePath(sessionId: string, messageId: string): string {
   return path.join(sessionMessageDir(sessionId), `${messageId}.json`);
+}
+
+function normalizeSessionMessage(message: SessionMessageRecord): SessionMessageRecord {
+  const content = message.content && typeof message.content === "object" && !Array.isArray(message.content)
+    ? message.content
+    : {};
+  const contract = content.completion_contract;
+  if (!contract || typeof contract !== "object" || Array.isArray(contract)) return message;
+  return {
+    ...message,
+    content: {
+      ...content,
+      completion_contract: normalizePersistedCompletionContract(
+        contract as PersistedConversationCompletionContract,
+        content.finish_reason,
+      ),
+    },
+  };
 }
 
 export function saveSessionMessage(message: SessionMessageRecord): SessionMessageRecord {
@@ -66,7 +88,7 @@ export function listSessionMessages(sessionId: string): SessionMessageRecord[] {
   const files = storage.listJsonFiles(dirPath);
 
   const messages = files.map((filePath) =>
-    storage.readJson<SessionMessageRecord>(filePath),
+    normalizeSessionMessage(storage.readJson<SessionMessageRecord>(filePath)),
   );
 
   messages.sort((a, b) => {
@@ -84,7 +106,7 @@ export function listRecentSessionMessages(sessionId: string, limit = 250): Sessi
   const storage = getJsonStorageBackend();
   const messages = storage
     .listJsonFilesPage(sessionMessageDir(sessionId), { descending: true, limit: boundedLimit })
-    .map((filePath) => storage.readJson<SessionMessageRecord>(filePath));
+    .map((filePath) => normalizeSessionMessage(storage.readJson<SessionMessageRecord>(filePath)));
   messages.sort((left, right) => {
     if (left.created_at === right.created_at) return left.message_id.localeCompare(right.message_id);
     return left.created_at.localeCompare(right.created_at);

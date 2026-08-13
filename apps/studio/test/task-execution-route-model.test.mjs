@@ -1,9 +1,13 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import {
+  buildDurableProposalCreateRequest,
   buildTaskExecutionRouteModel,
+  currentPlannerTemplateId,
   parseWorkflowCommand,
+  taskExecutionRouteHasOverride,
   taskExecutionRouteLabel,
+  taskExecutionRoutePreferenceLabel,
 } from "../src/task-execution-route-model.js";
 
 const workflows = [
@@ -15,7 +19,152 @@ test("Task route defaults to Auto and remains changeable before execution", () =
   const model = buildTaskExecutionRouteModel({ templates: workflows });
   assert.equal(model.actualMode, "pending");
   assert.equal(model.canChange, true);
+  assert.equal(taskExecutionRouteHasOverride(model), false);
   assert.equal(taskExecutionRouteLabel(model), "Auto");
+});
+
+test("Task route exposes an uncreated durable Workflow as a suggestion", () => {
+  const model = buildTaskExecutionRouteModel({
+    detail: {
+      execution_shape_decision: {
+        recommended_shape: "durable_dag",
+        selected_shape: null,
+        proposal_source: null,
+        selection_status: "recommended",
+        reason: "Durable checkpoints may help this task.",
+      },
+    },
+  });
+  assert.equal(model.actualMode, "pending");
+  assert.equal(model.workflowSuggested, true);
+  assert.equal(model.recommendedShape, "durable_dag");
+  assert.equal(taskExecutionRouteLabel(model), "Workflow suggested");
+});
+
+test("Task route projects a durable Workflow suggestion from persisted Session state", () => {
+  const model = buildTaskExecutionRouteModel({
+    detail: {
+      session: {
+        metadata: {
+          execution_shape_recommended: "durable_dag",
+          execution_shape_selected: null,
+          execution_shape_status: "recommended",
+          orchestration_decision: {
+            mode: "direct",
+            requires_dag: false,
+            reason: "A durable Workflow may help, but it has not been authorized.",
+          },
+        },
+      },
+    },
+  });
+  assert.equal(model.workflowSuggested, true);
+  assert.equal(taskExecutionRouteLabel(model), "Workflow suggested");
+});
+
+test("Task route does not label an explicitly authorized Proposal as a suggestion", () => {
+  const model = buildTaskExecutionRouteModel({
+    detail: {
+      execution_shape_decision: {
+        recommended_shape: "durable_dag",
+        selected_shape: null,
+        proposal_source: "dynamic",
+        selection_status: "recommended",
+      },
+    },
+  });
+  assert.equal(model.workflowSuggested, false);
+  assert.equal(taskExecutionRouteLabel(model), "Auto");
+});
+
+test("only explicit Single agent and Workflow preferences count as route overrides", () => {
+  const single = buildTaskExecutionRouteModel({ planner: { executionRouteMode: "direct" } });
+  assert.equal(taskExecutionRouteHasOverride(single), true);
+  assert.equal(taskExecutionRouteLabel(single), "Main Agent");
+
+  const workflow = buildTaskExecutionRouteModel({
+    templates: workflows,
+    planner: { templateLocked: true, templateId: "software-delivery" },
+  });
+  assert.equal(taskExecutionRouteHasOverride(workflow), true);
+});
+
+test("Auto remains the user control value when the current request runs directly", () => {
+  const automatic = buildTaskExecutionRouteModel({
+    detail: {
+      session: {
+        metadata: {
+          task_execution_route: { mode: "auto", source: "user" },
+          execution_shape_recommended: "direct",
+          execution_shape_selected: "direct",
+          execution_shape_status: "automatic",
+          orchestration_decision: { mode: "direct", requires_dag: false },
+        },
+      },
+    },
+  });
+  assert.equal(automatic.preference.mode, "auto");
+  assert.equal(automatic.actualMode, "direct");
+  assert.equal(taskExecutionRoutePreferenceLabel(automatic), "Auto");
+  assert.equal(taskExecutionRouteLabel(automatic), "Main Agent");
+
+  const explicit = buildTaskExecutionRouteModel({
+    detail: {
+      session: {
+        metadata: {
+          task_execution_route: { mode: "direct", source: "user" },
+          execution_shape_selected: "direct",
+          execution_shape_status: "confirmed",
+        },
+      },
+    },
+  });
+  assert.equal(taskExecutionRoutePreferenceLabel(explicit), "Main Agent only");
+});
+
+test("delegated request surfaces its Agent count", () => {
+  const model = buildTaskExecutionRouteModel({
+    detail: {
+      execution_shape_decision: { selected_shape: "delegated", selection_status: "confirmed" },
+      agent_delegations: [{ node_id: "a" }, { node_id: "b" }, { node_id: "c" }],
+    },
+  });
+  assert.equal(model.actualMode, "delegated");
+  assert.equal(taskExecutionRouteLabel(model), "Delegated · 3 agents");
+
+  const singular = buildTaskExecutionRouteModel({
+    detail: {
+      execution_shape_decision: { selected_shape: "delegated", selection_status: "confirmed" },
+      agent_delegations: [{ node_id: "a" }],
+    },
+  });
+  assert.equal(taskExecutionRouteLabel(singular), "Delegated · 1 agent");
+
+  const uncounted = buildTaskExecutionRouteModel({
+    detail: { execution_shape_decision: { selected_shape: "delegated", selection_status: "confirmed" } },
+  });
+  assert.equal(taskExecutionRouteLabel(uncounted), "Delegated");
+
+  const filtered = buildTaskExecutionRouteModel({
+    detail: {
+      execution_shape_decision: { selected_shape: "delegated", selection_status: "confirmed" },
+      agent_dag: {
+        nodes: [
+          { node_id: "a", kind: "agent" },
+          { node_id: "b", kind: "agent" },
+          { node_id: "gate", kind: "human_gate" },
+          { node_id: "join", kind: "join" },
+        ],
+      },
+      agent_delegations: [
+        { node_id: "a" },
+        { node_id: "b" },
+        { node_id: "gate" },
+        { node_id: "join" },
+      ],
+    },
+  });
+  assert.equal(taskExecutionRouteLabel(filtered), "Delegated · 2 agents");
 });
 
 test("Task route projects a pinned published Workflow and locks after confirmation", () => {
@@ -35,8 +184,53 @@ test("Task route projects a pinned published Workflow and locks after confirmati
 });
 
 test("workflow commands select auto, direct, and a published Workflow", () => {
+  assert.deepEqual(parseWorkflowCommand("/single", workflows), { kind: "select", mode: "direct", templateId: null });
+  assert.deepEqual(parseWorkflowCommand("/auto", workflows), { kind: "select", mode: "auto", templateId: null });
   assert.deepEqual(parseWorkflowCommand("/workflow", workflows), { kind: "open_picker" });
   assert.deepEqual(parseWorkflowCommand("/workflow auto", workflows), { kind: "select", mode: "auto", templateId: null });
   assert.deepEqual(parseWorkflowCommand("/workflow none", workflows), { kind: "select", mode: "direct", templateId: null });
+  assert.deepEqual(parseWorkflowCommand("/workflow single", workflows), { kind: "select", mode: "direct", templateId: null });
   assert.deepEqual(parseWorkflowCommand("/workflow Software Delivery", workflows), { kind: "select", mode: "template", templateId: "software-delivery" });
+});
+
+test("planner template selection is restored from durable Task state", () => {
+  assert.equal(currentPlannerTemplateId({
+    planner: {
+      activeProposal: {
+        metadata: { intent_conformance: { status: "failed" } },
+      },
+    },
+    detail: {
+      mission_spec: { route: { selectedTemplateId: "terra-parallel-delivery-e2e-v4" } },
+    },
+  }), "terra-parallel-delivery-e2e-v4");
+});
+
+test("failed conformance keeps a selected Workflow on the template proposal route", () => {
+  assert.deepEqual(buildDurableProposalCreateRequest({
+    sessionId: "session / one",
+    inputs: { output_root: "C:\\project\\my-mate\\e2e-output" },
+    templateId: "terra-parallel-delivery-e2e-v4",
+    planRevision: { revision: 2, option: "primary" },
+    conformanceStatus: "failed",
+  }), {
+    path: "/api/sessions/session%20%2F%20one/dag-proposals",
+    body: {
+      inputs: { output_root: "C:\\project\\my-mate\\e2e-output" },
+      template_id: "terra-parallel-delivery-e2e-v4",
+      source_revision: 2,
+      source_option: "primary",
+    },
+  });
+});
+
+test("failed dynamic proposal without a selected Workflow still regenerates a draft", () => {
+  assert.deepEqual(buildDurableProposalCreateRequest({
+    sessionId: "session-1",
+    inputs: { goal: "Investigate" },
+    conformanceStatus: "failed",
+  }), {
+    path: "/api/sessions/session-1/dag-draft",
+    body: { inputs: { goal: "Investigate" } },
+  });
 });

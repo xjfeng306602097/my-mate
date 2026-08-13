@@ -3,6 +3,7 @@ import test from "node:test";
 import {
   classifyLiveEnduranceEvidence,
   classifyLiveEnduranceFunctionalStatus,
+  classifyLiveEnduranceMemory,
   classifyLiveEnduranceOverallStatus,
   classifyPersistedProviderModelIdentity,
   resolveLiveProviderModel,
@@ -45,10 +46,26 @@ test("live overall acceptance requires function, model identity, and reported us
 });
 
 test("estimated provider usage is capacity evidence and blocks reported acceptance", () => {
-  const result = classifyLiveEnduranceEvidence({ mode: "live", targetInputTokens: 1_000_000, reportedInputTokens: 0, estimatedInputTokens: 1_100_000, accounting: "estimated" });
+  const result = classifyLiveEnduranceEvidence({ mode: "live", targetInputTokens: 1_000_000, reportedInputTokens: null, estimatedInputTokens: 1_100_000, accounting: "estimated" });
   assert.equal(result.measurement_kind, "estimated_capacity_tokens");
   assert.equal(result.capacity_status, "passed");
   assert.equal(result.reported_acceptance.status, "blocked");
+  assert.match(result.reported_acceptance.reason || "", /usage was unavailable/u);
+});
+
+test("live endurance memory acceptance rejects sustained heap growth", () => {
+  assert.equal(classifyLiveEnduranceMemory({
+    heapLowWaterSlopeBytesPerMinute: 512 * 1024,
+    peakHeapFractionOfLimit: 0.4,
+    sampleCount: 60,
+  }).status, "passed");
+  const failed = classifyLiveEnduranceMemory({
+    heapLowWaterSlopeBytesPerMinute: 9 * 1024 * 1024,
+    peakHeapFractionOfLimit: 0.3,
+    sampleCount: 60,
+  });
+  assert.equal(failed.status, "failed");
+  assert.match(failed.reasons.join(" "), /stability limit/u);
 });
 
 test("synthetic usage never appears as real provider acceptance", () => {

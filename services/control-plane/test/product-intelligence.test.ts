@@ -133,8 +133,12 @@ test("SUP-01 ignores stale conversational drafts without execution intent", () =
   assert.equal(scan.open_alerts.filter((item) => item.category === "configuration").length, 0);
 });
 
-test("AI-01 Autopilot persists policy, opens a strict Run, and returns controller truth", async () => {
+test("AI-01 Autopilot persists policy without authorizing or creating an Agent DAG", async () => {
   resetTestRoot();
+  const previousOpenAiKey = process.env.OPENAI_API_KEY;
+  const previousLegacyRunCreation = process.env.MY_MATE_ENABLE_LEGACY_RUN_CREATION;
+  process.env.OPENAI_API_KEY = "test-autopilot-provider-key";
+  process.env.MY_MATE_ENABLE_LEGACY_RUN_CREATION = "0";
   seedSkill({ skill_id: "coding-agent", name: "Coding Agent" });
   seedSkill({ skill_id: "artifact-code", name: "Code Artifact" });
   seedSkill({ skill_id: "test-driven-development", name: "Test Driven Development" });
@@ -191,18 +195,26 @@ test("AI-01 Autopilot persists policy, opens a strict Run, and returns controlle
     assert.equal(configured.status, 200);
     const resumed = await postJson(`${server.baseUrl}/api/sessions/${sessionId}/autopilot/resume`, {});
     assert.equal(resumed.status, 200);
-    assert.equal(resumed.body.status, "running", JSON.stringify(resumed.body));
-    assert.equal(resumed.body.phase, "execution");
-    assert.equal(resumed.body.last_action, "start_run");
+    assert.equal(resumed.body.status, "waiting_human", JSON.stringify(resumed.body));
+    assert.equal(resumed.body.phase, "proposal_review");
+    assert.equal(resumed.body.last_action, "wait_for_proposal_confirmation");
+    assert.equal(resumed.body.pending_gate, "start_confirmation");
 
     const workspaceResponse = await fetch(`${server.baseUrl}/api/sessions/${sessionId}`);
     const workspace = await workspaceResponse.json();
-    assert.ok(workspace.latest_run?.run_id);
+    assert.equal(workspace.agent_dag, null);
+    assert.equal(workspace.dag_proposal ?? null, null);
+    assert.equal(workspace.session.metadata.latest_agent_dag_id, undefined);
+    assert.equal(workspace.latest_run, null);
     assert.equal(workspace.autopilot.mode, "autopilot");
+    assert.equal(workspace.autopilot.status, "waiting_human");
     assert.equal(workspace.ui_plan.version, 1);
-    assert.ok(workspace.ui_plan.blocks.some((block: { component: string }) => block.component === "progress_summary"));
   } finally {
     await server.close();
+    if (previousOpenAiKey === undefined) delete process.env.OPENAI_API_KEY;
+    else process.env.OPENAI_API_KEY = previousOpenAiKey;
+    if (previousLegacyRunCreation === undefined) delete process.env.MY_MATE_ENABLE_LEGACY_RUN_CREATION;
+    else process.env.MY_MATE_ENABLE_LEGACY_RUN_CREATION = previousLegacyRunCreation;
   }
 });
 
@@ -270,6 +282,25 @@ test("GENUI-01 emits only registered components and keeps technical details adva
   assert.ok(plan.blocks.every((block) => allowed.has(block.component)));
   assert.equal(plan.blocks.find((block) => block.component === "technical_details")?.visibility, "advanced");
   assert.equal(plan.phase, "running");
+});
+
+test("GENUI-01 projects canonical Agent DAG progress without a legacy Run", () => {
+  const plan = buildMissionUiPlan({
+    session: {
+      session_id: "session-dag-ui", title: "Canonical execution", status: "running", created_by: "test",
+      created_at: "2026-07-13T10:00:00.000Z", updated_at: "2026-07-13T10:00:00.000Z",
+      current_goal: "Execute the DAG", current_plan_summary: null, latest_run_id: null, active_run_ids: [],
+      last_orchestrator_message_id: null, confirmed_plan_revision: null, confirmed_plan_option: null,
+      confirmed_proposal_id: null, archived: false, archived_at: null, archived_by: null, hidden: false,
+      hidden_at: null, hidden_by: null, metadata: { latest_agent_dag_id: "dag-ui" },
+    },
+    run: null,
+    executionStatus: "running",
+    pendingApprovals: 0, pendingHumanInputs: 0, resultCount: 0, qualityState: "unchecked", alerts: [], autopilot: null,
+  });
+
+  assert.equal(plan.phase, "running");
+  assert.ok(plan.blocks.some((block) => block.component === "progress_summary"));
 });
 
 test("GENUI-01 keeps an unplanned task in conversation-first clarification", () => {

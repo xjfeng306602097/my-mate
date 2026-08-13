@@ -53,6 +53,9 @@ function annotatePlannerContext(
   if (typeof options?.defaultMaxAgentNodes === "number" && Number.isFinite(options.defaultMaxAgentNodes)) {
     base.default_max_agent_nodes = options.defaultMaxAgentNodes;
   }
+  if (typeof options?.minimumAgentNodes === "number" && Number.isFinite(options.minimumAgentNodes)) {
+    base.minimum_agent_nodes = options.minimumAgentNodes;
+  }
   if (typeof options?.requireReview === "boolean") {
     base.require_review = options.requireReview;
   }

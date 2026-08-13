@@ -1,5 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
+import { createHash, randomUUID } from "node:crypto";
 import { spawnSync } from "node:child_process";
 import { createRequire } from "node:module";
 import { isDeepStrictEqual } from "node:util";
@@ -47,11 +48,41 @@ type PendingJsonOperation =
   | { kind: "remove"; filePath: string };
 
 interface FileJsonTransactionJournal {
-  schema_version: 1;
+  schema_version: 2;
   transaction_id: string;
   status: "prepared" | "committed";
-  snapshots: Array<{ file_path: string; existed: boolean; data?: unknown }>;
+  owner: { pid: number; instance_epoch: string };
+  snapshots: Array<{
+    file_path: string;
+    existed: boolean;
+    data?: unknown;
+    before_digest: string | null;
+  }>;
+  operations: Array<{ file_path: string; after_digest: string | null }>;
   created_at: string;
+}
+
+const STORAGE_INSTANCE_EPOCH = randomUUID();
+
+function jsonDigest(value: unknown): string {
+  return createHash("sha256").update(JSON.stringify(value), "utf8").digest("hex");
+}
+
+function isWithinDataDirectory(filePath: string): boolean {
+  const relative = path.relative(path.resolve(DATA_DIR), path.resolve(filePath));
+  return relative !== "" && !relative.startsWith(`..${path.sep}`) && relative !== ".." && !path.isAbsolute(relative);
+}
+
+function processIsAlive(pid: number): boolean {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    const code = error instanceof Error && "code" in error ? String(error.code) : "";
+    // EPERM means the process exists but this account cannot signal it.
+    return code === "EPERM";
+  }
 }
 
 class FileJsonStorageBackend implements JsonStorageBackend {
@@ -193,18 +224,26 @@ class FileJsonStorageBackend implements JsonStorageBackend {
     if (!operations.length) return;
     const transactionId = `json_tx_${process.pid}_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
     const journalPath = path.join(this.transactionDirectory(), `${transactionId}.json`);
-    const snapshots = operations.map((operation) => ({
-      file_path: operation.filePath,
-      existed: fs.existsSync(operation.filePath),
-      ...(fs.existsSync(operation.filePath)
-        ? { data: JSON.parse(fs.readFileSync(operation.filePath, "utf8")) as unknown }
-        : {}),
-    }));
+    const snapshots = operations.map((operation) => {
+      const existed = fs.existsSync(operation.filePath);
+      const data = existed ? JSON.parse(fs.readFileSync(operation.filePath, "utf8")) as unknown : undefined;
+      return {
+        file_path: operation.filePath,
+        existed,
+        ...(existed ? { data } : {}),
+        before_digest: existed ? jsonDigest(data) : null,
+      };
+    });
     const journal: FileJsonTransactionJournal = {
-      schema_version: 1,
+      schema_version: 2,
       transaction_id: transactionId,
       status: "prepared",
+      owner: { pid: process.pid, instance_epoch: STORAGE_INSTANCE_EPOCH },
       snapshots,
+      operations: operations.map((operation) => ({
+        file_path: operation.filePath,
+        after_digest: operation.kind === "write" ? jsonDigest(operation.data) : null,
+      })),
       created_at: new Date().toISOString(),
     };
     this.writeJsonDirect(journalPath, journal);
@@ -216,6 +255,9 @@ class FileJsonStorageBackend implements JsonStorageBackend {
       this.writeJsonDirect(journalPath, { ...journal, status: "committed" });
       fs.rmSync(journalPath, { force: true });
     } catch (error) {
+      // This process still owns the transaction, so it is safe to roll back.
+      // Do not delete the journal until the rollback itself has completed; a
+      // second crash must still leave enough information for recovery.
       this.restoreSnapshots(snapshots);
       fs.rmSync(journalPath, { force: true });
       throw error;
@@ -229,6 +271,49 @@ class FileJsonStorageBackend implements JsonStorageBackend {
     }
   }
 
+  private preparedJournalDisposition(journal: FileJsonTransactionJournal): "unapplied" | "committed" | "rollback" | "conflict" {
+    if (
+      journal.snapshots.length !== journal.operations.length ||
+      journal.snapshots.some((snapshot, index) =>
+        snapshot.file_path !== journal.operations[index]?.file_path ||
+        !isWithinDataDirectory(snapshot.file_path) ||
+        (snapshot.existed && snapshot.before_digest !== jsonDigest(snapshot.data)),
+      )
+    ) return "conflict";
+
+    let afterCount = 0;
+    for (let index = 0; index < journal.snapshots.length; index += 1) {
+      const snapshot = journal.snapshots[index];
+      const operation = journal.operations[index];
+      let currentDigest: string | null;
+      try {
+        currentDigest = fs.existsSync(snapshot.file_path)
+          ? jsonDigest(JSON.parse(fs.readFileSync(snapshot.file_path, "utf8")) as unknown)
+          : null;
+      } catch {
+        return "conflict";
+      }
+      if (currentDigest === operation.after_digest) {
+        afterCount += 1;
+        continue;
+      }
+      if (currentDigest !== snapshot.before_digest) return "conflict";
+    }
+    if (afterCount === 0) return "unapplied";
+    return afterCount === journal.operations.length ? "committed" : "rollback";
+  }
+
+  private quarantineJournal(journalPath: string): void {
+    const quarantined = `${journalPath}.${Date.now()}.manual-recovery`;
+    try {
+      fs.renameSync(journalPath, quarantined);
+      console.error(`Storage transaction journal requires manual recovery: ${quarantined}`);
+    } catch {
+      // Keep the original journal if it cannot be moved. It is safer to retain
+      // recovery evidence than to discard an ambiguous transaction.
+    }
+  }
+
   private recoverTransactions(): void {
     const directory = this.transactionDirectory();
     if (!fs.existsSync(directory)) return;
@@ -237,7 +322,26 @@ class FileJsonStorageBackend implements JsonStorageBackend {
       const journalPath = path.join(directory, entry.name);
       try {
         const journal = JSON.parse(fs.readFileSync(journalPath, "utf8")) as FileJsonTransactionJournal;
-        if (journal.schema_version === 1 && journal.status === "prepared") this.restoreSnapshots(journal.snapshots || []);
+        if (journal.schema_version !== 2 || !Array.isArray(journal.snapshots) || !Array.isArray(journal.operations)) {
+          // A v1 journal cannot prove that its snapshot still belongs to the
+          // interrupted transaction.  Restoring it could overwrite newer data.
+          this.quarantineJournal(journalPath);
+          continue;
+        }
+        if (journal.status === "committed") {
+          fs.rmSync(journalPath, { force: true });
+          continue;
+        }
+        if (journal.status !== "prepared" || processIsAlive(journal.owner?.pid)) {
+          this.quarantineJournal(journalPath);
+          continue;
+        }
+        const disposition = this.preparedJournalDisposition(journal);
+        if (disposition === "rollback") this.restoreSnapshots(journal.snapshots);
+        if (disposition === "conflict") {
+          this.quarantineJournal(journalPath);
+          continue;
+        }
         fs.rmSync(journalPath, { force: true });
       } catch {
         // Preserve an unreadable journal for operator recovery rather than guessing.

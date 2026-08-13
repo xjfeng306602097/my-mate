@@ -59,11 +59,12 @@ Studio Inbox now treats open Change Sets as operator attention items and provide
 - bounded context with explicit trimming state;
 - metadata-only binary and oversized-file previews with full sizes and SHA-256;
 - blocked and apply-failed states that can be rejected but not applied;
-- two-step Apply and Reject confirmation;
+- an explicit Reject confirmation and a single Desktop-authenticated native Apply confirmation;
 - desktop, compact, and mobile layouts without document-level horizontal overflow.
 
 Reject remains available through API Gateway. Desktop-bound Apply requires an
-Electron bridge credential and native confirmation; the public Web API cannot
+Electron bridge credential and one native confirmation; Studio does not add a
+second Apply confirmation. The public Web API cannot
 write those source folders. Apply revalidates reviewed source and sandbox hashes,
 stages backups, and rolls earlier files back if a later write fails. The Change
 Set records resolver, time, and comment.

@@ -20,12 +20,23 @@ export interface ConversationTurnLease {
   request_id: string | null;
   acquired_at: string;
   heartbeat_at: string;
+  heartbeat_sequence?: number;
+  ttl_ms?: number;
   expires_at: string;
   status: "active" | "released";
+  cancel_requested_at?: string | null;
+  cancel_reason?: string | null;
 }
 
-const DEFAULT_TTL_MS = 120_000;
+/** A Turn may spend several minutes inside a bounded Workspace command. Keep
+ * the lease longer than the command budget; dead local owners are still
+ * reclaimed immediately by reclaimableDeadLocalOwner(). */
+export const DEFAULT_CONVERSATION_TURN_LEASE_TTL_MS = 30 * 60_000;
 const INSTANCE_EPOCH = randomUUID();
+const heartbeatObservations = new Map<string, {
+  heartbeat: string;
+  observed_at_ns: bigint;
+}>();
 
 function leasePath(workspaceId: string, sessionId: string): string {
   return path.join(
@@ -56,14 +67,59 @@ function writeLease(filePath: string, lease: ConversationTurnLease): void {
   const temporary = `${filePath}.${process.pid}.${Date.now()}.${randomUUID()}.tmp`;
   try {
     fs.writeFileSync(temporary, `${JSON.stringify(lease, null, 2)}\n`, "utf8");
-    fs.renameSync(temporary, filePath);
+    replaceFileWithRetry(temporary, filePath);
   } finally {
     try { fs.rmSync(temporary, { force: true }); } catch { /* preserve the original error */ }
   }
 }
 
-function active(lease: ConversationTurnLease | null, now = Date.now()): boolean {
-  return !!lease && lease.status === "active" && Date.parse(lease.expires_at) > now;
+function replaceFileWithRetry(temporary: string, target: string): void {
+  // Windows can briefly hold the destination while another test/runtime
+  // snapshot is closing it. Keep the write atomic and retry only transient
+  // replacement errors; never delete the target before a successful rename.
+  for (let attempt = 0; attempt < 6; attempt += 1) {
+    try {
+      fs.renameSync(temporary, target);
+      return;
+    } catch (error) {
+      const code = error && typeof error === "object" && "code" in error
+        ? String((error as { code?: unknown }).code || "")
+        : "";
+      if (!new Set(["EPERM", "EACCES", "EBUSY", "ENOTEMPTY"]).has(code) || attempt === 5) {
+        throw error;
+      }
+      const delay = 5 * (attempt + 1);
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, delay);
+    }
+  }
+}
+
+function observedHeartbeat(lease: ConversationTurnLease): string {
+  return `${lease.heartbeat_sequence ?? 0}:${lease.heartbeat_at}`;
+}
+
+function observedTtlMs(lease: ConversationTurnLease): number {
+  if (typeof lease.ttl_ms === "number" && Number.isFinite(lease.ttl_ms) && lease.ttl_ms >= 1_000) {
+    return lease.ttl_ms;
+  }
+  const inferred = Date.parse(lease.expires_at) - Date.parse(lease.heartbeat_at);
+  return Math.max(1_000, Number.isFinite(inferred) && inferred > 0 ? inferred : DEFAULT_CONVERSATION_TURN_LEASE_TTL_MS);
+}
+
+function active(lease: ConversationTurnLease | null, legacyNow = Date.now()): boolean {
+  if (!lease || lease.status !== "active") return false;
+  if (lease.schema_version === 1) return Date.parse(lease.expires_at) > legacyNow;
+  const nowNs = process.hrtime.bigint();
+  const heartbeat = observedHeartbeat(lease);
+  const observed = heartbeatObservations.get(lease.lease_id);
+  if (!observed || observed.heartbeat !== heartbeat) {
+    heartbeatObservations.set(lease.lease_id, { heartbeat, observed_at_ns: nowNs });
+    return true;
+  }
+  const elapsedMs = Number(nowNs - observed.observed_at_ns) / 1_000_000;
+  if (elapsedMs < observedTtlMs(lease)) return true;
+  heartbeatObservations.delete(lease.lease_id);
+  return false;
 }
 
 function sameHost(host: string | null | undefined): boolean {
@@ -110,7 +166,7 @@ function nextFencingToken(workspaceId: string, sessionId: string): number {
   fs.mkdirSync(path.dirname(target), { recursive: true });
   try {
     fs.writeFileSync(temporary, `${JSON.stringify({ schema_version: 1, fencing_token: fencingToken, updated_at: nowIso() }, null, 2)}\n`, "utf8");
-    fs.renameSync(temporary, target);
+    replaceFileWithRetry(temporary, target);
   } finally {
     try { fs.rmSync(temporary, { force: true }); } catch { /* preserve the original error */ }
   }
@@ -118,8 +174,18 @@ function nextFencingToken(workspaceId: string, sessionId: string): number {
 }
 
 function leaseTtlMs(input?: number): number {
-  const configured = Number(process.env.MY_MATE_CONVERSATION_TURN_LEASE_TTL_MS || DEFAULT_TTL_MS);
+  const configured = Number(process.env.MY_MATE_CONVERSATION_TURN_LEASE_TTL_MS || DEFAULT_CONVERSATION_TURN_LEASE_TTL_MS);
   return Math.max(1_000, Number.isFinite(input) && input ? input : configured);
+}
+
+export function resolveConversationTurnLeaseTtlMs(value = process.env.MY_MATE_CONVERSATION_TURN_LEASE_TTL_MS): number {
+  const configured = Number(value);
+  return Math.max(
+    1_000,
+    Number.isFinite(configured) && configured > 0
+      ? Math.trunc(configured)
+      : DEFAULT_CONVERSATION_TURN_LEASE_TTL_MS,
+  );
 }
 
 export function getConversationTurnLease(workspaceId: string, sessionId: string): ConversationTurnLease | null {
@@ -163,8 +229,12 @@ export function acquireConversationTurnLease(input: {
       request_id: input.requestId?.trim() || null,
       acquired_at: timestamp,
       heartbeat_at: timestamp,
+      heartbeat_sequence: 1,
+      ttl_ms: ttlMs,
       expires_at: new Date(Date.now() + ttlMs).toISOString(),
       status: "active",
+      cancel_requested_at: null,
+      cancel_reason: null,
     };
     fs.mkdirSync(path.dirname(filePath), { recursive: true });
     try {
@@ -182,14 +252,36 @@ export function acquireConversationTurnLease(input: {
 export function renewConversationTurnLease(lease: ConversationTurnLease, ttlMs?: number): ConversationTurnLease | null {
   const filePath = leasePath(lease.workspace_id, lease.session_id);
   const current = readLease(filePath);
-  if (!current || current.status !== "active" || current.lease_id !== lease.lease_id || current.fencing_token !== lease.fencing_token) return null;
+  if (!current || !active(current) || current.lease_id !== lease.lease_id || current.fencing_token !== lease.fencing_token) return null;
+  const renewedTtlMs = leaseTtlMs(ttlMs);
   const renewed: ConversationTurnLease = {
     ...current,
     heartbeat_at: nowIso(),
-    expires_at: new Date(Date.now() + leaseTtlMs(ttlMs)).toISOString(),
+    heartbeat_sequence: (current.heartbeat_sequence || 0) + 1,
+    ttl_ms: renewedTtlMs,
+    expires_at: new Date(Date.now() + renewedTtlMs).toISOString(),
   };
   writeLease(filePath, renewed);
   return renewed;
+}
+
+export function requestConversationTurnCancellation(input: {
+  workspaceId: string;
+  sessionId: string;
+  reason: string;
+  requestId?: string | null;
+}): ConversationTurnLease | null {
+  const filePath = leasePath(input.workspaceId, input.sessionId);
+  const current = readLease(filePath);
+  if (!isConversationTurnLeaseActive(current)) return null;
+  if (input.requestId?.trim() && current!.request_id !== input.requestId.trim()) return null;
+  const requested: ConversationTurnLease = {
+    ...current!,
+    cancel_requested_at: current!.cancel_requested_at || nowIso(),
+    cancel_reason: input.reason.trim().slice(0, 2_000) || "Conversation interruption requested.",
+  };
+  writeLease(filePath, requested);
+  return requested;
 }
 
 export function releaseConversationTurnLease(lease: ConversationTurnLease): boolean {
@@ -197,6 +289,7 @@ export function releaseConversationTurnLease(lease: ConversationTurnLease): bool
   const current = readLease(filePath);
   if (!current || current.lease_id !== lease.lease_id || current.fencing_token !== lease.fencing_token) return false;
   writeLease(filePath, { ...current, status: "released", heartbeat_at: nowIso(), expires_at: nowIso() });
+  heartbeatObservations.delete(current.lease_id);
   return true;
 }
 

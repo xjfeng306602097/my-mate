@@ -1,7 +1,10 @@
 import { listAgentDags, listAgentTasks } from "./agent-orchestration-store.js";
 import { listAgentRuns } from "./agent-runtime-store.js";
 import { getLatestTaskCheckpoint } from "./task-checkpoint-store.js";
+import { listBrowserPreviews, publicBrowserPreview } from "./browser-preview-store.js";
+import { resolvePreviewOwnerSession } from "./preview-owner.js";
 import type { SessionRecord } from "./types.js";
+import { getWorkspaceBinding } from "./workspace-binding-store.js";
 
 function compactJson(value: unknown, maxCharacters: number): string {
   const encoded = JSON.stringify(value);
@@ -32,6 +35,19 @@ export function buildConversationWorldState(session: SessionRecord): Conversatio
     || dags[0]
     || null;
   const checkpoint = getLatestTaskCheckpoint(session.session_id, workspaceId);
+  let previewOwnerSessionId = session.session_id;
+  try {
+    previewOwnerSessionId = resolvePreviewOwnerSession(session.session_id).session_id;
+  } catch {
+    // Unbound direct conversations have no registered local Preview.
+  }
+  const browserPreviews = listBrowserPreviews(previewOwnerSessionId)
+    .filter((preview) => {
+      if (preview.status !== "ready" || preview.lifecycle_status !== "active" || !preview.workspace_binding_id) return false;
+      return getWorkspaceBinding(preview.workspace_binding_id)?.status === "active";
+    })
+    .slice(0, 3)
+    .map(publicBrowserPreview);
   const taskById = dag
     ? new Map(listAgentTasks(workspaceId, dag.dag_id).map((task) => [task.task_id, task]))
     : new Map();
@@ -56,6 +72,7 @@ export function buildConversationWorldState(session: SessionRecord): Conversatio
       autonomy_mode: metadataString(session, "autonomy_mode"),
     },
     mission: session.mission_spec_contract || session.mission_spec || null,
+    registered_browser_previews: browserPreviews,
     checkpoint: checkpoint ? {
       checkpoint_id: checkpoint.checkpoint_id,
       status: checkpoint.status,

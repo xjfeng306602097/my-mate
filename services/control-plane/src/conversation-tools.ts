@@ -1,12 +1,15 @@
 import { execFile } from "node:child_process";
 import fs from "node:fs";
+import { createRequire } from "node:module";
 import os from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
+import type { AnySchema, ErrorObject, ValidateFunction } from "ajv";
 import {
   completeConversationAction,
   createConversationAction,
   findConversationActionByIdempotencyKey,
+  findSucceededConversationActionByDigest,
   getConversationAction,
   markConversationActionApproved,
   markConversationActionPendingApproval,
@@ -24,7 +27,7 @@ import {
   type ScheduleAutonomyMode,
 } from "./user-schedule-store.js";
 import {
-  applyConversationWorkspaceOperations,
+  applyConversationWorkspaceOperationsAsync,
   conversationWorkspaceSessionId,
   ConversationCodingError,
   conversationWorkspaceRoot,
@@ -54,17 +57,22 @@ import {
   listAgentTeams,
 } from "./agent-orchestration-store.js";
 import { createAgentBindingSnapshot, evaluateAgentVersionReadiness, getPublishedAgentVersion, listAgentDefinitions, resolveSessionAgentBinding } from "./agent-runtime-store.js";
+import { agentRolesCompatible } from "./agent-role-policy.js";
 import {
   createDagProposal,
   getConfirmedProposalForAgentDag,
   getDagProposalById,
   listSessionDagProposals,
+  updateDagProposal,
 } from "./dag-proposal-store.js";
-import { dagDefinitionFromWorkflowTemplate, normalizeDagDefinition } from "./orchestration-protocol.js";
-import { evaluateOrchestrationPolicy } from "./orchestration-policy.js";
+import { dagDefinitionFromWorkflowTemplate, evaluateExplicitDagIntentConformance, normalizeDagDefinition } from "./orchestration-protocol.js";
+import { evaluateOrchestrationPolicy, hasExplicitDurableWorkflowRequest } from "./orchestration-policy.js";
 import { recommendTemplate } from "./planner/index.js";
+import { buildPlannerNodeContract } from "./planner/node-contract.js";
 import { getSession, saveSession } from "./session-store.js";
 import { getTemplate } from "./template-store.js";
+import { getTaskExecutionRoutePreference } from "./task-execution-route.js";
+import { runJsonStorageTransaction } from "./storage-backend.js";
 import { nowIso } from "./utils.js";
 import {
   assertWorkspacePathAllowed,
@@ -74,7 +82,14 @@ import {
   type WorkspacePathScope,
 } from "./workspace-scope-policy.js";
 
-export type AgentDagExecutionHandler = (input: { workspaceId: string; dagId: string; operation?: "run" | "cancel" | "retry"; reason?: string }) => Promise<Record<string, unknown>>;
+const require = createRequire(import.meta.url);
+type AjvLike = { compile(schema: AnySchema): ValidateFunction };
+type AjvConstructor = new (options?: { allErrors?: boolean; strict?: boolean }) => AjvLike;
+const Ajv = require("ajv").default as AjvConstructor;
+const conversationToolAjv = new Ajv({ allErrors: true, strict: false });
+const conversationToolValidators = new Map<string, ValidateFunction>();
+
+export type AgentDagExecutionHandler = (input: { workspaceId: string; dagId: string; operation?: "run" | "pause" | "resume" | "cancel" | "retry"; reason?: string }) => Promise<Record<string, unknown>>;
 let agentDagExecutionHandler: AgentDagExecutionHandler | null = null;
 export function configureAgentDagExecutionHandler(handler: AgentDagExecutionHandler | null): void {
   agentDagExecutionHandler = handler;
@@ -126,6 +141,7 @@ export interface ConversationWebTurnState {
   browser_navigation_calls: number;
   seen_browser_urls: Set<string>;
   duplicate_read_calls: number;
+  infrastructure_failures: Map<string, number>;
 }
 
 export function createConversationWebTurnState(): ConversationWebTurnState {
@@ -139,6 +155,7 @@ export function createConversationWebTurnState(): ConversationWebTurnState {
     browser_navigation_calls: 0,
     seen_browser_urls: new Set(),
     duplicate_read_calls: 0,
+    infrastructure_failures: new Map(),
   };
 }
 
@@ -150,6 +167,7 @@ const WEB_FETCH_BROWSER_FALLBACK_CODES = new Set([
   "web_fetch_rate_limited",
   "web_fetch_server_error",
   "web_request_failed",
+  "web_tls_certificate_untrusted",
   "web_request_timeout",
   "web_response_read_failed",
   "web_response_timeout",
@@ -172,6 +190,17 @@ const BUILT_IN_CONVERSATION_TOOL_DEFINITIONS = [
     input_schema: { type: "object", properties: {}, additionalProperties: false },
   },
   {
+    name: "system_storage_info",
+    description: "Read trusted storage volume capacity and free-space information from the local host without listing files or directories.",
+    input_schema: {
+      type: "object",
+      properties: {
+        volume: { type: "string", minLength: 1, maxLength: 40, description: "Optional drive or mount identifier such as C: or /." },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
     name: "system_recycle_bin_inspect",
     description: "Inspect whether the current user's operating-system recycle bin contains items. This is a read-only operation and returns a bounded list of item names.",
     input_schema: {
@@ -179,6 +208,19 @@ const BUILT_IN_CONVERSATION_TOOL_DEFINITIONS = [
       properties: {
         max_items: { type: "integer", minimum: 0, maximum: 100 },
       },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "tool_search",
+    description: "Search locally for relevant long-tail tools. Use this when the stable core does not contain the needed capability; matching native tool schemas become available on the next model round.",
+    input_schema: {
+      type: "object",
+      properties: {
+        query: { type: "string", minLength: 1, maxLength: 240 },
+        limit: { type: "integer", minimum: 1, maximum: 8 },
+      },
+      required: ["query"],
       additionalProperties: false,
     },
   },
@@ -245,12 +287,12 @@ const BUILT_IN_CONVERSATION_TOOL_DEFINITIONS = [
             type: "object",
             properties: {
               kind: { type: "string", enum: ["write", "replace", "delete", "move", "mkdir"] },
-              path: { type: "string" },
+              path: { type: "string", minLength: 1, maxLength: 4096 },
               content: { type: "string" },
               old_text: { type: "string" },
               new_text: { type: "string" },
               replace_all: { type: "boolean" },
-              destination: { type: "string" },
+              destination: { type: "string", minLength: 1, maxLength: 4096 },
               expected_sha256: { type: ["string", "null"] },
             },
             required: ["kind", "path"],
@@ -281,6 +323,105 @@ const BUILT_IN_CONVERSATION_TOOL_DEFINITIONS = [
     },
   },
   {
+    name: "presentation_create",
+    description: "Create a real editable PPTX through the sandboxed Presentation Worker. Use this instead of hand-writing OOXML. The Worker renders every slide, validates speaker-note [Sources] blocks, enforces requested chart counts, and returns a persisted Task artifact.",
+    input_schema: {
+      type: "object",
+      properties: {
+        idempotency_key: { type: "string", minLength: 1, maxLength: 160 },
+        output_name: { type: "string", pattern: "^[^\\\\/]{1,160}\\.pptx$" },
+        title: { type: "string", minLength: 1, maxLength: 160 },
+        presentation: {
+          type: "object",
+          properties: {
+            title: { type: "string", maxLength: 160 },
+            subtitle: { type: "string", maxLength: 240 },
+            theme: { type: "string", maxLength: 80 },
+            quality_profile: { type: "string", enum: ["standard", "editorial-research", "investor", "product"] },
+            minimum_chart_count: { type: "integer", minimum: 0, maximum: 12 },
+            slides: {
+              type: "array", minItems: 1, maxItems: 40,
+              items: {
+                type: "object",
+                properties: {
+                  layout: { type: "string", enum: ["title", "section", "metrics", "chart", "comparison", "timeline", "quote", "closing", "content"] },
+                  title: { type: "string", maxLength: 110 },
+                  subtitle: { type: "string", maxLength: 220 },
+                  eyebrow: { type: "string", maxLength: 60 },
+                  takeaway: { type: "string", maxLength: 240 },
+                  bullets: { type: "array", maxItems: 6, items: { type: "string", maxLength: 180 } },
+                  metrics: { type: "array", maxItems: 4, items: { type: "object", additionalProperties: true } },
+                  timeline: { type: "array", maxItems: 5, items: { type: "object", additionalProperties: true } },
+                  chart: { type: "object", additionalProperties: true },
+                  sources: { type: "array", minItems: 1, maxItems: 12, items: { type: "string", maxLength: 500 } },
+                },
+                required: ["layout", "title", "sources"],
+                additionalProperties: true,
+              },
+            },
+          },
+          required: ["slides"],
+          additionalProperties: true,
+        },
+      },
+      required: ["idempotency_key", "output_name", "title", "presentation"],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "document_create",
+    description: "Create a real editable DOCX through the sandboxed Artifact Worker from Markdown source content. Use this instead of hand-writing OOXML, ZIP entries, or base64. The Worker renders the document and returns a persisted Task artifact.",
+    input_schema: {
+      type: "object",
+      properties: {
+        idempotency_key: { type: "string", minLength: 1, maxLength: 160 },
+        output_name: { type: "string", pattern: "^[^\\\\/]{1,160}\\.docx$" },
+        title: { type: "string", minLength: 1, maxLength: 160 },
+        content_markdown: { type: "string", minLength: 1, maxLength: 200000, pattern: "\\S" },
+      },
+      required: ["idempotency_key", "output_name", "title", "content_markdown"],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "spreadsheet_create",
+    description: "Create a real XLSX workbook through the sandboxed Artifact Worker from one structured sheet of columns and rows. Use this instead of hand-writing OOXML, ZIP entries, or base64. The Worker renders the workbook and returns a persisted Task artifact.",
+    input_schema: {
+      type: "object",
+      properties: {
+        idempotency_key: { type: "string", minLength: 1, maxLength: 160 },
+        output_name: { type: "string", pattern: "^[^\\\\/]{1,160}\\.xlsx$" },
+        title: { type: "string", minLength: 1, maxLength: 160 },
+        sheet: {
+          type: "object",
+          properties: {
+            columns: { type: "array", minItems: 1, maxItems: 64, items: { type: "string", minLength: 1, maxLength: 200 } },
+            rows: { type: "array", maxItems: 20000, items: { type: "array", maxItems: 64 } },
+          },
+          required: ["columns", "rows"],
+          additionalProperties: false,
+        },
+      },
+      required: ["idempotency_key", "output_name", "title", "sheet"],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "pdf_create",
+    description: "Create a real PDF through the sandboxed Artifact Worker from Markdown source content. Use this instead of hand-writing PDF objects, xref tables, or base64. The Worker renders the PDF with embedded CJK fonts and returns a persisted Task artifact.",
+    input_schema: {
+      type: "object",
+      properties: {
+        idempotency_key: { type: "string", minLength: 1, maxLength: 160 },
+        output_name: { type: "string", pattern: "^[^\\\\/]{1,160}\\.pdf$" },
+        title: { type: "string", minLength: 1, maxLength: 160 },
+        content_markdown: { type: "string", minLength: 1, maxLength: 200000, pattern: "\\S" },
+      },
+      required: ["idempotency_key", "output_name", "title", "content_markdown"],
+      additionalProperties: false,
+    },
+  },
+  {
     name: "workspace_status",
     description: "Inspect the current coding transaction, operation ledger, changed paths, hashes, and pending Change Set. Call this before resuming interrupted work and before claiming completion.",
     input_schema: { type: "object", properties: {}, additionalProperties: false },
@@ -307,6 +448,10 @@ const BUILT_IN_CONVERSATION_TOOL_DEFINITIONS = [
         enabled: { type: "boolean", default: true },
       },
       required: ["name", "prompt"],
+      oneOf: [
+        { required: ["cron_expression"], not: { required: ["run_at"] } },
+        { required: ["run_at"], not: { required: ["cron_expression"] } },
+      ],
       additionalProperties: false,
     },
   },
@@ -333,6 +478,8 @@ const BUILT_IN_CONVERSATION_TOOL_DEFINITIONS = [
         enabled: { type: "boolean" },
       },
       required: ["schedule_id"],
+      minProperties: 2,
+      not: { required: ["cron_expression", "run_at"] },
       additionalProperties: false,
     },
   },
@@ -370,7 +517,7 @@ const BUILT_IN_CONVERSATION_TOOL_DEFINITIONS = [
   },
   {
     name: "dag_propose",
-    description: "Atomically propose one editable multi-Agent DAG for the current Task. Prefer a published Workflow by passing template_id after workflow_recommend; provide nodes only when no suitable Workflow exists. It never starts execution; Agent versions and permissions are pinned only after confirmation.",
+    description: "Atomically propose one editable multi-Agent DAG for the current Task. Prefer a published Workflow by passing template_id after workflow_recommend; provide nodes only when no suitable Workflow exists. Mark research nodes as evidence_mode=simulated, live_verified, or mixed; when simulated work requires later factual verification, set requires_live_verification=true and add a distinct downstream live_verified node. It never starts execution; Agent versions and permissions are pinned only after confirmation.",
     input_schema: {
       type: "object",
       properties: {
@@ -465,6 +612,8 @@ const BUILT_IN_CONVERSATION_TOOL_DEFINITIONS = [
               max_runtime_seconds: { type: ["integer", "null"], minimum: 30, maximum: 86400 },
               reviewer_node_id: { type: ["string", "null"], maxLength: 160 },
               requires_upstream_evidence: { type: "boolean" },
+              evidence_mode: { type: "string", enum: ["simulated", "live_verified", "mixed"] },
+              requires_live_verification: { type: "boolean" },
               outcome_path: { type: ["string", "null"], maxLength: 320 },
             },
             required: ["node_id", "name", "kind", "objective", "depends_on"],
@@ -493,7 +642,6 @@ const BUILT_IN_CONVERSATION_TOOL_DEFINITIONS = [
         policy: { type: "object" },
       },
       required: ["title", "objective", "idempotency_key"],
-      anyOf: [{ required: ["template_id"] }, { required: ["nodes"] }],
       additionalProperties: false,
     },
   },
@@ -533,6 +681,55 @@ const BUILT_IN_CONVERSATION_TOOL_DEFINITIONS = [
         idempotency_key: { type: "string", minLength: 1, maxLength: 160 },
       },
       required: ["name", "objective", "agent_id", "idempotency_key"],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "delegate_batch",
+    description: "Delegate 2-5 focused sibling tasks in one durable Agent DAG, then run one synthesis Agent after every sibling completes. Use this for bounded temporary parallel work that needs one consolidated result; durable Workflow requests still require dag_propose and user confirmation.",
+    input_schema: {
+      type: "object",
+      properties: {
+        name: { type: "string", minLength: 1, maxLength: 160 },
+        objective: { type: "string", minLength: 1, maxLength: 32000 },
+        idempotency_key: { type: "string", minLength: 1, maxLength: 160 },
+        tasks: {
+          type: "array", minItems: 2, maxItems: 5,
+          items: {
+            type: "object",
+            properties: {
+              name: { type: "string", minLength: 1, maxLength: 160 },
+              objective: { type: "string", minLength: 1, maxLength: 32000 },
+              agent_id: { type: "string", minLength: 1, maxLength: 160 },
+              agent_version: { type: "integer", minimum: 1 },
+              role: { type: "string", enum: ["orchestrator", "supervisor", "worker", "reviewer", "specialist"] },
+              allowed_tools: { type: "array", maxItems: 200, items: { type: "string" } },
+              autonomy_mode: { type: "string", enum: ["review_first", "assisted", "autopilot"] },
+              max_tool_rounds: { type: "integer", minimum: 1, maximum: 128 },
+              max_runtime_seconds: { type: "integer", minimum: 30, maximum: 86400 },
+            },
+            required: ["name", "objective", "agent_id"],
+            additionalProperties: false,
+          },
+        },
+        synthesis: {
+          type: "object",
+          properties: {
+            name: { type: "string", minLength: 1, maxLength: 160 },
+            objective: { type: "string", minLength: 1, maxLength: 32000 },
+            agent_id: { type: "string", minLength: 1, maxLength: 160 },
+            agent_version: { type: "integer", minimum: 1 },
+            role: { type: "string", enum: ["orchestrator", "supervisor", "worker", "reviewer", "specialist"] },
+            allowed_tools: { type: "array", maxItems: 200, items: { type: "string" } },
+            autonomy_mode: { type: "string", enum: ["review_first", "assisted", "autopilot"] },
+            max_tool_rounds: { type: "integer", minimum: 1, maximum: 128 },
+            max_runtime_seconds: { type: "integer", minimum: 30, maximum: 86400 },
+          },
+          required: ["name", "objective", "agent_id"],
+          additionalProperties: false,
+        },
+      },
+      required: ["name", "objective", "idempotency_key", "tasks", "synthesis"],
       additionalProperties: false,
     },
   },
@@ -740,6 +937,84 @@ async function readHardwareInfo(): Promise<Record<string, unknown>> {
   };
 }
 
+async function readStorageInfo(args: Record<string, unknown>): Promise<Record<string, unknown>> {
+  const requested = typeof args.volume === "string" ? args.volume.trim() : "";
+  if (process.platform === "win32") {
+    const raw = await runPowerShellJson(
+      "@(Get-CimInstance Win32_LogicalDisk -Filter \"DriveType=3\" | Select-Object DeviceID,VolumeName,FileSystem,Size,FreeSpace) | ConvertTo-Json -Compress",
+    );
+    const items = Array.isArray(raw) ? raw : raw ? [raw] : [];
+    const volumes = items.flatMap((item) => {
+      if (!item || typeof item !== "object" || Array.isArray(item)) return [];
+      const value = item as Record<string, unknown>;
+      const volume = typeof value.DeviceID === "string" ? value.DeviceID : "";
+      if (!volume || (requested && volume.toLowerCase() !== requested.replace(/\\$/u, "").toLowerCase())) return [];
+      return [{
+        volume,
+        label: typeof value.VolumeName === "string" ? value.VolumeName : null,
+        filesystem: typeof value.FileSystem === "string" ? value.FileSystem : null,
+        total_bytes: typeof value.Size === "number" ? value.Size : null,
+        free_bytes: typeof value.FreeSpace === "number" ? value.FreeSpace : null,
+        available_bytes: typeof value.FreeSpace === "number" ? value.FreeSpace : null,
+      }];
+    });
+    return { ok: true, volumes };
+  }
+  const target = requested || process.cwd();
+  const stats = await fs.promises.statfs(target);
+  return {
+    ok: true,
+    volumes: [{
+      volume: target,
+      label: null,
+      filesystem: null,
+      total_bytes: stats.blocks * stats.bsize,
+      free_bytes: stats.bfree * stats.bsize,
+      available_bytes: stats.bavail * stats.bsize,
+    }],
+  };
+}
+
+function localToolSearch(
+  workspaceId: string,
+  args: Record<string, unknown>,
+  allowedToolNames?: Iterable<string>,
+): Record<string, unknown> {
+  const query = String(args.query || "").trim().toLowerCase();
+  const limit = typeof args.limit === "number" ? Math.max(1, Math.min(8, Math.floor(args.limit))) : 5;
+  const tokenize = (value: string): string[] => {
+    const words = value.toLowerCase().split(/[^\p{L}\p{N}_-]+/u).filter(Boolean);
+    const cjk = [...value.toLowerCase().matchAll(/[\u3400-\u9fff]{2,}/gu)]
+      .flatMap((match) => [...match[0]].slice(0, -1).map((character, index) => character + [...match[0]][index + 1]));
+    return [...words, ...cjk];
+  };
+  const terms = [...new Set(tokenize(query))];
+  const corpus = getConversationToolDefinitions(workspaceId, allowedToolNames)
+    .filter((tool) => tool.name !== "tool_search")
+    .map((tool) => ({ tool, tokens: tokenize(`${tool.name.replaceAll("_", " ")} ${tool.description}`) }));
+  const averageLength = corpus.reduce((total, item) => total + item.tokens.length, 0) / Math.max(1, corpus.length);
+  const candidates = corpus
+    .map(({ tool, tokens }) => {
+      const score = terms.reduce((total, term) => {
+        const frequency = tokens.filter((token) => token === term || token.includes(term)).length;
+        if (!frequency) return total;
+        const documentFrequency = corpus.filter((item) => item.tokens.some((token) => token === term || token.includes(term))).length;
+        const inverseDocumentFrequency = Math.log(1 + (corpus.length - documentFrequency + 0.5) / (documentFrequency + 0.5));
+        const lengthNormalization = frequency + 1.2 * (0.25 + 0.75 * tokens.length / Math.max(1, averageLength));
+        return total + inverseDocumentFrequency * frequency * 2.2 / lengthNormalization;
+      }, 0);
+      return { tool, score };
+    })
+    .filter((item) => item.score > 0)
+    .sort((left, right) => right.score - left.score || left.tool.name.localeCompare(right.tool.name))
+    .slice(0, limit);
+  return {
+    ok: true,
+    query,
+    matches: candidates.map(({ tool, score }) => ({ name: tool.name, description: tool.description, score })),
+  };
+}
+
 async function inspectRecycleBin(args: Record<string, unknown>): Promise<Record<string, unknown>> {
   if (process.platform !== "win32") {
     return {
@@ -830,16 +1105,34 @@ function listWorkspace(sessionId: string, args: Record<string, unknown>, scopes:
   }, relativePath);
   const stat = fs.statSync(target);
   if (!stat.isDirectory()) throw new ConversationToolError("workspace_not_directory", "The requested Workspace path is not a directory.");
-  const entries = fs.readdirSync(target, { withFileTypes: true })
-    .filter((entry) => {
-      if (SENSITIVE_SEGMENTS.has(entry.name.toLowerCase()) || SENSITIVE_NAMES.test(entry.name)) return false;
+  const acceptedEntries: fs.Dirent[] = [];
+  const rawEntryLimit = Math.max(1_000, maxEntries * 10);
+  let inspectedEntries = 0;
+  let truncated = false;
+  const handle = fs.opendirSync(target);
+  try {
+    while (inspectedEntries < rawEntryLimit) {
+      const entry = handle.readSync();
+      if (!entry) break;
+      inspectedEntries += 1;
+      if (SENSITIVE_SEGMENTS.has(entry.name.toLowerCase()) || SENSITIVE_NAMES.test(entry.name)) continue;
       const childRelative = relativePath === "." ? entry.name : `${relativePath}/${entry.name}`;
-      return entry.isDirectory()
+      const visible = entry.isDirectory()
         ? workspacePathCanTraverse(childRelative, scopes)
         : workspacePathAllowed(childRelative, "read", scopes);
-    })
+      if (!visible) continue;
+      if (acceptedEntries.length >= maxEntries) {
+        truncated = true;
+        break;
+      }
+      acceptedEntries.push(entry);
+    }
+    if (inspectedEntries >= rawEntryLimit) truncated = true;
+  } finally {
+    handle.closeSync();
+  }
+  const entries = acceptedEntries
     .sort((left, right) => left.name.localeCompare(right.name))
-    .slice(0, maxEntries)
     .map((entry) => {
       const childRelative = relativePath === "." ? entry.name : `${relativePath}/${entry.name}`;
       const childPath = path.join(target, entry.name);
@@ -861,7 +1154,7 @@ function listWorkspace(sessionId: string, args: Record<string, unknown>, scopes:
     ok: true,
     path: relativePath,
     entries,
-    truncated: fs.readdirSync(target).length > entries.length,
+    truncated,
   };
 }
 
@@ -891,12 +1184,37 @@ function readWorkspaceText(sessionId: string, args: Record<string, unknown>, sco
 
 function toolRiskLevel(toolName: string, workspaceId: string): ConversationActionRiskLevel {
   if (toolName === "desktop_application_open") return "T2";
-  if (toolName === "workspace_apply_operations" || toolName === "workspace_run_command") return "T2";
-  if (["system_clock_read", "system_host_info", "system_hardware_info", "system_recycle_bin_inspect", "workspace_list", "workspace_read_text", "workspace_search", "workspace_status", "schedule_list", "agent_list", "agent_team_list", "workflow_recommend", "dag_status"].includes(toolName)) return "T0";
-  if (["schedule_create", "schedule_update", "schedule_delete", "dag_propose", "dag_run", "dag_cancel", "delegate_task"].includes(toolName)) return "T1";
+  if (toolName === "workspace_apply_operations" || toolName === "workspace_run_command" || toolName === "presentation_create" ||
+      toolName === "document_create" || toolName === "spreadsheet_create" || toolName === "pdf_create") return "T2";
+  if (["tool_search", "system_clock_read", "system_host_info", "system_hardware_info", "system_storage_info", "system_recycle_bin_inspect", "workspace_list", "workspace_read_text", "workspace_search", "workspace_status", "schedule_list", "agent_list", "agent_team_list", "workflow_recommend", "dag_status"].includes(toolName)) return "T0";
+  if (["schedule_create", "schedule_update", "schedule_delete", "dag_propose", "dag_run", "dag_cancel", "delegate_task", "delegate_batch"].includes(toolName)) return "T1";
   if (toolName.startsWith("system_")) return "T0";
   const capabilityRisk = getCapabilityRegistry().toolRiskLevel(toolName, workspaceId);
   return capabilityRisk || "T1";
+}
+
+const CHECKPOINT_REUSABLE_READ_ONLY_TOOLS = new Set([
+  "agent_list",
+  "agent_team_list",
+  "workflow_recommend",
+  "workspace_list",
+  "workspace_read_text",
+  "workspace_search",
+  "workspace_status",
+  "system_clock_read",
+  "system_host_info",
+  "system_hardware_info",
+  "system_storage_info",
+  "system_recycle_bin_inspect",
+  "schedule_list",
+  "web_search",
+  "web_fetch",
+  "memory_search",
+  "session_recall",
+]);
+
+export function isCheckpointReusableReadOnlyTool(toolName: string): boolean {
+  return CHECKPOINT_REUSABLE_READ_ONLY_TOOLS.has(toolName);
 }
 
 export function scheduledConversationToolNames(
@@ -910,7 +1228,7 @@ export function scheduledConversationToolNames(
     .map((tool) => tool.name)
     .filter((toolName) => {
       if (toolName.startsWith("schedule_") && toolName !== "schedule_list") return false;
-      if (["dag_propose", "dag_run", "dag_cancel", "delegate_task"].includes(toolName)) return false;
+      if (["dag_propose", "dag_run", "dag_cancel", "delegate_task", "delegate_batch"].includes(toolName)) return false;
       if (toolName === "desktop_application_open") return false;
       const executor = registry.toolExecutor(toolName, workspaceId);
       if (executor === "desktop" || executor === "browser" || executor === "mcp") return false;
@@ -919,166 +1237,57 @@ export function scheduledConversationToolNames(
     });
 }
 
+/**
+ * Returns a compact, provider-safe validation error without re-declaring any
+ * individual tool's contract. The JSON Schema sent to Providers is the exact
+ * schema enforced at this boundary.
+ */
+function schemaValidationMessage(toolName: string, errors: ErrorObject[] | null | undefined): string {
+  const first = errors?.[0];
+  if (!first) return `${toolName} arguments do not match its schema.`;
+  if (first.keyword === "additionalProperties") {
+    const property = typeof first.params.additionalProperty === "string"
+      ? first.params.additionalProperty
+      : "that property";
+    return `${toolName} does not accept ${property}.`;
+  }
+  const path = first.instancePath || "arguments";
+  return `${toolName} ${path} ${first.message || "does not match its schema"}.`;
+}
+
 function validateToolArguments(toolName: string, args: Record<string, unknown>, workspaceId: string): void {
-  const keys = Object.keys(args);
-  if (toolName === "system_clock_read" || toolName === "system_host_info" || toolName === "system_hardware_info") {
-    if (keys.length) throw new ConversationToolError("invalid_arguments", `${toolName} does not accept arguments.`);
-    return;
-  }
-  if (toolName === "system_recycle_bin_inspect") {
-    if (keys.some((key) => key !== "max_items") ||
-        (args.max_items !== undefined && (typeof args.max_items !== "number" || !Number.isInteger(args.max_items) || args.max_items < 0 || args.max_items > 100))) {
-      throw new ConversationToolError("invalid_arguments", "system_recycle_bin_inspect arguments do not match its schema.");
-    }
-    return;
-  }
-  if (toolName === "desktop_application_open") {
-    if (keys.some((key) => key !== "application_name") ||
-        typeof args.application_name !== "string" ||
-        !args.application_name.trim() ||
-        args.application_name.trim().length > 120) {
-      throw new ConversationToolError("invalid_arguments", "desktop_application_open requires one application name.");
-    }
-    return;
-  }
-  if (toolName === "workspace_list") {
-    if (keys.some((key) => key !== "path" && key !== "max_entries") ||
-        (args.path !== undefined && typeof args.path !== "string") ||
-        (args.max_entries !== undefined && (typeof args.max_entries !== "number" || !Number.isInteger(args.max_entries)))) {
-      throw new ConversationToolError("invalid_arguments", "workspace_list arguments do not match its schema.");
-    }
-    return;
-  }
-  if (toolName === "workspace_read_text") {
-    if (keys.some((key) => key !== "path") || typeof args.path !== "string" || !args.path.trim()) {
-      throw new ConversationToolError("invalid_arguments", "workspace_read_text requires one relative path.");
-    }
-    return;
-  }
-  if (toolName === "workspace_search") {
-    if (keys.some((key) => !["query", "path", "max_results"].includes(key)) ||
-        typeof args.query !== "string" || !args.query.trim() ||
-        (args.path !== undefined && typeof args.path !== "string") ||
-        (args.max_results !== undefined && (typeof args.max_results !== "number" || !Number.isInteger(args.max_results)))) {
-      throw new ConversationToolError("invalid_arguments", "workspace_search arguments do not match its schema.");
-    }
-    return;
-  }
-  if (toolName === "workspace_apply_operations") {
-    if (keys.some((key) => key !== "idempotency_key" && key !== "operations") ||
-        typeof args.idempotency_key !== "string" || !args.idempotency_key.trim() ||
-        !Array.isArray(args.operations)) {
-      throw new ConversationToolError("invalid_arguments", "workspace_apply_operations requires an idempotency key and operation array.");
-    }
-    return;
-  }
-  if (toolName === "workspace_run_command") {
-    const allowed = ["idempotency_key", "command", "args", "cwd", "timeout_seconds", "env", "network"];
-    const unknown = keys.filter((key) => !allowed.includes(key));
-    if (unknown.length) {
-      throw new ConversationToolError(
-        "invalid_arguments",
-        `workspace_run_command does not accept ${unknown.join(", ")}. Allowed fields: ${allowed.join(", ")}. Schema keywords such as maxItems are not command arguments.`,
-      );
-    }
-    if (typeof args.idempotency_key !== "string" || !args.idempotency_key.trim() ||
-        typeof args.command !== "string" || !args.command.trim() ||
-        (args.args !== undefined && (!Array.isArray(args.args) || !args.args.every((value) => typeof value === "string"))) ||
-        (args.cwd !== undefined && typeof args.cwd !== "string") ||
-        (args.timeout_seconds !== undefined && (typeof args.timeout_seconds !== "number" || !Number.isInteger(args.timeout_seconds))) ||
-        (args.env !== undefined && (!args.env || typeof args.env !== "object" || Array.isArray(args.env))) ||
-        (args.network !== undefined && args.network !== "none" && args.network !== "public")) {
-      throw new ConversationToolError("invalid_arguments", "workspace_run_command requires a stable idempotency_key and one executable in command; pass command arguments separately in args.");
-    }
-    return;
-  }
-  if (toolName === "workspace_status") {
-    if (keys.length) throw new ConversationToolError("invalid_arguments", "workspace_status does not accept arguments.");
-    return;
-  }
-  if (toolName === "schedule_list") {
-    if (keys.length) throw new ConversationToolError("invalid_arguments", "schedule_list does not accept arguments.");
-    return;
-  }
-  if (toolName === "schedule_create") {
-    const allowed = ["name", "prompt", "cron_expression", "run_at", "timezone", "task_mode", "session_id", "task_title", "autonomy_mode", "provider_connection_id", "model", "agent_id", "agent_version", "enabled"];
-    if (keys.some((key) => !allowed.includes(key)) || typeof args.name !== "string" || !args.name.trim() ||
-        typeof args.prompt !== "string" || !args.prompt.trim() ||
-        (typeof args.cron_expression !== "string" && typeof args.run_at !== "string") ||
-        (typeof args.cron_expression === "string" && typeof args.run_at === "string")) {
-      throw new ConversationToolError("invalid_arguments", "schedule_create requires name, prompt, and exactly one of cron_expression or run_at.");
-    }
-    return;
-  }
-  if (toolName === "schedule_update") {
-    const allowed = ["schedule_id", "name", "prompt", "cron_expression", "run_at", "timezone", "autonomy_mode", "provider_connection_id", "model", "enabled"];
-    if (keys.some((key) => !allowed.includes(key)) || typeof args.schedule_id !== "string" || !args.schedule_id.trim() || keys.length < 2) {
-      throw new ConversationToolError("invalid_arguments", "schedule_update requires schedule_id and at least one change.");
-    }
-    if (typeof args.cron_expression === "string" && typeof args.run_at === "string") {
-      throw new ConversationToolError("invalid_arguments", "schedule_update accepts only one of cron_expression or run_at.");
-    }
-    return;
-  }
-  if (toolName === "schedule_delete") {
-    if (keys.length !== 1 || typeof args.schedule_id !== "string" || !args.schedule_id.trim()) {
-      throw new ConversationToolError("invalid_arguments", "schedule_delete requires one schedule_id.");
-    }
-    return;
-  }
-  if (toolName === "agent_list" || toolName === "agent_team_list") {
-    if (keys.length) throw new ConversationToolError("invalid_arguments", `${toolName} does not accept arguments.`);
-    return;
-  }
-  if (toolName === "workflow_recommend") {
-    if (keys.length !== 1 || typeof args.intent !== "string" || !args.intent.trim()) {
-      throw new ConversationToolError("invalid_arguments", "workflow_recommend requires one non-empty intent.");
-    }
-    return;
-  }
-  if (toolName === "dag_propose") {
-    const templateId = typeof args.template_id === "string" ? args.template_id.trim() : "";
-    const nodes = Array.isArray(args.nodes) ? args.nodes : [];
-    if (keys.some((key) => !["title", "objective", "nodes", "edges", "policy", "team_id", "reason", "risk_level", "state_schema", "initial_state", "idempotency_key", "template_id"].includes(key)) ||
-        typeof args.title !== "string" || !args.title.trim() ||
-        typeof args.objective !== "string" || !args.objective.trim() ||
-        (!templateId && !nodes.length) ||
-        typeof args.idempotency_key !== "string" || !args.idempotency_key.trim()) {
-      throw new ConversationToolError("invalid_arguments", "dag_propose requires title, objective, idempotency_key, and either template_id or a non-empty nodes array.");
-    }
-    return;
-  }
   if (toolName === "dag_create") {
     throw new ConversationToolError("dag_incremental_tools_retired", "dag_create was retired. Submit one complete editable workflow with dag_propose.");
   }
   if (toolName === "dag_add_task") {
     throw new ConversationToolError("dag_incremental_tools_retired", "dag_add_task was retired. Revise the current DagProposal instead.");
   }
-  if (toolName === "dag_status" || toolName === "dag_run") {
-    if (keys.length !== 1 || typeof args.dag_id !== "string" || !args.dag_id.trim()) throw new ConversationToolError("invalid_arguments", `${toolName} requires dag_id.`);
-    return;
+  const definition = getConversationToolDefinitions(workspaceId)
+    .find((tool) => tool.name === toolName);
+  if (!definition) {
+    throw new ConversationToolError("tool_not_allowed", "This tool is not available to Conversation Agent.");
   }
-  if (toolName === "dag_cancel") {
-    if (keys.some((key) => key !== "dag_id" && key !== "reason") || typeof args.dag_id !== "string" || !args.dag_id.trim()) throw new ConversationToolError("invalid_arguments", "dag_cancel requires dag_id and accepts an optional reason.");
-    return;
+  // Capability registrations are mutable at runtime, so include the schema
+  // in the cache key rather than assuming a tool id is immutable.
+  const cacheKey = `${toolName}:${JSON.stringify(definition.input_schema)}`;
+  let validate = conversationToolValidators.get(cacheKey);
+  if (!validate) {
+    validate = conversationToolAjv.compile(definition.input_schema as AnySchema);
+    conversationToolValidators.set(cacheKey, validate);
   }
-  if (toolName === "delegate_task") {
-    const required = [args.name, args.objective, args.agent_id, args.idempotency_key];
-    if (required.some((value) => typeof value !== "string" || !value.trim())) throw new ConversationToolError("invalid_arguments", "delegate_task requires name, objective, agent_id, and idempotency_key.");
-    return;
+  if (!validate(args)) {
+    throw new ConversationToolError("invalid_arguments", schemaValidationMessage(toolName, validate.errors));
   }
-  if (getCapabilityRegistry().hasTool(toolName, workspaceId)) {
-    try {
-      getCapabilityRegistry().validateToolArguments(toolName, args, workspaceId);
-      return;
-    } catch (error) {
+  if (toolName === "dag_propose") {
+    const hasTemplate = typeof args.template_id === "string" && args.template_id.trim().length > 0;
+    const hasNodes = Array.isArray(args.nodes) && args.nodes.length > 0;
+    if (hasTemplate === hasNodes) {
       throw new ConversationToolError(
         "invalid_arguments",
-        error instanceof Error ? error.message : `${toolName} arguments do not match its schema.`,
+        "dag_propose requires exactly one execution source: template_id or nodes.",
       );
     }
   }
-  throw new ConversationToolError("tool_not_allowed", "This tool is not available to Conversation Agent.");
 }
 
 function progressSummary(
@@ -1092,6 +1301,8 @@ function progressSummary(
       ? "Reading host information"
       : toolName === "system_hardware_info"
         ? "Reading CPU and GPU information"
+      : toolName === "system_storage_info"
+        ? "Reading storage capacity"
         : toolName === "system_recycle_bin_inspect"
           ? "Inspecting recycle bin"
           : toolName === "desktop_application_open"
@@ -1104,8 +1315,16 @@ function progressSummary(
           ? "Searching Workspace"
           : toolName === "workspace_apply_operations"
             ? "Editing sandbox Workspace"
-            : toolName === "workspace_run_command"
-              ? "Running sandbox command"
+      : toolName === "workspace_run_command"
+        ? "Running sandbox command"
+      : toolName === "presentation_create"
+        ? "Rendering and validating presentation"
+      : toolName === "document_create"
+        ? "Rendering and validating document"
+      : toolName === "spreadsheet_create"
+        ? "Rendering and validating spreadsheet"
+      : toolName === "pdf_create"
+        ? "Rendering and validating PDF"
       : toolName === "workspace_status"
         ? "Inspecting Workspace changes"
       : toolName === "schedule_create"
@@ -1136,6 +1355,8 @@ function progressSummary(
         ? "Cancelling Agent DAG"
       : toolName === "delegate_task"
         ? "Delegating to Sub Agent"
+      : toolName === "delegate_batch"
+        ? "Delegating parallel Sub Agent tasks"
             : getCapabilityRegistry().toolProgressLabel(toolName, workspaceId) || "Running Conversation tool";
   return status === "running" ? label : status === "pending_approval" ? `${label} requires confirmation` : `${label} ${status}`;
 }
@@ -1269,6 +1490,179 @@ function agentRole(value: unknown): "orchestrator" | "supervisor" | "worker" | "
   return value === "orchestrator" || value === "supervisor" || value === "reviewer" || value === "specialist" ? value : "worker";
 }
 
+function enrichDynamicDagContracts(definition: DagDefinition, missionObjective: string): DagDefinition {
+  const agentNodes = definition.nodes.filter((node) => node.agent_selector && node.kind !== "end");
+  const requestedRoles = [
+    ["architecture", /\b(?:architect|architecture|system design)\b/iu],
+    ["frontend", /\b(?:front[ -]?end|frontend|ui|ux)\b/iu],
+    ["implementation", /\b(?:core implementer|core implementation|implementation|backend|server)\b/iu],
+    ["test", /\b(?:tester|testing|test|qa|quality)\b/iu],
+    ["documentation", /\b(?:technical writer|documentation|docs?)\b/iu],
+    ["review", /\b(?:reviewer|review|audit)\b/iu],
+  ].filter(([, pattern]) => (pattern as RegExp).test(missionObjective)).map(([role]) => role as string);
+  const nodeRoles = new Set<string>();
+  const usedObjectives = new Set<string>();
+  const nodes = definition.nodes.map((node, index) => {
+    if (!node.agent_selector || node.kind === "end") return node;
+    const contract = buildPlannerNodeContract({
+      requiredRole: node.agent_selector.role,
+      domains: node.agent_selector.capability_tags,
+      nodeName: node.name,
+      missionObjective,
+      index: agentNodes.indexOf(node),
+    });
+    nodeRoles.add(contract.role);
+    const outputKeys = Object.keys(node.output_contract || {});
+    const genericOutputOnly = outputKeys.length > 0 && outputKeys.every((key) => ["summary", "expected_artifacts"].includes(key));
+    const hasExplicitContract = (node.acceptance_criteria?.length || 0) > 0 || (node.verification_steps?.length || 0) > 0 || (outputKeys.length > 0 && !genericOutputOnly);
+    if (hasExplicitContract) return node;
+    const normalizedObjective = node.objective.trim().replace(/\s+/gu, " ");
+    const normalizedMission = missionObjective.trim().replace(/\s+/gu, " ");
+    const objectiveIsMissionFallback = !normalizedObjective || normalizedObjective === node.name.trim() || normalizedObjective === normalizedMission || normalizedObjective.includes(normalizedMission) || normalizedMission.includes(normalizedObjective);
+    const objectiveAlreadyUsed = Boolean(normalizedObjective) && usedObjectives.has(normalizedObjective.toLowerCase());
+    const objective = objectiveIsMissionFallback || objectiveAlreadyUsed ? contract.objective : node.objective;
+    if (objective.trim()) usedObjectives.add(objective.trim().replace(/\s+/gu, " ").toLowerCase());
+    return {
+      ...node,
+      objective,
+      input_contract: contract.input_contract,
+      output_contract: contract.output_contract,
+      acceptance_criteria: contract.acceptance_criteria,
+      verification_steps: contract.verification_steps,
+      metadata: { ...node.metadata, planner_node_role: contract.role, planner_dag_phase: contract.phase },
+    };
+  });
+  const roleLabels: Record<string, string> = {
+    architecture: "Architect",
+    frontend: "Frontend",
+    implementation: "Core Implementer",
+    test: "Tester",
+    documentation: "Technical Writer",
+    review: "Reviewer",
+  };
+  const roleNodes = definition.edges.length === 0
+    ? requestedRoles.filter((role) => !nodeRoles.has(role)).map((role, roleIndex) => {
+    const contract = buildPlannerNodeContract({
+      requiredRole: role,
+      nodeName: roleLabels[role] || role,
+      missionObjective,
+      index: agentNodes.length + roleIndex,
+    });
+    const dependencies = role === "frontend" || role === "implementation"
+      ? nodes.filter((node) => node.metadata?.planner_node_role === "architecture").map((node) => node.node_id)
+      : role === "test"
+        ? nodes.filter((node) => ["frontend", "implementation"].includes(String(node.metadata?.planner_node_role))).map((node) => node.node_id)
+        : role === "documentation"
+          ? nodes.filter((node) => ["test", "review"].includes(String(node.metadata?.planner_node_role))).map((node) => node.node_id)
+          : role === "review"
+            ? nodes.filter((node) => node.agent_selector && node.metadata?.planner_node_role !== "review").map((node) => node.node_id)
+            : [];
+    return {
+      ...(nodes.find((node) => node.agent_selector) || nodes[0]),
+      node_id: `role_${role}`,
+      name: roleLabels[role] || role,
+      kind: role === "review" ? "reviewer" as const : "agent_task" as const,
+      objective: contract.objective,
+      agent_selector: {
+        agent_id: null,
+        agent_version: null,
+        role: role === "review" ? "reviewer" as const : "worker" as const,
+        capability_tags: [role],
+      },
+      depends_on: dependencies,
+      input_contract: contract.input_contract,
+      output_contract: contract.output_contract,
+      acceptance_criteria: contract.acceptance_criteria,
+      verification_steps: contract.verification_steps,
+      reviewer_node_id: null,
+      metadata: { planner_node_role: contract.role, planner_dag_phase: contract.phase, generated_from_explicit_role: true },
+    };
+      })
+    : [];
+  let completeNodes = [...nodes, ...roleNodes];
+  const explicitRoleTopology = ["architecture", "frontend", "implementation", "test", "documentation", "review"]
+    .every((role) => requestedRoles.includes(role));
+  // Explicit graph data is authoritative. The role-derived topology is only a
+  // fallback for model drafts that declared roles but omitted their Edges.
+  if (explicitRoleTopology && definition.edges.length === 0) {
+    const byRole = new Map<string, DagDefinition["nodes"]>();
+    for (const node of completeNodes) {
+      const role = String(node.metadata?.planner_node_role || "");
+      if (!role) continue;
+      const current = byRole.get(role) || [];
+      current.push(node);
+      byRole.set(role, current);
+    }
+    const idsFor = (role: string): string[] => (byRole.get(role) || []).map((node) => node.node_id);
+    const dependencies: Record<string, string[]> = {
+      architecture: [],
+      frontend: idsFor("architecture"),
+      implementation: idsFor("architecture"),
+      test: [...idsFor("frontend"), ...idsFor("implementation")],
+      documentation: idsFor("implementation"),
+      review: [...idsFor("test"), ...idsFor("documentation")],
+    };
+    completeNodes = completeNodes.map((node) => {
+      const role = String(node.metadata?.planner_node_role || "");
+      return dependencies[role] ? { ...node, depends_on: [...new Set(dependencies[role])] } : node;
+    });
+    const endNodes = completeNodes.filter((node) => node.kind === "end");
+    if (endNodes.length) {
+      completeNodes = completeNodes.map((node) => node.kind === "end"
+        ? { ...node, depends_on: idsFor("review") }
+        : node);
+    } else {
+      const seed = completeNodes[0];
+      if (seed) {
+        completeNodes.push({
+          ...seed,
+          node_id: "end",
+          name: "End",
+          kind: "end",
+          objective: "Close the workflow after the Reviewer accepts the completed delivery.",
+          agent_selector: null,
+          depends_on: idsFor("review"),
+          input_contract: {},
+          output_contract: {},
+          acceptance_criteria: [],
+          verification_steps: [],
+          metadata: { generated_from_explicit_role: true, planner_node_role: null },
+        });
+      }
+    }
+  }
+  const existingEdges = definition.edges.length
+    ? definition.edges
+    : explicitRoleTopology
+      ? completeNodes.flatMap((node) =>
+        node.depends_on.flatMap((dependency) => [{
+          edge_id: `depends_on:${dependency}:${node.node_id}`,
+          from_node_id: dependency,
+          to_node_id: node.node_id,
+          from_port: "success",
+          to_port: "input",
+          condition: null,
+          label: null,
+          priority: 0,
+          metadata: { derived_from: "explicit_role_topology" },
+        }]),
+        )
+      : completeNodes.flatMap((node) =>
+          node.depends_on.flatMap((dependency) => [{
+            edge_id: `depends_on:${dependency}:${node.node_id}`,
+            from_node_id: dependency,
+            to_node_id: node.node_id,
+            from_port: "success",
+            to_port: "input",
+            condition: null,
+            label: null,
+            priority: 0,
+            metadata: { derived_from: "depends_on" },
+          }]),
+        );
+  return { ...definition, nodes: completeNodes, edges: existingEdges };
+}
+
 function autonomyMode(value: unknown): "review_first" | "assisted" | "autopilot" {
   return value === "review_first" || value === "autopilot" ? value : "assisted";
 }
@@ -1318,6 +1712,92 @@ function resolveConversationAgentDagId(session: SessionRecord, requestedId: stri
   return dag.dag_id;
 }
 
+function assertTaskRouteAllowsOrchestrationTool(session: SessionRecord, toolName: string): void {
+  const executionRoute = getTaskExecutionRoutePreference(session);
+  if (
+    executionRoute.mode === "direct" &&
+    ["workflow_recommend", "dag_propose", "delegate_task", "delegate_batch"].includes(toolName)
+  ) {
+    throw new ConversationToolError(
+      "single_agent_route_enforced",
+      "This Task is locked to Single agent execution. Continue in the Main Agent, or ask the user to reset the Task route to automatic before delegating or proposing a Workflow.",
+    );
+  }
+}
+
+function assertDagDefinitionAgentAssignments(definition: DagDefinition, workspaceId: string): void {
+  const definitions = new Map(listAgentDefinitions(workspaceId).map((item) => [item.agent_id, item]));
+  const publishedVersions = [...definitions.keys()].flatMap((agentId) => {
+    const version = getPublishedAgentVersion(agentId, workspaceId);
+    return version ? [version] : [];
+  });
+  const knownModels = new Set(publishedVersions.flatMap((version) => [
+    version.model_policy.model,
+    version.model_policy.deployment_id,
+    ...(version.model_policy.fallback_models || []),
+  ].filter((value): value is string => typeof value === "string" && Boolean(value.trim())).map((value) => value.toLowerCase())));
+
+  for (const node of definition.nodes.filter((candidate) => candidate.agent_selector)) {
+    const agentId = node.agent_selector?.agent_id?.trim() || "";
+    if (!agentId) continue;
+    const registered = definitions.get(agentId) || null;
+    const version = registered ? getPublishedAgentVersion(agentId, workspaceId) : null;
+    if (!registered || !version) {
+      const looksLikeModel = knownModels.has(agentId.toLowerCase()) || /^(?:gpt|o\d|claude|gemini|deepseek|kimi|glm|qwen|mistral|llama)[-_.\d]/iu.test(agentId);
+      throw new ConversationToolError(
+        looksLikeModel ? "proposal_model_used_as_agent_id" : "proposal_agent_not_found",
+        looksLikeModel
+          ? `${agentId} is a model name, not an Agent id. Call agent_list and assign a published Agent whose model policy selects this model.`
+          : `Published Agent ${agentId} was not found. Call agent_list and use an assignable Agent id.`,
+      );
+    }
+    if (node.agent_selector?.agent_version && node.agent_selector.agent_version !== version.version) {
+      throw new ConversationToolError(
+        "proposal_agent_version_not_published",
+        `Agent ${agentId} version ${node.agent_selector.agent_version} is not its published version ${version.version}. Call agent_list and use the published assignment.`,
+      );
+    }
+    if (node.agent_selector?.role && !agentRolesCompatible(node.agent_selector.role, version.role)) {
+      throw new ConversationToolError(
+        "proposal_agent_role_mismatch",
+        `Node ${node.node_id} requests role ${node.agent_selector.role}, but Agent ${agentId}@${version.version} is published as ${version.role}.`,
+      );
+    }
+  }
+}
+
+function assertDagEvidenceStages(definition: DagDefinition): void {
+  const downstream = new Map(definition.nodes.map((node) => [node.node_id, new Set<string>()]));
+  for (const node of definition.nodes) {
+    for (const dependency of node.depends_on) downstream.get(dependency)?.add(node.node_id);
+  }
+  for (const edge of definition.edges) downstream.get(edge.from_node_id)?.add(edge.to_node_id);
+  for (const node of definition.nodes.filter((candidate) =>
+    candidate.metadata.evidence_mode === "simulated" && candidate.metadata.requires_live_verification === true
+  )) {
+    const visited = new Set<string>();
+    const pending = [...(downstream.get(node.node_id) || [])];
+    let hasLiveVerification = false;
+    while (pending.length) {
+      const nodeId = pending.pop()!;
+      if (visited.has(nodeId)) continue;
+      visited.add(nodeId);
+      const candidate = definition.nodes.find((item) => item.node_id === nodeId);
+      if (candidate?.metadata.evidence_mode === "live_verified") {
+        hasLiveVerification = true;
+        break;
+      }
+      pending.push(...(downstream.get(nodeId) || []));
+    }
+    if (!hasLiveVerification) {
+      throw new ConversationToolError(
+        "proposal_live_verification_stage_missing",
+        `Simulated node ${node.node_id} requires live verification, but no distinct downstream live_verified node is reachable from it.`,
+      );
+    }
+  }
+}
+
 async function agentOrchestrationToolResult(session: SessionRecord, toolName: string, args: Record<string, unknown>): Promise<Record<string, unknown>> {
   const workspaceId = session.workspace_id || "default";
   if (toolName === "agent_list") {
@@ -1349,6 +1829,41 @@ async function agentOrchestrationToolResult(session: SessionRecord, toolName: st
     });
     const teams = listAgentTeams(workspaceId);
     return { ok: true, teams, count: teams.length };
+  }
+  assertTaskRouteAllowsOrchestrationTool(session, toolName);
+  const executionRoute = getTaskExecutionRoutePreference(session);
+  if (toolName === "dag_propose") {
+    const existingProposal = listSessionDagProposals(session.session_id).some((proposal) =>
+      ["draft", "review_ready", "confirmed"].includes(proposal.status),
+    );
+    const automaticDecision = evaluateOrchestrationPolicy({
+      missionSpec: session.mission_spec_contract || null,
+      userText: [
+        session.current_goal,
+        typeof session.metadata?.constraints_summary === "string"
+          ? session.metadata.constraints_summary
+          : null,
+      ].filter((value): value is string => !!value).join("\n"),
+    });
+    const proposalAuthorized =
+      executionRoute.mode === "template" ||
+      existingProposal ||
+      (executionRoute.mode === "auto" && automaticDecision.mode === "dynamic") ||
+      hasExplicitDurableWorkflowRequest({
+        missionSpec: session.mission_spec_contract || null,
+        userText: [
+          session.current_goal,
+          typeof session.metadata?.constraints_summary === "string"
+            ? session.metadata.constraints_summary
+            : null,
+        ].filter((value): value is string => !!value).join("\n"),
+      });
+    if (!proposalAuthorized) {
+      throw new ConversationToolError(
+        "durable_workflow_authorization_required",
+        "The Task does not cross the durable Workflow threshold and no Workflow was selected. Continue with direct or temporary delegated execution instead of creating a DAG Proposal.",
+      );
+    }
   }
   if (toolName === "workflow_recommend") {
     const intent = String(args.intent).trim();
@@ -1400,7 +1915,7 @@ async function agentOrchestrationToolResult(session: SessionRecord, toolName: st
     const duplicate = proposals.find((proposal) => proposal.metadata.idempotency_key === idempotencyKey);
     if (duplicate) return { ok: true, created: false, converged: true, proposal: dagProposalToolProjection(duplicate) };
     const unresolved = [...proposals].reverse().find((proposal) => {
-      if (proposal.status === "draft" || proposal.status === "review_ready") return true;
+      if (proposal.status === "review_ready") return true;
       if (proposal.status !== "confirmed") return false;
       const compiled = proposal.compiled_agent_dag_id ? getAgentDag(workspaceId, proposal.compiled_agent_dag_id) : null;
       return !compiled || !["completed", "failed", "cancelled"].includes(compiled.status);
@@ -1414,6 +1929,10 @@ async function agentOrchestrationToolResult(session: SessionRecord, toolName: st
         proposal: dagProposalToolProjection(unresolved),
       };
     }
+    // A conformance-failed "draft" no longer blocks a corrected Proposal: it is
+    // superseded once the replacement is created, so the Main Agent can retry
+    // instead of deadlocking on a Proposal that can never be confirmed.
+    const supersededDraft = [...proposals].reverse().find((proposal) => proposal.status === "draft") || null;
     const requestedTemplateId = typeof args.template_id === "string" ? args.template_id.trim() : "";
     if (requestedTemplateId) {
       const template = getTemplate(requestedTemplateId);
@@ -1457,6 +1976,8 @@ async function agentOrchestrationToolResult(session: SessionRecord, toolName: st
           : `Published Workflow ${template.template_id}@${template.version} matched the Task and was reused without generating a new Workflow definition.`,
       });
       decision.required_capabilities = assignments.flatMap((assignment) => assignment.allowed_skills);
+      const intentObjective = session.current_goal?.trim() || session.mission_spec_contract?.objective?.trim() || definition.objective;
+      const intentConformance = evaluateExplicitDagIntentConformance({ objective: intentObjective, definition });
       const proposal = createDagProposal({
         missionId: session.mission_spec_contract?.missionId || session.session_id,
         sessionId: session.session_id,
@@ -1464,6 +1985,7 @@ async function agentOrchestrationToolResult(session: SessionRecord, toolName: st
         sourceMessageId: null,
         sourceRevision: session.confirmed_plan_revision || null,
         sourceOption: session.confirmed_plan_option || null,
+        status: intentConformance.status === "failed" ? "draft" : "review_ready",
         title: String(args.title),
         summary: definition.objective,
         missionSpecContract: session.mission_spec_contract || null,
@@ -1484,8 +2006,9 @@ async function agentOrchestrationToolResult(session: SessionRecord, toolName: st
         assignments,
         orchestrationDecision: decision,
         dagDefinition: definition,
-        warnings: [],
+        warnings: intentConformance.gaps,
         checklist: ["Review the reused Workflow inputs and pinned Agent assignments.", "Confirm before execution."],
+        supersedesProposalId: supersededDraft?.proposal_id || null,
         metadata: {
           protocol_version: 1,
           source_kind: "template",
@@ -1493,8 +2016,17 @@ async function agentOrchestrationToolResult(session: SessionRecord, toolName: st
           execution_template_version: template.version,
           idempotency_key: idempotencyKey,
           workflow_reused: true,
+          intent_conformance: intentConformance,
         },
       });
+      if (supersededDraft) {
+        updateDagProposal(session.session_id, supersededDraft.proposal_id, (current) => ({
+          ...current,
+          status: "superseded",
+          superseded_at: nowIso(),
+          superseded_by_proposal_id: proposal.proposal_id,
+        }));
+      }
       return {
         ok: true,
         created: true,
@@ -1506,7 +2038,7 @@ async function agentOrchestrationToolResult(session: SessionRecord, toolName: st
       };
     }
     const rawNodes = args.nodes as Array<Record<string, unknown>>;
-    const definition = normalizeDagDefinition({
+    const rawDefinition = normalizeDagDefinition({
       schema_version: 1,
       definition_id: `dag_definition_${idempotencyKey}`,
       revision: 1,
@@ -1518,11 +2050,17 @@ async function agentOrchestrationToolResult(session: SessionRecord, toolName: st
           ? node.kind as DagDefinition["nodes"][number]["kind"]
           : "agent_task";
         const selectedRole = typeof node.role === "string" ? agentRole(node.role) : kind === "reviewer" ? "reviewer" : null;
+        const objective = String(node.objective || node.name || "");
+        const inferredEvidenceMode = /(?:\u6a21\u62df|simulation|simulated|hypothetical)/iu.test(objective)
+          ? "simulated"
+          : /(?:\u8054\u7f51|\u4e8b\u5b9e\u6838\u9a8c|\u5b9e\u65f6|live[ -]?(?:research|verification)|fact[ -]?check)/iu.test(objective)
+            ? "live_verified"
+            : "mixed";
         return {
           node_id: String(node.node_id || ""),
           name: String(node.name || node.node_id || "DAG node"),
           kind,
-          objective: String(node.objective || node.name || ""),
+          objective,
           agent_selector: kind === "agent_task" || kind === "reviewer" || kind === "repeat_until" || kind === "review_loop" || kind === "subworkflow" ? {
             agent_id: typeof node.agent_id === "string" ? node.agent_id : null,
             agent_version: typeof node.agent_version === "number" ? node.agent_version : null,
@@ -1563,6 +2101,10 @@ async function agentOrchestrationToolResult(session: SessionRecord, toolName: st
           reviewer_node_id: typeof node.reviewer_node_id === "string" ? node.reviewer_node_id : null,
           metadata: {
             requires_upstream_evidence: node.requires_upstream_evidence === true,
+            evidence_mode: ["simulated", "live_verified", "mixed"].includes(String(node.evidence_mode))
+              ? String(node.evidence_mode)
+              : inferredEvidenceMode,
+            requires_live_verification: node.requires_live_verification === true,
             outcome_path: typeof node.outcome_path === "string" && node.outcome_path.trim()
               ? node.outcome_path.trim()
               : null,
@@ -1590,6 +2132,9 @@ async function agentOrchestrationToolResult(session: SessionRecord, toolName: st
       metadata: { team_id: typeof args.team_id === "string" ? args.team_id : null },
       created_at: nowIso(),
     });
+    const definition = enrichDynamicDagContracts(rawDefinition, String(args.objective));
+    assertDagDefinitionAgentAssignments(definition, workspaceId);
+    assertDagEvidenceStages(definition);
     const decision = evaluateOrchestrationPolicy({
       missionSpec: session.mission_spec_contract || null,
       userText: definition.objective,
@@ -1610,6 +2155,8 @@ async function agentOrchestrationToolResult(session: SessionRecord, toolName: st
       output_contract: Object.keys(node.output_contract).length ? JSON.stringify(node.output_contract) : null,
       metadata: { role: node.agent_selector?.role || null, node_kind: node.kind },
     }));
+    const intentObjective = session.current_goal?.trim() || session.mission_spec_contract?.objective?.trim() || definition.objective;
+    const intentConformance = evaluateExplicitDagIntentConformance({ objective: intentObjective, definition });
     const proposal = createDagProposal({
       missionId: session.mission_spec_contract?.missionId || session.session_id,
       sessionId: session.session_id,
@@ -1617,6 +2164,7 @@ async function agentOrchestrationToolResult(session: SessionRecord, toolName: st
       sourceMessageId: null,
       sourceRevision: session.confirmed_plan_revision || null,
       sourceOption: session.confirmed_plan_option || null,
+      status: intentConformance.status === "failed" ? "draft" : "review_ready",
       title: definition.title,
       summary: definition.objective,
       missionSpecContract: session.mission_spec_contract || null,
@@ -1633,13 +2181,33 @@ async function agentOrchestrationToolResult(session: SessionRecord, toolName: st
       assignments,
       orchestrationDecision: decision,
       dagDefinition: definition,
-      warnings: [],
+      warnings: intentConformance.gaps,
       checklist: ["Review DAG structure and assignments.", "Confirm before execution."],
-      metadata: { protocol_version: 1, source_kind: "model", idempotency_key: idempotencyKey, team_id: typeof args.team_id === "string" ? args.team_id : null },
+      supersedesProposalId: supersededDraft?.proposal_id || null,
+      metadata: { protocol_version: 1, source_kind: "model", idempotency_key: idempotencyKey, team_id: typeof args.team_id === "string" ? args.team_id : null, intent_conformance: intentConformance },
     });
-    return { ok: true, created: true, converged: false, proposal: dagProposalToolProjection(proposal) };
+    if (supersededDraft) {
+      updateDagProposal(session.session_id, supersededDraft.proposal_id, (current) => ({
+        ...current,
+        status: "superseded",
+        superseded_at: nowIso(),
+        superseded_by_proposal_id: proposal.proposal_id,
+      }));
+    }
+    return { ok: true, created: true, converged: false, reviewable: intentConformance.status !== "failed", intent_conformance: intentConformance, proposal: dagProposalToolProjection(proposal) };
   }
   if (toolName === "delegate_task") {
+    const durableDecision = evaluateOrchestrationPolicy({
+      missionSpec: session.mission_spec_contract || null,
+      userText: session.current_goal,
+      selectedTemplateId: session.mission_spec_contract?.route.selectedTemplateId || null,
+    });
+    if (!parentDagId && durableDecision.requires_dag) {
+      throw new ConversationToolError(
+        "durable_dag_proposal_required",
+        "This Task requires one reviewable durable DAG. Submit every parallel Agent as a sibling node in one dag_propose call; do not create separate top-level delegate_task DAGs.",
+      );
+    }
     const dag = createAgentDag({ workspaceId, sessionId: session.session_id, sourceMessageId: null, idempotencyKey: `delegate:${String(args.idempotency_key)}`, title: String(args.name), objective: String(args.objective), orchestratorBinding, parentDagId, delegationDepth: childDelegationDepth, policy: { ...(parentDag?.policy || {}), require_reviewer: args.require_reviewer === true }, createdBy: session.created_by || "main-agent" });
     const binding = createAgentBindingSnapshot({ workspaceId, agentId: String(args.agent_id), agentVersion: typeof args.agent_version === "number" ? args.agent_version : null, bindingMode: "pinned" });
     const added = addAgentDagTask({ dag, name: String(args.name), objective: String(args.objective), binding, role: typeof args.role === "string" ? agentRole(args.role) : binding.agent_role, requestedAutonomy: autonomyMode(args.autonomy_mode), ...(Array.isArray(args.allowed_tools) ? { allowedTools: args.allowed_tools as string[] } : {}), maxToolRounds: typeof args.max_tool_rounds === "number" ? args.max_tool_rounds : undefined, maxRuntimeSeconds: typeof args.max_runtime_seconds === "number" ? args.max_runtime_seconds : undefined, idempotencyKey: String(args.idempotency_key) });
@@ -1681,6 +2249,137 @@ async function agentOrchestrationToolResult(session: SessionRecord, toolName: st
     const execution = agentDagExecutionHandler ? await agentDagExecutionHandler({ workspaceId, dagId: dag.dag_id }) : { queued: true, reason: "Agent DAG Runner is unavailable." };
     return { ok: true, delegated: true, dag_id: dag.dag_id, task_id: added.task.task_id, node_id: added.node.node_id, reviewer_task_id: reviewerTaskId, execution };
   }
+  if (toolName === "delegate_batch") {
+    const durableDecision = evaluateOrchestrationPolicy({
+      missionSpec: session.mission_spec_contract || null,
+      userText: session.current_goal,
+      selectedTemplateId: session.mission_spec_contract?.route.selectedTemplateId || null,
+    });
+    if (!parentDagId && durableDecision.requires_dag) {
+      throw new ConversationToolError(
+        "durable_dag_proposal_required",
+        "This Task requires one reviewable durable DAG. Submit the complete parallel-and-synthesis graph in one dag_propose call instead of starting temporary delegation.",
+      );
+    }
+    const tasks = args.tasks as Array<Record<string, unknown>>;
+    const synthesis = args.synthesis as Record<string, unknown>;
+    const resolvedTasks = tasks.map((task) => {
+      const binding = createAgentBindingSnapshot({
+        workspaceId,
+        agentId: String(task.agent_id),
+        agentVersion: typeof task.agent_version === "number" ? task.agent_version : null,
+        bindingMode: "pinned",
+      });
+      const role = typeof task.role === "string" ? agentRole(task.role) : binding.agent_role;
+      if (!agentRolesCompatible(role, binding.agent_role)) {
+        throw new ConversationToolError(
+          "agent_role_binding_mismatch",
+          `Batch task ${String(task.name)} requests role ${role}, but Agent ${binding.agent_id} is ${binding.agent_role}.`,
+        );
+      }
+      return { task, binding, role };
+    });
+    const synthesisBinding = createAgentBindingSnapshot({
+      workspaceId,
+      agentId: String(synthesis.agent_id),
+      agentVersion: typeof synthesis.agent_version === "number" ? synthesis.agent_version : null,
+      bindingMode: "pinned",
+    });
+    const synthesisRole = typeof synthesis.role === "string" ? agentRole(synthesis.role) : synthesisBinding.agent_role;
+    if (!agentRolesCompatible(synthesisRole, synthesisBinding.agent_role)) {
+      throw new ConversationToolError(
+        "agent_role_binding_mismatch",
+        `Batch synthesis ${String(synthesis.name)} requests role ${synthesisRole}, but Agent ${synthesisBinding.agent_id} is ${synthesisBinding.agent_role}.`,
+      );
+    }
+    const idempotencyKey = String(args.idempotency_key);
+    const created = runJsonStorageTransaction(() => {
+      const dag = createAgentDag({
+        workspaceId,
+        sessionId: session.session_id,
+        sourceMessageId: null,
+        idempotencyKey: `delegate:${idempotencyKey}`,
+        title: String(args.name),
+        objective: String(args.objective),
+        orchestratorBinding,
+        parentDagId,
+        delegationDepth: childDelegationDepth,
+        policy: { ...(parentDag?.policy || {}), require_reviewer: false },
+        createdBy: session.created_by || "main-agent",
+      });
+      const addedTasks = resolvedTasks.map(({ task, binding, role }, index) => addAgentDagTask({
+        dag,
+        name: String(task.name),
+        objective: String(task.objective),
+        binding,
+        role,
+        requestedAutonomy: autonomyMode(task.autonomy_mode),
+        ...(Array.isArray(task.allowed_tools) ? { allowedTools: task.allowed_tools as string[] } : {}),
+        maxToolRounds: typeof task.max_tool_rounds === "number" ? task.max_tool_rounds : undefined,
+        maxRuntimeSeconds: typeof task.max_runtime_seconds === "number" ? task.max_runtime_seconds : undefined,
+        idempotencyKey: `${idempotencyKey}:task:${index + 1}`,
+      }));
+      const synthesisTask = addAgentDagTask({
+        dag,
+        name: String(synthesis.name),
+        objective: String(synthesis.objective),
+        binding: synthesisBinding,
+        role: synthesisRole,
+        dependsOn: addedTasks.map((item) => item.node.node_id),
+        context: { upstream_task_ids: addedTasks.map((item) => item.task.task_id) },
+        requestedAutonomy: autonomyMode(synthesis.autonomy_mode),
+        ...(Array.isArray(synthesis.allowed_tools) ? { allowedTools: synthesis.allowed_tools as string[] } : {}),
+        maxToolRounds: typeof synthesis.max_tool_rounds === "number" ? synthesis.max_tool_rounds : undefined,
+        maxRuntimeSeconds: typeof synthesis.max_runtime_seconds === "number" ? synthesis.max_runtime_seconds : undefined,
+        idempotencyKey: `${idempotencyKey}:synthesis`,
+        joinPolicy: "all",
+        requiresUpstreamEvidence: true,
+      });
+      return { dag, addedTasks, synthesisTask };
+    });
+    const ownerSessionId = conversationWorkspaceSessionId(session);
+    const ownerSession = getSession(ownerSessionId);
+    if (ownerSession) {
+      const ownerMetadata = ownerSession.metadata && typeof ownerSession.metadata === "object"
+        ? ownerSession.metadata
+        : {};
+      const activeDagIds = Array.isArray(ownerMetadata.active_agent_dag_ids)
+        ? ownerMetadata.active_agent_dag_ids.filter((item): item is string => typeof item === "string")
+        : [];
+      ownerSession.metadata = {
+        ...ownerMetadata,
+        latest_agent_dag_id: parentDagId
+          ? typeof ownerMetadata.latest_agent_dag_id === "string"
+            ? ownerMetadata.latest_agent_dag_id
+            : parentDagId
+          : created.dag.dag_id,
+        active_agent_dag_ids: [...new Set([...activeDagIds, created.dag.dag_id])],
+        latest_delegated_agent_dag_id: created.dag.dag_id,
+        latest_orchestrator_intent: parentDagId ? "agent_dag_expanded" : "agent_batch_delegated",
+        pending_decision: "Monitor parallel Agent work, synthesis, and any Human Gate.",
+      };
+      ownerSession.status = "running";
+      ownerSession.current_plan_summary = parentDagId
+        ? `Agent DAG ${parentDagId} delegated child DAG ${created.dag.dag_id}.`
+        : `Parallel delegated Agent DAG ${created.dag.dag_id} is starting.`;
+      ownerSession.updated_at = nowIso();
+      saveSession(ownerSession);
+    }
+    const execution = agentDagExecutionHandler
+      ? await agentDagExecutionHandler({ workspaceId, dagId: created.dag.dag_id })
+      : { queued: true, reason: "Agent DAG Runner is unavailable." };
+    return {
+      ok: true,
+      delegated: true,
+      batch: true,
+      dag_id: created.dag.dag_id,
+      task_ids: created.addedTasks.map((item) => item.task.task_id),
+      node_ids: created.addedTasks.map((item) => item.node.node_id),
+      synthesis_task_id: created.synthesisTask.task.task_id,
+      synthesis_node_id: created.synthesisTask.node.node_id,
+      execution,
+    };
+  }
   throw new ConversationToolError("tool_not_allowed", "Unsupported Agent orchestration tool.");
 }
 
@@ -1689,6 +2388,8 @@ function workspaceToolNeedsDesktopApproval(
   toolName: string,
   args: Record<string, unknown>,
 ): boolean {
+  if (toolName === "presentation_create" || toolName === "document_create" ||
+      toolName === "spreadsheet_create" || toolName === "pdf_create") return true;
   if (toolName !== "workspace_apply_operations" && toolName !== "workspace_run_command") return false;
   if (toolName === "workspace_run_command" && args.network === "public") return true;
   const mode = session.metadata?.autonomy_mode;
@@ -1747,12 +2448,50 @@ function relatedActionIds(results: ConversationToolResult[]): string[] {
 export async function executeConversationTool(input: {
   session: SessionRecord;
   call: ConversationToolCall;
+  turnRequestId?: string | null;
+  /** Successful action ids captured by the checkpoint being resumed. */
+  reusableActionIds?: string[];
+  toolSearchAllowedNames?: Iterable<string>;
+  signal?: AbortSignal;
   onProgress?: (progress: ConversationToolProgress) => void | Promise<void>;
   onDesktopCapability?: (request: ConversationDesktopCapabilityRequest) => void | Promise<void>;
   webTurnState?: ConversationWebTurnState;
   internalBrowserFallback?: boolean;
   runWorkspaceCommand?: typeof runConversationWorkspaceCommand;
+  createPresentationArtifact?: (request: {
+    actionId: string;
+    outputName: string;
+    title: string;
+    presentation: Record<string, unknown>;
+  }) => Promise<Record<string, unknown>>;
+  createDocumentArtifact?: (request: {
+    actionId: string;
+    outputName: string;
+    title: string;
+    contentMarkdown: string;
+  }) => Promise<Record<string, unknown>>;
+  createSpreadsheetArtifact?: (request: {
+    actionId: string;
+    outputName: string;
+    title: string;
+    sheet: Record<string, unknown>;
+  }) => Promise<Record<string, unknown>>;
+  createPdfArtifact?: (request: {
+    actionId: string;
+    outputName: string;
+    title: string;
+    contentMarkdown: string;
+  }) => Promise<Record<string, unknown>>;
 }): Promise<ConversationToolResult> {
+  const assertExecutionActive = () => {
+    if (!input.signal?.aborted) return;
+    const reason = input.signal.reason;
+    if (reason instanceof Error) throw reason;
+    throw Object.assign(new Error("Conversation tool execution was aborted before a side effect could be committed."), {
+      code: "conversation_turn_lease_fenced",
+    });
+  };
+  assertExecutionActive();
   const workspaceId = input.session.workspace_id || "default";
   const riskLevel = toolRiskLevel(input.call.name, workspaceId);
   const capabilityExecutor = getCapabilityRegistry().toolExecutor(input.call.name, workspaceId);
@@ -1761,19 +2500,11 @@ export async function executeConversationTool(input: {
     ? input.call.arguments.idempotency_key.trim()
     : "";
   const governedWorkspaceWorker = input.call.name === "workspace_apply_operations" ||
-    input.call.name === "workspace_run_command";
-  const action = createConversationAction({
-    workspaceId: input.session.workspace_id || "default",
-    sessionId: input.session.session_id,
-    toolCallId: input.call.id,
-    toolName: input.call.name,
-    arguments: input.call.arguments,
-    idempotencyKey: idempotencyKey || null,
-    riskLevel,
-    executor: governedWorkspaceWorker || capabilityExecutor === "worker"
-      ? "runtime-worker"
-      : capabilityExecutor || "control-plane",
-  });
+    input.call.name === "workspace_run_command" ||
+    input.call.name === "presentation_create" ||
+    input.call.name === "document_create" ||
+    input.call.name === "spreadsheet_create" ||
+    input.call.name === "pdf_create";
   const emit = async (
     record: ConversationActionRecord,
     status: "running" | "pending_approval" | "succeeded" | "failed",
@@ -1788,11 +2519,60 @@ export async function executeConversationTool(input: {
         status,
         summary: summary || progressSummary(record.tool_name, status, workspaceId),
       });
-    } catch {
+    } catch (error) {
+      if (input.signal?.aborted) assertExecutionActive();
+      if (error && typeof error === "object" && "code" in error && error.code === "conversation_turn_lease_fenced") {
+        throw error;
+      }
       // Progress reporting is observational and must not change tool execution state.
     }
   };
+  if (isCheckpointReusableReadOnlyTool(input.call.name) && input.reusableActionIds?.length) {
+    let previous: ConversationActionRecord | null = null;
+    try {
+      // Re-apply current route and schema policy before trusting persisted output.
+      assertTaskRouteAllowsOrchestrationTool(input.session, input.call.name);
+      validateToolArguments(input.call.name, input.call.arguments, workspaceId);
+      previous = findSucceededConversationActionByDigest({
+        sessionId: input.session.session_id,
+        toolName: input.call.name,
+        arguments: input.call.arguments,
+        allowedActionIds: input.reusableActionIds,
+      });
+    } catch {
+      // The normal action path below records current validation failures.
+    }
+    if (previous) {
+      assertExecutionActive();
+      await emit(previous, "succeeded", "Reused the completed read-only result from the persisted checkpoint");
+      return {
+        tool_call_id: input.call.id,
+        tool_name: input.call.name,
+        action_id: previous.action_id,
+        is_error: false,
+        content: {
+          ...previous.result!,
+          checkpoint_cached_replay: true,
+          original_action_id: previous.action_id,
+        },
+      };
+    }
+  }
+  const action = createConversationAction({
+    workspaceId: input.session.workspace_id || "default",
+    sessionId: input.session.session_id,
+    toolCallId: input.call.id,
+    toolName: input.call.name,
+    turnRequestId: input.turnRequestId,
+    arguments: input.call.arguments,
+    idempotencyKey: idempotencyKey || null,
+    riskLevel,
+    executor: governedWorkspaceWorker || capabilityExecutor === "worker"
+      ? "runtime-worker"
+      : capabilityExecutor || "control-plane",
+  });
   await emit(action, "running");
+  assertExecutionActive();
   try {
     if (executionPolicy?.idempotency_required && !idempotencyKey) {
       throw new ConversationToolError(
@@ -1800,6 +2580,9 @@ export async function executeConversationTool(input: {
         `Capability tool ${input.call.name} requires a stable idempotency_key for this side effect.`,
       );
     }
+    // Route policy outranks schema validation: a direct Task must reject a
+    // workflow attempt even when an untrusted model also malformed its JSON.
+    assertTaskRouteAllowsOrchestrationTool(input.session, input.call.name);
     validateToolArguments(input.call.name, input.call.arguments, workspaceId);
     if (executionPolicy?.idempotency_required && idempotencyKey) {
       const previous = findConversationActionByIdempotencyKey(input.session.session_id, input.call.name, idempotencyKey, action.action_id);
@@ -1821,6 +2604,7 @@ export async function executeConversationTool(input: {
           idempotent_replay: true,
           original_action_id: previous.action_id,
         };
+        assertExecutionActive();
         const replayed = completeConversationAction({
           action,
           result: replayResult,
@@ -1862,6 +2646,7 @@ export async function executeConversationTool(input: {
       if (cached) {
         markDuplicateWebRead(webState);
         const result = { ...structuredClone(cached), cache_hit: true };
+        assertExecutionActive();
         const completed = completeConversationAction({ action, result });
         await emit(completed, "succeeded", "Using webpage already read in this turn");
         return {
@@ -1904,6 +2689,7 @@ export async function executeConversationTool(input: {
           message: "This exact webpage was already read in the current turn. Use the evidence already collected.",
           ...(cached ? { evidence: structuredClone(cached) } : {}),
         };
+        assertExecutionActive();
         const completed = completeConversationAction({ action, result });
         await emit(completed, "succeeded", "Using webpage already read in this turn");
         return {
@@ -1951,6 +2737,7 @@ export async function executeConversationTool(input: {
           workspace_access: "sandbox-write",
           workspace_scope: "session",
         });
+        assertExecutionActive();
         const authorized = getActiveSessionWorkspaceBinding(workspaceSessionId);
         if (!authorized || authorized.status !== "active" || authorized.access !== "sandbox-write") {
           throw new ConversationToolError(
@@ -1969,7 +2756,14 @@ export async function executeConversationTool(input: {
           "This sandbox action requires one-time approval from My Mate Desktop.",
         );
       }
-      const pending = markConversationActionPendingApproval(action);
+      const approvalRequest: NonNullable<ConversationActionRecord["approval_request"]> = {
+        type: "capability.approve",
+        capability_id: input.call.name,
+        executor: "worker",
+        risk_level: riskLevel,
+        arguments: structuredClone(input.call.arguments),
+      };
+      const pending = markConversationActionPendingApproval(action, approvalRequest);
       await emit(pending, "pending_approval");
       await input.onDesktopCapability({
         action_id: action.action_id,
@@ -1980,6 +2774,7 @@ export async function executeConversationTool(input: {
         risk_level: riskLevel,
         arguments: structuredClone(input.call.arguments),
       });
+      assertExecutionActive();
       const attested = getConversationAction(input.session.session_id, action.action_id);
       if (attested?.status === "failed" && attested.result) {
         await emit(attested, "failed");
@@ -2000,10 +2795,19 @@ export async function executeConversationTool(input: {
       await emit(attested, "running");
     }
     let result: Record<string, unknown>;
+    // This is the final fence immediately before any tool implementation can
+    // mutate Workspace, Desktop, browser, MCP, schedule, or external state.
+    assertExecutionActive();
     const workspaceScopes = workspaceScopesForSession(input.session);
     if (input.call.name === "system_clock_read") result = readClock();
     else if (input.call.name === "system_host_info") result = readHostInfo();
     else if (input.call.name === "system_hardware_info") result = await readHardwareInfo();
+    else if (input.call.name === "system_storage_info") result = await readStorageInfo(input.call.arguments);
+    else if (input.call.name === "tool_search") result = localToolSearch(
+      input.session.workspace_id || "default",
+      input.call.arguments,
+      input.toolSearchAllowedNames,
+    );
     else if (input.call.name === "system_recycle_bin_inspect") result = await inspectRecycleBin(input.call.arguments);
     else if (input.call.name === "desktop_application_open") {
       if (!input.onDesktopCapability) {
@@ -2020,6 +2824,7 @@ export async function executeConversationTool(input: {
         type: "application.open",
         application_name: String(input.call.arguments.application_name).trim(),
       });
+      assertExecutionActive();
       const attested = getConversationAction(input.session.session_id, action.action_id);
       if (!attested || !["succeeded", "failed"].includes(attested.status) || !attested.result) {
         throw new ConversationToolError(
@@ -2038,14 +2843,15 @@ export async function executeConversationTool(input: {
     }
     else if (input.call.name === "workspace_list") result = listWorkspace(conversationWorkspaceSessionId(input.session), input.call.arguments, workspaceScopes);
     else if (input.call.name === "workspace_read_text") result = readWorkspaceText(conversationWorkspaceSessionId(input.session), input.call.arguments, workspaceScopes);
-    else if (input.call.name === "workspace_search") result = searchConversationWorkspace({
+    else if (input.call.name === "workspace_search") result = await searchConversationWorkspace({
       session: input.session,
       query: String(input.call.arguments.query || ""),
       path: typeof input.call.arguments.path === "string" ? input.call.arguments.path : undefined,
       maxResults: typeof input.call.arguments.max_results === "number" ? input.call.arguments.max_results : undefined,
       workspaceScopes,
+      signal: input.signal,
     });
-    else if (input.call.name === "workspace_apply_operations") result = applyConversationWorkspaceOperations({
+    else if (input.call.name === "workspace_apply_operations") result = await applyConversationWorkspaceOperationsAsync({
       session: input.session,
       idempotencyKey: String(input.call.arguments.idempotency_key || ""),
       operations: input.call.arguments.operations as WorkspaceOperation[],
@@ -2064,9 +2870,45 @@ export async function executeConversationTool(input: {
       network: input.call.arguments.network === "public" ? "public" : "none",
       workspaceScopes,
     });
+    else if (input.call.name === "presentation_create") {
+      if (!input.createPresentationArtifact) {
+        throw new ConversationToolError("presentation_worker_unavailable", "The sandboxed Presentation Worker is unavailable.");
+      }
+      result = await input.createPresentationArtifact({
+        actionId: action.action_id,
+        outputName: String(input.call.arguments.output_name || ""),
+        title: String(input.call.arguments.title || ""),
+        presentation: input.call.arguments.presentation as Record<string, unknown>,
+      });
+    }
+    else if (input.call.name === "document_create" || input.call.name === "pdf_create") {
+      const createArtifact = input.call.name === "document_create"
+        ? input.createDocumentArtifact
+        : input.createPdfArtifact;
+      if (!createArtifact) {
+        throw new ConversationToolError("artifact_worker_unavailable", "The sandboxed Artifact Worker is unavailable.");
+      }
+      result = await createArtifact({
+        actionId: action.action_id,
+        outputName: String(input.call.arguments.output_name || ""),
+        title: String(input.call.arguments.title || ""),
+        contentMarkdown: String(input.call.arguments.content_markdown || ""),
+      });
+    }
+    else if (input.call.name === "spreadsheet_create") {
+      if (!input.createSpreadsheetArtifact) {
+        throw new ConversationToolError("artifact_worker_unavailable", "The sandboxed Artifact Worker is unavailable.");
+      }
+      result = await input.createSpreadsheetArtifact({
+        actionId: action.action_id,
+        outputName: String(input.call.arguments.output_name || ""),
+        title: String(input.call.arguments.title || ""),
+        sheet: input.call.arguments.sheet as Record<string, unknown>,
+      });
+    }
     else if (input.call.name === "workspace_status") result = conversationWorkspaceStatus(input.session, workspaceScopes);
     else if (input.call.name.startsWith("schedule_")) result = scheduleToolResult(input.session, input.call.name, input.call.arguments);
-    else if (["agent_list", "agent_team_list", "workflow_recommend", "dag_propose", "dag_status", "dag_run", "dag_cancel", "delegate_task"].includes(input.call.name)) result = await agentOrchestrationToolResult(input.session, input.call.name, input.call.arguments);
+    else if (["agent_list", "agent_team_list", "workflow_recommend", "dag_propose", "dag_status", "dag_run", "dag_cancel", "delegate_task", "delegate_batch"].includes(input.call.name)) result = await agentOrchestrationToolResult(input.session, input.call.name, input.call.arguments);
     else if (capabilityExecutor === "desktop" || capabilityExecutor === "browser") {
       if (!input.onDesktopCapability) {
         throw new ConversationToolError(
@@ -2087,6 +2929,7 @@ export async function executeConversationTool(input: {
         risk_level: riskLevel,
         arguments: structuredClone(input.call.arguments),
       });
+      assertExecutionActive();
       const attested = getConversationAction(input.session.session_id, action.action_id);
       if (!attested || !["succeeded", "failed"].includes(attested.status) || !attested.result) {
         throw new ConversationToolError(
@@ -2122,6 +2965,7 @@ export async function executeConversationTool(input: {
           risk_level: riskLevel,
           arguments: structuredClone(input.call.arguments),
         });
+        assertExecutionActive();
         const attested = getConversationAction(input.session.session_id, action.action_id);
         if (attested?.status === "failed" && attested.result) {
           await emit(attested, "failed");
@@ -2176,6 +3020,9 @@ export async function executeConversationTool(input: {
       });
     }
     else throw new ConversationToolError("tool_not_allowed", "This tool is not available to Conversation Agent.");
+    // A stale Turn may finish an asynchronous tool after losing its lease.
+    // Do not publish that result as the active Turn's committed outcome.
+    assertExecutionActive();
     if (input.call.name === "web_fetch" && input.webTurnState) {
       const target = normalizedWebTarget(input.call.arguments.url);
       if (target) input.webTurnState.fetched_pages.set(target.url, structuredClone(result));
@@ -2193,6 +3040,7 @@ export async function executeConversationTool(input: {
         code: errorCode,
         message: String(result.error || result.message || "The tool reported an unsuccessful result."),
       };
+      assertExecutionActive();
       const completed = completeConversationAction({ action, result: failedResult, errorCode });
       await emit(completed, "failed");
       return {
@@ -2203,6 +3051,7 @@ export async function executeConversationTool(input: {
         content: failedResult,
       };
     }
+    assertExecutionActive();
     const completed = completeConversationAction({ action, result });
     await emit(completed, "succeeded");
     return {
@@ -2213,6 +3062,10 @@ export async function executeConversationTool(input: {
       content: result,
     };
   } catch (error) {
+    if (input.signal?.aborted) assertExecutionActive();
+    if (error && typeof error === "object" && "code" in error && error.code === "conversation_turn_lease_fenced") {
+      throw error;
+    }
     const exposedError = error instanceof ConversationToolError ||
       error instanceof CapabilityToolError ||
       error instanceof ConversationCodingError;
@@ -2241,6 +3094,8 @@ export async function executeConversationTool(input: {
           name: "browser_navigate",
           arguments: { url: target.url, mode: "isolated", read_only_extract: true },
         },
+        turnRequestId: input.turnRequestId,
+        signal: input.signal,
         onProgress: input.onProgress,
         onDesktopCapability: input.onDesktopCapability,
         internalBrowserFallback: true,
@@ -2260,6 +3115,8 @@ export async function executeConversationTool(input: {
               max_chars: Math.min(50_000, Number(input.call.arguments.max_chars || 30_000)),
             },
           },
+          turnRequestId: input.turnRequestId,
+          signal: input.signal,
           onProgress: input.onProgress,
           onDesktopCapability: input.onDesktopCapability,
           internalBrowserFallback: true,
@@ -2281,6 +3138,8 @@ export async function executeConversationTool(input: {
                   read_only_extract: false,
                 },
               },
+              turnRequestId: input.turnRequestId,
+              signal: input.signal,
               onProgress: input.onProgress,
               onDesktopCapability: input.onDesktopCapability,
               internalBrowserFallback: true,
@@ -2299,6 +3158,8 @@ export async function executeConversationTool(input: {
                     max_chars: Math.min(50_000, Number(input.call.arguments.max_chars || 30_000)),
                   },
                 },
+                turnRequestId: input.turnRequestId,
+                signal: input.signal,
                 onProgress: input.onProgress,
                 onDesktopCapability: input.onDesktopCapability,
                 internalBrowserFallback: true,
@@ -2322,6 +3183,8 @@ export async function executeConversationTool(input: {
                   name: "browser_close",
                   arguments: { browser_session_id: browserSessionId },
                 },
+                turnRequestId: input.turnRequestId,
+                signal: input.signal,
                 onDesktopCapability: input.onDesktopCapability,
                 internalBrowserFallback: true,
               });
@@ -2347,6 +3210,7 @@ export async function executeConversationTool(input: {
               input.webTurnState.fetched_pages.set(target.url, structuredClone(result));
               input.webTurnState.seen_browser_urls.add(target.url);
             }
+            assertExecutionActive();
             const completed = completeConversationAction({ action, result });
             await emit(completed, "succeeded", "Webpage read in an isolated browser");
             return {
@@ -2367,6 +3231,8 @@ export async function executeConversationTool(input: {
             name: "browser_close",
             arguments: { browser_session_id: browserSessionId },
           },
+          turnRequestId: input.turnRequestId,
+          signal: input.signal,
           onDesktopCapability: input.onDesktopCapability,
           internalBrowserFallback: true,
         });
@@ -2378,6 +3244,7 @@ export async function executeConversationTool(input: {
       const result = errorResult(code, message) as Record<string, unknown>;
       result.browser_fallback_error = fallbackError;
       result.related_action_ids = relatedActionIds(browserResults);
+      assertExecutionActive();
       const completed = completeConversationAction({ action, result, errorCode: code });
       await emit(completed, "failed", `Could not read ${target.hostname}; use another source`);
       return {
@@ -2392,6 +3259,7 @@ export async function executeConversationTool(input: {
       input.webTurnState.blocked_hosts.set(target.hostname, code);
     }
     const result = errorResult(code, message);
+    assertExecutionActive();
     const completed = completeConversationAction({ action, result, errorCode: code });
     await emit(
       completed,

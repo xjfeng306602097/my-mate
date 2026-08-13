@@ -60,6 +60,7 @@ export function filterTaskTimeline(items, filter = "all") {
 export function buildTaskTimeline(detail = {}, options = {}) {
   const items = [];
   const seen = new Set();
+  const summaryOnly = options.summaryOnly === true;
 
   for (const message of detail.messages || []) {
     if (!message || !["user", "orchestrator", "assistant"].includes(message.role)) continue;
@@ -81,6 +82,7 @@ export function buildTaskTimeline(detail = {}, options = {}) {
 
   for (const action of detail.conversation_actions || []) {
     const status = action.status || "running";
+    if (summaryOnly && !["running", "pending_approval", "waiting_human", "blocked", "failed"].includes(status)) continue;
     const command = action.arguments?.command || action.arguments?.path || action.arguments?.url || "";
     pushUnique(items, seen, {
       key: `action:${action.action_id || `${action.tool_name}:${action.started_at || action.created_at || ""}`}`,
@@ -96,7 +98,20 @@ export function buildTaskTimeline(detail = {}, options = {}) {
   }
 
   for (const delegation of detail.agent_delegations || []) {
-    const events = (delegation.events || []).filter((event) => IMPORTANT_AGENT_EVENTS.has(String(event.type || "")));
+    const events = (delegation.events || []).filter((event) =>
+      IMPORTANT_AGENT_EVENTS.has(String(event.type || "")) &&
+      (!summaryOnly || [
+        "task.assigned",
+        "agent.started",
+        "tool.waiting_approval",
+        "tool.failed",
+        "artifact.created",
+        "handoff.returned",
+        "agent.completed",
+        "agent.failed",
+        "agent.cancelled",
+      ].includes(String(event.type || "")))
+    );
     if (!events.length) {
       const status = delegation.status || "not_started";
       pushUnique(items, seen, {

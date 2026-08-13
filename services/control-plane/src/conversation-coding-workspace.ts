@@ -13,6 +13,7 @@ import {
   getRuntimeWorkspaceChangeSet,
   inspectSandboxWorkspace,
   prepareSandboxWorkspace,
+  prepareSandboxWorkspaceAsync,
   type RuntimeWorkspaceChangeSet,
 } from "./runtime/workspace-change-set.js";
 import { getJsonStorageBackend } from "./storage-backend.js";
@@ -31,11 +32,33 @@ const execFileAsync = promisify(execFile);
 const MAX_BATCH_OPERATIONS = 200;
 const MAX_WRITE_BYTES = 4 * 1024 * 1024;
 const MAX_BATCH_WRITE_BYTES = 16 * 1024 * 1024;
-const MAX_SEARCH_FILES = 20_000;
+const MAX_SEARCH_FILES = 2_000;
+const MAX_SEARCH_DIRECTORIES = 1_000;
 const MAX_SEARCH_RESULTS = 200;
 const MAX_COMMAND_OUTPUT_BYTES = 4 * 1024 * 1024;
+const MAX_INLINE_COMMAND_OUTPUT_BYTES = 8 * 1024;
+const MAX_OPERATION_LEDGER_ENTRIES = 50;
+const MAX_IDEMPOTENCY_INDEX_ENTRIES = 200;
+const MAX_PATH_CLAIMS = 5_000;
+const DOCKER_COMMAND_POLL_INTERVAL_MS = 250;
+const DOCKER_CONTROL_TIMEOUT_MS = 15_000;
 const SENSITIVE_SEGMENTS = new Set([".git", ".ssh", ".aws", ".azure", ".gnupg", "credentials", "secrets"]);
 const SENSITIVE_NAMES = /^(?:\.env(?:\..+)?|\.npmrc|\.netrc|\.pypirc|id_(?:rsa|dsa|ecdsa|ed25519)|.*\.(?:pem|p12|pfx|key|keystore|kdbx))$/iu;
+const DEFAULT_SEARCH_IGNORED_DIRECTORIES = new Set([
+  ".git",
+  ".next",
+  ".turbo",
+  ".venv",
+  "__pycache__",
+  "build",
+  "coverage",
+  "dist",
+  "node_modules",
+  "release",
+  "vendor",
+  "venv",
+]);
+const transactionInitializations = new Map<string, Promise<ConversationCodingTransaction>>();
 
 export type CodingTransactionStatus = "active" | "awaiting_review" | "closed";
 
@@ -48,6 +71,15 @@ export interface CodingOperationLedgerEntry {
   created_at: string;
 }
 
+export interface CodingOperationLedgerOverflow {
+  total: number;
+  succeeded: number;
+  failed: number;
+  file_batch: number;
+  command: number;
+  last_evicted_at: string | null;
+}
+
 export interface ConversationCodingTransaction {
   schema_version: 1;
   transaction_id: string;
@@ -58,6 +90,8 @@ export interface ConversationCodingTransaction {
   sandbox_root: string;
   status: CodingTransactionStatus;
   operation_ledger: CodingOperationLedgerEntry[];
+  operation_ledger_overflow: CodingOperationLedgerOverflow;
+  idempotency_index: Record<string, CodingOperationLedgerEntry>;
   path_claims: Record<string, {
     owner_key: string;
     owner_session_id: string;
@@ -97,6 +131,90 @@ function transactionPath(sessionId: string): string {
   return path.join(sessionRoot(sessionId), "current.json");
 }
 
+function emptyLedgerOverflow(): CodingOperationLedgerOverflow {
+  return { total: 0, succeeded: 0, failed: 0, file_batch: 0, command: 0, last_evicted_at: null };
+}
+
+function outputArtifactPath(transaction: ConversationCodingTransaction, suffix: "stdout" | "stderr"): { absolute: string; relative: string } {
+  const relative = path.join(transaction.transaction_id, "operation-output", `${randomUUID()}.${suffix}.txt`);
+  return { absolute: path.join(sessionRoot(transaction.session_id), relative), relative: relative.split(path.sep).join("/") };
+}
+
+function compactLedgerResult(
+  transaction: ConversationCodingTransaction,
+  result: Record<string, unknown>,
+): Record<string, unknown> {
+  const compact = { ...result };
+  for (const field of ["stdout", "stderr"] as const) {
+    const value = typeof compact[field] === "string" ? compact[field] : "";
+    const bytes = Buffer.byteLength(value, "utf8");
+    if (bytes <= MAX_INLINE_COMMAND_OUTPUT_BYTES) continue;
+    const artifact = outputArtifactPath(transaction, field);
+    ensureDir(path.dirname(artifact.absolute));
+    fs.writeFileSync(artifact.absolute, value, "utf8");
+    compact[field] = Buffer.from(value, "utf8").subarray(-MAX_INLINE_COMMAND_OUTPUT_BYTES).toString("utf8");
+    compact[`${field}_excerpt`] = compact[field];
+    compact[`${field}_ref`] = {
+      relative_path: artifact.relative,
+      bytes,
+      sha256: createHash("sha256").update(value).digest("hex"),
+    };
+  }
+  return compact;
+}
+
+function hydrateLedgerResult(transaction: ConversationCodingTransaction, result: Record<string, unknown>): Record<string, unknown> {
+  const hydrated = { ...result };
+  for (const field of ["stdout", "stderr"] as const) {
+    const reference = hydrated[`${field}_ref`];
+    const relative = reference && typeof reference === "object"
+      ? String((reference as Record<string, unknown>).relative_path || "")
+      : "";
+    if (!relative) continue;
+    const absolute = path.resolve(sessionRoot(transaction.session_id), ...relative.split("/"));
+    const relation = path.relative(sessionRoot(transaction.session_id), absolute);
+    if (!relation.startsWith("..") && !path.isAbsolute(relation) && fs.existsSync(absolute)) {
+      hydrated[field] = fs.readFileSync(absolute, "utf8");
+    }
+  }
+  return hydrated;
+}
+
+function appendLedgerEntry(
+  transaction: ConversationCodingTransaction,
+  entry: CodingOperationLedgerEntry,
+): void {
+  const persisted = { ...entry, result: compactLedgerResult(transaction, entry.result) };
+  transaction.operation_ledger = transaction.operation_ledger.filter((item) => item.idempotency_key !== entry.idempotency_key);
+  transaction.operation_ledger.push(persisted);
+  delete transaction.idempotency_index[entry.idempotency_key];
+  transaction.idempotency_index[entry.idempotency_key] = persisted;
+  while (transaction.operation_ledger.length > MAX_OPERATION_LEDGER_ENTRIES) {
+    const evicted = transaction.operation_ledger.shift()!;
+    transaction.operation_ledger_overflow.total += 1;
+    transaction.operation_ledger_overflow[evicted.status] += 1;
+    transaction.operation_ledger_overflow[evicted.kind] += 1;
+    transaction.operation_ledger_overflow.last_evicted_at = evicted.created_at;
+  }
+  const indexed = Object.entries(transaction.idempotency_index);
+  if (indexed.length > MAX_IDEMPOTENCY_INDEX_ENTRIES) {
+    indexed
+      .sort((left, right) => left[1].created_at.localeCompare(right[1].created_at))
+      .slice(0, indexed.length - MAX_IDEMPOTENCY_INDEX_ENTRIES)
+      .forEach(([key]) => { delete transaction.idempotency_index[key]; });
+  }
+}
+
+function successfulIdempotentResult(
+  transaction: ConversationCodingTransaction,
+  key: string,
+): Record<string, unknown> | null {
+  const prior = transaction.idempotency_index[key];
+  return prior?.status === "succeeded"
+    ? { ...hydrateLedgerResult(transaction, prior.result), idempotent_replay: true }
+    : null;
+}
+
 function saveTransaction(transaction: ConversationCodingTransaction): ConversationCodingTransaction {
   ensureDir(sessionRoot(transaction.session_id));
   writeJsonAtomic(transactionPath(transaction.session_id), transaction);
@@ -108,9 +226,19 @@ function readTransaction(sessionId: string): ConversationCodingTransaction | nul
   const storage = getJsonStorageBackend();
   if (!storage.exists(file)) return null;
   const transaction = storage.readJson<ConversationCodingTransaction>(file);
+  const operationLedger = Array.isArray(transaction.operation_ledger) ? transaction.operation_ledger : [];
+  const idempotencyIndex = transaction.idempotency_index && typeof transaction.idempotency_index === "object"
+    ? transaction.idempotency_index
+    : Object.fromEntries(operationLedger.map((entry) => [entry.idempotency_key, entry]));
   return {
     ...transaction,
-    operation_ledger: Array.isArray(transaction.operation_ledger) ? transaction.operation_ledger : [],
+    operation_ledger: operationLedger.slice(-MAX_OPERATION_LEDGER_ENTRIES),
+    operation_ledger_overflow: transaction.operation_ledger_overflow && typeof transaction.operation_ledger_overflow === "object"
+      ? { ...emptyLedgerOverflow(), ...transaction.operation_ledger_overflow }
+      : emptyLedgerOverflow(),
+    idempotency_index: Object.fromEntries(
+      Object.entries(idempotencyIndex).slice(-MAX_IDEMPOTENCY_INDEX_ENTRIES),
+    ),
     path_claims: transaction.path_claims && typeof transaction.path_claims === "object"
       ? transaction.path_claims
       : {},
@@ -175,10 +303,10 @@ export function getConversationCodingTransaction(sessionId: string): Conversatio
   return transaction ? synchronizeTransaction(transaction) : null;
 }
 
-export function ensureConversationCodingTransaction(session: SessionRecord): ConversationCodingTransaction {
-  const ownerSessionId = conversationWorkspaceSessionId(session);
-  const binding = activeWritableBinding(session);
-  const current = getConversationCodingTransaction(ownerSessionId);
+function reusableTransaction(
+  current: ConversationCodingTransaction | null,
+  binding: WorkspaceBindingRecord,
+): ConversationCodingTransaction | null {
   if (current?.status === "active") {
     if (current.workspace_binding_id !== binding.binding_id || current.source_root !== binding.root_path) {
       throw new ConversationCodingError("workspace_binding_changed", "The Workspace authorization changed during this coding transaction.");
@@ -188,26 +316,92 @@ export function ensureConversationCodingTransaction(session: SessionRecord): Con
   if (current?.status === "awaiting_review") {
     throw new ConversationCodingError("workspace_review_pending", "Apply or reject the pending Workspace Change Set before starting another write transaction.");
   }
-  const transactionId = `codingtx_${randomUUID()}`;
-  const sandboxRoot = path.join(sessionRoot(ownerSessionId), transactionId, "workspace");
-  prepareSandboxWorkspace({ sourceRoot: binding.root_path, sandboxRoot });
+  return null;
+}
+
+function newCodingTransaction(input: {
+  session: SessionRecord;
+  ownerSessionId: string;
+  binding: WorkspaceBindingRecord;
+  transactionId: string;
+  sandboxRoot: string;
+}): ConversationCodingTransaction {
   const timestamp = nowIso();
-  return saveTransaction({
+  return {
     schema_version: 1,
-    transaction_id: transactionId,
-    workspace_id: session.workspace_id || "default",
-    session_id: ownerSessionId,
-    workspace_binding_id: binding.binding_id,
-    source_root: binding.root_path,
-    sandbox_root: sandboxRoot,
+    transaction_id: input.transactionId,
+    workspace_id: input.session.workspace_id || "default",
+    session_id: input.ownerSessionId,
+    workspace_binding_id: input.binding.binding_id,
+    source_root: input.binding.root_path,
+    sandbox_root: input.sandboxRoot,
     status: "active",
     operation_ledger: [],
+    operation_ledger_overflow: emptyLedgerOverflow(),
+    idempotency_index: {},
     path_claims: {},
     change_set_id: null,
     created_at: timestamp,
     updated_at: timestamp,
     closed_at: null,
-  });
+  };
+}
+
+function workspaceSnapshotError(error: unknown): ConversationCodingError {
+  const message = error instanceof Error && /^Workspace (?:file|exceeds)/u.test(error.message)
+    ? error.message
+    : "Workspace sandbox initialization failed.";
+  return new ConversationCodingError("workspace_snapshot_failed", message);
+}
+
+export function ensureConversationCodingTransaction(session: SessionRecord): ConversationCodingTransaction {
+  const ownerSessionId = conversationWorkspaceSessionId(session);
+  if (transactionInitializations.has(ownerSessionId)) {
+    throw new ConversationCodingError("workspace_snapshot_in_progress", "The Workspace sandbox is still initializing; retry this operation shortly.");
+  }
+  const binding = activeWritableBinding(session);
+  const current = reusableTransaction(getConversationCodingTransaction(ownerSessionId), binding);
+  if (current) return current;
+  const transactionId = `codingtx_${randomUUID()}`;
+  const sandboxRoot = path.join(sessionRoot(ownerSessionId), transactionId, "workspace");
+  try {
+    prepareSandboxWorkspace({ sourceRoot: binding.root_path, sandboxRoot });
+  } catch (error) {
+    fs.rmSync(path.dirname(sandboxRoot), { recursive: true, force: true });
+    throw workspaceSnapshotError(error);
+  }
+  return saveTransaction(newCodingTransaction({ session, ownerSessionId, binding, transactionId, sandboxRoot }));
+}
+
+export async function ensureConversationCodingTransactionAsync(session: SessionRecord): Promise<ConversationCodingTransaction> {
+  const ownerSessionId = conversationWorkspaceSessionId(session);
+  const pending = transactionInitializations.get(ownerSessionId);
+  if (pending) return pending;
+  const initialization = (async () => {
+    const binding = activeWritableBinding(session);
+    const current = reusableTransaction(getConversationCodingTransaction(ownerSessionId), binding);
+    if (current) return current;
+    const transactionId = `codingtx_${randomUUID()}`;
+    const sandboxRoot = path.join(sessionRoot(ownerSessionId), transactionId, "workspace");
+    try {
+      await prepareSandboxWorkspaceAsync({ sourceRoot: binding.root_path, sandboxRoot });
+      const latestBinding = activeWritableBinding(session);
+      if (latestBinding.binding_id !== binding.binding_id || latestBinding.root_path !== binding.root_path) {
+        throw new ConversationCodingError("workspace_binding_changed", "The Workspace authorization changed during sandbox initialization.");
+      }
+      return saveTransaction(newCodingTransaction({ session, ownerSessionId, binding, transactionId, sandboxRoot }));
+    } catch (error) {
+      fs.rmSync(path.dirname(sandboxRoot), { recursive: true, force: true });
+      if (error instanceof ConversationCodingError) throw error;
+      throw workspaceSnapshotError(error);
+    }
+  })();
+  transactionInitializations.set(ownerSessionId, initialization);
+  try {
+    return await initialization;
+  } finally {
+    if (transactionInitializations.get(ownerSessionId) === initialization) transactionInitializations.delete(ownerSessionId);
+  }
 }
 
 export function conversationWorkspaceRoot(sessionId: string, binding: WorkspaceBindingRecord): string {
@@ -225,7 +419,7 @@ function expectedHash(target: string, expected: string | null | undefined): void
 }
 
 function validateOperations(root: string, operations: WorkspaceOperation[]): Array<WorkspaceOperation & { absolute: string; destinationAbsolute?: string }> {
-  if (!operations.length || operations.length > MAX_BATCH_OPERATIONS) {
+  if (!Array.isArray(operations) || !operations.length || operations.length > MAX_BATCH_OPERATIONS) {
     throw new ConversationCodingError("invalid_arguments", `A batch must contain 1-${MAX_BATCH_OPERATIONS} operations.`);
   }
   let writeBytes = 0;
@@ -253,29 +447,51 @@ function validateOperations(root: string, operations: WorkspaceOperation[]): Arr
   });
 }
 
+type WorkspaceApplyInput = {
+  session: SessionRecord;
+  idempotencyKey: string;
+  operations: WorkspaceOperation[];
+  workspaceScopes?: WorkspacePathScope[];
+};
+
+function validateWorkspaceApplyRequest(input: WorkspaceApplyInput): {
+  key: string;
+  operations: WorkspaceOperation[];
+} {
+  const key = typeof input.idempotencyKey === "string" ? input.idempotencyKey.trim() : "";
+  if (!key || key.length > 160) {
+    throw new ConversationCodingError("invalid_arguments", "A bounded idempotency_key is required.");
+  }
+
+  // Resolve against an inert root to validate and normalize every path before
+  // the potentially expensive Workspace snapshot is created.
+  const validationRoot = path.parse(path.resolve(".")).root;
+  const validated = validateOperations(validationRoot, input.operations);
+  const operations = validated.map(({ absolute: _absolute, destinationAbsolute: _destinationAbsolute, ...operation }) =>
+    operation as WorkspaceOperation);
+  const scopes = input.workspaceScopes || [normalizeWorkspacePathScope(null, { read: true, write: true })];
+  for (const operation of operations) {
+    assertWorkspacePathAllowed(operation.path, "write", scopes);
+    if (operation.kind === "move") assertWorkspacePathAllowed(operation.destination, "write", scopes);
+  }
+  return { key, operations };
+}
+
 function rollback(undo: Array<() => void>): void {
   for (const action of [...undo].reverse()) {
     try { action(); } catch { /* Preserve the original operation failure. */ }
   }
 }
 
-export function applyConversationWorkspaceOperations(input: {
-  session: SessionRecord;
-  idempotencyKey: string;
-  operations: WorkspaceOperation[];
-  workspaceScopes?: WorkspacePathScope[];
-}): Record<string, unknown> {
-  const key = input.idempotencyKey.trim();
-  if (!key || key.length > 160) throw new ConversationCodingError("invalid_arguments", "A bounded idempotency_key is required.");
-  const transaction = ensureConversationCodingTransaction(input.session);
-  const prior = transaction.operation_ledger.find((entry) => entry.idempotency_key === key);
-  if (prior) return { ...prior.result, idempotent_replay: true };
-  const scopes = input.workspaceScopes || [normalizeWorkspacePathScope(null, { read: true, write: true })];
-  for (const operation of input.operations) {
-    assertWorkspacePathAllowed(operation.path, "write", scopes);
-    if (operation.kind === "move") assertWorkspacePathAllowed(operation.destination, "write", scopes);
-  }
-  const operations = validateOperations(transaction.sandbox_root, input.operations);
+function applyConversationWorkspaceOperationsInTransaction(
+  input: Pick<WorkspaceApplyInput, "session">,
+  transaction: ConversationCodingTransaction,
+  key: string,
+  requestedOperations: WorkspaceOperation[],
+): Record<string, unknown> {
+  const prior = successfulIdempotentResult(transaction, key);
+  if (prior) return prior;
+  const operations = validateOperations(transaction.sandbox_root, requestedOperations);
   const actorTaskId = typeof input.session.metadata?.agent_task_id === "string"
     ? input.session.metadata.agent_task_id
     : null;
@@ -285,6 +501,10 @@ export function applyConversationWorkspaceOperations(input: {
     : operation.kind === "mkdir"
       ? []
       : [operation.path]);
+  const newClaimCount = new Set(claimedPaths.filter((claimedPath) => !transaction.path_claims[claimedPath])).size;
+  if (Object.keys(transaction.path_claims).length + newClaimCount > MAX_PATH_CLAIMS) {
+    throw new ConversationCodingError("workspace_path_claim_limit", `One coding transaction is limited to ${MAX_PATH_CLAIMS} claimed paths.`);
+  }
   for (const claimedPath of claimedPaths) {
     const claim = transaction.path_claims[claimedPath];
     if (!claim || claim.owner_key === actorKey) continue;
@@ -362,7 +582,7 @@ export function applyConversationWorkspaceOperations(input: {
     }
     for (const action of cleanup) action();
     const result = { ok: true, transaction_id: transaction.transaction_id, operations: results, idempotent_replay: false };
-    transaction.operation_ledger.push({ idempotency_key: key, kind: "file_batch", status: "succeeded", summary: `${results.length} Workspace operations completed.`, result, created_at: nowIso() });
+    appendLedgerEntry(transaction, { idempotency_key: key, kind: "file_batch", status: "succeeded", summary: `${results.length} Workspace operations completed.`, result, created_at: nowIso() });
     transaction.updated_at = nowIso();
     saveTransaction(transaction);
     return result;
@@ -371,20 +591,41 @@ export function applyConversationWorkspaceOperations(input: {
     transaction.path_claims = claimsBefore;
     const message = error instanceof Error ? error.message : "Workspace operation batch failed.";
     const result = { ok: false, transaction_id: transaction.transaction_id, operations: results, error: message };
-    transaction.operation_ledger.push({ idempotency_key: key, kind: "file_batch", status: "failed", summary: message, result, created_at: nowIso() });
+    appendLedgerEntry(transaction, { idempotency_key: key, kind: "file_batch", status: "failed", summary: message, result, created_at: nowIso() });
     transaction.updated_at = nowIso();
     saveTransaction(transaction);
     throw error;
   }
 }
 
-export function searchConversationWorkspace(input: {
+export function applyConversationWorkspaceOperations(input: WorkspaceApplyInput): Record<string, unknown> {
+  const request = validateWorkspaceApplyRequest(input);
+  const transaction = ensureConversationCodingTransaction(input.session);
+  return applyConversationWorkspaceOperationsInTransaction(input, transaction, request.key, request.operations);
+}
+
+export async function applyConversationWorkspaceOperationsAsync(input: WorkspaceApplyInput): Promise<Record<string, unknown>> {
+  const request = validateWorkspaceApplyRequest(input);
+  const transaction = await ensureConversationCodingTransactionAsync(input.session);
+  return applyConversationWorkspaceOperationsInTransaction(input, transaction, request.key, request.operations);
+}
+
+export async function searchConversationWorkspace(input: {
   session: SessionRecord;
   query: string;
   path?: string;
   maxResults?: number;
   workspaceScopes?: WorkspacePathScope[];
-}): Record<string, unknown> {
+  limits?: { maxFiles?: number; maxDirectories?: number };
+  signal?: AbortSignal;
+}): Promise<Record<string, unknown>> {
+  const assertSearchActive = (): void => {
+    if (!input.signal?.aborted) return;
+    if (input.signal.reason instanceof Error) throw input.signal.reason;
+    throw Object.assign(new Error("Workspace search was interrupted."), {
+      code: "conversation_workspace_interrupted",
+    });
+  };
   const ownerSessionId = conversationWorkspaceSessionId(input.session);
   const binding = getActiveSessionWorkspaceBinding(ownerSessionId);
   if (!binding) throw new ConversationCodingError("workspace_not_bound", "This Session has no active Workspace.");
@@ -398,33 +639,71 @@ export function searchConversationWorkspace(input: {
   const query = input.query.trim().toLowerCase();
   if (!query || query.length > 500) throw new ConversationCodingError("invalid_arguments", "A bounded search query is required.");
   const maxResults = Math.min(MAX_SEARCH_RESULTS, Math.max(1, input.maxResults || 100));
+  const maxFiles = Math.min(MAX_SEARCH_FILES, Math.max(1, input.limits?.maxFiles || MAX_SEARCH_FILES));
+  const maxDirectories = Math.min(MAX_SEARCH_DIRECTORIES, Math.max(1, input.limits?.maxDirectories || MAX_SEARCH_DIRECTORIES));
+  const explicitlySearchingIgnoredDirectory = requestedPath !== "." && requestedPath
+    .split("/")
+    .some((segment) => DEFAULT_SEARCH_IGNORED_DIRECTORIES.has(segment.toLowerCase()));
   const results: Array<{ path: string; line: number | null; preview: string }> = [];
   const queue = [start];
   let scanned = 0;
-  while (queue.length && results.length < maxResults) {
+  let searchedDirectories = 0;
+  let truncated = false;
+  let yieldCounter = 0;
+  search: while (queue.length && results.length < maxResults) {
+    assertSearchActive();
+    if (++searchedDirectories > maxDirectories) {
+      truncated = true;
+      break;
+    }
     const directory = queue.pop()!;
-    for (const entry of fs.readdirSync(directory, { withFileTypes: true })) {
-      if (entry.isSymbolicLink()) continue;
-      const absolute = path.join(directory, entry.name);
-      const relative = path.relative(root, absolute).split(path.sep).join("/");
-      if (entry.isDirectory()) {
-        if (workspacePathCanTraverse(relative, scopes)) queue.push(absolute);
-        continue;
+    const handle = await fs.promises.opendir(directory);
+    try {
+      while (results.length < maxResults) {
+        assertSearchActive();
+        const entry = await handle.read();
+        if (!entry) break;
+        if (entry.isSymbolicLink()) continue;
+        const absolute = path.join(directory, entry.name);
+        const relative = path.relative(root, absolute).split(path.sep).join("/");
+        if (entry.isDirectory()) {
+          if (!explicitlySearchingIgnoredDirectory && DEFAULT_SEARCH_IGNORED_DIRECTORIES.has(entry.name.toLowerCase())) continue;
+          if (workspacePathCanTraverse(relative, scopes)) queue.push(absolute);
+          continue;
+        }
+        if (!workspacePathAllowed(relative, "read", scopes)) continue;
+        if (!entry.isFile()) continue;
+        if (scanned >= maxFiles) {
+          truncated = true;
+          break search;
+        }
+        scanned += 1;
+        if (entry.name.toLowerCase().includes(query)) results.push({ path: relative, line: null, preview: entry.name });
+        const stat = await fs.promises.stat(absolute);
+        if (stat.size > 512 * 1024 || results.length >= maxResults) continue;
+        const buffer = await fs.promises.readFile(absolute);
+        if (buffer.includes(0)) continue;
+        const lines = buffer.toString("utf8").split(/\r?\n/u);
+        for (let index = 0; index < lines.length && results.length < maxResults; index += 1) {
+          if (lines[index]!.toLowerCase().includes(query)) results.push({ path: relative, line: index + 1, preview: lines[index]!.trim().slice(0, 500) });
+        }
+        if (++yieldCounter % 25 === 0) {
+          await new Promise<void>((resolve) => setImmediate(resolve));
+        }
       }
-      if (!workspacePathAllowed(relative, "read", scopes)) continue;
-      if (!entry.isFile() || ++scanned > MAX_SEARCH_FILES) break;
-      if (entry.name.toLowerCase().includes(query)) results.push({ path: relative, line: null, preview: entry.name });
-      const stat = fs.statSync(absolute);
-      if (stat.size > 512 * 1024 || results.length >= maxResults) continue;
-      const buffer = fs.readFileSync(absolute);
-      if (buffer.includes(0)) continue;
-      const lines = buffer.toString("utf8").split(/\r?\n/u);
-      for (let index = 0; index < lines.length && results.length < maxResults; index += 1) {
-        if (lines[index]!.toLowerCase().includes(query)) results.push({ path: relative, line: index + 1, preview: lines[index]!.trim().slice(0, 500) });
-      }
+    } finally {
+      await handle.close().catch(() => {});
     }
   }
-  return { ok: true, root: ".", query: input.query, scanned_files: scanned, truncated: results.length >= maxResults || scanned >= MAX_SEARCH_FILES, results };
+  return {
+    ok: true,
+    root: ".",
+    query: input.query,
+    scanned_files: scanned,
+    searched_directories: Math.min(searchedDirectories, maxDirectories),
+    truncated: truncated || results.length >= maxResults || scanned >= maxFiles,
+    results,
+  };
 }
 
 export function conversationWorkspaceStatus(session: SessionRecord, workspaceScopes?: WorkspacePathScope[]): Record<string, unknown> {
@@ -450,6 +729,110 @@ export function conversationWorkspaceStatus(session: SessionRecord, workspaceSco
 }
 
 type DockerExec = (executable: string, args: string[], options: Record<string, unknown>) => Promise<{ stdout: string; stderr: string }>;
+
+interface DockerContainerState {
+  Running?: boolean;
+  ExitCode?: number;
+  OOMKilled?: boolean;
+  Error?: string;
+}
+
+function dockerCommandError(message: string, detail: Record<string, unknown>): Error {
+  return Object.assign(new Error(message), detail);
+}
+
+async function executeDetachedDockerCommand(input: {
+  executable: string;
+  args: string[];
+  options: Record<string, unknown>;
+  timeoutMs: number;
+  execute: DockerExec;
+}): Promise<{ stdout: string; stderr: string }> {
+  const containerName = `my-mate-command-${randomUUID()}`;
+  const runArgs = [
+    "run",
+    "--detach",
+    "--name",
+    containerName,
+    "--label",
+    "my-mate.runtime=conversation-command",
+    ...input.args.slice(1).filter((value) => value !== "--rm"),
+  ];
+  const controlOptions = {
+    ...input.options,
+    timeout: DOCKER_CONTROL_TIMEOUT_MS,
+  };
+  let started = false;
+  let lastInspectError: unknown = null;
+  try {
+    await input.execute(input.executable, runArgs, controlOptions);
+    started = true;
+    const deadline = Date.now() + input.timeoutMs;
+    while (Date.now() < deadline) {
+      let state: DockerContainerState;
+      try {
+        const inspected = await input.execute(
+          input.executable,
+          ["inspect", "--format", "{{json .State}}", containerName],
+          controlOptions,
+        );
+        state = JSON.parse(inspected.stdout.trim()) as DockerContainerState;
+        lastInspectError = null;
+      } catch (error) {
+        lastInspectError = error;
+        throw dockerCommandError("The isolated Workspace container disappeared before its result could be collected.", {
+          code: "workspace_runtime_interrupted",
+          cause: error,
+        });
+      }
+      if (state.Running === false) {
+        let logs = { stdout: "", stderr: "" };
+        try {
+          logs = await input.execute(input.executable, ["logs", containerName], controlOptions);
+        } catch {
+          // Preserve the container exit classification even when log collection fails.
+        }
+        const exitCode = Number.isFinite(state.ExitCode) ? Number(state.ExitCode) : 1;
+        if (state.OOMKilled) {
+          throw dockerCommandError("The isolated Workspace command exceeded its container memory limit.", {
+            code: "workspace_command_oom",
+            stdout: logs.stdout,
+            stderr: logs.stderr,
+          });
+        }
+        if (exitCode === 137 || exitCode === 143) {
+          throw dockerCommandError("The isolated Workspace container was stopped before the command completed.", {
+            code: "workspace_runtime_interrupted",
+            stdout: logs.stdout,
+            stderr: logs.stderr,
+          });
+        }
+        if (exitCode !== 0) {
+          throw dockerCommandError(`The isolated Workspace command exited with code ${exitCode}.`, {
+            code: exitCode,
+            stdout: logs.stdout,
+            stderr: logs.stderr || state.Error || "",
+          });
+        }
+        return logs;
+      }
+      await new Promise((resolve) => setTimeout(resolve, DOCKER_COMMAND_POLL_INTERVAL_MS));
+    }
+    throw dockerCommandError("The isolated Workspace command timed out.", {
+      code: "ETIMEDOUT",
+      killed: true,
+      cause: lastInspectError,
+    });
+  } finally {
+    if (started) {
+      try {
+        await input.execute(input.executable, ["rm", "--force", containerName], controlOptions);
+      } catch {
+        // A concurrent Docker stop/remove or daemon shutdown already completed cleanup.
+      }
+    }
+  }
+}
 
 function scopeCanTraverse(relative: string, scopes: WorkspacePathScope[]): boolean {
   return workspacePathCanTraverse(relative, scopes) || workspacePathCanTraverse(relative, scopes.map((scope) => ({
@@ -532,6 +915,8 @@ function workspaceCommandFailureCode(error: unknown): string {
   const diagnostic = [detail.stderr, detail.stdout, detail.message]
     .map((part) => String(part || ""))
     .join("\n");
+  if (code === "workspace_runtime_interrupted") return code;
+  if (code === "workspace_command_oom") return code;
   if (
     code === "ENOENT" ||
     /cannot connect|failed to connect to the docker api|daemon is not running|docker engine|dockerdesktoplinuxengine|docker_engine|(?:named\s+)?pipe[\s\S]{0,160}(?:cannot find|not found|does not exist)/iu.test(diagnostic)
@@ -553,6 +938,7 @@ export async function runConversationWorkspaceCommand(input: {
   env?: Record<string, string>;
   network?: "none" | "public";
   execDocker?: DockerExec;
+  execDockerControl?: DockerExec;
   workspaceScopes?: WorkspacePathScope[];
 }): Promise<Record<string, unknown>> {
   const key = input.idempotencyKey.trim();
@@ -561,9 +947,6 @@ export async function runConversationWorkspaceCommand(input: {
   if (input.args?.some((value) => typeof value !== "string" || value.length > 8_000) || (input.args?.length || 0) > 200) {
     throw new ConversationCodingError("invalid_arguments", "Command arguments exceed the bounded schema.");
   }
-  const transaction = ensureConversationCodingTransaction(input.session);
-  const prior = transaction.operation_ledger.find((entry) => entry.idempotency_key === key);
-  if (prior) return { ...prior.result, idempotent_replay: true };
   const scopes = input.workspaceScopes || [normalizeWorkspacePathScope(null, { read: true, write: true })];
   const relativeCwd = !input.cwd || input.cwd === "." ? "." : relativePath(input.cwd);
   if (relativeCwd !== "." && !workspacePathCanTraverse(relativeCwd, scopes)) {
@@ -572,6 +955,15 @@ export async function runConversationWorkspaceCommand(input: {
   const cwd = relativeCwd === "." ? "/workspace" : `/workspace/${relativeCwd}`;
   const timeoutSeconds = Math.min(900, Math.max(1, input.timeoutSeconds || 120));
   const network = input.network === "public" ? "bridge" : "none";
+  const environment = Object.entries(input.env || {});
+  for (const [name, value] of environment) {
+    if (!/^[A-Z_][A-Z0-9_]{0,63}$/u.test(name) || value.length > 4_000) {
+      throw new ConversationCodingError("invalid_arguments", "Command environment contains an invalid entry.");
+    }
+  }
+  const transaction = await ensureConversationCodingTransactionAsync(input.session);
+  const prior = successfulIdempotentResult(transaction, key);
+  if (prior) return prior;
   const dependencyCache = path.join(path.dirname(transaction.sandbox_root), "dependency-cache", "npm");
   fs.mkdirSync(dependencyCache, { recursive: true });
   const scopedWorkspace = isUnrestrictedCommandScope(scopes)
@@ -584,20 +976,29 @@ export async function runConversationWorkspaceCommand(input: {
     "--mount", `type=bind,source=${commandWorkspaceRoot},target=/workspace`,
     "--mount", `type=bind,source=${dependencyCache},target=/root/.npm`,
   ];
-  for (const [name, value] of Object.entries(input.env || {})) {
-    if (!/^[A-Z_][A-Z0-9_]{0,63}$/u.test(name) || value.length > 4_000) throw new ConversationCodingError("invalid_arguments", "Command environment contains an invalid entry.");
+  for (const [name, value] of environment) {
     dockerArgs.push("--env", `${name}=${value}`);
   }
   dockerArgs.push("--entrypoint", input.command, RUNTIME_WORKER_IMAGE, ...(input.args || []));
-  const executeDocker = input.execDocker || execFileAsync as DockerExec;
+  const executeDocker = input.execDocker || input.execDockerControl || execFileAsync as DockerExec;
   const started = Date.now();
   try {
-    const output = await executeDocker(RUNTIME_DOCKER_BIN, dockerArgs, {
+    const dockerOptions = {
       timeout: timeoutSeconds * 1_000,
       windowsHide: true,
       maxBuffer: MAX_COMMAND_OUTPUT_BYTES,
       env: { ...process.env },
-    });
+      encoding: "utf8",
+    };
+    const output = input.execDocker
+      ? await executeDocker(RUNTIME_DOCKER_BIN, dockerArgs, dockerOptions)
+      : await executeDetachedDockerCommand({
+          executable: RUNTIME_DOCKER_BIN,
+          args: dockerArgs,
+          options: dockerOptions,
+          timeoutMs: timeoutSeconds * 1_000,
+          execute: executeDocker,
+        });
     const changes = scopedWorkspace ? commandWorkspaceChanges(scopedWorkspace.root, scopedWorkspace.before) : [];
     const deniedChanges = changes.filter((change) => !workspacePathAllowed(change.path, "write", scopes));
     if (deniedChanges.length) {
@@ -608,7 +1009,7 @@ export async function runConversationWorkspaceCommand(input: {
     }
     if (scopedWorkspace) mergeScopedCommandChanges(scopedWorkspace.root, transaction.sandbox_root, changes);
     const result = { ok: true, transaction_id: transaction.transaction_id, command: input.command, exit_code: 0, stdout: output.stdout.slice(-MAX_COMMAND_OUTPUT_BYTES), stderr: output.stderr.slice(-MAX_COMMAND_OUTPUT_BYTES), duration_ms: Date.now() - started, network: input.network === "public" ? "public" : "disabled", changed_paths: changes.map((change) => change.path), idempotent_replay: false };
-    transaction.operation_ledger.push({ idempotency_key: key, kind: "command", status: "succeeded", summary: `${input.command} completed successfully.`, result, created_at: nowIso() });
+    appendLedgerEntry(transaction, { idempotency_key: key, kind: "command", status: "succeeded", summary: `${input.command} completed successfully.`, result, created_at: nowIso() });
     transaction.updated_at = nowIso();
     saveTransaction(transaction);
     if (scopedWorkspace) fs.rmSync(scopedWorkspace.root, { recursive: true, force: true });
@@ -618,7 +1019,7 @@ export async function runConversationWorkspaceCommand(input: {
     const message = String(detail.message || "Sandbox command failed.");
     const errorCode = detail.code === "workspace_scope_denied" ? "workspace_scope_denied" : workspaceCommandFailureCode(error);
     const result = { ok: false, error_code: errorCode, transaction_id: transaction.transaction_id, command: input.command, exit_code: typeof detail.code === "number" ? detail.code : null, stdout: String(detail.stdout || "").slice(-MAX_COMMAND_OUTPUT_BYTES), stderr: String(detail.stderr || "").slice(-MAX_COMMAND_OUTPUT_BYTES), duration_ms: Date.now() - started, network: input.network === "public" ? "public" : "disabled", error: message, idempotent_replay: false };
-    transaction.operation_ledger.push({ idempotency_key: key, kind: "command", status: "failed", summary: message, result, created_at: nowIso() });
+    appendLedgerEntry(transaction, { idempotency_key: key, kind: "command", status: "failed", summary: message, result, created_at: nowIso() });
     transaction.updated_at = nowIso();
     saveTransaction(transaction);
     if (scopedWorkspace) fs.rmSync(scopedWorkspace.root, { recursive: true, force: true });

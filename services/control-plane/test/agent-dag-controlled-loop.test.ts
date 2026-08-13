@@ -11,7 +11,7 @@ import { getDagProposal } from "../src/dag-proposal-store.js";
 import { normalizeDagDefinition } from "../src/orchestration-protocol.js";
 import { recordProviderConnectionVerification, upsertProviderConnection } from "../src/provider-connection-store.js";
 import { createSessionMessage } from "../src/session-message-store.js";
-import { createSession, getSession } from "../src/session-store.js";
+import { createSession, getSession, saveSession } from "../src/session-store.js";
 import { applyAgentDagStateEdit, createAgentDagStateEdit, forkAgentDag, getAgentDagStateEdit, rejectAgentDagStateEdit } from "../src/agent-dag-state-edit-store.js";
 import type { AgentDagLoopConfig, DagDefinition, DagDefinitionNode } from "../src/types.js";
 import { getJson, postJson, resetTestRoot, seedAgentProfile, startTestServer } from "./helpers.js";
@@ -288,6 +288,8 @@ test("dag_propose exposes and persists the complete controlled-loop contract", a
   resetTestRoot();
   const { main } = configureLoopAgents();
   const session = createSession({ title: "Propose a loop", provider_connection_id: main.provider_connection_id, model: main.model, agent_id: main.agent_id });
+  session.current_goal = "Create a DAG Workflow that revises a result until review succeeds.";
+  saveSession(session);
   const loop = loopConfig({ mode: "review_loop" });
   const proposed = await executeConversationTool({
     session,

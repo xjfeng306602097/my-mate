@@ -10,6 +10,49 @@ const screenshotPath =
   process.env.STUDIO_VISUAL_SCREENSHOT ||
   path.resolve(process.cwd(), "tmp/studio-visual-check.png");
 
+// Narrow viewports always checked for horizontal overflow after the main run.
+const NARROW_VIEWPORTS = [
+  { width: 390, height: 844 },
+  { width: 360, height: 800 },
+];
+const OVERFLOW_TOLERANCE_PX = 2;
+
+// Viewport for the main check: --width/--height/--mobile CLI flags or
+// VISUAL_CHECK_WIDTH/VISUAL_CHECK_HEIGHT/VISUAL_CHECK_MOBILE env vars.
+// Defaults stay 1440x1100 desktop so existing usage is unchanged.
+function parseViewportArgs(argv) {
+  const viewport = {
+    width: Number(process.env.VISUAL_CHECK_WIDTH) || 1440,
+    height: Number(process.env.VISUAL_CHECK_HEIGHT) || 1100,
+    mobile: ["1", "true", "yes"].includes(String(process.env.VISUAL_CHECK_MOBILE || "").toLowerCase()),
+  };
+  for (let index = 0; index < argv.length; index += 1) {
+    const arg = String(argv[index] || "");
+    const readValue = (name) => {
+      if (arg === name) {
+        index += 1;
+        return argv[index];
+      }
+      if (arg.startsWith(`${name}=`)) return arg.slice(name.length + 1);
+      return undefined;
+    };
+    const width = readValue("--width");
+    if (width !== undefined) {
+      const parsed = Number(width);
+      if (Number.isFinite(parsed) && parsed > 0) viewport.width = Math.round(parsed);
+      continue;
+    }
+    const height = readValue("--height");
+    if (height !== undefined) {
+      const parsed = Number(height);
+      if (Number.isFinite(parsed) && parsed > 0) viewport.height = Math.round(parsed);
+      continue;
+    }
+    if (arg === "--mobile") viewport.mobile = true;
+  }
+  return viewport;
+}
+
 async function fetchJson(url, options) {
   const response = await fetch(url, options);
   if (!response.ok) {
@@ -139,6 +182,7 @@ async function ensureTaskWorkspaceReady(client, timeoutMs = 45000) {
 }
 
 async function main() {
+  const viewport = parseViewportArgs(process.argv.slice(2));
   await fetchJson(`${cdpBaseUrl}/json/version`);
   const tab = await openChromeTab(studioUrl);
   const client = createCdpClient(tab.webSocketDebuggerUrl);
@@ -161,10 +205,10 @@ async function main() {
   await client.send("Runtime.enable");
   await client.send("Log.enable");
   await client.send("Emulation.setDeviceMetricsOverride", {
-    width: 1440,
-    height: 1100,
+    width: viewport.width,
+    height: viewport.height,
     deviceScaleFactor: 1,
-    mobile: false,
+    mobile: viewport.mobile,
   });
 
   const loaded = waitForEvent(client, "Page.loadEventFired");
@@ -181,25 +225,21 @@ async function main() {
     expression: `(() => {
       const grid = document.querySelector('.task-workspace-grid');
       const center = grid?.querySelector(':scope > .desktop-center');
-      const rail = grid?.querySelector(':scope > .task-conversation-rail-container');
-      const workboard = center?.querySelector('.task-workboard-panel');
-      const activity = center?.querySelector('.task-activity-panel');
-      const conversation = rail?.querySelector('.task-conversation-rail');
-      const activityTabs = [...(activity?.querySelectorAll('[role="tab"]') || [])];
-      const selectedActivityTabs = activityTabs.filter((tab) => tab.getAttribute('aria-selected') === 'true');
+      const rail = grid?.querySelector(':scope > .task-workspace-rail');
+      const conversation = center?.querySelector('.task-conversation-rail');
+      const gridRect = grid?.getBoundingClientRect();
       const centerRect = center?.getBoundingClientRect();
-      const railRect = rail?.getBoundingClientRect();
+      const taskProgress = center?.querySelector('details[data-task-progress-disclosure]');
       const root = document.documentElement;
       return {
         title: document.title,
         hasTaskGrid: !!grid,
-        hasWorkboard: !!workboard,
-        hasActivity: !!activity,
+        hasDefaultTaskRail: !!rail,
         hasConversation: !!conversation,
-        activityTabCount: activityTabs.length,
-        selectedActivityTabCount: selectedActivityTabs.length,
-        splitColumns: !!centerRect && !!railRect && centerRect.right <= railRect.left,
-        centerOverflowY: center ? getComputedStyle(center).overflowY : '',
+        hasInlineTaskProgress: !!taskProgress,
+        inlineTaskProgressOpen: taskProgress?.open || false,
+        centerUsesWorkspace: !!gridRect && !!centerRect &&
+          Math.abs(centerRect.width - gridRect.width) <= 2,
         conversationOverflowY: conversation?.querySelector('.task-conversation-scroll')
           ? getComputedStyle(conversation.querySelector('.task-conversation-scroll')).overflowY
           : '',
@@ -218,6 +258,42 @@ async function main() {
   });
   await mkdir(path.dirname(screenshotPath), { recursive: true });
   await writeFile(screenshotPath, Buffer.from(screenshot.data, "base64"));
+
+  // Narrow-viewport passes: the document must never scroll horizontally on
+  // phone-sized screens. Each pass captures its own screenshot.
+  const parsedScreenshot = path.parse(screenshotPath);
+  const narrowResults = [];
+  for (const narrow of NARROW_VIEWPORTS) {
+    await client.send("Emulation.setDeviceMetricsOverride", {
+      width: narrow.width,
+      height: narrow.height,
+      deviceScaleFactor: 1,
+      mobile: true,
+    });
+    await new Promise((resolve) => setTimeout(resolve, 600));
+    const narrowResult = await client.send("Runtime.evaluate", {
+      expression: `(() => {
+        const root = document.documentElement;
+        return { horizontalOverflow: Math.max(0, root.scrollWidth - root.clientWidth) };
+      })()`,
+      returnByValue: true,
+    });
+    const narrowScreenshot = await client.send("Page.captureScreenshot", {
+      format: "png",
+      captureBeyondViewport: false,
+    });
+    const narrowScreenshotPath = path.join(
+      parsedScreenshot.dir,
+      `${parsedScreenshot.name}-${narrow.width}x${narrow.height}${parsedScreenshot.ext || ".png"}`,
+    );
+    await writeFile(narrowScreenshotPath, Buffer.from(narrowScreenshot.data, "base64"));
+    narrowResults.push({
+      width: narrow.width,
+      height: narrow.height,
+      horizontalOverflow: Number(narrowResult.result?.value?.horizontalOverflow || 0),
+      screenshotPath: narrowScreenshotPath,
+    });
+  }
   client.close();
 
   if (frontendErrors.length) {
@@ -226,20 +302,27 @@ async function main() {
   if (dom.bodyTextLength < 200) {
     throw new Error("Studio page appears blank or under-rendered.");
   }
-  if (!dom.hasTaskGrid || !dom.hasWorkboard || !dom.hasActivity || !dom.hasConversation) {
+  if (!dom.hasTaskGrid || !dom.hasConversation) {
     throw new Error(`Task workspace is missing a primary surface: ${JSON.stringify(dom)}`);
   }
-  if (!dom.splitColumns) {
-    throw new Error(`Task workboard and Conversation are not split into desktop columns: ${JSON.stringify(dom)}`);
+  if (dom.hasDefaultTaskRail || !dom.centerUsesWorkspace) {
+    throw new Error(`Task details should be hidden until requested: ${JSON.stringify(dom)}`);
   }
-  if (dom.activityTabCount !== 6 || dom.selectedActivityTabCount !== 1) {
-    throw new Error(`Unified Task activity filters are incomplete: ${JSON.stringify(dom)}`);
+  if (dom.hasInlineTaskProgress && dom.inlineTaskProgressOpen) {
+    throw new Error(`Inline task progress should be collapsed by default: ${JSON.stringify(dom)}`);
   }
-  if (!["auto", "scroll"].includes(dom.centerOverflowY) || !["auto", "scroll"].includes(dom.conversationOverflowY)) {
-    throw new Error(`Task surfaces do not scroll independently: ${JSON.stringify(dom)}`);
+  if (!["auto", "scroll"].includes(dom.conversationOverflowY)) {
+    throw new Error(`Conversation does not scroll independently: ${JSON.stringify(dom)}`);
   }
   if (dom.horizontalOverflow > 2 || dom.documentOverflow > 2) {
     throw new Error(`Desktop Task workspace exceeds the viewport: ${JSON.stringify(dom)}`);
+  }
+  for (const narrow of narrowResults) {
+    if (narrow.horizontalOverflow > OVERFLOW_TOLERANCE_PX) {
+      throw new Error(
+        `Horizontal overflow at ${narrow.width}x${narrow.height}: ${JSON.stringify(narrow)}`,
+      );
+    }
   }
 
   console.log(
@@ -247,7 +330,9 @@ async function main() {
       {
         ok: true,
         studioUrl,
+        viewport,
         screenshotPath,
+        narrowViewports: narrowResults,
         ...dom,
       },
       null,

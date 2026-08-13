@@ -133,7 +133,7 @@ test("M7 intent evaluation is exposed through the Control Plane contract", async
   }
 });
 
-test("M7 model Intent Router refines low-confidence routes and fails closed to deterministic intent", async () => {
+test("M7 model Intent Router owns semantic intents but cannot select protected state transitions", async () => {
   resetTestRoot();
   configureIntelligence();
   updateMemorySettings({ intelligence: { intent_model_enabled: true } });
@@ -154,30 +154,59 @@ test("M7 model Intent Router refines low-confidence routes and fails closed to d
       message: {
         role: "assistant",
         content: JSON.stringify({
-          intent: "ask_run",
+          intent: "ask_status",
           confidence: 0.93,
           entities: {},
-          risk: "medium",
-          required_capability: "runtime.execute",
-          directive_text: "continue",
-          reason: "The user asked to continue execution.",
+          risk: "low",
+          required_capability: "workspace.read",
+          directive_text: null,
+          reason: "The user asked for a semantic status readback.",
         }),
       },
     }],
     usage: { prompt_tokens: 30, completion_tokens: 10 },
   }), { status: 200, headers: { "content-type": "application/json" } });
   const refined = await refineConversationIntent(session, deterministic, { fetchImpl: validFetch });
-  assert.equal(refined.intent, "ask_run");
+  assert.equal(refined.intent, "ask_status");
   assert.equal(refined.source, "model");
+
+  const protectedFetch: typeof fetch = async () => new Response(JSON.stringify({
+    id: "m7-protected-intent-response",
+    model: "memory-test",
+    choices: [{
+      index: 0,
+      finish_reason: "stop",
+      message: {
+        role: "assistant",
+        content: JSON.stringify({
+          intent: "ask_run",
+          confidence: 0.94,
+          entities: {},
+          risk: "medium",
+          required_capability: "runtime.execute",
+          directive_text: "continue",
+          reason: "Attempted state transition.",
+        }),
+      },
+    }],
+    usage: { prompt_tokens: 30, completion_tokens: 10 },
+  }), { status: 200, headers: { "content-type": "application/json" } });
+  const protectedResult = await refineConversationIntent(session, deterministic, { fetchImpl: protectedFetch });
+  assert.equal(protectedResult, deterministic, "the semantic model cannot promote a turn into a protected transition");
+
+  const statusDeterministic = routeConversationIntent("What is the current task status?");
+  assert.ok(statusDeterministic.confidence >= 0.8);
+  const modeledStatus = await refineConversationIntent(session, statusDeterministic, { fetchImpl: validFetch });
+  assert.equal(modeledStatus.source, "model", "high-confidence ordinary intents still use semantic routing");
 
   const failed = await refineConversationIntent(session, deterministic, {
     fetchImpl: async () => { throw new Error("network down"); },
   });
   assert.equal(failed, deterministic);
   const metrics = getMemoryObservability();
-  assert.equal(metrics.intent_model_attempts, 3);
-  assert.equal(metrics.intent_model_successes, 1);
-  assert.equal(metrics.intent_model_fallbacks, 2);
+  assert.equal(metrics.intent_model_attempts, 5);
+  assert.equal(metrics.intent_model_successes, 2);
+  assert.equal(metrics.intent_model_fallbacks, 3);
 });
 
 test("M7 hybrid extraction supports create and deterministic failure fallback", async () => {

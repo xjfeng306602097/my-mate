@@ -12,6 +12,7 @@ import {
 import {
   getConversationTurnLease,
   isConversationTurnLeaseActive,
+  requestConversationTurnCancellation,
 } from "./conversation-turn-lease-store.js";
 import type {
   ConversationStreamTurnInput,
@@ -23,6 +24,9 @@ import {
   type SecurityOptions,
 } from "./request-security.js";
 import { getSession } from "./session-store.js";
+import { getConversationAction } from "./conversation-action-store.js";
+import type { ConversationDesktopCapabilityRequest } from "./conversation-tools.js";
+import { resolveProviderFirstResponseTimeoutMs } from "./conversation-provider.js";
 
 interface ConversationCommand {
   type: "conversation.send";
@@ -34,6 +38,11 @@ interface ConversationCommand {
   target_artifact_id?: string;
 }
 
+interface ConversationInterruptCommand {
+  type: "conversation.interrupt";
+  request_id: string;
+}
+
 interface ConversationAttachCommand {
   type: "conversation.attach";
   after_sequence?: number;
@@ -42,6 +51,9 @@ interface ConversationAttachCommand {
 interface ConversationSocketOptions {
   security: SecurityOptions;
   turnHandler: (input: ConversationStreamTurnInput) => Promise<ConversationStreamTurnResult>;
+  /** Optional test/runtime overrides; production uses the bounded defaults. */
+  providerFirstResponseTimeoutMs?: number;
+  providerWaitHeartbeatMs?: number;
 }
 
 interface DesktopCapabilityResultCommand {
@@ -57,6 +69,7 @@ interface DesktopCapabilityWaiter {
   resolve: () => void;
   reject: (error: Error) => void;
   timeout: NodeJS.Timeout;
+  attestationPoll: NodeJS.Timeout;
 }
 
 interface ActiveConversationTurn {
@@ -66,8 +79,15 @@ interface ActiveConversationTurn {
   model: string;
   checkpointId: string;
   partialText: string;
+  deltaBuffer: string;
+  deltaTimer: NodeJS.Timeout | null;
   toolProgress: Map<string, Record<string, unknown>>;
+  phase: { phase: string; summary: string };
+  phaseSequence: number;
   startedAt: string;
+  providerWaitStartedAt: number | null;
+  lastHeartbeatAt: number;
+  heartbeatTimer: NodeJS.Timeout | null;
 }
 
 interface ConversationSessionRuntime {
@@ -82,6 +102,17 @@ interface ConversationSessionRuntime {
 }
 
 const MAX_ACTIVE_TEXT_CHARACTERS = 200_000;
+const DELTA_FLUSH_INTERVAL_MS = 50;
+const DELTA_FLUSH_CHARACTERS = 384;
+const PROVIDER_WAIT_HEARTBEAT_MS = 5_000;
+const PROVIDER_FIRST_RESPONSE_TIMEOUT_MS = resolveProviderFirstResponseTimeoutMs();
+
+function formatWaitDuration(durationMs: number): string {
+  const seconds = Math.max(0, Math.floor(durationMs / 1_000));
+  if (seconds < 60) return `${seconds}s`;
+  const minutes = Math.floor(seconds / 60);
+  return `${minutes}m ${seconds % 60}s`;
+}
 
 function isDesktopCapabilityResultCommand(value: unknown): value is DesktopCapabilityResultCommand {
   if (!value || typeof value !== "object" || Array.isArray(value)) return false;
@@ -119,6 +150,14 @@ function isConversationCommand(value: unknown): value is ConversationCommand {
   );
 }
 
+function isConversationInterruptCommand(value: unknown): value is ConversationInterruptCommand {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return false;
+  const command = value as Record<string, unknown>;
+  return command.type === "conversation.interrupt" &&
+    typeof command.request_id === "string" &&
+    !!command.request_id.trim();
+}
+
 function conversationSessionId(req: IncomingMessage): string | null {
   const url = new URL(req.url || "/", "http://conversation.local");
   const match = /^\/api\/sessions\/([^/]+)\/conversation$/u.exec(url.pathname);
@@ -141,13 +180,40 @@ function send(socket: WebSocket, payload: Record<string, unknown>): void {
   if (socket.readyState === WebSocket.OPEN) socket.send(JSON.stringify(payload));
 }
 
+function conversationTerminalStatus(result: ConversationStreamTurnResult): "completed" | "interrupted" | "blocked" {
+  const status = result.providerEvidence?.completion_contract?.status ||
+    (result.assistantMessage.content?.completion_contract as { status?: unknown } | undefined)?.status;
+  if (status === "incomplete") return "interrupted";
+  if (status === "blocked") return "blocked";
+  return "completed";
+}
+
+function conversationTerminalMessage(result: ConversationStreamTurnResult, status: "interrupted" | "blocked"): string {
+  const contract = result.providerEvidence?.completion_contract ||
+    result.assistantMessage.content?.completion_contract as { reason?: unknown } | undefined;
+  const reason = typeof contract?.reason === "string" ? contract.reason.trim() : "";
+  if (reason) return reason;
+  return status === "blocked"
+    ? "The response is blocked and needs user action before it can continue."
+    : "The model response was interrupted. Completed progress was saved.";
+}
+
 export class ConversationWebSocketHub {
   private readonly server = new WebSocketServer({ noServer: true });
   private readonly sessions = new Map<string, ConversationSessionRuntime>();
   private readonly desktopCapabilityWaiters = new Map<string, DesktopCapabilityWaiter>();
   private attached = false;
+  private readonly providerFirstResponseTimeoutMs: number;
+  private readonly providerWaitHeartbeatMs: number;
 
-  constructor(private readonly options: ConversationSocketOptions) {}
+  constructor(private readonly options: ConversationSocketOptions) {
+    this.providerFirstResponseTimeoutMs = options.providerFirstResponseTimeoutMs === undefined
+      ? PROVIDER_FIRST_RESPONSE_TIMEOUT_MS
+      : Math.max(5_000, Math.min(10 * 60_000, Math.trunc(options.providerFirstResponseTimeoutMs)));
+    this.providerWaitHeartbeatMs = options.providerWaitHeartbeatMs === undefined
+      ? PROVIDER_WAIT_HEARTBEAT_MS
+      : Math.max(250, Math.min(60_000, Math.trunc(options.providerWaitHeartbeatMs)));
+  }
 
   attach(httpServer: HttpServer): void {
     if (this.attached) return;
@@ -174,8 +240,12 @@ export class ConversationWebSocketHub {
   }
 
   close(): void {
-    for (const runtime of this.sessions.values()) {
+    for (const [sessionId, runtime] of this.sessions.entries()) {
       if (runtime.cleanupTimer) clearTimeout(runtime.cleanupTimer);
+      if (runtime.activeTurn) {
+        this.flushDelta(sessionId, runtime.activeTurn);
+        this.stopProviderWaitHeartbeat(runtime.activeTurn);
+      }
       runtime.eventUnsubscribe?.();
       runtime.eventUnsubscribe = null;
       runtime.activeTurn?.controller.abort(new Error("Conversation WebSocket Hub is shutting down."));
@@ -185,6 +255,7 @@ export class ConversationWebSocketHub {
     }
     for (const [capabilityRequestId, waiter] of this.desktopCapabilityWaiters) {
       clearTimeout(waiter.timeout);
+      clearInterval(waiter.attestationPoll);
       waiter.reject(new Error("Conversation WebSocket Hub is shutting down."));
       this.desktopCapabilityWaiters.delete(capabilityRequestId);
     }
@@ -209,10 +280,6 @@ export class ConversationWebSocketHub {
     return created;
   }
 
-  private broadcast(sessionId: string, payload: Record<string, unknown>): void {
-    for (const socket of this.sessions.get(sessionId)?.sockets || []) send(socket, payload);
-  }
-
   private sendPersisted(socket: WebSocket, event: ConversationEventRecord): void {
     send(socket, { ...event.payload, sequence: event.sequence });
   }
@@ -227,6 +294,69 @@ export class ConversationWebSocketHub {
       idempotencyKey,
       orchestrationEventId: typeof orchestrationEventId === "string" ? orchestrationEventId : null,
     });
+  }
+
+  private flushDelta(sessionId: string, activeTurn: ActiveConversationTurn): void {
+    if (activeTurn.deltaTimer) {
+      clearTimeout(activeTurn.deltaTimer);
+      activeTurn.deltaTimer = null;
+    }
+    if (!activeTurn.deltaBuffer) return;
+    const delta = activeTurn.deltaBuffer;
+    activeTurn.deltaBuffer = "";
+    this.publish(sessionId, {
+      type: "conversation.delta",
+      request_id: activeTurn.requestId,
+      session_id: sessionId,
+      delta,
+    });
+  }
+
+  private queueDelta(sessionId: string, activeTurn: ActiveConversationTurn, text: string): void {
+    this.stopProviderWaitHeartbeat(activeTurn);
+    activeTurn.partialText = `${activeTurn.partialText}${text}`.slice(-MAX_ACTIVE_TEXT_CHARACTERS);
+    activeTurn.deltaBuffer += text;
+    if (activeTurn.deltaBuffer.length >= DELTA_FLUSH_CHARACTERS) {
+      this.flushDelta(sessionId, activeTurn);
+      return;
+    }
+    if (!activeTurn.deltaTimer) {
+      activeTurn.deltaTimer = setTimeout(() => this.flushDelta(sessionId, activeTurn), DELTA_FLUSH_INTERVAL_MS);
+      activeTurn.deltaTimer.unref?.();
+    }
+  }
+
+  private stopProviderWaitHeartbeat(activeTurn: ActiveConversationTurn): void {
+    if (activeTurn.heartbeatTimer) clearInterval(activeTurn.heartbeatTimer);
+    activeTurn.heartbeatTimer = null;
+    activeTurn.providerWaitStartedAt = null;
+  }
+
+  private startProviderWaitHeartbeat(sessionId: string, activeTurn: ActiveConversationTurn): void {
+    if (activeTurn.heartbeatTimer) return;
+    activeTurn.heartbeatTimer = setInterval(() => {
+      if (this.sessions.get(sessionId)?.activeTurn !== activeTurn || activeTurn.providerWaitStartedAt === null) return;
+      const now = Date.now();
+      if (now - activeTurn.lastHeartbeatAt < PROVIDER_WAIT_HEARTBEAT_MS - 250) return;
+      activeTurn.lastHeartbeatAt = now;
+      const elapsedMs = now - activeTurn.providerWaitStartedAt;
+      const timeoutSeconds = Math.ceil(this.providerFirstResponseTimeoutMs / 1_000);
+      activeTurn.phase = {
+        phase: "waiting_provider",
+        summary: `Waiting for ${activeTurn.model || "the model"} (${formatWaitDuration(elapsedMs)} elapsed; timeout at ${timeoutSeconds}s)`,
+      };
+      activeTurn.phaseSequence += 1;
+      this.publish(sessionId, {
+        type: "conversation.phase",
+        request_id: activeTurn.requestId,
+        session_id: sessionId,
+        phase: activeTurn.phase.phase,
+        summary: activeTurn.phase.summary,
+        elapsed_ms: elapsedMs,
+        timeout_ms: this.providerFirstResponseTimeoutMs,
+      }, `conversation.phase:${activeTurn.requestId}:${activeTurn.phaseSequence}:waiting_provider`);
+    }, this.providerWaitHeartbeatMs);
+    activeTurn.heartbeatTimer.unref?.();
   }
 
   private subscribeRuntime(sessionId: string, runtime: ConversationSessionRuntime): void {
@@ -262,34 +392,145 @@ export class ConversationWebSocketHub {
       const terminalEvent = this.sessions.get(sessionId)?.terminalEvent;
       if (terminalEvent) {
         send(socket, terminalEvent);
-        return;
+      } else {
+        send(socket, { type: "conversation.idle", session_id: sessionId });
       }
-      send(socket, { type: "conversation.idle", session_id: sessionId });
-      return;
+    } else {
+      send(socket, {
+        type: "conversation.active",
+        session_id: sessionId,
+        request_id: active.requestId,
+        provider_connection_id: active.providerConnectionId,
+        model: active.model,
+        checkpoint_id: active.checkpointId,
+        partial_text: active.partialText,
+        tool_progress: [...active.toolProgress.values()],
+        phase: active.phase,
+        started_at: active.startedAt,
+        latest_sequence: latestConversationEventSequence(sessionId, this.sessions.get(sessionId)?.workspaceId || "default"),
+      });
     }
-    send(socket, {
-      type: "conversation.active",
-      session_id: sessionId,
-      request_id: active.requestId,
-      provider_connection_id: active.providerConnectionId,
-      model: active.model,
-      checkpoint_id: active.checkpointId,
-      partial_text: active.partialText,
-      tool_progress: [...active.toolProgress.values()],
-      started_at: active.startedAt,
-      latest_sequence: latestConversationEventSequence(sessionId, this.sessions.get(sessionId)?.workspaceId || "default"),
-    });
     for (const waiter of this.desktopCapabilityWaiters.values()) {
       if (waiter.sessionId === sessionId) send(socket, waiter.payload);
     }
   }
 
-  private resolveDesktopCapability(command: DesktopCapabilityResultCommand): void {
+  private resolveDesktopCapability(sessionId: string, command: DesktopCapabilityResultCommand): void {
     const waiter = this.desktopCapabilityWaiters.get(command.capability_request_id);
-    if (!waiter || waiter.actionId !== command.action_id) return;
+    if (!waiter || waiter.sessionId !== sessionId || waiter.actionId !== command.action_id) return;
     clearTimeout(waiter.timeout);
+    clearInterval(waiter.attestationPoll);
     this.desktopCapabilityWaiters.delete(command.capability_request_id);
     waiter.resolve();
+  }
+
+  private interruptActiveTurn(
+    sessionId: string,
+    socket: WebSocket,
+    command: ConversationInterruptCommand,
+  ): void {
+    const runtime = this.sessions.get(sessionId);
+    const activeTurn = runtime?.activeTurn || null;
+    const requested = requestConversationTurnCancellation({
+      workspaceId: runtime?.workspaceId || "default",
+      sessionId,
+      requestId: command.request_id,
+      reason: "Task stopped by the user.",
+    });
+    if (!activeTurn || activeTurn.requestId !== command.request_id) {
+      if (requested) {
+        send(socket, {
+          type: "conversation.interrupt_requested",
+          request_id: command.request_id,
+          session_id: sessionId,
+          cancel_requested_at: requested.cancel_requested_at,
+        });
+        return;
+      }
+      send(socket, {
+        type: "conversation.error",
+        request_id: command.request_id,
+        session_id: sessionId,
+        code: "conversation_interrupt_not_active",
+        message: "This Task no longer has the requested active response.",
+      });
+      return;
+    }
+    if (activeTurn.controller.signal.aborted) return;
+
+    this.flushDelta(sessionId, activeTurn);
+    this.stopProviderWaitHeartbeat(activeTurn);
+    activeTurn.phase = {
+      phase: "interrupting",
+      summary: "Stopping safely and saving progress…",
+    };
+    activeTurn.phaseSequence += 1;
+    this.publish(sessionId, {
+      type: "conversation.phase",
+      request_id: activeTurn.requestId,
+      session_id: sessionId,
+      phase: activeTurn.phase.phase,
+      summary: activeTurn.phase.summary,
+    }, `conversation.phase:${activeTurn.requestId}:${activeTurn.phaseSequence}:interrupting`);
+    activeTurn.controller.abort(Object.assign(
+      new Error("Task stopped by the user."),
+      { code: "conversation_manual_interrupt" },
+    ));
+  }
+
+  requestDesktopCapability(
+    request: ConversationDesktopCapabilityRequest,
+    requestId = "conversation-recovery",
+  ): Promise<void> {
+    const sessionId = request.session_id;
+    return new Promise<void>((resolve, reject) => {
+      const capabilityRequestId = `desktop_${randomUUID()}`;
+      const payload = {
+        type: "conversation.desktop_action",
+        request_id: requestId,
+        session_id: sessionId,
+        capability_request_id: capabilityRequestId,
+        action_id: request.action_id,
+        action_type: request.type,
+        application_name: request.application_name,
+        capability_id: request.capability_id,
+        executor: request.executor,
+        risk_level: request.risk_level,
+        arguments: request.arguments,
+        workspace_access: request.workspace_access,
+        workspace_scope: request.workspace_scope,
+      };
+      const timeout = setTimeout(() => {
+        const waiter = this.desktopCapabilityWaiters.get(capabilityRequestId);
+        if (waiter) clearInterval(waiter.attestationPoll);
+        this.desktopCapabilityWaiters.delete(capabilityRequestId);
+        reject(Object.assign(new Error("Desktop approval was not received within 10 minutes. Open this Task in My Mate Desktop, approve the pending item, then retry from the saved checkpoint."), {
+          code: "desktop_capability_timeout",
+        }));
+      }, 600_000);
+      const attestationPoll = setInterval(() => {
+        const action = getConversationAction(sessionId, request.action_id);
+        const approved = action?.status === "running" && action.result?.approved === true && action.result?.desktop_attested === true;
+        const terminal = action?.status === "succeeded" || action?.status === "failed";
+        if (!approved && !terminal) return;
+        const waiter = this.desktopCapabilityWaiters.get(capabilityRequestId);
+        if (!waiter) return;
+        clearTimeout(waiter.timeout);
+        clearInterval(waiter.attestationPoll);
+        this.desktopCapabilityWaiters.delete(capabilityRequestId);
+        waiter.resolve();
+      }, 250);
+      this.desktopCapabilityWaiters.set(capabilityRequestId, {
+        sessionId,
+        actionId: request.action_id,
+        payload,
+        resolve,
+        reject,
+        timeout,
+        attestationPoll,
+      });
+      this.publish(sessionId, payload, `conversation.desktop_action:${capabilityRequestId}`);
+    });
   }
 
   private handleConnection(
@@ -320,7 +561,7 @@ export class ConversationWebSocketHub {
         return;
       }
       if (isDesktopCapabilityResultCommand(command)) {
-        this.resolveDesktopCapability(command);
+        this.resolveDesktopCapability(sessionId, command);
         return;
       }
       if (isConversationAttachCommand(command)) {
@@ -328,6 +569,10 @@ export class ConversationWebSocketHub {
           this.replay(sessionId, socket, Math.max(0, command.after_sequence || 0));
         }
         this.sendActiveSnapshot(sessionId, socket);
+        return;
+      }
+      if (isConversationInterruptCommand(command)) {
+        this.interruptActiveTurn(sessionId, socket, command);
         return;
       }
       if (!isConversationCommand(command)) {
@@ -367,10 +612,24 @@ export class ConversationWebSocketHub {
           model: command.model || "",
           checkpointId: "",
           partialText: "",
+          deltaBuffer: "",
+          deltaTimer: null,
           toolProgress: new Map(),
+          phase: { phase: "accepted", summary: "Request received" },
+          phaseSequence: 0,
           startedAt: new Date().toISOString(),
+          providerWaitStartedAt: null,
+          lastHeartbeatAt: 0,
+          heartbeatTimer: null,
         };
         runtime.activeTurn = activeTurn;
+        this.publish(sessionId, {
+          type: "conversation.phase",
+          request_id: command.request_id,
+          session_id: sessionId,
+          phase: activeTurn.phase.phase,
+          summary: activeTurn.phase.summary,
+        }, `conversation.phase:${command.request_id}:accepted`);
         try {
           const result = await runWithRequestContext(context, () =>
             this.options.turnHandler({
@@ -397,16 +656,31 @@ export class ConversationWebSocketHub {
                   checkpoint_id: checkpointId,
                 }, `conversation.started:${command.request_id}`);
               },
-              onDelta: (text) => {
-                activeTurn.partialText = `${activeTurn.partialText}${text}`.slice(-MAX_ACTIVE_TEXT_CHARACTERS);
+              onPhase: ({ phase, summary }) => {
+                this.flushDelta(sessionId, activeTurn);
+                if (phase === "retrying") activeTurn.partialText = "";
+                this.stopProviderWaitHeartbeat(activeTurn);
+                activeTurn.providerWaitStartedAt = phase === "responding" || phase === "retrying" ? Date.now() : null;
+                activeTurn.lastHeartbeatAt = 0;
+                if (activeTurn.providerWaitStartedAt !== null) {
+                  this.startProviderWaitHeartbeat(sessionId, activeTurn);
+                }
+                activeTurn.phase = { phase, summary };
+                activeTurn.phaseSequence += 1;
                 this.publish(sessionId, {
-                  type: "conversation.delta",
+                  type: "conversation.phase",
                   request_id: command.request_id,
                   session_id: sessionId,
-                  delta: text,
-                });
+                  phase,
+                  summary,
+                }, `conversation.phase:${command.request_id}:${activeTurn.phaseSequence}:${phase}`);
+              },
+              onDelta: (text) => {
+                this.queueDelta(sessionId, activeTurn, text);
               },
               onToolProgress: (progress) => {
+                this.flushDelta(sessionId, activeTurn);
+                this.stopProviderWaitHeartbeat(activeTurn);
                 const payload = {
                   type: "conversation.tool",
                   request_id: command.request_id,
@@ -419,63 +693,77 @@ export class ConversationWebSocketHub {
                 };
                 activeTurn.toolProgress.set(progress.action_id, payload);
                 this.publish(sessionId, payload, `conversation.tool:${progress.action_id}:${progress.status}`);
-              },
-              onDesktopCapability: (request) => new Promise<void>((resolve, reject) => {
-                const capabilityRequestId = `desktop_${randomUUID()}`;
-                const payload = {
-                  type: "conversation.desktop_action",
+                const toolFinished = progress.status === "succeeded" || progress.status === "failed";
+                activeTurn.phase = {
+                  phase: toolFinished ? "responding" : "starting",
+                  summary: toolFinished
+                    ? progress.status === "failed"
+                      ? `${progress.summary}; the model is reviewing the failure and saved evidence`
+                      : `${progress.summary}; returning the result to the model`
+                    : progress.summary,
+                };
+                activeTurn.phaseSequence += 1;
+                if (toolFinished) {
+                  activeTurn.providerWaitStartedAt = Date.now();
+                  activeTurn.lastHeartbeatAt = 0;
+                  this.startProviderWaitHeartbeat(sessionId, activeTurn);
+                } else {
+                  activeTurn.providerWaitStartedAt = null;
+                }
+                this.publish(sessionId, {
+                  type: "conversation.phase",
                   request_id: command.request_id,
                   session_id: sessionId,
-                  capability_request_id: capabilityRequestId,
-                  action_id: request.action_id,
-                  action_type: request.type,
-                  application_name: request.application_name,
-                  capability_id: request.capability_id,
-                  executor: request.executor,
-                  risk_level: request.risk_level,
-                  arguments: request.arguments,
-                  workspace_access: request.workspace_access,
-                  workspace_scope: request.workspace_scope,
-                };
-                const timeout = setTimeout(() => {
-                  this.desktopCapabilityWaiters.delete(capabilityRequestId);
-                  reject(Object.assign(new Error("Desktop capability confirmation timed out."), {
-                    code: "desktop_capability_timeout",
-                  }));
-                }, 120_000);
-                this.desktopCapabilityWaiters.set(capabilityRequestId, {
-                  sessionId,
-                  actionId: request.action_id,
-                  payload,
-                  resolve,
-                  reject,
-                  timeout,
-                });
-                this.publish(sessionId, payload, `conversation.desktop_action:${capabilityRequestId}`);
-              }),
+                  phase: activeTurn.phase.phase,
+                  summary: activeTurn.phase.summary,
+                }, `conversation.phase:${command.request_id}:${activeTurn.phaseSequence}:${activeTurn.phase.phase}`);
+              },
+              onDesktopCapability: (request) => this.requestDesktopCapability(request, command.request_id),
             }),
           );
+          this.flushDelta(sessionId, activeTurn);
+          const terminalStatus = conversationTerminalStatus(result);
+          const terminalType = `conversation.${terminalStatus}`;
           runtime.terminalEvent = {
-            type: "conversation.completed",
+            type: terminalType,
             request_id: command.request_id,
             session_id: sessionId,
             assistant_message: result.assistantMessage,
             session: result.session,
+            completion_contract: result.providerEvidence?.completion_contract ||
+              result.assistantMessage.content?.completion_contract || null,
+            checkpoint_id: activeTurn.checkpointId || null,
+            ...(terminalStatus === "completed" ? {} : {
+              code: terminalStatus === "blocked" ? "conversation_blocked" : "conversation_incomplete",
+              message: conversationTerminalMessage(result, terminalStatus),
+            }),
           };
-          this.publish(sessionId, runtime.terminalEvent, `conversation.completed:${command.request_id}`);
+          this.publish(sessionId, runtime.terminalEvent, `${terminalType}:${command.request_id}`);
         } catch (error) {
+          this.flushDelta(sessionId, activeTurn);
+          const errorCode = error && typeof error === "object" && "code" in error
+            ? String((error as { code?: unknown }).code || "conversation_failed")
+            : "conversation_failed";
+          const interruptedByUser = errorCode === "conversation_interrupted" ||
+            errorCode === "conversation_manual_interrupt";
           runtime.terminalEvent = {
-            type: "conversation.error",
+            type: interruptedByUser ? "conversation.interrupted" : "conversation.error",
             request_id: command.request_id,
             session_id: sessionId,
-            code:
-              error && typeof error === "object" && "code" in error
-                ? String((error as { code?: unknown }).code || "conversation_failed")
-                : "conversation_failed",
-            message: error instanceof Error ? error.message : "Conversation failed.",
+            code: interruptedByUser ? "conversation_interrupted" : errorCode,
+            checkpoint_id: activeTurn.checkpointId || null,
+            message: interruptedByUser
+              ? "Task stopped. Conversation history, completed work, and generated files are saved; continue when you are ready."
+              : error instanceof Error ? error.message : "Conversation failed.",
           };
-          this.publish(sessionId, runtime.terminalEvent, `conversation.error:${command.request_id}`);
+          this.publish(
+            sessionId,
+            runtime.terminalEvent,
+            `${interruptedByUser ? "conversation.interrupted" : "conversation.error"}:${command.request_id}`,
+          );
         } finally {
+          this.flushDelta(sessionId, activeTurn);
+          this.stopProviderWaitHeartbeat(activeTurn);
           if (runtime.activeTurn === activeTurn) runtime.activeTurn = null;
           if (!runtime.sockets.size) {
             runtime.cleanupTimer = setTimeout(() => {

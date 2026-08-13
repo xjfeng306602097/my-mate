@@ -94,10 +94,12 @@ export class WorkerRuntimeDispatcher implements RuntimeDispatcher {
   }
 
   notifyRunAction(runId: string, action: RunAction): void {
-    if (action === "cancel") {
+    if (action === "cancel" || action === "pause") {
       this.nodeProvisioner.cancelQueued?.({
         runId,
-        reason: "Run cancelled while waiting for Runtime Worker capacity.",
+        reason: action === "pause"
+          ? "Run paused while waiting for Runtime Worker capacity."
+          : "Run cancelled while waiting for Runtime Worker capacity.",
       });
     }
     if (action === "pause" || action === "resume" || action === "cancel") {
@@ -107,11 +109,16 @@ export class WorkerRuntimeDispatcher implements RuntimeDispatcher {
         }
         const lease = findActiveWorkerLeaseForJob(job.job_id);
         if (lease) {
+          // The active harness has no native suspension primitive.  A Pause is
+          // therefore a labelled, recoverable interruption: abort this job,
+          // retain the Run's paused state, and let RuntimeEngine requeue its
+          // node once the worker reports the interruption.
+          if (action === "resume") continue;
           this.workerHub.sendControl({
             workerId: lease.worker_id,
             jobId: job.job_id,
-            action,
-            reason: `run_${action}`,
+            action: action === "pause" ? "cancel" : action,
+            reason: action === "pause" ? "run_pause" : `run_${action}`,
           });
         }
       }

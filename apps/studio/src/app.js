@@ -12,6 +12,12 @@ import {
   taskTimelineFilters,
 } from "./task-timeline-model.js";
 import {
+  buildConversationTurnTimeline,
+  conversationTimelineCopy,
+  conversationTurnHeadline,
+  conversationTurnStatusLabel,
+} from "./conversation-timeline-model.js";
+import {
   AUTONOMY_MODES,
   autonomyModeCopy,
   deriveRepairGuidance,
@@ -26,11 +32,18 @@ import {
   undoGraphHistory,
   validateGraphTopology,
 } from "./graph-editor-model.js";
-import { NEW_SETUP_CONNECTION_ID, selectSetupConnection } from "./setup-connection-model.js";
+import {
+  NEW_SETUP_CONNECTION_ID,
+  canTestProviderConnection,
+  selectSetupConnection,
+} from "./setup-connection-model.js";
 import {
   countWorkspaceChangeKinds,
   formatWorkspaceBytes,
+  mergeWorkspaceChangeSet,
+  mergeWorkspaceChangeSets,
   openWorkspaceChangeSets,
+  reconcileWorkspaceChangeSelection,
   selectWorkspaceChangeSet,
   selectWorkspaceFile,
   workspaceChangeKindSymbol,
@@ -54,6 +67,8 @@ import {
   cloneWorkspaceSnapshot,
   isSameWorkspaceRun,
   isSameWorkspaceSession,
+  mergeWorkspaceSessionForActiveTurn,
+  mergeWorkspaceMessages,
   shouldAcceptWorkspaceSnapshot,
 } from "./workspace-snapshot-model.js";
 import {
@@ -72,7 +87,23 @@ import {
   validateAgentModelBinding,
 } from "./agent-model-binding-model.js";
 import {
+  AGENT_SKILL_PAGE_SIZE,
+  AGENT_SKILL_MODES,
+  DEFAULT_WORKSPACE_DENY_GLOBS,
+  additionalWorkspaceDenyGlobs,
+  agentContractJsonCustomized,
+  agentRecommendedSettingsCustomized,
+  agentSkillMode,
+  agentSkillPolicy,
+  applyAgentCapabilityBatchToDraft,
+  applyAgentCapabilityPreset,
+  applyAgentSkillMode,
+  buildAgentSkillSelectionModel,
+  unknownDeniedSkillIds,
+} from "./agent-editor-model.js";
+import {
   agentFieldLabel,
+  buildAgentEventConversation,
   buildSubAgentConversationPresentation,
   visibleAgentResultEntries,
 } from "./agent-conversation-presenter.js";
@@ -101,6 +132,7 @@ import {
   proposalStepContractSummary,
   proposalStepObjective,
 } from "./proposal-presentation-model.js";
+import { confirmProposalAfterWorkspaceAuthorization } from "./proposal-workspace-authorization.js";
 import {
   asyncResourcePresentation,
   beginAsyncResource,
@@ -113,17 +145,61 @@ import {
   dismissFeedback,
   enqueueFeedback,
   feedbackAriaRole,
+  feedbackSessionIdForChangeSet,
+  visibleFeedback,
 } from "./feedback-center-model.js";
 import {
+  buildDurableProposalCreateRequest,
   buildTaskExecutionRouteModel,
+  currentPlannerTemplateId,
   parseWorkflowCommand,
+  taskExecutionRouteHasOverride,
   taskExecutionRouteLabel,
+  taskExecutionRoutePreferenceLabel,
 } from "./task-execution-route-model.js";
 import {
   buildConversationUsageModel,
-  conversationMessageUsage,
   formatTokenCount,
 } from "./conversation-usage-model.js";
+import {
+  TASK_CONVERSATION_PIN_THRESHOLD_PX,
+  TASK_RAIL_MAX_WIDTH,
+  TASK_RAIL_MIN_WIDTH,
+  agentDagGateResolutionPayload,
+  agentStepInspectionPresentation,
+  buildTaskWorkflowGraph,
+  buildTaskRunbook,
+  buildConversationExecutionCards,
+  clampTaskRailWidth,
+  conversationMessageIdentity,
+  conversationTurnStatusPresentation,
+  canPreviewAppliedWorkspaceHtml,
+  dagProposalReviewPresentation,
+  effectiveAgentDelegationForInspection,
+  groupAgentOutputs,
+  hasTaskBreakdown,
+  isCurrentConversationRequestEvent,
+  mergeAgentDelegationSnapshots,
+  normalizeGuideSteps,
+  pendingAgentDagGateForStep,
+  preferredDagProposalId,
+  proposalConfirmationErrorPresentation,
+  resolveAgentDelegationForNode,
+  shouldStickConversationToLatest,
+  shouldMountTaskPreview,
+  taskContextPreviewTarget,
+  taskProgressPresentation,
+  taskResultPresentation,
+  taskOutputKeys,
+  taskWorkspaceDefaultRailTab,
+  taskWorkspaceRailTabs,
+  upsertTaskInventoryMission,
+} from "./task-workspace-model.js";
+import {
+  clampStudioSidebarWidth,
+  STUDIO_SIDEBAR_MAX_WIDTH,
+  STUDIO_SIDEBAR_MIN_WIDTH,
+} from "./studio-sidebar-resize-model.js";
 
 const NODE_TYPES = [
   "agent_task",
@@ -232,6 +308,7 @@ const PROVIDER_PROTOCOLS = {
   "codex-appserver": "Codex App Server",
   "anthropic-messages": "Anthropic Messages",
   "openai-compatible": "OpenAI compatible",
+  "openai-responses": "OpenAI Responses",
 };
 const PROVIDER_PRESETS = {
   openai: { label: "OpenAI", runtime: "codex", protocol: "codex-appserver", provider: "openai", model: "gpt-5.3-codex" },
@@ -287,6 +364,8 @@ const STUDIO_WORKSPACE_STORAGE = "my-mate.studio.workspace-id";
 const STUDIO_SETUP_DISMISSED_STORAGE = "my-mate.studio.setup-dismissed";
 const STUDIO_AUTONOMY_STORAGE = "my-mate.studio.autonomy-mode";
 const STUDIO_AGENT_DRAFT_STORAGE = "my-mate.studio.agent-draft";
+const STUDIO_SIDEBAR_WIDTH_STORAGE = "my-mate.studio.sidebar-width";
+const STUDIO_WORKSPACE_TREE_STORAGE = "my-mate.studio.workspace-tree-groups";
 const SESSION_WORKSPACE_CACHE_TTL_MS = 120_000;
 const desktopHost = globalThis.myMateDesktop || null;
 
@@ -388,6 +467,7 @@ function emptyAgentDefinitionDraft() {
     fallbackModels: "",
     allowModelEscalation: true,
     capabilityTags: "",
+    capabilityPreset: "read-only",
     allowDelegation: false,
     inputContractText: "{}",
     outputContractText: "{}",
@@ -396,6 +476,7 @@ function emptyAgentDefinitionDraft() {
     allowedTools: "workspace_read_text, workspace_search",
     deniedTools: "",
     maxToolRounds: 32,
+    skillMode: AGENT_SKILL_MODES.automatic,
     lockedSkills: [],
     deniedSkills: "",
     dynamicSkillActivation: true,
@@ -412,13 +493,15 @@ function emptyAgentDefinitionDraft() {
     workspaceWrite: false,
     workspaceReadGlobs: "**/*",
     workspaceWriteGlobs: "",
-    workspaceDenyGlobs: ".git/**, **/.env, **/.env.*, **/*.pem, **/*.key",
+    workspaceDenyGlobs: "",
   };
 }
 
 function agentDefinitionDraftFromRecords(definition, version) {
   const draft = emptyAgentDefinitionDraft();
   if (!definition) return draft;
+  const lockedSkills = (version?.skill_policy?.locked_skills || []).map((item) => item.skill_id);
+  const dynamicSkillActivation = version?.skill_policy?.dynamic_activation !== false;
   return {
     ...draft,
     name: definition.name || "",
@@ -438,6 +521,7 @@ function agentDefinitionDraftFromRecords(definition, version) {
     fallbackModels: (version?.model_policy?.fallback_models || []).join(", "),
     allowModelEscalation: version?.model_policy?.allow_model_escalation !== false,
     capabilityTags: (version?.capability_policy?.capability_tags || []).join(", "),
+    capabilityPreset: "custom",
     allowDelegation: version?.capability_policy?.allow_delegation === true,
     inputContractText: JSON.stringify(version?.capability_policy?.input_contract || {}, null, 2),
     outputContractText: JSON.stringify(version?.capability_policy?.output_contract || {}, null, 2),
@@ -446,9 +530,10 @@ function agentDefinitionDraftFromRecords(definition, version) {
     allowedTools: (version?.tool_policy?.allowed_tools || []).join(", "),
     deniedTools: (version?.tool_policy?.denied_tools || []).join(", "),
     maxToolRounds: version?.tool_policy?.max_tool_rounds ?? draft.maxToolRounds,
-    lockedSkills: (version?.skill_policy?.locked_skills || []).map((item) => item.skill_id),
+    skillMode: agentSkillMode({ lockedSkills, dynamicSkillActivation }),
+    lockedSkills,
     deniedSkills: (version?.skill_policy?.denied_skills || []).join(", "),
-    dynamicSkillActivation: version?.skill_policy?.dynamic_activation !== false,
+    dynamicSkillActivation,
     memoryEnabled: version?.memory_policy?.enabled !== false,
     automaticRecall: version?.memory_policy?.automatic_recall !== false,
     memoryWriteMode: version?.memory_policy?.write_mode || draft.memoryWriteMode,
@@ -462,7 +547,7 @@ function agentDefinitionDraftFromRecords(definition, version) {
     workspaceWrite: version?.workspace_policy?.write === true,
     workspaceReadGlobs: (version?.workspace_policy?.read_globs || (version?.workspace_policy?.read !== false ? ["**/*"] : [])).join(", "),
     workspaceWriteGlobs: (version?.workspace_policy?.write_globs || (version?.workspace_policy?.write === true ? ["**/*"] : [])).join(", "),
-    workspaceDenyGlobs: (version?.workspace_policy?.deny_globs || []).join(", "),
+    workspaceDenyGlobs: additionalWorkspaceDenyGlobs(version?.workspace_policy?.deny_globs || []).join(", "),
   };
 }
 
@@ -492,6 +577,15 @@ function emptyAgentOrchestrationState() {
     agentDraftSavedAt: "",
     agentDraftRestored: false,
     agentValidationVisible: false,
+    agentSkillQuery: "",
+    agentSkillResultPage: 1,
+    agentSkillSelectedPage: 1,
+    agentSkillHubOpen: false,
+    agentSkillHubSourceId: "",
+    agentSkillHubPath: "",
+    agentSkillHubScan: null,
+    agentSkillHubLoading: false,
+    agentSkillHubError: null,
     teamCreateOpen: false,
     createOpen: false,
     addTaskOpen: false,
@@ -637,6 +731,7 @@ const state = {
     notifications: [],
     selectedWorkspaceChangeId: "",
     selectedWorkspaceFile: "",
+    workspaceChangeArtifactDetails: {},
     confirmWorkspaceChangeAction: "",
     loading: false,
     error: null,
@@ -730,6 +825,7 @@ const state = {
     changeSetId: "",
     relativePath: "",
     detail: null,
+    artifactDetails: {},
   },
   streamStatus: "idle",
   streamError: null,
@@ -737,11 +833,32 @@ const state = {
   conversationSocketStatus: "idle",
   conversationSocketError: null,
   conversationStream: null,
+  pendingDesktopAction: null,
   actionLoading: {},
   humanInputDrafts: emptyHumanInputDrafts(),
   preview: {
     type: "workspace",
     key: null,
+  },
+  browserPreview: {
+    previewSessionId: "",
+    taskId: "",
+    allowedOrigin: "",
+    url: "",
+    status: "idle",
+    error: null,
+    viewport: "desktop",
+    expanded: false,
+    debugOpen: false,
+    consoleItems: [],
+    networkItems: [],
+    consoleErrors: 0,
+    consoleWarnings: 0,
+    networkFailures: 0,
+    mounted: false,
+    mountedPreviewSessionId: "",
+    mountedTaskId: "",
+    lastBoundsKey: "",
   },
   workspaceSelection: {
     type: "none",
@@ -772,12 +889,32 @@ const state = {
     workspaceFeedFilter: "all",
     workspaceFeedExpanded: false,
     taskConversationVisible: true,
+    conversationSearch: {
+      sessionId: "",
+      open: false,
+      query: "",
+      activeIndex: 0,
+    },
     taskRouteMenuOpen: false,
     taskConversationExpanded: false,
+    taskProgressExpanded: false,
     conversationActionExpanded: {},
     conversationActionDetailsExpanded: {},
+    conversationTurnExpanded: {},
+    conversationStepExpanded: {},
+    agentActivityExpanded: {},
+    taskGuideGroupsExpanded: {},
+    taskProgressTouched: false,
     agentDelegationNodeId: "",
-    agentDelegationTab: "activity",
+    agentDelegationDagId: "",
+    agentDelegationTab: "conversation",
+    taskRailTab: "task",
+    taskRailUserSelected: false,
+    taskRailVisibilityTouched: false,
+    taskRailCollapsed: false,
+    taskRailWidth: 420,
+    studioSidebarWidth: clampStudioSidebarWidth(savedStudioSidebarWidth(), globalThis.innerWidth),
+    taskContextExpanded: false,
     taskRuntimeExpanded: false,
     taskPlanExpanded: false,
     taskTimelineFilter: "all",
@@ -788,6 +925,7 @@ const state = {
     workspaceExternalMenu: null,
     taskContextMenu: null,
     archivedTaskGroups: {},
+    workspaceProjectGroups: savedWorkspaceProjectGroups(),
     taskSelectionIds: [],
     taskBulkArchiving: false,
     taskBulkArchiveOperation: null,
@@ -851,6 +989,7 @@ const state = {
     proposalLoading: false,
     proposalSaving: false,
     proposalConfirming: false,
+    proposalConfirmationError: null,
     proposalOverrides: {},
     error: null,
   },
@@ -869,6 +1008,8 @@ let authoringGraphConnection = null;
 let authoringNodeDrag = null;
 let authoringCanvasPan = null;
 let authoringGraphMarquee = null;
+let taskRailResize = null;
+let studioSidebarResize = null;
 let restoreWorkspaceFocusFromLocation = false;
 let workspaceLoadSeq = 0;
 let templateLoadSeq = 0;
@@ -889,6 +1030,10 @@ let agentDagDetailPollAttempts = 0;
 let agentDagDetailRequestSequence = 0;
 let sessionStreamErrorTimer = null;
 let sessionStreamRefreshTimer = null;
+let sessionStreamReconnectTimer = null;
+let sessionStreamReconnectAttempt = 0;
+let sessionStreamSessionId = "";
+let sessionStreamRunId = "";
 let agentEventStreamSource = null;
 let agentEventStreamRunId = "";
 let agentEventStreamStatus = "idle";
@@ -901,6 +1046,8 @@ let conversationSocketReconnectTimer = null;
 let conversationSocketReconnectAttempt = 0;
 let conversationReplayAfterSequence = null;
 let conversationReplayRepairing = false;
+let conversationStreamRenderTimer = null;
+let conversationWorkspaceRefreshTimer = null;
 let controlPlaneReconnectTimer = null;
 let controlPlaneReconnectAttempt = 0;
 const conversationEventSequences = new Map();
@@ -1064,12 +1211,52 @@ function pushStudioFeedback(tone, message, options = {}) {
     message,
     title: options.title || "",
     scope: options.scope || "global",
+    sessionId: options.sessionId || null,
   });
 }
 
+function compactSessionId(sessionId) {
+  const value = String(sessionId || "").trim();
+  if (value.length <= 22) return value;
+  return `${value.slice(0, 9)}...${value.slice(-7)}`;
+}
+
+async function copySessionId(sessionId) {
+  const value = String(sessionId || "").trim();
+  if (!value) return;
+  try {
+    let copied = false;
+    if (navigator.clipboard?.writeText) {
+      try {
+        await navigator.clipboard.writeText(value);
+        copied = true;
+      } catch {
+        // Electron may expose Clipboard API while denying its permission.
+      }
+    }
+    if (!copied) {
+      const fallback = document.createElement("textarea");
+      fallback.value = value;
+      fallback.setAttribute("readonly", "");
+      fallback.style.position = "fixed";
+      fallback.style.opacity = "0";
+      document.body.appendChild(fallback);
+      fallback.select();
+      copied = document.execCommand("copy");
+      fallback.remove();
+      if (!copied) throw new Error("Clipboard command was rejected.");
+    }
+    pushStudioFeedback("success", "Session ID copied.", { title: "Copied", scope: "conversation", sessionId: value });
+  } catch {
+    pushStudioFeedback("danger", "Session ID could not be copied.", { title: "Copy failed", scope: "conversation", sessionId: value });
+  }
+  render();
+}
+
 function renderFeedbackCenter() {
-  if (!state.feedback.items.length) return "";
-  return `<div class="feedback-center" aria-label="Recent notifications">${state.feedback.items.map((item) => `
+  const items = visibleFeedback(state.feedback, state.selectedSessionId || state.workspaceDetail?.session?.session_id || "");
+  if (!items.length) return "";
+  return `<div class="feedback-center" aria-label="Recent notifications">${items.map((item) => `
     <section class="feedback-toast ${escapeHtml(item.tone)}" role="${feedbackAriaRole(item.tone)}" aria-live="${item.tone === "danger" || item.tone === "warn" ? "assertive" : "polite"}">
       <span class="status-dot ${escapeHtml(item.tone)}"></span>
       <span>${item.title ? `<strong>${escapeHtml(item.title)}</strong>` : ""}<small>${escapeHtml(item.message)}</small></span>
@@ -1372,12 +1559,6 @@ function emptyEditor() {
         id: "node_backend",
         name: "Backend Task",
         timeout_seconds: 900,
-        config: {
-          allowed_tools: [],
-          output_contract: {
-            expected_artifacts: ["agent-report"],
-          },
-        },
       },
       {
         ...emptyNode(2),
@@ -1726,6 +1907,7 @@ function resetDurableProposalState(sessionId = "") {
   state.planner.confirmedProposalId = null;
   state.planner.activeProposal = null;
   state.planner.proposalSessionId = sessionId;
+  state.planner.proposalConfirmationError = null;
   state.planner.proposalOverrides = {};
 }
 
@@ -3275,6 +3457,11 @@ function resetWorkspaceDrilldownState({ resetFeed = true } = {}) {
   state.ui.runtimeGraphListFallback = false;
   state.ui.runtimeOverlayOpen = false;
   state.ui.taskConversationExpanded = false;
+  state.ui.taskProgressExpanded = false;
+  state.ui.taskProgressTouched = false;
+  state.ui.taskRailUserSelected = false;
+  state.ui.taskRailVisibilityTouched = false;
+  state.ui.taskContextExpanded = false;
   state.ui.taskRuntimeExpanded = false;
   state.ui.taskPlanExpanded = false;
   document.body.classList.remove("runtime-overlay-active");
@@ -3286,6 +3473,9 @@ function prepareWorkspaceSessionChange(nextSessionId) {
   workspaceLoadSeq += 1;
   closeSessionStream();
   resetWorkspaceDrilldownState();
+  // Transient success copy belongs to the task that produced it. Keeping it
+  // across a task switch makes an unrelated task appear to own that action.
+  state.notice = null;
   if (workspaceLoadController) {
     workspaceLoadController.abort();
     workspaceLoadController = null;
@@ -3344,6 +3534,19 @@ function showTaskWorkspacePending(sessionId) {
   workspace.setAttribute("aria-busy", "true");
   const title = workspace.querySelector(".topbar h2");
   if (title) title.textContent = getSessionInventoryTitle(sessionId);
+  const subtitle = workspace.querySelector(".topbar > div > p");
+  if (subtitle) subtitle.textContent = "Loading the latest task state...";
+  const badge = workspace.querySelector(".topbar .badge");
+  if (badge) {
+    badge.className = "badge neutral";
+    badge.textContent = "Loading task...";
+  }
+}
+
+function syncTaskInventoryMission(mission) {
+  if (!mission) return;
+  state.missions = upsertTaskInventoryMission(state.missions, mission);
+  state.workspaceMissions = upsertTaskInventoryMission(state.workspaceMissions, mission);
 }
 
 function reconcileWorkspaceSelection(detail = state.workspaceDetail) {
@@ -5169,9 +5372,9 @@ function renderExecutionRunControls(detail) {
       <div class="orchestrator-actions execution-control-actions">
         <button class="secondary" data-action="run-pause" data-run-id="${escapeHtml(runId)}" ${pauseLoading || !canPause ? "disabled" : ""}>${pauseLoading ? "Pausing..." : "Pause"}</button>
         <button class="secondary" data-action="run-resume" data-run-id="${escapeHtml(runId)}" ${resumeLoading || !canResume ? "disabled" : ""}>${resumeLoading ? "Resuming..." : "Resume"}</button>
-        <button class="secondary danger-action" data-action="run-cancel" data-run-id="${escapeHtml(runId)}" ${cancelLoading || !canCancel ? "disabled" : ""}>${cancelLoading ? "Cancelling..." : "Cancel"}</button>
+        <details class="execution-control-more"><summary>More</summary><button class="secondary danger-action" data-action="run-cancel" data-run-id="${escapeHtml(runId)}" ${cancelLoading || !canCancel ? "disabled" : ""}>${cancelLoading ? "Cancelling..." : "Cancel permanently"}</button></details>
       </div>
-      <small>${escapeHtml(detail?.workspace_state?.latest_run_summary || detail?.latest_run?.current_summary || "Use controls sparingly; run state changes are persisted through the control plane.")}</small>
+      <small>${escapeHtml(detail?.workspace_state?.latest_run_summary || detail?.latest_run?.current_summary || "Pause preserves this run. Use Stop in the active Task conversation to interrupt the current response and save a resumable checkpoint.")}</small>
     </section>
   `;
 }
@@ -6431,7 +6634,7 @@ function startRuntimeSupervision(runId) {
   scheduleRuntimeSupervision(runId, 0);
 }
 
-function closeSessionStream() {
+function closeSessionStream(options = {}) {
   stopRuntimeSupervision();
   closeAgentEventStream();
   if (sessionStreamErrorTimer) {
@@ -6442,10 +6645,17 @@ function closeSessionStream() {
     window.clearTimeout(sessionStreamRefreshTimer);
     sessionStreamRefreshTimer = null;
   }
+  if (sessionStreamReconnectTimer) {
+    window.clearTimeout(sessionStreamReconnectTimer);
+    sessionStreamReconnectTimer = null;
+  }
   if (state.streamSource) {
     state.streamSource.close();
     state.streamSource = null;
   }
+  sessionStreamSessionId = "";
+  sessionStreamRunId = "";
+  if (options?.preserveReconnectAttempt !== true) sessionStreamReconnectAttempt = 0;
   state.streamStatus = "idle";
   state.streamError = null;
 }
@@ -6463,6 +6673,14 @@ function closeConversationSocket(reason = "Conversation changed.") {
   if (conversationSocketReconnectTimer) {
     window.clearTimeout(conversationSocketReconnectTimer);
     conversationSocketReconnectTimer = null;
+  }
+  if (conversationStreamRenderTimer) {
+    window.clearTimeout(conversationStreamRenderTimer);
+    conversationStreamRenderTimer = null;
+  }
+  if (conversationWorkspaceRefreshTimer) {
+    window.clearTimeout(conversationWorkspaceRefreshTimer);
+    conversationWorkspaceRefreshTimer = null;
   }
   conversationSocket = null;
   conversationSocketSessionId = "";
@@ -6503,32 +6721,205 @@ function scheduleConversationSocketReconnect(sessionId) {
   }, delay);
 }
 
+function conversationStreamHasDurableReply(stream, messages) {
+  if (!stream?.completed || !Array.isArray(messages)) return false;
+  const completedMessageId = typeof stream.completedMessageId === "string"
+    ? stream.completedMessageId.trim()
+    : "";
+  const requestId = typeof stream.requestId === "string" ? stream.requestId.trim() : "";
+  const streamedText = typeof stream.text === "string" ? stream.text.trim() : "";
+  return messages.some((message) => {
+    if (!message || message.role !== "orchestrator") return false;
+    if (completedMessageId && message.message_id === completedMessageId) return true;
+    const content = message.content && typeof message.content === "object" ? message.content : {};
+    if (requestId && [content.request_id, content.turn_request_id, content.conversation_request_id]
+      .some((value) => typeof value === "string" && value.trim() === requestId)) {
+      return true;
+    }
+    // Older Control Plane snapshots do not expose the request id on messages.
+    // Use an exact text match only as a compatibility fallback; the completed
+    // event's assistant message id remains the authoritative path.
+    return !completedMessageId && streamedText !== "" && getMessageText(message).trim() === streamedText;
+  });
+}
+
+function scheduleConversationWorkspaceRefresh(sessionId, immediate = false, completedRequestId = "") {
+  if (!sessionId || sessionId !== getWorkspaceSessionId(state.workspaceDetail)) return;
+  if (conversationWorkspaceRefreshTimer) {
+    if (!immediate) return;
+    window.clearTimeout(conversationWorkspaceRefreshTimer);
+  }
+  conversationWorkspaceRefreshTimer = window.setTimeout(() => {
+    conversationWorkspaceRefreshTimer = null;
+    if (sessionId !== getWorkspaceSessionId(state.workspaceDetail)) return;
+    void loadSessionWorkspace(sessionId, false, { forceFresh: true }).then(() => {
+      if (sessionId !== getWorkspaceSessionId(state.workspaceDetail)) return;
+      const stream = state.conversationStream;
+      // A workspace_updated event does not carry the request id. If the
+      // latest live turn already completed, use its own id so a refresh that
+      // was scheduled by the projection can still reconcile the live copy.
+      const refreshRequestId = completedRequestId || (
+        stream?.sessionId === sessionId && stream.completed === true
+          ? stream.requestId
+          : ""
+      );
+      if (refreshRequestId && stream?.requestId === refreshRequestId) {
+        if (conversationStreamHasDurableReply(stream, state.workspaceDetail?.messages)) {
+          state.conversationStream = null;
+        } else if (completedRequestId && Number(stream.workspaceRefreshAttempts || 0) < 8) {
+          // A completed turn can be visible on the socket before the message
+          // list projection catches up. Keep the final live response visible
+          // and retry the reconciliation instead of flashing an empty feed.
+          stream.workspaceRefreshAttempts = Number(stream.workspaceRefreshAttempts || 0) + 1;
+          scheduleConversationWorkspaceRefresh(sessionId, false, completedRequestId);
+        }
+      }
+      renderTaskWorkspaceSurface();
+    });
+  }, immediate ? 0 : 100);
+}
+
+const EMPTY_CONVERSATION_MESSAGES = Object.freeze([]);
+const EMPTY_CONVERSATION_ACTIONS = Object.freeze([]);
+const conversationActionTurnIndexCache = new WeakMap();
+const conversationHistoryTimelineCache = new WeakMap();
+const conversationLiveTimelineCache = new WeakMap();
+
+function conversationCollectionRevision(items) {
+  const last = items.at(-1) || {};
+  return [
+    items.length,
+    last.action_id || last.message_id || "",
+    last.status || "",
+    last.updated_at || last.completed_at || last.created_at || "",
+    Array.isArray(last.content?.action_ids) ? last.content.action_ids.join(",") : "",
+  ].join(":");
+}
+
+function indexedConversationActions(actionsInput) {
+  const actions = Array.isArray(actionsInput) ? actionsInput : EMPTY_CONVERSATION_ACTIONS;
+  const revision = conversationCollectionRevision(actions);
+  const cached = conversationActionTurnIndexCache.get(actions);
+  if (cached?.revision === revision) return cached;
+  const byTurnRequestId = new Map();
+  for (const action of actions) {
+    const requestId = typeof action?.turn_request_id === "string" ? action.turn_request_id.trim() : "";
+    if (!requestId) continue;
+    if (!byTurnRequestId.has(requestId)) byTurnRequestId.set(requestId, []);
+    byTurnRequestId.get(requestId).push(action);
+  }
+  const index = { revision, byTurnRequestId };
+  conversationActionTurnIndexCache.set(actions, index);
+  return index;
+}
+
+function cachedConversationHistoryTimeline(messagesInput, actionsInput) {
+  const messages = Array.isArray(messagesInput) ? messagesInput : EMPTY_CONVERSATION_MESSAGES;
+  const actions = Array.isArray(actionsInput) ? actionsInput : EMPTY_CONVERSATION_ACTIONS;
+  const revision = `${conversationCollectionRevision(messages)}|${conversationCollectionRevision(actions)}`;
+  const cached = conversationHistoryTimelineCache.get(actions);
+  if (cached?.messages === messages && cached.revision === revision) return cached.timeline;
+  const timeline = buildConversationTurnTimeline({ messages, conversationActions: actions });
+  conversationHistoryTimelineCache.set(actions, { messages, revision, timeline });
+  return timeline;
+}
+
+function cachedConversationLiveTurn(stream, actionsInput) {
+  if (!stream?.requestId) return null;
+  const actions = Array.isArray(actionsInput) ? actionsInput : EMPTY_CONVERSATION_ACTIONS;
+  const actionIndex = indexedConversationActions(actions);
+  const toolProgressRevision = Number(stream.toolProgressRevision || 0);
+  const cached = conversationLiveTimelineCache.get(stream);
+  if (
+    cached?.actions === actions
+    && cached.actionRevision === actionIndex.revision
+    && cached.toolProgressRevision === toolProgressRevision
+  ) return cached.liveTurn;
+  const currentTurnActions = actionIndex.byTurnRequestId.get(stream.requestId) || EMPTY_CONVERSATION_ACTIONS;
+  const liveTurn = buildConversationTurnTimeline({ conversationActions: currentTurnActions, stream }).liveTurn;
+  conversationLiveTimelineCache.set(stream, {
+    actions,
+    actionRevision: actionIndex.revision,
+    toolProgressRevision,
+    liveTurn,
+  });
+  return liveTurn;
+}
+
+function conversationTimelineProjection({ messages, conversationActions, stream = null }) {
+  const history = cachedConversationHistoryTimeline(messages, conversationActions);
+  if (!stream?.requestId) return history;
+  return {
+    ...history,
+    liveTurn: cachedConversationLiveTurn(stream, conversationActions),
+    orphanTurns: history.orphanTurns.filter((turn) => turn.requestId !== stream.requestId),
+  };
+}
+
 function updateConversationStreamDom() {
   const stream = state.conversationStream;
   if (!stream) return;
+  const conversationScroll = document.querySelector(".task-conversation-rail .task-conversation-scroll");
+  const distanceBeforeUpdate = conversationScroll
+    ? Math.max(0, conversationScroll.scrollHeight - conversationScroll.clientHeight - conversationScroll.scrollTop)
+    : Number.POSITIVE_INFINITY;
+  const keepPinnedToLatest = shouldStickConversationToLatest(distanceBeforeUpdate, stream.text.length < 80);
   const textNode = document.querySelector(
     `[data-conversation-stream-id="${CSS.escape(stream.requestId)}"] [data-conversation-stream-text]`,
   );
   if (textNode) textNode.innerHTML = renderMarkdown(stream.text);
+  const phaseNode = document.querySelector(
+    `[data-conversation-stream-id="${CSS.escape(stream.requestId)}"] [data-conversation-phase]`,
+  );
+  if (phaseNode) {
+    phaseNode.textContent = stream.phase?.summary || "Working on the request";
+    phaseNode.dataset.phase = stream.phase?.phase || "accepted";
+  }
   const toolNode = document.querySelector(
     `[data-conversation-stream-id="${CSS.escape(stream.requestId)}"] [data-conversation-tool-progress]`,
   );
   if (toolNode) {
-    toolNode.innerHTML = (stream.toolProgress || []).map((progress) => `
-      <div class="conversation-tool-progress ${escapeHtml(progress.status || "running")}" title="${escapeHtml(progress.actionId || "")}">
-        <span class="status-dot ${progress.status === "succeeded" ? "success" : progress.status === "failed" ? "danger" : "warn"}"></span>
-        <span>${escapeHtml(progress.summary || progress.toolName || "Running tool")}</span>
-      </div>
-    `).join("");
+    const liveTurn = cachedConversationLiveTurn(stream, state.workspaceDetail?.conversation_actions);
+    // Open/closed state lives in state.ui (toggle events write there), so the
+    // 40ms innerHTML refresh never collapses a step the user just opened.
+    toolNode.innerHTML = renderConversationTurnTimelineBlock(liveTurn, { live: true, waterfall: true });
   }
-  const conversationScroll = document.querySelector(".task-conversation-rail .task-conversation-scroll");
-  if (conversationScroll) {
-    const distanceFromBottom = Math.max(0, conversationScroll.scrollHeight - conversationScroll.clientHeight - conversationScroll.scrollTop);
-    if (distanceFromBottom <= 72 || stream.text.length < 80) conversationScroll.scrollTop = conversationScroll.scrollHeight;
+  if (conversationScroll && keepPinnedToLatest) {
+    const pinToLatest = () => {
+      if (conversationScroll.isConnected) conversationScroll.scrollTop = conversationScroll.scrollHeight;
+    };
+    pinToLatest();
+    window.requestAnimationFrame(pinToLatest);
+  }
+  if (state.ui.conversationSearch?.open && state.ui.conversationSearch.query) {
+    applyConversationSearch({ scroll: false });
   }
 }
 
+function scheduleConversationStreamDomUpdate(immediate = false) {
+  if (conversationStreamRenderTimer) {
+    if (!immediate) return;
+    window.clearTimeout(conversationStreamRenderTimer);
+    conversationStreamRenderTimer = null;
+  }
+  if (immediate) {
+    updateConversationStreamDom();
+    return;
+  }
+  conversationStreamRenderTimer = window.setTimeout(() => {
+    conversationStreamRenderTimer = null;
+    updateConversationStreamDom();
+  }, 40);
+}
+
 async function handleConversationDesktopAction(payload) {
+  if (!desktopHost) {
+    state.pendingDesktopAction = payload;
+    state.conversationSocketError = "This task is waiting for one-time approval in My Mate Desktop. Open the same task in Desktop; it will resume automatically after you approve.";
+    renderTaskWorkspaceSurface();
+    return;
+  }
+  let handled = false;
   try {
     if (payload.action_type === "workspace.authorize") {
       if (!desktopHost?.workspace?.authorize || !state.desktop.workspace?.capabilityId) {
@@ -6544,6 +6935,7 @@ async function handleConversationDesktopAction(payload) {
         state.workspaceDetail.workspace_binding = response?.binding || state.workspaceDetail.workspace_binding;
         state.workspaceDetail.task_workspace = response?.task_workspace || state.workspaceDetail.task_workspace;
       }
+      handled = true;
     } else if (payload.action_type === "capability.execute") {
       if (!desktopHost?.capability?.execute) throw new Error("This capability requires an updated My Mate Desktop.");
       await desktopHost.capability.execute({
@@ -6554,6 +6946,7 @@ async function handleConversationDesktopAction(payload) {
         riskLevel: payload.risk_level || "T1",
         arguments: payload.arguments || {},
       });
+      handled = true;
     } else if (payload.action_type === "capability.approve") {
       if (!desktopHost?.capability?.approve) throw new Error("This capability action requires an updated My Mate Desktop.");
       await desktopHost.capability.approve({
@@ -6564,6 +6957,7 @@ async function handleConversationDesktopAction(payload) {
         riskLevel: payload.risk_level || "T2",
         arguments: payload.arguments || {},
       });
+      handled = true;
     } else {
       if (!desktopHost?.application?.open) throw new Error("This action requires My Mate Desktop.");
       await desktopHost.application.open({
@@ -6571,20 +6965,24 @@ async function handleConversationDesktopAction(payload) {
         actionId: payload.action_id || "",
         applicationName: payload.application_name || "",
       });
+      handled = true;
     }
   } catch (error) {
     state.conversationSocketError = error.message || "Desktop capability action failed.";
-  } finally {
-    try {
-      const socket = await openConversationSocket(payload.session_id || conversationSocketSessionId);
-      socket.send(JSON.stringify({
-        type: "conversation.desktop_result",
-        capability_request_id: payload.capability_request_id || "",
-        action_id: payload.action_id || "",
-      }));
-    } catch {
-      scheduleConversationSocketReconnect(payload.session_id || conversationSocketSessionId);
-    }
+    renderTaskWorkspaceSurface();
+    return;
+  }
+  if (!handled) return;
+  state.pendingDesktopAction = null;
+  try {
+    const socket = await openConversationSocket(payload.session_id || conversationSocketSessionId);
+    socket.send(JSON.stringify({
+      type: "conversation.desktop_result",
+      capability_request_id: payload.capability_request_id || "",
+      action_id: payload.action_id || "",
+    }));
+  } catch {
+    scheduleConversationSocketReconnect(payload.session_id || conversationSocketSessionId);
   }
 }
 
@@ -6630,26 +7028,53 @@ async function handleConversationSocketEvent(event) {
     return;
   }
   if (payload.type === "conversation.connected" || payload.type === "conversation.idle") return;
+  if (payload.type === "conversation.workspace_updated") {
+    scheduleConversationWorkspaceRefresh(payload.session_id || conversationSocketSessionId);
+    return;
+  }
   const requestId = typeof payload.request_id === "string" ? payload.request_id : "";
   if (payload.type === "conversation.active") {
     if (payload.session_id !== conversationSocketSessionId) return;
     state.conversationStream = {
       requestId,
+      sessionId: payload.session_id || conversationSocketSessionId,
       text: typeof payload.partial_text === "string" ? payload.partial_text : "",
       toolProgress: Array.isArray(payload.tool_progress)
         ? payload.tool_progress.map((progress) => ({
             actionId: progress.action_id || "",
             toolName: progress.tool_name || "",
             status: progress.status || "running",
-            summary: progress.summary || "Running tool",
-          }))
+          summary: progress.summary || "Running tool",
+        }))
         : [],
+      waterfall: true,
+      toolProgressRevision: 0,
+      completed: false,
+      completedMessageId: "",
+      workspaceRefreshAttempts: 0,
       providerConnectionId: payload.provider_connection_id || "",
       model: payload.model || "",
+      phase: payload.phase && typeof payload.phase === "object"
+        ? {
+            phase: payload.phase.phase || "accepted",
+            summary: payload.phase.summary || "Request received",
+          }
+        : { phase: "accepted", summary: "Request received" },
     };
     state.conversationSocketStatus = "streaming";
     state.conversationSocketError = null;
     renderTaskWorkspaceSurface();
+    return;
+  }
+  if (payload.type === "conversation.phase") {
+    if (payload.session_id !== conversationSocketSessionId) return;
+    if (state.conversationStream?.requestId === requestId) {
+      state.conversationStream.phase = {
+        phase: payload.phase || "accepted",
+        summary: payload.summary || "Working on the request",
+      };
+      scheduleConversationStreamDomUpdate(true);
+    }
     return;
   }
   if (payload.type === "conversation.desktop_action") {
@@ -6657,9 +7082,16 @@ async function handleConversationSocketEvent(event) {
     return;
   }
   const pending = conversationSocketRequests.get(requestId);
-  if (!pending && payload.type !== "conversation.completed" && payload.type !== "conversation.error") return;
+  const activeRequestMatches = isCurrentConversationRequestEvent({
+    requestId,
+    hasPendingRequest: Boolean(pending),
+    activeRequestId: state.conversationStream?.requestId || "",
+    eventSessionId: payload.session_id || "",
+    activeSessionId: state.conversationStream?.sessionId || "",
+  });
+  if (!activeRequestMatches) return;
   if (payload.type === "conversation.started") {
-    pending.started = true;
+    if (pending) pending.started = true;
     state.conversationSocketStatus = "streaming";
     if (state.conversationStream?.requestId === requestId) {
       state.conversationStream.providerConnectionId = payload.provider_connection_id || "";
@@ -6670,7 +7102,7 @@ async function handleConversationSocketEvent(event) {
   if (payload.type === "conversation.delta") {
     if (state.conversationStream?.requestId === requestId && typeof payload.delta === "string") {
       state.conversationStream.text += payload.delta;
-      updateConversationStreamDom();
+      scheduleConversationStreamDomUpdate();
     }
     return;
   }
@@ -6686,32 +7118,90 @@ async function handleConversationSocketEvent(event) {
         .findIndex((item) => item.actionId === progress.actionId);
       if (existingIndex >= 0) state.conversationStream.toolProgress[existingIndex] = progress;
       else state.conversationStream.toolProgress.push(progress);
-      updateConversationStreamDom();
+      state.conversationStream.toolProgressRevision = Number(state.conversationStream.toolProgressRevision || 0) + 1;
+      scheduleConversationStreamDomUpdate(true);
     }
     return;
   }
   if (payload.type === "conversation.completed") {
+    scheduleConversationStreamDomUpdate(true);
     conversationSocketRequests.delete(requestId);
     state.conversationSocketStatus = "open";
     state.conversationSocketError = null;
-    if (pending) pending.resolve(payload);
-    else if (payload.session_id === getWorkspaceSessionId(state.workspaceDetail)) {
-      state.conversationStream = null;
-      void loadSessionWorkspace(payload.session_id, true);
+    if (state.conversationStream?.requestId === requestId) {
+      state.conversationStream.completed = true;
+      state.conversationStream.completedMessageId = typeof payload.assistant_message?.message_id === "string"
+        ? payload.assistant_message.message_id
+        : "";
+      state.conversationStream.phase = {
+        phase: "completed",
+        summary: "Response saved; syncing the task history",
+      };
     }
+    if (state.pendingDesktopAction?.session_id === payload.session_id) state.pendingDesktopAction = null;
+    if (payload.session_id === getWorkspaceSessionId(state.workspaceDetail)) {
+      // Keep the visible streamed response until its durable message snapshot
+      // arrives. Clearing it first produces a blank flash on slower refreshes.
+      scheduleConversationWorkspaceRefresh(payload.session_id, true, requestId);
+    }
+    if (pending) pending.resolve(payload);
+    return;
+  }
+  if (payload.type === "conversation.interrupted" || payload.type === "conversation.blocked") {
+    scheduleConversationStreamDomUpdate(true);
+    conversationSocketRequests.delete(requestId);
+    state.conversationSocketStatus = "open";
+    state.conversationSocketError = null;
+    const blocked = payload.type === "conversation.blocked";
+    state.notice = payload.message || (blocked
+      ? "This response needs user action before it can continue."
+      : "The response was interrupted. Completed progress is saved and can be continued later.");
+    if (state.pendingDesktopAction?.session_id === payload.session_id) state.pendingDesktopAction = null;
+    if (payload.session_id === getWorkspaceSessionId(state.workspaceDetail)) {
+      if (state.conversationStream?.requestId === requestId) {
+        if (payload.assistant_message) {
+          state.conversationStream.completed = true;
+          state.conversationStream.completedMessageId = typeof payload.assistant_message?.message_id === "string"
+            ? payload.assistant_message.message_id
+            : "";
+          state.conversationStream.terminalStatus = blocked ? "blocked" : "interrupted";
+          state.conversationStream.terminalMessage = payload.message || "";
+          state.conversationStream.completionContract = payload.completion_contract ||
+            payload.assistant_message?.content?.completion_contract || null;
+          state.conversationStream.phase = {
+            phase: blocked ? "blocked" : "interrupted",
+            summary: blocked ? "Response blocked; review the required action" : "Response interrupted; completed progress was saved",
+          };
+        } else {
+          state.conversationStream = null;
+        }
+      }
+      scheduleConversationWorkspaceRefresh(payload.session_id, true, payload.assistant_message ? requestId : "");
+    }
+    if (pending) pending.resolve(payload);
+    renderTaskWorkspaceSurface();
     return;
   }
   if (payload.type === "conversation.error") {
+    if (payload.code === "conversation_interrupt_not_active") {
+      state.notice = "This response has already finished; the latest task state is shown below.";
+      if (state.conversationStream?.requestId === requestId) state.conversationStream.stopRequested = false;
+      scheduleConversationWorkspaceRefresh(payload.session_id || conversationSocketSessionId, true);
+      renderTaskWorkspaceSurface();
+      return;
+    }
+    scheduleConversationStreamDomUpdate(true);
     conversationSocketRequests.delete(requestId);
     const error = new Error(payload.message || "Conversation stream failed.");
     error.code = payload.code || "conversation_failed";
     error.started = pending?.started === true;
-    if (pending) pending.reject(error);
-    else if (payload.session_id === getWorkspaceSessionId(state.workspaceDetail)) {
+    if (payload.session_id === getWorkspaceSessionId(state.workspaceDetail)) {
       state.conversationSocketError = error.message;
-      state.conversationStream = null;
-      renderTaskWorkspaceSurface();
+      if (state.pendingDesktopAction?.session_id === payload.session_id) state.pendingDesktopAction = null;
+      if (state.conversationStream?.requestId === requestId) state.conversationStream = null;
+      scheduleConversationWorkspaceRefresh(payload.session_id, true);
     }
+    if (pending) pending.reject(error);
   }
 }
 
@@ -6789,6 +7279,41 @@ async function sendConversationSocketTurn(sessionId, input) {
   });
 }
 
+async function interruptConversationTurn() {
+  const sessionId = state.selectedSessionId || getWorkspaceSessionId(state.workspaceDetail);
+  const stream = state.conversationStream?.sessionId === sessionId ? state.conversationStream : null;
+  if (!sessionId || !stream?.requestId) return;
+  const confirmed = await studioConfirm({
+    type: "warning",
+    title: "Stop and save this task?",
+    message: "This stops the current response. Your conversation, completed steps, and generated files stay in the task so you can continue from this point later.",
+    confirmLabel: "Stop & save",
+    destructive: true,
+  });
+  if (!confirmed) return;
+
+  setActionLoading("conversation-interrupt", stream.requestId, true);
+  state.error = null;
+  state.notice = null;
+  stream.stopRequested = true;
+  stream.phase = { phase: "interrupting", summary: "Stopping safely and saving progress…" };
+  renderTaskWorkspaceSurface();
+  try {
+    const socket = await openConversationSocket(sessionId);
+    socket.send(JSON.stringify({
+      type: "conversation.interrupt",
+      request_id: stream.requestId,
+      auth: conversationSocketAuth(),
+    }));
+  } catch (error) {
+    stream.stopRequested = false;
+    state.error = error.message || "Could not stop the current task response.";
+  } finally {
+    setActionLoading("conversation-interrupt", stream.requestId, false);
+    renderTaskWorkspaceSurface();
+  }
+}
+
 function getWorkspaceRenderSignature(detail) {
   if (!detail) return "";
   return JSON.stringify({
@@ -6813,8 +7338,15 @@ function getWorkspaceRenderSignature(detail) {
     agent_dag: detail.agent_dag
       ? { dag_id: detail.agent_dag.dag_id || null, status: detail.agent_dag.status || null, state_revision: detail.agent_dag.state_revision || 0 }
       : null,
+    agent_dags: (detail.agent_dags || []).map((dag) => ({
+      dag_id: dag.dag_id || null,
+      status: dag.status || null,
+      state_revision: dag.state_revision || 0,
+    })),
+    agent_dag_retry: detail.agent_dag_retry || null,
     agent_dag_artifacts: detail.agent_dag_artifacts || [],
     agent_delegations: detail.agent_delegations || [],
+    task_guide: detail.task_guide || [],
     conversation_actions: detail.conversation_actions || [],
     workspace_files: detail.workspace_files || [],
     workspace_change_set: detail.workspace_change_set
@@ -6846,26 +7378,6 @@ function getWorkspaceRenderSignature(detail) {
   });
 }
 
-function mergeAgentDelegationEvents(nextDelegations, currentDelegations) {
-  const currentByRun = new Map((currentDelegations || []).map((item) => [item.agent_run_id, item]));
-  return (nextDelegations || []).map((item) => {
-    const current = currentByRun.get(item.agent_run_id) || null;
-    const merged = [...(current?.events || []), ...(item.events || [])];
-    const events = [...new Map(merged.map((event) => [event.event_id, event])).values()]
-      .sort((left, right) => Number(left.sequence || 0) - Number(right.sequence || 0))
-      .slice(-500);
-    return {
-      ...item,
-      events,
-      latest_event_sequence: Math.max(
-        Number(item.latest_event_sequence || 0),
-        Number(current?.latest_event_sequence || 0),
-        Number(events.at(-1)?.sequence || 0),
-      ),
-    };
-  });
-}
-
 function applyWorkspaceSnapshot(snapshot) {
   if (!shouldAcceptWorkspaceSnapshot(state.workspaceDetail, snapshot)) return false;
   const previousSignature = getWorkspaceRenderSignature(state.workspaceDetail);
@@ -6879,9 +7391,22 @@ function applyWorkspaceSnapshot(snapshot) {
   const currentRuntimeEvaluations = state.workspaceDetail?.runtime_evaluations || [];
   const currentRuntimeReplay = state.workspaceDetail?.runtime_replay || null;
   const snapshotGraph = snapshot.runtime_graph || snapshot.runtimeGraph || null;
+  const previousDagId = state.workspaceDetail?.agent_dag?.dag_id || "";
+  const incomingDagId = snapshot?.agent_dag?.dag_id || "";
+  const incomingSessionId = snapshot?.session?.session_id || snapshot?.session?.id || "";
+  const activeTurnForSession = Boolean(
+    state.conversationStream?.requestId &&
+    state.conversationStream?.sessionId === incomingSessionId,
+  );
   state.workspaceDetail = {
-    session: snapshot.session || null,
-    messages: snapshot.messages || [],
+    session: mergeWorkspaceSessionForActiveTurn(
+      state.workspaceDetail?.session || null,
+      snapshot.session || null,
+      { activeSessionId: incomingSessionId, hasActiveTurn: activeTurnForSession },
+    ),
+    messages: preserveSessionState
+      ? mergeWorkspaceMessages(state.workspaceDetail?.messages, snapshot.messages)
+      : snapshot.messages || [],
     latest_run: snapshot.latest_run || null,
     selected_run_id: snapshot.selected_run_id || snapshot.latest_run?.run_id || null,
     workspace_state: snapshot.workspace_state || {},
@@ -6915,12 +7440,23 @@ function applyWorkspaceSnapshot(snapshot) {
       (preserveRunState && currentRuntimeProjection?.run_id === latestRunId ? currentRuntimeReplay : null),
     artifacts: snapshot.artifacts ?? (preserveRunState ? state.workspaceDetail?.artifacts || [] : []),
     agent_dag: snapshot.agent_dag === undefined && preserveSessionState ? state.workspaceDetail?.agent_dag || null : snapshot.agent_dag || null,
+    agent_dags: snapshot.agent_dags ?? (preserveSessionState ? state.workspaceDetail?.agent_dags || [] : []),
+    agent_dag_retry: snapshot.agent_dag_retry === undefined && preserveSessionState ? state.workspaceDetail?.agent_dag_retry || null : snapshot.agent_dag_retry || null,
+    agent_dag_gates: snapshot.agent_dag_gates ?? (preserveSessionState ? state.workspaceDetail?.agent_dag_gates || [] : []),
     agent_dag_artifacts: snapshot.agent_dag_artifacts ?? (preserveSessionState ? state.workspaceDetail?.agent_dag_artifacts || [] : []),
-    agent_delegations: mergeAgentDelegationEvents(
+    agent_delegations: mergeAgentDelegationSnapshots(
       snapshot.agent_delegations ?? (preserveSessionState ? state.workspaceDetail?.agent_delegations || [] : []),
       preserveSessionState ? state.workspaceDetail?.agent_delegations || [] : [],
+      {
+        preserveMissing: preserveSessionState && (
+          snapshot.agent_dag === undefined || (incomingDagId && incomingDagId === previousDagId)
+        ),
+      },
     ),
     conversation_actions: snapshot.conversation_actions ?? (preserveSessionState ? state.workspaceDetail?.conversation_actions || [] : []),
+    task_guide: snapshot.task_guide ?? (preserveSessionState ? state.workspaceDetail?.task_guide || [] : []),
+    browser_sessions: snapshot.browser_sessions ?? (preserveSessionState ? state.workspaceDetail?.browser_sessions || [] : []),
+    browser_debug_summary: snapshot.browser_debug_summary ?? (preserveSessionState ? state.workspaceDetail?.browser_debug_summary || null : null),
     workspace_change_set:
       snapshot.workspace_change_set === undefined && preserveSessionState
         ? state.workspaceDetail?.workspace_change_set || null
@@ -6945,6 +7481,25 @@ function applyWorkspaceSnapshot(snapshot) {
     task_checkpoint: snapshot.task_checkpoint ?? (preserveSessionState ? state.workspaceDetail?.task_checkpoint || null : null),
     task_checkpoint_session_aggregate: snapshot.task_checkpoint_session_aggregate ?? (preserveSessionState ? state.workspaceDetail?.task_checkpoint_session_aggregate || null : null),
   };
+  const projectedPreview = (state.workspaceDetail.browser_sessions || []).find((item) => item.status !== "closed") || null;
+  if (
+    projectedPreview &&
+    (state.browserPreview.taskId !== projectedPreview.session_id ||
+      state.browserPreview.previewSessionId !== projectedPreview.preview_session_id)
+  ) {
+    state.browserPreview = {
+      ...state.browserPreview,
+      previewSessionId: projectedPreview.preview_session_id,
+      taskId: projectedPreview.session_id,
+      allowedOrigin: projectedPreview.allowed_origin,
+      url: projectedPreview.allowed_origin,
+      status: projectedPreview.status,
+      error: null,
+      expanded: false,
+      mounted: false,
+      lastBoundsKey: "",
+    };
+  }
   syncTaskWorkspaceChangeSet(state.workspaceDetail.workspace_change_set);
   reconcileWorkspaceSelection(state.workspaceDetail);
   return previousSignature !== getWorkspaceRenderSignature(state.workspaceDetail);
@@ -7245,14 +7800,26 @@ async function loadRouteCompareForWorkspace(selection = null, shouldRender = tru
 }
 
 function openSessionStream(sessionId, options = {}) {
-  closeSessionStream();
   if (!sessionId) return;
+  const selectedRunId = options?.runId || getWorkspaceSelectedRunId(state.workspaceDetail) || "";
+  if (
+    options?.force !== true &&
+    state.streamSource &&
+    state.streamSource.readyState !== EventSource.CLOSED &&
+    sessionStreamSessionId === sessionId &&
+    sessionStreamRunId === selectedRunId
+  ) {
+    startRuntimeSupervision(selectedRunId);
+    return;
+  }
+  closeSessionStream({ preserveReconnectAttempt: options?.force === true });
   state.streamStatus = "connecting";
   state.streamError = null;
-  const selectedRunId = options?.runId || getWorkspaceSelectedRunId(state.workspaceDetail) || "";
   const streamQuery = selectedRunId ? `?run_id=${encodeURIComponent(selectedRunId)}` : "";
   const source = new EventSource(`/api/sessions/${encodeURIComponent(sessionId)}/stream${streamQuery}`);
   state.streamSource = source;
+  sessionStreamSessionId = sessionId;
+  sessionStreamRunId = selectedRunId;
   startRuntimeSupervision(selectedRunId);
   const isCurrentStream = () =>
     state.streamSource === source &&
@@ -7266,6 +7833,11 @@ function openSessionStream(sessionId, options = {}) {
       sessionStreamErrorTimer = null;
     }
     const hadVisibleError = !!state.streamError;
+    if (sessionStreamReconnectTimer) {
+      window.clearTimeout(sessionStreamReconnectTimer);
+      sessionStreamReconnectTimer = null;
+    }
+    sessionStreamReconnectAttempt = 0;
     state.streamStatus = "open";
     state.streamError = null;
     if (hadVisibleError) renderTaskWorkspaceSurface();
@@ -7280,7 +7852,7 @@ function openSessionStream(sessionId, options = {}) {
       // initial snapshot. Fetching the detail keeps the renderer compatible
       // with older full workspace.updated payloads without buffering a large
       // Workspace snapshot in the server or browser event queue.
-      void loadSessionWorkspace(sessionId, false, { runId: selectedRunId }).then(() => {
+      void loadSessionWorkspace(sessionId, false, { runId: selectedRunId, forceFresh: true }).then(() => {
         if (isCurrentStream()) renderTaskWorkspaceSurface();
       });
     }, 100);
@@ -7351,9 +7923,18 @@ function openSessionStream(sessionId, options = {}) {
     sessionStreamErrorTimer = window.setTimeout(() => {
       sessionStreamErrorTimer = null;
       if (!isCurrentStream() || state.streamStatus !== "error") return;
-      state.streamError = "Session stream disconnected.";
+      state.streamError = "Task updates interrupted. Reconnecting...";
       renderTaskWorkspaceSurface();
     }, 1500);
+    if (!sessionStreamReconnectTimer) {
+      const delay = Math.min(10_000, 500 * (2 ** Math.min(sessionStreamReconnectAttempt, 5)));
+      sessionStreamReconnectAttempt += 1;
+      sessionStreamReconnectTimer = window.setTimeout(() => {
+        sessionStreamReconnectTimer = null;
+        if (!isCurrentStream() || state.streamStatus !== "error") return;
+        openSessionStream(sessionId, { runId: selectedRunId, force: true });
+      }, delay);
+    }
   });
 }
 
@@ -7936,7 +8517,7 @@ async function createAgentFromEditor() {
           model_policy: agentModelPolicyPayload(draft),
           capability_policy: { capability_tags: parseCsv(draft.capabilityTags), allow_delegation: draft.allowDelegation, input_contract: inputContract.value, output_contract: outputContract.value, acceptance_criteria: draft.acceptanceCriteriaText.split(/\r?\n/u).map((item) => item.trim()).filter(Boolean), verification_steps: draft.verificationStepsText.split(/\r?\n/u).map((item) => item.trim()).filter(Boolean) },
           tool_policy: { allowed_tools: parseCsv(draft.allowedTools), denied_tools: parseCsv(draft.deniedTools), max_tool_rounds: Number(draft.maxToolRounds) },
-          skill_policy: { locked_skills: draft.lockedSkills.map((skillId) => ({ skill_id: skillId, version: null })), denied_skills: parseCsv(draft.deniedSkills), dynamic_activation: draft.dynamicSkillActivation },
+          skill_policy: agentSkillPolicy(draft),
           memory_policy: { enabled: draft.memoryEnabled, automatic_recall: draft.automaticRecall, write_mode: draft.memoryWriteMode },
           context_policy: { compression_enabled: draft.compressionEnabled, compression_threshold_percent: Number(draft.compressionThreshold), max_continuation_rounds: Number(draft.continuationRounds) },
           runtime_policy: { runtime: "native", sandbox: draft.sandbox, timeout_seconds: Number(draft.timeoutSeconds) },
@@ -7963,7 +8544,7 @@ async function createAgentFromEditor() {
         model_policy: agentModelPolicyPayload(draft),
         capability_policy: { capability_tags: parseCsv(draft.capabilityTags), allow_delegation: draft.allowDelegation, input_contract: inputContract.value, output_contract: outputContract.value, acceptance_criteria: draft.acceptanceCriteriaText.split(/\r?\n/u).map((item) => item.trim()).filter(Boolean), verification_steps: draft.verificationStepsText.split(/\r?\n/u).map((item) => item.trim()).filter(Boolean) },
         tool_policy: { allowed_tools: parseCsv(draft.allowedTools), denied_tools: parseCsv(draft.deniedTools), max_tool_rounds: Number(draft.maxToolRounds) },
-        skill_policy: { locked_skills: draft.lockedSkills.map((skillId) => ({ skill_id: skillId, version: null })), denied_skills: parseCsv(draft.deniedSkills), dynamic_activation: draft.dynamicSkillActivation },
+        skill_policy: agentSkillPolicy(draft),
         memory_policy: { enabled: draft.memoryEnabled, automatic_recall: draft.automaticRecall, write_mode: draft.memoryWriteMode },
         context_policy: { compression_enabled: draft.compressionEnabled, compression_threshold_percent: Number(draft.compressionThreshold), max_continuation_rounds: Number(draft.continuationRounds) },
         runtime_policy: { runtime: "native", sandbox: draft.sandbox, timeout_seconds: Number(draft.timeoutSeconds) },
@@ -8026,6 +8607,19 @@ async function disableAgentFromEditor() {
   }
 }
 
+function resetAgentSkillSelectionUi() {
+  const orchestration = state.agentOrchestration;
+  orchestration.agentSkillQuery = "";
+  orchestration.agentSkillResultPage = 1;
+  orchestration.agentSkillSelectedPage = 1;
+  orchestration.agentSkillHubOpen = false;
+  orchestration.agentSkillHubSourceId = "";
+  orchestration.agentSkillHubPath = "";
+  orchestration.agentSkillHubScan = null;
+  orchestration.agentSkillHubLoading = false;
+  orchestration.agentSkillHubError = null;
+}
+
 function openAgentDefinitionEditor(agentId = "") {
   const definition = state.agentDefinitions.find((item) => item.agent_id === agentId) || null;
   const version = definition
@@ -8039,11 +8633,26 @@ function openAgentDefinitionEditor(agentId = "") {
   state.agentOrchestration.agentDraft = localDraft?.draft
     ? { ...baseDraft, ...localDraft.draft }
     : baseDraft;
+  if (localDraft?.draft && !Object.values(AGENT_SKILL_MODES).includes(localDraft.draft.skillMode)) {
+    state.agentOrchestration.agentDraft.skillMode = agentSkillMode({
+      lockedSkills: state.agentOrchestration.agentDraft.lockedSkills,
+      dynamicSkillActivation: state.agentOrchestration.agentDraft.dynamicSkillActivation,
+    });
+  }
+  if (localDraft?.draft && !["read-only", "workspace-write", "custom"].includes(localDraft.draft.capabilityPreset)) {
+    const permissionFields = ["allowedTools", "deniedTools", "lockedSkills", "deniedSkills", "dynamicSkillActivation", "workspaceRead", "workspaceWrite"];
+    const customized = permissionFields.some((field) => JSON.stringify(localDraft.draft[field]) !== JSON.stringify(baseDraft[field]));
+    state.agentOrchestration.agentDraft.capabilityPreset = customized ? "custom" : baseDraft.capabilityPreset;
+  }
+  state.agentOrchestration.agentDraft.workspaceDenyGlobs = additionalWorkspaceDenyGlobs(
+    state.agentOrchestration.agentDraft.workspaceDenyGlobs,
+  ).join(", ");
   state.agentOrchestration.agentDraftDirty = false;
   state.agentOrchestration.agentDraftSavedAt = localDraft?.saved_at || "";
   state.agentOrchestration.agentDraftRestored = Boolean(localDraft?.draft);
   state.agentOrchestration.agentValidationVisible = false;
   state.agentOrchestration.error = null;
+  resetAgentSkillSelectionUi();
   render();
   window.setTimeout(() => document.querySelector('.agent-editor input[data-field="agentDefinition.name"]')?.focus(), 0);
 }
@@ -8056,6 +8665,7 @@ function closeAgentDefinitionEditor() {
   state.agentOrchestration.agentDraftSavedAt = "";
   state.agentOrchestration.agentDraftRestored = false;
   state.agentOrchestration.agentValidationVisible = false;
+  resetAgentSkillSelectionUi();
   render();
 }
 
@@ -8182,7 +8792,14 @@ async function applyAgentDagAction(dagId, action) {
       await request(`/api/agent-dags/${encodeURIComponent(dagId)}/retry`, { method: "POST", body: JSON.stringify({ reason: "Retry requested from Studio." }) });
       await request(`/api/agent-dags/${encodeURIComponent(dagId)}/run`, { method: "POST", body: "{}" });
     } else {
-      await request(`/api/agent-dags/${encodeURIComponent(dagId)}/${action}`, { method: "POST", body: JSON.stringify(action === "cancel" ? { reason: "Cancelled from Studio." } : {}) });
+      const reason = action === "cancel"
+        ? "Cancelled permanently from Studio."
+        : action === "pause"
+          ? "Paused from Studio; preserve completed work for resume."
+          : action === "resume"
+            ? "Resume requested from Studio."
+            : "";
+      await request(`/api/agent-dags/${encodeURIComponent(dagId)}/${action}`, { method: "POST", body: JSON.stringify(reason ? { reason } : {}) });
     }
     await refreshAgentOrchestration(dagId);
   } catch (error) {
@@ -8198,6 +8815,11 @@ async function retryTaskAgentDag() {
   const dagId = detail?.agent_dag?.dag_id || "";
   const sessionId = detail?.session?.session_id || state.selectedSessionId || "";
   if (!dagId || !sessionId) return;
+  if (detail?.agent_dag_retry?.retryable === false) {
+    state.error = detail.agent_dag_retry.reason || "This Workflow cannot be retried without new upstream material.";
+    render();
+    return;
+  }
   setActionLoading("task-agent-dag-retry", dagId, true);
   state.error = null;
   state.notice = null;
@@ -8220,6 +8842,7 @@ async function retryTaskAgentDag() {
     state.notice = "Reviewer feedback was passed to the affected Agents. Revision is running.";
   } catch (error) {
     state.error = error.message || "The rejected Agent work could not be retried.";
+    await loadSessionWorkspace(sessionId, false).catch(() => {});
   } finally {
     setActionLoading("task-agent-dag-retry", dagId, false);
     render();
@@ -8349,18 +8972,18 @@ async function loadInbox(shouldRender = true) {
     state.inbox.approvals = approvals.items || [];
     state.inbox.humanInputs = humanInputs.items || [];
     state.inbox.alerts = alerts.items || [];
-    state.inbox.workspaceChanges = workspaceChanges.items || [];
+    state.inbox.workspaceChanges = mergeWorkspaceChangeSets(
+      state.inbox.workspaceChanges,
+      workspaceChanges.items || [],
+    );
     state.inbox.memoryCandidates = memoryCandidates.items || [];
     state.inbox.notifications = notifications.items || [];
-    const selectedChangeSet = selectWorkspaceChangeSet(
-      state.inbox.workspaceChanges,
-      state.inbox.selectedWorkspaceChangeId,
-    );
-    state.inbox.selectedWorkspaceChangeId = selectedChangeSet?.change_set_id || "";
-    state.inbox.selectedWorkspaceFile = selectWorkspaceFile(
-      selectedChangeSet,
-      state.inbox.selectedWorkspaceFile,
-    )?.relative_path || "";
+    const selection = reconcileWorkspaceChangeSelection(state.inbox.workspaceChanges, {
+      changeSetId: state.inbox.selectedWorkspaceChangeId,
+      relativePath: state.inbox.selectedWorkspaceFile,
+    });
+    state.inbox.selectedWorkspaceChangeId = selection.changeSetId;
+    state.inbox.selectedWorkspaceFile = selection.relativePath;
     completeResourceLoad("inbox", getInboxOpenCount());
   } catch (error) {
     state.inbox.error = error.message || "Failed to load items that need attention.";
@@ -8552,22 +9175,32 @@ async function updateNotification(notificationId, action) {
   render();
 }
 
-function selectWorkspaceChangeSetForReview(changeSetId) {
+async function selectWorkspaceChangeSetForReview(changeSetId) {
   const selected = selectWorkspaceChangeSet(state.inbox.workspaceChanges, changeSetId);
   state.inbox.selectedWorkspaceChangeId = selected?.change_set_id || "";
   state.inbox.selectedWorkspaceFile = selectWorkspaceFile(selected)?.relative_path || "";
   state.inbox.confirmWorkspaceChangeAction = "";
   state.error = null;
   render();
+  await loadWorkspaceChangeArtifactPreview(
+    state.inbox.selectedWorkspaceChangeId,
+    state.inbox.selectedWorkspaceFile,
+  );
+  render();
 }
 
-function selectWorkspaceChangeFileForReview(relativePath) {
+async function selectWorkspaceChangeFileForReview(relativePath) {
   const selected = selectWorkspaceChangeSet(
     state.inbox.workspaceChanges,
     state.inbox.selectedWorkspaceChangeId,
   );
   state.inbox.selectedWorkspaceFile = selectWorkspaceFile(selected, relativePath)?.relative_path || "";
   state.inbox.confirmWorkspaceChangeAction = "";
+  render();
+  await loadWorkspaceChangeArtifactPreview(
+    state.inbox.selectedWorkspaceChangeId,
+    state.inbox.selectedWorkspaceFile,
+  );
   render();
 }
 
@@ -8579,7 +9212,7 @@ function openWorkspaceChangeFileReview(changeSetId, relativePath) {
   switchDesktopNav("inbox");
 }
 
-function openTaskWorkspaceChangeReview() {
+async function openTaskWorkspaceChangeReview() {
   const changeSet = state.workspaceDetail?.workspace_change_set || null;
   if (!changeSet || changeSet.status !== "pending") return;
   syncTaskWorkspaceChangeSet(changeSet);
@@ -8589,6 +9222,11 @@ function openTaskWorkspaceChangeReview() {
   state.ui.taskWorkspaceChangeOpen = true;
   state.error = null;
   render();
+  await loadWorkspaceChangeArtifactPreview(
+    state.inbox.selectedWorkspaceChangeId,
+    state.inbox.selectedWorkspaceFile,
+  );
+  if (state.ui.taskWorkspaceChangeOpen) render();
 }
 
 async function resolveWorkspaceChangeSet(mode) {
@@ -8597,21 +9235,33 @@ async function resolveWorkspaceChangeSet(mode) {
     state.inbox.selectedWorkspaceChangeId,
   );
   if (!selected || !["apply", "reject"].includes(mode)) return;
+  const feedbackSessionId = feedbackSessionIdForChangeSet(
+    selected,
+    state.selectedSessionId,
+    state.workspaceDetail?.session?.session_id,
+  );
   setActionLoading("workspace-change", selected.change_set_id, true);
   state.error = null;
   state.notice = null;
   render();
   try {
+    let result = null;
+    const idempotencyKey = `studio-workspace-change:${selected.change_set_id}`;
     if (mode === "apply" && desktopHost?.workspace?.applyChangeSet && state.desktop.workspace) {
-      await desktopHost.workspace.applyChangeSet({
+      result = await desktopHost.workspace.applyChangeSet({
         capabilityId: state.desktop.workspace.capabilityId,
         changeSetId: selected.change_set_id,
+        idempotencyKey,
       });
     } else {
-      await request(
+      result = await request(
         `/api/runtime/workspace-change-sets/${encodeURIComponent(selected.change_set_id)}/${mode}`,
-        { method: "POST", body: JSON.stringify({ comment: "Reviewed in My Mate Studio" }) },
+        { method: "POST", body: JSON.stringify({ comment: "Reviewed in My Mate Studio", ...(mode === "apply" ? { idempotency_key: idempotencyKey } : {}) }) },
       );
+    }
+    if (result?.cancelled === true) {
+      state.inbox.confirmWorkspaceChangeAction = "";
+      return;
     }
     state.inbox.confirmWorkspaceChangeAction = "";
     // Keep an applied Change Set selected so its verified diff remains inspectable.
@@ -8633,10 +9283,15 @@ async function resolveWorkspaceChangeSet(mode) {
     pushStudioFeedback(mode === "apply" ? "success" : "neutral", state.notice, {
       title: mode === "apply" ? (generatedOutputReview ? "Files saved" : "Changes applied") : "Review completed",
       scope: "workspace-change",
+      sessionId: feedbackSessionId,
     });
   } catch (error) {
     state.error = error.message || `Failed to ${mode} workspace changes.`;
-    pushStudioFeedback("danger", state.error, { title: "Workspace review failed", scope: "workspace-change" });
+    pushStudioFeedback("danger", state.error, {
+      title: "Workspace review failed",
+      scope: "workspace-change",
+      sessionId: feedbackSessionId,
+    });
   } finally {
     setActionLoading("workspace-change", selected.change_set_id, false);
     render();
@@ -8682,7 +9337,7 @@ async function openSupervisionAlertRecommendation(sessionId, action) {
     state.ui.taskRuntimeExpanded = true;
     await scanRuntimeRecovery();
   } else if (action === "review-task-plan") {
-    state.ui.taskPlanExpanded = true;
+    openTaskPlanRail();
     pendingWorkspaceFocus = "task-plan";
     render();
   } else if (action === "check-task-quality") {
@@ -9422,17 +10077,19 @@ async function loadSessionDagProposals(
     state.planner.dagProposals = items;
     state.planner.confirmedProposalId = response.confirmed_proposal_id || null;
     state.planner.proposalSessionId = sessionId;
-    const activeProposalId = state.planner.activeProposal?.proposal_id || "";
-    const preferredId =
-      (items.some((item) => item.proposal_id === activeProposalId) ? activeProposalId : "") ||
-      state.planner.confirmedProposalId ||
-      items[0]?.proposal_id ||
-      "";
+    const preferredId = preferredDagProposalId(items, {
+      activeProposalId: state.planner.activeProposal?.proposal_id || "",
+      confirmedProposalId: state.planner.confirmedProposalId || "",
+    });
     const proposal = preferredId
       ? await loadDagProposalDetail(sessionId, preferredId, requestOptions)
       : null;
     if (workspaceSeq !== null && workspaceSeq !== workspaceLoadSeq) return null;
     applyDurableProposalToPlanner(proposal);
+    state.planner.proposalConfirmationError = proposalConfirmationErrorPresentation(
+      proposal,
+      state.planner.proposalConfirmationError,
+    );
     state.planner.error = null;
     return proposal;
   } catch (error) {
@@ -9529,7 +10186,9 @@ async function loadSessionWorkspace(sessionId, shouldRender = true, options = {}
   if (enteringSession) resetDurableProposalState(sessionId);
   state.workspaceLoadingSessionId = sessionId;
 
-  const cachedDetail = getCachedSessionWorkspace(sessionId, selectedRunId);
+  const cachedDetail = options?.forceFresh
+    ? null
+    : getCachedSessionWorkspace(sessionId, selectedRunId);
   if (shouldRender) beginTaskSwitchMeasurement(sessionId, Boolean(cachedDetail));
   if (cachedDetail) {
     state.workspaceDetail = null;
@@ -9586,6 +10245,7 @@ async function loadSessionWorkspace(sessionId, shouldRender = true, options = {}
     synchronizeRouteCompareSelection(state.workspaceDetail);
     state.selectedSessionId = sessionId;
     state.workspaceLoadingSessionId = "";
+    syncTaskInventoryMission(detail.mission);
     buildStudioLocationState();
     const activeRunId = getWorkspaceSelectedRunId(state.workspaceDetail) || "";
     cacheSessionWorkspace(sessionId, selectedRunId, state.workspaceDetail);
@@ -9593,6 +10253,7 @@ async function loadSessionWorkspace(sessionId, shouldRender = true, options = {}
     openSessionStream(sessionId, { runId: activeRunId });
     queueRestoredWorkspaceFocusFromLocation();
     if (shouldRender) {
+      renderDesktopWorkspaceTreeSurface();
       renderTaskWorkspaceSurface();
       markTaskSwitchMainVisible(sessionId);
     }
@@ -9612,7 +10273,10 @@ async function loadSessionWorkspace(sessionId, shouldRender = true, options = {}
       state.workspaceDetail &&
       getWorkspaceSessionId(state.workspaceDetail) === sessionId
     ) {
-      state.workspaceDetail.messages = conversation.items;
+      state.workspaceDetail.messages = mergeWorkspaceMessages(
+        state.workspaceDetail.messages,
+        conversation.items,
+      );
       cacheSessionWorkspace(sessionId, selectedRunId, state.workspaceDetail);
       if (activeRunId) cacheSessionWorkspace(sessionId, activeRunId, state.workspaceDetail);
       if (shouldRender) renderTaskWorkspaceSurface();
@@ -9653,20 +10317,22 @@ async function loadWorkspaceData(nextSelectedId = state.selectedId) {
     loadRuntimeSummary(false),
     loadDashboardSummary(false),
     loadInbox(false),
-    loadWorkspaceTaskInventory(false),
+    // The Task tree is the primary Desktop navigation surface. Render it as
+    // soon as its own request settles instead of waiting on unrelated data.
+    loadWorkspaceTaskInventory(true),
   ];
   if (state.activeNav === "memory") {
     baseLoads.push(loadMemoryStatus(false));
   }
 
   if (initialSessionId) {
-    await Promise.all([...baseLoads, loadSessionWorkspace(initialSessionId, false)]);
+    await loadSessionWorkspace(initialSessionId, false);
     queueRestoredWorkspaceFocusFromLocation();
     render();
     void Promise.all([
+      ...baseLoads,
       loadMissions(false),
       loadSessions(false),
-      loadWorkspaceTaskInventory(false),
     ]).then(() => render());
     return;
   }
@@ -9723,6 +10389,10 @@ async function controlRun(runId, verb) {
 async function resolveApproval(approvalId, decision) {
   if (!approvalId) return;
   await performWorkspaceAction(`approval-${decision}`, approvalId, async () => {
+    const approval = [
+      ...(state.workspaceDetail?.pending_approvals || []),
+      ...(state.inbox?.approvals || []),
+    ].find((item) => item.approval_id === approvalId);
     const comment =
       decision === "reject"
         ? await studioPrompt({
@@ -9735,6 +10405,30 @@ async function resolveApproval(approvalId, decision) {
           })
         : "";
     if (decision === "reject" && comment === null) return;
+    if (approval?.source === "conversation_action" && approval.desktop_required) {
+      if (!desktopHost?.capability?.approve) {
+        throw new Error("Open this Task in My Mate Desktop to resolve the one-time approval. The task remains safely paused.");
+      }
+      const response = await desktopHost.capability.approve({
+        sessionId: approval.session_id || state.selectedSessionId || "",
+        actionId: approval.action_id || "",
+        capabilityId: approval.capability_id || "",
+        executor: approval.executor || "worker",
+        riskLevel: approval.risk_level || "T2",
+        arguments: approval.arguments || {},
+        decision,
+        comment,
+      });
+      if (response?.status === "pending") {
+        state.notice = "The task is still waiting for a Desktop decision.";
+        return;
+      }
+      state.notice = decision === "reject"
+        ? "Desktop rejection was attested; the task is updating."
+        : "Desktop approval was attested; the task will resume automatically.";
+      await loadInbox(false);
+      return;
+    }
     const response = await request(`/api/approvals/${encodeURIComponent(approvalId)}/${decision}`, {
       method: "POST",
       body: JSON.stringify({ comment }),
@@ -9742,6 +10436,16 @@ async function resolveApproval(approvalId, decision) {
     state.notice = `Approval ${response.status || decision}.`;
     await loadInbox(false);
   });
+}
+
+async function copyDesktopTaskLink() {
+  const sessionId = state.workspaceDetail?.session?.session_id || state.selectedSessionId || "";
+  if (!sessionId) return;
+  const url = new URL(window.location.href);
+  url.searchParams.set("session", sessionId);
+  await navigator.clipboard.writeText(url.toString());
+  state.notice = "Task link copied. Open it in My Mate Desktop to resolve the pending approval.";
+  render();
 }
 
 async function resolvePatch(patchId, decision) {
@@ -10177,6 +10881,12 @@ async function updateTaskVisibility(sessionId, action) {
         }),
       },
     );
+    if (action === "archive" && desktopHost?.preview?.closeTask && state.desktop.workspace?.capabilityId) {
+      await desktopHost.preview.closeTask({
+        taskId: sessionId,
+        workspaceCapabilityId: state.desktop.workspace.capabilityId,
+      }).catch(() => undefined);
+    }
     state.notice = `${action === "archive" ? "Archived" : "Restored"} ${
       response.session?.title || sessionId
     }`;
@@ -10287,6 +10997,12 @@ async function archiveSelectedWorkspaceTasks(options = {}) {
     const archiveResults = Array.isArray(response.results) ? response.results : [];
     const succeededResults = archiveResults.filter((item) => item?.status === "archived");
     const succeededIds = succeededResults.map((item) => item.session_id);
+    if (desktopHost?.preview?.closeTask && state.desktop.workspace?.capabilityId) {
+      await Promise.all(succeededIds.map((taskId) => desktopHost.preview.closeTask({
+        taskId,
+        workspaceCapabilityId: state.desktop.workspace.capabilityId,
+      }).catch(() => undefined)));
+    }
     const succeededIdSet = new Set(succeededIds);
     const failedIds = selectedIds.filter((sessionId) => !succeededIdSet.has(sessionId));
     state.ui.taskSelectionIds = failedIds;
@@ -10375,6 +11091,12 @@ async function deleteSelectedSession() {
     await request(`/api/sessions/${encodeURIComponent(sessionId)}`, {
       method: "DELETE",
     });
+    if (desktopHost?.preview?.closeTask && state.desktop.workspace?.capabilityId) {
+      await desktopHost.preview.closeTask({
+        taskId: sessionId,
+        workspaceCapabilityId: state.desktop.workspace.capabilityId,
+      }).catch(() => undefined);
+    }
     pushStudioFeedback("success", `${getSessionInventoryTitle(sessionId)} was deleted permanently.`, { title: "Task deleted", scope: "task-delete" });
     state.selectedSessionId = null;
     await Promise.all([loadMissions(false), loadSessions(false), loadWorkspaceTaskInventory(false)]);
@@ -10586,6 +11308,12 @@ function reconcileDesktopWorkspace(workspace, projectsResponse) {
 
 async function initializeDesktopHost() {
   if (!desktopHost) return;
+  desktopHost.preview?.onEvent?.((payload) => {
+    const result = payload?.state;
+    if (!result || result.preview_session_id !== state.browserPreview.previewSessionId) return;
+    mergeTaskPreviewState(result);
+    if (state.workspaceDetail?.session?.session_id === state.browserPreview.taskId) renderTaskWorkspaceSurface();
+  });
   desktopHost.dialog?.onRequest?.((request) => {
     if (!request?.requestId || !Array.isArray(request.buttons)) return;
     enqueueStudioDialog({
@@ -10745,6 +11473,7 @@ async function selectDesktopProject(projectId, registeredProjectId = "") {
   if (!desktopHost?.workspace?.select) return;
   state.desktop.loading = true;
   state.desktop.error = null;
+  render();
   try {
     const workspace = await desktopHost.workspace.select({ projectId, registeredProjectId });
     const projects = await desktopHost.workspace.projects();
@@ -10757,6 +11486,20 @@ async function selectDesktopProject(projectId, registeredProjectId = "") {
   } finally {
     state.desktop.loading = false;
     render();
+  }
+}
+
+async function selectNewTaskWorkspace(projectId, registeredProjectId = "") {
+  if (!projectId || projectId === state.desktop.workspace?.projectId) {
+    render();
+    document.querySelector('textarea[data-field="planner.intent"]')?.focus();
+    return;
+  }
+  await selectDesktopProject(projectId, registeredProjectId);
+  if (state.desktop.workspace?.projectId === projectId) {
+    state.planner.error = null;
+    render();
+    document.querySelector('textarea[data-field="planner.intent"]')?.focus();
   }
 }
 
@@ -11135,15 +11878,265 @@ async function previewDesktopWorkspaceSite(relativePath, projectId = "") {
     if (!workspace || projectId && workspace.projectId !== projectId) {
       throw new Error("The Workspace containing this site is unavailable on this Desktop.");
     }
-    await desktopHost.workspace.preview({
+    const taskId = state.workspaceDetail?.session?.session_id || state.selectedSessionId || "";
+    if (!taskId) throw new Error("Open a Task before starting its Preview.");
+    const preview = await desktopHost.workspace.preview({
       capabilityId: workspace.capabilityId,
       relativePath,
+      taskId,
     });
-    state.notice = `Opened a restricted localhost preview for ${relativePath}.`;
+    state.browserPreview = {
+      ...state.browserPreview,
+      previewSessionId: preview.preview_session_id,
+      taskId,
+      allowedOrigin: preview.allowed_origin,
+      url: preview.url,
+      status: preview.status || "ready",
+      error: preview.error || null,
+      viewport: preview.viewport || "desktop",
+      expanded: false,
+      mounted: false,
+      lastBoundsKey: "",
+      consoleErrors: Number(preview.console_errors || 0),
+      consoleWarnings: Number(preview.console_warnings || 0),
+      networkFailures: Number(preview.network_failures || 0),
+    };
+    state.ui.taskRailTab = "preview";
+    state.ui.taskRailUserSelected = true;
+    // Dock the Preview in the rail tab when the rail is visible. When the rail
+    // is hidden (its default until requested) keep the existing expanded
+    // center behavior instead of taking over the Conversation.
+    state.browserPreview.expanded = taskRailIsCollapsed();
+    state.notice = `Preview ready for ${relativePath}.`;
   } catch (error) {
     state.desktop.error = error.message || "Could not open the Workspace preview.";
   } finally {
     render();
+  }
+}
+
+const PREVIEW_BLOCKING_OVERLAY_SELECTOR = '[role="dialog"][aria-modal="true"], .runtime-inspector-overlay';
+let embeddedPreviewSyncVersion = 0;
+let embeddedPreviewSyncQueue = Promise.resolve();
+
+function mountedTaskPreviewRequest() {
+  const previewSessionId = state.browserPreview.mountedPreviewSessionId || "";
+  const taskId = state.browserPreview.mountedTaskId || "";
+  const workspaceCapabilityId = state.desktop.workspace?.capabilityId || "";
+  return previewSessionId && taskId && workspaceCapabilityId
+    ? { previewSessionId, taskId, workspaceCapabilityId }
+    : null;
+}
+
+function clearMountedTaskPreview(request = null) {
+  const mounted = mountedTaskPreviewRequest();
+  if (request && mounted && (
+    request.previewSessionId !== mounted.previewSessionId || request.taskId !== mounted.taskId
+  )) return;
+  state.browserPreview.mounted = false;
+  state.browserPreview.mountedPreviewSessionId = "";
+  state.browserPreview.mountedTaskId = "";
+  state.browserPreview.lastBoundsKey = "";
+}
+
+async function unmountEmbeddedPreviewSurface() {
+  const mounted = mountedTaskPreviewRequest();
+  if (!mounted) {
+    clearMountedTaskPreview();
+    return;
+  }
+  try {
+    await desktopHost?.preview?.unmount?.(mounted);
+  } catch {
+    // Closing a Task or Preview may destroy the native surface first.
+  } finally {
+    clearMountedTaskPreview(mounted);
+  }
+}
+
+function applyTaskRailWidth(value, grid = document.querySelector(".task-workspace-grid")) {
+  const availableWidth = grid?.getBoundingClientRect?.().width || Number.POSITIVE_INFINITY;
+  const width = clampTaskRailWidth(value, availableWidth);
+  state.ui.taskRailWidth = width;
+  grid?.style?.setProperty("--task-rail-width", `${width}px`);
+  const handle = grid?.querySelector?.("[data-task-rail-resize-handle]");
+  handle?.setAttribute?.("aria-valuenow", String(width));
+  state.browserPreview.lastBoundsKey = "";
+  return width;
+}
+
+function savedStudioSidebarWidth() {
+  try {
+    return clampStudioSidebarWidth(globalThis.localStorage?.getItem(STUDIO_SIDEBAR_WIDTH_STORAGE));
+  } catch {
+    return clampStudioSidebarWidth();
+  }
+}
+
+function persistStudioSidebarWidth(width) {
+  try {
+    globalThis.localStorage?.setItem(STUDIO_SIDEBAR_WIDTH_STORAGE, String(width));
+  } catch {
+    // A blocked browser storage policy should not make the shell unusable.
+  }
+}
+
+function applyStudioSidebarWidth(value, shell = document.querySelector(".app-shell.studio-navigation-shell")) {
+  const availableWidth = shell?.getBoundingClientRect?.().width || globalThis.innerWidth || Number.POSITIVE_INFINITY;
+  const width = clampStudioSidebarWidth(value, availableWidth);
+  state.ui.studioSidebarWidth = width;
+  shell?.style?.setProperty("--studio-sidebar-width", `${width}px`);
+  shell?.querySelector?.("[data-studio-sidebar-resize-handle]")?.setAttribute("aria-valuenow", String(width));
+  return width;
+}
+
+function taskPreviewRequest() {
+  const preview = activeTaskPreview();
+  const workspaceCapabilityId = state.desktop.workspace?.capabilityId || "";
+  if (!preview?.previewSessionId || !preview.taskId || !workspaceCapabilityId) return null;
+  return { previewSessionId: preview.previewSessionId, taskId: preview.taskId, workspaceCapabilityId };
+}
+
+function mergeTaskPreviewState(result) {
+  if (!result || result.preview_session_id !== state.browserPreview.previewSessionId) return;
+  state.browserPreview = {
+    ...state.browserPreview,
+    url: result.url || state.browserPreview.url,
+    allowedOrigin: result.allowed_origin || state.browserPreview.allowedOrigin,
+    status: result.status || state.browserPreview.status,
+    error: result.error || null,
+    viewport: result.viewport || state.browserPreview.viewport,
+    consoleErrors: Number(result.console_errors || 0),
+    consoleWarnings: Number(result.console_warnings || 0),
+    networkFailures: Number(result.network_failures || 0),
+  };
+}
+
+async function runTaskPreviewOperation(operation, input = {}) {
+  const request = taskPreviewRequest();
+  const handler = desktopHost?.preview?.[operation];
+  if (!request || typeof handler !== "function") return;
+  try {
+    const result = await handler({ ...request, ...input });
+    mergeTaskPreviewState(result);
+  } catch (error) {
+    state.browserPreview.status = "error";
+    state.browserPreview.error = error.message || "Preview operation failed.";
+  }
+  renderTaskWorkspaceSurface();
+}
+
+async function refreshTaskPreviewDebug() {
+  const request = taskPreviewRequest();
+  if (!request || !desktopHost?.preview) return;
+  try {
+    const [consoleResult, networkResult] = await Promise.all([
+      desktopHost.preview.console(request),
+      desktopHost.preview.networkFailures(request),
+    ]);
+    mergeTaskPreviewState(consoleResult);
+    state.browserPreview.consoleItems = consoleResult.items || [];
+    state.browserPreview.networkItems = networkResult.items || [];
+    state.browserPreview.networkFailures = Number(networkResult.network_failures || networkResult.items?.length || 0);
+  } catch (error) {
+    state.browserPreview.error = error.message || "Preview diagnostics could not be loaded.";
+  }
+  renderTaskWorkspaceSurface();
+}
+
+async function closeTaskPreview() {
+  const request = taskPreviewRequest();
+  if (!request || !desktopHost?.preview?.close) return;
+  try {
+    await desktopHost.preview.close(request);
+  } catch (error) {
+    state.desktop.error = error.message || "Preview could not be closed.";
+  }
+  state.browserPreview = {
+    ...state.browserPreview,
+    previewSessionId: "",
+    taskId: "",
+    allowedOrigin: "",
+    url: "",
+    status: "closed",
+    error: null,
+    expanded: false,
+    debugOpen: false,
+    consoleItems: [],
+    networkItems: [],
+    mounted: false,
+    mountedPreviewSessionId: "",
+    mountedTaskId: "",
+    lastBoundsKey: "",
+  };
+  state.ui.taskRailTab = "task";
+  renderTaskWorkspaceSurface();
+}
+
+function syncEmbeddedPreviewSurface() {
+  if (!desktopHost?.preview) return Promise.resolve();
+  const syncVersion = ++embeddedPreviewSyncVersion;
+  embeddedPreviewSyncQueue = embeddedPreviewSyncQueue
+    .catch(() => undefined)
+    .then(() => syncEmbeddedPreviewSurfaceNow(syncVersion));
+  return embeddedPreviewSyncQueue;
+}
+
+async function syncEmbeddedPreviewSurfaceNow(syncVersion) {
+  if (syncVersion !== embeddedPreviewSyncVersion) return;
+  const request = taskPreviewRequest();
+  const focusedTaskId = state.workspaceDetail?.session?.session_id || "";
+  const slot = document.querySelector("[data-task-preview-slot]");
+  const overlayOpen = Boolean(document.querySelector(PREVIEW_BLOCKING_OVERLAY_SELECTOR));
+  const canMount = shouldMountTaskPreview({
+    previewSessionId: request?.previewSessionId,
+    previewTaskId: request?.taskId,
+    previewStatus: state.browserPreview.status,
+    focusedTaskId,
+    hasSlot: Boolean(slot),
+    overlayOpen,
+  });
+  if (!canMount) {
+    await unmountEmbeddedPreviewSurface();
+    return;
+  }
+  const mountedRequest = mountedTaskPreviewRequest();
+  if (mountedRequest && (
+    mountedRequest.previewSessionId !== request.previewSessionId || mountedRequest.taskId !== request.taskId
+  )) await unmountEmbeddedPreviewSurface();
+  if (syncVersion !== embeddedPreviewSyncVersion) return;
+  const rect = slot.getBoundingClientRect();
+  if (rect.width < 120 || rect.height < 120 || rect.bottom <= 0 || rect.right <= 0) return;
+  const bounds = {
+    x: Math.max(0, Math.round(rect.left)),
+    y: Math.max(0, Math.round(rect.top)),
+    width: Math.round(rect.width),
+    height: Math.round(rect.height),
+  };
+  const boundsKey = `${bounds.x}:${bounds.y}:${bounds.width}:${bounds.height}:${state.browserPreview.viewport}`;
+  try {
+    const mounted = mountedTaskPreviewRequest();
+    const result = !mounted || mounted.previewSessionId !== request.previewSessionId || mounted.taskId !== request.taskId
+      ? await desktopHost.preview.mount({ ...request, bounds })
+      : boundsKey !== state.browserPreview.lastBoundsKey
+        ? await desktopHost.preview.setBounds({ ...request, bounds })
+        : null;
+    if (
+      syncVersion !== embeddedPreviewSyncVersion ||
+      document.querySelector(PREVIEW_BLOCKING_OVERLAY_SELECTOR)
+    ) {
+      await desktopHost.preview.unmount(request).catch(() => undefined);
+      clearMountedTaskPreview(request);
+      return;
+    }
+    if (result) mergeTaskPreviewState(result);
+    state.browserPreview.mounted = true;
+    state.browserPreview.mountedPreviewSessionId = request.previewSessionId;
+    state.browserPreview.mountedTaskId = request.taskId;
+    state.browserPreview.lastBoundsKey = boundsKey;
+  } catch (error) {
+    state.browserPreview.status = "error";
+    state.browserPreview.error = error.message || "Preview could not be mounted.";
   }
 }
 
@@ -11244,15 +12237,26 @@ async function attachWorkspaceContextReference(key) {
 }
 
 function getMessageText(message) {
-  const content = message?.content || {};
-  return (
-    content.narrative_reply ||
-    content.text ||
-    content.turn_summary ||
-    content.summary ||
-    content.working_goal ||
-    ""
-  );
+  const content = message?.content && typeof message.content === "object" ? message.content : {};
+  const candidates = [
+    content.narrative_reply,
+    content.text,
+    content.response_text,
+    content.response,
+    content.message,
+    content.turn_summary,
+    content.summary,
+    content.working_goal,
+    message?.text,
+  ];
+  for (const candidate of candidates) {
+    if (typeof candidate === "string") return candidate;
+    if (candidate && typeof candidate === "object") {
+      if (typeof candidate.text === "string") return candidate.text;
+      if (typeof candidate.content === "string") return candidate.content;
+    }
+  }
+  return "";
 }
 
 function currentTaskExecutionRouteModel(detail = state.workspaceDetail) {
@@ -11273,7 +12277,7 @@ function taskExecutionRouteRequest(mode, templateId = null, source = "user") {
     reason: mode === "template"
       ? `The user selected published Workflow ${template?.name || templateId}.`
       : mode === "direct"
-        ? "The user selected Direct execution."
+        ? "The user selected Main Agent only execution."
         : "The user asked My Mate to choose the smallest suitable execution path.",
   };
 }
@@ -11289,7 +12293,7 @@ async function selectTaskExecutionRoute(mode, templateId = null, source = "user"
   if (!sessionId) {
     state.notice = mode === "template"
       ? `Workflow ${state.templates.find((item) => item.template_id === templateId)?.name || templateId} selected for the new Task.`
-      : `Execution route set to ${mode === "direct" ? "Direct" : "Auto"}.`;
+      : `Execution route set to ${mode === "direct" ? "Main Agent only" : "automatic"}.`;
     render();
     return;
   }
@@ -11301,7 +12305,7 @@ async function selectTaskExecutionRoute(mode, templateId = null, source = "user"
     });
     state.notice = mode === "template"
       ? "Workflow selected. Continue the conversation to review its Proposal."
-      : `Execution route changed to ${mode === "direct" ? "Direct" : "Auto"}.`;
+      : `Execution route changed to ${mode === "direct" ? "Main Agent only" : "automatic"}.`;
     await loadSessionWorkspace(sessionId, false);
   } catch (error) {
     state.planner.error = error.message || "Failed to update the Task execution route.";
@@ -11310,43 +12314,144 @@ async function selectTaskExecutionRoute(mode, templateId = null, source = "user"
   }
 }
 
-function renderTaskExecutionRouteControl(detail = state.workspaceDetail, compact = false) {
-  const model = currentTaskExecutionRouteModel(detail);
-  const workflows = currentPublishedWorkflowTemplates(state.templates);
-  const tone = model.locked ? "locked" : model.actualMode === "direct" ? "direct" : model.actualMode === "pending" ? "auto" : "workflow";
-  return `<div class="task-route-control ${compact ? "compact" : ""}">
-    <button type="button" class="task-route-trigger ${tone}" data-action="toggle-task-route-menu" aria-haspopup="menu" aria-expanded="${state.ui.taskRouteMenuOpen}" title="${escapeHtml(model.reason)}">
-      <span class="task-route-symbol" aria-hidden="true">&#8644;</span>
-      <span><small>Execution path</small><strong>${escapeHtml(taskExecutionRouteLabel(model))}</strong></span>
-      <span aria-hidden="true">${model.locked ? "&#128274;" : "&#8964;"}</span>
-    </button>
-    ${state.ui.taskRouteMenuOpen ? `<div class="task-route-menu" role="menu">
-      <header><strong>Execution path</strong><small>${escapeHtml(model.locked ? "Pinned after Proposal confirmation or Run start." : "Choose explicitly or let My Mate decide.")}</small></header>
-      <button type="button" role="menuitem" data-action="select-task-route" data-mode="auto" ${model.locked ? "disabled" : ""}><span><strong>Auto</strong><small>Use the smallest suitable route.</small></span>${model.preference.mode === "auto" ? '<span class="badge success">Selected</span>' : ""}</button>
-      <button type="button" role="menuitem" data-action="select-task-route" data-mode="direct" ${model.locked ? "disabled" : ""}><span><strong>Direct</strong><small>Keep work in the Main Agent.</small></span>${model.preference.mode === "direct" ? '<span class="badge success">Selected</span>' : ""}</button>
-      ${workflows.length ? `<div class="task-route-menu-section"><span>Published Workflows</span>${workflows.map((template) => `<button type="button" role="menuitem" data-action="select-task-route" data-mode="template" data-template-id="${escapeHtml(template.template_id)}" ${model.locked ? "disabled" : ""}><span><strong>${escapeHtml(template.name || template.template_id)}</strong><small>${escapeHtml(`v${template.version} / ${template.nodes?.length || template.node_count || 0} steps`)}</small></span>${model.preference.template_id === template.template_id ? '<span class="badge success">Selected</span>' : ""}</button>`).join("")}</div>` : ""}
-      <footer><span>Shortcut</span><code>/workflow</code></footer>
-    </div>` : ""}
+function renderTaskExecutionRouteChoices(model, workflows) {
+  return `<div class="task-route-menu task-route-option-list" role="menu">
+    ${taskExecutionRouteHasOverride(model) ? `<button type="button" role="menuitem" data-action="select-task-route" data-mode="auto" ${model.locked ? "disabled" : ""}><span><strong>Reset to automatic</strong><small>Let My Mate choose the smallest suitable route.</small></span></button>` : ""}
+    <button type="button" role="menuitem" data-action="select-task-route" data-mode="direct" ${model.locked ? "disabled" : ""}><span><strong>Main Agent only</strong><small>Keep the Task in the Main Agent without delegation.</small></span>${model.preference.mode === "direct" ? '<span class="badge success">Selected</span>' : ""}</button>
+    ${workflows.length ? `<div class="task-route-menu-section"><span>Published Workflows</span>${workflows.map((template) => {
+      const name = template.name || template.template_id;
+      const stepCount = template.nodes?.length || template.node_count || 0;
+      const searchValue = `${name} ${template.template_id} v${template.version} ${stepCount} steps`.toLocaleLowerCase();
+      return `<button type="button" role="menuitem" data-action="select-task-route" data-mode="template" data-template-id="${escapeHtml(template.template_id)}" data-task-route-search-value="${escapeHtml(searchValue)}" ${model.locked ? "disabled" : ""}><span><strong>${escapeHtml(name)}</strong><small>${escapeHtml(`v${template.version} / ${stepCount} steps`)}</small></span>${model.preference.template_id === template.template_id ? '<span class="badge success">Selected</span>' : ""}</button>`;
+    }).join("")}<p class="task-route-empty-filter" data-task-route-empty-filter hidden>No matching Workflows.</p></div>` : ""}
   </div>`;
 }
 
-function renderConversationUsageSummary(detail, conversationTarget) {
-  const maxInputTokens = conversationTarget?.connection?.max_input_tokens || null;
-  const usage = buildConversationUsageModel(detail || {}, maxInputTokens);
-  if (usage.combinedTotalTokens === null && usage.activeContextTokens === null) return "";
-  return `<details class="conversation-usage-summary">
-    <summary title="Conversation and Agent usage"><span>Usage</span><strong>${escapeHtml(formatTokenCount(usage.combinedTotalTokens))}</strong></summary>
-    <div class="conversation-usage-popover">
-      <header><strong>Token usage</strong><span class="badge ${usage.accounting === "reported" ? "success" : usage.accounting === "unavailable" ? "neutral" : "warn"}">${escapeHtml(usage.accounting)}</span></header>
-      <div class="conversation-usage-grid">
-        <div><span>Main input</span><strong>${escapeHtml(formatTokenCount(usage.main.inputTokens))}</strong></div>
-        <div><span>Main output</span><strong>${escapeHtml(formatTokenCount(usage.main.outputTokens))}</strong></div>
-        <div><span>Agent DAG</span><strong>${escapeHtml(formatTokenCount(usage.dag.totalTokens))}</strong></div>
-        <div><span>Combined</span><strong>${escapeHtml(formatTokenCount(usage.combinedTotalTokens))}</strong></div>
-        <div><span>Active context</span><strong>${escapeHtml(formatTokenCount(usage.activeContextTokens))}</strong><small>${usage.contextPercent === null ? "Current provider request" : `${usage.contextPercent}% of configured input`}</small></div>
-        <div><span>Compactions</span><strong>${escapeHtml(String(usage.compactionCount))}</strong></div>
+function filterTaskExecutionRouteChoices(input) {
+  const popover = input.closest(".task-execution-options-popover");
+  if (!popover) return;
+  const query = String(input.value || "").trim().toLocaleLowerCase();
+  const workflowButtons = [...popover.querySelectorAll("[data-task-route-search-value]")];
+  let visibleCount = 0;
+  workflowButtons.forEach((button) => {
+    const visible = !query || button.dataset.taskRouteSearchValue.includes(query);
+    button.hidden = !visible;
+    if (visible) visibleCount += 1;
+  });
+  const count = popover.querySelector("[data-task-route-filter-count]");
+  if (count) count.textContent = query ? `${visibleCount} of ${workflowButtons.length}` : `${workflowButtons.length}`;
+  const empty = popover.querySelector("[data-task-route-empty-filter]");
+  if (empty) empty.hidden = visibleCount !== 0;
+}
+
+function renderConversationModelPicker(options = {}) {
+  const conversationTargets = Array.isArray(options.conversationTargets) ? options.conversationTargets : [];
+  const selectedTarget = options.selectedTarget || conversationTargets[0] || null;
+  const targetDetail = options.targetDetail || "Model used by the Main Agent for this conversation.";
+  if (!conversationTargets.length) return "";
+  const selectedLabel = selectedTarget
+    ? `${selectedTarget.connection.name} / ${selectedTarget.model}`
+    : "Choose a model";
+  return `<details class="task-chat-model-picker">
+    <summary title="${escapeHtml(`${targetDetail} ${selectedLabel}`)}" aria-label="Conversation model: ${escapeHtml(selectedLabel)}">
+      <span class="task-chat-model-label">Model</span>
+      <strong>${escapeHtml(selectedTarget?.model || "Choose model")}</strong>
+      <span class="task-chat-model-chevron" aria-hidden="true">&#8964;</span>
+    </summary>
+    <div class="conversation-model-popover">
+      <header><strong>Conversation model</strong><small>Main Agent replies only</small></header>
+      <div class="task-route-menu task-route-option-list" role="menu">
+        ${conversationTargets.map((target) => {
+          const selected = selectedTarget?.connection.connection_id === target.connection.connection_id && selectedTarget.model === target.model;
+          return `<button type="button" role="menuitem" data-action="select-conversation-model" data-connection-id="${escapeHtml(target.connection.connection_id)}" data-model="${escapeHtml(target.model)}" ${state.planning ? "disabled" : ""}><span><strong>${escapeHtml(target.model)}</strong><small>${escapeHtml(target.connection.name)}</small></span>${selected ? '<span class="badge success">Selected</span>' : ""}</button>`;
+        }).join("")}
       </div>
-      <p>Main conversation and Agent DAG usage are shown separately to prevent hidden double counting.</p>
+    </div>
+  </details>`;
+}
+
+function renderTaskExecutionOptions(detail = state.workspaceDetail) {
+  const routeModel = currentTaskExecutionRouteModel(detail);
+  const workflows = currentPublishedWorkflowTemplates(state.templates);
+  const routeLabel = taskExecutionRoutePreferenceLabel(routeModel);
+  const currentPathLabel = taskExecutionRouteLabel(routeModel);
+  const currentPath = routeModel.preference.mode === "auto" && routeModel.actualMode !== "pending"
+    ? `<p class="task-route-current"><span>Current request</span><strong>${escapeHtml(currentPathLabel)}</strong></p>`
+    : "";
+  return `<details class="task-execution-options" ${state.ui.taskRouteMenuOpen ? "open" : ""}>
+    <summary title="Execution mode: ${escapeHtml(routeLabel)}" aria-label="Execution mode: ${escapeHtml(routeLabel)}" data-action="toggle-task-execution-options"><span aria-hidden="true">&#8649;</span><strong>${escapeHtml(routeLabel)}</strong><span class="task-execution-options-chevron" aria-hidden="true">&#8964;</span></summary>
+    <div class="task-execution-options-popover">
+      <section><strong>Execution mode</strong><small>Auto re-evaluates each new request and can use the Main Agent, temporary delegation, or a reviewable DAG Proposal. A DAG starts only after you approve it.</small>${currentPath}${workflows.length > 5 ? `<div class="task-route-search"><input type="search" data-field="taskRoute.query" aria-label="Search Workflows" placeholder="Search Workflows" autocomplete="off" spellcheck="false" /><span data-task-route-filter-count>${workflows.length}</span></div>` : ""}${renderTaskExecutionRouteChoices(routeModel, workflows)}</section>
+    </div>
+  </details>`;
+}
+
+function renderSidebarConversationUsage(detail = state.workspaceDetail) {
+  if (!detail?.session?.session_id) return "";
+  const conversationTarget = getTaskConversationTarget(detail);
+  const maxInputTokens = conversationTarget?.connection?.max_input_tokens || null;
+  const usage = buildConversationUsageModel(detail, maxInputTokens);
+  const checkpoint = detail.task_checkpoint || null;
+  const sessionAggregate = detail.task_checkpoint_session_aggregate || null;
+  const runtime = sessionAggregate || checkpoint?.long_task_runtime || null;
+  if (usage.combinedTotalTokens === null && usage.activeContextTokens === null && !runtime) return "";
+
+  const providerState = checkpoint?.provider_state || null;
+  const completion = providerState?.completion_contract || null;
+  const currentSessionId = detail.session.session_id;
+  const activeMainAgentTurn = state.conversationStream?.sessionId === currentSessionId &&
+    state.conversationStream.completed !== true;
+  const persistedRuntimeStatus = completion?.status || checkpoint?.status || "running";
+  const runtimeStatus = !activeMainAgentTurn && ["running", "in_progress", "active"].includes(String(persistedRuntimeStatus).toLowerCase())
+    ? "completed"
+    : activeMainAgentTurn
+      ? "running"
+      : persistedRuntimeStatus;
+  const runtimePresentation = conversationTurnStatusPresentation(runtimeStatus);
+  const tokenMetricLabel = runtime?.input_token_accounting === "estimated"
+    ? "tokens estimated"
+    : runtime?.input_token_accounting === "mixed"
+      ? "tokens mixed"
+      : "tokens";
+  const totalLabel = usage.combinedTotalTokens !== null
+    ? `${formatTokenCount(usage.combinedTotalTokens)} tokens`
+    : runtime
+      ? `${formatDashboardDuration(runtime.elapsed_ms)} elapsed`
+      : "Usage details";
+  const mainAgentTotal = usage.main.inputTokens === null && usage.main.outputTokens === null
+    ? null
+    : Number(usage.main.inputTokens || 0) + Number(usage.main.outputTokens || 0);
+  const activeContextDetail = usage.contextPercent === null
+    ? "Current provider request"
+    : `${usage.contextPercent}% of configured input`;
+
+  return `<details class="sidebar-conversation-usage ${runtime?.exhausted ? "exhausted" : ""}">
+    <summary title="Open conversation usage details">
+      <span class="sidebar-conversation-usage-title"><span class="sidebar-usage-icon" aria-hidden="true"><i></i><i></i><i></i></span><span><strong>Conversation usage</strong><small>${escapeHtml(totalLabel)}</small></span></span>
+      <span class="sidebar-usage-summary-state">${runtime ? `<span class="status-dot ${runtimePresentation.tone}"></span>` : ""}<span class="sidebar-usage-chevron" aria-hidden="true">&#8964;</span></span>
+    </summary>
+    <div class="sidebar-conversation-usage-body">
+      <section>
+        <header><strong>Tokens</strong><span class="badge ${usage.accounting === "reported" ? "success" : usage.accounting === "unavailable" ? "neutral" : "warn"}">${escapeHtml(usage.accounting)}</span></header>
+        <dl class="sidebar-usage-list">
+          <div><dt><span>Main Agent</span><small>${escapeHtml(`${formatTokenCount(usage.main.inputTokens)} in / ${formatTokenCount(usage.main.outputTokens)} out`)}</small></dt><dd>${escapeHtml(formatTokenCount(mainAgentTotal))}</dd></div>
+          <div><dt><span>Agent DAG</span><small>Delegated Agent work</small></dt><dd>${escapeHtml(formatTokenCount(usage.dag.totalTokens))}</dd></div>
+          <div><dt><span>Active context</span><small>${escapeHtml(activeContextDetail)}</small></dt><dd>${escapeHtml(formatTokenCount(usage.activeContextTokens))}</dd></div>
+          <div class="sidebar-usage-total"><dt><span>Combined</span><small>Main Agent and DAG</small></dt><dd>${escapeHtml(formatTokenCount(usage.combinedTotalTokens))}</dd></div>
+        </dl>
+      </section>
+      ${runtime ? `<section>
+        <header><strong>Run details</strong><span class="badge ${runtimePresentation.tone}">${escapeHtml(runtimePresentation.label)}</span></header>
+        <dl class="sidebar-usage-list compact">
+          <div><dt><span>Elapsed</span></dt><dd>${escapeHtml(formatDashboardDuration(runtime.elapsed_ms))}</dd></div>
+          <div><dt><span>Turns</span></dt><dd>${escapeHtml(`${runtime.turn_attempts ?? 0}/${runtime.max_turn_attempts ?? "-"}`)}</dd></div>
+          <div><dt><span>Resumes</span></dt><dd>${escapeHtml(`${runtime.resume_attempts ?? 0}/${checkpoint?.max_resume_attempts ?? runtime.max_resume_attempts ?? "-"}`)}</dd></div>
+          <div><dt><span>Tool rounds</span></dt><dd>${escapeHtml(String(sessionAggregate?.tool_rounds ?? providerState?.tool_rounds ?? 0))}</dd></div>
+          <div><dt><span>Compactions</span></dt><dd>${escapeHtml(String(sessionAggregate?.compaction_count ?? providerState?.compaction_count ?? usage.compactionCount ?? 0))}</dd></div>
+          <div><dt><span>Runtime tokens</span><small>${escapeHtml(tokenMetricLabel)}</small></dt><dd>${escapeHtml(formatTokenCount(runtime.cumulative_total_tokens ?? null))}</dd></div>
+        </dl>
+        ${runtime.exhausted ? `<p class="sidebar-usage-warning">Budget reached: ${escapeHtml(runtime.exhausted_reason || "configured limit")}</p>` : ""}
+      </section>` : ""}
     </div>
   </details>`;
 }
@@ -11355,6 +12460,12 @@ async function sendOrchestratorMessage() {
   const content = state.planner.intent.trim();
   if (!content) {
     state.planner.error = "Describe the mission or next instruction first.";
+    render();
+    return;
+  }
+
+  if (state.desktop.loading) {
+    state.planner.error = "Wait for the Workspace selection to finish before starting the task.";
     render();
     return;
   }
@@ -11396,6 +12507,9 @@ async function sendOrchestratorMessage() {
   const selectedTemplateId = sessionId || !state.planner.templateLocked ? "" : state.planner.templateId.trim();
   let resumeLatestUser = false;
   let workspaceBound = false;
+  let workspaceBindingStarted = false;
+  let workspaceBindingPromise = Promise.resolve();
+  let workspaceRefreshPromise = Promise.resolve();
   state.planning = true;
   state.planner.error = null;
   state.error = null;
@@ -11408,7 +12522,13 @@ async function sendOrchestratorMessage() {
     text: "",
     providerConnectionId: conversationTarget.connection.connection_id,
     model: conversationTarget.model,
+    phase: { phase: "accepted", summary: "Sending the request" },
     toolProgress: [],
+    waterfall: true,
+    toolProgressRevision: 0,
+    completed: false,
+    completedMessageId: "",
+    workspaceRefreshAttempts: 0,
   };
   render();
   try {
@@ -11435,16 +12555,22 @@ async function sendOrchestratorMessage() {
       if (sessionId) {
         state.selectedSessionId = sessionId;
         state.conversationStream.sessionId = sessionId;
-        if (state.desktop.workspace && desktopHost) {
-          await ensureDesktopWorkspaceBinding(sessionId, "snapshot-read");
-          workspaceBound = true;
-        }
-        await Promise.all([
+        workspaceBindingStarted = Boolean(state.desktop.workspace && desktopHost);
+        workspaceBindingPromise = workspaceBindingStarted
+          ? ensureDesktopWorkspaceBinding(sessionId, "snapshot-read")
+              .then(() => { workspaceBound = true; })
+              .catch((error) => {
+                state.desktop.error = error.message || "The selected Desktop workspace could not be linked to this task.";
+              })
+          : Promise.resolve();
+        workspaceRefreshPromise = Promise.all([
           loadMissions(false),
           loadSessions(false),
           loadWorkspaceTaskInventory(false),
           loadSessionWorkspace(sessionId, false),
-        ]);
+        ]).catch((error) => {
+          state.error = error.message || "The new task workspace could not be refreshed.";
+        });
         if (selectedTemplateId) {
           const parsedInputs = parseJsonObject(state.planner.inputsText);
           const proposalInputs = parsedInputs.ok ? parsedInputs.value : {};
@@ -11467,12 +12593,13 @@ async function sendOrchestratorMessage() {
     }
 
     if (!sessionId) throw new Error("The new task did not return a Session id.");
-    if (state.desktop.workspace && desktopHost && !workspaceBound) {
-      try {
-        await ensureDesktopWorkspaceBinding(sessionId, "snapshot-read");
-      } catch (error) {
-        state.desktop.error = error.message || "The selected Desktop workspace could not be linked to this task.";
-      }
+    if (state.desktop.workspace && desktopHost && !workspaceBindingStarted) {
+      workspaceBindingStarted = true;
+      workspaceBindingPromise = ensureDesktopWorkspaceBinding(sessionId, "snapshot-read")
+        .then(() => { workspaceBound = true; })
+        .catch((error) => {
+          state.desktop.error = error.message || "The selected Desktop workspace could not be linked to this task.";
+        });
     }
     await sendConversationSocketTurn(sessionId, {
       request_id: requestId,
@@ -11480,6 +12607,7 @@ async function sendOrchestratorMessage() {
       provider_connection_id: conversationTarget.connection.connection_id,
       model: conversationTarget.model,
     });
+    await Promise.all([workspaceBindingPromise, workspaceRefreshPromise]);
     await Promise.all([
       loadSessionWorkspace(sessionId, false),
       loadMissions(false),
@@ -11492,7 +12620,12 @@ async function sendOrchestratorMessage() {
     state.planner.error = error.message || "Failed to send message to My Mate.";
   } finally {
     state.planning = false;
-    state.conversationStream = null;
+    // Keep a completed socket response visible until the durable assistant
+    // message is present in the refreshed workspace. Clearing it here races
+    // the persistence projection and causes the full-response blank flash.
+    if (state.conversationStream?.requestId === requestId && state.conversationStream.completed !== true) {
+      state.conversationStream = null;
+    }
     render();
   }
 }
@@ -11501,16 +12634,39 @@ async function resumeTaskCheckpoint() {
   const sessionId = state.workspaceDetail?.session?.session_id || state.selectedSessionId || "";
   const checkpoint = state.workspaceDetail?.task_checkpoint || null;
   if (!sessionId || !checkpoint?.checkpoint_id || checkpoint.status !== "resumable") return;
-  const target = getTaskConversationTarget(state.workspaceDetail) || getSelectedConversationTarget(getConversationTargets());
+  // A user-selected model must override the Session's historical Provider binding when recovering a timed-out response.
+  const target = getSelectedConversationTarget(getConversationTargets()) || getTaskConversationTarget(state.workspaceDetail);
+  const requestId = globalThis.crypto?.randomUUID?.() || `checkpoint-resume-${Date.now().toString(36)}`;
   state.planning = true;
   state.planner.error = null;
+  state.error = null;
+  state.notice = null;
+  state.conversationStream = {
+    requestId,
+    sessionId,
+    userText: "",
+    text: "",
+    providerConnectionId: target?.connection?.connection_id || "",
+    model: target?.model || "",
+    toolProgress: [],
+    waterfall: true,
+    toolProgressRevision: 0,
+    phase: { phase: "accepted", summary: "Resuming from the saved checkpoint" },
+    completed: false,
+    completedMessageId: "",
+    workspaceRefreshAttempts: 0,
+  };
   render();
   try {
-    await request(
+    // Establish the durable-event subscription and visible request state before
+    // the HTTP accept call so a very fast background turn cannot race the UI.
+    await openConversationSocket(sessionId);
+    const accepted = await request(
       `/api/sessions/${encodeURIComponent(sessionId)}/checkpoints/${encodeURIComponent(checkpoint.checkpoint_id)}/resume`,
       {
         method: "POST",
         body: JSON.stringify({
+          request_id: requestId,
           ...(target?.connection?.connection_id
             ? { provider_connection_id: target.connection.connection_id }
             : {}),
@@ -11518,14 +12674,13 @@ async function resumeTaskCheckpoint() {
         }),
       },
     );
-    await Promise.all([
-      loadSessionWorkspace(sessionId, false),
-      loadMissions(false),
-      loadSessions(false),
-      loadWorkspaceTaskInventory(false),
-    ]);
+    if (accepted?.accepted !== true || accepted?.request_id !== requestId) {
+      throw new Error("The Control Plane did not accept the checkpoint resume request.");
+    }
+    state.notice = "Checkpoint resume accepted. Progress will continue updating here.";
   } catch (error) {
     state.planner.error = error.message || "The interrupted task could not be resumed.";
+    if (state.conversationStream?.requestId === requestId) state.conversationStream = null;
   } finally {
     state.planning = false;
     render();
@@ -11598,23 +12753,68 @@ async function resolvePendingTaskAgentDagGate(sessionId) {
     }
   }
 
-  if (gate.gate_type === "input") {
-    state.error = "这个 DAG 节点需要额外输入，请到 Agent Activity 的 Human gate 中提交后再继续。";
-    return true;
-  }
-
+  const resolution = agentDagGateResolutionPayload(gate, "continue");
   await request(
     `/api/agent-dags/${encodeURIComponent(dag.dag_id)}/gates/${encodeURIComponent(gate.gate_id)}/resolve`,
     {
       method: "POST",
       body: JSON.stringify({
-        approved: true,
-        response: { source: "task_start_work", session_id: sessionId },
+        ...resolution,
+        response: { ...resolution.response, session_id: sessionId },
       }),
     },
   );
-  state.notice = "已确认当前 DAG 节点，任务继续执行。";
+  state.notice = "The Agent decision was submitted and the task is continuing.";
   return true;
+}
+
+async function resolveTaskAgentDagGate(dagId, gateId, decision = "continue") {
+  if (!dagId || !gateId) return;
+  const sessionId = state.workspaceDetail?.session?.session_id || state.selectedSessionId || "";
+  const gate = (state.workspaceDetail?.agent_dag_gates || []).find((item) => item.gate_id === gateId) || {};
+  state.planning = true;
+  state.error = null;
+  state.notice = null;
+  render();
+  try {
+    if (decision === "continue" && gate.category === "workspace_authorization") {
+      const binding = await ensureDesktopWorkspaceBinding(sessionId, "sandbox-write");
+      if (!binding) throw new Error("Select this task's Desktop Workspace and allow sandbox edits before continuing.");
+    }
+    const responseFields = [...document.querySelectorAll(`[data-task-gate-response="${CSS.escape(gateId)}"]`)];
+    const responseField = responseFields.find((field) => field?.value?.trim()) || responseFields[0];
+    const rawResponse = responseField?.value?.trim() || "";
+    const resolution = agentDagGateResolutionPayload(gate, decision);
+    if (rawResponse) {
+      try {
+        resolution.response = { ...resolution.response, value: JSON.parse(rawResponse) };
+      } catch {
+        resolution.response = { ...resolution.response, value: rawResponse };
+      }
+    }
+    await request(
+      `/api/agent-dags/${encodeURIComponent(dagId)}/gates/${encodeURIComponent(gateId)}/resolve`,
+      {
+        method: "POST",
+        body: JSON.stringify(resolution),
+      },
+    );
+    state.notice = decision === "continue"
+      ? "The Agent decision was submitted and the task is continuing."
+      : "The Agent step was stopped.";
+    if (sessionId) {
+      await Promise.all([
+        loadSessionWorkspace(sessionId, false),
+        loadSessions(false),
+        loadInbox(false),
+      ]);
+    }
+  } catch (error) {
+    state.error = error.message || "The Agent decision could not be submitted.";
+  } finally {
+    state.planning = false;
+    render();
+  }
 }
 
 async function resumeLatestTaskInstruction() {
@@ -11635,7 +12835,7 @@ async function resumeLatestTaskInstruction() {
       ]);
       return;
     }
-    const target = getTaskConversationTarget(state.workspaceDetail) || getSelectedConversationTarget(getConversationTargets());
+    const target = getSelectedConversationTarget(getConversationTargets()) || getTaskConversationTarget(state.workspaceDetail);
     if (!target) {
       state.error = "Choose or verify a conversation model in Settings first.";
       return;
@@ -11649,6 +12849,12 @@ async function resumeLatestTaskInstruction() {
       providerConnectionId: target.connection.connection_id,
       model: target.model,
       toolProgress: [],
+      waterfall: true,
+      toolProgressRevision: 0,
+      phase: { phase: "accepted", summary: "Resuming the task" },
+      completed: false,
+      completedMessageId: "",
+      workspaceRefreshAttempts: 0,
     };
     render();
     await sendConversationSocketTurn(sessionId, {
@@ -11668,7 +12874,9 @@ async function resumeLatestTaskInstruction() {
     state.error = error.message || "My Mate could not start the latest task instruction.";
   } finally {
     state.planning = false;
-    state.conversationStream = null;
+    if (state.conversationStream?.requestId === requestId && state.conversationStream.completed !== true) {
+      state.conversationStream = null;
+    }
     render();
   }
 }
@@ -11808,11 +13016,15 @@ function switchDesktopNav(nav) {
   if (nav === "dashboard" && !state.dashboardSummary && !state.dashboardLoading) {
     void loadDashboardSummary(false).then(() => render());
   }
-  if (nav === "inbox" && !state.inbox.loading) {
-    void loadInbox(false).then(() => render());
+  if (nav === "inbox" && !state.inbox.loading && state.resources.inbox?.phase === "idle") {
+    void loadInbox(false).then(() => {
+      if (state.activeNav === "inbox") render();
+    });
   }
-  if (nav === "scheduled" && !state.schedules.loading) {
-    void loadSchedules(false).then(() => render());
+  if (nav === "scheduled" && !state.schedules.loading && state.resources.schedules?.phase === "idle") {
+    void loadSchedules(false).then(() => {
+      if (state.activeNav === "scheduled") render();
+    });
   }
   if (nav === "memory" && !state.memory.retrievalStatus && !state.memoryLoading) {
     void loadMemoryStatus(false).then(() => render());
@@ -11838,7 +13050,6 @@ function switchDesktopNavigationTab(tab) {
         : "task";
   state.ui.navigationTab = nextTab;
   if (nextTab === currentTab) {
-    render();
     return;
   }
   switchDesktopNav({ task: "orchestrator", scheduled: "scheduled", inbox: "inbox", advanced: "agents" }[nextTab]);
@@ -11904,10 +13115,14 @@ function closeCommandPalette() {
 
 async function openSessionFromCommand(nav, sessionId, options = {}) {
   if (!sessionId) return;
-  const delegationDrawerWasOpen = Boolean(
-    state.ui.agentDelegationNodeId || document.querySelector("[data-agent-delegation-drawer]"),
-  );
+  const delegationDrawer = document.querySelector("[data-agent-delegation-drawer]");
+  const delegationDrawerWasOpen = Boolean(state.ui.agentDelegationNodeId || delegationDrawer);
   state.ui.agentDelegationNodeId = "";
+  state.ui.agentDelegationDagId = "";
+  if (delegationDrawerWasOpen) {
+    closeAgentEventStream();
+    delegationDrawer?.remove();
+  }
   prepareWorkspaceSessionChange(sessionId);
   state.activeNav = nav;
   state.selectedSessionId = sessionId;
@@ -12392,6 +13607,7 @@ function afterRender() {
   keepAuthoringGraphSelectionVisible();
   applyPendingSessionInventoryScroll();
   applyPendingRuntimeNodeFocus();
+  applyConversationSearch({ scroll: false });
   if (state.ui.dialog) {
     window.requestAnimationFrame(() => {
       const input = document.querySelector("[data-dialog-input]");
@@ -12401,6 +13617,134 @@ function afterRender() {
     });
   }
   void hydrateArtifactMermaidDiagrams();
+  void syncEmbeddedPreviewSurface();
+}
+
+function conversationSearchState(sessionId = state.workspaceDetail?.session?.session_id || "") {
+  const current = state.ui.conversationSearch || {};
+  if (current.sessionId !== sessionId) {
+    state.ui.conversationSearch = {
+      sessionId,
+      open: false,
+      query: "",
+      activeIndex: 0,
+    };
+  }
+  return state.ui.conversationSearch;
+}
+
+function nextConversationSearchIndex(currentIndex, matchCount, direction) {
+  if (!matchCount) return 0;
+  return (Number(currentIndex || 0) + Number(direction || 0) + matchCount) % matchCount;
+}
+
+function clearConversationSearchMarks(root = document) {
+  root.querySelectorAll("mark.conversation-search-mark").forEach((mark) => {
+    mark.replaceWith(document.createTextNode(mark.textContent || ""));
+  });
+  root.querySelectorAll("[data-conversation-search-item]").forEach((item) => {
+    item.classList.remove("conversation-search-hit", "is-current");
+  });
+}
+
+function highlightConversationSearchText(root, query, current = false) {
+  const normalizedQuery = String(query || "").toLocaleLowerCase();
+  if (!normalizedQuery) return;
+  const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+  const nodes = [];
+  while (walker.nextNode()) {
+    const node = walker.currentNode;
+    if (node.nodeValue?.toLocaleLowerCase().includes(normalizedQuery)) nodes.push(node);
+  }
+  nodes.forEach((node) => {
+    const source = node.nodeValue || "";
+    const normalizedSource = source.toLocaleLowerCase();
+    const fragment = document.createDocumentFragment();
+    let cursor = 0;
+    let matchIndex = normalizedSource.indexOf(normalizedQuery, cursor);
+    while (matchIndex >= 0) {
+      if (matchIndex > cursor) fragment.append(document.createTextNode(source.slice(cursor, matchIndex)));
+      const mark = document.createElement("mark");
+      mark.className = `conversation-search-mark${current ? " is-current" : ""}`;
+      mark.textContent = source.slice(matchIndex, matchIndex + normalizedQuery.length);
+      fragment.append(mark);
+      cursor = matchIndex + normalizedQuery.length;
+      matchIndex = normalizedSource.indexOf(normalizedQuery, cursor);
+    }
+    if (cursor < source.length) fragment.append(document.createTextNode(source.slice(cursor)));
+    node.replaceWith(fragment);
+  });
+}
+
+function applyConversationSearch(options = {}) {
+  const sessionId = state.workspaceDetail?.session?.session_id || "";
+  const search = conversationSearchState(sessionId);
+  const root = document.querySelector(".task-conversation-rail");
+  if (!root) return;
+  clearConversationSearchMarks(root);
+
+  const query = String(search.query || "").trim();
+  const status = root.querySelector("[data-conversation-search-status]");
+  const previous = root.querySelector('[data-action="previous-conversation-search-match"]');
+  const next = root.querySelector('[data-action="next-conversation-search-match"]');
+  if (!search.open || !query) {
+    if (status) status.textContent = "Type to search";
+    if (previous) previous.disabled = true;
+    if (next) next.disabled = true;
+    return;
+  }
+
+  const normalizedQuery = query.toLocaleLowerCase();
+  const matches = [...root.querySelectorAll("[data-conversation-search-item]")].filter((item) =>
+    [...item.querySelectorAll("[data-conversation-search-text]")].some((content) =>
+      String(content.textContent || "").toLocaleLowerCase().includes(normalizedQuery),
+    ),
+  );
+  search.activeIndex = Math.min(Math.max(0, Number(search.activeIndex || 0)), Math.max(0, matches.length - 1));
+  matches.forEach((item, index) => {
+    const current = index === search.activeIndex;
+    item.classList.add("conversation-search-hit");
+    if (current) item.classList.add("is-current");
+    item.querySelectorAll("[data-conversation-search-text]").forEach((content) => {
+      highlightConversationSearchText(content, query, current);
+    });
+  });
+  if (status) status.textContent = matches.length ? `${search.activeIndex + 1} of ${matches.length}` : "No matches";
+  if (previous) previous.disabled = !matches.length;
+  if (next) next.disabled = !matches.length;
+  if (options.scroll !== false && matches.length) {
+    matches[search.activeIndex].scrollIntoView({
+      block: "center",
+      behavior: window.matchMedia("(prefers-reduced-motion: reduce)").matches ? "auto" : "smooth",
+    });
+  }
+}
+
+function openConversationSearch() {
+  const search = conversationSearchState();
+  search.open = true;
+  renderTaskWorkspaceSurface();
+  window.setTimeout(() => {
+    const input = document.querySelector('input[data-field="conversation.query"]');
+    input?.focus();
+    input?.select();
+  }, 0);
+}
+
+function closeConversationSearch() {
+  const search = conversationSearchState();
+  search.open = false;
+  search.query = "";
+  search.activeIndex = 0;
+  renderTaskWorkspaceSurface();
+}
+
+function moveConversationSearch(direction) {
+  const search = conversationSearchState();
+  const root = document.querySelector(".task-conversation-rail");
+  const matchCount = root?.querySelectorAll(".conversation-search-hit").length || 0;
+  search.activeIndex = nextConversationSearchIndex(search.activeIndex, matchCount, direction);
+  applyConversationSearch({ scroll: true });
 }
 async function saveGovernancePolicy() {
   const policy = state.governance.policy;
@@ -12540,9 +13884,9 @@ async function testProviderConnection(connectionId = state.registryEditor.connec
       { method: "POST", body: JSON.stringify({}) },
     );
     const updated = result.connection;
-    state.providerConnections = state.providerConnections.map((connection) =>
-      connection.connection_id === updated.connection_id ? updated : connection
-    );
+    // Connection verification changes Agent readiness. Reload the catalog so every
+    // Agent using this Connection is reconciled immediately, not one at a time.
+    await loadRegistry(false);
     state.registryEditor.connection = editorFromProviderConnection(updated);
     state.notice = result.verification?.status === "verified"
       ? `Connection verified: ${updated.name}`
@@ -12648,7 +13992,7 @@ async function runSetupEnvironmentChecks() {
     const [hostResult, dockerResult] = await Promise.allSettled([
       request("/api/diagnostics/doctor", {
         method: "POST",
-        body: JSON.stringify({ mode: "quick", runtime: "local" }),
+        body: JSON.stringify({ mode: "quick", runtime: "local", web_probe: true }),
       }),
       request("/api/diagnostics/doctor", {
         method: "POST",
@@ -12824,6 +14168,18 @@ async function loadProviderConnectionReferences(connectionId = state.registryEdi
     lifecycle.loading = false;
     render();
   }
+}
+
+function openProviderConnectionRemoval() {
+  const connectionId = state.registryEditor.connection.connectionId.trim();
+  if (!connectionId) return;
+  state.providerConnectionLifecycle = { ...emptyProviderConnectionLifecycle(), open: true };
+  const persisted = state.providerConnections.find((connection) => connection.connection_id === connectionId);
+  if ((persisted?.status || state.registryEditor.connection.status) === "disabled") {
+    void loadProviderConnectionReferences(connectionId);
+    return;
+  }
+  render();
 }
 
 async function migrateProviderConnectionReferences() {
@@ -13101,15 +14457,18 @@ async function generateDagDraft(shouldRender = true) {
 }
 
 function getCurrentPlannerTemplateId() {
-  return (
-    state.planner.templateId ||
-    state.planner.dagDraft?.template_recommendation?.selected_template?.template_id ||
-    state.planner.dagDraft?.planner_context?.source_template_id ||
-    ""
-  );
+  return currentPlannerTemplateId({
+    planner: state.planner,
+    detail: state.workspaceDetail,
+  });
 }
 
 function buildDurableProposalAssignments() {
+  const explicitlyEditedToolKeys = new Set(
+    Object.entries(state.planner.proposalOverrides || {})
+      .filter(([, override]) => override?.toolsText !== undefined)
+      .map(([key]) => key),
+  );
   flushProposalOverridesFromDom();
   const nodes = getProposalSourceNodes();
   if (!nodes.length) {
@@ -13117,6 +14476,10 @@ function buildDurableProposalAssignments() {
   }
   return nodes.map((node, index) => {
     const draft = getProposalNodeDraft(node, index);
+    const nodeConfig = getNodeConfig(node);
+    const allowedToolsExplicit = explicitlyEditedToolKeys.has(draft.id)
+      || node.metadata?.allowed_tools_explicit === true
+      || Object.prototype.hasOwnProperty.call(nodeConfig, "allowed_tools");
     const outputContractText = draft.outputContractText.trim();
     if (outputContractText) {
       const parsed = parseJsonObject(outputContractText);
@@ -13139,6 +14502,7 @@ function buildDurableProposalAssignments() {
       metadata: {
         source: "studio",
         node_type: draft.type,
+        allowed_tools_explicit: allowedToolsExplicit,
       },
     };
   });
@@ -13165,18 +14529,17 @@ async function createDurableDagProposal() {
   render();
   try {
     const planRevision = getCurrentProposalPlanRevision();
-    const body = {
-      inputs: parsedInputs.value,
-    };
     const templateId = getCurrentPlannerTemplateId();
-    if (templateId) body.template_id = templateId;
-    if (planRevision) {
-      body.source_revision = planRevision.revision;
-      body.source_option = planRevision.option;
-    }
-    const response = await request(`/api/sessions/${encodeURIComponent(sessionId)}/dag-proposals`, {
+    const proposalRequest = buildDurableProposalCreateRequest({
+      sessionId,
+      inputs: parsedInputs.value,
+      templateId,
+      planRevision,
+      conformanceStatus: state.planner.activeProposal?.metadata?.intent_conformance?.status,
+    });
+    const response = await request(proposalRequest.path, {
       method: "POST",
-      body: JSON.stringify(body),
+      body: JSON.stringify(proposalRequest.body),
     });
     applyDurableProposalToPlanner(response.proposal || null);
     state.notice = response.proposal?.proposal_id
@@ -13201,6 +14564,7 @@ async function saveDurableProposalAssignments() {
   }
 
   state.planner.proposalSaving = true;
+  state.planner.proposalConfirmationError = null;
   state.planner.error = null;
   state.error = null;
   state.notice = null;
@@ -13234,32 +14598,44 @@ async function confirmDurableProposal(proposalIdOverride = "") {
   }
 
   state.planner.proposalConfirming = true;
+  state.planner.proposalConfirmationError = null;
   state.planner.error = null;
   state.error = null;
   state.notice = null;
   render();
   try {
     const assignments = buildDurableProposalAssignments();
-    await request(
-      `/api/sessions/${encodeURIComponent(sessionId)}/dag-proposals/${encodeURIComponent(proposalId)}/assignments`,
-      {
-        method: "PATCH",
-        body: JSON.stringify({ assignments }),
-      },
-    );
-    const response = await request(
-      `/api/sessions/${encodeURIComponent(sessionId)}/dag-proposals/${encodeURIComponent(proposalId)}/confirm`,
-      {
-        method: "POST",
-        body: JSON.stringify({ confirmed_by: "studio-operator", start: true }),
-      },
-    );
+    const response = await confirmProposalAfterWorkspaceAuthorization({
+      sessionId,
+      proposal: state.planner.activeProposal,
+      assignments,
+      ensureWorkspaceBinding: ensureDesktopWorkspaceBinding,
+      saveAssignments: () => request(
+        `/api/sessions/${encodeURIComponent(sessionId)}/dag-proposals/${encodeURIComponent(proposalId)}/assignments`,
+        {
+          method: "PATCH",
+          body: JSON.stringify({ assignments }),
+        },
+      ),
+      confirmProposal: () => request(
+        `/api/sessions/${encodeURIComponent(sessionId)}/dag-proposals/${encodeURIComponent(proposalId)}/confirm`,
+        {
+          method: "POST",
+          body: JSON.stringify({ confirmed_by: "studio-operator", start: true }),
+        },
+      ),
+    });
     state.planner.confirmedProposalId = response.session?.confirmed_proposal_id || proposalId;
+    state.planner.proposalConfirmationError = null;
     applyDurableProposalToPlanner(response.proposal || null);
     const compiledDagId = response.agent_dag?.dag_id || response.proposal?.compiled_agent_dag_id || "";
     state.notice = compiledDagId
       ? `Confirmed proposal ${proposalId}. Agent DAG ${compiledDagId} is starting.`
       : `Confirmed proposal ${proposalId}.`;
+    state.ui.taskRailTab = "task";
+    state.ui.taskRailUserSelected = true;
+    state.ui.taskRailCollapsed = false;
+    state.ui.taskRailVisibilityTouched = true;
     await Promise.all([
       loadMissions(false),
       loadSessions(false),
@@ -13267,7 +14643,15 @@ async function confirmDurableProposal(proposalIdOverride = "") {
       refreshAgentOrchestration(compiledDagId),
     ]);
   } catch (error) {
-    state.planner.error = error.message || "Failed to confirm DAG proposal.";
+    if (error?.body?.proposal) applyDurableProposalToPlanner(error.body.proposal);
+    state.planner.proposalConfirmationError = {
+      proposalId,
+      code: error?.code || "dag_proposal_confirm_failed",
+      stage: error?.stage || error?.body?.stage || "confirm",
+      message: error?.message || "Failed to confirm DAG proposal.",
+      occurredAt: new Date().toISOString(),
+    };
+    state.planner.error = null;
   } finally {
     state.planner.proposalConfirming = false;
     render();
@@ -13922,6 +15306,7 @@ function renderDesktopNav() {
       : ADVANCED_NAV_IDS.has(state.activeNav)
         ? "advanced"
         : "task";
+  const inboxOpenCount = getInboxOpenCount();
   const renderItems = (items) => items.map((item) => `
     <button class="desktop-nav-item ${state.activeNav === item.id ? "selected" : ""}" data-action="switch-nav" data-nav="${item.id}">
       <strong>${item.label}</strong>
@@ -13939,7 +15324,7 @@ function renderDesktopNav() {
       <div class="desktop-nav-tabs" role="tablist" aria-label="Studio navigation">
         <button id="nav-tab-task" class="desktop-nav-tab ${activeTab === "task" ? "selected" : ""}" type="button" role="tab" aria-selected="${activeTab === "task"}" aria-controls="nav-panel-task" data-action="switch-navigation-tab" data-tab="task">Tasks</button>
         <button id="nav-tab-scheduled" class="desktop-nav-tab ${activeTab === "scheduled" ? "selected" : ""}" type="button" role="tab" aria-selected="${activeTab === "scheduled"}" aria-controls="nav-panel-scheduled" data-action="switch-navigation-tab" data-tab="scheduled">Scheduled</button>
-        <button id="nav-tab-inbox" class="desktop-nav-tab ${activeTab === "inbox" ? "selected" : ""}" type="button" role="tab" aria-selected="${activeTab === "inbox"}" aria-controls="nav-panel-inbox" data-action="switch-navigation-tab" data-tab="inbox">Inbox${getInboxOpenCount() ? ` <span>${getInboxOpenCount()}</span>` : ""}</button>
+        <button id="nav-tab-inbox" class="desktop-nav-tab ${activeTab === "inbox" ? "selected" : ""}" type="button" role="tab" aria-selected="${activeTab === "inbox"}" aria-controls="nav-panel-inbox" aria-label="${escapeHtml(inboxOpenCount ? `Inbox, ${inboxOpenCount} open` : "Inbox")}" data-action="switch-navigation-tab" data-tab="inbox">Inbox<span class="desktop-nav-tab-count ${inboxOpenCount ? "" : "is-empty"}" aria-hidden="true">${escapeHtml(String(inboxOpenCount || 0))}</span></button>
         <button id="nav-tab-advanced" class="desktop-nav-tab ${activeTab === "advanced" ? "selected" : ""}" type="button" role="tab" aria-selected="${activeTab === "advanced"}" aria-controls="nav-panel-advanced" data-action="switch-navigation-tab" data-tab="advanced">Advanced</button>
       </div>
       ${activeTab === "advanced" ? `
@@ -14460,8 +15845,6 @@ function renderMissionWorkspace() {
                 <label>Task instruction<textarea rows="5" data-field="planner.intent" placeholder="Describe the outcome, constraints, and outputs you need.">${escapeHtml(state.planner.intent)}</textarea></label>
                 <div class="orchestrator-actions">
                   <button class="primary" data-action="orchestrator-send-message" ${state.planning ? "disabled" : ""}>${state.planning ? "Thinking..." : "Start conversation"}</button>
-                  <button class="secondary" data-action="generate-dag-draft" ${state.planning || !state.planner.intent.trim() ? "disabled" : ""}>Generate DAG</button>
-                  <button class="secondary" data-action="plan-intent" ${state.planning || !state.planner.intent.trim() ? "disabled" : ""}>Plan Task</button>
                 </div>
                 ${state.planner.error ? `<div class="alert danger inline-alert">${escapeHtml(state.planner.error)}</div>` : ""}
               </div>
@@ -15086,7 +16469,22 @@ function providerReferenceKindLabel(kind) {
 function renderProviderConnectionRemoval() {
   const lifecycle = state.providerConnectionLifecycle;
   const sourceId = state.registryEditor.connection.connectionId;
-  if (!lifecycle.open || state.registryEditor.connection.status !== "disabled") return "";
+  if (!lifecycle.open) return "";
+  const persisted = state.providerConnections.find((connection) => connection.connection_id === sourceId);
+  if ((persisted?.status || state.registryEditor.connection.status) !== "disabled") {
+    return `
+      <section class="provider-removal-panel" aria-live="polite">
+        <div class="provider-removal-heading">
+          <div><strong>Delete connection</strong><span>Disable this Connection before references can be reviewed and permanent deletion can be enabled.</span></div>
+          <span class="badge warn">Disable required</span>
+        </div>
+        <div class="provider-delete-ready">
+          <span><strong>Your configuration is still protected</strong><small>Disabling prevents future executions from selecting this Connection. Existing running work is not deleted and may still need to finish or be stopped.</small></span>
+          <button class="secondary danger-action" data-action="disable-provider-connection" ${state.registryDisabling ? "disabled" : ""}>${state.registryDisabling ? "Disabling..." : "Disable and review references"}</button>
+        </div>
+      </section>
+    `;
+  }
   if (lifecycle.loading) {
     return `<section class="provider-removal-panel" aria-live="polite"><div class="provider-removal-heading"><div><strong>Checking references</strong><span>Finding Agents, tasks, schedules, workflows, and running executions.</span></div><span class="badge neutral">Scanning</span></div></section>`;
   }
@@ -15148,6 +16546,22 @@ function renderProviderConnectionRemoval() {
   `;
 }
 
+function renderProviderProbeTimings(verification) {
+  const timings = verification?.timings;
+  if (!timings) return "";
+  const stages = [
+    ["Model catalog", timings.model_catalog_ms],
+    ["Tool call", timings.tool_call_ms],
+    ["Continuation", timings.tool_continuation_ms],
+  ].filter(([, duration]) => Number.isFinite(duration));
+  if (!stages.length) return "";
+  return `
+    <div class="provider-test-timings" aria-label="Connection test stage timings">
+      ${stages.map(([label, duration]) => `<span><strong>${escapeHtml(label)}</strong>${escapeHtml(formatDashboardDuration(duration))}</span>`).join("")}
+    </div>
+  `;
+}
+
 function renderProviderConnectionModal() {
   if (!state.ui.providerConnectionModalOpen) return "";
   const editor = state.registryEditor.connection;
@@ -15163,7 +16577,10 @@ function renderProviderConnectionModal() {
   );
   const verification = savedConnection?.verification || null;
   const testing = Boolean(editor.connectionId) && state.providerConnectionTestingId === editor.connectionId;
-  const testDisabled = editor.mode !== "edit" || editor.status !== "active" || !editor.credentialConfigured || testing || state.registrySaving;
+  const testDisabled = !canTestProviderConnection(editor, {
+    testing,
+    saving: state.registrySaving,
+  });
   return `
     <div class="provider-modal-backdrop">
       <section class="provider-modal" role="dialog" aria-modal="true" aria-label="${editor.mode === "edit" ? "Edit Provider Connection" : "New Provider Connection"}">
@@ -15244,8 +16661,9 @@ function renderProviderConnectionModal() {
             <span class="provider-test-indicator" aria-hidden="true"></span>
             <div>
               <strong>${verification?.status === "verified" ? "Connection verified" : verification?.status === "failed" ? "Connection test failed" : "Connection not tested"}</strong>
-              <p>${escapeHtml(verification?.detail || "Run a minimal Provider request to verify the endpoint, credential, and selected model.")}</p>
-              ${verification ? `<small>${escapeHtml(verification.model || "Default model")} / ${verification.duration_ms} ms / ${escapeHtml(formatWorkspaceTimestamp(verification.tested_at))}</small>` : `<small>Testing may consume a small amount of Provider quota.</small>`}
+              <p>${escapeHtml(verification?.detail || "Verify generation, tool definitions, and tool-result continuation for the selected model.")}</p>
+              ${renderProviderProbeTimings(verification)}
+              ${verification ? `<small>${escapeHtml(verification.model || "Default model")} / ${escapeHtml(formatDashboardDuration(verification.duration_ms))} total / ${escapeHtml(formatWorkspaceTimestamp(verification.tested_at))}</small>` : `<small>Testing sends an optimized two-stage Provider probe and consumes a small amount of quota.</small>`}
             </div>
           </div>
           ${renderProviderConnectionRemoval()}
@@ -15253,7 +16671,7 @@ function renderProviderConnectionModal() {
         <footer class="provider-modal-footer">
           <div>
             ${editor.mode === "edit" && editor.status === "active" ? `<button class="secondary danger-action" data-action="disable-provider-connection" ${state.registryDisabling ? "disabled" : ""}>${state.registryDisabling ? "Disabling..." : "Disable"}</button>` : ""}
-            ${editor.mode === "edit" && editor.status === "disabled" ? `<button class="secondary danger-action" data-action="inspect-provider-connection-references" ${state.providerConnectionLifecycle.loading ? "disabled" : ""}>Review removal</button>` : ""}
+            ${editor.mode === "edit" ? `<button class="secondary danger-action" data-action="open-provider-connection-removal" ${state.providerConnectionLifecycle.loading ? "disabled" : ""}>Delete connection</button>` : ""}
             <button class="secondary" data-action="test-provider-connection" ${testDisabled ? "disabled" : ""}>${testing ? "Testing..." : "Test connection"}</button>
           </div>
           <div>
@@ -15377,7 +16795,7 @@ function renderStudioSetupModal() {
             </div>
             <div class="setup-verification ${verification?.status || "untested"}">
               <span class="setup-status-dot ${verification?.status === "verified" ? "pass" : verification?.status === "failed" ? "fail" : "pending"}"></span>
-              <span><strong>${verification?.status === "verified" ? "Connection verified" : verification?.status === "failed" ? "Connection test failed" : "Connection not tested"}</strong><small>${escapeHtml(verification?.detail || "Save and verify sends one minimal request to the selected provider.")}</small></span>
+              <span><strong>${verification?.status === "verified" ? "Connection verified" : verification?.status === "failed" ? "Connection test failed" : "Connection not tested"}</strong><small>${escapeHtml(verification?.detail || "Save and verify checks generation and a complete tool-result continuation loop.")}</small></span>
             </div>
             <button class="setup-advanced-link" data-action="open-provider-advanced">Advanced connection settings</button>
             </section>
@@ -16875,16 +18293,30 @@ function saveLocalAgentDraft() {
   render();
 }
 
-function agentDraftValidation(draft) {
+function agentDraftValidationDetails(draft) {
   const issues = [];
-  if (!draft.name.trim()) issues.push("Add an Agent name.");
-  if (!draft.responsibility.trim()) issues.push("Define the responsibility this Agent owns.");
-  issues.push(...validateAgentModelBinding(draft, state.providerConnections));
+  if (!draft.name.trim()) issues.push({ field: "name", id: "agent-validation-name", message: "Add an Agent name." });
+  if (!draft.responsibility.trim()) issues.push({ field: "responsibility", id: "agent-validation-responsibility", message: "Define the responsibility this Agent owns." });
+  validateAgentModelBinding(draft, state.providerConnections).forEach((message, index) => {
+    issues.push({ field: "modelBinding", id: `agent-validation-model-binding-${index + 1}`, message });
+  });
   const inputContract = parseJsonObject(draft.inputContractText);
   const outputContract = parseJsonObject(draft.outputContractText);
-  if (!inputContract.ok) issues.push(`Input contract: ${inputContract.message}`);
-  if (!outputContract.ok) issues.push(`Output contract: ${outputContract.message}`);
+  if (!inputContract.ok) issues.push({ field: "inputContractText", id: "agent-validation-input-contract", message: `Input contract: ${inputContract.message}` });
+  if (!outputContract.ok) issues.push({ field: "outputContractText", id: "agent-validation-output-contract", message: `Output contract: ${outputContract.message}` });
+  if (agentSkillMode(draft) === AGENT_SKILL_MODES.locked && !draft.lockedSkills.length) {
+    issues.push({ field: "skillMode", id: "agent-validation-skills", message: "Select at least one Skill for the Only selected Skills policy." });
+  }
   return issues;
+}
+
+function agentDraftValidation(draft) {
+  return agentDraftValidationDetails(draft).map((issue) => issue.message);
+}
+
+function agentValidationAttributes(issues, field) {
+  const ids = issues.filter((issue) => issue.field === field).map((issue) => issue.id);
+  return ids.length ? `aria-invalid="true" aria-errormessage="${ids.join(" ")}"` : "";
 }
 
 function agentModelPolicyPayload(draft) {
@@ -16935,6 +18367,7 @@ function setAgentCapabilityState(capabilityId, nextState) {
   const draft = state.agentOrchestration.agentDraft;
   draft.allowedTools = setCsvMembership(draft.allowedTools, capabilityId, nextState === "authorized");
   draft.deniedTools = setCsvMembership(draft.deniedTools, capabilityId, nextState === "restricted");
+  draft.capabilityPreset = "custom";
   markAgentDraftDirty();
   render();
 }
@@ -16942,24 +18375,8 @@ function setAgentCapabilityState(capabilityId, nextState) {
 function applyAgentCapabilityBatch(mode) {
   const draft = state.agentOrchestration.agentDraft;
   const capabilities = state.agentCapabilities.filter((capability) => capability.kind === "tool");
-  if (mode === "authorize-safe") {
-    for (const capability of capabilities) {
-      if (capability.enabled === false || capability.risk_level === "T2") continue;
-      draft.allowedTools = setCsvMembership(draft.allowedTools, capability.capability_id, true);
-      draft.deniedTools = setCsvMembership(draft.deniedTools, capability.capability_id, false);
-    }
-  } else if (mode === "restrict-sensitive") {
-    for (const capability of capabilities) {
-      if (capability.enabled !== false && capability.risk_level !== "T2") continue;
-      draft.allowedTools = setCsvMembership(draft.allowedTools, capability.capability_id, false);
-      draft.deniedTools = setCsvMembership(draft.deniedTools, capability.capability_id, true);
-    }
-  } else {
-    for (const capability of capabilities) {
-      draft.allowedTools = setCsvMembership(draft.allowedTools, capability.capability_id, false);
-      draft.deniedTools = setCsvMembership(draft.deniedTools, capability.capability_id, false);
-    }
-  }
+  Object.assign(draft, applyAgentCapabilityBatchToDraft(draft, capabilities, mode));
+  draft.capabilityPreset = "custom";
   markAgentDraftDirty();
   render();
 }
@@ -16999,7 +18416,7 @@ async function reviewAndPublishAgent() {
       `Role: ${draft.role}`,
       `Authorized capabilities: ${allowed.length}`,
       `Restricted capabilities: ${denied.length}`,
-      `Pinned Skills: ${draft.lockedSkills.length}`,
+      `Skills: ${agentSkillMode(draft) === AGENT_SKILL_MODES.automatic ? "Automatic matching" : agentSkillMode(draft) === AGENT_SKILL_MODES.none ? "Disabled" : `${draft.lockedSkills.length} selected`}`,
       `Model: ${draft.connectionId && draft.model ? `${draft.connectionId} / ${draft.model}` : "Unbound (configure before execution)"}`,
     ].join("\n"),
     confirmLabel: state.agentOrchestration.editingAgentId ? "Publish new version" : "Publish Agent",
@@ -17007,10 +18424,79 @@ async function reviewAndPublishAgent() {
   if (confirmed) await createAgentFromEditor();
 }
 
+async function repairProviderConnectionBindings(connectionId, agentIds = []) {
+  const source = state.providerConnections.find((connection) => connection.connection_id === connectionId) || null;
+  if (!source || source.status !== "disabled") {
+    openStudioSetup("model");
+    return;
+  }
+  const targets = replacementProviderConnections(connectionId);
+  const target = targets[0] || null;
+  if (!target) {
+    state.error = "Verify an active replacement Provider Connection before migrating blocked Agent bindings.";
+    render();
+    return;
+  }
+  const targetModel = target.default_model || target.models?.[0] || "";
+  if (!targetModel) {
+    state.error = "The replacement Provider Connection does not expose a model.";
+    render();
+    return;
+  }
+  const selectedAgentIds = [...new Set(agentIds.filter(Boolean))];
+  const affectedAgents = state.agentReadiness.filter((readiness) =>
+    readiness.state === "blocked" &&
+    readiness.provider_connection_id === connectionId &&
+    (!selectedAgentIds.length || selectedAgentIds.includes(readiness.agent_id))
+  );
+  if (!affectedAgents.length) {
+    await loadRegistry(false);
+    state.notice = "No blocked Agent model bindings need repair.";
+    render();
+    return;
+  }
+  const repairingOne = selectedAgentIds.length === 1;
+  const confirmed = await studioConfirm({
+    type: "question",
+    title: repairingOne ? "Repair this Agent model?" : "Repair all blocked Agent models?",
+    message: `${affectedAgents.length} Agent${affectedAgents.length === 1 ? "" : "s"} will move from ${source.name} to ${target.name} / ${targetModel}.`,
+    detail: "This publishes replacement Agent versions. Existing and running DAG snapshots keep their original model binding.",
+    confirmLabel: repairingOne ? "Repair Agent" : "Repair all Agents",
+  });
+  if (!confirmed) return;
+
+  state.agentOrchestration.saving = true;
+  state.agentOrchestration.error = null;
+  render();
+  try {
+    const result = await request(
+      "/api/agents/repair-model-bindings",
+      { method: "POST", body: JSON.stringify({
+        source_connection_id: connectionId,
+        target_connection_id: target.connection_id,
+        target_model: targetModel,
+        agent_ids: selectedAgentIds,
+      }) },
+    );
+    await loadRegistry(false);
+    state.notice = `Repaired ${result.repaired_agents} Agent model binding${result.repaired_agents === 1 ? "" : "s"}.`;
+  } catch (error) {
+    state.agentOrchestration.error = error.message || "Failed to repair blocked Agent model bindings.";
+  } finally {
+    state.agentOrchestration.saving = false;
+    render();
+  }
+}
+
 function repairAgentReadiness(agentId) {
   const readiness = state.agentReadiness.find((item) => item.agent_id === agentId) || null;
   const issueText = (readiness?.issues || []).join(" ");
   if (/provider|connection|model/i.test(issueText)) {
+    const connection = state.providerConnections.find((item) => item.connection_id === readiness?.provider_connection_id) || null;
+    if (connection?.status === "disabled") {
+      void repairProviderConnectionBindings(connection.connection_id, [agentId]);
+      return;
+    }
     openStudioSetup("model");
     return;
   }
@@ -17025,14 +18511,209 @@ function repairAgentReadiness(agentId) {
 }
 
 function getAgentSkillOptions() {
+  const registryById = new Map(state.skills.map((skill) => [skill.skill_id, skill]));
   const options = new Map();
-  for (const skill of state.skills) {
-    if (skill.status !== "disabled" && skill.skill_id) options.set(skill.skill_id, skill.name || skill.skill_id);
+  const sourceLabel = (source) => source === "marketplace"
+    ? "SkillHub"
+    : source === "bundled" || source === "official_optional"
+      ? "Built-in"
+      : "Installed";
+  for (const item of state.skillHost.packages || []) {
+    if (!item.skill_id || !item.enabled || item.status !== "ready") continue;
+    const registry = registryById.get(item.skill_id);
+    options.set(item.skill_id, {
+      id: item.skill_id,
+      name: item.name || registry?.name || item.skill_id,
+      description: item.description || registry?.description || "",
+      category: item.category || registry?.category || "general",
+      version: item.version || "",
+      source: item.source || "installed",
+      sourceLabel: sourceLabel(item.source),
+      available: true,
+    });
   }
   for (const entry of state.skillHost.lockfile?.entries || []) {
-    if (entry.skill_id && !options.has(entry.skill_id)) options.set(entry.skill_id, entry.skill_id);
+    if (!entry.skill_id || options.has(entry.skill_id)) continue;
+    const registry = registryById.get(entry.skill_id);
+    options.set(entry.skill_id, {
+      id: entry.skill_id,
+      name: registry?.name || entry.skill_id,
+      description: registry?.description || "",
+      category: registry?.category || "general",
+      version: entry.version || "",
+      source: entry.source || "installed",
+      sourceLabel: sourceLabel(entry.source),
+      available: true,
+    });
   }
-  return [...options.entries()].map(([id, name]) => ({ id, name })).sort((left, right) => left.name.localeCompare(right.name));
+  return [...options.values()].sort((left, right) => left.name.localeCompare(right.name) || left.id.localeCompare(right.id));
+}
+
+function filterAgentSkillPicker(input) {
+  const query = String(input?.value || "").trim().toLocaleLowerCase();
+  const panel = input?.closest(".agent-skill-search-panel");
+  if (!panel) return;
+  state.agentOrchestration.agentSkillQuery = input.value || "";
+  state.agentOrchestration.agentSkillResultPage = 1;
+  const rows = [...panel.querySelectorAll("[data-agent-skill-result-row]")];
+  const matches = rows.filter((row) => !query || String(row.dataset.agentSkillSearchValue || "").includes(query));
+  const pageCount = Math.max(1, Math.ceil(matches.length / AGENT_SKILL_PAGE_SIZE));
+  const visibleRows = new Set(matches.slice(0, AGENT_SKILL_PAGE_SIZE));
+  for (const row of rows) row.hidden = !visibleRows.has(row);
+  const count = panel.querySelector("[data-agent-skill-result-count]");
+  const range = panel.querySelector("[data-agent-skill-result-range]");
+  const page = panel.querySelector("[data-agent-skill-result-page]");
+  const previous = panel.querySelector("[data-agent-skill-result-previous]");
+  const next = panel.querySelector("[data-agent-skill-result-next]");
+  const empty = panel.querySelector("[data-agent-skill-filter-empty]");
+  if (count) count.textContent = String(matches.length);
+  if (range) range.textContent = matches.length ? `1-${Math.min(AGENT_SKILL_PAGE_SIZE, matches.length)} of ${matches.length}` : "0 of 0";
+  if (page) page.textContent = `1 / ${pageCount}`;
+  if (previous) {
+    previous.disabled = true;
+    previous.dataset.page = "0";
+  }
+  if (next) {
+    next.disabled = pageCount <= 1;
+    next.dataset.page = "2";
+  }
+  if (empty) empty.hidden = matches.length > 0;
+}
+
+async function scanAgentSkillHubPackage() {
+  const orchestration = state.agentOrchestration;
+  const sourcePath = orchestration.agentSkillHubPath.trim();
+  if (!sourcePath) {
+    orchestration.agentSkillHubError = "Enter the Skill package directory to scan.";
+    render();
+    return;
+  }
+  orchestration.agentSkillHubLoading = true;
+  orchestration.agentSkillHubError = null;
+  orchestration.agentSkillHubScan = null;
+  render();
+  try {
+    orchestration.agentSkillHubScan = await request("/api/skill-host/marketplace/scan", {
+      method: "POST",
+      body: JSON.stringify({
+        source_id: orchestration.agentSkillHubSourceId || undefined,
+        source_path: sourcePath,
+      }),
+    });
+  } catch (error) {
+    orchestration.agentSkillHubError = error.message || "SkillHub package scan failed.";
+  } finally {
+    orchestration.agentSkillHubLoading = false;
+    render();
+  }
+}
+
+async function loadAgentSkillHubPackage() {
+  const orchestration = state.agentOrchestration;
+  const sourcePath = orchestration.agentSkillHubPath.trim();
+  if (!sourcePath) {
+    orchestration.agentSkillHubError = "Enter the Skill package directory to load.";
+    render();
+    return;
+  }
+  const sourceId = orchestration.agentSkillHubSourceId;
+  const approvePermissionDelta = orchestration.agentSkillHubScan?.permission_delta?.requires_review === true;
+  orchestration.agentSkillHubLoading = true;
+  orchestration.agentSkillHubError = null;
+  render();
+  try {
+    const result = await request(sourceId ? "/api/skill-host/marketplace/install" : "/api/skill-host/install", {
+      method: "POST",
+      body: JSON.stringify({
+        source_id: sourceId || undefined,
+        source_path: sourcePath,
+        approve_permission_delta: approvePermissionDelta,
+      }),
+    });
+    await loadRegistry(false);
+    orchestration.agentDraft.lockedSkills = [...new Set([
+      ...orchestration.agentDraft.lockedSkills,
+      result.item.skill_id,
+    ])];
+    orchestration.agentDraft.capabilityPreset = "custom";
+    orchestration.agentSkillSelectedPage = Math.max(1, Math.ceil(orchestration.agentDraft.lockedSkills.length / AGENT_SKILL_PAGE_SIZE));
+    orchestration.agentSkillHubPath = "";
+    orchestration.agentSkillHubScan = null;
+    orchestration.agentSkillHubOpen = false;
+    markAgentDraftDirty();
+    state.notice = `Loaded ${result.item.name} v${result.item.version} and added it to this Agent.`;
+  } catch (error) {
+    if (error.code === "skill_permission_delta_review_required" && error.body?.permission_delta) {
+      orchestration.agentSkillHubScan = {
+        ...(error.body.scan || {}),
+        permission_delta: error.body.permission_delta,
+      };
+      orchestration.agentSkillHubError = "This update adds permissions. Review the delta, then choose Approve & load.";
+    } else {
+      orchestration.agentSkillHubError = error.message || "SkillHub package load failed.";
+    }
+  } finally {
+    orchestration.agentSkillHubLoading = false;
+    render();
+  }
+}
+
+function syncAgentDeniedSkillWarning() {
+  const input = document.getElementById("agent-denied-skills");
+  const warning = document.getElementById("agent-denied-skills-warning");
+  if (!input || !warning) return;
+  const unknown = unknownDeniedSkillIds(input.value, getAgentSkillOptions());
+  warning.hidden = unknown.length === 0;
+  warning.textContent = unknown.length
+    ? `Unknown Skill ID${unknown.length === 1 ? "" : "s"}: ${unknown.join(", ")}. These exclusions will not match an installed Skill.`
+    : "";
+}
+
+function renderAgentAdvancedPolicy(draft) {
+  return `<section class="agent-editor-section agent-recommended-policy">
+      <div class="agent-section-title"><strong>Runtime defaults</strong><small>Memory, continuation, sandbox, budget, catalog, and permission ceilings.</small></div>
+      <div class="agent-runtime-defaults">
+        <div class="agent-runtime-group agent-runtime-metadata">
+          <div class="agent-runtime-group-heading"><strong>Catalog metadata</strong><small>How this Agent is found and recognized.</small></div>
+          <div class="agent-runtime-metadata-grid">
+            <label for="agent-description">Catalog summary<textarea id="agent-description" rows="2" data-field="agentDefinition.description" placeholder="Short summary shown in the Agent catalog.">${escapeHtml(draft.description)}</textarea></label>
+            <label for="agent-capability-tags">Capability tags<input id="agent-capability-tags" data-field="agentDefinition.capabilityTags" value="${escapeHtml(draft.capabilityTags)}" placeholder="frontend, typescript, accessibility" /></label>
+          </div>
+        </div>
+        <div class="agent-runtime-group">
+          <div class="agent-runtime-group-heading"><strong>Runtime parameters</strong><small>Limits applied when this Agent runs.</small></div>
+          <div class="agent-runtime-parameter-grid">
+            <label>Autonomy ceiling<select data-field="agentDefinition.autonomyMode">${["review_first", "assisted", "autopilot"].map((mode) => `<option value="${mode}" ${draft.autonomyMode === mode ? "selected" : ""}>${mode.replace("_", " ")}</option>`).join("")}</select></label>
+            <label>Memory writes<select data-field="agentDefinition.memoryWriteMode">${["disabled", "review", "automatic"].map((mode) => `<option value="${mode}" ${draft.memoryWriteMode === mode ? "selected" : ""}>${mode}</option>`).join("")}</select></label>
+            <label>Compress at %<input type="number" min="50" max="95" data-field="agentDefinition.compressionThreshold" value="${escapeHtml(String(draft.compressionThreshold))}" /></label>
+            <label>Continuation rounds<input type="number" min="0" max="32" data-field="agentDefinition.continuationRounds" value="${escapeHtml(String(draft.continuationRounds))}" /></label>
+            <label>Sandbox<select data-field="agentDefinition.sandbox">${["auto", "docker", "isolated", "local"].map((mode) => `<option value="${mode}" ${draft.sandbox === mode ? "selected" : ""}>${mode}</option>`).join("")}</select></label>
+            <label>Timeout seconds<input type="number" min="30" max="86400" data-field="agentDefinition.timeoutSeconds" value="${escapeHtml(String(draft.timeoutSeconds))}" /></label>
+            <label>Maximum tool rounds<input type="number" min="1" max="128" data-field="agentDefinition.maxToolRounds" value="${escapeHtml(String(draft.maxToolRounds))}" /></label>
+          </div>
+          <div class="agent-runtime-toggle-grid" aria-label="Runtime capabilities">
+            <label class="agent-runtime-toggle" title="Durable task memory."><input type="checkbox" data-field="agentDefinition.memoryEnabled" ${draft.memoryEnabled ? "checked" : ""} /><span>Memory</span></label>
+            <label class="agent-runtime-toggle" title="Retrieve relevant memory before turns."><input type="checkbox" data-field="agentDefinition.automaticRecall" ${draft.automaticRecall ? "checked" : ""} /><span>Automatic recall</span></label>
+            <label class="agent-runtime-toggle" title="Compact context before limits."><input type="checkbox" data-field="agentDefinition.compressionEnabled" ${draft.compressionEnabled ? "checked" : ""} /><span>Context compression</span></label>
+            <label class="agent-runtime-toggle" title="Allow Workspace reads within the configured ceiling."><input type="checkbox" data-field="agentDefinition.workspaceRead" ${draft.workspaceRead ? "checked" : ""} /><span>Workspace read</span></label>
+            <label class="agent-runtime-toggle" title="Allow Workspace writes, still subject to user authorization."><input type="checkbox" data-field="agentDefinition.workspaceWrite" ${draft.workspaceWrite ? "checked" : ""} /><span>Workspace write</span></label>
+          </div>
+        </div>
+        <div class="agent-runtime-group">
+          <div class="agent-runtime-group-heading"><strong>Access boundaries</strong><small>Capability and Workspace path ceilings.</small></div>
+          <div class="agent-runtime-path-grid">
+            <label>Denied capabilities<input data-field="agentDefinition.deniedTools" value="${escapeHtml(draft.deniedTools)}" /></label>
+            <label>Readable paths<input data-field="agentDefinition.workspaceReadGlobs" value="${escapeHtml(draft.workspaceReadGlobs)}" placeholder="src/**, docs/**" /></label>
+            <label>Writable paths<input data-field="agentDefinition.workspaceWriteGlobs" value="${escapeHtml(draft.workspaceWriteGlobs)}" placeholder="test/**" /></label>
+            <label class="agent-runtime-wide" for="agent-workspace-deny-globs">Additional denied paths<input id="agent-workspace-deny-globs" data-field="agentDefinition.workspaceDenyGlobs" value="${escapeHtml(draft.workspaceDenyGlobs)}" placeholder="private/**, output/secrets/**" /></label>
+          </div>
+          <div class="agent-deny-baseline" aria-label="Always denied paths">
+            <div><strong>Security baseline</strong><small>Always active and cannot be removed.</small></div>
+            <div class="agent-deny-baseline-chips">${DEFAULT_WORKSPACE_DENY_GLOBS.map((glob) => `<span class="agent-deny-chip">${escapeHtml(glob)}</span>`).join("")}</div>
+          </div>
+        </div>
+      </div>
+  </section>`;
 }
 
 function renderAgentDefinitionEditor() {
@@ -17040,10 +18721,21 @@ function renderAgentDefinitionEditor() {
   const draft = orchestration.agentDraft;
   const editing = !!orchestration.editingAgentId;
   const skillOptions = getAgentSkillOptions();
+  const skillSelection = buildAgentSkillSelectionModel(skillOptions, draft.lockedSkills, {
+    query: orchestration.agentSkillQuery,
+    resultPage: orchestration.agentSkillResultPage,
+    selectedPage: orchestration.agentSkillSelectedPage,
+  });
+  orchestration.agentSkillResultPage = skillSelection.results.page;
+  orchestration.agentSkillSelectedPage = skillSelection.selected.page;
+  const visibleSkillResultIds = new Set(skillSelection.results.items.map((skill) => skill.id));
+  const selectedSkillMode = agentSkillMode(draft);
+  const unknownDeniedSkills = unknownDeniedSkillIds(draft.deniedSkills, skillOptions);
   const capabilityOptions = state.agentCapabilities.filter((capability) => capability.kind === "tool" && capability.enabled !== false);
   const selectedCapabilities = new Set(parseCsv(draft.allowedTools));
   const deniedCapabilities = new Set(parseCsv(draft.deniedTools));
-  const validationIssues = agentDraftValidation(draft);
+  const validationIssues = agentDraftValidationDetails(draft);
+  const activeValidationIssues = orchestration.agentValidationVisible ? validationIssues : [];
   const activeConnections = agentConnectionOptions(state.providerConnections, draft.connectionId);
   const selectedModelBinding = modelOptionsForConnection(state.providerConnections, draft.connectionId, draft.model);
   const selectedConnection = selectedModelBinding.connection;
@@ -17051,6 +18743,9 @@ function renderAgentDefinitionEditor() {
   const routingMode = agentRoutingMode(draft);
   const modelBindingInherited = routingMode === "inherit";
   const modelBindingReady = modelBindingInherited || (selectedConnectionUsable && draft.model && !selectedModelBinding.unavailableModel);
+  const recommendedSettingsCustomized = agentRecommendedSettingsCustomized(draft, emptyAgentDefinitionDraft());
+  const inputContractCustomized = agentContractJsonCustomized(draft.inputContractText);
+  const outputContractCustomized = agentContractJsonCustomized(draft.outputContractText);
   const roles = [
     ["orchestrator", "Main Orchestrator"],
     ["specialist", "Specialist"],
@@ -17058,68 +18753,129 @@ function renderAgentDefinitionEditor() {
     ["supervisor", "Supervisor"],
     ["worker", "General Worker"],
   ];
-  return `<section class="agent-editor" aria-label="${editing ? "Edit Agent" : "New Agent"}">
+  const capabilityPresets = [
+    ["read-only", "Read only", "Read the Workspace without writing files or running commands."],
+    ["workspace-write", "Workspace write", "Read and update Workspace files; command execution stays off."],
+    ["custom", "Custom", "Review every tool, Skill, and permission ceiling."],
+  ];
+  const skillModes = [
+    [AGENT_SKILL_MODES.automatic, "Automatic", "The system activates installed Skills that fit the task."],
+    [AGENT_SKILL_MODES.locked, "Selected only", "Only the Skills selected below may be activated."],
+    [AGENT_SKILL_MODES.none, "Disabled", "Dynamic activation and the selected allowlist are both disabled."],
+  ];
+  const routingModes = [
+    ["inherit", "Inherit", "Use the model selected by the Task or Orchestrator."],
+    ["preferred", "Prefer", "Use this model when available, but allow Task override or fallback."],
+    ["pinned", "Pin", "Always require this exact Connection and model."],
+  ];
+  const capabilityPresetDescription = capabilityPresets.find(([value]) => value === draft.capabilityPreset)?.[2] || "";
+  const skillModeDescription = skillModes.find(([value]) => value === selectedSkillMode)?.[2] || "";
+  const routingModeDescription = routingModes.find(([value]) => value === routingMode)?.[2] || "";
+  return `<section class="agent-editor" data-agent-editor-key="${escapeHtml(editing ? orchestration.editingAgentId : "new-agent")}" aria-label="${editing ? "Edit Agent" : "New Agent"}">
     <header class="agent-editor-header">
       <div><span class="agent-eyebrow">${editing ? `${escapeHtml(orchestration.editingAgentId)} / immutable version` : "New capability profile"}</span><h3>${editing ? escapeHtml(draft.name) : "Create an Agent"}</h3><p>Identity, responsibility, capabilities, contracts, and model routing.</p></div>
       <button class="icon-button" data-action="close-agent-creator" title="Close editor" aria-label="Close editor">&times;</button>
     </header>
-    ${orchestration.agentValidationVisible && validationIssues.length ? `<div class="agent-editor-validation alert danger" role="alert"><strong>Finish required fields before publishing</strong><ul>${validationIssues.map((issue) => `<li>${escapeHtml(issue)}</li>`).join("")}</ul></div>` : orchestration.agentDraftRestored ? `<div class="agent-editor-validation alert info" role="status"><strong>Local draft restored</strong><span>Review the changes, save again, or publish when ready.</span></div>` : ""}
+    ${orchestration.agentValidationVisible && validationIssues.length ? `<div class="agent-editor-validation alert danger" role="alert"><strong>Finish required fields before publishing</strong><ul>${validationIssues.map((issue) => `<li id="${escapeHtml(issue.id)}">${escapeHtml(issue.message)}</li>`).join("")}</ul></div>` : orchestration.agentDraftRestored ? `<div class="agent-editor-validation alert info" role="status"><strong>Local draft restored</strong><span>Review the changes, save again, or publish when ready.</span></div>` : ""}
     <div class="agent-editor-scroll">
       <section class="agent-editor-section">
         <div class="agent-section-title"><strong>Overview</strong><small>Reusable identity and ownership boundary.</small></div>
         <div class="form-grid compact">
-          <label>Name<input data-field="agentDefinition.name" value="${escapeHtml(draft.name)}" placeholder="Research Analyst" /></label>
-          <label>Role<select data-field="agentDefinition.role">${roles.map(([id, label]) => `<option value="${id}" ${draft.role === id ? "selected" : ""}>${label}</option>`).join("")}</select></label>
-          <label class="span-2">Catalog summary<textarea rows="2" data-field="agentDefinition.description" placeholder="Short summary shown in the Agent catalog.">${escapeHtml(draft.description)}</textarea></label>
-          <label class="span-2">Responsibility<textarea rows="3" data-field="agentDefinition.responsibility" placeholder="The outcome this Agent owns.">${escapeHtml(draft.responsibility)}</textarea></label>
+          <label for="agent-name">Name<input id="agent-name" data-field="agentDefinition.name" value="${escapeHtml(draft.name)}" placeholder="Research Analyst" ${agentValidationAttributes(activeValidationIssues, "name")} /></label>
+          <label for="agent-role">Role<select id="agent-role" data-field="agentDefinition.role">${roles.map(([id, label]) => `<option value="${id}" ${draft.role === id ? "selected" : ""}>${label}</option>`).join("")}</select></label>
+          <label class="span-2" for="agent-responsibility">Responsibility<textarea id="agent-responsibility" rows="3" data-field="agentDefinition.responsibility" placeholder="The outcome this Agent owns." ${agentValidationAttributes(activeValidationIssues, "responsibility")}>${escapeHtml(draft.responsibility)}</textarea></label>
         </div>
       </section>
       <section class="agent-editor-section">
         <div class="agent-section-title"><strong>Instructions</strong><small>Stable operating guidance for every binding.</small></div>
-        <label><textarea rows="7" data-field="agentDefinition.systemPrompt">${escapeHtml(draft.systemPrompt)}</textarea></label>
+        <label for="agent-system-prompt">How it works<textarea id="agent-system-prompt" rows="7" data-field="agentDefinition.systemPrompt">${escapeHtml(draft.systemPrompt)}</textarea></label>
       </section>
       <section class="agent-editor-section">
-        <div class="agent-section-title"><strong>Capabilities</strong><small>Choose what this Agent may use. Restricted means the capability is explicitly denied even when it exists in the Workspace.</small></div>
+        <div class="agent-section-title"><strong>What it can do</strong><small>Start with a safe preset. Custom exposes the complete capability and Skill policy.</small></div>
+        <fieldset class="agent-capability-presets agent-compact-choice" aria-label="Capability preset" aria-describedby="agent-capability-preset-description">
+          ${capabilityPresets.map(([value, label, description]) => `<label class="agent-capability-preset ${draft.capabilityPreset === value ? "selected" : ""}" for="agent-capability-preset-${value}" title="${escapeHtml(description)}"><input id="agent-capability-preset-${value}" type="radio" name="agent-capability-preset" data-field="agentDefinition.capabilityPreset" value="${value}" ${draft.capabilityPreset === value ? "checked" : ""} /><span><strong>${label}</strong></span></label>`).join("")}
+        </fieldset>
+        <p id="agent-capability-preset-description" class="agent-choice-hint">${escapeHtml(capabilityPresetDescription)}</p>
+        ${draft.capabilityPreset === "custom" ? `
         <div class="agent-capability-toolbar"><span class="agent-capability-legend"><span class="badge neutral">Available</span><span class="badge success">Authorized</span><span class="badge danger">Restricted</span></span><div class="agent-inline-actions"><button class="secondary compact-button" data-action="agent-capability-batch" data-mode="authorize-safe" type="button">Authorize safe</button><button class="secondary compact-button" data-action="agent-capability-batch" data-mode="restrict-sensitive" type="button">Restrict sensitive</button><button class="secondary compact-button" data-action="agent-capability-batch" data-mode="clear" type="button">Clear</button></div></div>
         <div class="agent-capability-grid" data-agent-capabilities role="list" aria-label="Agent capabilities">${capabilityOptions.length ? capabilityOptions.map((capability) => { const capabilityId = capability.capability_id; const capabilityState = deniedCapabilities.has(capabilityId) ? "restricted" : selectedCapabilities.has(capabilityId) ? "authorized" : "available"; return `<article class="agent-capability-card state-${capabilityState}" role="listitem"><header><div><strong>${escapeHtml(capability.name || capabilityId)}</strong><small>${escapeHtml(capabilityId)}</small></div><span class="badge ${capabilityState === "authorized" ? "success" : capabilityState === "restricted" ? "danger" : "neutral"}">${capabilityState === "authorized" ? "Authorized" : capabilityState === "restricted" ? "Restricted" : "Available"}</span></header><p>${escapeHtml(capability.description || "No description available.")}</p><div class="agent-capability-meta"><span>${escapeHtml(`${capability.executor} / ${capability.risk_level}`)}</span>${capability.enabled === false ? '<span class="badge danger">Disabled</span>' : ""}</div><div class="agent-capability-states" role="radiogroup" aria-label="${escapeHtml(capability.name || capabilityId)} access"><button type="button" role="radio" aria-checked="${capabilityState === "available"}" class="${capabilityState === "available" ? "selected" : ""}" data-action="set-agent-capability-state" data-capability-id="${escapeHtml(capabilityId)}" data-state="available">Available</button><button type="button" role="radio" aria-checked="${capabilityState === "authorized"}" class="${capabilityState === "authorized" ? "selected" : ""}" data-action="set-agent-capability-state" data-capability-id="${escapeHtml(capabilityId)}" data-state="authorized">Authorize</button><button type="button" role="radio" aria-checked="${capabilityState === "restricted"}" class="${capabilityState === "restricted" ? "selected danger" : ""}" data-action="set-agent-capability-state" data-capability-id="${escapeHtml(capabilityId)}" data-state="restricted">Restrict</button></div></article>`; }).join("") : '<p class="muted">No registered tool capability is available.</p>'}</div>
-        <div class="agent-skill-heading"><strong>Skills</strong><small>Pin reusable procedures into the published Agent version.</small></div>
-        <div class="agent-skill-picker">${skillOptions.length ? skillOptions.map((skill) => `<label class="agent-skill-option"><input type="checkbox" data-field="agentDefinition.lockedSkill" data-skill-id="${escapeHtml(skill.id)}" ${draft.lockedSkills.includes(skill.id) ? "checked" : ""} /><span><strong>${escapeHtml(skill.name)}</strong><small>${escapeHtml(skill.id)}</small></span><span class="badge ${draft.lockedSkills.includes(skill.id) ? "success" : "neutral"}">${draft.lockedSkills.includes(skill.id) ? "Pinned" : "Available"}</span></label>`).join("") : '<p class="muted">No installed Skill is available yet.</p>'}</div>
-        <div class="form-grid compact">
-          <label class="span-2">Capability tags<input data-field="agentDefinition.capabilityTags" value="${escapeHtml(draft.capabilityTags)}" placeholder="frontend, typescript, accessibility" /></label>
-          <label class="span-2">Denied Skills<input data-field="agentDefinition.deniedSkills" value="${escapeHtml(draft.deniedSkills)}" placeholder="Comma-separated Skill IDs" /></label>
+        <div class="agent-skill-heading"><strong>Skill usage</strong><small>Choose one policy whose controls match the runtime behavior.</small></div>
+        <fieldset class="agent-skill-mode agent-compact-choice" aria-label="Skill usage mode" aria-describedby="agent-skill-mode-description">
+          ${skillModes.map(([value, label, description]) => `<label class="agent-skill-mode-option ${selectedSkillMode === value ? "selected" : ""}" for="agent-skill-mode-${value}" title="${escapeHtml(description)}"><input id="agent-skill-mode-${value}" type="radio" name="agent-skill-mode" data-field="agentDefinition.skillMode" value="${value}" ${selectedSkillMode === value ? "checked" : ""} /><span><strong>${label}</strong></span></label>`).join("")}
+        </fieldset>
+        <p id="agent-skill-mode-description" class="agent-choice-hint">${escapeHtml(skillModeDescription)}</p>
+        ${selectedSkillMode === AGENT_SKILL_MODES.locked ? `<div class="agent-skill-locked-panel">
+          <div class="agent-skill-selector">
+            <section class="agent-skill-list-panel agent-skill-search-panel" aria-label="Search available Skills">
+              <header class="agent-skill-list-header"><span><strong>Find Skills</strong><small>Search installed Skills by name, ID, description, category, or source.</small></span><span class="badge neutral" data-agent-skill-result-count>${escapeHtml(String(skillSelection.results.total))}</span></header>
+              <div class="agent-skill-search-toolbar">
+                <label class="agent-skill-filter" for="agent-skill-filter"><span class="sr-only">Search installed Skills</span><input id="agent-skill-filter" type="search" data-field="agentDefinition.skillFilter" value="${escapeHtml(orchestration.agentSkillQuery)}" placeholder="Search Skills" autocomplete="off" /></label>
+                <button class="secondary compact-button" type="button" data-action="toggle-agent-skillhub" aria-expanded="${orchestration.agentSkillHubOpen}">${orchestration.agentSkillHubOpen ? "Close SkillHub" : "Load from SkillHub"}</button>
+              </div>
+              ${orchestration.agentSkillHubOpen ? `<div class="agent-skillhub-loader">
+                <div class="agent-skillhub-heading"><span><strong>Load a Skill package</strong><small>Packages are scanned before installation. A loaded Skill is added to this Agent only after it becomes ready.</small></span><button type="button" class="text-button" data-action="open-agent-skill-library">Open Skill Library</button></div>
+                <div class="agent-skillhub-fields">
+                  <label>Source<select data-field="agentDefinition.skillHubSourceId"><option value="">Local package</option>${(state.skillHost.sources || []).filter((source) => source.enabled !== false).map((source) => `<option value="${escapeHtml(source.source_id)}" ${orchestration.agentSkillHubSourceId === source.source_id ? "selected" : ""}>${escapeHtml(`${source.name} / ${source.kind}`)}</option>`).join("")}</select></label>
+                  <label>Package directory<input data-field="agentDefinition.skillHubPath" value="${escapeHtml(orchestration.agentSkillHubPath)}" placeholder="C:\\path\\to\\skill-package" /></label>
+                </div>
+                ${orchestration.agentSkillHubScan ? `<div class="agent-skillhub-scan ${orchestration.agentSkillHubScan.installable ? "ready" : "blocked"}"><strong>${orchestration.agentSkillHubScan.installable ? "Security scan passed" : "Security scan blocked this package"}</strong><small>${escapeHtml(`${orchestration.agentSkillHubScan.file_count || 0} files / ${orchestration.agentSkillHubScan.total_bytes || 0} bytes / ${orchestration.agentSkillHubScan.signature || "unknown signature"}`)}</small>${orchestration.agentSkillHubScan.permission_delta?.requires_review ? `<small class="danger-text">Added permissions: ${escapeHtml([
+                  ...(orchestration.agentSkillHubScan.permission_delta.added_tools || []).map((item) => `tool ${item}`),
+                  ...(orchestration.agentSkillHubScan.permission_delta.added_capabilities || []).map((item) => `capability ${item}`),
+                  ...(orchestration.agentSkillHubScan.permission_delta.added_permission_scopes || []).map((item) => `scope ${item}`),
+                  ...(orchestration.agentSkillHubScan.permission_delta.added_scripts || []).map((item) => `script ${item}`),
+                ].join(", ") || "review required")}</small>` : ""}</div>` : ""}
+                ${orchestration.agentSkillHubError ? `<p class="agent-field-warning" role="alert">${escapeHtml(orchestration.agentSkillHubError)}</p>` : ""}
+                <div class="agent-skillhub-actions"><button type="button" class="secondary compact-button" data-action="scan-agent-skillhub" ${orchestration.agentSkillHubLoading || !orchestration.agentSkillHubPath.trim() ? "disabled" : ""}>${orchestration.agentSkillHubLoading ? "Working..." : "Scan"}</button><button type="button" class="primary compact-button" data-action="load-agent-skillhub" ${orchestration.agentSkillHubLoading || !orchestration.agentSkillHubScan?.installable ? "disabled" : ""}>${orchestration.agentSkillHubScan?.permission_delta?.requires_review ? "Approve & load" : "Load & add"}</button></div>
+              </div>` : ""}
+              <div class="agent-skill-list" role="list">${skillOptions.map((skill) => `<article class="agent-skill-list-row" role="listitem" data-agent-skill-result-row data-agent-skill-search-value="${escapeHtml([skill.name, skill.id, skill.description, skill.category, skill.sourceLabel].join(" ").toLocaleLowerCase())}" ${visibleSkillResultIds.has(skill.id) ? "" : "hidden"}><span><strong>${escapeHtml(skill.name)}</strong><small>${escapeHtml(`${skill.id}${skill.version ? ` / v${skill.version}` : ""}`)}</small>${skill.description ? `<small class="agent-skill-description">${escapeHtml(skill.description)}</small>` : ""}</span><span class="badge ${skill.sourceLabel === "SkillHub" ? "success" : "neutral"}">${escapeHtml(skill.sourceLabel)}</span><button type="button" class="mini-button" data-action="add-agent-skill" data-skill-id="${escapeHtml(skill.id)}" ${draft.lockedSkills.includes(skill.id) ? "disabled" : ""}>${draft.lockedSkills.includes(skill.id) ? "Added" : "Add"}</button></article>`).join("")}</div>
+              <p class="muted agent-skill-empty" data-agent-skill-filter-empty ${skillSelection.results.total ? "hidden" : ""}>No ready Skill matches this search. Load one from SkillHub or the Skill Library.</p>
+              <footer class="agent-skill-list-footer"><span data-agent-skill-result-range>${escapeHtml(`${skillSelection.results.rangeStart}-${skillSelection.results.rangeEnd} of ${skillSelection.results.total}`)}</span><div class="agent-skill-pagination"><button type="button" data-action="agent-skill-results-page" data-agent-skill-result-previous data-page="${skillSelection.results.page - 1}" ${skillSelection.results.page <= 1 ? "disabled" : ""} aria-label="Previous available Skills page">&#8249;</button><span data-agent-skill-result-page>${skillSelection.results.page} / ${skillSelection.results.pageCount}</span><button type="button" data-action="agent-skill-results-page" data-agent-skill-result-next data-page="${skillSelection.results.page + 1}" ${skillSelection.results.page >= skillSelection.results.pageCount ? "disabled" : ""} aria-label="Next available Skills page">&#8250;</button></div></footer>
+            </section>
+            <section class="agent-skill-list-panel agent-skill-selected-panel" aria-label="Selected Skills">
+              <header class="agent-skill-list-header"><span><strong>Selected Skills</strong><small>This is the allowlist saved with the Agent version.</small></span><span class="badge ${skillSelection.selected.total ? "success" : "neutral"}">${escapeHtml(String(skillSelection.selected.total))}</span></header>
+              <div class="agent-skill-list" role="list">${skillSelection.selected.items.length ? skillSelection.selected.items.map((skill) => `<article class="agent-skill-list-row ${skill.available === false ? "is-unavailable" : ""}" role="listitem"><span><strong>${escapeHtml(skill.name)}</strong><small>${escapeHtml(`${skill.id}${skill.version ? ` / v${skill.version}` : ""}`)}</small>${skill.description ? `<small class="agent-skill-description">${escapeHtml(skill.description)}</small>` : ""}</span><span class="badge ${skill.available === false ? "danger" : "success"}">${escapeHtml(skill.available === false ? "Unavailable" : skill.sourceLabel || "Selected")}</span><button type="button" class="mini-button danger-action" data-action="remove-agent-skill" data-skill-id="${escapeHtml(skill.id)}">Remove</button></article>`).join("") : '<p class="muted agent-skill-empty">No Skills selected yet. Add from search results or SkillHub.</p>'}</div>
+              <footer class="agent-skill-list-footer"><span>${escapeHtml(`${skillSelection.selected.rangeStart}-${skillSelection.selected.rangeEnd} of ${skillSelection.selected.total}`)}</span><div class="agent-skill-pagination"><button type="button" data-action="agent-skill-selected-page" data-page="${skillSelection.selected.page - 1}" ${skillSelection.selected.page <= 1 ? "disabled" : ""} aria-label="Previous selected Skills page">&#8249;</button><span>${skillSelection.selected.page} / ${skillSelection.selected.pageCount}</span><button type="button" data-action="agent-skill-selected-page" data-page="${skillSelection.selected.page + 1}" ${skillSelection.selected.page >= skillSelection.selected.pageCount ? "disabled" : ""} aria-label="Next selected Skills page">&#8250;</button></div></footer>
+            </section>
+          </div>
+        </div>` : ""}
+        ` : `<p class="agent-capability-preset-summary muted">The preset is applied to the same capability policy used at runtime. Choose Custom to inspect or narrow individual permissions and Skills.</p>`}
+        <div class="form-grid compact agent-skill-deny-list">
+          <label class="span-2" for="agent-denied-skills">Excluded Skills<input id="agent-denied-skills" data-field="agentDefinition.deniedSkills" value="${escapeHtml(draft.deniedSkills)}" placeholder="Comma-separated Skill IDs" list="skill-options" aria-describedby="agent-denied-skills-help agent-denied-skills-warning" /></label>
+          <small id="agent-denied-skills-help" class="span-2 muted">Exclusions apply in every Skill usage mode.</small>
+          <p id="agent-denied-skills-warning" class="span-2 agent-field-warning" role="alert" ${unknownDeniedSkills.length ? "" : "hidden"}>${unknownDeniedSkills.length ? escapeHtml(`Unknown Skill ID${unknownDeniedSkills.length === 1 ? "" : "s"}: ${unknownDeniedSkills.join(", ")}. These exclusions will not match an installed Skill.`) : ""}</p>
         </div>
-        <div class="agent-toggle-grid"><label class="agent-toggle-row"><input type="checkbox" data-field="agentDefinition.dynamicSkillActivation" ${draft.dynamicSkillActivation ? "checked" : ""} /><span><strong>Dynamic Skills</strong><small>May activate another installed Skill.</small></span></label><label class="agent-toggle-row"><input type="checkbox" data-field="agentDefinition.allowDelegation" ${draft.allowDelegation ? "checked" : ""} /><span><strong>Sub Agent delegation</strong><small>May delegate within the DAG depth and budget.</small></span></label></div>
       </section>
       <section class="agent-editor-section">
         <div class="agent-section-title"><strong>Execution contract</strong><small>Structured handoff and acceptance boundary.</small></div>
-        <div class="form-grid compact">
-          <label>Input contract<textarea class="code" rows="5" data-field="agentDefinition.inputContractText">${escapeHtml(draft.inputContractText)}</textarea></label>
-          <label>Output contract<textarea class="code" rows="5" data-field="agentDefinition.outputContractText">${escapeHtml(draft.outputContractText)}</textarea></label>
-          <label>Acceptance criteria<textarea rows="4" data-field="agentDefinition.acceptanceCriteriaText" placeholder="One criterion per line">${escapeHtml(draft.acceptanceCriteriaText)}</textarea></label>
-          <label>Verification steps<textarea rows="4" data-field="agentDefinition.verificationStepsText" placeholder="One check per line">${escapeHtml(draft.verificationStepsText)}</textarea></label>
+        <div class="form-grid compact agent-contract-primary">
+          <label for="agent-acceptance-criteria">Acceptance criteria<textarea id="agent-acceptance-criteria" rows="4" data-field="agentDefinition.acceptanceCriteriaText" placeholder="One criterion per line">${escapeHtml(draft.acceptanceCriteriaText)}</textarea></label>
+          <label for="agent-verification-steps">Verification steps<textarea id="agent-verification-steps" rows="4" data-field="agentDefinition.verificationStepsText" placeholder="One check per line">${escapeHtml(draft.verificationStepsText)}</textarea></label>
+        </div>
+        <div class="agent-contract-json-grid">
+          <details class="agent-contract-json" ${inputContractCustomized || activeValidationIssues.some((issue) => issue.field === "inputContractText") ? "open" : ""}><summary><span><strong>Input JSON contract</strong><small>${inputContractCustomized ? "Customized" : "Optional advanced schema"}</small></span></summary><label for="agent-input-contract">Input JSON<textarea id="agent-input-contract" class="code" rows="5" data-field="agentDefinition.inputContractText" ${agentValidationAttributes(activeValidationIssues, "inputContractText")}>${escapeHtml(draft.inputContractText)}</textarea></label></details>
+          <details class="agent-contract-json" ${outputContractCustomized || activeValidationIssues.some((issue) => issue.field === "outputContractText") ? "open" : ""}><summary><span><strong>Output JSON contract</strong><small>${outputContractCustomized ? "Customized" : "Optional advanced schema"}</small></span></summary><label for="agent-output-contract">Output JSON<textarea id="agent-output-contract" class="code" rows="5" data-field="agentDefinition.outputContractText" ${agentValidationAttributes(activeValidationIssues, "outputContractText")}>${escapeHtml(draft.outputContractText)}</textarea></label></details>
         </div>
       </section>
+      <details class="agent-recommended-settings" ${recommendedSettingsCustomized || activeValidationIssues.some((issue) => issue.field === "modelBinding") ? "open" : ""}>
+        <summary><span><strong>Recommended settings</strong><small>${recommendedSettingsCustomized ? "Customized — review the values carried into this version" : "Model, memory, runtime, and path defaults"}</small></span></summary>
       <section class="agent-editor-section agent-model-binding-section">
         <div class="agent-section-title"><strong>Model routing</strong><small>Agent identity stays independent from credentials. The final Connection and model are frozen in each run snapshot.</small></div>
-        <div class="agent-routing-mode" role="radiogroup" aria-label="Model routing mode">
-          ${[
-            ["inherit", "Inherit Task model", "Use the model selected by the Task or Orchestrator."],
-            ["preferred", "Prefer model", "Use this model when available, but allow Task override or fallback."],
-            ["pinned", "Pin model", "Always require this exact Connection and model."],
-          ].map(([value, label, description]) => `<label class="agent-routing-option ${routingMode === value ? "selected" : ""}"><input type="radio" name="agent-routing-mode" data-field="agentDefinition.routingMode" value="${value}" ${routingMode === value ? "checked" : ""} /><span><strong>${label}</strong><small>${description}</small></span></label>`).join("")}
+        <div class="agent-routing-mode agent-compact-choice" role="radiogroup" aria-label="Model routing mode" aria-describedby="agent-routing-mode-description">
+          ${routingModes.map(([value, label, description]) => `<label class="agent-routing-option ${routingMode === value ? "selected" : ""}" for="agent-routing-${value}" title="${escapeHtml(description)}"><input id="agent-routing-${value}" type="radio" name="agent-routing-mode" data-field="agentDefinition.routingMode" value="${value}" ${routingMode === value ? "checked" : ""} ${agentValidationAttributes(activeValidationIssues, "modelBinding")} /><span><strong>${label}</strong></span></label>`).join("")}
         </div>
+        <p id="agent-routing-mode-description" class="agent-choice-hint">${escapeHtml(routingModeDescription)}</p>
         ${modelBindingInherited ? "" : `<div class="agent-model-binding-grid">
-          <label>Provider Connection<select data-field="agentDefinition.connectionId"><option value="">Select a Connection</option>${activeConnections.map((connection) => { const usable = isUsableAgentConnection(connection); return `<option value="${escapeHtml(connection.connection_id)}" ${draft.connectionId === connection.connection_id ? "selected" : ""}>${escapeHtml(`${connection.name} / ${connection.provider || connection.protocol || "provider"}${usable ? "" : " (verification required)"}`)}</option>`; }).join("")}</select></label>
-          <label>Model<select data-field="agentDefinition.model" ${draft.connectionId ? "" : "disabled"}><option value="">${draft.connectionId ? "Select a model" : "Select a Connection first"}</option>${selectedModelBinding.unavailableModel ? `<option value="${escapeHtml(selectedModelBinding.unavailableModel)}" selected>${escapeHtml(`${selectedModelBinding.unavailableModel} (unavailable)`)}</option>` : ""}${selectedModelBinding.models.map((model) => `<option value="${escapeHtml(model)}" ${draft.model === model ? "selected" : ""}>${escapeHtml(model)}</option>`).join("")}</select></label>
+          <label for="agent-provider-connection">Provider Connection<select id="agent-provider-connection" data-field="agentDefinition.connectionId" ${agentValidationAttributes(activeValidationIssues, "modelBinding")}><option value="">Select a Connection</option>${activeConnections.map((connection) => { const usable = isUsableAgentConnection(connection); return `<option value="${escapeHtml(connection.connection_id)}" ${draft.connectionId === connection.connection_id ? "selected" : ""}>${escapeHtml(`${connection.name} / ${connection.provider || connection.protocol || "provider"}${usable ? "" : " (verification required)"}`)}</option>`; }).join("")}</select></label>
+          <label for="agent-model">Model<select id="agent-model" data-field="agentDefinition.model" ${draft.connectionId ? "" : "disabled"} ${agentValidationAttributes(activeValidationIssues, "modelBinding")}><option value="">${draft.connectionId ? "Select a model" : "Select a Connection first"}</option>${selectedModelBinding.unavailableModel ? `<option value="${escapeHtml(selectedModelBinding.unavailableModel)}" selected>${escapeHtml(`${selectedModelBinding.unavailableModel} (unavailable)`)}</option>` : ""}${selectedModelBinding.models.map((model) => `<option value="${escapeHtml(model)}" ${draft.model === model ? "selected" : ""}>${escapeHtml(model)}</option>`).join("")}</select></label>
         </div>`}
         <div class="agent-model-binding-summary ${modelBindingReady ? "is-ready" : "is-blocked"}">
           <span class="agent-model-binding-indicator" aria-hidden="true"></span>
           <span><strong>${modelBindingInherited ? "Uses the Task model" : modelBindingReady ? routingMode === "pinned" ? "Pinned and ready" : "Preference ready" : "Model setup required"}</strong><small>${modelBindingInherited ? "The Orchestrator resolves a verified Connection and model when this Agent starts." : selectedConnection ? escapeHtml(`${selectedConnection.name} / ${draft.model || "select a model"}${selectedConnectionUsable ? "" : " / verification required"}`) : "Select an active Connection, then verify it in Settings before publishing."}</small></span>
           ${!modelBindingInherited && selectedConnection && !selectedConnectionUsable ? '<button class="secondary compact-button" type="button" data-action="open-agent-model-settings">Open Settings</button>' : ""}
         </div>
-        <details class="agent-model-routing-advanced"><summary><span><strong>Advanced routing</strong><small>Cost, quality, fallback, and escalation policy.</small></span></summary><div class="form-grid compact"><label>Preference<select data-field="agentDefinition.routingPreference">${["quality", "balanced", "cost", "latency"].map((preference) => `<option value="${preference}" ${draft.routingPreference === preference ? "selected" : ""}>${preference}</option>`).join("")}</select></label><label>Fallback models<input data-field="agentDefinition.fallbackModels" value="${escapeHtml(draft.fallbackModels)}" placeholder="model-b, model-c" /></label></div><label class="agent-toggle-row"><input type="checkbox" data-field="agentDefinition.allowModelEscalation" ${draft.allowModelEscalation ? "checked" : ""} /><span><strong>Model escalation</strong><small>Reviewer failure may promote a later attempt.</small></span></label></details>
       </section>
-      <details class="agent-advanced-orchestration"><summary><span><strong>Advanced policy overrides</strong><small>Memory, continuation, sandbox, budget, and permission ceilings.</small></span></summary><div class="agent-editor-section"><div class="form-grid compact"><label>Autonomy ceiling<select data-field="agentDefinition.autonomyMode">${["review_first", "assisted", "autopilot"].map((mode) => `<option value="${mode}" ${draft.autonomyMode === mode ? "selected" : ""}>${mode.replace("_", " ")}</option>`).join("")}</select></label><label>Memory writes<select data-field="agentDefinition.memoryWriteMode">${["disabled", "review", "automatic"].map((mode) => `<option value="${mode}" ${draft.memoryWriteMode === mode ? "selected" : ""}>${mode}</option>`).join("")}</select></label><label>Compress at %<input type="number" min="50" max="95" data-field="agentDefinition.compressionThreshold" value="${escapeHtml(String(draft.compressionThreshold))}" /></label><label>Continuation rounds<input type="number" min="0" max="32" data-field="agentDefinition.continuationRounds" value="${escapeHtml(String(draft.continuationRounds))}" /></label><label>Sandbox<select data-field="agentDefinition.sandbox">${["auto", "docker", "isolated", "local"].map((mode) => `<option value="${mode}" ${draft.sandbox === mode ? "selected" : ""}>${mode}</option>`).join("")}</select></label><label>Timeout seconds<input type="number" min="30" max="86400" data-field="agentDefinition.timeoutSeconds" value="${escapeHtml(String(draft.timeoutSeconds))}" /></label><label>Maximum tool rounds<input type="number" min="1" max="128" data-field="agentDefinition.maxToolRounds" value="${escapeHtml(String(draft.maxToolRounds))}" /></label><label>Denied capabilities<input data-field="agentDefinition.deniedTools" value="${escapeHtml(draft.deniedTools)}" /></label><label>Readable paths<input data-field="agentDefinition.workspaceReadGlobs" value="${escapeHtml(draft.workspaceReadGlobs)}" placeholder="src/**, docs/**" /></label><label>Writable paths<input data-field="agentDefinition.workspaceWriteGlobs" value="${escapeHtml(draft.workspaceWriteGlobs)}" placeholder="test/**" /></label><label class="wide">Always denied paths<input data-field="agentDefinition.workspaceDenyGlobs" value="${escapeHtml(draft.workspaceDenyGlobs)}" placeholder=".git/**, **/.env" /></label></div><div class="agent-toggle-grid"><label class="agent-toggle-row"><input type="checkbox" data-field="agentDefinition.memoryEnabled" ${draft.memoryEnabled ? "checked" : ""} /><span><strong>Memory</strong><small>Durable task memory.</small></span></label><label class="agent-toggle-row"><input type="checkbox" data-field="agentDefinition.automaticRecall" ${draft.automaticRecall ? "checked" : ""} /><span><strong>Automatic recall</strong><small>Retrieve before turns.</small></span></label><label class="agent-toggle-row"><input type="checkbox" data-field="agentDefinition.compressionEnabled" ${draft.compressionEnabled ? "checked" : ""} /><span><strong>Context compression</strong><small>Compact before limits.</small></span></label><label class="agent-toggle-row"><input type="checkbox" data-field="agentDefinition.workspaceRead" ${draft.workspaceRead ? "checked" : ""} /><span><strong>Workspace read</strong><small>Capability ceiling.</small></span></label><label class="agent-toggle-row"><input type="checkbox" data-field="agentDefinition.workspaceWrite" ${draft.workspaceWrite ? "checked" : ""} /><span><strong>Workspace write</strong><small>Still subject to user authorization.</small></span></label></div></div></details>
+      ${renderAgentAdvancedPolicy(draft)}
+      </details>
     </div>
     <footer class="agent-editor-actions"><span>${editing ? `Next version: v${escapeHtml(String((state.agentDefinitions.find((item) => item.agent_id === orchestration.editingAgentId)?.latest_version || 0) + 1))}` : "New draft"}${orchestration.agentDraftSavedAt ? ` / saved ${escapeHtml(formatWorkspaceTimestamp(orchestration.agentDraftSavedAt))}` : ""}</span><div class="agent-editor-action-group">${editing ? `<button class="secondary danger-action" data-action="disable-agent-definition" ${orchestration.saving ? "disabled" : ""}>Disable</button>` : ""}<button class="secondary" data-action="close-agent-creator" type="button">Cancel</button><button class="secondary" data-action="save-agent-draft" type="button" ${orchestration.saving ? "disabled" : ""}>Save draft</button><button class="primary" data-action="create-agent-definition" type="button" ${orchestration.saving ? "disabled" : ""}>${orchestration.saving ? "Publishing..." : editing ? "Review and publish" : "Publish Agent"}</button></div></footer>
   </section>`;
@@ -17130,19 +18886,39 @@ function renderAgentCatalog() {
   const activeDefinitions = state.agentDefinitions.filter((agent) => agent.status === "active");
   const versionFor = (agent) => state.agentVersions.find((version) => version.agent_id === agent.agent_id && version.version === (agent.published_version || agent.latest_version)) || null;
   const readinessFor = (agent) => state.agentReadiness.find((item) => item.agent_id === agent.agent_id && item.agent_version === (agent.published_version || agent.latest_version)) || null;
+  const disabledBindingGroups = new Map();
+  for (const agent of activeDefinitions) {
+    const readiness = readinessFor(agent);
+    const connectionId = readiness?.provider_connection_id || "";
+    const connection = state.providerConnections.find((item) => item.connection_id === connectionId) || null;
+    if (readiness?.state !== "blocked" || connection?.status !== "disabled") continue;
+    const group = disabledBindingGroups.get(connectionId) || { connection, count: 0 };
+    group.count += 1;
+    disabledBindingGroups.set(connectionId, group);
+  }
+  const disabledBindingRepair = [...disabledBindingGroups.entries()].map(([connectionId, group]) => `
+    <div class="alert warn agent-binding-repair" role="alert">
+      <span><strong>${escapeHtml(`${group.count} Agent${group.count === 1 ? "" : "s"} use disabled ${group.connection.name}`)}</strong><small>Publish a repaired binding for every affected Agent. Existing DAG snapshots stay unchanged.</small></span>
+      <button type="button" class="secondary compact-button" data-action="repair-provider-bindings" data-connection-id="${escapeHtml(connectionId)}" ${orchestration.saving ? "disabled" : ""}>${orchestration.saving ? "Repairing..." : "Repair all"}</button>
+    </div>
+  `).join("");
   const renderAgentEntry = (agent) => {
     const version = versionFor(agent);
     const skills = version?.skill_policy?.locked_skills || [];
     const readiness = readinessFor(agent);
     const blocked = readiness?.state === "blocked";
-    const fixLabel = /provider|connection|model/i.test((readiness?.issues || []).join(" "))
-      ? "Fix model"
+    const boundConnection = state.providerConnections.find((item) => item.connection_id === readiness?.provider_connection_id) || null;
+    const fixLabel = boundConnection?.status === "disabled"
+      ? "Repair Agent"
+      : /provider|connection|model/i.test((readiness?.issues || []).join(" "))
+      ? "Open connection"
       : /skill/i.test((readiness?.issues || []).join(" ")) ? "Review Skills" : "Repair";
     return `<article class="agent-library-entry ${blocked ? "is-blocked" : ""}"><button class="agent-library-row ${orchestration.editingAgentId === agent.agent_id ? "selected" : ""}" data-action="edit-agent-definition" data-agent-id="${escapeHtml(agent.agent_id)}" aria-label="Edit ${escapeHtml(agent.name)}"><span class="agent-avatar">${escapeHtml((agent.name || "A").slice(0, 1).toUpperCase())}</span><span class="agent-library-copy"><strong>${escapeHtml(agent.name)}</strong><small>${escapeHtml(`${version?.role || "worker"} / v${agent.published_version || agent.latest_version}`)}</small><span>${escapeHtml(agent.description || (skills.length ? `${skills.length} locked Skills` : "No description"))}</span></span><span class="badge ${blocked ? "danger" : "success"}">${escapeHtml(readiness?.state || "ready")}</span><span class="agent-row-action">Edit</span></button>${blocked ? `<div class="agent-library-blocker" role="alert"><strong>Blocked</strong><span>${escapeHtml((readiness?.issues || []).join(" ") || "This Agent is not ready to run.")}</span><button type="button" class="secondary compact-button" data-action="repair-agent-readiness" data-agent-id="${escapeHtml(agent.agent_id)}">${fixLabel}</button></div>` : ""}</article>`;
   };
   return `<div class="agent-catalog-layout ${orchestration.agentCreateOpen ? "is-editing" : "is-browsing"}">
     <section class="agent-library-pane">
       <div class="agent-pane-heading"><div><strong>Agent library</strong><small>${activeDefinitions.length} available</small></div><button class="primary compact-button" data-action="open-agent-creator">New Agent</button></div>
+      ${disabledBindingRepair}
       <div class="agent-library-list">${activeDefinitions.map(renderAgentEntry).join("") || '<div class="agent-library-empty"><strong>No Agents yet</strong><p>Create focused Agents for research, coding, review, document production, or any reusable responsibility.</p></div>'}</div>
     </section>
     <section class="agent-detail-pane">${orchestration.agentCreateOpen ? renderAgentDefinitionEditor() : `<div class="agent-detail-empty"><span class="agent-empty-mark">A</span><h3>Reusable, versioned specialists</h3><p>Each Agent owns a responsibility, capability set, execution contract, and model-routing policy. Active DAG runs remain pinned to the version they started with.</p><button class="primary" data-action="open-agent-creator">Create Agent</button></div>`}</section>
@@ -17315,8 +19091,18 @@ function renderAgentRuns() {
   const aggregationAlert = aggregationNeedsRecovery
     ? `<div class="alert warn agent-aggregation-alert"><span><strong>Final summary ${aggregation?.status === "failed" ? "failed" : "is missing"}</strong><small>${escapeHtml(aggregation?.error_message || "Sub Agent work is complete. Retry only the Main Agent summary; completed nodes will not run again.")}</small></span><button class="primary" data-action="aggregate-agent-dag" data-dag-id="${escapeHtml(selectedDag.dag_id)}" ${orchestration.saving || aggregation?.status === "running" ? "disabled" : ""}>${aggregation?.status === "running" ? "Summarizing..." : "Retry final summary"}</button></div>`
     : "";
-  return `<section class="agent-dag-workspace agent-runs-workspace"><div class="agent-dag-list"><div class="section-heading"><strong>DAG runs</strong><small>${orchestration.dags.length}</small></div>${orchestration.dags.map((dag) => `<button class="agent-dag-row ${orchestration.selectedDagId === dag.dag_id ? "selected" : ""}" data-action="select-agent-dag" data-dag-id="${escapeHtml(dag.dag_id)}"><span class="status-dot ${dag.status === "completed" ? "success" : dag.status === "failed" ? "danger" : dag.status === "waiting_human" ? "warn" : "neutral"}"></span><span><strong>${escapeHtml(dag.title)}</strong><small>${escapeHtml(`${dag.status} / ${dag.nodes?.length || 0} nodes / state r${dag.state_revision || 0}`)}</small></span></button>`).join("") || '<div class="agent-run-empty"><strong>No DAG runs yet</strong><p>Design a workflow with the Main Agent, confirm its proposal, then start the run.</p><button class="primary" data-action="design-agent-dag">Design workflow</button></div>'}</div>
-     <div class="agent-dag-detail"${selectedDag ? ` data-agent-dag-id="${escapeHtml(selectedDag.dag_id)}"` : ""}>${selectedDag ? `<div class="agent-dag-detail-header"><div><h3>${escapeHtml(selectedDag.title)}</h3><p>${escapeHtml(selectedDag.objective)}</p></div><div class="panel-actions"><span class="badge ${selectedDag.status === "completed" ? "success" : selectedDag.status === "failed" ? "danger" : "warn"}">${escapeHtml(selectedDag.status)}</span><button class="secondary" data-action="revise-agent-dag-proposal">Revise proposal</button><button class="primary" data-action="${retryableDag ? "retry-agent-dag" : "run-agent-dag"}" data-dag-id="${escapeHtml(selectedDag.dag_id)}" ${orchestration.saving || ["completed", "cancelled", "running"].includes(selectedDag.status) || (selectedDag.status === "waiting_human" && !retryableDag) ? "disabled" : ""}>${retryableDag ? "Retry" : "Run"}</button><button class="secondary danger-action" data-action="cancel-agent-dag" data-dag-id="${escapeHtml(selectedDag.dag_id)}" ${["completed", "cancelled"].includes(selectedDag.status) ? "disabled" : ""}>Cancel</button></div></div>${aggregationAlert}${renderAgentDagCheckpointPanel(selectedDag, selectedTasks, stateEdits, events)}${gates}${nodes}${renderAgentDagEvidencePanel(selectedDag)}${stateView}${messages}` : '<div class="agent-detail-empty"><h3>Select a DAG run</h3><p>Inspect routing, state, gates, results, retries, and Agent communication.</p></div>'}</div></section>`;
+  const dagCanPause = selectedDag?.status === "running";
+  const dagCanResume = selectedDag?.status === "paused";
+  const dagCanRun = selectedDag?.status === "ready";
+  const primaryAction = retryableDag
+    ? `<button class="primary" data-action="retry-agent-dag" data-dag-id="${escapeHtml(selectedDag.dag_id)}" ${orchestration.saving ? "disabled" : ""}>Retry</button>`
+    : dagCanResume
+      ? `<button class="primary" data-action="resume-agent-dag" data-dag-id="${escapeHtml(selectedDag.dag_id)}" ${orchestration.saving ? "disabled" : ""}>Resume</button>`
+      : dagCanRun
+        ? `<button class="primary" data-action="run-agent-dag" data-dag-id="${escapeHtml(selectedDag.dag_id)}" ${orchestration.saving ? "disabled" : ""}>Run</button>`
+        : "";
+  return `<section class="agent-dag-workspace agent-runs-workspace"><div class="agent-dag-list"><div class="section-heading"><strong>DAG runs</strong><small>${orchestration.dags.length}</small></div>${orchestration.dags.map((dag) => `<button class="agent-dag-row ${orchestration.selectedDagId === dag.dag_id ? "selected" : ""}" data-action="select-agent-dag" data-dag-id="${escapeHtml(dag.dag_id)}"><span class="status-dot ${dag.status === "completed" ? "success" : dag.status === "failed" ? "danger" : ["waiting_human", "paused"].includes(dag.status) ? "warn" : "neutral"}"></span><span><strong>${escapeHtml(dag.title)}</strong><small>${escapeHtml(`${dag.status} / ${dag.nodes?.length || 0} nodes / state r${dag.state_revision || 0}`)}</small></span></button>`).join("") || '<div class="agent-run-empty"><strong>No DAG runs yet</strong><p>Design a workflow with the Main Agent, confirm its proposal, then start the run.</p><button class="primary" data-action="design-agent-dag">Design workflow</button></div>'}</div>
+     <div class="agent-dag-detail"${selectedDag ? ` data-agent-dag-id="${escapeHtml(selectedDag.dag_id)}"` : ""}>${selectedDag ? `<div class="agent-dag-detail-header"><div><h3>${escapeHtml(selectedDag.title)}</h3><p>${escapeHtml(selectedDag.objective)}</p></div><div class="panel-actions"><span class="badge ${selectedDag.status === "completed" ? "success" : selectedDag.status === "failed" ? "danger" : "warn"}">${escapeHtml(selectedDag.status)}</span><button class="secondary" data-action="revise-agent-dag-proposal">Revise proposal</button>${primaryAction}${dagCanPause ? `<button class="secondary" data-action="pause-agent-dag" data-dag-id="${escapeHtml(selectedDag.dag_id)}" ${orchestration.saving ? "disabled" : ""}>Pause</button>` : ""}<details class="execution-control-more"><summary>More</summary><button class="secondary danger-action" data-action="cancel-agent-dag" data-dag-id="${escapeHtml(selectedDag.dag_id)}" ${["completed", "cancelled"].includes(selectedDag.status) || orchestration.saving ? "disabled" : ""}>Cancel permanently</button></details></div></div>${selectedDag.status === "paused" ? '<div class="alert warn"><span><strong>DAG paused and saved</strong><small>Completed nodes and artifacts are retained. Resume requeues only unfinished work.</small></span></div>' : ""}${aggregationAlert}${renderAgentDagCheckpointPanel(selectedDag, selectedTasks, stateEdits, events)}${gates}${nodes}${renderAgentDagEvidencePanel(selectedDag)}${stateView}${messages}` : '<div class="agent-detail-empty"><h3>Select a DAG run</h3><p>Inspect routing, state, gates, results, retries, and Agent communication.</p></div>'}</div></section>`;
 }
 
 function agentRunGridStatusLabel(status) {
@@ -17525,7 +19311,14 @@ function renderSettingsPanel() {
   `;
 }
 function renderWorkspaceTaskItem(mission, options = {}) {
-  const labels = getTaskInventoryLabels(mission);
+  const selectedDetail = mission.session_id === state.selectedSessionId &&
+    state.workspaceDetail?.session?.session_id === mission.session_id
+    ? buildTaskExperience(state.workspaceDetail).guidance
+    : null;
+  const inventoryLabels = getTaskInventoryLabels(mission);
+  const labels = selectedDetail
+    ? { ...inventoryLabels, subtitle: selectedDetail.statusLabel, tone: selectedDetail.tone }
+    : inventoryLabels;
   const moving = mission.session_id === state.ui.taskMoveSessionId;
   const archived = options.archived === true || mission.archived === true || mission.hidden === true;
   const multiSelected = !archived && state.ui.taskSelectionIds.includes(mission.session_id);
@@ -17591,6 +19384,44 @@ function renderWorkspaceCreator() {
   `;
 }
 
+function savedWorkspaceProjectGroups() {
+  try {
+    const saved = JSON.parse(globalThis.localStorage?.getItem(STUDIO_WORKSPACE_TREE_STORAGE) || "{}");
+    if (!saved || typeof saved !== "object" || Array.isArray(saved)) return {};
+    return Object.fromEntries(
+      Object.entries(saved)
+        .filter(([projectId, isExpanded]) => typeof projectId === "string" && projectId.length <= 160 && typeof isExpanded === "boolean")
+        .slice(0, 200),
+    );
+  } catch {
+    return {};
+  }
+}
+
+function persistWorkspaceProjectGroups(groups = state.ui.workspaceProjectGroups) {
+  try {
+    globalThis.localStorage?.setItem(STUDIO_WORKSPACE_TREE_STORAGE, JSON.stringify(groups || {}));
+  } catch {
+    // A blocked browser storage policy should not block task navigation.
+  }
+}
+
+function workspaceProjectGroupExpanded(projectId, query = "") {
+  if (String(query).trim()) return true;
+  return state.ui.workspaceProjectGroups?.[projectId] !== false;
+}
+
+function toggleWorkspaceProjectGroup(projectId) {
+  if (!projectId) return;
+  const next = {
+    ...(state.ui.workspaceProjectGroups || {}),
+    [projectId]: !workspaceProjectGroupExpanded(projectId),
+  };
+  state.ui.workspaceProjectGroups = next;
+  persistWorkspaceProjectGroups(next);
+  renderDesktopWorkspaceTreeSurface();
+}
+
 function renderDesktopWorkspaceTree() {
   const query = state.ui.taskSidebarQuery.trim();
   const workspaceMissions = state.workspaceMissions.length ? state.workspaceMissions : state.missions;
@@ -17644,20 +19475,21 @@ function renderDesktopWorkspaceTree() {
         suppressEmpty: true,
       })}
       <div class="workspace-tree-list">
-        ${projectGroups.map(({ project, tasks }) => { const archivedTasks = archivedByProject.get(project.projectId) || []; const archiveKey = `project:${project.projectId}`; const archiveOpen = state.ui.archivedTaskGroups[archiveKey] === true; return `
+        ${projectGroups.map(({ project, tasks }) => { const archivedTasks = archivedByProject.get(project.projectId) || []; const archiveKey = `project:${project.projectId}`; const archiveOpen = state.ui.archivedTaskGroups[archiveKey] === true; const expanded = workspaceProjectGroupExpanded(project.projectId, query); return `
           <section class="workspace-tree-project ${project.active ? "active" : ""} ${state.ui.taskMoveProjectId === project.projectId ? "receiving-task" : ""}" data-workspace-drop-project-id="${escapeHtml(project.projectId)}">
             <div class="workspace-project-row" data-workspace-project-context-id="${escapeHtml(project.projectId)}" data-workspace-project-context-name="${escapeHtml(project.name)}">
+              <button class="workspace-project-toggle" type="button" data-action="toggle-workspace-project-group" data-project-id="${escapeHtml(project.projectId)}" aria-expanded="${expanded}" title="${escapeHtml(query ? "Search results are expanded" : `${expanded ? "Collapse" : "Expand"} ${project.name}`)}" aria-label="${escapeHtml(query ? "Search results are expanded" : `${expanded ? "Collapse" : "Expand"} ${project.name}`)}" ${query ? "disabled" : ""}><span aria-hidden="true">&#9656;</span></button>
               <button class="workspace-project-select" type="button" data-action="select-sidebar-project" data-project-id="${escapeHtml(project.projectId)}" data-registered-project-id="${escapeHtml(project.registeredProjectId || "")}">
                 <span class="workspace-folder-icon" aria-hidden="true">&#128193;</span>
                 <span><strong>${escapeHtml(project.name)}</strong><small>${escapeHtml(project.rootPath)}</small></span>
               </button>
               <button class="icon-button workspace-project-archive" type="button" data-action="archive-desktop-project" data-project-id="${escapeHtml(project.projectId)}" title="Archive Workspace reference" aria-label="Archive ${escapeHtml(project.name)}">&#128451;</button>
             </div>
-            <div class="workspace-task-children">
+            ${expanded ? `<div class="workspace-task-children">
               ${project.active ? `<button class="workspace-new-task" type="button" data-action="new-task" data-project-id="${escapeHtml(project.projectId)}"><span aria-hidden="true">+</span> New task</button>` : ""}
               ${tasks.length ? tasks.map(renderWorkspaceTaskItem).join("") : resourcePresentation === "loading" ? "" : `<p class="workspace-tree-empty">${query ? "No matching Tasks" : "No Tasks in this Workspace"}</p>`}
               ${archivedTasks.length ? `<div class="workspace-archived-group"><button class="workspace-archived-toggle" type="button" data-action="toggle-archived-task-group" data-group-id="${escapeHtml(archiveKey)}" aria-expanded="${archiveOpen}"><span aria-hidden="true">${archiveOpen ? "&#9662;" : "&#9656;"}</span> Archived <small>${archivedTasks.length}</small></button>${archiveOpen ? `<div class="workspace-archived-items">${archivedTasks.map((item) => renderWorkspaceTaskItem(item, { archived: true })).join("")}</div>` : ""}</div>` : ""}
-            </div>
+            </div>` : ""}
           </section>
         `; }).join("")}
         ${!projectGroups.length && !unassignedTasks.length && !["loading", "error"].includes(resourcePresentation) ? '<div class="workspace-tree-empty-state"><strong>No Workspace connected</strong><span>Add a folder, then start a Task inside it.</span><button class="mini-button" type="button" data-action="open-workspace-creator">Add Workspace</button></div>' : ""}
@@ -17669,6 +19501,7 @@ function renderDesktopWorkspaceTree() {
         ` : ""}
         ${archivedGroups.unassigned.length ? `<section class="workspace-tree-project unassigned"><div class="workspace-archived-group"><button class="workspace-archived-toggle" type="button" data-action="toggle-archived-task-group" data-group-id="unassigned" aria-expanded="${state.ui.archivedTaskGroups.unassigned === true}"><span aria-hidden="true">${state.ui.archivedTaskGroups.unassigned === true ? "&#9662;" : "&#9656;"}</span> Archived unassigned <small>${archivedGroups.unassigned.length}</small></button>${state.ui.archivedTaskGroups.unassigned === true ? `<div class="workspace-archived-items">${archivedGroups.unassigned.map((item) => renderWorkspaceTaskItem(item, { archived: true })).join("")}</div>` : ""}</div></section>` : ""}
       </div>
+      ${renderSidebarConversationUsage()}
     </section>
   `;
 }
@@ -17709,20 +19542,24 @@ function renderOrchestratorSidebarContent() {
           }
         </div>
       </section>
+      ${renderSidebarConversationUsage()}
     </div>
   `;
 }
 
 function getVisibleOrchestratorMessages(messages) {
   const seen = new Set();
+  let turnSequence = 0;
   return messages
-    .filter((message) => message.role === "user" || message.role === "orchestrator" || message.kind === "agent_activity")
+    .filter((message) =>
+      message.role === "user" || message.role === "orchestrator" || message.role === "assistant" ||
+      message.kind === "agent_activity"
+    )
     .filter((message) => {
       const text = getMessageText(message).trim();
       if (!text) return false;
-      const key = message.kind === "agent_activity"
-        ? String(message.content?.event_key || message.message_id || `${message.role}:${text}`)
-        : `${message.role}:${text}`;
+      if (message.role === "user") turnSequence += 1;
+      const key = conversationMessageIdentity(message, text, turnSequence);
       if (seen.has(key)) return false;
       seen.add(key);
       return true;
@@ -17733,12 +19570,17 @@ function getVisibleOrchestratorMessages(messages) {
 function renderAgentActivityMessage(message) {
   const content = message?.content || {};
   const status = String(content.event || "started");
-  const delegation = (state.workspaceDetail?.agent_delegations || []).find((item) =>
+  const rawDelegation = (state.workspaceDetail?.agent_delegations || []).find((item) =>
     item.node_id === content.node_id && (!content.agent_dag_id || item.dag_id === content.agent_dag_id),
   );
-  const displayStatus = agentActivityDisplayStatus(status, delegation?.status);
+  const delegation = rawDelegation
+    ? effectiveAgentDelegationForInspection(rawDelegation, state.workspaceDetail)
+    : null;
+  const effectiveDelegationStatus = String(delegation?.status || "");
+  const displayStatus = ["waiting_human", "blocked", "failed", "cancelled"].includes(effectiveDelegationStatus)
+    ? effectiveDelegationStatus
+    : agentActivityDisplayStatus(status, effectiveDelegationStatus);
   const tone = delegationStatusTone(displayStatus);
-  const childSessionId = content.child_session_id || delegation?.child_session_id || "";
   const running = Boolean(delegation && isAgentDelegationRunning(delegation.status));
   const activityPresentation = buildSubAgentConversationPresentation({
     messages: delegation?.messages,
@@ -17748,11 +19590,38 @@ function renderAgentActivityMessage(message) {
   const activitySummary = status === "completed"
     ? subAgentResultPreview(activityPresentation)
     : content.summary || content.text || "Agent activity recorded.";
-  return `<article class="conversation-agent-activity ${tone} ${running ? "is-running" : ""}" ${running ? 'aria-busy="true"' : ""}>
+  const inspection = agentStepInspectionPresentation(content, delegation);
+  const activityKey = String(message.message_id || `${content.node_id || "agent"}:${content.event || "activity"}`);
+  const needsAttention = ["waiting_human", "blocked", "failed", "cancelled"].includes(displayStatus);
+  // Codex-style progressive disclosure: one line "name · status" by default;
+  // the narrative summary expands on click. Anything that needs the user's
+  // decision starts expanded.
+  const activityOpen = state.ui.agentActivityExpanded[activityKey] ?? needsAttention;
+  return `<article class="conversation-agent-activity ${tone} ${running ? "is-running" : ""}" data-conversation-search-item ${running ? 'aria-busy="true"' : ""}>
     <span class="status-dot ${tone} ${running ? "agent-running-indicator" : ""}" aria-hidden="true"></span>
-    <div><header><strong>${escapeHtml(content.agent_name || delegation?.agent_name || "Agent")}</strong><span class="badge ${tone}">${escapeHtml(delegationStatusLabel(displayStatus))}</span></header><small>${escapeHtml(`${content.agent_role || delegation?.role || "worker"} / ${content.model || delegation?.model || "model unavailable"}`)}</small><p>${escapeHtml(activitySummary)}</p></div>
-    <button class="secondary" type="button" data-action="open-agent-delegation-conversation" data-node-id="${escapeHtml(content.node_id || delegation?.node_id || "")}" ${childSessionId ? "" : "disabled"}>${childSessionId ? "Open" : "Pending"}</button>
+    <details class="conversation-agent-activity-detail" data-agent-activity-key="${escapeHtml(activityKey)}" ${activityOpen ? "open" : ""}>
+      <summary><header><strong>My Mate</strong><span class="badge ${tone}">${escapeHtml(delegationStatusLabel(displayStatus))}</span></header><small>${escapeHtml(`Workflow update / ${content.agent_name || delegation?.agent_name || "Agent"} / ${content.model || delegation?.model || "model unavailable"}`)}</small></summary>
+      <div><p data-conversation-search-text>${escapeHtml(activitySummary)}</p><button class="secondary" type="button" data-action="open-agent-delegation-conversation" data-dag-id="${escapeHtml(content.agent_dag_id || delegation?.dag_id || state.workspaceDetail?.agent_dag?.dag_id || "")}" data-node-id="${escapeHtml(content.node_id || delegation?.node_id || "")}" title="${escapeHtml(inspection.detail)}" ${inspection.available ? "" : "disabled"}>${escapeHtml(inspection.label)}</button></div>
+    </details>
   </article>`;
+}
+
+function renderConversationExecutionCards(detail = state.workspaceDetail, stream = null) {
+  const cards = buildConversationExecutionCards(detail || {}, stream);
+  if (!cards.length) return "";
+  return `<section class="conversation-execution-cards" aria-label="Workflow execution progress" data-conversation-execution-cards>
+    <header><span class="task-start-kicker">Execution</span><strong>Workflow progress</strong><small>Open an Agent card to inspect its conversation.</small></header>
+    <div class="conversation-execution-card-list">
+      ${cards.map((card) => {
+        const tone = delegationStatusTone(card.status);
+        const content = `<span class="status-dot ${tone} ${card.status === "working" ? "agent-running-indicator" : ""}" aria-hidden="true"></span><span class="conversation-execution-card-copy"><strong>${escapeHtml(card.title)}</strong><small>${escapeHtml(`${card.agentName}${card.model ? ` / ${card.model}` : ""}`)}</small></span><span class="badge ${tone}">${escapeHtml(delegationStatusLabel(card.status))}</span>`;
+        const detail = card.summary || card.objective || "No execution summary yet.";
+        return card.clickable
+          ? `<button type="button" class="conversation-execution-card ${tone} ${card.status === "working" ? "is-running" : ""}" data-action="open-agent-delegation-conversation" data-dag-id="${escapeHtml(card.dagId)}" data-node-id="${escapeHtml(card.nodeId)}" title="${escapeHtml(detail)}">${content}<span class="conversation-execution-card-open" aria-hidden="true">&#8250;</span></button>`
+          : `<article class="conversation-execution-card ${tone} ${card.status === "working" ? "is-running" : ""}" title="${escapeHtml(detail)}">${content}</article>`;
+      }).join("")}
+    </div>
+  </section>`;
 }
 
 function renderConversationChangeReceipt(message) {
@@ -17767,78 +19636,107 @@ function renderConversationChangeReceipt(message) {
   if (!changes.length) return "";
   const addedLines = changes.reduce((total, change) => total + Number(change.added_lines || 0), 0);
   const deletedLines = changes.reduce((total, change) => total + Number(change.deleted_lines || 0), 0);
-  const visibleFiles = changes.slice(0, 4);
-  const remaining = Math.max(0, changes.length - visibleFiles.length);
   return `
     <section class="conversation-change-receipt" aria-label="Changes in this turn">
       <button class="conversation-change-receipt-button" type="button" data-action="open-workspace-diff-preview" data-change-set-id="${escapeHtml(changeSetId)}" data-path="">
         <span class="conversation-change-receipt-heading">
-          <span><strong>Changes in this turn</strong><small>${escapeHtml(`${changes.length} file${changes.length === 1 ? "" : "s"} changed`)}</small></span>
+          <span><strong>${escapeHtml(`${changes.length} file${changes.length === 1 ? "" : "s"} changed`)}</strong><small>Open the Diff in Outputs</small></span>
           <span class="conversation-change-receipt-stats"><b class="is-added">+${escapeHtml(String(addedLines))}</b><b class="is-deleted">-${escapeHtml(String(deletedLines))}</b><span aria-hidden="true">&#8250;</span></span>
-        </span>
-        <span class="conversation-change-receipt-files">
-          ${visibleFiles.map((change) => `<span title="${escapeHtml(change.relative_path)}"><i class="task-workboard-file-icon" aria-hidden="true"></i><span>${escapeHtml(change.relative_path)}</span><small>${escapeHtml(change.kind)}</small></span>`).join("")}
-          ${remaining ? `<small>${escapeHtml(String(remaining))} more file${remaining === 1 ? "" : "s"}</small>` : ""}
         </span>
       </button>
     </section>
   `;
 }
 
-function conversationActionPrimaryText(action) {
-  const args = action?.arguments || {};
-  for (const key of ["command", "script", "query", "url", "path", "relative_path"]) {
-    const value = args[key];
-    if (typeof value === "string" && value.trim()) return value.trim();
+function renderConversationTurnStepDetail(step) {
+  const copy = conversationTimelineCopy("zh");
+  const hasRequest = step.detail?.request && Object.keys(step.detail.request).length > 0;
+  const hasResponse = step.detail?.response !== null && step.detail?.response !== undefined && step.detail?.response !== "";
+  const files = Array.isArray(step.detail?.files) ? step.detail.files : [];
+  if (!hasRequest && !hasResponse && !step.detail?.error && !files.length && !step.summary) return "";
+  const detailOpen = state.ui.conversationStepExpanded[step.key] ?? false;
+  return `<details class="conversation-turn-step-detail" data-conversation-step-key="${escapeHtml(step.key)}" ${detailOpen ? "open" : ""}>
+    <summary>${escapeHtml(copy.request)} / ${escapeHtml(copy.response)}</summary>
+    <div class="agent-action-readable">
+      ${step.summary ? `<pre class="conversation-action-command"><code>${escapeHtml(step.summary)}</code></pre>` : ""}
+      ${files.length ? `<div><strong>${escapeHtml(step.title)}</strong><ul class="agent-readable-list">${files.map((file) => `<li><code>${escapeHtml(file.path)}</code>${file.bytes ? ` <small>${escapeHtml(formatWorkspaceBytes(file.bytes))}</small>` : ""}</li>`).join("")}</ul></div>` : ""}
+      ${hasRequest ? `<div><strong>${escapeHtml(copy.request)}</strong>${renderAgentReadableValue(step.detail.request)}</div>` : ""}
+      ${hasResponse ? `<div><strong>${escapeHtml(copy.response)}</strong>${renderAgentReadableValue(step.detail.response)}</div>` : ""}
+      ${step.detail?.error ? `<div><strong>${escapeHtml(copy.error)}</strong><p>${escapeHtml(step.detail.error)}</p></div>` : ""}
+    </div>
+  </details>`;
+}
+
+function renderConversationTurnStep(step) {
+  if (step.merged) {
+    const groupOpen = state.ui.conversationStepExpanded[step.key] ?? false;
+    return `<details class="conversation-turn-step merged ${escapeHtml(step.tone)}" data-conversation-step-key="${escapeHtml(step.key)}" ${groupOpen ? "open" : ""}>
+      <summary><span class="conversation-turn-step-icon" aria-hidden="true">${escapeHtml(step.icon)}</span><span><strong>${escapeHtml(step.title)}</strong>${step.summary ? `<small>${escapeHtml(step.summary)}</small>` : ""}</span><span class="conversation-action-receipt-chevron" aria-hidden="true">&#8250;</span></summary>
+      <div class="conversation-turn-step-children">${step.merged.steps.map((child) => renderConversationTurnStep(child)).join("")}</div>
+    </details>`;
   }
-  return "";
+  const running = ["running", "pending", "started", "in_progress"].includes(step.status);
+  return `<article class="conversation-turn-step ${escapeHtml(step.tone)} ${running ? "is-running" : ""}">
+    <header><span class="status-dot ${escapeHtml(step.tone)} ${running ? "agent-running-indicator" : ""}" aria-hidden="true"></span><span class="conversation-turn-step-icon" aria-hidden="true">${escapeHtml(step.icon)}</span><span><strong>${escapeHtml(step.title)}</strong>${step.toolName && step.title !== step.toolName ? `<small>${escapeHtml(step.toolName)}</small>` : ""}</span>${step.durationMs !== null ? `<time>${escapeHtml(formatDashboardDuration(step.durationMs))}</time>` : ""}</header>
+    ${renderConversationTurnStepDetail(step)}
+  </article>`;
 }
 
-function conversationActionDuration(action) {
-  const started = Date.parse(action?.started_at || action?.created_at || "");
-  const completed = Date.parse(action?.completed_at || action?.updated_at || "");
-  return Number.isFinite(started) && Number.isFinite(completed) && completed >= started
-    ? completed - started
-    : null;
+function renderConversationTurnTimelineBlock(turn, options = {}) {
+  if (!turn || !turn.steps?.length) return "";
+  const turnOpen = state.ui.conversationTurnExpanded[turn.key] ?? false;
+  const waterfall = options.waterfall === true;
+  return `<details class="conversation-turn-timeline ${escapeHtml(turn.tone)} ${options.live ? "is-live" : ""} ${waterfall ? "waterfall" : ""}" data-conversation-turn-key="${escapeHtml(turn.key)}" ${turnOpen ? "open" : ""}>
+    <summary>
+      <span class="status-dot ${escapeHtml(turn.tone)} ${turn.status === "running" ? "agent-running-indicator" : ""}" aria-hidden="true"></span>
+      <span><strong>${escapeHtml(conversationTurnHeadline(turn))}</strong>${options.live && waterfall ? `<small>${escapeHtml(conversationTurnStatusLabel(turn.status))}</small>` : options.live ? "" : `<small>${escapeHtml(conversationTurnStatusLabel(turn.status))}</small>`}</span>
+      <span class="conversation-action-receipt-chevron" aria-hidden="true">&#8250;</span>
+    </summary>
+    <div class="conversation-turn-step-list">${turn.steps.map((step) => renderConversationTurnStep(step)).join("")}</div>
+  </details>`;
 }
 
-function renderConversationActionReceipt(message) {
-  const actionIds = [...new Set(Array.isArray(message?.content?.action_ids) ? message.content.action_ids : [])]
-    .filter((actionId) => typeof actionId === "string" && actionId);
-  if (!actionIds.length) return "";
-  const actionMap = new Map(
-    (state.workspaceDetail?.conversation_actions || []).map((action) => [action.action_id, action]),
-  );
-  const actions = actionIds.map((actionId) => actionMap.get(actionId)).filter(Boolean);
-  if (!actions.length) return "";
-  const receiptKey = String(message?.message_id || actionIds.join(":"));
-  const receiptOpen = state.ui.conversationActionExpanded[receiptKey] === true;
-  const failed = actions.filter((action) => action.status === "failed").length;
-  const pending = actions.filter((action) => action.status === "pending_approval" || action.status === "running").length;
-  const commandCount = actions.filter((action) => /(?:command|shell|terminal|exec)/iu.test(action.tool_name) || Boolean(action.arguments?.command)).length;
-  const label = commandCount === actions.length
-    ? `Ran ${actions.length} command${actions.length === 1 ? "" : "s"}`
-    : `Ran ${actions.length} operation${actions.length === 1 ? "" : "s"}`;
-  return `
-    <details class="conversation-action-receipt" data-conversation-action-receipt-key="${escapeHtml(receiptKey)}" ${receiptOpen ? "open" : ""}>
-      <summary>
-        <span class="conversation-action-receipt-icon" aria-hidden="true">&gt;_</span>
-        <span><strong>${escapeHtml(label)}</strong><small>${escapeHtml(failed ? `${failed} failed` : pending ? `${pending} pending` : "Completed")}</small></span>
-        <span class="conversation-action-receipt-chevron" aria-hidden="true">&#8250;</span>
-      </summary>
-      <div class="conversation-action-list">
-        ${actions.map((action, index) => {
-          const primary = conversationActionPrimaryText(action);
-          const duration = conversationActionDuration(action);
-          return `<article class="conversation-action-row">
-            <header><span class="status-dot ${action.status === "succeeded" ? "success" : action.status === "failed" ? "danger" : "warn"}"></span><span><strong>${escapeHtml(action.tool_name || `Operation ${index + 1}`)}</strong><small>${escapeHtml(`${action.executor || "control-plane"} / ${action.risk_level || "T0"}${duration === null ? "" : ` / ${formatDashboardDuration(duration)}`}`)}</small></span><span class="badge ${statusTone(action.status)}">${escapeHtml(String(action.status || "unknown").replaceAll("_", " "))}</span></header>
-            ${primary ? `<pre class="conversation-action-command"><code>${escapeHtml(primary)}</code></pre>` : ""}
-            <details class="conversation-action-details" data-conversation-action-detail-id="${escapeHtml(action.action_id)}" ${state.ui.conversationActionDetailsExpanded[action.action_id] === true ? "open" : ""}><summary>Details</summary><div class="agent-action-readable"><div><strong>Input</strong>${renderAgentReadableValue(action.arguments || {})}</div>${action.result ? `<div><strong>Output</strong>${renderAgentReadableValue(action.result)}</div>` : ""}${action.error_code ? `<div><strong>Error</strong><p>${escapeHtml(action.error_code)}</p></div>` : ""}</div></details>
-          </article>`;
-        }).join("")}
-      </div>
-    </details>
-  `;
+function renderConversationMessageTurns(message, timeline) {
+  const turnKeys = message?.message_id ? timeline.turnsByMessageId[message.message_id] || [] : [];
+  if (!turnKeys.length) return "";
+  return turnKeys
+    .map((key) => timeline.turns.find((turn) => turn.key === key))
+    .filter(Boolean)
+    .map((turn) => renderConversationTurnTimelineBlock(turn))
+    .join("");
+}
+
+function conversationCompletionPresentation(source) {
+  const content = source?.content && typeof source.content === "object" ? source.content : {};
+  const contract = source?.completionContract || content.completion_contract || null;
+  const status = String(source?.terminalStatus || contract?.status || "").toLowerCase();
+  if (!contract || !["incomplete", "blocked", "interrupted"].includes(status)) return null;
+  const blocked = status === "blocked";
+  const successful = Array.isArray(contract.successful_action_ids) ? contract.successful_action_ids.length : 0;
+  const failed = Array.isArray(contract.failed_action_ids) ? contract.failed_action_ids.length : 0;
+  return {
+    status: blocked ? "blocked" : "interrupted",
+    tone: blocked ? "warn" : "danger",
+    title: blocked ? "Action required" : "Model response interrupted",
+    detail: String(source?.terminalMessage || contract.reason || (
+      blocked ? "Resolve the required action before continuing." : "Completed progress was saved for the next attempt."
+    )),
+    successful,
+    failed,
+  };
+}
+
+function renderConversationCompletionNotice(source) {
+  const presentation = conversationCompletionPresentation(source);
+  if (!presentation) return "";
+  const evidence = [
+    presentation.successful ? `${presentation.successful} completed step${presentation.successful === 1 ? "" : "s"}` : "",
+    presentation.failed ? `${presentation.failed} failed step${presentation.failed === 1 ? "" : "s"}` : "",
+  ].filter(Boolean).join(" / ");
+  return `<aside class="conversation-completion-notice ${escapeHtml(presentation.tone)}" role="status">
+    <span class="status-dot ${escapeHtml(presentation.tone)}"></span>
+    <span><strong>${escapeHtml(presentation.title)}</strong><small>${escapeHtml(presentation.detail)}</small>${evidence ? `<small class="conversation-completion-evidence">${escapeHtml(evidence)}; progress is saved</small>` : ""}</span>
+  </aside>`;
 }
 
 function renderOrchestratorConversation(messages) {
@@ -17857,6 +19755,11 @@ function renderOrchestratorConversation(messages) {
     .reverse()
     .find((message) => message.role === "user")?.content?.text || "";
   const showOptimisticUser = !!stream?.userText && latestVisibleUserText !== stream.userText;
+  const turnTimeline = conversationTimelineProjection({
+    messages,
+    conversationActions: state.workspaceDetail?.conversation_actions || [],
+    stream,
+  });
   return `
     <div class="orchestrator-chat-feed">
       ${visible.length ? visible
@@ -17870,33 +19773,34 @@ function renderOrchestratorConversation(messages) {
             : source === "deterministic_fallback"
               ? "Local fallback"
               : source === "legacy_local"
-                ? "Legacy local reply"
+                ? "Local response"
                 : "";
           const sourceDetail = source === "deterministic_fallback"
             ? message.content?.fallback_reason || "The selected model did not return a valid reply."
             : source === "provider"
-              ? `${message.content?.protocol || "provider"} / requested ${message.content?.requested_model || message.content?.model || "model"} / returned ${message.content?.response_model || message.content?.model || "unknown"}`
+              ? `${message.content?.protocol || "provider"} / requested ${message.content?.requested_model || message.content?.model || "model"} / returned ${message.content?.response_model || "unknown"}`
               : source === "legacy_local"
-                ? "This historical reply has no Provider evidence and was generated by the legacy local conversation path."
+                ? "This reply was generated locally and has no external model evidence."
                 : "";
           const activeSkills = Array.isArray(message.content?.active_skills) ? message.content.active_skills : [];
           const memoryContext = memoryContexts.get(message.content?.memory_context_id || "") || null;
           const activatedMemoryCount = Array.isArray(memoryContext?.entries) ? memoryContext.entries.length : 0;
-          const turnUsage = conversationMessageUsage(message);
           return `
-            <article class="orchestrator-message ${role}"${message.content?.orchestration_summary === true ? ` data-orchestration-summary="true" data-agent-dag-id="${escapeHtml(message.content?.agent_dag_id || "")}"` : ""}>
+            <article class="orchestrator-message ${role}" data-conversation-search-item${message.content?.orchestration_summary === true ? ` data-orchestration-summary="true" data-agent-dag-id="${escapeHtml(message.content?.agent_dag_id || "")}"` : ""}>
               <header><span>${escapeHtml(role === "user" ? "You" : "My Mate")}</span>${role === "orchestrator" && sourceLabel ? `<small class="conversation-source ${source === "provider" ? "provider" : "fallback"}" title="${escapeHtml(sourceDetail)}">${escapeHtml(sourceLabel)}</small>` : ""}${role === "orchestrator" && message.content?.memory_context_id ? `<small class="conversation-memory-context ${activatedMemoryCount ? "active" : "empty"}" title="${escapeHtml(activatedMemoryCount ? `${activatedMemoryCount} durable Memory item${activatedMemoryCount === 1 ? "" : "s"} influenced this reply.` : "No durable Memory item influenced this reply.")}">Memory ${escapeHtml(String(activatedMemoryCount))}</small>` : ""}</header>
               ${role === "orchestrator" && activeSkills.length ? `<div class="conversation-active-skills">${activeSkills.map((skill) => `<span title="${escapeHtml(`Invocation ${skill.invocation_id || "unknown"} / ${skill.activation_source || "model"}`)}">Skill: ${escapeHtml(skill.skill_id || "unknown")} <small>v${escapeHtml(skill.version || "?")}</small></span>`).join("")}</div>` : ""}
-              ${role === "orchestrator" ? `<div class="conversation-markdown">${renderMarkdown(text)}</div>` : `<p>${escapeHtml(text)}</p>`}
-              ${role === "orchestrator" ? renderConversationActionReceipt(message) : ""}
+              ${role === "orchestrator" ? `<div class="conversation-markdown" data-conversation-search-text>${renderMarkdown(text)}</div>` : `<p data-conversation-search-text>${escapeHtml(text)}</p>`}
+              ${role === "orchestrator" ? renderConversationCompletionNotice(message) : ""}
+              ${role === "orchestrator" ? renderConversationMessageTurns(message, turnTimeline) : ""}
               ${role === "orchestrator" ? renderConversationChangeReceipt(message) : ""}
-              ${role === "orchestrator" && turnUsage ? `<footer class="conversation-turn-usage" title="${escapeHtml(`Input accounting: ${turnUsage.accounting}`)}"><span>${escapeHtml(`${formatTokenCount(turnUsage.inputTokens)} in`)}</span><span>${escapeHtml(`${formatTokenCount(turnUsage.outputTokens)} out`)}</span><span>${escapeHtml(turnUsage.accounting)}</span></footer>` : ""}
             </article>
           `;
         })
         .join("") : '<p class="muted conversation-empty">Start by describing the outcome. My Mate will respond here.</p>'}
-      ${showOptimisticUser ? `<article class="orchestrator-message user pending"><header><span>You</span></header><p>${escapeHtml(stream.userText)}</p></article>` : ""}
-      ${stream ? `<article class="orchestrator-message orchestrator streaming" data-conversation-stream-id="${escapeHtml(stream.requestId)}"><header><span>My Mate</span><small class="conversation-source provider">${escapeHtml(stream.model || "Connecting...")}</small></header><div class="conversation-tool-progress-list" data-conversation-tool-progress>${(stream.toolProgress || []).map((progress) => `<div class="conversation-tool-progress ${escapeHtml(progress.status || "running")}" title="${escapeHtml(progress.actionId || "")}"><span class="status-dot ${progress.status === "succeeded" ? "success" : progress.status === "failed" ? "danger" : "warn"}"></span><span>${escapeHtml(progress.summary || progress.toolName || "Running tool")}</span></div>`).join("")}</div><div class="conversation-stream-body"><div class="conversation-markdown" data-conversation-stream-text>${renderMarkdown(stream.text)}</div><span class="conversation-stream-caret" aria-hidden="true"></span></div></article>` : ""}
+      ${renderConversationExecutionCards(state.workspaceDetail, stream)}
+      ${showOptimisticUser ? `<article class="orchestrator-message user pending" data-conversation-search-item><header><span>You</span></header><p data-conversation-search-text>${escapeHtml(stream.userText)}</p></article>` : ""}
+      ${stream ? `<article class="orchestrator-message orchestrator streaming ${stream.terminalStatus ? "is-terminal" : ""}" data-conversation-search-item data-conversation-stream-id="${escapeHtml(stream.requestId)}"><header><span>My Mate</span><small class="conversation-source provider">${escapeHtml(stream.model || "Connecting...")}</small></header><div class="conversation-phase" role="status" aria-live="polite" data-conversation-phase data-phase="${escapeHtml(stream.phase?.phase || "accepted")}">${escapeHtml(stream.phase?.summary || "Working on the request")}</div><div class="conversation-tool-progress-list" data-conversation-tool-progress>${renderConversationTurnTimelineBlock(turnTimeline.liveTurn, { live: true, waterfall: true })}</div><div class="conversation-stream-body"><div class="conversation-markdown" data-conversation-search-text data-conversation-stream-text>${renderMarkdown(stream.text)}</div><span class="conversation-stream-caret" aria-hidden="true"></span></div>${renderConversationCompletionNotice(stream)}</article>` : ""}
+      ${turnTimeline.orphanTurns.map((turn) => renderConversationTurnTimelineBlock(turn)).join("")}
     </div>
   `;
 }
@@ -17908,6 +19812,11 @@ function renderProposalAssignmentEditor(node, index, recommendation) {
   const bindingSummary = getWorkflowAgentBindingSummary(draft.agentId);
   const selectedOption = agentOptions.find(({ definition }) => definition.agent_id === draft.agentId) || null;
   const needsAgent = proposalNodeNeedsAgent(draft.type);
+  const assignmentNeedsRepair = needsAgent && (
+    !draft.agentId ||
+    !knownAgent ||
+    selectedOption?.readiness?.state === "blocked"
+  );
   const contract = proposalStepContractSummary(draft.contextText, draft.outputContractText);
   const recommendationEvidenceChips = recommendation
     ? buildPlannerEvidenceChips(registryEvidenceChips(recommendation))
@@ -17931,7 +19840,10 @@ function renderProposalAssignmentEditor(node, index, recommendation) {
           <div><small>Receives</small>${contract.receives.slice(0, 4).map((item) => `<span>${escapeHtml(item)}</span>`).join("")}</div>
           <div><small>Delivers</small>${contract.delivers.slice(0, 4).map((item) => `<span>${escapeHtml(item)}</span>`).join("")}</div>
         </div>
-        ${needsAgent ? `<label class="proposal-agent-assignment">Responsible Agent<select data-field="proposal.agent_id" data-key="${escapeHtml(draft.key)}"><option value="">Choose an Agent</option>${!knownAgent && draft.agentId ? `<option value="${escapeHtml(draft.agentId)}" selected>${escapeHtml(`${draft.agentId} (unavailable)`)}</option>` : ""}${agentOptions.map(({ definition, version, readiness }) => `<option value="${escapeHtml(definition.agent_id)}" ${definition.agent_id === draft.agentId ? "selected" : ""}>${escapeHtml(`${definition.name || definition.agent_id} - ${version?.role || "worker"}${readiness?.state === "blocked" ? " (needs setup)" : ""}`)}</option>`).join("")}</select>${bindingSummary ? `<span class="workflow-agent-profile"><strong>${escapeHtml(`${bindingSummary.name} v${bindingSummary.version}`)}</strong><span>${escapeHtml(`${bindingSummary.role} | ${bindingSummary.model}`)}</span><span>Capabilities, Memory, and permissions are inherited from Agent settings.</span></span>` : `<span class="workflow-agent-profile muted">Choose a published Agent. Its model route, Skills, Memory, and permissions are inherited automatically.</span>`}</label>` : '<div class="proposal-system-step"><strong>No Agent assignment needed</strong><span>The control plane handles this routing step automatically.</span></div>'}
+        ${needsAgent ? assignmentNeedsRepair
+          ? `<label class="proposal-agent-assignment">Choose a responsible Agent<select data-field="proposal.agent_id" data-key="${escapeHtml(draft.key)}"><option value="">Choose an Agent</option>${!knownAgent && draft.agentId ? `<option value="${escapeHtml(draft.agentId)}" selected>${escapeHtml(`${draft.agentId} (unavailable)`)}</option>` : ""}${agentOptions.map(({ definition, version, readiness }) => `<option value="${escapeHtml(definition.agent_id)}" ${definition.agent_id === draft.agentId ? "selected" : ""}>${escapeHtml(`${definition.name || definition.agent_id} - ${version?.role || "worker"}${readiness?.state === "blocked" ? " (needs setup)" : ""}`)}</option>`).join("")}</select><span class="workflow-agent-profile muted">Assignment needs attention before this plan can start.</span></label>`
+          : `<div class="proposal-agent-summary"><span>Responsible Agent</span><strong>${escapeHtml(bindingSummary?.name || selectedOption?.definition?.name || draft.agentId)}</strong><small>${escapeHtml(bindingSummary?.role || selectedOption?.version?.role || "Agent")} / uses Agent defaults</small><details><summary>Change Agent</summary><label class="proposal-agent-assignment"><span class="visually-hidden">Responsible Agent</span><select data-field="proposal.agent_id" data-key="${escapeHtml(draft.key)}">${agentOptions.map(({ definition, version, readiness }) => `<option value="${escapeHtml(definition.agent_id)}" ${definition.agent_id === draft.agentId ? "selected" : ""}>${escapeHtml(`${definition.name || definition.agent_id} - ${version?.role || "worker"}${readiness?.state === "blocked" ? " (needs setup)" : ""}`)}</option>`).join("")}</select></label></details></div>`
+          : '<div class="proposal-system-step"><strong>Handled automatically</strong><span>This routing step does not need an Agent assignment.</span></div>'}
         ${recommendation ? `<details class="proposal-recommendation-details"><summary><span>Why this assignment?</span><span>${escapeHtml(recommendation.agent_name || recommendation.agent_id || "Orchestrator recommendation")}</span></summary><div class="proposal-recommendation-block"><div class="proposal-recommendation-head"><strong>${escapeHtml(recommendation.agent_name || recommendation.agent_id || "Registry recommendation")}</strong><span class="badge ${Number(recommendation.score || 0) > 0 ? "success" : "warn"}">${escapeHtml(formatPlannerScore(Number(recommendation.score || 0)) || "n/a")}</span></div><small>${escapeHtml(recommendation.reason || "Selected from the available Agent registry.")}</small>${recommendationEvidenceChips}${recommendationEvidenceLines.map((line) => `<small>${escapeHtml(line)}</small>`).join("")}${recommendation.warnings?.length ? `<ul class="warning-list compact">${recommendation.warnings.map((warning) => `<li>${escapeHtml(warning)}</li>`).join("")}</ul>` : ""}</div></details>` : ""}
         <details class="proposal-technical-details"><summary>Technical details</summary><div class="proposal-technical-body"><div><strong>Step requirements</strong><span>${escapeHtml(parseCsv(draft.skillsText).length ? `${parseCsv(draft.skillsText).length} Skill restriction(s)` : "No step-specific Skill restriction")}</span><span>${escapeHtml(parseCsv(draft.toolsText).length ? `${parseCsv(draft.toolsText).length} tool permission(s)` : "No step-specific tool permission")}</span></div><div><strong>Input contract</strong><pre>${escapeHtml(draft.contextText || "Inherited from Mission state")}</pre></div><div><strong>Output contract</strong><pre>${escapeHtml(draft.outputContractText || "Structured result")}</pre></div></div></details>
       </div>
@@ -17944,6 +19856,7 @@ function renderDagProposalSummary() {
   const activeProposal = state.planner.activeProposal;
   const dagDraft = getProposalDraftSource();
   const nodes = getProposalSourceNodes();
+  const executableNodeCount = nodes.filter((node) => String(node.type || node.kind || "") !== "end").length;
   const recommendations = dagDraft?.registry_recommendations || [];
   const validation = dagDraft?.validation || candidatePlan?.validation || null;
   const badge = plannerValidationBadge(validation);
@@ -17952,28 +19865,28 @@ function renderDagProposalSummary() {
   const proposalStatus = activeProposal?.status || "";
   const capabilityPlanStatus = activeProposal?.metadata?.capability_plan_status || null;
   const capabilityGapCount = Number(activeProposal?.metadata?.capability_gap_count || 0);
+  const reviewPresentation = dagProposalReviewPresentation(activeProposal);
+  const locallyGeneratedProposal = activeProposal?.metadata?.source_kind === "template";
+  const confirmationError = proposalConfirmationErrorPresentation(
+    activeProposal,
+    state.planner.proposalConfirmationError,
+  );
   const canSaveAssignments =
     hasDurableProposal && (proposalStatus === "draft" || proposalStatus === "review_ready");
-  const canConfirmProposal =
-    hasDurableProposal && proposalStatus === "review_ready" && capabilityPlanStatus !== "partial" && capabilityPlanStatus !== "blocked";
-  const activeCompiledDagId = activeProposal?.compiled_agent_dag_id || "";
-  const visibleDagStatus = state.workspaceDetail?.agent_dag?.dag_id === activeCompiledDagId
-    ? state.workspaceDetail.agent_dag.status
-    : null;
-  const canLaunchRun =
-    hasDurableProposal &&
-    proposalStatus === "confirmed" &&
-    !!activeCompiledDagId &&
-    !["running", "waiting_human", "completed", "failed", "cancelled"].includes(visibleDagStatus);
+  const hasProposalOverrides = Object.keys(state.planner.proposalOverrides || {}).length > 0;
+  const canConfirmProposal = hasDurableProposal && reviewPresentation.canConfirm;
   const warnings = activeProposal?.warnings || [];
   const checklist = activeProposal?.checklist || [];
+  const proposalWarningsMarkup = warnings.length
+    ? `<div class="alert warn inline-alert proposal-integrity-warning" role="alert"><strong>Plan needs attention</strong><ul>${warnings.slice(0, 6).map((warning) => `<li>${escapeHtml(warning)}</li>`).join("")}</ul></div>`
+    : "";
   const durableActions = sessionId
     ? `
       <div class="orchestrator-actions">
-        <button class="secondary" data-action="create-dag-proposal" ${state.planner.proposalSaving || state.planner.proposalLoading ? "disabled" : ""}>${state.planner.proposalSaving ? "Preparing..." : hasDurableProposal ? "Regenerate plan" : "Build execution plan"}</button>
-        <button class="secondary" data-action="save-proposal-assignments" ${state.planner.proposalSaving || !canSaveAssignments ? "disabled" : ""}>${state.planner.proposalSaving ? "Saving..." : "Save changes"}</button>
-        ${canConfirmProposal ? `<button class="primary" data-action="confirm-dag-proposal" data-proposal-id="${escapeHtml(activeProposal.proposal_id)}" ${state.planner.proposalConfirming ? "disabled" : ""}>${state.planner.proposalConfirming ? "Starting..." : "Approve & start"}</button>` : ""}
-        ${canLaunchRun ? `<button class="primary" data-action="launch-proposal-run" ${state.proposalDispatching ? "disabled" : ""}>${state.proposalDispatching ? "Starting..." : "Start execution"}</button>` : ""}
+        ${!hasDurableProposal || reviewPresentation.regenerationRequired ? `<button class="secondary" data-action="create-dag-proposal" ${state.planner.proposalSaving || state.planner.proposalLoading ? "disabled" : ""}>${state.planner.proposalSaving ? "Preparing..." : hasDurableProposal ? "Regenerate plan" : "Build execution plan"}</button>` : ""}
+        ${hasProposalOverrides ? `<button class="secondary" data-action="save-proposal-assignments" ${state.planner.proposalSaving || !canSaveAssignments ? "disabled" : ""}>${state.planner.proposalSaving ? "Saving..." : "Save Agent change"}</button>` : ""}
+        ${reviewPresentation.visible ? `<button class="primary" data-action="confirm-dag-proposal" data-proposal-id="${escapeHtml(activeProposal.proposal_id)}" title="${escapeHtml(reviewPresentation.blocked ? reviewPresentation.detail : "Approve this plan and start execution")}" ${state.planner.proposalConfirming || !canConfirmProposal ? "disabled" : ""}>${state.planner.proposalConfirming ? "Starting..." : reviewPresentation.regenerationRequired ? "Regenerate first" : reviewPresentation.blocked ? `Resolve ${escapeHtml(String(Math.max(1, capabilityGapCount)))} gap${capabilityGapCount === 1 ? "" : "s"} first` : "Approve & start"}</button>` : ""}
+        ${hasDurableProposal && !reviewPresentation.regenerationRequired ? `<details class="proposal-secondary-actions"><summary>Plan options</summary><button class="secondary" data-action="create-dag-proposal" ${state.planner.proposalSaving || state.planner.proposalLoading ? "disabled" : ""}>${state.planner.proposalSaving ? "Preparing..." : "Regenerate plan"}</button></details>` : ""}
       </div>
     `
     : "";
@@ -17982,7 +19895,7 @@ function renderDagProposalSummary() {
       <div class="proposal-business-summary">
         <div><span class="badge ${statusTone(proposalStatus)}">${escapeHtml(proposalStatusLabel(proposalStatus))}</span><strong>${escapeHtml(activeProposal.title || "Execution plan")}</strong></div>
         <p>${escapeHtml(activeProposal.summary || "Review the proposed steps and Agent responsibilities before execution starts.")}</p>
-        <div class="proposal-summary-facts"><span>${escapeHtml(`${nodes.length} step${nodes.length === 1 ? "" : "s"}`)}</span><span>${escapeHtml(activeProposal.orchestration_decision?.mode ? `${activeProposal.orchestration_decision.mode} plan` : "Orchestrated plan")}</span><span>${escapeHtml(capabilityGapCount ? `${capabilityGapCount} capability gap${capabilityGapCount === 1 ? "" : "s"}` : "Agents ready")}</span></div>
+        <div class="proposal-summary-facts"><span>${escapeHtml(`${executableNodeCount} executable step${executableNodeCount === 1 ? "" : "s"}`)}</span><span>${escapeHtml(activeProposal.orchestration_decision?.mode ? `${activeProposal.orchestration_decision.mode} plan` : "Orchestrated plan")}</span><span>${escapeHtml(capabilityGapCount ? `${capabilityGapCount} capability gap${capabilityGapCount === 1 ? "" : "s"}` : "Agents ready")}</span></div>
       </div>
       <details class="proposal-protocol-details"><summary>Plan details</summary><div class="rail-kv-list compact-kv-list proposal-protocol-meta"><div><strong>Decision</strong><span>${escapeHtml(activeProposal.orchestration_decision?.mode || "not resolved")}${activeProposal.orchestration_decision?.risk_level ? ` / ${escapeHtml(activeProposal.orchestration_decision.risk_level)} risk` : ""}</span></div><div><strong>Source</strong><span>${escapeHtml(activeProposal.dag_definition?.source?.kind || "legacy")}</span></div><div><strong>Agent readiness</strong><span>${escapeHtml(capabilityPlanStatus || "not checked")}${capabilityGapCount ? ` / ${escapeHtml(String(capabilityGapCount))} blocking gap(s)` : ""}</span></div><div><strong>Proposal ID</strong><span>${escapeHtml(activeProposal.proposal_id)}</span></div><div><strong>Compiled DAG</strong><span>${escapeHtml(activeProposal.compiled_agent_dag_id || "not compiled")}</span></div></div>${renderProposalTracePanel()}</details>
     `
@@ -18014,22 +19927,22 @@ function renderDagProposalSummary() {
         <span class="badge ${hasDurableProposal ? statusTone(proposalStatus) : badge.tone}">${escapeHtml(hasDurableProposal ? proposalStatusLabel(proposalStatus) : nodes.length ? `${nodes.length} steps` : "Not prepared")}</span>
       </div>
       ${proposalMeta}
+      ${locallyGeneratedProposal ? '<div class="alert info inline-alert proposal-source-notice" role="status"><strong>Local workflow plan</strong><span>This Proposal was created locally from a published Workflow. It does not prove that the selected Provider can execute the plan; Connection verification is checked separately with a real model request.</span></div>' : ""}
+      ${proposalWarningsMarkup}
       ${state.planner.error ? `<div class="alert danger inline-alert" role="alert">${escapeHtml(state.planner.error)}</div>` : ""}
+      ${confirmationError ? `<div class="alert danger inline-alert proposal-confirmation-error" role="alert"><strong>${escapeHtml(confirmationError.title)}</strong><span>${escapeHtml(confirmationError.detail)}</span><small>${escapeHtml(`${confirmationError.code} / ${confirmationError.stage}`)}</small></div>` : ""}
+      ${reviewPresentation.visible && reviewPresentation.blocked ? `<div class="alert warn inline-alert" role="status"><strong>${reviewPresentation.regenerationRequired ? "Plan mismatch" : "Approval blocked"}</strong><span>${escapeHtml(reviewPresentation.detail)}</span></div>` : ""}
       ${
         nodes.length
-          ? `<div class="orchestrator-node-grid">
+          ? `${reviewPresentation.visible ? durableActions : ""}
+            <div class="orchestrator-node-grid">
               ${nodes
                 .slice(0, 8)
                 .map((node, index) => renderProposalAssignmentEditor(node, index, recommendations[index] || null))
                 .join("")}
             </div>
-            ${durableActions}
+            ${reviewPresentation.visible ? "" : durableActions}
             ${proposalActions}
-            ${
-              warnings.length
-                ? `<ul class="warning-list compact">${warnings.map((warning) => `<li>${escapeHtml(warning)}</li>`).join("")}</ul>`
-                : ""
-            }
             ${
               checklist.length
                 ? `<div class="skill-chip-list">${checklist.map((item) => `<span class="skill-chip">${escapeHtml(item)}</span>`).join("")}</div>`
@@ -18041,6 +19954,36 @@ function renderDagProposalSummary() {
       }
     </section>
   `;
+}
+
+function taskStatusLabel(status) {
+  const value = String(status || "").toLowerCase();
+  return ({
+    satisfied: "Completed",
+    completed: "Completed",
+    succeeded: "Succeeded",
+    success: "Succeeded",
+    awaiting_change_review: "Awaiting change review",
+    ready: "Ready",
+    running: "In progress",
+    working: "In progress",
+    waiting_human: "Waiting for your decision",
+    pending: "Waiting for your decision",
+    blocked: "Blocked",
+    failed: "Failed",
+    forming: "Draft",
+    draft: "Draft",
+    idle: "Not started",
+    auto: "Automatic",
+    direct: "Main Agent only",
+    template: "Workflow",
+  })[value] || String(status || "Not started").replaceAll("_", " ");
+}
+
+function renderExecutionContractItems(items, emptyLabel) {
+  const values = Array.isArray(items) ? items.filter(Boolean).slice(0, 6) : [];
+  if (!values.length) return `<p class="execution-contract-empty">${escapeHtml(emptyLabel)}</p>`;
+  return `<ul>${values.map((item) => `<li><span aria-hidden="true">&#10003;</span><p>${escapeHtml(item)}</p></li>`).join("")}</ul>`;
 }
 
 function renderMissionSpecCompact(detail) {
@@ -18055,11 +19998,17 @@ function renderMissionSpecCompact(detail) {
   }
   const contract = detail?.mission_spec_contract?.executionContract || detail?.session?.mission_spec_contract?.executionContract || null;
   const decision = state.planner.activeProposal?.orchestration_decision || detail?.orchestration_state?.current_decision || null;
+  const routeModel = currentTaskExecutionRouteModel(detail);
   return `
-    <section class="subpanel">
-      <div class="subpanel-header"><strong>Execution contract</strong><span class="badge ${contract?.status === "satisfied" ? "success" : contract?.status === "blocked" ? "danger" : "warn"}">${escapeHtml(contract?.status || "forming")}</span></div>
-      <p class="muted">${escapeHtml(spec.objective || "No objective yet.")}</p>
-      <div class="execution-contract-grid"><div><small>Deliverables</small>${(contract?.deliverables || spec.requestedOutputs || []).slice(0, 6).map((item) => `<span>${escapeHtml(item)}</span>`).join("") || '<span class="muted">Still forming</span>'}</div><div><small>Acceptance</small>${(contract?.acceptanceCriteria || []).slice(0, 6).map((item) => `<span>${escapeHtml(item)}</span>`).join("") || '<span class="muted">No explicit criteria yet</span>'}</div><div><small>Verification</small>${(contract?.verificationSteps || []).slice(0, 5).map((item) => `<span>${escapeHtml(item)}</span>`).join("") || '<span class="muted">No checks selected</span>'}</div><div><small>Execution shape</small><span>${escapeHtml(decision?.mode || "direct until reassessed")}</span><span>${escapeHtml(decision?.reason || formatMissionRouteLabel(spec.route))}</span></div></div>
+    <section class="subpanel execution-contract-panel">
+      <div class="subpanel-header"><strong>Execution contract</strong><span class="badge ${contract?.status === "satisfied" ? "success" : contract?.status === "blocked" ? "danger" : "warn"}">${escapeHtml(taskStatusLabel(contract?.status || "forming"))}</span></div>
+      <p class="execution-contract-objective">${escapeHtml(spec.objective || "No objective yet.")}</p>
+      <div class="execution-contract-list">
+        <section><h4>Deliverables</h4>${renderExecutionContractItems(contract?.deliverables || spec.requestedOutputs, "Deliverables are still being defined.")}</section>
+        <section><h4>Acceptance</h4>${renderExecutionContractItems(contract?.acceptanceCriteria, "No explicit acceptance criteria yet.")}</section>
+        <section><h4>Verification</h4>${renderExecutionContractItems(contract?.verificationSteps, "No verification steps selected.")}</section>
+      </div>
+      <div class="execution-contract-route"><span>Execution path</span><strong>${escapeHtml(taskExecutionRouteLabel(routeModel))}</strong><p>${escapeHtml(routeModel.reason || decision?.reason || formatMissionRouteLabel(spec.route))}</p></div>
     </section>
   `;
 }
@@ -18135,7 +20084,7 @@ function renderOrchestratorLaunchpad(detail) {
 }
 
 function buildTaskExperience(detail = state.workspaceDetail) {
-  const modelVerified = state.providerConnections.some(
+  const modelVerified = (state.providerConnections || []).some(
     (connection) => connection.status === "active" && connection.verification?.status === "verified",
   );
   const templatesAvailable = state.templates.some((template) => template.status === "published");
@@ -18157,6 +20106,7 @@ function buildTaskExperience(detail = state.workspaceDetail) {
     autonomyMode: taskAutonomyMode,
     quality,
     repair,
+    proposalStatus: state.planner.activeProposal?.status || "",
   });
   return {
     autonomyMode: taskAutonomyMode,
@@ -18186,6 +20136,15 @@ function renderTaskGuidance(detail, experience = buildTaskExperience(detail)) {
     experience.autopilot?.pending_gate === "workspace_authorization" ||
     detail?.session?.metadata?.pending_gate === "workspace_authorization" ||
     (experience.workspaceBinding?.access === "snapshot-read" && !!workspaceAuthorizationFailure);
+  const sessionId = detail?.session?.session_id || state.selectedSessionId || "";
+  const durableDesktopApproval = (detail?.pending_approvals || []).find((approval) => approval.source === "conversation_action" && approval.desktop_required) || null;
+  const liveDesktopApproval = state.pendingDesktopAction?.session_id === sessionId ? state.pendingDesktopAction : null;
+  const desktopApproval = durableDesktopApproval || (liveDesktopApproval ? {
+    approval_id: "",
+    summary: liveDesktopApproval.capability_id === "workspace_run_command"
+      ? "Allow one sandbox command to use the public network."
+      : `Allow ${liveDesktopApproval.capability_id || "this capability"} for this task.`,
+  } : null);
   return `
     <section class="task-guidance-panel task-guidance-${escapeHtml(guidance.phase)}" data-task-phase="${escapeHtml(guidance.phase)}">
       <div class="task-guidance-heading">
@@ -18213,6 +20172,15 @@ function renderTaskGuidance(detail, experience = buildTaskExperience(detail)) {
           )
           .join("")}
       </div>` : ""}
+      ${desktopApproval ? `<div class="task-autopilot-strip task-workspace-authorization-strip" data-desktop-approval-required>
+        <span><strong>Desktop approval required</strong><small>${escapeHtml(desktopApproval.summary || "This task is paused safely until the one-time Desktop approval is resolved.")}</small></span>
+        <span class="badge warn">Waiting</span>
+        <div class="task-autopilot-actions">
+          ${desktopHost && desktopApproval.approval_id
+            ? `<button class="secondary danger-action" data-action="reject-approval" data-approval-id="${escapeHtml(desktopApproval.approval_id)}">Reject</button><button class="primary" data-action="approve-approval" data-approval-id="${escapeHtml(desktopApproval.approval_id)}">Approve in Desktop</button>`
+            : '<button class="secondary" data-action="copy-desktop-task-link">Copy task link</button><span class="task-desktop-required" title="Open this exact task in My Mate Desktop; approval will appear automatically.">Open in Desktop</span>'}
+        </div>
+      </div>` : ""}
       ${workspaceAuthorizationNeeded ? `<div class="task-autopilot-strip task-workspace-authorization-strip">
         <span><strong>Workspace authorization</strong><small>${escapeHtml(experience.autopilot?.handoff_reason || `Allow this task to edit an isolated copy of ${experience.workspaceBinding?.display_name || state.desktop.workspace?.name || "the selected project"}.`)}</small></span>
         <span class="badge warn">Required</span>
@@ -18233,7 +20201,7 @@ function renderTaskGuidance(detail, experience = buildTaskExperience(detail)) {
         </div>
       </div>` : ""}
       ${guidance.primaryAction ? `<div class="task-guidance-actions">
-        <button class="primary" data-action="${escapeHtml(guidance.primaryAction)}" ${guidanceBusy ? "disabled" : ""}>${guidanceBusy ? "Working..." : escapeHtml(guidance.primaryLabel)}</button>
+        <button class="${guidance.actionTone === "secondary" ? "secondary" : "primary"}" data-action="${escapeHtml(guidance.primaryAction)}" ${guidanceBusy ? "disabled" : ""}>${guidanceBusy ? "Working..." : escapeHtml(guidance.primaryLabel)}</button>
       </div>` : ""}
     </section>
   `;
@@ -18274,33 +20242,87 @@ function renderTaskQuality(detail, experience = buildTaskExperience(detail)) {
   `;
 }
 
-function renderGeneratedDecisionQueue(detail) {
+function renderGeneratedDecisionQueue(detail, experience = buildTaskExperience(detail), options = {}) {
+  const proposalReview = dagProposalReviewPresentation(state.planner.activeProposal);
+  const confirmationError = proposalConfirmationErrorPresentation(
+    state.planner.activeProposal,
+    state.planner.proposalConfirmationError,
+  );
   const approvals = Array.isArray(detail?.pending_approvals) ? detail.pending_approvals.length : 0;
   const inputs = Array.isArray(detail?.pending_human_inputs) ? detail.pending_human_inputs.length : 0;
   const workspaceChanges = detail?.workspace_change_set?.status === "pending" ? 1 : 0;
   const decisions = approvals + inputs + workspaceChanges;
-  if (!decisions) return "";
+  const guidance = experience?.guidance || {};
+  const primaryActionButton = options.showPrimaryAction === false || !guidance.primaryAction
+    ? ""
+    : `<button class="${guidance.actionTone === "secondary" ? "secondary" : "primary"}" data-action="${escapeHtml(guidance.primaryAction)}">${escapeHtml(guidance.primaryLabel || "Continue")}</button>`;
+  const proposalOwnsPrimaryAction = proposalReview.visible && guidance.primaryAction === "review-task-plan";
+  const proposalDecision = proposalReview.visible
+    ? `<section class="task-generated-band task-decision-band ${confirmationError ? "has-error" : ""}"><div><span class="task-start-kicker">Execution plan</span><h3>${escapeHtml(confirmationError?.title || proposalReview.title)}</h3><p>${escapeHtml(confirmationError?.detail || proposalReview.detail)}</p>${confirmationError ? `<small>${escapeHtml(`${confirmationError.code} / ${confirmationError.stage}`)}</small>` : ""}</div>${proposalOwnsPrimaryAction ? primaryActionButton : ""}</section>`
+    : "";
+  if (!decisions) return proposalDecision;
   const summary = [
     approvals ? `${approvals} approval${approvals === 1 ? "" : "s"}` : "",
     inputs ? `${inputs} input request${inputs === 1 ? "" : "s"}` : "",
     workspaceChanges ? "1 workspace Change Set" : "",
   ].filter(Boolean).join(" / ");
   const generatedFiles = workspaceChanges && detail?.workspace_change_set?.origin === "artifact";
-  const action = generatedFiles ? "review-task-generated-files" : "open-task-inbox";
-  const label = generatedFiles ? "Review & save" : "Review decision";
   const title = generatedFiles
     ? `${detail.workspace_change_set.changes?.length || 0} generated file${detail.workspace_change_set.changes?.length === 1 ? " is" : "s are"} ready`
-    : `${decisions} item${decisions === 1 ? "" : "s"} need you`;
+    : decisions === 1 ? "1 item needs your review" : `${decisions} items need your review`;
   const detailText = generatedFiles
     ? "The verified files are downloadable now. Save them to this Task Workspace without leaving the task."
     : summary;
-  return `<section class="task-generated-band task-decision-band"><div><span class="task-start-kicker">Decision</span><h3>${escapeHtml(title)}</h3><p>${escapeHtml(detailText)}</p></div><button class="primary" data-action="${action}">${label}</button></section>`;
+  // The decision surface projects the canonical guidance action once. Human
+  // Gate cards keep their local Approve / Reject / Input controls.
+  return `${proposalDecision}<section class="task-generated-band task-decision-band"><div><span class="task-start-kicker">Decision</span><h3>${escapeHtml(title)}</h3><p>${escapeHtml(detailText)}</p></div>${proposalOwnsPrimaryAction ? "" : primaryActionButton}</section>`;
 }
 
 function renderGeneratedProgress(detail) {
   const run = detail?.latest_run;
   if (!run) return "";
   return `<section class="task-generated-band task-progress-band"><div><span class="task-start-kicker">Progress</span><h3>${escapeHtml(String(run.status || "working").replaceAll("_", " "))}</h3><p>${escapeHtml(run.current_summary || detail?.workspace_state?.latest_run_summary || "My Mate is supervising execution.")}</p></div><button class="secondary" data-action="view-task-progress">View progress</button></section>`;
+}
+
+function renderTaskExecutionCenterTrigger(detail) {
+  const proposal = dagProposalReviewPresentation(state.planner.activeProposal);
+  const result = taskResultPresentation(detail);
+  const runbook = buildTaskRunbook(detail || {});
+  const progress = taskProgressPresentation({
+    dagStatus: detail?.agent_dag?.status || "",
+    steps: runbook.steps,
+    guidance: buildTaskExperience(detail).guidance,
+  });
+  const total = runbook.steps.length;
+  const active = runbook.activeCount > 0 || ["running", "queued", "dispatching"].includes(runbook.dagStatus);
+  const label = proposal.visible
+    ? proposal.blocked ? "Plan blocked" : "Review plan"
+    : ["succeeded", "blocked", "failed", "awaiting_change_review"].includes(result.status)
+      ? result.label
+    : total
+      ? active ? "Execution progress" : progress.label
+      : "Task details";
+  const count = total ? `${runbook.completedCount}/${total}` : "";
+  const tone = proposal.blocked ? "warn" : active ? "info" : result.tone || progress.tone;
+  const open = !taskRailIsCollapsed();
+  const action = proposal.visible ? "review-task-plan" : "open-task-rail-tab";
+  return `<button class="task-execution-center-trigger ${escapeHtml(tone)} ${open ? "selected" : ""}" type="button" data-action="${action}" data-tab="task" aria-expanded="${open}" title="Open task breakdown, live Agent work, decisions, and outputs"><span class="task-progress-status-dot ${escapeHtml(tone)} ${active ? "is-running" : ""}" aria-hidden="true"></span><span>${escapeHtml(label)}</span>${count ? `<b>${escapeHtml(count)}</b>` : ""}</button>`;
+}
+
+function renderTaskActivityHeaderEntry(detail) {
+  const runbook = buildTaskRunbook(detail || {});
+  const total = runbook.steps.length;
+  const count = total ? `${runbook.completedCount}/${total}` : "";
+  const active = runbook.activeCount > 0 || ["running", "queued", "dispatching"].includes(runbook.dagStatus);
+  const open = !taskRailIsCollapsed(detail);
+  const tone = active
+    ? "info"
+    : runbook.dagStatus === "completed"
+      ? "success"
+      : ["failed", "cancelled"].includes(runbook.dagStatus)
+        ? "danger"
+        : "neutral";
+  return `<button class="task-activity-header-entry ${open ? "selected" : ""}" type="button" data-action="open-task-rail-tab" data-tab="task" aria-expanded="${open}" aria-label="Open Task activity${count ? `, ${escapeHtml(count)} steps succeeded` : ""}" title="Open assigned tasks, workflow, and execution activity"><span class="task-activity-entry-icon" aria-hidden="true">&#9783;</span><span class="task-activity-entry-label">Task activity</span><span class="task-progress-status-dot ${escapeHtml(tone)} ${active ? "is-running" : ""}" aria-hidden="true"></span>${count ? `<b>${escapeHtml(count)}</b>` : ""}</button>`;
 }
 
 function renderGeneratedRepair(experience) {
@@ -18321,7 +20343,7 @@ function recommendationStateLabel(item) {
 
 function renderTaskMemoryRecommendationContent() {
   const recommendations = Array.isArray(state.memory.recommendations?.recommendations)
-    ? state.memory.recommendations.recommendations.slice(0, 2)
+    ? state.memory.recommendations.recommendations.filter((item) => item.application_state === "available").slice(0, 2)
     : [];
   if (!recommendations.length) return "";
   return recommendations.map((item) => {
@@ -18354,7 +20376,7 @@ function delegationStatusTone(status) {
   const value = String(status || "").toLowerCase();
   if (["completed", "accepted"].includes(value)) return "success";
   if (["failed", "cancelled"].includes(value)) return "danger";
-  if (value === "running") return "info";
+  if (["running", "working"].includes(value)) return "info";
   if (["waiting_human", "blocked"].includes(value)) return "warn";
   return "neutral";
 }
@@ -18365,11 +20387,13 @@ function delegationStatusLabel(status) {
     queued: "Queued",
     accepted: "Accepted",
     running: "Working",
+    working: "Working",
     waiting_human: "Waiting for approval",
     blocked: "Blocked",
     completed: "Completed",
     failed: "Failed",
     cancelled: "Cancelled",
+    skipped: "Skipped",
   };
   return labels[String(status || "")] || String(status || "Queued");
 }
@@ -18403,9 +20427,9 @@ function renderAgentReadableValue(value, depth = 0) {
 function renderSubAgentResult(result, options = {}) {
   if (!result) return "";
   const title = options.title || "Result";
-  return `<section class="agent-readable-result">
+  return `<section class="agent-readable-result" data-conversation-search-item>
     <header><strong>${escapeHtml(title)}</strong><span class="badge success">Returned</span></header>
-    <div class="agent-readable-result-body">${result.structured
+    <div class="agent-readable-result-body" data-conversation-search-text>${result.structured
       ? renderAgentReadableValue(result.structured)
       : `<div class="conversation-markdown">${renderMarkdown(result.text)}</div>`}</div>
   </section>`;
@@ -18413,11 +20437,11 @@ function renderSubAgentResult(result, options = {}) {
 
 function renderSubAgentConversationPresentation(presentation, options = {}) {
   const assignment = presentation.assignment
-    ? `<article class="agent-conversation-entry assignment"><header><strong>Task assigned</strong><span>Orchestrator</span></header><p>${escapeHtml(presentation.assignment)}</p></article>`
+    ? `<article class="agent-conversation-entry assignment" data-conversation-search-item><header><strong>Task assigned</strong><span>Orchestrator</span></header><p data-conversation-search-text>${escapeHtml(presentation.assignment)}</p></article>`
     : "";
-  const conversation = presentation.conversation.map((entry) => `<article class="agent-conversation-entry ${entry.role}">
+  const conversation = presentation.conversation.map((entry) => `<article class="agent-conversation-entry ${entry.role}" data-conversation-search-item>
     <header><strong>${entry.role === "user" ? "You" : escapeHtml(options.agentName || "Agent")}</strong><span>${entry.role === "user" ? "Instruction" : entry.source === "event" ? (options.live ? "Live update" : "Work update") : entry.source === "progress" ? "Progress" : "Update"}${entry.created_at ? ` / ${escapeHtml(formatWorkspaceTimestamp(entry.created_at))}` : ""}</span></header>
-    ${entry.role === "agent" ? `<div class="conversation-markdown">${renderMarkdown(entry.text)}</div>` : `<p>${escapeHtml(entry.text)}</p>`}
+    ${entry.role === "agent" ? `<div class="conversation-markdown" data-conversation-search-text>${renderMarkdown(entry.text)}</div>` : `<p data-conversation-search-text>${escapeHtml(entry.text)}</p>`}
   </article>`).join("");
   return `<div class="agent-conversation-thread">${assignment}${conversation}</div>`;
 }
@@ -18435,60 +20459,128 @@ function renderSubAgentTaskConversation(messages) {
   const binding = detail.session?.metadata?.agent_binding_snapshot || {};
   const presentation = buildSubAgentConversationPresentation({ messages });
   const resultMessage = presentation.result?.message || null;
+  const activeSessionId = detail.session?.session_id || state.selectedSessionId || "";
+  const stream = state.conversationStream?.sessionId === activeSessionId ? state.conversationStream : null;
+  const turnTimeline = conversationTimelineProjection({
+    messages,
+    conversationActions: detail.conversation_actions,
+    stream,
+  });
+  const historicalTurns = turnTimeline.turns.filter((turn) => turn.requestId !== stream?.requestId);
   return `<div class="orchestrator-chat-feed subagent-task-feed">
     ${renderSubAgentConversationPresentation(presentation, { agentName: binding.agent_name || "Agent" })}
     ${renderSubAgentResult(presentation.result)}
-    ${resultMessage ? renderConversationActionReceipt(resultMessage) : ""}
+    ${historicalTurns.map((turn) => renderConversationTurnTimelineBlock(turn)).join("")}
+    ${stream ? `<article class="orchestrator-message orchestrator streaming ${stream.terminalStatus ? "is-terminal" : ""}" data-conversation-search-item data-conversation-stream-id="${escapeHtml(stream.requestId)}"><header><span>${escapeHtml(binding.agent_name || "Agent")}</span><small class="conversation-source provider">${escapeHtml(stream.model || "Connecting...")}</small></header><div class="conversation-phase" data-conversation-phase data-phase="${escapeHtml(stream.phase?.phase || "accepted")}">${escapeHtml(stream.phase?.summary || "Working on the request")}</div><div class="conversation-tool-progress-list" data-conversation-tool-progress>${renderConversationTurnTimelineBlock(turnTimeline.liveTurn, { live: true, waterfall: true })}</div><div class="conversation-stream-body"><div class="conversation-markdown" data-conversation-search-text data-conversation-stream-text>${renderMarkdown(stream.text)}</div><span class="conversation-stream-caret" aria-hidden="true"></span></div>${renderConversationCompletionNotice(stream)}</article>` : ""}
     ${resultMessage ? renderConversationChangeReceipt(resultMessage) : ""}
     ${!presentation.assignment && !presentation.conversation.length && !presentation.result ? '<p class="muted conversation-empty">This Agent has not started working yet.</p>' : ""}
   </div>`;
 }
 
+function taskRuntimeFactsSummary(detail = {}) {
+  const facts = buildTaskRunbook(detail).runtimeFacts;
+  if (!facts) return null;
+  const nodes = Array.isArray(facts.nodes) ? facts.nodes : [];
+  const agentNodes = nodes.filter((node) =>
+    !["end", "condition", "join", "combine", "wait"].includes(String(node?.kind || "").toLowerCase())
+  );
+  const models = [...new Set(agentNodes.map((node) => String(node?.model || "").trim()).filter(Boolean))];
+  const totalTokens = agentNodes.reduce((total, node) => total + Number(node?.usage?.total_tokens || 0), 0) ||
+    Number(facts.dag?.budget_usage?.total_tokens || facts.dag?.budget_usage?.input_tokens || 0) || null;
+  return { models, totalTokens };
+}
+
 function renderAgentDelegationPanel(detail = state.workspaceDetail) {
+  detail = detail ?? {};
+  const steps = normalizeGuideSteps(detail);
+  if (!steps.length || !hasTaskBreakdown(detail)) return "";
+  const runbook = buildTaskRunbook(detail);
   const delegations = Array.isArray(detail?.agent_delegations) ? detail.agent_delegations : [];
-  if (!delegations.length) return "";
+  const delegationByNode = new Map(delegations.map((item) => [item.node_id, item]));
   const dag = detail?.agent_dag;
-  const completed = delegations.filter((item) => ["completed", "succeeded", "success"].includes(String(item.status || "").toLowerCase())).length;
-  const running = delegations.filter((item) => isAgentDelegationRunning(item.status)).length;
-  const waiting = delegations.filter((item) => ["waiting", "waiting_human", "blocked"].includes(String(item.status || "").toLowerCase())).length;
-  const progressLabel = running
-    ? `${running} working now`
-    : waiting
-      ? `${waiting} waiting for input`
-      : completed === delegations.length
-        ? "All Agent work returned"
-        : "Preparing Agent work";
-  return `<section class="agent-delegation-panel" data-workspace-focus="agent-work">
-    <header class="agent-delegation-header agent-delegation-overview"><div><span class="task-start-kicker">Orchestration</span><h4>Parallel Agent work</h4><p>${escapeHtml(dag?.title || "Delegated workflow")}</p></div><div class="agent-delegation-overview-meta"><strong>${escapeHtml(`${completed}/${delegations.length}`)}</strong><small>${escapeHtml(progressLabel)}</small><span class="badge neutral">${escapeHtml(dag?.status || "draft")}</span></div></header>
-    <div class="agent-delegation-progress" role="progressbar" aria-label="Agent work progress" aria-valuemin="0" aria-valuemax="${escapeHtml(String(delegations.length))}" aria-valuenow="${escapeHtml(String(completed))}">
-      ${delegations.map((item) => `<span class="${escapeHtml(delegationStatusTone(item.status))} ${isAgentDelegationRunning(item.status) ? "is-running" : ""}" title="${escapeHtml(`${item.role_label || item.node_name}: ${delegationStatusLabel(item.status)}`)}"></span>`).join("")}
-    </div>
-    <div class="agent-delegation-list agent-delegation-grid">
-      ${delegations.map((item, index) => {
-        const tone = delegationStatusTone(item.status);
-        const running = isAgentDelegationRunning(item.status);
-        const hasConversation = Boolean(item.child_session_id || (item.messages || []).length);
-        const presentation = buildSubAgentConversationPresentation({
-          messages: item.messages,
-          objective: item.objective,
-          latestSummary: item.latest_summary,
-          latestResult: item.latest_result,
-          events: item.events,
-        });
-        const latest = subAgentResultPreview(presentation);
-        return `<button class="agent-delegation-row agent-delegation-card ${tone} ${running ? "is-running" : ""}" type="button" data-action="open-agent-delegation-conversation" data-node-id="${escapeHtml(item.node_id)}" ${hasConversation ? "" : "disabled"} ${running ? 'aria-busy="true"' : ""}>
-          <span class="agent-delegation-card-top"><span class="status-dot ${tone} ${running ? "agent-running-indicator" : ""}" aria-hidden="true"></span><span class="agent-delegation-card-index">${escapeHtml(String(index + 1).padStart(2, "0"))}</span></span>
-          <span class="agent-delegation-main"><span class="agent-delegation-title"><strong>${escapeHtml(item.role_label || item.node_name)}</strong><span class="badge ${tone}">${escapeHtml(delegationStatusLabel(item.status))}</span></span><small>${escapeHtml(item.agent_name)} / ${escapeHtml(item.model || "model unavailable")} / v${escapeHtml(String(item.agent_version || "?"))}</small><span class="agent-delegation-objective">${escapeHtml(item.objective || item.node_name)}</span><em>${escapeHtml(latest.slice(0, 220))}</em></span>
-          <span class="agent-delegation-card-footer"><span>${escapeHtml((item.skills || []).length ? `${item.skills.length} Skills` : "No Skills")}</span><span>${hasConversation ? "Open work" : "Not started"}</span></span>
-        </button>`;
+  const progress = taskProgressPresentation({
+    dagStatus: dag?.status,
+    steps,
+    guidance: deriveTaskGuidance(detail),
+  });
+  const { completed, running, waiting, failed } = progress;
+  const progressLabel = progress.label;
+  const changes = Array.isArray(detail?.workspace_change_set?.changes) ? detail.workspace_change_set.changes : [];
+  const fileCount = changes.length || (Array.isArray(detail?.workspace_files) ? detail.workspace_files.length : 0);
+  const addedLines = changes.reduce((total, change) => total + Number(change.added_lines || 0), 0);
+  const deletedLines = changes.reduce((total, change) => total + Number(change.deleted_lines || 0), 0);
+  const activeStepIndex = steps.findIndex((item) => ["working", "waiting_human", "failed"].includes(item.status));
+  const pendingStepIndex = steps.findIndex((item) => !["completed", "skipped"].includes(item.status));
+  const currentStep = activeStepIndex >= 0
+    ? activeStepIndex + 1
+    : pendingStepIndex >= 0
+      ? pendingStepIndex + 1
+      : steps.length;
+  const currentStepRecord = runbook.steps[currentStep - 1] || runbook.steps.at(-1) || null;
+  const summaryTone = progress.tone;
+  const hasPreview = Boolean(activeTaskPreview(detail));
+  const dagNodeById = new Map((Array.isArray(dag?.nodes) ? dag.nodes : []).map((node) => [node.node_id, node]));
+  const isExecutableAgentNode = (node = null, fallback = null) => {
+    const resolvedNode = node || dagNodeById.get(fallback?.step_id || fallback?.node_id) || null;
+    const kind = String(resolvedNode?.kind || resolvedNode?.node_kind || fallback?.node_kind || fallback?.kind || "").toLowerCase();
+    return !["end", "condition", "join", "combine", "wait", "human_gate", "approval", "human_input", "fanout"].includes(kind);
+  };
+  const agentCount = Math.max(
+    delegations.filter((item) => isExecutableAgentNode(dagNodeById.get(item?.node_id), item)).length,
+    steps.filter((step) => step.agent_name && isExecutableAgentNode(step.node, step)).length,
+  );
+  const runtimeSummary = taskRuntimeFactsSummary(detail);
+  const attentionCount = waiting + failed;
+  const agentStatusAggregate = [
+    running ? `${running} running` : "",
+    completed ? `${completed} completed` : "",
+    attentionCount ? `${attentionCount} blocked / waiting` : "",
+  ].filter(Boolean).join(" · ") || `${steps.length} step${steps.length === 1 ? "" : "s"}`;
+  // The run book is a diagnostic surface, not the primary conversation. Keep
+  // it collapsed until the user explicitly opens it, including while a Human
+  // Gate is waiting. The compact summary and the Guide rail still expose the
+  // actionable state without displacing the Main Agent reply.
+  const progressOpen = state.ui.taskProgressExpanded;
+  return `<details class="task-progress-disclosure ${summaryTone}" data-task-progress-disclosure data-workspace-focus="agent-work" ${progressOpen ? "open" : ""}>
+    <summary>
+      <span class="task-progress-status-dot ${summaryTone} ${running ? "is-running" : ""}" aria-hidden="true"></span>
+      <span class="task-progress-summary-copy"><strong>${escapeHtml(currentStepRecord?.title || dag?.title || progressLabel)}</strong><small>${escapeHtml(`${agentStatusAggregate} / Orchestrator run book / ${agentCount || steps.filter((step) => isExecutableAgentNode(step.node, step)).length} Agent${(agentCount || steps.filter((step) => isExecutableAgentNode(step.node, step)).length) === 1 ? "" : "s"}`)}${runtimeSummary ? ` / ${escapeHtml(runtimeSummary.models.join(", ") || "model unavailable")}${runtimeSummary.totalTokens ? ` / ${escapeHtml(formatTokenCount(runtimeSummary.totalTokens))} tokens` : ""}` : ""}</small></span>
+      <span class="task-progress-summary-meta"><span>${escapeHtml(`Step ${currentStep} of ${steps.length}`)}</span>${fileCount ? `<span>${escapeHtml(`${fileCount} file${fileCount === 1 ? "" : "s"} changed`)}</span>` : ""}${addedLines ? `<b class="is-added">+${escapeHtml(String(addedLines))}</b>` : ""}${deletedLines ? `<b class="is-deleted">-${escapeHtml(String(deletedLines))}</b>` : ""}<i aria-hidden="true">&#8250;</i></span>
+    </summary>
+    <div class="task-progress-expanded">
+      <header><span><strong>Orchestrator run book</strong><small>${escapeHtml(`${runbook.controlLabel}. ${completed} of ${steps.length} task steps complete.`)}</small></span><div><button class="secondary" type="button" data-action="open-task-rail-tab" data-tab="outputs">Outputs</button>${hasPreview ? '<button class="secondary" type="button" data-action="open-task-rail-tab" data-tab="preview">Preview</button>' : ""}</div></header>
+      <div class="task-progress-segments" role="progressbar" aria-label="Task progress" aria-valuemin="0" aria-valuemax="${escapeHtml(String(steps.length))}" aria-valuenow="${escapeHtml(String(completed))}">
+        ${steps.map((item) => `<span class="${escapeHtml(guideStepTone(item.status))} ${item.status === "working" ? "is-running" : ""}" title="${escapeHtml(`${item.title}: ${guideStepLabel(item.status)}`)}"></span>`).join("")}
+      </div>
+      <div class="task-runbook" aria-live="polite" aria-label="Live Orchestrator run book">
+      ${runbook.steps.map((step, index) => {
+        const item = step.delegation || delegationByNode.get(step.step_id) || null;
+        const tone = guideStepTone(step.status);
+        const isRunning = step.status === "working";
+        const inspection = agentStepInspectionPresentation(step, item);
+        return `<article class="task-runbook-step ${tone} ${isRunning ? "is-running" : ""}" ${isRunning ? 'aria-busy="true"' : ""}>
+          <div class="task-runbook-step-head">
+            <span class="task-progress-step-marker ${tone}" aria-hidden="true">${step.status === "completed" ? "&#10003;" : escapeHtml(String(index + 1))}</span>
+            <span class="task-runbook-step-copy"><strong>${escapeHtml(step.title)}</strong><small>${escapeHtml(step.summary || item?.objective || guideStepLabel(step.status))}</small></span>
+            <span class="badge ${tone}">${escapeHtml(guideStepLabel(step.status))}</span>
+          </div>
+          <div class="task-runbook-assignment"><span>${escapeHtml(step.agentName || (step.node?.kind === "end" ? "Workflow completion" : "Assigned Agent"))}</span><span>${escapeHtml(step.scheduleLabel)}</span>${step.model ? `<span>${escapeHtml(step.model)}</span>` : ""}${step.usage?.total_tokens ? `<span>${escapeHtml(formatTokenCount(step.usage.total_tokens))} tokens</span>` : ""}</div>
+          <div class="task-runbook-activity">
+            ${step.activities.map((activity) => `<div class="task-runbook-event ${escapeHtml(activity.tone)}"><span class="task-runbook-event-icon" aria-hidden="true">&gt;</span><span><strong>${escapeHtml(activity.title)}</strong>${activity.summary && activity.summary !== activity.title ? `<small>${escapeHtml(activity.summary)}</small>` : ""}</span>${activity.timestamp ? `<time>${escapeHtml(formatWorkspaceTimestamp(activity.timestamp))}</time>` : ""}</div>`).join("")}
+          </div>
+          ${step.changedFiles.length || step.deliverables.length ? `<div class="task-runbook-receipt"><span class="badge ${step.acceptanceStatus === "verified" ? "success" : step.acceptanceStatus === "rejected" ? "danger" : "warn"}">${escapeHtml(step.acceptanceStatus)}</span><span>${escapeHtml(step.deliverables.slice(0, 2).join(" / ") || `${step.changedFiles.length} changed file${step.changedFiles.length === 1 ? "" : "s"}`)}</span>${step.changedFiles.slice(0, 3).map((file) => file.change_set_id ? `<button type="button" data-action="open-workspace-diff-preview" data-change-set-id="${escapeHtml(file.change_set_id)}" data-path="${escapeHtml(file.relative_path || "")}" title="Preview this step's change"><code>${escapeHtml(file.relative_path || "Changed file")}</code></button>` : `<code>${escapeHtml(file.relative_path || "Changed file")}</code>`).join("")}${step.changedFiles.length > 3 ? `<small>+${escapeHtml(String(step.changedFiles.length - 3))} more</small>` : ""}</div>` : ""}
+          ${renderPendingTaskAgentDagGate(detail, step.step_id)}
+          ${inspection.available ? `<button class="task-runbook-inspect" type="button" data-action="open-agent-delegation-conversation" data-dag-id="${escapeHtml(dag?.dag_id || "")}" data-node-id="${escapeHtml(step.step_id)}" title="${escapeHtml(inspection.detail)}">${escapeHtml(inspection.label)}</button>` : ""}
+        </article>`;
       }).join("")}
+      </div>
     </div>
-  </section>`;
+  </details>`;
 }
 
 function taskTimelineItemAction(item) {
   if (item.nodeId) {
-    return `data-action="open-agent-delegation-conversation" data-node-id="${escapeHtml(item.nodeId)}"`;
+    return `data-action="open-agent-delegation-conversation" data-dag-id="${escapeHtml(item.dagId || state.workspaceDetail?.agent_dag?.dag_id || "")}" data-node-id="${escapeHtml(item.nodeId)}"`;
   }
   if (item.changeSetId) {
     return `data-action="open-workspace-diff-preview" data-change-set-id="${escapeHtml(item.changeSetId)}" data-path="${escapeHtml(item.relativePath || "")}"`;
@@ -18501,7 +20593,7 @@ function taskTimelineItemAction(item) {
 }
 
 function renderTaskActivityTimeline(detail = state.workspaceDetail) {
-  const items = buildTaskTimeline(detail || {}, { limit: 120 });
+  const items = buildTaskTimeline(detail || {}, { limit: 120, summaryOnly: true });
   if (!items.length) return "";
   const filter = ["all", "conversation", "agents", "tools", "files", "decisions"].includes(state.ui.taskTimelineFilter)
     ? state.ui.taskTimelineFilter
@@ -18517,11 +20609,8 @@ function renderTaskActivityTimeline(detail = state.workspaceDetail) {
     files: "Files",
     decisions: "Decisions",
   };
-  return `<section class="task-activity-panel" data-workspace-focus="task-activity" aria-label="Task activity">
-    <header class="task-activity-heading">
-      <div><span class="task-start-kicker">Activity</span><h3>What happened in this Task</h3><p>Conversation, Agent work, tools, decisions, and file changes in one trace.</p></div>
-      <span class="badge neutral">${escapeHtml(String(items.length))}</span>
-    </header>
+  return `<details class="task-activity-panel" data-workspace-focus="task-activity" aria-label="Task activity" ${state.ui.taskTimelineExpanded ? "open" : ""}>
+    <summary class="task-activity-heading"><div><span class="task-start-kicker">Activity</span><h3>Recent activity</h3><p>Agent work, decisions, and outputs. Open for the full timeline.</p></div><span class="badge neutral">${escapeHtml(String(items.length))}</span></summary>
     <div class="task-activity-filters" role="tablist" aria-label="Filter task activity">
       ${Object.entries(labels).map(([id, label]) => `<button id="task-activity-tab-${id}" type="button" role="tab" aria-controls="task-activity-panel" tabindex="${filter === id ? "0" : "-1"}" aria-selected="${filter === id}" class="${filter === id ? "selected" : ""}" data-action="set-task-timeline-filter" data-filter="${id}">${escapeHtml(label)}<span>${escapeHtml(String(counts[id] || 0))}</span></button>`).join("")}
     </div>
@@ -18537,7 +20626,7 @@ function renderTaskActivityTimeline(detail = state.workspaceDetail) {
       }).join("") || '<div class="task-activity-empty">No activity matches this filter.</div>'}
     </div>
     ${filtered.length > 8 ? `<button class="task-activity-toggle" type="button" data-action="toggle-task-timeline">${state.ui.taskTimelineExpanded ? "Show recent activity" : `Show all ${filtered.length}`}</button>` : ""}
-  </section>`;
+  </details>`;
 }
 
 function agentRunEventLabel(type) {
@@ -18546,6 +20635,7 @@ function agentRunEventLabel(type) {
     "agent.started": "Agent started",
     "agent.progress": "Working",
     "agent.message.completed": "Result returned",
+    "agent.reasoning.delta": "Thinking",
     "tool.started": "Tool started",
     "tool.waiting_approval": "Waiting for approval",
     "tool.completed": "Tool completed",
@@ -18572,19 +20662,52 @@ function isTerminalAgentRunEvent(event) {
 }
 
 function renderAgentActivityTimeline(item) {
-  const events = (item.events || []).filter((event) => event.type !== "agent.message.delta");
-  const activeSequence = isAgentDelegationRunning(item.status) ? Number(events.at(-1)?.sequence || 0) : 0;
-  const historical = !events.length
+  const rawEvents = Array.isArray(item.events) ? item.events : [];
+  const events = rawEvents.filter((event) => event.type !== "agent.message.delta" && event.type !== "agent.reasoning.delta");
+  // Raw reasoning (chain-of-thought) deltas are aggregated into a single
+  // collapsible "Thinking" block rather than interleaved with narrative/tool
+  // activity, so the process timeline stays scannable.
+  const reasoningText = rawEvents
+    .filter((event) => event.type === "agent.reasoning.delta")
+    .sort((left, right) => Number(left.sequence || 0) - Number(right.sequence || 0))
+    .map((event) => (typeof event.payload?.text === "string" ? event.payload.text : ""))
+    .join("");
+  const thinkingBlock = reasoningText
+    ? `<details class="agent-activity-event is-thinking" ${isAgentDelegationRunning(item.status) ? "open" : ""}>
+        <summary><span class="status-dot info" aria-hidden="true"></span><span>Thinking</span><small>chain-of-thought</small></summary>
+        <p>${escapeHtml(reasoningText)}</p>
+      </details>`
+    : "";
+  // Provider-visible narrative deltas are useful process updates, but a
+  // Reviewer response is a protocol JSON envelope and must stay in Outputs.
+  const reviewer = String(item.role || item.agent_role || "").toLowerCase() === "reviewer";
+  const narrativeEvents = reviewer
+    ? []
+    : buildAgentEventConversation(rawEvents)
+      .filter((entry) => entry.source === "event")
+      .map((entry, index) => ({
+        event_id: `narrative:${entry.sequence || index}`,
+        sequence: Number(entry.sequence || 0),
+        type: "agent.narrative",
+        status: isAgentDelegationRunning(item.status) ? "running" : "succeeded",
+        summary: entry.text,
+        created_at: entry.created_at || "",
+      }));
+  const processEvents = [...events, ...narrativeEvents].sort((left, right) => Number(left.sequence || 0) - Number(right.sequence || 0));
+  const activeSequence = isAgentDelegationRunning(item.status) ? Number(processEvents.at(-1)?.sequence || 0) : 0;
+  const historical = !processEvents.length
     ? `<div class="agent-live-empty"><strong>${escapeHtml(delegationStatusLabel(item.status))}</strong><p>No live events were recorded for this historical Agent run.</p></div>`
     : "";
   return `<div class="agent-activity-timeline" data-agent-activity-timeline>
-    ${events.map((event) => {
+    ${thinkingBlock}
+    ${processEvents.map((event) => {
       const tone = agentRunEventTone(event);
       const toolName = typeof event.payload?.tool_name === "string" ? event.payload.tool_name : "";
       const running = activeSequence > 0 && Number(event.sequence || 0) === activeSequence;
-      return `<article class="agent-activity-event ${tone} ${running ? "is-running" : ""}">
+      const label = event.type === "agent.narrative" ? "Agent update" : agentRunEventLabel(event.type);
+      return `<article class="agent-activity-event ${tone} ${event.type === "agent.narrative" ? "is-narrative" : ""} ${running ? "is-running" : ""}">
         <span class="status-dot ${tone} ${running ? "agent-running-indicator" : ""}" aria-hidden="true"></span>
-        <div><header><strong>${escapeHtml(agentRunEventLabel(event.type))}</strong><time>${escapeHtml(formatWorkspaceTimestamp(event.created_at))}</time></header><p>${escapeHtml(event.summary || agentRunEventLabel(event.type))}</p>${toolName ? `<small>${escapeHtml(toolName)}</small>` : ""}</div>
+        <div><header><strong>${escapeHtml(label)}</strong><time>${escapeHtml(formatWorkspaceTimestamp(event.created_at))}</time></header><p>${escapeHtml(event.summary || label)}</p>${toolName ? `<small>${escapeHtml(toolName)}</small>` : ""}</div>
       </article>`;
     }).join("")}
     ${historical}
@@ -18598,17 +20721,74 @@ function renderAgentActivityPanel(item) {
 }
 
 function renderAgentConversationPanel(item, presentation) {
-  return `${renderSubAgentConversationPresentation(presentation, {
+  const inspection = agentStepInspectionPresentation(item, item);
+  const turnTimeline = cachedConversationHistoryTimeline(item.messages, item.actions);
+  // Narrative deltas and progress updates belong to Process. Keep the
+  // Conversation tab focused on user-visible exchanges and durable replies.
+  const conversationPresentation = {
+    ...presentation,
+    conversation: (presentation.conversation || []).filter((entry) => !["event", "progress"].includes(entry.source)),
+  };
+  return `${renderSubAgentConversationPresentation(conversationPresentation, {
     agentName: item.agent_name,
     live: !["completed", "failed", "cancelled", "blocked"].includes(String(item.status || "")),
   })}
-    ${!presentation.assignment && !presentation.conversation.length && !presentation.result ? '<div class="agent-live-empty"><strong>Agent has not started yet.</strong></div>' : ""}`;
+    <section class="agent-conversation-process"><header><strong>Process</strong><small>Progress updates, commands, tools, and lifecycle events</small></header>${renderAgentActivityTimeline(item)}</section>
+    ${turnTimeline.turns.map((turn) => renderConversationTurnTimelineBlock(turn)).join("")}
+    ${!presentation.assignment && !presentation.conversation.length && !presentation.result ? `<div class="agent-live-empty"><strong>${escapeHtml(inspection.label)}</strong><p>${escapeHtml(inspection.detail)}</p></div>` : ""}`;
+}
+
+function renderAgentStepReceipt(item) {
+  const resultOutput = item?.result_output && typeof item.result_output === "object" ? item.result_output : {};
+  const deliverables = Array.isArray(resultOutput.deliverables)
+    ? resultOutput.deliverables.filter((entry) => typeof entry === "string" && entry.trim())
+    : [];
+  const changedFiles = Array.isArray(item?.changed_files) ? item.changed_files : [];
+  const acceptanceCriteria = Array.isArray(item?.acceptance_criteria) ? item.acceptance_criteria : [];
+  const verificationSteps = Array.isArray(item?.verification_steps) ? item.verification_steps : [];
+  const acceptance = item?.acceptance_result || {};
+  const acceptanceStatus = String(acceptance.status || "pending");
+  const evidence = acceptance.evidence && typeof acceptance.evidence === "object" ? acceptance.evidence : {};
+  const hasEvidence = Object.keys(evidence).length > 0;
+  if (!item?.latest_result_id && !deliverables.length && !changedFiles.length && !acceptanceCriteria.length) return "";
+  return `<section class="agent-step-receipt">
+    <header><span><small>Step receipt</small><strong>${escapeHtml(item.latest_result_id ? "Result registered" : "Expected result")}</strong></span><span class="badge ${acceptanceStatus === "verified" ? "success" : acceptanceStatus === "rejected" ? "danger" : "warn"}">${escapeHtml(acceptanceStatus)}</span></header>
+    ${deliverables.length ? `<div class="agent-step-receipt-group"><small>Deliverables</small><ul>${deliverables.map((entry) => `<li>${escapeHtml(entry)}</li>`).join("")}</ul></div>` : ""}
+    ${changedFiles.length ? `<div class="agent-step-receipt-group"><small>Changed files</small><div class="agent-step-file-list">${changedFiles.map((file) => file.change_set_id ? `<button type="button" data-action="open-workspace-diff-preview" data-change-set-id="${escapeHtml(file.change_set_id)}" data-path="${escapeHtml(file.relative_path || "")}"><code>${escapeHtml(file.relative_path || "Changed file")}</code><span>${escapeHtml(`${file.kind || "modified"} / +${Number(file.added_lines || 0)} -${Number(file.deleted_lines || 0)}`)}</span></button>` : `<span><code>${escapeHtml(file.relative_path || "Changed file")}</code><small>${escapeHtml(file.kind || "modified")}</small></span>`).join("")}</div></div>` : ""}
+    ${acceptanceCriteria.length ? `<details class="agent-step-acceptance"><summary>Acceptance and verification</summary><div><small>Acceptance criteria</small><ul>${acceptanceCriteria.map((criterion) => `<li>${escapeHtml(criterion)}</li>`).join("")}</ul>${verificationSteps.length ? `<small>Verification steps</small><ul>${verificationSteps.map((step) => `<li>${escapeHtml(step)}</li>`).join("")}</ul>` : ""}${hasEvidence ? `<small>Recorded evidence</small>${renderAgentReadableValue(evidence)}` : ""}</div></details>` : ""}
+  </section>`;
 }
 
 function renderAgentOutputsPanel(item, presentation) {
   return `${renderSubAgentResult(presentation.result, { title: "Latest result" })}
+    ${renderAgentStepReceipt(item)}
     ${item.artifacts?.length ? `<section class="agent-delegation-artifacts"><strong>Artifacts</strong>${item.artifacts.map((artifact) => artifact.uri ? `<a href="${escapeHtml(artifact.uri)}" download>${escapeHtml(artifact.name || "Artifact")}</a>` : `<span>${escapeHtml(artifact.name || "Artifact")}</span>`).join("")}</section>` : ""}
-    ${!presentation.result && !item.artifacts?.length ? '<div class="agent-live-empty"><strong>No outputs yet.</strong></div>' : ""}`;
+    ${!presentation.result && !item.latest_result_id && !item.artifacts?.length ? '<div class="agent-live-empty"><strong>No outputs yet.</strong></div>' : ""}`;
+}
+
+function renderPendingTaskAgentDagGate(detail, nodeId) {
+  const gate = pendingAgentDagGateForStep(detail, nodeId);
+  if (!gate) return "";
+  const continueLabel = gate.category === "workspace_runtime" ? "Retry after runtime is ready" : "Continue";
+  return `<details class="agent-step-acceptance task-agent-gate-control" data-task-agent-gate-id="${escapeHtml(gate.gate_id)}">
+    <summary><span>Waiting for you</span><span class="badge warn">Action required</span></summary>
+    <div><p>${escapeHtml(gate.prompt || "This Agent needs a decision before it can continue.")}</p><small>${escapeHtml(`${gate.gate_type || "approval"}${gate.category ? ` / ${gate.category}` : ""}`)}</small>${gate.gate_type === "input" ? `<label class="agent-gate-input"><span>Response</span><textarea rows="2" data-task-gate-response="${escapeHtml(gate.gate_id)}" placeholder="Add a response (optional)"></textarea></label>` : ""}<div class="agent-gate-actions"><button class="secondary danger-action" type="button" data-action="resolve-task-agent-dag-gate" data-dag-id="${escapeHtml(gate.dag_id || detail?.agent_dag?.dag_id || "")}" data-gate-id="${escapeHtml(gate.gate_id)}" data-decision="stop" ${state.planning ? "disabled" : ""}>Reject</button><button class="primary" type="button" data-action="resolve-task-agent-dag-gate" data-dag-id="${escapeHtml(gate.dag_id || detail?.agent_dag?.dag_id || "")}" data-gate-id="${escapeHtml(gate.gate_id)}" data-decision="continue" ${state.planning ? "disabled" : ""}>${escapeHtml(state.planning ? "Submitting..." : gate.gate_type === "input" ? "Submit" : continueLabel === "Continue" ? "Approve" : continueLabel)}</button></div></div>
+  </details>`;
+}
+
+function renderAgentSummaryPanel(item, presentation, detail = state.workspaceDetail) {
+  const blocker = ["waiting_human", "blocked", "failed"].includes(String(item.status || "").toLowerCase())
+    ? item.latest_summary || "This Agent needs attention before it can continue."
+    : "";
+  return `<div class="agent-summary-panel">
+    <section><small>Objective</small><p>${escapeHtml(item.objective || item.node_name || "No objective provided.")}</p></section>
+    <section><small>${["completed", "succeeded"].includes(String(item.status || "").toLowerCase()) ? "Final summary" : "Current summary"}</small><div class="conversation-markdown">${renderMarkdown(item.latest_summary || subAgentResultPreview(presentation))}</div></section>
+    ${blocker ? `<section class="agent-summary-blocker"><small>Blocker</small><p>${escapeHtml(blocker)}</p></section>` : ""}
+    ${renderPendingTaskAgentDagGate(detail, item.node_id)}
+    <div class="agent-summary-facts"><span><small>Status</small>${renderAgentDelegationRunState(item.status)}</span><span><small>Outputs</small><strong>${escapeHtml(String((item.artifacts || []).length))}</strong></span><span><small>Conversation</small><strong>${escapeHtml(String((item.messages || []).length))}</strong></span></div>
+    ${!(item.artifacts || []).length ? renderAgentStepReceipt(item) : ""}
+    ${(item.artifacts || []).length ? renderAgentOutputsPanel(item, presentation) : ""}
+  </div>`;
 }
 
 function agentEventStreamLabel() {
@@ -18619,9 +20799,11 @@ function agentEventStreamLabel() {
 }
 
 function renderAgentDelegationLiveSurface() {
+  const dagId = state.ui.agentDelegationDagId;
   const nodeId = state.ui.agentDelegationNodeId;
-  const item = (state.workspaceDetail?.agent_delegations || []).find((delegation) => delegation.node_id === nodeId);
-  if (!item) return;
+  const rawItem = resolveAgentDelegationForNode(state.workspaceDetail, { dagId, nodeId });
+  if (!rawItem) return;
+  const item = effectiveAgentDelegationForInspection(rawItem, state.workspaceDetail);
   const presentation = buildSubAgentConversationPresentation({
     messages: Array.isArray(item.messages) ? item.messages : [],
     objective: item.objective,
@@ -18630,15 +20812,24 @@ function renderAgentDelegationLiveSurface() {
     events: item.events,
   });
   const activity = document.querySelector("[data-agent-activity-panel]");
+  const summary = document.querySelector("[data-agent-summary-panel]");
   const conversation = document.querySelector("[data-agent-conversation-panel]");
   const outputs = document.querySelector("[data-agent-outputs-panel]");
   const streamState = document.querySelector("[data-agent-event-stream-state]");
   const runState = document.querySelector("[data-agent-delegation-status]");
+  const footerState = document.querySelector("[data-agent-delegation-footer-state]");
+  const footerActions = document.querySelector("[data-agent-delegation-footer-actions]");
   const drawer = document.querySelector("[data-agent-delegation-drawer]");
   if (activity) activity.innerHTML = renderAgentActivityPanel(item, presentation);
+  if (summary) summary.innerHTML = renderAgentSummaryPanel(item, presentation, state.workspaceDetail);
   if (conversation) conversation.innerHTML = renderAgentConversationPanel(item, presentation);
   if (outputs) outputs.innerHTML = renderAgentOutputsPanel(item, presentation);
   if (runState) runState.outerHTML = renderAgentDelegationRunState(item.status);
+  const inspection = agentStepInspectionPresentation(item, item);
+  if (footerState) footerState.textContent = item.child_session_id ? "Full Agent task available" : inspection.detail;
+  if (footerActions) {
+    footerActions.innerHTML = `${item.child_session_id ? `<button class="primary" type="button" data-action="open-agent-delegation-task" data-session-id="${escapeHtml(item.child_session_id)}">Open full task</button>` : ""}<button class="secondary" type="button" data-action="close-agent-delegation-conversation">Close</button>`;
+  }
   if (drawer) {
     if (isAgentDelegationRunning(item.status)) drawer.setAttribute("aria-busy", "true");
     else drawer.removeAttribute("aria-busy");
@@ -18672,9 +20863,10 @@ function appendLiveAgentRunEvent(event) {
 
 function openAgentEventStream(item) {
   closeAgentEventStream();
-  if (!item?.agent_run_id) return;
-  if (["completed", "failed", "cancelled", "blocked"].includes(String(item.status || ""))) return;
-  agentEventStreamRunId = item.agent_run_id;
+  const effectiveItem = item ? effectiveAgentDelegationForInspection(item, state.workspaceDetail) : null;
+  if (!effectiveItem?.agent_run_id) return;
+  if (["completed", "failed", "cancelled", "blocked", "waiting_human"].includes(String(effectiveItem.status || ""))) return;
+  agentEventStreamRunId = effectiveItem.agent_run_id;
   agentEventStreamStatus = "connecting";
   const afterSequence = Number(item.latest_event_sequence || item.events?.at(-1)?.sequence || 0);
   const source = new EventSource(`/api/agent-runs/${encodeURIComponent(item.agent_run_id)}/events/stream?after_sequence=${encodeURIComponent(String(afterSequence))}`);
@@ -18712,10 +20904,12 @@ function openAgentEventStream(item) {
 }
 
 function renderAgentDelegationConversationModal(detail = state.workspaceDetail) {
+  const dagId = state.ui.agentDelegationDagId;
   const nodeId = state.ui.agentDelegationNodeId;
   if (!nodeId) return "";
-  const item = (detail?.agent_delegations || []).find((delegation) => delegation.node_id === nodeId);
-  if (!item) return "";
+  const rawItem = resolveAgentDelegationForNode(detail, { dagId, nodeId });
+  if (!rawItem) return "";
+  const item = effectiveAgentDelegationForInspection(rawItem, detail);
   const messages = Array.isArray(item.messages) ? item.messages : [];
   const presentation = buildSubAgentConversationPresentation({
     messages,
@@ -18724,27 +20918,27 @@ function renderAgentDelegationConversationModal(detail = state.workspaceDetail) 
     latestResult: item.latest_result,
     events: item.events,
   });
-  const selectedTab = ["activity", "conversation", "outputs"].includes(state.ui.agentDelegationTab)
+  const selectedTab = ["conversation", "outputs"].includes(state.ui.agentDelegationTab)
     ? state.ui.agentDelegationTab
-    : "activity";
+    : "conversation";
+  const inspection = agentStepInspectionPresentation(item, item);
   return `<div class="agent-delegation-backdrop">
-    <section class="agent-delegation-drawer" role="dialog" aria-modal="true" aria-label="${escapeHtml(item.role_label || item.node_name)} conversation" data-agent-delegation-drawer>
-      <header class="agent-delegation-drawer-header"><div><span class="task-start-kicker">Agent conversation</span><h3>${escapeHtml(item.role_label || item.node_name)}</h3><p>${escapeHtml(item.agent_name)} / ${escapeHtml(item.model || "model unavailable")}</p></div><button class="icon-button" type="button" data-action="close-agent-delegation-conversation" title="Close" aria-label="Close Agent conversation">&#10005;</button></header>
+    <section class="agent-delegation-drawer" role="dialog" aria-modal="true" aria-label="${escapeHtml(item.role_label || item.node_name)} conversation" data-agent-delegation-drawer data-dag-id="${escapeHtml(dagId)}" data-node-id="${escapeHtml(nodeId)}">
+      <header class="agent-delegation-drawer-header"><div><span class="task-start-kicker">Agent work</span><h3>${escapeHtml(item.role_label || item.node_name)}</h3><p>${escapeHtml(item.agent_name)} / ${escapeHtml(item.model || "model unavailable")}</p></div><button class="icon-button" type="button" data-action="close-agent-delegation-conversation" title="Close" aria-label="Close Agent work">&#10005;</button></header>
       <div class="agent-delegation-drawer-meta">${renderAgentDelegationRunState(item.status)}<span>${escapeHtml(item.objective || item.node_name)}</span><span class="agent-event-stream-state ${agentEventStreamStatus}" data-agent-event-stream-state>${escapeHtml(agentEventStreamLabel())}</span></div>
       <nav class="agent-delegation-tabs" role="tablist" aria-label="Agent task views">
-        ${[["activity", "Activity"], ["conversation", "Conversation"], ["outputs", "Outputs"]].map(([tab, label]) => `<button id="agent-delegation-tab-${tab}" type="button" role="tab" aria-controls="agent-delegation-panel-${tab}" tabindex="${selectedTab === tab ? "0" : "-1"}" aria-selected="${selectedTab === tab}" class="${selectedTab === tab ? "active" : ""}" data-action="select-agent-delegation-tab" data-tab="${tab}">${label}</button>`).join("")}
+        ${[["conversation", "Conversation"], ["outputs", "Outputs"]].map(([tab, label]) => `<button id="agent-delegation-tab-${tab}" type="button" role="tab" aria-controls="agent-delegation-panel-${tab}" tabindex="${selectedTab === tab ? "0" : "-1"}" aria-selected="${selectedTab === tab}" class="${selectedTab === tab ? "active" : ""}" data-action="select-agent-delegation-tab" data-tab="${tab}">${label}</button>`).join("")}
       </nav>
       <div class="agent-delegation-drawer-body">
-        <section id="agent-delegation-panel-activity" role="tabpanel" aria-labelledby="agent-delegation-tab-activity" class="agent-delegation-tab-panel ${selectedTab === "activity" ? "active" : ""}" data-agent-activity-panel>${renderAgentActivityPanel(item, presentation)}</section>
         <section id="agent-delegation-panel-conversation" role="tabpanel" aria-labelledby="agent-delegation-tab-conversation" class="agent-delegation-tab-panel ${selectedTab === "conversation" ? "active" : ""}" data-agent-conversation-panel>${renderAgentConversationPanel(item, presentation)}</section>
         <section id="agent-delegation-panel-outputs" role="tabpanel" aria-labelledby="agent-delegation-tab-outputs" class="agent-delegation-tab-panel ${selectedTab === "outputs" ? "active" : ""}" data-agent-outputs-panel>${renderAgentOutputsPanel(item, presentation)}</section>
       </div>
-      <footer class="agent-delegation-drawer-footer"><span>${item.child_session_id ? "Full Agent task available" : "Agent task is starting"}</span><div>${item.child_session_id ? `<button class="primary" type="button" data-action="open-agent-delegation-task" data-session-id="${escapeHtml(item.child_session_id)}">Open full task</button>` : ""}<button class="secondary" type="button" data-action="close-agent-delegation-conversation">Close</button></div></footer>
+      <footer class="agent-delegation-drawer-footer"><span data-agent-delegation-footer-state>${escapeHtml(item.child_session_id ? "Full Agent task available" : inspection.detail)}</span><div data-agent-delegation-footer-actions>${item.child_session_id ? `<button class="primary" type="button" data-action="open-agent-delegation-task" data-session-id="${escapeHtml(item.child_session_id)}">Open full task</button>` : ""}<button class="secondary" type="button" data-action="close-agent-delegation-conversation">Close</button></div></footer>
     </section>
   </div>`;
 }
 
-function renderTaskConversationRail(messages) {
+function renderTaskConversationRail(messages, options = {}) {
   const visibleMessages = getVisibleOrchestratorMessages(messages);
   const conversationTargets = getConversationTargets();
   const unavailableConversationTargets = getUnavailableConversationTargets();
@@ -18752,57 +20946,53 @@ function renderTaskConversationRail(messages) {
   const sendingTarget = getSelectedConversationTarget(conversationTargets) || conversationTarget;
   const attachments = filterConversationInputAttachments(state.workspaceDetail?.attachments);
   const currentSessionId = state.workspaceDetail?.session?.session_id || "";
+  const conversationSearch = conversationSearchState(currentSessionId);
   const ownerSessionId = state.workspaceDetail?.session?.metadata?.coding_workspace_owner_session_id || "";
   const parentTaskId = ownerSessionId && ownerSessionId !== currentSessionId ? ownerSessionId : "";
-  const conversationTargetLabel = conversationTarget
-    ? `${conversationTarget.connection.name} / ${conversationTarget.model}`
-    : "Model unavailable";
   const latestProviderMessage = [...messages].reverse().find(
     (message) => message.content?.response_source === "provider",
   );
   const conversationTargetDetail = latestProviderMessage
-    ? `${latestProviderMessage.content?.protocol || "provider"} / requested ${latestProviderMessage.content?.requested_model || latestProviderMessage.content?.model || "model"} / returned ${latestProviderMessage.content?.response_model || latestProviderMessage.content?.model || "unknown"}`
+    ? `${latestProviderMessage.content?.protocol || "provider"} / requested ${latestProviderMessage.content?.requested_model || latestProviderMessage.content?.model || "model"} / returned ${latestProviderMessage.content?.response_model || "unknown"}`
     : conversationTarget
       ? "This Session is pinned to this Provider Connection and model."
       : "No verified Provider Connection is available for this Session.";
   const checkpoint = state.workspaceDetail?.task_checkpoint || null;
-  const sessionAggregate = state.workspaceDetail?.task_checkpoint_session_aggregate || null;
-  const runtime = sessionAggregate || checkpoint?.long_task_runtime || null;
-  const providerState = checkpoint?.provider_state || null;
-  const completion = providerState?.completion_contract || null;
   const terminalAgentDag = ["completed", "failed", "cancelled"].includes(String(state.workspaceDetail?.agent_dag?.status || ""));
-  const tokenMetricLabel = runtime?.input_token_accounting === "estimated"
-    ? "tokens est."
-    : runtime?.input_token_accounting === "mixed"
-      ? "tokens mixed"
-      : "tokens";
-  const longTaskRuntime = runtime ? `<div class="long-task-runtime ${runtime.exhausted ? "exhausted" : ""}" title="Long-task runtime is persisted across restarts">
-    <div class="long-task-runtime-heading"><span>Long task</span><span class="badge ${completion?.status === "satisfied" ? "success" : completion?.status === "blocked" ? "danger" : completion?.status === "incomplete" ? "warn" : "neutral"}">${escapeHtml(completion?.status || checkpoint.status || "running")}</span></div>
-    <div class="long-task-runtime-metrics">
-      <span><strong>${escapeHtml(formatDashboardDuration(runtime.elapsed_ms))}</strong><small>elapsed</small></span>
-      <span><strong>${escapeHtml(`${runtime.turn_attempts}/${runtime.max_turn_attempts}`)}</strong><small>turns</small></span>
-      <span><strong>${escapeHtml(`${runtime.resume_attempts}/${checkpoint.max_resume_attempts}`)}</strong><small>resumes</small></span>
-      <span title="Input accounting: ${escapeHtml(runtime.input_token_accounting || "unavailable")}"><strong>${escapeHtml(String(runtime.cumulative_total_tokens || 0))}</strong><small>${escapeHtml(sessionAggregate ? `session ${tokenMetricLabel}` : tokenMetricLabel)}</small></span>
-      <span><strong>${escapeHtml(String(sessionAggregate?.compaction_count ?? providerState?.compaction_count ?? 0))}</strong><small>compactions</small></span>
-      <span><strong>${escapeHtml(String(sessionAggregate?.tool_rounds ?? providerState?.tool_rounds ?? 0))}</strong><small>tool rounds</small></span>
-    </div>
-    ${runtime.exhausted ? `<small class="long-task-runtime-warning">Budget reached: ${escapeHtml(runtime.exhausted_reason || "configured limit")}</small>` : ""}
-  </div>` : "";
-  const checkpointNotice = !terminalAgentDag && checkpoint?.status === "resumable"
-    ? `<div class="task-checkpoint-notice resumable"><span class="status-dot warn"></span><span><strong>Response paused</strong><small>${escapeHtml(checkpoint.next_action || "Continue from the saved task state.")}</small></span><button class="secondary" type="button" data-action="resume-task-checkpoint" ${state.planning ? "disabled" : ""}>Continue</button></div>`
-    : !terminalAgentDag && checkpoint?.status === "waiting_human"
-      ? `<div class="task-checkpoint-notice waiting"><span class="status-dot info"></span><span><strong>Waiting for you</strong><small>${escapeHtml(checkpoint.next_action || "Provide the requested decision or input.")}</small></span></div>`
+  const activeAgentDag = ["queued", "running", "dispatching"].includes(String(state.workspaceDetail?.agent_dag?.status || "").toLowerCase());
+  const hasWorkspaceReview = state.workspaceDetail?.workspace_change_set?.status === "pending";
+  const proposalReview = dagProposalReviewPresentation(state.planner.activeProposal);
+  const providerResponseTimedOut = checkpoint?.last_error_code === "conversation_provider_timeout";
+  const providerContinuationRejected = checkpoint?.last_error_code === "conversation_provider_http_error" &&
+    checkpoint?.reason === "provider_interrupted";
+  const manuallyInterrupted = checkpoint?.reason === "manual_interrupt" ||
+    checkpoint?.last_error_code === "conversation_manual_interrupt";
+  const activeConversation = state.conversationStream?.sessionId === currentSessionId
+    ? state.conversationStream.completed ? null : state.conversationStream
+    : null;
+  const interruptLoading = activeConversation
+    ? isActionLoading("conversation-interrupt", activeConversation.requestId)
+    : false;
+  const interruptRequested = activeConversation?.stopRequested === true;
+  const checkpointNotice = !terminalAgentDag && !activeAgentDag && checkpoint?.status === "resumable"
+    ? `<div class="task-checkpoint-notice resumable ${providerResponseTimedOut ? "provider-timeout" : providerContinuationRejected ? "provider-rejected" : ""}"><span class="status-dot warn"></span><span><strong>${providerResponseTimedOut ? "Model response timed out" : providerContinuationRejected ? "Model continuation rejected" : manuallyInterrupted ? "Task paused and saved" : "Response paused"}</strong><small>${escapeHtml(providerResponseTimedOut ? "The model did not respond before the wait limit. Task state is saved; retry now or choose another model." : providerContinuationRejected ? "The Provider rejected the request after completed tools were returned. Those results are saved; retry from the checkpoint or choose another model." : manuallyInterrupted ? "You stopped this response. Conversation history, completed work, and generated files are saved; continue whenever you are ready." : checkpoint.next_action || "Continue from the saved task state.")}</small></span><div class="task-checkpoint-actions">${providerResponseTimedOut || providerContinuationRejected ? '<button class="secondary" type="button" data-action="open-conversation-model-picker">Switch model</button>' : ""}<button class="primary" type="button" data-action="resume-task-checkpoint" ${state.planning ? "disabled" : ""}>${providerResponseTimedOut ? "Retry now" : providerContinuationRejected ? "Retry from saved state" : "Continue"}</button></div></div>`
+    : !terminalAgentDag && !activeAgentDag && checkpoint?.status === "waiting_human" && !hasWorkspaceReview
+      ? `<div class="task-checkpoint-notice waiting"><span class="status-dot info"></span><span><strong>${proposalReview.regenerationRequired ? "Plan needs regeneration" : proposalReview.visible ? "Plan ready for review" : "Waiting for you"}</strong><small>${escapeHtml(checkpoint.next_action || proposalReview.detail || "Provide the requested decision or input.")}</small></span>${proposalReview.visible ? `<button class="primary" type="button" data-action="review-task-plan">${proposalReview.regenerationRequired ? "Open plan" : "Review plan"}</button>` : ""}</div>`
       : "";
-  return `<section class="task-conversation-rail ${parentTaskId ? "has-parent-task" : ""}" data-workspace-focus="task-conversation">
+  const executionRoute = currentTaskExecutionRouteModel(state.workspaceDetail);
+  const workflowSuggestion = executionRoute.workflowSuggested && !state.planner.activeProposal && !state.workspaceDetail?.dag_proposal
+    ? `<div class="task-checkpoint-notice workflow-suggestion"><span class="status-dot info"></span><span><strong>Workflow suggested</strong><small>${escapeHtml(executionRoute.reason)} Nothing has been created.</small></span><button class="secondary" type="button" data-action="create-dag-proposal" ${state.planner.proposalSaving ? "disabled" : ""}>${state.planner.proposalSaving ? "Preparing..." : "Review workflow plan"}</button></div>`
+    : "";
+  return `<section class="task-conversation-rail ${options.center ? "task-conversation-center" : ""} ${parentTaskId ? "has-parent-task" : ""}" data-workspace-focus="task-conversation">
     <header class="task-conversation-rail-header">
-      <div class="task-conversation-title-row"><div><span class="task-start-kicker">Conversation</span><h3>Task conversation</h3></div><button class="icon-button task-conversation-toggle" data-action="hide-task-conversation" title="Hide conversation" aria-label="Hide conversation">&#10005;</button></div>
-      <div class="task-conversation-summary-meta">${renderTaskExecutionRouteControl(state.workspaceDetail, true)}${renderConversationUsageSummary(state.workspaceDetail, conversationTarget)}<span class="conversation-model-chip ${conversationTarget ? "verified" : "unavailable"}" title="${escapeHtml(conversationTargetDetail)}">${escapeHtml(conversationTargetLabel)}</span><span class="badge neutral">${escapeHtml(String(visibleMessages.length))}</span></div>
+      <div class="task-conversation-title-row"><div><span class="task-start-kicker">Conversation</span><h3>Task conversation</h3></div><div class="task-conversation-header-actions">${renderTaskActivityHeaderEntry(state.workspaceDetail)}<button class="icon-button task-conversation-search-toggle" type="button" data-action="open-conversation-search" title="Search conversation" aria-label="Search conversation" aria-expanded="${conversationSearch.open}">&#128269;</button>${currentSessionId ? `<button class="task-session-id-copy" type="button" data-action="copy-session-id" data-session-id="${escapeHtml(currentSessionId)}" title="Copy Session ID: ${escapeHtml(currentSessionId)}" aria-label="Copy Session ID ${escapeHtml(currentSessionId)}"><span class="task-session-copy-icon" aria-hidden="true"></span><code>${escapeHtml(compactSessionId(currentSessionId))}</code></button>` : ""}<span class="task-conversation-message-count">${escapeHtml(`${visibleMessages.length} message${visibleMessages.length === 1 ? "" : "s"}`)}</span>${options.center ? "" : '<button class="icon-button task-conversation-toggle" data-action="hide-task-conversation" title="Hide conversation" aria-label="Hide conversation">&#10005;</button>'}</div></div>
+      ${conversationSearch.open ? `<div class="task-conversation-search" role="search"><label><span aria-hidden="true">&#128269;</span><input type="search" data-field="conversation.query" value="${escapeHtml(conversationSearch.query)}" placeholder="Search this conversation" aria-label="Search this conversation" autocomplete="off" /></label><span class="task-conversation-search-status" data-conversation-search-status aria-live="polite">${conversationSearch.query ? "Searching..." : "Type to search"}</span><button class="icon-button" type="button" data-action="previous-conversation-search-match" title="Previous match (Shift + Enter)" aria-label="Previous search match" disabled>&#8593;</button><button class="icon-button" type="button" data-action="next-conversation-search-match" title="Next match (Enter)" aria-label="Next search match" disabled>&#8595;</button><button class="icon-button" type="button" data-action="close-conversation-search" title="Close search" aria-label="Close conversation search">&#10005;</button></div>` : ""}
     </header>
     ${parentTaskId ? `<div class="subagent-parent-banner"><span><strong>Sub Agent task</strong><small>This conversation belongs to a delegated DAG node.</small></span><button class="secondary" type="button" data-action="open-parent-agent-task" data-session-id="${escapeHtml(parentTaskId)}">Back to main task</button></div>` : ""}
     <section class="orchestrator-chat-panel task-conversation-panel">
       <div class="task-conversation-scroll" data-task-conversation-scroll>
         ${renderOrchestratorConversation(messages)}
-        ${longTaskRuntime}
+        ${workflowSuggestion}
         ${checkpointNotice}
         ${state.planner.error ? `<div class="alert danger inline-alert">${escapeHtml(state.planner.error)}</div>` : ""}
         <div class="task-memory-recommendations" data-task-memory-recommendations>${renderTaskMemoryRecommendationContent()}</div>
@@ -18810,7 +21000,7 @@ function renderTaskConversationRail(messages) {
       <div class="orchestrator-composer task-chat-composer" data-conversation-file-drop="true">
         ${attachments.length ? `<div class="task-chat-attachments">${attachments.slice(-6).map((attachment) => `<span class="task-chat-attachment" title="${escapeHtml(attachment.summary || attachment.storage_uri || attachment.name)}"><span>${escapeHtml(attachment.name || "Attached file")}</span><button class="icon-button" type="button" data-action="remove-conversation-attachment" data-attachment-id="${escapeHtml(attachment.attachment_id)}" title="Remove attachment" aria-label="Remove ${escapeHtml(attachment.name || "attachment")}" ${state.attachmentSaving ? "disabled" : ""}>&#10005;</button></span>`).join("")}</div>` : ""}
         <textarea rows="2" aria-label="Message My Mate" data-field="planner.intent" placeholder="Message My Mate" ${state.planning ? "disabled" : ""}>${escapeHtml(state.planner.intent)}</textarea>
-        <div class="task-chat-composer-toolbar"><div class="task-chat-toolbar-start"><button class="icon-button task-chat-attach" type="button" data-action="pick-conversation-file" title="Attach files" aria-label="Attach files" ${state.attachmentSaving || state.planning ? "disabled" : ""}>&#128206;</button><input class="hidden-file-input" type="file" multiple data-field="conversation.filePicker" data-key="${escapeHtml(String(state.attachmentFilePickerKey))}" accept=".md,.txt,.json,.csv,.yaml,.yml,.xml,.html,.css,.js,.mjs,.jsx,.ts,.tsx,.py,.java,.go,.rs,.sql,.log,.ini,.toml,.sh,.svg,.pdf,.docx,.pptx,.xlsx,text/*" /><label class="task-chat-model-picker" title="Model for the next reply"><span class="status-dot ${sendingTarget ? "success" : "warn"}"></span><select aria-label="Conversation model" data-field="planner.conversationTarget" ${state.planning || !conversationTargets.length ? "disabled" : ""}>${conversationTargets.length ? conversationTargets.map((target) => `<option value="${escapeHtml(conversationTargetValue(target.connection.connection_id, target.model))}" ${sendingTarget?.connection.connection_id === target.connection.connection_id && sendingTarget.model === target.model ? "selected" : ""}>${escapeHtml(`${target.connection.name} / ${target.model}`)}</option>`).join("") : '<option value="">Model unavailable</option>'}${unavailableConversationTargets.length ? `<optgroup label="Verification required">${unavailableConversationTargets.map((target) => `<option disabled>${escapeHtml(`${target.connection.name} / ${target.model}`)}</option>`).join("")}</optgroup>` : ""}</select></label>${unavailableConversationTargets.length ? '<button class="icon-button" type="button" data-action="open-conversation-model-settings" title="Verify model Connections" aria-label="Verify model Connections">&#9881;</button>' : ""}</div><button class="icon-button primary task-chat-send" data-action="orchestrator-send-message" title="Send message" aria-label="Send message" ${state.planning || !state.planner.intent.trim() || !sendingTarget ? "disabled" : ""}>&#8593;</button></div>
+        <div class="task-chat-composer-toolbar"><div class="task-chat-toolbar-start"><button class="icon-button task-chat-attach" type="button" data-action="pick-conversation-file" title="Attach files" aria-label="Attach files" ${state.attachmentSaving || state.planning ? "disabled" : ""}>&#128206;</button><input class="hidden-file-input" type="file" multiple data-field="conversation.filePicker" data-key="${escapeHtml(String(state.attachmentFilePickerKey))}" accept=".md,.txt,.json,.csv,.yaml,.yml,.xml,.html,.css,.js,.mjs,.jsx,.ts,.tsx,.py,.java,.go,.rs,.sql,.log,.ini,.toml,.sh,.svg,.pdf,.docx,.pptx,.xlsx,text/*" /><div class="task-chat-context-controls">${renderConversationModelPicker({ conversationTargets, unavailableConversationTargets, selectedTarget: sendingTarget, targetDetail: conversationTargetDetail })}${sendingTarget ? "" : '<button class="secondary" type="button" data-action="open-conversation-model-settings">Set up model</button>'}${renderTaskExecutionOptions(state.workspaceDetail)}</div></div>${activeConversation ? `<button class="secondary danger-action task-chat-stop" type="button" data-action="interrupt-conversation" title="Stop this response and save progress" aria-label="Stop and save progress" ${interruptLoading || interruptRequested ? "disabled" : ""}>${interruptLoading || interruptRequested ? "Stopping…" : "Stop"}</button>` : `<button class="icon-button primary task-chat-send" data-action="orchestrator-send-message" title="Send message (Ctrl + Enter)" aria-label="Send message" ${state.planning || !state.planner.intent.trim() || !sendingTarget ? "disabled" : ""}>&#8593;</button>`}</div>
       </div>
     </section>
   </section>`;
@@ -18818,18 +21008,22 @@ function renderTaskConversationRail(messages) {
 
 function renderTaskTechnicalSection(detail, missionSpec, hasProposal, hasExecutionData, workspace) {
   const proposalStatus = state.planner.activeProposal?.status || "";
-  const proposalNeedsAction = proposalStatus === "review_ready" || (
-    proposalStatus === "confirmed" && ["draft", "ready"].includes(detail?.agent_dag?.status || "")
-  );
-  return `${missionSpec || hasProposal ? `<details class="task-technical-details ${proposalNeedsAction ? "needs-action" : ""}" data-workspace-focus="task-plan" ${state.ui.taskPlanExpanded || proposalNeedsAction ? "open" : ""}><summary>${proposalNeedsAction ? "DAG review and launch" : "Plan and technical details"}</summary><div>${missionSpec ? renderMissionSpecCompact(detail) : ""}${hasProposal ? renderDagProposalSummary() : ""}</div></details>` : ""}
-    ${hasExecutionData ? `<details class="task-runtime-details" data-workspace-focus="task-runtime" ${state.ui.taskRuntimeExpanded ? "open" : ""}><summary><span><strong>Runtime and evidence</strong><small>Progress graph, interventions, artifacts, evaluation, trace, and replay.</small></span><span class="badge ${statusTone(detail?.latest_run?.status || workspace.run_status || "idle")}">${escapeHtml(detail?.latest_run?.status || workspace.run_status || "idle")}</span></summary>${renderExecutionCockpit(detail)}</details>` : ""}`;
+  const proposalReadyToLaunch = proposalStatus === "confirmed" && ["draft", "ready"].includes(detail?.agent_dag?.status || "");
+  const proposalNeedsAction = proposalStatus === "review_ready" || proposalReadyToLaunch;
+  const proposalNeedsReview = proposalStatus === "review_ready";
+  const executionStatus = detail?.latest_run?.status || workspace.run_status || "idle";
+  const planContent = proposalNeedsReview
+    ? `${hasProposal ? renderDagProposalSummary() : ""}${missionSpec ? renderMissionSpecCompact(detail) : ""}`
+    : `${missionSpec ? renderMissionSpecCompact(detail) : ""}${hasProposal ? renderDagProposalSummary() : ""}`;
+  return `${missionSpec || hasProposal ? `<section class="task-technical-details ${proposalNeedsAction ? "needs-action" : ""} ${state.ui.taskPlanExpanded ? "is-open" : ""}" data-workspace-focus="task-plan"><button class="task-technical-details-toggle" type="button" data-action="toggle-task-plan" aria-expanded="${state.ui.taskPlanExpanded}"><span><strong>${proposalNeedsReview ? "Review plan" : "Plan details"}</strong><small>Goal, deliverables, acceptance, and verification.</small></span><span aria-hidden="true">&#8250;</span></button>${state.ui.taskPlanExpanded ? `<div>${planContent}</div>` : ""}</section>` : ""}
+    ${hasExecutionData ? `<details class="task-runtime-details" data-workspace-focus="task-runtime" ${state.ui.taskRuntimeExpanded ? "open" : ""}><summary><span><strong>Technical details</strong><small>Runtime, evidence, trace, and replay.</small></span><span class="badge ${statusTone(executionStatus)}">${escapeHtml(taskStatusLabel(executionStatus))}</span></summary>${renderExecutionCockpit(detail)}</details>` : ""}`;
 }
 
 function renderGeneratedMissionWorkspace(input) {
   const { detail, experience, messages, missionSpec, hasProposal, hasExecutionData, workspace } = input;
   const registry = {
     task_guidance: () => renderTaskGuidance(detail, experience),
-    decision_queue: () => renderGeneratedDecisionQueue(detail),
+    decision_queue: () => renderGeneratedDecisionQueue(detail, experience, { showPrimaryAction: false }),
     progress_summary: () => renderGeneratedProgress(detail),
     execution_overview: () => renderAgentDelegationPanel(detail),
     activity_timeline: () => renderTaskActivityTimeline(detail),
@@ -19128,8 +21322,58 @@ function closeWorkspaceDiffPreview() {
     changeSetId: "",
     relativePath: "",
     detail: null,
+    artifactDetails: {},
   };
   render();
+}
+
+function workspaceChangeArtifactResult(changeSetId, relativePath) {
+  return buildTaskResultItems(state.workspaceDetail).resultItems.find((item) =>
+    item.changeSetId === changeSetId &&
+    item.relativePath === relativePath &&
+    item.artifactId
+  ) || null;
+}
+
+function workspaceChangeArtifactPreviewKey(changeSetId, relativePath) {
+  return `${changeSetId}:${relativePath}`;
+}
+
+async function loadWorkspaceChangeArtifactPreview(changeSetId, relativePath) {
+  if (!changeSetId || !relativePath) return null;
+  const key = workspaceChangeArtifactPreviewKey(changeSetId, relativePath);
+  const cached = state.inbox.workspaceChangeArtifactDetails?.[key];
+  if (cached) return cached;
+  const artifact = workspaceChangeArtifactResult(changeSetId, relativePath);
+  const changeSet = state.inbox.workspaceChanges.find((item) => item.change_set_id === changeSetId) ||
+    (state.workspaceDetail?.workspace_change_set?.change_set_id === changeSetId
+      ? state.workspaceDetail.workspace_change_set
+      : null);
+  const sessionId = changeSet?.session_id || state.selectedSessionId || "";
+  if (!artifact?.artifactId || !sessionId) return null;
+  try {
+    const detail = await request(
+      `/api/sessions/${encodeURIComponent(sessionId)}/artifacts/${encodeURIComponent(artifact.artifactId)}`,
+    );
+    state.inbox.workspaceChangeArtifactDetails = {
+      ...(state.inbox.workspaceChangeArtifactDetails || {}),
+      [key]: detail,
+    };
+    return detail;
+  } catch {
+    // Binary metadata remains available if the richer Artifact preview fails.
+    return null;
+  }
+}
+
+async function loadWorkspaceDiffArtifactPreview(changeSetId, relativePath) {
+  const detail = await loadWorkspaceChangeArtifactPreview(changeSetId, relativePath);
+  if (detail && state.workspaceDiffPreview.open && state.workspaceDiffPreview.changeSetId === changeSetId) {
+    state.workspaceDiffPreview.artifactDetails = {
+      ...state.workspaceDiffPreview.artifactDetails,
+      [relativePath]: detail,
+    };
+  }
 }
 
 async function openWorkspaceDiffPreview(changeSetId, relativePath) {
@@ -19141,6 +21385,7 @@ async function openWorkspaceDiffPreview(changeSetId, relativePath) {
     changeSetId,
     relativePath,
     detail: null,
+    artifactDetails: {},
   };
   render();
   try {
@@ -19158,6 +21403,7 @@ async function openWorkspaceDiffPreview(changeSetId, relativePath) {
     } else if (relativePath && selectedPath !== relativePath) {
       state.workspaceDiffPreview.error = "The selected file is no longer part of this Change Set.";
     }
+    if (selectedPath) await loadWorkspaceDiffArtifactPreview(changeSetId, selectedPath);
   } catch (error) {
     if (state.workspaceDiffPreview.changeSetId === changeSetId) {
       state.workspaceDiffPreview.loading = false;
@@ -19189,7 +21435,7 @@ function renderWorkspaceDiffPreviewModal() {
             </nav>
             <section class="workspace-diff-review-content">
               <div class="workspace-diff-review-title"><strong>${escapeHtml(preview.relativePath)}</strong><span><b class="is-added">+${escapeHtml(String(change.diff?.lines?.filter((line) => line.kind === "added").length || 0))}</b><b class="is-deleted">-${escapeHtml(String(change.diff?.lines?.filter((line) => line.kind === "deleted").length || 0))}</b></span></div>
-              ${renderWorkspaceDiff(change)}
+              ${renderWorkspaceDiff(change, preview.artifactDetails?.[preview.relativePath] || null)}
             </section>
           </div>` : ""}
         </div>
@@ -19199,13 +21445,18 @@ function renderWorkspaceDiffPreviewModal() {
   `;
 }
 
-function renderTaskResults(detail) {
-  const deliverables = getExecutionDeliverables(detail).filter(
-    (item) => item.status === "returned" || item.status === "completed",
-  );
+function taskResultFileType(item) {
+  const extension = String(item?.title || "").split(".").pop()?.toUpperCase() || "";
+  if (extension && extension !== String(item?.title || "").toUpperCase()) return extension.slice(0, 4);
+  if (item?.kind === "workspace-change") return String(item.changeKind || "FILE").slice(0, 4).toUpperCase();
+  return "FILE";
+}
+
+function buildTaskResultItems(detail) {
+  const deliverables = getExecutionDeliverables(detail);
   const fileDeliverables = filterWorkboardFileDeliverables(deliverables);
   const artifacts = Array.isArray(detail?.artifacts) ? detail.artifacts.slice().reverse() : [];
-  const agentDagArtifacts = Array.isArray(detail?.agent_dag_artifacts) ? detail.agent_dag_artifacts : [];
+  const agentOutputs = groupAgentOutputs(detail?.agent_dag_artifacts, detail?.agent_delegations);
   const artifactItems = fileDeliverables.length
     ? fileDeliverables.map((item) => ({
         kind: "artifact",
@@ -19251,6 +21502,13 @@ function renderTaskResults(detail) {
           relativePath: change.relative_path || "",
           projectId: workspaceSourceProject?.projectId || "",
           canOpenWorkspaceChange,
+          canPreviewWorkspaceHtml: canPreviewAppliedWorkspaceHtml({
+            relativePath: change.relative_path || "",
+            changeKind: change.kind || "modified",
+            changeSetStatus: changeSet.status || "pending",
+            sourceRoot: changeSet.source_root || "",
+            currentWorkspaceRoot: state.desktop.workspace?.rootPath || "",
+          }),
           uri: "",
           artifactId: "",
           mimeType: "",
@@ -19259,7 +21517,11 @@ function renderTaskResults(detail) {
           deletedLines,
         };
       });
-  const agentDagItems = agentDagArtifacts.map((artifact) => ({
+  const primaryResultItems = mergeArtifactWorkspaceItems(artifactItems, workspaceChangeItems);
+  const primaryOutputKeys = new Set(primaryResultItems.flatMap(taskOutputKeys));
+  const agentDagItems = agentOutputs.finalArtifacts
+    .filter((artifact) => !taskOutputKeys(artifact).some((key) => primaryOutputKeys.has(key)))
+    .map((artifact) => ({
     kind: "agent-artifact",
     title: artifact.name || artifact.artifact_id || "Agent result",
     detail: `${artifact.kind || artifact.mime_type || "Agent artifact"}${artifact.size_bytes ? ` / ${formatWorkspaceBytes(artifact.size_bytes)}` : ""}`,
@@ -19276,8 +21538,13 @@ function renderTaskResults(detail) {
     artifactId: "",
     mimeType: artifact.mime_type || "",
     hasPreviousVersion: false,
-  }));
-  const resultItems = [...mergeArtifactWorkspaceItems(artifactItems, workspaceChangeItems), ...agentDagItems];
+    }));
+  const resultItems = [...primaryResultItems, ...agentDagItems];
+  return { resultItems, workspaceChangeSet };
+}
+
+function renderTaskResults(detail) {
+  const { resultItems, workspaceChangeSet } = buildTaskResultItems(detail);
   const addedLineCount = resultItems.reduce((total, item) => total + Number(item.addedLines || 0), 0);
   const deletedLineCount = resultItems.reduce((total, item) => total + Number(item.deletedLines || 0), 0);
   const pageModel = buildWorkboardPage(resultItems, state.ui.workboardQuery, state.ui.workboardPage, 10);
@@ -19287,14 +21554,14 @@ function renderTaskResults(detail) {
     ? `<div class="task-result-list">${visibleResultItems.map((item) => `
                 <article class="task-result-item">
                   <div class="task-result-file">
-                    <strong title="${escapeHtml(item.detail || item.title)}">${escapeHtml(item.title)}</strong>
-                    ${item.sourceDetail ? `<small title="${escapeHtml(item.dependencyDetail || item.sourceDetail)}">${escapeHtml(item.sourceDetail)}</small>` : ""}
+                    <span class="task-result-file-kind" aria-hidden="true">${escapeHtml(taskResultFileType(item))}</span>
+                    <span class="task-result-file-copy"><strong title="${escapeHtml(item.detail || item.title)}">${escapeHtml(item.title)}</strong><small title="${escapeHtml(item.dependencyDetail || item.sourceDetail || item.detail)}">${escapeHtml(item.sourceDetail || item.detail || item.mimeType || "Generated file")}</small></span>
                   </div>
                   <div class="task-result-side">
                     ${item.addedLines || item.deletedLines ? `<span class="task-result-delta" aria-label="${escapeHtml(`${item.addedLines || 0} additions and ${item.deletedLines || 0} deletions`)}"><span class="is-added">+${escapeHtml(String(item.addedLines || 0))}</span><span class="is-deleted">-${escapeHtml(String(item.deletedLines || 0))}</span></span>` : `<span class="task-result-meta" title="${escapeHtml(item.detail)}">${escapeHtml(item.mimeType || item.detail || item.changeKind || "file")}</span>`}
                     <div class="task-result-actions">
                       ${item.changeSetId && item.changeSetStatus === "pending" ? `<button class="task-result-icon-action" type="button" data-action="open-workspace-diff-preview" data-change-set-id="${escapeHtml(item.changeSetId)}" data-path="${escapeHtml(item.relativePath)}" title="Preview diff for ${escapeHtml(item.title)}" aria-label="Preview diff for ${escapeHtml(item.title)}">&#177;</button>` : ""}
-                      ${item.changeSetId && item.changeSetStatus === "applied" && /(^|\/)index\.html$/i.test(item.relativePath) && state.desktop.available && item.canOpenWorkspaceChange ? `<button class="task-result-preview-action" type="button" data-action="preview-applied-workspace-site" data-path="${escapeHtml(item.relativePath)}" data-project-id="${escapeHtml(item.projectId || "")}" title="Preview ${escapeHtml(item.title)} on localhost">Preview</button>` : ""}
+                      ${item.changeSetId && item.canPreviewWorkspaceHtml && state.desktop.available && item.canOpenWorkspaceChange ? `<button class="task-result-preview-action" type="button" data-action="preview-applied-workspace-site" data-path="${escapeHtml(item.relativePath)}" data-project-id="${escapeHtml(item.projectId || "")}" title="Preview ${escapeHtml(item.title)} on localhost">Preview</button>` : ""}
                       ${item.changeSetId && item.changeSetStatus !== "pending" && state.desktop.available && item.canOpenWorkspaceChange ? `<button class="task-result-icon-action" type="button" data-action="open-applied-workspace-file" data-target="${item.changeKind === "deleted" ? "explorer" : "open-with"}" data-path="${escapeHtml(item.changeKind === "deleted" ? "" : item.relativePath)}" data-project-id="${escapeHtml(item.projectId || "")}" title="${item.changeKind === "deleted" ? "Open containing folder" : "Open with Windows app"}" aria-label="${item.changeKind === "deleted" ? "Open containing folder" : `Open ${escapeHtml(item.title)} with Windows app`}">${item.changeKind === "deleted" ? "&#128193;" : "&#8599;"}</button>` : ""}
                       ${item.artifactId ? `<button class="task-result-icon-action" type="button" data-action="open-artifact-preview" data-artifact-id="${escapeHtml(item.artifactId)}" title="Preview ${escapeHtml(item.title)}" aria-label="Preview ${escapeHtml(item.title)}">&#9635;</button>` : ""}
                       ${item.artifactId && item.hasPreviousVersion ? `<button class="task-result-icon-action" type="button" data-action="open-artifact-changes" data-artifact-id="${escapeHtml(item.artifactId)}" title="Show changes for ${escapeHtml(item.title)}" aria-label="Show changes for ${escapeHtml(item.title)}">&#8644;</button>` : ""}
@@ -19312,8 +21579,8 @@ function renderTaskResults(detail) {
     <section class="task-workboard-panel" data-workspace-focus="task-results">
       <div class="task-results-heading">
         <div class="task-workboard-title">
-          <span class="task-workboard-file-icon" aria-hidden="true">+</span>
-          <div><h3>${escapeHtml(String(resultItems.length))} file${resultItems.length === 1 ? "" : "s"}</h3><div class="task-workboard-delta-summary">${addedLineCount ? `<span class="is-added">+${escapeHtml(String(addedLineCount))}</span>` : ""}${deletedLineCount ? `<span class="is-deleted">-${escapeHtml(String(deletedLineCount))}</span>` : ""}<span class="${escapeHtml(statusTone(executionStatus))}">${escapeHtml(executionStatus)}</span>${decisionCount ? `<span class="warn">${escapeHtml(String(decisionCount))} pending</span>` : ""}</div></div>
+          <span class="task-workboard-file-icon" aria-hidden="true">&#9636;</span>
+          <div><h3>${escapeHtml(String(resultItems.length))} file${resultItems.length === 1 ? "" : "s"}</h3><div class="task-workboard-delta-summary">${addedLineCount ? `<span class="is-added">+${escapeHtml(String(addedLineCount))}</span>` : ""}${deletedLineCount ? `<span class="is-deleted">-${escapeHtml(String(deletedLineCount))}</span>` : ""}<span class="${escapeHtml(statusTone(executionStatus))}">${escapeHtml(taskStatusLabel(executionStatus))}</span>${decisionCount ? `<span class="warn">${escapeHtml(`${decisionCount} to review`)}</span>` : ""}</div></div>
         </div>
         <div class="task-workboard-header-actions">
           ${detail?.session?.status === "completed" ? `<button class="secondary compact-button" type="button" data-action="create-skill-from-task">Save as Skill</button>` : ""}
@@ -19332,11 +21599,7 @@ function renderOrchestratorWorkbench() {
   const session = detail?.session || null;
   const messages = detail?.messages || [];
   const workspace = detail?.workspace_state || {};
-  const title = session?.title || "What do you want to get done?";
-  const subtitle =
-    detail?.mission_snapshot?.nextActionDetail ||
-    detail?.workspace_state?.next_recommended_detail ||
-    "Describe the outcome. My Mate will discuss it with you and choose the internal route only when the task is ready.";
+  const title = session?.title || "What should My Mate work on?";
   const hasExecutionData =
     !!detail?.runtime_graph ||
     !!detail?.latest_run ||
@@ -19348,37 +21611,66 @@ function renderOrchestratorWorkbench() {
   const missionSpec = getWorkspaceMissionSpec(detail);
   const hasProposal = !!state.planner?.dagDraft || !!state.planner?.candidatePlan || !!state.planner?.activeProposal;
   const conversationTargets = getConversationTargets();
+  const unavailableConversationTargets = getUnavailableConversationTargets();
   const selectedConversationTarget = getSelectedConversationTarget(conversationTargets);
   const verifiedConnection = selectedConversationTarget?.connection || null;
   const activeWorkspace = state.desktop.workspace;
   const taskWorkspaceReady = !state.desktop.available || !!activeWorkspace;
   if (!session) {
+    const workspaceName = activeWorkspace?.displayName || activeWorkspace?.name || "";
+    const taskWorkspaceProjects = state.desktop.projects.filter((project) => !project.archived);
+    const activeWorkspaceProjectId = activeWorkspace?.projectId || "";
+    const taskStarters = [
+      { tone: "explore", icon: "&#8599;", label: "Explore", detail: "Understand this workspace", prompt: "Explore this workspace and explain how its main parts fit together." },
+      { tone: "build", icon: "+", label: "Build", detail: "Create a feature or app", prompt: "Build a new feature from this description:" },
+      { tone: "review", icon: "&#10003;", label: "Review", detail: "Find useful improvements", prompt: "Review the current implementation and recommend the highest-impact improvements." },
+      { tone: "fix", icon: "!", label: "Fix", detail: "Resolve a problem", prompt: "Investigate and fix this problem:" },
+    ];
     return `
       <div class="orchestrator-workbench task-home-workbench">
         <section class="task-start-surface">
-          <div class="task-start-copy"><span class="task-start-kicker">${activeWorkspace ? `New task in ${escapeHtml(activeWorkspace.displayName || activeWorkspace.name)}` : "New task"}</span><h3>${escapeHtml(title)}</h3><p>${escapeHtml(subtitle)}</p></div>
-          ${!taskWorkspaceReady ? `<div class="task-workspace-required"><span><strong>Workspace required</strong><small>Add or create a folder from the left sidebar. New tasks automatically inherit it.</small></span><button class="secondary" data-action="open-workspace-creator">Add Workspace</button></div>` : ""}
-          <div class="task-start-composer">
-            <textarea rows="7" aria-label="Task description" data-field="planner.intent" placeholder="Tell My Mate what you want to accomplish. Add constraints, files, or acceptance criteria when you know them.">${escapeHtml(state.planner.intent)}</textarea>
-            <div class="task-start-actions">
-              ${renderTaskExecutionRouteControl(null)}
-              <button class="primary task-start-button" data-action="orchestrator-send-message" ${state.planning || !state.planner.intent.trim() || !selectedConversationTarget || !taskWorkspaceReady ? "disabled" : ""}>${state.planning ? "Preparing conversation..." : taskWorkspaceReady ? "Start conversation" : "Add Workspace first"}</button>
+          <div class="task-start-inner">
+            <div class="task-start-copy"><span class="task-start-kicker">New task</span><h3>${escapeHtml(title)}</h3></div>
+            <div class="task-start-suggestions" aria-label="Task starters">
+              ${taskStarters.map((starter) => `<button class="task-start-suggestion ${escapeHtml(starter.tone)}" type="button" data-action="use-task-starter" data-prompt="${escapeHtml(starter.prompt)}"><span class="task-start-suggestion-icon" aria-hidden="true">${starter.icon}</span><span><strong>${escapeHtml(starter.label)}</strong><small>${escapeHtml(starter.detail)}</small></span></button>`).join("")}
             </div>
+            ${!taskWorkspaceReady ? `<div class="task-workspace-required"><span><strong>Choose a workspace</strong><small>Tasks need a folder for context and output files.</small></span><button class="secondary" data-action="open-workspace-creator">Add Workspace</button></div>` : ""}
+            <div class="task-start-composer">
+              <textarea rows="4" aria-label="Task description" data-field="planner.intent" placeholder="Describe a task, outcome, or problem...">${escapeHtml(state.planner.intent)}</textarea>
+              <div class="task-start-actions">
+                <div class="task-start-context">
+                  ${workspaceName ? `<details class="task-start-workspace-picker">
+                    <summary class="task-start-workspace-chip" title="Choose a Workspace" aria-label="Task Workspace: ${escapeHtml(workspaceName)}"><span class="task-start-workspace-icon" aria-hidden="true"></span><strong>${escapeHtml(workspaceName)}</strong><span class="task-start-workspace-chevron" aria-hidden="true">&#8964;</span></summary>
+                    <div class="task-start-workspace-menu">
+                      <header><strong>Task Workspace</strong><small>Choose where this Task can read and write files.</small></header>
+                      <div role="menu">
+                        ${taskWorkspaceProjects.map((project) => {
+                          const selected = project.projectId === activeWorkspaceProjectId;
+                          return `<button type="button" role="menuitem" data-action="select-task-workspace" data-project-id="${escapeHtml(project.projectId)}" data-registered-project-id="${escapeHtml(project.registeredProjectId || "")}" aria-current="${selected ? "true" : "false"}"><span class="workspace-folder-icon" aria-hidden="true">&#128193;</span><span><strong>${escapeHtml(project.name)}</strong><small>${escapeHtml(project.rootPath)}</small></span>${selected ? '<span class="task-start-workspace-current" aria-label="Current Workspace">&#10003;</span>' : ""}</button>`;
+                        }).join("")}
+                      </div>
+                    </div>
+                  </details>` : ""}
+                  ${renderConversationModelPicker({ conversationTargets, unavailableConversationTargets, selectedTarget: selectedConversationTarget, targetDetail: "Model used by the Main Agent for this conversation." })}
+                  ${selectedConversationTarget ? "" : '<button class="secondary task-start-model-setup" type="button" data-action="open-conversation-model-settings">Set up model</button>'}
+                  ${renderTaskExecutionOptions(null)}
+                </div>
+                <button class="primary task-start-button" data-action="orchestrator-send-message" title="Start task" aria-label="${state.desktop.loading ? "Switching Workspace" : state.planning ? "Preparing task" : taskWorkspaceReady ? "Start task" : "Add Workspace first"}" ${state.desktop.loading || state.planning || !state.planner.intent.trim() || !selectedConversationTarget || !taskWorkspaceReady ? "disabled" : ""}><span aria-hidden="true">&#8593;</span><span class="visually-hidden">${state.desktop.loading ? "Switching Workspace" : state.planning ? "Preparing task" : taskWorkspaceReady ? "Start task" : "Add Workspace first"}</span></button>
+              </div>
+            </div>
+            ${verifiedConnection ? "" : `<div class="task-readiness-strip"><span class="status-dot warn"></span><span><strong>Connect a model to start</strong><small>Select a verified connection in Settings.</small></span><button class="secondary" data-action="open-studio-setup">Open Settings</button></div>`}
+            ${state.planner.error ? `<div class="alert danger inline-alert">${escapeHtml(state.planner.error)}</div>` : ""}
           </div>
-          <div class="task-readiness-strip">
-            <span class="status-dot ${verifiedConnection ? "success" : "warn"}"></span>
-            <span><strong>${verifiedConnection ? "Model verified" : "Model setup needs attention"}</strong><small>${escapeHtml(selectedConversationTarget ? `${verifiedConnection.name} / ${selectedConversationTarget.model}` : "Open Settings to configure and verify a model connection.")}</small></span>
-            ${verifiedConnection ? "" : '<button class="secondary" data-action="open-studio-setup">Open Settings</button>'}
-          </div>
-          ${state.planner.error ? `<div class="alert danger inline-alert">${escapeHtml(state.planner.error)}</div>` : ""}
         </section>
       </div>
     `;
   }
   const taskExperience = buildTaskExperience(detail);
+  const previewExpanded = state.browserPreview.expanded && activeTaskPreview(detail);
+  const decision = renderGeneratedDecisionQueue(detail, taskExperience);
   return `
-    <div class="orchestrator-workbench task-active-workbench">
-      ${renderGeneratedMissionWorkspace({ detail, experience: taskExperience, messages, missionSpec, hasProposal, hasExecutionData, workspace })}
+    <div class="orchestrator-workbench task-active-workbench conversation-first-workbench" data-task-center-mode="${previewExpanded ? "preview" : decision && taskExperience.guidance?.phase === "decision" ? "decision" : "conversation"}">
+      ${previewExpanded ? renderTaskPreviewSurface("center") : `${decision}<div class="task-center-conversation">${renderTaskConversationRail(messages, { center: true })}</div>`}
     </div>
   `;
 }
@@ -19402,13 +21694,270 @@ function getTaskConversationTarget(detail = state.workspaceDetail) {
   return getSelectedConversationTarget();
 }
 
+function activeTaskPreview(detail = state.workspaceDetail) {
+  const taskId = detail?.session?.session_id || "";
+  if (state.browserPreview.previewSessionId && state.browserPreview.taskId === taskId && state.browserPreview.status !== "closed") {
+    return state.browserPreview;
+  }
+  const projected = (detail?.browser_sessions || []).find((item) => item.status !== "closed") || null;
+  return projected ? {
+    ...state.browserPreview,
+    previewSessionId: projected.preview_session_id,
+    taskId: projected.session_id,
+    allowedOrigin: projected.allowed_origin,
+    url: projected.allowed_origin,
+    status: projected.status,
+  } : null;
+}
+
+function guideStepTone(status) {
+  if (status === "completed") return "success";
+  if (status === "working") return "info";
+  if (status === "waiting_human") return "warn";
+  if (status === "failed") return "danger";
+  return "neutral";
+}
+
+function guideStepLabel(status) {
+  return ({
+    queued: "Queued",
+    working: "Working",
+    waiting_human: "Waiting for you",
+    completed: "Completed",
+    failed: "Failed",
+    skipped: "Skipped",
+  })[status] || "Queued";
+}
+
+function renderTaskGuideRail(detail) {
+  const graph = buildTaskWorkflowGraph(detail);
+  const steps = graph.steps;
+  const proposalAwaitingReview = ["draft", "review_ready"].includes(state.planner.activeProposal?.status || "");
+  const visibleLevels = proposalAwaitingReview ? [] : graph.levels;
+  const visibleSteps = visibleLevels.flat();
+  const delegationKey = (dagId, nodeId) => `${String(dagId || "")}:${String(nodeId || "")}`;
+  const delegationByNode = new Map((detail?.agent_delegations || []).map((item) => [
+    delegationKey(item.dag_id, item.node_id),
+    item,
+  ]));
+  const completed = visibleSteps.filter((step) => step.status === "completed").length;
+  const skipped = visibleSteps.filter((step) => step.status === "skipped").length;
+  const blocker = visibleSteps.find((step) => step.blocked_reason || step.status === "waiting_human" || step.status === "failed");
+  const route = currentTaskExecutionRouteModel(detail);
+  // The Guide only needs the canonical status/next-action projection. Keep it
+  // independent from the full Task experience (provider setup, quality and
+  // repair projections) so partial refreshes and lightweight render tests can
+  // render the persistent activity surface before those resources load.
+  const guidance = deriveTaskGuidance(detail, {
+    proposalStatus: state.planner.activeProposal?.status || "",
+  });
+  const activeStep = visibleSteps.find((step) => step.status === "working" || step.status === "waiting_human");
+  const canStartWorkflow = guidance.primaryAction === "launch-proposal-run";
+  const recoveryAction = guidance.phase === "recovery" && guidance.primaryAction
+    ? `<div class="task-guide-actions"><span class="badge danger">${escapeHtml(guidance.statusLabel)}</span><button class="primary compact-button" type="button" data-action="${escapeHtml(guidance.primaryAction)}">${escapeHtml(guidance.primaryLabel)}</button></div>`
+    : "";
+  const headerAction = recoveryAction
+    || (canStartWorkflow
+    ? `<div class="task-guide-actions"><span class="badge success">Ready</span><button class="primary compact-button" type="button" data-action="${escapeHtml(guidance.primaryAction)}" ${state.proposalDispatching ? "disabled" : ""}>${state.proposalDispatching ? "Starting..." : escapeHtml(guidance.primaryLabel)}</button></div>`
+    : blocker
+      ? `<span class="badge ${blocker.status === "failed" ? "danger" : "warn"}">${escapeHtml(blocker.status === "failed" ? "Failed" : "Waiting for your decision")}</span>`
+      : activeStep
+        ? '<span class="badge info">In progress</span>'
+      : proposalAwaitingReview
+        ? '<span class="badge warn">Waiting for your decision</span>'
+        : "");
+  const statusCounts = [
+    ["Working", visibleSteps.filter((step) => step.status === "working").length, "info"],
+    ["Waiting", visibleSteps.filter((step) => step.status === "waiting_human").length, "warn"],
+    ["Failed", visibleSteps.filter((step) => step.status === "failed").length, "danger"],
+    ["Succeeded", completed, "success"],
+    ["Skipped", skipped, "neutral"],
+    ["Queued", visibleSteps.filter((step) => step.status === "queued").length, "neutral"],
+  ].filter(([, count]) => count > 0);
+  const renderWorkflowNode = (step) => {
+    const tone = guideStepTone(step.status);
+    const inspection = agentStepInspectionPresentation(
+      step,
+      delegationByNode.get(delegationKey(step.dag_id, step.step_id)) || null,
+    );
+    const dependencyNames = step.dependencies
+      .map((dependencyId) => steps.find((candidate) => candidate.graph_id === dependencyId)?.title || dependencyId)
+      .join(", ");
+    const pendingGate = step.status === "waiting_human" && step.gate_id
+      ? `<div class="task-guide-gate-actions" data-task-gate="${escapeHtml(step.gate_id)}"><small>${escapeHtml(step.gate_prompt || "This step needs your decision.")}</small>${step.gate_type === "input" ? `<label><span class="visually-hidden">Response</span><textarea rows="2" data-task-gate-response="${escapeHtml(step.gate_id)}" placeholder="Add a response (optional)"></textarea></label>` : ""}<div><button type="button" class="primary compact-button" data-action="resolve-task-agent-dag-gate" data-dag-id="${escapeHtml(step.dag_id || detail?.agent_dag?.dag_id || "")}" data-gate-id="${escapeHtml(step.gate_id)}" data-decision="continue">${step.gate_type === "input" ? "Submit & continue" : "Approve"}</button><button type="button" class="secondary danger-action compact-button" data-action="resolve-task-agent-dag-gate" data-dag-id="${escapeHtml(step.dag_id || detail?.agent_dag?.dag_id || "")}" data-gate-id="${escapeHtml(step.gate_id)}" data-decision="stop">Reject</button></div></div>`
+      : "";
+    return `<div class="task-workflow-node-wrap"><button type="button" class="task-workflow-node ${tone} ${step.status === "working" ? "is-running" : ""}" ${inspection.available ? `data-action="open-agent-delegation-conversation" data-dag-id="${escapeHtml(step.dag_id || detail?.agent_dag?.dag_id || "")}" data-node-id="${escapeHtml(step.step_id)}" title="${escapeHtml(inspection.detail)}"` : "disabled"}>
+      <span class="task-workflow-node-marker ${tone}" aria-hidden="true">${step.status === "completed" ? "&#10003;" : escapeHtml(String(step.index + 1))}</span>
+      <span class="task-workflow-node-copy"><strong>${escapeHtml(step.title)}</strong><small>${escapeHtml([step.agent_name, dependencyNames ? `After ${dependencyNames}` : "Start"].filter(Boolean).join(" / "))}</small></span>
+      <span class="badge ${tone}">${escapeHtml(guideStepLabel(step.status))}</span>
+    </button>${pendingGate}</div>`;
+  };
+  const workflowMap = proposalAwaitingReview
+    ? `<div class="task-workflow-proposal-review" aria-label="Workflow proposal review">${renderDagProposalSummary()}</div>`
+    : visibleLevels.length
+      ? `<div class="task-workflow-map" role="list" aria-label="Workflow graph">${visibleLevels.map((level, levelIndex) => `${levelIndex ? `<div class="task-workflow-connector" aria-hidden="true"><span></span>${level.length > 1 ? `<small>${escapeHtml(`${level.length} parallel`)}</small>` : ""}</div>` : ""}<div class="task-workflow-level ${level.length > 1 ? "is-parallel" : ""}" role="group" aria-label="${escapeHtml(`Workflow level ${levelIndex + 1}`)}">${level.map(renderWorkflowNode).join("")}</div>`).join("")}</div>`
+      : '<div class="task-workflow-empty"><strong>No workflow steps yet</strong></div>';
+  return `<section class="task-guide-rail task-workflow-rail" aria-label="Workflow progress">
+    <header><div><h3>Workflow</h3><small>${escapeHtml(`${proposalAwaitingReview ? "Plan ready for your review" : `${completed} of ${visibleSteps.length} succeeded`} / ${taskExecutionRouteLabel(route)}`)}</small></div>${headerAction}</header>
+    ${statusCounts.length ? `<div class="task-workflow-statuses">${statusCounts.map(([label, count, tone]) => `<span class="${tone}"><i aria-hidden="true"></i>${escapeHtml(label)} <b>${escapeHtml(String(count))}</b></span>`).join("")}</div>` : ""}
+    ${workflowMap}
+  </section>`;
+}
+
+function renderTaskOutputsRail(detail) {
+  const { supportingDelegations: supporting } = groupAgentOutputs(
+    detail?.agent_dag_artifacts,
+    detail?.agent_delegations,
+  );
+  const pendingChangeSet = detail?.workspace_change_set?.status === "pending"
+    ? detail.workspace_change_set
+    : null;
+  const result = taskResultPresentation(detail);
+  return `<section class="task-output-rail" aria-label="Task outputs">
+    <div class="task-rail-section-title"><span class="task-start-kicker">Outputs</span><strong>Files and deliverables</strong></div>
+    <div class="task-output-status ${escapeHtml(result.tone)}" role="status"><span class="status-dot ${escapeHtml(result.tone)}"></span><span><strong>${escapeHtml(result.label)}</strong>${result.detail ? `<small>${escapeHtml(result.detail)}</small>` : ""}</span></div>
+    ${pendingChangeSet && result.canApplyChangeSet ? `<div class="task-output-review-bar" role="status"><span><strong>Review required</strong><small>${escapeHtml(`${pendingChangeSet.changes?.length || 0} file${pendingChangeSet.changes?.length === 1 ? "" : "s"} will change`)}</small></span><div><button class="secondary" type="button" data-action="open-workspace-diff-preview" data-change-set-id="${escapeHtml(pendingChangeSet.change_set_id)}" data-path="">View diff</button></div></div>` : pendingChangeSet ? `<div class="alert danger inline-alert" role="alert"><strong>Change Set cannot be applied</strong><span>${escapeHtml(result.detail || (detail?.agent_dag ? "Required DAG acceptance checks have not all passed." : "Required task acceptance evidence has not passed."))}</span></div>` : ""}
+    ${renderTaskResults(detail)}
+    ${supporting.length ? `<details class="task-supporting-outputs"><summary>Supporting outputs <span>${escapeHtml(String(supporting.length))}</span></summary><div>${supporting.map((item) => `<button type="button" data-action="open-agent-delegation-conversation" data-dag-id="${escapeHtml(item.dag_id || detail?.agent_dag?.dag_id || "")}" data-node-id="${escapeHtml(item.node_id)}"><span><strong>${escapeHtml(item.role_label || item.node_name)}</strong><small>${escapeHtml(item.latest_summary || "Agent evidence")}</small></span><span>${item.artifacts?.length ? escapeHtml(String(item.artifacts.length)) : "Summary"}</span></button>`).join("")}</div></details>` : ""}
+  </section>`;
+}
+
+function renderTaskContextTargetAttributes(target) {
+  if (!target) return "";
+  const attributes = [`data-action="${escapeHtml(target.action)}"`];
+  if (target.changeSetId) attributes.push(`data-change-set-id="${escapeHtml(target.changeSetId)}"`);
+  if (target.path !== undefined) attributes.push(`data-path="${escapeHtml(target.path)}"`);
+  if (target.projectId !== undefined) attributes.push(`data-project-id="${escapeHtml(target.projectId)}"`);
+  if (target.artifactId) attributes.push(`data-artifact-id="${escapeHtml(target.artifactId)}"`);
+  if (target.target) attributes.push(`data-target="${escapeHtml(target.target)}"`);
+  return attributes.join(" ");
+}
+
+function renderTaskContextRail(detail) {
+  const { resultItems } = buildTaskResultItems(detail);
+  const expanded = state.ui.taskContextExpanded;
+  return `<section class="task-context-panel" aria-label="Task context">
+    <button class="task-context-toggle" type="button" data-action="toggle-task-context" aria-expanded="${expanded}">
+      <span><strong>Context</strong><small>${escapeHtml(`${resultItems.length} file${resultItems.length === 1 ? "" : "s"}`)}</small></span>
+      <i aria-hidden="true">&#8250;</i>
+    </button>
+    ${expanded ? `<div class="task-context-list">${resultItems.length ? resultItems.map((item) => {
+      const target = taskContextPreviewTarget(item, state.desktop.available);
+      const label = target?.label || "Preview unavailable";
+      const content = `<i class="task-context-file-icon" aria-hidden="true"></i><span><strong title="${escapeHtml(item.title)}">${escapeHtml(item.title)}</strong><small title="${escapeHtml(item.sourceDetail || item.detail || item.mimeType || label)}">${escapeHtml(item.sourceDetail || item.detail || item.mimeType || label)}</small></span>${target ? '<b aria-hidden="true">&#8250;</b>' : ""}`;
+      return target
+        ? `<button class="task-context-item" type="button" ${renderTaskContextTargetAttributes(target)} title="${escapeHtml(`${label}: ${item.title}`)}" aria-label="${escapeHtml(`${label}: ${item.title}`)}">${content}</button>`
+        : `<div class="task-context-item is-unavailable" aria-disabled="true" title="Preview unavailable">${content}</div>`;
+    }).join("") : '<div class="task-context-empty"><strong>No context files yet</strong><small>Generated files will appear here while the task runs.</small></div>'}</div>` : ""}
+  </section>`;
+}
+
+function renderTaskPreviewSurface(location = "rail") {
+  const preview = activeTaskPreview();
+  if (!preview) return '<div class="task-preview-empty"><strong>No Preview</strong></div>';
+  const debug = state.browserPreview;
+  const origin = preview.allowedOrigin || preview.url || "Registered Preview";
+  const unavailable = !desktopHost?.preview;
+  const reopenRequired = preview.status === "stale" || preview.status === "crashed";
+  const debugItems = [...(debug.consoleItems || []), ...(debug.networkItems || [])];
+  const debugItemHtml = debugItems.slice(-40).map((item) => `<article class="${escapeHtml(item.level || "error")}"><span>${escapeHtml(item.level || item.code || "request")}</span><p>${escapeHtml(item.message || item.description || item.url || "Browser event")}</p></article>`).join("");
+  return `<section class="task-preview-surface ${location === "center" ? "is-expanded" : ""}" data-task-preview-surface>
+    <div class="task-preview-toolbar" role="toolbar" aria-label="Preview controls">
+      ${location === "center" ? `<button class="icon-button task-preview-secondary-control task-preview-back" type="button" data-action="task-preview-back" title="Back" aria-label="Back" ${preview.canGoBack === false ? "disabled" : ""}>&#8249;</button>
+      <button class="icon-button task-preview-secondary-control task-preview-forward" type="button" data-action="task-preview-forward" title="Forward" aria-label="Forward" ${preview.canGoForward === false ? "disabled" : ""}>&#8250;</button>` : ""}
+      <button class="icon-button task-preview-core-control task-preview-reload" type="button" data-action="task-preview-reload" title="Reload" aria-label="Reload">&#8635;</button>
+      <div class="task-preview-viewport" role="group" aria-label="Viewport"><button type="button" class="${debug.viewport === "desktop" ? "selected" : ""}" data-action="task-preview-viewport" data-mode="desktop">Desktop</button><button type="button" class="${debug.viewport === "mobile" ? "selected" : ""}" data-action="task-preview-viewport" data-mode="mobile">Mobile</button></div>
+      <span class="task-preview-origin" title="${escapeHtml(origin)}">${escapeHtml(origin)}</span>
+      <button class="icon-button task-preview-core-control task-preview-console ${debug.debugOpen ? "selected" : ""}" type="button" data-action="task-preview-debug" title="Console" aria-label="Console">&gt;_${debug.consoleErrors || debug.consoleWarnings ? `<small>${escapeHtml(String(debug.consoleErrors + debug.consoleWarnings))}</small>` : ""}</button>
+      <button class="icon-button task-preview-core-control task-preview-expand" type="button" data-action="task-preview-expand" title="${location === "center" ? "Collapse" : "Expand"}" aria-label="${location === "center" ? "Collapse Preview" : "Expand Preview"}">${location === "center" ? "&#8601;" : "&#8599;"}</button>
+      ${location === "center" ? `<button class="icon-button task-preview-secondary-control task-preview-devtools" type="button" data-action="task-preview-devtools" title="Developer Tools" aria-label="Open Developer Tools">&#9881;</button>
+      <button class="icon-button task-preview-secondary-control task-preview-external" type="button" data-action="task-preview-external" title="Open externally" aria-label="Open Preview externally">&#8599;</button>` : ""}
+      <button class="icon-button task-preview-core-control task-preview-close" type="button" data-action="task-preview-close" title="Close" aria-label="Close Preview">&#10005;</button>
+    </div>
+    <div class="task-preview-frame ${debug.viewport === "mobile" ? "mobile" : "desktop"} ${unavailable ? "unavailable" : ""}" data-task-preview-slot>
+      ${unavailable
+        ? '<div><strong>Desktop Preview unavailable</strong></div>'
+        : preview.status === "loading"
+          ? '<div><strong>Loading Preview...</strong></div>'
+          : reopenRequired
+            ? `<div><strong>${preview.status === "stale" ? "Preview disconnected" : "Preview renderer stopped"}</strong><p>The previous page cannot be resumed safely.</p><button class="primary" type="button" data-action="task-preview-reopen">Reopen from Outputs</button></div>`
+            : preview.status === "error"
+              ? `<div><strong>Preview unavailable</strong><p>${escapeHtml(preview.error || "The Preview failed to load.")}</p></div>`
+              : ""}
+    </div>
+    ${debug.debugOpen ? `<div class="task-preview-debug-panel"><header><strong>Console</strong><span>${escapeHtml(`${debug.consoleErrors} errors / ${debug.networkFailures} failed requests`)}</span></header><div>${debugItems.length > 40 ? '<p class="muted">仅显示最近 40 条</p>' : ""}${debugItemHtml || '<p class="muted">No console errors or failed requests.</p>'}</div></div>` : ""}
+  </section>`;
+}
+
+const TASK_RAIL_TAB_LABELS = { task: "Workflow", outputs: "Outputs", preview: "Preview" };
+
+// Only expose surfaces backed by durable task state. A direct task must not
+// look like a Workflow, and Preview is only meaningful after registration.
+function taskWorkspaceRailTabList(detail) {
+  const modelTabs = taskWorkspaceRailTabs(detail);
+  const proposalVisible = Boolean(state.planner.activeProposal?.proposal_id);
+  const tabs = proposalVisible && !modelTabs.includes("task")
+    ? ["task", ...modelTabs]
+    : modelTabs;
+  return tabs.length ? tabs : ["outputs"];
+}
+
+function activeTaskRailTabId(detail) {
+  const tabs = taskWorkspaceRailTabList(detail);
+  const preferred = taskWorkspaceDefaultRailTab(detail);
+  const fallback = tabs.includes(preferred) ? preferred : tabs[0] || "outputs";
+  const selected = state.ui.taskRailUserSelected ? state.ui.taskRailTab : fallback;
+  return tabs.includes(selected) ? selected : fallback;
+}
+
+function renderTaskWorkspaceRail(detail) {
+  if (taskRailIsCollapsed(detail)) return "";
+  const railWidth = clampTaskRailWidth(state.ui.taskRailWidth);
+  const tabs = taskWorkspaceRailTabList(detail);
+  const activeTab = activeTaskRailTabId(detail);
+  const tabStrip = `<div class="task-workspace-rail-tabs" role="tablist" aria-label="Workflow sections" style="--task-rail-tab-count:${tabs.length}">${tabs.map((tab) => `<button type="button" role="tab" aria-selected="${tab === activeTab}" class="${tab === activeTab ? "selected" : ""}" data-action="select-task-rail-tab" data-tab="${escapeHtml(tab)}">${escapeHtml(TASK_RAIL_TAB_LABELS[tab] || tab)}</button>`).join("")}</div>`;
+  let railBody;
+  if (activeTab === "outputs") {
+    railBody = renderTaskOutputsRail(detail);
+  } else if (activeTab === "preview") {
+    // The expanded Preview owns the center surface; only one mount slot may
+    // exist at a time so the embed can move between rail and center bounds.
+    railBody = state.browserPreview.expanded && activeTaskPreview(detail)
+      ? '<div class="task-preview-empty"><strong>Preview is expanded</strong><small>Collapse the center Preview to dock it back here.</small></div>'
+      : renderTaskPreviewSurface("rail");
+  } else {
+    railBody = renderTaskGuideRail(detail);
+  }
+  return `<aside class="desktop-rail task-workspace-rail is-drawer" aria-label="Task activity">
+    <div class="task-workspace-rail-resize-handle" role="separator" aria-label="Resize task details" aria-orientation="vertical" aria-valuemin="${TASK_RAIL_MIN_WIDTH}" aria-valuemax="${TASK_RAIL_MAX_WIDTH}" aria-valuenow="${escapeHtml(String(railWidth))}" tabindex="0" data-task-rail-resize-handle></div>
+    <header class="task-workspace-rail-header"><div><strong>Task activity</strong><small>Assigned tasks, workflow, and outputs</small></div><button class="icon-button" type="button" data-action="toggle-task-rail" title="Collapse Task activity" aria-label="Collapse Task activity">&#10005;</button></header>
+    ${tabStrip}
+    <div class="task-workspace-rail-body"><div class="task-workspace-rail-stack">${railBody}</div></div>
+  </aside>`;
+}
+
+function taskRailNeedsImmediateAttention(detail = state.workspaceDetail) {
+  if (!detail?.session) return false;
+  const phase = buildTaskExperience(detail).guidance?.phase || "";
+  return phase === "decision" || phase === "recovery";
+}
+
+function taskRailIsCollapsed(detail = state.workspaceDetail) {
+  if (state.ui.taskRailVisibilityTouched) return state.ui.taskRailCollapsed;
+  return !taskRailNeedsImmediateAttention(detail);
+}
+
+function openTaskPlanRail() {
+  state.ui.taskRailTab = "task";
+  state.ui.taskRailUserSelected = true;
+  state.ui.taskRailCollapsed = false;
+  state.ui.taskRailVisibilityTouched = true;
+  state.ui.taskPlanExpanded = true;
+}
+
 function renderOrchestratorRail() {
   const detail = state.workspaceDetail;
-  return `
-    <aside class="desktop-rail task-conversation-rail-container">
-      ${renderTaskConversationRail(detail?.messages || [])}
-    </aside>
-  `;
+  return renderTaskWorkspaceRail(detail);
 }
 
 function renderDesktopSidebarContent() {
@@ -19583,7 +22132,10 @@ function syncTaskWorkspaceChangeSet(changeSet) {
     (item) => item.change_set_id === changeSet.change_set_id,
   );
   if (index >= 0) {
-    state.inbox.workspaceChanges[index] = changeSet;
+    state.inbox.workspaceChanges[index] = mergeWorkspaceChangeSet(
+      state.inbox.workspaceChanges[index],
+      changeSet,
+    );
   } else {
     state.inbox.workspaceChanges.unshift(changeSet);
   }
@@ -19623,9 +22175,12 @@ function workspaceRootLabel(root) {
   return parts.at(-1) || "Workspace";
 }
 
-function renderWorkspaceDiff(change) {
+function renderWorkspaceDiff(change, artifactDetail = null) {
   const diff = change?.diff;
   if (!diff || diff.status !== "available") {
+    if (artifactDetail?.preview_kind === "table" && artifactDetail?.table_preview) {
+      return renderArtifactTablePreview(artifactDetail.table_preview);
+    }
     const reason = diff?.status === "binary"
       ? "Binary file preview is unavailable. Review its size and hashes before applying."
       : diff?.status === "too_large"
@@ -19671,7 +22226,10 @@ function renderWorkspaceChangeReview() {
   const selectedFile = selectWorkspaceFile(selected, state.inbox.selectedWorkspaceFile);
   const counts = countWorkspaceChangeKinds(selected);
   const confirmAction = state.inbox.confirmWorkspaceChangeAction;
-  const actionable = selected.status === "pending";
+  const acceptance = selected.session_id && state.workspaceDetail?.session?.session_id === selected.session_id
+    ? taskResultPresentation(state.workspaceDetail)
+    : null;
+  const actionable = selected.status === "pending" && (!acceptance || acceptance.canApplyChangeSet);
   const rejectable = ["pending", "blocked", "apply_failed"].includes(selected.status);
   const sourceProject = state.desktop.projects.find(
     (project) => String(project.rootPath || "").toLocaleLowerCase() === String(selected.source_root || "").toLocaleLowerCase(),
@@ -19680,6 +22238,11 @@ function renderWorkspaceChangeReview() {
   const activeSourceWorkspace = String(state.desktop.workspace?.rootPath || "").toLocaleLowerCase() === String(selected.source_root || "").toLocaleLowerCase();
   const canOpenAppliedFile = Boolean(sourceProject || activeSourceWorkspace);
   const generatedOutputReview = selected.origin === "artifact";
+  const artifactDetail = selectedFile
+    ? state.inbox.workspaceChangeArtifactDetails?.[
+        workspaceChangeArtifactPreviewKey(selected.change_set_id, selectedFile.relative_path)
+      ] || null
+    : null;
   return `
     <section class="workspace-change-review" aria-label="Workspace change review">
       <header class="workspace-change-review-header">
@@ -19688,13 +22251,16 @@ function renderWorkspaceChangeReview() {
             <span class="badge ${workspaceChangeTone(selected.status)}">${escapeHtml(selected.status)}</span>
             <h3>${escapeHtml(generatedOutputReview ? "Generated files ready" : workspaceRootLabel(selected.source_root))}</h3>
           </div>
-          <p>${escapeHtml(generatedOutputReview ? `Save to ${workspaceRootLabel(selected.source_root)}` : `${selected.run_id} / ${selected.node_run_id}`)}</p>
+          <p>${escapeHtml(generatedOutputReview
+            ? `Save to ${workspaceRootLabel(selected.source_root)}`
+            : [selected.run_id, selected.node_run_id].filter(Boolean).join(" / ") || "Workspace change review")}</p>
         </div>
         <div class="workspace-change-actions">
-          ${selected.status === "applied" && state.desktop.available ? `<button class="primary" data-action="open-applied-workspace-file" data-target="${selectedFile?.kind === "deleted" ? "explorer" : "open-with"}" data-path="${escapeHtml(appliedFilePath)}" data-project-id="${escapeHtml(sourceProject?.projectId || "")}" ${canOpenAppliedFile ? "" : "disabled"}>${selectedFile?.kind === "deleted" ? "Open folder" : "Open with..."}</button>` : `<button class="secondary danger-action" data-action="stage-workspace-change-action" data-mode="reject" ${!rejectable || isActionLoading("workspace-change", selected.change_set_id) ? "disabled" : ""}>${generatedOutputReview ? "Keep in task only" : "Reject"}</button><button class="primary" data-action="stage-workspace-change-action" data-mode="apply" ${!actionable || isActionLoading("workspace-change", selected.change_set_id) ? "disabled" : ""}>${generatedOutputReview ? "Save to workspace" : "Apply changes"}</button>`}
+          ${selected.status === "applied" && state.desktop.available ? `<button class="primary" data-action="open-applied-workspace-file" data-target="${selectedFile?.kind === "deleted" ? "explorer" : "open-with"}" data-path="${escapeHtml(appliedFilePath)}" data-project-id="${escapeHtml(sourceProject?.projectId || "")}" ${canOpenAppliedFile ? "" : "disabled"}>${selectedFile?.kind === "deleted" ? "Open folder" : "Open with..."}</button>` : `<button class="secondary danger-action" data-action="stage-workspace-change-action" data-mode="reject" ${!rejectable || isActionLoading("workspace-change", selected.change_set_id) ? "disabled" : ""}>${generatedOutputReview ? "Keep in task only" : "Reject"}</button><button class="primary" data-action="apply-workspace-change" ${!actionable || isActionLoading("workspace-change", selected.change_set_id) ? "disabled" : ""}>${generatedOutputReview ? "Save to workspace" : "Apply changes"}</button>`}
         </div>
       </header>
       ${selected.blocked_reason ? `<div class="workspace-change-blocked"><strong>Application blocked</strong><span>${escapeHtml(selected.blocked_reason)}</span></div>` : ""}
+      ${selected.status === "pending" && acceptance && !acceptance.canApplyChangeSet ? `<div class="workspace-change-blocked"><strong>Application blocked</strong><span>${escapeHtml(acceptance.detail || (state.workspaceDetail?.agent_dag ? `Required DAG acceptance checks have not all passed (${acceptance.label}).` : `Required task acceptance evidence has not passed (${acceptance.label}).`))}</span></div>` : ""}
       ${confirmAction ? `
         <div class="workspace-change-confirm ${confirmAction === "apply" ? "is-apply" : "is-reject"}">
           <span>${confirmAction === "apply" ? generatedOutputReview ? `Save ${selected.changes.length} generated file${selected.changes.length === 1 ? "" : "s"} to the Task Workspace?` : `Apply ${selected.changes.length} reviewed file change${selected.changes.length === 1 ? "" : "s"} to the source workspace?` : generatedOutputReview ? "Keep these files downloadable in the Task without saving them to the Workspace?" : "Reject this Change Set without modifying the source workspace?"}</span>
@@ -19734,7 +22300,7 @@ function renderWorkspaceChangeReview() {
             <div><strong>${escapeHtml(selectedFile?.relative_path || "Select a file")}</strong><small>${selectedFile ? escapeHtml(`${selectedFile.kind} / ${formatWorkspaceBytes(selectedFile.after_size_bytes ?? selectedFile.before_size_bytes)}`) : ""}</small></div>
             ${selectedFile?.diff?.truncated ? '<span class="badge neutral">Context trimmed</span>' : ""}
           </div>
-          ${selectedFile ? renderWorkspaceDiff(selectedFile) : '<div class="workspace-diff-unavailable"><span>Select a changed file to inspect it.</span></div>'}
+          ${selectedFile ? renderWorkspaceDiff(selectedFile, artifactDetail) : '<div class="workspace-diff-unavailable"><span>Select a changed file to inspect it.</span></div>'}
         </section>
       </div>
     </section>
@@ -19745,7 +22311,6 @@ function renderTaskWorkspaceChangeModal() {
   if (!state.ui.taskWorkspaceChangeOpen || state.activeNav !== "orchestrator") return "";
   const changeSet = state.workspaceDetail?.workspace_change_set || null;
   if (!changeSet || changeSet.status !== "pending") return "";
-  const changes = Array.isArray(changeSet.changes) ? changeSet.changes : [];
   const busy = isActionLoading("workspace-change", changeSet.change_set_id);
   const workspaceName = workspaceRootLabel(changeSet.source_root);
   const generatedOutputReview = changeSet.origin === "artifact";
@@ -19755,27 +22320,16 @@ function renderTaskWorkspaceChangeModal() {
         <header class="studio-dialog-header">
           <div>
             <span class="badge warn">Review required</span>
-            <h3 id="task-artifact-review-title">${generatedOutputReview ? "Save generated files?" : "Apply reviewed changes?"}</h3>
+            <h3 id="task-artifact-review-title">${generatedOutputReview ? "Save generated files?" : "Review workspace changes"}</h3>
           </div>
           <button class="icon-button" data-action="close-task-generated-files" title="Close" aria-label="Close generated file review">&times;</button>
         </header>
         <div class="studio-dialog-body">
           <p id="task-artifact-review-description">${generatedOutputReview ? `These verified files remain downloadable from the Task. Save them to the ${escapeHtml(workspaceName)} Workspace when you want them available in the project folder.` : `Review the verified Diff, then apply these changes to ${escapeHtml(workspaceName)} without leaving this Task.`}</p>
-          <div class="task-artifact-review-list" aria-label="Generated files">
-            ${changes.map((change) => `
-              <div class="task-artifact-review-file">
-                <span class="workspace-change-kind is-${escapeHtml(change.kind || "added")}">${workspaceChangeKindSymbol(change.kind || "added")}</span>
-                <span><strong>${escapeHtml(change.relative_path)}</strong><small>${escapeHtml(formatWorkspaceBytes(change.after_size_bytes ?? change.before_size_bytes))}</small></span>
-              </div>
-            `).join("")}
-          </div>
+          ${renderWorkspaceChangeReview()}
         </div>
         <footer class="studio-dialog-footer task-artifact-review-footer">
-          <button class="secondary${generatedOutputReview ? "" : " danger-action"}" data-action="resolve-task-generated-files" data-mode="reject" ${busy ? "disabled" : ""}>${generatedOutputReview ? "Keep in task only" : "Reject changes"}</button>
-          <div>
-            <button class="secondary" data-action="close-task-generated-files" ${busy ? "disabled" : ""}>Cancel</button>
-            <button class="primary" data-action="resolve-task-generated-files" data-mode="apply" ${busy || !state.desktop.available || !state.desktop.workspace ? "disabled" : ""}>${busy ? (generatedOutputReview ? "Saving..." : "Applying...") : (generatedOutputReview ? "Save to workspace" : "Apply changes")}</button>
-          </div>
+          <button class="secondary" data-action="close-task-generated-files" ${busy ? "disabled" : ""}>Close</button>
         </footer>
       </section>
     </div>
@@ -20330,6 +22884,14 @@ function renderStudioDialog() {
   const cancelId = Number.isInteger(current.cancelId) ? current.cancelId : current.buttons.length - 1;
   const tone = current.type === "error" ? "danger" : current.type === "warning" ? "warn" : "neutral";
   const label = current.type === "error" ? "High risk" : current.type === "warning" ? "Review required" : current.type === "info" ? "Information" : "Confirmation";
+  const approval = current.approval && typeof current.approval === "object" ? current.approval : null;
+  const approvalContent = approval ? `
+    <section class="studio-dialog-approval" aria-label="Action summary">
+      ${approval.action ? `<strong class="studio-dialog-approval-action">${escapeHtml(approval.action)}</strong>` : ""}
+      ${approval.fields?.length ? `<dl class="studio-dialog-approval-fields">${approval.fields.map(([fieldLabel, fieldValue]) => `<div><dt>${escapeHtml(fieldLabel)}</dt><dd>${escapeHtml(fieldValue)}</dd></div>`).join("")}</dl>` : ""}
+      ${approval.risk || approval.scope ? `<div class="studio-dialog-approval-notes">${approval.risk ? `<span><strong>Risk</strong>${escapeHtml(approval.risk)}</span>` : ""}${approval.scope ? `<span><strong>Scope</strong>${escapeHtml(approval.scope)}</span>` : ""}</div>` : ""}
+      ${approval.technicalDetails ? `<details class="studio-dialog-technical-details"><summary>Technical details</summary><pre>${escapeHtml(approval.technicalDetails)}</pre></details>` : ""}
+    </section>` : "";
   return `
     <div class="studio-dialog-backdrop">
       <section class="studio-dialog" role="dialog" aria-modal="true" aria-labelledby="studio-dialog-title" aria-describedby="studio-dialog-message">
@@ -20342,7 +22904,8 @@ function renderStudioDialog() {
         </header>
         <div class="studio-dialog-body">
           <p id="studio-dialog-message">${escapeHtml(current.message)}</p>
-          ${current.detail ? `<pre class="studio-dialog-detail">${escapeHtml(current.detail)}</pre>` : ""}
+          ${approvalContent}
+          ${!approval && current.detail ? `<pre class="studio-dialog-detail">${escapeHtml(current.detail)}</pre>` : ""}
           ${current.input ? `
             <label class="studio-dialog-input">
               <span>${escapeHtml(current.input.label || "Note")}</span>
@@ -20425,7 +22988,7 @@ function captureTaskWorkspaceScroll() {
     centerTop: center?.scrollTop || 0,
     taskListTop: taskList?.scrollTop || 0,
     chatTop: conversationScroll?.scrollTop || 0,
-    chatPinnedToBottom: distanceFromChatBottom <= 48,
+    chatPinnedToBottom: distanceFromChatBottom <= TASK_CONVERSATION_PIN_THRESHOLD_PX,
     windowX: window.scrollX,
     windowY: window.scrollY,
   };
@@ -20489,6 +23052,7 @@ function renderTaskWorkspaceSurface() {
   const preview = selectedTemplate || buildDraftPayload();
 
   shell.classList.add("task-shell-active");
+  shell.classList.remove("task-shell-home");
   workspace.classList.remove("task-switch-pending");
   workspace.removeAttribute("aria-busy");
   updateTaskInventorySelection(workspaceSession.session_id);
@@ -20504,7 +23068,11 @@ function renderTaskWorkspaceSurface() {
   }
   const actions = workspace.querySelector(".topbar .actions");
   if (actions) {
-    actions.innerHTML = `${state.ui.taskConversationVisible ? "" : '<button class="icon-button" data-action="show-task-conversation" title="Show conversation" aria-label="Show conversation">&#9776;</button>'}<button class="primary" data-action="new-task">New task</button>`;
+    // Local task refreshes must preserve the task activity entry point. The
+    // previous branch replaced the whole action group with an empty string
+    // while Conversation was visible, making DAG progress disappear until a
+    // full render or navigation.
+    actions.innerHTML = `${state.ui.taskConversationVisible ? "" : '<button class="icon-button" data-action="show-task-conversation" title="Show conversation" aria-label="Show conversation">&#9776;</button>'}${state.workspaceDetail ? renderTaskExecutionCenterTrigger(state.workspaceDetail) : ""}`;
   }
 
   for (const child of [...workspace.children]) {
@@ -20518,8 +23086,10 @@ function renderTaskWorkspaceSurface() {
   const statusBanner = controlPlaneBanner();
   if (statusBanner || alerts) desktopGrid.insertAdjacentHTML("beforebegin", `${statusBanner}${alerts}`);
 
-  desktopGrid.className = `desktop-grid task-workspace-grid ${state.ui.taskConversationVisible ? "" : "task-conversation-hidden"}`.trim();
+  desktopGrid.className = `desktop-grid task-workspace-grid ${state.ui.taskConversationVisible ? "" : "task-conversation-hidden"} ${taskRailIsCollapsed() ? "task-rail-collapsed" : ""}`.trim();
+  desktopGrid.style.setProperty("--task-rail-width", `${clampTaskRailWidth(state.ui.taskRailWidth)}px`);
   center.innerHTML = renderDesktopCenter(readOnly, warnings, preview);
+  center.querySelectorAll('.task-progress-disclosure').forEach((element) => element.remove());
   const existingRail = [...desktopGrid.children].find((child) => child !== center) || null;
   const railHtml = state.ui.taskConversationVisible ? renderOrchestratorRail() : "";
   if (existingRail && railHtml) {
@@ -20531,7 +23101,51 @@ function renderTaskWorkspaceSurface() {
   }
 
   afterRender();
+  if (state.ui.agentDelegationNodeId) {
+    const selectedDelegation = resolveAgentDelegationForNode(state.workspaceDetail, {
+      dagId: state.ui.agentDelegationDagId,
+      nodeId: state.ui.agentDelegationNodeId,
+    });
+    if (selectedDelegation) {
+      if (
+        selectedDelegation.agent_run_id &&
+        selectedDelegation.agent_run_id !== agentEventStreamRunId &&
+        !["completed", "failed", "cancelled", "blocked"].includes(String(selectedDelegation.status || ""))
+      ) {
+        openAgentEventStream(selectedDelegation);
+      }
+      renderAgentDelegationLiveSurface();
+    }
+  }
   restoreTaskWorkspaceScroll(preservedTaskScroll);
+}
+
+function captureAgentEditorView() {
+  const editor = document.querySelector(".agent-editor[data-agent-editor-key]");
+  const scroller = editor?.querySelector(".agent-editor-scroll");
+  if (!editor || !scroller) return null;
+  const active = editor.contains(document.activeElement) ? document.activeElement : null;
+  return {
+    key: editor.dataset.agentEditorKey || "",
+    scrollTop: scroller.scrollTop,
+    focusId: active?.id || "",
+  };
+}
+
+function restoreAgentEditorView(snapshot) {
+  if (!snapshot) return;
+  const editor = document.querySelector(".agent-editor[data-agent-editor-key]");
+  if (!editor || editor.dataset.agentEditorKey !== snapshot.key) return;
+  const restore = () => {
+    const scroller = editor.querySelector(".agent-editor-scroll");
+    if (scroller) scroller.scrollTop = snapshot.scrollTop;
+  };
+  restore();
+  if (snapshot.focusId) {
+    const focusTarget = document.getElementById(snapshot.focusId);
+    if (focusTarget && editor.contains(focusTarget)) focusTarget.focus({ preventScroll: true });
+  }
+  window.requestAnimationFrame(restore);
 }
 
 function render() {
@@ -20577,7 +23191,7 @@ function render() {
     state.activeNav === "orchestrator"
       ? workspaceSession
         ? taskGuidance?.detail || "Continue the task or review its current result."
-        : "Describe an outcome. My Mate handles planning, model selection, and execution details."
+        : "Describe an outcome. My Mate handles planning and execution details."
       : state.activeNav === "inbox"
         ? "Approvals, questions, and blocked tasks that specifically need you."
       : state.activeNav === "scheduled"
@@ -20623,11 +23237,13 @@ function render() {
     ? taskGuidance.tone
     : statusTone(titleBadge);
   const taskWorkspaceActive = state.activeNav === "orchestrator" && !!workspaceSession;
+  const taskHomeActive = state.activeNav === "orchestrator" && !workspaceSession;
+  const preservedAgentEditorView = captureAgentEditorView();
   const preservedTaskScroll = captureTaskWorkspaceScroll();
   const preservedWorkspaceTreeTop = document.querySelector(".orchestrator-sidebar .workspace-tree-list")?.scrollTop ?? null;
 
   document.getElementById("root").innerHTML = `
-    <main class="app-shell ${taskWorkspaceActive ? "task-shell-active" : ""}">
+    <main class="app-shell studio-navigation-shell ${taskWorkspaceActive ? "task-shell-active" : ""} ${taskHomeActive ? "task-shell-home" : ""}" style="--studio-sidebar-width:${escapeHtml(String(clampStudioSidebarWidth(state.ui.studioSidebarWidth, globalThis.innerWidth)))}px">
       <datalist id="agent-options">
         ${state.agentDefinitions.filter((agent) => agent.status === "active").map((agent) => `<option value="${escapeHtml(agent.agent_id)}"></option>`).join("")}
       </datalist>
@@ -20647,6 +23263,7 @@ function render() {
         </div>
         ${renderDesktopNav()}
         ${renderDesktopSidebarContent()}
+        <div class="studio-sidebar-resize-handle" role="separator" aria-label="Resize navigation sidebar" aria-orientation="vertical" aria-valuemin="${STUDIO_SIDEBAR_MIN_WIDTH}" aria-valuemax="${STUDIO_SIDEBAR_MAX_WIDTH}" aria-valuenow="${escapeHtml(String(clampStudioSidebarWidth(state.ui.studioSidebarWidth, globalThis.innerWidth)))}" tabindex="0" data-studio-sidebar-resize-handle></div>
       </aside>
 
       <section class="workspace">
@@ -20660,7 +23277,7 @@ function render() {
           </div>
           <div class="actions">
             ${state.activeNav === "orchestrator"
-              ? workspaceSession ? `${state.ui.taskConversationVisible ? "" : '<button class="icon-button" data-action="show-task-conversation" title="Show conversation" aria-label="Show conversation">&#9776;</button>'}<button class="primary" data-action="new-task">New task</button>` : ""
+              ? `${workspaceSession && !state.ui.taskConversationVisible ? '<button class="icon-button" data-action="show-task-conversation" title="Show conversation" aria-label="Show conversation">&#9776;</button>' : ""}${workspaceSession ? renderTaskExecutionCenterTrigger(state.workspaceDetail) : ""}`
               : state.activeNav === "inbox"
                 ? `<button class="primary" data-action="refresh-inbox" ${state.inbox.loading ? "disabled" : ""}>${state.inbox.loading ? "Refreshing..." : "Refresh"}</button>`
               : state.activeNav === "scheduled"
@@ -20695,7 +23312,7 @@ function render() {
         ${state.activeNav === "templates" && state.editor.status === "published" ? '<div class="alert info"><strong>Published workflow</strong><span>Edit creates protected unpublished changes. Running tasks keep the workflow they started with.</span></div>' : ""}
         ${state.activeNav === "templates" && state.editor.status === "draft" && selectedWorkflowFamily?.published ? '<div class="alert info"><strong>Unpublished changes</strong><span>The published workflow remains active until these changes are published.</span></div>' : ""}
 
-        <div class="desktop-grid ${taskWorkspaceActive ? "task-workspace-grid" : ""} ${taskWorkspaceActive && !state.ui.taskConversationVisible ? "task-conversation-hidden" : ""} ${["inbox", "scheduled", "agents", "library", "templates", "settings", "operations", "memory"].includes(state.activeNav) || (state.activeNav === "orchestrator" && !workspaceSession) ? "product-single-column" : ""}">
+        <div class="desktop-grid ${taskWorkspaceActive ? "task-workspace-grid" : ""} ${taskWorkspaceActive && !state.ui.taskConversationVisible ? "task-conversation-hidden" : ""} ${taskWorkspaceActive && taskRailIsCollapsed() ? "task-rail-collapsed" : ""} ${["inbox", "scheduled", "agents", "library", "templates", "settings", "operations", "memory"].includes(state.activeNav) || (state.activeNav === "orchestrator" && !workspaceSession) ? "product-single-column" : ""}" ${taskWorkspaceActive ? `style="--task-rail-width:${escapeHtml(String(clampTaskRailWidth(state.ui.taskRailWidth)))}px"` : ""}>
           <div class="desktop-center">
             ${renderDesktopCenter(readOnly, warnings, preview)}
           </div>
@@ -20719,6 +23336,7 @@ function render() {
     ${renderFeedbackCenter()}
   `;
   afterRender();
+  restoreAgentEditorView(preservedAgentEditorView);
   restoreTaskWorkspaceScroll(preservedTaskScroll);
   if (preservedWorkspaceTreeTop !== null) {
     const restoreWorkspaceTree = () => {
@@ -20827,13 +23445,46 @@ function handleChange(target) {
   }
   if (field.startsWith("agentDefinition.")) {
     const key = field.slice("agentDefinition.".length);
-    if (key === "lockedSkill") {
-      const skillId = target.dataset.skillId || "";
-      const selected = new Set(state.agentOrchestration.agentDraft.lockedSkills);
-      if (target.checked) selected.add(skillId);
-      else selected.delete(skillId);
-      state.agentOrchestration.agentDraft.lockedSkills = [...selected].filter(Boolean);
+    if (key === "skillFilter") {
+      filterAgentSkillPicker(target);
+      return;
+    }
+    if (key === "skillHubSourceId") {
+      state.agentOrchestration.agentSkillHubSourceId = value;
+      state.agentOrchestration.agentSkillHubScan = null;
+      state.agentOrchestration.agentSkillHubError = null;
+      render();
+      return;
+    }
+    if (key === "skillHubPath") {
+      state.agentOrchestration.agentSkillHubPath = value;
+      state.agentOrchestration.agentSkillHubScan = null;
+      state.agentOrchestration.agentSkillHubError = null;
+      const loader = target.closest(".agent-skillhub-loader");
+      const scan = loader?.querySelector(".agent-skillhub-scan");
+      const warning = loader?.querySelector('.agent-field-warning[role="alert"]');
+      const loadButton = loader?.querySelector('[data-action="load-agent-skillhub"]');
+      if (scan) scan.hidden = true;
+      if (warning) warning.hidden = true;
+      if (loadButton) loadButton.disabled = true;
+      return;
+    }
+    if (key === "skillMode") {
+      state.agentOrchestration.agentDraft = applyAgentSkillMode(state.agentOrchestration.agentDraft, value);
       markAgentDraftDirty();
+      render();
+      return;
+    }
+    if (key === "capabilityPreset") {
+      const capabilities = state.agentCapabilities.filter((capability) => capability.kind === "tool");
+      state.agentOrchestration.agentDraft = applyAgentCapabilityPreset(
+        state.agentOrchestration.agentDraft,
+        capabilities,
+        value,
+      );
+      state.agentOrchestration.agentDraft.capabilityPreset = value;
+      markAgentDraftDirty();
+      render();
       return;
     }
     if (key === "capability") {
@@ -20847,6 +23498,7 @@ function handleChange(target) {
     }
     if (["dynamicSkillActivation", "allowDelegation", "allowModelEscalation", "memoryEnabled", "automaticRecall", "compressionEnabled", "workspaceRead", "workspaceWrite"].includes(key)) {
       state.agentOrchestration.agentDraft[key] = target.checked === true;
+      if (key === "workspaceRead" || key === "workspaceWrite") state.agentOrchestration.agentDraft.capabilityPreset = "custom";
       markAgentDraftDirty();
       return;
     }
@@ -20857,6 +23509,10 @@ function handleChange(target) {
     }
     state.agentOrchestration.agentDraft[key] = value;
     markAgentDraftDirty();
+    if (key === "deniedSkills") {
+      syncAgentDeniedSkillWarning();
+      return;
+    }
     if (key === "routingMode") {
       if (value === "inherit") {
         state.agentOrchestration.agentDraft.connectionId = "";
@@ -21554,6 +24210,7 @@ function fitRuntimeGraphToView(source) {
 document.addEventListener("click", (event) => {
   if (event.target.matches?.(".agent-delegation-backdrop")) {
     state.ui.agentDelegationNodeId = "";
+    state.ui.agentDelegationDagId = "";
     closeAgentEventStream();
     render();
     return;
@@ -21582,6 +24239,30 @@ document.addEventListener("click", (event) => {
   if (action === "dismiss-feedback") {
     state.feedback = dismissFeedback(state.feedback, button.dataset.feedbackId || "");
     render();
+    return;
+  }
+  if (action === "copy-session-id") {
+    void copySessionId(button.dataset.sessionId || "");
+    return;
+  }
+  if (action === "copy-desktop-task-link") {
+    void copyDesktopTaskLink();
+    return;
+  }
+  if (action === "open-conversation-search") {
+    openConversationSearch();
+    return;
+  }
+  if (action === "close-conversation-search") {
+    closeConversationSearch();
+    return;
+  }
+  if (action === "previous-conversation-search-match") {
+    moveConversationSearch(-1);
+    return;
+  }
+  if (action === "next-conversation-search-match") {
+    moveConversationSearch(1);
     return;
   }
   if (action === "select-authoring-node") {
@@ -21643,7 +24324,54 @@ document.addEventListener("click", (event) => {
   if (action === "disable-agent-definition") { void disableAgentFromEditor(); return; }
   if (action === "set-agent-capability-state") { setAgentCapabilityState(button.dataset.capabilityId || "", button.dataset.state || "available"); return; }
   if (action === "agent-capability-batch") { applyAgentCapabilityBatch(button.dataset.mode || "clear"); return; }
+  if (action === "add-agent-skill") {
+    const skillId = button.dataset.skillId || "";
+    if (skillId && getAgentSkillOptions().some((skill) => skill.id === skillId)) {
+      const selected = new Set(state.agentOrchestration.agentDraft.lockedSkills);
+      selected.add(skillId);
+      state.agentOrchestration.agentDraft.lockedSkills = [...selected];
+      state.agentOrchestration.agentDraft.capabilityPreset = "custom";
+      state.agentOrchestration.agentSkillSelectedPage = Math.max(1, Math.ceil(selected.size / AGENT_SKILL_PAGE_SIZE));
+      markAgentDraftDirty();
+      render();
+    }
+    return;
+  }
+  if (action === "remove-agent-skill") {
+    const skillId = button.dataset.skillId || "";
+    state.agentOrchestration.agentDraft.lockedSkills = state.agentOrchestration.agentDraft.lockedSkills.filter((item) => item !== skillId);
+    state.agentOrchestration.agentDraft.capabilityPreset = "custom";
+    markAgentDraftDirty();
+    render();
+    return;
+  }
+  if (action === "agent-skill-results-page") {
+    state.agentOrchestration.agentSkillResultPage = Math.max(1, Number(button.dataset.page) || 1);
+    render();
+    return;
+  }
+  if (action === "agent-skill-selected-page") {
+    state.agentOrchestration.agentSkillSelectedPage = Math.max(1, Number(button.dataset.page) || 1);
+    render();
+    return;
+  }
+  if (action === "toggle-agent-skillhub") {
+    state.agentOrchestration.agentSkillHubOpen = !state.agentOrchestration.agentSkillHubOpen;
+    state.agentOrchestration.agentSkillHubError = null;
+    render();
+    return;
+  }
+  if (action === "scan-agent-skillhub") { void scanAgentSkillHubPackage(); return; }
+  if (action === "load-agent-skillhub") { void loadAgentSkillHubPackage(); return; }
+  if (action === "open-agent-skill-library") {
+    state.activeNav = "registry";
+    state.ui.registrySection = "skills";
+    buildStudioLocationState();
+    render();
+    return;
+  }
   if (action === "repair-agent-readiness") { repairAgentReadiness(button.dataset.agentId || ""); return; }
+  if (action === "repair-provider-bindings") { void repairProviderConnectionBindings(button.dataset.connectionId || ""); return; }
   if (action === "open-agent-model-settings") { closeAgentDefinitionEditor(); switchDesktopNav("settings"); return; }
   if (action === "open-conversation-model-settings") { switchDesktopNav("settings"); return; }
   if (action === "design-agent-dag") { openAgentDagDesigner(button.dataset.templateId || ""); return; }
@@ -21675,25 +24403,32 @@ document.addEventListener("click", (event) => {
   if (action === "open-agent-dag-node-evidence") { void loadAgentDagNodeEvidence(button.dataset.dagId || "", button.dataset.nodeId || ""); return; }
   if (action === "close-agent-dag-node-evidence") { state.agentOrchestration.nodeEvidence = null; state.agentOrchestration.nodeEvidenceError = null; render(); return; }
   if (action === "retry-agent-dag") { void applyAgentDagAction(button.dataset.dagId || "", "retry"); return; }
+  if (action === "pause-agent-dag") { void applyAgentDagAction(button.dataset.dagId || "", "pause"); return; }
+  if (action === "resume-agent-dag") { void applyAgentDagAction(button.dataset.dagId || "", "resume"); return; }
   if (action === "aggregate-agent-dag") { void applyAgentDagAction(button.dataset.dagId || "", "aggregate"); return; }
   if (action === "cancel-agent-dag") { void applyAgentDagAction(button.dataset.dagId || "", "cancel"); return; }
   if (action === "resolve-agent-dag-gate") { void resolveAgentDagGateFromStudio(button.dataset.dagId || "", button.dataset.gateId || "", button.dataset.approved === "true"); return; }
+  if (action === "resolve-task-agent-dag-gate") { void resolveTaskAgentDagGate(button.dataset.dagId || "", button.dataset.gateId || "", button.dataset.decision || "continue"); return; }
   if (action === "propose-agent-dag-state-edit") { void proposeAgentDagStateEditFromStudio(button.dataset.dagId || "", button.dataset.nodeId || ""); return; }
   if (action === "apply-agent-dag-state-edit") { void reviewAgentDagStateEditFromStudio(button.dataset.dagId || "", button.dataset.editId || "", "apply"); return; }
   if (action === "reject-agent-dag-state-edit") { void reviewAgentDagStateEditFromStudio(button.dataset.dagId || "", button.dataset.editId || "", "reject"); return; }
   if (action === "fork-agent-dag") { void forkAgentDagFromStudio(button.dataset.dagId || ""); return; }
   if (action === "open-agent-delegation-conversation") {
     if (button.dataset.nodeId) {
+      state.ui.agentDelegationDagId = button.dataset.dagId || state.workspaceDetail?.agent_dag?.dag_id || "";
       state.ui.agentDelegationNodeId = button.dataset.nodeId;
-      state.ui.agentDelegationTab = "activity";
+      state.ui.agentDelegationTab = "conversation";
       render();
-      const item = (state.workspaceDetail?.agent_delegations || []).find((delegation) => delegation.node_id === button.dataset.nodeId);
+      const item = resolveAgentDelegationForNode(state.workspaceDetail, {
+        dagId: state.ui.agentDelegationDagId,
+        nodeId: state.ui.agentDelegationNodeId,
+      });
       openAgentEventStream(item);
     }
     return;
   }
   if (action === "select-agent-delegation-tab") {
-    state.ui.agentDelegationTab = button.dataset.tab || "activity";
+    state.ui.agentDelegationTab = button.dataset.tab || "conversation";
     render();
     return;
   }
@@ -21701,6 +24436,7 @@ document.addEventListener("click", (event) => {
     const childSessionId = button.dataset.sessionId || "";
     if (childSessionId) {
       state.ui.agentDelegationNodeId = "";
+      state.ui.agentDelegationDagId = "";
       void openSessionFromCommand("orchestrator", childSessionId);
     }
     return;
@@ -21713,16 +24449,120 @@ document.addEventListener("click", (event) => {
   if (action === "close-agent-delegation-conversation") {
     if (event.target.closest?.("[data-agent-delegation-drawer]") && !button.matches?.("[data-action='close-agent-delegation-conversation']")) return;
     state.ui.agentDelegationNodeId = "";
+    state.ui.agentDelegationDagId = "";
     closeAgentEventStream();
     render();
+    return;
+  }
+  if (action === "select-task-rail-tab") {
+    state.ui.taskRailTab = button.dataset.tab || "task";
+    state.ui.taskRailUserSelected = true;
+    if (state.ui.taskRailTab === "outputs") state.ui.taskContextExpanded = true;
+    renderTaskWorkspaceSurface();
+    return;
+  }
+  if (action === "open-task-rail-tab") {
+    state.ui.taskRailTab = button.dataset.tab || "task";
+    state.ui.taskRailUserSelected = true;
+    state.ui.taskRailCollapsed = false;
+    state.ui.taskRailVisibilityTouched = true;
+    if (state.ui.taskRailTab === "outputs") state.ui.taskContextExpanded = true;
+    renderTaskWorkspaceSurface();
+    return;
+  }
+  if (action === "toggle-task-context") {
+    state.ui.taskContextExpanded = !state.ui.taskContextExpanded;
+    renderTaskWorkspaceSurface();
+    return;
+  }
+  if (action === "toggle-task-plan") {
+    state.ui.taskPlanExpanded = !state.ui.taskPlanExpanded;
+    renderTaskWorkspaceSurface();
+    return;
+  }
+  if (action === "toggle-task-guide-group") {
+    const groupKey = button.dataset.group || "";
+    if (groupKey) {
+      const defaultOpen = groupKey === "attention" || groupKey === "working";
+      const current = state.ui.taskGuideGroupsExpanded[groupKey] ?? defaultOpen;
+      state.ui.taskGuideGroupsExpanded[groupKey] = !current;
+      renderTaskWorkspaceSurface();
+    }
+    return;
+  }
+  if (action === "toggle-task-rail") {
+    state.ui.taskRailCollapsed = !taskRailIsCollapsed();
+    state.ui.taskRailVisibilityTouched = true;
+    render();
+    return;
+  }
+  if (action === "task-preview-back") { void runTaskPreviewOperation("back"); return; }
+  if (action === "task-preview-forward") { void runTaskPreviewOperation("forward"); return; }
+  if (action === "task-preview-reload") { void runTaskPreviewOperation("reload"); return; }
+  if (action === "task-preview-viewport") {
+    state.browserPreview.viewport = button.dataset.mode === "mobile" ? "mobile" : "desktop";
+    void runTaskPreviewOperation("setViewport", { mode: state.browserPreview.viewport });
+    return;
+  }
+  if (action === "task-preview-debug") {
+    state.browserPreview.debugOpen = !state.browserPreview.debugOpen;
+    if (state.browserPreview.debugOpen) void refreshTaskPreviewDebug();
+    else renderTaskWorkspaceSurface();
+    return;
+  }
+  if (action === "task-preview-expand") {
+    state.browserPreview.expanded = !state.browserPreview.expanded;
+    state.browserPreview.mounted = false;
+    state.browserPreview.lastBoundsKey = "";
+    renderTaskWorkspaceSurface();
+    return;
+  }
+  if (action === "task-preview-devtools") { void runTaskPreviewOperation("openDevTools"); return; }
+  if (action === "task-preview-external") { void runTaskPreviewOperation("openExternal"); return; }
+  if (action === "task-preview-close") { void closeTaskPreview(); return; }
+  if (action === "task-preview-reopen") {
+    void closeTaskPreview().finally(() => {
+      state.ui.taskRailTab = "outputs";
+      state.browserPreview.expanded = false;
+      renderTaskWorkspaceSurface();
+    });
     return;
   }
   if (action === "new-task") {
     void beginNewTaskInProject(button.dataset.projectId || state.desktop.workspace?.projectId || "");
     return;
   }
-  if (action === "toggle-task-route-menu") {
+  if (action === "use-task-starter") {
+    state.planner.intent = button.dataset.prompt || "";
+    if (!state.planner.templateLocked) state.planner.templateId = "";
+    state.planner.recommendation = null;
+    state.planner.candidatePlan = null;
+    state.planner.dagDraft = null;
+    state.planner.proposalOverrides = {};
+    state.planner.error = null;
+    render();
+    const taskInput = document.querySelector('textarea[data-field="planner.intent"]');
+    taskInput?.focus();
+    taskInput?.setSelectionRange?.(taskInput.value.length, taskInput.value.length);
+    return;
+  }
+  if (action === "select-task-workspace") {
+    void selectNewTaskWorkspace(
+      button.dataset.projectId || "",
+      button.dataset.registeredProjectId || "",
+    );
+    return;
+  }
+  if (action === "toggle-task-execution-options") {
+    event.preventDefault();
     state.ui.taskRouteMenuOpen = !state.ui.taskRouteMenuOpen;
+    render();
+    return;
+  }
+  if (action === "select-conversation-model") {
+    state.planner.conversationProviderConnectionId = button.dataset.connectionId || "";
+    state.planner.conversationModel = button.dataset.model || "";
+    state.planner.error = null;
     render();
     return;
   }
@@ -21754,6 +24594,10 @@ document.addEventListener("click", (event) => {
     const groupId = button.dataset.groupId || "unassigned";
     state.ui.archivedTaskGroups[groupId] = state.ui.archivedTaskGroups[groupId] !== true;
     render();
+    return;
+  }
+  if (action === "toggle-workspace-project-group") {
+    toggleWorkspaceProjectGroup(button.dataset.projectId || "");
     return;
   }
   if (action === "select-sidebar-project") {
@@ -21837,28 +24681,27 @@ document.addEventListener("click", (event) => {
     const notificationId = button.dataset.notificationId || "";
     const sessionId = button.dataset.sessionId || "";
     if (notificationId) void updateNotification(notificationId, "read");
-    if (sessionId) {
-      state.selectedSessionId = sessionId;
-      switchDesktopNav("orchestrator");
-      void loadSessionWorkspace(sessionId);
-    }
+    if (sessionId) void openSessionFromCommand("orchestrator", sessionId);
   }
   if (action === "select-workspace-change-set") {
-    selectWorkspaceChangeSetForReview(button.dataset.changeSetId || "");
+    void selectWorkspaceChangeSetForReview(button.dataset.changeSetId || "");
   }
   if (action === "select-workspace-change-file") {
-    selectWorkspaceChangeFileForReview(button.dataset.path || "");
+    void selectWorkspaceChangeFileForReview(button.dataset.path || "");
   }
   if (action === "review-workspace-change-file") {
     openWorkspaceChangeFileReview(button.dataset.changeSetId || "", button.dataset.path || "");
   }
   if (action === "review-task-workspace-change") {
     closeWorkspaceDiffPreview();
-    openTaskWorkspaceChangeReview();
+    void openTaskWorkspaceChangeReview();
   }
   if (action === "stage-workspace-change-action") {
     state.inbox.confirmWorkspaceChangeAction = button.dataset.mode || "";
     render();
+  }
+  if (action === "apply-workspace-change") {
+    void resolveWorkspaceChangeSet("apply");
   }
   if (action === "cancel-workspace-change-action") {
     state.inbox.confirmWorkspaceChangeAction = "";
@@ -21993,7 +24836,10 @@ document.addEventListener("click", (event) => {
   if (action === "select-workspace-diff-preview-file") {
     state.workspaceDiffPreview.relativePath = button.dataset.path || "";
     state.workspaceDiffPreview.error = null;
-    render();
+    void loadWorkspaceDiffArtifactPreview(
+      state.workspaceDiffPreview.changeSetId,
+      state.workspaceDiffPreview.relativePath,
+    ).finally(render);
   }
   if (action === "open-artifact-changes") {
     void openArtifactPreview(button.dataset.artifactId || "", "changes");
@@ -22017,7 +24863,15 @@ document.addEventListener("click", (event) => {
     void attachWorkspaceContextReference(button.dataset.key || "");
   }
   if (action === "orchestrator-send-message") void sendOrchestratorMessage();
+  if (action === "interrupt-conversation") void interruptConversationTurn();
   if (action === "resume-task-checkpoint") void resumeTaskCheckpoint();
+  if (action === "open-conversation-model-picker") {
+    const picker = document.querySelector(".task-chat-model-picker");
+    if (picker) {
+      picker.open = true;
+      picker.querySelector("summary")?.focus();
+    }
+  }
   if (action === "start-task-work" || action === "refresh-task-plan") {
     void sendTaskGuidanceDirective(action);
   }
@@ -22025,7 +24879,7 @@ document.addEventListener("click", (event) => {
     switchDesktopNav("inbox");
   }
   if (action === "review-task-generated-files") {
-    openTaskWorkspaceChangeReview();
+    void openTaskWorkspaceChangeReview();
   }
   if (action === "retry-task-agent-dag") {
     void retryTaskAgentDag();
@@ -22053,7 +24907,7 @@ document.addEventListener("click", (event) => {
     switchDesktopNav("library");
   }
   if (action === "review-task-plan") {
-    state.ui.taskPlanExpanded = true;
+    openTaskPlanRail();
     pendingWorkspaceFocus = "task-plan";
     render();
   }
@@ -22470,6 +25324,7 @@ document.addEventListener("click", (event) => {
   if (action === "save-provider-connection") void saveProviderConnection();
   if (action === "test-provider-connection") void testProviderConnection();
   if (action === "disable-provider-connection") void disableProviderConnection();
+  if (action === "open-provider-connection-removal") openProviderConnectionRemoval();
   if (action === "inspect-provider-connection-references") void loadProviderConnectionReferences();
   if (action === "migrate-provider-connection-references") void migrateProviderConnectionReferences();
   if (action === "prepare-delete-provider-connection") {
@@ -22600,6 +25455,37 @@ document.addEventListener("click", (event) => {
 
 document.addEventListener("change", (event) => handleChange(event.target));
 document.addEventListener("toggle", (event) => {
+  const taskActivity = event.target.closest?.("details.task-activity-panel");
+  if (taskActivity === event.target) {
+    state.ui.taskTimelineExpanded = taskActivity.open;
+    return;
+  }
+  const progress = event.target.closest?.("details[data-task-progress-disclosure]");
+  if (progress === event.target) {
+    state.ui.taskProgressExpanded = progress.open;
+    state.ui.taskProgressTouched = true;
+    return;
+  }
+  const turnTimeline = event.target.closest?.("details[data-conversation-turn-key]");
+  if (turnTimeline === event.target) {
+    state.ui.conversationTurnExpanded[turnTimeline.dataset.conversationTurnKey] = turnTimeline.open;
+    return;
+  }
+  const turnStep = event.target.closest?.("details[data-conversation-step-key]");
+  if (turnStep === event.target) {
+    state.ui.conversationStepExpanded[turnStep.dataset.conversationStepKey] = turnStep.open;
+    return;
+  }
+  const agentActivity = event.target.closest?.("details[data-agent-activity-key]");
+  if (agentActivity === event.target) {
+    state.ui.agentActivityExpanded[agentActivity.dataset.agentActivityKey] = agentActivity.open;
+    return;
+  }
+  const guideGroup = event.target.closest?.("details[data-task-guide-group]");
+  if (guideGroup === event.target) {
+    state.ui.taskGuideGroupsExpanded[guideGroup.dataset.taskGuideGroup] = guideGroup.open;
+    return;
+  }
   const receipt = event.target.closest?.("details[data-conversation-action-receipt-key]");
   if (receipt === event.target) {
     state.ui.conversationActionExpanded[receipt.dataset.conversationActionReceiptKey] = receipt.open;
@@ -22652,6 +25538,17 @@ document.addEventListener("contextmenu", (event) => {
   render();
 });
 document.addEventListener("input", (event) => {
+  if (event.target.matches("input[data-field='conversation.query']")) {
+    const search = conversationSearchState();
+    search.query = event.target.value;
+    search.activeIndex = 0;
+    applyConversationSearch({ scroll: true });
+    return;
+  }
+  if (event.target.matches("input[data-field='taskRoute.query']")) {
+    filterTaskExecutionRouteChoices(event.target);
+    return;
+  }
   if (event.target.matches("textarea[data-field]")) syncTextareaState(event.target);
   if (event.target.matches("input[data-field^='proposal.']")) syncProposalOverrideField(event.target);
   if (event.target.matches("input[data-field='mission.query'], input[data-field='session.query'], input[data-field='workboard.query'], input[data-field='command.query'], input[data-field='memory.query'], input[data-field^='memory.settings.'], input[data-field^='memory.collection.'], input[data-field^='memory.share.'], input[data-field^='memory.external.'], input[data-field^='agentDefinition.'], input[data-field^='agentDag.'], input[data-field^='agentTask.'], input[data-field^='attachment.'], input[data-field^='desktop.'], input[data-field^='orchestrator.'], input[data-field^='agent.'], input[data-field^='node.'], input[data-field^='connection.'], input[data-field^='mcp.'], input[data-field^='setup.'], input[data-field^='skill.'], input[data-field^='skillHost.'], input[data-field^='template.'], textarea[data-field='execution.interventionText']")) {
@@ -22674,6 +25571,42 @@ document.addEventListener("change", (event) => {
 });
 
 document.addEventListener("pointerdown", (event) => {
+  const studioSidebarHandle = event.target.closest?.("[data-studio-sidebar-resize-handle]");
+  if (studioSidebarHandle && event.button === 0 && window.matchMedia("(min-width: 701px)").matches) {
+    const shell = studioSidebarHandle.closest(".app-shell.studio-navigation-shell");
+    const sidebar = studioSidebarHandle.closest(".sidebar");
+    if (!shell || !sidebar) return;
+    studioSidebarResize = {
+      pointerId: event.pointerId,
+      startX: event.clientX,
+      startWidth: sidebar.getBoundingClientRect().width,
+      shell,
+      handle: studioSidebarHandle,
+    };
+    document.body.classList.add("studio-sidebar-resizing");
+    studioSidebarHandle.setPointerCapture?.(event.pointerId);
+    event.preventDefault();
+    return;
+  }
+  const taskRailHandle = event.target.closest?.("[data-task-rail-resize-handle]");
+  if (taskRailHandle && event.button === 0 && window.matchMedia("(min-width: 1261px)").matches) {
+    const grid = taskRailHandle.closest(".task-workspace-grid");
+    const rail = taskRailHandle.closest(".task-workspace-rail");
+    if (!grid || !rail) return;
+    embeddedPreviewSyncVersion += 1;
+    taskRailResize = {
+      pointerId: event.pointerId,
+      startX: event.clientX,
+      startWidth: rail.getBoundingClientRect().width,
+      grid,
+      handle: taskRailHandle,
+      unmountPromise: unmountEmbeddedPreviewSurface(),
+    };
+    document.body.classList.add("task-rail-resizing");
+    taskRailHandle.setPointerCapture?.(event.pointerId);
+    event.preventDefault();
+    return;
+  }
   const outputHandle = event.target.closest?.(".authoring-port-out");
   if (outputHandle && state.activeNav === "templates" && state.activeView === "dag") {
     handleAuthoringPortOut(Number(outputHandle.dataset.index));
@@ -22735,6 +25668,22 @@ document.addEventListener("pointerdown", (event) => {
 });
 
 document.addEventListener("pointermove", (event) => {
+  if (studioSidebarResize) {
+    applyStudioSidebarWidth(
+      studioSidebarResize.startWidth + event.clientX - studioSidebarResize.startX,
+      studioSidebarResize.shell,
+    );
+    event.preventDefault();
+    return;
+  }
+  if (taskRailResize) {
+    applyTaskRailWidth(
+      taskRailResize.startWidth + taskRailResize.startX - event.clientX,
+      taskRailResize.grid,
+    );
+    event.preventDefault();
+    return;
+  }
   if (authoringGraphConnection && state.activeNav === "templates" && state.activeView === "dag") {
     const surface = document.querySelector(".authoring-graph-surface");
     const preview = surface?.querySelector("[data-authoring-connection-preview]");
@@ -22795,6 +25744,24 @@ document.addEventListener("pointermove", (event) => {
 });
 
 document.addEventListener("pointerup", (event) => {
+  if (studioSidebarResize) {
+    const resize = studioSidebarResize;
+    studioSidebarResize = null;
+    resize.handle.releasePointerCapture?.(resize.pointerId);
+    document.body.classList.remove("studio-sidebar-resizing");
+    persistStudioSidebarWidth(state.ui.studioSidebarWidth);
+    event.preventDefault();
+    return;
+  }
+  if (taskRailResize) {
+    const resize = taskRailResize;
+    taskRailResize = null;
+    resize.handle.releasePointerCapture?.(resize.pointerId);
+    document.body.classList.remove("task-rail-resizing");
+    void resize.unmountPromise.finally(schedulePreviewLayoutSync);
+    event.preventDefault();
+    return;
+  }
   const inputHandle = event.target.closest?.(".authoring-port-in");
   if (inputHandle && authoringGraphConnection && state.activeNav === "templates" && state.activeView === "dag") {
     handleAuthoringPortIn(Number(inputHandle.dataset.index));
@@ -22836,6 +25803,16 @@ document.addEventListener("pointerup", (event) => {
 });
 
 document.addEventListener("pointercancel", () => {
+  if (studioSidebarResize) {
+    studioSidebarResize = null;
+    document.body.classList.remove("studio-sidebar-resizing");
+  }
+  if (taskRailResize) {
+    const resize = taskRailResize;
+    taskRailResize = null;
+    document.body.classList.remove("task-rail-resizing");
+    void resize.unmountPromise.finally(schedulePreviewLayoutSync);
+  }
   authoringGraphMarquee?.element?.remove();
   authoringGraphMarquee = null;
   authoringCanvasPan = null;
@@ -22947,6 +25924,52 @@ document.addEventListener("drop", (event) => {
 
 document.addEventListener("keydown", (event) => {
   const key = event.key;
+  if ((event.ctrlKey || event.metaKey) && key.toLowerCase() === "f" && state.activeNav === "orchestrator" && state.workspaceDetail?.session) {
+    event.preventDefault();
+    openConversationSearch();
+    return;
+  }
+  if (event.target?.matches?.('input[data-field="conversation.query"]')) {
+    if (key === "Escape") {
+      event.preventDefault();
+      closeConversationSearch();
+      return;
+    }
+    if (key === "Enter") {
+      event.preventDefault();
+      moveConversationSearch(event.shiftKey ? -1 : 1);
+      return;
+    }
+  }
+  const studioSidebarHandle = event.target.closest?.("[data-studio-sidebar-resize-handle]");
+  if (studioSidebarHandle && ["ArrowLeft", "ArrowRight", "Home", "End"].includes(key)) {
+    const shell = studioSidebarHandle.closest(".app-shell.studio-navigation-shell");
+    const current = Number(state.ui.studioSidebarWidth) || 272;
+    const requested = key === "Home"
+      ? STUDIO_SIDEBAR_MIN_WIDTH
+      : key === "End"
+        ? STUDIO_SIDEBAR_MAX_WIDTH
+        : current + (key === "ArrowLeft" ? -16 : 16);
+    event.preventDefault();
+    persistStudioSidebarWidth(applyStudioSidebarWidth(requested, shell));
+    return;
+  }
+  const taskRailHandle = event.target.closest?.("[data-task-rail-resize-handle]");
+  if (taskRailHandle && ["ArrowLeft", "ArrowRight", "Home", "End"].includes(key)) {
+    const grid = taskRailHandle.closest(".task-workspace-grid");
+    const current = Number(state.ui.taskRailWidth) || 380;
+    const requested = key === "Home"
+      ? TASK_RAIL_MIN_WIDTH
+      : key === "End"
+        ? TASK_RAIL_MAX_WIDTH
+        : current + (key === "ArrowLeft" ? 16 : -16);
+    event.preventDefault();
+    embeddedPreviewSyncVersion += 1;
+    const unmountPromise = unmountEmbeddedPreviewSurface();
+    applyTaskRailWidth(requested, grid);
+    void unmountPromise.finally(schedulePreviewLayoutSync);
+    return;
+  }
   if (keepFocusInsideStudioModal(event)) return;
   if (state.ui.dialog && key === "Escape") {
     event.preventDefault();
@@ -22971,7 +25994,15 @@ document.addEventListener("keydown", (event) => {
   if (key === "Escape" && state.ui.agentDelegationNodeId) {
     event.preventDefault();
     state.ui.agentDelegationNodeId = "";
+    state.ui.agentDelegationDagId = "";
     render();
+    return;
+  }
+  if (key === "Escape" && state.activeNav === "orchestrator" && !taskRailIsCollapsed()) {
+    event.preventDefault();
+    state.ui.taskRailCollapsed = true;
+    state.ui.taskRailVisibilityTouched = true;
+    renderTaskWorkspaceSurface();
     return;
   }
   if (key === "Escape" && state.ui.workspaceCreatorOpen) {
@@ -23173,6 +26204,21 @@ document.addEventListener("keydown", (event) => {
     openSelectedSessionInventoryItem();
   }
 });
+
+let previewLayoutFrame = 0;
+function schedulePreviewLayoutSync() {
+  if (previewLayoutFrame) return;
+  previewLayoutFrame = window.requestAnimationFrame(() => {
+    previewLayoutFrame = 0;
+    state.browserPreview.lastBoundsKey = "";
+    void syncEmbeddedPreviewSurface();
+  });
+}
+window.addEventListener("resize", () => {
+  applyStudioSidebarWidth(state.ui.studioSidebarWidth);
+  schedulePreviewLayoutSync();
+});
+document.addEventListener("scroll", schedulePreviewLayoutSync, true);
 
 hydrateStudioLocationState();
 render();

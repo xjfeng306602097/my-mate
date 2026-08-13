@@ -3,13 +3,16 @@ import path from "node:path";
 import { TASK_CHECKPOINTS_DIR } from "./config.js";
 import type { ConversationProviderEvidence } from "./conversation-provider.js";
 import { getActiveWorkspaceId } from "./request-security.js";
-import { getJsonStorageBackend } from "./storage-backend.js";
+import { getJsonStorageBackend, runJsonStorageTransaction } from "./storage-backend.js";
+import { pauseLongTaskRuntimeBudget } from "./long-task-budget-clock.js";
+import { normalizePersistedCompletionContract } from "./conversation-completion-contract.js";
 import type {
   AutopilotMode,
   LongTaskRuntimeState,
   SessionRecord,
   TaskCheckpointReason,
   TaskCheckpointRecord,
+  TaskCheckpointRouteProfile,
   TaskCheckpointStatus,
 } from "./types.js";
 import { nowIso } from "./utils.js";
@@ -78,6 +81,16 @@ function saveCheckpoint(checkpoint: TaskCheckpointRecord): TaskCheckpointRecord 
 
 function normalizeCheckpoint(record: TaskCheckpointRecord): TaskCheckpointRecord {
   const status = parseLifecycleStatus(TASK_CHECKPOINT_LIFECYCLE, record.status);
+  const routeProfile = record.route_profile || null;
+  const providerState = record.provider_state
+    ? {
+        ...record.provider_state,
+        completion_contract: normalizePersistedCompletionContract(
+          record.provider_state.completion_contract,
+          record.provider_state.finish_reason,
+        ),
+      }
+    : null;
   if (record.long_task_runtime?.schema_version === 1) {
     const runtime = record.long_task_runtime;
     const reported = runtime.cumulative_reported_input_tokens ?? 0;
@@ -85,6 +98,8 @@ function normalizeCheckpoint(record: TaskCheckpointRecord): TaskCheckpointRecord
     const normalized: TaskCheckpointRecord = {
       ...record,
       status,
+      route_profile: routeProfile,
+      provider_state: providerState,
       long_task_runtime: {
         ...runtime,
         cumulative_reported_input_tokens: reported,
@@ -92,6 +107,9 @@ function normalizeCheckpoint(record: TaskCheckpointRecord): TaskCheckpointRecord
         input_token_accounting: runtime.input_token_accounting || (
           estimated > 0 ? reported > 0 ? "mixed" : "estimated" : reported > 0 ? "reported" : "unavailable"
         ),
+        cumulative_tool_rounds: runtime.cumulative_tool_rounds ?? 0,
+        max_compaction_count: runtime.max_compaction_count ?? 0,
+        last_accounted_provider_message_id: runtime.last_accounted_provider_message_id ?? null,
       },
     };
     assertSchemaValid(validateTaskCheckpoint, normalized, "TaskCheckpoint");
@@ -102,6 +120,8 @@ function normalizeCheckpoint(record: TaskCheckpointRecord): TaskCheckpointRecord
   const normalized: TaskCheckpointRecord = {
     ...record,
     status,
+    route_profile: routeProfile,
+    provider_state: providerState,
     max_resume_attempts: Math.max(record.max_resume_attempts || 0, DEFAULT_MAX_RESUME_ATTEMPTS),
     long_task_runtime: {
       schema_version: 1,
@@ -116,6 +136,9 @@ function normalizeCheckpoint(record: TaskCheckpointRecord): TaskCheckpointRecord
       input_token_accounting: "unavailable",
       cumulative_output_tokens: 0,
       cumulative_total_tokens: 0,
+      cumulative_tool_rounds: 0,
+      max_compaction_count: 0,
+      last_accounted_provider_message_id: null,
       max_wall_time_ms: DEFAULT_LONG_TASK_MAX_WALL_TIME_MS,
       max_turn_attempts: DEFAULT_LONG_TASK_MAX_TURN_ATTEMPTS,
       max_total_tokens: DEFAULT_LONG_TASK_MAX_TOTAL_TOKENS,
@@ -136,7 +159,9 @@ export function listTaskCheckpoints(sessionId: string, workspaceId?: string): Ta
     .map((file) => normalizeCheckpoint(storage.readJson<TaskCheckpointRecord>(file)))
     .filter((record) => record.workspace_id === targetWorkspaceId && record.session_id === sessionId)
     .sort((left, right) =>
-      right.updated_at.localeCompare(left.updated_at) || right.checkpoint_id.localeCompare(left.checkpoint_id),
+      right.version - left.version ||
+      right.updated_at.localeCompare(left.updated_at) ||
+      right.checkpoint_id.localeCompare(left.checkpoint_id),
     );
 }
 
@@ -160,7 +185,28 @@ export function getLatestTaskCheckpoint(sessionId: string, workspaceId?: string)
 export function getTaskCheckpointSessionAggregate(sessionId: string, workspaceId?: string) {
   const checkpoints = listTaskCheckpoints(sessionId, workspaceId);
   if (!checkpoints.length) return null;
-  const runtimes = checkpoints.map((checkpoint) => checkpoint.long_task_runtime).filter(Boolean);
+  const byId = new Map(checkpoints.map((checkpoint) => [checkpoint.checkpoint_id, checkpoint]));
+  const rootId = (checkpoint: TaskCheckpointRecord): string => {
+    const visited = new Set<string>();
+    let current = checkpoint;
+    while (current.resume_from_checkpoint_id && !visited.has(current.checkpoint_id)) {
+      visited.add(current.checkpoint_id);
+      const parent = byId.get(current.resume_from_checkpoint_id);
+      if (!parent) break;
+      current = parent;
+    }
+    return current.checkpoint_id;
+  };
+  // Runtime values are cumulative within a resume lineage. Count only the
+  // newest child from each lineage, while preserving additive evidence across
+  // unrelated user turns.
+  const lineageHeads = new Map<string, TaskCheckpointRecord>();
+  for (const checkpoint of checkpoints) {
+    const root = rootId(checkpoint);
+    const current = lineageHeads.get(root);
+    if (!current || checkpoint.version > current.version) lineageHeads.set(root, checkpoint);
+  }
+  const runtimes = [...lineageHeads.values()].map((checkpoint) => checkpoint.long_task_runtime);
   const latestRuntime = checkpoints[0]!.long_task_runtime;
   const accountingKinds = new Set(runtimes.map((runtime) => runtime.input_token_accounting));
   return {
@@ -176,8 +222,11 @@ export function getTaskCheckpointSessionAggregate(sessionId: string, workspaceId
     cumulative_output_tokens: runtimes.reduce((total, runtime) => total + runtime.cumulative_output_tokens, 0),
     cumulative_total_tokens: runtimes.reduce((total, runtime) => total + runtime.cumulative_total_tokens, 0),
     input_token_accounting: accountingKinds.size === 1 ? [...accountingKinds][0] : "mixed",
-    compaction_count: checkpoints.reduce((maximum, checkpoint) => Math.max(maximum, checkpoint.provider_state?.compaction_count || 0), 0),
-    tool_rounds: checkpoints.reduce((total, checkpoint) => total + (checkpoint.provider_state?.tool_rounds || 0), 0),
+    compaction_count: Math.max(
+      ...runtimes.map((runtime) => runtime.max_compaction_count || 0),
+      checkpoints.reduce((maximum, checkpoint) => Math.max(maximum, checkpoint.provider_state?.compaction_count || 0), 0),
+    ),
+    tool_rounds: runtimes.reduce((total, runtime) => total + (runtime.cumulative_tool_rounds || 0), 0),
   };
 }
 
@@ -201,6 +250,10 @@ export function transitionTaskCheckpoint(
   const timestamp = nowIso();
   const version = checkpoint.version + 1;
   const provider = input.providerEvidence;
+  const selectedRuntime = input.longTaskRuntime || checkpoint.long_task_runtime;
+  const longTaskRuntime = input.status === "in_progress"
+    ? selectedRuntime
+    : pauseLongTaskRuntimeBudget({ ...checkpoint, long_task_runtime: selectedRuntime });
   return saveCheckpoint({
     ...checkpoint,
     status: input.status,
@@ -233,7 +286,7 @@ export function transitionTaskCheckpoint(
           completion_contract: structuredClone(provider.completion_contract),
         }
       : checkpoint.provider_state,
-    long_task_runtime: input.longTaskRuntime || checkpoint.long_task_runtime,
+    long_task_runtime: longTaskRuntime,
     last_error_code: input.errorCode === undefined ? checkpoint.last_error_code : input.errorCode,
     last_error_message: input.errorMessage === undefined
       ? checkpoint.last_error_message
@@ -249,7 +302,9 @@ export function transitionTaskCheckpoint(
       },
     ].slice(-50),
     updated_at: timestamp,
-    completed_at: input.status === "completed" || input.status === "failed" ? timestamp : null,
+    completed_at: input.status === "completed" || input.status === "failed" || input.status === "superseded"
+      ? timestamp
+      : null,
   });
 }
 
@@ -263,53 +318,88 @@ export function beginTaskCheckpoint(input: {
   const mode = sessionMode(input.session);
   const previous = input.resumeFrom || null;
   if (previous) {
-    if (previous.status !== "resumable") throw new Error("TASK_CHECKPOINT_NOT_RESUMABLE");
-    if (previous.resume_attempts >= previous.max_resume_attempts) {
-      return transitionTaskCheckpoint(previous, {
-        status: "failed",
-        reason: "resume_limit",
-        detail: "The bounded automatic resume budget was exhausted.",
-        nextAction: "Review the checkpoint and explicitly retry with new guidance.",
+    if (previous.long_task_runtime.exhausted) {
+      throw Object.assign(new Error("The long-task execution budget is exhausted."), {
+        code: "long_task_budget_exhausted",
+        exhausted_reason: previous.long_task_runtime.exhausted_reason,
       });
     }
-    if (input.automaticResume && !previous.auto_resume_eligible) {
-      throw new Error("TASK_CHECKPOINT_AUTO_RESUME_FORBIDDEN");
-    }
-    const timestamp = nowIso();
-    const version = previous.version + 1;
-    const resumeReason: TaskCheckpointReason = input.automaticResume
-      ? "automatic_resume"
-      : "manual_resume";
-    return saveCheckpoint({
-      ...previous,
-      status: "in_progress",
-      reason: resumeReason,
-      version,
-      resume_attempts: previous.resume_attempts + 1,
-      last_error_code: null,
-      last_error_message: null,
-      transitions: [
-        ...previous.transitions,
-        {
-          version,
-          status: "in_progress" as const,
-          reason: resumeReason,
-          detail: "Resuming from the persisted task checkpoint.",
-          created_at: timestamp,
+    return runJsonStorageTransaction(() => {
+      const storage = getJsonStorageBackend();
+      const sourcePath = checkpointPath(previous.workspace_id, previous.session_id, previous.checkpoint_id);
+      if (!storage.exists(sourcePath)) throw new Error("TASK_CHECKPOINT_NOT_FOUND");
+      const source = normalizeCheckpoint(storage.readJson<TaskCheckpointRecord>(sourcePath));
+      if (source.status !== "resumable") throw new Error("TASK_CHECKPOINT_NOT_RESUMABLE");
+      if (source.long_task_runtime.exhausted) {
+        throw Object.assign(new Error("The long-task execution budget is exhausted."), {
+          code: "long_task_budget_exhausted",
+          exhausted_reason: source.long_task_runtime.exhausted_reason,
+        });
+      }
+      if (source.resume_attempts >= source.max_resume_attempts) {
+        return transitionTaskCheckpoint(source, {
+          status: "failed",
+          reason: "resume_limit",
+          detail: "The bounded automatic resume budget was exhausted.",
+          nextAction: "Review the checkpoint and explicitly retry with new guidance.",
+        });
+      }
+      if (input.automaticResume && !source.auto_resume_eligible) {
+        throw new Error("TASK_CHECKPOINT_AUTO_RESUME_FORBIDDEN");
+      }
+      const resumeReason: TaskCheckpointReason = input.automaticResume
+        ? "automatic_resume"
+        : "manual_resume";
+      const superseded = transitionTaskCheckpoint(source, {
+        status: "superseded",
+        reason: resumeReason,
+        detail: "A new checkpoint attempt was created from this resumable checkpoint.",
+      });
+      const timestamp = nowIso();
+      const version = Math.max(
+        superseded.version + 1,
+        ...listTaskCheckpoints(source.session_id, source.workspace_id).map((item) => item.version + 1),
+      );
+      const resumeAttempts = source.resume_attempts + 1;
+      return saveCheckpoint({
+        ...source,
+        checkpoint_id: `taskcp_${randomUUID()}`,
+        status: "in_progress",
+        reason: resumeReason,
+        version,
+        resume_from_checkpoint_id: source.checkpoint_id,
+        resume_attempts: resumeAttempts,
+        long_task_runtime: {
+          ...superseded.long_task_runtime,
+          updated_at: timestamp,
+          turn_attempts: Math.max(superseded.long_task_runtime.turn_attempts, resumeAttempts + 1),
+          resume_attempts: resumeAttempts,
         },
-      ].slice(-50),
-      updated_at: timestamp,
-      completed_at: null,
+        last_error_code: null,
+        last_error_message: null,
+        transitions: [{
+          version,
+          status: "in_progress",
+          reason: resumeReason,
+          detail: `Resuming from checkpoint ${source.checkpoint_id}.`,
+          created_at: timestamp,
+        }],
+        created_at: timestamp,
+        updated_at: timestamp,
+        completed_at: null,
+      });
     });
   }
 
   const latest = getLatestTaskCheckpoint(input.session.session_id, workspaceId);
+  let initialVersion = latest ? latest.version + 1 : 1;
   if (latest && (latest.status === "resumable" || latest.status === "in_progress")) {
-    transitionTaskCheckpoint(latest, {
+    const superseded = transitionTaskCheckpoint(latest, {
       status: "superseded",
       reason: "new_user_turn",
       detail: "A new user turn replaced the previous continuation path.",
     });
+    initialVersion = superseded.version + 1;
   }
   const timestamp = nowIso();
   const checkpoint: TaskCheckpointRecord = {
@@ -320,7 +410,7 @@ export function beginTaskCheckpoint(input: {
     autonomy_mode: mode,
     status: "in_progress",
     reason: "turn_started",
-    version: 1,
+    version: initialVersion,
     goal: boundedText(input.session.current_goal, 4_000),
     source_user_message_id: input.sourceUserMessageId,
     source_assistant_message_id: null,
@@ -332,6 +422,7 @@ export function beginTaskCheckpoint(input: {
     context_summary: taskCheckpointContextSummary(input.session),
     next_action: "Complete the current model turn.",
     provider_state: null,
+    route_profile: null,
     long_task_runtime: {
       schema_version: 1,
       started_at: timestamp,
@@ -345,6 +436,9 @@ export function beginTaskCheckpoint(input: {
       input_token_accounting: "unavailable",
       cumulative_output_tokens: 0,
       cumulative_total_tokens: 0,
+      cumulative_tool_rounds: 0,
+      max_compaction_count: 0,
+      last_accounted_provider_message_id: null,
       max_wall_time_ms: DEFAULT_LONG_TASK_MAX_WALL_TIME_MS,
       max_turn_attempts: DEFAULT_LONG_TASK_MAX_TURN_ATTEMPTS,
       max_total_tokens: DEFAULT_LONG_TASK_MAX_TOTAL_TOKENS,
@@ -356,7 +450,7 @@ export function beginTaskCheckpoint(input: {
     last_error_code: null,
     last_error_message: null,
     transitions: [{
-      version: 1,
+      version: initialVersion,
       status: "in_progress",
       reason: "turn_started",
       detail: "Checkpoint persisted before model execution.",
@@ -369,13 +463,33 @@ export function beginTaskCheckpoint(input: {
   return saveCheckpoint(checkpoint);
 }
 
+export function updateTaskCheckpointRouteProfile(
+  checkpoint: TaskCheckpointRecord,
+  routeProfile: TaskCheckpointRouteProfile,
+): TaskCheckpointRecord {
+  if (checkpoint.status !== "in_progress") {
+    throw new Error("TASK_CHECKPOINT_ROUTE_PROFILE_NOT_IN_PROGRESS");
+  }
+  if (routeProfile.source_user_message_id !== checkpoint.source_user_message_id) {
+    throw new Error("TASK_CHECKPOINT_ROUTE_PROFILE_SOURCE_MISMATCH");
+  }
+  return saveCheckpoint({
+    ...checkpoint,
+    route_profile: structuredClone(routeProfile),
+    updated_at: nowIso(),
+  });
+}
+
 export function updateTaskCheckpointLongTaskRuntime(
   checkpoint: TaskCheckpointRecord,
   runtime: LongTaskRuntimeState,
 ): TaskCheckpointRecord {
+  const selectedRuntime = checkpoint.status === "in_progress"
+    ? runtime
+    : pauseLongTaskRuntimeBudget({ ...checkpoint, long_task_runtime: runtime });
   return saveCheckpoint({
     ...checkpoint,
-    long_task_runtime: runtime,
+    long_task_runtime: selectedRuntime,
     updated_at: nowIso(),
   });
 }
@@ -386,14 +500,24 @@ export function markInterruptedCheckpointsForRecovery(): TaskCheckpointRecord[] 
   for (const workspaceDir of storage.listDirs(TASK_CHECKPOINTS_DIR)) {
     for (const checkpointSessionDir of storage.listDirs(workspaceDir)) {
       const records = storage.listJsonFiles(checkpointSessionDir)
-        .map((file) => storage.readJson<TaskCheckpointRecord>(file));
-      const latest = records.sort((left, right) => right.updated_at.localeCompare(left.updated_at))[0];
-      if (!latest) continue;
-      if (latest.status === "resumable") {
-        recovered.push(latest);
-        continue;
+        .map((file) => normalizeCheckpoint(storage.readJson<TaskCheckpointRecord>(file)))
+        .sort((left, right) =>
+          right.version - left.version || right.updated_at.localeCompare(left.updated_at),
+        );
+      if (!records.length) continue;
+      const latest = records[0]!;
+      for (const orphan of records.slice(1).filter((record) =>
+        record.status === "in_progress" || record.status === "resumable" || record.status === "waiting_human"
+      )) {
+        transitionTaskCheckpoint(orphan, {
+          status: "superseded",
+          reason: "server_restart",
+          detail: `Startup recovery superseded an orphaned non-terminal checkpoint behind ${latest.checkpoint_id}.`,
+        });
       }
-      if (latest.status === "in_progress") {
+      if (latest.status === "resumable" || latest.status === "waiting_human") {
+        recovered.push(latest);
+      } else if (latest.status === "in_progress") {
         recovered.push(transitionTaskCheckpoint(latest, {
           status: "resumable",
           reason: "server_restart",
@@ -412,6 +536,7 @@ export function taskCheckpointResumePrompt(checkpoint: TaskCheckpointRecord): st
   return [
     "TASK_CHECKPOINT_RESUME: Continue the interrupted task from the persisted checkpoint.",
     "Do not restart completed work and do not claim success without evidence.",
+    "Completed read-only tool calls from this checkpoint are supplied as tool-result history; use that evidence instead of calling the same tool again.",
     checkpoint.goal ? `Goal: ${checkpoint.goal}` : null,
     checkpoint.progress_summary ? `Progress so far: ${checkpoint.progress_summary}` : null,
     checkpoint.context_summary ? `Compacted task context: ${checkpoint.context_summary}` : null,

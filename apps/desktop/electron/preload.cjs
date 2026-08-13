@@ -55,6 +55,29 @@ const desktopApi = Object.freeze({
     openExternal: (request) => ipcRenderer.invoke("my-mate:workspace:open-external", request),
     preview: (request) => ipcRenderer.invoke("my-mate:workspace:preview", request),
   }),
+  preview: Object.freeze({
+    mount: (request) => ipcRenderer.invoke("my-mate:preview:mount", request),
+    unmount: (request) => ipcRenderer.invoke("my-mate:preview:unmount", request),
+    setBounds: (request) => ipcRenderer.invoke("my-mate:preview:bounds", request),
+    state: (request) => ipcRenderer.invoke("my-mate:preview:state", request),
+    reload: (request) => ipcRenderer.invoke("my-mate:preview:reload", request),
+    back: (request) => ipcRenderer.invoke("my-mate:preview:back", request),
+    forward: (request) => ipcRenderer.invoke("my-mate:preview:forward", request),
+    setViewport: (request) => ipcRenderer.invoke("my-mate:preview:viewport", request),
+    console: (request) => ipcRenderer.invoke("my-mate:preview:console", request),
+    networkFailures: (request) => ipcRenderer.invoke("my-mate:preview:network-failures", request),
+    screenshot: (request) => ipcRenderer.invoke("my-mate:preview:screenshot", request),
+    openDevTools: (request) => ipcRenderer.invoke("my-mate:preview:devtools", request),
+    openExternal: (request) => ipcRenderer.invoke("my-mate:preview:open-external", request),
+    close: (request) => ipcRenderer.invoke("my-mate:preview:close", request),
+    closeTask: (request) => ipcRenderer.invoke("my-mate:preview:close-task", request),
+    onEvent: (callback) => {
+      if (typeof callback !== "function") return () => {};
+      const listener = (_event, payload) => callback(payload);
+      ipcRenderer.on("my-mate:preview:event", listener);
+      return () => ipcRenderer.removeListener("my-mate:preview:event", listener);
+    },
+  }),
 });
 
 contextBridge.exposeInMainWorld("myMateDesktop", desktopApi);

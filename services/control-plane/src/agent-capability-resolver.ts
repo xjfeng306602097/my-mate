@@ -18,6 +18,7 @@ import type {
   AgentVersionRecord,
 } from "./types.js";
 import { nowIso } from "./utils.js";
+import { agentRolesCompatible } from "./agent-role-policy.js";
 
 function strings(value: unknown): string[] {
   if (!Array.isArray(value)) return [];
@@ -123,7 +124,7 @@ function candidateFor(input: {
     }
   }
 
-  const roleMatches = !input.requirement.role || input.version.role === input.requirement.role;
+  const roleMatches = agentRolesCompatible(input.requirement.role, input.version.role);
   const score = Math.max(
     0,
     100
@@ -174,7 +175,7 @@ function gapsFor(requirement: AgentRequirement, candidates: AgentCapabilityCandi
     }];
   }
   const gaps: AgentCapabilityGap[] = [];
-  if (requirement.role && best.role !== requirement.role) {
+  if (!agentRolesCompatible(requirement.role, best.role)) {
     gaps.push({
       gap_id: orchestrationFactId("capability_gap"),
       requirement_id: requirement.requirement_id,

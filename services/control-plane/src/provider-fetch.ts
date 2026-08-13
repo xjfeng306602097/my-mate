@@ -174,3 +174,110 @@ export const providerFetch: typeof fetch = async (input, init) => {
     }
   }
 };
+
+export const RETRYABLE_PROVIDER_HTTP_STATUSES = new Set([429, 500, 502, 503, 504]);
+const RETRYABLE_PROVIDER_TRANSPORT_CODES = new Set([
+  "EAI_AGAIN",
+  "ECONNRESET",
+  "ECONNREFUSED",
+  "ETIMEDOUT",
+  "UND_ERR_CONNECT_TIMEOUT",
+  "UND_ERR_HEADERS_TIMEOUT",
+  "UND_ERR_SOCKET",
+]);
+
+export interface ProviderFetchRetryOptions {
+  maxAttempts?: number;
+  baseDelayMs?: number;
+  maxDelayMs?: number;
+  fetchImpl?: typeof fetch;
+  now?: () => number;
+  random?: () => number;
+  wait?: (durationMs: number, signal?: AbortSignal | null) => Promise<void>;
+  onAttempt?: (event: { attempt: number; status: number | null; retrying: boolean }) => void;
+}
+
+const MAX_PROVIDER_RETRY_AFTER_MS = 24 * 60 * 60 * 1_000;
+
+function retryAfterMs(response: Response, now: () => number): number | null {
+  const value = response.headers.get("retry-after")?.trim();
+  if (!value) return null;
+  const seconds = Number(value);
+  if (Number.isFinite(seconds)) return Math.max(0, seconds * 1_000);
+  const date = Date.parse(value);
+  return Number.isFinite(date) ? Math.max(0, date - now()) : null;
+}
+
+function waitForProviderRetry(durationMs: number, signal?: AbortSignal | null): Promise<void> {
+  return new Promise((resolve, reject) => {
+    if (signal?.aborted) {
+      reject(signal.reason || new Error("Provider retry was aborted."));
+      return;
+    }
+    const timeout = setTimeout(() => {
+      signal?.removeEventListener("abort", onAbort);
+      resolve();
+    }, durationMs);
+    const onAbort = () => {
+      clearTimeout(timeout);
+      reject(signal?.reason || new Error("Provider retry was aborted."));
+    };
+    signal?.addEventListener("abort", onAbort, { once: true });
+  });
+}
+
+function jitteredExponentialDelay(
+  baseDelayMs: number,
+  maxDelayMs: number,
+  attempt: number,
+  random: () => number,
+): number {
+  const cap = Math.min(maxDelayMs, baseDelayMs * (2 ** Math.max(0, attempt - 1)));
+  const sample = random();
+  const normalized = Number.isFinite(sample) ? Math.max(0, Math.min(1, sample)) : 0;
+  return Math.floor(cap * normalized);
+}
+
+/**
+ * Retries only responses that failed before a Provider stream was accepted.
+ * Tool side effects happen after a successful response is parsed, so this
+ * layer never replays a completed workspace/tool operation.
+ */
+export async function providerFetchWithRetry(
+  input: Parameters<typeof fetch>[0],
+  init?: Parameters<typeof fetch>[1],
+  options: ProviderFetchRetryOptions = {},
+): Promise<Response> {
+  const maxAttempts = Math.max(1, Math.min(8, Math.floor(options.maxAttempts ?? 4)));
+  const baseDelayMs = Math.max(0, Math.min(30_000, Math.floor(options.baseDelayMs ?? 250)));
+  const maxDelayMs = Math.max(baseDelayMs, Math.min(30_000, Math.floor(options.maxDelayMs ?? 10_000)));
+  const fetchImpl = options.fetchImpl || providerFetch;
+  const wait = options.wait || waitForProviderRetry;
+  const now = options.now || Date.now;
+  const random = options.random || Math.random;
+  for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+    let response: Response;
+    try {
+      response = await fetchImpl(input, init);
+    } catch (error) {
+      const retrying = attempt < maxAttempts
+        && errorChain(error).some((item) => item.code && RETRYABLE_PROVIDER_TRANSPORT_CODES.has(item.code));
+      options.onAttempt?.({ attempt, status: null, retrying });
+      if (!retrying) throw error;
+      await wait(jitteredExponentialDelay(baseDelayMs, maxDelayMs, attempt, random), init?.signal);
+      continue;
+    }
+    const retrying = RETRYABLE_PROVIDER_HTTP_STATUSES.has(response.status) && attempt < maxAttempts;
+    options.onAttempt?.({ attempt, status: response.status, retrying });
+    if (!retrying) return response;
+    if (response.body) await response.body.cancel().catch(() => undefined);
+    const configuredDelay = retryAfterMs(response, now);
+    // Retry-After is a server instruction, not a local exponential-backoff
+    // preference. The local maximum only bounds our fallback schedule.
+    const delayMs = configuredDelay === null
+      ? jitteredExponentialDelay(baseDelayMs, maxDelayMs, attempt, random)
+      : Math.min(MAX_PROVIDER_RETRY_AFTER_MS, configuredDelay);
+    await wait(delayMs, init?.signal);
+  }
+  throw new Error("Provider retry policy exhausted without returning a response.");
+}

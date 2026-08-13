@@ -2224,7 +2224,7 @@ test("session follow-up questions after planning do not pollute constraints or s
   }
 });
 
-test("session explicit draft message auto-generates a draft card and workspace state", async () => {
+test("session DAG draft API generates a draft card and workspace state", async () => {
   resetTestRoot();
   configureEnv();
   seedNativeTestAgent();
@@ -2240,15 +2240,13 @@ test("session explicit draft message auto-generates a draft card and workspace s
     });
     sessionId = created.body.session.session_id;
 
-    const response = await postJson(`${server.baseUrl}/api/sessions/${sessionId}/messages`, {
-      content: "Draft DAG for this task",
-    });
-    assert.equal(response.status, 201);
+    const response = await postJson(`${server.baseUrl}/api/sessions/${sessionId}/dag-draft`, {});
+    assert.equal(response.status, 200);
 
     const detail = await getJson(`${server.baseUrl}/api/sessions/${sessionId}`);
     assert.equal(detail.status, 200);
-    assert.equal(detail.body.session.workspace_state.stage, "draft");
-    assert.equal(detail.body.session.latest_orchestrator_intent, "draft_ready");
+    assert.equal(detail.body.session.workspace_state.stage, "waiting");
+    assert.equal(detail.body.session.latest_orchestrator_intent, "dag_proposal_review_ready");
     const firstDraft = detail.body.messages.find((message: { kind: string }) => message.kind === "draft_card");
     assert.ok(firstDraft);
     assert.ok(String(firstDraft.content.proposal_id || "").startsWith("prop_"));
@@ -2281,7 +2279,7 @@ test("session explicit draft message auto-generates a draft card and workspace s
   }
 });
 
-test("session draft projection clears the draft-vs-plan meta question once a draft exists", async () => {
+test("session DAG draft projection clears the draft-vs-plan meta question once a draft exists", async () => {
   resetTestRoot();
   configureEnv();
   seedTemplate();
@@ -2298,14 +2296,12 @@ test("session draft projection clears the draft-vs-plan meta question once a dra
     assert.equal(created.status, 201);
     sessionId = created.body.session.session_id;
 
-    const drafted = await postJson(`${server.baseUrl}/api/sessions/${sessionId}/messages`, {
-      content: "Draft DAG for this task",
-    });
-    assert.equal(drafted.status, 201);
+    const drafted = await postJson(`${server.baseUrl}/api/sessions/${sessionId}/dag-draft`, {});
+    assert.equal(drafted.status, 200);
 
     const detail = await getJson(`${server.baseUrl}/api/sessions/${sessionId}`);
     assert.equal(detail.status, 200);
-    assert.equal(detail.body.session.workspace_state.stage, "draft");
+    assert.equal(detail.body.session.workspace_state.stage, "waiting");
     assert.equal(
       Array.isArray(detail.body.session.workspace_state.open_questions)
         ? detail.body.session.workspace_state.open_questions.some((question: string) =>
@@ -2323,7 +2319,7 @@ test("session draft projection clears the draft-vs-plan meta question once a dra
   }
 });
 
-test("session constraint follow-up auto-generates a draft once the brief becomes actionable", async () => {
+test("session constraint follow-up selects a durable Auto route without bypassing Proposal creation", async () => {
   resetTestRoot();
   configureEnv();
   seedNativeTestAgent();
@@ -2343,11 +2339,17 @@ test("session constraint follow-up auto-generates a draft once the brief becomes
       content: "Add a review checkpoint before final delivery and keep the output practical.",
     });
     assert.equal(response.status, 201);
-    assert.equal(response.body.session.workspace_state.stage, "draft");
-    assert.equal(response.body.session.latest_orchestrator_intent, "draft_ready");
-    assert.ok(
+    assert.equal(response.body.session.latest_orchestrator_intent, "add_constraint");
+    assert.equal(response.body.session.metadata.orchestration_decision.mode, "dynamic");
+    assert.equal(response.body.session.metadata.orchestration_decision.requires_dag, true);
+    assert.equal(
       response.body.messages.some((message: { kind: string }) => message.kind === "draft_card"),
+      false,
     );
+
+    const proposals = await getJson(`${server.baseUrl}/api/sessions/${sessionId}/dag-proposals`);
+    assert.equal(proposals.status, 200);
+    assert.equal(proposals.body.items.length, 0);
 
     const orchestratorTurn = response.body.messages.find(
       (message: { kind: string; content: { summary?: string; workspace_impact?: string } }) =>
@@ -2355,14 +2357,8 @@ test("session constraint follow-up auto-generates a draft once the brief becomes
         typeof message.content.summary === "string",
     );
     assert.ok(orchestratorTurn);
-    assert.match(
-      orchestratorTurn.content.summary,
-      /review checkpoint|practical|draft the first workflow shape/i,
-    );
-    assert.match(
-      orchestratorTurn.content.workspace_impact,
-      /move directly into DAG drafting|review checkpoint|execution-focused/i,
-    );
+    assert.doesNotMatch(orchestratorTurn.content.summary, /draft the first workflow shape/i);
+    assert.doesNotMatch(orchestratorTurn.content.workspace_impact, /move directly into DAG drafting/i);
   } finally {
     await server.close();
     cleanupTestArtifacts({
@@ -3340,10 +3336,22 @@ test("session DAG proposal can be confirmed and used as run source", async () =>
   resetTestRoot();
   configureEnv();
   seedTemplate();
+  seedSkill({ skill_id: "coding-agent", name: "Coding Agent" });
   const proposalConnection = upsertProviderConnection({ connection_id: "proposal-provider", name: "Proposal Provider", agent_runtime: "glm", provider: "glm", protocol: "openai-compatible", base_url: "https://provider.example", models: ["proposal-model"], default_model: "proposal-model", api_key: "proposal-secret", credential_source: "managed", credential_env: "GLM_API_KEY", status: "active", metadata: {} });
   recordProviderConnectionVerification(proposalConnection.connection_id, { status: "verified", tested_at: new Date().toISOString(), detail: "test", duration_ms: 1, model: "proposal-model" });
   upsertAgentDefinition({ agentId: "default-agent", name: "Proposal Orchestrator", createdBy: "test", version: { role: "orchestrator", model_policy: { deployment_id: null, provider_connection_id: proposalConnection.connection_id, model: "proposal-model", allow_runtime_override: false } } });
-  upsertAgentDefinition({ agentId: "backend", name: "Proposal Worker", createdBy: "test", version: { role: "worker", model_policy: { deployment_id: null, provider_connection_id: proposalConnection.connection_id, model: "proposal-model", allow_runtime_override: false } } });
+  upsertAgentDefinition({
+    agentId: "backend",
+    name: "Proposal Worker",
+    createdBy: "test",
+    version: {
+      role: "worker",
+      model_policy: { deployment_id: null, provider_connection_id: proposalConnection.connection_id, model: "proposal-model", allow_runtime_override: false },
+      tool_policy: { allowed_tools: ["workspace_read_text", "workspace_apply_operations", "workspace_run_command"], denied_tools: [], max_tool_rounds: 8 },
+      skill_policy: { locked_skills: [], denied_skills: [], dynamic_activation: true },
+      workspace_policy: { read: true, write: true, allowed_project_ids: [] },
+    },
+  });
   const server = await startTestServer({
     executionAdapter: createStubExecutionAdapter(),
     conversation: {
@@ -3414,6 +3422,7 @@ test("session DAG proposal can be confirmed and used as run source", async () =>
     );
     assert.equal(confirmed.status, 200);
     assert.equal(confirmed.body.proposal.status, "confirmed");
+    assert.equal(confirmed.body.proposal.confirmed_by, "dev-user");
     assert.equal(confirmed.body.session.confirmed_proposal_id, proposalId);
     assert.equal(confirmed.body.agent_dag.state.goal, "Build and review a proposal-backed workflow");
 
@@ -4747,16 +4756,33 @@ test("Provider Connections close the Studio-to-RunPlan path without persisting s
   );
   const server = await startTestServer({
     executionAdapter: createStubExecutionAdapter(),
+    synthesizeProviderToolProbe: false,
     doctor: {
       fetchImpl: async (input, init) => {
         providerProbeUrl = String(input);
         providerProbeBody = String(init?.body || "");
         const headers = new Headers(init?.headers);
         assert.equal(headers.get("x-api-key"), managedSecret);
-        return new Response(providerProbeStatus === 200 ? "{}" : "invalid key", {
-          status: providerProbeStatus,
-          headers: { "content-type": "application/json" },
-        });
+        if (providerProbeStatus !== 200) {
+          return new Response("invalid key", {
+            status: providerProbeStatus,
+            headers: { "content-type": "application/json" },
+          });
+        }
+        const body = JSON.parse(providerProbeBody) as { model?: string; messages?: Array<{ content?: unknown }> };
+        const hasToolResult = body.messages?.some((message) =>
+          Array.isArray(message.content) && message.content.some((item) =>
+            item && typeof item === "object" && (item as { type?: unknown }).type === "tool_result"
+          )
+        );
+        return Response.json(hasToolResult
+          ? { model: body.model, stop_reason: "end_turn", content: [{ type: "text", text: "OK" }] }
+          : { model: body.model, stop_reason: "tool_use", content: [{
+              type: "tool_use",
+              id: "probe_call",
+              name: "my_mate_connection_probe",
+              input: {},
+            }] });
       },
     },
   });
@@ -4777,6 +4803,11 @@ test("Provider Connections close the Studio-to-RunPlan path without persisting s
     assert.equal(connection.body.credential_env, "GLM_API_KEY");
     assert.equal(connection.body.max_input_tokens, 524_288);
     assert.equal(connection.body.max_output_tokens, 65_536);
+    assert.deepEqual(connection.body.model_descriptors, [{
+      model: "glm-5.2",
+      context_window: 200_000,
+      max_output_tokens: 65_536,
+    }]);
     assert.equal(connection.body.context_compression_enabled, true);
     assert.equal(connection.body.context_compression_threshold_percent, 75);
     assert.equal(connection.body.max_continuation_rounds, 8);
@@ -4813,6 +4844,43 @@ test("Provider Connections close the Studio-to-RunPlan path without persisting s
     assert.equal("api_key" in managed.body, false);
     assert.equal(JSON.stringify(managed.body).includes(managedSecret), false);
 
+    const disabledManaged = await postJson(`${server.baseUrl}/api/registry/provider-connections`, {
+      connection_id: "glm-managed-disabled",
+      name: "GLM Managed Disabled",
+      status: "disabled",
+      agent_runtime: "glm",
+      provider: "anthropic-compatible",
+      protocol: "anthropic-messages",
+      base_url: "https://glm.example.test/anthropic",
+      models: ["glm-5.2"],
+      default_model: "glm-5.2",
+      credential_source: "managed",
+      api_key: managedSecret,
+    });
+    assert.equal(disabledManaged.status, 201);
+    assert.equal(disabledManaged.body.status, "disabled");
+
+    const disabledVerification = await postJson(
+      `${server.baseUrl}/api/registry/provider-connections/glm-managed-disabled/test`,
+      {},
+    );
+    assert.equal(disabledVerification.status, 200);
+    assert.equal(disabledVerification.body.verification.status, "verified");
+    assert.equal(disabledVerification.body.connection.status, "disabled");
+    assert.equal(JSON.stringify(disabledVerification.body).includes(managedSecret), false);
+
+    const invalidLimits = await postJson(`${server.baseUrl}/api/registry/provider-connections`, {
+      connection_id: "invalid-provider-limits",
+      name: "Invalid Provider Limits",
+      agent_runtime: "glm",
+      provider: "anthropic-compatible",
+      base_url: "https://glm.example.test/anthropic",
+      models: ["glm-5.2"],
+      default_model: "glm-5.2",
+      max_input_tokens: 4_095,
+    });
+    assert.equal(invalidLimits.status, 400);
+
     const verified = await postJson(
       `${server.baseUrl}/api/registry/provider-connections/glm-managed/test`,
       {},
@@ -4821,6 +4889,14 @@ test("Provider Connections close the Studio-to-RunPlan path without persisting s
     assert.equal(verified.body.verification.status, "verified");
     assert.equal(verified.body.connection.verification.status, "verified");
     assert.equal(verified.body.report.model_verified, true);
+    assert.deepEqual(verified.body.verification.capabilities, {
+      generation: true,
+      tool_definitions: true,
+      tool_continuation: true,
+    });
+    assert.equal(verified.body.verification.timings.model_catalog_ms, null);
+    assert.equal(typeof verified.body.verification.timings.tool_call_ms, "number");
+    assert.equal(typeof verified.body.verification.timings.tool_continuation_ms, "number");
     assert.equal(providerProbeUrl, "https://glm.example.test/anthropic/v1/messages");
     assert.equal(JSON.stringify(verified.body).includes(managedSecret), false);
 
@@ -4845,6 +4921,8 @@ test("Provider Connections close the Studio-to-RunPlan path without persisting s
     );
     assert.equal(persistedVerification.body.verification.status, "verified");
     assert.equal(persistedVerification.body.verification.model, "glm-5.2-air");
+    assert.equal(persistedVerification.body.verification.capabilities.tool_continuation, true);
+    assert.equal(typeof persistedVerification.body.verification.timings.tool_call_ms, "number");
 
     providerProbeStatus = 401;
     const failed = await postJson(
@@ -4984,6 +5062,75 @@ test("Provider Connections close the Studio-to-RunPlan path without persisting s
     });
     if (previousGlmKey === undefined) delete process.env.GLM_API_KEY;
     else process.env.GLM_API_KEY = previousGlmKey;
+  }
+});
+
+test("Provider Connection remains unavailable when tool-result continuation fails", async () => {
+  resetTestRoot();
+  configureEnv();
+  const server = await startTestServer({
+    executionAdapter: createStubExecutionAdapter(),
+    synthesizeProviderToolProbe: false,
+    doctor: {
+      fetchImpl: async (_input, init = {}) => {
+        const body = JSON.parse(String(init.body || "{}")) as { tools?: unknown[]; messages?: Array<{ content?: unknown }> };
+        if (!Array.isArray(body.tools)) {
+          return Response.json({ model: "glm-5.2", stop_reason: "end_turn", content: [{ type: "text", text: "OK" }] });
+        }
+        const hasToolResult = body.messages?.some((message) =>
+          Array.isArray(message.content) && message.content.some((item) =>
+            item && typeof item === "object" && (item as { type?: unknown }).type === "tool_result"
+          )
+        );
+        if (hasToolResult) {
+          return Response.json({ error: "tool continuation rejected" }, { status: 400 });
+        }
+        return Response.json({
+          model: "glm-5.2",
+          stop_reason: "tool_use",
+          content: [{ type: "tool_use", id: "probe_call", name: "my_mate_connection_probe", input: {} }],
+        });
+      },
+    },
+  });
+  try {
+    const connection = await postJson(`${server.baseUrl}/api/registry/provider-connections`, {
+      connection_id: "continuation-failure-provider",
+      name: "Continuation Failure Provider",
+      agent_runtime: "glm",
+      provider: "anthropic-compatible",
+      protocol: "anthropic-messages",
+      base_url: "https://glm.example.test/anthropic",
+      models: ["glm-5.2"],
+      default_model: "glm-5.2",
+      credential_source: "managed",
+      api_key: "continuation-failure-secret",
+    });
+    assert.equal(connection.status, 201);
+
+    const tested = await postJson(
+      `${server.baseUrl}/api/registry/provider-connections/continuation-failure-provider/test`,
+      {},
+    );
+    assert.equal(tested.status, 200);
+    assert.equal(tested.body.verification.status, "failed");
+    assert.deepEqual(tested.body.verification.capabilities, {
+      generation: true,
+      tool_definitions: true,
+      tool_continuation: false,
+    });
+    assert.equal(tested.body.verification.timings.model_catalog_ms, null);
+    assert.equal(typeof tested.body.verification.timings.tool_call_ms, "number");
+    assert.equal(typeof tested.body.verification.timings.tool_continuation_ms, "number");
+    assert.match(tested.body.verification.detail, /HTTP 400.*tool continuation rejected/u);
+
+    const persisted = await getJson(
+      `${server.baseUrl}/api/registry/provider-connections/continuation-failure-provider`,
+    );
+    assert.equal(persisted.body.verification.status, "failed");
+    assert.equal(persisted.body.verification.capabilities.tool_continuation, false);
+  } finally {
+    await server.close();
   }
 });
 
@@ -7839,6 +7986,7 @@ test("dispatch sweep proxies adapter maintenance result", async () => {
     const response = await postJson(
       `${server.baseUrl}/api/internal/ops/execution/dispatch-sweep`,
       {},
+      { authorization: "Bearer test-callback-token" },
     );
     assert.equal(response.status, 202);
     assert.equal(response.body.adapter_kind, "local");

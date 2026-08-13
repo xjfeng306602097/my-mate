@@ -1,4 +1,4 @@
-const { app, BrowserWindow, dialog, ipcMain, Notification, safeStorage, session, shell } = require("electron");
+const { app, BrowserWindow, dialog, ipcMain, Notification, safeStorage, session, shell, WebContentsView } = require("electron");
 const fs = require("node:fs");
 const path = require("node:path");
 const { randomBytes, randomUUID } = require("node:crypto");
@@ -8,10 +8,13 @@ const { ServiceSupervisor } = require("../src/service-supervisor.cjs");
 const { RuntimeProvisioner } = require("../src/runtime-provisioner.cjs");
 const { DesktopNotificationHost } = require("../src/notification-host.cjs");
 const { StudioCredentialVault } = require("../src/studio-credential-vault.cjs");
+const { ServiceSecretVault } = require("../src/service-secret-vault.cjs");
 const { injectStudioBearerAuthorization } = require("../src/studio-request-auth.cjs");
 const { WorkspacePreviewHost } = require("../src/workspace-preview.cjs");
+const { PreviewSurfaceHost } = require("../src/preview-surface-host.cjs");
 const { autoUpdater } = require("electron-updater");
 const { BrowserCapabilityHost } = require("../src/browser-capability.cjs");
+const { createCapabilityApprovalPresentation } = require("../src/capability-approval-presentation.cjs");
 const {
   applicationExecutableLabel,
   selectInstalledApplication,
@@ -29,21 +32,34 @@ const repoRoot = app.isPackaged
   ? path.join(process.resourcesPath, "runtime")
   : path.resolve(__dirname, "..", "..", "..");
 let desktopInstanceId = process.env.MY_MATE_DESKTOP_INSTANCE_ID || "";
+const desktopRuntimeId = randomUUID();
 let desktopBridgeToken = process.env.MY_MATE_DESKTOP_BRIDGE_TOKEN || "";
 let supervisor = null;
 let runtimeProvisioner = null;
 let mainWindow = null;
 let browserCapabilityHost = null;
+let previewSurfaceHost = null;
 let notificationHost = null;
 let studioCredentialVault = null;
+let serviceSecretVault = null;
 let studioBearerToken = "";
 let studioCredentialStorage = "unavailable";
 const workspacePreviewHost = new WorkspacePreviewHost();
+const workspacePreviewLeases = new Map();
+const PREVIEW_HEARTBEAT_INTERVAL_MS = 15_000;
+let previewHeartbeatTimer = null;
+const previewPersistence = new Map();
+const previewStateWriteQueues = new Map();
 let workspaceGrant = null;
 let workspaceProjects = [];
 let quitting = false;
+let shutdownComplete = false;
+let shutdownPromise = null;
+let desktopServicesReady = false;
+let pendingWindowReveal = false;
 const pendingStudioDialogs = new Map();
 const execFileAsync = promisify(execFile);
+const hasSingleInstanceLock = app.requestSingleInstanceLock();
 
 function appendStartupLog(stage, error = null) {
   try {
@@ -59,6 +75,31 @@ function appendStartupLog(stage, error = null) {
     // Startup diagnostics must never prevent the application from opening.
   }
 }
+
+function revealMainWindow() {
+  if (!mainWindow || mainWindow.isDestroyed()) {
+    if (!desktopServicesReady) {
+      pendingWindowReveal = true;
+      return false;
+    }
+    mainWindow = createMainWindow();
+  }
+  if (mainWindow.isMinimized()) mainWindow.restore();
+  if (!mainWindow.isVisible()) mainWindow.show();
+  mainWindow.focus();
+  pendingWindowReveal = false;
+  return true;
+}
+
+if (!hasSingleInstanceLock) {
+  appendStartupLog("secondary-instance-exit");
+  app.quit();
+}
+
+app.on("second-instance", () => {
+  appendStartupLog("second-instance");
+  revealMainWindow();
+});
 
 process.on("uncaughtException", (error) => appendStartupLog("uncaughtException", error));
 process.on("unhandledRejection", (error) => appendStartupLog("unhandledRejection", error));
@@ -107,15 +148,17 @@ async function showStudioMessageBox(parentOrOptions, maybeOptions) {
   const parent = maybeOptions ? parentOrOptions : mainWindow;
   const options = maybeOptions || parentOrOptions || {};
   const target = parent && !parent.isDestroyed?.() ? parent : mainWindow;
-  if (
-    !target ||
-    target.isDestroyed() ||
-    target.webContents.isLoadingMainFrame() ||
-    new URL(target.webContents.getURL() || STUDIO_URL).origin !== STUDIO_ORIGIN
-  ) {
-    return maybeOptions
-      ? await dialog.showMessageBox(parentOrOptions, maybeOptions)
-      : await dialog.showMessageBox(options);
+  // A Studio renderer must never answer the prompt that authorizes its own
+  // process, filesystem, or T3 capability. Renderer presentation remains an
+  // explicit opt-in for non-security notices only; every existing approval
+  // call uses this native default.
+  if (options.trustedRendererPresentation !== true) {
+    const nativeOptions = { ...options };
+    delete nativeOptions.approval;
+    delete nativeOptions.trustedRendererPresentation;
+    return target && !target.isDestroyed()
+      ? await dialog.showMessageBox(target, nativeOptions)
+      : await dialog.showMessageBox(nativeOptions);
   }
   const buttons = Array.isArray(options.buttons) && options.buttons.length
     ? options.buttons.map((button) => String(button).slice(0, 80))
@@ -135,6 +178,16 @@ async function showStudioMessageBox(parentOrOptions, maybeOptions) {
       ? Math.max(0, Math.min(buttons.length - 1, options.defaultId))
       : 0,
     cancelId,
+    approval: options.approval && typeof options.approval === "object" ? {
+      action: String(options.approval.action || "").slice(0, 200),
+      description: String(options.approval.description || "").slice(0, 800),
+      fields: Array.isArray(options.approval.fields)
+        ? options.approval.fields.slice(0, 12).map(([label, value]) => [String(label || "").slice(0, 80), String(value || "").slice(0, 320)])
+        : [],
+      risk: String(options.approval.risk || "").slice(0, 400),
+      scope: String(options.approval.scope || "").slice(0, 400),
+      technicalDetails: String(options.approval.technicalDetails || "").slice(0, 1_800),
+    } : null,
   };
   return await new Promise((resolve) => {
     const timer = setTimeout(() => {
@@ -164,12 +217,22 @@ function desktopNotificationStatePath() {
 }
 
 function openNotificationInbox(item) {
-  if (!mainWindow || mainWindow.isDestroyed()) mainWindow = createMainWindow();
-  mainWindow.show();
-  mainWindow.focus();
+  revealMainWindow();
+  if (!mainWindow || mainWindow.isDestroyed()) return;
+  const navigationTarget = item?.navigation_target && typeof item.navigation_target === "object"
+    ? item.navigation_target
+    : {};
+  const nav = ["orchestrator", "scheduled", "inbox"].includes(navigationTarget.nav)
+    ? navigationTarget.nav
+    : "inbox";
+  const sessionId = typeof navigationTarget.session_id === "string" && navigationTarget.session_id
+    ? navigationTarget.session_id
+    : typeof item?.session_id === "string" && item.session_id
+      ? item.session_id
+      : "";
   const target = new URL(STUDIO_URL);
-  target.searchParams.set("nav", "inbox");
-  if (typeof item?.session_id === "string" && item.session_id) target.searchParams.set("session", item.session_id);
+  target.searchParams.set("nav", nav);
+  if (sessionId) target.searchParams.set("session", sessionId);
   void mainWindow.loadURL(target.toString());
 }
 
@@ -401,6 +464,72 @@ async function desktopControlPlaneRequest(pathname, options = {}) {
   return body;
 }
 
+async function reconcileDesktopPreviews() {
+  if (!desktopInstanceId || !desktopRuntimeId) return;
+  const result = await desktopControlPlaneRequest("/api/internal/desktop/browser-previews/reconcile", {
+    method: "POST",
+    body: JSON.stringify({
+      desktop_instance_id: desktopInstanceId,
+      desktop_runtime_id: desktopRuntimeId,
+      live_preview_session_ids: previewSurfaceHost?.livePreviewSessionIds?.() || [],
+    }),
+  });
+  if (workspaceGrant?.capabilityId && Array.isArray(result?.close_preview_session_ids)) {
+    await previewSurfaceHost?.closePreviewSessions(result.close_preview_session_ids, workspaceGrant.capabilityId);
+  }
+}
+
+function queuePreviewStateWrite(state) {
+  const previewSessionId = typeof state?.preview_session_id === "string" ? state.preview_session_id : "";
+  const persisted = previewPersistence.get(previewSessionId);
+  if (!previewSessionId || !persisted) return Promise.resolve(null);
+  const previous = previewStateWriteQueues.get(previewSessionId) || Promise.resolve();
+  const write = previous.catch(() => undefined).then(async () => {
+    const response = await desktopControlPlaneRequest(
+      `/api/internal/desktop/sessions/${encodeURIComponent(persisted.ownerSessionId)}/browser-previews/${encodeURIComponent(previewSessionId)}`,
+      {
+        method: "PATCH",
+        body: JSON.stringify({
+          expected_revision: persisted.stateRevision,
+          desktop_runtime_id: desktopRuntimeId,
+          workspace_binding_id: persisted.workspaceBindingId,
+          workspace_capability_id: persisted.workspaceCapabilityId,
+          status: state.status,
+          mounted: state.mounted === true,
+          console_error_count: state.console_errors,
+          console_warning_count: state.console_warnings,
+          network_failure_count: state.network_failures,
+          viewport: state.viewport,
+        }),
+      },
+    );
+    if (typeof response?.preview?.state_revision === "number") persisted.stateRevision = response.preview.state_revision;
+    return response;
+  });
+  previewStateWriteQueues.set(previewSessionId, write);
+  void write.finally(() => {
+    if (previewStateWriteQueues.get(previewSessionId) === write) previewStateWriteQueues.delete(previewSessionId);
+  }).catch(() => undefined);
+  return write;
+}
+
+function queuePreviewClose(preview, closeReason) {
+  const persisted = previewPersistence.get(preview.previewSessionId);
+  if (!persisted) return Promise.resolve(null);
+  const previous = previewStateWriteQueues.get(preview.previewSessionId) || Promise.resolve();
+  const close = previous.catch(() => undefined).then(() => desktopControlPlaneRequest(
+    `/api/internal/desktop/sessions/${encodeURIComponent(persisted.ownerSessionId)}/browser-previews/${encodeURIComponent(preview.previewSessionId)}/close`,
+    { method: "POST", body: JSON.stringify({ close_reason: closeReason || "native_surface_closed" }) },
+  )).finally(() => {
+    previewPersistence.delete(preview.previewSessionId);
+  });
+  previewStateWriteQueues.set(preview.previewSessionId, close);
+  void close.finally(() => {
+    if (previewStateWriteQueues.get(preview.previewSessionId) === close) previewStateWriteQueues.delete(preview.previewSessionId);
+  }).catch(() => undefined);
+  return close;
+}
+
 async function reportDesktopConversationAction(sessionId, actionId, result) {
   return await desktopControlPlaneRequest(
     `/api/internal/desktop/sessions/${encodeURIComponent(sessionId)}/conversation-actions/${encodeURIComponent(actionId)}/result`,
@@ -423,8 +552,16 @@ async function executeDesktopCapability(request) {
       error.code = "desktop_capability_unsupported";
       throw error;
     }
+    let browserOwnerSessionId = sessionId;
+    if (request?.arguments?.preview_session_id) {
+      const owner = await desktopControlPlaneRequest(
+        `/api/internal/desktop/sessions/${encodeURIComponent(sessionId)}/browser-preview-owner`,
+      );
+      browserOwnerSessionId = typeof owner?.owner_session_id === "string" ? owner.owner_session_id : "";
+      if (!browserOwnerSessionId) throw new Error("The Preview owner could not be resolved.");
+    }
     const result = await browserCapabilityHost.execute({
-      sessionId,
+      sessionId: browserOwnerSessionId,
       capabilityId,
       riskLevel: request?.riskLevel,
       arguments: request?.arguments,
@@ -448,21 +585,6 @@ async function executeDesktopCapability(request) {
   return report;
 }
 
-function redactedCapabilityArguments(value, depth = 0) {
-  if (depth > 3) return "[nested]";
-  if (Array.isArray(value)) return value.slice(0, 12).map((item) => redactedCapabilityArguments(item, depth + 1));
-  if (!value || typeof value !== "object") {
-    return typeof value === "string" && value.length > 240 ? `${value.slice(0, 240)}...` : value;
-  }
-  const output = {};
-  for (const [key, child] of Object.entries(value).slice(0, 30)) {
-    output[key] = /(?:password|secret|token|api.?key|credential|authorization|cookie)/iu.test(key)
-      ? "[redacted]"
-      : redactedCapabilityArguments(child, depth + 1);
-  }
-  return output;
-}
-
 async function approveDesktopCapability(request) {
   const sessionId = typeof request?.sessionId === "string" ? request.sessionId.trim() : "";
   const actionId = typeof request?.actionId === "string" ? request.actionId.trim() : "";
@@ -472,12 +594,38 @@ async function approveDesktopCapability(request) {
   if (!sessionId || !actionId || !capabilityId || !executor) {
     throw new Error("A valid capability approval request is required.");
   }
-  const argumentsPreview = JSON.stringify(redactedCapabilityArguments(request?.arguments || {}), null, 2).slice(0, 1800);
+  const explicitDecision = request?.decision === "reject" ? "reject" : "review";
+  const approval = createCapabilityApprovalPresentation({
+    capabilityId,
+    riskLevel,
+    arguments: request?.arguments,
+  });
+  if (explicitDecision === "reject") {
+    const confirmation = await showStudioMessageBox(mainWindow, {
+      type: "warning",
+      title: `Reject ${executor} action`,
+      message: `Reject ${capabilityId}?`,
+      detail: "The paused task will receive this decision and stop the pending action. Completed work is preserved.",
+      buttons: ["Reject action", "Keep waiting"],
+      defaultId: 1,
+      cancelId: 1,
+      noLink: true,
+    });
+    if (confirmation.response !== 0) return { status: "pending", capability_id: capabilityId };
+    const report = {
+      status: "failed",
+      capability_id: capabilityId,
+      code: `${executor}_action_denied`,
+      result: { message: `The user rejected ${capabilityId}.` },
+    };
+    await reportDesktopConversationAction(sessionId, actionId, report);
+    return report;
+  }
   const confirmation = await showStudioMessageBox(mainWindow, {
     type: riskLevel === "T3" ? "error" : "warning",
     title: riskLevel === "T3" ? `Approve destructive ${executor} action` : `Approve ${executor} action`,
-    message: `Allow My Mate to run ${capabilityId}?`,
-    detail: `Risk: ${riskLevel}\n\nArguments:\n${argumentsPreview || "{}"}\n\nThis approval applies only to this one Conversation Action.`,
+    message: approval.description,
+    approval,
     buttons: [riskLevel === "T3" ? "Approve destructive action" : "Approve action", "Cancel"],
     defaultId: 1,
     cancelId: 1,
@@ -1061,18 +1209,28 @@ function registerIpcHandlers() {
     return await bindSessionToWorkspaceProject(grant, sessionId, { access, scope });
   });
   ipcMain.handle("my-mate:workspace:revoke", async (event, request) => {
-    requireWorkspace(event, request);
+    const grant = requireWorkspace(event, request);
     const bindingId = typeof request?.bindingId === "string" ? request.bindingId.trim() : "";
     if (!bindingId) throw new Error("Workspace Binding id is required.");
-    return await desktopControlPlaneRequest(
+    const response = await desktopControlPlaneRequest(
       `/api/internal/desktop/workspace-bindings/${encodeURIComponent(bindingId)}/revoke`,
       { method: "POST", body: "{}" },
     );
+    const previewSessionIds = Array.isArray(response?.closed_preview_session_ids)
+      ? response.closed_preview_session_ids
+      : [];
+    await previewSurfaceHost?.closePreviewSessions(previewSessionIds, grant.capabilityId);
+    const sessionId = typeof response?.binding?.session_id === "string" ? response.binding.session_id : "";
+    if (sessionId && previewSessionIds.length === 0) await previewSurfaceHost?.closeTask(sessionId, grant.capabilityId);
+    return response;
   });
   ipcMain.handle("my-mate:workspace:apply-change-set", async (event, request) => {
     const grant = requireWorkspace(event, request);
     const changeSetId = typeof request?.changeSetId === "string" ? request.changeSetId.trim() : "";
     if (!changeSetId) throw new Error("Workspace Change Set id is required.");
+    const idempotencyKey = typeof request?.idempotencyKey === "string" && request.idempotencyKey.trim()
+      ? request.idempotencyKey.trim()
+      : `desktop:${desktopInstanceId}:${changeSetId}`;
     const confirmation = await showStudioMessageBox(mainWindow, {
       type: "warning",
       title: "Apply reviewed workspace changes",
@@ -1084,9 +1242,7 @@ function registerIpcHandlers() {
       noLink: true,
     });
     if (confirmation.response !== 0) {
-      const error = new Error("Workspace change application was cancelled.");
-      error.code = "workspace-apply-cancelled";
-      throw error;
+      return { cancelled: true };
     }
     return await desktopControlPlaneRequest(
       `/api/internal/desktop/workspace-change-sets/${encodeURIComponent(changeSetId)}/apply`,
@@ -1095,6 +1251,7 @@ function registerIpcHandlers() {
         body: JSON.stringify({
           desktop_instance_id: desktopInstanceId,
           capability_id: grant.capabilityId,
+          idempotency_key: idempotencyKey,
           comment: "Reviewed and applied in My Mate Desktop",
         }),
       },
@@ -1106,18 +1263,191 @@ function registerIpcHandlers() {
   });
   ipcMain.handle("my-mate:workspace:preview", async (event, request) => {
     const grant = requireWorkspace(event, request);
+    const taskId = typeof request?.taskId === "string" ? request.taskId.trim() : "";
+    if (!taskId) {
+      const error = new Error("A Task is required to create an embedded Preview.");
+      error.code = "preview-task-required";
+      throw error;
+    }
     const preview = await workspacePreviewHost.start({
       workspaceRoot: grant.rootPath,
       relativePath: request?.relativePath || "",
     });
-    await shell.openExternal(preview.url);
-    return { url: preview.url, reused: preview.reused };
+    const allowedOrigin = new URL(preview.url).origin;
+    let registeredPreviewSessionId = "";
+    // Resolve the root owner before allocating native WebContents so child Agents
+    // cannot create a local Preview that the Control Plane later rejects.
+    try {
+      const owner = await desktopControlPlaneRequest(
+        `/api/internal/desktop/sessions/${encodeURIComponent(taskId)}/browser-preview-owner`,
+      );
+      const ownerTaskId = typeof owner?.owner_session_id === "string" ? owner.owner_session_id.trim() : "";
+      if (!ownerTaskId) throw new Error("Preview owner resolution did not return a root Task.");
+      const reusable = previewSurfaceHost.findReusablePreview({
+        taskId: ownerTaskId,
+        workspaceCapabilityId: grant.capabilityId,
+        allowedOrigin,
+        url: preview.url,
+      });
+      if (reusable) {
+        await workspacePreviewHost.release(preview.leaseKey).catch(() => undefined);
+        return { ...reusable, reused: true };
+      }
+      const previewSessionId = `preview_${randomUUID()}`;
+      registeredPreviewSessionId = previewSessionId;
+      const registration = await desktopControlPlaneRequest(
+        `/api/internal/desktop/sessions/${encodeURIComponent(taskId)}/browser-previews`,
+        {
+          method: "POST",
+          body: JSON.stringify({
+            preview_session_id: previewSessionId,
+            allowed_origin: allowedOrigin,
+            entry_relative_path: preview.entryRelativePath,
+            desktop_instance_id: desktopInstanceId,
+            desktop_runtime_id: desktopRuntimeId,
+            workspace_capability_id: grant.capabilityId,
+            status: "loading",
+          }),
+        },
+      );
+      const persistence = registration?.desktop_preview;
+      if (
+        typeof persistence?.workspace_binding_id !== "string" ||
+        persistence.desktop_runtime_id !== desktopRuntimeId ||
+        typeof persistence?.state_revision !== "number" ||
+        registration?.preview?.session_id !== ownerTaskId
+      ) throw new Error("Preview registration did not return a valid Desktop attestation.");
+      previewPersistence.set(previewSessionId, {
+        ownerSessionId: registration.preview.session_id,
+        workspaceBindingId: persistence.workspace_binding_id,
+        workspaceCapabilityId: grant.capabilityId,
+        stateRevision: persistence.state_revision,
+      });
+      if (Array.isArray(registration.replaced_preview_session_ids)) {
+        await previewSurfaceHost.closePreviewSessions(registration.replaced_preview_session_ids, grant.capabilityId);
+      }
+      const surface = await previewSurfaceHost.create({
+        previewSessionId,
+        taskId: ownerTaskId,
+        workspaceCapabilityId: grant.capabilityId,
+        url: preview.url,
+        allowedOrigin,
+      });
+      workspacePreviewLeases.set(surface.preview_session_id, preview.leaseKey);
+      return { ...surface, reused: preview.reused || surface.reused };
+    } catch (error) {
+      if (registeredPreviewSessionId && previewPersistence.has(registeredPreviewSessionId)) {
+        await queuePreviewClose({ previewSessionId: registeredPreviewSessionId }, "native_surface_create_failed").catch(() => undefined);
+      }
+      await workspacePreviewHost.release(preview.leaseKey).catch(() => undefined);
+      throw error;
+    }
+  });
+  ipcMain.handle("my-mate:preview:mount", (event, request) => {
+    requireWorkspace(event, { capabilityId: request?.workspaceCapabilityId });
+    return previewSurfaceHost.mount(request || {});
+  });
+  ipcMain.handle("my-mate:preview:unmount", (event, request) => {
+    requireWorkspace(event, { capabilityId: request?.workspaceCapabilityId });
+    return previewSurfaceHost.unmount(request || {});
+  });
+  ipcMain.handle("my-mate:preview:bounds", (event, request) => {
+    requireWorkspace(event, { capabilityId: request?.workspaceCapabilityId });
+    return previewSurfaceHost.setBounds(request || {});
+  });
+  ipcMain.handle("my-mate:preview:state", (event, request) => {
+    requireWorkspace(event, { capabilityId: request?.workspaceCapabilityId });
+    return previewSurfaceHost.state(request || {});
+  });
+  ipcMain.handle("my-mate:preview:reload", async (event, request) => {
+    requireWorkspace(event, { capabilityId: request?.workspaceCapabilityId });
+    return await previewSurfaceHost.reload(request || {});
+  });
+  ipcMain.handle("my-mate:preview:back", async (event, request) => {
+    requireWorkspace(event, { capabilityId: request?.workspaceCapabilityId });
+    return await previewSurfaceHost.history(request || {}, "back");
+  });
+  ipcMain.handle("my-mate:preview:forward", async (event, request) => {
+    requireWorkspace(event, { capabilityId: request?.workspaceCapabilityId });
+    return await previewSurfaceHost.history(request || {}, "forward");
+  });
+  ipcMain.handle("my-mate:preview:viewport", (event, request) => {
+    requireWorkspace(event, { capabilityId: request?.workspaceCapabilityId });
+    return previewSurfaceHost.setViewport(request || {});
+  });
+  ipcMain.handle("my-mate:preview:console", (event, request) => {
+    requireWorkspace(event, { capabilityId: request?.workspaceCapabilityId });
+    return previewSurfaceHost.consoleEntries(request || {});
+  });
+  ipcMain.handle("my-mate:preview:network-failures", (event, request) => {
+    requireWorkspace(event, { capabilityId: request?.workspaceCapabilityId });
+    return previewSurfaceHost.networkFailures(request || {});
+  });
+  ipcMain.handle("my-mate:preview:screenshot", async (event, request) => {
+    requireWorkspace(event, { capabilityId: request?.workspaceCapabilityId });
+    return await previewSurfaceHost.captureScreenshot(request || {});
+  });
+  ipcMain.handle("my-mate:preview:devtools", (event, request) => {
+    requireWorkspace(event, { capabilityId: request?.workspaceCapabilityId });
+    return previewSurfaceHost.openDevTools(request || {});
+  });
+  ipcMain.handle("my-mate:preview:open-external", async (event, request) => {
+    requireWorkspace(event, { capabilityId: request?.workspaceCapabilityId });
+    return await previewSurfaceHost.openExternal(request || {});
+  });
+  ipcMain.handle("my-mate:preview:close", async (event, request) => {
+    requireWorkspace(event, { capabilityId: request?.workspaceCapabilityId });
+    try {
+      return await previewSurfaceHost.close(request || {});
+    } catch (error) {
+      if (error?.code !== "preview_session_not_found") throw error;
+      const taskId = typeof request?.taskId === "string" ? request.taskId.trim() : "";
+      const previewSessionId = typeof request?.previewSessionId === "string" ? request.previewSessionId.trim() : "";
+      if (!taskId || !previewSessionId) throw error;
+      await desktopControlPlaneRequest(
+        `/api/internal/desktop/sessions/${encodeURIComponent(taskId)}/browser-previews/${encodeURIComponent(previewSessionId)}/close`,
+        { method: "POST", body: JSON.stringify({}) },
+      );
+      return { ok: true, preview_session_id: previewSessionId, task_id: taskId, closed: true, native_surface_missing: true };
+    }
+  });
+  ipcMain.handle("my-mate:preview:close-task", async (event, request) => {
+    requireWorkspace(event, { capabilityId: request?.workspaceCapabilityId });
+    const taskId = typeof request?.taskId === "string" ? request.taskId.trim() : "";
+    if (!taskId) throw new Error("A Task is required to close its Preview.");
+    await previewSurfaceHost.closeTask(taskId, request.workspaceCapabilityId);
+    return { ok: true, task_id: taskId };
   });
 }
 
 function configureSessionSecurity() {
+  const studioCsp = [
+    "default-src 'self'",
+    "base-uri 'none'",
+    "object-src 'none'",
+    "frame-ancestors 'none'",
+    "form-action 'self'",
+    "script-src 'self' 'wasm-unsafe-eval'",
+    "style-src 'self' 'unsafe-inline'",
+    "img-src 'self' data: blob: http: https:",
+    "font-src 'self' data:",
+    `connect-src 'self' ${STUDIO_ORIGIN.replace(/^http/u, "ws")}`,
+    "worker-src 'self' blob:",
+    "frame-src 'self' blob:",
+  ].join("; ");
   session.defaultSession.setPermissionCheckHandler(() => false);
   session.defaultSession.setPermissionRequestHandler((_webContents, _permission, callback) => callback(false));
+  session.defaultSession.webRequest.onHeadersReceived(
+    { urls: [`${STUDIO_ORIGIN}/*`] },
+    (details, callback) => {
+      const responseHeaders = { ...(details.responseHeaders || {}) };
+      for (const name of Object.keys(responseHeaders)) {
+        if (name.toLowerCase() === "content-security-policy") delete responseHeaders[name];
+      }
+      responseHeaders["Content-Security-Policy"] = [studioCsp];
+      callback({ responseHeaders });
+    },
+  );
   session.defaultSession.webRequest.onBeforeSendHeaders((details, callback) => {
     callback({
       requestHeaders: injectStudioBearerAuthorization({
@@ -1130,7 +1460,7 @@ function configureSessionSecurity() {
   });
 }
 
-function createMainWindow() {
+function createMainWindow({ startup = false } = {}) {
   const window = new BrowserWindow({
     title: "My Mate Studio",
     width: 1480,
@@ -1161,16 +1491,27 @@ function createMainWindow() {
       window.webContents.send("my-mate:dialog:request", pending.request);
     }
   });
-  window.once("ready-to-show", () => window.show());
+  window.webContents.on("render-process-gone", () => {
+    void previewSurfaceHost?.closeAll();
+  });
+  window.once("ready-to-show", () => {
+    window.show();
+    window.focus();
+  });
   window.on("closed", () => {
     settlePendingStudioDialogs();
     mainWindow = null;
   });
-  void window.loadURL(STUDIO_URL);
+  if (startup) {
+    void window.loadFile(path.join(__dirname, "startup.html"));
+  } else {
+    void window.loadURL(STUDIO_URL);
+  }
   return window;
 }
 
 app.whenReady().then(async () => {
+  if (!hasSingleInstanceLock) return;
   appendStartupLog("app-ready");
   await restoreDesktopIdentity();
   appendStartupLog("identity-ready");
@@ -1178,7 +1519,12 @@ app.whenReady().then(async () => {
     userDataPath: app.getPath("userData"),
     safeStorage,
   });
+  serviceSecretVault = new ServiceSecretVault({
+    userDataPath: app.getPath("userData"),
+    safeStorage,
+  });
   await loadStudioBearerCredential();
+  const providerSecretKey = process.env.MY_MATE_PROVIDER_SECRET_KEY || await serviceSecretVault.readOrCreate();
   browserCapabilityHost = new BrowserCapabilityHost({
     app,
     BrowserWindow,
@@ -1186,12 +1532,38 @@ app.whenReady().then(async () => {
     dialog: { showMessageBox: (...args) => showStudioMessageBox(...args) },
     getParentWindow: () => mainWindow,
   });
+  previewSurfaceHost = new PreviewSurfaceHost({
+    WebContentsView,
+    session,
+    shell,
+    evidenceRoot: path.join(app.getPath("userData"), "preview-evidence"),
+    getParentWindow: () => mainWindow,
+    onRegister: (preview) => browserCapabilityHost.registerLocalPreview(preview),
+    onUnregister: async (preview) => {
+      browserCapabilityHost.unregisterLocalPreview(preview.previewSessionId, preview.ownerSessionId);
+      const leaseKey = workspacePreviewLeases.get(preview.previewSessionId);
+      workspacePreviewLeases.delete(preview.previewSessionId);
+      if (leaseKey) await workspacePreviewHost.release(leaseKey).catch(() => undefined);
+      await queuePreviewClose(preview, "native_surface_closed").catch(() => undefined);
+    },
+    onEvent: (payload) => {
+      if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send("my-mate:preview:event", payload);
+      const state = payload?.state;
+      if (state?.preview_session_id) void queuePreviewStateWrite(state).catch(() => undefined);
+    },
+  });
   supervisor = new ServiceSupervisor({
     repoRoot,
     desktopBridgeToken,
     desktopInstanceId,
+    providerSecretKey,
     packaged: app.isPackaged,
     runtimeDataDir: app.isPackaged ? path.join(app.getPath("userData"), "runtime") : "",
+    // Development keeps its existing storage mode but still needs to identify
+    // a stale Control Plane that owns the source data directory.
+    controlPlaneLeaseDataDir: app.isPackaged
+      ? path.join(app.getPath("userData"), "runtime")
+      : path.join(repoRoot, "services", "control-plane", "data"),
     logRoot: path.join(app.getPath("userData"), "logs"),
   });
   runtimeProvisioner = new RuntimeProvisioner({ runtimeRoot: repoRoot });
@@ -1202,10 +1574,19 @@ app.whenReady().then(async () => {
   registerIpcHandlers();
   await restoreWorkspaceGrant();
   appendStartupLog("desktop-host-ready");
+  mainWindow = createMainWindow({ startup: true });
+  appendStartupLog("window-created");
+  if (pendingWindowReveal) revealMainWindow();
   try {
     await supervisor.startAll();
     await reconcileWorkspaceProjects();
+    await reconcileDesktopPreviews();
+    previewHeartbeatTimer = setInterval(() => {
+      void reconcileDesktopPreviews().catch(() => undefined);
+    }, PREVIEW_HEARTBEAT_INTERVAL_MS);
+    previewHeartbeatTimer.unref?.();
     appendStartupLog("services-ready");
+    desktopServicesReady = true;
   } catch (error) {
     await dialog.showMessageBox({
       type: "error",
@@ -1216,8 +1597,12 @@ app.whenReady().then(async () => {
     app.quit();
     return;
   }
-  mainWindow = createMainWindow();
-  appendStartupLog("window-created");
+  if (!mainWindow || mainWindow.isDestroyed()) {
+    mainWindow = createMainWindow();
+  } else {
+    await mainWindow.loadURL(STUDIO_URL);
+  }
+  appendStartupLog("studio-loaded");
   notificationHost = new DesktopNotificationHost({
     Notification,
     statePath: desktopNotificationStatePath(),
@@ -1229,7 +1614,11 @@ app.whenReady().then(async () => {
   await notificationHost.start();
   configureAutoUpdates();
   app.on("activate", () => {
-    if (BrowserWindow.getAllWindows().length === 0) mainWindow = createMainWindow();
+    if (BrowserWindow.getAllWindows().length === 0) {
+      revealMainWindow();
+      return;
+    }
+    revealMainWindow();
   });
 }).catch(async (error) => {
   appendStartupLog("startup-failed", error);
@@ -1245,12 +1634,27 @@ app.whenReady().then(async () => {
   }
 });
 
-app.on("before-quit", () => {
+app.on("before-quit", (event) => {
+  if (!hasSingleInstanceLock) return;
+  if (shutdownComplete) return;
+  event.preventDefault();
   quitting = true;
-  void browserCapabilityHost?.closeAll({ terminateUserBrowsers: true });
-  void workspacePreviewHost.closeAll();
-  notificationHost?.stop();
-  supervisor?.stopAll();
+  if (shutdownPromise) return;
+  shutdownPromise = Promise.race([
+    (async () => {
+      await previewSurfaceHost?.closeAll();
+      await workspacePreviewHost.closeAll();
+      await browserCapabilityHost?.closeAll({ terminateUserBrowsers: true });
+    })(),
+    new Promise((resolve) => setTimeout(resolve, 3_000)),
+  ]).finally(() => {
+    if (previewHeartbeatTimer) clearInterval(previewHeartbeatTimer);
+    previewHeartbeatTimer = null;
+    notificationHost?.stop();
+    supervisor?.stopAll();
+    shutdownComplete = true;
+    app.quit();
+  });
 });
 
 app.on("window-all-closed", () => {

@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { getSkillHost } from "../src/skill-host.js";
 import { getSkill } from "../src/registry-store.js";
+import { getSession, saveSession } from "../src/session-store.js";
 import {
   cleanupTestArtifacts,
   getJson,
@@ -40,6 +41,35 @@ test("Task execution route persists explicit Direct and published Workflow choic
   } finally {
     await server.close();
     cleanupTestArtifacts({ sessionId, templateId: "mobile-test-template" });
+  }
+});
+
+test("ordinary direct turn completion allows switching the execution route for the next turn", async () => {
+  resetTestRoot();
+  const server = await startTestServer();
+  let sessionId = "";
+  try {
+    const created = await postJson(`${server.baseUrl}/api/sessions`, { title: "Completed direct task" });
+    assert.equal(created.status, 201);
+    sessionId = created.body.session.session_id;
+
+    // An ordinary direct conversation turn settles as completed with no durable
+    // orchestration (no confirmed proposal, run, or active run). Switching the
+    // execution route for the next request must not be locked by that status.
+    const settled = getSession(sessionId);
+    settled!.status = "completed";
+    saveSession(settled!);
+
+    const updated = await putJson(`${server.baseUrl}/api/sessions/${sessionId}/execution-route`, {
+      mode: "auto",
+      source: "user",
+      reason: "Switch for the next request.",
+    });
+    assert.equal(updated.status, 200, JSON.stringify(updated.body));
+    assert.equal(updated.body.execution_route.mode, "auto");
+  } finally {
+    await server.close();
+    cleanupTestArtifacts({ sessionId });
   }
 });
 

@@ -1,5 +1,4 @@
 import crypto from "node:crypto";
-import fs from "node:fs";
 import path from "node:path";
 import { PROVIDER_SECRETS_DIR } from "./config.js";
 import { getJsonStorageBackend } from "./storage-backend.js";
@@ -16,7 +15,7 @@ interface EncryptedProviderSecretRecord {
   updated_at: string;
 }
 
-const MASTER_KEY_FILE = ".provider-master-key";
+const MINIMUM_MASTER_KEY_LENGTH = 32;
 
 function secretPath(connectionId: string): string {
   return path.join(PROVIDER_SECRETS_DIR, `${connectionId}.json`);
@@ -24,37 +23,31 @@ function secretPath(connectionId: string): string {
 
 function decodeConfiguredKey(value: string): Buffer {
   const trimmed = value.trim();
+  if (!trimmed) throw new Error("MY_MATE_PROVIDER_SECRET_KEY must not be empty.");
   if (/^[a-f0-9]{64}$/i.test(trimmed)) return Buffer.from(trimmed, "hex");
   try {
     const decoded = Buffer.from(trimmed, "base64");
     if (decoded.length === 32) return decoded;
   } catch {
-    // Hash arbitrary deployment secrets into the required key length.
+    // Fall through to the explicitly length-checked passphrase format.
+  }
+  if (trimmed.length < MINIMUM_MASTER_KEY_LENGTH) {
+    throw new Error(
+      `MY_MATE_PROVIDER_SECRET_KEY must be a 32-byte base64/hex key or at least ${MINIMUM_MASTER_KEY_LENGTH} characters.`,
+    );
   }
   return crypto.createHash("sha256").update(trimmed, "utf8").digest();
 }
 
-function localMasterKey(): Buffer {
-  fs.mkdirSync(PROVIDER_SECRETS_DIR, { recursive: true });
-  const file = path.join(PROVIDER_SECRETS_DIR, MASTER_KEY_FILE);
-  try {
-    const generated = crypto.randomBytes(32).toString("base64");
-    fs.writeFileSync(file, generated, { encoding: "utf8", flag: "wx", mode: 0o600 });
-  } catch (error) {
-    const code = error instanceof Error && "code" in error ? String(error.code) : "";
-    if (code !== "EEXIST") throw error;
-  }
-  try {
-    fs.chmodSync(file, 0o600);
-  } catch {
-    // Some Windows filesystems do not expose POSIX mode enforcement.
-  }
-  return decodeConfiguredKey(fs.readFileSync(file, "utf8"));
-}
-
 function masterKey(): Buffer {
   const configured = process.env.MY_MATE_PROVIDER_SECRET_KEY;
-  return configured?.trim() ? decodeConfiguredKey(configured) : localMasterKey();
+  if (!configured?.trim()) {
+    throw new Error(
+      "MY_MATE_PROVIDER_SECRET_KEY is required for managed Provider credentials. " +
+      "My Mate Desktop supplies it from Electron safeStorage; server deployments must configure it explicitly.",
+    );
+  }
+  return decodeConfiguredKey(configured);
 }
 
 function additionalData(connectionId: string, workspaceId: string): Buffer {

@@ -22,6 +22,8 @@ import type { PlannerInvocationOptions } from "./provider.js";
 import { localSemanticPlannerProvider } from "./local-semantic.js";
 import { registerPlannerProvider } from "./registry.js";
 import { validateRunRequestForTemplate } from "./rule-based.js";
+import { getProviderConnection } from "../provider-connection-store.js";
+import { getManagedProviderCredential } from "../provider-secret-store.js";
 
 export const LLM_CLAUDE_PROVIDER_ID = "llm_claude_v1";
 
@@ -29,7 +31,12 @@ const SELECT_TEMPLATE_TOOL_NAME = "select_template";
 const SHAPE_DAG_TOOL_NAME = "shape_dag";
 
 // Allow tests / future providers to inject a custom client factory.
-export type AnthropicClientFactory = () => Anthropic;
+export interface AnthropicPlannerClientConfig {
+  apiKey: string;
+  baseURL?: string;
+}
+
+export type AnthropicClientFactory = (config?: AnthropicPlannerClientConfig) => Anthropic;
 
 let clientFactory: AnthropicClientFactory | null = null;
 
@@ -37,19 +44,37 @@ export function setAnthropicClientFactory(factory: AnthropicClientFactory | null
   clientFactory = factory;
 }
 
-function buildDefaultClient(): Anthropic {
-  const apiKey = process.env.ANTHROPIC_API_KEY;
-  if (!apiKey) {
-    throw new Error("ANTHROPIC_API_KEY is not set");
+function plannerClientConfig(options?: PlannerInvocationOptions): AnthropicPlannerClientConfig {
+  const connectionId = options?.providerConnectionId?.trim();
+  if (!connectionId) throw new Error("Planner requires a verified Provider Connection.");
+  const connection = getProviderConnection(connectionId);
+  if (!connection || connection.status !== "active" || connection.verification?.status !== "verified") {
+    throw new Error(`Planner Provider Connection ${connectionId} is unavailable or unverified.`);
   }
-  return new Anthropic({ apiKey });
+  if (connection.protocol !== "anthropic-messages") {
+    throw new Error(`Planner Provider Connection ${connectionId} must use anthropic-messages.`);
+  }
+  if (!connection.base_url) throw new Error(`Planner Provider Connection ${connectionId} has no HTTP endpoint.`);
+  const apiKey = connection.credential_source === "managed"
+    ? getManagedProviderCredential(connection.connection_id)
+    : process.env[connection.credential_env]?.trim() || null;
+  if (!apiKey) throw new Error(`Credential for Planner Provider Connection ${connectionId} is unavailable.`);
+  return { apiKey, baseURL: connection.base_url };
 }
 
-function getClient(): Anthropic {
+function getClient(options?: PlannerInvocationOptions): Anthropic {
+  // Tests and embeddings may inject a fully constructed client without
+  // requiring a production credential. When a Connection is supplied, still
+  // resolve it so the factory can assert base URL and credential routing.
   if (clientFactory) {
-    return clientFactory();
+    return clientFactory(options?.providerConnectionId?.trim() ? plannerClientConfig(options) : undefined);
   }
-  return buildDefaultClient();
+  const config = plannerClientConfig(options);
+  return new Anthropic({
+    apiKey: config.apiKey,
+    ...(config.baseURL ? { baseURL: config.baseURL } : {}),
+    maxRetries: 0,
+  });
 }
 
 interface SelectTemplateToolInput {
@@ -234,22 +259,30 @@ const SHAPE_DAG_TOOL_SCHEMA = {
   },
 };
 
-function withTimeout<T>(promise: Promise<T>, ms: number, label: string): Promise<T> {
-  return new Promise<T>((resolve, reject) => {
-    const timer = setTimeout(() => {
-      reject(new Error(`${label} timed out after ${ms}ms`));
-    }, ms);
-    promise.then(
-      (value) => {
-        clearTimeout(timer);
-        resolve(value);
-      },
-      (error) => {
-        clearTimeout(timer);
-        reject(error);
-      },
-    );
+async function createPlannerMessage(
+  client: Anthropic,
+  body: Anthropic.MessageCreateParamsNonStreaming,
+  label: string,
+  timeoutMs: number,
+): Promise<Anthropic.Message> {
+  const controller = new AbortController();
+  const timeoutError = Object.assign(new Error(`${label} timed out after ${timeoutMs}ms`), {
+    code: "planner_provider_timeout",
+    timeout_ms: timeoutMs,
   });
+  const timer = setTimeout(() => controller.abort(timeoutError), timeoutMs);
+  try {
+    return await client.messages.create(body, {
+      signal: controller.signal,
+      maxRetries: 0,
+      timeout: timeoutMs,
+    });
+  } catch (error) {
+    if (controller.signal.aborted) throw timeoutError;
+    throw error;
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 function parseToolCall(message: Anthropic.Message): SelectTemplateToolInput | null {
@@ -317,9 +350,9 @@ async function callLlmForTemplate(
   publishedTemplates: WorkflowTemplateRecord[],
   options?: PlannerInvocationOptions,
 ): Promise<SelectTemplateToolInput> {
-  const client = getClient();
+  const client = getClient(options);
   const model = options?.model?.trim() || PLANNER_LLM_MODEL;
-  const request = client.messages.create({
+  const message = await createPlannerMessage(client, {
     model,
     max_tokens: PLANNER_LLM_MAX_TOKENS,
     system: buildSystemPrompt(options),
@@ -328,12 +361,7 @@ async function callLlmForTemplate(
     messages: [
       { role: "user", content: buildUserPrompt(intent, publishedTemplates) },
     ],
-  });
-  const message = (await withTimeout(
-    request as Promise<Anthropic.Message>,
-    PLANNER_LLM_TIMEOUT_MS,
-    "planner LLM call",
-  )) as Anthropic.Message;
+  }, "planner LLM call", options?.timeoutMs ?? PLANNER_LLM_TIMEOUT_MS);
   const tool = parseToolCall(message);
   if (!tool) {
     throw new Error("planner LLM did not return select_template tool call");
@@ -346,9 +374,9 @@ async function callLlmForDagShape(
   baseDraft: PlannerDagDraftResponse,
   options?: PlannerInvocationOptions,
 ): Promise<ShapeDagToolInput> {
-  const client = getClient();
+  const client = getClient(options);
   const model = options?.model?.trim() || PLANNER_LLM_MODEL;
-  const llmRequest = client.messages.create({
+  const message = await createPlannerMessage(client, {
     model,
     max_tokens: PLANNER_LLM_MAX_TOKENS,
     system: buildDagShapeSystemPrompt(options),
@@ -357,12 +385,7 @@ async function callLlmForDagShape(
     messages: [
       { role: "user", content: buildDagShapeUserPrompt(request, baseDraft) },
     ],
-  });
-  const message = (await withTimeout(
-    llmRequest as Promise<Anthropic.Message>,
-    PLANNER_LLM_TIMEOUT_MS,
-    "planner DAG LLM call",
-  )) as Anthropic.Message;
+  }, "planner DAG LLM call", options?.timeoutMs ?? PLANNER_LLM_TIMEOUT_MS);
   const tool = parseDagShapeToolCall(message);
   if (!tool) {
     throw new Error("planner LLM did not return shape_dag tool call");

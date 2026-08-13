@@ -24,13 +24,16 @@ policy, package, installation, and invocation state as the Control Plane.
 
 ## M14: Core Skill catalog
 
-The bundled catalog contains 15 packages:
+The bundled catalog contains 20 packages:
 
 - Artifact workflows: `artifact-code`, `artifact-document`, `artifact-pdf`,
-  `artifact-presentation`, `artifact-spreadsheet`, and `artifact-transform`.
-- Research workflows: `web-research` and `arxiv-research`.
+  `artifact-presentation`, `artifact-spreadsheet`, `artifact-transform`, and
+  `diagram-authoring`.
+- Research workflows: `web-research`, `arxiv-research`, `web-tools-guide`,
+  and `social-competitive-research`.
 - Coding workflows: `repository-inspection`, `coding-plan`, `code-review`,
   `systematic-debugging`, and `test-driven-development`.
+- Content workflows: `copy-humanizer` and `content-compliance-check`.
 - Host and integration workflows: `desktop-diagnostics` and `github-workflow`.
 
 These packages provide bounded instructions, activation metadata, declared

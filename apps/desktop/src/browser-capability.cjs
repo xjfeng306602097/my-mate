@@ -3,19 +3,27 @@ const fs = require("node:fs");
 const net = require("node:net");
 const path = require("node:path");
 const { spawn } = require("node:child_process");
-const { randomUUID } = require("node:crypto");
+const { createHash, randomUUID } = require("node:crypto");
 const WebSocket = require("ws");
+const { boundedText } = require("./preview-surface-host.cjs");
 
 const MAX_SNAPSHOT_ELEMENTS = 200;
 const DEFAULT_SNAPSHOT_CHARS = 20_000;
 const CDP_START_TIMEOUT_MS = 15_000;
 const BROWSER_SNAPSHOT_TIMEOUT_MS = 30_000;
+const MAX_BROWSER_DEBUG_ENTRIES = 100;
+const MAX_BROWSER_SCREENSHOT_BYTES = 8 * 1024 * 1024;
 const CAPABILITY_IDS = new Set([
   "browser_navigate",
   "browser_snapshot",
   "browser_click",
   "browser_type",
   "browser_back",
+  "browser_reload",
+  "browser_screenshot",
+  "browser_console",
+  "browser_network_failures",
+  "browser_set_viewport",
   "browser_close",
 ]);
 
@@ -71,6 +79,19 @@ function isPrivateAddress(address) {
   return normalized.startsWith("fc") || normalized.startsWith("fd") ||
     /^(?:fe[89ab])/u.test(normalized) || normalized.startsWith("ff") ||
     normalized.startsWith("2001:db8:");
+}
+
+function safeBrowserEvidenceUrl(value) {
+  try {
+    const parsed = new URL(String(value || ""));
+    parsed.username = "";
+    parsed.password = "";
+    parsed.search = "";
+    parsed.hash = "";
+    return parsed.href;
+  } catch {
+    return "";
+  }
 }
 
 async function assertPublicBrowserUrl(value, options = {}) {
@@ -320,6 +341,37 @@ class BrowserCapabilityHost {
     this.userBrowsers = new Map();
   }
 
+  registerLocalPreview(input = {}) {
+    const id = String(input.previewSessionId || "").trim();
+    const ownerSessionId = String(input.ownerSessionId || "").trim();
+    if (!id || !ownerSessionId || !input.webContents || !input.allowedOrigin) {
+      throw capabilityError("browser_preview_invalid", "Registered local Preview is invalid.");
+    }
+    const allowedOrigin = new URL(input.allowedOrigin).origin;
+    this.sessions.set(id, {
+      id,
+      ownerSessionId,
+      mode: "local-preview",
+      allowedOrigin,
+      webContents: input.webContents,
+      getConsole: input.getConsole || (() => []),
+      getNetworkFailures: input.getNetworkFailures || (() => []),
+      setViewport: input.setViewport || (() => undefined),
+      closeSurface: input.close || (() => undefined),
+      url: input.url || input.webContents.getURL?.() || allowedOrigin,
+      title: "",
+    });
+    return id;
+  }
+
+  unregisterLocalPreview(previewSessionId, ownerSessionId = "") {
+    const browser = this.sessions.get(String(previewSessionId || ""));
+    if (!browser || browser.mode !== "local-preview") return false;
+    if (ownerSessionId && browser.ownerSessionId !== ownerSessionId) return false;
+    this.sessions.delete(browser.id);
+    return true;
+  }
+
   async execute(request) {
     const capabilityId = String(request?.capabilityId || "").trim();
     const sessionId = String(request?.sessionId || "").trim();
@@ -330,11 +382,19 @@ class BrowserCapabilityHost {
       throw capabilityError("browser_capability_invalid", "Browser capability request is invalid.");
     }
     if (capabilityId === "browser_navigate") return await this.navigate(sessionId, args);
-    const browser = this.requireSession(sessionId, args.browser_session_id);
+    const browser = this.requireSession(sessionId, args.browser_session_id || args.preview_session_id);
+    if (args.preview_session_id && browser.mode !== "local-preview") {
+      throw capabilityError("browser_preview_invalid", "Preview Session is not a registered local Preview.");
+    }
     if (capabilityId === "browser_snapshot") return await this.snapshot(browser, args.max_chars);
     if (capabilityId === "browser_click") return await this.click(browser, args.ref);
     if (capabilityId === "browser_type") return await this.type(browser, args.ref, args.text);
     if (capabilityId === "browser_back") return await this.back(browser);
+    if (capabilityId === "browser_reload") return await this.reload(browser);
+    if (capabilityId === "browser_screenshot") return await this.screenshot(browser);
+    if (capabilityId === "browser_console") return await this.consoleEntries(browser);
+    if (capabilityId === "browser_network_failures") return await this.networkFailures(browser);
+    if (capabilityId === "browser_set_viewport") return await this.setViewport(browser, args.mode);
     return await this.close(browser);
   }
 
@@ -348,6 +408,19 @@ class BrowserCapabilityHost {
   }
 
   async navigate(ownerSessionId, args) {
+    const previewSessionId = String(args.preview_session_id || "").trim();
+    if (previewSessionId) {
+      const browser = this.requireSession(ownerSessionId, previewSessionId);
+      if (browser.mode !== "local-preview") {
+        throw capabilityError("browser_preview_invalid", "Preview Session is not a registered local Preview.");
+      }
+      const target = new URL(String(args.url || browser.webContents.getURL?.() || browser.url || browser.allowedOrigin), browser.allowedOrigin);
+      if (target.origin !== browser.allowedOrigin) {
+        throw capabilityError("browser_url_private", "Registered local Preview navigation is restricted to its exact origin.");
+      }
+      await this.navigateSession(browser, target.href, args.read_only_extract === true);
+      return await this.state(browser, { created: false, preview_session_id: browser.id });
+    }
     const parsed = await assertPublicBrowserUrl(args.url);
     const requestedMode = ["chrome", "edge"].includes(args.mode) ? args.mode : "isolated";
     let browser = args.browser_session_id
@@ -406,7 +479,42 @@ class BrowserCapabilityHost {
         event.preventDefault();
       }
     });
-    return { id, ownerSessionId, mode: "isolated", window, url: "", title: "" };
+    const browser = { id, ownerSessionId, mode: "isolated", window, webContents: window.webContents, url: "", title: "", console: [], networkFailures: [] };
+    this.attachDebugCapture(browser, isolatedSession);
+    return browser;
+  }
+
+  attachDebugCapture(browser, browserSession) {
+    const contents = browser.webContents;
+    contents?.on?.("console-message", (...args) => {
+      const details = args.find((item) => item && typeof item === "object" && Object.hasOwn(item, "message"));
+      const message = boundedText(details?.message || args[2] || "");
+      if (!message) return;
+      browser.console.push({
+        level: boundedText(details?.level || args[1] || "info", 24),
+        message,
+        source: boundedText(details?.sourceId || args[4] || "", 240),
+        line: Math.max(0, Number(details?.lineNumber || args[3] || 0)),
+        at: new Date().toISOString(),
+      });
+      if (browser.console.length > MAX_BROWSER_DEBUG_ENTRIES) browser.console.splice(0, browser.console.length - MAX_BROWSER_DEBUG_ENTRIES);
+    });
+    contents?.on?.("did-fail-load", (_event, code, description, url) => {
+      if (code === -3) return;
+      browser.networkFailures.push({ code: Number(code), description: boundedText(description, 240), url: safeBrowserEvidenceUrl(url), at: new Date().toISOString() });
+      if (browser.networkFailures.length > MAX_BROWSER_DEBUG_ENTRIES) browser.networkFailures.splice(0, browser.networkFailures.length - MAX_BROWSER_DEBUG_ENTRIES);
+    });
+    browserSession?.webRequest?.onErrorOccurred?.({ urls: ["http://*/*", "https://*/*"] }, (details) => {
+      if (details.webContentsId && details.webContentsId !== contents.id) return;
+      browser.networkFailures.push({
+        code: boundedText(details.error || "request_failed", 80),
+        description: boundedText(details.error || "Request failed.", 240),
+        url: safeBrowserEvidenceUrl(details.url),
+        resource_type: boundedText(details.resourceType || "other", 40),
+        at: new Date().toISOString(),
+      });
+      if (browser.networkFailures.length > MAX_BROWSER_DEBUG_ENTRIES) browser.networkFailures.splice(0, browser.networkFailures.length - MAX_BROWSER_DEBUG_ENTRIES);
+    });
   }
 
   async createUserBrowser(ownerSessionId, mode, initialUrl) {
@@ -473,23 +581,26 @@ class BrowserCapabilityHost {
   }
 
   async navigateSession(browser, url, readOnlyExtract = false) {
-    if (browser.mode === "isolated") {
+    if (browser.mode === "isolated" || browser.mode === "local-preview") {
       if (readOnlyExtract) {
         const domReady = new Promise((resolve, reject) => {
           const timeout = setTimeout(
             () => reject(capabilityError("browser_dom_ready_timeout", "Browser page DOM did not become ready in time.")),
             15_000,
           );
-          browser.window.webContents.once("dom-ready", () => {
+          browser.webContents.once("dom-ready", () => {
             clearTimeout(timeout);
             resolve();
           });
         });
-        void browser.window.loadURL(url).catch(() => undefined);
+        void browser.webContents.loadURL(url).catch(() => undefined);
         await domReady;
-        browser.window.webContents.stop();
+        // A local Preview is a user-visible surface; freezing it with stop()
+        // would interrupt the page the user is watching. Hidden isolated
+        // windows still stop nonessential loading after DOM readiness.
+        if (browser.mode !== "local-preview") browser.webContents.stop();
       } else {
-        await browser.window.loadURL(url);
+        await browser.webContents.loadURL(url);
       }
     } else {
       await browser.client.send("Page.navigate", { url }, 60_000);
@@ -499,7 +610,7 @@ class BrowserCapabilityHost {
   }
 
   async evaluate(browser, expression) {
-    if (browser.mode === "isolated") return await browser.window.webContents.executeJavaScript(expression, true);
+    if (browser.mode === "isolated" || browser.mode === "local-preview") return await browser.webContents.executeJavaScript(expression, true);
     return await browser.client.evaluate(expression);
   }
 
@@ -570,8 +681,8 @@ class BrowserCapabilityHost {
   }
 
   async back(browser) {
-    if (browser.mode === "isolated") {
-      const history = browser.window.webContents.navigationHistory;
+    if (browser.mode === "isolated" || browser.mode === "local-preview") {
+      const history = browser.webContents.navigationHistory;
       if (!history?.canGoBack()) throw capabilityError("browser_history_empty", "Browser session has no previous page.");
       history.goBack();
       await new Promise((resolve) => setTimeout(resolve, 300));
@@ -585,10 +696,75 @@ class BrowserCapabilityHost {
     return await this.state(browser);
   }
 
+  async reload(browser) {
+    if (browser.mode === "isolated" || browser.mode === "local-preview") {
+      await browser.webContents.reload();
+    } else {
+      await browser.client.send("Page.reload", { ignoreCache: true });
+      await new Promise((resolve) => setTimeout(resolve, 300));
+    }
+    return await this.state(browser, { reloaded: true });
+  }
+
+  async consoleEntries(browser) {
+    const captured = browser.mode === "local-preview" || Array.isArray(browser.console);
+    const items = browser.mode === "local-preview" ? browser.getConsole() : browser.console || [];
+    return { ...(await this.state(browser)), items: items.slice(-MAX_BROWSER_DEBUG_ENTRIES), bounded: true, captured };
+  }
+
+  async networkFailures(browser) {
+    const captured = browser.mode === "local-preview" || Array.isArray(browser.networkFailures);
+    const items = browser.mode === "local-preview" ? browser.getNetworkFailures() : browser.networkFailures || [];
+    return { ...(await this.state(browser)), items: items.slice(-MAX_BROWSER_DEBUG_ENTRIES), bounded: true, captured };
+  }
+
+  async setViewport(browser, mode) {
+    const viewport = mode === "mobile" ? "mobile" : "desktop";
+    if (browser.mode === "local-preview") {
+      await browser.setViewport(viewport);
+    } else if (browser.mode === "isolated") {
+      browser.window.setBounds(viewport === "mobile"
+        ? { width: 390, height: 844 }
+        : { width: 1280, height: 900 });
+    } else {
+      await browser.client.send("Emulation.setDeviceMetricsOverride", viewport === "mobile"
+        ? { width: 390, height: 844, deviceScaleFactor: 1, mobile: true }
+        : { width: 1280, height: 900, deviceScaleFactor: 1, mobile: false });
+    }
+    return await this.state(browser, { viewport });
+  }
+
+  async screenshot(browser) {
+    let bytes;
+    if (browser.mode === "isolated" || browser.mode === "local-preview") {
+      bytes = (await browser.webContents.capturePage()).toPNG();
+    } else {
+      const result = await browser.client.send("Page.captureScreenshot", { format: "png", captureBeyondViewport: false });
+      bytes = Buffer.from(String(result.data || ""), "base64");
+    }
+    if (!bytes.length || bytes.length > MAX_BROWSER_SCREENSHOT_BYTES) {
+      throw capabilityError("browser_screenshot_too_large", "Browser screenshot exceeded the bounded evidence limit.");
+    }
+    const digest = createHash("sha256").update(bytes).digest("hex");
+    const root = path.join(this.app.getPath("userData"), "browser-evidence", encodeURIComponent(browser.ownerSessionId));
+    fs.mkdirSync(root, { recursive: true });
+    const filename = `${Date.now()}-${digest.slice(0, 12)}.png`;
+    fs.writeFileSync(path.join(root, filename), bytes);
+    return {
+      ...(await this.state(browser)),
+      evidence_reference: `desktop-browser://${encodeURIComponent(browser.ownerSessionId)}/${filename}`,
+      mime_type: "image/png",
+      size_bytes: bytes.length,
+      sha256: digest,
+    };
+  }
+
   async close(browser) {
     this.sessions.delete(browser.id);
     if (browser.mode === "isolated") {
       if (!browser.window.isDestroyed()) browser.window.destroy();
+    } else if (browser.mode === "local-preview") {
+      await browser.closeSurface();
     } else {
       const hasSibling = [...this.sessions.values()].some((item) => item.mode === browser.mode);
       if (hasSibling) await browser.client.send("Page.close").catch(() => null);

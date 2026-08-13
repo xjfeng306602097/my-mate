@@ -116,6 +116,7 @@ export let WORKSPACE_BINDINGS_DIR = path.join(DATA_DIR, "workspace-bindings");
 export let LOCAL_PROJECTS_DIR = path.join(DATA_DIR, "local-projects");
 export let TASK_WORKSPACES_DIR = path.join(DATA_DIR, "task-workspaces");
 export let CONVERSATION_ACTIONS_DIR = path.join(DATA_DIR, "conversation-actions");
+export let BROWSER_PREVIEWS_DIR = path.join(DATA_DIR, "browser-previews");
 export let CONVERSATION_EVENTS_DIR = path.join(DATA_DIR, "conversation-events");
 export let CONVERSATION_TURN_LEASES_DIR = path.join(DATA_DIR, "conversation-turn-leases");
 export let MCP_SERVERS_DIR = path.join(DATA_DIR, "mcp-servers");
@@ -231,6 +232,7 @@ export function overrideDataDir(dataDir: string): void {
   LOCAL_PROJECTS_DIR = path.join(DATA_DIR, "local-projects");
   TASK_WORKSPACES_DIR = path.join(DATA_DIR, "task-workspaces");
   CONVERSATION_ACTIONS_DIR = path.join(DATA_DIR, "conversation-actions");
+  BROWSER_PREVIEWS_DIR = path.join(DATA_DIR, "browser-previews");
   CONVERSATION_EVENTS_DIR = path.join(DATA_DIR, "conversation-events");
   CONVERSATION_TURN_LEASES_DIR = path.join(DATA_DIR, "conversation-turn-leases");
   MCP_SERVERS_DIR = path.join(DATA_DIR, "mcp-servers");
@@ -289,6 +291,8 @@ export const RUNTIME_REPORT_TOKEN =
   process.env.MY_MATE_RUNTIME_REPORT_TOKEN || "";
 export const INTERNAL_AUTH_SECRET = process.env.MY_MATE_INTERNAL_AUTH_SECRET || "";
 export const DESKTOP_BRIDGE_TOKEN = process.env.MY_MATE_DESKTOP_BRIDGE_TOKEN || "";
+export const BIND_HOST = process.env.MY_MATE_BIND_HOST?.trim() || "127.0.0.1";
+export const ALLOW_DEVELOPMENT_IDENTITY = process.env.MY_MATE_ALLOW_DEV_IDENTITY === "1";
 export const RUNTIME_DISPATCHER_KIND = (
   process.env.MY_MATE_RUNTIME_DISPATCHER || "docker-worker"
 ).toLowerCase();
@@ -298,7 +302,7 @@ export const RUNTIME_WORKER_IMAGE =
   process.env.MY_MATE_RUNTIME_WORKER_IMAGE ||
   `${process.env.MY_MATE_RUNTIME_WORKER_IMAGE_REPOSITORY || "my-mate-runtime-worker"}:${RUNTIME_WORKER_RELEASE_VERSION}`;
 export const ARTIFACT_WORKER_RELEASE_VERSION =
-  process.env.MY_MATE_ARTIFACT_WORKER_RELEASE_VERSION || "0.1.0";
+  process.env.MY_MATE_ARTIFACT_WORKER_RELEASE_VERSION || "0.2.0";
 export const ARTIFACT_WORKER_IMAGE =
   process.env.MY_MATE_ARTIFACT_WORKER_IMAGE ||
   `${process.env.MY_MATE_ARTIFACT_WORKER_IMAGE_REPOSITORY || "my-mate-artifact-worker"}:${ARTIFACT_WORKER_RELEASE_VERSION}`;
@@ -410,9 +414,13 @@ export function getConversationEventRetentionConfig(): {
 
 export const PLANNER_LLM_MODEL =
   process.env.MY_MATE_PLANNER_LLM_MODEL || "claude-haiku-4-5";
-export const PLANNER_LLM_MAX_TOKENS = Number(
-  process.env.MY_MATE_PLANNER_LLM_MAX_TOKENS || 1024,
-);
-export const PLANNER_LLM_TIMEOUT_MS = Number(
-  process.env.MY_MATE_PLANNER_LLM_TIMEOUT_MS || 8000,
-);
+export function resolvePlannerLlmMaxTokens(value = process.env.MY_MATE_PLANNER_LLM_MAX_TOKENS): number {
+  const parsed = Number(value);
+  return Number.isFinite(parsed) ? Math.max(128, Math.min(16_384, Math.floor(parsed))) : 1_024;
+}
+export function resolvePlannerLlmTimeoutMs(value = process.env.MY_MATE_PLANNER_LLM_TIMEOUT_MS): number {
+  const parsed = Number(value);
+  return Number.isFinite(parsed) ? Math.max(1_000, Math.min(120_000, Math.floor(parsed))) : 8_000;
+}
+export const PLANNER_LLM_MAX_TOKENS = resolvePlannerLlmMaxTokens();
+export const PLANNER_LLM_TIMEOUT_MS = resolvePlannerLlmTimeoutMs();

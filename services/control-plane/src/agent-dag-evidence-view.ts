@@ -42,7 +42,7 @@ export function getNodeExecutionEvidenceView(input: {
   const task = getAgentTask(input.workspaceId, node.task_id);
   if (!task) return null;
   const orchestrationEvents = listAgentDagEvents({ workspaceId: input.workspaceId, dagId: input.dagId, limit: 1_000 })
-    .filter((event) => event.node_id === input.nodeId || event.type === "run.completed");
+    .filter((event) => event.node_id === input.nodeId || ["run.completed", "run.failed", "run.cancelled"].includes(event.type));
   const inputEvent = getLatestAgentDagEvent({ workspaceId: input.workspaceId, dagId: input.dagId, nodeId: input.nodeId, type: "node.input.captured" }) || undefined;
   const outputEvent = getLatestAgentDagEvent({ workspaceId: input.workspaceId, dagId: input.dagId, nodeId: input.nodeId, type: "node.output.captured" }) || undefined;
   const attempts = listAgentRuns(input.workspaceId)

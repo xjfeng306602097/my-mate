@@ -410,6 +410,28 @@ export class SkillHost {
       /(?:use|using|with|activate|load|使用|启用|调用|用)/iu.test(normalized));
     if (explicit) return { status: explicit, source: "explicit" };
     if (!profile.auto_activation) return null;
+    const explicitWorkspaceIntent = /(?:\bworkspace(?:\s+(?:operations?|tools?|sandbox|files?|directory))?\b|workspace_(?:list|read_text|search|apply_operations|run_command|status)\b|\u5de5\u4f5c\u533a(?:\u64cd\u4f5c|\u5de5\u5177|\u6587\u4ef6|\u76ee\u5f55|\u6c99\u7bb1)?)/iu.test(text);
+    if (explicitWorkspaceIntent) {
+      const workspaceSkill = ready.find((item) =>
+        item.activation_policy === "auto" &&
+        item.allowed_tools.includes("workspace_apply_operations") &&
+        item.allowed_tools.includes("workspace_status"));
+      if (workspaceSkill) return { status: workspaceSkill, source: "intent" };
+    }
+    // A capability id is a stronger intent signal than generic prose such as
+    // "current" or "test". Prefer the auto Skill that actually declares the
+    // requested tool before applying keyword scoring.
+    const capabilityMatch = ready
+      .filter((item) => item.activation_policy === "auto")
+      .map((item) => ({
+        item,
+        score: item.allowed_tools
+          .filter((toolName) => normalized.includes(toolName.toLowerCase()))
+          .reduce((score, toolName) => score + toolName.length, 0),
+      }))
+      .filter((entry) => entry.score > 0)
+      .sort((left, right) => right.score - left.score || left.item.skill_id.localeCompare(right.item.skill_id))[0];
+    if (capabilityMatch) return { status: capabilityMatch.item, source: "intent" };
     const ranked = ready
       .filter((item) => item.activation_policy === "auto")
       .map((item) => {
@@ -775,8 +797,9 @@ export function skillControlToolNames(): string[] {
   return [...CONTROL_TOOLS];
 }
 
-export function renderSkillCatalog(workspaceId: string): string | null {
-  const items = skillHost.listPackages(workspaceId).filter((item) => item.status === "ready");
+export function renderSkillCatalog(workspaceId: string, options: { deniedSkills?: Iterable<string> } = {}): string | null {
+  const deniedSkills = new Set(options.deniedSkills || []);
+  const items = skillHost.listPackages(workspaceId).filter((item) => item.status === "ready" && !deniedSkills.has(item.skill_id));
   if (!items.length) return null;
   const categories = new Map<string, string[]>();
   for (const item of items) categories.set(item.category, [...(categories.get(item.category) || []), item.skill_id]);

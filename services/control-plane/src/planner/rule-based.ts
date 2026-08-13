@@ -3,6 +3,7 @@ import { getSkill, listSkills } from "../registry-store.js";
 import { getAgentDefinition, getAgentVersion, listAgentDefinitions } from "../agent-runtime-store.js";
 import { getActiveWorkspaceId } from "../request-security.js";
 import { getTemplate, listCurrentPublishedTemplates } from "../template-store.js";
+import { getSkillHost } from "../skill-host.js";
 import type {
   AgentDefinitionRecord,
   AgentVersionRecord,
@@ -17,12 +18,16 @@ import type {
   PlannerTemplateSelectionResponse,
   RunRecord,
   SkillRecord,
+  WorkflowEdge,
   WorkflowNode,
   WorkflowTemplateRecord,
   CreateTemplateRequest,
 } from "../types.js";
 import { isPlainObject, nowIso, slugify } from "../utils.js";
 import type { PlannerInvocationOptions, PlannerProvider } from "./provider.js";
+import { buildPlannerNodeContract } from "./node-contract.js";
+import { narrowToolsToExplicitPermissionIntent } from "../permission-intent.js";
+import { resolveExplicitDagIntentTopology } from "../dag-intent-topology.js";
 
 const STOP_WORDS = new Set([
   "a",
@@ -70,15 +75,23 @@ function normalizeEnglishToken(token: string): string {
   return token;
 }
 
-function tokenize(value: unknown): string[] {
+export function tokenize(value: unknown): string[] {
   if (typeof value !== "string") {
     return [];
   }
 
-  const matches = value.toLowerCase().match(/[\p{L}\p{N}]+/gu) || [];
-  return matches
-    .filter((token) => token.length >= 2 && !STOP_WORDS.has(token))
-    .map(normalizeEnglishToken);
+  const matches = value.toLowerCase().match(/\p{Script=Han}+|[\p{L}\p{N}]+/gu) || [];
+  return matches.flatMap((token) => {
+    // CJK prose has no whitespace delimiter. Character bigrams preserve word
+    // overlap when a user changes word order (for example 认证模块重构 versus
+    // 重构认证模块) without treating a whole sentence as one opaque token.
+    if (/^\p{Script=Han}+$/u.test(token)) {
+      return Array.from(token).flatMap((_, index, characters) =>
+        index + 1 < characters.length ? [characters.slice(index, index + 2).join("")] : [],
+      );
+    }
+    return token.length >= 2 && !STOP_WORDS.has(token) ? [normalizeEnglishToken(token)] : [];
+  });
 }
 
 function uniqueTokens(values: unknown[]): string[] {
@@ -222,6 +235,14 @@ function getRegistrySkill(skillId: string): SkillRecord | null {
   return getSkill(skillId) || getSkill(slugify(skillId));
 }
 
+function isPlannerSkillActive(skillId: string): boolean {
+  if (getRegistrySkill(skillId)?.status === "active") return true;
+  const workspaceId = getActiveWorkspaceId() || "default";
+  return getSkillHost().listPackages(workspaceId).some((item) =>
+    item.skill_id === skillId && item.enabled && item.status === "ready"
+  );
+}
+
 function getConfiguredAllowedTools(config: Record<string, unknown>): string[] {
   if (!Array.isArray(config.allowed_tools)) {
     return [];
@@ -248,7 +269,7 @@ function stringAndSlugSet(values: string[]): Set<string> {
 }
 
 function isExecutableNode(node: WorkflowNode): boolean {
-  return node.type === "agent_task" || node.type === "tool_task";
+  return node.type === "agent_task" || node.type === "tool_task" || node.type === "reviewer";
 }
 
 function appendValidationDetail(
@@ -368,7 +389,8 @@ export function collectRegistryValidation(template: WorkflowTemplateRecord): {
       stats.skill_reference_count += 1;
 
       const skill = getRegistrySkill(normalizedSkillId);
-      if (!skill) {
+      const skillActive = isPlannerSkillActive(normalizedSkillId);
+      if (!skill && !skillActive) {
         stats.missing_skill_count += 1;
         warn({
           code: "unknown_skill",
@@ -382,7 +404,7 @@ export function collectRegistryValidation(template: WorkflowTemplateRecord): {
         });
         continue;
       }
-      if (skill.status !== "active") {
+      if (skill && !skillActive) {
         stats.disabled_skill_count += 1;
         warn({
           code: "disabled_skill",
@@ -410,10 +432,7 @@ export function collectRegistryValidation(template: WorkflowTemplateRecord): {
           skill_id: normalizedSkillId,
         });
       }
-      if (
-        skill.status === "active" &&
-        !(agent?.status === "active" && skillDisallowed)
-      ) {
+      if (skillActive && !(agent?.status === "active" && skillDisallowed)) {
         stats.registry_bound_skill_count += 1;
       }
     }
@@ -575,10 +594,11 @@ function scoreAgent(
   const activeDefaultSkills = defaultSkills.filter(
     (entry) => entry.skill?.status === "active",
   );
+  const activeDefaultSkillCount = agent.skill_ids.filter(isPlannerSkillActive).length;
   const defaultSkillHealth =
     agent.skill_ids.length === 0
       ? 1
-      : activeDefaultSkills.length / agent.skill_ids.length;
+      : activeDefaultSkillCount / agent.skill_ids.length;
 
   const skillTokenLists = activeDefaultSkills.map((entry) =>
     entry.skill ? getSkillSearchTokens(entry.skill) : [],
@@ -641,17 +661,146 @@ function scoreAgent(
   };
 }
 
+interface ExplicitAgentRole {
+  id: string;
+  label: string;
+  intentPatterns: RegExp[];
+  agentPatterns: RegExp[];
+}
+
+const EXPLICIT_AGENT_ROLES: ExplicitAgentRole[] = [
+  {
+    id: "product",
+    label: "Product Manager",
+    intentPatterns: [/product\s*manager/i, /product\s*planning/i, /产品经理/u, /产品拆分/u, /需求拆分/u, /任务拆分/u],
+    agentPatterns: [/\bproduct\b/i, /planner/i, /product\s*manager/i],
+  },
+  {
+    id: "architecture",
+    label: "Architect",
+    intentPatterns: [/\barchitect(?:ure)?\b/i, /system\s*design/i, /技术架构/u, /系统架构/u, /架构设计/u],
+    agentPatterns: [/\barchitect(?:ure)?\b/i, /system\s*design/i, /technical\s*design/i],
+  },
+  {
+    id: "research",
+    label: "Researcher",
+    intentPatterns: [/\bresearcher\b/i, /\bresearch[ -]?(?:agent|worker|lead)\b/i, /调研员/u, /研究员/u, /研究代理/u],
+    agentPatterns: [/\bresearcher\b/i, /\bresearch[ -]?(?:worker|lead|agent)\b/i, /investigat/i, /competitive?\s*(?:intelligence|research)/i],
+  },
+  {
+    id: "analyst",
+    label: "Analyst",
+    intentPatterns: [/\banalysts?\b/i, /分析师/u, /分析代理/u],
+    agentPatterns: [/\banalysts?\b/i, /\banaly(?:sis|ze)\b/i, /insight/i, /synthesi[sz]/i],
+  },
+  {
+    id: "frontend",
+    label: "Frontend",
+    intentPatterns: [/front[ -]?end/i, /frontend/i, /前端/u],
+    agentPatterns: [/front[ -]?end/i, /frontend/i, /\bui\b/i],
+  },
+  {
+    id: "backend",
+    label: "Backend",
+    intentPatterns: [/back[ -]?end/i, /backend/i, /后端/u],
+    agentPatterns: [/back[ -]?end/i, /backend/i, /\bapi\b/i, /server/i],
+  },
+  {
+    id: "implementation",
+    label: "Core Implementer",
+    intentPatterns: [/core\s*(?:logic|implementation)/i, /\bimplement(?:ation|er)?\b/i, /核心逻辑/u, /核心实现/u],
+    agentPatterns: [/implement(?:ation|er)?/i, /core\s*(?:logic|engineer)/i, /software\s*engineer/i],
+  },
+  {
+    id: "test",
+    label: "Tester",
+    intentPatterns: [/\btester\b/i, /\btests?\b/i, /\bqa\b/i, /测试/u],
+    agentPatterns: [/\btester\b/i, /\btests?\b/i, /\bqa\b/i, /quality\s*assurance/i],
+  },
+  {
+    id: "review",
+    label: "Reviewer",
+    intentPatterns: [/\breviewer\b/i, /\breview\b/i, /审核/u, /评审/u, /复核/u],
+    agentPatterns: [/\breviewer\b/i, /\breview\b/i, /audit/i],
+  },
+  {
+    id: "documentation",
+    label: "Technical Writer",
+    intentPatterns: [/technical\s*(?:writer|documentation)/i, /\bdocs?\b/i, /documentation/i, /技术文档/u, /使用文档/u, /文档编写/u],
+    agentPatterns: [/technical\s*writer/i, /documentation/i, /\bdocs?\b/i, /writer/i],
+  },
+  {
+    id: "deployment",
+    label: "Deployment",
+    intentPatterns: [/\bdeploy(?:ment)?\b/i, /部署/u],
+    agentPatterns: [/\bdeploy(?:ment)?\b/i, /\brelease\b/i, /\bops\b/i],
+  },
+];
+
+function explicitAgentRoles(intent: string): ExplicitAgentRole[] {
+  return EXPLICIT_AGENT_ROLES.filter((role) => role.intentPatterns.some((pattern) => pattern.test(intent)));
+}
+
+function agentMatchesExplicitRole(agent: PlannerAgentRecord, role: ExplicitAgentRole): boolean {
+  if (role.id === "review" && agent.metadata.role === "reviewer") return true;
+  return explicitAgentRoleMatchScore(agent, role) > 0;
+}
+
+function explicitAgentRoleMatchScore(agent: PlannerAgentRecord, role: ExplicitAgentRole): number {
+  if (role.id === "review" && agent.metadata.role === "reviewer") return 100;
+  const identity = [agent.agent_id, agent.name].join(" ");
+  const supporting = [agent.description, ...agent.capability_tags].join(" ");
+  const identityMatches = role.agentPatterns.filter((pattern) => pattern.test(identity)).length;
+  const supportingMatches = role.agentPatterns.filter((pattern) => pattern.test(supporting)).length;
+  return identityMatches * 10 + supportingMatches;
+}
+
+interface ExplicitAgentIdMention {
+  agentId: string;
+  index: number;
+  roleId: string | null;
+}
+
+function explicitRoleBeforeAgentId(value: string): string | null {
+  const matches = EXPLICIT_AGENT_ROLES.flatMap((role) => role.intentPatterns.flatMap((pattern) => {
+    const index = value.search(pattern);
+    return index < 0 ? [] : [{ roleId: role.id, index }];
+  }));
+  return matches.sort((left, right) => right.index - left.index)[0]?.roleId || null;
+}
+
+function explicitAgentIdMentions(intent: string): ExplicitAgentIdMention[] {
+  const result: ExplicitAgentIdMention[] = [];
+  const pattern = /\bagent[\s_-]*id\s*[=:]\s*([a-z0-9][a-z0-9._-]{2,})/giu;
+  let lineOffset = 0;
+  for (const line of intent.split(/\r?\n/u)) {
+    for (const match of line.matchAll(pattern)) {
+      const agentId = String(match[1] || "").replace(/[.,;:!?]+$/u, "");
+      if (!agentId) continue;
+      result.push({
+        agentId,
+        index: lineOffset + (match.index || 0),
+        roleId: explicitRoleBeforeAgentId(line.slice(0, match.index || 0)),
+      });
+    }
+    lineOffset += line.length + 1;
+  }
+  return result.sort((left, right) => left.index - right.index);
+}
+
 function buildRegistryRecommendations(
   intentTokens: string[],
   maxAgentNodes: number,
   preferredProfileIds: string[] = [],
+  intent = "",
+  requestedMinimumAgentNodes = 0,
 ): PlannerRegistryRecommendation[] {
   const activeSkills = listSkills("active");
   const activeAgents = listRegistryAgents("active").filter(
     (agent) => agent.metadata.role !== "orchestrator",
   );
   const preferredRanks = buildPreferredProfileRankMap(preferredProfileIds);
-  const scoredProfiles = activeAgents
+  const allScoredProfiles = activeAgents
     .map((agent) => {
       const breakdown = scoreAgent(agent, intentTokens);
       const preferredRank = preferredRanks.get(agent.agent_id) ?? preferredRanks.get(slugify(agent.agent_id)) ?? null;
@@ -665,8 +814,8 @@ function buildRegistryRecommendations(
         return b.score - a.score;
       }
       return a.agent.agent_id.localeCompare(b.agent.agent_id);
-    })
-    .filter((entry) => entry.defaultSkillHealth === 1);
+    });
+  const scoredProfiles = allScoredProfiles.filter((entry) => entry.defaultSkillHealth === 1);
 
   const relevantProfiles = scoredProfiles.filter(
     (entry) =>
@@ -687,10 +836,47 @@ function buildRegistryRecommendations(
     .filter((entry) => entry.preferredRank !== null)
     .sort((a, b) => (a.preferredRank ?? Number.MAX_SAFE_INTEGER) - (b.preferredRank ?? Number.MAX_SAFE_INTEGER));
   const remainingSelected = selectionPool.filter((entry) => entry.preferredRank === null);
-  const selectedProfiles =
-    selectionPool.length > 0
-      ? [...preferredSelected, ...remainingSelected].slice(0, maxAgentNodes)
-      : [];
+  const requiredRoles = explicitAgentRoles(intent);
+  const minimumAgentNodes = clampInteger(requestedMinimumAgentNodes, 0, 0, maxAgentNodes);
+  const selectedIds = new Set<string>();
+  const explicitAgentIds = explicitAgentIdMentions(intent);
+  const requestedRoleSelections = requiredRoles.slice(0, maxAgentNodes).map((requiredRole) => {
+    const explicitMention = explicitAgentIds.find((mention) => mention.roleId === requiredRole.id) || null;
+    const requestedAgentId = explicitMention?.agentId || null;
+    const explicitlyRequested = requestedAgentId
+      ? allScoredProfiles.find((entry) => entry.agent.agent_id.toLowerCase() === requestedAgentId.toLowerCase()) || null
+      : null;
+    const breakdown = requestedAgentId
+      ? explicitlyRequested
+        && !selectedIds.has(explicitlyRequested.agent.agent_id)
+        && explicitlyRequested.defaultSkillHealth === 1
+        && agentMatchesExplicitRole(explicitlyRequested.agent, requiredRole)
+          ? explicitlyRequested
+          : null
+      : selectionPool
+          .filter((entry) => !selectedIds.has(entry.agent.agent_id) && agentMatchesExplicitRole(entry.agent, requiredRole))
+          .map((entry) => ({ entry, roleScore: explicitAgentRoleMatchScore(entry.agent, requiredRole) }))
+          .sort((left, right) => right.roleScore - left.roleScore)[0]?.entry;
+    if (breakdown) selectedIds.add(breakdown.agent.agent_id);
+    return {
+      requiredRole,
+      breakdown: breakdown || null,
+      requestedAgentId,
+    };
+  });
+  const semanticSelections = [...preferredSelected, ...remainingSelected]
+    .filter((entry) => !selectedIds.has(entry.agent.agent_id))
+    .slice(0, maxAgentNodes)
+    .map((breakdown) => ({ requiredRole: null, breakdown, requestedAgentId: null }));
+  // Explicit roles are a contract, not a search hint. Keeping the missing role
+  // as an unassigned node makes validation block confirmation instead of
+  // silently substituting an unrelated but healthy Agent.
+  const selectedProfiles = requiredRoles.length > 0
+    ? [
+        ...requestedRoleSelections,
+        ...semanticSelections.slice(0, Math.max(0, minimumAgentNodes - requestedRoleSelections.length)),
+      ]
+    : semanticSelections;
 
   if (selectedProfiles.length === 0) {
     return [
@@ -709,13 +895,50 @@ function buildRegistryRecommendations(
     ];
   }
 
-  return selectedProfiles.map((breakdown, index) => {
+  return selectedProfiles.map((selection, index) => {
+    const breakdown = selection.breakdown;
+    if (!breakdown && selection.requiredRole) {
+      const unavailableCandidates = selection.requestedAgentId
+        ? allScoredProfiles.filter((entry) => entry.agent.agent_id === selection.requestedAgentId)
+        : allScoredProfiles.filter((entry) => agentMatchesExplicitRole(entry.agent, selection.requiredRole!));
+      const unavailableSkills = uniqueStringValues(unavailableCandidates.flatMap((entry) =>
+        entry.agent.skill_ids.filter((skillId) => !isPlannerSkillActive(skillId)),
+      ));
+      const requestedCandidate = unavailableCandidates[0] || null;
+      const unavailableReason = selection.requestedAgentId && !requestedCandidate
+        ? `Requested Agent ID ${selection.requestedAgentId} is not an active published Agent.`
+        : selection.requestedAgentId && requestedCandidate && !agentMatchesExplicitRole(requestedCandidate.agent, selection.requiredRole)
+          ? `Requested Agent ID ${selection.requestedAgentId} does not match the ${selection.requiredRole.label} role.`
+        : unavailableCandidates.length > 0
+          ? `Requested Agent(s) ${unavailableCandidates.map((entry) => entry.agent.agent_id).join(", ")} cannot run because locked Skill(s) ${unavailableSkills.join(", ") || "unknown"} are unavailable.`
+        : `No active Agent matches the requested ${selection.requiredRole.label} role.`;
+      return {
+        node_id: `node_task_${index + 1}`,
+        node_name: selection.requiredRole.label,
+        agent_id: null,
+        agent_name: null,
+        runtime_agent_ref: null,
+        skill_ids: [],
+        allowed_tools: [],
+        score: 0,
+        reason: `The requested ${selection.requiredRole.label} role requires a runnable Agent assignment before confirmation.`,
+        warnings: [
+          unavailableReason,
+          `Assign an active ${selection.requiredRole.label} Agent with all locked Skills available.`,
+        ],
+        evidence: {
+          required_role: selection.requiredRole.id,
+          requested_agent_id: selection.requestedAgentId || undefined,
+          readiness_score: 0,
+        },
+      };
+    }
+    if (!breakdown) {
+      throw new Error("Planner selection is missing both an Agent and an explicit role.");
+    }
     const { agent, preferredRank } = breakdown;
     const disallowedSet = stringAndSlugSet(agent.denied_skills);
-    const defaultActiveSkills = agent.skill_ids.filter((skillId) => {
-      const skill = getRegistrySkill(skillId);
-      return skill?.status === "active";
-    });
+    const defaultActiveSkills = agent.skill_ids.filter(isPlannerSkillActive);
     const fallbackSkills = activeSkills
       .filter((skill) => !disallowedSet.has(skill.skill_id) && !disallowedSet.has(slugify(skill.skill_id)))
       .map((skill) => ({
@@ -733,7 +956,7 @@ function buildRegistryRecommendations(
     const skillIds = uniqueStringValues([...defaultActiveSkills, ...fallbackSkills]).filter(
       (skillId) => !disallowedSet.has(skillId) && !disallowedSet.has(slugify(skillId)),
     );
-    const allowedTools = uniqueStringValues(agent.allowed_tools);
+    const allowedTools = narrowToolsToExplicitPermissionIntent(intent, uniqueStringValues(agent.allowed_tools));
     const warnings = [];
     if (!breakdown.runtimeReady) {
       warnings.push(`Agent ${agent.agent_id} is not available in the Native Runtime.`);
@@ -754,11 +977,13 @@ function buildRegistryRecommendations(
     const score = preferredRank !== null ? Number(Math.max(breakdown.score, 0.1).toFixed(4)) : breakdown.score;
     const reason = preferredRank !== null
       ? `${breakdown.reason} Selected from orchestrator default subagent order.`
-      : breakdown.reason;
+      : selection.requestedAgentId
+        ? `${breakdown.reason} Bound to the exact Agent ID named in the task brief.`
+        : breakdown.reason;
 
     return {
       node_id: `node_task_${index + 1}`,
-      node_name: agent.name || (selectedProfiles.length === 1 ? "Execute Task" : `Execute Task ${index + 1}`),
+      node_name: selection.requiredRole?.label || agent.name || (selectedProfiles.length === 1 ? "Execute Task" : `Execute Task ${index + 1}`),
       agent_id: agent.agent_id,
       agent_name: agent.name,
       runtime_agent_ref: agent.agent_id,
@@ -774,6 +999,8 @@ function buildRegistryRecommendations(
         skill_score: Number((breakdown.skillMaxScore * 0.7 + breakdown.skillMeanScore * 0.3).toFixed(4)),
         readiness_score: Number(breakdown.readinessScore.toFixed(4)),
         disallowed_penalty: breakdown.disallowedPenalty,
+        required_role: selection.requiredRole?.id,
+        requested_agent_id: selection.requestedAgentId || undefined,
       },
     };
   });
@@ -781,6 +1008,7 @@ function buildRegistryRecommendations(
 
 function buildTemplateRegistryRecommendations(
   template: WorkflowTemplateRecord,
+  intent: string,
 ): PlannerRegistryRecommendation[] {
   return template.nodes
     .filter(isExecutableNode)
@@ -792,10 +1020,10 @@ function buildTemplateRegistryRecommendations(
         ...(agent?.status === "active" ? agent.skill_ids : []),
         ...node.allowed_skills,
       ]);
-      const allowedTools = uniqueStringValues([
+      const allowedTools = narrowToolsToExplicitPermissionIntent(intent, uniqueStringValues([
         ...(agent?.status === "active" ? agent.allowed_tools : []),
         ...getConfiguredAllowedTools(config),
-      ]);
+      ]));
       const warnings = [];
       if (!agentId) {
         warnings.push(`Node ${node.id} has no Agent binding.`);
@@ -809,9 +1037,9 @@ function buildTemplateRegistryRecommendations(
       }
       for (const skillId of skillIds) {
         const skill = getRegistrySkill(skillId);
-        if (!skill) {
+        if (!skill && !isPlannerSkillActive(skillId)) {
           warnings.push(`Node ${node.id} uses unknown skill: ${skillId}`);
-        } else if (skill.status !== "active") {
+        } else if (skill && skill.status !== "active") {
           warnings.push(`Node ${node.id} uses disabled skill: ${skill.skill_id}`);
         }
       }
@@ -842,24 +1070,39 @@ function buildTemplateRegistryRecommendations(
 function nodeFromRegistryRecommendation(
   recommendation: PlannerRegistryRecommendation,
   index: number,
+  missionObjective: string,
 ): WorkflowNode {
+  const contract = buildPlannerNodeContract({
+    requiredRole: recommendation.evidence?.required_role,
+    domains: [
+      ...(recommendation.evidence?.coverage_domains || []),
+      ...(recommendation.evidence?.matched_domains || []),
+    ],
+    nodeName: recommendation.node_name,
+    agentName: recommendation.agent_name,
+    missionObjective,
+    index,
+  });
   return {
     id: recommendation.node_id,
     name: recommendation.node_name,
-    type: "agent_task",
+    type: contract.role === "review" ? "reviewer" : "agent_task",
     agent_id: recommendation.agent_id,
     allowed_skills: recommendation.skill_ids,
     config: {
-      allowed_tools: recommendation.allowed_tools.length
-        ? recommendation.allowed_tools
-        : ["read", "write", "shell"],
-      output_contract: {
-        expected_artifacts: [`task-${index + 1}-report`],
-      },
+      objective: contract.objective,
+      allowed_tools: recommendation.allowed_tools,
+      input_contract: contract.input_contract,
+      output_contract: contract.output_contract,
+      acceptance_criteria: contract.acceptance_criteria,
+      verification_steps: contract.verification_steps,
       planner_recommendation: {
         score: recommendation.score,
         reason: recommendation.reason,
+        required_role: recommendation.evidence?.required_role || null,
       },
+      planner_node_role: contract.role,
+      planner_dag_phase: contract.phase,
     },
     retry_policy: {
       max_attempts: 1,
@@ -963,18 +1206,103 @@ function buildDraftFromRegistry(input: {
   recommendations: PlannerRegistryRecommendation[];
   requireReview: boolean;
 }): CreateTemplateRequest & { template_id: string } {
-  const taskNodes = input.recommendations.map(nodeFromRegistryRecommendation);
+  const taskNodes = input.recommendations.map((recommendation, index) =>
+    nodeFromRegistryRecommendation(recommendation, index, input.intent)
+  );
   const nodes = [...taskNodes, endNode()];
-  const edges = taskNodes.map((node) => ({
-    from: node.id,
-    to: "node_end",
-    condition: null,
-    label: null,
-  }));
+  const staged = input.recommendations.some((recommendation) => recommendation.evidence?.required_role)
+    ? input.recommendations.map((recommendation, index) => ({
+        node: taskNodes[index]!,
+        phase: Number((taskNodes[index]!.config as Record<string, unknown>).planner_dag_phase) || 35,
+        role: String(recommendation.evidence?.required_role || ""),
+      }))
+    : [];
+  const stages = [...new Set(staged.map((item) => item.phase))]
+    .sort((left, right) => left - right)
+    .map((phase) => staged.filter((item) => item.phase === phase));
+  const edges: WorkflowEdge[] = [];
+  const explicitTopology = resolveExplicitDagIntentTopology(input.intent, input.recommendations.map((recommendation, index) => ({
+    node_id: taskNodes[index]!.id,
+    name: recommendation.node_name,
+    role: recommendation.evidence?.required_role || String(taskNodes[index]!.config.planner_node_role || ""),
+    agent_id: recommendation.agent_id,
+    aliases: [recommendation.agent_name || ""],
+  })));
+  const useExplicitTopology = explicitTopology.required
+    && explicitTopology.gaps.length === 0
+    && explicitTopology.edges.length > 0
+    && explicitTopology.mentioned_node_ids.length === taskNodes.length;
+  const softwareDeliveryRoles = new Set(["architecture", "frontend", "implementation", "test", "documentation", "review"]);
+  const softwareDeliveryTopology = staged.length === taskNodes.length
+    && ["architecture", "frontend", "implementation", "test", "documentation"].every((role) =>
+      staged.some((item) => item.role === role)
+    )
+    && staged.every((item) => softwareDeliveryRoles.has(item.role));
+  if (useExplicitTopology) {
+    edges.push(...explicitTopology.edges.map((edge) => ({
+      from: edge.from_node_id,
+      to: edge.to_node_id,
+      condition: null,
+      label: "then",
+    })));
+    const nodesWithOutgoingEdges = new Set(edges.map((edge) => edge.from));
+    for (const node of taskNodes) {
+      if (!nodesWithOutgoingEdges.has(node.id)) {
+        edges.push({ from: node.id, to: "node_end", condition: null, label: null });
+      }
+    }
+  } else if (softwareDeliveryTopology) {
+    const nodesForRole = (role: string): WorkflowNode[] => staged
+      .filter((item) => item.role === role)
+      .map((item) => item.node);
+    const connect = (fromRole: string, toRole: string): void => {
+      for (const source of nodesForRole(fromRole)) {
+        for (const target of nodesForRole(toRole)) {
+          edges.push({ from: source.id, to: target.id, condition: null, label: "then" });
+        }
+      }
+    };
+    connect("architecture", "frontend");
+    connect("architecture", "implementation");
+    connect("frontend", "test");
+    connect("implementation", "test");
+    connect("implementation", "documentation");
+    if (nodesForRole("review").length) {
+      connect("test", "review");
+      connect("documentation", "review");
+      for (const reviewer of nodesForRole("review")) {
+        edges.push({ from: reviewer.id, to: "node_end", condition: null, label: null });
+      }
+    } else {
+      for (const terminal of [...nodesForRole("test"), ...nodesForRole("documentation")]) {
+        edges.push({ from: terminal.id, to: "node_end", condition: null, label: null });
+      }
+    }
+  } else if (stages.length) {
+    stages.forEach((stage, index) => {
+      const next = stages[index + 1];
+      for (const { node } of stage) {
+        if (!next) {
+          edges.push({ from: node.id, to: "node_end", condition: null, label: null });
+          continue;
+        }
+        for (const { node: target } of next) {
+          edges.push({ from: node.id, to: target.id, condition: null, label: "then" });
+        }
+      }
+    });
+  } else {
+    edges.push(...taskNodes.map((node) => ({
+      from: node.id,
+      to: "node_end",
+      condition: null,
+      label: null,
+    })));
+  }
   return {
     template_id: buildDraftTemplateId(input.intent),
     name: `${input.intent.trim().slice(0, 72) || "Planned"} Workflow`,
-    description: `Registry-synthesized planner draft for: ${input.intent.trim()}`,
+    description: `Execution plan for: ${input.intent.trim()}`,
     workspace_scope: "default",
     input_schema: buildInputSchemaFromInputs(input.inputs),
     policy: {
@@ -988,6 +1316,8 @@ function buildDraftFromRegistry(input: {
     metadata: {
       planner_intent: input.intent.trim(),
       planner_strategy: "registry_synthesis",
+      planner_dag_shape: useExplicitTopology ? "explicit_dependency_graph" : softwareDeliveryTopology ? "role_dependency_graph" : stages.length ? "role_ordered" : "parallel",
+      planner_explicit_topology_gaps: explicitTopology.gaps,
       planner_human_confirmation_required: true,
       planner_require_review: input.requireReview,
     },
@@ -1179,7 +1509,8 @@ function generateDagDraftImpl(
     typeof request.max_agent_nodes === "number" && Number.isFinite(request.max_agent_nodes)
       ? request.max_agent_nodes
       : options?.defaultMaxAgentNodes ?? undefined;
-  const maxAgentNodes = clampInteger(requestedMaxAgentNodes, 1, 1, 12);
+  const requestedRoleCount = explicitAgentRoles(intent).length;
+  const maxAgentNodes = clampInteger(requestedMaxAgentNodes, Math.max(1, requestedRoleCount), 1, 12);
   const requireReview = options?.requireReview === true;
   let recommendation: PlannerTemplateSelectionResponse | null = null;
   let sourceTemplate: WorkflowTemplateRecord | null = null;
@@ -1235,7 +1566,7 @@ function generateDagDraftImpl(
     return {
       draft_template: draftTemplate,
       template_recommendation: recommendation,
-      registry_recommendations: buildTemplateRegistryRecommendations(sourceTemplate),
+      registry_recommendations: buildTemplateRegistryRecommendations(sourceTemplate, intent),
       validation,
       planner_context: {
         planner_model: "rule_based_v1",
@@ -1252,6 +1583,8 @@ function generateDagDraftImpl(
     intentTokens,
     maxAgentNodes,
     options?.preferredAgentIds || [],
+    intent,
+    options?.minimumAgentNodes || 0,
   );
   const draftTemplate = buildDraftFromRegistry({
     intent,
@@ -1268,6 +1601,33 @@ function generateDagDraftImpl(
     },
     syntheticTemplate,
   );
+  const noIntentSignal = explicitAgentRoles(intent).length === 0
+    && explicitAgentIdMentions(intent).length === 0
+    && registryRecommendations.length > 0
+    && registryRecommendations.every((recommendation) => {
+      const evidence = recommendation.evidence;
+      return Number(evidence?.policy_score || 0) <= 0
+        && Number(evidence?.profile_token_score || 0) <= 0
+        && Number(evidence?.skill_score || 0) <= 0;
+    });
+  if (noIntentSignal) {
+    validation.passed = false;
+    validation.details.push({
+      code: "no_intent_signal",
+      category: "other",
+      message: "No intent signal matched an active Agent profile; assign an Agent before confirmation.",
+      field: "intent",
+      node_id: null,
+      node_name: null,
+      agent_id: null,
+      skill_id: null,
+    });
+    validation.warnings = validation.details.map((detail) => detail.message);
+    draftTemplate.metadata = {
+      ...(draftTemplate.metadata || {}),
+      planner_no_intent_signal: true,
+    };
+  }
 
   return {
     draft_template: draftTemplate,

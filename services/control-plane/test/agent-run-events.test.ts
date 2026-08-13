@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { appendAgentRunEvent, listAgentRunEvents } from "../src/agent-run-event-store.js";
+import { appendAgentRunEvent, listAgentRunEvents, subscribeAgentRunEvents } from "../src/agent-run-event-store.js";
 import { createAgentRun } from "../src/agent-runtime-store.js";
 import type { AgentBindingSnapshot } from "../src/types.js";
 import { resetTestRoot, startTestServer } from "./helpers.js";
@@ -63,6 +63,42 @@ test("AgentRun events preserve sequence and idempotency beyond 1000 records", ()
   assert.equal(duplicate.sequence, 1);
   assert.equal(duplicate.orchestration_event_id, "orchestration-parent-1");
   assert.equal(listAgentRunEvents({ workspaceId: "default", agentRunId: runId, afterSequence: 1_000, limit: 20 }).length, 5);
+});
+
+test("AgentRun reasoning deltas round-trip with their payload text", () => {
+  resetTestRoot();
+  const runId = "agent_run_reasoning_event_test";
+  appendAgentRunEvent({
+    workspaceId: "default",
+    dagId: "dag_event_test",
+    nodeId: "node_event_test",
+    taskId: "task_event_test",
+    agentRunId: runId,
+    type: "agent.reasoning.delta",
+    status: "running",
+    summary: "Agent reasoning updated.",
+    payload: { text: "Let me inspect the workspace layout first." },
+    orchestrationEventId: "orchestration-parent-1",
+    idempotencyKey: null,
+  });
+
+  const events = listAgentRunEvents({ workspaceId: "default", agentRunId: runId });
+  assert.equal(events.length, 1);
+  assert.equal(events[0].type, "agent.reasoning.delta");
+  assert.equal((events[0].payload as { text?: string }).text, "Let me inspect the workspace layout first.");
+});
+
+test("AgentRun event subscribers receive newly persisted events but not idempotent replays", () => {
+  resetTestRoot();
+  const received: number[] = [];
+  const unsubscribe = subscribeAgentRunEvents("agent_run_live_event_test", (event) => received.push(event.sequence));
+  try {
+    appendAgentRunEvent(eventInput("agent_run_live_event_test", 1, "live-event"));
+    appendAgentRunEvent(eventInput("agent_run_live_event_test", 2, "live-event"));
+    assert.deepEqual(received, [1]);
+  } finally {
+    unsubscribe();
+  }
 });
 
 test("AgentRun event REST pagination and SSE resume use the durable sequence", async () => {

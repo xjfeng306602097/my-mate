@@ -10,6 +10,7 @@ const MAX_PREVIEW_FILE_BYTES = 64 * 1024 * 1024;
 const MIME_TYPES = new Map([
   [".css", "text/css; charset=utf-8"],
   [".gif", "image/gif"],
+  [".htm", "text/html; charset=utf-8"],
   [".html", "text/html; charset=utf-8"],
   [".ico", "image/x-icon"],
   [".jpeg", "image/jpeg"],
@@ -55,6 +56,25 @@ function containsHiddenSegment(relativePath) {
   return relativePath.split(/[\\/]/u).some((segment) => segment.startsWith("."));
 }
 
+function validatePreviewEntryRelativePath(value) {
+  const relativePath = String(value || "").trim();
+  if (
+    !relativePath ||
+    relativePath.includes("\0") ||
+    relativePath.includes("%") ||
+    relativePath.includes("\\") ||
+    path.isAbsolute(relativePath) ||
+    path.win32.isAbsolute(relativePath) ||
+    /^[A-Za-z]:/u.test(relativePath) ||
+    relativePath.startsWith("//") ||
+    relativePath.split("/").some((segment) => !segment || segment === "." || segment === ".." || segment.startsWith(".") || segment.includes(":")) ||
+    ![".html", ".htm"].includes(path.posix.extname(relativePath).toLowerCase())
+  ) {
+    throw previewError("invalid-preview-entry", "Workspace preview requires a relative HTML entry without hidden or encoded segments.");
+  }
+  return relativePath;
+}
+
 class WorkspacePreviewHost {
   constructor(options = {}) {
     this.fs = options.fs || fs;
@@ -64,20 +84,25 @@ class WorkspacePreviewHost {
 
   async start(input = {}) {
     const workspaceRoot = await canonicalDirectory(input.workspaceRoot, this.fs);
-    const entryPath = await resolveWithinRoot(workspaceRoot, input.relativePath, {
+    const relativePath = validatePreviewEntryRelativePath(input.relativePath);
+    const entryPath = await resolveWithinRoot(workspaceRoot, relativePath, {
       fs: this.fs,
       purpose: "Workspace preview",
     });
     const entryStat = await this.fs.promises.stat(entryPath);
-    if (!entryStat.isFile() || path.basename(entryPath).toLowerCase() !== "index.html") {
-      throw previewError("invalid-preview-entry", "Workspace preview requires a real index.html file.");
+    if (!entryStat.isFile() || ![".html", ".htm"].includes(path.extname(entryPath).toLowerCase())) {
+      throw previewError("invalid-preview-entry", "Workspace preview requires a real HTML file.");
     }
     const previewRoot = await canonicalDirectory(path.dirname(entryPath), this.fs);
-    const key = `${workspaceRoot}\0${previewRoot}`;
+    const entryRelativePath = path.relative(workspaceRoot, entryPath).split(path.sep).join("/");
+    const rootRelativePath = path.relative(workspaceRoot, previewRoot).split(path.sep).join("/") || ".";
+    const entryWithinPreviewRoot = path.relative(previewRoot, entryPath).split(path.sep).join("/");
+    const key = `${workspaceRoot}\0${previewRoot}\0${entryWithinPreviewRoot}`;
     const reusable = this.previews.get(key);
     if (reusable && reusable.server.listening) {
+      reusable.leases += 1;
       reusable.touch();
-      return { url: reusable.url, rootPath: previewRoot, reused: true };
+      return { url: reusable.url, rootPath: previewRoot, entryRelativePath, rootRelativePath, leaseKey: key, reused: true };
     }
 
     const nonce = randomBytes(18).toString("base64url");
@@ -93,6 +118,7 @@ class WorkspacePreviewHost {
     };
     const touch = () => {
       if (idleTimer) clearTimeout(idleTimer);
+      if ((this.previews.get(key)?.leases || 0) > 0) return;
       idleTimer = setTimeout(() => void close(), this.idleTimeoutMs);
       idleTimer.unref?.();
     };
@@ -110,10 +136,18 @@ class WorkspacePreviewHost {
       await close();
       throw previewError("preview-start-failed", "Workspace preview could not allocate a localhost port.");
     }
-    const url = `http://127.0.0.1:${address.port}/${nonce}/`;
-    this.previews.set(key, { server, url, close, touch });
+    const url = `http://127.0.0.1:${address.port}/${nonce}/${entryWithinPreviewRoot.split("/").map(encodeURIComponent).join("/")}`;
+    this.previews.set(key, { server, url, close, touch, leases: 1 });
     touch();
-    return { url, rootPath: previewRoot, reused: false };
+    return { url, rootPath: previewRoot, entryRelativePath, rootRelativePath, leaseKey: key, reused: false };
+  }
+
+  async release(leaseKey) {
+    const preview = this.previews.get(String(leaseKey || ""));
+    if (!preview) return false;
+    preview.leases = Math.max(0, preview.leases - 1);
+    if (preview.leases === 0) await preview.close();
+    return true;
   }
 
   async #serve({ request, response, previewRoot, nonce, touch }) {
@@ -174,4 +208,5 @@ module.exports = {
   DEFAULT_IDLE_TIMEOUT_MS,
   MAX_PREVIEW_FILE_BYTES,
   WorkspacePreviewHost,
+  validatePreviewEntryRelativePath,
 };

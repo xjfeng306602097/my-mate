@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
-import fs from "node:fs";
+import fs, { promises as fsPromises } from "node:fs";
 import path from "node:path";
 import {
   DATA_DIR,
@@ -18,19 +18,23 @@ const MAX_DIFF_LINES = 600;
 const MAX_DIFF_LINE_CHARS = 2_000;
 const DIFF_CONTEXT_LINES = 3;
 const EXCLUDED_NAMES = new Set([
+  ".codex-tmp",
   ".git",
   ".hg",
   ".svn",
   ".ds_store",
   ".cache",
+  ".tmp",
   ".next",
   ".nuxt",
   ".turbo",
   ".vite",
   "build",
   "coverage",
-  "dist",
   "node_modules",
+  "output",
+  "release",
+  "tmp",
 ]);
 const BLOCKED_FILE_NAMES = new Set([".npmrc", ".netrc", ".pypirc"]);
 
@@ -92,6 +96,23 @@ export interface RuntimeWorkspaceChangeSet {
   resolved_at: string | null;
   resolved_by: string | null;
   resolution_comment: string | null;
+  apply_idempotency?: {
+    idempotency_key: string;
+    request_digest: string;
+    status: "in_progress" | "completed" | "failed";
+    terminal_response: {
+      ok: boolean;
+      change_set_status: RuntimeWorkspaceChangeSet["status"];
+      resolved_at: string | null;
+      resolved_by: string | null;
+      resolution_comment: string | null;
+      error_code: string | null;
+      error_message: string | null;
+    } | null;
+    updated_at: string;
+  };
+  /** Response-only marker; never persisted. */
+  idempotency_replayed?: boolean;
 }
 
 export interface RuntimeWorkspaceFileProjectionRecord {
@@ -152,9 +173,12 @@ function isInside(root: string, target: string): boolean {
   return relative === "" || (!relative.startsWith("..") && !path.isAbsolute(relative));
 }
 
-function isBlockedName(name: string): boolean {
+function isBlockedName(name: string, options: { allowDist?: boolean } = {}): boolean {
   const lower = name.toLowerCase();
   if (EXCLUDED_NAMES.has(lower)) return true;
+  // Existing dist directories are deliberately omitted from the source
+  // baseline, but a Task may explicitly deliver static files under dist/.
+  if (lower === "dist" && options.allowDist !== true) return true;
   if (BLOCKED_FILE_NAMES.has(lower)) return true;
   if (lower === ".env") return true;
   if (lower.startsWith(".env.") && !/[.](example|sample|template|dist)$/u.test(lower)) return true;
@@ -301,7 +325,7 @@ function buildTextDiff(
   return lineDiff(beforeText, afterText);
 }
 
-function scanWorkspace(root: string): { files: Record<string, WorkspaceFileSnapshot>; symlinks: string[] } {
+function scanWorkspace(root: string, options: { allowDist?: boolean } = {}): { files: Record<string, WorkspaceFileSnapshot>; symlinks: string[] } {
   const files: Record<string, WorkspaceFileSnapshot> = {};
   const symlinks: string[] = [];
   const queue = [root];
@@ -311,7 +335,7 @@ function scanWorkspace(root: string): { files: Record<string, WorkspaceFileSnaps
     const directory = queue.pop();
     if (!directory) continue;
     for (const entry of fs.readdirSync(directory, { withFileTypes: true })) {
-      if (isBlockedName(entry.name)) continue;
+      if (isBlockedName(entry.name, options)) continue;
       const target = path.join(directory, entry.name);
       const relative = normalizedRelative(root, target);
       if (entry.isSymbolicLink()) {
@@ -336,6 +360,65 @@ function scanWorkspace(root: string): { files: Record<string, WorkspaceFileSnaps
         size_bytes: stat.size,
         mode: stat.mode,
         text_content: readTextContent(target, stat.size),
+      };
+    }
+  }
+  return { files, symlinks };
+}
+
+const ASYNC_SNAPSHOT_YIELD_INTERVAL = 32;
+
+function yieldSnapshotWork(): Promise<void> {
+  return new Promise((resolve) => setImmediate(resolve));
+}
+
+async function scanWorkspaceAsync(root: string, options: { allowDist?: boolean } = {}): Promise<{ files: Record<string, WorkspaceFileSnapshot>; symlinks: string[] }> {
+  const files: Record<string, WorkspaceFileSnapshot> = {};
+  const symlinks: string[] = [];
+  const queue = [root];
+  let totalBytes = 0;
+  let fileCount = 0;
+  let workUnits = 0;
+  while (queue.length > 0) {
+    const directory = queue.pop();
+    if (!directory) continue;
+    for (const entry of await fsPromises.readdir(directory, { withFileTypes: true })) {
+      workUnits += 1;
+      if (workUnits % ASYNC_SNAPSHOT_YIELD_INTERVAL === 0) await yieldSnapshotWork();
+      if (isBlockedName(entry.name, options)) continue;
+      const target = path.join(directory, entry.name);
+      const relative = normalizedRelative(root, target);
+      if (entry.isSymbolicLink()) {
+        symlinks.push(relative);
+        continue;
+      }
+      if (entry.isDirectory()) {
+        queue.push(target);
+        continue;
+      }
+      if (!entry.isFile()) continue;
+      const stat = await fsPromises.stat(target);
+      if (stat.size > MAX_FILE_BYTES) {
+        throw new Error(`Workspace file exceeds ${MAX_FILE_BYTES} bytes: ${relative}`);
+      }
+      totalBytes += stat.size;
+      if (totalBytes > MAX_TOTAL_BYTES) throw new Error("Workspace exceeds the sandbox byte limit.");
+      fileCount += 1;
+      if (fileCount > MAX_FILES) throw new Error("Workspace exceeds the sandbox file limit.");
+      const content = await fsPromises.readFile(target);
+      files[relative] = {
+        sha256: createHash("sha256").update(content).digest("hex"),
+        size_bytes: stat.size,
+        mode: stat.mode,
+        text_content: stat.size > MAX_DIFF_TEXT_BYTES || content.includes(0)
+          ? null
+          : (() => {
+              try {
+                return new TextDecoder("utf-8", { fatal: true }).decode(content);
+              } catch {
+                return null;
+              }
+            })(),
       };
     }
   }
@@ -376,6 +459,48 @@ function copyWorkspace(sourceRoot: string, sandboxRoot: string): void {
       fs.copyFileSync(source, target);
       try {
         fs.chmodSync(target, stat.mode);
+      } catch {
+        // Windows does not preserve all POSIX mode bits.
+      }
+    }
+  }
+}
+
+async function copyWorkspaceAsync(sourceRoot: string, sandboxRoot: string): Promise<void> {
+  await fsPromises.rm(sandboxRoot, { recursive: true, force: true });
+  await fsPromises.mkdir(sandboxRoot, { recursive: true });
+  const excludedAbsoluteRoots = [path.resolve(DATA_DIR), path.resolve(sandboxRoot)];
+  const queue: Array<{ source: string; target: string }> = [{ source: sourceRoot, target: sandboxRoot }];
+  let fileCount = 0;
+  let totalBytes = 0;
+  let workUnits = 0;
+  while (queue.length > 0) {
+    const item = queue.pop();
+    if (!item) continue;
+    for (const entry of await fsPromises.readdir(item.source, { withFileTypes: true })) {
+      workUnits += 1;
+      if (workUnits % ASYNC_SNAPSHOT_YIELD_INTERVAL === 0) await yieldSnapshotWork();
+      if (isBlockedName(entry.name) || entry.isSymbolicLink()) continue;
+      const source = path.join(item.source, entry.name);
+      const target = path.join(item.target, entry.name);
+      if (excludedAbsoluteRoots.some((excluded) => source === excluded || isInside(excluded, source))) continue;
+      if (entry.isDirectory()) {
+        await fsPromises.mkdir(target, { recursive: true });
+        queue.push({ source, target });
+        continue;
+      }
+      if (!entry.isFile()) continue;
+      const stat = await fsPromises.stat(source);
+      if (stat.size > MAX_FILE_BYTES) {
+        throw new Error(`Workspace file exceeds ${MAX_FILE_BYTES} bytes: ${normalizedRelative(sourceRoot, source)}`);
+      }
+      fileCount += 1;
+      totalBytes += stat.size;
+      if (fileCount > MAX_FILES) throw new Error("Workspace exceeds the sandbox file limit.");
+      if (totalBytes > MAX_TOTAL_BYTES) throw new Error("Workspace exceeds the sandbox byte limit.");
+      await fsPromises.copyFile(source, target);
+      try {
+        await fsPromises.chmod(target, stat.mode);
       } catch {
         // Windows does not preserve all POSIX mode bits.
       }
@@ -425,6 +550,25 @@ export function prepareSandboxWorkspace(input: {
   return baseline;
 }
 
+export async function prepareSandboxWorkspaceAsync(input: {
+  sourceRoot: string;
+  sandboxRoot: string;
+}): Promise<WorkspaceBaseline> {
+  const sourceRoot = await fsPromises.realpath(path.resolve(input.sourceRoot));
+  if (!(await fsPromises.stat(sourceRoot)).isDirectory()) throw new Error("Project workspace must be a directory.");
+  const sandboxRoot = path.resolve(input.sandboxRoot);
+  await copyWorkspaceAsync(sourceRoot, sandboxRoot);
+  const baseline: WorkspaceBaseline = {
+    schema_version: 1,
+    source_root: sourceRoot,
+    sandbox_root: sandboxRoot,
+    created_at: nowIso(),
+    files: (await scanWorkspaceAsync(sandboxRoot)).files,
+  };
+  writeJsonAtomic(baselinePath(sandboxRoot), baseline);
+  return baseline;
+}
+
 export function ensureSandboxWorkspace(input: {
   sourceRoot: string;
   sandboxRoot: string;
@@ -447,7 +591,9 @@ export function inspectSandboxWorkspace(sandboxRootInput: string): WorkspaceChan
   const baselineFile = baselinePath(sandboxRoot);
   if (!getJsonStorageBackend().exists(baselineFile) || !fs.existsSync(sandboxRoot)) return null;
   const baseline = readJson<WorkspaceBaseline>(baselineFile);
-  const current = scanWorkspace(sandboxRoot);
+  // The baseline excludes source dist/ contents, while final inspection keeps
+  // Task-generated dist/ files reviewable and eligible for explicit apply.
+  const current = scanWorkspace(sandboxRoot, { allowDist: true });
   const paths = [...new Set([...Object.keys(baseline.files), ...Object.keys(current.files)])].sort();
   const changes: WorkspaceChange[] = [];
   for (const relativePath of paths) {
@@ -709,14 +855,70 @@ function currentSnapshot(filePath: string): WorkspaceFileSnapshot | null {
   return { sha256: sha256File(filePath), size_bytes: stat.size, mode: stat.mode };
 }
 
+function workspaceChangeSetApplyRequestDigest(input: {
+  changeSetId: string;
+  actor: string;
+  comment?: string;
+}): string {
+  return createHash("sha256").update(JSON.stringify({
+    change_set_id: input.changeSetId.trim(),
+    actor: input.actor.trim(),
+    comment: input.comment?.trim() || null,
+  })).digest("hex");
+}
+
+function workspaceChangeSetApplyErrorCode(error: unknown): string {
+  const message = error instanceof Error ? error.message : "Workspace change set application failed.";
+  if (message.startsWith("WORKSPACE_CONFLICT:")) return "workspace_conflict";
+  if (message.startsWith("SANDBOX_CHANGED:")) return "sandbox_changed";
+  return "workspace_apply_failed";
+}
+
 export function applyRuntimeWorkspaceChangeSet(input: {
   changeSetId: string;
   actor: string;
   comment?: string;
+  idempotencyKey?: string;
 }): RuntimeWorkspaceChangeSet {
   const changeSet = getRuntimeWorkspaceChangeSet(input.changeSetId);
   if (!changeSet) throw new Error("WORKSPACE_CHANGE_SET_NOT_FOUND");
+  const idempotencyKey = input.idempotencyKey?.trim() || null;
+  if (input.idempotencyKey !== undefined && (!idempotencyKey || idempotencyKey.length > 256)) {
+    throw new Error("WORKSPACE_CHANGE_SET_IDEMPOTENCY_KEY_INVALID");
+  }
+  const requestDigest = idempotencyKey
+    ? workspaceChangeSetApplyRequestDigest(input)
+    : null;
+  const existingIdempotency = changeSet.apply_idempotency;
+  if (idempotencyKey && existingIdempotency) {
+    if (
+      existingIdempotency.idempotency_key !== idempotencyKey ||
+      existingIdempotency.request_digest !== requestDigest
+    ) {
+      throw new Error("WORKSPACE_CHANGE_SET_IDEMPOTENCY_CONFLICT");
+    }
+    if (existingIdempotency.status === "completed" && changeSet.status === "applied") {
+      return { ...changeSet, idempotency_replayed: true };
+    }
+    if (existingIdempotency.status === "failed" && existingIdempotency.terminal_response) {
+      throw Object.assign(
+        new Error(existingIdempotency.terminal_response.error_message || "Workspace change set application failed."),
+        { code: existingIdempotency.terminal_response.error_code || "workspace_apply_failed" },
+      );
+    }
+    throw new Error("WORKSPACE_CHANGE_SET_APPLY_IN_PROGRESS");
+  }
   if (changeSet.status !== "pending") throw new Error("WORKSPACE_CHANGE_SET_NOT_PENDING");
+  if (idempotencyKey && requestDigest) {
+    changeSet.apply_idempotency = {
+      idempotency_key: idempotencyKey,
+      request_digest: requestDigest,
+      status: "in_progress",
+      terminal_response: null,
+      updated_at: nowIso(),
+    };
+    saveChangeSet(changeSet);
+  }
 
   const prepared = changeSet.changes.map((change) => {
     const source = targetPath(changeSet.source_root, change.relative_path);
@@ -772,6 +974,22 @@ export function applyRuntimeWorkspaceChangeSet(input: {
     }
     changeSet.status = "apply_failed";
     changeSet.blocked_reason = error instanceof Error ? error.message : "Workspace change preparation failed.";
+    if (changeSet.apply_idempotency) {
+      changeSet.apply_idempotency = {
+        ...changeSet.apply_idempotency,
+        status: "failed",
+        terminal_response: {
+          ok: false,
+          change_set_status: changeSet.status,
+          resolved_at: null,
+          resolved_by: null,
+          resolution_comment: null,
+          error_code: workspaceChangeSetApplyErrorCode(error),
+          error_message: changeSet.blocked_reason,
+        },
+        updated_at: nowIso(),
+      };
+    }
     saveChangeSet(changeSet);
     throw error;
   }
@@ -806,6 +1024,22 @@ export function applyRuntimeWorkspaceChangeSet(input: {
     }
     changeSet.status = "apply_failed";
     changeSet.blocked_reason = error instanceof Error ? error.message : "Workspace change application failed.";
+    if (changeSet.apply_idempotency) {
+      changeSet.apply_idempotency = {
+        ...changeSet.apply_idempotency,
+        status: "failed",
+        terminal_response: {
+          ok: false,
+          change_set_status: changeSet.status,
+          resolved_at: null,
+          resolved_by: null,
+          resolution_comment: null,
+          error_code: workspaceChangeSetApplyErrorCode(error),
+          error_message: changeSet.blocked_reason,
+        },
+        updated_at: nowIso(),
+      };
+    }
     saveChangeSet(changeSet);
     throw error;
   } finally {
@@ -817,6 +1051,22 @@ export function applyRuntimeWorkspaceChangeSet(input: {
   changeSet.resolved_at = nowIso();
   changeSet.resolved_by = input.actor;
   changeSet.resolution_comment = input.comment?.trim() || null;
+  if (changeSet.apply_idempotency) {
+    changeSet.apply_idempotency = {
+      ...changeSet.apply_idempotency,
+      status: "completed",
+      terminal_response: {
+        ok: true,
+        change_set_status: changeSet.status,
+        resolved_at: changeSet.resolved_at,
+        resolved_by: changeSet.resolved_by,
+        resolution_comment: changeSet.resolution_comment,
+        error_code: null,
+        error_message: null,
+      },
+      updated_at: changeSet.resolved_at,
+    };
+  }
   return saveChangeSet(changeSet);
 }
 

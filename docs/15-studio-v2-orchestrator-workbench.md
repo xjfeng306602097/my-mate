@@ -1,5 +1,11 @@
 # Studio V2 Orchestrator Workbench
 
+> **Historical design snapshot — not the current runtime contract.** This
+> document contains superseded route and completion claims from the V2 workbench
+> migration. Use `docs/99-system-architecture-overview-2026-08-05.md` and the
+> current Studio source/tests for present behavior; retain this file only for
+> design rationale and migration history.
+
 This document resets Studio around the intended product direction:
 
 > My Mate Studio should be a Hermes Desktop-plus workbench for hosting and

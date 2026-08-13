@@ -11,10 +11,13 @@ export interface GatewayIdentity {
 
 export type GatewayConfig = {
   port: number;
+  bindHost: string;
   controlPlaneBaseUrl: string;
   apiKey: string;
   identities: GatewayIdentity[];
   internalAuthSecret: string;
+  desktopBridgeToken?: string;
+  allowDevelopmentIdentity: boolean;
   requestTimeoutMs: number;
 };
 
@@ -57,12 +60,19 @@ export function readConfig(overrides: Partial<GatewayConfig> = {}): GatewayConfi
   }
   return {
     port: overrides.port ?? Number(process.env.PORT || 4030),
+    // Gateway is a local companion service by default.  A deployment that
+    // intentionally needs a network listener must opt in explicitly.
+    bindHost: overrides.bindHost ?? (process.env.MY_MATE_BIND_HOST?.trim() || "127.0.0.1"),
     controlPlaneBaseUrl:
       overrides.controlPlaneBaseUrl ??
       trimTrailingSlash(process.env.MY_MATE_CONTROL_PLANE_BASE_URL || "http://127.0.0.1:4010"),
     apiKey: overrides.apiKey ?? process.env.MY_MATE_API_GATEWAY_API_KEY ?? "",
     identities,
     internalAuthSecret,
+    desktopBridgeToken:
+      overrides.desktopBridgeToken ?? process.env.MY_MATE_DESKTOP_BRIDGE_TOKEN ?? "",
+    allowDevelopmentIdentity:
+      overrides.allowDevelopmentIdentity ?? process.env.MY_MATE_ALLOW_DEV_IDENTITY === "1",
     requestTimeoutMs:
       overrides.requestTimeoutMs ??
       Number(process.env.MY_MATE_API_GATEWAY_REQUEST_TIMEOUT_MS || 30000),

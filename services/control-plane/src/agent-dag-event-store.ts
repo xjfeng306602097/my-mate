@@ -7,6 +7,19 @@ import { generateEventId, nowIso } from "./utils.js";
 import { redactAgentDagEvidenceValue } from "./agent-dag-evidence-store.js";
 import { assertAgentDagLeaseFence } from "./agent-dag-lease-store.js";
 
+export type AgentDagEventListener = (event: AgentDagEventRecord) => void;
+const listeners = new Map<string, Set<AgentDagEventListener>>();
+
+function publishAgentDagEvent(event: AgentDagEventRecord): void {
+  for (const listener of listeners.get(event.dag_id) || []) {
+    try {
+      listener(event);
+    } catch {
+      // Live observers are best effort and cannot affect durable persistence.
+    }
+  }
+}
+
 interface AgentDagEventCursor {
   workspace_id: string;
   dag_id: string;
@@ -152,6 +165,16 @@ export function listAgentDagEvents(input: {
     .slice(0, limit);
 }
 
+export function subscribeAgentDagEvents(dagId: string, listener: AgentDagEventListener): () => void {
+  const dagListeners = listeners.get(dagId) || new Set<AgentDagEventListener>();
+  dagListeners.add(listener);
+  listeners.set(dagId, dagListeners);
+  return () => {
+    dagListeners.delete(listener);
+    if (!dagListeners.size) listeners.delete(dagId);
+  };
+}
+
 export function getLatestAgentDagEvent(input: {
   workspaceId: string;
   dagId: string;
@@ -224,6 +247,7 @@ export function appendAgentDagEvent<TPayload>(input: {
   storage.writeJson(eventPath(input.dagId, sequence, event.event_id), event);
   if (event.type === "route.evaluated") storage.writeJson(latestPath(input.dagId, event.node_id), event);
   storage.writeJson(nodeLatestPath(input.dagId, event.node_id, event.type), event);
+  publishAgentDagEvent(event);
   return event;
 }
 

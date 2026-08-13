@@ -110,7 +110,7 @@ export interface RuntimeHarnessSpec {
     connection_id: string;
     agent_runtime: string;
     provider: string;
-    protocol: "codex-appserver" | "anthropic-messages" | "openai-compatible";
+    protocol: "codex-appserver" | "anthropic-messages" | "openai-compatible" | "openai-responses";
     base_url: string | null;
     model: string | null;
     credential_source: "managed" | "environment";

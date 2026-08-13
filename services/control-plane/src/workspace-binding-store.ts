@@ -92,6 +92,22 @@ export function registerWorkspaceBinding(input: {
   const existing = getActiveSessionWorkspaceBinding(input.sessionId);
   const timestamp = nowIso();
   if (existing) {
+    const sameBindingIdentity =
+      existing.workspace_id === input.workspaceId &&
+      existing.desktop_instance_id === input.desktopInstanceId &&
+      existing.capability_digest === workspaceCapabilityDigest(input.capabilityId) &&
+      existing.root_path === resolvedRoot &&
+      existing.scope === input.scope;
+    if (sameBindingIdentity) {
+      // A trusted Desktop may elevate a read grant for the same identity, but a
+      // later read registration must never silently weaken an active write grant.
+      if (existing.access === "snapshot-read" && input.access === "sandbox-write") {
+        existing.access = "sandbox-write";
+      }
+      existing.last_validated_at = timestamp;
+      existing.updated_at = timestamp;
+      return saveWorkspaceBinding(existing);
+    }
     existing.status = "revoked";
     existing.revoked_at = timestamp;
     existing.updated_at = timestamp;

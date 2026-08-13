@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { recordProviderConnectionVerification, upsertProviderConnection } from "../src/provider-connection-store.js";
 import { createSession } from "../src/session-store.js";
-import { createAgentBindingSnapshot, getPublishedAgentVersion, listAgentDefinitions, listAgentRuns, migrateLegacyAgentRegistry, resolveSessionAgentBinding, upsertAgentDefinition } from "../src/agent-runtime-store.js";
+import { createAgentBindingSnapshot, evaluateAgentVersionReadiness, getPublishedAgentVersion, listAgentDefinitions, listAgentRuns, migrateLegacyAgentRegistry, repairAgentProviderBindings, resolveSessionAgentBinding, upsertAgentDefinition } from "../src/agent-runtime-store.js";
 import { createUserSchedule, saveUserSchedule } from "../src/user-schedule-store.js";
 import { UserScheduleRunner } from "../src/user-schedule-runner.js";
 import { createSessionMessage } from "../src/session-message-store.js";
@@ -109,6 +109,127 @@ test("Agent publishing rejects unverified Connections and models outside the sel
   }), (error: unknown) => (error as { code?: string }).code === "agent_model_unavailable");
 });
 
+test("saving unchanged Provider routing settings preserves verification for Agent readiness", () => {
+  resetTestRoot();
+  const connection = configure();
+  const verifiedAt = "2026-08-09T00:00:00.000Z";
+  recordProviderConnectionVerification(connection.connection_id, {
+    status: "verified",
+    tested_at: verifiedAt,
+    detail: "verified connection",
+    duration_ms: 1,
+    model: "glm-5.2",
+  });
+
+  const saved = upsertProviderConnection({
+    ...connection,
+    name: "Renamed V2 Provider",
+    metadata: { display_group: "primary" },
+  });
+  assert.equal(saved.verification?.status, "verified");
+  assert.equal(saved.verification?.tested_at, verifiedAt);
+  assert.doesNotThrow(() => createAgentBindingSnapshot({
+    agentId: "default-agent",
+    providerConnectionId: connection.connection_id,
+    model: "glm-5.2",
+  }));
+
+  const changedEndpoint = upsertProviderConnection({
+    ...saved,
+    base_url: "https://new-provider.example",
+  });
+  assert.equal(changedEndpoint.verification, null);
+});
+
+test("pinned Agents identify a disabled Provider instead of reporting a missing connection", () => {
+  resetTestRoot();
+  const connection = configure();
+  const agent = upsertAgentDefinition({
+    agentId: "disabled-provider-agent",
+    name: "Disabled Provider Agent",
+    createdBy: "test",
+    version: {
+      model_policy: {
+        deployment_id: null,
+        provider_connection_id: connection.connection_id,
+        model: "glm-5.2",
+        allow_runtime_override: false,
+      },
+    },
+  });
+  upsertProviderConnection({ ...connection, status: "disabled" });
+
+  const readiness = evaluateAgentVersionReadiness(agent.version);
+  assert.equal(readiness.state, "blocked");
+  assert.equal(readiness.provider_connection_id, connection.connection_id);
+  assert.deepEqual(readiness.issues, ["Provider Connection is disabled"]);
+});
+
+test("Agent model binding repair supports one Agent and all affected Agents", () => {
+  resetTestRoot();
+  const source = configure();
+  const target = upsertProviderConnection({
+    connection_id: "repair-target",
+    name: "Repair Target",
+    agent_runtime: "glm",
+    provider: "glm",
+    protocol: "openai-compatible",
+    base_url: "https://repair-target.example",
+    models: ["repair-model"],
+    default_model: "repair-model",
+    api_key: "repair-secret",
+    credential_source: "managed",
+    credential_env: "GLM_API_KEY",
+    status: "active",
+    metadata: {},
+  });
+  recordProviderConnectionVerification(target.connection_id, {
+    status: "verified",
+    tested_at: new Date().toISOString(),
+    detail: "verified",
+    duration_ms: 1,
+    model: "repair-model",
+  });
+  for (const agentId of ["repair-one", "repair-two"]) {
+    upsertAgentDefinition({
+      agentId,
+      name: agentId,
+      createdBy: "test",
+      version: {
+        model_policy: {
+          routing_mode: "pinned",
+          deployment_id: null,
+          provider_connection_id: source.connection_id,
+          model: "glm-5.2",
+          allow_runtime_override: false,
+        },
+      },
+    });
+  }
+  upsertProviderConnection({ ...source, status: "disabled" });
+
+  const repairedOne = repairAgentProviderBindings({
+    sourceConnectionId: source.connection_id,
+    targetConnectionId: target.connection_id,
+    targetModel: "repair-model",
+    agentIds: ["repair-one"],
+    actorId: "test",
+  });
+  assert.deepEqual(repairedOne.agent_ids, ["repair-one"]);
+  assert.equal(getPublishedAgentVersion("repair-one")?.model_policy.provider_connection_id, target.connection_id);
+  assert.equal(getPublishedAgentVersion("repair-two")?.model_policy.provider_connection_id, source.connection_id);
+
+  const repairedAll = repairAgentProviderBindings({
+    sourceConnectionId: source.connection_id,
+    targetConnectionId: target.connection_id,
+    targetModel: "repair-model",
+    actorId: "test",
+  });
+  assert.ok(repairedAll.agent_ids.includes("repair-two"));
+  assert.equal(getPublishedAgentVersion("repair-two")?.model_policy.provider_connection_id, target.connection_id);
+  assert.equal(evaluateAgentVersionReadiness(getPublishedAgentVersion("repair-two")!).state, "ready");
+});
+
 test("Agent binding snapshots preserve and enforce the published Connection and model", () => {
   resetTestRoot();
   configure();
@@ -146,6 +267,101 @@ test("Agent binding snapshots preserve and enforce the published Connection and 
     providerConnectionId: alternateConnection.connection_id,
     model: "glm-5.2",
   }), (error: unknown) => (error as { code?: string }).code === "agent_provider_override_forbidden");
+});
+
+test("an explicit Session model selection overrides only its legacy pinned default Agent binding", () => {
+  resetTestRoot();
+  configure();
+  const selectedConnection = upsertProviderConnection({
+    connection_id: "session-selected-connection",
+    name: "Session Selected Provider",
+    agent_runtime: "glm",
+    provider: "glm",
+    protocol: "openai-compatible",
+    base_url: "https://session-selected.example",
+    models: ["session-selected-model"],
+    default_model: "session-selected-model",
+    api_key: "session-selected-secret",
+    credential_source: "managed",
+    credential_env: "GLM_API_KEY",
+    status: "active",
+    metadata: {},
+  });
+  recordProviderConnectionVerification(selectedConnection.connection_id, {
+    status: "verified",
+    tested_at: new Date().toISOString(),
+    detail: "test",
+    duration_ms: 1,
+    model: "session-selected-model",
+  });
+
+  const session = createSession({
+    initial_message: "Use the Provider selected for this Conversation.",
+    provider_connection_id: selectedConnection.connection_id,
+    model: "session-selected-model",
+  });
+  const binding = resolveSessionAgentBinding(session);
+
+  assert.equal(binding.agent_id, "default-agent");
+  assert.equal(binding.provider_connection_id, selectedConnection.connection_id);
+  assert.equal(binding.model, "session-selected-model");
+  assert.equal(
+    (session.metadata.agent_binding_snapshot as { provider_connection_id?: string })?.provider_connection_id,
+    selectedConnection.connection_id,
+  );
+});
+
+test("an authorized DAG binding override replaces a pinned Worker Provider and model", () => {
+  resetTestRoot();
+  configure();
+  const selectedConnection = upsertProviderConnection({
+    connection_id: "dag-selected-connection",
+    name: "DAG Selected Provider",
+    agent_runtime: "glm",
+    provider: "glm",
+    protocol: "openai-compatible",
+    base_url: "https://dag-selected.example",
+    models: ["dag-selected-model"],
+    default_model: "dag-selected-model",
+    api_key: "dag-selected-secret",
+    credential_source: "managed",
+    credential_env: "GLM_API_KEY",
+    status: "active",
+    metadata: {},
+  });
+  recordProviderConnectionVerification(selectedConnection.connection_id, {
+    status: "verified",
+    tested_at: new Date().toISOString(),
+    detail: "test",
+    duration_ms: 1,
+    model: "dag-selected-model",
+  });
+  const worker = upsertAgentDefinition({
+    agentId: "pinned-dag-worker",
+    name: "Pinned DAG Worker",
+    createdBy: "test",
+    version: {
+      role: "worker",
+      model_policy: {
+        routing_mode: "pinned",
+        deployment_id: null,
+        provider_connection_id: "v2-connection",
+        model: "glm-5.2",
+        allow_runtime_override: false,
+      },
+    },
+  });
+
+  const snapshot = createAgentBindingSnapshot({
+    agentId: worker.definition.agent_id,
+    allowProviderOverride: true,
+    providerConnectionId: selectedConnection.connection_id,
+    model: "dag-selected-model",
+  });
+
+  assert.equal(snapshot.provider_connection_id, selectedConnection.connection_id);
+  assert.equal(snapshot.model, "dag-selected-model");
+  assert.equal(snapshot.agent_id, worker.definition.agent_id);
 });
 
 test("Agent routing modes separate identity from runtime Provider selection", () => {

@@ -13,7 +13,7 @@
     },
     "provider": { "type": "string", "minLength": 1 },
     "protocol": {
-      "enum": ["codex-appserver", "anthropic-messages", "openai-compatible"]
+      "enum": ["codex-appserver", "anthropic-messages", "openai-compatible", "openai-responses"]
     },
     "base_url": { "type": ["string", "null"] },
     "models": {
@@ -22,6 +22,19 @@
       "uniqueItems": true
     },
     "default_model": { "type": ["string", "null"] },
+    "model_descriptors": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "model": { "type": "string", "minLength": 1 },
+          "context_window": { "type": "integer", "minimum": 4096, "maximum": 1048576 },
+          "max_output_tokens": { "type": "integer", "minimum": 1024, "maximum": 131072 }
+        },
+        "required": ["model", "context_window", "max_output_tokens"]
+      }
+    },
     "max_input_tokens": { "type": "integer", "minimum": 4096, "maximum": 1048576 },
     "max_output_tokens": { "type": "integer", "minimum": 1024, "maximum": 131072 },
     "context_compression_enabled": { "type": "boolean" },
@@ -37,9 +50,29 @@
         "tested_at": { "$ref": "../common/timestamps.schema.json#/$defs/dateTime" },
         "detail": { "type": "string" },
         "duration_ms": { "type": "number", "minimum": 0 },
-        "model": { "type": ["string", "null"] }
+        "model": { "type": ["string", "null"] },
+        "capabilities": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "generation": { "type": "boolean" },
+            "tool_definitions": { "type": "boolean" },
+            "tool_continuation": { "type": "boolean" }
+          },
+          "required": ["generation", "tool_definitions", "tool_continuation"]
+        },
+        "timings": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "model_catalog_ms": { "type": ["number", "null"], "minimum": 0 },
+            "tool_call_ms": { "type": ["number", "null"], "minimum": 0 },
+            "tool_continuation_ms": { "type": ["number", "null"], "minimum": 0 }
+          },
+          "required": ["model_catalog_ms", "tool_call_ms", "tool_continuation_ms"]
+        }
       },
-      "required": ["status", "tested_at", "detail", "duration_ms", "model"],
+      "required": ["status", "tested_at", "detail", "duration_ms", "model", "capabilities", "timings"],
       "additionalProperties": false
     },
     "status": { "enum": ["active", "disabled"] },
@@ -49,7 +82,7 @@
   },
   "required": [
     "connection_id", "workspace_id", "name", "agent_runtime", "provider", "protocol",
-    "base_url", "models", "default_model", "max_input_tokens", "max_output_tokens", "context_compression_enabled", "context_compression_threshold_percent", "max_continuation_rounds", "max_tool_rounds", "credential_source", "credential_env", "verification", "status", "metadata",
+    "base_url", "models", "default_model", "model_descriptors", "max_input_tokens", "max_output_tokens", "context_compression_enabled", "context_compression_threshold_percent", "max_continuation_rounds", "max_tool_rounds", "credential_source", "credential_env", "verification", "status", "metadata",
     "created_at", "updated_at"
   ]
 }

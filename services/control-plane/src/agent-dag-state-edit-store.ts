@@ -362,6 +362,11 @@ export function forkAgentDag(input: {
     if (typeof context.review_task_id === "string") {
       context.review_task_id = taskIdMap.get(context.review_task_id) || context.review_task_id;
     }
+    if (Array.isArray(context.review_task_ids)) {
+      context.review_task_ids = context.review_task_ids.map((taskId) =>
+        typeof taskId === "string" ? taskIdMap.get(taskId) || taskId : taskId
+      );
+    }
     if (typeof context.parent_task_id === "string") {
       context.parent_task_id = taskIdMap.get(context.parent_task_id) || context.parent_task_id;
     }

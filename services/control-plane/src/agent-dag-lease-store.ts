@@ -5,6 +5,14 @@ import { randomUUID } from "node:crypto";
 import { AGENT_DAG_LEASES_DIR } from "./config.js";
 import { nowIso } from "./utils.js";
 
+/**
+ * Default execution-lease TTL. It must comfortably exceed a slow provider's
+ * worst-case first-response latency (DeepSeek has been observed taking 44–64s
+ * before the first streaming token); otherwise the Supervisor's periodic
+ * reclaim can fence a healthy runner mid-request.
+ */
+export const DEFAULT_AGENT_DAG_LEASE_TTL_MS = 120_000;
+
 export interface AgentDagExecutionLease {
   schema_version: 1;
   lease_id: string;
@@ -17,6 +25,8 @@ export interface AgentDagExecutionLease {
   heartbeat_at: string;
   expires_at: string;
   status: "active" | "released";
+  cancel_requested_at: string | null;
+  cancel_reason: string | null;
 }
 
 const leasePath = (workspaceId: string, dagId: string): string =>
@@ -25,12 +35,23 @@ const leasePath = (workspaceId: string, dagId: string): string =>
 const fencePath = (workspaceId: string, dagId: string): string =>
   path.join(AGENT_DAG_LEASES_DIR, encodeURIComponent(workspaceId), `${encodeURIComponent(dagId)}.fence.json`);
 
+const TRANSIENT_LEASE_READ_CODES = new Set(["EACCES", "EPERM", "EBUSY", "EAGAIN", "EMFILE", "ENFILE"]);
+
 function readLease(filePath: string): AgentDagExecutionLease | null {
-  try {
-    return JSON.parse(fs.readFileSync(filePath, "utf8")) as AgentDagExecutionLease;
-  } catch {
-    return null;
+  for (let attempt = 0; attempt < 3; attempt += 1) {
+    try {
+      return JSON.parse(fs.readFileSync(filePath, "utf8")) as AgentDagExecutionLease;
+    } catch (error) {
+      const code = error && typeof error === "object" && "code" in error
+        ? String((error as { code?: unknown }).code)
+        : null;
+      // A parse failure or a missing file is definitive. A transient I/O
+      // failure (antivirus / search indexer holding the just-renamed file on
+      // Windows) is retried before we conclude the lease is gone.
+      if (!code || code === "ENOENT" || !TRANSIENT_LEASE_READ_CODES.has(code)) return null;
+    }
   }
+  return null;
 }
 
 function writeLease(filePath: string, lease: AgentDagExecutionLease): void {
@@ -81,49 +102,91 @@ export function acquireAgentDagLease(input: {
   ttlMs?: number;
 }): AgentDagExecutionLease | null {
   const filePath = leasePath(input.workspaceId, input.dagId);
-  const ttlMs = Math.max(100, input.ttlMs || Number(process.env.MY_MATE_AGENT_DAG_LEASE_TTL_MS || 30_000));
+  const ttlMs = Math.max(100, input.ttlMs || Number(process.env.MY_MATE_AGENT_DAG_LEASE_TTL_MS || DEFAULT_AGENT_DAG_LEASE_TTL_MS));
   const ownerId = input.ownerId || `${os.hostname()}:${process.pid}`;
   for (let attempt = 0; attempt < 3; attempt += 1) {
     const current = readLease(filePath);
     if (isActive(current)) return null;
-    if (fs.existsSync(filePath) && (!current || !isActive(current))) {
+    // Only delete when we positively read an expired/inactive lease. A
+    // transient read failure (current === null while the file still exists)
+    // must NOT delete a healthy lease; instead let openSync("wx") below fail
+    // with EEXIST and re-read the winner.
+    if (current && !isActive(current)) {
       try { fs.rmSync(filePath, { force: true }); } catch { /* retry below */ }
     }
-    const timestamp = nowIso();
-    const lease: AgentDagExecutionLease = {
-      schema_version: 1,
-      lease_id: randomUUID(),
-      fencing_token: nextFencingToken(input.workspaceId, input.dagId),
-      workspace_id: input.workspaceId,
-      dag_id: input.dagId,
-      owner_id: ownerId,
-      acquired_at: timestamp,
-      heartbeat_at: timestamp,
-      expires_at: new Date(Date.now() + ttlMs).toISOString(),
-      status: "active",
-    };
     fs.mkdirSync(path.dirname(filePath), { recursive: true });
+    let fd: number | null = null;
+    let committed = false;
     try {
-      const fd = fs.openSync(filePath, "wx");
-      try { fs.writeFileSync(fd, `${JSON.stringify(lease, null, 2)}\n`, "utf8"); } finally { fs.closeSync(fd); }
+      try {
+        fd = fs.openSync(filePath, "wx");
+      } catch (error) {
+        const code = error && typeof error === "object" && "code" in error
+          ? String((error as { code?: unknown }).code)
+          : null;
+        if (code !== "EEXIST") throw error;
+        const winner = readLease(filePath);
+        if (isActive(winner)) return null;
+        continue;
+      }
+      const timestamp = nowIso();
+      const lease: AgentDagExecutionLease = {
+        schema_version: 1,
+        lease_id: randomUUID(),
+        // Advance the fencing generation only after the file is exclusively
+        // claimed, so a failed acquire never leaves a spurious token behind.
+        fencing_token: nextFencingToken(input.workspaceId, input.dagId),
+        workspace_id: input.workspaceId,
+        dag_id: input.dagId,
+        owner_id: ownerId,
+        acquired_at: timestamp,
+        heartbeat_at: timestamp,
+        expires_at: new Date(Date.now() + ttlMs).toISOString(),
+        status: "active",
+        cancel_requested_at: null,
+        cancel_reason: null,
+      };
+      fs.writeFileSync(fd, `${JSON.stringify(lease, null, 2)}\n`, "utf8");
+      committed = true;
       return lease;
-    } catch (error) {
-      if (!(error && typeof error === "object" && "code" in error && String((error as { code?: unknown }).code) === "EEXIST")) throw error;
-      const winner = readLease(filePath);
-      if (isActive(winner)) return null;
+    } finally {
+      if (fd !== null) {
+        try { fs.closeSync(fd); } catch { /* ignore */ }
+        if (!committed) { try { fs.rmSync(filePath, { force: true }); } catch { /* ignore */ } }
+      }
     }
   }
   return null;
 }
 
-export function renewAgentDagLease(lease: AgentDagExecutionLease, ttlMs?: number): AgentDagExecutionLease | null {
+export type AgentDagLeaseRenewResult =
+  | { ok: true; lease: AgentDagExecutionLease }
+  | { ok: false; reason: "unreadable" | "mismatch" };
+
+export function renewAgentDagLease(lease: AgentDagExecutionLease, ttlMs?: number): AgentDagLeaseRenewResult {
   const filePath = leasePath(lease.workspace_id, lease.dag_id);
   const current = readLease(filePath);
-  if (!current || current.lease_id !== lease.lease_id || current.fencing_token !== lease.fencing_token || current.status !== "active") return null;
-  const duration = Math.max(100, ttlMs || Number(process.env.MY_MATE_AGENT_DAG_LEASE_TTL_MS || 30_000));
+  if (!current) return { ok: false, reason: "unreadable" };
+  if (current.lease_id !== lease.lease_id || current.fencing_token !== lease.fencing_token || current.status !== "active") {
+    return { ok: false, reason: "mismatch" };
+  }
+  const duration = Math.max(100, ttlMs || Number(process.env.MY_MATE_AGENT_DAG_LEASE_TTL_MS || DEFAULT_AGENT_DAG_LEASE_TTL_MS));
   const renewed = { ...current, heartbeat_at: nowIso(), expires_at: new Date(Date.now() + duration).toISOString() };
   writeLease(filePath, renewed);
-  return renewed;
+  return { ok: true, lease: renewed };
+}
+
+export function requestAgentDagCancellation(workspaceId: string, dagId: string, reason: string): AgentDagExecutionLease | null {
+  const filePath = leasePath(workspaceId, dagId);
+  const current = readLease(filePath);
+  if (!isActive(current)) return null;
+  const requested = {
+    ...current!,
+    cancel_requested_at: current!.cancel_requested_at || nowIso(),
+    cancel_reason: reason.trim().slice(0, 2_000) || "Agent DAG cancellation requested.",
+  };
+  writeLease(filePath, requested);
+  return requested;
 }
 
 export function releaseAgentDagLease(lease: AgentDagExecutionLease): boolean {
@@ -147,6 +210,16 @@ export function assertAgentDagLeaseFence(input: Pick<AgentDagExecutionLease, "wo
     current.lease_id === input.lease_id &&
     current.fencing_token === input.fencing_token,
   );
+}
+
+export function getAgentDagFencingToken(workspaceId: string, dagId: string): number {
+  try {
+    const parsed = JSON.parse(fs.readFileSync(fencePath(workspaceId, dagId), "utf8")) as { fencing_token?: unknown };
+    const value = Number(parsed.fencing_token);
+    return Number.isInteger(value) && value > 0 ? value : 0;
+  } catch {
+    return 0;
+  }
 }
 
 export function reclaimExpiredAgentDagLease(workspaceId: string, dagId: string): boolean {

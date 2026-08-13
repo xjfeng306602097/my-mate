@@ -8,6 +8,7 @@ export const WORKSPACE_PERMISSIONS = [
   "governance.review",
   "mission.create",
   "mission.edit",
+  "proposal.approve",
   "run.create",
   "run.control",
   "run.evaluate",

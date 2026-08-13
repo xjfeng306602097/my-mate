@@ -4,7 +4,7 @@ export type LiveEnduranceMode = "live" | "synthetic";
 export interface LiveEnduranceEvidenceInput {
   mode: LiveEnduranceMode;
   targetInputTokens: number;
-  reportedInputTokens: number;
+  reportedInputTokens: number | null;
   estimatedInputTokens: number;
   accounting: LiveEnduranceAccounting;
 }
@@ -146,7 +146,7 @@ export function classifyLiveEnduranceEvidence(input: LiveEnduranceEvidenceInput)
       reported_acceptance: { status: "not_applicable", reason: "Synthetic usage validates control flow only." },
     };
   }
-  if (input.reportedInputTokens >= target) {
+  if (input.reportedInputTokens !== null && input.reportedInputTokens >= target) {
     return {
       measurement_kind: "reported_model_input_tokens",
       capacity_status: "passed",
@@ -154,12 +154,15 @@ export function classifyLiveEnduranceEvidence(input: LiveEnduranceEvidenceInput)
     };
   }
   if (input.estimatedInputTokens >= target) {
+    const reportedReason = input.reportedInputTokens === null
+      ? "Provider usage was unavailable"
+      : `Provider reported ${input.reportedInputTokens} input tokens`;
     return {
       measurement_kind: "estimated_capacity_tokens",
       capacity_status: "passed",
       reported_acceptance: {
         status: "blocked",
-        reason: `Provider reported ${input.reportedInputTokens} input tokens; ${input.accounting} accounting cannot satisfy a ${target}-token reported acceptance target.`,
+        reason: `${reportedReason}; ${input.accounting} accounting cannot satisfy a ${target}-token reported acceptance target.`,
       },
     };
   }
@@ -171,4 +174,23 @@ export function classifyLiveEnduranceEvidence(input: LiveEnduranceEvidenceInput)
       reason: `Provider-reported input usage is below the ${target}-token acceptance target.`,
     },
   };
+}
+
+export function classifyLiveEnduranceMemory(input: {
+  heapLowWaterSlopeBytesPerMinute: number;
+  peakHeapFractionOfLimit: number;
+  sampleCount: number;
+}): { status: "passed" | "failed" | "insufficient"; reasons: string[] } {
+  if (input.sampleCount < 12) {
+    return { status: "insufficient", reasons: ["At least 12 memory samples are required."] };
+  }
+  const reasons: string[] = [];
+  const maxSlope = 2 * 1024 * 1024;
+  if (input.heapLowWaterSlopeBytesPerMinute > maxSlope) {
+    reasons.push(`Heap low-water growth ${input.heapLowWaterSlopeBytesPerMinute} bytes/min exceeds the ${maxSlope} bytes/min stability limit.`);
+  }
+  if (input.peakHeapFractionOfLimit > 0.7) {
+    reasons.push(`Peak heap fraction ${input.peakHeapFractionOfLimit} exceeds the 0.7 safety limit.`);
+  }
+  return { status: reasons.length ? "failed" : "passed", reasons };
 }

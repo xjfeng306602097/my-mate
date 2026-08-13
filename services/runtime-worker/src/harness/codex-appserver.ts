@@ -27,8 +27,8 @@ class CodexAppServerSession {
 
   constructor(private readonly job: RuntimeWorkerJob) {
     this.env = { ...process.env, ...job.provision.env };
-    if (!this.env.OPENAI_API_KEY && this.env.CODEX_API_KEY) {
-      this.env.OPENAI_API_KEY = this.env.CODEX_API_KEY;
+    if (!job.provision.env.OPENAI_API_KEY && job.provision.env.CODEX_API_KEY) {
+      this.env.OPENAI_API_KEY = job.provision.env.CODEX_API_KEY;
     }
   }
 

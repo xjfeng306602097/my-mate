@@ -72,6 +72,15 @@ The implementation:
 - does not expose arbitrary response cookies to the model;
 - returns typed, safe network errors through Conversation Actions.
 
+When a TUN proxy returns an RFC 2544 `198.18.0.0/15` Fake-IP for a public
+hostname, the resolver verifies the hostname through a fixed trusted DNS-over-
+HTTPS endpoint, applies the same private/reserved-address checks to those
+answers, and pins only the verified public addresses. Literal Fake-IP URLs and
+public hostnames whose trusted answers are private remain blocked.
+
+Set `web_probe: true` on the Doctor request to exercise a real search through
+the configured provider, DNS validation, HTTP transport, and result parser.
+
 This prevents the Web plugin from becoming an SSRF path to the Control Plane,
 Desktop services, Docker network, cloud metadata endpoints, or LAN devices.
 

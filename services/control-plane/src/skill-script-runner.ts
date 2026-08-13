@@ -9,7 +9,7 @@ import { getSkillHost } from "./skill-host.js";
 import { getActiveSessionWorkspaceBinding } from "./workspace-binding-store.js";
 import {
   conversationWorkspaceRoot,
-  ensureConversationCodingTransaction,
+  ensureConversationCodingTransactionAsync,
 } from "./conversation-coding-workspace.js";
 import type { SessionRecord } from "./types.js";
 
@@ -50,7 +50,7 @@ export async function runSkillScript(input: {
   fs.writeFileSync(inputPath, JSON.stringify(input.arguments), { encoding: "utf-8", mode: 0o600 });
   const mountMode = resolved.script.workspace_access === "write" ? "rw" : "ro";
   const workspaceRoot = resolved.script.workspace_access === "write"
-    ? ensureConversationCodingTransaction(input.session).sandbox_root
+    ? (await ensureConversationCodingTransactionAsync(input.session)).sandbox_root
     : conversationWorkspaceRoot(input.session.session_id, binding);
   const network = resolved.script.network === "public" ? "bridge" : "none";
   const args = [

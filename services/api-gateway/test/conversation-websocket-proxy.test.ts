@@ -48,10 +48,12 @@ test("conversation WebSocket proxy authenticates once and strips client credenti
   const upstreamPort = await listen(upstreamServer);
   const config: GatewayConfig = {
     port: 0,
+    bindHost: "127.0.0.1",
     controlPlaneBaseUrl: `http://127.0.0.1:${upstreamPort}`,
     apiKey: "gateway-test-token",
     identities: [],
     internalAuthSecret: "gateway-internal-secret",
+    allowDevelopmentIdentity: false,
     requestTimeoutMs: 5_000,
   };
   const gatewayServer = http.createServer(createApp(config));
@@ -108,10 +110,12 @@ test("conversation WebSocket proxy converts abnormal upstream closure into a val
   const upstreamPort = await listen(upstreamServer);
   const config: GatewayConfig = {
     port: 0,
+    bindHost: "127.0.0.1",
     controlPlaneBaseUrl: `http://127.0.0.1:${upstreamPort}`,
     apiKey: "gateway-test-token",
     identities: [],
     internalAuthSecret: "gateway-internal-secret",
+    allowDevelopmentIdentity: false,
     requestTimeoutMs: 5_000,
   };
   const gatewayServer = http.createServer(createApp(config));

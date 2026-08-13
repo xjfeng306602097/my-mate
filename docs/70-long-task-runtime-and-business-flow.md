@@ -119,7 +119,7 @@ Completion Contract 同时记录成功和失败 Action ID。Task 完成不再只
 | Assisted | 自动续回 | 自动续回 | 等待用户 |
 | Autopilot | 自动续回 | 自动续回 | 高风险和用户 Gate 仍等待用户 |
 
-Control Plane 启动时会将遗留的 `in_progress` checkpoint 转为 `resumable`，然后按同一规则恢复。恢复次数默认最多 3 次。已完成文件操作使用稳定幂等键重放时直接返回历史结果，不再次修改沙盒。
+Control Plane 启动时会将遗留的 `in_progress` checkpoint 转为 `resumable`，然后按同一规则恢复。恢复次数默认最多 8 次。已完成文件操作使用稳定幂等键重放时直接返回历史结果，不再次修改沙盒。
 
 ### 4.6 文件任务收口
 
@@ -181,7 +181,7 @@ npm run long-task:stress
 8. Completion Contract 满足后生成 100 文件 Change Set。
 9. 应用 Change Set，并逐项验证真实工作区文件数和最终内容。
 
-2026-07-18 实际结果：
+2026-07-18 确定性压力 fixture 结果（不是 live Provider 验收）：
 
 | 指标 | 结果 |
 | --- | ---: |

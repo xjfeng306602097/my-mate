@@ -1,0 +1,154 @@
+:root {
+  color-scheme: light;
+  font-family: "Segoe UI", Arial, sans-serif;
+  background: #f6f7f8;
+  color: #17191c;
+  letter-spacing: 0;
+}
+
+* {
+  box-sizing: border-box;
+}
+
+body {
+  margin: 0;
+  min-width: 720px;
+  min-height: 520px;
+}
+
+.startup-shell {
+  min-height: 100vh;
+  display: grid;
+  grid-template-rows: auto 1fr;
+  padding: 30px 42px 44px;
+}
+
+.brand {
+  font-size: 12px;
+  font-weight: 700;
+  color: #5b626b;
+}
+
+section {
+  width: min(620px, 100%);
+  align-self: center;
+  justify-self: center;
+}
+
+.heading-row {
+  display: grid;
+  grid-template-columns: 28px minmax(0, 1fr);
+  gap: 16px;
+  align-items: start;
+}
+
+.spinner {
+  width: 26px;
+  height: 26px;
+  margin-top: 5px;
+  border: 3px solid #d5d9dd;
+  border-top-color: #18736b;
+  border-radius: 50%;
+  animation: spin 900ms linear infinite;
+}
+
+@keyframes spin {
+  to { transform: rotate(360deg); }
+}
+
+h1 {
+  margin: 0;
+  font-size: 30px;
+  line-height: 1.2;
+  font-weight: 690;
+}
+
+#startup-summary {
+  min-height: 24px;
+  margin: 8px 0 0;
+  color: #5b626b;
+  font-size: 15px;
+  line-height: 1.5;
+}
+
+.service-list {
+  margin-top: 36px;
+  border-top: 1px solid #dfe2e5;
+}
+
+.service-row {
+  min-height: 54px;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 110px;
+  gap: 24px;
+  align-items: center;
+  border-bottom: 1px solid #dfe2e5;
+}
+
+.service-name {
+  font-size: 14px;
+  font-weight: 600;
+}
+
+.service-status {
+  display: inline-flex;
+  align-items: center;
+  justify-self: end;
+  gap: 8px;
+  color: #6a7179;
+  font-size: 13px;
+  text-transform: capitalize;
+}
+
+.service-status::before {
+  content: "";
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: #a8afb6;
+}
+
+.service-status[data-status="starting"]::before,
+.service-status[data-status="restarting"]::before {
+  background: #bd7517;
+}
+
+.service-status[data-status="ready"] {
+  color: #14675f;
+}
+
+.service-status[data-status="ready"]::before {
+  background: #19867c;
+}
+
+.service-status[data-status="failed"] {
+  color: #a93832;
+}
+
+.service-status[data-status="failed"]::before {
+  background: #c74b44;
+}
+
+.elapsed,
+.slow-hint {
+  margin: 18px 0 0 44px;
+  color: #7a8188;
+  font-size: 13px;
+  line-height: 1.5;
+}
+
+.slow-hint {
+  min-height: 20px;
+  margin-top: 6px;
+  color: #9a641b;
+}
+
+@media (max-width: 760px) {
+  body {
+    min-width: 0;
+  }
+
+  .startup-shell {
+    padding: 24px;
+  }
+}

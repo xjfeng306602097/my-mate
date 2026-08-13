@@ -1626,7 +1626,7 @@ Suggested maintenance rhythm:
 - [x] M14.2 two research workflow packages
 - [x] M14.3 five repository and coding workflow packages
 - [x] M14.4 Desktop diagnostics and GitHub workflow packages
-- [x] M14.5 15 bundled packages discover as ready
+- [x] M14.5 20 bundled packages discover as ready
 
 # M15 isolated executable Skill completion (2026-07-17)
 
@@ -1725,6 +1725,50 @@ observability exporters, and Mobile productization. See
 - [x] Recover shared DAG state from persisted completed-node outputs, including legacy `output.<field>` mappings and bounded malformed single-field JSON recovery.
 - [x] Pass a real Desktop `glm-5.2` two-Worker plus Reviewer E2E with parallel execution, honest rejection, persisted recovery, accepted re-review, and automatic Main Agent synthesis.
 - [ ] Remove nullable legacy Profile/Workflow compatibility fields only after one release observation window and backup/restore rollback acceptance; runtime authority is already canonical V2.
+
+## Kimi Provider Resilience Closure (2026-08-01)
+
+- [x] Pass transient recovery and persistent exhaustion for HTTP 429, 500, 502, 503, and 504 in two complete 10-scenario real-Provider fault matrices.
+- [x] Complete two independent live `k3-256k` soaks longer than two hours with functional, model-identity, Workspace, compaction, duration, and estimated-capacity acceptance.
+- [x] Reanalyze both historical sample streams with the production memory classifier and source SHA-256 binding; both pass low-water growth and peak-heap safety gates.
+- [x] Keep both live runs at overall `blocked` because Kimi reported streaming input usage is unavailable; estimated usage remains capacity evidence and is never promoted to reported acceptance.
+- [x] Document reproducible commands, evidence directories, thresholds, and the Luna/Kimi acceptance boundary in `docs/85-kimi-provider-resilience-and-soak.md`.
+
+## AgentDag Generic Control-Flow Closure (2026-08-04)
+
+- [x] Make evidence-entry policy and structured outcome routing available to
+  any Agent node without Agent-name or Reviewer-role checks.
+- [x] Reject evidence-consuming root nodes before Proposal confirmation.
+- [x] Preserve explicit `edges`, `outcome_path`, output contracts, and End nodes
+  from dynamic Proposal through canonical AgentDag execution.
+- [x] Route a blocked Agent through an explicit matching Edge while keeping an
+  unrouted Human Gate unresolved until intervention.
+- [x] Prevent a waiting Human Gate from prematurely skipping its queued
+  successors.
+- [x] Pass real Desktop R5 with 7 nodes, 6 Edges, visible Gate pause, Studio
+  approval, automatic continuation, skipped siblings, remediation, and explicit
+  final End completion.
+- [x] Retain sanitized screenshots and structured evidence under
+  `docs/evidence/agent-dag-control-flow-e2e-20260804/`.
+
+## Conversation-First Task Workspace And Static Electron Preview Closure (2026-08-01)
+
+- [x] `TW-01` through `TW-04` complete: Conversation-first Task Workspace,
+  static task-owned Electron Preview, inline Agent work, compact outputs, and
+  task context rail are delivered.
+- [x] Run a real Desktop E2E for
+  `sess_20260801T101510972Z_000_hsud4t` and retain the evidence under
+  `output/tw01-tw04-electron-e2e-2026-08-01`.
+- [x] Cover non-index HTML Preview, interaction, reload, mobile viewport,
+  expanded Preview, modal/task-switch native-surface unmount, restart stale
+  state with explicit reopen, `Results ready`, and Task-scoped notice
+  isolation.
+- [x] Regenerate the independent verification baseline: `npm run verification`
+  found 170 test files and 1,032 cases; see
+  `output/verification/verification-report.md`.
+- [ ] `TW-05` supervised development-server Preview has not started.
+- [ ] Independent Luna regression is pending because the Luna model is
+  currently unavailable; do not record this lane as passed.
 
 ## Long Task Productization Closure (2026-07-18)
 

@@ -169,6 +169,53 @@ test("an exhausted failure can continue through one explicit failure route", asy
   assert.equal(routeEvents[0]?.payload.reason, "route_selected");
 });
 
+test("delegated retries receive authoritative runtime capabilities without replaying prior Agent prose", async () => {
+  resetTestRoot();
+  const { main, worker } = configureRoutingAgents();
+  const allowedTools = ["workspace_list", "workspace_read_text", "workspace_search", "workspace_apply_operations", "workspace_run_command"];
+  const parent = {
+    ...main,
+    tool_policy: { ...main.tool_policy, allowed_tools: allowedTools },
+    workspace_policy: { ...main.workspace_policy, write: true },
+  };
+  const writableWorker = {
+    ...worker,
+    tool_policy: { ...worker.tool_policy, allowed_tools: allowedTools },
+    workspace_policy: { ...worker.workspace_policy, write: true },
+  };
+  const session = createSession({ title: "Capability retry", provider_connection_id: parent.provider_connection_id, model: parent.model });
+  const dag = createAgentDag({ workspaceId: "default", sessionId: session.session_id, idempotencyKey: "capability-retry", title: "Capability retry", objective: "Use live workspace capabilities", orchestratorBinding: parent, createdBy: "test" });
+  addAgentDagTask({
+    dag,
+    name: "Capability-aware worker",
+    objective: "Inspect and update the Workspace.",
+    binding: writableWorker,
+    allowedTools,
+    context: {
+      completion_feedback: {
+        attempt: 1,
+        max_attempts: 2,
+        issues: ["Missing verification evidence."],
+        missing_artifacts: ["README.md"],
+        previous_output: { text: "There are no Workspace endpoints available to me." },
+      },
+    },
+    idempotencyKey: "capability-aware-worker",
+  });
+  const runner = new AgentDagRunner({ turnHandler: async (input) => {
+    assert.deepEqual([...(input.allowedToolNames || [])], allowedTools);
+    const content = input.content || "";
+    assert.match(content, /Runtime capabilities \(authoritative for this execution attempt\)/u);
+    assert.match(content, /workspace_apply_operations/u);
+    assert.match(content, /Workspace write access: enabled/u);
+    assert.match(content, /Missing verification evidence/u);
+    assert.doesNotMatch(content, /There are no Workspace endpoints available/u);
+    const child = getSession(input.sessionId)!;
+    return { session: child, assistantMessage: createSessionMessage({ session_id: child.session_id, role: "orchestrator", kind: "text", content: { text: "Workspace verification completed." } }) };
+  } });
+  assert.equal((await runner.run({ workspaceId: "default", dagId: dag.dag_id })).status, "completed");
+});
+
 test("latest route indexes remain correct beyond the public 1000-event page", () => {
   resetTestRoot();
   for (let generation = 1; generation <= 1_005; generation += 1) {

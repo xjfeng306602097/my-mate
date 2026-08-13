@@ -1,5 +1,8 @@
 import { lookup } from "node:dns/promises";
+import { request as httpRequest } from "node:http";
+import { request as httpsRequest } from "node:https";
 import { BlockList, isIP } from "node:net";
+import * as tls from "node:tls";
 import { Agent, fetch as undiciFetch } from "undici";
 import { CapabilityToolError } from "./capability-registry.js";
 
@@ -7,10 +10,26 @@ const DEFAULT_TIMEOUT_MS = 20_000;
 const DEFAULT_MAX_BYTES = 2 * 1024 * 1024;
 const MAX_REDIRECTS = 5;
 const USER_AGENT = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
+const TRUSTED_DOH_URLS = [
+  "https://dns.google/resolve",
+  "https://cloudflare-dns.com/dns-query",
+];
 const BLOCKED_HOST_SUFFIXES = [".localhost", ".local", ".lan", ".internal", ".home", ".test"];
 const SENSITIVE_REDIRECT_HEADERS = ["authorization", "cookie", "proxy-authorization", "x-api-key"];
+const TLS_TRUST_ERROR_CODES = new Set([
+  "CERT_HAS_EXPIRED",
+  "CERT_NOT_YET_VALID",
+  "DEPTH_ZERO_SELF_SIGNED_CERT",
+  "ERR_TLS_CERT_ALTNAME_INVALID",
+  "SELF_SIGNED_CERT_IN_CHAIN",
+  "UNABLE_TO_GET_ISSUER_CERT",
+  "UNABLE_TO_GET_ISSUER_CERT_LOCALLY",
+  "UNABLE_TO_VERIFY_LEAF_SIGNATURE",
+]);
 
 const blockedAddresses = new BlockList();
+const fakeIpAddresses = new BlockList();
+fakeIpAddresses.addSubnet("198.18.0.0", 15, "ipv4");
 for (const [network, prefix] of [
   ["0.0.0.0", 8],
   ["10.0.0.0", 8],
@@ -71,7 +90,95 @@ function blockedAddress(address: string, family: number): boolean {
   return blockedAddresses.check(address, family === 6 ? "ipv6" : "ipv4");
 }
 
-export async function resolvePublicWebUrl(value: string | URL): Promise<{
+function fakeIpAddress(address: string, family: number): boolean {
+  return family === 4 && fakeIpAddresses.check(address, "ipv4");
+}
+
+export interface ResolvePublicWebUrlOptions {
+  lookupImpl?: (hostname: string) => Promise<ResolvedAddress[]>;
+  dohFetchImpl?: typeof fetch;
+}
+
+async function systemLookup(hostname: string): Promise<ResolvedAddress[]> {
+  const items = await lookup(hostname, { all: true, verbatim: true });
+  return items.map((item) => ({ address: item.address, family: item.family as 4 | 6 }));
+}
+
+async function trustedPublicDnsLookup(hostname: string, fetchImpl: typeof fetch): Promise<ResolvedAddress[]> {
+  const resolveType = async (baseUrl: string, type: "A" | "AAAA"): Promise<ResolvedAddress[]> => {
+    const url = new URL(baseUrl);
+    url.searchParams.set("name", hostname);
+    url.searchParams.set("type", type);
+    const response = await fetchImpl(url, {
+      headers: { accept: "application/dns-json" },
+      redirect: "error",
+      signal: AbortSignal.timeout(10_000),
+    });
+    if (!response.ok) throw new Error(`Trusted DNS resolver returned HTTP ${response.status}.`);
+    const body = await response.json() as {
+      Status?: unknown;
+      Answer?: Array<{ type?: unknown; data?: unknown }>;
+    };
+    if (body.Status !== 0) throw new Error(`Trusted DNS resolver returned status ${String(body.Status)}.`);
+    return (body.Answer || []).flatMap((answer) => {
+      if (typeof answer.data !== "string") return [];
+      const family = isIP(answer.data);
+      if ((answer.type === 1 && family === 4) || (answer.type === 28 && family === 6)) {
+        return [{ address: answer.data, family: family as 4 | 6 }];
+      }
+      return [];
+    });
+  };
+  const attempts = TRUSTED_DOH_URLS.map(async (baseUrl) => {
+    const settled = await Promise.allSettled([
+      resolveType(baseUrl, "A"),
+      resolveType(baseUrl, "AAAA"),
+    ]);
+    const addresses = settled.flatMap((result) => result.status === "fulfilled" ? result.value : []);
+    if (addresses.length) return addresses;
+    const failure = settled.find((result): result is PromiseRejectedResult => result.status === "rejected");
+    throw failure?.reason instanceof Error
+      ? failure.reason
+      : new Error("Trusted DNS resolver returned no addresses.");
+  });
+  let addresses: ResolvedAddress[];
+  try {
+    addresses = await Promise.any(attempts);
+  } catch (error) {
+    throw error instanceof AggregateError && error.errors[0] instanceof Error
+      ? error.errors[0]
+      : error;
+  }
+  const unique = [...new Map(addresses.map((item) => [`${item.family}:${item.address}`, item])).values()];
+  return unique;
+}
+
+let systemCaInstalled = false;
+
+function installSystemCaCertificates(): void {
+  if (systemCaInstalled) return;
+  const nodeTls = tls as typeof tls & {
+    getCACertificates?: (type: "bundled" | "system" | "extra" | "default") => string[];
+    setDefaultCACertificates?: (certificates: string[]) => void;
+  };
+  if (typeof nodeTls.getCACertificates === "function" && typeof nodeTls.setDefaultCACertificates === "function") {
+    const certificates = [...new Set([...tls.rootCertificates, ...nodeTls.getCACertificates("system")])];
+    nodeTls.setDefaultCACertificates(certificates);
+  }
+  systemCaInstalled = true;
+}
+
+function nestedErrorCode(error: unknown): string {
+  let current = error;
+  for (let depth = 0; depth < 6 && current && typeof current === "object"; depth += 1) {
+    const code = "code" in current ? String((current as { code?: unknown }).code || "") : "";
+    if (code) return code;
+    current = "cause" in current ? (current as { cause?: unknown }).cause : null;
+  }
+  return "";
+}
+
+export async function resolvePublicWebUrl(value: string | URL, options: ResolvePublicWebUrlOptions = {}): Promise<{
   url: URL;
   addresses: ResolvedAddress[];
 }> {
@@ -92,16 +199,31 @@ export async function resolvePublicWebUrl(value: string | URL): Promise<{
     throw new WebNetworkError("web_url_private_blocked", "Private and local network hostnames are not available to Web tools.");
   }
   const literalFamily = isIP(hostname);
-  const resolved = literalFamily
+  let resolved = literalFamily
     ? [{ address: hostname, family: literalFamily as 4 | 6 }]
-    : await lookup(hostname, { all: true, verbatim: true }).catch((error) => {
+    : await (options.lookupImpl || systemLookup)(hostname).catch((error) => {
         throw new WebNetworkError(
           "web_dns_failed",
           `DNS lookup failed for ${hostname}: ${error instanceof Error ? error.message : "unknown error"}`,
         );
       });
   if (!resolved.length) throw new WebNetworkError("web_dns_empty", `DNS returned no addresses for ${hostname}.`);
-  const addresses = resolved.map((item) => ({ address: item.address, family: item.family as 4 | 6 }));
+  let addresses = resolved.map((item) => ({ address: item.address, family: item.family as 4 | 6 }));
+  if (
+    literalFamily === 0 &&
+    addresses.length > 0 &&
+    addresses.every((item) => fakeIpAddress(item.address, item.family))
+  ) {
+    try {
+      resolved = await trustedPublicDnsLookup(hostname, options.dohFetchImpl || fetch);
+      addresses = resolved.map((item) => ({ address: item.address, family: item.family as 4 | 6 }));
+    } catch (error) {
+      throw new WebNetworkError(
+        "web_fake_ip_resolution_failed",
+        `The public hostname resolved only to a proxy Fake-IP, and trusted public DNS verification failed: ${error instanceof Error ? error.message : "unknown error"}`,
+      );
+    }
+  }
   if (addresses.some((item) => blockedAddress(item.address, item.family))) {
     throw new WebNetworkError(
       "web_url_private_blocked",
@@ -112,6 +234,7 @@ export async function resolvePublicWebUrl(value: string | URL): Promise<{
 }
 
 function pinnedAgent(addresses: ResolvedAddress[]): Agent {
+  installSystemCaCertificates();
   return new Agent({
     connect: {
       lookup: ((
@@ -123,9 +246,7 @@ function pinnedAgent(addresses: ResolvedAddress[]): Agent {
         const eligible = requestedFamily === 4 || requestedFamily === 6
           ? addresses.filter((item) => item.family === requestedFamily)
           : addresses;
-        // Prefer IPv4 when both families are returned. VPNs commonly publish an
-        // IPv6 answer even when the local route cannot carry IPv6 traffic.
-        const selected = eligible.find((item) => item.family === 4) || eligible[0];
+        const selected = eligible[0];
         if (!selected) {
           callback(new Error("No public DNS address matches the requested network family."), "");
           return;
@@ -136,9 +257,89 @@ function pinnedAgent(addresses: ResolvedAddress[]): Agent {
         }
         callback(null, selected.address, selected.family);
       }) as never,
+      autoSelectFamily: true,
+      autoSelectFamilyAttemptTimeout: 250,
     },
     pipelining: 0,
     connections: 1,
+  });
+}
+
+function pinnedNodeRequest(input: {
+  url: URL;
+  addresses: ResolvedAddress[];
+  method: "GET" | "POST";
+  headers: Headers;
+  body?: string;
+  timeoutMs: number;
+  maximumBytes: number;
+}): Promise<Response> {
+  installSystemCaCertificates();
+  return new Promise<Response>((resolve, reject) => {
+    let settled = false;
+    const finishReject = (error: unknown) => {
+      if (settled) return;
+      settled = true;
+      reject(error);
+    };
+    const requestOptions = {
+      method: input.method,
+      headers: Object.fromEntries(input.headers.entries()),
+      lookup: ((
+        _hostname: string,
+        options: { family?: number; all?: boolean },
+        callback: (error: Error | null, address: unknown, family?: number) => void,
+      ) => {
+        const requestedFamily = typeof options?.family === "number" ? options.family : 0;
+        const eligible = requestedFamily === 4 || requestedFamily === 6
+          ? input.addresses.filter((item) => item.family === requestedFamily)
+          : input.addresses;
+        if (!eligible.length) {
+          callback(new Error("No public DNS address matches the requested network family."), "");
+          return;
+        }
+        if (options?.all) {
+          callback(null, eligible.map((item) => ({ address: item.address, family: item.family })));
+          return;
+        }
+        callback(null, eligible[0]!.address, eligible[0]!.family);
+      }) as never,
+      autoSelectFamily: true,
+      autoSelectFamilyAttemptTimeout: 250,
+    } as Parameters<typeof httpsRequest>[1];
+    const request = (input.url.protocol === "https:" ? httpsRequest : httpRequest)(input.url, requestOptions, (response) => {
+      const chunks: Uint8Array[] = [];
+      let total = 0;
+      response.on("data", (chunk: Buffer) => {
+        if (settled) return;
+        total += chunk.byteLength;
+        if (total > input.maximumBytes) {
+          request.destroy(new WebNetworkError("web_response_too_large", `Web response exceeds ${input.maximumBytes} bytes.`));
+          return;
+        }
+        chunks.push(new Uint8Array(chunk));
+      });
+      response.on("end", () => {
+        if (settled) return;
+        settled = true;
+        const headers = new Headers();
+        for (const [name, value] of Object.entries(response.headers)) {
+          if (Array.isArray(value)) headers.set(name, value.join(", "));
+          else if (value !== undefined) headers.set(name, String(value));
+        }
+        resolve(new Response(Buffer.concat(chunks.map((chunk) => Buffer.from(chunk))), {
+          status: response.statusCode || 500,
+          headers,
+        }));
+      });
+      response.on("error", finishReject);
+    });
+    request.setTimeout(input.timeoutMs, () => {
+      request.destroy(Object.assign(new Error(`Web request timed out after ${input.timeoutMs} ms.`), { name: "TimeoutError" }));
+    });
+    request.on("error", finishReject);
+    if (input.method === "POST" && input.body !== undefined) request.write(input.body);
+    request.end();
   });
 }
 
@@ -239,33 +440,35 @@ export async function safeWebRequest(input: {
   if (!headers.has("accept-language")) headers.set("accept-language", "zh-CN,zh;q=0.9,en;q=0.8");
   if (!headers.has("cache-control")) headers.set("cache-control", "no-cache");
   if (!headers.has("pragma")) headers.set("pragma", "no-cache");
-  headers.set("accept-encoding", "gzip, deflate, br");
+  headers.set("accept-encoding", "identity");
   const timeoutMs = Math.min(60_000, Math.max(1_000, Math.floor(input.timeout_ms || DEFAULT_TIMEOUT_MS)));
   const maximumBytes = Math.min(10 * 1024 * 1024, Math.max(1_024, Math.floor(input.max_bytes || DEFAULT_MAX_BYTES)));
 
   for (let redirectCount = 0; redirectCount <= MAX_REDIRECTS; redirectCount += 1) {
     const resolved = await resolvePublicWebUrl(current);
-    const agent = pinnedAgent(resolved.addresses);
     let response: Response;
     try {
-      response = await undiciFetch(resolved.url, {
+      response = await pinnedNodeRequest({
+        url: resolved.url,
+        addresses: resolved.addresses,
         method,
         headers,
         body: method === "GET" ? undefined : body,
-        redirect: "manual",
-        signal: AbortSignal.timeout(timeoutMs),
-        dispatcher: agent,
-      }) as unknown as Response;
+        timeoutMs,
+        maximumBytes,
+      });
     } catch (error) {
       const timedOut = error instanceof Error && ["AbortError", "TimeoutError"].includes(error.name);
+      const errorCode = nestedErrorCode(error);
+      const tlsTrustFailed = TLS_TRUST_ERROR_CODES.has(errorCode);
       throw new WebNetworkError(
-        timedOut ? "web_request_timeout" : "web_request_failed",
+        timedOut ? "web_request_timeout" : tlsTrustFailed ? "web_tls_certificate_untrusted" : "web_request_failed",
         timedOut
           ? `Web request to ${resolved.url.hostname} timed out after ${timeoutMs} ms.`
+          : tlsTrustFailed
+            ? `Web request to ${resolved.url.hostname} could not verify its TLS certificate (${errorCode}). Configure the trusted system certificate chain instead of disabling TLS verification.`
           : `Web request to ${resolved.url.hostname} failed: ${error instanceof Error ? error.message : "unknown error"}`,
       );
-    } finally {
-      await agent.close().catch(() => undefined);
     }
 
     if (response.status >= 300 && response.status < 400) {

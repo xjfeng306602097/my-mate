@@ -14,8 +14,8 @@ export function createGatewayRuntimeServer() {
 
 const runtime = createGatewayRuntimeServer();
 
-runtime.server.listen(config.port, () => {
-  console.log(`My Mate API gateway listening on http://localhost:${config.port}`);
+runtime.server.listen(config.port, config.bindHost, () => {
+  console.log(`My Mate API gateway listening on http://${config.bindHost}:${config.port}`);
 });
 
 function shutdown(): void {

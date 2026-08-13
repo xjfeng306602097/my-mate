@@ -3,7 +3,7 @@ const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
 const test = require("node:test");
-const { WorkspacePreviewHost } = require("../src/workspace-preview.cjs");
+const { WorkspacePreviewHost, validatePreviewEntryRelativePath } = require("../src/workspace-preview.cjs");
 
 function fixture() {
   const parent = fs.mkdtempSync(path.join(os.tmpdir(), "my-mate-preview-"));
@@ -13,6 +13,8 @@ function fixture() {
   fs.mkdirSync(path.join(site, "assets"), { recursive: true });
   fs.mkdirSync(outside, { recursive: true });
   fs.writeFileSync(path.join(site, "index.html"), '<!doctype html><script type="module" src="./assets/app.js"></script><canvas></canvas>', "utf8");
+  fs.writeFileSync(path.join(site, "landing.html"), "<!doctype html><title>Landing</title><main>landing page</main>", "utf8");
+  fs.writeFileSync(path.join(site, "legacy.htm"), "<!doctype html><title>Legacy</title><main>legacy page</main>", "utf8");
   fs.writeFileSync(path.join(site, "assets", "app.js"), "document.body.dataset.ready = 'true';\n", "utf8");
   fs.writeFileSync(path.join(site, "assets", "style.css"), "canvas { width: 100px; }\n", "utf8");
   fs.writeFileSync(path.join(outside, "secret.js"), "globalThis.secret = true;\n", "utf8");
@@ -24,7 +26,9 @@ test("localhost Workspace preview serves a nonce-scoped site and blocks escapes"
   const host = new WorkspacePreviewHost({ idleTimeoutMs: 30_000 });
   try {
     const preview = await host.start({ workspaceRoot: workspace, relativePath: "dist/index.html" });
-    assert.match(preview.url, /^http:\/\/127\.0\.0\.1:\d+\/[A-Za-z0-9_-]+\/$/u);
+    assert.match(preview.url, /^http:\/\/127\.0\.0\.1:\d+\/[A-Za-z0-9_-]+\/index\.html$/u);
+    assert.equal(preview.entryRelativePath, "dist/index.html");
+    assert.equal(preview.rootRelativePath, "dist");
 
     const page = await fetch(preview.url);
     assert.equal(page.status, 200);
@@ -40,7 +44,9 @@ test("localhost Workspace preview serves a nonce-scoped site and blocks escapes"
     assert.equal(missing.status, 404, "Directory listing must never be exposed.");
     const traversal = await fetch(`${preview.url}..%2F..%2Foutside%2Fsecret.js`);
     assert.equal(traversal.status, 404);
-    const invalidNonce = await fetch(preview.url.replace(/\/[^/]+\/$/u, "/wrong/"));
+    const invalidNonceUrl = new URL(preview.url);
+    invalidNonceUrl.pathname = invalidNonceUrl.pathname.replace(/^\/[^/]+\//u, "/wrong/");
+    const invalidNonce = await fetch(invalidNonceUrl);
     assert.equal(invalidNonce.status, 404);
 
     try {
@@ -54,7 +60,9 @@ test("localhost Workspace preview serves a nonce-scoped site and blocks escapes"
     const reused = await host.start({ workspaceRoot: workspace, relativePath: "dist/index.html" });
     assert.equal(reused.url, preview.url);
     assert.equal(reused.reused, true);
-    await host.closeAll();
+    assert.equal(await host.release(reused.leaseKey), true);
+    assert.equal((await fetch(preview.url)).status, 200);
+    assert.equal(await host.release(preview.leaseKey), true);
     await assert.rejects(() => fetch(preview.url));
   } finally {
     await host.closeAll();
@@ -62,19 +70,51 @@ test("localhost Workspace preview serves a nonce-scoped site and blocks escapes"
   }
 });
 
-test("Workspace preview only accepts index.html inside the authorized root", async () => {
+test("Workspace preview accepts each HTML entry inside the authorized root without reusing a different page", async () => {
   const { parent, workspace, site, outside } = fixture();
   const host = new WorkspacePreviewHost();
   try {
-    fs.writeFileSync(path.join(site, "other.html"), "other", "utf8");
-    await assert.rejects(
-      () => host.start({ workspaceRoot: workspace, relativePath: "dist/other.html" }),
-      (error) => error?.code === "invalid-preview-entry",
-    );
+    const landing = await host.start({ workspaceRoot: workspace, relativePath: "dist/landing.html" });
+    const legacy = await host.start({ workspaceRoot: workspace, relativePath: "dist/legacy.htm" });
+    assert.match(landing.url, /\/landing\.html$/u);
+    assert.match(legacy.url, /\/legacy\.htm$/u);
+    assert.notEqual(landing.url, legacy.url);
+    assert.equal(landing.reused, false);
+    assert.equal(legacy.reused, false);
+    assert.match((await fetch(landing.url)).headers.get("content-type") || "", /^text\/html/u);
+    assert.match(await (await fetch(landing.url)).text(), /landing page/u);
+    assert.match(await (await fetch(legacy.url)).text(), /legacy page/u);
+    await host.release(landing.leaseKey);
+    await host.release(legacy.leaseKey);
     await assert.rejects(
       () => host.start({ workspaceRoot: workspace, relativePath: path.join("..", path.basename(outside), "secret.js") }),
-      (error) => error?.code === "outside-workspace",
+      (error) => error?.code === "invalid-preview-entry",
     );
+  } finally {
+    await host.closeAll();
+    fs.rmSync(parent, { recursive: true, force: true });
+  }
+});
+
+test("Workspace preview rejects encoded, ADS, UNC, absolute, and hidden entry paths before resolution", async () => {
+  const { parent, workspace } = fixture();
+  const host = new WorkspacePreviewHost();
+  const invalidEntries = [
+    "dist%2findex.html",
+    "dist%5cindex.html",
+    "dist/index.html:alternate",
+    "dist/.hidden/index.html",
+    "dist//index.html",
+    "../dist/index.html",
+    "C:/temp/index.html",
+    "\\\\server\\share\\index.html",
+    `dist/${String.fromCharCode(0)}index.html`,
+  ];
+  try {
+    for (const entry of invalidEntries) {
+      assert.throws(() => validatePreviewEntryRelativePath(entry), (error) => error?.code === "invalid-preview-entry", entry);
+      await assert.rejects(() => host.start({ workspaceRoot: workspace, relativePath: entry }), (error) => error?.code === "invalid-preview-entry", entry);
+    }
   } finally {
     await host.closeAll();
     fs.rmSync(parent, { recursive: true, force: true });

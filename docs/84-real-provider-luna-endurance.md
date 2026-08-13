@@ -80,6 +80,11 @@ eight minutes and ended with a positive short-run heap slope, so it does not
 prove multi-hour memory stability. A multi-hour soak remains a separate P2
 acceptance gate.
 
+Kimi `k3-256k` has separately passed two independent two-hour functional and
+memory-stability soaks. That result is documented in
+`85-kimi-provider-resilience-and-soak.md`; it does not satisfy or replace the
+Luna-specific multi-hour gate above.
+
 The production Desktop AgentDag run on the same date also reconciled the DAG
 token ledger against every child AgentRun Session aggregate. Fourteen run
 attempts, including Reviewer rejection and revision attempts, summed to

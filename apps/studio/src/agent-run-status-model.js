@@ -2,6 +2,7 @@ const RUNNING_EVENT_TYPES = new Set([
   "agent.started",
   "agent.progress",
   "agent.message.delta",
+  "agent.reasoning.delta",
   "agent.message.completed",
   "tool.started",
   "tool.completed",

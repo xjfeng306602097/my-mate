@@ -11,6 +11,7 @@ const __dirname = path.dirname(__filename);
 
 const PORT = Number(process.env.PORT || 5174);
 const GATEWAY_BASE_URL = (process.env.MY_MATE_API_GATEWAY_BASE_URL || "http://127.0.0.1:4030").replace(/\/+$/g, "");
+const DESKTOP_BRIDGE_TOKEN = String(process.env.MY_MATE_DESKTOP_BRIDGE_TOKEN || "");
 
 const MIME_TYPES = {
   ".html": "text/html; charset=utf-8",
@@ -123,13 +124,30 @@ function proxyWebSocket(req, socket, head) {
     },
   });
 
+  // An upstream restart resets already-upgraded sockets. Treat that as a
+  // connection-level failure instead of letting an unhandled ECONNRESET stop
+  // the entire Studio server.
+  socket.on("error", () => upstreamRequest.destroy());
+
   upstreamRequest.on("upgrade", (response, upstreamSocket, upstreamHead) => {
+    socket.on("close", () => {
+      if (!upstreamSocket.destroyed) upstreamSocket.destroy();
+    });
+    upstreamSocket.on("error", () => {
+      if (!socket.destroyed) socket.destroy();
+    });
+    upstreamSocket.on("close", () => {
+      if (!socket.destroyed) socket.destroy();
+    });
     writeUpgradeResponse(socket, response);
     if (upstreamHead.length) socket.write(upstreamHead);
     if (head.length) upstreamSocket.write(head);
     socket.pipe(upstreamSocket).pipe(socket);
   });
   upstreamRequest.on("response", (response) => {
+    response.on("error", () => {
+      if (!socket.destroyed) socket.destroy();
+    });
     writeUpgradeResponse(socket, response);
     response.pipe(socket);
   });
@@ -168,6 +186,14 @@ async function serveStatic(req, res) {
 }
 
 const server = http.createServer((req, res) => {
+  if ((req.url || "").split("?")[0] === "/internal/desktop/health") {
+    if (!DESKTOP_BRIDGE_TOKEN || req.headers.authorization !== `Bearer ${DESKTOP_BRIDGE_TOKEN}`) {
+      sendJson(res, 401, { code: "desktop_bridge_unauthorized" });
+      return;
+    }
+    sendJson(res, 200, { status: "ok", service: "studio" });
+    return;
+  }
   if ((req.url || "").startsWith("/api/")) {
     void proxyApi(req, res);
     return;

@@ -16,6 +16,15 @@ import {
   seedSkill,
   seedTemplate,
 } from "./helpers.js";
+import {
+  dagDefinitionFromPlannerDraft,
+  normalizeDagDefinition,
+} from "../src/orchestration-protocol.js";
+import { getCapabilityPluginHost } from "../src/plugin-host.js";
+import { getSkillHost } from "../src/skill-host.js";
+import { narrowToolsToExplicitPermissionIntent, parseExplicitPermissionIntent } from "../src/permission-intent.js";
+import { tokenize } from "../src/planner/rule-based.js";
+import { detectDomains } from "../src/planner/local-semantic.js";
 
 function clearProviderEnv(): void {
   delete process.env.MY_MATE_PLANNER_PROVIDER;
@@ -226,8 +235,29 @@ test("dag draft falls back to rule-based behavior when no domain match", async (
   });
   assert.ok(result.draft_template);
   assert.equal(typeof result.planner_context.provider_id, "string");
+  assert.equal(result.validation.passed, false);
+  assert.ok(result.validation.details.some((detail) => detail.code === "no_intent_signal"));
 
   clearProviderEnv();
+});
+
+test("rule-based tokenizer preserves overlap for reordered Chinese terms", () => {
+  const first = new Set(tokenize("认证模块重构"));
+  const second = tokenize("重构认证模块");
+  assert.ok(second.some((token) => first.has(token)));
+});
+
+test("semantic domain cues require word boundaries for ASCII but preserve Chinese matching", () => {
+  for (const intent of [
+    "Please approve the budget for Q3",
+    "Find the capital of Portugal",
+    "What is the latest news on interest rates",
+    "Plan a surprise birthday party",
+  ]) {
+    assert.equal(detectDomains(intent).has("coding"), false, intent);
+  }
+  assert.equal(detectDomains("请重构认证模块并补充测试").has("coding"), true);
+  assert.equal(detectDomains("Review PR #42 and run tests").has("coding"), true);
 });
 
 test("dag draft keeps low-confidence templates as suggestions instead of hijacking the intent", async () => {
@@ -287,6 +317,102 @@ test("registry synthesis excludes agents whose locked Skills are unavailable", a
   assert.equal(JSON.stringify(result.validation.warnings).includes("missing-incident-skill"), false);
 });
 
+test("explicit Researcher role stays unassigned when its locked Skill is unavailable", async () => {
+  resetTestRoot();
+  clearProviderEnv();
+  seedAgentProfile({
+    profile_id: "research-agent",
+    name: "Competitive Researcher",
+    description: "Research competitors and gather source evidence",
+    default_skills: ["missing-web-research"],
+    allowed_tools: ["read", "search"],
+    policy_tags: ["research", "competitor"],
+  });
+  seedAgentProfile({
+    profile_id: "healthy-backend",
+    name: "Backend Engineer",
+    description: "Build APIs and backend services",
+    default_skills: [],
+    allowed_tools: ["read", "write"],
+    policy_tags: ["backend", "api"],
+  });
+
+  const result = await generateDagDraft({
+    intent: "Assign a Researcher to conduct competitor research",
+    inputs: { goal: "Compare competitors" },
+  });
+
+  assert.equal(result.registry_recommendations.length, 1);
+  assert.equal(result.registry_recommendations[0]?.node_name, "Researcher");
+  assert.equal(result.registry_recommendations[0]?.agent_id, null);
+  assert.equal(result.registry_recommendations[0]?.evidence?.required_role, "research");
+  assert.match(result.registry_recommendations[0]?.warnings.join(" ") || "", /missing-web-research/u);
+  assert.equal(result.validation.passed, false);
+  assert.ok(result.validation.details.some((detail) => detail.code === "missing_agent"));
+
+  const definition = dagDefinitionFromPlannerDraft({
+    plannerDraft: result as unknown as Record<string, unknown>,
+    assignments: result.draft_template.nodes.map((node) => {
+      const recommendation = result.registry_recommendations.find((item) => item.node_id === node.id);
+      const requiredRole = recommendation?.evidence?.required_role || null;
+      return {
+        node_id: node.id,
+        node_name: node.name,
+        agent_id: recommendation?.agent_id || null,
+        provider: null,
+        model: null,
+        allowed_tools: recommendation?.allowed_tools || [],
+        allowed_skills: recommendation?.skill_ids || [],
+        input_context: null,
+        output_contract: null,
+        metadata: {
+          node_type: node.type,
+          required_role: requiredRole,
+          capability_tags: requiredRole ? [requiredRole] : [],
+        },
+      };
+    }),
+    missionSpec: null,
+    sourceKind: "model",
+    title: "Research proposal",
+    objective: "Compare competitors",
+  });
+  const researchNode = definition.nodes.find((node) => node.node_id === "node_task_1");
+  assert.equal(researchNode?.agent_selector?.agent_id, null);
+  assert.deepEqual(researchNode?.agent_selector?.capability_tags, ["research"]);
+  assert.throws(
+    () => normalizeDagDefinition(definition),
+    (error: unknown) => (error as { code?: string }).code === "dag_definition_agent_missing",
+    "the same incomplete proposal must remain non-executable",
+  );
+});
+
+test("proposal validation accepts an enabled ready Skill Host package without a Registry duplicate", async () => {
+  resetTestRoot();
+  clearProviderEnv();
+  getCapabilityPluginHost().resetForTests();
+  getCapabilityPluginHost().discover();
+  getSkillHost().discover();
+  seedAgentProfile({
+    profile_id: "host-backed-researcher",
+    name: "Researcher",
+    description: "Research competitors and collect source evidence",
+    default_skills: ["web-research"],
+    allowed_tools: ["web_search", "web_fetch"],
+    policy_tags: ["research"],
+  });
+
+  const result = await generateDagDraft({
+    intent: "Assign a Researcher to compare n8n and Airflow",
+    inputs: { goal: "Compare n8n and Airflow" },
+  });
+
+  assert.equal(result.registry_recommendations[0]?.agent_id, "host-backed-researcher");
+  assert.equal(result.registry_recommendations[0]?.skill_ids.includes("web-research"), true);
+  assert.equal(result.validation.details.some((detail) => detail.code === "unknown_skill"), false);
+  assert.equal(result.validation.details.some((detail) => detail.code === "missing_required_input"), false);
+});
+
 test("registry synthesis treats max_agent_nodes as a ceiling instead of filling it with unrelated agents", async () => {
   resetTestRoot();
   clearProviderEnv();
@@ -327,6 +453,100 @@ test("registry synthesis treats max_agent_nodes as a ceiling instead of filling 
   );
 });
 
+test("registry synthesis fills an explicit minimum after preserving requested roles", async () => {
+  resetTestRoot();
+  clearProviderEnv();
+  for (const profile of [
+    { profile_id: "backend-minimum", name: "Backend Engineer", policy_tags: ["backend"] },
+    { profile_id: "test-minimum", name: "Test Engineer", policy_tags: ["test"] },
+    { profile_id: "review-minimum", name: "Reviewer", policy_tags: ["review"] },
+    { profile_id: "docs-minimum", name: "Documentation Writer", policy_tags: ["docs"] },
+    { profile_id: "ops-minimum", name: "Operations Engineer", policy_tags: ["ops"] },
+  ]) {
+    seedAgentProfile({
+      ...profile,
+      description: `${profile.name} for verified delivery`,
+      default_skills: [],
+      allowed_tools: ["read", "write"],
+    });
+  }
+
+  const result = await generateDagDraft({
+    intent: "Build with Backend, Tester, and Reviewer roles using exactly 5 agent nodes.",
+    inputs: { goal: "Ship a verified feature" },
+    max_agent_nodes: 5,
+  }, { minimumAgentNodes: 5 });
+
+  assert.equal(result.registry_recommendations.length, 5);
+  assert.deepEqual(
+    result.registry_recommendations.slice(0, 3).map((item) => item.evidence?.required_role),
+    ["backend", "test", "review"],
+  );
+});
+
+test("R12 permission constraints narrow rule-based and semantic Proposal tools", async () => {
+  resetTestRoot();
+  clearProviderEnv();
+  seedAgentProfile({
+    profile_id: "permission-constrained-researcher",
+    name: "Permission Constrained Researcher",
+    description: "Research and analyze local evidence",
+    default_skills: [],
+    allowed_tools: [
+      "workspace_read_text",
+      "workspace_search",
+      "web_search",
+      "web_fetch",
+      "browser_navigate",
+      "workspace_apply_operations",
+      "workspace_run_command",
+    ],
+    policy_tags: ["research", "analysis"],
+  });
+  const intent = [
+    "Assign a Researcher to analyze the supplied local evidence.",
+    "No web access, no Workspace writes, and no command tools.",
+  ].join("\n");
+
+  for (const providerId of ["rule_based_v1", "local_semantic_v1"]) {
+    const result = await generateDagDraft({
+      intent,
+      inputs: { goal: "Analyze local evidence only" },
+      max_agent_nodes: 1,
+    }, { providerId });
+    assert.deepEqual(
+      result.registry_recommendations[0]?.allowed_tools,
+      ["workspace_read_text", "workspace_search"],
+      `${providerId} must preserve only the allowed read surface`,
+    );
+    const taskNode = result.draft_template.nodes.find((node) => node.type !== "end");
+    assert.deepEqual(taskNode?.config?.allowed_tools, ["workspace_read_text", "workspace_search"]);
+  }
+});
+
+test("Chinese negative permission intent matches the R12 restrictions without broad prose inference", () => {
+  const r12Intent = "只分析已提供的材料；不访问外网、不修改 Workspace、不请求命令工具。";
+  assert.deepEqual(parseExplicitPermissionIntent(r12Intent), {
+    required: true,
+    restrictions: ["web_access", "workspace_write", "command_tools"],
+    deny_web_access: true,
+    deny_workspace_write: true,
+    deny_command_tools: true,
+  });
+  assert.deepEqual(
+    narrowToolsToExplicitPermissionIntent(r12Intent, [
+      "workspace_read_text",
+      "web_search",
+      "browser_snapshot",
+      "workspace_apply_operations",
+      "workspace_run_command",
+    ]),
+    ["workspace_read_text"],
+  );
+  assert.equal(parseExplicitPermissionIntent("Summarize network errors and command results.").required, false);
+  assert.equal(parseExplicitPermissionIntent("总结网络错误和命令执行结果。").required, false);
+});
+
 test("registry synthesis normalizes simple English plurals when matching agent roles", async () => {
   resetTestRoot();
   clearProviderEnv();
@@ -365,6 +585,258 @@ test("registry synthesis normalizes simple English plurals when matching agent r
     result.registry_recommendations.map((item) => item.agent_id),
     ["test-engineer"],
   );
+});
+
+test("registry synthesis preserves explicitly requested Chinese Agent roles and exposes missing bindings", async () => {
+  resetTestRoot();
+  clearProviderEnv();
+  for (const profile of [
+    { profile_id: "frontend-agent", name: "Frontend Engineer", policy_tags: ["frontend", "ui"] },
+    { profile_id: "backend-agent", name: "Backend Engineer", policy_tags: ["backend", "api"] },
+    { profile_id: "test-agent", name: "Test Engineer", policy_tags: ["test", "qa"] },
+    { profile_id: "review-agent", name: "Independent Reviewer", policy_tags: ["review", "audit"] },
+  ]) {
+    seedAgentProfile({
+      ...profile,
+      description: `${profile.name} for production delivery`,
+      default_skills: [],
+      allowed_tools: ["read", "write"],
+    });
+  }
+
+  const result = await generateDagDraft({
+    intent: "\u8bf7\u751f\u6210\u5305\u542b\u4ea7\u54c1\u62c6\u5206\u3001\u524d\u7aef\u3001\u540e\u7aef\u3001\u6d4b\u8bd5\u548c Reviewer \u7684 DAG Proposal",
+    inputs: { goal: "Ship the feature" },
+  });
+
+  assert.deepEqual(
+    result.registry_recommendations.map((item) => item.agent_id),
+    [null, "frontend-agent", "backend-agent", "test-agent", "review-agent"],
+  );
+  assert.equal(result.registry_recommendations[0]?.node_name, "Product Manager");
+  assert.equal(result.registry_recommendations[0]?.evidence?.required_role, "product");
+  assert.match(result.registry_recommendations[0]?.warnings.join(" ") || "", /No active Agent matches the requested Product Manager role/u);
+  assert.equal(result.validation.passed, false);
+});
+
+test("registry synthesis assigns research, analysis, and review as an ordered Agent workflow", async () => {
+  resetTestRoot();
+  clearProviderEnv();
+  for (const profile of [
+    { profile_id: "research-worker", name: "Research Worker", policy_tags: ["research", "competitor"] },
+    { profile_id: "research-analyst", name: "Research Analyst", policy_tags: ["analysis", "insight"] },
+    { profile_id: "independent-reviewer", name: "Independent Reviewer", policy_tags: ["review", "audit"] },
+  ]) {
+    seedAgentProfile({
+      ...profile,
+      description: `${profile.name} for evidence-backed competitive analysis`,
+      default_skills: [],
+      allowed_tools: ["read", "search"],
+    });
+  }
+
+  const result = await generateDagDraft({
+    intent: "Assign a Researcher, Analyst, and Reviewer to complete competitor research",
+    inputs: { goal: "Compare competitors and verify the findings" },
+  });
+
+  assert.deepEqual(
+    result.registry_recommendations.map((item) => [item.agent_id, item.evidence?.required_role]),
+    [
+      ["research-worker", "research"],
+      ["research-analyst", "analyst"],
+      ["independent-reviewer", "review"],
+    ],
+  );
+  assert.ok(hasDraftEdge(result, "node_task_1", "node_task_2"));
+  assert.ok(hasDraftEdge(result, "node_task_2", "node_task_3"));
+  assert.ok(hasDraftEdge(result, "node_task_3", "node_end"));
+  assert.equal(result.draft_template.metadata?.planner_dag_shape, "role_ordered");
+  const [researchNode, analystNode, reviewNode] = result.draft_template.nodes;
+  const objectives = [researchNode, analystNode, reviewNode].map((node) => String(node?.config?.objective || ""));
+  assert.equal(new Set(objectives).size, 3);
+  assert.match(objectives[0] || "", /Research the relevant facts/u);
+  assert.match(objectives[1] || "", /Synthesize upstream results/u);
+  assert.match(objectives[2] || "", /Independently review/u);
+  assert.deepEqual(researchNode?.config?.acceptance_criteria, [
+    "Every material conclusion is traceable to evidence or clearly marked as an assumption.",
+    "Trade-offs, constraints, and unresolved uncertainty are recorded for downstream decisions.",
+  ]);
+  assert.equal(researchNode?.type, "agent_task");
+  assert.equal(reviewNode?.type, "reviewer");
+  assert.deepEqual((researchNode?.config?.input_contract as { required?: unknown[] })?.required, []);
+  assert.equal("expected_artifacts" in (researchNode?.config?.output_contract as Record<string, unknown>), false);
+  assert.ok(Array.isArray((researchNode?.config?.output_contract as { deliverable_labels?: unknown[] })?.deliverable_labels));
+  assert.notDeepEqual(
+    (researchNode?.config?.output_contract as { deliverable_labels?: unknown[] })?.deliverable_labels,
+    (reviewNode?.config?.output_contract as { deliverable_labels?: unknown[] })?.deliverable_labels,
+  );
+});
+
+test("auto DAG draft builds the software delivery dependency graph instead of a serial role chain", async () => {
+  resetTestRoot();
+  clearProviderEnv();
+  for (const profile of [
+    { profile_id: "architecture-agent", name: "System Architect", policy_tags: ["architecture", "system design"] },
+    { profile_id: "frontend-agent", name: "Frontend Engineer", policy_tags: ["frontend", "ui"] },
+    { profile_id: "implementation-agent", name: "Core Implementer", policy_tags: ["implementation", "core logic"] },
+    { profile_id: "test-agent", name: "QA Tester", policy_tags: ["test", "qa"] },
+    { profile_id: "documentation-agent", name: "Technical Writer", policy_tags: ["documentation", "docs"] },
+    { profile_id: "review-agent", name: "Independent Reviewer", policy_tags: ["review", "audit"] },
+  ]) {
+    seedAgentProfile({
+      ...profile,
+      description: `${profile.name} for a staged software delivery workflow`,
+      default_skills: [],
+      allowed_tools: ["read", "write", "shell"],
+    });
+  }
+
+  const result = await generateDagDraft({
+    intent: "Use an Architect, Frontend, Core Implementer, Tester, Technical Writer, and Reviewer to deliver the long task.",
+    inputs: { goal: "Deliver a verified application" },
+    max_agent_nodes: 6,
+  });
+  assert.deepEqual(result.registry_recommendations.map((item) => item.evidence?.required_role), [
+    "architecture",
+    "frontend",
+    "implementation",
+    "test",
+    "review",
+    "documentation",
+  ]);
+  assert.deepEqual(result.draft_template.nodes.slice(0, 6).map((node) => node.config.planner_node_role), [
+    "architecture",
+    "frontend",
+    "implementation",
+    "test",
+    "review",
+    "documentation",
+  ]);
+  const nodeForRole = (role: string) => result.draft_template.nodes.find((node) => node.config.planner_node_role === role)!;
+  const architect = nodeForRole("architecture");
+  const frontend = nodeForRole("frontend");
+  const implementation = nodeForRole("implementation");
+  const tester = nodeForRole("test");
+  const writer = nodeForRole("documentation");
+  const reviewer = nodeForRole("review");
+  assert.ok(hasDraftEdge(result, architect.id, frontend.id));
+  assert.ok(hasDraftEdge(result, architect.id, implementation.id));
+  assert.equal(hasDraftEdge(result, frontend.id, implementation.id), false);
+  assert.equal(hasDraftEdge(result, implementation.id, frontend.id), false);
+  assert.ok(hasDraftEdge(result, frontend.id, tester.id));
+  assert.ok(hasDraftEdge(result, implementation.id, tester.id));
+  assert.ok(hasDraftEdge(result, implementation.id, writer.id));
+  assert.ok(hasDraftEdge(result, tester.id, reviewer.id));
+  assert.ok(hasDraftEdge(result, writer.id, reviewer.id));
+  assert.ok(hasDraftEdge(result, reviewer.id, "node_end"));
+  assert.equal(result.draft_template.metadata?.planner_dag_shape, "role_dependency_graph");
+  assert.equal("files" in ((tester.config.output_contract as { properties?: Record<string, unknown> }).properties || {}), false);
+});
+
+test("explicit Agent IDs bind each requested role and survive local semantic reranking", async () => {
+  resetTestRoot();
+  clearProviderEnv();
+  for (const profile of [
+    { profile_id: "r16-architect-sol", name: "R16 System Architect", policy_tags: ["architecture", "system-design"] },
+    { profile_id: "r16-frontend-ui-sol", name: "R16 Frontend UI", policy_tags: ["frontend", "ui"] },
+    { profile_id: "r16-core-implementation-sol", name: "R16 Core Implementer", policy_tags: ["implementation", "software-engineering"] },
+    { profile_id: "r16-tester-qa-terra", name: "R16 QA Tester", policy_tags: ["test", "qa"] },
+    { profile_id: "aaa-reviewer-audit-terra", name: "Legacy Reviewer Audit", policy_tags: ["review", "audit"] },
+    { profile_id: "r16-reviewer-audit-terra", name: "R16 Reviewer Audit", policy_tags: ["review", "audit"] },
+    { profile_id: "r16-technical-writer-sol", name: "R16 Technical Writer", policy_tags: ["documentation", "docs"] },
+  ]) {
+    seedAgentProfile({
+      ...profile,
+      description: `${profile.name} for a staged software delivery workflow`,
+      default_skills: [],
+      allowed_tools: ["read", "write", "shell"],
+    });
+  }
+  const intent = [
+    "Use exactly six Agent roles for this long task:",
+    "Architect Agent ID=r16-architect-sol.",
+    "Frontend Agent ID=r16-frontend-ui-sol.",
+    "Core Implementer Agent ID=r16-core-implementation-sol.",
+    "Tester Agent ID=r16-tester-qa-terra.",
+    "Technical Writer Agent ID=r16-technical-writer-sol.",
+    "Reviewer Agent ID=r16-reviewer-audit-terra.",
+  ].join("\n");
+  const expectedByRole = new Map([
+    ["architecture", "r16-architect-sol"],
+    ["frontend", "r16-frontend-ui-sol"],
+    ["implementation", "r16-core-implementation-sol"],
+    ["test", "r16-tester-qa-terra"],
+    ["documentation", "r16-technical-writer-sol"],
+    ["review", "r16-reviewer-audit-terra"],
+  ]);
+  const assertExactBindings = (result: Awaited<ReturnType<typeof generateDagDraft>>) => {
+    assert.equal(result.registry_recommendations.length, 6);
+    for (const recommendation of result.registry_recommendations) {
+      const role = recommendation.evidence?.required_role || "";
+      assert.equal(recommendation.agent_id, expectedByRole.get(role), `unexpected binding for ${role}`);
+      assert.equal(recommendation.evidence?.requested_agent_id, recommendation.agent_id);
+      assert.match(recommendation.reason, /exact Agent ID named in the task brief/u);
+    }
+    assert.equal(result.registry_recommendations.some((item) => item.agent_id === "aaa-reviewer-audit-terra"), false);
+  };
+
+  const ruleResult = await generateDagDraft({
+    intent,
+    inputs: { goal: "Deliver a verified application" },
+    max_agent_nodes: 6,
+  });
+  assertExactBindings(ruleResult);
+
+  const semanticResult = await generateDagDraft({
+    intent,
+    inputs: { goal: "Deliver a verified application" },
+    max_agent_nodes: 6,
+  }, { providerId: "local_semantic_v1" });
+  assert.equal(semanticResult.planner_context.provider_id, "local_semantic_v1");
+  assertExactBindings(semanticResult);
+});
+
+test("exact Agent binding requires an Agent ID marker and fails closed for an invalid assignment", async () => {
+  resetTestRoot();
+  clearProviderEnv();
+  for (const profile of [
+    { profile_id: "safe-architect-sol", name: "Safe Architect", policy_tags: ["architecture"] },
+    { profile_id: "safe-reviewer-terra", name: "Safe Reviewer", policy_tags: ["review"] },
+  ]) {
+    seedAgentProfile({
+      ...profile,
+      description: `${profile.name} for verified delivery`,
+      default_skills: [],
+      allowed_tools: ["read"],
+    });
+  }
+
+  const ordinaryMention = await generateDagDraft({
+    intent: "Use an Architect to compare notes mentioning safe-architect-sol before delivery.",
+    inputs: { goal: "Deliver an architecture note" },
+  });
+  assert.equal(ordinaryMention.registry_recommendations[0]?.agent_id, "safe-architect-sol");
+  assert.equal(ordinaryMention.registry_recommendations[0]?.evidence?.requested_agent_id, undefined);
+  assert.doesNotMatch(ordinaryMention.registry_recommendations[0]?.reason || "", /exact Agent ID/u);
+
+  const missingExact = await generateDagDraft({
+    intent: "Use an Architect Agent ID=missing-architect-sol for delivery.",
+    inputs: { goal: "Deliver an architecture note" },
+  });
+  assert.equal(missingExact.registry_recommendations[0]?.agent_id, null);
+  assert.equal(missingExact.registry_recommendations[0]?.evidence?.requested_agent_id, "missing-architect-sol");
+  assert.match(missingExact.registry_recommendations[0]?.warnings.join(" ") || "", /not an active published Agent/u);
+  assert.equal(missingExact.validation.passed, false);
+
+  const wrongRole = await generateDagDraft({
+    intent: "Use an Architect Agent ID=safe-reviewer-terra for delivery.",
+    inputs: { goal: "Deliver an architecture note" },
+  });
+  assert.equal(wrongRole.registry_recommendations[0]?.agent_id, null);
+  assert.equal(wrongRole.registry_recommendations[0]?.evidence?.requested_agent_id, "safe-reviewer-terra");
+  assert.match(wrongRole.registry_recommendations[0]?.warnings.join(" ") || "", /does not match the Architect role/u);
+  assert.equal(wrongRole.validation.passed, false);
 });
 
 test("local_semantic_v1 dag draft keeps template recommendation and draft source aligned after rerank", async () => {

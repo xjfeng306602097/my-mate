@@ -40,7 +40,7 @@
     "workspace_id": { "type": "string", "minLength": 1 },
     "session_id": { "type": "string", "minLength": 1 },
     "workspace_binding_id": { "type": ["string", "null"] },
-    "status": { "enum": ["draft", "ready", "running", "waiting_human", "completed", "failed", "cancelled"] },
+    "status": { "enum": ["draft", "ready", "running", "waiting_human", "paused", "completed", "failed", "cancelled"] },
     "orchestrator_binding": { "$ref": "../agent/agent-binding-snapshot.schema.json" },
     "nodes": { "type": "array", "items": { "$ref": "#/$defs/node" } },
     "edges": { "type": "array", "items": { "$ref": "#/$defs/edge" } },

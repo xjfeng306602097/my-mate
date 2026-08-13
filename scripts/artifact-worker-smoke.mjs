@@ -5,7 +5,8 @@ import os from "node:os";
 import path from "node:path";
 
 const dockerBin = process.env.MY_MATE_RUNTIME_DOCKER_BIN || "docker";
-const image = process.env.MY_MATE_ARTIFACT_WORKER_IMAGE || "my-mate-artifact-worker:0.1.0";
+const releaseVersion = process.env.MY_MATE_ARTIFACT_WORKER_RELEASE_VERSION || "0.2.0";
+const image = process.env.MY_MATE_ARTIFACT_WORKER_IMAGE || `my-mate-artifact-worker:${releaseVersion}`;
 const inputRoot = fs.mkdtempSync(path.join(os.tmpdir(), "my-mate-artifact-smoke-input-"));
 const outputRoot = fs.mkdtempSync(path.join(os.tmpdir(), "my-mate-artifact-smoke-output-"));
 

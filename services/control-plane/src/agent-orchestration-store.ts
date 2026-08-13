@@ -20,6 +20,7 @@ import type {
   AgentDagLoopConfig,
   AgentDagNode,
   AgentDagRecord,
+  AgentDagRetryPlan,
   AgentDagStateMapping,
   AgentHumanGateConfig,
   AgentMessageEnvelope,
@@ -34,7 +35,15 @@ import type {
 } from "./types.js";
 import { nowIso, slugify } from "./utils.js";
 import { getAgentRun, getAgentVersion, getPublishedAgentVersion, listAgentDefinitions, listAgentRuns, normalizeAgentBindingSnapshot, saveAgentRun } from "./agent-runtime-store.js";
-import { assertAgentDagLeaseFence, getAgentDagLease, reclaimExpiredAgentDagLease } from "./agent-dag-lease-store.js";
+import {
+  acquireAgentDagLease,
+  assertAgentDagLeaseFence,
+  getAgentDagFencingToken,
+  getAgentDagLease,
+  reclaimExpiredAgentDagLease,
+  releaseAgentDagLease,
+  requestAgentDagCancellation,
+} from "./agent-dag-lease-store.js";
 import { reviewerOutputContract } from "./agent-reviewer-contract.js";
 import {
   AGENT_DAG_LIFECYCLE,
@@ -60,6 +69,10 @@ function lowerAutonomy(left: AgentAutonomyMode, right: AgentAutonomyMode): Agent
 function normalizeDagNode(node: AgentDagNode): AgentDagNode {
   return {
     ...node,
+    objective: typeof node.objective === "string" ? node.objective : undefined,
+    output_contract: node.output_contract && typeof node.output_contract === "object" && !Array.isArray(node.output_contract)
+      ? node.output_contract
+      : undefined,
     status: parseLifecycleStatus(AGENT_TASK_LIFECYCLE, node.status),
     binding_snapshot: normalizeAgentBindingSnapshot(node.binding_snapshot),
     kind: node.kind || (node.role === "reviewer" ? "reviewer" : "agent_task"),
@@ -123,6 +136,55 @@ function normalizeDagRecord(dag: AgentDagRecord): AgentDagRecord {
   };
   assertSchemaValid(validateAgentDag, normalized, "AgentDag");
   return normalized;
+}
+
+/**
+ * Runtime DAGs can be created by more than the proposal compiler, so graph
+ * validity must be enforced at the durable write boundary as well. Traverse
+ * both legacy depends_on links and explicit route edges; either representation
+ * can otherwise leave a runner with an unschedulable frontier forever.
+ */
+export function assertAgentDagGraphAcyclic(dag: Pick<AgentDagRecord, "nodes" | "edges">): void {
+  const adjacency = new Map<string, Set<string>>();
+  for (const node of dag.nodes) adjacency.set(node.node_id, new Set());
+  for (const node of dag.nodes) {
+    for (const dependency of node.depends_on) {
+      adjacency.get(dependency)?.add(node.node_id);
+    }
+  }
+  for (const edge of dag.edges) adjacency.get(edge.from_node_id)?.add(edge.to_node_id);
+
+  const colors = new Map<string, 0 | 1 | 2>();
+  for (const root of adjacency.keys()) {
+    if (colors.get(root) === 2) continue;
+    const stack: Array<{ nodeId: string; entered: boolean }> = [{ nodeId: root, entered: false }];
+    while (stack.length) {
+      const frame = stack.pop()!;
+      const color = colors.get(frame.nodeId) || 0;
+      if (frame.entered) {
+        colors.set(frame.nodeId, 2);
+        continue;
+      }
+      if (color === 1) {
+        throw Object.assign(new Error(`Agent DAG contains a dependency cycle at ${frame.nodeId}.`), {
+          code: "agent_dag_cycle",
+          node_id: frame.nodeId,
+        });
+      }
+      if (color === 2) continue;
+      colors.set(frame.nodeId, 1);
+      stack.push({ nodeId: frame.nodeId, entered: true });
+      for (const next of adjacency.get(frame.nodeId) || []) {
+        if (colors.get(next) === 1) {
+          throw Object.assign(new Error(`Agent DAG contains a dependency cycle at ${next}.`), {
+            code: "agent_dag_cycle",
+            node_id: next,
+          });
+        }
+        if (colors.get(next) !== 2) stack.push({ nodeId: next, entered: false });
+      }
+    }
+  }
 }
 
 export const DEFAULT_AGENT_TEAM_POLICY: AgentTeamRecord["policy"] = {
@@ -312,6 +374,18 @@ export function saveAgentDag(dag: AgentDagRecord, options: {
   const normalized = normalizeDagRecord(dag);
   const targetFile = scopedTarget(AGENT_DAGS_DIR, normalized.workspace_id, normalized.dag_id);
   const previousRaw = read<AgentDagRecord>(targetFile);
+  const latestFencingToken = getAgentDagFencingToken(normalized.workspace_id, normalized.dag_id);
+  const previousToken = Number(previousRaw?.lease_fencing_token || 0);
+  const incomingToken = Number(normalized.lease_fencing_token || 0);
+  const currentLease = previousRaw?.status === "running"
+    ? getAgentDagLease(normalized.workspace_id, normalized.dag_id)
+    : null;
+  const activeRunningLease = currentLease?.status === "active" && Date.parse(currentLease.expires_at) > Date.now();
+  if (activeRunningLease && !options.fence) {
+    throw Object.assign(new Error("An active Agent DAG can only be changed by its fenced lease owner."), {
+      code: "agent_dag_fence_required",
+    });
+  }
   if (options.fence) {
     const validFence = assertAgentDagLeaseFence({
       workspace_id: normalized.workspace_id,
@@ -322,11 +396,14 @@ export function saveAgentDag(dag: AgentDagRecord, options: {
     if (!validFence) {
       throw Object.assign(new Error("Agent DAG execution lease was fenced by a newer owner."), { code: "agent_dag_lease_fenced" });
     }
-    const previousToken = Number(previousRaw?.lease_fencing_token || 0);
-    if (previousToken > options.fence.fencing_token) {
+    if (Math.max(previousToken, latestFencingToken) > options.fence.fencing_token) {
       throw Object.assign(new Error("Agent DAG write was rejected because a newer lease generation already persisted state."), { code: "agent_dag_lease_fenced" });
     }
     normalized.lease_fencing_token = options.fence.fencing_token;
+  } else if (incomingToken > 0 && latestFencingToken > incomingToken) {
+    throw Object.assign(new Error("Agent DAG write was rejected because it belongs to an older execution lease generation."), {
+      code: "agent_dag_lease_fenced",
+    });
   } else if (previousRaw?.lease_fencing_token) {
     normalized.lease_fencing_token = previousRaw.lease_fencing_token;
   }
@@ -373,6 +450,7 @@ export function saveAgentDag(dag: AgentDagRecord, options: {
       throw Object.assign(new Error(`Agent DAG edge ${edge.edge_id} has invalid endpoints.`), { code: "agent_dag_edge_invalid" });
     }
   }
+  assertAgentDagGraphAcyclic(normalized);
   return write(targetFile, normalized);
 }
 export function getAgentDag(workspaceId: string, dagId: string): AgentDagRecord | null {
@@ -383,6 +461,13 @@ export function listAgentDags(workspaceId: string, sessionId?: string): AgentDag
   return storage().listJsonFiles(path.join(AGENT_DAGS_DIR, encodeURIComponent(workspaceId)))
     .map((file) => normalizeDagRecord(storage().readJson<AgentDagRecord>(file)))
     .filter((item) => !sessionId || item.session_id === sessionId)
+    .sort((a, b) => b.updated_at.localeCompare(a.updated_at));
+}
+
+export function listAllAgentDags(): AgentDagRecord[] {
+  return storage().listDirs(AGENT_DAGS_DIR)
+    .flatMap((workspaceDir) => storage().listJsonFiles(workspaceDir))
+    .map((file) => normalizeDagRecord(storage().readJson<AgentDagRecord>(file)))
     .sort((a, b) => b.updated_at.localeCompare(a.updated_at));
 }
 
@@ -516,6 +601,8 @@ export function addAgentDagTask(input: {
     node_id: nodeId,
     name: task.title,
     task_id: task.task_id,
+    objective: task.objective,
+    output_contract: task.expected_output,
     binding_snapshot: input.binding,
     role,
     kind,
@@ -619,6 +706,7 @@ export function createAgentDagGate(input: {
     task_id: input.task.task_id,
     gate_type: config.gate_type,
     status: "pending",
+    category: config.category || null,
     prompt: config.prompt,
     input_schema: config.input_schema,
     response: null,
@@ -684,22 +772,144 @@ export function verifyAgentTaskResult(taskId: string, reviewerAgentRunId: string
   return write(path.join(AGENT_RESULTS_DIR, encodeURIComponent(taskId), `${encodeURIComponent(result.result_id)}.json`), result);
 }
 
-export function cancelAgentDag(workspaceId: string, dagId: string, reason: string): AgentDagRecord {
-  return cancelAgentDagInternal(workspaceId, dagId, reason, new Set());
+export function cancelAgentDag(
+  workspaceId: string,
+  dagId: string,
+  reason: string,
+  options: { fenceForDag?: (dagId: string) => { lease_id: string; fencing_token: number } | undefined } = {},
+): AgentDagRecord {
+  return cancelAgentDagInternal(workspaceId, dagId, reason, new Set(), options);
 }
 
-function cancelAgentDagInternal(workspaceId: string, dagId: string, reason: string, visited: Set<string>): AgentDagRecord {
+/**
+ * Stops active DAG work without discarding the durable graph, completed
+ * outputs, or the unfinished frontier.  The runner aborts live turns after
+ * this checkpoint has been saved; interrupted nodes are therefore queued for
+ * the next explicit resume rather than being recorded as cancelled work.
+ */
+export function pauseAgentDag(
+  workspaceId: string,
+  dagId: string,
+  reason: string,
+  options: { fence?: { lease_id: string; fencing_token: number } } = {},
+): AgentDagRecord {
+  const dag = getAgentDag(workspaceId, dagId);
+  if (!dag) throw Object.assign(new Error("Agent DAG not found."), { code: "agent_dag_not_found" });
+  if (["completed", "failed", "cancelled"].includes(dag.status)) {
+    throw Object.assign(new Error("Completed, failed, or cancelled Agent DAGs cannot be paused."), { code: "agent_dag_not_pausable" });
+  }
+  if (dag.status === "paused") return dag;
+
+  const timestamp = nowIso();
+  for (const node of dag.nodes) {
+    if (!["accepted", "running"].includes(node.status)) continue;
+    node.status = "queued";
+    node.metadata = {
+      ...node.metadata,
+      next_execution_origin: "revision",
+      pause_reason: reason.slice(0, 2_000),
+      paused_at: timestamp,
+    };
+    const task = getAgentTask(workspaceId, node.task_id);
+    if (!task || ["completed", "failed", "cancelled"].includes(task.status)) continue;
+    task.status = "queued";
+    task.assigned_agent_run_id = null;
+    task.context = {
+      ...task.context,
+      pause_checkpoint: {
+        reason: reason.slice(0, 2_000),
+        paused_at: timestamp,
+        instruction: "Resume from the saved task state. Do not repeat completed work.",
+      },
+    };
+    saveAgentTask(task, { recovery: true });
+    appendAgentMessage({
+      workspaceId,
+      dagId,
+      taskId: task.task_id,
+      messageType: "task.progress",
+      correlationId: task.task_id,
+      idempotencyKey: `task.paused:${task.task_id}:${dag.revision + 1}`,
+      payload: { state: "queued_after_pause", reason },
+      artifactRefs: [],
+    });
+  }
+  for (const run of listAgentRuns(workspaceId).filter((item) =>
+    item.workflow_run_id === dagId && (item.status === "running" || item.status === "queued"),
+  )) {
+    run.status = "waiting_human";
+    run.error_code = "agent_dag_paused";
+    run.error_message = reason.slice(0, 2_000);
+    run.finished_at = null;
+    run.metadata = {
+      ...run.metadata,
+      interruption: { kind: "manual_pause", reason: reason.slice(0, 2_000), paused_at: timestamp },
+    };
+    saveAgentRun(run);
+  }
+  dag.status = "paused";
+  dag.revision += 1;
+  dag.updated_at = timestamp;
+  return saveAgentDag(dag, { recovery: true, fence: options.fence });
+}
+
+export function resumeAgentDag(workspaceId: string, dagId: string, reason: string): AgentDagRecord {
+  const dag = getAgentDag(workspaceId, dagId);
+  if (!dag) throw Object.assign(new Error("Agent DAG not found."), { code: "agent_dag_not_found" });
+  if (dag.status !== "paused") {
+    throw Object.assign(new Error("Only a paused Agent DAG can be resumed."), { code: "agent_dag_not_resumable" });
+  }
+  const timestamp = nowIso();
+  for (const node of dag.nodes.filter((item) => item.status === "queued")) {
+    const task = getAgentTask(workspaceId, node.task_id);
+    if (!task || task.status === "completed" || task.status === "cancelled") continue;
+    task.status = "queued";
+    task.context = {
+      ...task.context,
+      pause_checkpoint: {
+        ...(task.context.pause_checkpoint && typeof task.context.pause_checkpoint === "object" ? task.context.pause_checkpoint : {}),
+        resumed_at: timestamp,
+        resume_reason: reason.slice(0, 2_000),
+      },
+    };
+    saveAgentTask(task, { recovery: true });
+  }
+  dag.status = "ready";
+  dag.revision += 1;
+  dag.updated_at = timestamp;
+  return saveAgentDag(dag, { recovery: true });
+}
+
+function cancelAgentDagInternal(
+  workspaceId: string,
+  dagId: string,
+  reason: string,
+  visited: Set<string>,
+  options: { fenceForDag?: (dagId: string) => { lease_id: string; fencing_token: number } | undefined },
+): AgentDagRecord {
   const dag = getAgentDag(workspaceId, dagId);
   if (!dag) throw Object.assign(new Error("Agent DAG not found."), { code: "agent_dag_not_found" });
   if (visited.has(dagId)) return dag;
   visited.add(dagId);
+  const fence = options.fenceForDag?.(dagId);
+  // A live runner owns the record, so cancellation has to travel through the
+  // lease and be applied at a loop boundary.  Without an active lease there is
+  // no owner to honour the request, so cancelling directly is both safe and
+  // required -- otherwise an abandoned running DAG could never be cancelled.
+  if (dag.status === "running" && !fence && requestAgentDagCancellation(workspaceId, dagId, reason)) {
+    return dag;
+  }
   dag.status = "cancelled";
   dag.updated_at = nowIso();
   for (const node of dag.nodes) {
-    if (["completed", "failed", "cancelled"].includes(node.status)) continue;
+    if (["completed", "skipped", "failed", "cancelled"].includes(node.status)) continue;
     node.status = "cancelled";
     const task = getAgentTask(workspaceId, node.task_id);
-    if (task) { task.status = "cancelled"; saveAgentTask(task); appendAgentMessage({ workspaceId, dagId, taskId: task.task_id, messageType: "task.cancel", correlationId: task.task_id, idempotencyKey: `task.cancel:${task.task_id}`, payload: { reason }, artifactRefs: [] }); }
+    if (task && !["completed", "skipped", "failed", "cancelled"].includes(task.status)) {
+      task.status = "cancelled";
+      saveAgentTask(task);
+      appendAgentMessage({ workspaceId, dagId, taskId: task.task_id, messageType: "task.cancel", correlationId: task.task_id, idempotencyKey: `task.cancel:${task.task_id}`, payload: { reason }, artifactRefs: [] });
+    }
   }
   for (const run of listAgentRuns(workspaceId).filter((item) => item.workflow_run_id === dagId && !["completed", "failed", "cancelled"].includes(item.status))) {
     run.status = "cancelled";
@@ -710,10 +920,10 @@ function cancelAgentDagInternal(workspaceId: string, dagId: string, reason: stri
   }
   if (dag.policy.cancel_children_on_parent_cancel) {
     for (const child of listAgentDags(workspaceId).filter((item) => item.parent_dag_id === dagId && !["completed", "failed", "cancelled"].includes(item.status))) {
-      cancelAgentDagInternal(workspaceId, child.dag_id, `Parent DAG ${dagId} was cancelled: ${reason}`, visited);
+      cancelAgentDagInternal(workspaceId, child.dag_id, `Parent DAG ${dagId} was cancelled: ${reason}`, visited, options);
     }
   }
-  return saveAgentDag(dag);
+  return saveAgentDag(dag, { fence });
 }
 
 export function retryAgentDag(workspaceId: string, dagId: string, reason: string): AgentDagRecord {
@@ -722,26 +932,39 @@ export function retryAgentDag(workspaceId: string, dagId: string, reason: string
   if (dag.status !== "failed" && dag.status !== "waiting_human") {
     throw Object.assign(new Error("Only failed or waiting Agent DAGs can enter recovery."), { code: "agent_dag_not_retryable" });
   }
-  const retryable = dag.nodes.filter((node) => node.status === "failed" || node.status === "blocked");
-  if (!retryable.length) {
-    throw Object.assign(new Error("Agent DAG has no failed or blocked nodes to retry."), { code: "agent_dag_not_retryable" });
+  const plan = getAgentDagRetryPlan(workspaceId, dagId);
+  if (!plan.retryable) {
+    throw Object.assign(new Error(plan.reason), { code: plan.reason_code || "agent_dag_not_retryable", retry_plan: plan });
   }
-  const recoveryNodeIds = new Set(retryable.map((node) => node.node_id));
-  let discoveredDownstream = true;
-  while (discoveredDownstream) {
-    discoveredDownstream = false;
-    for (const node of dag.nodes) {
-      if (
-        recoveryNodeIds.has(node.node_id) ||
-        node.status !== "skipped" ||
-        node.metadata.skipped_reason !== "dependency_not_satisfied" ||
-        !node.depends_on.some((dependency) => recoveryNodeIds.has(dependency))
-      ) continue;
-      recoveryNodeIds.add(node.node_id);
-      discoveredDownstream = true;
-    }
-  }
+  const recoveryNodeIds = new Set(plan.recovery_node_ids);
+  const revisionNodeIds = new Set(plan.revision_node_ids);
   const timestamp = nowIso();
+  for (const reviewerNode of dag.nodes.filter((node) => plan.rejected_reviewer_node_ids.includes(node.node_id))) {
+    const review = reviewerNode.metadata.review && typeof reviewerNode.metadata.review === "object"
+      ? reviewerNode.metadata.review as Record<string, unknown>
+      : {};
+    const reviewFeedback = {
+      issues: Array.isArray(review.issues) ? review.issues : [],
+      required_revisions: Array.isArray(review.required_revisions) ? review.required_revisions : [],
+      reviewer_node_id: reviewerNode.node_id,
+      rework_node_ids: plan.revision_node_ids,
+    };
+    for (const nodeId of plan.revision_node_ids) {
+      const candidate = dag.nodes.find((node) => node.node_id === nodeId);
+      const candidateTask = candidate ? getAgentTask(workspaceId, candidate.task_id) : null;
+      if (!candidateTask) continue;
+      candidateTask.context = { ...candidateTask.context, review_feedback: reviewFeedback };
+      saveAgentTask(candidateTask, { recovery: true });
+    }
+    reviewerNode.metadata = {
+      ...reviewerNode.metadata,
+      review_history: [
+        ...(Array.isArray(reviewerNode.metadata.review_history) ? reviewerNode.metadata.review_history : []),
+        { review: reviewerNode.metadata.review || null, recorded_at: timestamp },
+      ],
+      review_verdict: "rework",
+    };
+  }
   for (const node of dag.nodes.filter((item) => recoveryNodeIds.has(item.node_id))) {
     const dependencyRecovery = node.status === "skipped";
     node.status = "queued";
@@ -751,7 +974,7 @@ export function retryAgentDag(workspaceId: string, dagId: string, reason: string
     delete metadata.retry_not_before;
     node.metadata = {
       ...metadata,
-      next_execution_origin: "retry",
+      next_execution_origin: revisionNodeIds.has(node.node_id) ? "revision" : "retry",
       recovery_reason: reason,
       retried_at: timestamp,
       ...(dependencyRecovery ? { recovered_downstream: true } : {}),
@@ -769,36 +992,201 @@ export function retryAgentDag(workspaceId: string, dagId: string, reason: string
   return saveAgentDag(dag, { recovery: true });
 }
 
+function agentDagNodeRequiresModel(node: AgentDagNode): boolean {
+  return ["agent_task", "reviewer", "repeat_until", "review_loop", "subworkflow"].includes(node.kind);
+}
+
+function reviewedTaskIdsForRetry(task: AgentTaskRecord | null): string[] {
+  if (!task) return [];
+  const multiple = Array.isArray(task.context.review_task_ids)
+    ? task.context.review_task_ids.filter((taskId): taskId is string => typeof taskId === "string" && Boolean(taskId.trim()))
+    : [];
+  const legacy = typeof task.context.review_task_id === "string" && task.context.review_task_id.trim()
+    ? [task.context.review_task_id]
+    : [];
+  return [...new Set([...multiple, ...legacy])];
+}
+
+export function getAgentDagRetryPlan(workspaceId: string, dagId: string): AgentDagRetryPlan {
+  const dag = getAgentDag(workspaceId, dagId);
+  if (!dag) throw Object.assign(new Error("Agent DAG not found."), { code: "agent_dag_not_found" });
+  if (dag.status !== "failed" && dag.status !== "waiting_human") {
+    return {
+      retryable: false,
+      reason_code: "agent_dag_not_retryable",
+      reason: "Only failed or waiting Agent DAGs can enter recovery.",
+      recovery_node_ids: [],
+      revision_node_ids: [],
+      rejected_reviewer_node_ids: [],
+    };
+  }
+
+  const runs = listAgentRuns(workspaceId).filter((run) => run.workflow_run_id === dagId);
+  const rejectedReviewers = dag.nodes.filter((node) =>
+    node.role === "reviewer" && node.status === "blocked" && node.metadata.review_verdict === "rejected"
+  );
+  const rejectedReviewerIds = new Set(rejectedReviewers.map((node) => node.node_id));
+  const recoveryNodeIds = new Set(
+    dag.nodes
+      .filter((node) => (node.status === "failed" || node.status === "blocked") && !rejectedReviewerIds.has(node.node_id))
+      .map((node) => node.node_id),
+  );
+  const revisionNodeIds = new Set<string>();
+  const retryableReviewerNodeIds: string[] = [];
+  let budgetBlocked = false;
+
+  for (const reviewerNode of rejectedReviewers) {
+    const reviewerTask = getAgentTask(workspaceId, reviewerNode.task_id);
+    const reviewedNodes = reviewedTaskIdsForRetry(reviewerTask).flatMap((taskId) => {
+      const reviewedTask = getAgentTask(workspaceId, taskId);
+      const reviewedNode = reviewedTask ? dag.nodes.find((node) => node.task_id === reviewedTask.task_id) || null : null;
+      return reviewedTask && reviewedNode ? [{ task: reviewedTask, node: reviewedNode }] : [];
+    });
+    const ancestorIds = new Set<string>();
+    const pending = reviewedNodes.map(({ node }) => node.node_id);
+    while (pending.length) {
+      const nodeId = pending.pop()!;
+      if (ancestorIds.has(nodeId)) continue;
+      ancestorIds.add(nodeId);
+      const candidate = dag.nodes.find((node) => node.node_id === nodeId);
+      if (candidate) pending.push(...candidate.depends_on);
+    }
+    const reworkNodes = dag.nodes.filter((node) =>
+      ancestorIds.has(node.node_id) && agentDagNodeRequiresModel(node) && node.role !== "reviewer"
+    );
+    const reworkTasks = reworkNodes.flatMap((node) => {
+      const task = getAgentTask(workspaceId, node.task_id);
+      return task ? [{ node, task }] : [];
+    });
+    const completedAttempts = reviewedNodes.length
+      ? Math.max(...reviewedNodes.map(({ node }) => runs.filter((run) => run.node_run_id === node.node_id).length))
+      : Number.POSITIVE_INFINITY;
+    const maxAutoReworkRounds = Math.max(0, Math.min(3, Number(reviewerNode.metadata.max_auto_rework_rounds ?? 1)));
+    const requiredRuns = reworkNodes.length + 1;
+    const withinDagBudget = dag.budget_usage.agent_runs + requiredRuns <= dag.policy.max_total_agent_runs;
+    const canRevise = Boolean(
+      reviewerTask &&
+      reviewedNodes.length &&
+      reworkTasks.length === reworkNodes.length &&
+      reworkTasks.length &&
+      reworkTasks.every(({ task }) => task.permission_ceiling.autonomy_mode !== "review_first") &&
+      completedAttempts <= maxAutoReworkRounds &&
+      withinDagBudget
+    );
+    if (!withinDagBudget) budgetBlocked = true;
+    if (!canRevise) continue;
+    for (const { node } of reworkTasks) {
+      revisionNodeIds.add(node.node_id);
+      recoveryNodeIds.add(node.node_id);
+    }
+    recoveryNodeIds.add(reviewerNode.node_id);
+    retryableReviewerNodeIds.push(reviewerNode.node_id);
+  }
+
+  let discoveredDownstream = true;
+  while (discoveredDownstream) {
+    discoveredDownstream = false;
+    for (const node of dag.nodes) {
+      if (
+        recoveryNodeIds.has(node.node_id) ||
+        node.status !== "skipped" ||
+        node.metadata.skipped_reason !== "dependency_not_satisfied" ||
+        !node.depends_on.some((dependency) => recoveryNodeIds.has(dependency))
+      ) continue;
+      recoveryNodeIds.add(node.node_id);
+      discoveredDownstream = true;
+    }
+  }
+
+  const retryable = recoveryNodeIds.size > 0;
+  const reasonCode = retryable
+    ? null
+    : rejectedReviewers.length
+      ? budgetBlocked ? "agent_dag_retry_budget_exhausted" : "agent_dag_retry_no_material_change"
+      : "agent_dag_not_retryable";
+  const reason = retryable
+    ? revisionNodeIds.size
+      ? `Retry will revise ${revisionNodeIds.size} upstream node${revisionNodeIds.size === 1 ? "" : "s"} before running the Reviewer again.`
+      : `Retry will recover ${recoveryNodeIds.size} failed or blocked node${recoveryNodeIds.size === 1 ? "" : "s"}.`
+    : reasonCode === "agent_dag_retry_budget_exhausted"
+      ? "The DAG execution budget is exhausted, so upstream material cannot be revised before another review."
+      : rejectedReviewers.length
+        ? "Upstream work has reached its revision limit or cannot be revised, so another review would use unchanged material."
+        : "Agent DAG has no recoverable failed or blocked nodes to retry.";
+  return {
+    retryable,
+    reason_code: reasonCode,
+    reason,
+    recovery_node_ids: dag.nodes.filter((node) => recoveryNodeIds.has(node.node_id)).map((node) => node.node_id),
+    revision_node_ids: dag.nodes.filter((node) => revisionNodeIds.has(node.node_id)).map((node) => node.node_id),
+    rejected_reviewer_node_ids: retryableReviewerNodeIds,
+  };
+}
+
 export function recoverInterruptedAgentDags(workspaceId?: string): AgentDagRecord[] {
   const workspaceIds = workspaceId
     ? [workspaceId]
-    : storage().listJsonFiles(AGENT_DAGS_DIR).map((file) => path.basename(path.dirname(file))).filter(Boolean);
+    : listAllAgentDags().map((dag) => dag.workspace_id);
   const recovered: AgentDagRecord[] = [];
   for (const currentWorkspaceId of [...new Set(workspaceIds)]) {
     for (const dag of listAgentDags(currentWorkspaceId).filter((item) => item.status === "running")) {
       const lease = getAgentDagLease(currentWorkspaceId, dag.dag_id);
       if (lease && Date.parse(lease.expires_at) > Date.now() && lease.status === "active") continue;
       reclaimExpiredAgentDagLease(currentWorkspaceId, dag.dag_id);
-      const timestamp = nowIso();
-      let changed = false;
-      for (const node of dag.nodes) {
-        if (node.status !== "running" && node.status !== "accepted") continue;
-        node.status = "queued";
-        node.metadata = { ...node.metadata, next_execution_origin: "replay", recovered_after_restart: true, recovered_at: timestamp };
-        const task = getAgentTask(currentWorkspaceId, node.task_id);
-        if (task) {
-          task.status = "queued";
-          task.assigned_agent_run_id = null;
-          saveAgentTask(task, { recovery: true });
-          appendAgentMessage({ workspaceId: currentWorkspaceId, dagId: dag.dag_id, taskId: task.task_id, messageType: "task.progress", correlationId: task.task_id, idempotencyKey: `task.restart-recovery:${task.task_id}:${dag.revision + 1}`, payload: { state: "queued_after_restart" }, artifactRefs: [] });
+      const recoveryLease = acquireAgentDagLease({
+        workspaceId: currentWorkspaceId,
+        dagId: dag.dag_id,
+        ownerId: `agent-dag-recovery:${process.pid}`,
+      });
+      if (!recoveryLease) continue;
+      try {
+        const timestamp = nowIso();
+        let changed = false;
+        for (const node of dag.nodes) {
+          if (node.status !== "running" && node.status !== "accepted") continue;
+          for (const run of listAgentRuns(currentWorkspaceId).filter((candidate) =>
+            candidate.workflow_run_id === dag.dag_id &&
+            candidate.node_run_id === node.node_id &&
+            candidate.status === "running"
+          )) {
+            run.status = "failed";
+            run.error_code = "agent_dag_lease_lost";
+            run.error_message = "The Agent DAG execution lease expired before this attempt completed. The node was requeued from its durable checkpoint.";
+            run.finished_at = timestamp;
+            run.metadata = {
+              ...run.metadata,
+              interruption: { kind: "lease_lost", recovered_at: timestamp },
+            };
+            saveAgentRun(run);
+          }
+          node.status = "queued";
+          node.metadata = {
+            ...node.metadata,
+            next_execution_origin: "replay",
+            recovered_after_restart: true,
+            recovered_after_lease_loss: true,
+            recovered_at: timestamp,
+          };
+          const task = getAgentTask(currentWorkspaceId, node.task_id);
+          if (task) {
+            task.status = "queued";
+            task.assigned_agent_run_id = null;
+            saveAgentTask(task, { recovery: true });
+            appendAgentMessage({ workspaceId: currentWorkspaceId, dagId: dag.dag_id, taskId: task.task_id, messageType: "task.progress", correlationId: task.task_id, idempotencyKey: `task.restart-recovery:${task.task_id}:${dag.revision + 1}`, payload: { state: "queued_after_restart" }, artifactRefs: [] });
+          }
+          changed = true;
         }
-        changed = true;
+        const pendingGate = listAgentDagGates(currentWorkspaceId, dag.dag_id).some((gate) => gate.status === "pending");
+        dag.status = pendingGate ? "waiting_human" : "ready";
+        if (changed) dag.revision += 1;
+        dag.updated_at = timestamp;
+        recovered.push(saveAgentDag(dag, {
+          recovery: true,
+          fence: { lease_id: recoveryLease.lease_id, fencing_token: recoveryLease.fencing_token },
+        }));
+      } finally {
+        releaseAgentDagLease(recoveryLease);
       }
-      const pendingGate = listAgentDagGates(currentWorkspaceId, dag.dag_id).some((gate) => gate.status === "pending");
-      dag.status = pendingGate ? "waiting_human" : "ready";
-      if (changed) dag.revision += 1;
-      dag.updated_at = timestamp;
-      recovered.push(saveAgentDag(dag, { recovery: true }));
     }
   }
   return recovered;

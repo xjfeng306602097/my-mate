@@ -6,10 +6,12 @@ import path from "node:path";
 import test from "node:test";
 import {
   applyConversationWorkspaceOperations,
+  applyConversationWorkspaceOperationsAsync,
   conversationWorkspaceStatus,
   finalizeConversationCodingTransaction,
   getConversationCodingTransaction,
   runConversationWorkspaceCommand,
+  searchConversationWorkspace,
 } from "../src/conversation-coding-workspace.js";
 import {
   applyRuntimeWorkspaceChangeSet,
@@ -21,10 +23,12 @@ import {
   setJsonStorageBackend,
 } from "../src/storage-backend.js";
 import { executeConversationTool } from "../src/conversation-tools.js";
-import { completeConversationAction, createConversationAction, getConversationAction } from "../src/conversation-action-store.js";
+import { generateProviderConversationReply } from "../src/conversation-provider.js";
+import { completeConversationAction, createConversationAction, getConversationAction, listConversationActions } from "../src/conversation-action-store.js";
 import { createSession, getSession, saveSession } from "../src/session-store.js";
 import { createSessionMessage } from "../src/session-message-store.js";
-import { registerWorkspaceBinding } from "../src/workspace-binding-store.js";
+import { beginTaskCheckpoint, getLatestTaskCheckpoint, transitionTaskCheckpoint } from "../src/task-checkpoint-store.js";
+import { getActiveSessionWorkspaceBinding, registerWorkspaceBinding } from "../src/workspace-binding-store.js";
 import { postJson, resetTestRoot, startTestServer } from "./helpers.js";
 
 function fixture() {
@@ -46,6 +50,79 @@ function fixture() {
   });
   return { root, session };
 }
+
+test("Workspace search skips generated dependency trees and stops at its global scan limit", async () => {
+  const { root, session } = fixture();
+  try {
+    fs.mkdirSync(path.join(root, "node_modules", "dependency"), { recursive: true });
+    fs.writeFileSync(path.join(root, "node_modules", "dependency", "package.json"), "generated-search-marker\n", "utf8");
+    fs.writeFileSync(path.join(root, "src", "package.json"), "source-search-marker\n", "utf8");
+
+    const sourceOnly = await searchConversationWorkspace({ session, query: "search-marker" }) as {
+      results: Array<{ path: string }>;
+    };
+    assert.deepEqual(sourceOnly.results.map((item) => item.path), ["src/package.json"]);
+
+    fs.mkdirSync(path.join(root, "explicit-source", "node_modules", "dependency"), { recursive: true });
+    fs.writeFileSync(path.join(root, "explicit-source", "node_modules", "dependency", "package.json"), "nested-generated-marker\n", "utf8");
+    const nestedGenerated = await searchConversationWorkspace({
+      session,
+      path: "explicit-source",
+      query: "nested-generated-marker",
+    }) as { results: unknown[] };
+    assert.deepEqual(nestedGenerated.results, []);
+
+    const explicitlyRequestedDependency = await searchConversationWorkspace({
+      session,
+      path: "node_modules",
+      query: "generated-search-marker",
+    }) as { results: Array<{ path: string }> };
+    assert.deepEqual(explicitlyRequestedDependency.results.map((item) => item.path), ["node_modules/dependency/package.json"]);
+
+    const boundedRoot = path.join(root, "bounded");
+    fs.mkdirSync(boundedRoot, { recursive: true });
+    for (let index = 0; index < 5; index += 1) {
+      fs.writeFileSync(path.join(boundedRoot, `file-${index}.txt`), `value ${index}\n`, "utf8");
+    }
+    const bounded = await searchConversationWorkspace({
+      session,
+      path: "bounded",
+      query: "not-present",
+      limits: { maxFiles: 2, maxDirectories: 10 },
+    }) as { scanned_files: number; truncated: boolean; results: unknown[] };
+    assert.equal(bounded.scanned_files, 2);
+    assert.equal(bounded.truncated, true);
+    assert.deepEqual(bounded.results, []);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("Workspace search yields to timers and observes cancellation", async () => {
+  const { root, session } = fixture();
+  try {
+    const searchRoot = path.join(root, "large-search");
+    fs.mkdirSync(searchRoot, { recursive: true });
+    for (let index = 0; index < 300; index += 1) {
+      fs.writeFileSync(path.join(searchRoot, `file-${index}.txt`), `search value ${index}\n`, "utf8");
+    }
+    const controller = new AbortController();
+    setImmediate(() => controller.abort(Object.assign(new Error("Search cancelled by test."), {
+      code: "test_search_cancelled",
+    })));
+    await assert.rejects(
+      searchConversationWorkspace({
+        session,
+        path: "large-search",
+        query: "not-present",
+        signal: controller.signal,
+      }),
+      (error: unknown) => (error as { code?: string }).code === "test_search_cancelled",
+    );
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
 
 test("Conversation coding transaction keeps bulk edits sandboxed until reviewed apply", () => {
   const { root, session } = fixture();
@@ -132,6 +209,58 @@ test("Shared Agent sandbox rejects an implicit cross-Agent overwrite and permits
   }
 });
 
+test("Concurrent async Agent writes under one parent Session reuse a single coding transaction", async () => {
+  const { root, session } = fixture();
+  try {
+    const firstAgent = createSession({ title: "First concurrent Agent" });
+    firstAgent.metadata = { ...firstAgent.metadata, coding_workspace_owner_session_id: session.session_id, agent_task_id: "task-concurrent-first" };
+    const secondAgent = createSession({ title: "Second concurrent Agent" });
+    secondAgent.metadata = { ...secondAgent.metadata, coding_workspace_owner_session_id: session.session_id, agent_task_id: "task-concurrent-second" };
+
+    const [first, second] = await Promise.all([
+      applyConversationWorkspaceOperationsAsync({
+        session: firstAgent,
+        idempotencyKey: "concurrent-first",
+        operations: [{ kind: "write", path: "src/first-agent.ts", content: "export const first = true;\n" }],
+      }),
+      applyConversationWorkspaceOperationsAsync({
+        session: secondAgent,
+        idempotencyKey: "concurrent-second",
+        operations: [{ kind: "write", path: "src/second-agent.ts", content: "export const second = true;\n" }],
+      }),
+    ]);
+
+    assert.equal(first.ok, true);
+    assert.equal(second.ok, true);
+    assert.equal(first.transaction_id, second.transaction_id);
+    const transaction = getConversationCodingTransaction(session.session_id);
+    assert.ok(transaction);
+    assert.equal(transaction!.transaction_id, first.transaction_id);
+    assert.equal(transaction!.operation_ledger.length, 2);
+    assert.equal(fs.readFileSync(path.join(transaction!.sandbox_root, "src", "first-agent.ts"), "utf8"), "export const first = true;\n");
+    assert.equal(fs.readFileSync(path.join(transaction!.sandbox_root, "src", "second-agent.ts"), "utf8"), "export const second = true;\n");
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("An empty Workspace operation path is rejected before it creates a coding transaction", () => {
+  const { root, session } = fixture();
+  try {
+    assert.throws(
+      () => applyConversationWorkspaceOperations({
+        session,
+        idempotencyKey: "empty-operation-path",
+        operations: [{ kind: "write", path: "", content: "must not snapshot\n" }],
+      }),
+      (error: unknown) => (error as { code?: string }).code === "workspace_path_invalid",
+    );
+    assert.equal(getConversationCodingTransaction(session.session_id), null);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
 test("Conversation coding batch rolls back earlier operations when a later operation fails", () => {
   const { root, session } = fixture();
   try {
@@ -148,6 +277,30 @@ test("Conversation coding batch rolls back earlier operations when a later opera
     assert.equal(fs.existsSync(path.join(transaction!.sandbox_root, "first.txt")), false);
     assert.equal(fs.readFileSync(path.join(transaction!.sandbox_root, "src", "edit.ts"), "utf8"), "export const value = 1;\n");
     assert.equal(transaction!.operation_ledger.at(-1)?.status, "failed");
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("failed Workspace operation idempotency keys can be retried and are replaced by success", () => {
+  const { root, session } = fixture();
+  try {
+    assert.throws(() => applyConversationWorkspaceOperations({
+      session,
+      idempotencyKey: "retry-after-failure",
+      operations: [{ kind: "replace", path: "src/edit.ts", old_text: "missing text", new_text: "never" }],
+    }));
+    const retried = applyConversationWorkspaceOperations({
+      session,
+      idempotencyKey: "retry-after-failure",
+      operations: [{ kind: "write", path: "recovered.txt", content: "recovered\n" }],
+    });
+    assert.equal(retried.ok, true);
+    assert.equal(retried.idempotent_replay, false);
+    const transaction = getConversationCodingTransaction(session.session_id)!;
+    assert.equal(transaction.operation_ledger.filter((entry) => entry.idempotency_key === "retry-after-failure").length, 1);
+    assert.equal(transaction.operation_ledger.at(-1)?.status, "succeeded");
+    assert.equal(fs.readFileSync(path.join(transaction.sandbox_root, "recovered.txt"), "utf8"), "recovered\n");
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }
@@ -185,6 +338,72 @@ test("Conversation sandbox commands are network-isolated and idempotent", async 
     assert.ok(capturedArgs.includes("--cap-drop"));
     assert.ok(capturedArgs.includes("--mount"));
     assert.equal(getConversationCodingTransaction(session.session_id)?.operation_ledger.length, 1);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("Conversation coding ledger is bounded while its idempotency index preserves recent evicted successes", () => {
+  const { root, session } = fixture();
+  try {
+    for (let index = 0; index < 55; index += 1) {
+      applyConversationWorkspaceOperations({
+        session,
+        idempotencyKey: `bounded-ledger-${index}`,
+        operations: [{ kind: "write", path: `generated/file-${index}.txt`, content: `${index}\n` }],
+      });
+    }
+    const transaction = getConversationCodingTransaction(session.session_id)!;
+    assert.equal(transaction.operation_ledger.length, 50);
+    assert.equal(transaction.operation_ledger_overflow.total, 5);
+    assert.equal(transaction.operation_ledger_overflow.succeeded, 5);
+    assert.equal(transaction.operation_ledger_overflow.file_batch, 5);
+    assert.equal(Object.keys(transaction.idempotency_index).length, 55);
+
+    const replay = applyConversationWorkspaceOperations({
+      session,
+      idempotencyKey: "bounded-ledger-0",
+      operations: [{ kind: "write", path: "must-not-run.txt", content: "duplicate\n" }],
+    });
+    assert.equal(replay.idempotent_replay, true);
+    assert.equal(fs.existsSync(path.join(transaction.sandbox_root, "must-not-run.txt")), false);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("Large command output is stored outside the transaction record and restored for idempotent replay", async () => {
+  const { root, session } = fixture();
+  try {
+    const stdout = "command-output\n".repeat(2_000);
+    let calls = 0;
+    const execute = async () => {
+      calls += 1;
+      return { stdout, stderr: "" };
+    };
+    const first = await runConversationWorkspaceCommand({
+      session,
+      idempotencyKey: "large-command-output",
+      command: "node",
+      execDocker: execute,
+    });
+    const transaction = getConversationCodingTransaction(session.session_id)!;
+    const persisted = transaction.operation_ledger.at(-1)!.result;
+    const reference = persisted.stdout_ref as { relative_path: string; bytes: number };
+    assert.equal(first.stdout, stdout);
+    assert.ok(String(persisted.stdout).length < stdout.length);
+    assert.equal(reference.bytes, Buffer.byteLength(stdout, "utf8"));
+    assert.equal(fs.existsSync(path.join(path.dirname(path.dirname(transaction.sandbox_root)), ...reference.relative_path.split("/"))), true);
+
+    const replay = await runConversationWorkspaceCommand({
+      session,
+      idempotencyKey: "large-command-output",
+      command: "node",
+      execDocker: execute,
+    });
+    assert.equal(replay.stdout, stdout);
+    assert.equal(replay.idempotent_replay, true);
+    assert.equal(calls, 1);
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }
@@ -315,6 +534,79 @@ test("Conversation command failures preserve classification and fail the persist
   }
 });
 
+test("Conversation command records an externally stopped Docker container as a resumable runtime interruption", async () => {
+  const { root, session } = fixture();
+  try {
+    const calls: string[][] = [];
+    let containerName = "";
+    const executeDockerControl = async (_executable: string, args: string[]) => {
+      calls.push(args);
+      if (args[0] === "run") {
+        assert.ok(args.includes("--detach"));
+        assert.equal(args.includes("--rm"), false);
+        containerName = args[args.indexOf("--name") + 1] || "";
+        assert.match(containerName, /^my-mate-command-/u);
+        return { stdout: `${containerName}\n`, stderr: "" };
+      }
+      if (args[0] === "inspect") {
+        assert.equal(args.at(-1), containerName);
+        return { stdout: JSON.stringify({ Running: false, ExitCode: 137, OOMKilled: false, Error: "" }), stderr: "" };
+      }
+      if (args[0] === "logs") return { stdout: "COMMAND_STARTED\n", stderr: "" };
+      if (args[0] === "rm") return { stdout: containerName, stderr: "" };
+      throw new Error(`Unexpected Docker control command: ${args.join(" ")}`);
+    };
+    const interrupted = await runConversationWorkspaceCommand({
+      session,
+      idempotencyKey: "externally-stopped-command",
+      command: "node",
+      args: ["-e", "setTimeout(() => {}, 180000)"],
+      timeoutSeconds: 300,
+      execDockerControl: executeDockerControl,
+    });
+    assert.equal(interrupted.ok, false);
+    assert.equal(interrupted.error_code, "workspace_runtime_interrupted");
+    assert.equal(interrupted.stdout, "COMMAND_STARTED\n");
+    assert.deepEqual(calls.map((args) => args[0]), ["run", "inspect", "logs", "rm"]);
+    const ledger = getConversationCodingTransaction(session.session_id)?.operation_ledger;
+    assert.equal(ledger?.at(-1)?.status, "failed");
+    assert.equal(ledger?.at(-1)?.result.error_code, "workspace_runtime_interrupted");
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("Conversation command collects detached Docker output and removes the completed container", async () => {
+  const { root, session } = fixture();
+  try {
+    const calls: string[][] = [];
+    const executeDockerControl = async (_executable: string, args: string[]) => {
+      calls.push(args);
+      if (args[0] === "run") return { stdout: "container-id\n", stderr: "" };
+      if (args[0] === "inspect") {
+        return { stdout: JSON.stringify({ Running: false, ExitCode: 0, OOMKilled: false, Error: "" }), stderr: "" };
+      }
+      if (args[0] === "logs") return { stdout: "PASS\n", stderr: "warning\n" };
+      if (args[0] === "rm") return { stdout: "container-id\n", stderr: "" };
+      throw new Error(`Unexpected Docker control command: ${args.join(" ")}`);
+    };
+    const completed = await runConversationWorkspaceCommand({
+      session,
+      idempotencyKey: "detached-command-success",
+      command: "node",
+      args: ["--version"],
+      execDockerControl: executeDockerControl,
+    });
+    assert.equal(completed.ok, true);
+    assert.equal(completed.stdout, "PASS\n");
+    assert.equal(completed.stderr, "warning\n");
+    assert.deepEqual(calls.map((args) => args[0]), ["run", "inspect", "logs", "rm"]);
+    assert.equal(getConversationCodingTransaction(session.session_id)?.operation_ledger.at(-1)?.status, "succeeded");
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
 test("Conversation coding reuses one persistent transaction with SQLite storage", async () => {
   resetTestRoot();
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "my-mate-conversation-code-sqlite-"));
@@ -415,7 +707,7 @@ test("Conversation coding upgrades a read binding through Desktop and resumes th
       workspaceId: session.workspace_id || "default",
       sessionId: session.session_id,
       desktopInstanceId: "desktop-code-test",
-      capabilityId: "capability-code-test",
+      capabilityId: "capability-read-upgrade-test",
       rootPath: root,
       access: "snapshot-read",
       scope: "session",
@@ -442,7 +734,7 @@ test("Conversation coding upgrades a read binding through Desktop and resumes th
           workspaceId: session.workspace_id || "default",
           sessionId: session.session_id,
           desktopInstanceId: "desktop-code-test",
-          capabilityId: "capability-code-test",
+          capabilityId: "capability-read-upgrade-test",
           rootPath: root,
           access: "sandbox-write",
           scope: "session",
@@ -534,6 +826,19 @@ test("Conversation Change Set requires Desktop authorization and completes the T
   const changeSet = finalizeConversationCodingTransaction(session)!;
   session.status = "draft";
   saveSession(session);
+  const sourceMessage = createSessionMessage({
+    session_id: session.session_id,
+    role: "user",
+    kind: "text",
+    content: { text: "Apply the reviewed workspace changes." },
+  });
+  const pendingCheckpoint = beginTaskCheckpoint({ session, sourceUserMessageId: sourceMessage.message_id });
+  transitionTaskCheckpoint(pendingCheckpoint, {
+    status: "waiting_human",
+    reason: "waiting_approval",
+    detail: "Review and apply or reject the Workspace Change Set.",
+    nextAction: "Review and apply or reject the Workspace Change Set.",
+  });
   const server = await startTestServer({ desktopBridgeToken: "desktop-code-secret" });
   try {
     const publicApply = await postJson(
@@ -560,6 +865,10 @@ test("Conversation Change Set requires Desktop authorization and completes the T
     assert.equal((completedSession?.metadata.workspace_state as Record<string, unknown>)?.stage, "deliver");
     assert.equal((completedSession?.metadata.mission_route_state as Record<string, unknown>)?.selected_template_id, "conversation-direct");
     assert.equal(completedSession?.metadata.latest_workspace_change_set_status, "applied");
+    const completedCheckpoint = getLatestTaskCheckpoint(session.session_id);
+    assert.equal(completedCheckpoint?.status, "completed", "Apply must settle the stale human-review checkpoint.");
+    assert.equal(completedCheckpoint?.reason, "turn_completed");
+    assert.equal(completedCheckpoint?.next_action, null);
 
     const detailResponse = await fetch(`${server.baseUrl}/api/sessions/${session.session_id}`);
     const detail = await detailResponse.json() as Record<string, any>;
@@ -567,6 +876,8 @@ test("Conversation Change Set requires Desktop authorization and completes the T
     assert.equal(detail.workspace_state.stage, "deliver");
     assert.equal(detail.mission_spec.route.selectedTemplateId, "conversation-direct");
     assert.equal(detail.workspace_change_set.status, "applied");
+    assert.equal(detail.task_checkpoint.status, "completed");
+    assert.equal(detail.task_checkpoint.next_action, null);
     assert.deepEqual(detail.workspace_change_set.changes.map((change: Record<string, unknown>) => change.relative_path), ["reviewed.txt"]);
     assert.ok(detail.mission_snapshot.stages.some((stage: Record<string, unknown>) =>
       stage.key === "plan" && stage.title === "Direct conversation execution" && stage.status === "done"));
@@ -953,6 +1264,267 @@ test("one-shot multi-file game request uses Workspace tools and Desktop authoriz
     const transaction = getConversationCodingTransaction(sessionId);
     assert.equal(transaction?.status, "awaiting_review");
     assert.equal((conversationWorkspaceStatus(getSession(sessionId)!).changes as unknown[]).length, 4);
+  } finally {
+    await server.close();
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("a Workspace write authorization retry in one Conversation Turn still finalizes its Change Set", async () => {
+  resetTestRoot();
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "my-mate-conversation-authorization-retry-"));
+  let providerRound = 0;
+  let sessionId = "";
+  const providerFetch: typeof fetch = async (_url, init) => {
+    const body = JSON.parse(String(init?.body || "{}")) as Record<string, unknown>;
+    if (Number(body.max_tokens) === 1) {
+      return new Response(JSON.stringify({
+        model: "workspace-authorization-retry-model",
+        stop_reason: "end_turn",
+        content: [{ type: "text", text: "OK" }],
+        usage: { input_tokens: 1, output_tokens: 1 },
+      }), { status: 200, headers: { "content-type": "application/json" } });
+    }
+    if (!Array.isArray(body.tools)) {
+      return new Response(JSON.stringify({
+        model: "workspace-authorization-retry-model",
+        stop_reason: "end_turn",
+        content: [{ type: "text", text: "No standalone artifact workflow is required." }],
+        usage: { input_tokens: 8, output_tokens: 4 },
+      }), { status: 200, headers: { "content-type": "application/json" } });
+    }
+    providerRound += 1;
+    if (providerRound <= 2) {
+      const input = {
+        idempotency_key: "workspace-authorization-retry-v1",
+        operations: [{ kind: "write", path: "authorized-result.txt", content: "AUTHORIZATION_RETRY_SUCCEEDED\\n" }],
+      };
+      return new Response(JSON.stringify({
+        model: "workspace-authorization-retry-model",
+        stop_reason: "tool_use",
+        content: [{
+          type: "tool_use",
+          id: `workspace-authorization-retry-${providerRound}`,
+          name: "workspace_apply_operations",
+          input,
+        }],
+        usage: { input_tokens: 20 + providerRound, output_tokens: 8 },
+      }), { status: 200, headers: { "content-type": "application/json" } });
+    }
+    return new Response(JSON.stringify({
+      model: "workspace-authorization-retry-model",
+      stop_reason: "end_turn",
+      content: [{ type: "text", text: "The Workspace result is ready for review." }],
+      usage: { input_tokens: 28, output_tokens: 8 },
+    }), { status: 200, headers: { "content-type": "application/json" } });
+  };
+  const server = await startTestServer({
+    doctor: { fetchImpl: providerFetch },
+    conversation: { fetchImpl: providerFetch },
+  });
+  try {
+    await postJson(`${server.baseUrl}/api/registry/provider-connections`, {
+      connection_id: "workspace-authorization-retry-provider",
+      name: "Workspace Authorization Retry Provider",
+      agent_runtime: "glm",
+      provider: "anthropic-compatible",
+      protocol: "anthropic-messages",
+      base_url: "https://workspace-authorization-retry.example",
+      models: ["workspace-authorization-retry-model"],
+      default_model: "workspace-authorization-retry-model",
+      max_tool_rounds: 4,
+      credential_source: "managed",
+      api_key: "workspace-authorization-retry-secret",
+      status: "active",
+      metadata: {},
+    });
+    await postJson(`${server.baseUrl}/api/registry/provider-connections/workspace-authorization-retry-provider/test`, {});
+    const created = await postJson(`${server.baseUrl}/api/sessions`, {
+      initial_message: "Write authorized-result.txt in the Workspace and make it ready for review.",
+      provider_connection_id: "workspace-authorization-retry-provider",
+      model: "workspace-authorization-retry-model",
+      defer_conversation_reply: true,
+      autonomy_mode: "assisted",
+    });
+    sessionId = String(created.body.session.session_id);
+    registerWorkspaceBinding({
+      workspaceId: "default",
+      sessionId,
+      desktopInstanceId: "desktop-authorization-retry",
+      capabilityId: "capability-authorization-retry",
+      rootPath: root,
+      access: "snapshot-read",
+      scope: "session",
+    });
+    let authorizationRequests = 0;
+    let toolExecutions = 0;
+    const result = await generateProviderConversationReply({
+      session: getSession(sessionId)!,
+      messages: [],
+      fetchImpl: providerFetch,
+      onDesktopCapability: async (request) => {
+        assert.equal(request.type, "workspace.authorize");
+        authorizationRequests += 1;
+      },
+      toolExecutor: async (input) => {
+        toolExecutions += 1;
+        if (toolExecutions === 2) {
+          registerWorkspaceBinding({
+            workspaceId: "default",
+            sessionId,
+            desktopInstanceId: "desktop-authorization-retry",
+            capabilityId: "capability-authorization-retry",
+            rootPath: root,
+            access: "sandbox-write",
+            scope: "session",
+          });
+          assert.equal(getActiveSessionWorkspaceBinding(sessionId)?.access, "sandbox-write");
+          const action = createConversationAction({
+            workspaceId: "default",
+            sessionId,
+            toolCallId: input.call.id,
+            toolName: input.call.name,
+            arguments: input.call.arguments,
+            riskLevel: "T2",
+          });
+          const writeResult = applyConversationWorkspaceOperations({
+            session: getSession(sessionId)!,
+            idempotencyKey: String(input.call.arguments.idempotency_key),
+            operations: input.call.arguments.operations as Array<{ kind: "write"; path: string; content: string }>,
+          });
+          completeConversationAction({ action, result: writeResult });
+          return {
+            tool_call_id: input.call.id,
+            tool_name: input.call.name,
+            action_id: action.action_id,
+            is_error: false,
+            content: writeResult,
+          };
+        }
+        return executeConversationTool(input);
+      },
+    });
+    assert.equal(providerRound, 3, JSON.stringify({
+      evidence: result.evidence,
+      session: getSession(sessionId),
+    }));
+    assert.equal(authorizationRequests, 1);
+    assert.equal(toolExecutions, 2);
+    assert.deepEqual(
+      listConversationActions(sessionId)
+        .filter((action) => action.tool_name === "workspace_apply_operations")
+        .map((action) => [action.status, action.error_code]),
+      [["failed", "workspace_write_not_authorized"], ["succeeded", null]],
+    );
+    assert.equal(result.evidence.completion_contract.status, "satisfied");
+    assert.match(result.text, /ready for review/u);
+    assert.equal(fs.existsSync(path.join(root, "authorized-result.txt")), false);
+    const changeSet = finalizeConversationCodingTransaction(getSession(sessionId)!);
+    assert.ok(changeSet, "a satisfied completion contract must generate the pending Change Set");
+    assert.equal(getConversationCodingTransaction(sessionId)?.status, "awaiting_review");
+    assert.deepEqual(
+      (conversationWorkspaceStatus(getSession(sessionId)!).changes as Array<{ path: string }>).map((change) => change.path),
+      ["authorized-result.txt"],
+    );
+  } finally {
+    await server.close();
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("explicit Workspace file write and readback is not routed to downloadable artifact generation", async () => {
+  resetTestRoot();
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "my-mate-conversation-workspace-file-"));
+  let toolRound = 0;
+  const providerFetch: typeof fetch = async (_url, init) => {
+    const body = JSON.parse(String(init?.body || "{}")) as Record<string, unknown>;
+    if (Number(body.max_tokens) === 1) {
+      return new Response(JSON.stringify({
+        model: "workspace-file-model",
+        stop_reason: "end_turn",
+        content: [{ type: "text", text: "OK" }],
+        usage: { input_tokens: 1, output_tokens: 1 },
+      }), { status: 200, headers: { "content-type": "application/json" } });
+    }
+    if (!Array.isArray(body.tools)) {
+      throw new Error("Workspace intent must not enter standalone artifact classification.");
+    }
+    toolRound += 1;
+    if (toolRound === 1) {
+      return new Response([
+        `data: ${JSON.stringify({ type: "message_start", message: { model: "workspace-file-model", usage: { input_tokens: 20 } } })}\n\n`,
+        `data: ${JSON.stringify({ type: "content_block_start", index: 0, content_block: { type: "tool_use", id: "workspace-file-write", name: "workspace_apply_operations", input: { idempotency_key: "workspace-file-write-v1", operations: [{ kind: "write", path: "recovery.txt", content: "RECOVERY_SUCCEEDED" }] } } })}\n\n`,
+        `data: ${JSON.stringify({ type: "message_delta", delta: { stop_reason: "tool_use" }, usage: { output_tokens: 8 } })}\n\n`,
+        `data: ${JSON.stringify({ type: "message_stop" })}\n\n`,
+      ].join(""), { status: 200, headers: { "content-type": "text/event-stream" } });
+    }
+    if (toolRound === 2) {
+      return new Response([
+        `data: ${JSON.stringify({ type: "message_start", message: { model: "workspace-file-model", usage: { input_tokens: 24 } } })}\n\n`,
+        `data: ${JSON.stringify({ type: "content_block_start", index: 0, content_block: { type: "tool_use", id: "workspace-file-read", name: "workspace_read_text", input: { path: "recovery.txt" } } })}\n\n`,
+        `data: ${JSON.stringify({ type: "message_delta", delta: { stop_reason: "tool_use" }, usage: { output_tokens: 6 } })}\n\n`,
+        `data: ${JSON.stringify({ type: "message_stop" })}\n\n`,
+      ].join(""), { status: 200, headers: { "content-type": "text/event-stream" } });
+    }
+    return new Response([
+      `data: ${JSON.stringify({ type: "message_start", message: { model: "workspace-file-model", usage: { input_tokens: 28 } } })}\n\n`,
+      `data: ${JSON.stringify({ type: "content_block_delta", delta: { type: "text_delta", text: "Workspace file write and readback verified." } })}\n\n`,
+      `data: ${JSON.stringify({ type: "message_delta", delta: { stop_reason: "end_turn" }, usage: { output_tokens: 8 } })}\n\n`,
+      `data: ${JSON.stringify({ type: "message_stop" })}\n\n`,
+    ].join(""), { status: 200, headers: { "content-type": "text/event-stream" } });
+  };
+  const server = await startTestServer({
+    doctor: { fetchImpl: providerFetch },
+    conversation: { fetchImpl: providerFetch },
+  });
+  try {
+    await postJson(`${server.baseUrl}/api/registry/provider-connections`, {
+      connection_id: "workspace-file-provider",
+      name: "Workspace File Provider",
+      agent_runtime: "glm",
+      provider: "anthropic-compatible",
+      protocol: "anthropic-messages",
+      base_url: "https://workspace-file.example",
+      models: ["workspace-file-model"],
+      default_model: "workspace-file-model",
+      credential_source: "managed",
+      api_key: "workspace-file-secret",
+      status: "active",
+      metadata: {},
+    });
+    await postJson(`${server.baseUrl}/api/registry/provider-connections/workspace-file-provider/test`, {});
+    const prompt = "Use Workspace operations to write recovery.txt with exact content RECOVERY_SUCCEEDED, then read the file back.";
+    const created = await postJson(`${server.baseUrl}/api/sessions`, {
+      initial_message: prompt,
+      provider_connection_id: "workspace-file-provider",
+      model: "workspace-file-model",
+      defer_conversation_reply: true,
+      autonomy_mode: "assisted",
+    });
+    const sessionId = String(created.body.session.session_id);
+    registerWorkspaceBinding({
+      workspaceId: "default",
+      sessionId,
+      desktopInstanceId: "desktop-workspace-file",
+      capabilityId: "capability-workspace-file",
+      rootPath: root,
+      access: "sandbox-write",
+      scope: "session",
+    });
+    const result = await server.app.locals.streamConversationTurn({
+      sessionId,
+      resumeLatestUser: true,
+      providerConnectionId: "workspace-file-provider",
+      model: "workspace-file-model",
+      onDelta: () => {},
+    });
+    assert.equal(toolRound, 3);
+    assert.match(String(result.assistantMessage.content.text), /readback verified/u);
+    assert.equal(getConversationCodingTransaction(sessionId)?.status, "awaiting_review");
+    assert.deepEqual(
+      (conversationWorkspaceStatus(getSession(sessionId)!).changes as Array<{ path: string }>).map((change) => change.path),
+      ["recovery.txt"],
+    );
   } finally {
     await server.close();
     fs.rmSync(root, { recursive: true, force: true });

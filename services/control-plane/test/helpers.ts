@@ -7,6 +7,7 @@ import type { RuntimeDispatcher } from "../src/runtime-dispatcher.js";
 import type { SecurityOptions } from "../src/request-security.js";
 import type { DoctorServiceOptions } from "../src/diagnostics/doctor-service.js";
 import type { RuntimeMemoryMonitor } from "../src/runtime-memory-monitor.js";
+import type { executeConversationTool } from "../src/conversation-tools.js";
 import type { checkArtifactWorkerAvailability, runArtifactWorker } from "../src/artifact-worker-runner.js";
 import {
   APPROVALS_DIR,
@@ -41,6 +42,7 @@ import { listApprovals } from "../src/approval-store.js";
 import { listHumanInputs } from "../src/human-input-store.js";
 import { upsertSkill } from "../src/registry-store.js";
 import type { DispatchEnvelope, UpsertSkillRequest } from "../src/types.js";
+import { resetProviderCircuitBreakersForTest } from "../src/provider-circuit-breaker.js";
 
 export const TEST_ROOT = path.join(
   path.resolve("C:/project/my-mate"),
@@ -61,9 +63,17 @@ export function resetTestRoot(): void {
   ensureDir(TEST_ROOT);
   const nextDataDir = path.join(TEST_ROOT, `case-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`);
   process.env.MY_MATE_DATA_DIR = nextDataDir;
+  // Provider circuits are process-local runtime state. A new test data root
+  // must not inherit an open circuit from a previous scenario.
+  resetProviderCircuitBreakersForTest();
   // Legacy Run creation exists only for historical runtime fixture coverage.
   // Production Studio never enables this switch and creates AgentDag runs.
   process.env.MY_MATE_ENABLE_LEGACY_RUN_CREATION = "1";
+  // Development identity is deliberately opt-in in the application.  Tests
+  // which exercise the local direct API must opt in just as local developers
+  // do, instead of silently relying on an owner fallback.
+  process.env.MY_MATE_ALLOW_DEV_IDENTITY = "1";
+  process.env.MY_MATE_PROVIDER_SECRET_KEY ||= "test-provider-secret-key-with-at-least-32-characters";
   overrideDataDir(nextDataDir);
 }
 
@@ -332,6 +342,88 @@ export function createStubExecutionAdapter(options?: {
   };
 }
 
+export function withSyntheticProviderToolProbe(fetchImpl: typeof fetch): typeof fetch {
+  return (async (request, init = {}) => {
+    let body: Record<string, unknown> | null = null;
+    try {
+      const parsed = JSON.parse(String(init.body || "{}"));
+      body = parsed && typeof parsed === "object" && !Array.isArray(parsed)
+        ? parsed as Record<string, unknown>
+        : null;
+    } catch {
+      // Non-JSON requests are unrelated to the model capability probe.
+    }
+    const tools = Array.isArray(body?.tools) ? body.tools : [];
+    const hasProbeTool = tools.some((candidate) => {
+      if (!candidate || typeof candidate !== "object" || Array.isArray(candidate)) return false;
+      const tool = candidate as Record<string, unknown>;
+      const fn = tool.function && typeof tool.function === "object" && !Array.isArray(tool.function)
+        ? tool.function as Record<string, unknown>
+        : null;
+      return tool.name === "my_mate_connection_probe" || fn?.name === "my_mate_connection_probe";
+    });
+    if (!hasProbeTool || !body) return fetchImpl(request, init);
+
+    const model = typeof body.model === "string" ? body.model : "provider-probe-model";
+    const responseInput = Array.isArray(body.input) ? body.input : [];
+    const hasResponseToolResult = responseInput.some((item) =>
+      item && typeof item === "object" && !Array.isArray(item) &&
+      (item as Record<string, unknown>).type === "function_call_output"
+    );
+    if (body.input !== undefined) {
+      return hasResponseToolResult
+        ? Response.json({
+            id: "resp_test_probe_continuation",
+            status: "completed",
+            model,
+            output: [{ type: "message", role: "assistant", content: [{ type: "output_text", text: "OK" }] }],
+          })
+        : Response.json({
+            id: "resp_test_probe_tool",
+            status: "completed",
+            model,
+            output: [{ type: "function_call", call_id: "test_probe_call", name: "my_mate_connection_probe", arguments: "{}" }],
+          });
+    }
+
+    const messages = Array.isArray(body.messages) ? body.messages : [];
+    const anthropic = tools.some((candidate) =>
+      candidate && typeof candidate === "object" && !Array.isArray(candidate) &&
+      "input_schema" in (candidate as Record<string, unknown>)
+    );
+    if (anthropic) {
+      const hasToolResult = messages.some((message) => {
+        if (!message || typeof message !== "object" || Array.isArray(message)) return false;
+        const content = (message as Record<string, unknown>).content;
+        return Array.isArray(content) && content.some((item) =>
+          item && typeof item === "object" && !Array.isArray(item) &&
+          (item as Record<string, unknown>).type === "tool_result"
+        );
+      });
+      return hasToolResult
+        ? Response.json({ model, stop_reason: "end_turn", content: [{ type: "text", text: "OK" }] })
+        : Response.json({ model, stop_reason: "tool_use", content: [{
+            type: "tool_use",
+            id: "test_probe_call",
+            name: "my_mate_connection_probe",
+            input: {},
+          }] });
+    }
+
+    const hasToolResult = messages.some((message) =>
+      message && typeof message === "object" && !Array.isArray(message) &&
+      (message as Record<string, unknown>).role === "tool"
+    );
+    return hasToolResult
+      ? Response.json({ model, choices: [{ message: { content: "OK" } }] })
+      : Response.json({ model, choices: [{ message: { content: null, tool_calls: [{
+          id: "test_probe_call",
+          type: "function",
+          function: { name: "my_mate_connection_probe", arguments: "{}" },
+        }] } }] });
+  }) as typeof fetch;
+}
+
 export async function startTestServer(input?: {
   executionAdapter?: ExecutionAdapter;
   dispatcher?: RuntimeDispatcher;
@@ -340,14 +432,25 @@ export async function startTestServer(input?: {
   desktopBridgeToken?: string;
   conversation?: {
     fetchImpl?: typeof fetch;
+    toolExecutor?: typeof executeConversationTool;
   };
   artifactWorker?: {
     preflight?: typeof checkArtifactWorkerAvailability;
     run?: typeof runArtifactWorker;
   };
   runtimeMemoryMonitor?: RuntimeMemoryMonitor;
+  synthesizeProviderToolProbe?: boolean;
 }) {
-  const app = createApp(input);
+  const { synthesizeProviderToolProbe = true, ...appInput } = input || {};
+  const app = createApp(appInput.doctor?.fetchImpl && synthesizeProviderToolProbe
+    ? {
+        ...appInput,
+        doctor: {
+          ...appInput.doctor,
+          fetchImpl: withSyntheticProviderToolProbe(appInput.doctor.fetchImpl),
+        },
+      }
+    : appInput);
   return await new Promise<{
     baseUrl: string;
     app: ReturnType<typeof createApp>;

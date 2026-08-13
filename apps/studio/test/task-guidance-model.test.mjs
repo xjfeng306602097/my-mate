@@ -20,6 +20,9 @@ function detail(input = {}) {
     runtime_graph: input.runtime_graph || null,
     agent_delegations: input.agent_delegations || [],
     agent_dag: input.agent_dag || null,
+    agent_dag_retry: input.agent_dag_retry || null,
+    task_checkpoint: input.task_checkpoint || null,
+    task_guide: input.task_guide || [],
   };
 }
 
@@ -33,6 +36,27 @@ test("task guidance prioritizes blocking human decisions", () => {
   assert.equal(guidance.phase, "decision");
   assert.equal(guidance.primaryAction, "open-task-inbox");
   assert.equal(guidance.signals[1].value, "1");
+});
+
+test("task guidance projects a persisted DAG Proposal confirmation into the page status", () => {
+  const guidance = deriveTaskGuidance(
+    detail({
+      session: { status: "waiting_human" },
+      workspace_state: {
+        stage: "confirm",
+        needs_confirmation: true,
+        next_recommended_action: "confirm",
+        next_recommended_detail: "Review and confirm DAG Proposal prop-review before execution.",
+      },
+    }),
+  );
+  assert.equal(guidance.phase, "decision");
+  assert.equal(guidance.tone, "warn");
+  assert.equal(guidance.statusLabel, "Waiting for your decision");
+  assert.equal(guidance.title, "Execution plan needs your review");
+  assert.match(guidance.detail, /prop-review/);
+  assert.equal(guidance.primaryAction, "review-task-plan");
+  assert.equal(guidance.primaryLabel, "Review plan");
 });
 
 test("task guidance exposes Reviewer rejection recovery without sending users to an empty Inbox", () => {
@@ -56,12 +80,50 @@ test("task guidance exposes Reviewer rejection recovery without sending users to
         }],
       },
       agent_delegations: [{ node_id: "review", status: "blocked" }],
+      agent_dag_retry: {
+        retryable: true,
+        reason_code: null,
+        reason: "The reviewed material can still be revised.",
+        recovery_node_ids: ["work", "review"],
+      },
     }),
   );
   assert.equal(guidance.phase, "recovery");
   assert.equal(guidance.primaryAction, "retry-task-agent-dag");
   assert.equal(guidance.primaryLabel, "Revise and retry");
   assert.match(guidance.detail, /Correct the evidence reference/);
+});
+
+test("task guidance does not offer a no-change Reviewer retry after revision limits are exhausted", () => {
+  const guidance = deriveTaskGuidance(
+    detail({
+      session: { status: "waiting_human" },
+      agent_dag: {
+        dag_id: "dag-review-exhausted",
+        status: "waiting_human",
+        nodes: [{
+          node_id: "review",
+          role: "reviewer",
+          status: "blocked",
+          metadata: {
+            review_verdict: "rejected",
+            review: { required_revisions: ["Provide live-source evidence."] },
+          },
+        }],
+      },
+      agent_delegations: [{ node_id: "review", status: "blocked" }],
+      agent_dag_retry: {
+        retryable: false,
+        reason_code: "agent_dag_retry_no_material_change",
+        reason: "Upstream work has reached its revision limit, so another review would use unchanged material.",
+        recovery_node_ids: [],
+      },
+    }),
+  );
+  assert.equal(guidance.phase, "recovery");
+  assert.equal(guidance.primaryAction, "review-task-recovery");
+  assert.equal(guidance.primaryLabel, "Review blocker");
+  assert.match(guidance.detail, /unchanged material/);
 });
 
 test("task guidance treats a pending Conversation Change Set as a review decision", () => {
@@ -79,10 +141,50 @@ test("task guidance treats a pending Conversation Change Set as a review decisio
     }),
   );
   assert.equal(guidance.phase, "decision");
-  assert.equal(guidance.primaryAction, "open-task-inbox");
-  assert.equal(guidance.primaryLabel, "Review decision");
+  assert.equal(guidance.statusLabel, "Waiting for your decision");
+  assert.equal(guidance.primaryAction, "review-task-workspace-change");
+  assert.equal(guidance.primaryLabel, "Review changes");
   assert.equal(guidance.signals[1].value, "1");
   assert.equal(guidance.signals[2].value, "2");
+});
+
+test("provider retry exhaustion is reported as Failed instead of Awaiting confirmation", () => {
+  const guidance = deriveTaskGuidance(
+    detail({
+      session: { status: "waiting_human" },
+      pending_approvals: [{ approval_id: "provider-retry" }],
+      task_checkpoint: {
+        status: "failed",
+        reason: "resume_limit",
+        detail: "The bounded automatic resume budget was exhausted.",
+        next_action: "Review the partial result and explicitly retry with new guidance.",
+      },
+    }),
+  );
+  assert.equal(guidance.phase, "recovery");
+  assert.equal(guidance.statusLabel, "Failed");
+  assert.equal(guidance.primaryAction, "review-task-recovery");
+  assert.match(guidance.detail, /resume budget/);
+});
+
+test("terminal DAG failure outranks stale pending decisions and offers retry", () => {
+  const guidance = deriveTaskGuidance(
+    detail({
+      session: { status: "failed" },
+      pending_approvals: [{ approval_id: "stale-proposal-decision" }],
+      agent_dag: { dag_id: "dag-lease-lost", status: "failed", nodes: [] },
+      agent_dag_retry: {
+        retryable: true,
+        reason: "The failed node can resume from its durable checkpoint.",
+        recovery_node_ids: ["research"],
+      },
+    }),
+  );
+  assert.equal(guidance.phase, "recovery");
+  assert.equal(guidance.statusLabel, "Needs recovery");
+  assert.equal(guidance.primaryAction, "retry-task-agent-dag");
+  assert.equal(guidance.primaryLabel, "Retry workflow");
+  assert.match(guidance.detail, /durable checkpoint/);
 });
 
 test("task guidance keeps generated file review inside the Task", () => {
@@ -101,7 +203,7 @@ test("task guidance keeps generated file review inside the Task", () => {
     }),
   );
   assert.equal(guidance.phase, "decision");
-  assert.equal(guidance.primaryAction, "review-task-generated-files");
+  assert.equal(guidance.primaryAction, "review-task-workspace-change");
   assert.equal(guidance.primaryLabel, "Review & save");
   assert.equal(guidance.signals[2].value, "2");
 });
@@ -127,8 +229,31 @@ test("task guidance leads completed tasks with returned results", () => {
     }),
   );
   assert.equal(guidance.phase, "result");
+  assert.equal(guidance.statusLabel, "Completed");
   assert.equal(guidance.primaryAction, "review-task-results");
   assert.match(guidance.title, /2 results/);
+});
+
+test("task guidance closes a satisfied direct checkpoint without inventing a DAG", () => {
+  const guidance = deriveTaskGuidance(
+    detail({
+      session: {
+        status: "draft",
+        metadata: {
+          orchestration_decision: { mode: "direct", requires_dag: false },
+        },
+      },
+      workspace_state: { stage: "understand" },
+      task_checkpoint: {
+        status: "completed",
+        provider_state: { completion_contract: { status: "satisfied" } },
+      },
+      task_guide: [{ step_id: "direct-objective", status: "completed" }],
+    }),
+  );
+  assert.equal(guidance.phase, "result");
+  assert.equal(guidance.statusLabel, "Completed");
+  assert.equal(guidance.primaryAction, "review-task-evidence");
 });
 
 test("task guidance counts a published artifact file only once", () => {
@@ -146,8 +271,8 @@ test("task guidance counts a published artifact file only once", () => {
       }],
     }),
   );
-  assert.equal(guidance.title, "Review 1 result");
-  assert.equal(guidance.stage.id, "review");
+  assert.equal(guidance.title, "1 result is ready");
+  assert.equal(guidance.stage.id, "done");
   assert.equal(guidance.signals[2].value, "1");
 });
 
@@ -176,7 +301,7 @@ test("task guidance counts the same final Workspace files as Workboard", () => {
       ],
     }),
   );
-  assert.equal(guidance.title, "Review 3 results");
+  assert.equal(guidance.title, "3 results are ready");
   assert.equal(guidance.signals[2].value, "3");
 });
 
@@ -196,6 +321,16 @@ test("task guidance exposes one recommended start action for ready tasks", () =>
   assert.equal(guidance.phase, "ready");
   assert.equal(guidance.primaryAction, "start-task-work");
   assert.match(taskGuidanceDirective(guidance.primaryAction), /Run this task/);
+});
+
+test("a confirmed Proposal projects Start workflow as the unique Next action", () => {
+  const guidance = deriveTaskGuidance(
+    detail({ agent_dag: { status: "ready" } }),
+    { proposalStatus: "confirmed" },
+  );
+  assert.equal(guidance.phase, "ready");
+  assert.equal(guidance.primaryAction, "launch-proposal-run");
+  assert.equal(guidance.primaryLabel, "Start workflow");
 });
 
 test("task guidance keeps an understanding-stage task in conversation", () => {
@@ -236,16 +371,30 @@ test("unchecked completed results recommend one quality action", () => {
   );
   assert.equal(guidance.primaryAction, "check-task-quality");
   assert.equal(guidance.primaryLabel, "Check quality");
-  assert.equal(guidance.statusLabel, "Review required");
-  assert.equal(guidance.stage.id, "review");
+  assert.equal(guidance.actionTone, "secondary");
+  assert.equal(guidance.statusLabel, "Completed");
+  assert.equal(guidance.stage.id, "done");
+  assert.match(guidance.detail, /does not block delivery/);
 });
 
-test("only trusted completed results reach Done", () => {
+test("completed results require human quality review only for review or partial evidence", () => {
+  for (const state of ["review", "partial"]) {
+    const guidance = deriveTaskGuidance(
+      detail({ latest_run: { status: "completed" }, artifacts: [{ artifact_id: "artifact-1" }] }),
+      { quality: { state } },
+    );
+    assert.equal(guidance.statusLabel, "Review needed");
+    assert.equal(guidance.primaryAction, "review-task-evidence");
+    assert.equal(guidance.stage.id, "review");
+  }
+});
+
+test("trusted completed results use the explicit Completed label", () => {
   const guidance = deriveTaskGuidance(
     detail({ latest_run: { status: "completed" }, artifacts: [{ artifact_id: "artifact-1" }] }),
     { quality: { state: "trusted" } },
   );
-  assert.equal(guidance.statusLabel, "Done");
+  assert.equal(guidance.statusLabel, "Completed");
   assert.equal(guidance.stage.id, "done");
   assert.match(guidance.title, /trusted result/);
 });
@@ -275,8 +424,8 @@ test("completed Agent delegations override an idle top-level run", () => {
     ],
   }));
   assert.equal(guidance.phase, "result");
-  assert.equal(guidance.stage.id, "review");
-  assert.equal(guidance.statusLabel, "Review required");
+  assert.equal(guidance.stage.id, "done");
+  assert.equal(guidance.statusLabel, "Completed");
   assert.equal(guidance.progressLabel, "3/3 steps");
 });
 

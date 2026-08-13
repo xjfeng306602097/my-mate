@@ -17,7 +17,7 @@ export function buildWorkboardPage(items, query = "", requestedPage = 1, pageSiz
 }
 
 export function filterWorkboardFileDeliverables(items) {
-  return (Array.isArray(items) ? items : []).filter((item) => Boolean(
+  return (Array.isArray(items) ? items : []).filter((item) => item?.status !== "requested" && Boolean(
     item?.artifactId ||
     item?.uri ||
     item?.mimeType ||

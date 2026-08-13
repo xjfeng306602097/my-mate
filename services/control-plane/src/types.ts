@@ -43,7 +43,8 @@ export type PlannerValidationCode =
   | "disabled_skill"
   | "disallowed_skill"
   | "no_ready_frontier"
-  | "no_terminal_node";
+  | "no_terminal_node"
+  | "no_intent_signal";
 export type NodeStatus = SharedNodeStatus;
 
 export type EventType =
@@ -60,6 +61,9 @@ export type EventType =
   | "node.started"
   | "node.progress"
   | "node.completed"
+  | "node.completion.incomplete"
+  | "node.completion.retry_scheduled"
+  | "node.completion.limit_reached"
   | "node.failed"
   | "node.skipped"
   | "approval.requested"
@@ -621,9 +625,15 @@ export interface SessionWorkspaceDetailResponse {
   runtime_projection?: Record<string, unknown> | null;
   artifacts?: ArtifactRecord[];
   agent_dag?: AgentDagRecord | null;
+  agent_dags?: AgentDagRecord[];
+  agent_dag_retry?: AgentDagRetryPlan | null;
+  agent_dag_gates?: AgentDagGateRecord[];
   agent_dag_artifacts?: AgentArtifactReference[];
   agent_delegations?: AgentDelegationProjection[];
   conversation_actions?: ConversationActionRecord[];
+  task_guide?: TaskGuideStepProjection[];
+  browser_sessions?: BrowserPreviewSessionProjection[];
+  browser_debug_summary?: BrowserDebugSummaryProjection | null;
   workspace_change_set?: SessionWorkspaceChangeSetProjection | null;
   workspace_change_sets?: SessionWorkspaceChangeSetProjection[];
   workspace_files?: SessionWorkspaceFileProjection[];
@@ -635,6 +645,80 @@ export interface SessionWorkspaceDetailResponse {
   ui_plan?: MissionUiPlan;
   workspace_binding?: PublicWorkspaceBinding | null;
   task_workspace?: PublicTaskWorkspace | null;
+}
+
+export type TaskGuideStepStatus = "queued" | "working" | "waiting_human" | "completed" | "failed" | "skipped";
+
+export interface TaskGuideStepProjection {
+  /** Owning DAG for compatibility projections that include multiple root DAGs. */
+  dag_id?: string;
+  step_id: string;
+  title: string;
+  status: TaskGuideStepStatus;
+  summary: string;
+  agent_name?: string;
+  output_count: number;
+  changed_file_count?: number;
+  acceptance_status?: "pending" | "verified" | "rejected";
+  child_session_id?: string;
+  blocked_reason?: string;
+}
+
+export interface BrowserPreviewSessionRecord {
+  preview_session_id: string;
+  workspace_id: string;
+  session_id: string;
+  owner_session_id?: string;
+  allowed_origin: string;
+  /** Compatibility-only field for Preview records written before path redaction. */
+  source_root?: string;
+  entry_relative_path?: string;
+  root_relative_path?: string;
+  workspace_binding_id?: string;
+  preview_root_fingerprint?: string;
+  desktop_instance_id?: string;
+  desktop_runtime_id?: string;
+  workspace_capability_digest: string;
+  status: "loading" | "ready" | "error" | "crashed" | "stale" | "closed";
+  lifecycle_status?: "registering" | "active" | "error" | "crashed" | "stale" | "closed";
+  mount_status?: "mounted" | "unmounted";
+  state_revision?: number;
+  last_heartbeat_at?: string;
+  close_reason?: string | null;
+  console_error_count?: number;
+  console_warning_count?: number;
+  network_failure_count?: number;
+  viewport?: "desktop" | "mobile";
+  created_at: string;
+  updated_at: string;
+  closed_at: string | null;
+}
+
+export interface BrowserPreviewSessionProjection {
+  preview_session_id: string;
+  session_id: string;
+  allowed_origin: string;
+  status: BrowserPreviewSessionRecord["status"];
+  lifecycle_status?: BrowserPreviewSessionRecord["lifecycle_status"];
+  mount_status?: BrowserPreviewSessionRecord["mount_status"];
+  state_revision?: number;
+  console_error_count?: number;
+  console_warning_count?: number;
+  network_failure_count?: number;
+  viewport?: "desktop" | "mobile";
+  created_at: string;
+  updated_at: string;
+  closed_at: string | null;
+}
+
+export interface BrowserDebugSummaryProjection {
+  preview_session_id: string | null;
+  action_count: number;
+  console_error_count: number;
+  console_warning_count: number;
+  network_failure_count: number;
+  viewport: "desktop" | "mobile" | null;
+  latest_action_at: string | null;
 }
 
 /**
@@ -665,6 +749,25 @@ export interface AgentDelegationProjection {
   parent_session_id: string;
   latest_summary: string | null;
   latest_result_id: string | null;
+  result_created_at: string | null;
+  result_output: Record<string, unknown> | null;
+  output_contract: Record<string, unknown>;
+  acceptance_criteria: string[];
+  verification_steps: string[];
+  evidence_mode: "simulated" | "live_verified" | "mixed";
+  requires_live_verification: boolean;
+  acceptance_result: {
+    status: "pending" | "verified" | "rejected";
+    evidence: Record<string, unknown>;
+    error_code: string | null;
+  };
+  changed_files: Array<{
+    relative_path: string;
+    kind: "added" | "modified" | "deleted";
+    added_lines: number;
+    deleted_lines: number;
+    change_set_id: string | null;
+  }>;
   messages: SessionMessageRecord[];
   actions: ConversationActionRecord[];
   artifacts: AgentArtifactReference[];
@@ -1589,9 +1692,12 @@ export type TaskCheckpointReason =
   | "completion_contract_incomplete"
   | "budget_limit"
   | "provider_interrupted"
+  | "manual_interrupt"
+  | "workspace_interrupted"
   | "client_disconnected"
   | "server_restart"
   | "waiting_approval"
+  | "dag_intent_conformance_failed"
   | "waiting_input"
   | "turn_completed"
   | "resume_limit"
@@ -1629,6 +1735,34 @@ export interface TaskCheckpointProviderState {
   };
 }
 
+export interface TaskCheckpointRouteProfile {
+  schema_version: 1;
+  source_user_message_id: string;
+  orchestration_decision: OrchestrationDecision;
+  capability_projection: {
+    profile:
+      | "clock_lookup"
+      | "web_lookup"
+      | "memory_operation"
+      | "workspace_read"
+      | "workspace_change"
+      | "artifact_generation"
+      | "schedule_operation"
+      | "general_direct"
+      | "orchestration";
+    confidence: "high" | "medium" | "low";
+    allowed_tool_names: string[] | null;
+    max_tool_rounds?: number;
+    max_tool_calls?: number;
+    finalization_mode: "deterministic" | "lightweight" | "agent_loop";
+    reason: string;
+  };
+  discoverable_tool_names: string[] | null;
+  route_preference_updated_at: string | null;
+  dag_proposal_state_signature: string;
+  created_at: string;
+}
+
 export interface LongTaskRuntimeState {
   schema_version: 1;
   started_at: string;
@@ -1642,6 +1776,9 @@ export interface LongTaskRuntimeState {
   input_token_accounting: "reported" | "estimated" | "mixed" | "unavailable";
   cumulative_output_tokens: number;
   cumulative_total_tokens: number;
+  cumulative_tool_rounds?: number;
+  max_compaction_count?: number;
+  last_accounted_provider_message_id?: string | null;
   max_wall_time_ms: number;
   max_turn_attempts: number;
   max_total_tokens: number;
@@ -1671,6 +1808,7 @@ export interface TaskCheckpointRecord {
   context_summary: string | null;
   next_action: string | null;
   provider_state: TaskCheckpointProviderState | null;
+  route_profile: TaskCheckpointRouteProfile | null;
   long_task_runtime: LongTaskRuntimeState;
   last_error_code: string | null;
   last_error_message: string | null;
@@ -1786,6 +1924,13 @@ export interface SessionWorkspaceStreamSnapshot {
   mission_spec_contract: MissionSpecContract | null;
   attachments: SessionAttachmentRecord[];
   artifacts: ArtifactRecord[];
+  agent_dag?: AgentDagRecord | null;
+  agent_dags?: AgentDagRecord[];
+  agent_dag_gates?: AgentDagGateRecord[];
+  agent_dag_artifacts?: AgentArtifactReference[];
+  agent_delegations?: AgentDelegationProjection[];
+  conversation_actions?: ConversationActionRecord[];
+  task_guide?: TaskGuideStepProjection[];
   pending_approvals: ApprovalRecord[];
   pending_human_inputs: HumanInputRecord[];
   interventions: SessionInterventionRecord[];
@@ -2236,9 +2381,17 @@ export type AgentDagEventType =
   | "node.started"
   | "node.output.captured"
   | "route.evaluated"
+  | "route.degraded"
   | "fanout.materialized"
   | "node.waiting_human"
+  | "node.workspace_authorization_required"
+  | "node.workspace_authorization_granted"
+  | "node.workspace_runtime_required"
+  | "node.workspace_runtime_restored"
   | "node.completed"
+  | "node.completion.incomplete"
+  | "node.completion.retry_scheduled"
+  | "node.completion.limit_reached"
   | "node.failed"
   | "node.skipped"
   | "checkpoint.saved"
@@ -2251,6 +2404,10 @@ export type AgentDagEventType =
   | "state.edit.rejected"
   | "dag.forked"
   | "runtime.patch.applied"
+  | "run.paused"
+  | "run.resumed"
+  | "run.failed"
+  | "run.cancelled"
   | "run.completed";
 
 export interface AgentDagEventRecord<TPayload = unknown> {
@@ -2327,6 +2484,8 @@ export interface AgentHumanGateConfig {
   prompt: string;
   input_schema: Record<string, unknown>;
   auto_resume: boolean;
+  /** Machine-readable Gate category, e.g. "workspace_authorization"; empty means a plain Human Gate. */
+  category?: string;
   /** Explicit state paths a Human Gate may edit; empty means read-only. */
   editable_paths?: string[];
 }
@@ -2465,6 +2624,10 @@ export interface AgentDagNode {
   node_id: string;
   name: string;
   task_id: string;
+  /** Immutable bounded objective copied from the AgentTask for Run Book projections. */
+  objective?: string;
+  /** Declared result shape for this node; kept optional for legacy persisted DAGs. */
+  output_contract?: Record<string, unknown>;
   binding_snapshot: AgentBindingSnapshot;
   role: AgentRole;
   kind: DagDefinitionNodeKind;
@@ -2523,6 +2686,15 @@ export interface AgentDagRecord {
   updated_at: string;
 }
 
+export interface AgentDagRetryPlan {
+  retryable: boolean;
+  reason_code: string | null;
+  reason: string;
+  recovery_node_ids: string[];
+  revision_node_ids: string[];
+  rejected_reviewer_node_ids: string[];
+}
+
 export interface AgentDagGateRecord {
   gate_id: string;
   workspace_id: string;
@@ -2531,6 +2703,8 @@ export interface AgentDagGateRecord {
   task_id: string;
   gate_type: "approval" | "input";
   status: "pending" | "approved" | "rejected" | "submitted" | "cancelled";
+  /** Machine-readable Gate category copied from the Human Gate config, e.g. "workspace_authorization". */
+  category?: string | null;
   prompt: string;
   input_schema: Record<string, unknown>;
   response: Record<string, unknown> | null;
@@ -2604,6 +2778,7 @@ export type AgentRunEventType =
   | "agent.started"
   | "agent.progress"
   | "agent.message.delta"
+  | "agent.reasoning.delta"
   | "agent.message.completed"
   | "tool.started"
   | "tool.waiting_approval"
@@ -2662,6 +2837,8 @@ export interface ConversationActionRecord {
   session_id: string;
   tool_call_id: string;
   tool_name: string;
+  /** Conversation Turn that produced this action; null for legacy records and out-of-turn actions. */
+  turn_request_id: string | null;
   arguments: Record<string, unknown>;
   idempotency_key: string | null;
   arguments_digest: string;
@@ -2669,6 +2846,13 @@ export interface ConversationActionRecord {
   executor: "control-plane" | "runtime-worker" | "desktop" | "browser" | "mcp";
   status: ConversationActionStatus;
   approval_id: string | null;
+  approval_request?: {
+    type: "capability.approve";
+    capability_id: string;
+    executor: "worker" | "mcp";
+    risk_level: ConversationActionRiskLevel;
+    arguments: Record<string, unknown>;
+  } | null;
   result: Record<string, unknown> | null;
   error_code: string | null;
   created_at: string;
@@ -3018,16 +3202,23 @@ export interface OrchestratorProfileRecord {
   updated_at: string;
 }
 
+export interface ProviderModelDescriptor {
+  model: string;
+  context_window: number;
+  max_output_tokens: number;
+}
+
 export interface ProviderConnectionRecord {
   connection_id: string;
   workspace_id: string;
   name: string;
   agent_runtime: string;
   provider: string;
-  protocol: "codex-appserver" | "anthropic-messages" | "openai-compatible";
+  protocol: "codex-appserver" | "anthropic-messages" | "openai-compatible" | "openai-responses";
   base_url: string | null;
   models: string[];
   default_model: string | null;
+  model_descriptors: ProviderModelDescriptor[];
   max_input_tokens: number;
   max_output_tokens: number;
   context_compression_enabled: boolean;
@@ -3049,6 +3240,16 @@ export interface ProviderConnectionVerification {
   detail: string;
   duration_ms: number;
   model: string | null;
+  capabilities: {
+    generation: boolean;
+    tool_definitions: boolean;
+    tool_continuation: boolean;
+  };
+  timings: {
+    model_catalog_ms: number | null;
+    tool_call_ms: number | null;
+    tool_continuation_ms: number | null;
+  };
 }
 
 export interface UpsertProviderConnectionRequest {
@@ -3060,6 +3261,7 @@ export interface UpsertProviderConnectionRequest {
   base_url?: string | null;
   models?: string[];
   default_model?: string | null;
+  model_descriptors?: ProviderModelDescriptor[];
   max_input_tokens?: number;
   max_output_tokens?: number;
   context_compression_enabled?: boolean;
@@ -3438,6 +3640,14 @@ export interface ApprovalRecord {
   requested_at: string;
   resolved_at: string | null;
   gate_id?: string | null;
+  source?: "runtime" | "conversation_action";
+  session_id?: string | null;
+  action_id?: string | null;
+  desktop_required?: boolean;
+  capability_id?: string | null;
+  executor?: "worker" | "mcp" | null;
+  risk_level?: ConversationActionRiskLevel | null;
+  arguments?: Record<string, unknown>;
 }
 
 export interface HumanInputRecord {
@@ -3887,9 +4097,12 @@ export interface PlannerRegistryRecommendation {
     skill_score?: number;
     readiness_score?: number;
     disallowed_penalty?: number;
+    required_role?: string;
+    requested_agent_id?: string;
     domain_overlap_score?: number;
     matched_domains?: string[];
     coverage_domains?: string[];
+    no_intent_signal?: boolean;
   };
 }
 
@@ -3955,6 +4168,10 @@ export interface OrchestrationDecision {
   mission_spec_id: string | null;
   mode: OrchestrationDecisionMode;
   requires_dag: boolean;
+  /** Per-turn execution shape. Delegated is reachable under Auto; it is not a
+   *  durable DAG and must not be collapsed to direct. Optional so legacy
+   *  persisted decisions fall back to the mode mapping. */
+  turn_execution_shape?: ExecutionShape;
   reason: string;
   selected_template_id: string | null;
   required_capabilities: string[];

@@ -1,4 +1,5 @@
 import { spawnSync } from "node:child_process";
+import { getProviderDescriptor } from "@my-mate/shared-types/provider-descriptor";
 import { runLocalHarness } from "./local.js";
 import { runCommandHarness } from "./command.js";
 import { createClaudeAgentSdkHarness } from "./claude-agent-sdk.js";
@@ -20,19 +21,14 @@ function commandAvailable(command: string): boolean {
   return result.status === 0;
 }
 
-const COMMAND_ENV_BY_RUNTIME: Record<string, string> = {
-  codex: "MY_MATE_CODEX_COMMAND",
-  "claude-sdk": "MY_MATE_CLAUDE_SDK_COMMAND",
-  kimi: "MY_MATE_KIMI_COMMAND",
-  glm: "MY_MATE_GLM_COMMAND",
-};
-
 export function getSupportedHarnesses(): string[] {
   const supported = ["local", "claude-sdk", "glm"];
-  if (process.env.MY_MATE_CODEX_BIN || process.env.MY_MATE_CODEX_COMMAND || commandAvailable("codex")) {
+  const codexCommand = getProviderDescriptor("codex")?.harness_command_env;
+  const kimiCommand = getProviderDescriptor("kimi")?.harness_command_env;
+  if (process.env.MY_MATE_CODEX_BIN || (codexCommand && process.env[codexCommand]) || commandAvailable("codex")) {
     supported.push("codex");
   }
-  if (process.env.MY_MATE_KIMI_COMMAND) {
+  if (kimiCommand && process.env[kimiCommand]) {
     supported.push("kimi");
   }
   return supported;
@@ -119,7 +115,7 @@ export function getHarness(job: RuntimeWorkerJob): RuntimeWorkerHarness {
     if ((mode || "agent-sdk") !== "command") return createClaudeAgentSdkHarness();
   }
 
-  const commandEnv = COMMAND_ENV_BY_RUNTIME[job.harness.agent_runtime];
+  const commandEnv = getProviderDescriptor(job.harness.agent_runtime)?.harness_command_env;
   const command = commandEnv ? process.env[commandEnv] : null;
   if (command) {
     return nativeCommandHarness(command);

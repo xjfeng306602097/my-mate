@@ -3,6 +3,7 @@ import test from "node:test";
 import { listApprovals } from "../src/approval-store.js";
 import { listArtifacts } from "../src/artifact-store.js";
 import { createEmptyExecutionRef } from "../src/execution-ref.js";
+import { applyRunAction } from "../src/control-actions.js";
 import { listRunEvents } from "../src/event-store.js";
 import { saveRunRoute } from "../src/run-route-store.js";
 import { createSession } from "../src/session-store.js";
@@ -197,6 +198,51 @@ async function flushAsyncDispatch(): Promise<void> {
     setTimeout(resolve, 0);
   });
 }
+
+test("RuntimeEngine keeps a paused Worker run resumable after a labelled cancellation", async () => {
+  resetTestRoot();
+  const run = persistRuntimeRun({
+    intent: "Recover from worker pause",
+    compiledNodes: [compiledNode({ nodeRunId: "node-run-pause", nodeId: "node_pause", name: "Pause target", status: "running" })],
+    nodeRuns: [{
+      node_run_id: "node-run-pause",
+      run_id: "",
+      status: "running",
+      progress: { percent: 45, message: "Worker is running", updated_at: timestamp },
+      attempt: 1,
+      started_at: timestamp,
+      finished_at: null,
+    }],
+  });
+  applyRunAction(run.run_id, "pause", "test");
+  const dispatcher = new CapturingRuntimeDispatcher();
+  const engine = new RuntimeEngine({ dispatcher, now: () => timestamp });
+
+  await engine.applyExecutionReport({
+    run_id: run.run_id,
+    node_run_id: "node-run-pause",
+    status: "cancelled",
+    progress: { percent: 100, message: "run_pause" },
+    artifacts: [],
+    error: { code: "run_paused", message: "run_pause" },
+    raw_ref: { job_id: "job-paused", worker_id: "worker-paused", lease_id: "lease-paused", target_kind: "docker-worker", dispatch_id: "dispatch-paused", provider_refs: {} },
+    created_at: timestamp,
+  }, { jobId: "job-paused", workerId: "worker-paused", workerEventId: "event-paused" });
+
+  assert.equal(getRun(run.run_id)?.status, "paused");
+  assert.equal(getRunPlan(run.run_id)?.status, "paused");
+  assert.equal(getRunPlan(run.run_id)?.compiled_nodes[0]?.status, "ready");
+  assert.equal(listNodeRuns(run.run_id)[0]?.status, "ready");
+  assert.equal(listNodeRuns(run.run_id)[0]?.finished_at, null);
+  assert.ok(listRunEvents(run.run_id).some((event) => event.type === "job.cancelled" && event.payload.interruption === "run_pause"));
+
+  applyRunAction(run.run_id, "resume", "test");
+  const queued = await engine.queueReadyNodes(run.run_id, "run_resumed");
+  await flushAsyncDispatch();
+  assert.equal(queued.dispatched_nodes, 1);
+  assert.equal(dispatcher.jobs.length, 1);
+  assert.equal(dispatcher.jobs[0]?.node_run_id, "node-run-pause");
+});
 
 test("RuntimeEngine applyExecutionReport completes terminal node and persists artifacts", async () => {
   resetTestRoot();

@@ -477,6 +477,90 @@ export type paths = {
         readonly patch?: never;
         readonly trace?: never;
     };
+    readonly "/api/agent-dags/{dagId}/pause": {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path?: never;
+            readonly cookie?: never;
+        };
+        readonly get?: never;
+        readonly put?: never;
+        /** Pause an Agent DAG and preserve its unfinished frontier for resume */
+        readonly post: {
+            readonly parameters: {
+                readonly query?: never;
+                readonly header?: never;
+                readonly path: {
+                    readonly dagId: string;
+                };
+                readonly cookie?: never;
+            };
+            readonly requestBody?: {
+                readonly content: {
+                    readonly "application/json": {
+                        readonly reason?: string;
+                    };
+                };
+            };
+            readonly responses: {
+                /** @description Agent DAG paused and resumable */
+                readonly 200: {
+                    headers: {
+                        readonly [name: string]: unknown;
+                    };
+                    content?: never;
+                };
+            };
+        };
+        readonly delete?: never;
+        readonly options?: never;
+        readonly head?: never;
+        readonly patch?: never;
+        readonly trace?: never;
+    };
+    readonly "/api/agent-dags/{dagId}/resume": {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path?: never;
+            readonly cookie?: never;
+        };
+        readonly get?: never;
+        readonly put?: never;
+        /** Resume a paused Agent DAG from its durable frontier */
+        readonly post: {
+            readonly parameters: {
+                readonly query?: never;
+                readonly header?: never;
+                readonly path: {
+                    readonly dagId: string;
+                };
+                readonly cookie?: never;
+            };
+            readonly requestBody?: {
+                readonly content: {
+                    readonly "application/json": {
+                        readonly reason?: string;
+                    };
+                };
+            };
+            readonly responses: {
+                /** @description Agent DAG resume accepted */
+                readonly 202: {
+                    headers: {
+                        readonly [name: string]: unknown;
+                    };
+                    content?: never;
+                };
+            };
+        };
+        readonly delete?: never;
+        readonly options?: never;
+        readonly head?: never;
+        readonly patch?: never;
+        readonly trace?: never;
+    };
     readonly "/api/agent-dags/{dagId}/retry": {
         readonly parameters: {
             readonly query?: never;
@@ -3399,7 +3483,7 @@ export type paths = {
         };
         readonly get?: never;
         readonly put?: never;
-        /** Send a minimal live request to verify a Provider Connection */
+        /** Verify Provider generation and the complete tool-result continuation loop */
         readonly post: {
             readonly parameters: {
                 readonly query?: never;
@@ -3421,6 +3505,7 @@ export type paths = {
                             readonly connection: components["schemas"]["ProviderConnection"];
                             readonly report: components["schemas"]["DoctorReport"];
                             readonly verification: {
+                                readonly capabilities: components["schemas"]["ProviderCapabilities"];
                                 readonly detail: string;
                                 readonly duration_ms: number;
                                 readonly model: string | null;
@@ -3428,6 +3513,7 @@ export type paths = {
                                 readonly status: "verified" | "failed";
                                 /** Format: date-time */
                                 readonly tested_at: string;
+                                readonly timings: components["schemas"]["ProviderProbeTimings"];
                             };
                         };
                     };
@@ -4415,7 +4501,7 @@ export type paths = {
             };
             readonly requestBody?: {
                 readonly content: {
-                    readonly "application/json": components["schemas"]["CommentRequest"];
+                    readonly "application/json": components["schemas"]["ApplyWorkspaceChangeSetRequest"];
                 };
             };
             readonly responses: {
@@ -6728,7 +6814,7 @@ export type components = {
             readonly sequence: number;
             readonly state_revision: number;
             /** @enum {string} */
-            readonly type: "node.input.captured" | "node.started" | "node.output.captured" | "route.evaluated" | "fanout.materialized" | "node.waiting_human" | "node.completed" | "node.failed" | "node.skipped" | "checkpoint.saved" | "loop.iteration.completed" | "loop.iteration.scheduled" | "loop.limit.reached" | "loop.decision.applied" | "state.edit.proposed" | "state.edit.applied" | "state.edit.rejected" | "dag.forked" | "runtime.patch.applied" | "run.completed";
+            readonly type: "node.input.captured" | "node.started" | "node.output.captured" | "route.evaluated" | "fanout.materialized" | "node.waiting_human" | "node.completed" | "node.completion.incomplete" | "node.completion.retry_scheduled" | "node.completion.limit_reached" | "node.failed" | "node.skipped" | "checkpoint.saved" | "loop.iteration.completed" | "loop.iteration.scheduled" | "loop.limit.reached" | "loop.decision.applied" | "state.edit.proposed" | "state.edit.applied" | "state.edit.rejected" | "dag.forked" | "runtime.patch.applied" | "run.paused" | "run.resumed" | "run.failed" | "run.cancelled" | "run.completed";
             readonly workspace_id: string;
         };
         readonly AgentDagEvidenceValue: {
@@ -6805,6 +6891,10 @@ export type components = {
             };
             readonly name: string;
             readonly node_id: string;
+            readonly objective?: string;
+            readonly output_contract?: {
+                readonly [key: string]: unknown;
+            };
             readonly retry_policy: {
                 readonly [key: string]: unknown;
             };
@@ -6856,7 +6946,7 @@ export type components = {
             readonly workspace_id: string;
         };
         /** @enum {string} */
-        readonly AgentDagStatus: "draft" | "ready" | "running" | "waiting_human" | "completed" | "failed" | "cancelled";
+        readonly AgentDagStatus: "draft" | "ready" | "running" | "waiting_human" | "paused" | "completed" | "failed" | "cancelled";
         readonly AgentDefinition: {
             readonly agent_id: string;
             /** Format: date-time */
@@ -6935,7 +7025,7 @@ export type components = {
             readonly summary: string;
             readonly task_id: string;
             /** @enum {string} */
-            readonly type: "task.assigned" | "agent.started" | "agent.progress" | "agent.message.delta" | "agent.message.completed" | "tool.started" | "tool.waiting_approval" | "tool.completed" | "tool.failed" | "checkpoint.saved" | "artifact.created" | "handoff.returned" | "agent.completed" | "agent.failed" | "agent.cancelled";
+            readonly type: "task.assigned" | "agent.started" | "agent.progress" | "agent.message.delta" | "agent.reasoning.delta" | "agent.message.completed" | "tool.started" | "tool.waiting_approval" | "tool.completed" | "tool.failed" | "checkpoint.saved" | "artifact.created" | "handoff.returned" | "agent.completed" | "agent.failed" | "agent.cancelled";
             readonly workspace_id: string;
         };
         /** @enum {string} */
@@ -7019,6 +7109,10 @@ export type components = {
             };
         } & {
             readonly [key: string]: unknown;
+        };
+        readonly ApplyWorkspaceChangeSetRequest: {
+            readonly comment?: string;
+            readonly idempotency_key?: string;
         };
         readonly ApprovalRecord: {
             readonly approval_id: string;
@@ -7681,6 +7775,8 @@ export type components = {
             readonly generated_at: string;
             readonly model_ready: boolean;
             readonly model_verified: boolean | null;
+            readonly provider_capabilities: components["schemas"]["ProviderCapabilities"] | null;
+            readonly provider_probe_timings: components["schemas"]["ProviderProbeTimings"] | null;
             readonly report_id: string;
             readonly runtime_dispatcher: string;
             readonly runtime_ready: boolean;
@@ -8031,6 +8127,7 @@ export type components = {
             readonly cumulative_input_tokens: number;
             readonly cumulative_output_tokens: number;
             readonly cumulative_reported_input_tokens: number;
+            readonly cumulative_tool_rounds?: number;
             readonly cumulative_total_tokens: number;
             readonly elapsed_ms: number;
             readonly exhausted: boolean;
@@ -8038,6 +8135,8 @@ export type components = {
             readonly exhausted_reason: "wall_time" | "turn_attempts" | "total_tokens" | null;
             /** @enum {string} */
             readonly input_token_accounting: "reported" | "estimated" | "mixed" | "unavailable";
+            readonly last_accounted_provider_message_id?: string | null;
+            readonly max_compaction_count?: number;
             readonly max_total_tokens: number;
             readonly max_turn_attempts: number;
             readonly max_wall_time_ms: number;
@@ -9046,7 +9145,7 @@ export type components = {
             /** Format: date-time */
             readonly dismissed_at: string | null;
             /** @enum {string} */
-            readonly kind: "schedule_completed" | "schedule_failed" | "approval_required" | "human_input_required";
+            readonly kind: "schedule_completed" | "schedule_failed" | "approval_required" | "human_input_required" | "human_gate_required" | "workspace_authorization_required" | "task_completed";
             readonly notification_id: string;
             /** Format: date-time */
             readonly read_at: string | null;
@@ -9186,6 +9285,11 @@ export type components = {
             /** @description Validation warnings. Includes required-input/DAG checks plus registry readiness checks for unknown or disabled Agents, unknown or disabled Skills, and Agent-denied Skills. */
             readonly warnings: readonly string[];
         };
+        readonly ProviderCapabilities: {
+            readonly generation: boolean;
+            readonly tool_continuation: boolean;
+            readonly tool_definitions: boolean;
+        };
         readonly ProviderConnection: {
             /** @enum {string} */
             readonly agent_runtime: "codex" | "claude-sdk" | "glm" | "kimi";
@@ -9211,16 +9315,22 @@ export type components = {
             /** @default 32 */
             readonly max_tool_rounds: number;
             readonly metadata: Record<string, never>;
+            readonly model_descriptors: readonly {
+                readonly context_window: number;
+                readonly max_output_tokens: number;
+                readonly model: string;
+            }[];
             readonly models: readonly string[];
             readonly name: string;
             /** @enum {string} */
-            readonly protocol: "codex-appserver" | "anthropic-messages" | "openai-compatible";
+            readonly protocol: "codex-appserver" | "anthropic-messages" | "openai-compatible" | "openai-responses";
             readonly provider: string;
             /** @enum {string} */
             readonly status: "active" | "disabled";
             /** Format: date-time */
             readonly updated_at: string;
             readonly verification: {
+                readonly capabilities: components["schemas"]["ProviderCapabilities"];
                 readonly detail: string;
                 readonly duration_ms: number;
                 readonly model: string | null;
@@ -9228,6 +9338,7 @@ export type components = {
                 readonly status: "verified" | "failed";
                 /** Format: date-time */
                 readonly tested_at: string;
+                readonly timings: components["schemas"]["ProviderProbeTimings"];
             } | null;
             readonly workspace_id: string;
         };
@@ -9261,6 +9372,11 @@ export type components = {
             readonly migratable_count: number;
             readonly references: readonly components["schemas"]["ProviderConnectionReference"][];
             readonly workspace_id: string;
+        };
+        readonly ProviderProbeTimings: {
+            readonly model_catalog_ms: number | null;
+            readonly tool_call_ms: number | null;
+            readonly tool_continuation_ms: number | null;
         };
         readonly PublicWorkspaceBinding: {
             /** @enum {string} */
@@ -9533,15 +9649,27 @@ export type components = {
             readonly relative_path: string;
         };
         readonly RuntimeWorkspaceChangeSet: {
+            readonly apply_idempotency?: null | {
+                readonly idempotency_key: string;
+                readonly request_digest: string;
+                /** @enum {string} */
+                readonly status: "in_progress" | "completed" | "failed";
+                readonly terminal_response: {
+                    readonly [key: string]: unknown;
+                } | null;
+                /** Format: date-time */
+                readonly updated_at: string;
+            };
             readonly blocked_reason: string | null;
             readonly change_set_id: string;
             readonly changes: readonly components["schemas"]["RuntimeWorkspaceChange"][];
             /** Format: date-time */
             readonly created_at: string;
+            readonly idempotency_replayed?: boolean;
             readonly job_id: string;
             readonly node_run_id: string;
             /** @enum {string} */
-            readonly origin?: "runtime" | "conversation";
+            readonly origin?: "runtime" | "conversation" | "artifact";
             readonly resolution_comment: string | null;
             /** Format: date-time */
             readonly resolved_at: string | null;
@@ -9965,6 +10093,7 @@ export type components = {
             readonly reason: components["schemas"]["TaskCheckpointReason"];
             readonly resume_attempts: number;
             readonly resume_from_checkpoint_id: string | null;
+            readonly route_profile: components["schemas"]["TaskCheckpointRouteProfile"] | null;
             /** @constant */
             readonly schema_version: 1;
             readonly session_id: string;
@@ -10005,7 +10134,31 @@ export type components = {
             readonly tool_rounds: number;
         };
         /** @enum {string} */
-        readonly TaskCheckpointReason: "turn_started" | "manual_resume" | "automatic_resume" | "context_compacted" | "continuation_limit" | "tool_round_limit" | "completion_contract_incomplete" | "budget_limit" | "provider_interrupted" | "client_disconnected" | "server_restart" | "waiting_approval" | "waiting_input" | "turn_completed" | "resume_limit" | "new_user_turn" | "unrecoverable_error";
+        readonly TaskCheckpointReason: "turn_started" | "manual_resume" | "automatic_resume" | "context_compacted" | "continuation_limit" | "tool_round_limit" | "completion_contract_incomplete" | "budget_limit" | "provider_interrupted" | "manual_interrupt" | "client_disconnected" | "server_restart" | "waiting_approval" | "waiting_input" | "turn_completed" | "resume_limit" | "new_user_turn" | "unrecoverable_error";
+        readonly TaskCheckpointRouteProfile: {
+            readonly capability_projection: {
+                readonly allowed_tool_names: readonly string[] | null;
+                /** @enum {string} */
+                readonly confidence: "high" | "medium" | "low";
+                /** @enum {string} */
+                readonly finalization_mode: "deterministic" | "lightweight" | "agent_loop";
+                readonly max_tool_calls?: number;
+                readonly max_tool_rounds?: number;
+                /** @enum {string} */
+                readonly profile: "clock_lookup" | "web_lookup" | "memory_operation" | "workspace_read" | "workspace_change" | "artifact_generation" | "schedule_operation" | "general_direct" | "orchestration";
+                readonly reason: string;
+            };
+            /** Format: date-time */
+            readonly created_at: string;
+            readonly dag_proposal_state_signature: string;
+            readonly discoverable_tool_names: readonly string[] | null;
+            readonly orchestration_decision: components["schemas"]["OrchestrationDecision"];
+            /** Format: date-time */
+            readonly route_preference_updated_at: string | null;
+            /** @constant */
+            readonly schema_version: 1;
+            readonly source_user_message_id: string;
+        };
         /** @enum {string} */
         readonly TaskCheckpointStatus: "in_progress" | "resumable" | "waiting_human" | "completed" | "failed" | "superseded";
         readonly TaskCheckpointTransition: {
@@ -10209,10 +10362,15 @@ export type components = {
             /** @default 32 */
             readonly max_tool_rounds?: number;
             readonly metadata?: Record<string, never>;
+            readonly model_descriptors?: readonly {
+                readonly context_window: number;
+                readonly max_output_tokens: number;
+                readonly model: string;
+            }[];
             readonly models?: readonly string[];
             readonly name: string;
             /** @enum {string} */
-            readonly protocol?: "codex-appserver" | "anthropic-messages" | "openai-compatible";
+            readonly protocol?: "codex-appserver" | "anthropic-messages" | "openai-compatible" | "openai-responses";
             readonly provider?: string;
             /** @enum {string} */
             readonly status?: "active" | "disabled";
@@ -10366,6 +10524,7 @@ export type SchemaAgentTask = components['schemas']['AgentTask'];
 export type SchemaAgentTaskStatus = components['schemas']['AgentTaskStatus'];
 export type SchemaAgentTeam = components['schemas']['AgentTeam'];
 export type SchemaAgentVersion = components['schemas']['AgentVersion'];
+export type SchemaApplyWorkspaceChangeSetRequest = components['schemas']['ApplyWorkspaceChangeSetRequest'];
 export type SchemaApprovalRecord = components['schemas']['ApprovalRecord'];
 export type SchemaArtifact = components['schemas']['Artifact'];
 export type SchemaAuthenticatedPrincipal = components['schemas']['AuthenticatedPrincipal'];
@@ -10527,10 +10686,12 @@ export type SchemaPlannerTemplateCandidate = components['schemas']['PlannerTempl
 export type SchemaPlannerTemplateSelectionRequest = components['schemas']['PlannerTemplateSelectionRequest'];
 export type SchemaPlannerTemplateSelectionResponse = components['schemas']['PlannerTemplateSelectionResponse'];
 export type SchemaPlannerValidationResult = components['schemas']['PlannerValidationResult'];
+export type SchemaProviderCapabilities = components['schemas']['ProviderCapabilities'];
 export type SchemaProviderConnection = components['schemas']['ProviderConnection'];
 export type SchemaProviderConnectionMigrationResult = components['schemas']['ProviderConnectionMigrationResult'];
 export type SchemaProviderConnectionReference = components['schemas']['ProviderConnectionReference'];
 export type SchemaProviderConnectionReferenceReport = components['schemas']['ProviderConnectionReferenceReport'];
+export type SchemaProviderProbeTimings = components['schemas']['ProviderProbeTimings'];
 export type SchemaPublicWorkspaceBinding = components['schemas']['PublicWorkspaceBinding'];
 export type SchemaPublishTemplateResponse = components['schemas']['PublishTemplateResponse'];
 export type SchemaRegistryProvenance = components['schemas']['RegistryProvenance'];
@@ -10584,6 +10745,7 @@ export type SchemaTaskCheckpoint = components['schemas']['TaskCheckpoint'];
 export type SchemaTaskCheckpointListResponse = components['schemas']['TaskCheckpointListResponse'];
 export type SchemaTaskCheckpointProviderState = components['schemas']['TaskCheckpointProviderState'];
 export type SchemaTaskCheckpointReason = components['schemas']['TaskCheckpointReason'];
+export type SchemaTaskCheckpointRouteProfile = components['schemas']['TaskCheckpointRouteProfile'];
 export type SchemaTaskCheckpointStatus = components['schemas']['TaskCheckpointStatus'];
 export type SchemaTaskCheckpointTransition = components['schemas']['TaskCheckpointTransition'];
 export type SchemaTaskExecutionRoutePreference = components['schemas']['TaskExecutionRoutePreference'];

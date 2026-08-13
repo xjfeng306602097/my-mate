@@ -15,6 +15,7 @@ import {
   type ConversationToolResult,
 } from "../src/conversation-tools.js";
 import {
+  completionContractForReply,
   generateProviderConversationReply,
   recordInvalidToolArgumentFailures,
   streamProviderConversationReply,
@@ -41,6 +42,124 @@ test("repeated invalid tool arguments trip the fast fuse on the second identical
   assert.equal(recordInvalidToolArgumentFailures([call], [failure(call.id)], counts), false);
   assert.equal(recordInvalidToolArgumentFailures([{ ...call, id: "call-2" }], [failure("call-2")], counts), true);
   assert.equal(recordInvalidToolArgumentFailures([{ ...call, id: "call-3", arguments: { path: "src/index.ts" } }], [failure("call-3")], counts), false);
+});
+
+test("completion contract resolves only an authorization-blocked Workspace write followed by a later successful write", () => {
+  const authorizationFailure: ConversationToolResult = {
+    tool_call_id: "write-before-authorization",
+    tool_name: "workspace_apply_operations",
+    action_id: "action-before-authorization",
+    is_error: true,
+    content: {
+      ok: false,
+      code: "workspace_write_not_authorized",
+      message: "The Task Workspace was not authorized for sandboxed writes.",
+    },
+  };
+  const success: ConversationToolResult = {
+    tool_call_id: "write-after-authorization",
+    tool_name: "workspace_apply_operations",
+    action_id: "action-after-authorization",
+    is_error: false,
+    content: { ok: true, transaction_id: "txn_authorized", operations: [{ path: "result.txt" }] },
+  };
+  const resolved = completionContractForReply({
+    text: "The Workspace change is ready for review.",
+    finishReason: "stop",
+    continuationLimitReached: false,
+    toolRoundLimitReached: false,
+    toolResults: [authorizationFailure, success],
+  });
+  assert.equal(resolved.status, "satisfied");
+  assert.deepEqual(resolved.failed_action_ids, [authorizationFailure.action_id]);
+
+  const unresolved = completionContractForReply({
+    text: "The Workspace change is ready for review.",
+    finishReason: "stop",
+    continuationLimitReached: false,
+    toolRoundLimitReached: false,
+    toolResults: [authorizationFailure],
+  });
+  assert.equal(unresolved.status, "blocked");
+
+  const unrelatedSuccess = completionContractForReply({
+    text: "The Workspace change is ready for review.",
+    finishReason: "stop",
+    continuationLimitReached: false,
+    toolRoundLimitReached: false,
+    toolResults: [authorizationFailure, { ...success, tool_name: "workspace_read_text" }],
+  });
+  assert.equal(unrelatedSuccess.status, "blocked");
+});
+
+test("completion contract rejects DAG state claims without a successful server action", () => {
+  const unsupported = completionContractForReply({
+    text: "已启动 DAG dag_fictional123，Run run_fictional456 正在运行。",
+    finishReason: "stop",
+    continuationLimitReached: false,
+    toolRoundLimitReached: false,
+    toolResults: [],
+  });
+  assert.equal(unsupported.status, "incomplete");
+  assert.match(unsupported.reason, /server-backed DAG action/);
+
+  const action: ConversationToolResult = {
+    tool_call_id: "dag-propose-call",
+    tool_name: "dag_propose",
+    action_id: "dag-propose-action",
+    is_error: false,
+    content: { ok: true, proposal_id: "dag_real123" },
+  };
+  const supported = completionContractForReply({
+    text: "Created DAG Proposal dag_real123 for review.",
+    finishReason: "stop",
+    continuationLimitReached: false,
+    toolRoundLimitReached: false,
+    toolResults: [action],
+  });
+  assert.equal(supported.status, "satisfied");
+});
+
+test("completion contract rejects progress-only research narration without a durable Agent run", () => {
+  const unsupported = completionContractForReply({
+    text: "竞品调研正在进行，请稍等。",
+    finishReason: "stop",
+    continuationLimitReached: false,
+    toolRoundLimitReached: false,
+    toolResults: [],
+  });
+  assert.equal(unsupported.status, "incomplete");
+  assert.match(unsupported.reason, /pending work/u);
+
+  const completed = completionContractForReply({
+    text: "竞品调研结论：方案 A 的工作流能力最完整，方案 B 的本地执行成本更低。",
+    finishReason: "stop",
+    continuationLimitReached: false,
+    toolRoundLimitReached: false,
+    toolResults: [],
+  });
+  assert.equal(completed.status, "satisfied");
+});
+
+test("completion contract waits for user input when the Provider asks a required clarification", () => {
+  const clarification = completionContractForReply({
+    text: "I understand the outcome. What repository and acceptance criteria should I use?",
+    finishReason: "stop",
+    continuationLimitReached: false,
+    toolRoundLimitReached: false,
+    toolResults: [],
+  });
+  assert.equal(clarification.status, "blocked");
+  assert.match(clarification.reason, /additional user input/);
+
+  const delivered = completionContractForReply({
+    text: "The release readiness report is complete. All 42 tests passed and no blocking regressions were found.",
+    finishReason: "stop",
+    continuationLimitReached: false,
+    toolRoundLimitReached: false,
+    toolResults: [],
+  });
+  assert.equal(delivered.status, "satisfied");
 });
 
 async function registerVerifiedConnection(input: {
@@ -193,6 +312,70 @@ test("Conversation Agent converts a natural recurring request into a durable cro
     assert.equal(schedules[0]?.recurrence.kind === "cron" ? schedules[0].recurrence.expression : "", "0 9 * * *");
     assert.equal(schedules[0]?.timezone, "Asia/Shanghai");
     assert.ok(schedules[0]?.next_run_at);
+  } finally {
+    await server.close();
+  }
+});
+
+test("Conversation Provider preserves Turn fencing identity through its tool executor", async () => {
+  resetTestRoot();
+  let round = 0;
+  const providerFetch: typeof fetch = async (_url, init) => {
+    const body = JSON.parse(String(init?.body || "{}")) as Record<string, any>;
+    if (Number(body.max_tokens) === 1) {
+      return new Response(JSON.stringify({
+        model: "glm-5.2",
+        stop_reason: "end_turn",
+        content: [{ type: "text", text: "OK" }],
+      }), { status: 200, headers: { "content-type": "application/json" } });
+    }
+    round += 1;
+    return new Response(JSON.stringify(round === 1 ? {
+      model: "glm-5.2",
+      stop_reason: "tool_use",
+      content: [{ type: "tool_use", id: "turn-fence-tool", name: "system_clock_read", input: {} }],
+    } : {
+      model: "glm-5.2",
+      stop_reason: "end_turn",
+      content: [{ type: "text", text: "The clock evidence is available." }],
+    }), { status: 200, headers: { "content-type": "application/json" } });
+  };
+  const server = await startTestServer({
+    doctor: { fetchImpl: providerFetch },
+    conversation: { fetchImpl: providerFetch },
+  });
+  try {
+    await registerVerifiedConnection({
+      baseUrl: server.baseUrl,
+      connectionId: "turn-fence-provider",
+      protocol: "anthropic-messages",
+      provider: "anthropic-compatible",
+      model: "glm-5.2",
+    });
+    const session = createSession({
+      title: "Turn fence propagation",
+      provider_connection_id: "turn-fence-provider",
+      model: "glm-5.2",
+    });
+    const controller = new AbortController();
+    const turnRequestId = "turn-request-fence-1";
+    let executorCalls = 0;
+    const reply = await generateProviderConversationReply({
+      session,
+      messages: [],
+      fetchImpl: providerFetch,
+      signal: controller.signal,
+      turnRequestId,
+      toolExecutor: async (toolInput) => {
+        executorCalls += 1;
+        assert.equal(toolInput.signal, controller.signal);
+        assert.equal(toolInput.turnRequestId, turnRequestId);
+        return await executeConversationTool(toolInput);
+      },
+    });
+    assert.equal(reply.text, "The clock evidence is available.");
+    assert.equal(executorCalls, 1);
+    assert.equal(listConversationActions(session.session_id)[0]?.turn_request_id, turnRequestId);
   } finally {
     await server.close();
   }
@@ -571,7 +754,10 @@ test("OpenAI streaming Conversation Agent assembles tool deltas and resumes with
   resetTestRoot();
   const conversationRequests: Array<Record<string, any>> = [];
   let conversationRound = 0;
-  const providerFetch: typeof fetch = async (_url, init) => {
+  const providerFetch: typeof fetch = async (url, init) => {
+    if (String(url).endsWith("/v1/models")) {
+      return Response.json({ data: [{ id: "gpt-test" }] });
+    }
     const body = JSON.parse(String(init?.body || "{}")) as Record<string, any>;
     if (body.stream !== true) {
       return new Response(JSON.stringify({
@@ -638,11 +824,174 @@ test("OpenAI streaming Conversation Agent assembles tool deltas and resumes with
   }
 });
 
+test("general Direct discovers a long-tail tool locally and exposes it only on the next Provider round", async () => {
+  resetTestRoot();
+  const conversationRequests: Array<Record<string, any>> = [];
+  let conversationRound = 0;
+  const providerFetch: typeof fetch = async (url, init) => {
+    if (String(url).endsWith("/v1/models")) return Response.json({ data: [{ id: "gpt-tool-search" }] });
+    const body = JSON.parse(String(init?.body || "{}")) as Record<string, any>;
+    if (body.stream !== true) {
+      return Response.json({
+        model: "gpt-tool-search",
+        choices: [{ message: { role: "assistant", content: "OK" }, finish_reason: "stop" }],
+        usage: { prompt_tokens: 1, completion_tokens: 1 },
+      });
+    }
+    conversationRequests.push(body);
+    conversationRound += 1;
+    const toolNames = (body.tools || []).map((tool: Record<string, any>) => tool.function?.name);
+    if (conversationRound === 1) {
+      assert.equal(toolNames.includes("tool_search"), true);
+      assert.equal(toolNames.includes("browser_navigate"), false);
+      return new Response([
+        `data: ${JSON.stringify({ model: "gpt-tool-search", choices: [{ delta: { tool_calls: [{ index: 0, id: "search-browser", type: "function", function: { name: "tool_search", arguments: JSON.stringify({ query: "open browser navigate to a page" }) } }] }, finish_reason: "tool_calls" }] })}\n\n`,
+        "data: [DONE]\n\n",
+      ].join(""), { headers: { "content-type": "text/event-stream" } });
+    }
+    assert.equal(toolNames.includes("browser_navigate"), true);
+    return new Response([
+      `data: ${JSON.stringify({ model: "gpt-tool-search", choices: [{ delta: { content: "The browser navigation capability is now available." }, finish_reason: "stop" }] })}\n\n`,
+      "data: [DONE]\n\n",
+    ].join(""), { headers: { "content-type": "text/event-stream" } });
+  };
+  const server = await startTestServer({ doctor: { fetchImpl: providerFetch }, conversation: { fetchImpl: providerFetch } });
+  try {
+    await registerVerifiedConnection({
+      baseUrl: server.baseUrl,
+      connectionId: "openai-tool-search",
+      protocol: "openai-compatible",
+      provider: "openai-compatible",
+      model: "gpt-tool-search",
+    });
+    const created = await postJson(`${server.baseUrl}/api/sessions`, {
+      initial_message: "Help me explore an external application.",
+      provider_connection_id: "openai-tool-search",
+      model: "gpt-tool-search",
+      defer_conversation_reply: true,
+    });
+    const session = getSession(String(created.body.session.session_id));
+    assert.ok(session);
+    const reply = await streamProviderConversationReply({
+      session,
+      messages: listSessionMessages(session.session_id),
+      fetchImpl: providerFetch,
+      allowedToolNames: new Set(["tool_search"]),
+      discoverableToolNames: new Set(["tool_search", "browser_navigate"]),
+      onDelta: () => {},
+    });
+    assert.equal(reply.text, "The browser navigation capability is now available.");
+    assert.equal(reply.evidence.projected_tool_names?.includes("browser_navigate"), true);
+    assert.equal(conversationRequests.length, 2);
+  } finally {
+    await server.close();
+  }
+});
+
+test("Direct tool discovery cannot exceed its ceiling or reveal DAG planning tools", async () => {
+  resetTestRoot();
+  const session = createSession({ initial_message: "Find an orchestration tool", created_by: "test" });
+  const result = await executeConversationTool({
+    session,
+    call: { id: "search-dag", name: "tool_search", arguments: { query: "propose dag workflow delegate task" } },
+    toolSearchAllowedNames: new Set(["tool_search", "browser_navigate"]),
+  });
+  assert.equal(result.is_error, false);
+  const names = (result.content.matches as Array<Record<string, unknown>>).map((item) => item.name);
+  assert.equal(names.includes("dag_propose"), false);
+  assert.equal(names.includes("delegate_task"), false);
+});
+
+test("OpenAI-compatible tool continuation retries a rejected wire format without re-executing tools", async () => {
+  resetTestRoot();
+  const conversationRequests: Array<Record<string, any>> = [];
+  let conversationRound = 0;
+  const providerFetch: typeof fetch = async (url, init) => {
+    if (String(url).endsWith("/v1/models")) {
+      return Response.json({ data: [{ id: "deepseek-compatible" }] });
+    }
+    const body = JSON.parse(String(init?.body || "{}")) as Record<string, any>;
+    if (body.stream !== true) {
+      return Response.json({
+        model: "deepseek-compatible",
+        choices: [{ message: { role: "assistant", content: "OK" }, finish_reason: "stop" }],
+        usage: { prompt_tokens: 1, completion_tokens: 1 },
+      });
+    }
+    conversationRequests.push(body);
+    conversationRound += 1;
+    if (conversationRound === 1) {
+      return new Response([
+        'data: {"model":"deepseek-compatible","choices":[{"delta":{"reasoning_content":"Analyzing the available host tools.","tool_calls":[{"index":0,"id":"call_host_compat","type":"function","function":{"name":"system_host_info","arguments":"{}"}}]},"finish_reason":"tool_calls"}]}\n\n',
+        "data: [DONE]\n\n",
+      ].join(""), { status: 200, headers: { "content-type": "text/event-stream" } });
+    }
+    const assistantToolMessage = (body.messages as Array<Record<string, any>>)
+      .find((message) => message.role === "assistant" && Array.isArray(message.tool_calls));
+    if (assistantToolMessage?.content === null || body.stream_options) {
+      return Response.json({ error: { message: "Upstream error: 400", type: "invalid_request_error" } }, { status: 400 });
+    }
+    return new Response([
+      'data: {"model":"deepseek-compatible","choices":[{"delta":{"content":"Compatibility retry completed."},"finish_reason":"stop"}]}\n\n',
+      "data: [DONE]\n\n",
+    ].join(""), { status: 200, headers: { "content-type": "text/event-stream" } });
+  };
+  const server = await startTestServer({
+    doctor: { fetchImpl: providerFetch },
+    conversation: { fetchImpl: providerFetch },
+  });
+  try {
+    await registerVerifiedConnection({
+      baseUrl: server.baseUrl,
+      connectionId: "openai-tool-compat",
+      protocol: "openai-compatible",
+      provider: "openai-compatible",
+      model: "deepseek-compatible",
+    });
+    const created = await postJson(`${server.baseUrl}/api/sessions`, {
+      initial_message: "Inspect the host and continue through the compatible tool protocol.",
+      provider_connection_id: "openai-tool-compat",
+      model: "deepseek-compatible",
+      defer_conversation_reply: true,
+    });
+    const sessionId = String(created.body.session.session_id);
+    const session = getSession(sessionId);
+    assert.ok(session);
+    let reasoningActivity = 0;
+    const reply = await streamProviderConversationReply({
+      session,
+      messages: listSessionMessages(sessionId),
+      fetchImpl: providerFetch,
+      onDelta: () => {},
+      onReasoningActivity: () => { reasoningActivity += 1; },
+    });
+
+    assert.equal(reply.text, "Compatibility retry completed.");
+    assert.equal(reply.evidence.provider_compatibility_retries, 1);
+    assert.equal(reply.evidence.reasoning_output_characters, "Analyzing the available host tools.".length);
+    assert.equal(reasoningActivity, 1, "reasoning activity is surfaced without exposing raw chain-of-thought text");
+    assert.equal(reply.evidence.tool_rounds, 1);
+    assert.equal(listConversationActions(sessionId).length, 1, "the completed tool is not executed again");
+    assert.equal(conversationRequests.length, 3);
+    const compatibilityRequest = conversationRequests[2];
+    const assistantToolMessage = (compatibilityRequest.messages as Array<Record<string, any>>)
+      .find((message) => message.role === "assistant" && Array.isArray(message.tool_calls));
+    assert.equal(assistantToolMessage?.reasoning_content, "Analyzing the available host tools.");
+    assert.equal(assistantToolMessage?.content, "");
+    assert.equal("stream_options" in compatibilityRequest, false);
+  } finally {
+    await server.close();
+  }
+});
+
 test("tool-backed Conversation Agent repairs a progress-only stop into a complete final answer", async () => {
   resetTestRoot();
   const conversationRequests: Array<Record<string, any>> = [];
   let conversationRound = 0;
-  const providerFetch: typeof fetch = async (_url, init) => {
+  const providerFetch: typeof fetch = async (url, init) => {
+    if (String(url).endsWith("/v1/models")) {
+      return Response.json({ data: [{ id: "gpt-test" }] });
+    }
     const body = JSON.parse(String(init?.body || "{}")) as Record<string, any>;
     if (body.stream !== true) {
       return new Response(JSON.stringify({
@@ -713,7 +1062,10 @@ test("OpenAI streaming Conversation Agent finalizes without tools when its tool 
   resetTestRoot();
   const conversationRequests: Array<Record<string, any>> = [];
   let conversationRound = 0;
-  const providerFetch: typeof fetch = async (_url, init) => {
+  const providerFetch: typeof fetch = async (url, init) => {
+    if (String(url).endsWith("/v1/models")) {
+      return Response.json({ data: [{ id: "gpt-test" }] });
+    }
     const body = JSON.parse(String(init?.body || "{}")) as Record<string, any>;
     if (body.stream !== true) {
       return new Response(JSON.stringify({
@@ -818,6 +1170,14 @@ test("Conversation Workspace tools enforce binding, traversal, sensitive-file, s
     const hardware = await run({ id: "hardware-1", name: "system_hardware_info", arguments: {} });
     assert.equal(hardware.is_error, false);
     assert.equal(Number((hardware.content.cpu as Record<string, unknown>)?.logical_processors) > 0, true);
+    const storage = await run({ id: "storage-1", name: "system_storage_info", arguments: process.platform === "win32" ? { volume: "C:" } : {} });
+    assert.equal(storage.is_error, false);
+    const storageVolumes = storage.content.volumes as Array<Record<string, unknown>>;
+    assert.equal(storageVolumes.length > 0, true);
+    assert.equal(Number(storageVolumes[0]?.total_bytes) > 0, true);
+    assert.equal(Number(storageVolumes[0]?.free_bytes) >= 0, true);
+    assert.equal("files" in storage.content, false);
+    assert.equal("directories" in storage.content, false);
     const recycleBin = await run({ id: "recycle-1", name: "system_recycle_bin_inspect", arguments: { max_items: 0 } });
     assert.equal(typeof recycleBin.content.ok, "boolean");
     const listed = await run({ id: "list-1", name: "workspace_list", arguments: { path: "." } });
@@ -846,6 +1206,95 @@ test("Conversation Workspace tools enforce binding, traversal, sensitive-file, s
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
     fs.rmSync(outside, { force: true });
+  }
+});
+
+test("a fenced Conversation Turn cannot enter a side-effecting Workspace tool", async () => {
+  resetTestRoot();
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "my-mate-conversation-fence-"));
+  try {
+    const session = createSession({ initial_message: "Run a command", created_by: "test" });
+    registerWorkspaceBinding({
+      workspaceId: session.workspace_id || "default",
+      sessionId: session.session_id,
+      desktopInstanceId: "desktop-fence-test",
+      capabilityId: "capability-fence-test",
+      rootPath: root,
+      access: "sandbox-write",
+      scope: "session",
+    });
+    const controller = new AbortController();
+    controller.abort(Object.assign(new Error("Conversation turn lease was fenced."), {
+      code: "conversation_turn_lease_fenced",
+    }));
+    let invoked = false;
+    await assert.rejects(
+      executeConversationTool({
+        session,
+        signal: controller.signal,
+        call: {
+          id: "fenced-command",
+          name: "workspace_run_command",
+          arguments: { command: "node", args: ["--version"], idempotency_key: "fenced-command-1" },
+        },
+        runWorkspaceCommand: async () => {
+          invoked = true;
+          return { ok: true, exit_code: 0 } as never;
+        },
+      }),
+      (error: unknown) => Boolean(error && typeof error === "object" && "code" in error && error.code === "conversation_turn_lease_fenced"),
+    );
+    assert.equal(invoked, false);
+    assert.equal(listConversationActions(session.session_id).length, 0);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("a Conversation Turn fenced during a side effect cannot commit the stale tool result", async () => {
+  resetTestRoot();
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "my-mate-conversation-midflight-fence-"));
+  try {
+    const session = createSession({ initial_message: "Run a command", created_by: "test" });
+    registerWorkspaceBinding({
+      workspaceId: session.workspace_id || "default",
+      sessionId: session.session_id,
+      desktopInstanceId: "desktop-midflight-fence-test",
+      capabilityId: "capability-midflight-fence-test",
+      rootPath: root,
+      access: "sandbox-write",
+      scope: "session",
+    });
+    const controller = new AbortController();
+    let signalCommandStarted!: () => void;
+    let finishCommand!: (result: never) => void;
+    const commandStarted = new Promise<void>((resolve) => { signalCommandStarted = resolve; });
+    const commandResult = new Promise<never>((resolve) => { finishCommand = resolve; });
+    const execution = executeConversationTool({
+      session,
+      signal: controller.signal,
+      turnRequestId: "turn-request-midflight-fence",
+      call: {
+        id: "midflight-fenced-command",
+        name: "workspace_run_command",
+        arguments: { command: "node", args: ["--version"], idempotency_key: "midflight-fenced-command-1" },
+      },
+      runWorkspaceCommand: async () => {
+        signalCommandStarted();
+        return await commandResult;
+      },
+    });
+    await commandStarted;
+    controller.abort();
+    finishCommand({ ok: true, exit_code: 0 } as never);
+    await assert.rejects(execution, (error: unknown) => error instanceof Error && error.name === "AbortError");
+    const actions = listConversationActions(session.session_id);
+    assert.equal(actions.length, 1);
+    assert.equal(actions[0]?.turn_request_id, "turn-request-midflight-fence");
+    assert.equal(actions[0]?.status, "running");
+    assert.equal(actions[0]?.result, null);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
   }
 });
 

@@ -8,13 +8,17 @@ import type {
 
 export interface PlannerInvocationOptions {
   providerId?: string | null;
+  providerConnectionId?: string | null;
   model?: string | null;
   orchestratorAgentId?: string | null;
   orchestratorSystemPrompt?: string | null;
   preferredAgentIds?: string[];
   preferDomainMatch?: boolean;
   defaultMaxAgentNodes?: number | null;
+  minimumAgentNodes?: number | null;
   requireReview?: boolean;
+  /** Internal test/embedding override. HTTP routes never accept this field. */
+  timeoutMs?: number;
 }
 
 export interface PlannerProvider {

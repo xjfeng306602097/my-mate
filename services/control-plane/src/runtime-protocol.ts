@@ -17,6 +17,7 @@ import type {
   WorkerWorkspaceContext as SharedWorkerWorkspaceContext,
   WorkerWorkspaceContextFile as SharedWorkerWorkspaceContextFile,
 } from "@my-mate/shared-types/runtime-protocol";
+import { getProviderDescriptor } from "@my-mate/shared-types/provider-descriptor";
 import { normalizeWorkspacePathScope } from "@my-mate/shared-types/workspace-path-scope";
 
 export {
@@ -220,19 +221,9 @@ function buildProvisionEnv(envelope: DispatchEnvelope): Record<string, string> {
   const connection = envelope.provider_connection;
   if (connection) {
     const model = connection.model || runtimeAgentRef;
-    if (connection.agent_runtime === "glm") {
-      if (connection.base_url) env.MY_MATE_GLM_ANTHROPIC_BASE_URL = connection.base_url;
-      if (model) env.MY_MATE_GLM_MODEL = model;
-    } else if (connection.agent_runtime === "claude-sdk") {
-      if (connection.base_url) env.ANTHROPIC_BASE_URL = connection.base_url;
-      if (model) env.MY_MATE_CLAUDE_MODEL = model;
-    } else if (connection.agent_runtime === "codex") {
-      if (connection.base_url) env.OPENAI_BASE_URL = connection.base_url;
-      if (model) env.MY_MATE_CODEX_MODEL = model;
-    } else if (connection.agent_runtime === "kimi") {
-      if (connection.base_url) env.KIMI_BASE_URL = connection.base_url;
-      if (model) env.MY_MATE_KIMI_MODEL = model;
-    }
+    const descriptor = getProviderDescriptor(connection.agent_runtime);
+    if (connection.base_url && descriptor?.base_url_env) env[descriptor.base_url_env] = connection.base_url;
+    if (model && descriptor?.model_env) env[descriptor.model_env] = model;
   }
   const configuredEnv = isRecord(nodeConfig.worker_env)
     ? nodeConfig.worker_env

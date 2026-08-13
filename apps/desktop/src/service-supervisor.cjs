@@ -57,7 +57,11 @@ class ServiceSupervisor extends EventEmitter {
     this.startTimeoutMs = options.startTimeoutMs || (this.packaged ? 180_000 : 45_000);
     this.desktopBridgeToken = options.desktopBridgeToken || process.env.MY_MATE_DESKTOP_BRIDGE_TOKEN || "";
     this.desktopInstanceId = options.desktopInstanceId || process.env.MY_MATE_DESKTOP_INSTANCE_ID || "";
+    this.providerSecretKey = options.providerSecretKey || process.env.MY_MATE_PROVIDER_SECRET_KEY || "";
     this.runtimeDataDir = options.runtimeDataDir ? path.resolve(options.runtimeDataDir) : "";
+    this.controlPlaneLeaseDataDir = options.controlPlaneLeaseDataDir
+      ? path.resolve(options.controlPlaneLeaseDataDir)
+      : this.runtimeDataDir;
     this.logRoot = options.logRoot ? path.resolve(options.logRoot) : "";
     this.autoRestart = options.autoRestart !== false;
     this.restartBackoffMs = Array.isArray(options.restartBackoffMs) && options.restartBackoffMs.length
@@ -97,6 +101,7 @@ class ServiceSupervisor extends EventEmitter {
           MY_MATE_DESKTOP_BRIDGE_TOKEN: this.desktopBridgeToken,
           MY_MATE_DESKTOP_INSTANCE_ID: this.desktopInstanceId,
           MY_MATE_DESKTOP_RUNTIME: "1",
+          ...(this.providerSecretKey ? { MY_MATE_PROVIDER_SECRET_KEY: this.providerSecretKey } : {}),
           ...(this.runtimeDataDir ? {
             MY_MATE_DATA_DIR: this.runtimeDataDir,
             MY_MATE_STORAGE_BACKEND: "sqlite",
@@ -113,16 +118,33 @@ class ServiceSupervisor extends EventEmitter {
         cwd: gatewayDir,
         command: node,
         args: gatewayArgs,
-        env: { PORT: "6373", MY_MATE_CONTROL_PLANE_BASE_URL: "http://127.0.0.1:6372" },
+        // Desktop owns this loopback-only, single-user Gateway.  Opt in
+        // explicitly to its local development identity so a fresh Desktop
+        // install can reach Studio before the user configures a remote bearer
+        // credential.  Server deployments never inherit this setting.
+        env: {
+          PORT: "6373",
+          MY_MATE_CONTROL_PLANE_BASE_URL: "http://127.0.0.1:6372",
+          MY_MATE_ALLOW_DEV_IDENTITY: "1",
+          MY_MATE_DESKTOP_BRIDGE_TOKEN: this.desktopBridgeToken,
+        },
         healthUrl: "http://127.0.0.1:6373/health",
+        bridgeHealthUrl: "http://127.0.0.1:6373/internal/desktop/health",
+        bridgeHealthHeaders: { authorization: `Bearer ${this.desktopBridgeToken}` },
       },
       {
         id: "studio",
         cwd: studioDir,
         command: node,
         args: ["server.mjs"],
-        env: { PORT: "6374", MY_MATE_API_GATEWAY_BASE_URL: "http://127.0.0.1:6373" },
+        env: {
+          PORT: "6374",
+          MY_MATE_API_GATEWAY_BASE_URL: "http://127.0.0.1:6373",
+          MY_MATE_DESKTOP_BRIDGE_TOKEN: this.desktopBridgeToken,
+        },
         healthUrl: "http://127.0.0.1:6374/",
+        bridgeHealthUrl: "http://127.0.0.1:6374/internal/desktop/health",
+        bridgeHealthHeaders: { authorization: `Bearer ${this.desktopBridgeToken}` },
       },
     ];
   }
@@ -327,12 +349,12 @@ class ServiceSupervisor extends EventEmitter {
   }
 
   async stopStaleLeasedService(definition) {
-    if (!this.runtimeDataDir || !definition?.bridgeHealthUrl) return false;
-    const ownerPath = path.join(this.runtimeDataDir, ".control-plane.lock", "owner.json");
+    if (!this.controlPlaneLeaseDataDir || !definition?.bridgeHealthUrl) return false;
+    const ownerPath = path.join(this.controlPlaneLeaseDataDir, ".control-plane.lock", "owner.json");
     try {
       const owner = JSON.parse(fs.readFileSync(ownerPath, "utf8"));
       const ownerDataDir = path.resolve(String(owner.data_dir || ""));
-      const expectedDataDir = path.resolve(this.runtimeDataDir);
+      const expectedDataDir = path.resolve(this.controlPlaneLeaseDataDir);
       const ownerPid = Number(owner.pid);
       if (ownerDataDir !== expectedDataDir || !Number.isInteger(ownerPid) || ownerPid <= 0 || ownerPid === process.pid) {
         return false;

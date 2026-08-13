@@ -14,6 +14,8 @@ import {
   seedSkill,
   seedTemplate,
 } from "./helpers.js";
+import { recordProviderConnectionVerification, upsertProviderConnection } from "../src/provider-connection-store.js";
+import { resolvePlannerLlmMaxTokens, resolvePlannerLlmTimeoutMs } from "../src/config.js";
 
 function clearProviderEnv(): void {
   delete process.env.MY_MATE_PLANNER_PROVIDER;
@@ -54,7 +56,10 @@ function buildMockToolMessage(
 }
 
 function buildMockClient(
-  handler: (request: Anthropic.MessageCreateParams) => Promise<Anthropic.Message>,
+  handler: (
+    request: Anthropic.MessageCreateParams,
+    options?: { signal?: AbortSignal | null; timeout?: number; maxRetries?: number },
+  ) => Promise<Anthropic.Message>,
 ): Anthropic {
   return {
     messages: {
@@ -62,6 +67,69 @@ function buildMockClient(
     },
   } as unknown as Anthropic;
 }
+
+test("Planner LLM config clamps invalid and unsafe numeric overrides", () => {
+  assert.equal(resolvePlannerLlmTimeoutMs(undefined), 8_000);
+  assert.equal(resolvePlannerLlmTimeoutMs("10"), 1_000);
+  assert.equal(resolvePlannerLlmTimeoutMs("999999"), 120_000);
+  assert.equal(resolvePlannerLlmMaxTokens("12"), 128);
+  assert.equal(resolvePlannerLlmMaxTokens("999999"), 16_384);
+});
+
+test("llm_claude_v1 resolves a managed Provider Connection and aborts the SDK request on timeout", async () => {
+  resetTestRoot();
+  seedTwoTemplates();
+  const connection = upsertProviderConnection({
+    connection_id: "planner-managed-anthropic",
+    name: "Planner Managed Anthropic",
+    agent_runtime: "claude-sdk",
+    provider: "anthropic-compatible",
+    protocol: "anthropic-messages",
+    base_url: "https://planner-managed.example/v1",
+    models: ["planner-managed-model"],
+    default_model: "planner-managed-model",
+    credential_source: "managed",
+    credential_env: "ANTHROPIC_API_KEY",
+    api_key: "planner-managed-secret",
+    status: "active",
+    metadata: {},
+  });
+  recordProviderConnectionVerification(connection.connection_id, {
+    status: "verified",
+    tested_at: new Date().toISOString(),
+    detail: "test",
+    duration_ms: 1,
+    model: "planner-managed-model",
+  });
+  let capturedConfig: { apiKey: string; baseURL?: string } | undefined;
+  let capturedSignal: AbortSignal | null | undefined;
+  setAnthropicClientFactory((config) => {
+    capturedConfig = config;
+    return buildMockClient(async (_request, options) => {
+      capturedSignal = options?.signal;
+      return await new Promise<Anthropic.Message>((_resolve, reject) => {
+        options?.signal?.addEventListener("abort", () => reject(options.signal?.reason), { once: true });
+      });
+    });
+  });
+  try {
+    await assert.rejects(
+      llmClaudePlannerProvider.recommendTemplate("pick a template", {
+        providerConnectionId: connection.connection_id,
+        model: "planner-managed-model",
+        timeoutMs: 5,
+      }),
+      (error: unknown) => (error as { code?: string }).code === "planner_provider_timeout",
+    );
+    assert.deepEqual(capturedConfig, {
+      apiKey: "planner-managed-secret",
+      baseURL: "https://planner-managed.example/v1",
+    });
+    assert.equal(capturedSignal?.aborted, true);
+  } finally {
+    setAnthropicClientFactory(null);
+  }
+});
 
 function seedTwoTemplates(): void {
   seedTemplate(

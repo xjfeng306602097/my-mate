@@ -18,6 +18,10 @@
       "types": "./dist/identity.d.ts",
       "import": "./dist/identity.js"
     },
+    "./provider-descriptor": {
+      "types": "./dist/provider-descriptor.d.ts",
+      "import": "./dist/provider-descriptor.js"
+    },
     "./control-plane": {
       "types": "./dist/control-plane.d.ts",
       "import": "./dist/control-plane.js"

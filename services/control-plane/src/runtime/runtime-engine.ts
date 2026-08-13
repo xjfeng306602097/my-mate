@@ -227,6 +227,15 @@ function isRoutedEdgeSatisfied(
   );
 }
 
+function isRecoverablePauseCancellation(
+  run: RunRecord,
+  report: RuntimeExecutionReport,
+): boolean {
+  if (run.status !== "paused" || report.status !== "cancelled") return false;
+  const error = report.error;
+  return error?.code === "run_paused" || error?.message === "run_pause";
+}
+
 export class RuntimeEngine {
   private readonly runtimeDispatcher: RuntimeDispatcher;
   private readonly usesLegacyExecutionAdapterBridge: boolean;
@@ -1090,6 +1099,73 @@ export class RuntimeEngine {
     }
 
     if (report.status === "failed" || report.status === "cancelled") {
+      if (isRecoverablePauseCancellation(run, report)) {
+        applyNodeStatus(
+          plan,
+          nodeRuns,
+          report.node_run_id,
+          "ready",
+          timestamp,
+          "Paused safely; ready to resume",
+          0,
+          { recovery: true },
+        );
+        node.execution_ref = createEmptyExecutionRef();
+        node.retry_policy.attempt = nodeRun.attempt;
+        nodeRun.finished_at = null;
+        const interruptedEvent = appendRunEvent({
+          run_id: run.run_id,
+          node_run_id: report.node_run_id,
+          type: "job.cancelled",
+          actor_type: "agent",
+          actor_id: actorId,
+          payload: {
+            job_id: context?.jobId || null,
+            worker_event_id: context?.workerEventId || null,
+            interruption: "run_pause",
+            resumable: true,
+          },
+          created_at: timestamp,
+        });
+        const readyEvent = appendRunEvent({
+          run_id: run.run_id,
+          node_run_id: report.node_run_id,
+          type: "node.ready",
+          actor_type: "system",
+          actor_id: "runtime-pause",
+          payload: {
+            node_id: node.node_id,
+            node_name: node.name,
+            reason: "run_pause",
+            previous_job_id: context?.jobId || null,
+          },
+          created_at: timestamp,
+          causation_id: interruptedEvent.event_id,
+          idempotency_key: `node.ready:run_pause:${context?.jobId || node.node_run_id}:${nodeRun.attempt}`,
+        });
+        run.current_summary = `Run paused; ${node.name} is ready to resume`;
+        run.updated_at = timestamp;
+        run.last_event_id = readyEvent.event_id;
+        plan.status = "paused";
+        saveRuntimeAggregate(run, plan, nodeRuns, { recovery: true });
+        this.updateRuntimeJobFromReport({
+          report,
+          status: "cancelled",
+          timestamp,
+          lastEventId: interruptedEvent.event_id,
+          lastError: "Interrupted by recoverable run pause.",
+        });
+        completeWorkflowAgentRun({
+          workflowRunId: run.run_id,
+          nodeRunId: report.node_run_id,
+          jobId: context?.jobId,
+          status: "waiting_human",
+          errorCode: "run_paused",
+          errorMessage: "Interrupted by recoverable run pause.",
+        });
+        this.refreshSessionsLinkedToRun?.(run.run_id, run.status);
+        return;
+      }
       applyNodeStatus(
         plan,
         nodeRuns,

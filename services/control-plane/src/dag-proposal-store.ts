@@ -97,7 +97,10 @@ export function buildProposalAgentRequirements(input: {
         preferred_agent_id: node.agent_selector?.agent_id || assignment?.agent_id || null,
         preferred_agent_version: node.agent_selector?.agent_version || null,
         role: node.agent_selector?.role || null,
-        capability_tags: node.agent_selector?.capability_tags || [],
+        capability_tags: [...new Set([
+          ...(node.agent_selector?.capability_tags || []),
+          typeof node.metadata.required_role === "string" ? node.metadata.required_role.trim() : "",
+        ].filter(Boolean))],
         required_skills: node.allowed_skills,
         required_tools: node.allowed_tools,
         model_constraints: {

@@ -9,7 +9,7 @@ import {
   MODEL_DEPLOYMENTS_DIR,
   PROVIDER_DEFINITIONS_DIR,
 } from "./config.js";
-import { getJsonStorageBackend } from "./storage-backend.js";
+import { getJsonStorageBackend, runJsonStorageTransaction } from "./storage-backend.js";
 import { getLegacyAgentProfile, listLegacyAgentProfiles } from "./legacy-agent-profile-store.js";
 import { getProviderConnection, listProviderConnections, providerConnectionStatus } from "./provider-connection-store.js";
 import { getSkillHost } from "./skill-host.js";
@@ -26,6 +26,7 @@ import type {
   ProviderDefinitionRecord,
   ProviderConnectionRecord,
 } from "./types.js";
+import { resolveProviderModelLimits } from "./provider-connection-store.js";
 import { nowIso, slugify } from "./utils.js";
 import {
   AGENT_RUN_LIFECYCLE,
@@ -240,7 +241,8 @@ function providerDefinitionFromConnection(connection: ProviderConnectionRecord):
 }
 
 function deploymentFromConnection(connection: ProviderConnectionRecord, provider: ProviderDefinitionRecord, model: string): ModelDeploymentRecord {
-  const revision = digest({ updated_at: connection.updated_at, status: connection.status, model, max_input_tokens: connection.max_input_tokens, max_output_tokens: connection.max_output_tokens });
+  const limits = resolveProviderModelLimits(connection, model);
+  const revision = digest({ updated_at: connection.updated_at, status: connection.status, model, context_window: limits.context_window, max_output_tokens: limits.max_output_tokens });
   return {
     deployment_id: `deployment_${connection.connection_id}_${slugify(model)}`,
     workspace_id: connection.workspace_id || "default",
@@ -249,8 +251,8 @@ function deploymentFromConnection(connection: ProviderConnectionRecord, provider
     model,
     display_name: `${connection.name} / ${model}`,
     modalities: ["text"],
-    context_window: connection.max_input_tokens,
-    max_output_tokens: connection.max_output_tokens,
+    context_window: limits.context_window,
+    max_output_tokens: limits.max_output_tokens,
     supports_tools: connection.max_tool_rounds > 0,
     supports_streaming: true,
     status: connection.status,
@@ -435,12 +437,13 @@ export function evaluateAgentVersionReadiness(
   const missingTools = availableTools
     ? version.tool_policy.allowed_tools.filter((tool) => !availableTools.has(tool))
     : [];
-  const activeConnections = listProviderConnections("active")
+  const workspaceConnections = listProviderConnections()
     .filter((connection) => (connection.workspace_id || "default") === workspaceId);
+  const activeConnections = workspaceConnections.filter((connection) => connection.status === "active");
   const verifiedConnections = verifiedWorkspaceConnections(workspaceId);
   const routingMode = agentModelRoutingMode(version.model_policy);
   const preferredConnection = version.model_policy.provider_connection_id
-    ? activeConnections.find((item) => item.connection_id === version.model_policy.provider_connection_id) || null
+    ? workspaceConnections.find((item) => item.connection_id === version.model_policy.provider_connection_id) || null
     : null;
   const connection = routingMode === "pinned"
     ? preferredConnection
@@ -457,9 +460,14 @@ export function evaluateAgentVersionReadiness(
   const issues = [
     ...missingSkills.map((skillId) => `Missing Skill: ${skillId}`),
     ...missingTools.map((tool) => `Missing tool: ${tool}`),
-    ...(!connection ? ["No active Provider Connection"] : []),
-    ...(connection && connection.verification?.status !== "verified" ? ["Provider Connection is not verified"] : []),
-    ...(connection && !credentialConfigured ? ["Provider credential is not configured"] : []),
+    ...(!connection
+      ? [routingMode === "pinned" && version.model_policy.provider_connection_id
+        ? `Pinned Provider Connection ${version.model_policy.provider_connection_id} no longer exists`
+        : "No active Provider Connection"]
+      : []),
+    ...(connection?.status !== "active" ? ["Provider Connection is disabled"] : []),
+    ...(connection?.status === "active" && connection.verification?.status !== "verified" ? ["Provider Connection is not verified"] : []),
+    ...(connection?.status === "active" && !credentialConfigured ? ["Provider credential is not configured"] : []),
     ...(connection && !model ? ["No model is available"] : []),
     ...(connection && model && !providerConnectionModels(connection).includes(model) ? [`Configured model is unavailable: ${model}`] : []),
   ];
@@ -620,6 +628,86 @@ export function upsertAgentDefinition(input: {
   return { definition, version };
 }
 
+export function repairAgentProviderBindings(input: {
+  workspaceId?: string;
+  sourceConnectionId: string;
+  targetConnectionId: string;
+  targetModel?: string | null;
+  agentIds?: string[];
+  actorId?: string;
+}): {
+  source_connection_id: string;
+  target_connection_id: string;
+  target_model: string;
+  repaired_agents: number;
+  agent_ids: string[];
+} {
+  const workspaceId = input.workspaceId || "default";
+  const sourceConnectionId = input.sourceConnectionId.trim();
+  const targetConnectionId = input.targetConnectionId.trim();
+  if (!sourceConnectionId || !targetConnectionId || sourceConnectionId === targetConnectionId) {
+    throw Object.assign(new Error("Choose a different replacement Provider Connection."), {
+      code: "agent_repair_target_invalid",
+    });
+  }
+  const target = getProviderConnection(targetConnectionId);
+  const targetModel = input.targetModel?.trim() || target?.default_model || target?.models[0] || "";
+  validateAgentProviderBinding(target, workspaceId, targetModel);
+
+  const requestedIds = new Set(normalizeStrings(input.agentIds));
+  const candidates = listAgentDefinitions(workspaceId).flatMap((definition) => {
+    if (definition.status !== "active" || (requestedIds.size && !requestedIds.has(definition.agent_id))) return [];
+    const version = getPublishedAgentVersion(definition.agent_id, workspaceId);
+    if (!version || version.model_policy.provider_connection_id !== sourceConnectionId) return [];
+    return [{ definition, version }];
+  });
+  if (requestedIds.size && candidates.length !== requestedIds.size) {
+    throw Object.assign(new Error("One or more selected Agents no longer use the blocked Provider Connection."), {
+      code: "agent_repair_selection_stale",
+    });
+  }
+
+  const repairedAgentIds: string[] = [];
+  runJsonStorageTransaction(() => {
+    for (const { definition, version } of candidates) {
+      upsertAgentDefinition({
+        workspaceId,
+        agentId: definition.agent_id,
+        name: definition.name,
+        description: definition.description,
+        metadata: definition.metadata,
+        createdBy: input.actorId || "user",
+        version: {
+          ...version,
+          model_policy: {
+            ...version.model_policy,
+            deployment_id: null,
+            provider_connection_id: target!.connection_id,
+            model: targetModel,
+            fallback_models: (version.model_policy.fallback_models || []).filter((model) => target!.models.includes(model)),
+          },
+          metadata: {
+            ...version.metadata,
+            provider_binding_repair: {
+              source_connection_id: sourceConnectionId,
+              target_connection_id: target!.connection_id,
+              repaired_at: nowIso(),
+            },
+          },
+        },
+      });
+      repairedAgentIds.push(definition.agent_id);
+    }
+  });
+  return {
+    source_connection_id: sourceConnectionId,
+    target_connection_id: target!.connection_id,
+    target_model: targetModel,
+    repaired_agents: repairedAgentIds.length,
+    agent_ids: repairedAgentIds,
+  };
+}
+
 export function disableAgentDefinition(
   agentId: string,
   workspaceId = "default",
@@ -649,6 +737,12 @@ export function createAgentBindingSnapshot(input: {
   agentId?: string | null;
   agentVersion?: number | null;
   bindingMode?: AgentBindingMode;
+  /**
+   * A user-selected Conversation Provider is an explicit per-Session route.
+   * It may override a legacy/pinned default Agent binding, while Workflow and
+   * Sub Agent callers continue to use the fail-closed pinned contract.
+   */
+  allowProviderOverride?: boolean;
   providerConnectionId?: string | null;
   model?: string | null;
   autonomyMode?: AgentAutonomyMode;
@@ -689,7 +783,7 @@ export function createAgentBindingSnapshot(input: {
   const routingMode = agentModelRoutingMode(agent.model_policy);
   const pinnedConnectionId = agent.model_policy.provider_connection_id;
   const pinnedModel = agent.model_policy.model;
-  const runtimeOverrideAllowed = routingMode !== "pinned";
+  const runtimeOverrideAllowed = routingMode !== "pinned" || input.allowProviderOverride === true;
   if (!runtimeOverrideAllowed && input.providerConnectionId && pinnedConnectionId && input.providerConnectionId !== pinnedConnectionId) {
     throw Object.assign(new Error(`Agent ${definition.agent_id}@${agent.version} is pinned to Provider Connection ${pinnedConnectionId}.`), {
       code: "agent_provider_override_forbidden",
@@ -708,15 +802,21 @@ export function createAgentBindingSnapshot(input: {
     preferredConnection.verification?.status === "verified" &&
     providerConnectionStatus(preferredConnection).credential_configured,
   );
-  const connectionId = routingMode === "pinned"
-    ? pinnedConnectionId
-    : input.providerConnectionId || (preferredConnectionUsable ? pinnedConnectionId : null);
+  const explicitConnectionOverride = input.allowProviderOverride === true && Boolean(input.providerConnectionId);
+  const connectionId = explicitConnectionOverride
+    ? input.providerConnectionId
+    : routingMode === "pinned"
+      ? pinnedConnectionId
+      : input.providerConnectionId || (preferredConnectionUsable ? pinnedConnectionId : null);
   const connection = connectionId ? getProviderConnection(connectionId) : verifiedWorkspaceConnections(workspaceId)[0] || null;
   if (!connection) throw Object.assign(new Error("No Provider Connection is available for the Agent."), { code: "agent_provider_unavailable" });
   const preferredModelAvailable = Boolean(pinnedModel && providerConnectionModels(connection).includes(pinnedModel));
-  const model = routingMode === "pinned"
-    ? pinnedModel
-    : input.model || (preferredModelAvailable ? pinnedModel : null) || connection.default_model || connection.models[0];
+  const explicitModelOverride = input.allowProviderOverride === true && Boolean(input.model);
+  const model = explicitModelOverride
+    ? input.model
+    : routingMode === "pinned"
+      ? pinnedModel
+      : input.model || (preferredModelAvailable ? pinnedModel : null) || connection.default_model || connection.models[0];
   if (!model) {
     throw Object.assign(new Error(`Provider Connection ${connection.connection_id} does not expose a model for this Agent.`), {
       code: "agent_model_required",
@@ -807,6 +907,7 @@ export function resolveSessionAgentBinding(session: { workspace_id?: string; met
     agentId: typeof metadata.agent_id === "string" ? metadata.agent_id : null,
     agentVersion: typeof metadata.agent_version === "number" ? metadata.agent_version : null,
     bindingMode: metadata.agent_binding_mode === "follow_latest" ? "follow_latest" : "pinned",
+    allowProviderOverride: Boolean(requestedConnection || requestedModel),
     providerConnectionId: typeof metadata.conversation_provider_connection_id === "string" ? metadata.conversation_provider_connection_id : null,
     model: typeof metadata.conversation_model === "string" ? metadata.conversation_model : null,
   });

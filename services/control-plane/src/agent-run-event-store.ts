@@ -9,6 +9,19 @@ import type {
 } from "./types.js";
 import { generateEventId, nowIso } from "./utils.js";
 
+export type AgentRunEventListener = (event: AgentRunEventRecord) => void;
+const listeners = new Map<string, Set<AgentRunEventListener>>();
+
+function publishAgentRunEvent(event: AgentRunEventRecord): void {
+  for (const listener of listeners.get(event.agent_run_id) || []) {
+    try {
+      listener(event);
+    } catch {
+      // Live observers are best effort and cannot affect durable persistence.
+    }
+  }
+}
+
 function runDir(agentRunId: string): string {
   return path.join(AGENT_RUN_EVENTS_DIR, encodeURIComponent(agentRunId));
 }
@@ -112,6 +125,16 @@ export function listAgentRunEvents(input: {
     .slice(0, limit);
 }
 
+export function subscribeAgentRunEvents(agentRunId: string, listener: AgentRunEventListener): () => void {
+  const runListeners = listeners.get(agentRunId) || new Set<AgentRunEventListener>();
+  runListeners.add(listener);
+  listeners.set(agentRunId, runListeners);
+  return () => {
+    runListeners.delete(listener);
+    if (!runListeners.size) listeners.delete(agentRunId);
+  };
+}
+
 export function appendAgentRunEvent(input: {
   workspaceId: string;
   dagId: string;
@@ -181,5 +204,6 @@ export function appendAgentRunEvent(input: {
     } satisfies AgentRunEventIdempotencyRecord);
   }
   storage.writeJson(eventPath(input.agentRunId, sequence, event.event_id), event);
+  publishAgentRunEvent(event);
   return event;
 }

@@ -24,3 +24,25 @@ test("Control Plane refuses to share a live data directory and releases it clean
   assert.equal(fs.existsSync(path.join(dataDir, ".control-plane.lock")), false);
   fs.rmSync(dataDir, { recursive: true, force: true });
 });
+
+test("Control Plane clears a stale lease when Windows reuses its PID", () => {
+  const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "my-mate-reused-pid-"));
+  const lockDir = path.join(dataDir, ".control-plane.lock");
+  fs.mkdirSync(lockDir);
+  const startedAt = new Date(Date.now() - Math.max(120_000, (process.uptime() * 1_000) + 10_000));
+  fs.writeFileSync(path.join(lockDir, "owner.json"), JSON.stringify({
+    owner_id: "previous-process",
+    pid: process.pid,
+    port: 4010,
+    started_at: startedAt.toISOString(),
+    data_dir: path.resolve(dataDir),
+  }));
+
+  const lease = acquireDataDirectoryLease(dataDir, 4110);
+  try {
+    assert.equal(lease.owner.port, 4110);
+  } finally {
+    lease.release();
+    fs.rmSync(dataDir, { recursive: true, force: true });
+  }
+});

@@ -6,6 +6,7 @@ import v8 from "node:v8";
 import {
   classifyLiveEnduranceEvidence,
   classifyLiveEnduranceFunctionalStatus,
+  classifyLiveEnduranceMemory,
   classifyLiveEnduranceOverallStatus,
   classifyPersistedProviderModelIdentity,
   resolveLiveProviderModel,
@@ -23,6 +24,12 @@ const connectionId = (process.env.MY_MATE_LIVE_PROVIDER_CONNECTION_ID || "openai
 const synthetic = (process.env.MY_MATE_MILLION_TOKEN_MODE || "real").trim().toLowerCase() === "synthetic";
 const targetInputTokens = Math.max(1, Math.floor(Number(process.env.MY_MATE_LONG_TASK_TARGET_INPUT_TOKENS || 1_000_000)));
 const requiredToolRounds = Math.max(14, Math.min(60, Math.floor(Number(process.env.MY_MATE_LONG_TASK_REQUIRED_TOOL_ROUNDS || Math.ceil(targetInputTokens / 50_000)))));
+const minimumDurationMs = Math.max(0, Math.min(24 * 60 * 60_000, Math.floor(Number(process.env.MY_MATE_LONG_TASK_MIN_DURATION_MS || 0))));
+const soakIntervalMs = Math.max(1_000, Math.min(30 * 60_000, Math.floor(Number(process.env.MY_MATE_LONG_TASK_SOAK_INTERVAL_MS || 60_000))));
+const maxSoakTurns = Math.max(0, Math.min(1_440, Math.floor(Number(
+  process.env.MY_MATE_LONG_TASK_MAX_SOAK_TURNS
+  || (minimumDurationMs > 0 ? Math.ceil(minimumDurationMs / soakIntervalMs) + 4 : 0),
+))));
 const sourceConnectionPath = path.join(sourceDataRoot, "provider-connections", `${connectionId}.json`);
 const sourceConnectionExists = fs.existsSync(sourceConnectionPath);
 const sourceConnection = sourceConnectionExists
@@ -108,6 +115,9 @@ if (!preflight.provider_request_allowed) {
     requested_model: modelSelection?.requested_model || process.env.MY_MATE_LIVE_PROVIDER_MODEL || null,
     target_input_tokens: targetInputTokens,
     required_tool_rounds: requiredToolRounds,
+    minimum_duration_ms: minimumDurationMs,
+    soak_interval_ms: soakIntervalMs,
+    max_soak_turns: maxSoakTurns,
     runtime_worker_image: runtimeWorkerImageName,
     preflight,
     generated_at: new Date().toISOString(),
@@ -338,6 +348,26 @@ function buildOomMemoryEvidence(samples: readonly EnduranceSample[]) {
     heapTotal: Math.max(maximum.heapTotal, sample.memory.heapTotal),
   }), { rss: initial.rss, heapUsed: initial.heapUsed, heapTotal: initial.heapTotal });
   const elapsedMs = Math.max(1, (samples.at(-1)?.elapsed_ms || 0) - (samples[0]?.elapsed_ms || 0));
+  const bucketMs = Math.max(60_000, Math.min(10 * 60_000, Math.floor(elapsedMs / 12)));
+  const buckets = new Map<number, number[]>();
+  for (const sample of samples) {
+    const bucket = Math.floor(sample.elapsed_ms / bucketMs);
+    const values = buckets.get(bucket) || [];
+    values.push(sample.memory.heapUsed);
+    buckets.set(bucket, values);
+  }
+  const completeBuckets = [...buckets.entries()]
+    .filter(([bucket]) => bucket < Math.floor((samples.at(-1)?.elapsed_ms || 0) / bucketMs))
+    .map(([bucket, values]) => ({
+      elapsed_ms: bucket * bucketMs,
+      heap_used_bytes: Math.min(...values),
+    }));
+  const firstLowWater = completeBuckets[0];
+  const lastLowWater = completeBuckets.at(-1);
+  const lowWaterElapsedMs = Math.max(1, (lastLowWater?.elapsed_ms || 0) - (firstLowWater?.elapsed_ms || 0));
+  const lowWaterSlope = firstLowWater && lastLowWater
+    ? Math.round(((lastLowWater.heap_used_bytes - firstLowWater.heap_used_bytes) / lowWaterElapsedMs) * 60_000)
+    : 0;
   const heapLimit = v8.getHeapStatistics().heap_size_limit;
   return {
     sample_count: samples.length,
@@ -346,6 +376,8 @@ function buildOomMemoryEvidence(samples: readonly EnduranceSample[]) {
     final,
     peak,
     heap_used_slope_bytes_per_minute: Math.round(((final.heapUsed - initial.heapUsed) / elapsedMs) * 60_000),
+    heap_low_water_slope_bytes_per_minute: lowWaterSlope,
+    heap_low_water_samples: completeBuckets,
     heap_headroom_bytes_at_peak: Math.max(0, heapLimit - peak.heapUsed),
     peak_heap_fraction_of_limit: Number((peak.heapUsed / Math.max(1, heapLimit)).toFixed(6)),
   };
@@ -357,6 +389,7 @@ enduranceSampler.unref?.();
 
 let authorizationRequests = 0;
 let verificationFollowupTurns = 0;
+let soakTurns = 0;
 const maxVerificationFollowupTurns = Math.max(3, Math.min(32, Math.ceil(targetInputTokens / 100_000) + 4));
 const progress: Array<Record<string, unknown>> = [];
 let streamedText = "";
@@ -392,7 +425,9 @@ const syntheticFetch: typeof fetch = async (_url, init) => {
     { inputTokens, stopReason: "tool_use", toolCall: { id: "synthetic-status-2", name: "workspace_status", arguments: {} } },
     { inputTokens, stopReason: "tool_use", toolCall: { id: "synthetic-list-2", name: "workspace_list", arguments: {} } },
     { inputTokens, stopReason: "tool_use", toolCall: { id: "synthetic-read-game-2", name: "workspace_read_text", arguments: { path: "game.js" } } },
-    ...Array.from({ length: Math.max(0, requiredToolRounds - 13) }, (_, index) => ({
+    // One authorization boundary is intentionally exercised and is not counted
+    // as a completed Provider tool round, so the fixture includes one spare call.
+    ...Array.from({ length: Math.max(0, requiredToolRounds - 12) }, (_, index) => ({
       inputTokens,
       stopReason: "tool_use" as const,
       toolCall: {
@@ -436,6 +471,21 @@ const streamEnduranceTurn = () => app.locals.streamConversationTurn({
     });
   },
 });
+const delay = (durationMs: number) => new Promise<void>((resolve, reject) => {
+  if (durationMs <= 0) {
+    resolve();
+    return;
+  }
+  const timeout = setTimeout(() => {
+    turnController.signal.removeEventListener("abort", onAbort);
+    resolve();
+  }, durationMs);
+  const onAbort = () => {
+    clearTimeout(timeout);
+    reject(turnController.signal.reason || new Error("Live endurance task was aborted during soak."));
+  };
+  turnController.signal.addEventListener("abort", onAbort, { once: true });
+});
 try {
   await streamEnduranceTurn();
   let aggregate = getTaskCheckpointSessionAggregate(session.session_id);
@@ -443,14 +493,20 @@ try {
     !synthetic &&
     (
       (aggregate?.tool_rounds || 0) < requiredToolRounds ||
-      (aggregate?.cumulative_reported_input_tokens || 0) < targetInputTokens
+      (["reported", "mixed"].includes(aggregate?.input_token_accounting || "") &&
+        (aggregate?.cumulative_reported_input_tokens || 0) < targetInputTokens)
     ) &&
     verificationFollowupTurns < maxVerificationFollowupTurns
   ) {
     const completedRounds = aggregate?.tool_rounds || 0;
-    const completedReportedTokens = aggregate?.cumulative_reported_input_tokens || 0;
+    const reportedUsageAvailable = ["reported", "mixed"].includes(aggregate?.input_token_accounting || "");
+    const completedReportedTokens = reportedUsageAvailable
+      ? aggregate?.cumulative_reported_input_tokens || 0
+      : null;
     const remainingRounds = Math.max(0, requiredToolRounds - completedRounds);
-    const remainingReportedTokens = Math.max(0, targetInputTokens - completedReportedTokens);
+    const remainingReportedTokens = completedReportedTokens === null
+      ? null
+      : Math.max(0, targetInputTokens - completedReportedTokens);
     verificationFollowupTurns += 1;
     createSessionMessage({
       session_id: session.session_id,
@@ -460,7 +516,9 @@ try {
         text: [
           `Endurance verification continuation ${verificationFollowupTurns}.`,
           `The durable Session has completed ${completedRounds} Provider tool rounds; strict acceptance requires at least ${requiredToolRounds}.`,
-          `Provider-reported input usage is ${completedReportedTokens}; strict acceptance requires at least ${targetInputTokens}, leaving ${remainingReportedTokens}.`,
+          completedReportedTokens === null
+            ? "Provider-reported input usage is unavailable; estimated usage remains capacity evidence only."
+            : `Provider-reported input usage is ${completedReportedTokens}; strict acceptance requires at least ${targetInputTokens}, leaving ${remainingReportedTokens}.`,
           remainingRounds > 0
             ? `Make at least ${remainingRounds} additional verification tool calls now, exactly one tool call per Provider response.`
             : "Make one additional verification tool call now, then report the observed result.",
@@ -473,6 +531,32 @@ try {
     });
     await streamEnduranceTurn();
     aggregate = getTaskCheckpointSessionAggregate(session.session_id);
+  }
+  while (
+    !synthetic
+    && Date.now() - startedAt < minimumDurationMs
+    && soakTurns < maxSoakTurns
+  ) {
+    const remainingDurationMs = Math.max(0, minimumDurationMs - (Date.now() - startedAt));
+    await delay(Math.min(soakIntervalMs, remainingDurationMs));
+    if (Date.now() - startedAt >= minimumDurationMs) break;
+    soakTurns += 1;
+    const currentAggregate = getTaskCheckpointSessionAggregate(session.session_id);
+    createSessionMessage({
+      session_id: session.session_id,
+      role: "user",
+      kind: "text",
+      content: {
+        text: [
+          `Long-duration soak checkpoint ${soakTurns} of at most ${maxSoakTurns}.`,
+          `The same durable Session has been active for ${Date.now() - startedAt} ms and must remain healthy for at least ${minimumDurationMs} ms.`,
+          `Current persisted accounting is ${currentAggregate?.cumulative_total_tokens || 0} total tokens across ${currentAggregate?.turn_attempts || 0} turns with ${currentAggregate?.tool_rounds || 0} tool rounds.`,
+          "Call workspace_status exactly once, verify that the completed Neon Circuit Arena Change Set remains durable, and return a concise checkpoint result.",
+          "Do not modify files, create a new task, or start another Workflow.",
+        ].join(" "),
+      },
+    });
+    await streamEnduranceTurn();
   }
 } catch (error) {
   turnError = error instanceof Error ? error.message : String(error);
@@ -508,6 +592,10 @@ if (turnError) {
     mode: synthetic ? "synthetic" : "live",
     target_input_tokens: targetInputTokens,
     required_tool_rounds: requiredToolRounds,
+    minimum_duration_ms: minimumDurationMs,
+    soak_interval_ms: soakIntervalMs,
+    max_soak_turns: maxSoakTurns,
+    soak_turns: soakTurns,
     provider_connection_id: connectionId,
     requested_model: model,
     isolated_connection_model_lock: { models: [model], default_model: model },
@@ -590,12 +678,21 @@ if (!outputValidationFailures.length) {
   }
 }
 
+const reportedUsageAvailable = ["reported", "mixed"].includes(checkpointAggregate?.input_token_accounting || "");
 const evidence = classifyLiveEnduranceEvidence({
   mode: synthetic ? "synthetic" : "live",
   targetInputTokens,
-  reportedInputTokens: checkpointAggregate?.cumulative_reported_input_tokens || 0,
+  reportedInputTokens: reportedUsageAvailable
+    ? checkpointAggregate?.cumulative_reported_input_tokens || 0
+    : null,
   estimatedInputTokens: checkpointAggregate?.cumulative_estimated_input_tokens || 0,
   accounting: checkpointAggregate?.input_token_accounting || "unavailable",
+});
+const oomMemoryEvidence = buildOomMemoryEvidence(enduranceSamples);
+const memoryAcceptance = classifyLiveEnduranceMemory({
+  heapLowWaterSlopeBytesPerMinute: oomMemoryEvidence.heap_low_water_slope_bytes_per_minute,
+  peakHeapFractionOfLimit: oomMemoryEvidence.peak_heap_fraction_of_limit,
+  sampleCount: oomMemoryEvidence.sample_count,
 });
 const functionalBase = classifyLiveEnduranceFunctionalStatus({
   completionContract: checkpoint?.provider_state?.completion_contract.status,
@@ -610,6 +707,13 @@ const functionalReasons = [
   ...outputValidationFailures,
   ...(checkpoint && (checkpoint.provider_state?.compaction_count || 0) < 1 ? ["The long context did not trigger compaction."] : []),
   ...(checkpoint && checkpoint.long_task_runtime.cumulative_total_tokens <= 0 ? ["The Provider did not persist token usage."] : []),
+  ...(Date.now() - startedAt < minimumDurationMs
+    ? [`The live task ran for ${Date.now() - startedAt} ms; ${minimumDurationMs} ms required.`]
+    : []),
+  ...(minimumDurationMs > 0 && soakTurns >= maxSoakTurns && Date.now() - startedAt < minimumDurationMs
+    ? ["The soak turn ceiling was exhausted before the minimum duration elapsed."]
+    : []),
+  ...(memoryAcceptance.status === "failed" ? memoryAcceptance.reasons : []),
 ];
 const functionalStatus = { status: functionalReasons.length ? "failed" as const : "passed" as const, reasons: functionalReasons };
 const overallStatus = classifyLiveEnduranceOverallStatus({
@@ -618,7 +722,6 @@ const overallStatus = classifyLiveEnduranceOverallStatus({
   modelIdentityStatus: modelIdentity.status,
   reportedAcceptanceStatus: evidence.reported_acceptance.status,
 });
-const oomMemoryEvidence = buildOomMemoryEvidence(enduranceSamples);
 const report = {
   ok: overallStatus.status === "passed",
   schema_version: 1,
@@ -630,8 +733,18 @@ const report = {
   model_identity: modelIdentity,
   persisted_provider_evidence: persistedProviderEvidence,
   oom_memory_evidence: oomMemoryEvidence,
+  memory_acceptance: memoryAcceptance,
   target_input_tokens: targetInputTokens,
   required_tool_rounds: requiredToolRounds,
+  minimum_duration_ms: minimumDurationMs,
+  soak_interval_ms: soakIntervalMs,
+  max_soak_turns: maxSoakTurns,
+  soak_turns: soakTurns,
+  duration_acceptance: {
+    status: Date.now() - startedAt >= minimumDurationMs ? "passed" : "failed",
+    observed_duration_ms: Date.now() - startedAt,
+    required_duration_ms: minimumDurationMs,
+  },
   provider_connection_id: connectionId,
   requested_model: model,
   isolated_connection_model_lock: { models: [model], default_model: model },
@@ -649,7 +762,9 @@ const report = {
   turn_attempts: checkpointAggregate?.turn_attempts || 0,
   resume_attempts: checkpointAggregate?.resume_attempts || 0,
   cumulative_input_tokens: checkpointAggregate?.cumulative_input_tokens || 0,
-  cumulative_reported_input_tokens: checkpointAggregate?.cumulative_reported_input_tokens || 0,
+  cumulative_reported_input_tokens: reportedUsageAvailable
+    ? checkpointAggregate?.cumulative_reported_input_tokens || 0
+    : null,
   cumulative_estimated_input_tokens: checkpointAggregate?.cumulative_estimated_input_tokens || 0,
   input_token_accounting: checkpointAggregate?.input_token_accounting || "unavailable",
   cumulative_output_tokens: checkpointAggregate?.cumulative_output_tokens || 0,

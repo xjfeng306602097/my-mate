@@ -82,6 +82,18 @@ test("Sub Agent event conversation groups streamed updates around tool activity"
   assert.equal(presentation.result.text, "The files are ready.");
 });
 
+test("Sub Agent event conversation excludes raw reasoning deltas", () => {
+  const events = [
+    { sequence: 1, type: "agent.reasoning.delta", payload: { text: "Let me think about this." } },
+    { sequence: 2, type: "agent.message.delta", payload: { text: "Here is the answer." } },
+  ];
+
+  assert.deepEqual(
+    buildAgentEventConversation(events).map(({ text }) => text),
+    ["Here is the answer."],
+  );
+});
+
 test("Sub Agent event conversation collapses an exactly repeated completion stream", () => {
   const completedText = "**Observed**\n\nThe workspace is ready.";
   const events = [

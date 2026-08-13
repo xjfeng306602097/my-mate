@@ -23,6 +23,10 @@ import {
   getRuntimeHumanGate,
   saveRuntimeHumanGate,
 } from "../src/runtime/human-gate-store.js";
+import {
+  createRuntimeJobRecord,
+  saveRuntimeJobRecord,
+} from "../src/runtime/runtime-job-store.js";
 import type { DispatchEnvelope, NormalizedExecutionReport } from "../src/types.js";
 import { createStubExecutionAdapter, resetTestRoot } from "./helpers.js";
 import { setManagedProviderCredential } from "../src/provider-secret-store.js";
@@ -97,6 +101,57 @@ test("ExecutionAdapterRuntimeDispatcher wraps adapter dispatch in runtime result
     dispatch_id: "disp_stub_node-run-dispatcher-001",
     provider_refs: {},
   });
+});
+
+test("WorkerRuntimeDispatcher maps pause to a labelled recoverable cancellation", () => {
+  resetTestRoot();
+  const controls: Array<Record<string, unknown>> = [];
+  const cancelledQueues: Array<Record<string, unknown>> = [];
+  const workerHub = {
+    setEventHandler() {},
+    setStaleHandler() {},
+    sendControl(input: Record<string, unknown>) {
+      controls.push(input);
+      return true;
+    },
+  } as unknown as RuntimeWorkerHub;
+  const provisioner: NodeProvisioner = {
+    kind: "test-provisioner",
+    async provisionWorker() { throw new Error("not used"); },
+    cancelQueued(input) { cancelledQueues.push(input); return 0; },
+  };
+  const dispatcher = new WorkerRuntimeDispatcher(workerHub, provisioner, createStubExecutionAdapter());
+  const job = buildRuntimeWorkerJob(buildEnvelope(), { createdAt: "2026-07-10T00:00:00.000Z" });
+  saveRuntimeJobRecord(createRuntimeJobRecord({ job, status: "running" }));
+  saveWorkerLeaseRecord({
+    lease_id: "lease-pause",
+    worker_id: "worker-pause",
+    job_id: job.job_id,
+    target_kind: "docker-worker",
+    run_id: job.run_id,
+    node_run_id: job.node_run_id,
+    container_id: "container-pause",
+    execution_ref: null,
+    acquired_at: "2026-07-10T00:00:00.000Z",
+    last_heartbeat_at: null,
+    expires_at: null,
+    released_at: null,
+    release_reason: null,
+    status: "active",
+    last_error: null,
+    metadata: {},
+  });
+
+  dispatcher.notifyRunAction(job.run_id, "pause");
+
+  assert.equal(cancelledQueues.length, 1);
+  assert.match(String(cancelledQueues[0]?.reason), /paused/i);
+  assert.deepEqual(controls, [{
+    workerId: "worker-pause",
+    jobId: job.job_id,
+    action: "cancel",
+    reason: "run_pause",
+  }]);
 });
 
 test("ExecutionAdapterRuntimeDispatcher forwards worker report events to legacy adapter", async () => {

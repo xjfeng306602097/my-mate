@@ -1,4 +1,5 @@
 import path from "node:path";
+import { getProviderDescriptor, providerCredentialEnvNames } from "@my-mate/shared-types/provider-descriptor";
 import { PROVIDER_CONNECTIONS_DIR } from "./config.js";
 import { getActiveWorkspaceId } from "./request-security.js";
 import { getJsonStorageBackend } from "./storage-backend.js";
@@ -6,6 +7,7 @@ import type {
   ProviderConnectionRecord,
   ProviderConnectionSnapshot,
   ProviderConnectionVerification,
+  ProviderModelDescriptor,
   RegistryStatus,
   UpsertProviderConnectionRequest,
 } from "./types.js";
@@ -15,20 +17,6 @@ import {
   hasManagedProviderCredential,
   setManagedProviderCredential,
 } from "./provider-secret-store.js";
-
-const CREDENTIAL_ENVS: Record<string, readonly string[]> = {
-  codex: ["OPENAI_API_KEY", "CODEX_API_KEY"],
-  "claude-sdk": ["ANTHROPIC_API_KEY"],
-  glm: ["GLM_API_KEY", "ZAI_API_KEY", "ZHIPU_API_KEY"],
-  kimi: ["KIMI_API_KEY", "MOONSHOT_API_KEY"],
-};
-
-const DEFAULT_PROTOCOLS: Record<string, ProviderConnectionRecord["protocol"]> = {
-  codex: "codex-appserver",
-  "claude-sdk": "anthropic-messages",
-  glm: "anthropic-messages",
-  kimi: "openai-compatible",
-};
 
 export const DEFAULT_PROVIDER_MAX_INPUT_TOKENS = 524_288;
 export const DEFAULT_PROVIDER_MAX_OUTPUT_TOKENS = 65_536;
@@ -51,6 +39,67 @@ function normalizeTokenLimit(
     : fallback;
 }
 
+function finiteNonNegativeNumber(value: unknown): number | null {
+  return typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : null;
+}
+
+function requireTokenLimit(
+  value: unknown,
+  fallback: number,
+  minimum: number,
+  maximum: number,
+  field: string,
+): number {
+  if (value === undefined || value === null) return fallback;
+  if (typeof value === "number" && Number.isInteger(value) && value >= minimum && value <= maximum) return value;
+  throw new Error(`${field} must be an integer between ${minimum} and ${maximum}.`);
+}
+
+function inferredModelLimits(agentRuntime: string): Omit<ProviderModelDescriptor, "model"> {
+  if (agentRuntime === "kimi") return { context_window: 131_072, max_output_tokens: 8_192 };
+  if (agentRuntime === "claude-sdk") return { context_window: 200_000, max_output_tokens: 65_536 };
+  if (agentRuntime === "codex") return { context_window: 400_000, max_output_tokens: 128_000 };
+  if (agentRuntime === "glm") return { context_window: 200_000, max_output_tokens: 65_536 };
+  return { context_window: 131_072, max_output_tokens: 16_384 };
+}
+
+function normalizeModelDescriptors(
+  values: unknown,
+  models: string[],
+  agentRuntime: string,
+  strict = false,
+): ProviderModelDescriptor[] {
+  if (strict && values !== undefined && !Array.isArray(values)) {
+    throw new Error("model_descriptors must be an array.");
+  }
+  const candidates = Array.isArray(values) ? values : [];
+  const byModel = new Map<string, ProviderModelDescriptor>();
+  for (const candidate of candidates) {
+    const value = candidate && typeof candidate === "object" && !Array.isArray(candidate)
+      ? candidate as Record<string, unknown>
+      : null;
+    const model = typeof value?.model === "string" ? value.model.trim() : "";
+    const valid = !!model && models.includes(model) &&
+      typeof value?.context_window === "number" && Number.isInteger(value.context_window) && value.context_window >= 4_096 && value.context_window <= MAX_PROVIDER_INPUT_TOKENS &&
+      typeof value?.max_output_tokens === "number" && Number.isInteger(value.max_output_tokens) && value.max_output_tokens >= 1_024 && value.max_output_tokens <= MAX_PROVIDER_OUTPUT_TOKENS;
+    if (!valid) {
+      if (strict) throw new Error("Every model descriptor must reference a configured model and contain valid token limits.");
+      continue;
+    }
+    if (byModel.has(model)) {
+      if (strict) throw new Error(`Duplicate model descriptor for ${model}.`);
+      continue;
+    }
+    byModel.set(model, {
+      model,
+      context_window: value!.context_window as number,
+      max_output_tokens: value!.max_output_tokens as number,
+    });
+  }
+  const inferred = inferredModelLimits(agentRuntime);
+  return models.map((model) => byModel.get(model) || { model, ...inferred });
+}
+
 function uniqueModels(values: unknown, defaultModel?: string | null): string[] {
   const candidates = Array.isArray(values) ? values : [];
   return [...new Set([
@@ -59,13 +108,55 @@ function uniqueModels(values: unknown, defaultModel?: string | null): string[] {
   ].filter(Boolean))];
 }
 
+function normalizeVerification(
+  value: (Omit<ProviderConnectionVerification, "capabilities" | "timings"> & {
+    capabilities?: Partial<ProviderConnectionVerification["capabilities"]>;
+    timings?: Partial<ProviderConnectionVerification["timings"]>;
+  }) | null | undefined,
+  trustExplicitLegacyVerification = false,
+): ProviderConnectionRecord["verification"] {
+  if (!value) return null;
+  const stored = value as ProviderConnectionVerification & {
+    capabilities?: Partial<ProviderConnectionVerification["capabilities"]>;
+    timings?: Partial<ProviderConnectionVerification["timings"]>;
+  };
+  const hasCompleteCapabilities = typeof stored.capabilities?.generation === "boolean" &&
+    typeof stored.capabilities?.tool_definitions === "boolean" &&
+    typeof stored.capabilities?.tool_continuation === "boolean";
+  const legacyVerified = trustExplicitLegacyVerification && stored.status === "verified";
+  const capabilities = {
+    generation: hasCompleteCapabilities ? stored.capabilities!.generation! : legacyVerified,
+    tool_definitions: hasCompleteCapabilities ? stored.capabilities!.tool_definitions! : legacyVerified,
+    tool_continuation: hasCompleteCapabilities ? stored.capabilities!.tool_continuation! : legacyVerified,
+  };
+  const fullyVerified = stored.status === "verified" &&
+    capabilities.generation && capabilities.tool_definitions && capabilities.tool_continuation;
+  return {
+    status: fullyVerified ? "verified" : "failed",
+    tested_at: stored.tested_at,
+    detail: !hasCompleteCapabilities && stored.status === "verified" && !trustExplicitLegacyVerification
+      ? "Retest required: the previous Connection test did not verify tool-result continuation."
+      : stored.detail,
+    duration_ms: stored.duration_ms,
+    model: stored.model,
+    capabilities,
+    timings: {
+      model_catalog_ms: finiteNonNegativeNumber(stored.timings?.model_catalog_ms),
+      tool_call_ms: finiteNonNegativeNumber(stored.timings?.tool_call_ms),
+      tool_continuation_ms: finiteNonNegativeNumber(stored.timings?.tool_continuation_ms),
+    },
+  };
+}
+
 function normalizeRecord(record: ProviderConnectionRecord): ProviderConnectionRecord {
   const defaultModel = record.default_model?.trim() || null;
+  const models = uniqueModels(record.models, defaultModel);
   return {
     ...record,
-    protocol: record.protocol || DEFAULT_PROTOCOLS[record.agent_runtime] || "openai-compatible",
-    models: uniqueModels(record.models, defaultModel),
+    protocol: record.protocol || getProviderDescriptor(record.agent_runtime)?.default_protocol || "openai-compatible",
+    models,
     default_model: defaultModel,
+    model_descriptors: normalizeModelDescriptors(record.model_descriptors, models, record.agent_runtime),
     max_input_tokens: normalizeTokenLimit(
       record.max_input_tokens,
       DEFAULT_PROVIDER_MAX_INPUT_TOKENS,
@@ -101,8 +192,24 @@ function normalizeRecord(record: ProviderConnectionRecord): ProviderConnectionRe
       MAX_PROVIDER_TOOL_ROUNDS,
     ),
     credential_source: record.credential_source || "environment",
-    verification: record.verification || null,
+    verification: normalizeVerification(record.verification),
   };
+}
+
+function readAndMigrateRecord(file: string): ProviderConnectionRecord {
+  const stored = getJsonStorageBackend().readJson<ProviderConnectionRecord>(file);
+  const normalized = normalizeRecord(stored);
+  const storedVerification = stored.verification as (ProviderConnectionVerification & {
+    capabilities?: unknown;
+    timings?: unknown;
+  }) | null;
+  if (
+    !Array.isArray(stored.model_descriptors) ||
+    (storedVerification && (!storedVerification.capabilities || !storedVerification.timings))
+  ) {
+    getJsonStorageBackend().writeJson(file, normalized);
+  }
+  return normalized;
 }
 
 function connectionPath(connectionId: string): string {
@@ -140,12 +247,12 @@ function assertSecretFreeMetadata(value: unknown, path = "metadata"): void {
 }
 
 function assertValid(record: ProviderConnectionRecord): void {
-  const allowed = CREDENTIAL_ENVS[record.agent_runtime];
-  if (!allowed?.includes(record.credential_env)) {
+  const allowed = providerCredentialEnvNames(record.agent_runtime);
+  if (!allowed.includes(record.credential_env)) {
     throw new Error(`Credential env ${record.credential_env} is not allowed for ${record.agent_runtime}.`);
   }
-  if (record.agent_runtime === "glm" && !record.base_url) {
-    throw new Error("GLM Provider Connection requires an Anthropic-compatible base_url.");
+  if (getProviderDescriptor(record.agent_runtime)?.requires_base_url && !record.base_url) {
+    throw new Error(`${record.agent_runtime} Provider Connection requires a configured base_url.`);
   }
   assertSecretFreeMetadata(record.metadata);
   if (!validateProviderConnection(record)) {
@@ -157,7 +264,7 @@ function assertValid(record: ProviderConnectionRecord): void {
 export function listProviderConnections(status?: RegistryStatus): ProviderConnectionRecord[] {
   const workspaceId = getActiveWorkspaceId();
   return getJsonStorageBackend().listJsonFiles(PROVIDER_CONNECTIONS_DIR)
-    .map((file) => normalizeRecord(getJsonStorageBackend().readJson<ProviderConnectionRecord>(file)))
+    .map((file) => readAndMigrateRecord(file))
     .filter((item) => !workspaceId || item.workspace_id === workspaceId)
     .filter((item) => !status || item.status === status)
     .sort((left, right) => left.connection_id.localeCompare(right.connection_id));
@@ -166,9 +273,30 @@ export function listProviderConnections(status?: RegistryStatus): ProviderConnec
 export function getProviderConnection(connectionId: string): ProviderConnectionRecord | null {
   const file = connectionPath(connectionId);
   if (!getJsonStorageBackend().exists(file)) return null;
-  const record = normalizeRecord(getJsonStorageBackend().readJson<ProviderConnectionRecord>(file));
+  const record = readAndMigrateRecord(file);
   const workspaceId = getActiveWorkspaceId();
   return workspaceId && record.workspace_id !== workspaceId ? null : record;
+}
+
+function retainedVerification(
+  current: ProviderConnectionRecord | null,
+  next: ProviderConnectionRecord,
+  apiKeyChanged: boolean,
+): ProviderConnectionRecord["verification"] {
+  if (!current?.verification || apiKeyChanged) return null;
+  const verifiedModel = current.verification.model?.trim();
+  if (!verifiedModel || !next.models.includes(verifiedModel)) return null;
+
+  const connectionChanged =
+    current.agent_runtime !== next.agent_runtime ||
+    current.provider !== next.provider ||
+    current.protocol !== next.protocol ||
+    current.base_url !== next.base_url ||
+    current.default_model !== next.default_model ||
+    current.credential_source !== next.credential_source ||
+    current.credential_env !== next.credential_env ||
+    current.status !== next.status;
+  return connectionChanged ? null : current.verification;
 }
 
 export function upsertProviderConnection(input: UpsertProviderConnectionRequest): ProviderConnectionRecord {
@@ -193,28 +321,36 @@ export function upsertProviderConnection(input: UpsertProviderConnectionRequest)
   const credentialSource = input.api_key?.trim()
     ? "managed"
     : input.credential_source || current?.credential_source || "environment";
-  const credentialEnv = input.credential_env?.trim() || current?.credential_env || CREDENTIAL_ENVS[agentRuntime]?.[0] || "PROVIDER_API_KEY";
+  const credentialEnv = input.credential_env?.trim() || current?.credential_env || providerCredentialEnvNames(agentRuntime)[0] || "PROVIDER_API_KEY";
   const record: ProviderConnectionRecord = {
     connection_id: connectionId,
     workspace_id: getActiveWorkspaceId() || current?.workspace_id || "default",
     name: input.name.trim(),
     agent_runtime: agentRuntime,
     provider: input.provider?.trim() || agentRuntime,
-    protocol: input.protocol || current?.protocol || DEFAULT_PROTOCOLS[agentRuntime] || "openai-compatible",
+    protocol: input.protocol || current?.protocol || getProviderDescriptor(agentRuntime)?.default_protocol || "openai-compatible",
     base_url: normalizeUrl(input.base_url),
     models,
     default_model: defaultModel || models[0] || null,
-    max_input_tokens: normalizeTokenLimit(
+    model_descriptors: normalizeModelDescriptors(
+      input.model_descriptors ?? current?.model_descriptors,
+      models,
+      agentRuntime,
+      input.model_descriptors !== undefined,
+    ),
+    max_input_tokens: requireTokenLimit(
       input.max_input_tokens,
       current?.max_input_tokens || DEFAULT_PROVIDER_MAX_INPUT_TOKENS,
       4_096,
       MAX_PROVIDER_INPUT_TOKENS,
+      "max_input_tokens",
     ),
-    max_output_tokens: normalizeTokenLimit(
+    max_output_tokens: requireTokenLimit(
       input.max_output_tokens,
       current?.max_output_tokens || DEFAULT_PROVIDER_MAX_OUTPUT_TOKENS,
       1_024,
       MAX_PROVIDER_OUTPUT_TOKENS,
+      "max_output_tokens",
     ),
     context_compression_enabled:
       typeof input.context_compression_enabled === "boolean"
@@ -246,6 +382,7 @@ export function upsertProviderConnection(input: UpsertProviderConnectionRequest)
     created_at: current?.created_at || timestamp,
     updated_at: timestamp,
   };
+  record.verification = retainedVerification(current, record, Boolean(input.api_key?.trim()));
   assertValid(record);
   if (input.api_key?.trim()) {
     setManagedProviderCredential({
@@ -258,13 +395,32 @@ export function upsertProviderConnection(input: UpsertProviderConnectionRequest)
   return record;
 }
 
+export function resolveProviderModelLimits(
+  connection: ProviderConnectionRecord,
+  model: string,
+): ProviderModelDescriptor {
+  const descriptor = connection.model_descriptors?.find((item) => item.model === model)
+    || { model, ...inferredModelLimits(connection.agent_runtime) };
+  return {
+    model,
+    context_window: Math.min(connection.max_input_tokens, descriptor.context_window),
+    max_output_tokens: Math.min(connection.max_output_tokens, descriptor.max_output_tokens),
+  };
+}
+
 export function recordProviderConnectionVerification(
   connectionId: string,
-  verification: ProviderConnectionVerification,
+  verification: Omit<ProviderConnectionVerification, "capabilities" | "timings"> & {
+    capabilities?: ProviderConnectionVerification["capabilities"];
+    timings?: ProviderConnectionVerification["timings"];
+  },
 ): ProviderConnectionRecord {
   const current = getProviderConnection(connectionId);
   if (!current) throw new Error("PROVIDER_CONNECTION_NOT_FOUND");
-  const next = { ...current, verification };
+  // Direct callers are trusted internal fixtures/services that historically
+  // used status=verified as the complete assertion. Persist the explicit
+  // capability shape for them; stored legacy records still require a retest.
+  const next = { ...current, verification: normalizeVerification(verification, true) };
   assertValid(next);
   writeJsonAtomic(connectionPath(connectionId), next);
   return next;

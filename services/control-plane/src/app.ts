@@ -1,5 +1,6 @@
-﻿import express from "express";
+import express from "express";
 import { createHash, randomUUID, timingSafeEqual } from "node:crypto";
+import { EventEmitter } from "node:events";
 import fs from "node:fs";
 import path from "node:path";
 import { strToU8, zipSync } from "fflate";
@@ -17,7 +18,7 @@ import {
   listRuntimeWorkspaceChangeSets,
   rejectRuntimeWorkspaceChangeSet,
 } from "./runtime/workspace-change-set.js";
-import { finalizeConversationCodingTransaction } from "./conversation-coding-workspace.js";
+import { finalizeConversationCodingTransaction, getConversationCodingTransaction } from "./conversation-coding-workspace.js";
 import { listArtifacts } from "./artifact-store.js";
 import {
   publishTaskArtifact,
@@ -26,7 +27,7 @@ import {
   stageTaskArtifact,
   versionedArtifactFileName,
 } from "./durable-artifact-publisher.js";
-import { applyNodeAction, applyRunAction } from "./control-actions.js";
+import { applyNodeAction, applyRunAction, type NodeAction, type RunAction } from "./control-actions.js";
 import { appendRunEvent, listRunEvents } from "./event-store.js";
 import {
   appendConversationEvent,
@@ -39,6 +40,8 @@ import {
   assertConversationTurnLeaseFence,
   releaseConversationTurnLease,
   renewConversationTurnLease,
+  requestConversationTurnCancellation,
+  resolveConversationTurnLeaseTtlMs,
   type ConversationTurnLease,
 } from "./conversation-turn-lease-store.js";
 import { getRuntimeHumanGate } from "./runtime/human-gate-store.js";
@@ -62,6 +65,8 @@ import {
   compileDagProposalToAgentDag,
   dagDefinitionFromPlannerDraft,
   dagDefinitionFromWorkflowTemplate,
+  evaluateExplicitDagIntentConformance,
+  inferExplicitDagNodeCount,
   normalizeDagDefinition,
   upgradeLegacyDagProposal,
 } from "./orchestration-protocol.js";
@@ -111,6 +116,9 @@ import {
   validateRunRequestForTemplate,
 } from "./planner.js";
 import type { PlannerInvocationOptions } from "./planner.js";
+import { registerPlannerRoutes } from "./routes/planner-routes.js";
+import { registerInternalOpsRoutes } from "./routes/internal-ops-routes.js";
+import { registerProposalReviewRoutes } from "./routes/proposal-review-routes.js";
 import { listOrchestratorProfiles } from "./orchestrator-profile-store.js";
 import { createSessionMessage, listRecentSessionMessages, listSessionMessages, saveSessionMessage } from "./session-message-store.js";
 import {
@@ -121,6 +129,19 @@ import {
   markConversationActionApproved,
   markConversationActionPendingApproval,
 } from "./conversation-action-store.js";
+import {
+  closeAllBrowserPreviews,
+  closeBrowserPreview,
+  closeBrowserPreviewsForBinding,
+  getBrowserPreview,
+  listBrowserPreviews,
+  publicBrowserPreview,
+  reconcileBrowserPreviews,
+  registerBrowserPreview,
+  updateBrowserPreviewState,
+} from "./browser-preview-store.js";
+import { resolvePreviewOwnerSession } from "./preview-owner.js";
+import { projectAgentTaskChangedFiles, projectBrowserDebugSummary, projectTaskGuide } from "./task-workspace-projection.js";
 import {
   ArtifactWorkerError,
   checkArtifactWorkerAvailability,
@@ -134,19 +155,35 @@ import {
   listSessionAttachments,
   saveSessionAttachment,
 } from "./session-attachment-store.js";
-import { getJsonStorageBackendKind } from "./storage-backend.js";
+import { getJsonStorageBackendKind, runJsonStorageTransaction } from "./storage-backend.js";
 import type { RuntimeMemoryMonitor } from "./runtime-memory-monitor.js";
 import {
   generateProviderConversationReply,
+  renderClockToolResult,
   streamProviderConversationReply,
   type ConversationProviderEvidence,
+  type ConversationProviderExecutionBudget,
+  type ProviderConversationMessage,
 } from "./conversation-provider.js";
+import {
+  projectConversationCapabilities,
+  type ConversationCapabilityProjection,
+} from "./conversation-capability-projection.js";
+import { requestProviderCircuitRecoveryProbe } from "./provider-circuit-breaker.js";
 import type {
   ConversationDesktopCapabilityRequest,
   ConversationToolProgress,
 } from "./conversation-tools.js";
-import { configureAgentDagExecutionHandler, getConversationToolDefinitions } from "./conversation-tools.js";
+import { activeLongTaskElapsedMs } from "./long-task-budget-clock.js";
+import {
+  configureAgentDagExecutionHandler,
+  executeConversationTool,
+  getConversationToolDefinitions,
+  isCheckpointReusableReadOnlyTool,
+} from "./conversation-tools.js";
 import { AgentDagRunner } from "./agent-dag-runner.js";
+import { AgentDagSupervisor } from "./agent-dag-supervisor.js";
+import { claimedOrchestrationRecordIds } from "./conversation-orchestration-claim.js";
 import { getAgentDagRunGridView } from "./agent-dag-grid-view.js";
 import { appendAuditEvent, listAuditEvents, verifyWorkspaceAuditChain } from "./audit-store.js";
 import {
@@ -169,7 +206,10 @@ import { getLastMemoryMaintenance, runMemoryMaintenance, runMemoryMaintenanceSwe
 import { getMemoryObservability } from "./memory-observability.js";
 import { getMemorySettings, MemorySettingsError, updateMemorySettings } from "./memory-settings-store.js";
 import { exportMemories, importMemories, serializeMemoryExport } from "./memory-transfer.js";
-import { routeConversationIntent } from "./conversation-intent-router.js";
+import {
+  resolveContextualConversationIntent,
+  routeConversationIntent,
+} from "./conversation-intent-router.js";
 import { refineConversationIntent } from "./conversation-intent-intelligence.js";
 import { evaluateConversationIntentRouter } from "./memory-intelligence-evaluation.js";
 import { ensureCoreMemorySnapshot } from "./memory-snapshot-store.js";
@@ -242,8 +282,13 @@ import {
   taskCheckpointResumePrompt,
   transitionTaskCheckpoint,
   updateTaskCheckpointLongTaskRuntime,
+  updateTaskCheckpointRouteProfile,
 } from "./task-checkpoint-store.js";
-import { DESKTOP_BRIDGE_TOKEN, INTERNAL_AUTH_SECRET } from "./config.js";
+import {
+  ALLOW_DEVELOPMENT_IDENTITY,
+  DESKTOP_BRIDGE_TOKEN,
+  INTERNAL_AUTH_SECRET,
+} from "./config.js";
 import {
   getActiveSessionWorkspaceBinding,
   getWorkspaceBinding,
@@ -274,6 +319,7 @@ import {
   requiredPermission,
   resolveTrustedRequestContext,
   runWithRequestContext,
+  runWithSystemWorkspaceContext,
   type SecurityOptions,
 } from "./request-security.js";
 import {
@@ -311,6 +357,12 @@ function requestActor(req: Request, fallback = "user"): string {
     : fallback;
 }
 
+function proposalApprovalActor(): string {
+  // Proposal approval is an auditable authorization decision.  Unlike ordinary
+  // task metadata, it must never be attributed to a client-supplied field.
+  return getRequestAuthContext()?.principal.principal_id || "user";
+}
+
 function sendMemoryStoreError(res: Response, error: unknown): Response {
   if (error instanceof MemoryStoreError) {
     return res.status(error.statusCode).json({ code: error.code, message: error.message });
@@ -337,6 +389,7 @@ function hasBearerToken(req: Request, token: string): boolean {
 }
 
 const WORKSPACE_MUTATION_TOOL_PATTERN = /(?:^|[-_.])(write|edit|patch|apply_patch|save|delete|remove|rename|move|shell|terminal|exec|command|bash|powershell|cmd|git)(?:$|[-_.])/i;
+const DAG_INTENT_CONFORMANCE_EVALUATOR_VERSION = "end-node-total-v3";
 
 function templateRequestsWorkspaceMutation(template: WorkflowTemplateRecord): boolean {
   return template.nodes.some((node) => {
@@ -424,6 +477,7 @@ import {
 } from "./template-store.js";
 import { disableSkill, getSkill, listSkills, upsertSkill } from "./registry-store.js";
 import {
+  assertTaskExecutionRouteAllowsOrchestration,
   getTaskExecutionRoutePreference,
   isTaskExecutionRoutePreferenceInput,
   setTaskExecutionRoutePreference,
@@ -445,13 +499,19 @@ import {
   listAgentRuns,
   listModelDeployments,
   migrateLegacyAgentRegistry,
+  repairAgentProviderBindings,
   resolveSessionAgentBinding,
   createAgentRun,
   saveAgentRun,
   upsertAgentDefinition,
 } from "./agent-runtime-store.js";
-import { listAgentRunEvents } from "./agent-run-event-store.js";
-import { appendAgentDagEvent, listAgentDagEvents } from "./agent-dag-event-store.js";
+import { listAgentRunEvents, subscribeAgentRunEvents } from "./agent-run-event-store.js";
+import {
+  appendAgentDagEvent,
+  listAgentDagEvents,
+  listLatestAgentDagRouteEvents,
+  subscribeAgentDagEvents,
+} from "./agent-dag-event-store.js";
 import { getNodeExecutionEvidenceView } from "./agent-dag-evidence-view.js";
 import {
   applyAgentDagStateEdit,
@@ -461,14 +521,17 @@ import {
   listAgentDagStateEdits,
   rejectAgentDagStateEdit,
 } from "./agent-dag-state-edit-store.js";
+import { sessionHasUnfinishedAgentDag } from "./agent-dag-session-status.js";
 import {
   addAgentDagTask,
   createAgentDag,
   getAgentDag,
+  getAgentDagRetryPlan,
   getAgentDagGate,
   getAgentTask,
   ensureDefaultExecutionPolicy,
   listAgentDagGates,
+  listAllAgentDags,
   listAgentDags,
   listAgentMessages,
   listAgentResults,
@@ -524,10 +587,12 @@ import {
   updateGovernancePolicy,
 } from "./governance-store.js";
 import type {
+  ApprovalRecord,
   ArtifactRecord,
   AutopilotControllerRecord,
   AutopilotMode,
   AgentDagRecord,
+  BrowserPreviewSessionRecord,
   ConversationActionRecord,
   ConfirmSessionPlanRequest,
   ConfirmDagProposalRequest,
@@ -548,6 +613,7 @@ import type {
   DagPatchTopologySnapshot,
   DagProposalAssignment,
   DagProposalRecord,
+  AgentDelegationProjection,
   DispatchEnvelope,
   EventRecord,
   MobileHomeResponse,
@@ -564,10 +630,10 @@ import type {
   MissionView,
   LongTaskRuntimeState,
   MemoryReviewTrigger,
+  OrchestrationDecision,
+  TaskCheckpointRouteProfile,
   PlannerCandidatePlanRequest,
-  PlannerDagDraftRequest,
   PlannerPlanOptionContent,
-  PlannerTemplateSelectionRequest,
   PlannerValidationResult,
   PlanSessionRequest,
   RuntimeSummary,
@@ -1051,6 +1117,8 @@ const WORKSPACE_CODING_PROJECT_PATTERN =
   /(?:\u4ece\u96f6|\u65b0\u5efa|\u5f00\u53d1|\u5b9e\u73b0|\u642d\u5efa|\u6784\u5efa|\u7f16\u5199|\u5236\u4f5c|build|develop|implement|scaffold|code|create)[\s\S]{0,180}(?:\u9879\u76ee|\u5de5\u7a0b|\u5e94\u7528|\u7f51\u7ad9|\u6e38\u620f|\u670d\u52a1|\u7cfb\u7edf|\u4ee3\u7801\u5e93|workspace|project|app|application|website|game|service|system|repository|codebase)/iu;
 const WORKSPACE_CODING_MULTI_FILE_PATTERN =
   /(?:\u591a\u4e2a[\s\S]{0,40}(?:\u6587\u4ef6|\u6a21\u5757)|multiple\s+(?:files?|modules?)|index\.html[\s\S]{0,260}(?:styles?\.css|readme\.md|javascript|\.js\b)|(?:src|tests?)[\\/])/iu;
+const WORKSPACE_OPERATION_INTENT_PATTERN =
+  /(?:\bworkspace(?:\s+(?:operations?|tools?|sandbox|files?|directory))?\b|workspace_(?:list|read_text|search|apply_operations|run_command|status)\b|\u5de5\u4f5c\u533a(?:\u64cd\u4f5c|\u5de5\u5177|\u6587\u4ef6|\u76ee\u5f55|\u6c99\u7bb1)?)/iu;
 const REQUESTED_OUTPUT_FILE_PATTERN =
   /([a-z0-9][a-z0-9._-]{0,160}\.[a-z0-9]{1,12})/iu;
 const FILE_ENVELOPE_PATTERN =
@@ -1228,10 +1296,108 @@ function publicConversationAction(action: ConversationActionRecord): Conversatio
   return {
     ...action,
     arguments: publicConversationActionValue(action.arguments) as Record<string, unknown>,
+    approval_request: action.approval_request
+      ? {
+          ...action.approval_request,
+          arguments: publicConversationActionValue(action.approval_request.arguments) as Record<string, unknown>,
+        }
+      : null,
     result: action.result
       ? publicConversationActionValue(action.result) as Record<string, unknown>
       : null,
   };
+}
+
+function checkpointReusableConversationActions(
+  sessionId: string,
+  checkpoint: import("./types.js").TaskCheckpointRecord | null,
+): ConversationActionRecord[] {
+  const successfulIds = new Set(checkpoint?.provider_state?.completion_contract.successful_action_ids || []);
+  if (!successfulIds.size) return [];
+  return [...successfulIds]
+    .map((actionId) => getConversationAction(sessionId, actionId))
+    .filter((action): action is ConversationActionRecord => Boolean(
+      action &&
+      action.status === "succeeded" &&
+      action.result &&
+      isCheckpointReusableReadOnlyTool(action.tool_name),
+    ));
+}
+
+function checkpointResumeToolHistory(actions: ConversationActionRecord[]): ProviderConversationMessage[] {
+  return actions.flatMap((action) => {
+    const toolCallId = `checkpoint_${action.action_id}`;
+    return [
+      {
+        role: "assistant" as const,
+        content: "",
+        toolCalls: [{ id: toolCallId, name: action.tool_name, arguments: action.arguments }],
+      },
+      {
+        role: "tool_results" as const,
+        results: [{
+          tool_call_id: toolCallId,
+          tool_name: action.tool_name,
+          action_id: action.action_id,
+          is_error: false,
+          content: {
+            ...(publicConversationActionValue(action.result) as Record<string, unknown>),
+            checkpoint_evidence: true,
+          },
+        }],
+      },
+    ];
+  });
+}
+
+function pendingConversationApprovals(sessionId?: string): ApprovalRecord[] {
+  const sessions = sessionId ? [getSession(sessionId)].filter((item): item is SessionRecord => item !== null) : listSessions();
+  return sessions.flatMap((session) => listConversationActions(session.session_id)
+    .filter((action) => action.status === "pending_approval" && action.approval_request?.type === "capability.approve")
+    .map((action): ApprovalRecord => ({
+      approval_id: action.approval_id || `conversation_${action.action_id}`,
+      run_id: session.latest_run_id || `session:${session.session_id}`,
+      node_run_id: null,
+      kind: action.tool_name === "workspace_run_command" && action.arguments.network === "public"
+        ? "Public network access"
+        : action.tool_name === "presentation_create"
+          ? "Presentation generation"
+          : action.tool_name === "document_create"
+            ? "Document generation"
+            : action.tool_name === "spreadsheet_create"
+              ? "Spreadsheet generation"
+              : action.tool_name === "pdf_create"
+                ? "PDF generation"
+                : "Conversation capability",
+      status: "pending",
+      summary: action.tool_name === "workspace_run_command" && action.arguments.network === "public"
+        ? "Allow this task to use public network access for one sandbox command."
+        : action.tool_name === "presentation_create"
+          ? "Allow the Presentation Worker to render and validate this PPTX."
+          : action.tool_name === "document_create"
+            ? "Allow the Artifact Worker to render and validate this DOCX."
+            : action.tool_name === "spreadsheet_create"
+              ? "Allow the Artifact Worker to render and validate this XLSX."
+              : action.tool_name === "pdf_create"
+                ? "Allow the Artifact Worker to render and validate this PDF."
+                : `Allow ${action.approval_request?.capability_id || action.tool_name} for this task.`,
+      requested_at: action.updated_at,
+      resolved_at: null,
+      gate_id: null,
+      source: "conversation_action",
+      session_id: session.session_id,
+      action_id: action.action_id,
+      desktop_required: true,
+      capability_id: action.approval_request?.capability_id || action.tool_name,
+      executor: action.approval_request?.executor || "worker",
+      risk_level: action.approval_request?.risk_level || action.risk_level,
+      arguments: publicConversationActionValue(action.approval_request?.arguments || {}) as Record<string, unknown>,
+    })))
+    .sort((left, right) => right.requested_at.localeCompare(left.requested_at));
+}
+
+function getPendingConversationApproval(approvalId: string): ApprovalRecord | null {
+  return pendingConversationApprovals().find((approval) => approval.approval_id === approvalId) || null;
 }
 
 type ConversationFileDeliverableResolution =
@@ -1621,7 +1787,11 @@ function detectConversationFileDeliverableIntent(
   userText: string,
 ): ConversationFileDeliverableIntent | null {
   if (
-    (WORKSPACE_CODING_PROJECT_PATTERN.test(userText) || WORKSPACE_CODING_MULTI_FILE_PATTERN.test(userText)) &&
+    (
+      WORKSPACE_OPERATION_INTENT_PATTERN.test(userText) ||
+      WORKSPACE_CODING_PROJECT_PATTERN.test(userText) ||
+      WORKSPACE_CODING_MULTI_FILE_PATTERN.test(userText)
+    ) &&
     !FILE_CONVERSION_ACTION_PATTERN.test(userText) &&
     !FILE_TRANSLATION_ACTION_PATTERN.test(userText)
   ) {
@@ -1958,7 +2128,11 @@ async function resolveConversationFileDeliverable(input: {
   signal?: AbortSignal;
 }): Promise<ConversationFileDeliverableResolution | null> {
   if (
-    (WORKSPACE_CODING_PROJECT_PATTERN.test(input.userText) || WORKSPACE_CODING_MULTI_FILE_PATTERN.test(input.userText)) &&
+    (
+      WORKSPACE_OPERATION_INTENT_PATTERN.test(input.userText) ||
+      WORKSPACE_CODING_PROJECT_PATTERN.test(input.userText) ||
+      WORKSPACE_CODING_MULTI_FILE_PATTERN.test(input.userText)
+    ) &&
     !FILE_CONVERSION_ACTION_PATTERN.test(input.userText) &&
     !FILE_TRANSLATION_ACTION_PATTERN.test(input.userText)
   ) {
@@ -2468,6 +2642,9 @@ function conversationFileResponseContract(
   request: ConversationFileDeliverableRequest,
   repairRound: number,
 ): string {
+  const presentationRequested = path.extname(request.outputName).toLocaleLowerCase() === ".pptx";
+  const requestedChartMatch = /(?:at\s+least|minimum|\u81f3\u5c11)\s*(\d{1,2})\s*(?:editable\s+)?(?:data\s+)?(?:charts?|graphs?|\u5f20\s*(?:\u6570\u636e)?\u56fe\u8868)/iu.exec(request.userInstruction);
+  const minimumChartCount = requestedChartMatch ? Math.max(0, Math.min(12, Number(requestedChartMatch[1]))) : 0;
   const spreadsheetInstructions = request.outputFormat === "xlsx"
     ? [
         "The server will create the XLSX binary. You must return the workbook data as strict JSON inside the file envelope.",
@@ -2481,6 +2658,20 @@ function conversationFileResponseContract(
         "The server will render the final binary with the approved Artifact Worker.",
         "Return semantic UTF-8 source content only (normally Markdown), not finished binary file bytes.",
         "Never handwrite PDF objects or xref tables, and never return ZIP bytes, base64, hex, data URLs, or other encoded binary payloads.",
+      ]
+    : [];
+  const presentationInstructions = presentationRequested
+    ? [
+        "Return a structured Presentation Worker JSON object inside the file envelope, not Markdown.",
+        `Use this top-level shape: {\"title\":\"...\",\"subtitle\":\"...\",\"quality_profile\":\"editorial-research\",\"minimum_chart_count\":${minimumChartCount},\"slides\":[...]}.`,
+        "Create the exact slide count requested by the user. Each slide requires layout, title, sources, and concise layout-specific content.",
+        "Supported layouts: title, section, metrics, chart, comparison, timeline, quote, content, closing.",
+        "For chart slides use chart: {type, title, categories, series:[{name,values}], unit}. Values must be real numbers supported by the source content.",
+        "Every slide must contain a non-empty sources array. Cite URLs or named publications for external claims; use an explicit user-provided-content note only when appropriate.",
+        minimumChartCount > 0
+          ? `Include at least ${minimumChartCount} editable native chart slides because the user explicitly requested that minimum.`
+          : "Use editable charts when quantitative evidence materially supports the story; do not invent data.",
+        "Vary adjacent layouts, keep the title slide minimal, and end with a clear synthesis or next step.",
       ]
     : [];
   return [
@@ -2501,6 +2692,7 @@ function conversationFileResponseContract(
         : "Derive the requested structured output from the complete source document, covering all relevant sections rather than only the opening portion.",
     ...spreadsheetInstructions,
     ...artifactWorkerInstructions,
+    ...presentationInstructions,
     "Do not summarize, omit later chapters, or say that you will do the work later.",
     "Return exactly one UTF-8 file envelope with no prose or code fence outside it:",
     `<my-mate-file name="${request.outputName}">`,
@@ -2765,6 +2957,10 @@ function resolvePlannerInvocationOptions(
   if (!model.ok) {
     return { ok: false, status: 400, message: model.message };
   }
+  const providerConnection = getOptionalStringField(body, "planner_provider_connection_id");
+  if (!providerConnection.ok) {
+    return { ok: false, status: 400, message: providerConnection.message };
+  }
   const systemPrompt = getOptionalStringField(body, "orchestrator_system_prompt");
   if (!systemPrompt.ok) {
     return { ok: false, status: 400, message: systemPrompt.message };
@@ -2794,6 +2990,7 @@ function resolvePlannerInvocationOptions(
     ok: true,
     value: {
       providerId: providerId.value || (typeof metadata.planner_provider_id === "string" ? metadata.planner_provider_id : null),
+      providerConnectionId: providerConnection.value || agent?.model_policy.provider_connection_id || null,
       model: model.value || agent?.model_policy.model || null,
       orchestratorAgentId: agent?.agent_id || agentId.value || null,
       orchestratorSystemPrompt: systemPrompt.value || agent?.system_prompt || null,
@@ -2823,6 +3020,7 @@ function resolveSessionPlannerInvocationOptions(session: SessionRecord): Planner
   const requireReview = getBooleanPolicyField(handoffPolicy, "require_review");
   return {
     providerId: typeof agentMetadata.planner_provider_id === "string" ? agentMetadata.planner_provider_id : null,
+    providerConnectionId: agent?.model_policy.provider_connection_id || null,
     model: agent?.model_policy.model || null,
     orchestratorAgentId: agent?.agent_id || agentId,
     orchestratorSystemPrompt: agent?.system_prompt || null,
@@ -2831,6 +3029,67 @@ function resolveSessionPlannerInvocationOptions(session: SessionRecord): Planner
     defaultMaxAgentNodes: defaultMaxAgentNodes ?? null,
     requireReview,
   };
+}
+
+async function buildProviderDagProposalContext(session: SessionRecord, objective: string): Promise<string> {
+  const workspaceId = session.workspace_id || "default";
+  const availableToolNames = getConversationToolDefinitions(workspaceId).map((tool) => tool.name);
+  const agents = listAgentDefinitions(workspaceId)
+    .filter((definition) => definition.status === "active")
+    .flatMap((definition) => {
+      const version = getPublishedAgentVersion(definition.agent_id, workspaceId);
+      if (!version) return [];
+      const readiness = evaluateAgentVersionReadiness(version, { workspaceId, availableToolNames });
+      return [{
+        agent_id: definition.agent_id,
+        name: definition.name,
+        description: definition.description,
+        version: version.version,
+        role: version.role,
+        capability_tags: version.capability_policy?.capability_tags || [],
+        allowed_tools: version.tool_policy.allowed_tools,
+        locked_skills: version.skill_policy.locked_skills,
+        assignable: readiness.state === "ready",
+        readiness_issues: readiness.issues,
+      }];
+    });
+  const selectedRoute = getTaskExecutionRoutePreference(session);
+  const recommendation = selectedRoute.mode === "template" && selectedRoute.template_id
+    ? {
+        confident_match: true,
+        selected_template_id: selectedRoute.template_id,
+        source: "selected_task_route",
+        candidates: [] as Array<Record<string, unknown>>,
+      }
+    : await recommendTemplate(objective, {
+        ...resolveSessionPlannerInvocationOptions(session),
+        // Proposal routing is latency-sensitive. The deterministic fallback
+        // ranks the published registry without another model round trip.
+        providerId: getFallbackPlannerProvider().id,
+      }).then((result) => {
+        const selected = result?.selected_template || null;
+        const coverage = Number(selected?.evidence?.coverage_score || 0);
+        const matchedTerms = selected?.matched_terms?.length || 0;
+        const confident = !!selected && coverage >= 0.35 && (matchedTerms >= 2 || coverage >= 0.66);
+        return {
+          confident_match: confident,
+          selected_template_id: confident ? selected?.template_id || null : null,
+          source: "deterministic_registry_recommendation",
+          candidates: (result?.candidates || []).slice(0, 5).map((candidate) => ({
+            template_id: candidate.template_id,
+            name: candidate.name,
+            score: candidate.score,
+            matched_terms: candidate.matched_terms,
+          })),
+        };
+      });
+  return [
+    "Preloaded durable orchestration context from the Control Plane. This is authoritative registry evidence for this Proposal turn.",
+    JSON.stringify({ objective, agents, workflow_recommendation: recommendation }),
+    recommendation.confident_match && recommendation.selected_template_id
+      ? `Call dag_propose exactly once with template_id=${recommendation.selected_template_id} and omit nodes.`
+      : "Call dag_propose exactly once with nodes that use only assignable agent_id values from this registry. Do not call agent_list, agent_team_list, workflow_recommend, delegate_task, or delegate_batch in this turn.",
+  ].join("\n\n");
 }
 
 function isNullableString(value: unknown): value is string | null {
@@ -2981,6 +3240,7 @@ function validateConversationSelection(input: {
       message: "provider_connection_id is required when model is selected.",
     };
   }
+
   const connection = getProviderConnection(requestedConnectionId);
   if (!connection) {
     return {
@@ -3214,7 +3474,7 @@ function isCreateRunFromSessionBody(value: unknown): value is CreateRunFromSessi
 function isProviderConnectionBody(value: unknown): value is UpsertProviderConnectionRequest {
   if (!isPlainObject(value)) return false;
   const allowedFields = new Set([
-    "connection_id", "name", "agent_runtime", "provider", "protocol", "base_url", "models", "default_model",
+    "connection_id", "name", "agent_runtime", "provider", "protocol", "base_url", "models", "default_model", "model_descriptors",
     "max_input_tokens", "max_output_tokens", "context_compression_enabled",
     "context_compression_threshold_percent", "max_continuation_rounds", "max_tool_rounds", "credential_source",
     "credential_env", "api_key", "status", "metadata",
@@ -3226,11 +3486,20 @@ function isProviderConnectionBody(value: unknown): value is UpsertProviderConnec
   if ("provider" in value && typeof value.provider !== "string") return false;
   if (
     "protocol" in value &&
-    !["codex-appserver", "anthropic-messages", "openai-compatible"].includes(String(value.protocol))
+    !["codex-appserver", "anthropic-messages", "openai-compatible", "openai-responses"].includes(String(value.protocol))
   ) return false;
   if ("base_url" in value && !isNullableString(value.base_url)) return false;
   if ("models" in value && !isStringArray(value.models)) return false;
   if ("default_model" in value && !isNullableString(value.default_model)) return false;
+  if (
+    "model_descriptors" in value &&
+    (!Array.isArray(value.model_descriptors) || value.model_descriptors.some((descriptor) =>
+      !isPlainObject(descriptor) ||
+      typeof descriptor.model !== "string" || !descriptor.model.trim() ||
+      typeof descriptor.context_window !== "number" || !Number.isInteger(descriptor.context_window) || descriptor.context_window < 4_096 || descriptor.context_window > 1_048_576 ||
+      typeof descriptor.max_output_tokens !== "number" || !Number.isInteger(descriptor.max_output_tokens) || descriptor.max_output_tokens < 1_024 || descriptor.max_output_tokens > 131_072
+    ))
+  ) return false;
   if (
     "max_input_tokens" in value &&
     (typeof value.max_input_tokens !== "number" ||
@@ -3518,7 +3787,12 @@ export interface ConversationStreamTurnInput {
     model: string | null;
     checkpointId: string;
   }) => void | Promise<void>;
+  onPhase?: (input: {
+    phase: "accepted" | "understanding" | "planning" | "starting" | "responding" | "retrying";
+    summary: string;
+  }) => void | Promise<void>;
   onDelta: (text: string) => void | Promise<void>;
+  onReasoningDelta?: (text: string) => void | Promise<void>;
   onToolProgress?: (progress: ConversationToolProgress) => void | Promise<void>;
   onDesktopCapability?: (request: ConversationDesktopCapabilityRequest) => void | Promise<void>;
 }
@@ -3530,51 +3804,124 @@ export interface ConversationStreamTurnResult {
   providerEvidence?: ConversationProviderEvidence;
 }
 
+function dagProposalStateSignature(sessionId: string): string {
+  return listSessionDagProposals(sessionId)
+    .map((proposal) => `${proposal.proposal_id}:${proposal.status}:${proposal.updated_at}`)
+    .sort()
+    .join("|");
+}
+
+function reusableCheckpointRouteProfile(input: {
+  checkpoint: import("./types.js").TaskCheckpointRecord | null;
+  session: SessionRecord;
+}): TaskCheckpointRouteProfile | null {
+  const snapshot = input.checkpoint?.route_profile || null;
+  if (!snapshot || snapshot.source_user_message_id !== input.checkpoint?.source_user_message_id) return null;
+  const routePreference = getTaskExecutionRoutePreference(input.session);
+  if (snapshot.route_preference_updated_at !== routePreference.updated_at) return null;
+  if (snapshot.dag_proposal_state_signature !== dagProposalStateSignature(input.session.session_id)) return null;
+  return structuredClone(snapshot);
+}
+
+function restoreCheckpointCapabilityProjection(
+  snapshot: TaskCheckpointRouteProfile,
+  currentToolCeiling: Iterable<string>,
+): ConversationCapabilityProjection {
+  const ceiling = new Set(currentToolCeiling);
+  const projection = structuredClone(snapshot.capability_projection) as ConversationCapabilityProjection;
+  if (projection.allowed_tool_names !== null) {
+    projection.allowed_tool_names = projection.allowed_tool_names.filter((name) => ceiling.has(name));
+  }
+  return projection;
+}
+
+function conversationTurnTerminalStatus(
+  result: ConversationStreamTurnResult,
+): "completed" | "interrupted" | "blocked" {
+  const status = result.providerEvidence?.completion_contract?.status ||
+    (result.assistantMessage.content?.completion_contract as { status?: unknown } | undefined)?.status;
+  if (status === "incomplete") return "interrupted";
+  if (status === "blocked") return "blocked";
+  return "completed";
+}
+
+function conversationTurnTerminalMessage(
+  result: ConversationStreamTurnResult,
+  status: "interrupted" | "blocked",
+): string {
+  const contract = result.providerEvidence?.completion_contract ||
+    result.assistantMessage.content?.completion_contract as { reason?: unknown } | undefined;
+  const reason = typeof contract?.reason === "string" ? contract.reason.trim() : "";
+  if (reason) return reason;
+  return status === "blocked"
+    ? "The response is blocked and needs user action before it can continue."
+    : "The model response was interrupted. Completed progress was saved.";
+}
+
+interface ConversationTurnResumeDirective {
+  automatic_resume: true;
+  next_input: ConversationStreamTurnInput;
+}
+
 function positiveInteger(value: unknown, fallback: number, minimum: number, maximum: number): number {
   return typeof value === "number" && Number.isInteger(value)
     ? Math.max(minimum, Math.min(maximum, value))
     : fallback;
 }
 
+function conversationProviderExecutionBudget(runtime: LongTaskRuntimeState): ConversationProviderExecutionBudget {
+  const remainingWallTimeMs = Math.max(0, runtime.max_wall_time_ms - runtime.elapsed_ms);
+  return {
+    monotonicDeadlineNs: process.hrtime.bigint() + BigInt(Math.floor(remainingWallTimeMs)) * 1_000_000n,
+    remainingTotalTokens: Math.max(0, runtime.max_total_tokens - runtime.cumulative_total_tokens),
+  };
+}
+
 function buildLongTaskRuntimeState(
   session: SessionRecord,
   checkpoint: import("./types.js").TaskCheckpointRecord,
+  providerTurn?: {
+    evidence: ConversationProviderEvidence | null | undefined;
+    messageId: string;
+  },
 ): LongTaskRuntimeState {
   const configured = session.metadata?.long_task_budget;
   const budget = configured && typeof configured === "object" && !Array.isArray(configured)
     ? configured as Record<string, unknown>
     : {};
-  const startedAt = checkpoint.long_task_runtime?.started_at || checkpoint.created_at;
-  const startedMs = Date.parse(startedAt);
-  const messages = listSessionMessages(session.session_id).filter((message) =>
-    message.role === "orchestrator" &&
-    message.kind === "text" &&
-    (!Number.isFinite(startedMs) || Date.parse(message.created_at) >= startedMs),
-  );
-  let inputTokens = 0;
-  let reportedInputTokens = 0;
-  let estimatedInputTokens = 0;
-  let outputTokens = 0;
-  let providerTurns = 0;
-  for (const message of messages) {
-    if (message.content?.response_source !== "provider") continue;
-    providerTurns += 1;
-    const usage = message.content.usage;
-    if (!usage || typeof usage !== "object" || Array.isArray(usage)) continue;
-    const input = (usage as Record<string, unknown>).input_tokens;
-    const reportedInput = (usage as Record<string, unknown>).input_tokens_reported;
-    const estimatedInput = (usage as Record<string, unknown>).input_tokens_estimated;
-    const output = (usage as Record<string, unknown>).output_tokens;
-    if (typeof input === "number" && Number.isFinite(input) && input > 0) inputTokens += input;
-    if (typeof reportedInput === "number" && Number.isFinite(reportedInput) && reportedInput > 0) reportedInputTokens += reportedInput;
-    if (typeof estimatedInput === "number" && Number.isFinite(estimatedInput) && estimatedInput > 0) estimatedInputTokens += estimatedInput;
-    if (typeof output === "number" && Number.isFinite(output) && output > 0) outputTokens += output;
+  const prior = checkpoint.long_task_runtime;
+  const startedAt = prior?.started_at || checkpoint.created_at;
+  let inputTokens = prior?.cumulative_input_tokens || 0;
+  let reportedInputTokens = prior?.cumulative_reported_input_tokens || 0;
+  let estimatedInputTokens = prior?.cumulative_estimated_input_tokens || 0;
+  let outputTokens = prior?.cumulative_output_tokens || 0;
+  let toolRounds = prior?.cumulative_tool_rounds || 0;
+  let compactionCount = prior?.max_compaction_count || 0;
+  let lastAccountedMessageId = prior?.last_accounted_provider_message_id || null;
+  if (
+    providerTurn?.evidence &&
+    providerTurn.messageId &&
+    providerTurn.messageId !== lastAccountedMessageId
+  ) {
+    const usage = providerTurn.evidence.usage;
+    const rawInput = Number(usage?.input_tokens || 0);
+    const reportedInput = Number(usage?.input_tokens_reported || 0);
+    const estimatedInput = Number(usage?.input_tokens_estimated || 0);
+    const selectedInput = reportedInput > 0 ? reportedInput : estimatedInput > 0 ? estimatedInput : rawInput;
+    const output = Number(usage?.output_tokens || 0);
+    if (Number.isFinite(selectedInput) && selectedInput > 0) inputTokens += selectedInput;
+    if (Number.isFinite(reportedInput) && reportedInput > 0) reportedInputTokens += reportedInput;
+    if (Number.isFinite(estimatedInput) && estimatedInput > 0) estimatedInputTokens += estimatedInput;
+    if (Number.isFinite(output) && output > 0) outputTokens += output;
+    toolRounds += Math.max(0, providerTurn.evidence.tool_rounds || 0);
+    compactionCount = Math.max(compactionCount, providerTurn.evidence.compaction_count || 0);
+    lastAccountedMessageId = providerTurn.messageId;
   }
   const maxWallTimeMs = positiveInteger(budget.max_wall_time_ms, 2 * 60 * 60 * 1_000, 60_000, 24 * 60 * 60 * 1_000);
   const maxTurnAttempts = positiveInteger(budget.max_turn_attempts, 12, 1, 64);
   const maxTotalTokens = positiveInteger(budget.max_total_tokens, 4_000_000, 16_384, 32_000_000);
-  const elapsedMs = Math.max(0, Date.now() - (Number.isFinite(startedMs) ? startedMs : Date.now()));
-  const turnAttempts = Math.max(providerTurns, checkpoint.resume_attempts + 1);
+  const elapsedMs = activeLongTaskElapsedMs(checkpoint);
+  const turnAttempts = Math.max(prior?.turn_attempts || 0, checkpoint.resume_attempts + 1);
   const totalTokens = inputTokens + outputTokens;
   const inputTokenAccounting = estimatedInputTokens > 0
     ? reportedInputTokens > 0 ? "mixed" as const : "estimated" as const
@@ -3599,6 +3946,9 @@ function buildLongTaskRuntimeState(
     input_token_accounting: inputTokenAccounting,
     cumulative_output_tokens: outputTokens,
     cumulative_total_tokens: totalTokens,
+    cumulative_tool_rounds: toolRounds,
+    max_compaction_count: compactionCount,
+    last_accounted_provider_message_id: lastAccountedMessageId,
     max_wall_time_ms: maxWallTimeMs,
     max_turn_attempts: maxTurnAttempts,
     max_total_tokens: maxTotalTokens,
@@ -3620,6 +3970,7 @@ export function createApp(options?: {
   productIntelligenceWatchdog?: boolean;
   conversation?: {
     fetchImpl?: typeof fetch;
+    toolExecutor?: typeof executeConversationTool;
   };
   artifactWorker?: {
     preflight?: typeof checkArtifactWorkerAvailability;
@@ -3631,7 +3982,16 @@ export function createApp(options?: {
   migrateLegacyConversationArtifacts();
   getCapabilityPluginHost().ensureDiscovered();
   const app = express();
+  const sessionWorkspaceInvalidations = new EventEmitter();
+  sessionWorkspaceInvalidations.setMaxListeners(256);
+  const invalidateSessionWorkspace = (sessionId: string): void => {
+    sessionWorkspaceInvalidations.emit(sessionId);
+  };
   const desktopBridgeToken = options?.desktopBridgeToken ?? DESKTOP_BRIDGE_TOKEN;
+  const internalAuthSecret = options?.security?.internalAuthSecret ?? INTERNAL_AUTH_SECRET;
+  const allowDevelopmentIdentity =
+    options?.security?.allowDevelopmentIdentity ??
+    (ALLOW_DEVELOPMENT_IDENTITY || process.env.MY_MATE_ALLOW_DEV_IDENTITY === "1");
   app.use(express.json({ limit: "12mb" }));
   app.use("/api", (req: Request, res: Response, next) => {
     if (req.path.startsWith("/internal/") || req.method.toUpperCase() !== "POST") return next();
@@ -3648,10 +4008,29 @@ export function createApp(options?: {
     });
   });
   app.use("/api", (req: Request, res: Response, next) => {
+    if (!req.path.startsWith("/internal/")) return next();
+    // Internal endpoints are never public API.  They accept a trusted Gateway
+    // HMAC identity, the scoped Desktop bridge token, or the Runtime report
+    // token.  Every route may impose its narrower token check as well (for
+    // example Desktop file application below).
+    const runtimeReportToken = process.env.MY_MATE_RUNTIME_REPORT_TOKEN?.trim() || RUNTIME_REPORT_TOKEN;
+    const trustedGatewayIdentity = internalAuthSecret
+      ? resolveTrustedRequestContext(req, { internalAuthSecret, allowDevelopmentIdentity: false }).ok
+      : false;
+    const authenticated = trustedGatewayIdentity || [desktopBridgeToken, runtimeReportToken]
+      .filter((token) => !!token)
+      .some((token) => hasBearerToken(req, token));
+    if (authenticated) return next();
+    return res.status(401).json({
+      code: "internal_auth_required",
+      message: "A valid internal service credential is required.",
+    });
+  });
+  app.use("/api", (req: Request, res: Response, next) => {
     if (req.path.startsWith("/internal/")) return next();
     const resolution = resolveTrustedRequestContext(req, {
-      internalAuthSecret: options?.security?.internalAuthSecret ?? INTERNAL_AUTH_SECRET,
-      allowDevelopmentIdentity: options?.security?.allowDevelopmentIdentity,
+      internalAuthSecret,
+      allowDevelopmentIdentity,
     });
     if (!resolution.ok) {
       const auditPath = getAuditRequestPath(req);
@@ -3724,7 +4103,11 @@ export function createApp(options?: {
       return res.status(404).json({ code: "not_found", message: "Template not found." });
     }
     const approvalMatch = /^\/approvals\/([^/]+)/.exec(req.path);
-    if (approvalMatch && !getApproval(decodeURIComponent(approvalMatch[1]))) {
+    if (
+      approvalMatch &&
+      !getApproval(decodeURIComponent(approvalMatch[1])) &&
+      !getPendingConversationApproval(decodeURIComponent(approvalMatch[1]))
+    ) {
       return res.status(404).json({ code: "not_found", message: "Approval not found." });
     }
     const humanInputMatch = /^\/human-inputs\/([^/]+)/.exec(req.path);
@@ -3857,6 +4240,39 @@ export function createApp(options?: {
             updated_at: nowIso(),
           });
         }
+        // Close the background Agent DAG loop: a fresh sandbox-write binding
+        // auto-resolves pending workspace_authorization Gates on DAGs owned by
+        // this Session and resumes them, so blocked specialist nodes (e.g. an
+        // Architect that failed to persist deliverables) continue without a
+        // manual Gate round-trip.
+        const bindingWorkspaceId = session.workspace_id || "default";
+        for (const candidateDag of listAgentDags(bindingWorkspaceId)) {
+          if (["completed", "failed", "cancelled"].includes(candidateDag.status)) continue;
+          const candidateOwnerSession = getSession(candidateDag.session_id);
+          const candidateOwnerMetadata = candidateOwnerSession?.metadata && isPlainObject(candidateOwnerSession.metadata) ? candidateOwnerSession.metadata : {};
+          const candidateOwnerSessionId = typeof candidateOwnerMetadata.coding_workspace_owner_session_id === "string" && candidateOwnerMetadata.coding_workspace_owner_session_id.trim()
+            ? candidateOwnerMetadata.coding_workspace_owner_session_id.trim()
+            : candidateDag.session_id;
+          if (candidateOwnerSessionId !== sessionId) continue;
+          const pendingAuthorizationGates = listAgentDagGates(bindingWorkspaceId, candidateDag.dag_id).filter((candidateGate) =>
+            candidateGate.status === "pending" && candidateGate.category === "workspace_authorization"
+          );
+          if (!pendingAuthorizationGates.length) continue;
+          for (const pendingGate of pendingAuthorizationGates) {
+            try {
+              resolveAgentDagGate({
+                workspaceId: bindingWorkspaceId,
+                gateId: pendingGate.gate_id,
+                approved: true,
+                response: { workspace_binding_id: binding.binding_id, authorized: true },
+                resolvedBy: "desktop.workspace_authorize",
+              });
+            } catch { /* Gate already resolved concurrently; the DAG run below re-reads state. */ }
+          }
+          void agentDagRunner.run({ workspaceId: bindingWorkspaceId, dagId: candidateDag.dag_id })
+            .then(() => synthesizeAgentDagOutcome(bindingWorkspaceId, candidateDag.dag_id))
+            .catch(() => {});
+        }
       }
       return res.status(201).json({
         binding: publicWorkspaceBinding(binding),
@@ -3920,6 +4336,199 @@ export function createApp(options?: {
       return res.json({ project: publicLocalProject(project), removed_local_directory: false });
     } catch (error) {
       return res.status(404).json({ code: "not_found", message: error instanceof Error ? error.message : "Local Project not found." });
+    }
+  });
+
+  app.post("/api/internal/desktop/sessions/:sessionId/browser-previews", (req: Request, res: Response) => {
+    if (!desktopBridgeToken || !hasBearerToken(req, desktopBridgeToken)) {
+      return res.status(401).json({ code: "unauthorized", message: "Invalid Desktop bridge token." });
+    }
+    const sessionId = getSingleParam(req.params.sessionId) || "";
+    const requestingSession = getSession(sessionId);
+    if (!requestingSession) return res.status(404).json({ code: "not_found", message: "Task Session not found." });
+    const body = isPlainObject(req.body) ? req.body : {};
+    if (
+      typeof body.preview_session_id !== "string" ||
+      typeof body.allowed_origin !== "string" ||
+      typeof body.entry_relative_path !== "string" ||
+      typeof body.desktop_instance_id !== "string" ||
+      typeof body.desktop_runtime_id !== "string" ||
+      typeof body.workspace_capability_id !== "string"
+    ) {
+      return res.status(400).json({ code: "invalid_request", message: "Preview identity, origin, entry path, and Workspace capability are required." });
+    }
+    try {
+      const ownerSession = resolvePreviewOwnerSession(sessionId);
+      const binding = getActiveSessionWorkspaceBinding(ownerSession.session_id);
+      if (
+        !binding ||
+        binding.status !== "active" ||
+        binding.workspace_id !== (ownerSession.workspace_id || "default") ||
+        workspaceCapabilityDigest(body.workspace_capability_id.trim()) !== binding.capability_digest
+      ) {
+        return res.status(409).json({
+          code: "workspace_binding_invalid",
+          message: "The Task Workspace Binding no longer authorizes this Preview source.",
+        });
+      }
+      const sourceRoot = fs.realpathSync(path.resolve(binding.root_path));
+      const entryRelativePath = body.entry_relative_path.trim();
+      if (
+        !entryRelativePath ||
+        entryRelativePath.includes("\0") ||
+        entryRelativePath.includes("%") ||
+        entryRelativePath.includes("\\") ||
+        path.isAbsolute(entryRelativePath) ||
+        path.win32.isAbsolute(entryRelativePath) ||
+        /^[A-Za-z]:/u.test(entryRelativePath) ||
+        entryRelativePath.startsWith("//") ||
+        entryRelativePath.split("/").some((segment) => !segment || segment === "." || segment === ".." || segment.startsWith(".") || segment.includes(":")) ||
+        ![".html", ".htm"].includes(path.posix.extname(entryRelativePath).toLowerCase())
+      ) throw new Error("BROWSER_PREVIEW_ENTRY_INVALID");
+      const entryPath = fs.realpathSync(path.resolve(sourceRoot, ...entryRelativePath.split("/")));
+      const sourceRelative = path.relative(sourceRoot, entryPath);
+      if (!sourceRelative || path.isAbsolute(sourceRelative) || sourceRelative === ".." || sourceRelative.startsWith(`..${path.sep}`) || !fs.statSync(entryPath).isFile()) {
+        throw new Error("BROWSER_PREVIEW_ENTRY_ESCAPE");
+      }
+      const rootRelativePath = path.posix.dirname(entryRelativePath) || ".";
+      const previewRootFingerprint = createHash("sha256")
+        .update(binding.binding_id)
+        .update("\0")
+        .update(binding.root_fingerprint)
+        .update("\0")
+        .update(rootRelativePath)
+        .digest("hex");
+      const replacedPreviewSessionIds = listBrowserPreviews(ownerSession.session_id)
+        .filter((preview) => preview.preview_session_id !== body.preview_session_id && preview.status !== "closed")
+        .map((preview) => preview.preview_session_id);
+      const preview = registerBrowserPreview({
+        workspaceId: ownerSession.workspace_id || "default",
+        sessionId: ownerSession.session_id,
+        previewSessionId: body.preview_session_id,
+        allowedOrigin: body.allowed_origin,
+        entryRelativePath,
+        rootRelativePath,
+        workspaceBindingId: binding.binding_id,
+        previewRootFingerprint,
+        desktopInstanceId: typeof body.desktop_instance_id === "string" ? body.desktop_instance_id : undefined,
+        desktopRuntimeId: typeof body.desktop_runtime_id === "string" ? body.desktop_runtime_id : undefined,
+        workspaceCapabilityId: body.workspace_capability_id,
+        status: typeof body.status === "string" ? body.status : undefined,
+      });
+      return res.status(201).json({
+        preview: publicBrowserPreview(preview),
+        replaced_preview_session_ids: replacedPreviewSessionIds,
+        desktop_preview: {
+          workspace_binding_id: preview.workspace_binding_id,
+          desktop_runtime_id: preview.desktop_runtime_id,
+          state_revision: preview.state_revision,
+        },
+      });
+    } catch (error) {
+      return res.status(400).json({ code: "browser_preview_registration_failed", message: error instanceof Error ? error.message : "Preview registration failed." });
+    }
+  });
+
+  app.post("/api/internal/desktop/browser-previews/reconcile", (req: Request, res: Response) => {
+    if (!desktopBridgeToken || !hasBearerToken(req, desktopBridgeToken)) {
+      return res.status(401).json({ code: "unauthorized", message: "Invalid Desktop bridge token." });
+    }
+    const body = isPlainObject(req.body) ? req.body : {};
+    const desktopInstanceId = typeof body.desktop_instance_id === "string" ? body.desktop_instance_id.trim() : "";
+    const desktopRuntimeId = typeof body.desktop_runtime_id === "string" ? body.desktop_runtime_id.trim() : "";
+    if (!desktopInstanceId || !desktopRuntimeId) {
+      return res.status(400).json({ code: "invalid_request", message: "Desktop instance and runtime are required." });
+    }
+    const livePreviewSessionIds = Array.isArray(body.live_preview_session_ids)
+      ? body.live_preview_session_ids.filter((value): value is string => typeof value === "string").slice(0, 200)
+      : [];
+    const reconciled = reconcileBrowserPreviews({
+      desktopInstanceId,
+      activeRuntimeId: desktopRuntimeId,
+      livePreviewSessionIds,
+    });
+    return res.json({
+      stale_count: reconciled.stale.length,
+      heartbeat_count: reconciled.heartbeated.length,
+      close_preview_session_ids: reconciled.closePreviewSessionIds,
+    });
+  });
+
+  app.get("/api/internal/desktop/sessions/:sessionId/browser-preview-owner", (req: Request, res: Response) => {
+    if (!desktopBridgeToken || !hasBearerToken(req, desktopBridgeToken)) {
+      return res.status(401).json({ code: "unauthorized", message: "Invalid Desktop bridge token." });
+    }
+    const sessionId = getSingleParam(req.params.sessionId) || "";
+    try {
+      const owner = resolvePreviewOwnerSession(sessionId);
+      return res.json({ owner_session_id: owner.session_id });
+    } catch (error) {
+      return res.status(409).json({
+        code: "preview_owner_invalid",
+        message: error instanceof Error ? error.message : "Preview owner could not be resolved.",
+      });
+    }
+  });
+
+  app.post("/api/internal/desktop/sessions/:sessionId/browser-previews/:previewSessionId/close", (req: Request, res: Response) => {
+    if (!desktopBridgeToken || !hasBearerToken(req, desktopBridgeToken)) {
+      return res.status(401).json({ code: "unauthorized", message: "Invalid Desktop bridge token." });
+    }
+    const sessionId = getSingleParam(req.params.sessionId) || "";
+    const previewSessionId = getSingleParam(req.params.previewSessionId) || "";
+    const body = isPlainObject(req.body) ? req.body : {};
+    const preview = closeBrowserPreview(
+      sessionId,
+      previewSessionId,
+      typeof body.close_reason === "string" ? body.close_reason : "desktop_preview_closed",
+    );
+    if (!preview) return res.status(404).json({ code: "not_found", message: "Preview Session not found." });
+    return res.json({ preview: publicBrowserPreview(preview) });
+  });
+
+  app.patch("/api/internal/desktop/sessions/:sessionId/browser-previews/:previewSessionId", (req: Request, res: Response) => {
+    if (!desktopBridgeToken || !hasBearerToken(req, desktopBridgeToken)) {
+      return res.status(401).json({ code: "unauthorized", message: "Invalid Desktop bridge token." });
+    }
+    const sessionId = getSingleParam(req.params.sessionId) || "";
+    const previewSessionId = getSingleParam(req.params.previewSessionId) || "";
+    const body = isPlainObject(req.body) ? req.body : {};
+    try {
+      if (
+        typeof body.expected_revision !== "number" ||
+        typeof body.desktop_runtime_id !== "string" ||
+        typeof body.workspace_binding_id !== "string" ||
+        typeof body.workspace_capability_id !== "string"
+      ) {
+        return res.status(400).json({ code: "invalid_request", message: "Preview state updates require revision, Desktop runtime, Workspace Binding, and capability." });
+      }
+      const existing = getBrowserPreview(sessionId, previewSessionId);
+      if (!existing) return res.status(404).json({ code: "not_found", message: "Preview Session not found." });
+      if (
+        existing.desktop_runtime_id !== body.desktop_runtime_id.trim() ||
+        existing.workspace_binding_id !== body.workspace_binding_id.trim() ||
+        workspaceCapabilityDigest(body.workspace_capability_id.trim()) !== existing.workspace_capability_digest
+      ) {
+        return res.status(409).json({ code: "browser_preview_attestation_invalid", message: "Preview state attestation no longer matches the active Desktop binding." });
+      }
+      const preview = updateBrowserPreviewState({
+        sessionId,
+        previewSessionId,
+        status: typeof body.status === "string" ? body.status as BrowserPreviewSessionRecord["status"] : undefined,
+        mounted: typeof body.mounted === "boolean" ? body.mounted : undefined,
+        expectedRevision: typeof body.expected_revision === "number" ? body.expected_revision : undefined,
+        consoleErrorCount: typeof body.console_error_count === "number" ? body.console_error_count : undefined,
+        consoleWarningCount: typeof body.console_warning_count === "number" ? body.console_warning_count : undefined,
+        networkFailureCount: typeof body.network_failure_count === "number" ? body.network_failure_count : undefined,
+        viewport: body.viewport === "mobile" ? "mobile" : body.viewport === "desktop" ? "desktop" : undefined,
+      });
+      if (!preview) return res.status(404).json({ code: "not_found", message: "Preview Session not found." });
+      return res.json({ preview: publicBrowserPreview(preview) });
+    } catch (error) {
+      return res.status(409).json({
+        code: "browser_preview_state_conflict",
+        message: error instanceof Error ? error.message : "Preview state could not be updated.",
+      });
     }
   });
 
@@ -4082,7 +4691,12 @@ export function createApp(options?: {
     }
     const bindingId = getSingleParam(req.params.bindingId);
     try {
-      return res.json({ binding: publicWorkspaceBinding(revokeWorkspaceBinding(bindingId || "")) });
+      const binding = revokeWorkspaceBinding(bindingId || "");
+      const closedPreviews = closeBrowserPreviewsForBinding(binding.binding_id);
+      return res.json({
+        binding: publicWorkspaceBinding(binding),
+        closed_preview_session_ids: closedPreviews.map((preview) => preview.preview_session_id),
+      });
     } catch (error) {
       return res.status(404).json({
         code: "not_found",
@@ -4661,6 +5275,10 @@ export function createApp(options?: {
     const latestDraftMessage = getLatestMessageByKinds(sessionId, ["draft_card"]);
     const latestRunSummary = getLatestMessageByKinds(sessionId, ["summary_card"]);
     const latestSubtask = getLatestMessageByKinds(sessionId, ["subtask_card"]);
+    const dagProposals = listSessionDagProposals(sessionId);
+    const latestProposal = dagProposals[0] || null;
+    const latestReviewReadyProposal = dagProposals
+      .find((proposal) => proposal.status === "review_ready") || null;
     const threadMessages = buildSessionThreadMessages(sessionId);
     const pendingApprovalCount = threadMessages.filter((message) => message.kind === "approval_card").length;
     const pendingHumanInputCount = threadMessages.filter((message) => message.kind === "human_input_card").length;
@@ -4736,7 +5354,7 @@ export function createApp(options?: {
     const hasActiveDraft = !!latestDraftMessage;
     const hasActivePlan = !!latestPlanningMessage;
     const hasConfirmedPlan = typeof session.confirmed_plan_revision === "number";
-    const needsConfirmation =
+    const needsPlanConfirmation =
       !!latestPlanningMessage &&
       !planStale &&
       !(
@@ -4746,6 +5364,7 @@ export function createApp(options?: {
         latestPlanOption !== null &&
         latestPlanOption === session.confirmed_plan_option
       );
+    const needsConfirmation = latestReviewReadyProposal !== null || needsPlanConfirmation;
     const needsReplan = planStale && (hasActiveDraft || hasActivePlan) && !isExecutionAnchoredSessionStatus(session.status);
     const recommendedConfirmationTarget = resolveSessionConfirmationTarget(sessionId, session);
     const nextRecommendedAction = (() => {
@@ -4761,6 +5380,13 @@ export function createApp(options?: {
           action: "input",
           label: "Submit requested input",
           detail: "Provide the missing structured input so the current node can resume.",
+        };
+      }
+      if (latestReviewReadyProposal) {
+        return {
+          action: "confirm",
+          label: "Review execution plan",
+          detail: `Review and confirm DAG Proposal ${latestReviewReadyProposal.proposal_id} before starting execution.`,
         };
       }
       if (session.status === "running" || session.status === "waiting_human") {
@@ -4846,17 +5472,19 @@ export function createApp(options?: {
       stage:
         session.status === "completed"
           ? "deliver"
-          : session.status === "waiting_human"
-            ? "waiting"
-            : session.status === "running"
-              ? "execute"
-              : typeof session.confirmed_plan_revision === "number"
-                ? "confirm"
-                : latestPlanningMessage
-                  ? "compare"
-                  : latestDraftMessage
-                    ? "draft"
-                    : "understand",
+          : latestReviewReadyProposal && !latestDraftMessage
+            ? "confirm"
+            : session.status === "waiting_human"
+              ? "waiting"
+              : session.status === "running"
+                ? "execute"
+                : typeof session.confirmed_plan_revision === "number"
+                  ? "confirm"
+                  : latestPlanningMessage
+                    ? "compare"
+                    : latestDraftMessage
+                      ? "draft"
+                      : "understand",
       working_goal:
         typeof metadata.working_goal === "string" && metadata.working_goal.trim()
           ? metadata.working_goal.trim()
@@ -4865,7 +5493,9 @@ export function createApp(options?: {
       pending_decision:
         typeof metadata.pending_decision === "string" && metadata.pending_decision.trim()
           ? metadata.pending_decision.trim()
-          : null,
+          : latestReviewReadyProposal
+            ? "Review and confirm the DAG Proposal before starting execution."
+            : null,
       open_questions: getSessionOpenQuestions(session),
       latest_orchestrator_intent:
         typeof metadata.latest_orchestrator_intent === "string" && metadata.latest_orchestrator_intent.trim()
@@ -4910,6 +5540,8 @@ export function createApp(options?: {
       stale_reason: staleReason,
       needs_replan: needsReplan,
       needs_confirmation: needsConfirmation,
+      latest_proposal_id: latestProposal?.proposal_id || null,
+      latest_proposal_status: latestProposal?.status || null,
       suggested_plan_revision: recommendedConfirmationTarget.revision,
       suggested_plan_option: recommendedConfirmationTarget.option,
       next_recommended_action: nextRecommendedAction.action,
@@ -5054,6 +5686,58 @@ export function createApp(options?: {
     }
   }
 
+  function reopenTerminalConversationTask(session: SessionRecord): void {
+    if (!["completed", "failed", "cancelled"].includes(session.status)) return;
+    session.status = "draft";
+    session.metadata = {
+      ...getSessionMetadataObject(session),
+      open_questions: [],
+      pending_decision: null,
+      latest_orchestrator_intent: "task_follow_up_started",
+    };
+  }
+
+  function settleCompletedDirectConversationTask(input: {
+    sessionId: string;
+    session: SessionRecord;
+    checkpoint: import("./types.js").TaskCheckpointRecord;
+  }): boolean {
+    const metadata = getSessionMetadataObject(input.session);
+    const decision = isPlainObject(metadata.orchestration_decision)
+      ? metadata.orchestration_decision
+      : null;
+    const directExecution = decision?.mode === "direct" && decision.requires_dag === false;
+    const hasOpenQuestions = getSessionOpenQuestions(input.session).length > 0;
+    const completionSatisfied =
+      input.checkpoint.status === "completed" &&
+      input.checkpoint.provider_state?.completion_contract.status === "satisfied";
+    const hasDurableExecution =
+      !!input.session.confirmed_proposal_id ||
+      !!input.session.latest_run_id ||
+      input.session.active_run_ids.length > 0 ||
+      listSessionDagProposals(input.sessionId).some((proposal) =>
+        ["review_ready", "confirmed"].includes(proposal.status)) ||
+      sessionHasUnfinishedAgentDag(input.session);
+    if (
+      !directExecution ||
+      !completionSatisfied ||
+      hasOpenQuestions ||
+      hasDurableExecution ||
+      input.session.status === "waiting_human"
+    ) return false;
+
+    input.session.status = "completed";
+    input.session.metadata = {
+      ...metadata,
+      open_questions: [],
+      pending_decision: null,
+      latest_orchestrator_intent: "task_completed",
+      latest_completion_summary: input.checkpoint.progress_summary || null,
+    };
+    syncSessionWorkingState(input.sessionId, input.session);
+    return true;
+  }
+
   /**
    * A provider turn may contain a failed speculative tool call followed by a
    * successful repair.  Completion evidence intentionally preserves both
@@ -5072,7 +5756,11 @@ export function createApp(options?: {
         candidate.created_at >= turnStartedAt,
       )
       .sort((left, right) => right.created_at.localeCompare(left.created_at))[0];
-    if (!action || !action.result || typeof action.result !== "object") return null;
+    if (!action || !action.result || typeof action.result !== "object") {
+      return listSessionDagProposals(sessionId)
+        .filter((proposal) => proposal.created_at >= turnStartedAt)
+        .sort((left, right) => right.created_at.localeCompare(left.created_at))[0] || null;
+    }
     const result = action.result as Record<string, unknown>;
     const proposalValue = result.proposal;
     const proposalId = proposalValue && typeof proposalValue === "object"
@@ -5083,6 +5771,81 @@ export function createApp(options?: {
     return proposal && (proposal.status === "draft" || proposal.status === "review_ready")
       ? proposal
       : null;
+  }
+
+  function buildAuthoritativeConversationStatus(sessionId: string, userText: string): string {
+    const session = getSession(sessionId);
+    const usesChinese = /[\u3400-\u9fff]/u.test(userText);
+    if (!session) return usesChinese ? "任务不存在。" : "The Task no longer exists.";
+    const proposals = listSessionDagProposals(sessionId);
+    const latestProposal = proposals[0] || null;
+    const metadata = getSessionMetadataObject(session);
+    const dagId = typeof metadata.latest_agent_dag_id === "string" && metadata.latest_agent_dag_id.trim()
+      ? metadata.latest_agent_dag_id.trim()
+      : latestProposal?.compiled_agent_dag_id || null;
+    const dag = dagId ? getAgentDag(session.workspace_id || "default", dagId) : null;
+    if (dag) {
+      const statusCounts = dag.nodes.reduce<Record<string, number>>((counts, node) => {
+        counts[node.status] = (counts[node.status] || 0) + 1;
+        return counts;
+      }, {});
+      const running = statusCounts.running || 0;
+      const completed = statusCounts.completed || 0;
+      const waiting = (statusCounts.waiting_human || 0) + (statusCounts.blocked || 0);
+      const failed = statusCounts.failed || 0;
+      return usesChinese
+        ? `真实 Agent DAG ${dag.dag_id} 当前状态：${dag.status}。节点共 ${dag.nodes.length} 个，已完成 ${completed}，执行中 ${running}，等待人工 ${waiting}，失败 ${failed}。Token 用量 ${dag.budget_usage.tokens}；此状态来自 Control Plane 持久记录。`
+        : `Agent DAG ${dag.dag_id} is ${dag.status}. ${completed}/${dag.nodes.length} nodes completed, ${running} running, ${waiting} waiting for human input, and ${failed} failed. Token usage is ${dag.budget_usage.tokens}. This status comes from the durable Control Plane record.`;
+    }
+    if (latestProposal?.status === "draft" || latestProposal?.status === "review_ready") {
+      return usesChinese
+        ? `DAG Proposal ${latestProposal.proposal_id} 已生成，当前为 ${latestProposal.status}，正在等待确认；尚未启动任何 Agent DAG。`
+        : `DAG Proposal ${latestProposal.proposal_id} is ${latestProposal.status} and awaiting confirmation. No Agent DAG has started yet.`;
+    }
+    if (latestProposal?.status === "confirmed") {
+      return usesChinese
+        ? `DAG Proposal ${latestProposal.proposal_id} 已确认，但没有找到已启动的 Agent DAG。可以明确发送“开始执行”。`
+        : `DAG Proposal ${latestProposal.proposal_id} is confirmed, but no started Agent DAG exists. Send “start execution” to run it.`;
+    }
+    return usesChinese
+      ? `当前没有真实 DAG Proposal、Agent DAG 或 Run。任务状态为 ${session.status}。`
+      : `No durable DAG Proposal, Agent DAG, or Run exists. The Task status is ${session.status}.`;
+  }
+
+  function guardConversationOrchestrationClaims(sessionId: string, text: string): {
+    text: string;
+    rejected: boolean;
+    invalidIds: string[];
+  } {
+    const session = getSession(sessionId);
+    if (!session) return { text, rejected: false, invalidIds: [] };
+    const workspaceId = session.workspace_id || "default";
+    const proposals = listSessionDagProposals(sessionId);
+    const claimedIds = claimedOrchestrationRecordIds(text);
+    const invalidIds = claimedIds.filter((id) => {
+      if (id.startsWith("agent_run_")) return !getAgentRun(id);
+      if (id.startsWith("run_")) return !getRun(id);
+      return !getAgentDag(workspaceId, id) && !proposals.some((proposal) => proposal.proposal_id === id);
+    });
+    const claimsCurrentOrchestration = /(?:已(?:创建|生成|确认|启动|开始|运行)[\s\S]{0,80}(?:dag|proposal|工作流)|(?:dag|proposal|workflow)[\s\S]{0,80}已(?:创建|生成|确认|启动|开始|运行)|(?:created|generated|confirmed|started|launched|running)[\s\S]{0,80}(?:dag|proposal|workflow)|(?:dag|proposal|workflow)[\s\S]{0,80}(?:has been|is now|is currently)\s+(?:created|generated|confirmed|started|launched|running))/iu.test(text);
+    const metadata = getSessionMetadataObject(session);
+    const latestDagId = typeof metadata.latest_agent_dag_id === "string" ? metadata.latest_agent_dag_id : null;
+    const parentDagId = typeof metadata.agent_dag_id === "string" ? metadata.agent_dag_id : null;
+    const hasDurableOrchestration = proposals.length > 0 || Boolean(
+      (latestDagId && getAgentDag(workspaceId, latestDagId)) ||
+      (parentDagId && getAgentDag(workspaceId, parentDagId)),
+    );
+    if (!invalidIds.length && (!claimsCurrentOrchestration || hasDurableOrchestration)) {
+      return { text, rejected: false, invalidIds: [] };
+    }
+    const usesChinese = /[\u3400-\u9fff]/u.test(text);
+    return {
+      text: usesChinese
+        ? `模型声称 DAG 已创建或正在执行，但 Control Plane 没有找到对应的真实记录${invalidIds.length ? `（无效 ID：${invalidIds.join("、")}）` : ""}。本轮不会把该声明当成完成；请重新发起 Proposal 或执行。`
+        : `The model claimed that DAG work was created or running, but the Control Plane found no matching durable record${invalidIds.length ? ` (invalid IDs: ${invalidIds.join(", ")})` : ""}. This claim is not treated as completion; create the Proposal or start execution again.`,
+      rejected: true,
+      invalidIds: [...new Set(invalidIds)],
+    };
   }
 
   function persistSessionDecisionArtifacts(input: {
@@ -5429,6 +6192,7 @@ export function createApp(options?: {
     sessionId: string;
     request: ConversationFileDeliverableRequest;
     sourceContentOverride?: string | null;
+    turnRequestId?: string | null;
     signal?: AbortSignal;
   }): Promise<{
     file: ParsedConversationFile | null;
@@ -5457,6 +6221,7 @@ export function createApp(options?: {
           messages: listSessionMessages(input.sessionId),
           fetchImpl: options?.conversation?.fetchImpl,
           signal: input.signal,
+          turnRequestId: input.turnRequestId,
           responseContract: extractedSource,
           attachmentIds: input.sourceContentOverride
             ? []
@@ -5674,6 +6439,16 @@ export function createApp(options?: {
     });
   }
 
+  function satisfiedArtifactDeliveryContract(
+    evidence: ConversationProviderEvidence,
+  ): ConversationProviderEvidence["completion_contract"] {
+    return {
+      ...evidence.completion_contract,
+      status: "satisfied",
+      reason: "The requested file was generated, verified, persisted, and returned to the user.",
+    };
+  }
+
   async function persistConversationFileDeliverable(input: {
     session: SessionRecord;
     sessionId: string;
@@ -5756,6 +6531,7 @@ export function createApp(options?: {
       content: {
         text: assistantText,
         ...input.evidence,
+        completion_contract: satisfiedArtifactDeliveryContract(input.evidence),
         semantic_continuation_rounds: input.semanticRepairRounds,
         deliverable_status: "returned",
       },
@@ -5954,6 +6730,9 @@ export function createApp(options?: {
       content: {
         text: assistantText,
         ...input.evidence,
+        ...(input.evidence.response_source === "provider" ? {
+          completion_contract: satisfiedArtifactDeliveryContract(input.evidence),
+        } : {}),
         semantic_continuation_rounds: input.semanticRepairRounds,
         deliverable_status: "returned",
         artifact_worker_action_id: input.actionId,
@@ -6071,11 +6850,191 @@ export function createApp(options?: {
     return { assistantMessage, artifactId: output.attachment_id };
   }
 
+  async function createConversationPresentationArtifact(input: {
+    session: SessionRecord;
+    sessionId: string;
+    userText: string;
+    actionId: string;
+    outputName: string;
+    title: string;
+    presentation: Record<string, unknown>;
+  }): Promise<Record<string, unknown>> {
+    const outputName = sanitizeGeneratedFileName(input.outputName, "presentation.pptx");
+    if (!outputName.toLocaleLowerCase().endsWith(".pptx")) {
+      throw new ArtifactWorkerError("artifact_output_name_invalid", "Presentation output_name must end with .pptx.");
+    }
+    const executeArtifactWorker = options?.artifactWorker?.run || runArtifactWorker;
+    const result = await executeArtifactWorker({
+      outputName,
+      content: JSON.stringify(input.presentation),
+      title: input.title,
+    });
+    const request: ConversationFileDeliverableRequest = {
+      operation: "transform",
+      outputFormat: "worker",
+      sourceAttachmentId: "",
+      sourceName: "",
+      sourceContentLength: 0,
+      sourceSelectionSource: "none",
+      sourceSelectionConfidence: 1,
+      sourceSelectionReason: "The Presentation Skill supplied a structured, editable slide specification.",
+      outputName,
+      mimeType: generatedFileMimeType(outputName),
+      targetLanguage: null,
+      userInstruction: input.userText,
+    };
+    const persisted = await persistConversationArtifactWorkerDeliverable({
+      session: input.session,
+      sessionId: input.sessionId,
+      userText: input.userText,
+      request,
+      result,
+      actionId: input.actionId,
+      evidence: {
+        response_source: "deterministic_fallback",
+        fallback_reason: "The approved Presentation Worker rendered and visually validated the model's structured slide specification.",
+      },
+      semanticRepairRounds: 0,
+    });
+    return {
+      ok: true,
+      artifact_id: persisted.artifactId,
+      output_name: result.outputName,
+      download_url: `/api/sessions/${encodeURIComponent(input.sessionId)}/artifacts/${encodeURIComponent(persisted.artifactId)}/download`,
+      validation: result.validation,
+      sha256: result.sha256,
+      message: "The editable PPTX was rendered, checked slide-by-slide, and persisted as a Task artifact. Reference the returned download_url; do not create a second OOXML file manually.",
+    };
+  }
+
+  async function createConversationStructuredWorkerArtifact(input: {
+    session: SessionRecord;
+    sessionId: string;
+    userText: string;
+    actionId: string;
+    outputName: string;
+    title: string;
+    content: string;
+    extension: "docx" | "xlsx" | "pdf";
+    artifactLabel: string;
+    sourceSelectionReason: string;
+    fallbackReason: string;
+    successMessage: string;
+  }): Promise<Record<string, unknown>> {
+    const outputName = sanitizeGeneratedFileName(input.outputName, `artifact.${input.extension}`);
+    if (!outputName.toLocaleLowerCase().endsWith(`.${input.extension}`)) {
+      throw new ArtifactWorkerError("artifact_output_name_invalid", `${input.artifactLabel} output_name must end with .${input.extension}.`);
+    }
+    const executeArtifactWorker = options?.artifactWorker?.run || runArtifactWorker;
+    const result = await executeArtifactWorker({
+      outputName,
+      content: input.content,
+      title: input.title,
+    });
+    const request: ConversationFileDeliverableRequest = {
+      operation: "transform",
+      outputFormat: "worker",
+      sourceAttachmentId: "",
+      sourceName: "",
+      sourceContentLength: 0,
+      sourceSelectionSource: "none",
+      sourceSelectionConfidence: 1,
+      sourceSelectionReason: input.sourceSelectionReason,
+      outputName,
+      mimeType: generatedFileMimeType(outputName),
+      targetLanguage: null,
+      userInstruction: input.userText,
+    };
+    const persisted = await persistConversationArtifactWorkerDeliverable({
+      session: input.session,
+      sessionId: input.sessionId,
+      userText: input.userText,
+      request,
+      result,
+      actionId: input.actionId,
+      evidence: {
+        response_source: "deterministic_fallback",
+        fallback_reason: input.fallbackReason,
+      },
+      semanticRepairRounds: 0,
+    });
+    return {
+      ok: true,
+      artifact_id: persisted.artifactId,
+      output_name: result.outputName,
+      download_url: `/api/sessions/${encodeURIComponent(input.sessionId)}/artifacts/${encodeURIComponent(persisted.artifactId)}/download`,
+      validation: result.validation,
+      sha256: result.sha256,
+      message: input.successMessage,
+    };
+  }
+
+  async function createConversationDocumentArtifact(input: {
+    session: SessionRecord;
+    sessionId: string;
+    userText: string;
+    actionId: string;
+    outputName: string;
+    title: string;
+    contentMarkdown: string;
+  }): Promise<Record<string, unknown>> {
+    return createConversationStructuredWorkerArtifact({
+      ...input,
+      content: input.contentMarkdown,
+      extension: "docx",
+      artifactLabel: "Document",
+      sourceSelectionReason: "The Document Skill supplied complete Markdown source content.",
+      fallbackReason: "The approved Artifact Worker rendered and validated the model's Markdown document source.",
+      successMessage: "The editable DOCX was rendered, validated, and persisted as a Task artifact. Reference the returned download_url; do not create a second OOXML file manually.",
+    });
+  }
+
+  async function createConversationSpreadsheetArtifact(input: {
+    session: SessionRecord;
+    sessionId: string;
+    userText: string;
+    actionId: string;
+    outputName: string;
+    title: string;
+    sheet: Record<string, unknown>;
+  }): Promise<Record<string, unknown>> {
+    return createConversationStructuredWorkerArtifact({
+      ...input,
+      content: JSON.stringify(input.sheet),
+      extension: "xlsx",
+      artifactLabel: "Spreadsheet",
+      sourceSelectionReason: "The Spreadsheet Skill supplied a structured columns/rows sheet specification.",
+      fallbackReason: "The approved Artifact Worker rendered and validated the model's structured sheet specification.",
+      successMessage: "The XLSX workbook was rendered, validated, and persisted as a Task artifact. Reference the returned download_url; do not create a second OOXML file manually.",
+    });
+  }
+
+  async function createConversationPdfArtifact(input: {
+    session: SessionRecord;
+    sessionId: string;
+    userText: string;
+    actionId: string;
+    outputName: string;
+    title: string;
+    contentMarkdown: string;
+  }): Promise<Record<string, unknown>> {
+    return createConversationStructuredWorkerArtifact({
+      ...input,
+      content: input.contentMarkdown,
+      extension: "pdf",
+      artifactLabel: "PDF",
+      sourceSelectionReason: "The PDF Skill supplied complete Markdown source content.",
+      fallbackReason: "The approved Artifact Worker rendered and validated the model's Markdown PDF source.",
+      successMessage: "The PDF was rendered, validated, and persisted as a Task artifact. Reference the returned download_url; do not create a second PDF manually.",
+    });
+  }
+
   async function prepareConversationArtifactWorkerDeliverable(input: {
     session: SessionRecord;
     sessionId: string;
     userText: string;
     request: ConversationFileDeliverableRequest;
+    turnRequestId?: string | null;
     signal?: AbortSignal;
     initialEvidence: ConversationProviderEvidence | {
       response_source: "deterministic_fallback";
@@ -6154,6 +7113,7 @@ export function createApp(options?: {
           sessionId: input.sessionId,
           request: input.request,
           sourceContentOverride: extractedSourceContent,
+          turnRequestId: input.turnRequestId,
           signal: contentSignal,
         });
       } catch (error) {
@@ -6194,6 +7154,7 @@ export function createApp(options?: {
     sessionId: string;
     userText: string;
     fallbackText: string;
+    executionBudget?: ConversationProviderExecutionBudget;
   }): Promise<{
     text: string;
     evidence: ConversationProviderEvidence | {
@@ -6206,6 +7167,7 @@ export function createApp(options?: {
         session: input.session,
         messages: listSessionMessages(input.sessionId),
         fetchImpl: options?.conversation?.fetchImpl,
+        executionBudget: input.executionBudget,
         onBeforeContextCompaction: async (event) => {
           await runBackgroundMemoryReviewFailOpen(input.sessionId, {
             fetchImpl: options?.conversation?.fetchImpl,
@@ -6229,6 +7191,15 @@ export function createApp(options?: {
         };
       }
       const usesChinese = /[\u3400-\u9fff]/u.test(input.userText);
+      const failureCode = String((error as { code?: unknown })?.code || "");
+      if (failureCode === "agent_capability_gap") {
+        return {
+          text: usesChinese
+            ? `执行方案尚有未解决的 Agent 能力或权限缺口：${fallbackReason}。这不是模型连接失败；Proposal 已保留。请打开“Review plan”，为受影响节点选择符合角色要求的 Agent，并启用缺失工具后重新确认。`
+            : `The execution plan has unresolved Agent capability or permission gaps: ${fallbackReason}. This is not a model connection failure, and the Proposal was preserved. Open Review plan, assign Agents that satisfy the required roles, enable the missing tools, and confirm again.`,
+          evidence: { response_source: "deterministic_fallback", fallback_reason: fallbackReason },
+        };
+      }
       return {
         text: usesChinese
           ? `模型连接失败：${fallbackReason}。本轮没有创建或修改工作流。请重试，或在 Settings 中重新测试这个 Connection。`
@@ -6241,9 +7212,9 @@ export function createApp(options?: {
     }
   }
 
-  async function runSessionConversationTurn(
+  async function runSessionConversationTurnAttempt(
     input: ConversationStreamTurnInput,
-  ): Promise<ConversationStreamTurnResult> {
+  ): Promise<ConversationStreamTurnResult | ConversationTurnResumeDirective> {
     const session = getSession(input.sessionId);
     if (!session) throw Object.assign(new Error("Mission not found."), { code: "not_found" });
     const turnLease = input.turnLease;
@@ -6255,6 +7226,7 @@ export function createApp(options?: {
       }
     };
     assertTurnLease();
+    const turnRequestId = input.turnRequestId?.trim() || null;
     const memoryAdmission = options?.runtimeMemoryMonitor?.admission();
     if (memoryAdmission && !memoryAdmission.allowed) {
       throw Object.assign(
@@ -6335,10 +7307,16 @@ export function createApp(options?: {
 
     const userText = String(userMessage.content.text || "").trim();
     if (!userText) throw Object.assign(new Error("content is required."), { code: "invalid_request" });
-    const resumeSource = input.resumeLatestUser
-      ? getLatestTaskCheckpoint(input.sessionId, session.workspace_id)
+    if (!input.resumeLatestUser) reopenTerminalConversationTask(session);
+    const checkpointAtTurnStart = getLatestTaskCheckpoint(input.sessionId, session.workspace_id);
+    // A new message sent at a persisted interruption boundary is guidance for
+    // that continuation, not an unrelated turn. Consume the checkpoint under
+    // the current fenced Turn lease so Send and Continue cannot race or create
+    // duplicate work.
+    const resumeSource = checkpointAtTurnStart?.status === "resumable"
+      ? checkpointAtTurnStart
       : null;
-    const checkpoint = beginTaskCheckpoint({
+    let checkpoint = beginTaskCheckpoint({
       session,
       sourceUserMessageId: userMessage.message_id,
       resumeFrom: resumeSource?.status === "resumable" ? resumeSource : null,
@@ -6349,17 +7327,125 @@ export function createApp(options?: {
         code: "task_checkpoint_resume_limit",
       });
     }
+    const runtimeAtTurnStart = buildLongTaskRuntimeState(session, checkpoint);
+    checkpoint = updateTaskCheckpointLongTaskRuntime(checkpoint, runtimeAtTurnStart);
+    const providerExecutionBudget = conversationProviderExecutionBudget(runtimeAtTurnStart);
+    if (resumeSource?.status === "resumable") {
+      // Continue consumes the previous interruption decision. The new attempt
+      // owns the lifecycle now, so a successful result must not inherit the old
+      // waiting_human state and get stranded after completion.
+      session.status = "draft";
+      session.metadata = {
+        ...getSessionMetadataObject(session),
+        pending_decision: null,
+        latest_orchestrator_intent: input.automaticResume
+          ? "task_checkpoint_auto_resumed"
+          : "task_checkpoint_manually_resumed",
+      };
+    }
+    await input.onStarted?.({
+      userMessage,
+      providerConnectionId: activeConnectionId,
+      model: activeModel,
+      checkpointId: checkpoint.checkpoint_id,
+    });
+    // The caller already published a durable retry phase before recursively
+    // resuming this Turn. Keep that phase visible while the retry attempt is in
+    // flight; replacing it immediately makes the retry counter impossible to
+    // observe in Studio.
+    if (!input.automaticResume) {
+      await input.onPhase?.({
+        phase: "understanding",
+        summary: "Understanding the request and checking the current Task state",
+      });
+    }
     const resumeContract = resumeSource?.status === "resumable"
       ? taskCheckpointResumePrompt(checkpoint)
       : undefined;
+    const reusableCheckpointActions = checkpointReusableConversationActions(input.sessionId, resumeSource);
+    const reusableCheckpointActionIds = reusableCheckpointActions.map((action) => action.action_id);
+    const resumeToolHistory = checkpointResumeToolHistory(reusableCheckpointActions);
     const goalBeforeInterpretation = session.current_goal;
     const seededGoal = !session.current_goal && !!userText;
-    const interpretation = await interpretSessionMessage({
-      sessionId: input.sessionId,
-      session,
-      userText,
-      seededGoal,
-    });
+    const delegatedAgentTurn = getSessionMetadataObject(session).subagent === true;
+    const pinnedRouteProfile = input.resumeLatestUser
+      ? reusableCheckpointRouteProfile({ checkpoint: resumeSource, session })
+      : null;
+    const persistedIntent = typeof session.metadata?.latest_orchestrator_intent === "string" && [
+      "capture_goal", "clarify", "ask_status", "add_constraint", "ask_draft",
+      "ask_plan", "ask_revise", "ask_confirm", "ask_run",
+    ].includes(session.metadata.latest_orchestrator_intent)
+      ? session.metadata.latest_orchestrator_intent as Awaited<ReturnType<typeof interpretSessionMessage>>["intent"]
+      : "add_constraint";
+    const persistedOpenQuestions = Array.isArray(session.metadata?.open_questions)
+      ? session.metadata.open_questions.filter((item): item is string => typeof item === "string")
+      : [];
+    const interpretation: Awaited<ReturnType<typeof interpretSessionMessage>> = pinnedRouteProfile
+      ? {
+          intent: persistedIntent,
+          workingGoal: session.current_goal || userText,
+          constraintsSummary: typeof session.metadata?.constraints_summary === "string"
+            ? session.metadata.constraints_summary
+            : null,
+          pendingDecision: typeof session.metadata?.pending_decision === "string"
+            ? session.metadata.pending_decision
+            : null,
+          openQuestions: persistedOpenQuestions,
+          primaryOpenQuestion: persistedOpenQuestions[0] || null,
+          turnText: "Continuing the current Turn from its persisted route and capability profile.",
+          shouldAutoDraft: false,
+          shouldAutoPlan: false,
+          shouldAutoRevise: false,
+          reviseInstructions: null,
+          shouldMarkRouteStale: false,
+          staleReason: null,
+          constraintEffect: null,
+          orchestrationDecision: structuredClone(pinnedRouteProfile.orchestration_decision),
+        }
+      : await interpretSessionMessage({
+          sessionId: input.sessionId,
+          session,
+          userText,
+          seededGoal,
+        });
+    // Main Agent only is a hard capability boundary, not a prompt preference. A
+    // request that signals multi-Agent or durable orchestration cannot be silently
+    // upgraded to a DAG Proposal; it is blocked before any orchestration context or
+    // Provider contract is built.
+    const executionRoutePreference = getTaskExecutionRoutePreference(session);
+    const singleAgentBoundaryBlocked = !delegatedAgentTurn &&
+      executionRoutePreference.mode === "direct" &&
+      (interpretation.orchestrationDecision.requires_dag || interpretation.intent === "ask_draft");
+    const providerDagProposalRequired = !singleAgentBoundaryBlocked &&
+      !delegatedAgentTurn &&
+      Boolean(interpretation.workingGoal) &&
+      (interpretation.intent === "ask_draft" || (
+        interpretation.orchestrationDecision.requires_dag &&
+        !listSessionDagProposals(input.sessionId).some((proposal) =>
+          ["review_ready", "confirmed"].includes(proposal.status)
+        )
+      ));
+    if (delegatedAgentTurn) {
+      // A delegated node prompt often contains words such as "confirm", "review",
+      // or "workflow" inside its objective and dependency evidence. Those are task
+      // data, not Main Agent conversation commands. Keep delegated turns on the
+      // Provider/tool path so they cannot accidentally draft or confirm another DAG.
+      interpretation.intent = "add_constraint";
+      interpretation.workingGoal = session.current_goal || userText;
+      interpretation.constraintsSummary = typeof session.metadata?.constraints_summary === "string"
+        ? session.metadata.constraints_summary
+        : null;
+      interpretation.pendingDecision = null;
+      interpretation.openQuestions = [];
+      interpretation.primaryOpenQuestion = null;
+      interpretation.shouldAutoDraft = false;
+      interpretation.shouldAutoPlan = false;
+      interpretation.shouldAutoRevise = false;
+      interpretation.reviseInstructions = null;
+      interpretation.shouldMarkRouteStale = false;
+      interpretation.staleReason = null;
+      interpretation.constraintEffect = null;
+    }
     const metadataBeforePersist = getSessionMetadataObject(session);
     session.current_goal = interpretation.workingGoal;
     session.metadata = {
@@ -6368,7 +7454,9 @@ export function createApp(options?: {
       constraints_summary: interpretation.constraintsSummary,
       open_questions: interpretation.openQuestions,
       pending_decision: interpretation.pendingDecision,
-      orchestration_decision: interpretation.orchestrationDecision,
+      orchestration_decision: delegatedAgentTurn
+        ? metadataBeforePersist.orchestration_decision ?? null
+        : interpretation.orchestrationDecision,
       latest_orchestrator_intent: interpretation.intent,
       route_stale: interpretation.shouldMarkRouteStale
         ? true
@@ -6382,13 +7470,6 @@ export function createApp(options?: {
     assertTurnLease();
     syncSessionWorkingState(input.sessionId, session);
     saveSession(session);
-    await input.onStarted?.({
-      userMessage,
-      providerConnectionId: activeConnectionId,
-      model: activeModel,
-      checkpointId: checkpoint.checkpoint_id,
-    });
-
     const explicitTargetArtifactId =
       input.targetArtifactId?.trim() ||
       (typeof userMessage.content.target_artifact_id === "string"
@@ -6443,7 +7524,117 @@ export function createApp(options?: {
       fallback_reason: string;
     };
     try {
-      if (fileClarification) {
+      if (interpretation.shouldAutoDraft && interpretation.workingGoal) {
+        await input.onPhase?.({
+          phase: "planning",
+          summary: "Matching Agents and building the DAG proposal",
+        });
+        const drafted = await performSessionDagDraft({
+          sessionId: input.sessionId,
+          session,
+          latestGoal: interpretation.workingGoal,
+        });
+        const conformance = drafted.proposal.metadata.intent_conformance;
+        const conformanceFailed = isPlainObject(conformance) && conformance.status === "failed";
+        const conformanceGaps = conformanceFailed && Array.isArray(conformance.gaps)
+          ? conformance.gaps.filter((item): item is string => typeof item === "string")
+          : [];
+        streamedText = /[\u3400-\u9fff]/u.test(userText)
+          ? conformanceFailed
+            ? `已创建真实 DAG Proposal ${drafted.proposal.proposal_id}，但生成结构与明确需求不一致，当前不可确认或启动：${conformanceGaps.join("；")}`
+            : `已创建真实 DAG Proposal ${drafted.proposal.proposal_id}，包含 ${drafted.proposal.dag_definition?.nodes.length || 0} 个节点。它已进入待确认状态，确认后才会编译并启动 Agent DAG。`
+          : conformanceFailed
+            ? `Created durable DAG Proposal ${drafted.proposal.proposal_id}, but it does not conform to the explicit DAG brief and cannot be confirmed or started: ${conformanceGaps.join("; ")}`
+            : `Created durable DAG Proposal ${drafted.proposal.proposal_id} with ${drafted.proposal.dag_definition?.nodes.length || 0} nodes. It is awaiting confirmation before an Agent DAG is compiled and started.`;
+        await input.onDelta(streamedText);
+        conversationEvidence = {
+          response_source: "deterministic_fallback",
+          fallback_reason: "Control Plane created the canonical DAG proposal from the resolved orchestration intent.",
+        };
+      } else if (interpretation.intent === "ask_status") {
+        streamedText = buildAuthoritativeConversationStatus(input.sessionId, userText);
+        await input.onDelta(streamedText);
+        conversationEvidence = {
+          response_source: "deterministic_fallback",
+          fallback_reason: "Control Plane returned authoritative persisted orchestration state.",
+        };
+      } else if (singleAgentBoundaryBlocked) {
+        streamedText = /[㐀-鿿]/u.test(userText)
+          ? "当前执行策略为 Main Agent only，但此请求需要多 Agent 协作或 durable 工作流（checkpoint/恢复/独立评审），已阻止。请将执行策略切换为 Auto 后重试，或简化请求以在主 Agent 内完成。"
+          : "This Task is locked to Main Agent only, but the request requires multi-Agent collaboration or a durable workflow (checkpoints, recovery, or independent review). Switch the execution strategy to Auto and retry, or simplify the request to run within the Main Agent.";
+        await input.onDelta(streamedText);
+        session.status = "waiting_human";
+        session.metadata = {
+          ...getSessionMetadataObject(session),
+          pending_decision: "Switch the execution strategy to Auto, or simplify the request to run within the Main Agent.",
+          latest_orchestrator_intent: "single_agent_boundary_blocked",
+        };
+        conversationEvidence = {
+          response_source: "deterministic_fallback",
+          fallback_reason: "Main Agent only blocked a request that requires multi-Agent or durable DAG orchestration.",
+        };
+      } else if (interpretation.intent === "ask_confirm") {
+        const proposals = listSessionDagProposals(input.sessionId);
+        const latestProposalId = typeof session.metadata?.latest_proposal_id === "string"
+          ? session.metadata.latest_proposal_id
+          : null;
+        const proposal = proposals.find((candidate) =>
+          candidate.proposal_id === latestProposalId &&
+          candidate.status === "review_ready"
+        ) || proposals.find((candidate) =>
+          candidate.status === "review_ready"
+        ) || null;
+        if (proposal) {
+          streamedText = /[\u3400-\u9fff]/u.test(userText)
+            ? `Proposal ${proposal.proposal_id} 已准备好。请在 Proposal 审批界面使用该 Proposal ID 执行明确确认；聊天中的“确认”“好的”等短语不会启动 DAG。`
+            : `Proposal ${proposal.proposal_id} is ready. Confirm this exact Proposal ID with the Proposal approval action; conversational short phrases such as “confirm” or “okay” never start a DAG.`;
+        } else {
+          streamedText = /[\u3400-\u9fff]/u.test(userText)
+            ? "当前没有待确认的 DAG Proposal。请先生成工作流 Proposal。"
+            : "There is no review-ready DAG Proposal to confirm. Create a workflow Proposal first.";
+          session.status = "waiting_human";
+          session.metadata = {
+            ...getSessionMetadataObject(session),
+            pending_decision: "Create a DAG Proposal before confirmation.",
+            latest_orchestrator_intent: "dag_proposal_missing",
+          };
+        }
+        await input.onDelta(streamedText);
+        conversationEvidence = {
+          response_source: "deterministic_fallback",
+          fallback_reason: "Control Plane requires the explicit Proposal approval action instead of inferring approval from conversational text.",
+        };
+      } else if (interpretation.intent === "ask_run" && interpretation.workingGoal) {
+        await input.onPhase?.({
+          phase: "starting",
+          summary: "Validating execution prerequisites and starting the DAG",
+        });
+        const started = await performSessionRun({
+          sessionId: input.sessionId,
+          session,
+          latestGoal: interpretation.workingGoal,
+          validationMode: "strict",
+        });
+        if (!started.ok) {
+          streamedText = /[\u3400-\u9fff]/u.test(userText)
+            ? `未启动 DAG：${String(started.body.message || "执行条件尚未满足。")} `
+            : `DAG was not started: ${String(started.body.message || "Execution prerequisites are not satisfied.")}`;
+          session.status = "waiting_human";
+        } else {
+          const refreshed = getSession(input.sessionId);
+          const dagId = typeof refreshed?.metadata?.latest_agent_dag_id === "string"
+            ? refreshed.metadata.latest_agent_dag_id
+            : null;
+          streamedText = /[\u3400-\u9fff]/u.test(userText)
+            ? `已启动真实 Agent DAG${dagId ? ` ${dagId}` : ""}。${buildAuthoritativeConversationStatus(input.sessionId, userText)}`
+            : `Started the durable Agent DAG${dagId ? ` ${dagId}` : ""}. ${buildAuthoritativeConversationStatus(input.sessionId, userText)}`;
+        }
+        await input.onDelta(streamedText);
+        conversationEvidence = {
+          response_source: "deterministic_fallback",
+          fallback_reason: "Control Plane executed the confirmed route from durable state.",
+        };
+      } else if (fileClarification) {
         streamedText = fileClarification.message;
         await input.onDelta(streamedText);
         conversationEvidence = {
@@ -6483,6 +7674,7 @@ export function createApp(options?: {
               sessionId: input.sessionId,
               toolCallId: `artifact_worker_batch_${checkpoint.checkpoint_id}`,
               toolName: "artifact_worker_run",
+              turnRequestId,
               arguments: workerArguments,
               riskLevel: "T2",
               executor: "runtime-worker",
@@ -6510,7 +7702,13 @@ export function createApp(options?: {
         let batchCanExecute = true;
         if (workerAction) {
           await emitBatchProgress("running", "Preparing multi-file Artifact Worker batch");
-          markConversationActionPendingApproval(workerAction);
+          markConversationActionPendingApproval(workerAction, {
+            type: "capability.approve",
+            capability_id: "artifact_worker_run",
+            executor: "worker",
+            risk_level: "T2",
+            arguments: workerArguments,
+          });
           await emitBatchProgress("pending_approval", `Generating ${workerRequests.length} binary file(s) requires one-time confirmation`);
           if (!input.onDesktopCapability) {
             batchCanExecute = false;
@@ -6591,6 +7789,7 @@ export function createApp(options?: {
                   sessionId: input.sessionId,
                   userText,
                   request,
+                  turnRequestId,
                   signal: input.signal,
                   initialEvidence,
                   sharedGeneratedContent: shareDocumentContent ? sharedGeneratedContent : null,
@@ -6625,6 +7824,7 @@ export function createApp(options?: {
                   session,
                   sessionId: input.sessionId,
                   request,
+                  turnRequestId,
                   signal: input.signal,
                 });
                 if (!generated.file) {
@@ -6689,7 +7889,10 @@ export function createApp(options?: {
             });
             updateTaskCheckpointLongTaskRuntime(
               completedCheckpoint,
-              buildLongTaskRuntimeState(session, completedCheckpoint),
+              buildLongTaskRuntimeState(session, completedCheckpoint, {
+                evidence: latestProviderEvidence,
+                messageId: lastAssistantMessage.message_id,
+              }),
             );
             return {
               session: buildSessionSummary(input.sessionId) || session,
@@ -6748,6 +7951,7 @@ export function createApp(options?: {
             sessionId: input.sessionId,
             toolCallId: `artifact_worker_${checkpoint.checkpoint_id}`,
             toolName: "artifact_worker_run",
+            turnRequestId,
             arguments: workerArguments,
             riskLevel: "T2",
             executor: "runtime-worker",
@@ -6770,7 +7974,13 @@ export function createApp(options?: {
             }
           };
           await emitWorkerProgress("running", "Preparing sandboxed Artifact Worker");
-          markConversationActionPendingApproval(workerAction);
+          markConversationActionPendingApproval(workerAction, {
+            type: "capability.approve",
+            capability_id: "artifact_worker_run",
+            executor: "worker",
+            risk_level: "T2",
+            arguments: workerArguments,
+          });
           await emitWorkerProgress("pending_approval", "Artifact generation requires one-time confirmation");
           conversationEvidence = {
             response_source: "deterministic_fallback",
@@ -6879,6 +8089,7 @@ export function createApp(options?: {
                     sessionId: input.sessionId,
                     request: fileDeliverableRequest,
                     sourceContentOverride: extractedSourceContent,
+                    turnRequestId,
                     signal: input.signal,
                   });
                   if (!generated.file) {
@@ -6942,7 +8153,10 @@ export function createApp(options?: {
                 });
                 updateTaskCheckpointLongTaskRuntime(
                   completedCheckpoint,
-                  buildLongTaskRuntimeState(session, completedCheckpoint),
+                  buildLongTaskRuntimeState(session, completedCheckpoint, {
+                    evidence: workerEvidence.response_source === "provider" ? workerEvidence : null,
+                    messageId: persisted.assistantMessage.message_id,
+                  }),
                 );
                 await input.onDelta(String(persisted.assistantMessage.content.text || ""));
                 return {
@@ -6988,6 +8202,7 @@ export function createApp(options?: {
             session,
             sessionId: input.sessionId,
             request: fileDeliverableRequest,
+            turnRequestId,
             signal: input.signal,
           });
           if (generated.file) {
@@ -7012,7 +8227,10 @@ export function createApp(options?: {
             });
             updateTaskCheckpointLongTaskRuntime(
               completedCheckpoint,
-              buildLongTaskRuntimeState(session, completedCheckpoint),
+              buildLongTaskRuntimeState(session, completedCheckpoint, {
+                evidence: generated.evidence,
+                messageId: assistantMessage.message_id,
+              }),
             );
             await input.onDelta(String(assistantMessage.content.text || ""));
             await runBackgroundMemoryReviewFailOpen(input.sessionId, {
@@ -7041,6 +8259,12 @@ export function createApp(options?: {
           };
         }
       } else {
+        if (!input.automaticResume) {
+          await input.onPhase?.({
+            phase: "responding",
+            summary: "The selected model is working on the response",
+          });
+        }
         const remainingToolRounds = typeof input.maxToolRounds === "number"
           ? Math.max(0, Math.floor(input.maxToolRounds) - (input.accumulatedToolRounds || 0))
           : undefined;
@@ -7052,16 +8276,168 @@ export function createApp(options?: {
             code: "conversation_tool_round_limit",
           });
         }
+        const providerDagOrchestrationContext = providerDagProposalRequired
+          ? await buildProviderDagProposalContext(session, interpretation.workingGoal || userText)
+          : undefined;
+        const providerDagResponseContract = providerDagProposalRequired
+          ? [
+              resumeContract,
+              "This turn requires one durable DAG Proposal. The Control Plane already supplied the available Agent registry and Workflow recommendation. Call dag_propose exactly once with the complete graph or recommended template. Represent explicitly requested parallel Agents as sibling nodes with identical dependency depth in that one Proposal. Do not substitute prose or multiple top-level delegate_task calls. If the requested structure cannot be preserved, call dag_propose with the best faithful draft so the Control Plane can expose the blocking validation gaps.",
+            ].filter(Boolean).join("\n\n")
+          : resumeContract;
+        const allProviderToolNames = getConversationToolDefinitions(
+          session.workspace_id || "default",
+          input.allowedToolNames,
+        ).map((tool) => tool.name);
+        const existingDagProposals = listSessionDagProposals(input.sessionId);
+        // Per-turn execution shape, threaded separately from the legacy mode so
+        // that Auto can reach `delegated` without being collapsed to direct.
+        // Legacy persisted decisions predate the field; map them by mode.
+        const turnExecutionShape = interpretation.orchestrationDecision.turn_execution_shape ??
+          (interpretation.orchestrationDecision.mode === "direct" ? "direct" : "durable_dag");
+        const capabilityProjection = pinnedRouteProfile
+          ? restoreCheckpointCapabilityProjection(pinnedRouteProfile, allProviderToolNames)
+          : projectConversationCapabilities({
+              message: userText,
+              mode: turnExecutionShape === "direct" ? "direct" : "orchestration",
+              requiresDag: interpretation.orchestrationDecision.requires_dag,
+              hasAttachments: conversationFileCandidates(input.sessionId).length > 0,
+              hasConfirmedDag: existingDagProposals.some((proposal) => proposal.status === "confirmed"),
+              // Legacy/orphaned checkpoints may predate route snapshots. Keep
+              // their recovery broad once, then persist the resolved profile
+              // for every later child in the same lineage.
+              isCheckpointResume: Boolean(resumeSource) || input.automaticResume === true,
+              hasUnfinishedToolChain: resumeToolHistory.length > 0,
+              callerAllowedToolNames: allProviderToolNames,
+            });
+        const directDiscoverableToolNames = turnExecutionShape === "direct"
+          ? allProviderToolNames.filter((toolName) =>
+              !["workflow_recommend", "dag_propose", "delegate_task", "delegate_batch"].includes(toolName)
+            )
+          : null;
+        const persistedDiscoverableToolNames = pinnedRouteProfile?.discoverable_tool_names === null
+          ? null
+          : pinnedRouteProfile?.discoverable_tool_names.filter((toolName) => allProviderToolNames.includes(toolName));
+        const discoverableToolNames = persistedDiscoverableToolNames === undefined
+          ? directDiscoverableToolNames
+          : persistedDiscoverableToolNames;
+        if (!pinnedRouteProfile) {
+          const routePreference = getTaskExecutionRoutePreference(session);
+          checkpoint = updateTaskCheckpointRouteProfile(checkpoint, {
+            schema_version: 1,
+            source_user_message_id: checkpoint.source_user_message_id,
+            orchestration_decision: structuredClone(interpretation.orchestrationDecision),
+            capability_projection: structuredClone(capabilityProjection),
+            discoverable_tool_names: discoverableToolNames ? [...discoverableToolNames] : null,
+            route_preference_updated_at: routePreference.updated_at,
+            dag_proposal_state_signature: dagProposalStateSignature(input.sessionId),
+            created_at: nowIso(),
+          });
+        }
+        if (capabilityProjection.profile === "clock_lookup") {
+          const clockResult = await executeConversationTool({
+            session,
+            call: { id: `${turnRequestId || userMessage.message_id}:clock`, name: "system_clock_read", arguments: {} },
+            turnRequestId,
+            reusableActionIds: reusableCheckpointActionIds,
+            signal: input.signal,
+            onProgress: input.onToolProgress,
+          });
+          const renderedClock = renderClockToolResult(userText, clockResult);
+          if (!renderedClock) throw Object.assign(new Error("Trusted system clock could not be read."), {
+            code: "system_clock_unavailable",
+          });
+          streamedText = renderedClock;
+          await input.onDelta(renderedClock);
+          conversationEvidence = {
+            response_source: "provider",
+            provider_connection_id: activeConnectionId || "control-plane",
+            provider: "control-plane",
+            protocol: "openai-compatible",
+            model: activeModel || "deterministic-clock",
+            requested_model: activeModel || "deterministic-clock",
+            response_model: null,
+            usage: { input_tokens: 0, output_tokens: 0, input_token_accounting: "reported" },
+            finish_reason: "stop",
+            continuation_rounds: 0,
+            semantic_repair_rounds: 0,
+            continuation_limit_reached: false,
+            context_compacted: false,
+            compaction_count: 0,
+            in_loop_compaction_count: 0,
+            context_snapshot_id: null,
+            context_pressure_peak_tokens: 0,
+            active_context_tokens: 0,
+            projected_tool_count: 1,
+            projected_tool_names: ["system_clock_read"],
+            tool_schema_tokens_estimated: 0,
+            capability_projection: {
+              profile: capabilityProjection.profile,
+              confidence: capabilityProjection.confidence,
+              finalization_mode: capabilityProjection.finalization_mode,
+              reason: capabilityProjection.reason,
+            },
+            pruned_tool_result_count: 0,
+            repeated_tool_call_limit_reached: false,
+            tool_rounds: 1,
+            tool_round_limit_reached: false,
+            action_ids: clockResult.action_id ? [clockResult.action_id] : [],
+            memory_context_id: null,
+            active_skills: [],
+            completion_contract: {
+              status: "satisfied",
+              reason: "The trusted Control Plane clock produced the requested current time.",
+              successful_action_ids: clockResult.action_id ? [clockResult.action_id] : [],
+              failed_action_ids: [],
+            },
+          };
+        } else {
+        const providerAllowedToolNames = providerDagProposalRequired
+          ? new Set(allProviderToolNames.filter((toolName) =>
+              !["agent_list", "agent_team_list", "workflow_recommend", "delegate_task", "delegate_batch"].includes(toolName)
+            ))
+          : capabilityProjection.allowed_tool_names !== null
+            ? new Set(capabilityProjection.allowed_tool_names)
+          : turnExecutionShape === "delegated"
+            ? new Set(allProviderToolNames.filter((toolName) =>
+                !["workflow_recommend", "dag_propose"].includes(toolName)
+              ))
+          : turnExecutionShape === "direct"
+            ? new Set(allProviderToolNames.filter((toolName) =>
+                !["workflow_recommend", "dag_propose", "delegate_task", "delegate_batch"].includes(toolName)
+              ))
+            : input.allowedToolNames;
+        const providerDiscoverableToolNames = discoverableToolNames
+          ? new Set(discoverableToolNames)
+          : input.allowedToolNames;
+        const providerMaxToolRounds = capabilityProjection.max_tool_rounds === undefined
+          ? remainingToolRounds
+          : remainingToolRounds === undefined
+            ? capabilityProjection.max_tool_rounds
+            : Math.min(remainingToolRounds, capabilityProjection.max_tool_rounds);
+        const providerMaxToolCalls = capabilityProjection.max_tool_calls === undefined
+          ? remainingToolActions
+          : remainingToolActions === undefined
+            ? capabilityProjection.max_tool_calls
+            : Math.min(remainingToolActions, capabilityProjection.max_tool_calls);
         const reply = await streamProviderConversationReply({
           session,
           messages: listSessionMessages(input.sessionId),
           fetchImpl: options?.conversation?.fetchImpl,
           signal: input.signal,
-          responseContract: resumeContract,
-          allowedToolNames: input.allowedToolNames,
+          turnRequestId,
+          executionBudget: providerExecutionBudget,
+          responseContract: providerDagResponseContract,
+          orchestrationContext: providerDagOrchestrationContext,
+          allowedToolNames: providerAllowedToolNames,
+          discoverableToolNames: providerDiscoverableToolNames,
+          capabilityProjection,
+          latencyClass: resumeSource || input.automaticResume ? "long_task" : undefined,
           skillActivation: input.skillActivation,
-          maxToolRounds: remainingToolRounds,
-          maxToolCalls: remainingToolActions,
+          maxToolRounds: providerMaxToolRounds,
+          maxToolCalls: providerMaxToolCalls,
+          reusableActionIds: reusableCheckpointActionIds,
+          resumeToolHistory,
           onBeforeContextCompaction: async (event) => {
             await runBackgroundMemoryReviewFailOpen(input.sessionId, {
               fetchImpl: options?.conversation?.fetchImpl,
@@ -7076,65 +8452,267 @@ export function createApp(options?: {
             streamedText += delta;
             await input.onDelta(delta);
           },
+          onReasoningActivity: async () => {
+            await input.onPhase?.({
+              phase: "responding",
+              summary: "The selected model is analyzing the task before producing the next visible update",
+            });
+          },
+          onReasoningDelta: input.onReasoningDelta,
+          onFallback: async ({ fromModel, toModel, reason }) => {
+            await input.onPhase?.({
+              phase: "retrying",
+              summary: `Switching from ${fromModel} to fallback model ${toModel} (${reason})`,
+            });
+          },
           onToolProgress: input.onToolProgress,
           onDesktopCapability: input.onDesktopCapability,
+          toolExecutor: options?.conversation?.toolExecutor || ((toolInput) => executeConversationTool({
+            ...toolInput,
+            reusableActionIds: reusableCheckpointActionIds,
+            createPresentationArtifact: (request) => createConversationPresentationArtifact({
+              session,
+              sessionId: input.sessionId,
+              userText,
+              ...request,
+            }),
+            createDocumentArtifact: (request) => createConversationDocumentArtifact({
+              session,
+              sessionId: input.sessionId,
+              userText,
+              ...request,
+            }),
+            createSpreadsheetArtifact: (request) => createConversationSpreadsheetArtifact({
+              session,
+              sessionId: input.sessionId,
+              userText,
+              ...request,
+            }),
+            createPdfArtifact: (request) => createConversationPdfArtifact({
+              session,
+              sessionId: input.sessionId,
+              userText,
+              ...request,
+            }),
+          })),
         });
         streamedText = reply.text;
         conversationEvidence = reply.evidence;
+        if (providerDagProposalRequired) {
+          const dagProposalAction = reply.evidence.action_ids
+            .map((actionId) => getConversationAction(input.sessionId, actionId))
+            .find((action) => action?.tool_name === "dag_propose" && action.status === "succeeded");
+          if (!dagProposalAction) {
+            throw Object.assign(new Error(
+              "未使用所选模型完成规划：Main Agent 没有调用 dag_propose，未创建可校验的 DAG Proposal。",
+            ), {
+              code: "conversation_dag_proposal_required",
+              requested_provider_connection_id: activeConnectionId,
+              requested_model: activeModel,
+              partial_evidence: {
+                ...reply.evidence,
+                completion_contract: {
+                  ...reply.evidence.completion_contract,
+                  status: "blocked",
+                  reason: "Main Agent did not call dag_propose, so no validated DAG Proposal was created.",
+                },
+              },
+            });
+          }
+        }
+        }
       }
     } catch (error) {
       conversationTurnFailed = true;
-      const fallbackReason = error instanceof Error ? error.message : "Conversation Provider failed.";
+      const signalReason = input.signal?.reason;
+      const signalReasonCode = signalReason && typeof signalReason === "object" && "code" in signalReason
+        ? String((signalReason as { code?: unknown }).code || "")
+        : "";
+      const rawErrorCode = error && typeof error === "object" && "code" in error
+        ? String((error as { code?: unknown }).code || "conversation_failed")
+        : "conversation_failed";
+      const manuallyInterrupted = rawErrorCode === "conversation_manual_interrupt" ||
+        signalReasonCode === "conversation_manual_interrupt";
+      const providerTimedOut = rawErrorCode === "conversation_provider_timeout" ||
+        signalReasonCode === "conversation_provider_timeout";
+      const providerCircuitOpen = rawErrorCode === "conversation_provider_circuit_open";
+      const providerTimeoutSeconds = providerTimedOut && error && typeof error === "object" && "timeout_ms" in error &&
+        typeof (error as { timeout_ms?: unknown }).timeout_ms === "number"
+        ? Math.ceil(Number((error as { timeout_ms: number }).timeout_ms) / 1_000)
+        : 90;
+      const fallbackReason = providerTimedOut && signalReason instanceof Error
+        ? signalReason.message
+        : error instanceof Error
+          ? error.message
+          : "Conversation Provider failed.";
       const partialProviderEvidence = error && typeof error === "object" && "partial_evidence" in error
         ? (error as { partial_evidence?: ConversationProviderEvidence }).partial_evidence || null
         : null;
-      const errorCode = error && typeof error === "object" && "code" in error
-        ? String((error as { code?: unknown }).code || "conversation_failed")
-        : "conversation_failed";
+      const errorCode = manuallyInterrupted
+        ? "conversation_manual_interrupt"
+        : providerTimedOut
+          ? "conversation_provider_timeout"
+          : rawErrorCode;
       if (errorCode === "conversation_turn_lease_fenced") throw error;
       assertTurnLease();
-      const interrupted = input.signal?.aborted === true ||
+      const interrupted = providerTimedOut || providerCircuitOpen || input.signal?.aborted === true ||
         (error instanceof Error && error.name === "AbortError") ||
         /aborted|terminated|network|fetch failed|socket|timed out|DNS lookup|ENOTFOUND|EAI_AGAIN|HTTP (?:429|5\d\d)/iu.test(fallbackReason);
       const toolBudgetInterrupted = errorCode === "conversation_tool_round_limit" ||
         errorCode === "conversation_tool_call_limit";
-      const transientAuthorizationFailure = /HTTP 401/iu.test(fallbackReason) &&
-        Boolean(partialProviderEvidence?.action_ids.length);
-      const resumable = interrupted || toolBudgetInterrupted || transientAuthorizationFailure;
+      const hasPersistedToolEvidence = Boolean(
+        partialProviderEvidence?.action_ids.length ||
+        partialProviderEvidence?.tool_rounds ||
+        partialProviderEvidence?.completion_contract?.successful_action_ids.length ||
+        listConversationActions(input.sessionId).some((action) => action.status === "succeeded"),
+      );
+      const transientAuthorizationFailure = /HTTP 401/iu.test(fallbackReason) && hasPersistedToolEvidence;
+      const providerRejectedContinuation = errorCode === "conversation_provider_http_error" &&
+        /HTTP 400/iu.test(fallbackReason) &&
+        hasPersistedToolEvidence;
+      const workspaceInterrupted = errorCode === "conversation_workspace_interrupted";
+      const capabilityGapBlocked = errorCode === "agent_capability_gap";
+      const resumable = manuallyInterrupted || workspaceInterrupted || interrupted || toolBudgetInterrupted ||
+        transientAuthorizationFailure || providerRejectedContinuation;
       const partialToolRounds = partialProviderEvidence?.tool_rounds || 0;
       const toolBudgetAfterAttempt = (input.accumulatedToolRounds || 0) + partialToolRounds;
       const callerToolBudgetAvailable = typeof input.maxToolRounds !== "number" || (
         toolBudgetAfterAttempt < input.maxToolRounds &&
         listConversationActions(input.sessionId).length < input.maxToolRounds
       );
-      const willAutoResume = resumable && callerToolBudgetAvailable && checkpoint.auto_resume_eligible &&
+      // A no-first-response timeout is visible and user recoverable. Do not
+      // silently spend all automatic resume attempts on the same dead route.
+      const willAutoResume = resumable && !manuallyInterrupted && !providerTimedOut && !providerCircuitOpen && !workspaceInterrupted &&
+        !providerRejectedContinuation && callerToolBudgetAvailable && checkpoint.auto_resume_eligible &&
         checkpoint.resume_attempts < checkpoint.max_resume_attempts;
-      transitionTaskCheckpoint(checkpoint, {
-        status: resumable ? "resumable" : "failed",
-        reason: interrupted || transientAuthorizationFailure
-          ? input.signal?.aborted
-            ? "client_disconnected"
-            : "provider_interrupted"
-          : toolBudgetInterrupted
-            ? "tool_round_limit"
-            : "unrecoverable_error",
-        detail: fallbackReason,
-        progressSummary: streamedText || "The model turn stopped before a complete reply was available.",
-        nextAction: resumable
-          ? "Resume from the persisted checkpoint without repeating completed work."
-          : "Review the error and retry with corrected configuration or guidance.",
-        errorCode,
-        errorMessage: fallbackReason,
-        providerEvidence: partialProviderEvidence,
-      });
+      if (capabilityGapBlocked) {
+        transitionTaskCheckpoint(checkpoint, {
+          status: "waiting_human",
+          reason: "waiting_approval",
+          detail: fallbackReason,
+          progressSummary: streamedText || "The DAG Proposal is preserved but cannot start until its capability gaps are resolved.",
+          nextAction: "Open Review plan, resolve the Agent role and tool capability gaps, then confirm the Proposal again.",
+          errorCode,
+          errorMessage: fallbackReason,
+          providerEvidence: partialProviderEvidence,
+        });
+        session.status = "waiting_human";
+        session.metadata = {
+          ...getSessionMetadataObject(session),
+          pending_decision: "Resolve the DAG Proposal capability gaps in Review plan, then confirm it again.",
+          latest_orchestrator_intent: "dag_proposal_capability_gap",
+        };
+      } else {
+        transitionTaskCheckpoint(checkpoint, {
+          status: resumable ? "resumable" : "failed",
+          reason: manuallyInterrupted
+            ? "manual_interrupt"
+            : workspaceInterrupted
+            ? "workspace_interrupted"
+            : interrupted || transientAuthorizationFailure || providerRejectedContinuation
+            ? input.signal?.aborted
+              ? "client_disconnected"
+              : "provider_interrupted"
+            : toolBudgetInterrupted
+              ? "tool_round_limit"
+              : "unrecoverable_error",
+          detail: fallbackReason,
+          progressSummary: manuallyInterrupted
+            ? streamedText || "Task stopped at your request. Completed work and conversation context are saved."
+            : streamedText || "The model turn stopped before a complete reply was available.",
+          nextAction: resumable
+            ? manuallyInterrupted
+              ? "Continue from the saved task state when you are ready."
+              : providerTimedOut
+              ? "Retry this response or switch the conversation model, then continue from the saved checkpoint."
+              : "Resume from the persisted checkpoint without repeating completed work."
+            : "Review the error and retry with corrected configuration or guidance.",
+          errorCode,
+          errorMessage: fallbackReason,
+          providerEvidence: partialProviderEvidence,
+        });
+      }
+      if (manuallyInterrupted) {
+        session.status = "waiting_human";
+        session.metadata = {
+          ...getSessionMetadataObject(session),
+          pending_decision: "Task stopped at your request. Continue from the saved task state when you are ready.",
+          latest_orchestrator_intent: "conversation_manual_interrupt",
+        };
+      } else if (workspaceInterrupted) {
+        session.status = "waiting_human";
+        session.metadata = {
+          ...getSessionMetadataObject(session),
+          pending_decision: "Restore the Workspace runtime, then explicitly continue from the persisted checkpoint.",
+          latest_orchestrator_intent: "workspace_runtime_interrupted",
+        };
+      } else if (providerTimedOut) {
+        session.status = "waiting_human";
+        session.metadata = {
+          ...getSessionMetadataObject(session),
+          pending_decision: "Retry the saved response or switch the conversation model.",
+          latest_orchestrator_intent: "conversation_provider_timeout",
+        };
+      } else if (providerRejectedContinuation) {
+        session.status = "waiting_human";
+        session.metadata = {
+          ...getSessionMetadataObject(session),
+          pending_decision: "The model rejected the tool continuation request. Retry from the saved checkpoint or switch models.",
+          latest_orchestrator_intent: "conversation_provider_continuation_rejected",
+        };
+      }
+      if (manuallyInterrupted) {
+        assertTurnLease();
+        saveSession(session);
+        throw Object.assign(
+          new Error("Task stopped. Conversation history, completed work, and generated files are saved; continue when you are ready."),
+          { code: "conversation_interrupted" },
+        );
+      }
       const usesChinese = /[\u3400-\u9fff]/u.test(userText);
-      const fallbackText = (error as { code?: unknown })?.code === "conversation_provider_unavailable"
-        ? buildSessionConversationReply({
+      if (willAutoResume) {
+        const nextResumeAttempt = checkpoint.resume_attempts + 1;
+        await input.onPhase?.({
+          phase: "retrying",
+          summary: usesChinese
+            ? `模型服务暂时不可用，正在从 Checkpoint 重试（${nextResumeAttempt}/${checkpoint.max_resume_attempts}）`
+            : `The model service is temporarily unavailable. Retrying from the checkpoint (${nextResumeAttempt}/${checkpoint.max_resume_attempts})`,
+        });
+        return {
+          automatic_resume: true,
+          next_input: {
+            ...input,
+            content: undefined,
+            resumeLatestUser: true,
+            automaticResume: true,
+            accumulatedToolRounds: toolBudgetAfterAttempt,
+            turnLease,
+          },
+        };
+      }
+      const providerTemporarilyUnavailable = providerTimedOut || providerCircuitOpen ||
+        /HTTP (?:429|5\d\d)|network|fetch failed|socket|timed out|DNS lookup|ENOTFOUND|EAI_AGAIN/iu.test(fallbackReason);
+      const automaticRetryLimitReached = resumable && checkpoint.auto_resume_eligible &&
+        checkpoint.resume_attempts >= checkpoint.max_resume_attempts;
+      const fallbackText = providerTimedOut && resumable
+        ? usesChinese
+          ? `模型在 ${providerTimeoutSeconds} 秒内没有返回响应。本轮已暂停并保存任务状态；点击“继续”重试，或先切换模型。`
+          : `The model did not return a response within ${providerTimeoutSeconds} seconds. This Turn is paused with its Task state saved; retry, or switch models first.`
+        : providerTemporarilyUnavailable && resumable
+        ? usesChinese
+          ? automaticRetryLimitReached
+            ? `模型服务持续不可用，自动重试已达到 ${checkpoint.max_resume_attempts}/${checkpoint.max_resume_attempts}。本轮已暂停，任务状态和已完成工作均已保存；请稍后重试或切换模型。`
+            : "模型服务暂时不可用，本轮已暂停，任务状态和已完成工作均已保存；请稍后继续。"
+          : automaticRetryLimitReached
+            ? `The model service remained unavailable after ${checkpoint.max_resume_attempts}/${checkpoint.max_resume_attempts} automatic retries. This Turn is paused and all Task state is saved; retry later or switch models.`
+            : "The model service is temporarily unavailable. This Turn is paused and all Task state is saved; continue later."
+        : (error as { code?: unknown })?.code === "conversation_provider_unavailable"
+          ? buildSessionConversationReply({
             session,
             sessionId: input.sessionId,
             userText,
             seededGoal,
-          })
+            })
           : streamedText
           ? usesChinese
             ? willAutoResume
@@ -7151,9 +8729,19 @@ export function createApp(options?: {
               : willAutoResume
                 ? `The model response was interrupted: ${fallbackReason}. Automatically resuming from the persistent checkpoint.`
                 : `The model response was interrupted: ${fallbackReason}. Continue this task from its persistent checkpoint.`
-          : usesChinese
-            ? `模型连接失败：${fallbackReason}。本轮没有创建或修改工作流。请重试，或在 Settings 中重新测试这个 Connection。`
-            : `Model connection failed: ${fallbackReason}. No workflow was created or changed. Retry, or test this Connection again in Settings.`;
+          : errorCode === "conversation_dag_proposal_required"
+            ? usesChinese
+              ? `未使用所选模型完成规划：Main Agent 没有调用 dag_propose，因此没有创建可校验、可审批的 DAG Proposal。请重试或切换模型。`
+              : `The selected model did not complete DAG planning: Main Agent did not call dag_propose, so no validated or reviewable DAG Proposal was created. Retry or switch models.`
+          : errorCode === "conversation_provider_model_mismatch" || errorCode === "conversation_selected_model_unavailable"
+            ? `未使用所选模型：${fallbackReason} 本轮已失败，未创建或启动工作流。`
+          : errorCode === "agent_capability_gap"
+            ? usesChinese
+              ? `执行方案尚有未解决的 Agent 能力或权限缺口：${fallbackReason}。这不是模型连接失败；Proposal 已保留。请打开“Review plan”，为受影响节点选择符合角色要求的 Agent，并启用缺失工具后重新确认。`
+              : `The execution plan has unresolved Agent capability or permission gaps: ${fallbackReason}. This is not a model connection failure, and the Proposal was preserved. Open Review plan, assign Agents that satisfy the required roles, enable the missing tools, and confirm again.`
+            : usesChinese
+              ? `模型连接失败：${fallbackReason}。本轮没有创建或修改工作流。请重试，或在 Settings 中重新测试这个 Connection。`
+              : `Model connection failed: ${fallbackReason}. No workflow was created or changed. Retry, or test this Connection again in Settings.`;
       streamedText += fallbackText;
       await input.onDelta(fallbackText);
       conversationEvidence = partialProviderEvidence || {
@@ -7226,6 +8814,30 @@ export function createApp(options?: {
       }
     }
 
+    const guardedOrchestrationClaims = conversationEvidence.response_source === "provider" && !delegatedAgentTurn
+      ? guardConversationOrchestrationClaims(input.sessionId, streamedText.trim())
+      : { text: streamedText.trim(), rejected: false, invalidIds: [] as string[] };
+    if (guardedOrchestrationClaims.rejected && conversationEvidence.response_source === "provider") {
+      const providerEvidence = conversationEvidence;
+      streamedText = guardedOrchestrationClaims.text;
+      await input.onDelta(`\n\n${guardedOrchestrationClaims.text}`);
+      conversationEvidence = {
+        ...providerEvidence,
+        completion_contract: {
+          ...providerEvidence.completion_contract,
+          status: "incomplete",
+          reason: "The Provider made an orchestration-state claim without a matching durable Control Plane record.",
+        },
+      };
+      session.status = "waiting_human";
+      session.metadata = {
+        ...getSessionMetadataObject(session),
+        pending_decision: "Create or start the DAG through the server-backed orchestration transition.",
+        latest_orchestrator_intent: "orchestration_claim_rejected",
+        rejected_orchestration_ids: guardedOrchestrationClaims.invalidIds,
+      };
+    }
+
     const guardedArtifactClaims = guardConversationArtifactClaims(input.sessionId, streamedText.trim());
     if (guardedArtifactClaims.rejected) {
       streamedText = guardedArtifactClaims.text;
@@ -7282,7 +8894,10 @@ export function createApp(options?: {
       session.workspace_id,
     ) || checkpoint;
     assertTurnLease();
-    const longTaskRuntime = buildLongTaskRuntimeState(session, latestCheckpoint);
+    const longTaskRuntime = buildLongTaskRuntimeState(session, latestCheckpoint, {
+      evidence: providerEvidence,
+      messageId: assistantMessage.message_id,
+    });
     latestCheckpoint = updateTaskCheckpointLongTaskRuntime(latestCheckpoint, longTaskRuntime);
     if (providerEvidence?.context_compacted && latestCheckpoint.status === "in_progress") {
       latestCheckpoint = transitionTaskCheckpoint(latestCheckpoint, {
@@ -7297,8 +8912,13 @@ export function createApp(options?: {
       ? `${latestCheckpoint.progress_summary}\n${streamedText}`
       : streamedText;
     const turnDagProposal = findDagProposalCreatedByTurn(input.sessionId, checkpoint.created_at);
+    const turnProposalConformance = turnDagProposal?.metadata?.intent_conformance;
+    const turnProposalConformanceFailed = isPlainObject(turnProposalConformance) &&
+      turnProposalConformance.status === "failed";
     let finalCheckpoint = latestCheckpoint;
-    if (turnDagProposal) {
+    let taskWasCompleted = false;
+    runJsonStorageTransaction(() => {
+    if (turnDagProposal && !turnProposalConformanceFailed && turnDagProposal.status === "review_ready") {
       // A corrected dag_propose is a durable human-review checkpoint.  Keep any
       // failed speculative actions in providerEvidence for audit, but do not let
       // them force an unnecessary automatic resume or strand the UI in Working.
@@ -7320,10 +8940,57 @@ export function createApp(options?: {
         pending_decision: "Review and confirm the DAG proposal before starting the Agent DAG.",
         latest_orchestrator_intent: "dag_proposal_review_ready",
       };
-    } else if (longTaskRuntime.exhausted && providerEvidence?.completion_contract.status !== "satisfied") {
-      const reason = longTaskRuntime.exhausted_reason === "wall_time"
+      syncSessionWorkingState(input.sessionId, session);
+    } else if (turnDagProposal && turnProposalConformanceFailed) {
+      const gaps = Array.isArray(turnProposalConformance.gaps)
+        ? turnProposalConformance.gaps.filter((item): item is string => typeof item === "string")
+        : [];
+      finalCheckpoint = transitionTaskCheckpoint(latestCheckpoint, {
+        status: "resumable",
+        reason: "dag_intent_conformance_failed",
+        detail: gaps.join("; ") || "The generated DAG does not match the explicit task structure.",
+        sourceAssistantMessageId: assistantMessage.message_id,
+        progressSummary: checkpointProgress,
+        contextSummary: taskCheckpointContextSummary(session),
+        nextAction: "Regenerate the execution plan while preserving the explicit DAG requirements.",
+        providerEvidence,
+      });
+      session.status = "planning";
+      session.metadata = {
+        ...getSessionMetadataObject(session),
+        latest_proposal_id: turnDagProposal.proposal_id,
+        latest_proposal_status: turnDagProposal.status,
+        pending_decision: null,
+        latest_orchestrator_intent: "dag_proposal_redraft_required",
+      };
+      syncSessionWorkingState(input.sessionId, session);
+    } else if (latestCheckpoint.status === "resumable" && latestCheckpoint.reason === "workspace_interrupted") {
+      // The failed command already established an explicit human continuation
+      // boundary. Preserve it instead of converting it to a generic incomplete
+      // checkpoint that Autopilot is allowed to resume immediately.
+      finalCheckpoint = latestCheckpoint;
+    } else if (
+      latestCheckpoint.status === "resumable" &&
+      latestCheckpoint.last_error_code === "conversation_provider_timeout"
+    ) {
+      finalCheckpoint = latestCheckpoint;
+    } else if (
+      latestCheckpoint.status === "resumable" &&
+      latestCheckpoint.last_error_code === "conversation_provider_http_error" &&
+      /HTTP 400/iu.test(latestCheckpoint.last_error_message || "")
+    ) {
+      // A rejected tool continuation is a user-visible recovery boundary.
+      // Preserve the provider_interrupted reason and do not convert it into a
+      // generic completion-contract retry that Autopilot can immediately loop.
+      finalCheckpoint = latestCheckpoint;
+    } else if (
+      (longTaskRuntime.exhausted || providerEvidence?.budget_limit_reached === true) &&
+      providerEvidence?.completion_contract.status !== "satisfied"
+    ) {
+      const budgetReason = longTaskRuntime.exhausted_reason || providerEvidence?.budget_limit_reason || null;
+      const reason = budgetReason === "wall_time"
         ? "The long task reached its total wall-time budget."
-        : longTaskRuntime.exhausted_reason === "total_tokens"
+        : budgetReason === "total_tokens"
           ? "The long task reached its cumulative token budget."
           : "The long task reached its total TurnAttempt budget.";
       finalCheckpoint = transitionTaskCheckpoint(latestCheckpoint, {
@@ -7343,6 +9010,18 @@ export function createApp(options?: {
         pending_decision: "Review the exhausted long-task budget before continuing.",
         latest_orchestrator_intent: "long_task_budget_exhausted",
       };
+    } else if (incompleteArtifactInvocationIds.length > 0) {
+      finalCheckpoint = transitionTaskCheckpoint(latestCheckpoint, {
+        status: "waiting_human",
+        reason: "completion_contract_incomplete",
+        detail: "The Provider described an artifact as in progress, but no server-verified output was persisted.",
+        sourceAssistantMessageId: assistantMessage.message_id,
+        progressSummary: checkpointProgress,
+        contextSummary: taskCheckpointContextSummary(session),
+        nextAction: "Retry through the server-backed artifact deliverable flow.",
+        providerEvidence,
+      });
+      session.status = "waiting_human";
     } else if (providerEvidence?.tool_round_limit_reached) {
       finalCheckpoint = transitionTaskCheckpoint(latestCheckpoint, {
         status: "resumable",
@@ -7436,13 +9115,15 @@ export function createApp(options?: {
         providerEvidence,
       });
     }
-    const taskWasCompleted = session.status === "completed";
-    if (session.status === "completed" || session.status === "failed" || session.status === "cancelled") {
-      session.status = "draft";
-      syncSessionWorkingState(input.sessionId, session);
-    }
+    settleCompletedDirectConversationTask({
+      sessionId: input.sessionId,
+      session,
+      checkpoint: finalCheckpoint,
+    });
+    taskWasCompleted = session.status === "completed";
     assertTurnLease();
     saveSession(session);
+    });
     if (providerEvidence && (finalCheckpoint.status === "resumable" || finalCheckpoint.status === "waiting_human")) {
       await runBackgroundMemoryReviewFailOpen(input.sessionId, {
         fetchImpl: options?.conversation?.fetchImpl,
@@ -7459,6 +9140,12 @@ export function createApp(options?: {
     );
     if (
       finalCheckpoint.status === "resumable" &&
+      finalCheckpoint.last_error_code !== "conversation_provider_timeout" &&
+      finalCheckpoint.last_error_code !== "conversation_provider_circuit_open" &&
+      !(
+        finalCheckpoint.last_error_code === "conversation_provider_http_error" &&
+        /HTTP 400/iu.test(finalCheckpoint.last_error_message || "")
+      ) &&
       (finalCheckpoint.reason === "continuation_limit" ||
         finalCheckpoint.reason === "tool_round_limit" ||
         finalCheckpoint.reason === "completion_contract_incomplete" ||
@@ -7467,35 +9154,40 @@ export function createApp(options?: {
       callerToolBudgetAvailable &&
       finalCheckpoint.resume_attempts < finalCheckpoint.max_resume_attempts
     ) {
-      return await runSessionConversationTurn({
-        ...input,
-        content: undefined,
-        resumeLatestUser: true,
-        automaticResume: true,
-        accumulatedToolRounds,
-        turnLease,
-      });
+      return {
+        automatic_resume: true,
+        next_input: {
+          ...input,
+          content: undefined,
+          resumeLatestUser: true,
+          automaticResume: true,
+          accumulatedToolRounds,
+          turnLease,
+        },
+      };
     }
     if (
       finalCheckpoint.status === "resumable" &&
       finalCheckpoint.auto_resume_eligible &&
       finalCheckpoint.resume_attempts >= finalCheckpoint.max_resume_attempts
     ) {
-      assertTurnLease();
-      finalCheckpoint = transitionTaskCheckpoint(finalCheckpoint, {
-        status: "failed",
-        reason: "resume_limit",
-        detail: "The bounded automatic resume budget was exhausted.",
-        nextAction: "Review the partial result and explicitly retry with new guidance.",
+      runJsonStorageTransaction(() => {
+        assertTurnLease();
+        finalCheckpoint = transitionTaskCheckpoint(finalCheckpoint, {
+          status: "failed",
+          reason: "resume_limit",
+          detail: "The bounded automatic resume budget was exhausted.",
+          nextAction: "Review the partial result and explicitly retry with new guidance.",
+        });
+        session.status = "waiting_human";
+        session.metadata = {
+          ...getSessionMetadataObject(session),
+          pending_decision: "Review the interrupted result before explicitly retrying.",
+          latest_orchestrator_intent: "task_checkpoint_resume_limit",
+        };
+        assertTurnLease();
+        saveSession(session);
       });
-      session.status = "waiting_human";
-      session.metadata = {
-        ...getSessionMetadataObject(session),
-        pending_decision: "Review the interrupted result before explicitly retrying.",
-        latest_orchestrator_intent: "task_checkpoint_resume_limit",
-      };
-      assertTurnLease();
-      saveSession(session);
     }
     if (!conversationTurnFailed && finalCheckpoint.status === "completed") {
       await runBackgroundMemoryReviewFailOpen(input.sessionId, {
@@ -7517,6 +9209,51 @@ export function createApp(options?: {
       toolRoundsUsed: accumulatedToolRounds,
       providerEvidence: providerEvidence || undefined,
     };
+  }
+
+  async function runSessionConversationTurn(
+    input: ConversationStreamTurnInput,
+  ): Promise<ConversationStreamTurnResult> {
+    let nextInput = input;
+    let authoritativeResumeAttempts = 0;
+    while (true) {
+      const latestSession = getSession(input.sessionId);
+      if (!latestSession) throw Object.assign(new Error("Mission not found."), { code: "not_found" });
+      const latestCheckpoint = getLatestTaskCheckpoint(input.sessionId, latestSession.workspace_id);
+      authoritativeResumeAttempts = Math.max(
+        authoritativeResumeAttempts,
+        latestCheckpoint?.resume_attempts || 0,
+      );
+      if (nextInput.automaticResume && latestCheckpoint?.status !== "resumable") {
+        throw Object.assign(new Error("The persisted checkpoint is no longer resumable."), {
+          code: "task_checkpoint_not_resumable",
+        });
+      }
+
+      const outcome = await runSessionConversationTurnAttempt(nextInput);
+      if (!("automatic_resume" in outcome)) return outcome;
+
+      const reloadedSession = getSession(input.sessionId);
+      if (!reloadedSession) throw Object.assign(new Error("Mission not found."), { code: "not_found" });
+      const reloadedCheckpoint = getLatestTaskCheckpoint(input.sessionId, reloadedSession.workspace_id);
+      if (!reloadedCheckpoint || reloadedCheckpoint.status !== "resumable") {
+        throw Object.assign(new Error("The persisted checkpoint changed before automatic resume."), {
+          code: "task_checkpoint_not_resumable",
+        });
+      }
+      authoritativeResumeAttempts = Math.max(
+        authoritativeResumeAttempts,
+        reloadedCheckpoint.resume_attempts,
+      );
+      const nextResumeAttempt = authoritativeResumeAttempts + 1;
+      if (nextResumeAttempt > reloadedCheckpoint.max_resume_attempts) {
+        throw Object.assign(new Error("Task checkpoint resume budget was exhausted."), {
+          code: "task_checkpoint_resume_limit",
+        });
+      }
+      authoritativeResumeAttempts = nextResumeAttempt;
+      nextInput = outcome.next_input;
+    }
   }
 
   async function streamSessionConversationTurn(
@@ -7546,12 +9283,24 @@ export function createApp(options?: {
     const inputSignal = input.signal && typeof AbortSignal.any === "function"
       ? AbortSignal.any([input.signal, leaseAbort.signal])
       : input.signal || leaseAbort.signal;
-    const ttlMs = Math.max(1_000, Number(process.env.MY_MATE_CONVERSATION_TURN_LEASE_TTL_MS || 120_000));
+    const ttlMs = resolveConversationTurnLeaseTtlMs();
+    let activeTurnLease = lease;
     const heartbeat = setInterval(() => {
-      if (renewConversationTurnLease(lease, ttlMs) === null) {
+      const renewed = renewConversationTurnLease(activeTurnLease, ttlMs);
+      if (renewed === null) {
         leaseAbort.abort(Object.assign(new Error("Conversation turn lease was lost."), {
           code: "conversation_turn_lease_fenced",
         }));
+        return;
+      }
+      activeTurnLease = renewed;
+      if (renewed.cancel_requested_at && !leaseAbort.signal.aborted) {
+        // A Workspace command already executing in Docker may only observe
+        // this signal when the bounded command returns (maximum 900 seconds).
+        leaseAbort.abort(Object.assign(
+          new Error(renewed.cancel_reason || "Task stopped by the user."),
+          { code: "conversation_manual_interrupt" },
+        ));
       }
     }, Math.max(1_000, Math.floor(ttlMs / 3)));
     heartbeat.unref?.();
@@ -7559,15 +9308,28 @@ export function createApp(options?: {
       const guardedInput: ConversationStreamTurnInput = {
         ...input,
         turnLease: lease,
+        // Interactive Turns carry the WebSocket command request_id; background
+        // Turns (Agent DAG, schedules, checkpoint recovery without an explicit
+        // id) fall back to the Turn lease identity so persisted actions can
+        // still be grouped with the Turn that produced them.
+        turnRequestId: input.turnRequestId?.trim() || lease.request_id || lease.lease_id,
         signal: inputSignal,
         onStarted: input.onStarted ? async (started) => {
           if (!assertConversationTurnLeaseFence(lease)) throw Object.assign(new Error("Conversation turn lease was fenced."), { code: "conversation_turn_lease_fenced" });
           await input.onStarted!(started);
         } : undefined,
+        onPhase: input.onPhase ? async (phase) => {
+          if (!assertConversationTurnLeaseFence(lease)) throw Object.assign(new Error("Conversation turn lease was fenced."), { code: "conversation_turn_lease_fenced" });
+          await input.onPhase!(phase);
+        } : undefined,
         onDelta: async (delta) => {
           if (!assertConversationTurnLeaseFence(lease)) throw Object.assign(new Error("Conversation turn lease was fenced."), { code: "conversation_turn_lease_fenced" });
           await input.onDelta(delta);
         },
+        onReasoningDelta: input.onReasoningDelta ? async (text) => {
+          if (!assertConversationTurnLeaseFence(lease)) throw Object.assign(new Error("Conversation turn lease was fenced."), { code: "conversation_turn_lease_fenced" });
+          await input.onReasoningDelta!(text);
+        } : undefined,
         onToolProgress: input.onToolProgress ? async (progress) => {
           if (!assertConversationTurnLeaseFence(lease)) throw Object.assign(new Error("Conversation turn lease was fenced."), { code: "conversation_turn_lease_fenced" });
           await input.onToolProgress!(progress);
@@ -7608,7 +9370,9 @@ export function createApp(options?: {
       run.metadata?.orchestration_phase === "reduce"
     );
     const latestRun = runs[0] || null;
-    const markedCompleted = parentSession?.metadata?.latest_aggregated_agent_dag_id === dag.dag_id;
+    const markedCompleted = parentSession?.metadata?.latest_aggregated_agent_dag_id === dag.dag_id &&
+      parentSession?.metadata?.latest_agent_dag_aggregation_dag_status === dag.status &&
+      parentSession?.metadata?.latest_agent_dag_aggregation_state_revision === dag.state_revision;
     const completed = markedCompleted && validStoredSummary;
     const invalidStoredSummary = markedCompleted && !validStoredSummary;
     const terminal = ["completed", "failed", "cancelled"].includes(dag.status);
@@ -7640,21 +9404,107 @@ export function createApp(options?: {
     const currentAggregation = agentDagAggregationProjection(workspaceId, dag);
     if (currentAggregation.status === "completed" || currentAggregation.status === "running") return null;
 
+    const nodeRuns = listAgentRuns(workspaceId).filter((run) => run.workflow_run_id === dag.dag_id && run.node_run_id);
+    const routeDecisions = listLatestAgentDagRouteEvents({ workspaceId, dagId: dag.dag_id });
     const nodeResults = dag.nodes.map((node) => {
+      const task = getAgentTask(workspaceId, node.task_id);
       const result = listAgentResults(node.task_id).at(-1) || null;
+      const latestRun = nodeRuns.find((run) => run.node_run_id === node.node_id) || null;
+      const routeDecision = routeDecisions.find((event) => event.node_id === node.node_id) || null;
       return {
         node_id: node.node_id,
         name: node.name,
+        kind: node.kind,
         role: node.role,
+        objective: node.objective || task?.objective || null,
         status: node.status,
+        agent_id: node.binding_snapshot.agent_id,
+        agent_version: node.binding_snapshot.agent_version,
+        agent_name: node.binding_snapshot.agent_name,
+        provider_id: node.binding_snapshot.provider_id,
+        provider_connection_id: node.binding_snapshot.provider_connection_id,
+        model: node.binding_snapshot.model,
+        allowed_tools: task?.permission_ceiling.allowed_tools || [],
+        allowed_skills: node.binding_snapshot.skill_policy.locked_skills.map((skill) => ({
+          skill_id: skill.skill_id,
+          version: skill.version,
+        })),
         review_verdict: node.metadata.review_verdict || null,
         summary: result?.summary.slice(0, 8_000) || null,
         output: result?.output || null,
         artifacts: result?.artifact_refs || [],
         verification: result?.verification || null,
-        error_code: result?.error_code || null,
+        result_status: result?.status || null,
+        usage: latestRun?.metadata?.usage_summary || null,
+        error_code: result?.error_code || latestRun?.error_code || null,
+        error_message: latestRun?.error_message || null,
+        latest_agent_run_id: latestRun?.agent_run_id || null,
+        latest_agent_run_status: latestRun?.status || null,
+        attempt: latestRun?.attempt || null,
+        route: routeDecision ? {
+          event_id: routeDecision.event_id,
+          sequence: routeDecision.sequence,
+          source_port: routeDecision.payload.source_port,
+          selected_edge_ids: routeDecision.payload.selected_edge_ids,
+          reason: routeDecision.payload.reason,
+          state_revision: routeDecision.payload.state_revision,
+        } : null,
       };
     });
+    const runtimeFacts = {
+      schema_version: 1,
+      dag: {
+        dag_id: dag.dag_id,
+        status: dag.status,
+        revision: dag.revision,
+        state_revision: dag.state_revision,
+        budget_usage: dag.budget_usage,
+      },
+      orchestrator: {
+        agent_id: dag.orchestrator_binding.agent_id,
+        agent_version: dag.orchestrator_binding.agent_version,
+        agent_name: dag.orchestrator_binding.agent_name,
+        provider_id: dag.orchestrator_binding.provider_id,
+        provider_connection_id: dag.orchestrator_binding.provider_connection_id,
+        model: dag.orchestrator_binding.model,
+      },
+      route_decisions: routeDecisions.map((event) => ({
+        event_id: event.event_id,
+        sequence: event.sequence,
+        node_id: event.node_id,
+        source_port: event.payload.source_port,
+        selected_edge_ids: event.payload.selected_edge_ids,
+        reason: event.payload.reason,
+        state_revision: event.payload.state_revision,
+      })),
+      nodes: nodeResults.map((item) => ({
+        node_id: item.node_id,
+        name: item.name,
+        kind: item.kind,
+        role: item.role,
+        objective: item.objective,
+        status: item.status,
+        agent_id: item.agent_id,
+        agent_version: item.agent_version,
+        agent_name: item.agent_name,
+        provider_id: item.provider_id,
+        provider_connection_id: item.provider_connection_id,
+        model: item.model,
+        allowed_tools: item.allowed_tools,
+        allowed_skills: item.allowed_skills,
+        result_status: item.result_status,
+        review_verdict: item.review_verdict,
+        artifacts: item.artifacts,
+        verification: item.verification,
+        usage: item.usage,
+        error_code: item.error_code,
+        error_message: item.error_message,
+        latest_agent_run_id: item.latest_agent_run_id,
+        latest_agent_run_status: item.latest_agent_run_status,
+        attempt: item.attempt,
+        route: item.route,
+      })),
+    };
     const synthesisSession = createSession({
       title: `[Main Agent synthesis] ${dag.title}`,
       created_by: parentSession.created_by,
@@ -7697,14 +9547,34 @@ export function createApp(options?: {
     };
     parentSession.updated_at = nowIso();
     saveSession(parentSession);
+    if (currentAggregation.status === "failed" && currentAggregation.can_retry) {
+      requestProviderCircuitRecoveryProbe(
+        dag.orchestrator_binding.provider_connection_id,
+        dag.orchestrator_binding.model,
+      );
+    }
     try {
+      const canonicalNodeSummary = nodeResults.map((item) => ({
+        node_id: item.node_id,
+        name: item.name,
+        kind: item.kind,
+        role: item.role,
+        status: item.status,
+        agent_name: item.agent_name,
+        review_verdict: item.review_verdict,
+        result_status: item.result_status,
+        artifact_count: item.artifacts.length,
+        error_code: item.error_code,
+      }));
       const prompt = [
         "Act as the Main Agent completing a multi-Agent task.",
         "Synthesize the durable DAG results below into one final user-facing answer.",
         "State what completed, what failed or remains blocked, the Reviewer verdict, and every real artifact with its existing URI.",
+        "The canonical compact node summary is complete and authoritative. Never claim that a Reviewer, verdict, node, or artifact record is missing when it appears in that summary.",
         "Do not claim unverified work, do not start new work, and do not call tools.",
         `Original objective: ${dag.objective}`,
         `DAG status: ${dag.status}`,
+        `Canonical compact node summary: ${JSON.stringify(canonicalNodeSummary)}`,
         `DAG state: ${JSON.stringify(dag.state).slice(0, 24_000)}`,
         `Node results: ${JSON.stringify(nodeResults).slice(0, 96_000)}`,
       ].join("\n\n");
@@ -7729,6 +9599,19 @@ export function createApp(options?: {
           { code: "agent_dag_aggregation_incomplete" },
         );
       }
+      const summaryText = String(content.text || content.summary || "").trim();
+      const hasAcceptedReviewer = canonicalNodeSummary.some((item) =>
+        item.role === "reviewer" && item.status === "completed" && item.review_verdict === "accepted"
+      );
+      if (
+        hasAcceptedReviewer &&
+        /(?:no|without|missing|没有|不存在|未记录|缺少).{0,60}(?:independent\s+)?reviewer|reviewer.{0,60}(?:missing|absent|not\s+(?:present|recorded)|没有|不存在|未记录|缺少)|review_verdict.{0,30}(?:null|none|missing|未记录)/iu.test(summaryText)
+      ) {
+        throw Object.assign(
+          new Error("The Main Agent summary contradicts the durable accepted Reviewer record."),
+          { code: "agent_dag_aggregation_factual_conflict" },
+        );
+      }
       const message = appendSessionMessage({
         sessionId: parentSession.session_id,
         role: "orchestrator",
@@ -7739,6 +9622,7 @@ export function createApp(options?: {
           agent_dag_status: dag.status,
           orchestration_summary: true,
           node_results: nodeResults.map((item) => ({ node_id: item.node_id, status: item.status, review_verdict: item.review_verdict })),
+          runtime_facts: runtimeFacts,
         },
       });
       aggregationRun.status = "completed";
@@ -7746,16 +9630,28 @@ export function createApp(options?: {
       aggregationRun.finished_at = nowIso();
       saveAgentRun(aggregationRun);
       const refreshed = getSession(parentSession.session_id) || parentSession;
-      refreshed.status = dag.status === "completed" ? "completed" : dag.status === "cancelled" ? "cancelled" : "failed";
+      refreshed.status = dag.status === "completed"
+        ? "completed"
+        : dag.status === "waiting_human"
+          ? "waiting_human"
+          : dag.status === "cancelled"
+            ? "cancelled"
+            : "failed";
       refreshed.current_plan_summary = String(content.text || content.summary || `Agent DAG ${dag.status}.`).slice(0, 2_000);
       refreshed.metadata = {
         ...getSessionMetadataObject(refreshed),
         latest_aggregated_agent_dag_id: dag.dag_id,
+        latest_agent_dag_aggregation_dag_status: dag.status,
+        latest_agent_dag_aggregation_state_revision: dag.state_revision,
         latest_agent_dag_aggregation_status: "completed",
         latest_agent_dag_aggregation_error: null,
         latest_agent_dag_aggregation_run_id: aggregationRun.agent_run_id,
         latest_orchestrator_intent: "agent_dag_aggregated",
-        pending_decision: dag.status === "completed" ? "Review the Main Agent summary and returned artifacts." : "Review the Main Agent failure summary before retrying.",
+        pending_decision: dag.status === "completed"
+          ? "Review the Main Agent summary and returned artifacts."
+          : dag.status === "waiting_human"
+            ? "Review the Main Agent blocker summary, resolve the blocked step, then continue."
+            : "Review the Main Agent failure summary before retrying.",
       };
       refreshed.updated_at = message.created_at;
       saveSession(refreshed);
@@ -7784,7 +9680,13 @@ export function createApp(options?: {
       aggregationRun.finished_at = nowIso();
       saveAgentRun(aggregationRun);
       const refreshed = getSession(parentSession.session_id) || parentSession;
-      refreshed.status = dag.status === "completed" ? "completed" : dag.status === "cancelled" ? "cancelled" : "failed";
+      refreshed.status = dag.status === "completed"
+        ? "completed"
+        : dag.status === "waiting_human"
+          ? "waiting_human"
+          : dag.status === "cancelled"
+            ? "cancelled"
+            : "failed";
       refreshed.metadata = {
         ...getSessionMetadataObject(refreshed),
         latest_agent_dag_aggregation_status: "failed",
@@ -7799,9 +9701,106 @@ export function createApp(options?: {
     }
   }
 
+  function agentDagAcceptanceGate(dag: AgentDagRecord): { allowed: boolean; reason: string | null } {
+    if (dag.status !== "completed") {
+      return { allowed: false, reason: `Agent DAG is ${dag.status}; all required work must succeed before changes can be applied.` };
+    }
+    const agentNodeKinds = new Set(["agent_task", "reviewer", "repeat_until", "review_loop", "subworkflow"]);
+    const requiredNodes = dag.nodes.filter((node) => node.status !== "skipped" && agentNodeKinds.has(node.kind));
+    const incompleteNode = requiredNodes.find((node) => node.status !== "completed");
+    if (incompleteNode) {
+      return { allowed: false, reason: `Step ${incompleteNode.name} did not succeed (${incompleteNode.status}).` };
+    }
+    for (const node of requiredNodes) {
+      const latestResult = listAgentResults(node.task_id).at(-1) || null;
+      if (!latestResult || latestResult.status !== "completed" || latestResult.verification.status !== "verified") {
+        return { allowed: false, reason: `Step ${node.name} has not passed acceptance verification.` };
+      }
+    }
+    if (dag.policy.require_reviewer) {
+      const reviewerAccepted = requiredNodes.some((node) =>
+        node.role === "reviewer" && node.metadata.review_verdict === "accepted"
+      );
+      if (!reviewerAccepted) return { allowed: false, reason: "The required Reviewer has not accepted the result." };
+    }
+    return { allowed: true, reason: null };
+  }
+
+  function workspaceChangeSetAcceptanceGate(changeSet: ReturnType<typeof getRuntimeWorkspaceChangeSet>): { allowed: boolean; reason: string | null } {
+    if (!changeSet?.session_id) return { allowed: true, reason: null };
+    // Generated artifact batches have their own Desktop review boundary. They
+    // are staged before publication and do not represent a direct task result,
+    // so a task checkpoint contract must not block the artifact approval flow.
+    if (changeSet.origin === "artifact") return { allowed: true, reason: null };
+    if (changeSet.origin === "conversation") {
+      // Conversation coding Change Sets are created only after the governed
+      // workspace transaction reaches its durable review boundary. The Task
+      // checkpoint remains waiting_human until Desktop applies the reviewed
+      // files, so requiring checkpoint=completed here would deadlock the
+      // normal change-review flow.
+      const transaction = getConversationCodingTransaction(changeSet.session_id);
+      if (transaction?.status === "awaiting_review" && transaction.change_set_id === changeSet.change_set_id) {
+        return { allowed: true, reason: null };
+      }
+    }
+    const linkedSession = getSession(changeSet.session_id);
+    const linkedChangeSetId = typeof linkedSession?.metadata?.latest_workspace_change_set_id === "string"
+      ? linkedSession.metadata.latest_workspace_change_set_id
+      : null;
+    const dagId = linkedChangeSetId === changeSet.change_set_id && typeof linkedSession?.metadata?.workspace_change_set_agent_dag_id === "string"
+      ? linkedSession.metadata.workspace_change_set_agent_dag_id
+      : null;
+    if (!dagId) {
+      // Direct/provider work has no Agent DAG to supply acceptance evidence.
+      // Fail closed unless the persisted checkpoint contains a completed,
+      // satisfied completion contract. A pending Change Set by itself is not
+      // proof that the requested task finished successfully.
+      const checkpoint = getLatestTaskCheckpoint(changeSet.session_id);
+      const checkpointStatus = String(checkpoint?.status || "").toLowerCase();
+      const contractStatus = isPlainObject(checkpoint?.provider_state) && isPlainObject(checkpoint.provider_state.completion_contract)
+        ? String(checkpoint.provider_state.completion_contract.status || "").toLowerCase()
+        : "";
+      const orchestrationDecision = isPlainObject(linkedSession?.metadata?.orchestration_decision)
+        ? linkedSession.metadata.orchestration_decision
+        : null;
+      // Legacy runtime Change Sets are already governed by the Run boundary;
+      // direct conversation Change Sets are identified by the persisted
+      // requires_dag=false decision and must use the checkpoint contract.
+      if (changeSet.origin === "runtime" && orchestrationDecision === null) {
+        return { allowed: true, reason: null };
+      }
+      if (checkpointStatus !== "completed" || contractStatus !== "satisfied") {
+        return {
+          allowed: false,
+          reason: "The direct task has not produced a completed, satisfied acceptance contract.",
+        };
+      }
+      return { allowed: true, reason: null };
+    }
+    const dag = getAgentDag(linkedSession?.workspace_id || "default", dagId);
+    return dag ? agentDagAcceptanceGate(dag) : { allowed: false, reason: "The Agent DAG acceptance record is unavailable." };
+  }
+
   app.locals.streamConversationTurn = streamSessionConversationTurn;
   const agentDagRunner = new AgentDagRunner({
     turnHandler: streamSessionConversationTurn,
+    // Lets background DAG turns request Desktop workspace authorization through
+    // the connected My Mate Desktop. Without a handler the governed Workspace
+    // tool fails fast with desktop_workspace_authorization_unavailable and the
+    // runner converts the failure into a resolvable workspace_authorization
+    // Gate instead of stranding the node.
+    desktopCapabilityHandler: (request) => {
+      if (!recoveryDesktopCapabilityHandler) {
+        throw Object.assign(
+          new Error("Sandboxed Workspace writes require an active My Mate Desktop authorization flow."),
+          { code: "desktop_workspace_authorization_unavailable" },
+        );
+      }
+      return recoveryDesktopCapabilityHandler(request);
+    },
+    onError: (error, input) => {
+      console.error(`Agent DAG background resume failed for ${input.workspaceId}/${input.dagId}:`, error);
+    },
     onNodeActivity: async (event) => {
       const parentSession = getSession(event.parentSessionId);
       if (!parentSession) return;
@@ -7837,6 +9836,7 @@ export function createApp(options?: {
         latest_agent_activity_node_id: event.nodeId,
       };
       saveSession(parentSession);
+      invalidateSessionWorkspace(parentSession.session_id);
     },
     onNodeCompleted: async (event) => {
       await runBackgroundMemoryReviewFailOpen(event.sessionId, {
@@ -7849,6 +9849,24 @@ export function createApp(options?: {
     onDagFinished: async (event) => {
       const parentSession = getSession(event.sessionId);
       if (!parentSession) return;
+      // Failed/blocked work may leave useful diagnostics in the sandbox, but
+      // only a fully accepted DAG may publish an applicable Change Set.
+      if (event.status !== "completed") return;
+      const finishedDag = getAgentDag(event.workspaceId, event.dagId);
+      const acceptance = finishedDag ? agentDagAcceptanceGate(finishedDag) : { allowed: false, reason: "Agent DAG result is unavailable." };
+      if (!acceptance.allowed) {
+        parentSession.status = "waiting_human";
+        parentSession.metadata = {
+          ...getSessionMetadataObject(parentSession),
+          pending_decision: acceptance.reason,
+          latest_orchestrator_intent: "agent_dag_acceptance_blocked",
+          latest_agent_dag_acceptance_status: "blocked",
+          latest_agent_dag_acceptance_reason: acceptance.reason,
+        };
+        parentSession.updated_at = nowIso();
+        saveSession(parentSession);
+        return;
+      }
       const codingChangeSet = finalizeConversationCodingTransaction(parentSession);
       if (!codingChangeSet) return;
       parentSession.metadata = {
@@ -7857,42 +9875,72 @@ export function createApp(options?: {
         latest_coding_transaction_id: codingChangeSet.node_run_id,
         workspace_change_set_source: "agent_dag",
         workspace_change_set_agent_dag_id: event.dagId,
+        latest_agent_dag_acceptance_status: "succeeded",
       };
       parentSession.updated_at = nowIso();
       saveSession(parentSession);
     },
   });
+  const agentDagSupervisor = new AgentDagSupervisor({
+    listDags: listAllAgentDags,
+    recoverInterrupted: () => recoverInterruptedAgentDags(),
+    run: ({ workspaceId, dagId }) => runWithSystemWorkspaceContext(workspaceId, async () => {
+      const result = await agentDagRunner.run({ workspaceId, dagId });
+      await synthesizeAgentDagOutcome(workspaceId, dagId);
+      return result;
+    }),
+    onError: (error, input) => {
+      console.error(`Agent DAG supervisor failed for ${input.workspaceId}/${input.dagId}:`, error);
+    },
+  });
   configureAgentDagExecutionHandler(async (input) => {
     if (input.operation === "cancel") return { ok: true, cancelled: true, dag: agentDagRunner.cancel({ ...input, reason: input.reason || "Cancelled by Main Agent." }) };
+    if (input.operation === "pause") return { ok: true, paused: true, dag: agentDagRunner.pause({ ...input, reason: input.reason || "Paused by Main Agent." }) };
+    if (input.operation === "resume") return { ok: true, resumed: true, dag: agentDagRunner.resume({ ...input, reason: input.reason || "Resume requested by Main Agent." }) };
     if (input.operation === "retry") return { ok: true, retrying: true, dag: agentDagRunner.retry({ ...input, reason: input.reason || "Retry requested by Main Agent." }) };
     const dag = getAgentDag(input.workspaceId, input.dagId);
     if (!dag) throw Object.assign(new Error("Agent DAG not found."), { code: "agent_dag_not_found" });
     if (["completed", "failed", "cancelled"].includes(dag.status)) return { ok: true, dag_id: dag.dag_id, status: dag.status, terminal: true };
     if (dag.status === "waiting_human") return { ok: true, dag_id: dag.dag_id, status: dag.status, waiting_human: true };
-    void agentDagRunner.run(input).then(() => synthesizeAgentDagOutcome(input.workspaceId, input.dagId)).catch(() => {});
+    void agentDagRunner
+      .run(input)
+      .then(() => synthesizeAgentDagOutcome(input.workspaceId, input.dagId))
+      .catch((error) => console.error(`Agent DAG execution request failed for ${input.workspaceId}/${input.dagId}:`, error));
     return { ok: true, accepted: true, dag_id: dag.dag_id, status: dag.status === "running" ? "running" : "queued" };
   });
   app.locals.runAgentDag = (workspaceId: string, dagId: string) => agentDagRunner.run({ workspaceId, dagId });
+  app.locals.superviseAgentDags = () => agentDagSupervisor.superviseOnce();
+  app.locals.waitForAgentDagSupervisorIdle = () => agentDagSupervisor.waitForIdle();
   app.locals.recoverAgentDags = async () => {
-    const workspaceId = getActiveWorkspaceId() || "default";
-    const recovered = recoverInterruptedAgentDags(workspaceId);
-    const resumed: string[] = [];
-    const deferred: string[] = [];
-    for (const dag of recovered) {
-      if (dag.status === "waiting_human") { deferred.push(dag.dag_id); continue; }
-      await agentDagRunner.run({ workspaceId, dagId: dag.dag_id });
-      await synthesizeAgentDagOutcome(workspaceId, dag.dag_id);
-      resumed.push(dag.dag_id);
-    }
-    return { recovered: recovered.length, resumed, deferred };
+    const summary = agentDagSupervisor.superviseOnce();
+    return {
+      ...summary,
+      recovered: summary.recovered.length,
+      resumed: summary.started,
+      deferred: summary.waiting_human,
+    };
   };
   const userScheduleRunner = new UserScheduleRunner({ turnHandler: streamSessionConversationTurn });
   app.locals.runDueUserSchedules = (limit = 10) => userScheduleRunner.runDue(limit);
+  let recoveryDesktopCapabilityHandler:
+    | ((request: ConversationDesktopCapabilityRequest) => void | Promise<void>)
+    | null = null;
+  app.locals.setConversationDesktopCapabilityHandler = (
+    handler: ((request: ConversationDesktopCapabilityRequest) => void | Promise<void>) | null,
+  ) => {
+    recoveryDesktopCapabilityHandler = handler;
+  };
   app.locals.recoverConversationCheckpoints = async () => {
     const recovered = markInterruptedCheckpointsForRecovery();
     const results: Array<{ checkpoint_id: string; status: "resumed" | "deferred" | "failed"; error?: string }> = [];
     for (const checkpoint of recovered) {
-      if (!checkpoint.auto_resume_eligible || checkpoint.resume_attempts >= checkpoint.max_resume_attempts) {
+      if (
+        checkpoint.reason === "workspace_interrupted" ||
+        checkpoint.last_error_code === "conversation_provider_timeout" ||
+        checkpoint.long_task_runtime?.exhausted === true ||
+        !checkpoint.auto_resume_eligible ||
+        checkpoint.resume_attempts >= checkpoint.max_resume_attempts
+      ) {
         results.push({ checkpoint_id: checkpoint.checkpoint_id, status: "deferred" });
         continue;
       }
@@ -7938,6 +9986,7 @@ export function createApp(options?: {
           sessionId: checkpoint.session_id,
           resumeLatestUser: true,
           automaticResume: true,
+          turnRequestId: recoveryRequestId,
           onStarted: ({ providerConnectionId, model, checkpointId }) => {
             recoveryEvent({
               type: "conversation.started",
@@ -7971,15 +10020,26 @@ export function createApp(options?: {
               recovery: true,
             }, `conversation.tool:${progress.action_id}:${progress.status}`);
           },
+          onDesktopCapability: recoveryDesktopCapabilityHandler
+            ? (request) => recoveryDesktopCapabilityHandler!(request)
+            : undefined,
         }));
+        const terminalStatus = conversationTurnTerminalStatus(recoveredTurn);
+        const terminalType = `conversation.${terminalStatus}`;
         recoveryEvent({
-          type: "conversation.completed",
+          type: terminalType,
           request_id: recoveryRequestId,
           session_id: checkpoint.session_id,
           assistant_message: recoveredTurn.assistantMessage,
           session: recoveredTurn.session,
+          completion_contract: recoveredTurn.providerEvidence?.completion_contract ||
+            recoveredTurn.assistantMessage.content?.completion_contract || null,
+          ...(terminalStatus === "completed" ? {} : {
+            code: terminalStatus === "blocked" ? "conversation_blocked" : "conversation_incomplete",
+            message: conversationTurnTerminalMessage(recoveredTurn, terminalStatus),
+          }),
           recovery: true,
-        }, `conversation.completed:${recoveryRequestId}`);
+        }, `${terminalType}:${recoveryRequestId}`);
         results.push({ checkpoint_id: checkpoint.checkpoint_id, status: "resumed" });
       } catch (error) {
         const recoveryErrorCode = error && typeof error === "object" && "code" in error
@@ -8007,8 +10067,8 @@ export function createApp(options?: {
     return { recovered: recovered.length, results };
   };
   app.locals.conversationSecurity = {
-    internalAuthSecret: options?.security?.internalAuthSecret ?? INTERNAL_AUTH_SECRET,
-    allowDevelopmentIdentity: options?.security?.allowDevelopmentIdentity,
+    internalAuthSecret,
+    allowDevelopmentIdentity,
   } satisfies SecurityOptions;
 
   function normalizeTextForIntent(value: string): string {
@@ -8403,7 +10463,11 @@ export function createApp(options?: {
     return `${normalized.slice(0, Math.max(0, maxLength - 3)).trim()}...`;
   }
 
-  function inferSessionOpenQuestions(sessionId: string, session: SessionRecord): string[] {
+  function inferSessionOpenQuestions(
+    sessionId: string,
+    session: SessionRecord,
+    orchestrationDecision?: OrchestrationDecision | null,
+  ): string[] {
     const messages = buildSessionThreadMessages(sessionId);
     const hasDraft = messages.some((message) => message.kind === "draft_card");
     const hasPlan = messages.some(
@@ -8417,7 +10481,11 @@ export function createApp(options?: {
         ? metadata.working_goal.trim()
         : session.current_goal || "";
     const questions: string[] = [];
-    if (!constraintsSummary && !hasConstraintSignalsInBrief(workingGoal)) {
+    const directConversationCanProceed =
+      orchestrationDecision?.mode === "direct" &&
+      orchestrationDecision.requires_dag === false &&
+      !hasPlan;
+    if (!directConversationCanProceed && !constraintsSummary && !hasConstraintSignalsInBrief(workingGoal)) {
       questions.push("What constraints or success criteria matter most for this task?");
     }
     if (hasPlan && session.confirmed_plan_revision === null) {
@@ -8486,6 +10554,14 @@ export function createApp(options?: {
       "focus on",
       "success criteria",
       "deliverable",
+      "不要",
+      "无需",
+      "不需要",
+      "只用",
+      "仅用",
+      "必须",
+      "验收",
+      "约束",
       "鍙椾紬",
       "鍙ｅ惢",
       "璇皵",
@@ -8828,10 +10904,29 @@ export function createApp(options?: {
     constraintEffect: string | null;
     orchestrationDecision: ReturnType<typeof evaluateOrchestrationPolicy>;
   }> {
-    const routed = input.seededGoal
+    const initiallyRouted = input.seededGoal
       ? { ...routeConversationIntent(input.userText), intent: "capture_goal" as const, confidence: 1 }
       : await refineConversationIntent(input.session, routeConversationIntent(input.userText), {
           fetchImpl: options?.conversation?.fetchImpl,
+        });
+    const proposals = listSessionDagProposals(input.sessionId);
+    const preliminaryDecision = evaluateOrchestrationPolicy({
+      missionSpec: input.session.mission_spec_contract || null,
+      userText: [input.session.current_goal, input.userText].filter(Boolean).join("\n"),
+      selectedTemplateId: input.session.mission_spec_contract?.route.selectedTemplateId || null,
+    });
+    const confirmationTarget = resolveSessionConfirmationTarget(input.sessionId, input.session);
+    const routed = input.seededGoal
+      ? initiallyRouted
+      : resolveContextualConversationIntent(input.userText, initiallyRouted, {
+          has_review_ready_proposal: proposals.some((proposal) =>
+            proposal.status === "review_ready",
+          ),
+          has_confirmed_proposal: proposals.some((proposal) => proposal.status === "confirmed"),
+          has_unconfirmed_plan: confirmationTarget.available && !confirmationTarget.alreadyConfirmed,
+          has_route: proposals.length > 0 || confirmationTarget.planningMessage !== null ||
+            getLatestMessageByKinds(input.sessionId, ["draft_card"]) !== null,
+          requires_dag: preliminaryDecision.requires_dag,
         });
     const detected = { intent: routed.intent, directiveText: routed.directive_text };
     const persistedMessages = listSessionMessages(input.sessionId);
@@ -8880,28 +10975,18 @@ export function createApp(options?: {
           ? "The latest instruction changed the brief after a plan already existed."
           : "The latest instruction changed the brief after a DAG draft already existed."
         : null;
-    const openQuestions = inferSessionOpenQuestions(input.sessionId, previewSession);
-    const primaryOpenQuestion = pickPrimaryOpenQuestion(openQuestions);
-    const constraintEffect = inferConstraintEffect(constraintsSummary);
-    const goalLooksDetailed =
-      !!workingGoal &&
-      (workingGoal.length >= 60 ||
-        /,| and | with | compare | first | include | keep | show | route /i.test(workingGoal));
     const orchestrationDecision = evaluateOrchestrationPolicy({
       missionSpec: input.session.mission_spec_contract || null,
       userText: [workingGoal, input.userText].filter(Boolean).join("\n"),
       selectedTemplateId: input.session.mission_spec_contract?.route.selectedTemplateId || null,
     });
-    const shouldAutoDraft =
-      !input.seededGoal &&
-      !routeExists &&
-      !!workingGoal &&
-      (detected.intent === "ask_draft" ||
-        (orchestrationDecision.requires_dag &&
-          ((detected.intent === "capture_goal" && !primaryOpenQuestion && goalLooksDetailed) ||
-            (detected.intent === "add_constraint" &&
-              !!input.session.current_goal &&
-              hasRouteShapingConstraintCue(constraintsSummary || input.userText)))));
+    const openQuestions = inferSessionOpenQuestions(input.sessionId, previewSession, orchestrationDecision);
+    const primaryOpenQuestion = pickPrimaryOpenQuestion(openQuestions);
+    const constraintEffect = inferConstraintEffect(constraintsSummary);
+    // Conversation DAG planning belongs to the selected Main Agent Provider.
+    // The deterministic planner remains available through the explicit
+    // /dag-draft management API, but must not replace that Provider in chat.
+    const shouldAutoDraft = false;
     const turnText = buildSessionTurnSummary({
       intent: detected.intent,
       userText: input.userText,
@@ -10012,6 +12097,8 @@ export function createApp(options?: {
         ? "planning"
         : latestAgentDag.status === "ready"
           ? "ready_to_run"
+          : latestAgentDag.status === "paused"
+            ? "waiting_human"
           : latestAgentDag.status;
     }
 
@@ -10551,9 +12638,10 @@ export function createApp(options?: {
     }
 
     const run = mission.latest_run;
-    const pendingApprovals = run
-      ? listApprovals("pending").filter((item) => item.run_id === run.run_id)
-      : [];
+    const pendingApprovals = [
+      ...(run ? listApprovals("pending").filter((item) => item.run_id === run.run_id) : []),
+      ...pendingConversationApprovals(sessionId),
+    ];
     const pendingHumanInputs = run
       ? listHumanInputs("pending").filter((item) => item.run_id === run.run_id)
       : [];
@@ -10632,14 +12720,30 @@ export function createApp(options?: {
       ? mission.session.metadata.latest_agent_dag_id
       : "";
     const candidateAgentDag = latestAgentDagId ? getAgentDag(workspaceId, latestAgentDagId) : null;
-    const agentDag = candidateAgentDag?.session_id === sessionId
+    const fallbackAgentDag = candidateAgentDag?.session_id === sessionId
       ? candidateAgentDag
       : sessionAgentDags.find((item) => !item.parent_dag_id) || sessionAgentDags[0] || null;
     const workspaceAgentDags = listAgentDags(workspaceId);
-    const projectedAgentDags = agentDag
+    const codingTransaction = getConversationCodingTransaction(sessionId);
+    const sessionRoots = sessionAgentDags.filter((item) => !item.parent_dag_id);
+    // Older temporary-delegation fallback could create the same logical task
+    // more than once. Keep the newest root for each task while retaining
+    // distinct parallel assignments and every node of a proper compiled DAG.
+    const selectedRoots = sessionRoots.length > 1
+      ? [...new Map([...sessionRoots].reverse().map((item) => [
+          `${item.title.trim().toLocaleLowerCase()}\n${item.objective.trim().toLocaleLowerCase()}`,
+          item,
+        ])).values()]
+      : fallbackAgentDag
+        ? [fallbackAgentDag]
+        : [];
+    const agentDag = selectedRoots.find((item) => item.dag_id === fallbackAgentDag?.dag_id)
+      || selectedRoots[0]
+      || fallbackAgentDag;
+    const projectedAgentDags = selectedRoots.length
       ? (() => {
-          const projected = [agentDag];
-          const projectedIds = new Set([agentDag.dag_id]);
+          const projected = [...selectedRoots];
+          const projectedIds = new Set(selectedRoots.map((item) => item.dag_id));
           for (let index = 0; index < projected.length; index += 1) {
             for (const child of workspaceAgentDags.filter((item) => item.parent_dag_id === projected[index]!.dag_id)) {
               if (projectedIds.has(child.dag_id)) continue;
@@ -10650,6 +12754,9 @@ export function createApp(options?: {
           return projected;
         })()
       : [];
+    const agentDagGates = projectedAgentDags.flatMap((projectedDag) =>
+      listAgentDagGates(workspaceId, projectedDag.dag_id).filter((gate) => gate.status === "pending")
+    );
     const agentDelegations = projectedAgentDags.length
       ? (() => {
           return projectedAgentDags.flatMap((projectedDag) => {
@@ -10661,10 +12768,41 @@ export function createApp(options?: {
               .filter((item) => item.node_run_id === node.node_id)
               .sort((left, right) => right.created_at.localeCompare(left.created_at))[0] || null;
             const childSession = run?.session_id ? getSession(run.session_id) : null;
+            const childSessionRun = childSession?.session_id
+              ? resolveSessionWorkspaceRun(childSession.session_id, null)
+              : null;
+            const childRunUsage = childSessionRun as (typeof childSessionRun & {
+              cumulative_input_tokens?: number;
+              cumulative_output_tokens?: number;
+              cumulative_total_tokens?: number;
+            }) | null;
+            const childCheckpointUsage = childSession?.session_id
+              ? getTaskCheckpointSessionAggregate(childSession.session_id)
+              : null;
+            const usageSource = childCheckpointUsage || childRunUsage;
+            const usage = usageSource && Number(usageSource.cumulative_total_tokens || 0) > 0
+              ? {
+                  input_tokens: Number(usageSource.cumulative_input_tokens || 0),
+                  output_tokens: Number(usageSource.cumulative_output_tokens || 0),
+                  total_tokens: Number(usageSource.cumulative_total_tokens || 0),
+                }
+              : null;
             const messages = childSession
               ? listSessionMessages(childSession.session_id).slice(-40)
               : [];
             const latestResult = task ? listAgentResults(task.task_id).at(-1) || null : null;
+            const acceptanceStatus: "pending" | "verified" | "rejected" =
+              latestResult?.verification.status === "verified"
+                ? "verified"
+                : latestResult?.verification.status === "rejected"
+                  ? "rejected"
+                  : "pending";
+            const changedFiles = task ? projectAgentTaskChangedFiles({
+              taskId: task.task_id,
+              pathClaims: codingTransaction?.path_claims,
+              files: workspaceFiles,
+              changeSetId: codingTransaction?.change_set_id,
+            }) : [];
             const events = run
               ? listAgentRunEvents({ workspaceId, agentRunId: run.agent_run_id, limit: 250 })
               : [];
@@ -10682,6 +12820,9 @@ export function createApp(options?: {
                       : node.name.toLowerCase().includes("deploy")
                         ? "Deployment"
                         : binding.agent_role;
+            const evidenceMode: AgentDelegationProjection["evidence_mode"] = node.metadata.evidence_mode === "simulated" || node.metadata.evidence_mode === "live_verified"
+              ? node.metadata.evidence_mode
+              : "mixed";
             return {
               dag_id: projectedDag.dag_id,
               parent_dag_id: projectedDag.parent_dag_id,
@@ -10697,6 +12838,7 @@ export function createApp(options?: {
               agent_name: binding.agent_name,
               agent_version: binding.agent_version,
               model: binding.model,
+              usage,
               skills: binding.skill_policy.locked_skills.map((skill) => skill.skill_id),
               agent_run_id: run?.agent_run_id || null,
               child_session_id: childSession?.session_id || (typeof run?.metadata?.child_session_id === "string" ? run.metadata.child_session_id : null),
@@ -10705,6 +12847,19 @@ export function createApp(options?: {
               parent_session_id: sessionId,
               latest_summary: latestResult?.summary || null,
               latest_result_id: latestResult?.result_id || null,
+              result_created_at: latestResult?.created_at || null,
+              result_output: latestResult?.output || null,
+              output_contract: task?.expected_output || {},
+              acceptance_criteria: task?.acceptance_criteria || [],
+              verification_steps: task?.verification_steps || [],
+              evidence_mode: evidenceMode,
+              requires_live_verification: node.metadata.requires_live_verification === true,
+              acceptance_result: {
+                status: acceptanceStatus,
+                evidence: latestResult?.verification.evidence || {},
+                error_code: latestResult?.error_code || null,
+              },
+              changed_files: changedFiles,
               messages,
               actions: childSession ? listConversationActions(childSession.session_id).map(publicConversationAction) : [],
               artifacts: latestResult?.artifact_refs || [],
@@ -10763,9 +12918,21 @@ export function createApp(options?: {
       runtimeArtifactNameCounts.set(name, remaining - 1);
     }
     const resultCount = artifacts.length + agentDagArtifacts.length + effectiveWorkspaceChanges.size - duplicatedArtifactWorkspaceFiles;
+    const conversationActions = listConversationActions(sessionId).map(publicConversationAction);
+    const browserSessions = listBrowserPreviews(sessionId).map(publicBrowserPreview);
+    const taskGuide = projectTaskGuide({
+      dag: agentDag,
+      dags: projectedAgentDags,
+      delegations: agentDelegations,
+      missionSpec: mission.mission_spec,
+      session: mission.session,
+      checkpoint: getLatestTaskCheckpoint(sessionId),
+      actions: conversationActions,
+    });
     const uiPlan = buildMissionUiPlan({
       session: mission.session,
       run,
+      executionStatus: agentDag?.status || run?.status || null,
       pendingApprovals: pendingApprovals.length,
       pendingHumanInputs: pendingHumanInputs.length,
       pendingWorkspaceChanges: workspaceChangeSet?.status === "pending" ? 1 : 0,
@@ -10796,9 +12963,15 @@ export function createApp(options?: {
       runtime_projection: mission.runtime_projection || null,
       artifacts,
       agent_dag: agentDag,
+      agent_dags: projectedAgentDags,
+      agent_dag_retry: agentDag ? getAgentDagRetryPlan(workspaceId, agentDag.dag_id) : null,
+      agent_dag_gates: agentDagGates,
       agent_dag_artifacts: agentDagArtifacts,
       agent_delegations: agentDelegations,
-      conversation_actions: listConversationActions(sessionId).map(publicConversationAction),
+      conversation_actions: conversationActions,
+      task_guide: taskGuide,
+      browser_sessions: browserSessions,
+      browser_debug_summary: projectBrowserDebugSummary(browserSessions, conversationActions),
       workspace_change_set: workspaceChangeSet,
       workspace_change_sets: workspaceChangeSets,
       workspace_files: workspaceFiles,
@@ -10921,14 +13094,21 @@ export function createApp(options?: {
       attachments: workspace.attachments,
       artifacts: workspace.latest_run ? listArtifacts(workspace.latest_run.run_id) : [],
       agent_dag: workspace.agent_dag || null,
+      agent_dags: workspace.agent_dags || [],
+      agent_dag_gates: workspace.agent_dag_gates || [],
       agent_dag_artifacts: workspace.agent_dag_artifacts || [],
       agent_delegations: workspace.agent_delegations || [],
+      conversation_actions: workspace.conversation_actions || [],
+      task_guide: workspace.task_guide || [],
       workspace_change_set: workspace.workspace_change_set || null,
       workspace_change_sets: workspace.workspace_change_sets || [],
       workspace_files: workspace.workspace_files || [],
-      pending_approvals: workspace.latest_run
-        ? listApprovals("pending").filter((item) => item.run_id === workspace.latest_run?.run_id)
-        : [],
+      pending_approvals: [
+        ...(workspace.latest_run
+          ? listApprovals("pending").filter((item) => item.run_id === workspace.latest_run?.run_id)
+          : []),
+        ...pendingConversationApprovals(sessionId),
+      ],
       pending_human_inputs: workspace.latest_run
         ? listHumanInputs("pending").filter((item) => item.run_id === workspace.latest_run?.run_id)
         : [],
@@ -10949,8 +13129,9 @@ export function createApp(options?: {
       const record = value as Record<string, unknown>;
       return [
         record.session_id, record.mission_id, record.run_id, record.dag_id, record.change_set_id, record.artifact_id,
-        record.message_id, record.updated_at, record.created_at, record.status, record.revision, record.state_revision,
-        record.version, record.sequence,
+        record.message_id, record.agent_run_id, record.child_session_id, record.latest_result_id,
+        record.updated_at, record.created_at, record.status, record.revision, record.state_revision,
+        record.version, record.sequence, record.latest_event_sequence,
       ].map((part) => String(part ?? "")).join("|");
     };
     const collectionStamp = (items: unknown): string => {
@@ -10980,7 +13161,11 @@ export function createApp(options?: {
       artifacts: collectionStamp(snapshot.artifacts),
       attachments: collectionStamp(snapshot.attachments),
       agent_dag: recordStamp(snapshot.agent_dag),
+      agent_dags: collectionStamp(snapshot.agent_dags),
+      agent_dag_gates: collectionStamp(snapshot.agent_dag_gates),
       agent_delegations: collectionStamp(snapshot.agent_delegations),
+      conversation_actions: collectionStamp(snapshot.conversation_actions),
+      task_guide: collectionStamp(snapshot.task_guide),
       approvals: collectionStamp(snapshot.pending_approvals),
       human_inputs: collectionStamp(snapshot.pending_human_inputs),
       interventions: collectionStamp(snapshot.interventions),
@@ -12047,7 +14232,7 @@ export function createApp(options?: {
     linkedNodeRunId?: string | null;
     createdAt?: string;
   }): SessionMessageRecord {
-    return createSessionMessage({
+    const message = createSessionMessage({
       session_id: input.sessionId,
       role: input.role,
       kind: input.kind,
@@ -12056,6 +14241,22 @@ export function createApp(options?: {
       linked_run_id: input.linkedRunId,
       linked_node_run_id: input.linkedNodeRunId,
     });
+    const session = getSession(input.sessionId);
+    appendConversationEvent({
+      workspaceId: session?.workspace_id || "default",
+      sessionId: input.sessionId,
+      type: "conversation.workspace_updated",
+      payload: {
+        type: "conversation.workspace_updated",
+        session_id: input.sessionId,
+        message_id: message.message_id,
+        message_kind: message.kind,
+        role: message.role,
+        updated_at: message.created_at,
+      },
+      idempotencyKey: `conversation.workspace_updated:${message.message_id}`,
+    });
+    return message;
   }
 
   function updateSessionFromRun(sessionId: string, runId: string, runStatus: string): void {
@@ -12342,6 +14543,7 @@ export function createApp(options?: {
         (item) => item.node_id === node.id,
       );
       const config = isPlainObject(node.config) ? node.config : {};
+      const requiredRole = recommendation?.evidence?.required_role || null;
       const outputContract = isPlainObject(config.output_contract)
         ? JSON.stringify(config.output_contract)
         : typeof config.output_contract === "string" && config.output_contract.trim()
@@ -12372,6 +14574,9 @@ export function createApp(options?: {
           node_type: node.type,
           recommendation_reason: recommendation?.reason || null,
           runtime_agent_ref: recommendation?.runtime_agent_ref || null,
+          required_role: requiredRole,
+          semantic_role: requiredRole,
+          capability_tags: requiredRole ? [requiredRole] : [],
         },
       };
     });
@@ -12388,7 +14593,10 @@ export function createApp(options?: {
     | { ok: false; status: number; body: Record<string, unknown> }
   > {
     const plannerOptions = resolveSessionPlannerInvocationOptions(input.session);
-    const proposalInputs = isPlainObject(input.body.inputs) ? input.body.inputs : {};
+    const proposalInputs = {
+      goal: input.latestGoal,
+      ...(isPlainObject(input.body.inputs) ? input.body.inputs : {}),
+    };
     if ("dag_definition" in input.body && input.body.dag_definition) {
       try {
         const definition = normalizeDagDefinition(input.body.dag_definition);
@@ -12531,7 +14739,11 @@ export function createApp(options?: {
           typeof input.body.template_id === "string" && input.body.template_id.trim()
             ? input.body.template_id.trim()
             : undefined,
-        inputs: isPlainObject(input.body.inputs) ? input.body.inputs : {},
+        // The Session goal is the required baseline input for every generated
+        // proposal. Send the merged value to the planner as well as retaining
+        // it on the canonical definition, otherwise an empty Studio input
+        // editor produces a false "Missing required input: goal" warning.
+        inputs: proposalInputs,
         orchestrator_agent_id: plannerOptions.orchestratorAgentId || undefined,
         planner_provider_id: plannerOptions.providerId || undefined,
         planner_model: plannerOptions.model || undefined,
@@ -12545,17 +14757,6 @@ export function createApp(options?: {
         : null) ||
       draft.template_recommendation?.selected_template.template_id ||
       draft.planner_context.source_template_id;
-
-    if (!executionTemplateId) {
-      return {
-        ok: false,
-        status: 404,
-        body: {
-          code: "proposal_template_missing",
-          message: "No execution template could be resolved for the DAG proposal.",
-        },
-      };
-    }
 
     const sourceRevision =
       "source_revision" in input.body &&
@@ -12575,7 +14776,13 @@ export function createApp(options?: {
 
     const assignments = buildDagProposalAssignments(draft);
     const missionSpec = getSessionMissionSpecContract(input.sessionId, input.session);
-    const sourceKind = "source_kind" in input.body && input.body.source_kind === "model" ? "model" as const : "template" as const;
+    // A user may explicitly request a workflow review before any published
+    // template exists. Preserve that review boundary by creating a dynamic
+    // proposal; requiring a template here would turn the UI action into a
+    // dead end even though the planner already supplied a valid DAG draft.
+    const sourceKind = executionTemplateId
+      ? ("source_kind" in input.body && input.body.source_kind === "model" ? "model" as const : "template" as const)
+      : "model" as const;
     const definition = dagDefinitionFromPlannerDraft({
       plannerDraft: draft as unknown as Record<string, unknown>,
       assignments,
@@ -12599,6 +14806,14 @@ export function createApp(options?: {
     decision.required_capabilities = assignments.flatMap((assignment) => assignment.allowed_skills);
     decision.risk_level = draft.validation.warnings.length ? "medium" : decision.risk_level;
 
+    const intentConformance = evaluateExplicitDagIntentConformance({
+      objective: input.latestGoal,
+      definition,
+    });
+    const plannerFallbackBlocked = draft.planner_context.fallback_used === true;
+    const fallbackWarning = plannerFallbackBlocked
+      ? `未使用所选模型：Planner 回退到 ${draft.planner_context.provider_id || "fallback planner"}。此 Proposal 不可审批或启动。`
+      : null;
     const proposal = createDagProposal({
       missionId: getSessionMissionId(input.session),
       sessionId: input.sessionId,
@@ -12606,6 +14821,7 @@ export function createApp(options?: {
       sourceMessageId,
       sourceRevision,
       sourceOption,
+      status: intentConformance.status === "failed" || plannerFallbackBlocked ? "draft" : "review_ready",
       title: draft.draft_template.name || input.session.title,
       summary: draft.draft_template.description || `DAG proposal for ${input.session.title}`,
       missionSpecContract: missionSpec,
@@ -12624,7 +14840,7 @@ export function createApp(options?: {
       assignments,
       orchestrationDecision: decision,
       dagDefinition: definition,
-      warnings: draft.validation.warnings,
+      warnings: [...draft.validation.warnings, ...intentConformance.gaps, ...(fallbackWarning ? [fallbackWarning] : [])],
       checklist: [
         "Review generated DAG structure.",
         "Review subagent assignments.",
@@ -12637,6 +14853,7 @@ export function createApp(options?: {
         inputs: proposalInputs,
         planner_source_template_id: draft.planner_context.source_template_id,
         validation_passed: draft.validation.passed,
+        intent_conformance: intentConformance,
       },
     });
 
@@ -12656,12 +14873,21 @@ export function createApp(options?: {
     maxAgentNodes?: number;
   }) {
     const plannerOptions = resolveSessionPlannerInvocationOptions(input.session);
+    const explicitNodeCount = inferExplicitDagNodeCount(input.latestGoal);
+    const effectiveMaxAgentNodes = input.maxAgentNodes ?? explicitNodeCount ?? undefined;
+    const effectivePlannerOptions = explicitNodeCount
+      ? { ...plannerOptions, minimumAgentNodes: explicitNodeCount }
+      : plannerOptions;
+    const proposalInputs = {
+      goal: input.latestGoal,
+      ...(input.inputs || {}),
+    };
     const result = await generateDagDraft({
       intent: input.latestGoal,
       template_id: input.templateId?.trim() || undefined,
-      inputs: input.inputs || {},
-      max_agent_nodes: input.maxAgentNodes,
-    }, plannerOptions);
+      inputs: proposalInputs,
+      max_agent_nodes: effectiveMaxAgentNodes,
+    }, effectivePlannerOptions);
     const draftMessage = appendSessionMessage({
       sessionId: input.sessionId,
       role: "system",
@@ -12715,6 +14941,15 @@ export function createApp(options?: {
       title: result.draft_template.name || input.session.title,
       objective: input.latestGoal,
     });
+    definition.initial_state = { ...definition.initial_state, ...proposalInputs };
+    const intentConformance = evaluateExplicitDagIntentConformance({
+      objective: input.latestGoal,
+      definition,
+    });
+    const plannerFallbackBlocked = result.planner_context.fallback_used === true;
+    const fallbackWarning = plannerFallbackBlocked
+      ? `未使用所选模型：Planner 回退到 ${result.planner_context.provider_id || "fallback planner"}。此 Proposal 不可审批或启动。`
+      : null;
     const previousProposal = listSessionDagProposals(input.sessionId)
       .find((proposal) => proposal.status === "draft" || proposal.status === "review_ready") || null;
     const proposal = createDagProposal({
@@ -12724,7 +14959,7 @@ export function createApp(options?: {
       sourceMessageId: draftMessage.message_id,
       sourceRevision: null,
       sourceOption: null,
-      status: "review_ready",
+      status: intentConformance.status === "failed" || plannerFallbackBlocked ? "draft" : "review_ready",
       title: definition.title,
       summary: result.draft_template.description || definition.objective,
       missionSpecContract: input.session.mission_spec_contract || null,
@@ -12749,7 +14984,7 @@ export function createApp(options?: {
         sourceReason: "The Conversation draft was normalized into the canonical DagProposal path.",
       }),
       dagDefinition: definition,
-      warnings: result.validation.warnings,
+      warnings: [...result.validation.warnings, ...intentConformance.gaps, ...(fallbackWarning ? [fallbackWarning] : [])],
       checklist: [
         "Review the workflow structure and Agent assignments.",
         "Confirm the Proposal before creating an AgentDag.",
@@ -12761,7 +14996,10 @@ export function createApp(options?: {
         draft_message_id: draftMessage.message_id,
         compatibility_projection: "draft_card",
         execution_template_id: executionTemplateId,
-        inputs: input.inputs || {},
+        inputs: proposalInputs,
+        intent_conformance: intentConformance,
+        intent_conformance_evaluator_version: DAG_INTENT_CONFORMANCE_EVALUATOR_VERSION,
+        intent_conformance_evaluated_at: nowIso(),
       },
     });
     if (previousProposal) {
@@ -12782,8 +15020,16 @@ export function createApp(options?: {
     input.session.metadata = {
       ...getSessionMetadataObject(input.session),
       latest_proposal_id: proposal.proposal_id,
-      pending_decision: "Review, edit, or confirm the DAG Proposal.",
+      latest_proposal_status: proposal.status,
+      pending_decision: proposal.status === "review_ready"
+        ? "Review and confirm the DAG proposal before starting the Agent DAG."
+        : "Regenerate the execution plan while preserving the explicit DAG requirements.",
+      latest_orchestrator_intent: proposal.status === "review_ready"
+        ? "dag_proposal_review_ready"
+        : "dag_proposal_redraft_required",
     };
+    input.session.status = proposal.status === "review_ready" ? "waiting_human" : "planning";
+    syncSessionWorkingState(input.sessionId, input.session);
     input.session.last_orchestrator_message_id = orchestratorMessage.message_id;
     input.session.updated_at = draftMessage.created_at;
     saveSession(input.session);
@@ -13017,113 +15263,6 @@ export function createApp(options?: {
     };
   }
 
-  async function tryCompileTemplateAgentDag(input: {
-    sessionId: string;
-    session: SessionRecord;
-    latestGoal: string;
-    templateId: string;
-    inputs: Record<string, unknown>;
-    workspaceBindingId?: string | null;
-    sourceRevision?: number | null;
-    sourceOption?: "primary" | "alternative" | null;
-  }): Promise<{ proposal: DagProposalRecord; dag: AgentDagRecord } | null> {
-    let proposal: DagProposalRecord | null = null;
-    try {
-      const template = getTemplate(input.templateId);
-      if (!template || template.status !== "published") return null;
-      const missionSpec = getSessionMissionSpecContract(input.sessionId, input.session);
-      const definition = dagDefinitionFromWorkflowTemplate({ template, missionSpec, objective: input.latestGoal });
-      const plannerOptions = resolveSessionPlannerInvocationOptions(input.session);
-      const assignments = definition.nodes.filter((node) => node.agent_selector).map((node) => ({
-        node_id: node.node_id,
-        node_name: node.name,
-        agent_id: node.agent_selector?.agent_id || null,
-        provider: null,
-        model: null,
-        allowed_tools: node.allowed_tools,
-        allowed_skills: node.allowed_skills,
-        input_context: Object.keys(node.input_contract).length ? JSON.stringify(node.input_contract) : null,
-        output_contract: Object.keys(node.output_contract).length ? JSON.stringify(node.output_contract) : null,
-        metadata: { role: node.agent_selector?.role || null, node_kind: node.kind },
-      }));
-      proposal = createDagProposal({
-        missionId: getSessionMissionId(input.session),
-        sessionId: input.sessionId,
-        orchestratorAgentId: plannerOptions.orchestratorAgentId || null,
-        sourceMessageId: null,
-        sourceRevision: input.sourceRevision ?? null,
-        sourceOption: input.sourceOption || null,
-        title: definition.title,
-        summary: definition.objective,
-        missionSpecContract: missionSpec,
-        plannerContext: {
-          provider_id: plannerOptions.providerId || null,
-          model: plannerOptions.model || null,
-          orchestrator_agent_id: plannerOptions.orchestratorAgentId || null,
-          system_prompt_summary: plannerOptions.orchestratorSystemPrompt ? compactText(plannerOptions.orchestratorSystemPrompt, 240) : null,
-          fallback_used: false,
-          fallback_reason: null,
-        },
-        dagDraft: { protocol_version: 1, source_template_id: template.template_id, source_template_version: template.version },
-        routeCompare: null,
-        assignments,
-        orchestrationDecision: evaluateOrchestrationPolicy({ missionSpec, userText: input.latestGoal, selectedTemplateId: template.template_id, forcedMode: "template", sourceReason: `Template ${template.template_id} was compiled directly into a canonical DAG.` }),
-        dagDefinition: definition,
-        warnings: [],
-        checklist: ["Template was normalized into a canonical AgentDag.", "Agent bindings and permissions were pinned before execution."],
-        metadata: { protocol_version: 1, source_kind: "template", execution_template_id: template.template_id, inputs: input.inputs },
-      });
-      const orchestratorBinding = resolveSessionAgentBinding(input.session);
-      if (orchestratorBinding.agent_role !== "orchestrator") {
-        throw Object.assign(new Error("The Session Agent must have role=orchestrator before compiling a template AgentDag."), {
-          code: "agent_role_not_orchestrator",
-        });
-      }
-      const dag = compileDagProposalToAgentDag({
-        workspaceId: input.session.workspace_id || "default",
-        proposal,
-        orchestratorBinding,
-        workspaceBindingId: input.workspaceBindingId,
-        createdBy: "session-template-compiler",
-        availableToolNames: getConversationToolDefinitions(input.session.workspace_id || "default").map((tool) => tool.name),
-      });
-      const timestamp = nowIso();
-      const confirmed = updateDagProposal(input.sessionId, proposal.proposal_id, (current) => ({
-        ...current,
-        status: "confirmed",
-        orchestration_decision: current.orchestration_decision,
-        dag_definition: current.dag_definition,
-        compiled_agent_dag_id: dag.dag_id,
-        compiled_at: timestamp,
-        confirmed_at: timestamp,
-        confirmed_by: "session-template-compiler",
-      }));
-      if (!confirmed) return null;
-      return { proposal: confirmed, dag };
-    } catch (error) {
-      if (proposal) {
-        const failureMessage = error instanceof Error ? error.message : "Canonical AgentDag compilation failed.";
-        updateDagProposal(input.sessionId, proposal.proposal_id, (current) => ({
-          ...current,
-          status: "rejected",
-          rejected_at: nowIso(),
-          rejected_by: "session-template-compiler",
-          warnings: [...new Set([...current.warnings, failureMessage])],
-          metadata: {
-            ...current.metadata,
-            compilation_failure: {
-              code: (error as { code?: string })?.code || "canonical_agent_dag_compilation_failed",
-              message: failureMessage,
-            },
-          },
-        }));
-      }
-      // A legacy template may still reference a profile that cannot be pinned.
-      // Keep the compatibility runner available until its binding is migrated.
-      return null;
-    }
-  }
-
   async function performSessionRun(input: {
     sessionId: string;
     session: SessionRecord;
@@ -13327,6 +15466,18 @@ export function createApp(options?: {
       };
     }
 
+    if (process.env.MY_MATE_ENABLE_LEGACY_RUN_CREATION !== "1") {
+      return {
+        ok: false as const,
+        status: 409,
+        body: {
+          code: "proposal_confirmation_required",
+          message: "Create and confirm a DAG Proposal before execution. Selecting Auto or a Workflow never authorizes the Control Plane to approve a Proposal on the user's behalf.",
+          required_path: "DagProposal -> explicit user confirmation -> AgentDag",
+        },
+      };
+    }
+
     let selectedPlanCard: SessionMessageRecord | null = null;
     if (!selectedProposal && typeof input.planRevision === "number") {
       selectedPlanCard = getPlanningMessageByRevision(input.sessionId, input.planRevision);
@@ -13460,89 +15611,6 @@ export function createApp(options?: {
         body: { code: "agent_dag_validation_failed", message: canonicalValidation.warnings.join(" "), validation: canonicalValidation },
       };
     }
-    const canonicalTemplateDag = executionTemplate
-      ? await tryCompileTemplateAgentDag({
-          sessionId: input.sessionId,
-          session: input.session,
-          latestGoal: runIntent,
-          templateId,
-          inputs: requestedInputs,
-          workspaceBindingId: workspaceBinding?.binding_id || null,
-          sourceRevision: resolvedPlanRevision,
-          sourceOption: selectedOption,
-        })
-      : null;
-    if (canonicalTemplateDag) {
-      const runCard = appendSessionMessage({
-        sessionId: input.sessionId,
-        role: "system",
-        kind: "run_card",
-        content: {
-          execution_kind: "agent_dag",
-          run_id: null,
-          agent_dag_id: canonicalTemplateDag.dag.dag_id,
-          proposal_id: canonicalTemplateDag.proposal.proposal_id,
-          template_id: templateId,
-          plan_revision: resolvedPlanRevision,
-          plan_option: selectedOption,
-          status: "queued",
-          summary: `Template ${templateId} was compiled into Agent DAG ${canonicalTemplateDag.dag.dag_id}.`,
-          validation: canonicalValidation,
-        },
-        linkedRunId: null,
-      });
-      const refreshedSession = getSession(input.sessionId);
-      if (refreshedSession) {
-        refreshedSession.current_goal = runIntent;
-        refreshedSession.current_plan_summary = `Agent DAG ${canonicalTemplateDag.dag.dag_id} is running.`;
-        refreshedSession.latest_run_id = null;
-        refreshedSession.active_run_ids = [];
-        refreshedSession.confirmed_proposal_id = canonicalTemplateDag.proposal.proposal_id;
-        refreshedSession.metadata = {
-          ...clearSessionRouteStaleState(refreshedSession),
-          latest_proposal_id: canonicalTemplateDag.proposal.proposal_id,
-          latest_agent_dag_id: canonicalTemplateDag.dag.dag_id,
-          active_agent_dag_ids: [canonicalTemplateDag.dag.dag_id],
-          pending_decision: "Monitor Agent tasks, protocol messages, reviewer verdicts, and artifacts.",
-          latest_orchestrator_intent: "agent_dag_started_from_template",
-        };
-        refreshedSession.status = "running";
-        refreshedSession.updated_at = runCard.created_at;
-        syncSessionWorkingState(input.sessionId, refreshedSession);
-        saveSession(refreshedSession);
-      }
-      void agentDagRunner.run({ workspaceId: input.session.workspace_id || "default", dagId: canonicalTemplateDag.dag.dag_id })
-        .then(async (outcome) => {
-          const dag = getAgentDag(input.session.workspace_id || "default", canonicalTemplateDag.dag.dag_id);
-          const session = getSession(input.sessionId);
-          if (!dag || !session) return;
-          session.status = dag.status === "completed" ? "completed" : dag.status === "waiting_human" ? "waiting_human" : dag.status === "cancelled" ? "cancelled" : dag.status === "failed" ? "failed" : "running";
-          session.current_plan_summary = `Agent DAG ${dag.dag_id} ${dag.status}.`;
-          session.metadata = { ...getSessionMetadataObject(session), active_agent_dag_ids: ["completed", "failed", "cancelled"].includes(dag.status) ? [] : [dag.dag_id], latest_orchestrator_intent: `agent_dag_${dag.status}` };
-          saveSession(session);
-          appendSessionMessage({ sessionId: input.sessionId, role: "system", kind: "run_card", content: { execution_kind: "agent_dag", run_id: null, agent_dag_id: dag.dag_id, proposal_id: canonicalTemplateDag.proposal.proposal_id, status: dag.status, nodes: outcome.nodes, budget_usage: outcome.budget_usage }, linkedRunId: null });
-          await synthesizeAgentDagOutcome(input.session.workspace_id || "default", dag.dag_id);
-        })
-        .catch(() => {});
-      return {
-        ok: true as const,
-        status: 202,
-        body: {
-          execution_kind: "agent_dag",
-          run_id: null,
-          agent_dag_id: canonicalTemplateDag.dag.dag_id,
-          proposal_id: canonicalTemplateDag.proposal.proposal_id,
-          status: "queued",
-          route: routeSource,
-          validation: canonicalValidation,
-          agent_dag: canonicalTemplateDag.dag,
-          session: buildSessionSummary(input.sessionId),
-          messages: [runCard],
-        },
-        runMessage: runCard,
-      };
-    }
-
     // The historical RuntimeEngine suite still needs to materialize legacy
     // Runs while P6 parity fixtures exist. This is an explicit test-harness
     // escape hatch: production processes never set this flag and therefore
@@ -13694,9 +15762,10 @@ export function createApp(options?: {
       updated_at: timestamp,
     });
     const run = session.latest_run_id ? getRun(session.latest_run_id) : null;
-    const pendingApprovals = run
-      ? listApprovals("pending").filter((item) => item.run_id === run.run_id)
-      : [];
+    const pendingApprovals = [
+      ...(run ? listApprovals("pending").filter((item) => item.run_id === run.run_id) : []),
+      ...pendingConversationApprovals(sessionId),
+    ];
     const pendingInputs = run
       ? listHumanInputs("pending").filter((item) => item.run_id === run.run_id)
       : [];
@@ -13758,6 +15827,19 @@ export function createApp(options?: {
             },
             "wait_for_workspace",
             String(runResult.body.message || "Autopilot needs a Desktop Workspace authorization."),
+          );
+        }
+        if (runResult.body.code === "proposal_confirmation_required") {
+          return updateAutopilotController(
+            controller,
+            {
+              status: "waiting_human",
+              phase: "proposal_review",
+              handoff_reason: String(runResult.body.message || "A confirmed DAG Proposal is required."),
+              pending_gate: "start_confirmation",
+            },
+            "wait_for_proposal_confirmation",
+            "Autopilot cannot approve or create a DAG Proposal on the user's behalf.",
           );
         }
         return updateAutopilotController(
@@ -13823,7 +15905,7 @@ export function createApp(options?: {
           : null;
         if (retryable) {
           applyNodeAction(run.run_id, retryable.node_run_id, "retry", "autopilot");
-          executionAdapter.notifyNodeAction(run.run_id, retryable.node_run_id, "retry");
+          notifyRuntimeNodeAction(run.run_id, retryable.node_run_id, "retry");
           queueReadyNodes(run.run_id);
           return updateAutopilotController(
             controller,
@@ -13880,6 +15962,20 @@ export function createApp(options?: {
 
   function queueReadyNodes(runId: string): void {
     void runtimeEngine.queueReadyNodes(runId);
+  }
+
+  function notifyRuntimeRunAction(runId: string, action: RunAction): void {
+    if (options?.dispatcher) options.dispatcher.notifyRunAction(runId, action);
+    else executionAdapter.notifyRunAction(runId, action);
+  }
+
+  function notifyRuntimeNodeAction(
+    runId: string,
+    nodeRunId: string,
+    action: NodeAction,
+  ): void {
+    if (options?.dispatcher) options.dispatcher.notifyNodeAction(runId, nodeRunId, action);
+    else executionAdapter.notifyNodeAction(runId, nodeRunId, action);
   }
 
   function isValidRuntimeReport(body: unknown): body is Parameters<RuntimeEngine["applyExecutionReport"]>[0] {
@@ -14845,12 +16941,13 @@ export function createApp(options?: {
       !validModes.includes(mode) ||
       (runtime !== undefined && !validRuntimes.includes(runtime)) ||
       (body.model_probe !== undefined && typeof body.model_probe !== "boolean") ||
+      (body.web_probe !== undefined && typeof body.web_probe !== "boolean") ||
       (body.provider_connection_id !== undefined && typeof body.provider_connection_id !== "string")
     ) {
       return res.status(400).json({
         code: "invalid_request",
         message:
-          "mode must be quick, docker, or model; runtime, provider_connection_id, and model_probe must use supported values.",
+          "mode must be quick, docker, or model; runtime, provider_connection_id, model_probe, and web_probe must use supported values.",
       });
     }
 
@@ -14858,6 +16955,7 @@ export function createApp(options?: {
       mode,
       runtime,
       model_probe: body.model_probe === true,
+      web_probe: body.web_probe === true,
       provider_connection_id: typeof body.provider_connection_id === "string"
         ? body.provider_connection_id.trim() || undefined
         : undefined,
@@ -15502,6 +17600,34 @@ export function createApp(options?: {
     });
   });
 
+  app.post("/api/agents/repair-model-bindings", (req: Request, res: Response) => {
+    const sourceConnectionId = typeof req.body?.source_connection_id === "string" ? req.body.source_connection_id.trim() : "";
+    const targetConnectionId = typeof req.body?.target_connection_id === "string" ? req.body.target_connection_id.trim() : "";
+    const targetModel = typeof req.body?.target_model === "string" ? req.body.target_model.trim() : null;
+    const agentIds = Array.isArray(req.body?.agent_ids)
+      ? req.body.agent_ids.filter((value: unknown): value is string => typeof value === "string" && value.trim().length > 0)
+      : [];
+    if (!sourceConnectionId || !targetConnectionId) {
+      return res.status(400).json({ code: "invalid_request", message: "source_connection_id and target_connection_id are required." });
+    }
+    if (rejectGovernanceProtectedMutation(res, "agent.upsert")) return;
+    try {
+      return res.json(repairAgentProviderBindings({
+        workspaceId: getActiveWorkspaceId() || "default",
+        sourceConnectionId,
+        targetConnectionId,
+        targetModel,
+        agentIds,
+        actorId: requestActor(req),
+      }));
+    } catch (error) {
+      return res.status(400).json({
+        code: (error as { code?: string })?.code || "agent_model_binding_repair_failed",
+        message: error instanceof Error ? error.message : "Agent model binding repair failed.",
+      });
+    }
+  });
+
   app.get("/api/agents/:agentId", (req: Request, res: Response) => {
     const workspaceId = getActiveWorkspaceId() || "default";
     const agentId = getSingleParam(req.params.agentId);
@@ -15606,12 +17732,12 @@ export function createApp(options?: {
       }
     };
     writeAvailableEvents();
-    const poller = setInterval(writeAvailableEvents, 250);
+    const unsubscribe = subscribeAgentRunEvents(run.agent_run_id, () => writeAvailableEvents());
     const heartbeat = setInterval(() => {
       res.write(`event: heartbeat\ndata: ${JSON.stringify({ agent_run_id: agentRunId, sequence: cursor })}\n\n`);
     }, 15_000);
     req.on("close", () => {
-      clearInterval(poller);
+      unsubscribe();
       clearInterval(heartbeat);
     });
   });
@@ -15638,6 +17764,10 @@ export function createApp(options?: {
     const dagId = requestedProposal?.compiled_agent_dag_id || requestedId;
     const dag = dagId ? getAgentDag(workspaceId, dagId) : null;
     if (!dag) throw Object.assign(new Error("Agent DAG not found."), { code: "agent_dag_not_found" });
+    const dagSession = dag.session_id ? getSession(dag.session_id) : null;
+    if (dagSession) {
+      assertTaskExecutionRouteAllowsOrchestration(dagSession, "running or resuming this Agent DAG");
+    }
     const proposal = requestedProposal || getConfirmedProposalForAgentDag(dag.session_id, dag.dag_id);
     if (!proposal && !dag.idempotency_key.startsWith("delegate:") && !dag.idempotency_key.startsWith("fork:")) {
       throw Object.assign(
@@ -15745,9 +17875,9 @@ export function createApp(options?: {
       }
     };
     writeAvailableEvents();
-    const poller = setInterval(writeAvailableEvents, 250);
+    const unsubscribe = subscribeAgentDagEvents(dag.dag_id, () => writeAvailableEvents());
     const heartbeat = setInterval(() => res.write(`event: heartbeat\ndata: ${JSON.stringify({ dag_id: dag.dag_id, sequence: cursor })}\n\n`), 15_000);
-    req.on("close", () => { clearInterval(poller); clearInterval(heartbeat); });
+    req.on("close", () => { unsubscribe(); clearInterval(heartbeat); });
   });
 
   app.get("/api/agent-dags/:dagId/nodes/:nodeId/evidence", (req: Request, res: Response) => {
@@ -15825,6 +17955,9 @@ export function createApp(options?: {
       const workspaceId = getActiveWorkspaceId() || "default";
       const dagId = getSingleParam(req.params.dagId);
       if (!dagId) throw Object.assign(new Error("Agent DAG id is required."), { code: "agent_dag_not_found" });
+      const sourceDag = getAgentDag(workspaceId, dagId);
+      const sourceSession = sourceDag?.session_id ? getSession(sourceDag.session_id) : null;
+      if (sourceSession) assertTaskExecutionRouteAllowsOrchestration(sourceSession, "forking this Agent DAG");
       const checkpointId = typeof req.body?.checkpoint_id === "string" ? req.body.checkpoint_id : null;
       const idempotencyKey = typeof req.body?.idempotency_key === "string" && req.body.idempotency_key.trim()
         ? `fork:${req.body.idempotency_key.trim()}`
@@ -15898,6 +18031,21 @@ export function createApp(options?: {
       const gateId = getSingleParam(req.params.gateId);
       const gate = gateId ? getAgentDagGate(workspaceId, gateId) : null;
       if (!dagId || !gate || gate.dag_id !== dagId) return res.status(404).json({ code: "agent_dag_gate_not_found", message: "Agent DAG Gate not found." });
+      if (gate.category === "workspace_authorization" && req.body?.approved === true) {
+        const gateDag = getAgentDag(workspaceId, gate.dag_id);
+        const gateOwnerSession = gateDag ? getSession(gateDag.session_id) : null;
+        const gateOwnerMetadata = gateOwnerSession?.metadata && isPlainObject(gateOwnerSession.metadata) ? gateOwnerSession.metadata : {};
+        const gateOwnerSessionId = typeof gateOwnerMetadata.coding_workspace_owner_session_id === "string" && gateOwnerMetadata.coding_workspace_owner_session_id.trim()
+          ? gateOwnerMetadata.coding_workspace_owner_session_id.trim()
+          : gateDag?.session_id || "";
+        const gateBinding = gateOwnerSessionId ? getActiveSessionWorkspaceBinding(gateOwnerSessionId) : null;
+        if (!gateBinding || gateBinding.status !== "active" || gateBinding.access !== "sandbox-write") {
+          return res.status(409).json({
+            code: "workspace_write_not_authorized",
+            message: "Authorize the Task Workspace from My Mate Desktop (sandbox-write) before approving this Gate.",
+          });
+        }
+      }
       const resolved = resolveAgentDagGate({ workspaceId, gateId: gate.gate_id, approved: req.body?.approved === true, response: isPlainObject(req.body?.response) ? req.body.response : {}, resolvedBy: requestActor(req) });
       if (resolved.auto_resume) void agentDagRunner.run({ workspaceId, dagId }).then(() => synthesizeAgentDagOutcome(workspaceId, dagId)).catch(() => {});
       return res.json({ gate: resolved, auto_resume_started: resolved.auto_resume });
@@ -15950,6 +18098,46 @@ export function createApp(options?: {
         retryable: false,
         severity: "warning",
         remediation: "Refresh the DAG list and select an existing Agent DAG.",
+        domain: "orchestration",
+      });
+    }
+  });
+
+  app.post("/api/agent-dags/:dagId/pause", (req: Request, res: Response) => {
+    try {
+      const dagId = getSingleParam(req.params.dagId);
+      if (!dagId) throw Object.assign(new Error("Agent DAG id is required."), { code: "agent_dag_not_found" });
+      const workspaceId = getActiveWorkspaceId() || "default";
+      const { dag } = resolveAuthorizedAgentDag(workspaceId, dagId);
+      return res.json(agentDagRunner.pause({ workspaceId, dagId: dag.dag_id, reason: typeof req.body?.reason === "string" ? req.body.reason : "Paused by user." }));
+    } catch (error) {
+      return sendDomainError(res, error, {
+        code: "agent_dag_pause_failed",
+        message: "Agent DAG could not be paused.",
+        httpStatus: 409,
+        retryable: false,
+        severity: "warning",
+        remediation: "Only an active Agent DAG can be paused. Its completed work is retained for resume.",
+        domain: "orchestration",
+      });
+    }
+  });
+
+  app.post("/api/agent-dags/:dagId/resume", (req: Request, res: Response) => {
+    try {
+      const dagId = getSingleParam(req.params.dagId);
+      if (!dagId) throw Object.assign(new Error("Agent DAG id is required."), { code: "agent_dag_not_found" });
+      const workspaceId = getActiveWorkspaceId() || "default";
+      const { dag } = resolveAuthorizedAgentDag(workspaceId, dagId);
+      return res.status(202).json(agentDagRunner.resume({ workspaceId, dagId: dag.dag_id, reason: typeof req.body?.reason === "string" ? req.body.reason : "Resume requested by user." }));
+    } catch (error) {
+      return sendDomainError(res, error, {
+        code: "agent_dag_resume_failed",
+        message: "Agent DAG could not be resumed.",
+        httpStatus: 409,
+        retryable: false,
+        severity: "warning",
+        remediation: "Resume only a paused Agent DAG after its active interruption has settled.",
         domain: "orchestration",
       });
     }
@@ -16180,160 +18368,7 @@ export function createApp(options?: {
     }
   });
 
-  app.post("/api/planner/template-selection", async (req: Request, res: Response) => {
-    const body = req.body as Partial<PlannerTemplateSelectionRequest>;
-    if (typeof body.intent !== "string" || !body.intent.trim()) {
-      return res.status(400).json({
-        code: "invalid_request",
-        message: "intent is required.",
-      });
-    }
-
-    const plannerOptions = resolvePlannerInvocationOptions(req.body);
-    if (!plannerOptions.ok) {
-      return res.status(plannerOptions.status).json({
-        code: plannerOptions.status === 404 ? "not_found" : "invalid_request",
-        message: plannerOptions.message,
-      });
-    }
-
-    const recommendation = await recommendTemplate(body.intent.trim(), plannerOptions.value);
-    if (!recommendation) {
-      return res.status(404).json({
-        code: "no_published_templates",
-        message: "No published templates are available for planning.",
-      });
-    }
-
-    return res.json(recommendation);
-  });
-
-  app.post("/api/planner/dag-draft", async (req: Request, res: Response) => {
-    const body = req.body as Partial<PlannerDagDraftRequest>;
-    if (typeof body.intent !== "string" || !body.intent.trim()) {
-      return res.status(400).json({
-        code: "invalid_request",
-        message: "intent is required.",
-      });
-    }
-    if ("template_id" in body && body.template_id !== undefined && typeof body.template_id !== "string") {
-      return res.status(400).json({
-        code: "invalid_request",
-        message: "template_id must be a string when provided.",
-      });
-    }
-    if ("inputs" in body && body.inputs !== undefined && !isPlainObject(body.inputs)) {
-      return res.status(400).json({
-        code: "invalid_request",
-        message: "inputs must be an object when provided.",
-      });
-    }
-    if (
-      "max_agent_nodes" in body &&
-      body.max_agent_nodes !== undefined &&
-      typeof body.max_agent_nodes !== "number"
-    ) {
-      return res.status(400).json({
-        code: "invalid_request",
-        message: "max_agent_nodes must be a number when provided.",
-      });
-    }
-
-    const plannerOptions = resolvePlannerInvocationOptions(req.body);
-    if (!plannerOptions.ok) {
-      return res.status(plannerOptions.status).json({
-        code: plannerOptions.status === 404 ? "not_found" : "invalid_request",
-        message: plannerOptions.message,
-      });
-    }
-
-    try {
-      return res.json(
-        await generateDagDraft(
-          {
-            intent: body.intent.trim(),
-            template_id: body.template_id?.trim() || undefined,
-            inputs: body.inputs || {},
-            max_agent_nodes: body.max_agent_nodes,
-          },
-          plannerOptions.value,
-        ),
-      );
-    } catch (error) {
-      if (error instanceof Error && error.message === "TEMPLATE_NOT_FOUND") {
-        return res.status(404).json({
-          code: "template_not_found",
-          message: "Template not found.",
-        });
-      }
-      if (error instanceof Error && error.message === "TEMPLATE_NOT_PUBLISHED") {
-        return res.status(409).json({
-          code: "template_not_published",
-          message: "Template must be published before it can seed a DAG draft.",
-        });
-      }
-
-      return res.status(400).json({
-        code: "dag_draft_failed",
-        message: error instanceof Error ? error.message : "DAG draft generation failed.",
-      });
-    }
-  });
-
-  app.post("/api/planner/candidate-plan", async (req: Request, res: Response) => {
-    const body = req.body as Partial<PlannerCandidatePlanRequest>;
-    if (
-      typeof body.intent !== "string" ||
-      !body.intent.trim() ||
-      typeof body.template_id !== "string" ||
-      !body.template_id.trim() ||
-      !isPlainObject(body.inputs) ||
-      ("proposal_id" in body && body.proposal_id !== undefined && typeof body.proposal_id !== "string")
-    ) {
-      return res.status(400).json({
-        code: "invalid_request",
-        message: "intent, template_id, and inputs are required; proposal_id must be a string when provided.",
-      });
-    }
-
-    const plannerOptions = resolvePlannerInvocationOptions(req.body);
-    if (!plannerOptions.ok) {
-      return res.status(plannerOptions.status).json({
-        code: plannerOptions.status === 404 ? "not_found" : "invalid_request",
-        message: plannerOptions.message,
-      });
-    }
-
-    try {
-      const result = await generateCandidatePlan(
-        {
-          intent: body.intent.trim(),
-          template_id: body.template_id.trim(),
-          inputs: body.inputs,
-        },
-        plannerOptions.value,
-      );
-      return res.json(result);
-    } catch (error) {
-      if (error instanceof Error && error.message === "TEMPLATE_NOT_FOUND") {
-        return res.status(404).json({
-          code: "template_not_found",
-          message: "Template not found.",
-        });
-      }
-      if (error instanceof Error && error.message === "TEMPLATE_NOT_PUBLISHED") {
-        return res.status(409).json({
-          code: "template_not_published",
-          message: "Template must be published before it can be planned.",
-        });
-      }
-
-      return res.status(400).json({
-        code: "planning_failed",
-        message: error instanceof Error ? error.message : "Candidate planning failed.",
-      });
-    }
-  });
+  registerPlannerRoutes(app, { resolveInvocationOptions: resolvePlannerInvocationOptions });
 
   app.post("/api/sessions", async (req: Request, res: Response) => {
     if (!isCreateSessionBody(req.body)) {
@@ -16379,6 +18414,7 @@ export function createApp(options?: {
         constraints_summary: interpretation.constraintsSummary,
         open_questions: interpretation.openQuestions,
         pending_decision: interpretation.pendingDecision,
+        orchestration_decision: interpretation.orchestrationDecision,
         latest_orchestrator_intent: interpretation.intent,
       };
       if (req.body.defer_conversation_reply === true) {
@@ -16666,7 +18702,10 @@ export function createApp(options?: {
         message: "Session not found.",
       });
     }
-    if (action === "archive") archiveTaskWorkspace(sessionId);
+    if (action === "archive") {
+      archiveTaskWorkspace(sessionId);
+      closeAllBrowserPreviews(sessionId, "task_archived");
+    }
     if (action === "unarchive") restoreTaskWorkspace(sessionId);
     const summary = buildSessionSummary(sessionId);
     return res.json({
@@ -16744,6 +18783,7 @@ export function createApp(options?: {
           };
         } else {
           archiveTaskWorkspace(sessionId);
+          closeAllBrowserPreviews(sessionId, "task_archived");
           result = {
             session_id: sessionId,
             status: "archived" as const,
@@ -16826,6 +18866,7 @@ export function createApp(options?: {
         run_id: activeRunId,
       });
     }
+    closeAllBrowserPreviews(sessionId, "task_deleted");
     const result = deleteSession(sessionId);
     if (!result) {
       return res.status(404).json({
@@ -16894,9 +18935,6 @@ export function createApp(options?: {
     if (!connectionId) return res.status(400).json({ code: "invalid_request", message: "connectionId is required." });
     const connection = getProviderConnection(connectionId);
     if (!connection) return res.status(404).json({ code: "not_found", message: "Provider Connection not found." });
-    if (connection.status !== "active") {
-      return res.status(409).json({ code: "connection_disabled", message: "Enable the Provider Connection before testing it." });
-    }
     const requestedModel = typeof req.body?.model === "string" ? req.body.model.trim() : "";
     if (requestedModel && !connection.models.includes(requestedModel)) {
       return res.status(400).json({
@@ -16905,24 +18943,38 @@ export function createApp(options?: {
       });
     }
 
+    const probeModel = requestedModel || connection.default_model;
     const report = await runDoctor({
       mode: "model",
       runtime: connection.agent_runtime as DoctorRuntime,
       provider_connection_id: connection.connection_id,
       model_probe: true,
-      ...(requestedModel ? { model: requestedModel } : {}),
+      model: probeModel,
     }, {
       ...(options?.doctor || {}),
       runtimeStatus: runtimeEngine.getRuntimeStatus(),
       executionAdapterKind: executionAdapter.kind,
     });
     const liveProbe = report.checks.find((check) => check.id === "provider.live_probe");
+    const capabilities = report.provider_capabilities || {
+      generation: false,
+      tool_definitions: false,
+      tool_continuation: false,
+    };
+    const fullyCapable = capabilities.generation &&
+      capabilities.tool_definitions && capabilities.tool_continuation;
     const verification = {
-      status: report.model_verified === true ? "verified" as const : "failed" as const,
+      status: report.model_verified === true && fullyCapable ? "verified" as const : "failed" as const,
       tested_at: report.generated_at,
       detail: liveProbe?.detail || liveProbe?.summary || "Provider test did not return a diagnostic detail.",
       duration_ms: liveProbe?.duration_ms || 0,
-      model: requestedModel || connection.default_model,
+      model: probeModel,
+      capabilities,
+      timings: report.provider_probe_timings || {
+        model_catalog_ms: null,
+        tool_call_ms: null,
+        tool_continuation_ms: null,
+      },
     };
     const updated = recordProviderConnectionVerification(connection.connection_id, verification);
     return res.json({
@@ -17346,6 +19398,32 @@ export function createApp(options?: {
     return res.json({ items: listTaskCheckpoints(sessionId) });
   });
 
+  app.post("/api/sessions/:sessionId/conversation/interrupt", (req: Request, res: Response) => {
+    const sessionId = getSingleParam(req.params.sessionId);
+    const session = sessionId ? getSession(sessionId) : null;
+    if (!session) return res.status(404).json({ code: "not_found", message: "Session not found." });
+    const body = isPlainObject(req.body) ? req.body : {};
+    const requestId = typeof body.request_id === "string" ? body.request_id.trim() : null;
+    const lease = requestConversationTurnCancellation({
+      workspaceId: session.workspace_id || "default",
+      sessionId: session.session_id,
+      requestId,
+      reason: typeof body.reason === "string" ? body.reason : "Task stopped by the user.",
+    });
+    if (!lease) {
+      return res.status(409).json({
+        code: "conversation_interrupt_not_active",
+        message: "This Task no longer has the requested active response.",
+      });
+    }
+    return res.status(202).json({
+      ok: true,
+      session_id: session.session_id,
+      request_id: lease.request_id,
+      cancel_requested_at: lease.cancel_requested_at,
+    });
+  });
+
   app.get("/api/sessions/:sessionId/checkpoints/latest", (req: Request, res: Response) => {
     const sessionId = getSingleParam(req.params.sessionId);
     if (!sessionId || !getSession(sessionId)) {
@@ -17357,7 +19435,7 @@ export function createApp(options?: {
       : res.status(404).json({ code: "not_found", message: "Task checkpoint not found." });
   });
 
-  app.post("/api/sessions/:sessionId/checkpoints/:checkpointId/resume", async (req: Request, res: Response) => {
+  app.post("/api/sessions/:sessionId/checkpoints/:checkpointId/resume", (req: Request, res: Response) => {
     const sessionId = getSingleParam(req.params.sessionId);
     const checkpointId = getSingleParam(req.params.checkpointId);
     if (!sessionId || !checkpointId) {
@@ -17370,41 +19448,167 @@ export function createApp(options?: {
     if (!session || !checkpoint) {
       return res.status(404).json({ code: "not_found", message: "Task checkpoint not found." });
     }
+    const body = isPlainObject(req.body) ? req.body : {};
+    const requestId = typeof body.request_id === "string" && body.request_id.trim()
+      ? body.request_id.trim()
+      : `checkpoint-resume:${randomUUID()}`;
+    const lease = acquireConversationTurnLease({
+      workspaceId: session.workspace_id || "default",
+      sessionId,
+      ownerId: `checkpoint-resume:${process.pid}:${requestId}`,
+      requestId,
+    });
+    if (!lease) {
+      return res.status(409).json({
+        code: "conversation_turn_in_progress",
+        message: "Another Conversation turn is already running for this Task.",
+      });
+    }
     const latest = getLatestTaskCheckpoint(sessionId, session.workspace_id);
     if (latest?.checkpoint_id !== checkpoint.checkpoint_id || checkpoint.status !== "resumable") {
+      releaseConversationTurnLease(lease);
       return res.status(409).json({
         code: "task_checkpoint_not_resumable",
         message: "Only the latest resumable Task checkpoint can be resumed.",
       });
     }
-    try {
-      const result = await streamSessionConversationTurn({
+
+    const requestContext = getRequestAuthContext();
+    let phaseSequence = 0;
+    const resumeEvent = (payload: Record<string, unknown>, idempotencyKey?: string) => {
+      appendConversationEvent({
+        workspaceId: session.workspace_id || "default",
         sessionId,
-        resumeLatestUser: true,
-        automaticResume: false,
-        providerConnectionId: isPlainObject(req.body) && typeof req.body.provider_connection_id === "string"
-          ? req.body.provider_connection_id
-          : undefined,
-        model: isPlainObject(req.body) && typeof req.body.model === "string" ? req.body.model : undefined,
-        onDelta: () => {},
+        type: String(payload.type || "conversation.recovery"),
+        payload,
+        idempotencyKey,
       });
-      return res.json({
-        checkpoint: getLatestTaskCheckpoint(sessionId, session.workspace_id),
-        assistant_message: result.assistantMessage,
-        session: result.session,
+    };
+    resumeEvent({
+      type: "conversation.phase",
+      request_id: requestId,
+      session_id: sessionId,
+      phase: "accepted",
+      summary: "Checkpoint resume accepted",
+      recovery: true,
+    }, `conversation.phase:${requestId}:accepted`);
+
+    res.status(202).json({
+      accepted: true,
+      request_id: requestId,
+      session_id: sessionId,
+      checkpoint_id: checkpointId,
+    });
+
+    const resumeInBackground = async () => {
+      try {
+        const result = await streamSessionConversationTurn({
+          sessionId,
+          resumeLatestUser: true,
+          automaticResume: false,
+          providerConnectionId: typeof body.provider_connection_id === "string"
+            ? body.provider_connection_id
+            : undefined,
+          model: typeof body.model === "string" ? body.model : undefined,
+          turnLease: lease,
+          turnRequestId: requestId,
+          onStarted: ({ userMessage, providerConnectionId, model, checkpointId: activeCheckpointId }) => {
+            resumeEvent({
+              type: "conversation.started",
+              request_id: requestId,
+              session_id: sessionId,
+              user_message: userMessage,
+              provider_connection_id: providerConnectionId,
+              model,
+              checkpoint_id: activeCheckpointId,
+              recovery: true,
+            }, `conversation.started:${requestId}`);
+          },
+          onPhase: ({ phase, summary }) => {
+            phaseSequence += 1;
+            resumeEvent({
+              type: "conversation.phase",
+              request_id: requestId,
+              session_id: sessionId,
+              phase,
+              summary,
+              recovery: true,
+            }, `conversation.phase:${requestId}:${phaseSequence}:${phase}`);
+          },
+          onDelta: (delta) => {
+            resumeEvent({
+              type: "conversation.delta",
+              request_id: requestId,
+              session_id: sessionId,
+              delta,
+              recovery: true,
+            });
+          },
+          onToolProgress: (progress) => {
+            resumeEvent({
+              type: "conversation.tool",
+              request_id: requestId,
+              session_id: sessionId,
+              action_id: progress.action_id,
+              tool_name: progress.tool_name,
+              risk_level: progress.risk_level,
+              status: progress.status,
+              summary: progress.summary,
+              recovery: true,
+            }, `conversation.tool:${progress.action_id}:${progress.status}`);
+          },
+          onDesktopCapability: recoveryDesktopCapabilityHandler
+            ? (request) => recoveryDesktopCapabilityHandler!(request)
+            : undefined,
+        });
+        const terminalStatus = conversationTurnTerminalStatus(result);
+        const terminalType = `conversation.${terminalStatus}`;
+        resumeEvent({
+          type: terminalType,
+          request_id: requestId,
+          session_id: sessionId,
+          assistant_message: result.assistantMessage,
+          session: result.session,
+          completion_contract: result.providerEvidence?.completion_contract ||
+            result.assistantMessage.content?.completion_contract || null,
+          checkpoint_id: getLatestTaskCheckpoint(sessionId, session.workspace_id)?.checkpoint_id || checkpointId,
+          ...(terminalStatus === "completed" ? {} : {
+            code: terminalStatus === "blocked" ? "conversation_blocked" : "conversation_incomplete",
+            message: conversationTurnTerminalMessage(result, terminalStatus),
+          }),
+          recovery: true,
+        }, `${terminalType}:${requestId}`);
+      } catch (error) {
+        const errorCode = error && typeof error === "object" && "code" in error
+          ? String((error as { code?: unknown }).code || "task_checkpoint_resume_failed")
+          : "task_checkpoint_resume_failed";
+        const interrupted = errorCode === "conversation_interrupted" ||
+          errorCode === "conversation_manual_interrupt";
+        resumeEvent({
+          type: interrupted ? "conversation.interrupted" : "conversation.error",
+          request_id: requestId,
+          session_id: sessionId,
+          checkpoint_id: getLatestTaskCheckpoint(sessionId, session.workspace_id)?.checkpoint_id || checkpointId,
+          code: interrupted ? "conversation_interrupted" : errorCode,
+          message: interrupted
+            ? "Task stopped. Conversation history, completed work, and generated files are saved; continue when you are ready."
+            : error instanceof Error ? error.message : "Task checkpoint resume failed.",
+          recovery: true,
+        }, `${interrupted ? "conversation.interrupted" : "conversation.error"}:${requestId}`);
+      } finally {
+        releaseConversationTurnLease(lease);
+      }
+    };
+
+    setImmediate(() => {
+      const background = requestContext
+        ? runWithRequestContext(requestContext, resumeInBackground)
+        : resumeInBackground();
+      void background.catch((error) => {
+        console.error(`Checkpoint resume background execution failed for ${sessionId}/${checkpointId}:`, error);
       });
-    } catch (error) {
-      const code = error && typeof error === "object" && "code" in error
-        ? String((error as { code?: unknown }).code || "task_checkpoint_resume_failed")
-        : "task_checkpoint_resume_failed";
-      const conflict = code === "task_checkpoint_resume_limit" ||
-        code === "conversation_turn_in_progress" ||
-        code === "conversation_turn_lease_fenced";
-      return res.status(conflict ? 409 : 503).json({
-        code,
-        message: error instanceof Error ? error.message : "Task checkpoint resume failed.",
-      });
-    }
+    });
+    return undefined;
   });
 
   app.get("/api/sessions/:sessionId/attachments", (req: Request, res: Response) => {
@@ -17815,7 +20019,13 @@ export function createApp(options?: {
       publishLatestWorkspaceInvalidation();
     }, 2000);
 
+    const onWorkspaceInvalidated = () => {
+      publishLatestWorkspaceInvalidation();
+    };
+    sessionWorkspaceInvalidations.on(sessionId, onWorkspaceInvalidated);
+
     req.on("close", () => {
+      sessionWorkspaceInvalidations.off(sessionId, onWorkspaceInvalidated);
       clearInterval(heartbeat);
       clearInterval(poller);
       writer.close();
@@ -17874,6 +20084,25 @@ export function createApp(options?: {
       });
     }
 
+    let turnLease = acquireConversationTurnLease({
+      workspaceId: session.workspace_id || "default",
+      sessionId,
+      ownerId: `conversation-http:${process.pid}:${randomUUID()}`,
+      requestId: req.get("x-request-id") || null,
+    });
+    if (!turnLease) {
+      return res.status(409).json({
+        code: "conversation_turn_in_progress",
+        message: "Another Conversation turn is already running for this Task.",
+      });
+    }
+    const turnLeaseTtlMs = resolveConversationTurnLeaseTtlMs();
+    const turnLeaseHeartbeat = setInterval(() => {
+      if (turnLease) turnLease = renewConversationTurnLease(turnLease, turnLeaseTtlMs);
+    }, Math.max(1_000, Math.floor(turnLeaseTtlMs / 3)));
+    turnLeaseHeartbeat.unref?.();
+    try {
+
     const conversationSelection = validateConversationSelection(req.body);
     if (!conversationSelection.ok) {
       return res.status(conversationSelection.status).json({
@@ -17925,10 +20154,14 @@ export function createApp(options?: {
           : {}),
       },
     });
-    const taskCheckpoint = beginTaskCheckpoint({
+    reopenTerminalConversationTask(session);
+    let taskCheckpoint = beginTaskCheckpoint({
       session,
       sourceUserMessageId: message.message_id,
     });
+    const httpRuntimeAtTurnStart = buildLongTaskRuntimeState(session, taskCheckpoint);
+    taskCheckpoint = updateTaskCheckpointLongTaskRuntime(taskCheckpoint, httpRuntimeAtTurnStart);
+    const httpProviderExecutionBudget = conversationProviderExecutionBudget(httpRuntimeAtTurnStart);
     const seededGoal = !session.current_goal && !!userText;
     const interpretation = await interpretSessionMessage({
       sessionId,
@@ -17954,6 +20187,7 @@ export function createApp(options?: {
       constraints_summary: interpretation.constraintsSummary,
       open_questions: interpretation.openQuestions,
       pending_decision: interpretation.pendingDecision,
+      orchestration_decision: interpretation.orchestrationDecision,
       latest_orchestrator_intent: interpretation.intent,
       route_stale: nextRouteStale,
       stale_reason: nextStaleReason,
@@ -18033,7 +20267,13 @@ export function createApp(options?: {
           riskLevel: "T2",
           executor: "runtime-worker",
         });
-        markConversationActionPendingApproval(workerAction);
+        markConversationActionPendingApproval(workerAction, {
+          type: "capability.approve",
+          capability_id: "artifact_worker_run",
+          executor: "worker",
+          risk_level: "T2",
+          arguments: workerArguments,
+        });
         fallbackText = /[\u3400-\u9fff]/u.test(userText)
           ? `已规划生成 ${batchNames.join("、")}。其中二进制文件需要沙盒 Artifact Worker；请在 My Mate Desktop 中重试并确认本次批量操作。`
           : `Planned outputs: ${batchNames.join(", ")}. The binary files require the sandboxed Artifact Worker; retry from My Mate Desktop and approve the batch.`;
@@ -18086,7 +20326,10 @@ export function createApp(options?: {
         });
         updateTaskCheckpointLongTaskRuntime(
           completedCheckpoint,
-          buildLongTaskRuntimeState(session, completedCheckpoint),
+          buildLongTaskRuntimeState(session, completedCheckpoint, {
+            evidence: prepared.at(-1)?.evidence,
+            messageId: lastMessage.message_id,
+          }),
         );
         return res.status(201).json(
           buildSessionMessageTurnResponse({ sessionId, userMessage: message, baselineMessageCount }),
@@ -18121,7 +20364,13 @@ export function createApp(options?: {
           riskLevel: "T2",
           executor: "runtime-worker",
         });
-        markConversationActionPendingApproval(workerAction);
+        markConversationActionPendingApproval(workerAction, {
+          type: "capability.approve",
+          capability_id: "artifact_worker_run",
+          executor: "worker",
+          risk_level: "T2",
+          arguments: workerArguments,
+        });
         fallbackText = /[\u3400-\u9fff]/u.test(userText)
           ? `已准备通过沙盒 Artifact Worker 生成 ${fileDeliverableRequest.outputName}。浏览器 HTTP 请求无法承载本机一次性授权，请在 My Mate Desktop 中重试并确认本次 Worker 操作。`
           : `The sandboxed Artifact Worker is ready to generate ${fileDeliverableRequest.outputName}. A browser HTTP request cannot carry the one-time local approval; retry from My Mate Desktop and approve this Worker action.`;
@@ -18161,7 +20410,10 @@ export function createApp(options?: {
           });
           updateTaskCheckpointLongTaskRuntime(
             completedCheckpoint,
-            buildLongTaskRuntimeState(session, completedCheckpoint),
+            buildLongTaskRuntimeState(session, completedCheckpoint, {
+              evidence: generated.evidence,
+              messageId: generatedMessage.message_id,
+            }),
           );
           await runBackgroundMemoryReviewFailOpen(sessionId, {
             fetchImpl: options?.conversation?.fetchImpl,
@@ -18212,6 +20464,7 @@ export function createApp(options?: {
           sessionId,
           userText,
           fallbackText,
+          executionBudget: httpProviderExecutionBudget,
         });
     if (deferredScheduleRequest && !hasSuccessfulScheduleCreate(sessionId)) {
       const runAt = deferredScheduleRunAt(userText);
@@ -18300,9 +20553,16 @@ export function createApp(options?: {
     const httpProviderEvidence = conversationReply.evidence.response_source === "provider"
       ? conversationReply.evidence
       : null;
-    const httpRuntime = buildLongTaskRuntimeState(session, taskCheckpoint);
+    const httpRuntime = buildLongTaskRuntimeState(session, taskCheckpoint, {
+      evidence: httpProviderEvidence,
+      messageId: orchestratorMessage.message_id,
+    });
     const currentHttpCheckpoint = updateTaskCheckpointLongTaskRuntime(taskCheckpoint, httpRuntime);
-    if (httpRuntime.exhausted && httpProviderEvidence?.completion_contract.status !== "satisfied") {
+    const { taskWasCompleted, completedHttpCheckpoint } = runJsonStorageTransaction(() => {
+    if (
+      (httpRuntime.exhausted || httpProviderEvidence?.budget_limit_reached === true) &&
+      httpProviderEvidence?.completion_contract.status !== "satisfied"
+    ) {
       transitionTaskCheckpoint(currentHttpCheckpoint, {
         status: "waiting_human",
         reason: "budget_limit",
@@ -18410,18 +20670,22 @@ export function createApp(options?: {
         providerEvidence: httpProviderEvidence,
       });
     }
-    const taskWasCompleted = session.status === "completed";
-    if (session.status === "completed" || session.status === "failed" || session.status === "cancelled") {
-      session.status = "draft";
-      syncSessionWorkingState(sessionId, session);
-    }
-    saveSession(session);
-
-    const completedHttpCheckpoint = getTaskCheckpoint(
+    settleCompletedDirectConversationTask({
       sessionId,
-      taskCheckpoint.checkpoint_id,
-      session.workspace_id,
-    );
+      session,
+      checkpoint: getTaskCheckpoint(sessionId, taskCheckpoint.checkpoint_id, session.workspace_id) || taskCheckpoint,
+    });
+    const taskWasCompleted = session.status === "completed";
+    saveSession(session);
+    return {
+      taskWasCompleted,
+      completedHttpCheckpoint: getTaskCheckpoint(
+        sessionId,
+        taskCheckpoint.checkpoint_id,
+        session.workspace_id,
+      ),
+    };
+    });
     if (completedHttpCheckpoint && completedHttpCheckpoint.status !== "completed" && httpProviderEvidence) {
       await runBackgroundMemoryReviewFailOpen(sessionId, {
         fetchImpl: options?.conversation?.fetchImpl,
@@ -18655,6 +20919,10 @@ export function createApp(options?: {
         baselineMessageCount,
       }),
     );
+    } finally {
+      clearInterval(turnLeaseHeartbeat);
+      if (turnLease) releaseConversationTurnLease(turnLease);
+    }
   });
 
   app.post("/api/sessions/:sessionId/interventions", (req: Request, res: Response) => {
@@ -19132,7 +21400,7 @@ export function createApp(options?: {
     const beforeTopology = captureDagPatchTopology(patch.run_id);
     if (run.status === "paused") {
       applyRunAction(patch.run_id, "resume", "patch-apply");
-      executionAdapter.notifyRunAction(patch.run_id, "resume");
+      notifyRuntimeRunAction(patch.run_id, "resume");
     } else if (
       run.status === "queued" ||
       run.status === "running" ||
@@ -19197,7 +21465,7 @@ export function createApp(options?: {
         }
         const previousStatus = run.status;
         applyRunAction(patch.run_id, "pause", "patch-apply");
-        executionAdapter.notifyRunAction(patch.run_id, "pause");
+        notifyRuntimeRunAction(patch.run_id, "pause");
         outcome.applied = true;
         outcome.details = {
           previous_run_status: previousStatus,
@@ -19216,7 +21484,7 @@ export function createApp(options?: {
         }
         const beforeTopology = captureDagPatchTopology(patch.run_id);
         const result = applyNodeAction(patch.run_id, operation.node_run_id, "skip", "patch-apply");
-        executionAdapter.notifyNodeAction(patch.run_id, operation.node_run_id, "skip");
+        notifyRuntimeNodeAction(patch.run_id, operation.node_run_id, "skip");
         queueReadyNodes(patch.run_id);
         outcome.applied = true;
         outcome.details = {
@@ -19636,6 +21904,15 @@ export function createApp(options?: {
       });
     }
 
+    try {
+      assertTaskExecutionRouteAllowsOrchestration(session, "drafting a DAG");
+    } catch (error) {
+      return res.status(403).json({
+        code: "single_agent_route_enforced",
+        message: error instanceof Error ? error.message : "Main Agent only blocks DAG drafting.",
+      });
+    }
+
     const latestGoal = getLatestSessionGoal(sessionId) || session.current_goal;
     if (!latestGoal) {
       return res.status(409).json({
@@ -19865,223 +22142,413 @@ export function createApp(options?: {
     return res.json({ attachment, items: attachments });
   });
 
-  app.post("/api/sessions/:sessionId/dag-proposals", async (req: Request, res: Response) => {
-    const sessionId = getSingleParam(req.params.sessionId);
-    if (!sessionId) {
-      return res.status(400).json({
-        code: "invalid_request",
-        message: "sessionId is required.",
-      });
-    }
-    if (!isCreateDagProposalBody(req.body)) {
-      return res.status(400).json({
-        code: "invalid_request",
-        message:
-          "source fields must be valid, template_id must be a string, and inputs must be an object when provided.",
-      });
-    }
+  registerProposalReviewRoutes(app, {
+    getSingleParam,
+    isCreateDagProposalBody,
+    isUpdateDagProposalAssignmentsBody,
+    normalizeDagProposalAssignment,
+    getLatestSessionGoal,
+    createDagProposalForSession,
+    appendOrchestratorMessage: ({ sessionId, content }) => {
+      appendSessionMessage({ sessionId, role: "orchestrator", kind: "text", content });
+    },
+    buildSessionSummary,
+  });
 
-    const session = getSession(sessionId);
-    if (!session) {
-      return res.status(404).json({
-        code: "not_found",
-        message: "Session not found.",
-      });
-    }
-    const latestGoal = getLatestSessionGoal(sessionId) || session.current_goal;
-    if (!latestGoal) {
-      return res.status(409).json({
-        code: "session_goal_missing",
-        message: "Add a user task message before creating a DAG proposal.",
-      });
-    }
-
-    try {
-      const result = await createDagProposalForSession({
-        sessionId,
-        session,
-        latestGoal,
-        body: req.body,
-      });
-      if (!result.ok) {
-        return res.status(result.status).json(result.body);
+  async function confirmSessionDagProposal(input: {
+    sessionId: string;
+    proposalId: string;
+    confirmedBy: string;
+    start: boolean;
+  }): Promise<
+    | {
+        ok: true;
+        status: 200;
+        body: Record<string, unknown>;
+        proposal: DagProposalRecord;
+        agentDag: AgentDagRecord;
+        message: SessionMessageRecord;
       }
-      appendSessionMessage({
-        sessionId,
-        role: "orchestrator",
-        kind: "text",
-        content: {
-          text: `Created DAG proposal ${result.proposal.proposal_id} for review.`,
-          proposal_id: result.proposal.proposal_id,
-          status: result.proposal.status,
+    | { ok: false; status: number; body: Record<string, unknown> }
+  > {
+    const session = getSession(input.sessionId);
+    if (!session) {
+      return { ok: false, status: 404, body: { code: "not_found", message: "Session not found." } };
+    }
+    try {
+      assertTaskExecutionRouteAllowsOrchestration(session, "confirming a DAG proposal");
+    } catch (error) {
+      return {
+        ok: false,
+        status: 403,
+        body: {
+          code: "single_agent_route_enforced",
+          message: error instanceof Error ? error.message : "Main Agent only blocks DAG proposal confirmation.",
         },
-      });
-      return res.status(201).json({
-        session: buildSessionSummary(sessionId),
-        proposal: result.proposal,
-      });
-    } catch (error) {
-      return res.status(400).json({
-        code: "proposal_generation_failed",
-        message: error instanceof Error ? error.message : "DAG proposal generation failed.",
-      });
+      };
     }
-  });
-
-  app.get("/api/sessions/:sessionId/dag-proposals", (req: Request, res: Response) => {
-    const sessionId = getSingleParam(req.params.sessionId);
-    if (!sessionId) {
-      return res.status(400).json({
-        code: "invalid_request",
-        message: "sessionId is required.",
-      });
+    const { planStale, staleReason } = getSessionRouteStaleState(input.sessionId, session);
+    if (planStale) {
+      return {
+        ok: false,
+        status: 409,
+        body: {
+          code: "plan_stale",
+          message: staleReason || "The current route is stale because the task brief changed. Revise the route before confirming it.",
+        },
+      };
     }
-    const session = getSession(sessionId);
-    if (!session) {
-      return res.status(404).json({
-        code: "not_found",
-        message: "Session not found.",
-      });
-    }
-
-    const items = listSessionDagProposals(sessionId).map((proposal) => ({
-      proposal_id: proposal.proposal_id,
-      session_id: proposal.session_id,
-      mission_id: proposal.mission_id,
-      status: proposal.status,
-      title: proposal.title,
-      summary: proposal.summary,
-      source_revision: proposal.source_revision,
-      source_option: proposal.source_option,
-      created_at: proposal.created_at,
-      updated_at: proposal.updated_at,
-    }));
-
-    return res.json({
-      items,
-      confirmed_proposal_id: session.confirmed_proposal_id,
-    });
-  });
-
-  app.get("/api/sessions/:sessionId/dag-proposals/:proposalId", (req: Request, res: Response) => {
-    const sessionId = getSingleParam(req.params.sessionId);
-    const proposalId = getSingleParam(req.params.proposalId);
-    if (!sessionId || !proposalId) {
-      return res.status(400).json({
-        code: "invalid_request",
-        message: "sessionId and proposalId are required.",
-      });
-    }
-    const session = getSession(sessionId);
-    if (!session) {
-      return res.status(404).json({
-        code: "not_found",
-        message: "Session not found.",
-      });
-    }
-    const storedProposal = getDagProposal(sessionId, proposalId);
+    const storedProposal = getDagProposal(input.sessionId, input.proposalId);
     if (!storedProposal) {
-      return res.status(404).json({
-        code: "proposal_not_found",
-        message: "DAG proposal not found.",
-      });
+      return { ok: false, status: 404, body: { code: "proposal_not_found", message: "DAG proposal not found." } };
     }
-    let proposal: DagProposalRecord;
+    let currentProposal: DagProposalRecord;
     try {
-      proposal = upgradeLegacyDagProposal(storedProposal);
-      if (!storedProposal.dag_definition || !storedProposal.orchestration_decision) {
-        updateDagProposal(sessionId, proposalId, () => proposal);
-      }
+      currentProposal = upgradeLegacyDagProposal(storedProposal);
     } catch (error) {
-      return res.status(409).json({ code: (error as { code?: string })?.code || "dag_proposal_upgrade_failed", message: error instanceof Error ? error.message : "DAG proposal upgrade failed." });
+      return {
+        ok: false,
+        status: 409,
+        body: {
+          code: (error as { code?: string })?.code || "dag_proposal_upgrade_failed",
+          message: error instanceof Error ? error.message : "DAG proposal upgrade failed.",
+        },
+      };
     }
-    const refreshed = refreshDagProposalCapabilityPlan({
-      proposal,
+    const latestActionableProposal = listSessionDagProposals(input.sessionId).find((candidate) =>
+      candidate.status === "review_ready" || candidate.status === "draft"
+    ) || null;
+    if (
+      (currentProposal.status === "review_ready" || currentProposal.status === "draft") &&
+      latestActionableProposal &&
+      latestActionableProposal.proposal_id !== currentProposal.proposal_id
+    ) {
+      return {
+        ok: false,
+        status: 409,
+        body: {
+          code: "proposal_not_current",
+          message: `Proposal ${currentProposal.proposal_id} is no longer the current review target. Review ${latestActionableProposal.proposal_id} instead.`,
+          proposal_id: currentProposal.proposal_id,
+          current_proposal_id: latestActionableProposal.proposal_id,
+        },
+      };
+    }
+    if (!["draft", "review_ready"].includes(currentProposal.status)) {
+      return {
+        ok: false,
+        status: 409,
+        body: {
+          code: "proposal_not_confirmable",
+          message: `Proposal ${currentProposal.proposal_id} cannot be confirmed from status ${currentProposal.status}.`,
+        },
+      };
+    }
+    if (currentProposal.planner_context.fallback_used === true) {
+      const message = `未使用所选模型：Planner 发生回退${currentProposal.planner_context.fallback_reason ? `（${currentProposal.planner_context.fallback_reason}）` : ""}。请恢复所选 Provider/Model 后重新生成 Proposal。`;
+      currentProposal = updateDagProposal(input.sessionId, currentProposal.proposal_id, (current) => ({
+        ...current,
+        status: "draft",
+        warnings: [...new Set([...current.warnings, message])],
+        metadata: {
+          ...current.metadata,
+          last_confirmation_error: {
+            code: "dag_planner_fallback_blocked",
+            message,
+            at: nowIso(),
+          },
+        },
+      })) || currentProposal;
+      return {
+        ok: false,
+        status: 409,
+        body: {
+          code: "dag_planner_fallback_blocked",
+          message,
+          requested_provider_connection_id: session.metadata?.conversation_provider_connection_id || null,
+          requested_model: session.metadata?.conversation_model || null,
+          planner_context: currentProposal.planner_context,
+        },
+      };
+    }
+    // A legacy DagDefinition may preserve a compact display objective. Its
+    // task contract remains the Proposal's immutable Mission Spec.
+    const proposalIntentObjective = currentProposal.mission_spec_contract?.objective?.trim()
+      || session.current_goal?.trim()
+      || currentProposal.dag_definition?.objective
+      || currentProposal.summary;
+    if (currentProposal.dag_definition) {
+      const previousConformance = isPlainObject(currentProposal.metadata.intent_conformance)
+        ? currentProposal.metadata.intent_conformance
+        : null;
+      const intentConformance = evaluateExplicitDagIntentConformance({
+        objective: proposalIntentObjective,
+        definition: currentProposal.dag_definition,
+      });
+      if (intentConformance.status === "failed") {
+        const previousHistory = Array.isArray(currentProposal.metadata.intent_conformance_history)
+          ? currentProposal.metadata.intent_conformance_history
+          : [];
+        const conformanceChanged = previousConformance?.status === "failed" &&
+          JSON.stringify(previousConformance) !== JSON.stringify(intentConformance);
+        currentProposal = updateDagProposal(input.sessionId, currentProposal.proposal_id, (current) => ({
+          ...current,
+          warnings: [...new Set([...current.warnings, ...intentConformance.gaps])],
+          metadata: {
+            ...current.metadata,
+            intent_conformance: intentConformance,
+            intent_conformance_evaluator_version: DAG_INTENT_CONFORMANCE_EVALUATOR_VERSION,
+            intent_conformance_evaluated_at: nowIso(),
+            ...(conformanceChanged ? {
+              intent_conformance_history: [
+                ...previousHistory,
+                { ...previousConformance, superseded_at: nowIso(), superseded_reason: "confirmation_revalidation_changed" },
+              ].slice(-8),
+            } : {}),
+          },
+        })) || currentProposal;
+        return {
+          ok: false,
+          status: 409,
+          body: {
+            code: "dag_intent_conformance_failed",
+            message: "The DAG proposal does not preserve the explicit node, Agent, dependency, or parallelism requirements from the user brief.",
+            intent_conformance: intentConformance,
+          },
+        };
+      }
+      if (previousConformance?.status === "failed") {
+        const previousGaps = Array.isArray(previousConformance.gaps)
+          ? previousConformance.gaps.filter((item): item is string => typeof item === "string")
+          : [];
+        const previousHistory = Array.isArray(currentProposal.metadata.intent_conformance_history)
+          ? currentProposal.metadata.intent_conformance_history
+          : [];
+        currentProposal = updateDagProposal(input.sessionId, currentProposal.proposal_id, (current) => ({
+          ...current,
+          // Keep the old result as audit context, but do not leave it as an
+          // active warning after the authoritative confirmation recheck passes.
+          warnings: current.warnings.filter((warning) => !previousGaps.includes(warning)),
+          metadata: {
+            ...current.metadata,
+            intent_conformance: intentConformance,
+            intent_conformance_evaluator_version: DAG_INTENT_CONFORMANCE_EVALUATOR_VERSION,
+            intent_conformance_evaluated_at: nowIso(),
+            intent_conformance_history: [
+              ...previousHistory,
+              { ...previousConformance, superseded_at: nowIso(), superseded_reason: "confirmation_revalidation_passed" },
+            ].slice(-8),
+          },
+        })) || currentProposal;
+      }
+    }
+    const capabilityRefresh = refreshDagProposalCapabilityPlan({
+      proposal: currentProposal,
       workspaceId: session.workspace_id || "default",
       availableToolNames: getConversationToolDefinitions(session.workspace_id || "default").map((tool) => tool.name),
     });
-    return res.json({ proposal: refreshed.proposal, capability_plan: refreshed.plan });
-  });
-
-  app.patch("/api/sessions/:sessionId/dag-proposals/:proposalId/assignments", (req: Request, res: Response) => {
-    const sessionId = getSingleParam(req.params.sessionId);
-    const proposalId = getSingleParam(req.params.proposalId);
-    if (!sessionId || !proposalId) {
-      return res.status(400).json({
-        code: "invalid_request",
-        message: "sessionId and proposalId are required.",
+    currentProposal = capabilityRefresh.proposal;
+    if (capabilityRefresh.plan && capabilityRefresh.plan.status !== "ready") {
+      return {
+        ok: false,
+        status: 409,
+        body: {
+          code: "agent_capability_gap",
+          message: "The DAG proposal has unresolved Agent capability gaps.",
+          capability_plan: capabilityRefresh.plan,
+        },
+      };
+    }
+    const timestamp = nowIso();
+    const definitionInitialState = isPlainObject(currentProposal.dag_definition?.initial_state)
+      ? currentProposal.dag_definition.initial_state
+      : {};
+    const proposalInputs = isPlainObject(currentProposal.metadata.inputs)
+      ? currentProposal.metadata.inputs
+      : {};
+    const existingPayload = isPlainObject(proposalInputs.payload)
+      ? proposalInputs.payload
+      : isPlainObject(definitionInitialState.payload)
+        ? definitionInitialState.payload
+        : {};
+    const expectsReadyPayload = currentProposal.dag_definition?.nodes.some((node) =>
+      node.condition?.path.replace(/^\$\.?/u, "") === "payload.status" &&
+      node.condition.operator === "equals" &&
+      node.condition.value === "ready"
+    ) === true;
+    const executionStatePatch: Record<string, unknown> = {
+      _control: {
+        confirmation: {
+          status: "approved",
+          proposal_id: currentProposal.proposal_id,
+          confirmed_by: input.confirmedBy,
+          confirmed_at: timestamp,
+        },
+      },
+      ...(expectsReadyPayload
+        ? {
+            payload: {
+              ...existingPayload,
+              status: "ready",
+              confirmed_proposal_id: currentProposal.proposal_id,
+            },
+          }
+        : {}),
+    };
+    let compiledAgentDag: AgentDagRecord;
+    try {
+      const orchestratorBinding = resolveSessionAgentBinding(session);
+      if (orchestratorBinding.agent_role !== "orchestrator") {
+        return {
+          ok: false,
+          status: 409,
+          body: { code: "agent_role_not_orchestrator", message: "The Session Agent must have role=orchestrator before confirming a multi-Agent DAG." },
+        };
+      }
+      compiledAgentDag = compileDagProposalToAgentDag({
+        workspaceId: session.workspace_id || "default",
+        proposal: currentProposal,
+        orchestratorBinding,
+        workspaceBindingId: getActiveSessionWorkspaceBinding(input.sessionId)?.binding_id || null,
+        createdBy: input.confirmedBy,
+        intentObjective: proposalIntentObjective,
+        availableToolNames: getConversationToolDefinitions(session.workspace_id || "default").map((tool) => tool.name),
+        executionStatePatch,
       });
+    } catch (error) {
+      const code = (error as { code?: string })?.code || "dag_proposal_compile_failed";
+      const message = error instanceof Error ? error.message : "DAG proposal compilation failed.";
+      const failedProposal = updateDagProposal(input.sessionId, currentProposal.proposal_id, (current) => ({
+        ...current,
+        metadata: {
+          ...current.metadata,
+          last_confirmation_error: {
+            stage: "compile",
+            code,
+            message,
+            occurred_at: nowIso(),
+          },
+        },
+      })) || currentProposal;
+      return {
+        ok: false,
+        status: 409,
+        body: {
+          code,
+          message,
+          stage: "compile",
+          proposal: failedProposal,
+        },
+      };
     }
-    if (!isUpdateDagProposalAssignmentsBody(req.body)) {
-      return res.status(400).json({
-        code: "invalid_request",
-        message: "assignments must be an array of valid proposal assignments.",
-      });
-    }
-    const session = getSession(sessionId);
-    if (!session) {
-      return res.status(404).json({
-        code: "not_found",
-        message: "Session not found.",
-      });
-    }
-    const currentProposal = getDagProposal(sessionId, proposalId);
-    if (!currentProposal) {
-      return res.status(404).json({ code: "proposal_not_found", message: "DAG proposal not found." });
-    }
-    if (currentProposal.status !== "draft" && currentProposal.status !== "review_ready") {
-      return res.status(409).json({
-        code: "proposal_locked",
-        message: "Confirmed, rejected, and superseded proposals are immutable. Create a revised proposal instead.",
-      });
-    }
-    const normalizedAssignments = req.body.assignments.map(normalizeDagProposalAssignment);
-    const proposal = updateDagProposal(sessionId, proposalId, (current) => {
-      const byNode = new Map(normalizedAssignments.map((assignment) => [assignment.node_id, assignment]));
-      const dagDefinition = current.dag_definition ? normalizeDagDefinition({
-        ...current.dag_definition,
-        revision: current.dag_definition.revision + 1,
-        nodes: current.dag_definition.nodes.map((node) => {
-          const assignment = byNode.get(node.node_id);
-          if (!assignment) return node;
-          const contract = (value: string | null): Record<string, unknown> => {
-            if (!value) return {};
-            try {
-              const parsed = JSON.parse(value) as unknown;
-              return isPlainObject(parsed) ? parsed : { description: value };
-            } catch {
-              return { description: value };
-            }
-          };
-          return {
-            ...node,
-            agent_selector: node.agent_selector ? {
-              ...node.agent_selector,
-              agent_id: assignment.agent_id,
-              role: typeof assignment.metadata.role === "string" ? assignment.metadata.role as typeof node.agent_selector.role : node.agent_selector.role,
-            } : null,
-            allowed_tools: assignment.allowed_tools,
-            allowed_skills: assignment.allowed_skills,
-            input_contract: contract(assignment.input_context),
-            output_contract: contract(assignment.output_contract),
-          };
-        }),
-      }) : null;
-      return { ...current, assignments: normalizedAssignments, dag_definition: dagDefinition };
+    const proposal = updateDagProposal(input.sessionId, input.proposalId, (current) => {
+      const { last_confirmation_error: _lastConfirmationError, ...metadata } = current.metadata;
+      return {
+        ...current,
+        metadata,
+        protocol_version: 1,
+        orchestration_decision: currentProposal.orchestration_decision,
+        dag_definition: currentProposal.dag_definition,
+        status: "confirmed",
+        compiled_agent_dag_id: compiledAgentDag.dag_id,
+        compiled_at: timestamp,
+        confirmed_at: timestamp,
+        confirmed_by: input.confirmedBy,
+      };
     });
     if (!proposal) {
-      return res.status(404).json({
-        code: "proposal_not_found",
-        message: "DAG proposal not found.",
-      });
+      return { ok: false, status: 404, body: { code: "proposal_not_found", message: "DAG proposal not found." } };
     }
-    const refreshed = refreshDagProposalCapabilityPlan({
-      proposal,
-      workspaceId: session.workspace_id || "default",
-      availableToolNames: getConversationToolDefinitions(session.workspace_id || "default").map((tool) => tool.name),
+    session.confirmed_proposal_id = proposal.proposal_id;
+    session.confirmed_plan_revision = proposal.source_revision ?? session.confirmed_plan_revision;
+    session.confirmed_plan_option = proposal.source_option ?? session.confirmed_plan_option;
+    session.current_plan_summary = `Confirmed DAG proposal ${proposal.proposal_id}.`;
+    session.metadata = {
+      ...clearSessionRouteStaleState(session),
+      pending_decision: "The DAG proposal is locked. Run it when you are ready, or supersede it with a revised proposal.",
+      latest_orchestrator_intent: "confirm_ready",
+      latest_proposal_id: proposal.proposal_id,
+    };
+    syncSessionWorkingState(input.sessionId, session);
+    session.updated_at = timestamp;
+    saveSession(session);
+    const message = appendSessionMessage({
+      sessionId: input.sessionId,
+      role: "orchestrator",
+      kind: "text",
+      content: {
+        text: `Confirmed DAG proposal ${proposal.proposal_id} for execution.`,
+        proposal_id: proposal.proposal_id,
+      },
     });
-    return res.json({ proposal: refreshed.proposal, capability_plan: refreshed.plan });
-  });
+    session.last_orchestrator_message_id = message.message_id;
+    session.updated_at = message.created_at;
+    syncSessionWorkingState(input.sessionId, session);
+    saveSession(session);
+
+    let execution: Record<string, unknown> | null = null;
+    if (input.start) {
+      const startSession = getSession(input.sessionId);
+      if (!startSession) {
+        return {
+          ok: false,
+          status: 404,
+          body: {
+            code: "not_found",
+            message: "The proposal was confirmed, but its Session is no longer available for execution.",
+            proposal,
+            proposal_confirmed: true,
+          },
+        };
+      }
+      const started = await performSessionRun({
+        sessionId: input.sessionId,
+        session: startSession,
+        latestGoal: startSession.current_goal || proposal.summary || compiledAgentDag.objective,
+        proposalId: proposal.proposal_id,
+      });
+      if (!started.ok) {
+        return {
+          ok: false,
+          status: started.status,
+          body: { ...started.body, proposal, agent_dag: compiledAgentDag, proposal_confirmed: true },
+        };
+      }
+      execution = started.body as Record<string, unknown>;
+      const approvalCheckpoint = getLatestTaskCheckpoint(input.sessionId, startSession.workspace_id);
+      const checkpointTargetsProposal = approvalCheckpoint && (
+        approvalCheckpoint.progress_summary?.includes(proposal.proposal_id) ||
+        approvalCheckpoint.next_action?.toLocaleLowerCase().includes("dag proposal")
+      );
+      if (
+        approvalCheckpoint?.status === "waiting_human" &&
+        approvalCheckpoint.reason === "waiting_approval" &&
+        checkpointTargetsProposal
+      ) {
+        transitionTaskCheckpoint(approvalCheckpoint, {
+          status: "completed",
+          reason: "turn_completed",
+          detail: `DAG proposal ${proposal.proposal_id} was confirmed and execution started.`,
+          nextAction: null,
+        });
+      }
+    }
+    const agentDag = getAgentDag(session.workspace_id || "default", compiledAgentDag.dag_id) || compiledAgentDag;
+    return {
+      ok: true,
+      status: 200,
+      proposal,
+      agentDag,
+      message,
+      body: {
+        session: buildSessionSummary(input.sessionId),
+        proposal,
+        message,
+        agent_dag: agentDag,
+        execution,
+      },
+    };
+  }
 
   app.post("/api/sessions/:sessionId/dag-proposals/:proposalId/confirm", async (req: Request, res: Response) => {
     const sessionId = getSingleParam(req.params.sessionId);
@@ -20098,153 +22565,14 @@ export function createApp(options?: {
         message: "confirmed_by must be a string and start must be a boolean when provided.",
       });
     }
-    const session = getSession(sessionId);
-    if (!session) {
-      return res.status(404).json({
-        code: "not_found",
-        message: "Session not found.",
-      });
-    }
-    const { planStale, staleReason } = getSessionRouteStaleState(sessionId, session);
-    if (planStale) {
-      return res.status(409).json({
-        code: "plan_stale",
-        message:
-          staleReason ||
-          "The current route is stale because the task brief changed. Revise the route before confirming it.",
-      });
-    }
-    const storedProposal = getDagProposal(sessionId, proposalId);
-    if (!storedProposal) {
-      return res.status(404).json({ code: "proposal_not_found", message: "DAG proposal not found." });
-    }
-    let currentProposal: DagProposalRecord;
-    try {
-      currentProposal = upgradeLegacyDagProposal(storedProposal);
-    } catch (error) {
-      return res.status(409).json({ code: (error as { code?: string })?.code || "dag_proposal_upgrade_failed", message: error instanceof Error ? error.message : "DAG proposal upgrade failed." });
-    }
-    const capabilityRefresh = refreshDagProposalCapabilityPlan({
-      proposal: currentProposal,
-      workspaceId: session.workspace_id || "default",
-      availableToolNames: getConversationToolDefinitions(session.workspace_id || "default").map((tool) => tool.name),
-    });
-    currentProposal = capabilityRefresh.proposal;
-    const capabilityEnforced =
-      currentProposal.dag_definition?.source.kind !== "template" ||
-      currentProposal.metadata.agent_capability_enforcement === "strict";
-    if (capabilityEnforced && capabilityRefresh.plan && capabilityRefresh.plan.status !== "ready") {
-      return res.status(409).json({
-        code: "agent_capability_gap",
-        message: "The DAG proposal has unresolved Agent capability gaps.",
-        capability_plan: capabilityRefresh.plan,
-      });
-    }
-    let compiledAgentDag;
-    try {
-      const orchestratorBinding = resolveSessionAgentBinding(session);
-      if (orchestratorBinding.agent_role !== "orchestrator") {
-        return res.status(409).json({ code: "agent_role_not_orchestrator", message: "The Session Agent must have role=orchestrator before confirming a multi-Agent DAG." });
-      }
-      compiledAgentDag = compileDagProposalToAgentDag({
-        workspaceId: session.workspace_id || "default",
-        proposal: currentProposal,
-        orchestratorBinding,
-        workspaceBindingId: getActiveSessionWorkspaceBinding(sessionId)?.binding_id || null,
-        createdBy: typeof req.body.confirmed_by === "string" && req.body.confirmed_by.trim() ? req.body.confirmed_by.trim() : "user",
-        availableToolNames: getConversationToolDefinitions(session.workspace_id || "default").map((tool) => tool.name),
-      });
-    } catch (error) {
-      return res.status(409).json({
-        code: (error as { code?: string })?.code || "dag_proposal_compile_failed",
-        message: error instanceof Error ? error.message : "DAG proposal compilation failed.",
-      });
-    }
-    const timestamp = nowIso();
-    const proposal = updateDagProposal(sessionId, proposalId, (current) => ({
-      ...current,
-      protocol_version: 1,
-      orchestration_decision: currentProposal.orchestration_decision,
-      dag_definition: currentProposal.dag_definition,
-      status: "confirmed",
-      compiled_agent_dag_id: compiledAgentDag.dag_id,
-      compiled_at: timestamp,
-      confirmed_at: timestamp,
-      confirmed_by:
-        typeof req.body.confirmed_by === "string" && req.body.confirmed_by.trim()
-          ? req.body.confirmed_by.trim()
-          : "user",
-    }));
-    if (!proposal) {
-      return res.status(404).json({
-        code: "proposal_not_found",
-        message: "DAG proposal not found.",
-      });
-    }
-
-    session.confirmed_proposal_id = proposal.proposal_id;
-    session.confirmed_plan_revision = proposal.source_revision ?? session.confirmed_plan_revision;
-    session.confirmed_plan_option = proposal.source_option ?? session.confirmed_plan_option;
-    session.current_plan_summary = `Confirmed DAG proposal ${proposal.proposal_id}.`;
-    session.metadata = {
-      ...clearSessionRouteStaleState(session),
-      pending_decision: "The DAG proposal is locked. Run it when you are ready, or supersede it with a revised proposal.",
-      latest_orchestrator_intent: "confirm_ready",
-      latest_proposal_id: proposal.proposal_id,
-    };
-    syncSessionWorkingState(sessionId, session);
-    session.updated_at = timestamp;
-    saveSession(session);
-
-    const message = appendSessionMessage({
+    const confirmed = await confirmSessionDagProposal({
       sessionId,
-      role: "orchestrator",
-      kind: "text",
-      content: {
-        text: `Confirmed DAG proposal ${proposal.proposal_id} for execution.`,
-        proposal_id: proposal.proposal_id,
-      },
+      proposalId,
+      confirmedBy: proposalApprovalActor(),
+      start: req.body.start === true,
     });
-    session.last_orchestrator_message_id = message.message_id;
-    session.updated_at = message.created_at;
-    syncSessionWorkingState(sessionId, session);
-    saveSession(session);
+    return res.status(confirmed.status).json(confirmed.body);
 
-    let execution: Record<string, unknown> | null = null;
-    if (req.body.start === true) {
-      const startSession = getSession(sessionId);
-      if (!startSession) {
-        return res.status(404).json({
-          code: "not_found",
-          message: "The proposal was confirmed, but its Session is no longer available for execution.",
-          proposal,
-          proposal_confirmed: true,
-        });
-      }
-      const started = await performSessionRun({
-        sessionId,
-        session: startSession,
-        latestGoal: startSession.current_goal || proposal.summary || compiledAgentDag.objective,
-        proposalId: proposal.proposal_id,
-      });
-      if (!started.ok) {
-        return res.status(started.status).json({
-          ...started.body,
-          proposal,
-          agent_dag: compiledAgentDag,
-          proposal_confirmed: true,
-        });
-      }
-      execution = started.body as Record<string, unknown>;
-    }
-
-    return res.json({
-      session: buildSessionSummary(sessionId),
-      proposal,
-      message,
-      agent_dag: getAgentDag(session.workspace_id || "default", compiledAgentDag.dag_id) || compiledAgentDag,
-      execution,
-    });
   });
 
   app.post("/api/sessions/:sessionId/dag-proposals/:proposalId/reject", (req: Request, res: Response) => {
@@ -20268,15 +22596,25 @@ export function createApp(options?: {
         message: "Session not found.",
       });
     }
+    const existing = getDagProposal(sessionId, proposalId);
+    if (!existing) {
+      return res.status(404).json({
+        code: "proposal_not_found",
+        message: "DAG proposal not found.",
+      });
+    }
+    if (!["draft", "review_ready"].includes(existing.status)) {
+      return res.status(409).json({
+        code: "proposal_not_rejectable",
+        message: `Proposal ${existing.proposal_id} cannot be rejected from status ${existing.status}.`,
+      });
+    }
     const timestamp = nowIso();
     const proposal = updateDagProposal(sessionId, proposalId, (current) => ({
       ...current,
       status: "rejected",
       rejected_at: timestamp,
-      rejected_by:
-        typeof req.body.rejected_by === "string" && req.body.rejected_by.trim()
-          ? req.body.rejected_by.trim()
-          : "user",
+      rejected_by: proposalApprovalActor(),
       metadata: {
         ...current.metadata,
         rejection_reason:
@@ -20319,6 +22657,14 @@ export function createApp(options?: {
       return res.status(404).json({
         code: "proposal_not_found",
         message: "DAG proposal not found.",
+      });
+    }
+    try {
+      assertTaskExecutionRouteAllowsOrchestration(session, "superseding a DAG proposal");
+    } catch (error) {
+      return res.status(403).json({
+        code: "single_agent_route_enforced",
+        message: error instanceof Error ? error.message : "Main Agent only blocks DAG proposal supersede.",
       });
     }
     const latestGoal = getLatestSessionGoal(sessionId) || session.current_goal;
@@ -21197,29 +23543,7 @@ export function createApp(options?: {
     });
   });
 
-  app.post("/api/internal/ops/execution/dispatch-sweep", (_req: Request, res: Response) => {
-    void executionAdapter
-      .runMaintenance("dispatch_sweep")
-      .then((result) => {
-        if (!result.supported) {
-          return res.status(409).json({
-            code: "maintenance_unsupported",
-            message: result.message || "Execution maintenance is not supported.",
-            adapter_kind: result.adapter_kind,
-          });
-        }
-
-        return res.status(202).json(result);
-      })
-      .catch((error) => {
-        return res.status(500).json({
-          code: "maintenance_failed",
-          message:
-            error instanceof Error ? error.message : "Execution maintenance failed.",
-          adapter_kind: executionAdapter.kind,
-        });
-      });
-  });
+  registerInternalOpsRoutes(app, executionAdapter);
 
   app.post("/api/runs/:runId/actions/pause", (req: Request, res: Response) => {
     const runId = getSingleParam(req.params.runId);
@@ -21232,7 +23556,7 @@ export function createApp(options?: {
 
     try {
       const result = applyRunAction(runId, "pause");
-      executionAdapter.notifyRunAction(runId, "pause");
+      notifyRuntimeRunAction(runId, "pause");
       return res.json(result);
     } catch (error) {
       if (error instanceof Error && error.message === "RUN_NOT_FOUND") {
@@ -21260,7 +23584,8 @@ export function createApp(options?: {
 
     try {
       const result = applyRunAction(runId, "resume");
-      executionAdapter.notifyRunAction(runId, "resume");
+      notifyRuntimeRunAction(runId, "resume");
+      queueReadyNodes(runId);
       return res.json(result);
     } catch (error) {
       if (error instanceof Error && error.message === "RUN_NOT_FOUND") {
@@ -21288,7 +23613,7 @@ export function createApp(options?: {
 
     try {
       const result = applyRunAction(runId, "cancel");
-      executionAdapter.notifyRunAction(runId, "cancel");
+      notifyRuntimeRunAction(runId, "cancel");
       return res.json(result);
     } catch (error) {
       if (error instanceof Error && error.message === "RUN_NOT_FOUND") {
@@ -21317,7 +23642,7 @@ export function createApp(options?: {
 
     try {
       const result = applyNodeAction(runId, nodeRunId, "retry");
-      executionAdapter.notifyNodeAction(runId, nodeRunId, "retry");
+      notifyRuntimeNodeAction(runId, nodeRunId, "retry");
       return res.json(result);
     } catch (error) {
       if (error instanceof Error && error.message === "RUN_NOT_FOUND") {
@@ -21352,7 +23677,7 @@ export function createApp(options?: {
 
     try {
       const result = applyNodeAction(runId, nodeRunId, "skip");
-      executionAdapter.notifyNodeAction(runId, nodeRunId, "skip");
+      notifyRuntimeNodeAction(runId, nodeRunId, "skip");
       return res.json(result);
     } catch (error) {
       if (error instanceof Error && error.message === "RUN_NOT_FOUND") {
@@ -21377,7 +23702,8 @@ export function createApp(options?: {
 
   app.get("/api/approvals", (_req: Request, res: Response) => {
     return res.json({
-      items: listApprovals("pending"),
+      items: [...listApprovals("pending"), ...pendingConversationApprovals()]
+        .sort((left, right) => right.requested_at.localeCompare(left.requested_at)),
     });
   });
 
@@ -21420,13 +23746,25 @@ export function createApp(options?: {
         message: "This local Workspace Change Set must be applied through the Desktop confirmation boundary.",
       });
     }
+    const acceptance = workspaceChangeSetAcceptanceGate(protectedChangeSet);
+    if (!acceptance.allowed) {
+      return res.status(409).json({
+        code: "agent_dag_acceptance_incomplete",
+        message: acceptance.reason || "All required Agent DAG acceptance checks must pass before this Change Set can be applied.",
+      });
+    }
+    const body = isPlainObject(req.body) ? req.body : {};
+    const idempotencyKey = typeof body.idempotency_key === "string"
+      ? body.idempotency_key
+      : req.get("idempotency-key") || undefined;
     try {
       const applied = applyRuntimeWorkspaceChangeSet({
         changeSetId,
         actor: requestActor(req),
-        comment: isPlainObject(req.body) && typeof req.body.comment === "string" ? req.body.comment : undefined,
+        comment: typeof body.comment === "string" ? body.comment : undefined,
+        idempotencyKey,
       });
-      resolveConversationArtifactChangeSet(applied, "published");
+      if (!applied.idempotency_replayed) resolveConversationArtifactChangeSet(applied, "published");
       return res.json(applied);
     } catch (error) {
       const message = error instanceof Error ? error.message : "Workspace change set application failed.";
@@ -21435,6 +23773,15 @@ export function createApp(options?: {
       }
       if (message === "WORKSPACE_CHANGE_SET_NOT_PENDING") {
         return res.status(409).json({ code: "invalid_change_set_state", message: "Workspace change set is not pending." });
+      }
+      if (message === "WORKSPACE_CHANGE_SET_IDEMPOTENCY_KEY_INVALID") {
+        return res.status(400).json({ code: "invalid_idempotency_key", message: "idempotency_key must contain 1 to 256 characters." });
+      }
+      if (message === "WORKSPACE_CHANGE_SET_IDEMPOTENCY_CONFLICT") {
+        return res.status(409).json({ code: "idempotency_conflict", message: "This idempotency key was already used for a different apply request." });
+      }
+      if (message === "WORKSPACE_CHANGE_SET_APPLY_IN_PROGRESS") {
+        return res.status(409).json({ code: "workspace_apply_in_progress", message: "This Workspace Change Set apply request is already in progress." });
       }
       if (message.startsWith("WORKSPACE_CONFLICT:") || message.startsWith("SANDBOX_CHANGED:")) {
         return res.status(409).json({ code: "workspace_conflict", message });
@@ -21451,11 +23798,15 @@ export function createApp(options?: {
     const changeSet = changeSetId ? getRuntimeWorkspaceChangeSet(changeSetId) : null;
     const run = changeSet ? getRun(changeSet.run_id) : null;
     const bindingId = changeSet?.workspace_binding_id || run?.workspace_binding_id || null;
-    const binding = bindingId ? getWorkspaceBinding(bindingId) : null;
+    const recordedBinding = bindingId ? getWorkspaceBinding(bindingId) : null;
     const body = isPlainObject(req.body) ? req.body : {};
-    if (!changeSet || !binding) {
+    if (!changeSet || !recordedBinding) {
       return res.status(404).json({ code: "not_found", message: "Desktop Workspace Change Set not found." });
     }
+    // A Change Set is bound to the exact authorization under which its sandbox
+    // baseline was created. Binding rotation must fail closed rather than
+    // silently extending a previously reviewed write to a new grant.
+    const binding = recordedBinding;
     if (
       binding.status !== "active" ||
       (changeSet.origin === "artifact"
@@ -21470,19 +23821,30 @@ export function createApp(options?: {
         message: "The Desktop Workspace Binding no longer authorizes this source folder.",
       });
     }
+    const acceptance = workspaceChangeSetAcceptanceGate(changeSet);
+    if (!acceptance.allowed) {
+      return res.status(409).json({
+        code: "agent_dag_acceptance_incomplete",
+        message: acceptance.reason || "All required Agent DAG acceptance checks must pass before this Change Set can be applied.",
+      });
+    }
     try {
       const applied = applyRuntimeWorkspaceChangeSet({
         changeSetId: changeSet.change_set_id,
         actor: `desktop:${binding.desktop_instance_id}`,
         comment: typeof body.comment === "string" ? body.comment : "Reviewed in My Mate Desktop",
+        idempotencyKey: typeof body.idempotency_key === "string"
+          ? body.idempotency_key
+          : req.get("idempotency-key") || undefined,
       });
-      resolveConversationArtifactChangeSet(applied, "published");
-      const linkedSessionIds = changeSet.session_id
+      if (!applied.idempotency_replayed) {
+        resolveConversationArtifactChangeSet(applied, "published");
+        const linkedSessionIds = changeSet.session_id
         ? [changeSet.session_id]
         : run
           ? getSessionIdsLinkedToRun(run.run_id)
           : [];
-      for (const sessionId of linkedSessionIds) {
+        for (const sessionId of linkedSessionIds) {
         const linkedSession = getSession(sessionId);
         if (
           linkedSession &&
@@ -21536,6 +23898,19 @@ export function createApp(options?: {
           };
           linkedSession.updated_at = nowIso();
           syncSessionWorkingState(sessionId, linkedSession);
+          const taskCheckpoint = getLatestTaskCheckpoint(sessionId, linkedSession.workspace_id);
+          if (taskCheckpoint && !["completed", "failed", "superseded"].includes(taskCheckpoint.status)) {
+            const completed = linkedSession.status === "completed";
+            transitionTaskCheckpoint(taskCheckpoint, {
+              status: completed ? "completed" : "waiting_human",
+              reason: completed ? "turn_completed" : "waiting_approval",
+              detail: completed
+                ? "The reviewed Workspace Change Set was applied to the source workspace."
+                : "The Workspace Change Set was applied, but other required reviews or files remain.",
+              contextSummary: taskCheckpointContextSummary(linkedSession),
+              nextAction: completed ? null : linkedSession.metadata.pending_decision as string | null,
+            });
+          }
           saveSession(linkedSession);
         }
         if (linkedSession) {
@@ -21557,10 +23932,23 @@ export function createApp(options?: {
             updated_at: nowIso(),
           });
         }
+        }
       }
       return res.json(applied);
     } catch (error) {
       const message = error instanceof Error ? error.message : "Workspace change set application failed.";
+      if (message === "WORKSPACE_CHANGE_SET_IDEMPOTENCY_KEY_INVALID") {
+        return res.status(400).json({ code: "invalid_idempotency_key", message: "idempotency_key must contain 1 to 256 characters." });
+      }
+      if (message === "WORKSPACE_CHANGE_SET_IDEMPOTENCY_CONFLICT") {
+        return res.status(409).json({ code: "idempotency_conflict", message: "This idempotency key was already used for a different apply request." });
+      }
+      if (message === "WORKSPACE_CHANGE_SET_APPLY_IN_PROGRESS") {
+        return res.status(409).json({ code: "workspace_apply_in_progress", message: "This Workspace Change Set apply request is already in progress." });
+      }
+      if (message === "WORKSPACE_CHANGE_SET_NOT_PENDING") {
+        return res.status(409).json({ code: "invalid_change_set_state", message: "Workspace change set is not pending." });
+      }
       const status = message.startsWith("WORKSPACE_CONFLICT:") || message.startsWith("SANDBOX_CHANGED:") ? 409 : 500;
       return res.status(status).json({ code: status === 409 ? "workspace_conflict" : "workspace_apply_failed", message });
     }
@@ -21623,6 +24011,14 @@ export function createApp(options?: {
       });
     }
 
+    const conversationApproval = getPendingConversationApproval(approvalId);
+    if (conversationApproval) {
+      return res.status(409).json({
+        code: "desktop_attestation_required",
+        message: "This Conversation Action must be approved from My Mate Desktop. Open the linked Task in Desktop and approve it there.",
+        approval: conversationApproval,
+      });
+    }
     const approval = getApproval(approvalId);
     if (!approval) {
       return res.status(404).json({
@@ -21721,7 +24117,7 @@ export function createApp(options?: {
         saveRun(run);
         saveRunPlan(plan);
         saveNodeRuns(approval.run_id, nodeRuns);
-        executionAdapter.notifyNodeAction(approval.run_id, approval.node_run_id, "retry");
+        notifyRuntimeNodeAction(approval.run_id, approval.node_run_id, "retry");
         }
       }
     }
@@ -21750,6 +24146,14 @@ export function createApp(options?: {
       });
     }
 
+    const conversationApproval = getPendingConversationApproval(approvalId);
+    if (conversationApproval) {
+      return res.status(409).json({
+        code: "desktop_attestation_required",
+        message: "This Conversation Action must be rejected from My Mate Desktop so the decision can be attested.",
+        approval: conversationApproval,
+      });
+    }
     const approval = getApproval(approvalId);
     if (!approval) {
       return res.status(404).json({
@@ -21949,7 +24353,7 @@ export function createApp(options?: {
         saveRun(run);
         saveRunPlan(plan);
         saveNodeRuns(inputRequest.run_id, nodeRuns);
-        executionAdapter.notifyNodeAction(inputRequest.run_id, inputRequest.node_run_id, "retry");
+        notifyRuntimeNodeAction(inputRequest.run_id, inputRequest.node_run_id, "retry");
         }
       }
     }

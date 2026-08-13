@@ -1,6 +1,6 @@
 # My Mate Current Status And Next Steps
 
-Last synchronized: 2026-07-17.
+Last synchronized: 2026-08-04.
 
 This document is the concise entry point for the current repository state. The
 authoritative task board and acceptance evidence live in
@@ -44,7 +44,7 @@ The shipped baseline includes:
   snapshots, secret-safe Docker injection, and Connection-aware Doctor checks.
 - HomeRail-style first-run setup with minimal model fields, automatic default
   AgentDefinition binding, and Doctor-backed Git Bash/host-shell and Docker checks.
-- A governed Skill Platform with 15 bundled Core Skills, explicit and automatic
+- A governed Skill Platform with 20 bundled Core Skills, explicit and automatic
   activation, Workspace policy and lockfiles, Docker-only declared scripts,
   quarantine/signature/upgrade controls, rollback, and output verification.
 
@@ -193,6 +193,64 @@ complete:
 - Version tags publish a provenance/SBOM-attested GHCR digest and sign it with
   GitHub OIDC/cosign; upgrade and rollback operate on digests.
 
+## 2026-08-01 Provider Resilience Closure
+
+- Kimi `k3-256k` transient recovery and persistent exhaustion passed all ten
+  scenarios across HTTP 429, 500, 502, 503, and 504.
+- Two independent live Kimi runs remained active for at least two hours, passed
+  functional, model-identity, Workspace, compaction, duration, estimated
+  capacity, and offline memory-stability gates. Their overall status remains
+  honestly `blocked` because the endpoint did not return Provider-reported
+  streaming input usage; estimated usage is not promoted to reported
+  acceptance.
+- Historical soak samples can be re-evaluated without a paid Provider call via
+  `npm run long-task:memory-reanalyze -- <evidence-directory>`. The derived
+  report records source SHA-256 hashes and uses the production classifier.
+- Provider retry, Docker interruption recovery, durable TaskCheckpoint resume,
+  canonical AgentDag UI progress, and Codex task-level credential precedence
+  have focused regression coverage.
+- Root `npm run check` and `npm test` pass on Node 22.12.0. See
+  `docs/85-kimi-provider-resilience-and-soak.md`.
+- Studio visual closure is also recorded: pending Change Set load, refresh
+  persistence, Change Set switching, and completed Agent DAG Activity rendering
+  were verified in the running local Studio with zero browser error/warning
+  entries. Evidence is indexed as
+  `studio-closure-visual-2026-08-01`.
+
+## 2026-08-01 Conversation-First Task Workspace Closure
+
+The Conversation-first Task Workspace and static Electron Preview are complete
+for `TW-01` through `TW-04`.
+
+- A real Desktop E2E ran Task `sess_20260801T101510972Z_000_hsud4t`; its
+  screenshots and captures are retained in
+  `output/tw01-tw04-electron-e2e-2026-08-01`.
+- The evidence covers a non-index HTML Preview, page interaction, reload,
+  desktop/mobile viewport switching, expanded Preview, modal and task-switch
+  native-surface unmounting, stale-after-restart behavior followed by explicit
+  reopen, completed `Results ready` guidance, and Task-scoped notice isolation.
+- The latest `npm run verification` discovered 170 test files and 1,032 test
+  cases. The independent report is
+  `output/verification/verification-report.md`.
+- `TW-05`, supervised development-server Preview, has not started. The Luna
+  model is currently unavailable, so its independent regression remains
+  pending and is not represented as a passed acceptance lane.
+
+## 2026-08-04 AgentDag Generic Control-Flow Closure
+
+Generic AgentDag control flow and its real Desktop acceptance are complete.
+
+- Entry policy and outcome routing are independent of Agent names and Reviewer
+  role.
+- Any Agent can select explicit Edges through a structured `outcome_path`.
+- `blocked` routes remain explicit; an unrouted Human Gate waits without
+  prematurely skipping downstream nodes.
+- R5 passed through a 7-node, 6-Edge Proposal, visible Human Gate pause, Studio
+  approval, specialist remediation branch, and explicit End node without an
+  extra conversation message.
+- Evidence: `docs/evidence/agent-dag-control-flow-e2e-20260804/r5-evidence.md`.
+- Verification: Control Plane check, `70/70`, `22/22`, and Studio check passed.
+
 ## Remaining Work
 
 The remaining open board is now product intelligence and productization rather
@@ -231,7 +289,7 @@ These items remain explicitly deferred in the authoritative tracking board:
 
 ## Verification Snapshot
 
-Verified on 2026-07-13:
+Verified baseline and historical closure evidence:
 
 - Studio static checks after the `PX-00 -> PX-02` closure
 - fresh-browser default Tasks, Inbox, Library, Settings, Advanced, and Setup
@@ -268,10 +326,10 @@ Verified on 2026-07-13:
 - LIVE-01 result validation against its JSON Schema
 - actionlint `1.7.12` over `.github/workflows`
 
-The root `npm test` aggregate was also attempted, but the Control Plane
-aggregate did not finish within a six-minute process limit. Its MW-04 tests and
-representative compatibility flows pass independently; the aggregate timeout
-is not recorded as a successful full-suite run.
+The root `npm test` aggregate passed on 2026-08-01, including Shared Types,
+Runtime Worker, Control Plane, API Gateway, CLI, and Mobile. The Control Plane
+runner now uses bounded per-file parallelism and a serial performance lane, so
+the former six-minute single-process limitation no longer applies.
 
 The default Runtime Worker live-provider test remains skipped unless its
 explicit opt-in environment is configured.
@@ -291,6 +349,7 @@ explicit opt-in environment is configured.
 - `docs/34-rt-05-rt-06-stu-04-runtime-and-authoring-closure.md`
 - `docs/35-mw-04-live-01-materializer-and-live-acceptance-closure.md`
 - `docs/36-product-intelligence-human-surface-contract.md`
+- `docs/88-account-handoff-conversation-task-preview-2026-08-01.md`
 
 ## Artifact Worker completion update (2026-07-17)
 
@@ -331,7 +390,7 @@ M12 adds a versioned Executable Skill Host with progressive model discovery, exa
 # M13-M17 Skill Platform completion (2026-07-17)
 
 M13-M17 add governed auto/explicit activation, Workspace profiles and lockfiles,
-15 bundled Core Skills, Docker Worker-only declared scripts behind Desktop
+20 bundled Core Skills, Docker Worker-only declared scripts behind Desktop
 approval, Hermes compatibility inspection, marketplace quarantine and Ed25519
 verification, provenance-preserving version rollback, explicit permission-delta
 approval, invocation/output evaluation, observability, and the Studio Skills

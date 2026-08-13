@@ -11,6 +11,7 @@ import {
 import { describeRuntimeWorkerImage } from "../runtime-worker-image.js";
 import { getProviderConnection } from "../provider-connection-store.js";
 import { getManagedProviderCredential } from "../provider-secret-store.js";
+import { searchWeb } from "../web-capabilities.js";
 import {
   getJsonStorageBackend,
   getJsonStorageBackendKind,
@@ -23,7 +24,14 @@ import {
   runDockerMountProbe,
   runDockerWorkerRegistrationProbe,
 } from "./docker-probe.js";
-import { inspectProviderConfiguration, runLiveProviderProbe } from "./provider-probe.js";
+import {
+  inspectProviderConfiguration,
+  providerProbeCapabilitiesFromError,
+  providerProbeTimingsFromError,
+  runLiveProviderProbe,
+  type ProviderProbeCapabilities,
+  type ProviderProbeTimings,
+} from "./provider-probe.js";
 import { runStorageProbe } from "./storage-probe.js";
 import type {
   DoctorCheck,
@@ -48,6 +56,7 @@ export interface DoctorServiceOptions {
   commandRunner?: DoctorCommandRunner;
   env?: NodeJS.ProcessEnv;
   fetchImpl?: typeof fetch;
+  webSearchProbe?: () => Promise<Record<string, unknown>>;
   now?: () => Date;
 }
 
@@ -210,6 +219,36 @@ export async function runDoctor(
     },
     `Workspace root is ${workspaceRoot}.`,
   );
+
+  if (request.web_probe) {
+    await execute(
+      {
+        id: "web.search_live_probe",
+        category: "web",
+        required_for: [],
+        summary: "The configured Web Search provider can return a live public result.",
+        remediation: "Check Web Search provider configuration, proxy DNS mode, and Fake-IP filtering. Public search hostnames must resolve to verifiable public addresses.",
+      },
+      async () => {
+        const result = await (options.webSearchProbe || (() => searchWeb("My Mate web capability probe", 1)))();
+        if (result.ok !== true || Number(result.result_count || 0) < 1) {
+          throw new Error("The Web Search provider returned no verifiable result.");
+        }
+      },
+      "A live Web Search request returned at least one public result.",
+    );
+  } else {
+    add({
+      id: "web.search_live_probe",
+      category: "web",
+      status: "skipped",
+      required_for: [],
+      summary: "Live Web Search probe was not requested.",
+      detail: "Set web_probe=true to verify the complete DNS, network, provider, and parser path.",
+      remediation: null,
+      duration_ms: 0,
+    });
+  }
 
   const hostShellStart = performance.now();
   try {
@@ -529,15 +568,20 @@ export async function runDoctor(
   }
 
   let modelVerified: boolean | null = null;
+  let providerCapabilities: ProviderProbeCapabilities | null = null;
+  let providerProbeTimings: ProviderProbeTimings | null = null;
   if (request.model_probe) {
     const start = performance.now();
     try {
-      await runLiveProviderProbe({
+      const probe = await runLiveProviderProbe({
         runtime: providerRuntime,
+        protocol: providerConnection?.protocol,
         env: providerEnv,
         fetchImpl: options.fetchImpl,
         requiredModel: request.model?.trim() || undefined,
       });
+      providerCapabilities = probe.capabilities;
+      providerProbeTimings = probe.timings;
       modelVerified = true;
       add({
         id: "provider.live_probe",
@@ -545,11 +589,13 @@ export async function runDoctor(
         status: "pass",
         required_for: [],
         summary: `${providerRuntime} live provider probe succeeded.`,
-        detail: "Provider authentication and endpoint reachability were verified.",
+        detail: "Provider authentication, model access, tool definitions, and tool-result continuation were verified with an optimized two-stage probe.",
         remediation: null,
         duration_ms: elapsed(start),
       });
     } catch (error) {
+      providerCapabilities = providerProbeCapabilitiesFromError(error);
+      providerProbeTimings = providerProbeTimingsFromError(error);
       modelVerified = false;
       add({
         id: "provider.live_probe",
@@ -585,6 +631,8 @@ export async function runDoctor(
     deterministic_ready: readiness(checks, "deterministic"),
     model_ready: modelCapableRuntime && readiness(checks, "model"),
     model_verified: modelVerified,
+    provider_capabilities: providerCapabilities,
+    provider_probe_timings: providerProbeTimings,
     storage_backend: options.storageBackendKind || getJsonStorageBackendKind(),
     runtime_dispatcher: status.dispatcher_kind,
     checks,

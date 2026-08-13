@@ -277,6 +277,7 @@ export async function fetchWeb(input: {
     ok: true,
     url: response.url,
     status: response.status,
+    fetched_at: new Date().toISOString(),
     content_type: contentType,
     title: extracted.title,
     description: extracted.description,

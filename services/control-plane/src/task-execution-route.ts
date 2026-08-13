@@ -83,6 +83,25 @@ export function taskExecutionRouteLocked(session: SessionRecord): boolean {
     session.confirmed_proposal_id ||
     session.latest_run_id ||
     session.active_run_ids.length ||
-    ["running", "completed", "failed", "cancelled"].includes(session.status),
+    ["running", "failed", "cancelled"].includes(session.status),
+  );
+}
+
+/**
+ * Shared Single-agent guard for every orchestration write/confirm/execute entry
+ * point (draft, create, edit, supersede, confirm, compile, start, and bare DAG
+ * run). `Main Agent only` is a hard capability boundary, so a management API must
+ * not be able to create or run a DAG that the chat/tool layer would refuse. Reads
+ * remain allowed; only state-changing orchestration actions are rejected.
+ */
+export function assertTaskExecutionRouteAllowsOrchestration(
+  session: SessionRecord,
+  action: string,
+): void {
+  const preference = getTaskExecutionRoutePreference(session);
+  if (preference.mode !== "direct") return;
+  throw Object.assign(
+    new Error(`Main Agent only does not permit ${action}. Switch the execution strategy to Auto and retry.`),
+    { code: "single_agent_route_enforced", action, route_mode: preference.mode },
   );
 }

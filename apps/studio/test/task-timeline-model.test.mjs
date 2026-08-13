@@ -41,3 +41,23 @@ test("filters deltas and caps large histories", () => {
   assert.equal(items.length, 20);
   assert.equal(items.every((item) => item.kind === "agent"), true);
 });
+
+test("summary mode keeps milestones and blockers while hiding successful raw tool process", () => {
+  const items = buildTaskTimeline({
+    conversation_actions: [
+      { action_id: "read-ok", tool_name: "workspace_read_text", status: "succeeded" },
+      { action_id: "test-failed", tool_name: "workspace_run_command", status: "failed", error_code: "command_failed" },
+    ],
+    agent_delegations: [{
+      node_id: "worker",
+      events: [
+        { event_id: "progress", type: "agent.progress", status: "running", summary: "raw delta" },
+        { event_id: "done", type: "agent.completed", status: "succeeded", summary: "Worker returned" },
+      ],
+    }],
+  }, { summaryOnly: true });
+  assert.equal(items.some((item) => item.key === "action:read-ok"), false);
+  assert.equal(items.some((item) => item.key === "action:test-failed"), true);
+  assert.equal(items.some((item) => item.key === "agent-event:progress"), false);
+  assert.equal(items.some((item) => item.key === "agent-event:done"), true);
+});

@@ -163,28 +163,26 @@ async function main() {
       `(() => {
         const task = document.querySelector('[aria-label="Task description"]');
         const button = document.querySelector('[data-action="orchestrator-send-message"]');
-        const readiness = document.querySelector('.task-readiness-strip');
-        return !!task && !!button && readiness?.textContent?.includes('Model verified');
+        return !!task && !!button;
       })()`,
     );
 
     const prepared = await client.send("Runtime.evaluate", {
       expression: `(() => {
         const textarea = document.querySelector('[aria-label="Task description"]');
-        const readiness = document.querySelector('.task-readiness-strip');
         textarea.value = ${JSON.stringify(prompt)};
         textarea.dispatchEvent(new Event('input', { bubbles: true }));
         textarea.dispatchEvent(new Event('change', { bubbles: true }));
         return {
-          model: readiness?.querySelector('small')?.textContent?.trim() || '',
-          verified: readiness?.textContent?.includes('Model verified') || false,
+          ready: !document.querySelector('[data-action="orchestrator-send-message"]')?.disabled,
+          healthyModelHidden: !document.querySelector('.task-readiness-strip'),
         };
       })()`,
       returnByValue: true,
     });
-    const selectedModel = prepared.result?.value || {};
-    if (!selectedModel.verified || !selectedModel.model) {
-      throw new Error("No verified conversation model is available in New task.");
+    const preparedTask = prepared.result?.value || {};
+    if (!preparedTask.ready || !preparedTask.healthyModelHidden) {
+      throw new Error(`New task did not inherit a ready model without exposing setup controls: ${JSON.stringify(preparedTask)}`);
     }
 
     await waitForExpression(
@@ -210,10 +208,11 @@ async function main() {
         if ((!reply || !source?.textContent?.trim() || !source?.getAttribute('title') || !replyText) && !error) return null;
         const grid = document.querySelector('.task-workspace-grid');
         const center = grid?.querySelector(':scope > .desktop-center');
-        const rail = grid?.querySelector(':scope > .task-conversation-rail-container');
-        const conversationScroll = rail?.querySelector('.task-conversation-scroll');
+        const rail = grid?.querySelector(':scope > .task-workspace-rail');
+        const conversationScroll = center?.querySelector('.task-conversation-scroll');
+        const gridRect = grid?.getBoundingClientRect();
         const centerRect = center?.getBoundingClientRect();
-        const railRect = rail?.getBoundingClientRect();
+        const taskProgress = center?.querySelector('details[data-task-progress-disclosure]');
         return {
           url: location.href,
           sessionId: new URL(location.href).searchParams.get('session') || '',
@@ -224,10 +223,13 @@ async function main() {
           selectedSessionText: document.querySelector('[data-action="select-session"].selected')?.textContent?.trim() || '',
           layout: {
             hasGrid: !!grid,
-            hasWorkboard: !!center?.querySelector('.task-workboard-panel'),
+            hasDefaultTaskRail: !!rail,
+            hasInlineTaskProgress: !!taskProgress,
+            inlineTaskProgressOpen: taskProgress?.open || false,
             conversationInCenter: !!center?.querySelector('.task-conversation-rail'),
             conversationInRail: !!rail?.querySelector('.task-conversation-rail'),
-            splitColumns: !!centerRect && !!railRect && centerRect.right <= railRect.left,
+            centerUsesWorkspace: !!gridRect && !!centerRect &&
+              Math.abs(centerRect.width - gridRect.width) <= 2,
             centerOverflowY: center ? getComputedStyle(center).overflowY : '',
             chatOverflowY: conversationScroll ? getComputedStyle(conversationScroll).overflowY : '',
             documentHeight: document.documentElement.scrollHeight,
@@ -277,14 +279,17 @@ async function main() {
     if (/Model connection failed|Conversation Provider returned HTTP/i.test(result.replyText)) {
       throw new Error(`The Provider returned an error reply: ${result.replyText}`);
     }
-    if (!result.layout?.hasGrid || !result.layout?.hasWorkboard) {
-      throw new Error(`The task Workboard layout is missing: ${JSON.stringify(result.layout)}`);
+    if (!result.layout?.hasGrid) {
+      throw new Error(`The Conversation-first task layout is missing: ${JSON.stringify(result.layout)}`);
     }
-    if (result.layout.conversationInCenter || !result.layout.conversationInRail || !result.layout.splitColumns) {
-      throw new Error(`Conversation is not isolated in the desktop right rail: ${JSON.stringify(result.layout)}`);
+    if (!result.layout.conversationInCenter || result.layout.conversationInRail || result.layout.hasDefaultTaskRail || !result.layout.centerUsesWorkspace) {
+      throw new Error(`Conversation is not the desktop center surface: ${JSON.stringify(result.layout)}`);
     }
-    if (!['auto', 'scroll'].includes(result.layout.centerOverflowY) || !['auto', 'scroll'].includes(result.layout.chatOverflowY)) {
-      throw new Error(`Task surfaces do not have independent scrolling: ${JSON.stringify(result.layout)}`);
+    if (result.layout.hasInlineTaskProgress && result.layout.inlineTaskProgressOpen) {
+      throw new Error(`Inline task progress should be collapsed by default: ${JSON.stringify(result.layout)}`);
+    }
+    if (!['auto', 'scroll'].includes(result.layout.chatOverflowY)) {
+      throw new Error(`Conversation does not have independent scrolling: ${JSON.stringify(result.layout)}`);
     }
     if (result.layout.documentHeight > result.layout.viewportHeight + 2) {
       throw new Error(`Desktop task page exceeds the viewport: ${JSON.stringify(result.layout)}`);
