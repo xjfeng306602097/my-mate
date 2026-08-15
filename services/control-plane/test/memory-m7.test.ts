@@ -217,7 +217,8 @@ test("M7 hybrid extraction supports create and deterministic failure fallback", 
     fetchImpl: modelFetch([proposal("create")]),
   });
   assert.equal(modeled.extractor, "model");
-  assert.equal(modeled.candidate_ids.length, 1);
+  assert.equal(modeled.candidate_ids.length, 0);
+  assert.equal(modeled.committed_memory_ids.length, 1);
   assert.equal(modeled.proposed_operations.create, 1);
 
   const fallbackSession = sessionWithTurn("I prefer concise validation evidence in every engineering report.");
@@ -225,7 +226,8 @@ test("M7 hybrid extraction supports create and deterministic failure fallback", 
     fetchImpl: async () => { throw new Error("provider unavailable"); },
   });
   assert.equal(fallback.extractor, "deterministic");
-  assert.equal(fallback.candidate_ids.length, 1);
+  assert.equal(fallback.candidate_ids.length, 0);
+  assert.equal(fallback.committed_memory_ids.length, 1);
   const metrics = getMemoryObservability();
   assert.equal(metrics.model_extraction_attempts, 2);
   assert.equal(metrics.model_extraction_successes, 1);

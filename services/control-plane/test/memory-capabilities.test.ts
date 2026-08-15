@@ -94,7 +94,7 @@ test("memory.core tools enforce autonomy policy through Conversation Actions", a
       kind: "convention",
       confidence: 1,
     });
-    assert.equal(assistedWrite.content.outcome, "stored");
+    assert.equal(assistedWrite.content.outcome, "pending_review");
 
     const assistedInferred = sessionWithUserTurn("assisted", "I usually prefer TypeScript for services.");
     const inferredWrite = await callTool(assistedInferred, "memory_remember", {
@@ -103,7 +103,7 @@ test("memory.core tools enforce autonomy policy through Conversation Actions", a
       scope_kind: "user",
       confidence: 0.9,
     });
-    assert.equal(inferredWrite.content.outcome, "pending_review");
+    assert.equal(inferredWrite.content.outcome, "stored");
 
     const autopilotLowRisk = sessionWithUserTurn("autopilot", "The project uses pnpm workspaces.");
     const autopilotWrite = await callTool(autopilotLowRisk, "memory_remember", {
@@ -127,6 +127,15 @@ test("memory.core tools enforce autonomy policy through Conversation Actions", a
     });
     assert.equal(secretWrite.is_error, true);
     assert.equal(secretWrite.content.code, "memory_sensitive_content");
+
+    // The "outputs directory" convention is team-scoped and now stays reviewed,
+    // so seed an equivalent committed memory for the search/privacy/forget coverage.
+    createMemory({
+      scope_kind: "workspace",
+      scope_id: "default",
+      content: "Generated deliverables belong in the outputs directory.",
+      kind: "convention",
+    });
 
     const search = await callTool(assistedExplicit, "memory_search", {
       query: "outputs directory",

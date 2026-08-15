@@ -1,18 +1,22 @@
 import { createHash } from "node:crypto";
 import path from "node:path";
 import { MEMORY_REVIEWS_DIR } from "./config.js";
-import { decideMemoryMutation, deriveMemoryRisk } from "./memory-policy.js";
+import {
+  decideMemoryMutation,
+  deriveMemoryRisk,
+  resolveMemoryAutonomyMode,
+  resolveMemorySourceOrigin,
+  shouldAutoCommitMemory,
+} from "./memory-policy.js";
 import { recordMemoryBackgroundReview } from "./memory-observability.js";
 import { extractModelMemoryProposals } from "./memory-intelligence.js";
 import { getMemorySettings } from "./memory-settings-store.js";
 import {
   createMemory,
   createMemoryCandidate,
-  deleteMemory,
   findExactMemory,
   getMemory,
   listMemoryCandidates,
-  updateMemory,
   type MemoryProposalInput,
 } from "./memory-store.js";
 import { getActivePrincipalId } from "./request-security.js";
@@ -238,15 +242,16 @@ export async function runBackgroundMemoryReview(
       const policyOperation = item.operation === "supersede" ? "create" : item.operation;
       const sensitivity = "sensitivity" in item ? item.sensitivity : "normal";
       const risk = deriveMemoryRisk({ operation: policyOperation, kind: item.kind, sensitivity, confidence: item.confidence });
-      const decision = decideMemoryMutation({ session, operation: policyOperation, origin: "background_review", risk, sensitivity });
-      if (decision.outcome === "commit" && agentMemoryPolicy.write_mode === "automatic") {
-        const memory = item.operation === "delete"
-          ? item.target_memory_id ? deleteMemory(item.target_memory_id, "agent:background-review") : null
-          : item.operation === "update"
-            ? item.target_memory_id ? updateMemory(item.target_memory_id, proposal, "agent:background-review") : null
-            : createMemory(proposal, { origin: "background_review", createdBy: "agent:background-review" });
+      const mode = resolveMemoryAutonomyMode(session);
+      const origin = resolveMemorySourceOrigin(session, policyOperation).origin;
+      // Only a genuine create of a low-risk personal fact/preference auto-commits.
+      // Update, supersede, and delete are conflict-resolving or destructive and stay
+      // reviewed, regardless of the create-shaped risk `policyOperation`.
+      if (item.operation === "create" && shouldAutoCommitMemory({ operation: "create", kind: item.kind, sensitivity, risk, mode })) {
+        const memory = createMemory(proposal, { origin: "background_review", createdBy: "agent:background-review" });
         if (memory) base.committed_memory_ids.push(memory.memory_id);
       } else {
+        const decision = decideMemoryMutation({ session, operation: policyOperation, origin, risk, sensitivity });
         const candidate = createMemoryCandidate({
           operation: policyOperation,
           target_memory_id: item.target_memory_id,

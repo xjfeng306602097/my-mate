@@ -79,6 +79,32 @@ export function deriveMemoryRisk(input: {
   return "low";
 }
 
+/**
+ * Single source of truth for whether a durable memory mutation may be applied
+ * without human review. The approved boundary ("explicit + low-risk inferred")
+ * auto-commits only low-risk, personal `fact`/`preference` creates. Everything
+ * else — decision, convention, lesson, private/restricted sensitivity, delete,
+ * medium/high risk, or an explicit `review_first` posture — stays staged.
+ *
+ * `write_mode === "disabled"` is handled earlier at every call site, so it is
+ * not repeated here.
+ */
+export function shouldAutoCommitMemory(input: {
+  operation: MemoryCandidateOperation;
+  kind: MemoryKind;
+  sensitivity: MemorySensitivity;
+  risk: MemoryCandidateRisk;
+  mode: AutopilotMode;
+}): boolean {
+  return (
+    input.operation === "create" &&
+    input.mode !== "review_first" &&
+    (input.kind === "fact" || input.kind === "preference") &&
+    input.sensitivity === "normal" &&
+    input.risk === "low"
+  );
+}
+
 export function decideMemoryMutation(input: {
   session: SessionRecord;
   operation: MemoryCandidateOperation;

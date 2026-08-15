@@ -4,7 +4,6 @@ import { getActivePrincipalId } from "./request-security.js";
 import {
   createMemory,
   createMemoryCandidate,
-  deleteMemory,
   findExactMemory,
   getMemory,
   MemoryStoreError,
@@ -14,6 +13,7 @@ import {
   decideMemoryMutation,
   deriveMemoryRisk,
   resolveMemorySourceOrigin,
+  shouldAutoCommitMemory,
 } from "./memory-policy.js";
 import { recallSessions } from "./session-recall-store.js";
 import { searchMemoryRetrieval } from "./memory-retrieval-index.js";
@@ -148,7 +148,7 @@ export const memoryCorePlugin: CapabilityPluginModule = {
 
     context.registerTool("memory_remember", ({ session, arguments: args, action_id: actionId }) => {
       try {
-        const agentMemoryPolicy = requireMemoryWrite(session);
+        requireMemoryWrite(session);
         const evidence = resolveMemorySourceOrigin(session, "create");
         const proposal = proposalFromArguments(session, args, evidence.origin, evidence.messageId, actionId);
         const scopeKind = typeof args.scope_kind === "string" ? args.scope_kind as MemoryScopeKind : "workspace";
@@ -195,7 +195,7 @@ export const memoryCorePlugin: CapabilityPluginModule = {
           risk,
           sensitivity,
         });
-        if (decision.outcome === "stage" || agentMemoryPolicy.write_mode === "review") {
+        if (!shouldAutoCommitMemory({ operation: "create", kind, sensitivity, risk, mode: decision.mode })) {
           const candidate = createMemoryCandidate({
             operation: "create",
             proposed_memory: proposal,
@@ -227,7 +227,7 @@ export const memoryCorePlugin: CapabilityPluginModule = {
 
     context.registerTool("memory_forget", ({ session, arguments: args, action_id: actionId }) => {
       try {
-        const agentMemoryPolicy = requireMemoryWrite(session);
+        requireMemoryWrite(session);
         const memoryId = String(args.memory_id || "").trim();
         const memory = getMemory(memoryId);
         if (!memory) throw new CapabilityToolError("memory_not_found", "Memory was not found in this Workspace.");
@@ -248,42 +248,32 @@ export const memoryCorePlugin: CapabilityPluginModule = {
           risk,
           sensitivity: memory.sensitivity,
         });
-        if (decision.outcome === "stage" || agentMemoryPolicy.write_mode === "review") {
-          const candidate = createMemoryCandidate({
-            operation: "delete",
-            target_memory_id: memory.memory_id,
-            source: {
-              origin: evidence.origin,
-              session_id: session.session_id,
-              message_ids: evidence.messageId ? [evidence.messageId] : [],
-              action_id: actionId,
-              provider_id: null,
-              note: typeof args.reason === "string" ? args.reason : null,
-            },
-            rationale: typeof args.reason === "string" && args.reason.trim()
-              ? `${decision.reason} ${args.reason.trim()}`
-              : decision.reason,
-            risk: decision.risk,
-            autonomy_mode: decision.mode,
-            proposed_by: "agent:conversation",
-          });
-          return {
-            ok: true,
-            outcome: "pending_review",
-            candidate_id: candidate.candidate_id,
-            memory_id: memory.memory_id,
-            policy: decision,
-            message: "Memory deletion is waiting for review.",
-          };
-        }
-        const deleted = deleteMemory(memory.memory_id);
-        if (!deleted) throw new CapabilityToolError("memory_not_found", "Memory was not found in this Workspace.");
+        // Deletion is destructive and always requires review ("delete 仍审").
+        const candidate = createMemoryCandidate({
+          operation: "delete",
+          target_memory_id: memory.memory_id,
+          source: {
+            origin: evidence.origin,
+            session_id: session.session_id,
+            message_ids: evidence.messageId ? [evidence.messageId] : [],
+            action_id: actionId,
+            provider_id: null,
+            note: typeof args.reason === "string" ? args.reason : null,
+          },
+          rationale: typeof args.reason === "string" && args.reason.trim()
+            ? `${decision.reason} ${args.reason.trim()}`
+            : decision.reason,
+          risk: decision.risk,
+          autonomy_mode: decision.mode,
+          proposed_by: "agent:conversation",
+        });
         return {
           ok: true,
-          outcome: "deleted",
-          memory_id: deleted.memory_id,
+          outcome: "pending_review",
+          candidate_id: candidate.candidate_id,
+          memory_id: memory.memory_id,
           policy: decision,
-          message: "Memory was forgotten.",
+          message: "Memory deletion is waiting for review.",
         };
       } catch (error) {
         return capabilityError(error);
