@@ -255,25 +255,25 @@
 
 ```yaml
 tickets:
-  - {id: U-01, pri: P0, status: open, area: 状态, title: "面向用户的单一状态 + 原因 + 主操作，由后端下发；前端 5 个模块不再各自推导；提问即『等你回复』", anchors: "studio: lifecycle-status-model.js, task-guidance-model.js, task-activity-view.js, task-workspace-model.js, agent-inspection-view.js", verify: "6 个场景（普通、澄清、计划待审、执行中、服务失败、完成）下，标题徽章 / 侧栏 / NEXT STEP / rail / 输入框的状态词完全一致"}
-  - {id: U-02, pri: P0, status: open, area: 通知, title: "notice 分级（info/success/warning/error）、按任务作用域显示、success 自动消失、文案不含内部 ID", anchors: "app.js:1522, 24097, 15920", verify: "确认计划后切到 Scheduled 看不到该提示；错误提示为红色且在出错位置旁"}
-  - {id: U-03, pri: P0, status: open, area: 版面, title: "任务页会话区：NEXT STEP 无操作时收成一行、标题一行、输入框自适应、去掉会话标题行、单层滚动", verify: "1280×720 下会话区 ≥ 视口 55%，发送按钮可见，无嵌套滚动"}
-  - {id: U-04, pri: P0, status: open, area: 流程, title: "工作流入口：执行方式加『先给我看计划』；授权与必须调用看同一段文字；拓扑未完全匹配时仍展示计划并标注；文案不归咎模型", anchors: "conversation-tools.ts:2031-2058; app.ts:9244, 9360; dag-intent-topology.ts:310; orchestration-policy.ts:50", verify: "『请分两路并行调研…』『用工作流并行调研…』『两个独立调研分支…』三种说法都能到可审阅的计划"}
-  - {id: U-05, pri: P0, status: open, area: 流程, title: "失败分类与恢复操作：重试 / 换模型重试 / 跳过 / 停止；瞬时故障自动重试并显示倒计时；不显示内部原文", anchors: "agent-dag-runner.ts:5304", verify: "Provider 503 一次后自动重试成功；连续失败时显示人话与 4 个操作，不出现 accept_partial"}
+  - {id: U-01, pri: P0, status: done, area: 状态, title: "面向用户的单一状态 + 原因 + 主操作，由后端下发；前端 5 个模块不再各自推导；提问即『等你回复』", anchors: "studio: lifecycle-status-model.js, task-guidance-model.js, task-activity-view.js, task-workspace-model.js, agent-inspection-view.js", verify: "6 个场景（普通、澄清、计划待审、执行中、服务失败、完成）下，标题徽章 / 侧栏 / NEXT STEP / rail / 输入框的状态词完全一致"}
+  - {id: U-02, pri: P0, status: done, area: 通知, title: "notice 分级（info/success/warning/error）、按任务作用域显示、success 自动消失、文案不含内部 ID", anchors: "app.js:1522, 24097, 15920", verify: "确认计划后切到 Scheduled 看不到该提示；错误提示为红色且在出错位置旁"}
+  - {id: U-03, pri: P0, status: done, area: 版面, title: "任务页会话区：NEXT STEP 无操作时收成一行、标题一行、输入框自适应、去掉会话标题行、单层滚动", verify: "1280×720 下会话区 ≥ 视口 55%，发送按钮可见，无嵌套滚动"}
+  - {id: U-04, pri: P0, status: partial, area: 流程, title: "工作流入口：执行方式加『先给我看计划』；授权与必须调用看同一段文字；拓扑未完全匹配时仍展示计划并标注；文案不归咎模型", anchors: "conversation-tools.ts:2031-2058; app.ts:9244, 9360; dag-intent-topology.ts:310; orchestration-policy.ts:50", verify: "『请分两路并行调研…』『用工作流并行调研…』『两个独立调研分支…』三种说法都能到可审阅的计划"}
+  - {id: U-05, pri: P0, status: partial, area: 流程, title: "失败分类与恢复操作：重试 / 换模型重试 / 跳过 / 停止；瞬时故障自动重试并显示倒计时；不显示内部原文", anchors: "agent-dag-runner.ts:5304", verify: "Provider 503 一次后自动重试成功；连续失败时显示人话与 4 个操作，不出现 accept_partial"}
   - {id: U-06, pri: P1, status: open, area: 结果, title: "完成结果卡（渲染后的答复、假设、复制/导出/保存）；Outputs 列出终点节点交付物；节点预览按 Markdown 渲染并按块截断", anchors: "app.js:22597"}
   - {id: U-07, pri: P1, status: open, area: 计划, title: "计划评审放进主列，泳道图显示并行与汇合，每步只写做什么/谁/交付什么，单一主操作", verify: "评审区不出现 mission_brief、upstream_outputs、review_ready、Proposal ID"}
   - {id: U-08, pri: P1, status: open, area: 透明度, title: "审核退回的轮次在时间线和结果卡里可见（原因 + 已修订）"}
   - {id: U-09, pri: P1, status: open, area: 标题, title: "生成 ≤20 字的可编辑短标题，原话作为第一条消息"}
-  - {id: U-10, pri: P1, status: open, area: 版面, title: "每屏一个主操作、同一计数只出现一次、Refresh 降级", anchors: "首次启动 Add Workspace×3；Scheduled New schedule×2；Inbox 1 open×3"}
+  - {id: U-10, pri: P1, status: partial, area: 版面, title: "每屏一个主操作、同一计数只出现一次、Refresh 降级", anchors: "首次启动 Add Workspace×3；Scheduled New schedule×2；Inbox 1 open×3"}
   - {id: U-11, pri: P1, status: open, area: Inbox, title: "Inbox 与徽章只计需要决定的事；完成通知进时间线或『动态』分组"}
-  - {id: U-12, pri: P1, status: open, area: 文案, title: "界面用词表；e2e 文本断言禁止 prop_/agent_dag_/sess_/dag_propose/DAG 出现在主界面；修复字符串拼接缺空格", anchors: "app.js:22873, 20894; task-execution-route-model.js:140; app.ts:6081"}
+  - {id: U-12, pri: P1, status: partial, area: 文案, title: "界面用词表；e2e 文本断言禁止 prop_/agent_dag_/sess_/dag_propose/DAG 出现在主界面；修复字符串拼接缺空格", anchors: "app.js:22873, 20894; task-execution-route-model.js:140; app.ts:6081"}
   - {id: U-13, pri: P1, status: open, area: 导航, title: "命令面板改用 4 个导航目的地的词汇，任务显示标题和状态", anchors: "app.js:14467, 3112"}
-  - {id: U-14, pri: P1, status: open, area: 输入, title: "发送后不回填输入框；执行方式弹层支持 Esc/点外部关闭；回车发送判断 isComposing", anchors: "app.js keydown ≈27249"}
+  - {id: U-14, pri: P1, status: done, area: 输入, title: "发送后不回填输入框；执行方式弹层支持 Esc/点外部关闭；回车发送判断 isComposing", anchors: "app.js keydown ≈27249"}
   - {id: U-15, pri: P1, status: open, area: 设置, title: "合并自主程度与执行方式为一个『这件事怎么做』选项，Settings 只存默认值"}
   - {id: U-16, pri: P2, status: open, area: Advanced, title: "Dashboard 计数与实际任务一致；Mission Inspector 不截断；Memory 下拉框加标签；隐藏 Legacy records；复数语法", anchors: "task-guidance-model.js:389"}
   - {id: U-17, pri: P2, status: open, area: 冷启动, title: "起步卡片改为通用场景（调研、写作、整理数据、做计划），可参考 Workspace 描述"}
   - {id: U-18, pri: P2, status: open, area: 视觉, title: "抽语义色与间距/字号 token，再做深色主题", verify: "新增样式只用 token；语义色 5 种各自唯一"}
-  - {id: U-19, pri: P2, status: open, area: 侧栏, title: "Workspace 卡片占满宽度、不显示路径、去掉横向滚动条"}
+  - {id: U-19, pri: P2, status: done, area: 侧栏, title: "Workspace 卡片占满宽度、不显示路径、去掉横向滚动条"}
   - {id: U-20, pri: P2, status: open, area: 语言, title: "后端只返回错误码与参数，前端按语言渲染；评估 zh-CN 本地化"}
   - {id: U-21, pri: P2, status: open, area: 无障碍, title: "修 heading-order 与 .task-workflow-map 的 aria-required-children"}
 ```
@@ -305,3 +305,44 @@ tickets:
 | 17 | 390×844 | `17-narrow-390.jpg` |
 | 18 | Settings 自主程度 | `18-settings-autonomy.jpg` |
 | 19 | Memory（Advanced） | `19-memory-advanced.jpg` |
+
+### 复测截图（改动后）
+
+同一套脚本（`apps/studio/scripts/uiux-review/`）在全新数据目录里重跑，截图放在同一个本机目录，文件名以 `after-` 开头。
+
+| 编号 | 场景 | 文件 |
+|---|---|---|
+| A01 | 首次启动：只剩一个 Add Workspace 入口，没有用量卡片 | `after-01-first-launch.jpg` |
+| A02 | Workspace 卡片占满宽度，悬停时才出现 + 和归档 | `after-02-workspace-hover.jpg` |
+| A03 | 普通回复完成 | `after-03-simple-reply.jpg` |
+| A04 | 首轮只提问：标题、侧栏都是 Waiting for your reply | `after-04-clarification-waiting-reply.jpg` |
+| A05 | 执行方式菜单多了 Plan as a workflow | `after-05-execution-menu.jpg` |
+| A06 | 选 Workflow 后，不带「工作流」字样也能出计划 | `after-06-workflow-route-plan.jpg` |
+| A07 | 自然说法「用工作流并行调研……」：计划可审阅，读不懂的句子列在 Check these parts | `after-07-natural-phrasing-plan-note.jpg` |
+| A08 | 确认计划：右下角提示，6 秒后自动消失 | `after-08-plan-approved-toast.jpg` |
+| A09 | 完成 | `after-09-completed.jpg` |
+| A10 | 模型服务持续 503：人话提示 + Retry this step / Stop here | `after-10-outage-gate.jpg` |
+| A11 | 服务恢复后点 Retry this step，任务完成 | `after-11-outage-retried.jpg` |
+| A12 | 1280×720 | `after-12-laptop-1280x720.jpg` |
+| A13 | 1440×900 | `after-13-1440x900.jpg` |
+| A14 | Inbox（未改，见 U-11） | `after-14-inbox.jpg` |
+| A15 | Scheduled：一个 New schedule，侧栏只显示下次运行 | `after-15-scheduled.jpg` |
+
+---
+
+## 8. 进展记录
+
+- 2026-09-24 · U-01 · 新增 `apps/studio/src/task-status-vocabulary.js`：任务级状态只有 9 个词（New task / Ready / In progress / Waiting for your reply / Needs your decision / Paused / Completed / Failed / Cancelled）。`deriveTaskGuidance` 的结果统一映射到这套词；侧栏未打开的任务按原始状态映射，打开过的任务沿用页面算出的状态；标题徽章、NEXT STEP、rail、会话卡片、Agent 检查面板里的「Waiting for you / Awaiting confirmation / Files ready / Verification required / Review needed / Ready to review / Needs recovery」都改成这套词；步骤级用 `workflowStepStatusLabel`。后端在「首轮只回了澄清问题」时在完成契约和 Session 元数据里写 `awaiting_user_reply`，前端据此显示 Waiting for your reply。与工单原文的差别：状态集合放在 Studio 一个模块里，后端只补了事实字段，没有下发状态字段。· 截图 A04、A06、A10 · 测试 `uiux-146-p0.test.mjs`、`task-guidance-model.test.mjs`、`task-inventory-status-ui.test.mjs`
+- 2026-09-24 · U-02 · `state.notice` 不再渲染成页面顶部的绿色横幅，改走反馈中心：自动判断 success / warn（`noticeTone`），success 6 秒后消失，warn 以上保留到手动关闭；在任务页发出的提示只在该任务下显示。提示文案去掉 Proposal / DAG 字样；阻塞提示如果后端返回的是中文，toast 用英文兜底（会话里仍保留后端原文）。· 截图 A08 · 测试 `uiux-146-p0.test.mjs`
+- 2026-09-24 · U-03 · 新增 `apps/studio/src/styles/task-clarity.css`（最后加载）：标题一行省略、NEXT STEP 在运行/完成时收成一行、会话标题行改为右上角浮层、隐藏 Session ID 和消息计数、输入框随内容增高（最多 40% 视口）、只有回复进行中才显示状态行；修正浮层后 rail 网格多出的空行，输入框贴底。会话可视高度：1280×720 148→401px（56%）、1440×900 262→581px（65%）、1920×1080 442→761px（70%）、1024×768 148→449px（58%）；无嵌套滚动，发送按钮在四种视口都可见。· 截图 A12、A13
+- 2026-09-24 · U-04 · ① 执行方式新增 `workflow`（Control Plane `task-execution-route.ts`、types、OpenAPI、关系库投影；Studio 菜单「Plan as a workflow」）：选中后本轮编排决策强制为 dynamic，系统提示要求先出可审阅计划，执行仍需用户确认。② `dag_propose` 授权额外接受「执行方式为 workflow」和「上一轮已持久化 requires_dag 的编排决策」，澄清后的追问不再因为 current_goal 里没有「工作流」字样被拒。③ 拓扑解析器读不懂的句子从 gap 改为 warning：计划保持可审阅，评审区列出「Check these parts of your request」；但如果句子要求并行而计划里没有任何并行步骤（或要求依赖而计划没有依赖），仍算缺口。评估器版本升到 `unread-topology-warning-v4`，旧版本判失败的计划确认时会重新校验。④ 「模型没有调用 dag_propose」改为不归咎模型的中英文文案；确认计划后的消息改为「Plan approved.」。验证：②③有单测；②的界面路径用 Workflow 执行方式跑通（A05、A06）；自然说法跑通（A07）。**未闭环**：追问「请分两路并行调研……」这条原始路径本次没有端到端复现——复测时 Auto 把追问判成了临时委派，没有暴露 `dag_propose`，复测 fixture 也不处理 `delegate_task`。· 测试 `conversation-dag-transition.test.ts`（2 条新用例）、`dag-intent-topology.test.ts`、`task-route-and-procedure-skill.test.ts`
+- 2026-09-24 · U-05 · ① 节点层：模型服务中断且没有完成任何工具轮时，按 2s / 8s / 30s 自动重试，不消耗步骤的完成次数；三次后才进人工关卡。② 会话层：瞬时故障（HTTP 429/5xx、网络）的自动续跑改为 0.5s 起指数退避、上限 8s，阶段提示显示「Retrying in Ns」。③ 关卡文案改成人话，内部 issues 只留在事件里；关卡只列当下可用的选项（服务中断时只有 continue / stop），Studio 按关卡自带的选项渲染按钮：Retry this step / Use what's done / Stop here；等待自动重试的步骤显示 Retrying 和说明，不再显示成 Completed。验证：服务恢复后点 Retry this step 任务完成（A10、A11）。**未做**：「换模型重试」和「跳过这一步」两个操作；倒计时是渲染时的静态秒数，不是实时跳动；另外电路熔断打开时，节点层的前两次重试会直接失败，实际起作用的是最后一次。· 测试 `agent-dag-provider-block.test.ts`（2 条新用例）、`conversation-resume-backoff.test.ts`、`uiux-146-p0.test.mjs`
+- 2026-09-24 · U-10 · Inbox 侧栏和区块标题去掉重复计数，顶栏 Refresh 降为次按钮；Scheduled 侧栏去掉 Refresh，只显示下次运行和已启用数，页内去掉第二个 New schedule；首次启动的空 Workspace 状态去掉按钮，只留一个 Add Workspace；新建任务的 + 挪到 Workspace 行上（悬停出现）。任务页其余的重复（标题/NEXT STEP/rail 三处 Needs your decision）没动。· 截图 A01、A15
+- 2026-09-24 · U-12 · 清理了一批用户可见的内部词：Proposal ID、「Review and confirm the DAG proposal before starting the Agent DAG」、「Clarify … internal execution route」、「Regenerate the execution plan while preserving the explicit DAG requirements」、「verify the completion contract」、「Session ID copied」；执行中心按钮改为 Plan / Steps n/m（计划待审时不显示 0/1）。用词表和 e2e 文本断言没做。
+- 2026-09-24 · U-14 · 发送后清空输入框，并忽略被替换掉的旧输入框补发的 change 事件（原先会把已发送的文字写回）；Esc 和点外部关闭执行方式弹层；输入法组合中按回车不发送。
+- 2026-09-24 · U-19 · Workspace 卡片占满宽度、路径改为悬停提示、去掉横向滚动。
+- 2026-09-24 · 结构 · 质量门禁不允许 `apps/studio/src/app.js` 增长、不允许在 `app.ts` 新增导出，所以新增逻辑放进独立模块：`task-status-vocabulary.js`（状态词、侧栏状态缓存）、`task-recovery-view.js`（恢复关卡、自动重试说明、计划提示）、`feedback-center-model.js`（notice 路由、toast 定时、界面语言兜底）、`styles/task-clarity.css`、Control Plane `conversation-resume-backoff.ts`。会话标题行里已隐藏的 Session ID 按钮从 DOM 里删掉（Task ID 在 ⋯ 菜单里复制）。改动后 app.js 1,392,020 字节，低于基线 1,392,117。
+- 2026-09-24 · doc 130 · 用量卡片只在打开任务时显示（位置保留在侧栏，这是既有测试固定的产品决定）；「Workflow details5/5」拼接加空格；任务 ⋯ 菜单加 Copy Task ID。
+- 2026-09-24 · 语言 · 保持英文界面，只统一用词。会话里的系统消息仍按用户输入的语言返回（中文输入得到中文说明），这是既有设计且有测试；toast 统一英文。整体中文化见 U-20。
+- 2026-09-24 · 测试 · Studio `node scripts/test.mjs` 517/517；Control Plane `tsc --noEmit` 通过，全量结果见提交说明。改了断言的旧用例都是状态词变化（Waiting for you → Needs your decision 等），不是放宽校验。
+
