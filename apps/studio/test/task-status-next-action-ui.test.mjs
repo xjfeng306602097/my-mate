@@ -135,7 +135,8 @@ test("direct conversations and document delivery do not invent workflow phases o
   const experience = experienceFor(report);
   const html = renderTaskGuidance(report, experience) +
     renderGeneratedDecisionQueue(report, experience, { showPrimaryAction: false });
-  assert.match(html, /Files ready/u);
+  assert.match(html, /file is ready to preview/u);
+  assert.match(html, /Needs your decision/u);
   assert.match(html, /Preview files/u);
   assert.doesNotMatch(html, /class="task-lifecycle"|task-decision-band|Change Set|Review the Diff/u);
   const withApproval = { ...report, pending_approvals: [{ approval_id: "approval" }] };

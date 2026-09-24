@@ -29,6 +29,7 @@ import {
   parseAgentStructuredResult,
   visibleAgentResultEntries,
 } from "../src/agent-conversation-presenter.js";
+import { renderAutomaticRetryNote, renderRecoveryGateMarkup } from "../src/task-recovery-view.js";
 
 const agentInspectionViewSource = readFileSync(new URL("../src/agent-inspection-view.js", import.meta.url), "utf8");
 
@@ -71,6 +72,8 @@ function createPanelHarness(stateOverrides = {}) {
     functions: ["renderAgentDelegationPanel", "renderTaskGuideRail", "renderAgentActivityMessage"],
     exclude: ["activeTaskPreview", "buildTaskExperience", "renderTaskTechnicalSection", "getWorkspaceMissionSpec"],
     globals: {
+      renderRecoveryGateMarkup,
+      renderAutomaticRetryNote,
       deriveTaskGuidance,
       normalizeGuideSteps,
       buildTaskWorkflowGraph,
@@ -280,7 +283,7 @@ test("task workflow renders dispatch receipt recovery without generic gate contr
   assert.match(html, /no verifiable result\. Abandon it to let My Mate try to resume the workflow\./);
   assert.match(html, /data-decision="abandon"/);
   assert.match(html, /Abandon previous attempt/);
-  assert.match(html, /<header>[\s\S]*?Task activity[\s\S]*?badge warn">Waiting for you/);
+  assert.match(html, /<header>[\s\S]*?Progress[\s\S]*?badge warn">Needs your decision/);
   assert.doesNotMatch(html, /data-task-gate-response="gate-receipt"/);
   assert.doesNotMatch(html, /data-decision="(?:continue|stop)"/);
 });

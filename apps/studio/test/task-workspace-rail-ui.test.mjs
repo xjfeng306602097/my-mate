@@ -42,6 +42,7 @@ import {
   parseAgentStructuredResult,
   visibleAgentResultEntries,
 } from "../src/agent-conversation-presenter.js";
+import { renderAutomaticRetryNote, renderRecoveryGateMarkup } from "../src/task-recovery-view.js";
 
 function railDetail(overrides = {}) {
   return {
@@ -93,6 +94,8 @@ function createRailHarness(stateOverrides = {}) {
       "renderDesktopWorkspaceBrowser",
     ],
     globals: {
+      renderRecoveryGateMarkup,
+      renderAutomaticRetryNote,
       deriveTaskGuidance,
       isGeneratedFileChangeSet,
       dagProposalReviewPresentation: () => ({ visible: false, blocked: false }),
@@ -250,7 +253,7 @@ test("Reviewer rejection opens the Guide rail without duplicating main recovery"
     agent_delegations: [{ node_id: "review", status: "blocked", agent_name: "Reviewer" }],
   }));
   assert.doesNotMatch(html, /data-action="retry-task-agent-dag"/);
-  assert.match(html, /Revision requested/);
+  assert.match(html, /Needs your decision/);
 });
 
 test("manual collapse remains authoritative when a task needs recovery", () => {
@@ -278,7 +281,7 @@ test("Task activity starts compact while work is running and reveals the DAG on 
   const html = renderTaskWorkspaceRail(railDetail());
   assert.match(html, /aria-selected="true" class="selected" data-action="select-task-rail-tab" data-tab="task"/);
   assert.match(html, /<section class="task-guide-rail task-workflow-rail"/);
-  assert.match(html, /<h3>Task activity<\/h3>/);
+  assert.match(html, /<h3>Progress<\/h3>/);
   assert.match(html, /<details class="task-workflow-details" data-task-guide-group="[^"]*" >/);
   assert.match(html, /<summary>Workflow details/);
   assert.match(html, /class="task-workflow-map"/);
@@ -347,7 +350,7 @@ test("execution center prioritizes a pending receipt gate over failed sibling st
     agent_dag_gates: [{ dag_id: "dag-receipt", status: "pending", category: "dispatch_receipt" }],
   }));
   assert.match(html, /task-execution-center-trigger warn/);
-  assert.match(html, />Waiting for you<\/span><b>0\/2<\/b>/);
+  assert.match(html, />Steps<\/span><b>0\/2<\/b>/);
   assert.doesNotMatch(html, />Failed/);
 });
 
@@ -372,8 +375,8 @@ test("Workflow rail exposes verification when the completed current DAG has unve
       acceptance_result: { status: "pending" },
     }],
   }));
-  assert.match(html, /Verification required/);
-  assert.match(html, /1 of 1 succeeded/);
+  assert.match(html, /Needs your decision/);
+  assert.match(html, /1 of 1 steps done/);
   assert.doesNotMatch(html, /Review failure/);
 });
 
@@ -458,10 +461,10 @@ test("Workflow status separates failed and skipped nodes from succeeded progress
     },
     agent_delegations: [],
   }));
-  assert.match(html, /0 of 2 succeeded/);
+  assert.match(html, /0 of 2 steps done/);
   assert.match(html, />Failed <b>1<\/b>/);
   assert.match(html, />Skipped <b>1<\/b>/);
-  assert.ok(!html.includes("2 of 2 succeeded"));
+  assert.ok(!html.includes("2 of 2 steps done"));
 });
 
 test("a pending workspace change set defaults to the Outputs tab", () => {

@@ -59,15 +59,20 @@ const FAIL_PLAN = {
     { edge_id: "f1", from_node_id: "pull_crm", from_port: "success", to_node_id: "build_report", to_port: "input" },
     { edge_id: "f2", from_node_id: "build_report", from_port: "success", to_node_id: "end", to_port: "input" },
   ],
-  policy: { max_parallel_nodes: 1, max_total_agent_runs: 4, require_reviewer: false },
+  policy: { max_parallel_nodes: 1, max_total_agent_runs: 8, require_reviewer: false },
 };
+
+// How many times the CRM step answers 503 before it works. Unset means it never
+// works (the lasting-outage scenario); UIUX_CRM_FAILURES=1 is a one-off blip.
+const crmFailureBudget = process.env.UIUX_CRM_FAILURES === undefined ? Infinity : Number(process.env.UIUX_CRM_FAILURES);
+let crmFailures = 0;
 
 const NODE_RESULTS = {
   "【调研A】": "## Notion AI 与飞书智能伙伴（模拟调研）\n\n> 以下为情景分析，价格需上线前核实。\n\n| 产品 | 档位 | 计费单位 | 备注 |\n|---|---|---|---|\n| Notion AI | Plus 附加包 | 每成员每月 | 需先购买 Notion 付费席位 |\n| 飞书智能伙伴 | 企业版内含 | 按租户 | 高级模型调用有月度额度 |\n\n**待核实：** 两家 2026 年是否调整了海外与国内的价差。",
   "【调研B】": "## 钉钉 AI 助理（模拟调研）\n\n> 情景分析，未经实时核实。\n\n- 基础能力随专业版提供，按组织计费；\n- 高级智能体按调用次数加购；\n- 教育与政务有单独折扣。\n\n**待核实：** 调用次数的计量口径。",
   "【汇总】": "## 对比结论\n\n| 维度 | Notion AI | 飞书 | 钉钉 |\n|---|---|---|---|\n| 计费 | 每席位 | 按租户 | 按组织 + 调用 |\n| 门槛 | 需付费席位 | 企业版 | 专业版 |\n\n## Runwise 定价建议\n\n1. **Starter**：每席位每月 ¥39，含基础助手；\n2. **Team**：每席位每月 ¥89，含工作流与审批；\n3. **Enterprise**：按年签约，调用量阶梯计价。\n\n理由：对齐飞书的租户门槛，同时保留 Notion 式的按席位弹性。",
-  "【拉取CRM】": null, // provider error → node failure
-  "【区域报表】": "（不会执行）",
+  "【拉取CRM】": null, // provider error until crmFailureBudget is spent
+  "【区域报表】": "## 上季度区域销售（模拟数据）\n\n| 区域 | 销售额 | 环比 |\n|---|---|---|\n| 华东 | ¥4.2M | +8% |\n| 华南 | ¥3.1M | +3% |\n| 华北 | ¥2.6M | -2% |\n\n**说明：** 数据为演示用模拟值。",
 };
 
 const reviewAttempts = new Map();
@@ -102,10 +107,17 @@ function reply(request) {
   if (markersPresent.length >= 2) {
     return { kind: "text", content: markersPresent.includes("【汇总】")
       ? "工作流已完成，审核通过。结论如下：\n\n| 维度 | Notion AI | 飞书 | 钉钉 |\n|---|---|---|---|\n| 计费 | 每席位 | 按租户 | 按组织 + 调用 |\n| 门槛 | 需付费席位 | 企业版 | 专业版 |\n\n**建议 Runwise 团队版：每席位每月 ¥89**，含工作流与审批；Starter ¥39 起，Enterprise 按年签约。\n\n> 价格为模拟调研结果，上线前需要核实。审核第一轮指出对比表未标注假设，已修订。"
-      : "报表未能生成：CRM 数据源离线。" };
+      : crmFailures > crmFailureBudget ? "区域销售报表已生成：华东增长最快（+8%），华北环比下降 2%，建议下季度优先排查华北渠道。" : "报表未能生成：CRM 数据源离线。" };
   }
   for (const [marker, result] of Object.entries(NODE_RESULTS)) {
-    if (user.includes(marker)) return result === null ? { kind: "error" } : { kind: "text", content: result };
+    if (!user.includes(marker)) continue;
+    if (marker === "【拉取CRM】") {
+      crmFailures += 1;
+      return crmFailures <= crmFailureBudget
+        ? { kind: "error" }
+        : { kind: "text", content: "## 上季度销售明细（模拟）\n\n已导出 1,284 条订单记录，覆盖华东、华南、华北三个区域。" };
+    }
+    return result === null ? { kind: "error" } : { kind: "text", content: result };
   }
   if (tools.includes("dag_propose")) {
     const plan = /竞品|定价/u.test(user) ? PLAN : /销售数据|CRM/u.test(user) ? FAIL_PLAN : null;

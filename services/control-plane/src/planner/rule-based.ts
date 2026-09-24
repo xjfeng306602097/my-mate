@@ -1230,6 +1230,7 @@ function buildDraftFromRegistry(input: {
   })));
   const useExplicitTopology = explicitTopology.required
     && explicitTopology.gaps.length === 0
+    && explicitTopology.warnings.length === 0
     && explicitTopology.edges.length > 0
     && explicitTopology.mentioned_node_ids.length === taskNodes.length;
   const softwareDeliveryRoles = new Set(["architecture", "frontend", "implementation", "test", "documentation", "review"]);

@@ -17,6 +17,12 @@ export interface DagIntentTopologyResult {
   parallel_pairs: Array<[string, string]>;
   mentioned_node_ids: string[];
   gaps: string[];
+  /**
+   * Statements that look like topology but that the parser could not read. They
+   * are a limit of this parser, not a defect of the Proposal, so they are shown
+   * to the reviewer instead of blocking review (docs/146 U-04).
+   */
+  warnings: string[];
 }
 
 export interface ParallelJoinIntent {
@@ -168,8 +174,10 @@ export function hasExplicitDagTopologyIntent(value: string): boolean {
 }
 
 /**
- * Resolves only explicit dependency language. Ambiguous or partial statements
- * remain gaps so a Proposal cannot silently replace the user's topology.
+ * Resolves only explicit dependency language. Partial statements (a named node
+ * the Proposal does not have) remain gaps so a Proposal cannot silently replace
+ * the user's topology; sentences the parser cannot read at all become warnings
+ * the reviewer sees on the plan.
  */
 export function resolveExplicitDagIntentTopology(
   value: string,
@@ -181,6 +189,7 @@ export function resolveExplicitDagIntentTopology(
   const parallelMap = new Map<string, [string, string]>();
   const mentioned = new Set<string>();
   const gaps: string[] = [];
+  const warnings: string[] = [];
   const ordinalNodeIds = new Map<number, string>();
   for (const line of objective.split(/\r?\n/u)) {
     const ordinal = Number(line.match(/^\s*(\d{1,2})[.、)]/u)?.[1]);
@@ -307,7 +316,7 @@ export function resolveExplicitDagIntentTopology(
     }
 
     if (/(?:\bdepends?\s+on\b|\bin\s+parallel\b|\bconcurrently\b|依赖|并行|同时执行)/iu.test(statement)) {
-      gaps.push(`Unsupported explicit topology statement: ${statement}`);
+      warnings.push(`Unsupported explicit topology statement: ${statement}`);
     }
   }
 
@@ -317,5 +326,6 @@ export function resolveExplicitDagIntentTopology(
     parallel_pairs: [...parallelMap.values()],
     mentioned_node_ids: [...mentioned],
     gaps: unique(gaps),
+    warnings: unique(warnings),
   };
 }

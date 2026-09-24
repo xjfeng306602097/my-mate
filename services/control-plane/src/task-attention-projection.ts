@@ -86,11 +86,11 @@ export function projectTaskAttention(input: AttentionInput): TaskAttentionProjec
               ? "Restore the Workspace runtime, then approve the Gate."
               : category === "workspace_authorization"
                 ? "Authorize the Workspace capability in Desktop, then approve the Gate."
-                : category === "completion_contract"
-                  ? "Review the Agent result and verify the completion contract."
-                  : category === "loop_limit"
-                    ? "Review progress and choose whether to continue the bounded loop."
-                    : text(pendingGate.prompt) || "Resolve the pending task gate.",
+                : category === "completion_contract" || category === "loop_limit"
+                  // These gate prompts are written for the user and name the
+                  // choices the gate offers (docs/146 U-05).
+                  ? text(pendingGate.prompt) || "Choose how this step should continue."
+                  : text(pendingGate.prompt) || "Resolve the pending task gate.",
       "gate",
     );
   }

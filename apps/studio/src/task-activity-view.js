@@ -41,14 +41,14 @@ function defaultTaskStatusLabel(status) {
     dispatching: "Starting",
     running: "Running",
     in_progress: "Running",
-    waiting_human: "Waiting for you",
-    waiting_input: "Waiting for your input",
-    pending_approval: "Waiting for approval",
+    waiting_human: "Needs your decision",
+    waiting_input: "Needs your decision",
+    pending_approval: "Needs your decision",
     completed: "Completed",
     succeeded: "Completed",
     failed: "Failed",
     cancelled: "Cancelled",
-    blocked: "Blocked",
+    blocked: "Needs your decision",
     skipped: "Skipped",
   };
   const normalized = String(status || "queued").toLowerCase();

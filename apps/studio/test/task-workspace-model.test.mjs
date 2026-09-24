@@ -422,7 +422,7 @@ test("review-ready DAG proposals remain visible when capability gaps block confi
     status: "draft",
     metadata: {
       intent_conformance: { status: "failed" },
-      intent_conformance_evaluator_version: "end-node-total-v3",
+      intent_conformance_evaluator_version: "unread-topology-warning-v4",
     },
   }), {
     visible: true,
@@ -1030,7 +1030,7 @@ test("conversation turn status cannot claim the DAG is complete or still working
   assert.deepEqual(conversationTurnStatusPresentation("completed"), { label: "Turn complete", tone: "success" });
   assert.deepEqual(conversationTurnStatusPresentation("satisfied"), { label: "Turn complete", tone: "success" });
   assert.deepEqual(conversationTurnStatusPresentation("resumable"), { label: "Turn paused", tone: "warn" });
-  assert.deepEqual(conversationTurnStatusPresentation("waiting_human"), { label: "Waiting for you", tone: "warn" });
+  assert.deepEqual(conversationTurnStatusPresentation("waiting_human"), { label: "Needs your decision", tone: "warn" });
   assert.deepEqual(conversationTurnStatusPresentation("running"), { label: "Model working", tone: "neutral" });
   assert.deepEqual(conversationTurnStatusPresentation("unexpected"), { label: "Status unavailable", tone: "neutral" });
 });

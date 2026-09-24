@@ -5,6 +5,7 @@ import test from "node:test";
 import { createAppRenderHarness, createStudioState, readAppSource } from "./helpers/app-render-harness.mjs";
 import { genericStatusTone } from "../src/lifecycle-status-model.js";
 import { hasPendingDispatchReceiptGate } from "../src/task-guidance-model.js";
+import { createTaskUserStatusCache, userTaskStatus } from "../src/task-status-vocabulary.js";
 
 function createHarness(stateOverrides = {}) {
   const state = createStudioState({
@@ -20,6 +21,8 @@ function createHarness(stateOverrides = {}) {
     globals: {
       genericStatusTone,
       hasPendingDispatchReceiptGate,
+      userTaskStatus,
+      taskUserStatusCache: createTaskUserStatusCache(),
       readMissionSnapshot: (value) => value?.mission_snapshot || null,
       readMissionView: (value) => value?.mission_view || null,
       readMissionSpec: (value) => value?.mission_spec || null,
@@ -67,7 +70,7 @@ test("session inventory labels use running status even without an active detail 
   assert.equal(labels.tone, "info");
 });
 
-test("selected receipt-gated tasks present waiting-for-you over historical failure", () => {
+test("selected receipt-gated tasks present Needs your decision over historical failure", () => {
   const workspaceDetail = {
     session: { session_id: "session-running", status: "waiting_human" },
     agent_dag: { dag_id: "dag-receipt", status: "waiting_human" },
@@ -87,13 +90,13 @@ test("selected receipt-gated tasks present waiting-for-you over historical failu
     title: "Recovery session",
     status: "failed",
   });
-  assert.equal(task.subtitle, "Waiting for you");
+  assert.equal(task.subtitle, "Needs your decision");
   assert.equal(task.tone, "warn");
-  assert.equal(session.subtitle, "Waiting for you");
+  assert.equal(session.subtitle, "Needs your decision");
   assert.equal(session.tone, "warn");
 });
 
-test("unselected task list shows verification required for the current completed DAG", () => {
+test("unselected task list shows Needs your decision for the current completed DAG awaiting verification", () => {
   const { fns } = createHarness({
     selectedSessionId: "other-session",
     workspaceDetail: null,
@@ -106,12 +109,12 @@ test("unselected task list shows verification required for the current completed
     agent_dag_acceptance_pending: true,
     mission_snapshot: { missionStatusLabel: "failed", missionStatusTone: "danger" },
   });
-  assert.equal(task.subtitle, "Verification required");
+  assert.equal(task.subtitle, "Needs your decision");
   assert.equal(task.tone, "warn");
   assert.equal(task.running, false);
 });
 
-test("session inventory labels show verification required from the compact task-tree fact", () => {
+test("session inventory labels show Needs your decision from the compact acceptance fact", () => {
   const { fns } = createHarness({ selectedSessionId: "other-session", conversationStream: null });
   const session = fns.getSessionInventoryLabels({
     session_id: "session-running",
@@ -119,11 +122,11 @@ test("session inventory labels show verification required from the compact task-
     status: "waiting_human",
     agent_dag_acceptance_pending: true,
   });
-  assert.equal(session.subtitle, "Verification required");
+  assert.equal(session.subtitle, "Needs your decision");
   assert.equal(session.tone, "warn");
 });
 
-test("task list does not mask a newer failure as verification required", () => {
+test("task list does not mask a newer failure as a pending decision", () => {
   const { fns } = createHarness({
     selectedSessionId: "other-session",
     workspaceDetail: null,
@@ -140,7 +143,7 @@ test("task list does not mask a newer failure as verification required", () => {
     },
     mission_snapshot: { missionStatusLabel: "failed", missionStatusTone: "danger" },
   });
-  assert.equal(task.subtitle, "failed");
+  assert.equal(task.subtitle, "Failed");
   assert.equal(task.tone, "danger");
 });
 
@@ -157,4 +160,16 @@ test("running inventory dots use a visible rotation ring with reduced-motion fal
   assert.match(styles, /\.status-dot\.is-running[\s\S]*animation: status-dot-spin/);
   assert.match(styles, /@keyframes status-dot-spin/);
   assert.match(styles, /prefers-reduced-motion: reduce[\s\S]*\.status-dot\.is-running/);
+});
+
+test("a Task that asked the user a question shows Waiting for your reply in the list (docs/146 U-01)", () => {
+  const { fns } = createHarness({ selectedSessionId: "other-session", workspaceDetail: null, conversationStream: null });
+  const task = fns.getTaskInventoryLabels({
+    session_id: "session-question",
+    title: "Clarifying task",
+    status: "completed",
+    metadata: { awaiting_user_reply: true },
+  });
+  assert.equal(task.subtitle, "Waiting for your reply");
+  assert.equal(task.tone, "warn");
 });

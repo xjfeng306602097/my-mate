@@ -543,7 +543,7 @@ function mapSession(record: ParsedRecord): MappedSession | null {
   if (!sessionId || !status || !isIsoTimestamp(createdAt) || !isIsoTimestamp(updatedAt)) return null;
   const metadata = row(record.value.metadata) || {};
   const route = row(metadata.task_execution_route);
-  const executionPreference = route?.mode === "direct" || route?.mode === "template" ? route.mode : "auto";
+  const executionPreference = route?.mode === "direct" || route?.mode === "workflow" || route?.mode === "template" ? route.mode : "auto";
   return {
     ...record, entity: "session", sessionId, workspaceId: string(record.value.workspace_id) || "default", status,
     createdAt, updatedAt, executionPreference,

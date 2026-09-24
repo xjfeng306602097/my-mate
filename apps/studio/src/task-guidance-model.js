@@ -1,6 +1,7 @@
 import { isGeneratedFileChangeSet, mergeArtifactWorkspaceItems, mergeWorkspaceChangeSetHistory } from "./workboard-files-model.js";
 import { missionSpecContractOf, missionSpecOf } from "./mission-projection-model.js";
 import { taskOutputKeys } from "./task-workspace-model.js";
+import { userTaskStatus } from "./task-status-vocabulary.js";
 
 const ACTIVE_RUN_STATUSES = new Set(["queued", "running", "provisioning", "dispatching"]);
 const TERMINAL_SUCCESS_STATUSES = new Set(["completed", "succeeded", "success"]);
@@ -215,7 +216,7 @@ function deriveTaskGuidanceBase(detail, options = {}) {
       decisionKind: "dispatch_receipt",
       signals: signals.map((signal, index) =>
         index === 0
-          ? { ...signal, value: "Waiting for you", tone: "warn" }
+          ? { ...signal, value: "Needs your decision", tone: "warn" }
           : index === 1
             ? { ...signal, value: String(Math.max(1, decisionCount)), tone: "warn" }
             : signal,
@@ -355,8 +356,7 @@ function deriveTaskGuidanceBase(detail, options = {}) {
       statusLabel: "Waiting for your decision",
       title: "Execution plan needs your review",
       detail:
-        detail?.workspace_state?.next_recommended_detail ||
-        "Review the execution plan before starting the Agent DAG.",
+        "Check the steps and who does them, then approve to start.",
       primaryAction: "review-task-plan",
       primaryLabel: "Review plan",
       decisionKind: "plan_review",
@@ -386,11 +386,32 @@ function deriveTaskGuidanceBase(detail, options = {}) {
       phase: "decision",
       tone: "warn",
       statusLabel: "Awaiting confirmation",
-      title: decisionCount === 1 ? "One decision is blocking this task" : `${Math.max(1, decisionCount)} decisions need you`,
-      detail: "My Mate paused the affected work and collected only the decisions that can change risk, cost, permission, or the result.",
+      title: decisionCount > 1 ? `${decisionCount} decisions need you` : "One decision needs you",
+      detail: "My Mate paused the affected work until you decide.",
       primaryAction: pendingGeneratedFiles ? "review-task-generated-files" : "open-task-inbox",
       primaryLabel: pendingGeneratedFiles ? "Review & save" : "Review decision",
       decisionKind: "runtime_decision",
+      signals,
+    };
+  }
+
+  // A completed conversation turn whose reply asks the user something is not a
+  // finished Task: the next move is the user's answer (docs/146 U-01).
+  if (
+    !hasActiveTurn &&
+    checkpointContract?.awaiting_user_reply === true &&
+    normalizedStatus(checkpointContract?.status, "") === "satisfied" &&
+    !detail?.agent_dag && !pendingWorkspaceChangeSet && !results
+  ) {
+    return {
+      phase: "clarify",
+      statusKey: "waiting_reply",
+      tone: "warn",
+      statusLabel: "Waiting for your reply",
+      title: "My Mate asked you a question",
+      detail: "Answer in the conversation below and My Mate will continue.",
+      primaryAction: "review-task-conversation",
+      primaryLabel: "Reply",
       signals,
     };
   }
@@ -529,7 +550,7 @@ function deriveTaskGuidanceBase(detail, options = {}) {
       tone: "info",
       statusLabel: "Clarifying",
       title: "Continue the conversation with My Mate",
-      detail: "Confirm the outcome and important constraints before My Mate chooses the internal route, model, and agents.",
+      detail: "Answer the open questions in the conversation so My Mate can continue.",
       primaryAction: "review-task-conversation",
       primaryLabel: "Continue conversation",
       signals: signals.map((signal, index) =>
@@ -596,6 +617,19 @@ function executionProgress(detail) {
   };
 }
 
+// Legacy branch labels, kept only to map each branch to the shared vocabulary.
+const LEGACY_LABEL_KEYS = new Map([
+  ["New task", "new"], ["Ready", "ready"], ["In progress", "in_progress"], ["Clarifying", "waiting_reply"],
+  ["Waiting for your reply", "waiting_reply"], ["Paused", "paused"], ["Completed", "completed"],
+  ["Failed", "failed"], ["Needs recovery", "failed"],
+]);
+
+function canonicalStatus(guidance) {
+  const key = guidance.statusKey || LEGACY_LABEL_KEYS.get(guidance.statusLabel) || "needs_decision";
+  const status = userTaskStatus(key);
+  return { statusKey: status.key, statusLabel: status.label, tone: status.tone };
+}
+
 export function deriveTaskGuidance(detail, options = {}) {
   const guidance = deriveTaskGuidanceBase(detail, options);
   const index = lifecycleIndex(guidance, options.quality);
@@ -605,6 +639,7 @@ export function deriveTaskGuidance(detail, options = {}) {
     resultCount(detail) === 0;
   return {
     ...guidance,
+    ...canonicalStatus(guidance),
     // The reply and composer already carry ordinary conversation; keep the
     // page-level intervention surface for actual work and decisions.
     hidden: conversationOnly && ["clarify", "result"].includes(guidance.phase),

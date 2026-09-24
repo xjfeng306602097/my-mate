@@ -2016,10 +2016,20 @@ async function agentOrchestrationToolResult(session: SessionRecord, toolName: st
           : null,
       ].filter((value): value is string => !!value).join("\n"),
     });
+    // The turn that asked for a plan persisted its orchestration decision; a
+    // later clarification turn ("reply to the question") must not lose the
+    // authorization just because current_goal no longer contains the word
+    // "workflow" (docs/146 U-04).
+    const persistedDecision = session.metadata?.orchestration_decision;
+    const persistedDecisionRequiresDag = Boolean(persistedDecision) &&
+      typeof persistedDecision === "object" &&
+      !Array.isArray(persistedDecision) &&
+      (persistedDecision as Record<string, unknown>).requires_dag === true;
     const proposalAuthorized =
       executionRoute.mode === "template" ||
+      executionRoute.mode === "workflow" ||
       existingProposal ||
-      (executionRoute.mode === "auto" && automaticDecision.mode === "dynamic") ||
+      (executionRoute.mode === "auto" && (automaticDecision.mode === "dynamic" || persistedDecisionRequiresDag)) ||
       hasExplicitDurableWorkflowRequest({
         missionSpec: session.mission_spec_contract || null,
         userText: [
@@ -2177,7 +2187,7 @@ async function agentOrchestrationToolResult(session: SessionRecord, toolName: st
         assignments,
         orchestrationDecision: decision,
         dagDefinition: definition,
-        warnings: intentConformance.gaps,
+        warnings: [...intentConformance.gaps, ...intentConformance.warnings],
         checklist: ["Review the reused Workflow inputs and pinned Agent assignments.", "Confirm before execution."],
         supersedesProposalId: supersededDraft?.proposal_id || null,
         metadata: {
@@ -2404,7 +2414,7 @@ async function agentOrchestrationToolResult(session: SessionRecord, toolName: st
       assignments,
       orchestrationDecision: decision,
       dagDefinition: definition,
-      warnings: intentConformance.gaps,
+      warnings: [...intentConformance.gaps, ...intentConformance.warnings],
       checklist: ["Review DAG structure and assignments.", "Confirm before execution."],
       supersedesProposalId: supersededDraft?.proposal_id || null,
       metadata: { protocol_version: 1, source_kind: "model", idempotency_key: idempotencyKey, team_id: typeof args.team_id === "string" ? args.team_id : null, intent_conformance: intentConformance },

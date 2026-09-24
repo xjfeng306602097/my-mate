@@ -3,7 +3,7 @@ export const TASK_RAIL_MIN_WIDTH = 320;
 export const TASK_RAIL_MAX_WIDTH = 420;
 const TASK_CENTER_MIN_WIDTH = 640;
 const TASK_WORKSPACE_GAP = 10;
-const DAG_INTENT_CONFORMANCE_EVALUATOR_VERSION = "end-node-total-v3";
+const DAG_INTENT_CONFORMANCE_EVALUATOR_VERSION = "unread-topology-warning-v4";
 
 export function clampTaskRailWidth(value, availableWidth = Number.POSITIVE_INFINITY) {
   const requested = Number.isFinite(Number(value)) ? Math.round(Number(value)) : 380;
@@ -225,6 +225,41 @@ export function pendingAgentDagGateForStep(detail = {}, nodeId = "", dagId = "")
   ) || null;
 }
 
+const RECOVERY_GATE_CATEGORIES = new Set(["completion_contract", "loop_limit"]);
+const RECOVERY_GATE_CHOICES = Object.freeze({
+  continue: Object.freeze({ decision: "continue", label: "Retry this step", tone: "primary" }),
+  accept_partial: Object.freeze({ decision: "accept_partial", label: "Use what's done", tone: "secondary" }),
+  stop: Object.freeze({ decision: "stop", label: "Stop here", tone: "danger" }),
+});
+
+/**
+ * Buttons for a recovery gate, taken from the choices the gate itself offers,
+ * so the buttons always match the prompt (docs/146 U-05). Other gates keep
+ * their approve / reject pair and return an empty list.
+ */
+export function agentDagGateDecisionChoices(gate = {}) {
+  if (!RECOVERY_GATE_CATEGORIES.has(String(gate?.category || ""))) return [];
+  const offered = gate?.input_schema?.properties?.decision?.enum;
+  const decisions = Array.isArray(offered) && offered.length ? offered : ["continue", "accept_partial", "stop"];
+  return decisions.filter((decision) => Object.hasOwn(RECOVERY_GATE_CHOICES, decision))
+    .map((decision) => ({ ...RECOVERY_GATE_CHOICES[decision] }));
+}
+
+/** When a step waits for an automatic retry after a model-service interruption. */
+export function agentDagNodeAutomaticRetry(node = null, now = Date.now()) {
+  const metadata = node?.metadata || {};
+  if (String(node?.status || "").toLowerCase() !== "queued") return null;
+  const retryAt = Date.parse(String(metadata.retry_not_before || ""));
+  if (!Number.isFinite(retryAt)) return null;
+  const attempt = Math.max(1, Number(metadata.transport_interruption_count || metadata.retry_attempts_completed || 1));
+  return {
+    retry_at: new Date(retryAt).toISOString(),
+    seconds: Math.max(0, Math.ceil((retryAt - now) / 1_000)),
+    reason: metadata.retry_reason === "provider_interrupted" ? "provider_interrupted" : "retry",
+    attempt,
+  };
+}
+
 export function agentDagGateResolutionPayload(gate = {}, decision = "continue") {
   if (gate?.category === "dispatch_receipt") {
     if (decision !== "abandon") {
@@ -239,8 +274,12 @@ export function agentDagGateResolutionPayload(gate = {}, decision = "continue") 
       },
     };
   }
-  const normalizedDecision = decision === "stop" ? "stop" : "continue";
-  const approved = normalizedDecision === "continue";
+  const normalizedDecision = decision === "stop"
+    ? "stop"
+    : decision === "accept_partial" && gate?.gate_type === "input"
+      ? "accept_partial"
+      : "continue";
+  const approved = normalizedDecision !== "stop";
   return {
     approved,
     response: {
@@ -314,7 +353,9 @@ export function normalizeGuideSteps(detail = {}) {
           gate_type: gate.gate_type || gate.category || "approval",
           gate_category: gate.category || "",
           gate_prompt: gate.prompt || gate.title || "Approval is required before this step can continue.",
+          gate_choices: agentDagGateDecisionChoices(gate),
         } : {}),
+        ...(agentDagNodeAutomaticRetry(node) ? { automatic_retry: agentDagNodeAutomaticRetry(node) } : {}),
         ...(canonicalAcceptance ? { acceptance_status: canonicalAcceptance } : {}),
         ...(status === "waiting_human" || status === "failed"
           ? { blocked_reason: step.blocked_reason || delegation?.latest_summary || "" }
@@ -343,7 +384,9 @@ export function normalizeGuideSteps(detail = {}) {
           gate_type: gate.gate_type || gate.category || "approval",
           gate_category: gate.category || "",
           gate_prompt: gate.prompt || gate.title || "Approval is required before this step can continue.",
+          gate_choices: agentDagGateDecisionChoices(gate),
         } : {}),
+        ...(agentDagNodeAutomaticRetry(node) ? { automatic_retry: agentDagNodeAutomaticRetry(node) } : {}),
         blocked_reason: status === "waiting_human" || status === "failed" ? delegation?.latest_summary || "" : "",
       };
     }));
@@ -427,6 +470,9 @@ export function buildConversationExecutionCards(detail = {}) {
     return "queued";
   };
   const canonicalStatus = (node, delegation) => {
+    // A step waiting for its automatic retry is not done, whatever the last
+    // attempt's run record says (docs/146 U-05).
+    if (agentDagNodeAutomaticRetry(node)) return "retrying";
     const priority = { queued: 1, completed: 2, skipped: 2, working: 3, waiting_human: 4, failed: 5, cancelled: 5 };
     return [normalizeStatus(node?.status), normalizeStatus(delegation?.status)]
       .sort((left, right) => (priority[right] || 0) - (priority[left] || 0))[0] || "queued";
@@ -932,7 +978,7 @@ export function conversationTurnStatusPresentation(status = "") {
   if (normalized === "incomplete") return { label: "Turn incomplete", tone: "warn" };
   if (["resumable", "paused"].includes(normalized)) return { label: "Turn paused", tone: "warn" };
   if (["waiting_human", "waiting_input", "awaiting_approval"].includes(normalized)) {
-    return { label: "Waiting for you", tone: "warn" };
+    return { label: "Needs your decision", tone: "warn" };
   }
   if (["running", "in_progress", "active"].includes(normalized)) return { label: "Model working", tone: "neutral" };
   if (["draft", "ready", "idle"].includes(normalized)) return { label: "Ready", tone: "neutral" };
@@ -948,7 +994,7 @@ export function taskAttentionPresentation(waitState, fallbackStatus = "") {
     provider_configuration: "Provider setup required",
     workspace_runtime: "Workspace runtime unavailable",
     workspace_authorization: "Desktop authorization required",
-    completion_contract: "Verification required",
+    completion_contract: "Step needs your decision",
     loop_limit: "Execution limit reached",
     approval: "Approval required",
     user_input: "Input required",

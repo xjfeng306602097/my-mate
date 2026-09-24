@@ -18,8 +18,8 @@ const DEFAULT_LABELS = Object.freeze({
   accepted: "Accepted",
   running: "Working",
   working: "Working",
-  waiting_human: "Waiting for approval",
-  blocked: "Blocked",
+  waiting_human: "Needs your decision",
+  blocked: "Needs your decision",
   incomplete: "Incomplete",
   completed: "Completed",
   failed: "Failed",
@@ -32,7 +32,7 @@ const EVENT_LABELS = Object.freeze({
   "agent.progress": "Progress update",
   "agent.message.completed": "Agent replied",
   "tool.started": "Tool started",
-  "tool.waiting_approval": "Waiting for approval",
+  "tool.waiting_approval": "Approval requested",
   "tool.completed": "Tool completed",
   "tool.failed": "Tool failed",
   "checkpoint.saved": "Checkpoint saved",
@@ -110,7 +110,7 @@ function pendingGatePresentation(gate = {}) {
     };
   }
   return {
-    title: "Waiting for your decision",
+    title: "Needs your decision",
     badge: "Action required",
     detail: "This Agent needs a decision before it can continue.",
   };

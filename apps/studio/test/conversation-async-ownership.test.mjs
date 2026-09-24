@@ -84,6 +84,7 @@ function guardedWorkspaceLoader(state, sandbox, calls) {
       conversationQueueForSession: () => [],
       planningBlocksTaskComposerSend: () => false,
       parseWorkflowCommand: () => null,
+      saveTaskComposerContinuity: () => {},
       getSelectedConversationTarget: () => ({ connection: { connection_id: "connection-a" }, model: "model-a" }),
       workspaceMentionFiles: () => [],
       sendConversationSocketTurn: () => turn.promise,

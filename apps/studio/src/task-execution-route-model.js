@@ -1,6 +1,6 @@
 import { missionSpecOf } from "./mission-projection-model.js";
 
-export const TASK_EXECUTION_ROUTE_MODES = ["auto", "direct", "template"];
+export const TASK_EXECUTION_ROUTE_MODES = ["auto", "direct", "workflow", "template"];
 const INTERNAL_ROUTE_TEMPLATE_IDS = new Set(["conversation-direct"]);
 
 const NON_EXECUTABLE_NODE_KINDS = new Set([
@@ -51,8 +51,8 @@ export function taskExecutionRoutePreference(detail, planner = {}) {
       source: "user",
     });
   }
-  if (planner.executionRouteMode === "direct") {
-    return normalizeTaskExecutionRoutePreference({ mode: "direct", source: "user" });
+  if (planner.executionRouteMode === "direct" || planner.executionRouteMode === "workflow") {
+    return normalizeTaskExecutionRoutePreference({ mode: planner.executionRouteMode, source: "user" });
   }
   return normalizeTaskExecutionRoutePreference({ mode: "auto" });
 }
@@ -90,7 +90,13 @@ export function buildTaskExecutionRouteModel({ detail = null, planner = {}, temp
     (!selectedTemplateId && !detail?.session?.confirmed_proposal_id &&
       ["completed", "cancelled"].includes(String(detail?.session?.status || "")) &&
       persistedOrchestrationDecision?.turn_execution_shape === "direct" ? "direct" : null) ||
-    (preference.mode === "template" ? "template" : preference.mode === "direct" ? "direct" : "pending");
+    (preference.mode === "template"
+      ? "template"
+      : preference.mode === "direct"
+        ? "direct"
+        : preference.mode === "workflow"
+          ? "dynamic"
+          : "pending");
   const locked = Boolean(
     detail?.session?.confirmed_proposal_id ||
     detail?.session?.latest_run_id ||
@@ -110,7 +116,9 @@ export function buildTaskExecutionRouteModel({ detail = null, planner = {}, temp
       ? "This Task is pinned to a published Workflow selected by the user."
       : preference.mode === "direct"
         ? "The user asked the Main Agent to keep this Task direct."
-        : "My Mate will choose the smallest suitable execution path."
+        : preference.mode === "workflow"
+          ? "My Mate plans this Task as a Workflow and shows you the plan before anything starts."
+          : "My Mate will choose the smallest suitable execution path."
   );
   const delegatedAgentCount = countExecutableDelegations(detail);
   return {
@@ -137,7 +145,7 @@ export function taskExecutionRouteLabel(model) {
       ? `Suggested: ${model.selectedTemplateName || "Workflow"}${version}`
       : `Workflow: ${model.selectedTemplateName || "Selected"}${version}`;
   }
-  if (model.actualMode === "dynamic") return "Dynamic DAG";
+  if (model.actualMode === "dynamic") return "Workflow";
   if (model.actualMode === "delegated") {
     const count = Number(model.delegatedAgentCount) || 0;
     return count > 0 ? `Delegated · ${count} ${count === 1 ? "agent" : "agents"}` : "Delegated";
@@ -148,6 +156,7 @@ export function taskExecutionRouteLabel(model) {
 
 export function taskExecutionRoutePreferenceLabel(model) {
   if (model?.preference?.mode === "direct") return "Main Agent only";
+  if (model?.preference?.mode === "workflow") return "Workflow";
   if (model?.preference?.mode === "template") {
     const version = model.selectedTemplateVersion ? ` v${model.selectedTemplateVersion}` : "";
     return `Workflow: ${model.selectedTemplateName || "Selected"}${version}`;
@@ -156,7 +165,7 @@ export function taskExecutionRoutePreferenceLabel(model) {
 }
 
 export function taskExecutionRouteHasOverride(model) {
-  return model?.preference?.mode === "direct" || model?.preference?.mode === "template";
+  return model?.preference?.mode === "direct" || model?.preference?.mode === "workflow" || model?.preference?.mode === "template";
 }
 
 function firstExecutableTemplateId(values) {

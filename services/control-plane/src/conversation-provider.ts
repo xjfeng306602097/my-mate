@@ -754,6 +754,9 @@ function baseSystemPrompt(session: SessionRecord, toolsEnabled = true, allowedTo
     executionRoute.mode === "direct"
       ? "The user explicitly selected Direct execution for this Task. Do not call workflow_recommend or dag_propose. Keep the work in the Main Agent; if this becomes unsafe or materially unsuitable, explain why and ask the user to change the execution route."
       : null,
+    executionRoute.mode === "workflow"
+      ? "The user asked to plan this Task as a Workflow. Build a review-ready plan with dag_propose in this turn (call workflow_recommend first when a published Workflow may fit); record open questions as plan assumptions instead of asking first, because the user reviews the plan before it runs. Do not confirm or start the plan."
+      : null,
     executionRoute.mode === "template" && executionRoute.template_id
       ? `The user explicitly selected published Workflow ${executionRoute.template_id}. Reuse exactly this Workflow with dag_propose(template_id=${executionRoute.template_id}); do not recommend or silently substitute another Workflow.`
       : null,
@@ -3020,6 +3023,9 @@ export function completionContractForReply(input: {
     reason: "The Provider returned a terminal response and no unresolved execution boundary remains.",
     successful_action_ids: successfulActionIds,
     failed_action_ids: failedActionIds,
+    // The turn is complete, but the reply asks the user something: the Task
+    // is waiting for their answer, not finished (docs/146 U-01).
+    ...(clarificationReply ? { awaiting_user_reply: true } : {}),
   };
 }
 
@@ -3347,7 +3353,7 @@ const ORCHESTRATION_PLANNING_TOOLS = new Set([
 function taskRouteUsesOrchestration(session: SessionRecord): boolean {
   const route = getTaskExecutionRoutePreference(session);
   if (route.mode === "direct") return false;
-  if (route.mode === "template") return true;
+  if (route.mode === "template" || route.mode === "workflow") return true;
   const decision = session.metadata?.orchestration_decision;
   if (!decision || typeof decision !== "object" || Array.isArray(decision)) return true;
   const value = decision as Record<string, unknown>;

@@ -1835,6 +1835,8 @@ export interface TaskCheckpointProviderState {
     reason: string;
     successful_action_ids: string[];
     failed_action_ids: string[];
+    /** A satisfied turn whose reply asks the user a question; the Task waits for their answer. */
+    awaiting_user_reply?: boolean;
   };
 }
 
@@ -2312,7 +2314,12 @@ export interface SessionRecord {
   mission_snapshot?: MissionSnapshot | null;
 }
 
-export type TaskExecutionRoutePreferenceMode = "auto" | "direct" | "template";
+/**
+ * `workflow` asks My Mate to plan the Task as a reviewable Workflow even when
+ * the request text alone would not cross the durable-Workflow threshold
+ * (docs/146 U-04). Execution still waits for the user to approve the plan.
+ */
+export type TaskExecutionRoutePreferenceMode = "auto" | "direct" | "workflow" | "template";
 
 export interface TaskExecutionRoutePreferenceInput {
   mode: TaskExecutionRoutePreferenceMode;

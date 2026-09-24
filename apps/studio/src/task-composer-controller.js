@@ -4,6 +4,7 @@ import { closeTaskComposerRouteMenu, setTaskComposerConversationModel, setTaskCo
 export function createTaskComposerController(dependencies = {}) {
   const { getComposer, setComposer, getPlanner, setPlanner, getTemplates, getSessionId, getSelectionGeneration, ownsSessionSelection, request, loadSessionWorkspace, render } = dependencies;
   function toggleRouteMenu() { setComposer(toggleTaskComposerRouteMenu(getComposer())); render(); }
+  function closeRouteMenu() { if (getComposer()?.routeMenuOpen !== true) return false; setComposer(closeTaskComposerRouteMenu(getComposer())); render(); return true; }
   function selectConversationModel(connectionId, model) { setComposer(setTaskComposerConversationModel(getComposer(), connectionId, model)); const planner = getPlanner(); setPlanner({ ...planner, conversationProviderConnectionId: connectionId || "", conversationModel: model || "", error: null }); render(); }
   async function selectExecutionRoute(mode, templateId = null, source = "user") {
     const templates = getTemplates();
@@ -30,5 +31,5 @@ export function createTaskComposerController(dependencies = {}) {
       }
     }
   }
-  return { toggleRouteMenu, selectConversationModel, selectExecutionRoute };
+  return { toggleRouteMenu, closeRouteMenu, selectConversationModel, selectExecutionRoute };
 }

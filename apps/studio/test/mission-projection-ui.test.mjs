@@ -23,7 +23,9 @@ test("Studio resolves MissionSpec from the canonical mission projection first", 
   assert.match(inventory, /const spec = readMissionSpec\(mission\)/u);
   assert.match(inventory, /const view = readMissionView\(mission\)/u);
   assert.match(taskInventory, /const view = readMissionView\(mission\)/u);
-  assert.match(taskInventory, /snapshot\?\.missionStatusTone \|\| view\?\.statusTone/u);
+  // Task status words come from the shared vocabulary (docs/146 U-01), not
+  // from a per-surface Mission label.
+  assert.match(taskInventory, /userTaskStatus\(taskUserStatusCache\.keyFor\(mission/u);
   assert.doesNotMatch(taskInventory, /projection\?\.view/u);
 });
 

@@ -3,6 +3,7 @@ export interface PersistedConversationCompletionContract {
   reason: string;
   successful_action_ids: string[];
   failed_action_ids: string[];
+  awaiting_user_reply?: boolean;
 }
 
 const LEGACY_UNRESOLVED_ACTION_FAILURE =
@@ -59,5 +60,6 @@ export function normalizePersistedCompletionContract(
     } : {}),
     successful_action_ids: successfulActionIds,
     failed_action_ids: failedActionIds,
+    ...(status === "satisfied" && persisted.awaiting_user_reply === true ? { awaiting_user_reply: true } : {}),
   };
 }

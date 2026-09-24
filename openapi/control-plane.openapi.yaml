@@ -1646,6 +1646,7 @@ components:
             failed_action_ids:
               type: array
               items: { type: string }
+            awaiting_user_reply: { type: boolean, description: "The turn is complete but its reply asks the user a question." }
           required: [status, reason, successful_action_ids, failed_action_ids]
       required: [finish_reason, continuation_rounds, continuation_limit_reached, context_compacted, compaction_count, in_loop_compaction_count, context_snapshot_id, context_pressure_peak_tokens, active_context_tokens, pruned_tool_result_count, repeated_tool_call_limit_reached, tool_rounds, tool_round_limit_reached, action_ids, completion_contract]
     TaskCheckpointRouteProfile:
@@ -1681,7 +1682,7 @@ components:
     TaskExecutionRoutePreferenceInput:
       type: object
       properties:
-        mode: { type: string, enum: [auto, direct, template] }
+        mode: { type: string, enum: [auto, direct, workflow, template], description: "workflow plans the Task as a reviewable Workflow; execution still waits for the user to approve the plan." }
         template_id: { type: [string, "null"] }
         template_version: { type: [integer, "null"], minimum: 1 }
         source: { type: string, enum: [default, user, library, command] }

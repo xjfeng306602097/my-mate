@@ -38,6 +38,17 @@ test("Task execution route persists explicit Direct and published Workflow choic
     assert.equal(updated.body.execution_route.mode, "direct");
     assert.equal(updated.body.session.metadata.execution_shape_selected, "direct");
     assert.equal(updated.body.session.metadata.mission_route_state.selected_template_id, null);
+
+    // docs/146 U-04: the user can ask for a reviewable Workflow plan directly.
+    const workflow = await putJson(`${server.baseUrl}/api/sessions/${sessionId}/execution-route`, {
+      mode: "workflow",
+      source: "user",
+      reason: "Plan this Task as a Workflow.",
+    });
+    assert.equal(workflow.status, 200, JSON.stringify(workflow.body));
+    assert.equal(workflow.body.execution_route.mode, "workflow");
+    assert.equal(workflow.body.execution_route.template_id, null);
+    assert.equal((getSession(sessionId)?.metadata?.task_execution_route as { mode?: string } | undefined)?.mode, "workflow");
   } finally {
     await server.close();
     cleanupTestArtifacts({ sessionId, templateId: "mobile-test-template" });

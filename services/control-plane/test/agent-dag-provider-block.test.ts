@@ -7,6 +7,7 @@ import {
   createAgentDag,
   getAgentDag,
   getAgentTask,
+  listAgentDagGates,
   listAgentMessages,
   listAgentResults,
 } from "../src/agent-orchestration-store.js";
@@ -283,4 +284,90 @@ test("failed child checkpoint preserves the Provider error ahead of output contr
   assert.equal(persistedResult.error_code, "conversation_provider_http_error");
   assert.equal(persistedResult.summary, "Conversation Provider returned HTTP 503");
   assert.notEqual(agentRun.error_code, "agent_contract_validation_failed");
+});
+
+function transportInterruptionEvidence(model: string, connectionId: string) {
+  return {
+    response_source: "provider" as const,
+    provider_connection_id: connectionId,
+    provider: "glm",
+    model,
+    usage: { input_tokens: null, output_tokens: null },
+    tool_rounds: 0,
+    action_ids: [],
+    completion_contract: {
+      status: "incomplete" as const,
+      reason: "Provider interrupted after 0 completed tool rounds; resume from persisted action evidence.",
+      successful_action_ids: [],
+      failed_action_ids: [],
+    },
+  };
+}
+
+function transportDag(key: string) {
+  const { main, worker } = configureProviderBlockAgents();
+  const session = createSession({ title: `Transport ${key}`, provider_connection_id: main.provider_connection_id, model: main.model });
+  const dag = createAgentDag({ workspaceId: "default", sessionId: session.session_id, idempotencyKey: `transport-${key}`, title: "Transport retry", objective: "Produce a summary", orchestratorBinding: main, createdBy: "test" });
+  const added = addAgentDagTask({ dag, name: "Worker", objective: "Produce a summary", binding: worker, idempotencyKey: `transport-${key}-worker` });
+  return { dag, added, worker };
+}
+
+test("a model-service interruption is retried automatically without spending completion attempts (docs/146 U-05)", async () => {
+  resetTestRoot();
+  const { dag, added, worker } = transportDag("recover");
+  let calls = 0;
+  const runner = new AgentDagRunner({
+    transportRetryBackoffSeconds: [0, 0, 0],
+    turnHandler: async ({ sessionId }) => {
+      calls += 1;
+      const child = getSession(sessionId)!;
+      return calls === 1
+        ? {
+          session: child,
+          assistantMessage: createSessionMessage({ session_id: sessionId, role: "orchestrator", kind: "text", content: { text: "" } }),
+          providerEvidence: transportInterruptionEvidence(worker.model, worker.provider_connection_id) as never,
+        }
+        : {
+          session: child,
+          assistantMessage: createSessionMessage({ session_id: sessionId, role: "orchestrator", kind: "text", content: { text: '{"summary":"done"}' } }),
+          providerEvidence: { response_source: "provider", provider: "glm", model: worker.model, usage: { input_tokens: 1, output_tokens: 1 }, completion_contract: { status: "satisfied", reason: "" } } as never,
+        };
+    },
+  });
+  const outcome = await runner.run({ workspaceId: "default", dagId: dag.dag_id });
+  assert.equal(outcome.status, "completed");
+  assert.equal(calls, 2);
+  const node = getAgentDag("default", dag.dag_id)!.nodes.find((candidate) => candidate.node_id === added.node.node_id)!;
+  assert.equal(node.metadata.completion_attempts, 1);
+  const scheduled = listAgentDagEvents({ workspaceId: "default", dagId: dag.dag_id })
+    .find((event) => event.type === "node.completion.retry_scheduled");
+  assert.equal((scheduled?.payload as { reason?: string } | undefined)?.reason, "provider_interrupted");
+});
+
+test("a lasting model-service outage asks the user in plain words with only retry or stop (docs/146 U-05)", async () => {
+  resetTestRoot();
+  const { dag, added, worker } = transportDag("outage");
+  let calls = 0;
+  const runner = new AgentDagRunner({
+    transportRetryBackoffSeconds: [0, 0],
+    turnHandler: async ({ sessionId }) => {
+      calls += 1;
+      return {
+        session: getSession(sessionId)!,
+        assistantMessage: createSessionMessage({ session_id: sessionId, role: "orchestrator", kind: "text", content: { text: "" } }),
+        providerEvidence: transportInterruptionEvidence(worker.model, worker.provider_connection_id) as never,
+      };
+    },
+  });
+  const outcome = await runner.run({ workspaceId: "default", dagId: dag.dag_id });
+  assert.equal(outcome.status, "waiting_human");
+  assert.equal(calls, 3);
+  const gate = listAgentDagGates("default", dag.dag_id).find((candidate) => candidate.node_id === added.node.node_id);
+  assert.equal(gate?.status, "pending");
+  assert.equal(gate?.category, "completion_contract");
+  assert.match(gate?.prompt || "", /^The model service stopped responding on this step\. My Mate retried 2 times/u);
+  assert.doesNotMatch(gate?.prompt || "", /accept_partial|Provider interrupted|tool rounds/u);
+  assert.deepEqual((gate?.input_schema as { properties: { decision: { enum: string[] } } }).properties.decision.enum, ["continue", "stop"]);
+  const waiting = listAgentDagEvents({ workspaceId: "default", dagId: dag.dag_id }).filter((event) => event.type === "node.waiting_human").at(-1);
+  assert.equal((waiting?.payload as { reason?: string } | undefined)?.reason, "provider_unavailable");
 });

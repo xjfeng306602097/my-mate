@@ -1,0 +1,322 @@
+/*
+ * Task page clarity (docs/146 U-03, U-10, U-12).
+ *
+ * Loaded last. At 1280x720 the conversation used to get 148px because the
+ * header (two-line title), the Next step card, a separate "Conversation" title
+ * row and a tall composer were stacked above and below it. The conversation now
+ * keeps at least half the viewport; the Next step card stays full size only
+ * when it asks the user to act.
+ */
+
+/* Header: one-line title (full title on hover), tighter padding. */
+.task-shell-active .workspace > header.topbar {
+  padding: 10px 24px 8px;
+  gap: 12px;
+}
+
+.task-shell-active .task-header-title-row {
+  align-items: center;
+  margin-bottom: 2px;
+  min-width: 0;
+}
+
+.task-shell-active .task-header-title-row h2 {
+  min-width: 0;
+  flex: 0 1 auto;
+  overflow: hidden;
+  font-size: 20px;
+  line-height: 28px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.task-shell-active .task-header-title-row .badge {
+  flex: none;
+}
+
+/* Next step: a one-line bar while the work is running or done. */
+.task-guidance-panel.task-guidance-running,
+.task-guidance-panel.task-guidance-result {
+  margin: 8px 24px 0;
+  padding: 8px 14px;
+  gap: 6px;
+}
+
+.task-guidance-panel.task-guidance-running {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+}
+
+.task-guidance-running .task-guidance-heading {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.task-guidance-running .task-guidance-heading > div,
+.task-guidance-result .task-guidance-heading > div {
+  display: flex;
+  align-items: baseline;
+  gap: 10px;
+  min-width: 0;
+}
+
+.task-guidance-running .task-start-kicker,
+.task-guidance-result .task-start-kicker,
+.task-guidance-running .task-lifecycle,
+.task-guidance-running .task-guidance-signals,
+.task-guidance-running .task-guidance-heading-meta .badge,
+.task-guidance-result .task-guidance-heading-meta .badge {
+  display: none;
+}
+
+.task-guidance-running .task-guidance-heading h3,
+.task-guidance-result .task-guidance-heading h3 {
+  flex: none;
+  font-size: 14px;
+  line-height: 20px;
+}
+
+.task-guidance-running .task-guidance-heading p {
+  margin: 0;
+  overflow: hidden;
+  color: var(--color-text-muted, #566174);
+  font-size: 13px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.task-guidance-running .task-guidance-actions {
+  flex: none;
+}
+
+.task-guidance-running .task-guidance-actions button {
+  min-height: 30px;
+  padding: 4px 12px;
+}
+
+/* The conversation needs no title row of its own: keep the heading for screen
+ * readers and put the tools in a slim right-aligned strip. */
+.task-shell-active .task-conversation-rail-header {
+  padding: 4px 24px;
+}
+
+.task-shell-active .task-conversation-title-row {
+  justify-content: flex-end;
+  min-height: 36px;
+}
+
+.task-shell-active .task-conversation-title-row > div:first-child {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip: rect(0 0 0 0);
+  white-space: nowrap;
+}
+
+/* Internal identifiers and raw message counts are not user information; the
+ * Task ID stays available from the Task's ⋯ menu. */
+.task-shell-active .task-session-id-copy,
+.task-shell-active .task-conversation-message-count {
+  display: none;
+}
+
+/* Composer: grows with its text, and only shows a status line while a reply is
+ * being produced (the title badge already carries the Task status). */
+.task-shell-active .orchestrator-composer {
+  margin-top: 6px;
+  padding: 6px 12px;
+  gap: 6px;
+}
+
+.task-shell-active .orchestrator-composer textarea {
+  min-height: 44px;
+  max-height: 40vh;
+  field-sizing: content;
+}
+
+.task-shell-active .task-composer-context:not(:has(.is-running)) {
+  display: none;
+}
+
+/* Model / provider label in a reply header is metadata, not a success signal;
+ * "Memory 0" says nothing and is hidden (the count shows when Memory was used). */
+.conversation-source.provider {
+  color: var(--color-text-muted, #566174);
+  font-weight: 500;
+}
+
+.conversation-memory-context.empty {
+  display: none;
+}
+
+/* Sidebar: the Workspace card shows the name only (path on hover). The
+ * per-Workspace "New task" shortcut becomes a "+" on the project row, shown on
+ * hover or focus, so the global button is the one obvious entry and no blank
+ * row is left behind (docs/146 U-10, doc 130 §3.2, §3.4). */
+.workspace-tree-project {
+  position: relative;
+}
+
+.workspace-tree-list {
+  overflow-x: hidden;
+}
+
+.workspace-new-task {
+  position: absolute;
+  top: 11px;
+  right: 34px;
+  width: 26px;
+  min-height: 26px;
+  padding: 0;
+  overflow: hidden;
+  border-radius: 6px;
+  font-size: 0;
+  opacity: 0;
+  transition: opacity 120ms ease;
+}
+
+.workspace-new-task > span {
+  font-size: 16px;
+  line-height: 26px;
+}
+
+.workspace-tree-project:hover .workspace-new-task,
+.workspace-tree-project:focus-within .workspace-new-task {
+  opacity: 1;
+}
+
+.workspace-tree-empty-state {
+  display: grid;
+  gap: 4px;
+}
+
+.workspace-tree-empty-state span {
+  color: var(--color-text-muted, #566174);
+  font-size: 12px;
+}
+
+/* "Workflow details5/5" — the count is a separate token. */
+.task-workflow-details > summary > span {
+  margin-left: 6px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .workspace-new-task {
+    transition: none;
+  }
+}
+
+/* Title row never wraps the status badge onto a second line. */
+.task-shell-active .task-header-title-row {
+  flex-wrap: nowrap;
+}
+
+/* The header "Steps n/m" chip already opens Task activity; the second entry in
+ * the conversation strip was a duplicate (docs/146 U-10). The remaining tools
+ * float over the conversation's top edge instead of taking a row. */
+.task-shell-active .task-conversation-rail {
+  position: relative;
+}
+
+.task-shell-active .task-conversation-rail-header {
+  position: absolute;
+  top: 6px;
+  right: 24px;
+  z-index: 3;
+  padding: 0;
+  border: 0;
+  background: transparent;
+}
+
+.task-shell-active .task-conversation-title-row {
+  min-height: 0;
+}
+
+.task-shell-active .task-conversation-header-actions .task-activity-header-entry {
+  display: none;
+}
+
+.task-shell-active .task-conversation-header-actions {
+  gap: 4px;
+  padding: 2px;
+  border-radius: 10px;
+  background: color-mix(in srgb, var(--color-surface, #fff) 88%, transparent);
+}
+
+.task-guidance-panel.task-guidance-running,
+.task-guidance-panel.task-guidance-result {
+  padding: 6px 14px;
+}
+
+/* Recovery gates and automatic retries on a workflow step (docs/146 U-05). */
+.task-guide-gate-actions.is-recovery > div {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.task-guide-retry-note {
+  margin-top: 6px;
+  padding: 6px 10px;
+  border-radius: 8px;
+  background: var(--color-info-soft, #eef4ff);
+  color: var(--color-text-muted, #566174);
+}
+
+.alert.proposal-unread-statements,
+.alert.proposal-integrity-warning {
+  display: grid;
+  gap: 4px;
+  font-weight: 500;
+}
+
+.proposal-unread-statements p {
+  margin: 0;
+  color: var(--color-text-muted, #566174);
+  font-size: 13px;
+}
+
+.proposal-unread-statements ul,
+.proposal-integrity-warning ul {
+  margin: 2px 0 0;
+  padding-left: 18px;
+  font-size: 13px;
+}
+
+/* The Workspace name gets the whole row; the archive and "+" shortcuts float
+ * over its right edge on hover or focus instead of reserving a column that
+ * squeezed the name to a few characters (docs/146 U-10). */
+.workspace-project-row {
+  grid-template-columns: 24px minmax(0, 1fr);
+}
+
+.workspace-project-archive {
+  position: absolute;
+  top: 11px;
+  right: 4px;
+  width: 26px;
+  min-width: 26px;
+  height: 26px;
+  min-height: 26px;
+  padding: 0;
+}
+
+.workspace-project-archive,
+.workspace-new-task {
+  z-index: 2;
+  border: 1px solid var(--color-border, #d6dde8);
+  background: var(--color-surface, #fff);
+}
+
+/* The rail header floats (above), so it no longer takes the first grid row:
+ * without this the panel sat in an auto-height row and the composer floated
+ * above an empty band whenever the conversation was short. */
+.task-shell-active .task-conversation-rail {
+  grid-template-rows: minmax(0, 1fr);
+}
+
+.task-shell-active .task-conversation-rail.has-parent-task {
+  grid-template-rows: auto minmax(0, 1fr);
+}

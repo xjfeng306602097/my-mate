@@ -5,7 +5,7 @@ import type {
 } from "./types.js";
 import { isPlainObject, nowIso } from "./utils.js";
 
-const MODES = new Set(["auto", "direct", "template"]);
+const MODES = new Set(["auto", "direct", "workflow", "template"]);
 const SOURCES = new Set(["default", "user", "library", "command"]);
 
 export function isTaskExecutionRoutePreferenceInput(value: unknown): value is TaskExecutionRoutePreferenceInput {
@@ -21,7 +21,7 @@ export function isTaskExecutionRoutePreferenceInput(value: unknown): value is Ta
 export function normalizeTaskExecutionRoutePreference(
   input?: TaskExecutionRoutePreferenceInput | null,
 ): TaskExecutionRoutePreference {
-  const mode = input?.mode === "direct" || input?.mode === "template" ? input.mode : "auto";
+  const mode = input?.mode === "direct" || input?.mode === "workflow" || input?.mode === "template" ? input.mode : "auto";
   return {
     schema_version: 1,
     mode,

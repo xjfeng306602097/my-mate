@@ -108,6 +108,10 @@ const PROVIDER_CONFIGURATION_GATE_CATEGORY = "provider_configuration";
 const DISPATCH_RECEIPT_GATE_CATEGORY = "dispatch_receipt";
 const COMPLETION_CONTRACT_GATE_CATEGORY = "completion_contract";
 const LOOP_LIMIT_GATE_CATEGORY = "loop_limit";
+// A model-service interruption with no completed work is retried on its own,
+// with a growing wait, before anyone is asked (docs/146 U-05). These retries do
+// not spend the step's completion-attempt budget, which measures real progress.
+const TRANSPORT_RETRY_BACKOFF_SECONDS = [2, 8, 30] as const;
 const WORKSPACE_AUTHORIZATION_ERROR_CODES = new Set([
   "desktop_workspace_authorization_unavailable",
   "workspace_write_not_authorized",
@@ -2701,6 +2705,11 @@ export class AgentDagRunner {
     onError?: (error: unknown, input: { workspaceId: string; dagId: string }) => void;
     ownerId?: string;
     leaseTtlMs?: number;
+    /**
+     * Waits (seconds) before each automatic retry after a model-service
+     * interruption with no completed work; its length is the retry count.
+     */
+    transportRetryBackoffSeconds?: readonly number[];
   }) {
     this.turnDispatcher = options.turnDispatcher || new InProcessAgentTurnDispatcher(options.turnHandler);
     assertAgentTurnDispatcherContract(this.turnDispatcher);
@@ -3932,6 +3941,9 @@ export class AgentDagRunner {
             // streak so the agent gets a fresh attempt before it stops again.
             completion_no_progress_count: 0,
             completion_last_progress_key: null,
+            // A human retry after a model-service outage gets the automatic
+            // retries again.
+            transport_interruption_count: 0,
           };
           if (task) {
             task.status = "queued";
@@ -4932,7 +4944,17 @@ export class AgentDagRunner {
         node,
         dag,
       });
-      const completionAttempts = Math.max(0, Number(node.metadata.completion_attempts || 0)) + 1;
+      const transportInterrupted = result.providerEvidence?.completion_contract?.status === "incomplete"
+        && Math.max(usedToolRounds, listConversationActions(session.session_id).length) === 0;
+      const transportInterruptions = transportInterrupted
+        ? Math.max(0, Number(node.metadata.transport_interruption_count || 0)) + 1
+        : 0;
+      const transportBackoff = this.options.transportRetryBackoffSeconds ?? TRANSPORT_RETRY_BACKOFF_SECONDS;
+      const transportRetryExhausted = transportInterruptions > transportBackoff.length;
+      const previousCompletionAttempts = Math.max(0, Number(node.metadata.completion_attempts || 0));
+      const completionAttempts = transportInterrupted && !transportRetryExhausted
+        ? previousCompletionAttempts
+        : previousCompletionAttempts + 1;
       const maxCompletionAttempts = completionAttemptLimit(dag, node, task);
       // No-progress detection for ordinary completion retries. An unsatisfied
       // attempt that repeats the exact same declared output and the exact same
@@ -4946,8 +4968,6 @@ export class AgentDagRunner {
       const previousProgressKey = typeof node.metadata.completion_last_progress_key === "string"
         ? node.metadata.completion_last_progress_key
         : null;
-      const transportInterrupted = result.providerEvidence?.completion_contract?.status === "incomplete"
-        && Math.max(usedToolRounds, listConversationActions(session.session_id).length) === 0;
       const unsatisfiedRepeatable = !completionAssessment.satisfied
         && !completionAssessment.failed
         && !completionAssessment.blocked;
@@ -4956,12 +4976,17 @@ export class AgentDagRunner {
         ? Math.max(0, Number(node.metadata.completion_no_progress_count || 0)) + 1
         : 0;
       const noProgressThreshold = completionNoProgressLimit(dag, node, task);
-      const completionLimitReason: "completion_attempt_limit" | "no_progress" | null = unsatisfiedRepeatable
-        ? (noProgressCount >= noProgressThreshold
-            ? "no_progress"
-            : completionAttempts >= maxCompletionAttempts
-              ? "completion_attempt_limit"
-              : null)
+      const completionLimitReason: "completion_attempt_limit" | "no_progress" | "provider_unavailable" | null = unsatisfiedRepeatable
+        ? (transportInterrupted
+            ? transportRetryExhausted ? "provider_unavailable" : null
+            : noProgressCount >= noProgressThreshold
+              ? "no_progress"
+              : completionAttempts >= maxCompletionAttempts
+                ? "completion_attempt_limit"
+                : null)
+        : null;
+      const transportRetryAt = transportInterrupted && !transportRetryExhausted
+        ? new Date(Date.now() + Math.max(0, Number(transportBackoff[transportInterruptions - 1] || 0)) * 1_000).toISOString()
         : null;
       const completionOutcome: "completed" | "repeat" | "limit" | "blocked" | "failed" = completionAssessment.satisfied
         ? "completed"
@@ -5049,6 +5074,10 @@ export class AgentDagRunner {
         completion_last_progress_key: progressKey,
         ...(completionLimitReason ? { completion_limit_reason: completionLimitReason } : {}),
         ...(continuationOutcome === "repeat" ? { next_execution_origin: "revision" } : {}),
+        transport_interruption_count: transportInterruptions,
+        ...(continuationOutcome === "repeat" && transportRetryAt
+          ? { retry_not_before: transportRetryAt, retry_reason: "provider_interrupted" }
+          : {}),
       };
       const { workspace_recovery: _workspaceRecovery, ...taskContextWithoutRecovery } = task.context;
       task.context = completionAssessment.satisfied
@@ -5245,7 +5274,9 @@ export class AgentDagRunner {
             ? "waiting"
             : "succeeded",
         continuationOutcome === "repeat"
-          ? `${task.title} is incomplete; continuation attempt ${completionAttempts + 1}/${maxCompletionAttempts} was scheduled.`
+          ? transportRetryAt
+            ? `${task.title}: the model service did not respond. Retrying automatically (${transportInterruptions}/${transportBackoff.length}).`
+            : `${task.title} is incomplete; continuation attempt ${completionAttempts + 1}/${maxCompletionAttempts} was scheduled.`
           : continuationOutcome === "failed"
             ? `${task.title} failed: ${completionAssessment.issues.join(" ")}`
             : accepted && completionAssessment.satisfied
@@ -5282,7 +5313,7 @@ export class AgentDagRunner {
           config: {
             gate_type: "input",
             category: LOOP_LIMIT_GATE_CATEGORY,
-            prompt: `Controlled loop stopped at ${loopLimitReason}. Choose continue, accept_partial, or stop.`,
+            prompt: `This repeating step stopped at its ${String(loopLimitReason).replaceAll("_", " ")} limit. Run more rounds, keep what it has produced so far, or stop here.`,
             input_schema: { type: "object", properties: { decision: { enum: ["continue", "accept_partial", "stop"] }, max_iterations: { type: "integer", minimum: loopState.iteration + 1 } }, required: ["decision"] },
             auto_resume: true,
           },
@@ -5292,9 +5323,15 @@ export class AgentDagRunner {
         appendDagNodeEvent({ dag, node, type: "node.waiting_human", payload: { gate_id: gate.gate_id, gate_type: gate.gate_type, prompt: gate.prompt, reason: loopLimitReason } });
       } else if (continuationOutcome === "repeat") {
         appendDagNodeEvent({ dag, node, type: "node.completion.incomplete", payload: { agent_run_id: agentRun.agent_run_id, attempt: completionAttempts, max_attempts: maxCompletionAttempts, issues: completionAssessment.issues, missing_artifacts: completionAssessment.missing_artifacts } });
-        appendDagNodeEvent({ dag, node, type: "node.completion.retry_scheduled", payload: { next_attempt: completionAttempts + 1, max_attempts: maxCompletionAttempts, execution_origin: "revision" } });
+        appendDagNodeEvent({ dag, node, type: "node.completion.retry_scheduled", payload: { next_attempt: completionAttempts + 1, max_attempts: maxCompletionAttempts, execution_origin: "revision", ...(transportRetryAt ? { reason: "provider_interrupted", retry_at: transportRetryAt, transport_interruptions: transportInterruptions, max_transport_retries: transportBackoff.length } : {}) } });
       } else if (continuationOutcome === "limit") {
         const noProgress = completionLimitReason === "no_progress";
+        const providerUnavailable = completionLimitReason === "provider_unavailable";
+        // The prompt is shown to the user as-is: say what happened in plain
+        // words; the internal completion issues stay on the event for audit.
+        const openWork = completionAssessment.missing_artifacts.length
+          ? ` Still missing: ${completionAssessment.missing_artifacts.join(", ")}.`
+          : "";
         const gate = createAgentDagGate({
           dag,
           node,
@@ -5302,16 +5339,27 @@ export class AgentDagRunner {
           config: {
             gate_type: "input",
             category: COMPLETION_CONTRACT_GATE_CATEGORY,
-            prompt: noProgress
-              ? `The Agent produced no new progress across consecutive completion attempts: ${completionAssessment.issues.join(" ")} Choose continue, accept_partial, or stop.`
-              : `The Agent reached its completion-attempt limit with unresolved work: ${completionAssessment.issues.join(" ")} Choose continue, accept_partial, or stop.`,
-            input_schema: { type: "object", properties: { decision: { enum: ["continue", "accept_partial", "stop"] }, max_completion_attempts: { type: "integer", minimum: completionAttempts + 1 } }, required: ["decision"] },
+            prompt: providerUnavailable
+              ? `The model service stopped responding on this step. My Mate retried ${transportBackoff.length} ${transportBackoff.length === 1 ? "time" : "times"} and nothing was lost. Retry when the service is back, or stop here.`
+              : noProgress
+                ? `This step made no new progress on its last attempts.${openWork} Retry it, keep what it has produced so far, or stop here.`
+                : `This step still has unfinished work after ${completionAttempts} attempts.${openWork} Retry it, keep what it has produced so far, or stop here.`,
+            input_schema: {
+              type: "object",
+              properties: {
+                // Offer only the choices that make sense: after an interruption
+                // with no completed work there is nothing partial to keep.
+                decision: { enum: providerUnavailable ? ["continue", "stop"] : ["continue", "accept_partial", "stop"] },
+                max_completion_attempts: { type: "integer", minimum: completionAttempts + 1 },
+              },
+              required: ["decision"],
+            },
             auto_resume: true,
           },
         });
         node.metadata = { ...node.metadata, completion_limit_gate_id: gate.gate_id };
-        appendDagNodeEvent({ dag, node, type: "node.completion.limit_reached", payload: { gate_id: gate.gate_id, attempt: completionAttempts, max_attempts: maxCompletionAttempts, issues: completionAssessment.issues, limit_reason: completionLimitReason ?? "completion_attempt_limit" } });
-        appendDagNodeEvent({ dag, node, type: "node.waiting_human", payload: { gate_id: gate.gate_id, gate_type: gate.gate_type, prompt: gate.prompt, reason: noProgress ? "completion_no_progress" : "completion_attempt_limit" } });
+        appendDagNodeEvent({ dag, node, type: "node.completion.limit_reached", payload: { gate_id: gate.gate_id, attempt: completionAttempts, max_attempts: maxCompletionAttempts, issues: completionAssessment.issues, limit_reason: completionLimitReason ?? "completion_attempt_limit", ...(providerUnavailable ? { transport_interruptions: transportInterruptions } : {}) } });
+        appendDagNodeEvent({ dag, node, type: "node.waiting_human", payload: { gate_id: gate.gate_id, gate_type: gate.gate_type, prompt: gate.prompt, reason: providerUnavailable ? "provider_unavailable" : noProgress ? "completion_no_progress" : "completion_attempt_limit" } });
       } else if (continuationOutcome === "blocked") {
         // If the turn was actually defeated by missing Workspace write
         // authorization (not by semantic incompleteness), convert the dead
@@ -5368,7 +5416,9 @@ export class AgentDagRunner {
               ? "waiting_human"
               : "completed",
         summary: continuationOutcome === "repeat"
-          ? `${task.title} is incomplete; continuation attempt ${completionAttempts + 1}/${maxCompletionAttempts} was scheduled.`
+          ? transportRetryAt
+            ? `${task.title}: the model service did not respond. Retrying automatically (${transportInterruptions}/${transportBackoff.length}).`
+            : `${task.title} is incomplete; continuation attempt ${completionAttempts + 1}/${maxCompletionAttempts} was scheduled.`
           : summary,
       });
       if (continuationOutcome === "completed" && accepted) await this.options.onNodeCompleted?.({

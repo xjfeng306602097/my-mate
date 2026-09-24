@@ -3466,6 +3466,7 @@ test("explicit DAG structure gaps block Proposal confirmation before capability 
       },
       permission_violations: [],
       gaps: [],
+      warnings: [],
     });
     assert.deepEqual(
       evaluateExplicitDagIntentConformance({
@@ -3490,6 +3491,7 @@ test("explicit DAG structure gaps block Proposal confirmation before capability 
         },
         permission_violations: [],
         gaps: [],
+        warnings: [],
       },
       "ordinary Agent capabilities prose must not be parsed as an explicit Agent ID",
     );

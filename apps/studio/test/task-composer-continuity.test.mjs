@@ -412,7 +412,7 @@ test("conversation usage preserves a durable running checkpoint while the local 
     session: { session_id: "task-a" },
     task_checkpoint: { status: "running", long_task_runtime: { elapsed_ms: 1_000 } },
   };
-  const state = createStudioState({ workspaceDetail: detail, conversationStream: null });
+  const state = createStudioState({ activeNav: "orchestrator", workspaceDetail: detail, conversationStream: null });
   let status = "";
   const harness = continuityHarness(["renderSidebarConversationUsage"], state, {
     getTaskConversationTarget: () => null,

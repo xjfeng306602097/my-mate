@@ -69,7 +69,7 @@ test("checkpoint status takes precedence over stale task-state projections", () 
         session: { status: "waiting_human" },
         task_checkpoint: { status: "waiting_human", provider_state: { completion_contract: { status: "blocked" } } },
       }),
-      expected: { phase: "decision", statusLabel: "Waiting for you", tone: "warn" },
+      expected: { phase: "decision", statusLabel: "Needs your decision", tone: "warn" },
     },
     {
       name: "plan confirmation",
@@ -77,7 +77,7 @@ test("checkpoint status takes precedence over stale task-state projections", () 
         session: { status: "waiting_human" },
         workspace_state: { stage: "confirm", needs_confirmation: true },
       }),
-      expected: { phase: "decision", statusLabel: "Waiting for your decision", tone: "warn" },
+      expected: { phase: "decision", statusLabel: "Needs your decision", tone: "warn" },
     },
     {
       name: "new active turn after a failed checkpoint",
@@ -105,7 +105,7 @@ test("checkpoint status takes precedence over stale task-state projections", () 
         agent_dag: { dag_id: "current", status: "completed", nodes: [{ node_id: "worker", status: "completed" }] },
         agent_delegations: [{ dag_id: "current", node_id: "worker", status: "completed", acceptance_result: { status: "pending" } }],
       }),
-      expected: { phase: "verification", statusLabel: "Verification required", tone: "warn" },
+      expected: { phase: "verification", statusLabel: "Needs your decision", tone: "warn" },
     },
   ];
 
@@ -135,7 +135,7 @@ test("a blocked completion contract without an approval shows the actual blocker
       task_checkpoint: { status: "waiting_human", provider_state: { completion_contract: { status: "blocked", reason } } },
     });
     const guidance = deriveTaskGuidance(blocked);
-    assert.equal(guidance.statusLabel, "Waiting for you");
+    assert.equal(guidance.statusLabel, "Needs your decision");
     assert.equal(guidance.tone, "warn");
     assert.equal(guidance.detail, reason);
     assert.equal(guidance.primaryAction, "review-task-conversation");
@@ -162,9 +162,11 @@ test("task guidance projects a persisted DAG Proposal confirmation into the page
   );
   assert.equal(guidance.phase, "decision");
   assert.equal(guidance.tone, "warn");
-  assert.equal(guidance.statusLabel, "Waiting for your decision");
+  assert.equal(guidance.statusLabel, "Needs your decision");
   assert.equal(guidance.title, "Execution plan needs your review");
-  assert.match(guidance.detail, /prop-review/);
+  // Internal Proposal ids stay out of user copy (docs/146 U-12).
+  assert.doesNotMatch(guidance.detail, /prop-review|DAG Proposal/);
+  assert.equal(guidance.detail, "Check the steps and who does them, then approve to start.");
   assert.equal(guidance.primaryAction, "review-task-plan");
   assert.equal(guidance.primaryLabel, "Review plan");
 });
@@ -252,7 +254,7 @@ test("task guidance treats a pending Conversation Change Set as a review decisio
   );
   assert.equal(guidance.phase, "decision");
   assert.equal(guidance.decisionKind, "delivery_review");
-  assert.equal(guidance.statusLabel, "Waiting for your decision");
+  assert.equal(guidance.statusLabel, "Needs your decision");
   assert.equal(guidance.primaryAction, "review-task-workspace-change");
   assert.equal(guidance.primaryLabel, "Review changes");
   assert.equal(guidance.signals[1].value, "1");
@@ -351,11 +353,11 @@ test("a pending current-DAG dispatch receipt outranks old failure evidence", () 
   );
   assert.equal(guidance.phase, "decision");
   assert.equal(guidance.tone, "warn");
-  assert.equal(guidance.statusLabel, "Waiting for you");
+  assert.equal(guidance.statusLabel, "Needs your decision");
   assert.equal(guidance.stage.id, "run");
   assert.equal(guidance.primaryAction, "review-task-receipt");
   assert.equal(guidance.primaryLabel, "Review recovery");
-  assert.equal(guidance.signals[0].value, "Waiting for you");
+  assert.equal(guidance.signals[0].value, "Needs your decision");
   assert.equal(guidance.signals[1].value, "1");
   assert.match(guidance.detail, /no verifiable result/);
 });
@@ -387,7 +389,7 @@ test("terminal DAG failure outranks stale pending decisions and offers retry", (
     }),
   );
   assert.equal(guidance.phase, "recovery");
-  assert.equal(guidance.statusLabel, "Needs recovery");
+  assert.equal(guidance.statusLabel, "Failed");
   assert.equal(guidance.primaryAction, "retry-task-agent-dag");
   assert.equal(guidance.primaryLabel, "Retry workflow");
   assert.match(guidance.detail, /durable checkpoint/);
@@ -411,7 +413,7 @@ test("task guidance keeps generated file review inside the Task", () => {
   assert.equal(guidance.phase, "decision");
   assert.equal(guidance.primaryAction, "review-task-results");
   assert.equal(guidance.primaryLabel, "Preview files");
-  assert.equal(guidance.statusLabel, "Files ready");
+  assert.equal(guidance.statusLabel, "Needs your decision");
   assert.equal(guidance.signals[2].value, "2");
 });
 
@@ -586,7 +588,7 @@ test("task guidance surfaces transition failures without inventing success", () 
 test("review-first autonomy replaces execution with plan review", () => {
   const guidance = deriveTaskGuidance(detail(), { autonomyMode: "review_first" });
   assert.equal(guidance.primaryAction, "review-task-plan");
-  assert.equal(guidance.statusLabel, "Ready to review");
+  assert.equal(guidance.statusLabel, "Needs your decision");
 });
 
 test("unchecked completed results recommend one quality action", () => {
@@ -608,7 +610,7 @@ test("completed results require human quality review only for review or partial 
       detail({ latest_run: { status: "completed" }, artifacts: [{ artifact_id: "artifact-1" }] }),
       { quality: { state } },
     );
-    assert.equal(guidance.statusLabel, "Review needed");
+    assert.equal(guidance.statusLabel, "Needs your decision");
     assert.equal(guidance.primaryAction, "review-task-evidence");
     assert.equal(guidance.stage.id, "review");
   }
@@ -679,4 +681,29 @@ test("repair guidance overrides a routine ready action", () => {
   });
   assert.equal(guidance.phase, "prepare");
   assert.equal(guidance.primaryAction, "open-task-settings");
+});
+
+test("one Task-level status vocabulary: every guidance label comes from the shared set (docs/146 U-01)", async () => {
+  const { USER_TASK_STATUS } = await import("../src/task-status-vocabulary.js");
+  const allowed = new Set(Object.values(USER_TASK_STATUS).map((status) => status.label));
+  const fixtures = [
+    detail({ session: { status: "waiting_human" }, workspace_state: { stage: "confirm", needs_confirmation: true } }),
+    detail({ session: { status: "running" } }),
+    detail({ session: { status: "failed" }, task_checkpoint: { status: "failed" } }),
+    detail({ latest_run: { status: "completed" }, artifacts: [{ artifact_id: "a" }] }),
+    detail({ session: { status: "waiting_human" }, pending_approvals: [{ approval_id: "x" }] }),
+  ];
+  for (const fixture of fixtures) {
+    const guidance = deriveTaskGuidance(fixture);
+    assert.ok(allowed.has(guidance.statusLabel), guidance.statusLabel);
+  }
+});
+
+test("a first reply that only asks the user a question reads Waiting for your reply (docs/146 U-01)", () => {
+  const guidance = deriveTaskGuidance(detail({
+    session: { status: "completed" },
+    task_checkpoint: { status: "completed", provider_state: { completion_contract: { status: "satisfied", awaiting_user_reply: true } } },
+  }));
+  assert.equal(guidance.statusLabel, "Waiting for your reply");
+  assert.equal(guidance.primaryLabel, "Reply");
 });

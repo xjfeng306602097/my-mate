@@ -79,6 +79,10 @@ export function resetTestRoot(): void {
   // do, instead of silently relying on an owner fallback.
   process.env.MY_MATE_ALLOW_DEV_IDENTITY = "1";
   process.env.MY_MATE_PROVIDER_SECRET_KEY ||= "test-provider-secret-key-with-at-least-32-characters";
+  // Fixtures simulate model-service outages synchronously; the production
+  // retry wait (docs/146 U-05) would only slow them down. Tests that cover the
+  // wait itself set this explicitly.
+  process.env.MY_MATE_CONVERSATION_RESUME_BACKOFF_MS ??= "0";
   overrideDataDir(nextDataDir);
   // The storage backend is initialized when modules are imported, before a
   // test calls resetTestRoot. Explicitly replace it here so test fixtures do

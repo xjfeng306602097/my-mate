@@ -454,7 +454,7 @@ function hasBearerToken(req: Request, token: string): boolean {
 }
 
 const WORKSPACE_MUTATION_TOOL_PATTERN = /(?:^|[-_.])(write|edit|patch|apply_patch|save|delete|remove|rename|move|shell|terminal|exec|command|bash|powershell|cmd|git)(?:$|[-_.])/i;
-const DAG_INTENT_CONFORMANCE_EVALUATOR_VERSION = "end-node-total-v3";
+const DAG_INTENT_CONFORMANCE_EVALUATOR_VERSION = "unread-topology-warning-v4";
 
 function templateRequestsWorkspaceMutation(template: WorkflowTemplateRecord): boolean {
   return template.nodes.some((node) => {
@@ -555,6 +555,7 @@ import {
   setTaskExecutionRoutePreference,
   taskExecutionRouteLocked,
 } from "./task-execution-route.js";
+import { conversationResumeBackoffMs, waitForConversationResume } from "./conversation-resume-backoff.js";
 import { getCapabilityRegistry } from "./capability-registry.js";
 import { getCapabilityPluginHost } from "./plugin-host.js";
 import { getMcpHost } from "./mcp-host.js";
@@ -4039,6 +4040,8 @@ function conversationTurnTerminalMessage(
 interface ConversationTurnResumeDirective {
   automatic_resume: true;
   next_input: ConversationStreamTurnInput;
+  /** Wait before the next attempt (transient model-service failures only). */
+  retry_delay_ms?: number;
 }
 
 function positiveInteger(value: unknown, fallback: number, minimum: number, maximum: number): number {
@@ -5974,7 +5977,7 @@ export function createApp(options?: {
         return {
           action: "confirm",
           label: "Review execution plan",
-          detail: `Review and confirm DAG Proposal ${latestReviewReadyProposal.proposal_id} before starting execution.`,
+          detail: "Check the steps and who does them, then approve the plan to start.",
         };
       }
       if (session.status === "running" || session.status === "waiting_human") {
@@ -6052,7 +6055,7 @@ export function createApp(options?: {
       return {
         action: "clarify",
         label: "Continue the conversation",
-        detail: "Clarify the outcome and important constraints before My Mate chooses an internal execution route.",
+        detail: "Tell My Mate the outcome you want and anything it must respect, and it will pick how to do the work.",
       };
     })();
 
@@ -6082,7 +6085,7 @@ export function createApp(options?: {
         typeof metadata.pending_decision === "string" && metadata.pending_decision.trim()
           ? metadata.pending_decision.trim()
           : latestReviewReadyProposal
-            ? "Review and confirm the DAG Proposal before starting execution."
+            ? "Check the steps and who does them, then approve the plan to start."
             : null,
       open_questions: getSessionOpenQuestions(session),
       latest_orchestrator_intent:
@@ -6254,7 +6257,11 @@ export function createApp(options?: {
         interviewDecision: interview.decision,
         autonomyMode,
         selectedTemplateId: missionProjection.missionSpecContract.route.selectedTemplateId,
-        userSelectedShape: routePreference.mode === "direct" ? "direct" : null,
+        userSelectedShape: routePreference.mode === "direct"
+          ? "direct"
+          : routePreference.mode === "workflow"
+            ? "durable_dag"
+            : null,
         confirmedDag: !!session.confirmed_proposal_id,
       });
       session.metadata = {
@@ -9295,14 +9302,23 @@ export function createApp(options?: {
       const usesChinese = /[\u3400-\u9fff]/u.test(userText);
       if (willAutoResume) {
         const nextResumeAttempt = checkpoint.resume_attempts + 1;
+        const transientServiceFailure = providerCircuitOpen ||
+          /HTTP (?:429|5\d\d)|network|fetch failed|socket|DNS lookup|ENOTFOUND|EAI_AGAIN/iu.test(fallbackReason);
+        const retryDelayMs = transientServiceFailure ? conversationResumeBackoffMs(nextResumeAttempt) : 0;
+        const retryDelaySeconds = Math.ceil(retryDelayMs / 1_000);
         await input.onPhase?.({
           phase: "retrying",
           summary: usesChinese
-            ? `模型服务暂时不可用，正在从 Checkpoint 重试（${nextResumeAttempt}/${checkpoint.max_resume_attempts}）`
-            : `The model service is temporarily unavailable. Retrying from the checkpoint (${nextResumeAttempt}/${checkpoint.max_resume_attempts})`,
+            ? retryDelayMs
+              ? `模型服务暂时不可用，${retryDelaySeconds} 秒后自动重试（${nextResumeAttempt}/${checkpoint.max_resume_attempts}）`
+              : `模型服务暂时不可用，正在从 Checkpoint 重试（${nextResumeAttempt}/${checkpoint.max_resume_attempts}）`
+            : retryDelayMs
+              ? `The model service is temporarily unavailable. Retrying in ${retryDelaySeconds}s (${nextResumeAttempt}/${checkpoint.max_resume_attempts})`
+              : `The model service is temporarily unavailable. Retrying from the checkpoint (${nextResumeAttempt}/${checkpoint.max_resume_attempts})`,
         });
         return {
           automatic_resume: true,
+          retry_delay_ms: retryDelayMs,
           next_input: {
             ...input,
             content: undefined,
@@ -9338,8 +9354,8 @@ export function createApp(options?: {
             })
           : dagProposalRequiredFailure
             ? usesChinese
-              ? "未使用所选模型完成规划：Main Agent 没有调用 dag_propose，因此没有创建可校验、可审批的 DAG Proposal。请重试或切换模型。"
-              : "The selected model did not complete DAG planning: Main Agent did not call dag_propose, so no validated or reviewable DAG Proposal was created. Retry or switch models."
+              ? "这次没能生成可审阅的工作流计划，任何步骤都还没有开始。请重试；如果再次出现，可以换一个模型。"
+              : "My Mate could not produce a reviewable workflow plan this time, and nothing has started. Retry, or switch to another model if it happens again."
           : streamedText
             ? usesChinese
               ? willAutoResume
@@ -9358,8 +9374,8 @@ export function createApp(options?: {
                 : `The model response was interrupted: ${fallbackReason}. Continue this task from its persistent checkpoint.`
           : errorCode === "conversation_dag_proposal_required"
             ? usesChinese
-              ? `未使用所选模型完成规划：Main Agent 没有调用 dag_propose，因此没有创建可校验、可审批的 DAG Proposal。请重试或切换模型。`
-              : `The selected model did not complete DAG planning: Main Agent did not call dag_propose, so no validated or reviewable DAG Proposal was created. Retry or switch models.`
+              ? `这次没能生成可审阅的工作流计划，任何步骤都还没有开始。请重试；如果再次出现，可以换一个模型。`
+              : `My Mate could not produce a reviewable workflow plan this time, and nothing has started. Retry, or switch to another model if it happens again.`
           : errorCode === "conversation_provider_model_mismatch" || errorCode === "conversation_selected_model_unavailable"
             ? `未使用所选模型：${fallbackReason} 本轮已失败，未创建或启动工作流。`
           : errorCode === "agent_capability_gap"
@@ -9567,7 +9583,7 @@ export function createApp(options?: {
         sourceAssistantMessageId: assistantMessage.message_id,
         progressSummary: checkpointProgress,
         contextSummary: taskCheckpointContextSummary(session),
-        nextAction: "Review and confirm the DAG proposal before starting the Agent DAG.",
+        nextAction: "Check the steps and who does them, then approve the plan to start.",
         providerEvidence,
       });
       session.status = "waiting_human";
@@ -9575,7 +9591,7 @@ export function createApp(options?: {
         ...getSessionMetadataObject(session),
         latest_proposal_id: turnDagProposal.proposal_id,
         latest_proposal_status: turnDagProposal.status,
-        pending_decision: "Review and confirm the DAG proposal before starting the Agent DAG.",
+        pending_decision: "Check the steps and who does them, then approve the plan to start.",
         latest_orchestrator_intent: "dag_proposal_review_ready",
       };
       syncSessionWorkingState(input.sessionId, session);
@@ -9590,7 +9606,7 @@ export function createApp(options?: {
         sourceAssistantMessageId: assistantMessage.message_id,
         progressSummary: checkpointProgress,
         contextSummary: taskCheckpointContextSummary(session),
-        nextAction: "Regenerate the execution plan while preserving the explicit DAG requirements.",
+        nextAction: "The plan does not yet match the steps you described. Ask My Mate to revise it, or adjust the steps in your request.",
         providerEvidence,
       });
       session.status = "planning";
@@ -9819,6 +9835,13 @@ export function createApp(options?: {
         providerEvidence,
       });
     }
+    // Inventory rows read this so the sidebar can say "Waiting for your reply"
+    // without loading every Task's checkpoints (docs/146 U-01).
+    session.metadata = {
+      ...getSessionMetadataObject(session),
+      awaiting_user_reply: finalCheckpoint.status === "completed" &&
+        finalCheckpoint.provider_state?.completion_contract?.awaiting_user_reply === true,
+    };
     settleCompletedDirectConversationTask({
       sessionId: input.sessionId,
       session,
@@ -9973,6 +9996,7 @@ export function createApp(options?: {
         });
       }
       authoritativeResumeAttempts = nextResumeAttempt;
+      await waitForConversationResume(outcome.retry_delay_ms || 0, input.signal);
       nextInput = outcome.next_input;
     }
   }
@@ -11982,10 +12006,17 @@ export function createApp(options?: {
     const actionableProposals = filterActionableDagProposals(proposals, (dagId) =>
       getAgentDag(input.session.workspace_id || "default", dagId)?.status ?? null,
     );
+    // A Task the user set to Workflow is planned as one even when its wording
+    // alone would not cross the durable-Workflow threshold (docs/146 U-04).
+    const workflowRouteSelected = getTaskExecutionRoutePreference(input.session).mode === "workflow";
+    const workflowRouteDecision = workflowRouteSelected
+      ? { forcedMode: "dynamic" as const, sourceReason: "The user chose to plan this Task as a Workflow." }
+      : {};
     const preliminaryDecision = evaluateOrchestrationPolicy({
       missionSpec: input.session.mission_spec_contract || null,
       userText: [input.session.current_goal, input.userText].filter(Boolean).join("\n"),
       selectedTemplateId: input.session.mission_spec_contract?.route.selectedTemplateId || null,
+      ...workflowRouteDecision,
     });
     const confirmationTarget = resolveSessionConfirmationTarget(input.sessionId, input.session);
     let routed = input.seededGoal
@@ -12062,6 +12093,7 @@ export function createApp(options?: {
       missionSpec: input.session.mission_spec_contract || null,
       userText: [workingGoal, input.userText].filter(Boolean).join("\n"),
       selectedTemplateId: input.session.mission_spec_contract?.route.selectedTemplateId || null,
+      ...workflowRouteDecision,
     });
     const openQuestions = explicitOrchestrationContinuation
       ? []
@@ -13758,7 +13790,8 @@ export function createApp(options?: {
           hidden: compact.hidden,
           agent_dag_acceptance_pending: presentation.acceptancePending,
           mission_spec_contract: presentation.acceptancePending ? compact.mission_spec_contract || null : null,
-          metadata: { local_project_id: localProjectId },
+          metadata: { local_project_id: localProjectId, awaiting_user_reply: metadata.awaiting_user_reply === true },
+          awaiting_user_reply: metadata.awaiting_user_reply === true,
           workspace_state: {
             stage: typeof workspaceState.stage === "string" ? workspaceState.stage : null,
             run_status: typeof workspaceState.run_status === "string" ? workspaceState.run_status : null,
@@ -16627,8 +16660,8 @@ export function createApp(options?: {
       latest_proposal_id: proposal.proposal_id,
       latest_proposal_status: proposal.status,
       pending_decision: proposal.status === "review_ready"
-        ? "Review and confirm the DAG proposal before starting the Agent DAG."
-        : "Regenerate the execution plan while preserving the explicit DAG requirements.",
+        ? "Check the steps and who does them, then approve the plan to start."
+        : "The plan does not yet match the steps you described. Ask My Mate to revise it, or adjust the steps in your request.",
       latest_orchestrator_intent: proposal.status === "review_ready"
         ? "dag_proposal_review_ready"
         : "dag_proposal_redraft_required",
@@ -20325,7 +20358,7 @@ export function createApp(options?: {
     const session = sessionId ? getSession(sessionId) : null;
     if (!session) return res.status(404).json({ code: "not_found", message: "Task not found." });
     if (!isTaskExecutionRoutePreferenceInput(req.body)) {
-      return res.status(400).json({ code: "invalid_request", message: "A valid auto, direct, or template execution route is required." });
+      return res.status(400).json({ code: "invalid_request", message: "A valid auto, direct, workflow, or template execution route is required." });
     }
     if (taskExecutionRouteLocked(session)) {
       return res.status(409).json({
@@ -22851,7 +22884,7 @@ export function createApp(options?: {
       role: "orchestrator",
       kind: "text",
       content: {
-        text: `Confirmed DAG proposal ${proposal.proposal_id} for execution.`,
+        text: "Plan approved.",
         proposal_id: proposal.proposal_id,
       },
     });

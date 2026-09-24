@@ -253,6 +253,89 @@ test("Conversation Agent cannot promote temporary delegation into a durable DAG"
   assert.equal(listSessionDagProposals(session.session_id).length, 0);
 });
 
+test("a Task set to Workflow may draft a Proposal without workflow keywords in its goal (docs/146 U-04)", async () => {
+  resetTestRoot();
+  const connection = configureOrchestration();
+  const session = createSession({
+    title: "Workflow route",
+    provider_connection_id: connection.connection_id,
+    model: "conversation-dag-model",
+    agent_id: "default-agent",
+  });
+  session.current_goal = "Build a medium feature through a worker Agent, test it, and report progress.";
+  setTaskExecutionRoutePreference(session, { mode: "workflow", source: "user" });
+  saveSession(session);
+  assert.equal(getTaskExecutionRoutePreference(session).mode, "workflow");
+
+  const proposed = await executeConversationTool({
+    session,
+    call: {
+      id: "workflow-route-proposal-call",
+      name: "dag_propose",
+      arguments: {
+        title: "Workflow route plan",
+        objective: session.current_goal,
+        idempotency_key: "workflow-route-proposal",
+        nodes: [{
+          node_id: "implementation",
+          name: "Implementation",
+          kind: "agent_task",
+          objective: "Implement the requested feature.",
+          agent_id: "conversation-worker",
+          role: "worker",
+          depends_on: [],
+          allowed_tools: [],
+        }],
+      },
+    },
+  });
+
+  assert.equal(proposed.is_error, false, JSON.stringify(proposed.content));
+  assert.equal(listSessionDagProposals(session.session_id).length, 1);
+});
+
+test("a persisted Workflow decision keeps dag_propose authorized after a clarification turn (docs/146 U-04)", async () => {
+  resetTestRoot();
+  const connection = configureOrchestration();
+  const session = createSession({
+    title: "Clarified workflow",
+    provider_connection_id: connection.connection_id,
+    model: "conversation-dag-model",
+    agent_id: "default-agent",
+  });
+  // The reply to a clarification question replaced the goal text; the turn
+  // that asked for a plan persisted its orchestration decision.
+  session.current_goal = "Two competitors: Alpha and Beta. Summarise pricing in a table.";
+  session.metadata = { ...session.metadata, orchestration_decision: { mode: "dynamic", requires_dag: true } };
+  saveSession(session);
+
+  const proposed = await executeConversationTool({
+    session,
+    call: {
+      id: "persisted-decision-proposal-call",
+      name: "dag_propose",
+      arguments: {
+        title: "Pricing research",
+        objective: session.current_goal,
+        idempotency_key: "persisted-decision-proposal",
+        nodes: [{
+          node_id: "research",
+          name: "Research",
+          kind: "agent_task",
+          objective: "Research competitor pricing.",
+          agent_id: "conversation-worker",
+          role: "worker",
+          depends_on: [],
+          allowed_tools: [],
+        }],
+      },
+    },
+  });
+
+  assert.equal(proposed.is_error, false, JSON.stringify(proposed.content));
+  assert.equal(listSessionDagProposals(session.session_id).length, 1);
+});
+
 test("counted parallel-Agent work rejects separate top-level delegation fallback", async () => {
   resetTestRoot();
   const connection = configureOrchestration();
@@ -888,7 +971,7 @@ test("direct DAG regeneration persists the review boundary on the Session", asyn
     const persistedSession = getSession(session.session_id);
     assert.equal(persistedSession?.status, "waiting_human");
     assert.equal(persistedSession?.metadata.latest_orchestrator_intent, "dag_proposal_review_ready");
-    assert.match(String(persistedSession?.metadata.pending_decision || ""), /Review and confirm/);
+    assert.match(String(persistedSession?.metadata.pending_decision || ""), /approve the plan to start/);
   } finally {
     await server.close();
   }
@@ -988,11 +1071,11 @@ test("an explicit DAG brief uses the Main Agent dag_propose path instead of dete
   const checkpoint = getLatestTaskCheckpoint(session.session_id);
   assert.equal(checkpoint?.status, "waiting_human");
   assert.equal(checkpoint?.reason, "waiting_approval");
-  assert.match(String(checkpoint?.next_action || ""), /Review and confirm/);
+  assert.match(String(checkpoint?.next_action || ""), /approve the plan to start/);
   const persistedSession = getSession(session.session_id);
   assert.equal(persistedSession?.status, "waiting_human");
   assert.equal(persistedSession?.metadata.latest_orchestrator_intent, "dag_proposal_review_ready");
-  assert.match(String(persistedSession?.metadata.pending_decision || ""), /Review and confirm/);
+  assert.match(String(persistedSession?.metadata.pending_decision || ""), /approve the plan to start/);
 });
 
 test("Provider dag_propose preserves an all-join declared only with depends_on", async () => {
@@ -1111,7 +1194,7 @@ test("a prose-only Main Agent DAG response fails instead of creating a local fal
   });
 
   assert.equal(listSessionDagProposals(session.session_id).length, 0);
-  assert.match(deltas.join(""), /did not call dag_propose|没有调用 dag_propose/u);
+  assert.match(deltas.join(""), /could not produce a reviewable workflow plan|没能生成可审阅的工作流计划/u);
   assert.equal(result.assistantMessage.content.completion_contract?.status, "blocked");
   assert.equal(getLatestTaskCheckpoint(session.session_id)?.status, "failed");
 });
@@ -1159,7 +1242,7 @@ test("OpenCode Go DAG planning uses a generic required choice at the app boundar
     : [];
   assert.deepEqual(projectedTools.map((tool) => tool.function?.name), ["dag_propose"]);
   assert.equal(listSessionDagProposals(session.session_id).length, 0);
-  assert.match(deltas.join(""), /did not call dag_propose|没有调用 dag_propose/u);
+  assert.match(deltas.join(""), /could not produce a reviewable workflow plan|没能生成可审阅的工作流计划/u);
   assert.equal(result.assistantMessage.content.completion_contract?.status, "blocked");
   assert.equal(getLatestTaskCheckpoint(session.session_id)?.status, "failed");
 });
@@ -1223,7 +1306,7 @@ test("a leftover conformance-failed draft does not suppress the dag_propose requ
     onDelta: (delta: string) => { deltas.push(delta); },
   });
 
-  assert.match(deltas.join(""), /did not call dag_propose|没有调用 dag_propose/u);
+  assert.match(deltas.join(""), /could not produce a reviewable workflow plan|没能生成可审阅的工作流计划/u);
   assert.equal(result.assistantMessage.content.completion_contract?.status, "blocked");
   assert.equal(getLatestTaskCheckpoint(session.session_id)?.status, "failed");
 });

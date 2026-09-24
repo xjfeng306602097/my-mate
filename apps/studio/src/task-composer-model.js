@@ -9,7 +9,9 @@ export function buildTaskExecutionRouteRequest({ mode, templateId = null, source
       ? `The user selected published Workflow ${template?.name || templateId}.`
       : mode === "direct"
         ? "The user selected Main Agent only execution."
-        : "The user asked My Mate to choose the smallest suitable execution path.",
+        : mode === "workflow"
+          ? "The user asked My Mate to plan this Task as a Workflow for review."
+          : "The user asked My Mate to choose the smallest suitable execution path.",
   };
 }
 

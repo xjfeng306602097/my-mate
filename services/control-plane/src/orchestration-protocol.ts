@@ -107,6 +107,8 @@ export interface ExplicitDagIntentConformance {
     restrictions: ExplicitPermissionRestriction[];
   }>;
   gaps: string[];
+  /** Shown on the plan for the reviewer; never blocks review (docs/146 U-04). */
+  warnings: string[];
 }
 
 // Only an explicit assignment marker is contractual. Phrases such as
@@ -306,6 +308,43 @@ export function evaluateExplicitDagIntentConformance(input: {
       agent_id: node.agent_selector?.agent_id || null,
     })));
   gaps.push(...explicitTopology.gaps);
+  // A topology sentence the parser could not read stays a note for the
+  // reviewer only while the plan has the kind of structure the sentence names;
+  // "run X and Y in parallel" against a plan without any parallel steps is
+  // still a real gap (docs/146 U-04).
+  const warnings: string[] = [];
+  const executableNodes = input.definition.nodes.filter((node) => node.kind !== "end");
+  const upstreamByNode = new Map(executableNodes.map((node) => [node.node_id, new Set(node.depends_on)]));
+  for (const edge of input.definition.edges) upstreamByNode.get(edge.to_node_id)?.add(edge.from_node_id);
+  const ancestors = (nodeId: string): Set<string> => {
+    const seen = new Set<string>();
+    const pending = [...(upstreamByNode.get(nodeId) || [])];
+    while (pending.length) {
+      const next = pending.pop()!;
+      if (seen.has(next)) continue;
+      seen.add(next);
+      pending.push(...(upstreamByNode.get(next) || []));
+    }
+    return seen;
+  };
+  const ancestorSets = new Map(executableNodes.map((node) => [node.node_id, ancestors(node.node_id)]));
+  const hasParallelSteps = executableNodes.some((left, index) => executableNodes.slice(index + 1).some((right) =>
+    !ancestorSets.get(left.node_id)?.has(right.node_id) && !ancestorSets.get(right.node_id)?.has(left.node_id)
+  ));
+  const hasDependentSteps = [...upstreamByNode.values()].some((upstream) => upstream.size > 0);
+  const unreadPrefix = "Unsupported explicit topology statement: ";
+  for (const warning of explicitTopology.warnings) {
+    const statement = warning.startsWith(unreadPrefix) ? warning.slice(unreadPrefix.length) : warning;
+    const asksParallel = /\bin\s+parallel\b|\bconcurrently\b|\u5e76\u884c|\u540c\u65f6\u6267\u884c/iu.test(statement);
+    const asksDependency = /\bdepends?\s+on\b|\u4f9d\u8d56/iu.test(statement);
+    if (asksParallel && !hasParallelSteps) {
+      gaps.push(`The request asks for parallel work ("${statement}"), but the Proposal has no steps that run in parallel.`);
+    } else if (asksDependency && !asksParallel && !hasDependentSteps) {
+      gaps.push(`The request describes dependent steps ("${statement}"), but the Proposal has no dependencies.`);
+    } else {
+      warnings.push(warning);
+    }
+  }
   const actualEdges = new Set([
     ...input.definition.edges.map((edge) => `${edge.from_node_id}->${edge.to_node_id}`),
     ...input.definition.nodes.flatMap((node) => node.depends_on.map((dependency) => `${dependency}->${node.node_id}`)),
@@ -402,6 +441,7 @@ export function evaluateExplicitDagIntentConformance(input: {
     permission_intent: permissionIntent,
     permission_violations: permissionViolations,
     gaps: [...new Set(gaps)],
+    warnings: [...new Set(warnings)],
   };
 }
 

@@ -8537,6 +8537,8 @@ export type components = {
             readonly active_context_tokens: number | null;
             readonly compaction_count: number;
             readonly completion_contract: {
+                /** @description The turn is complete but its reply asks the user a question. */
+                readonly awaiting_user_reply?: boolean;
                 readonly failed_action_ids: readonly string[];
                 readonly reason: string;
                 /** @enum {string} */
@@ -8604,8 +8606,11 @@ export type components = {
             readonly updated_at: string;
         };
         readonly TaskExecutionRoutePreferenceInput: {
-            /** @enum {string} */
-            readonly mode: "auto" | "direct" | "template";
+            /**
+             * @description workflow plans the Task as a reviewable Workflow; execution still waits for the user to approve the plan.
+             * @enum {string}
+             */
+            readonly mode: "auto" | "direct" | "workflow" | "template";
             readonly reason?: string | null;
             /** @enum {string} */
             readonly source?: "default" | "user" | "library" | "command";

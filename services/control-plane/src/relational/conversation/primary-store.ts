@@ -50,7 +50,7 @@ function executionPreference(session: SessionRecord): string {
   const route = metadata.task_execution_route;
   if (route && typeof route === "object" && !Array.isArray(route)) {
     const mode = (route as Record<string, unknown>).mode;
-    if (mode === "direct" || mode === "template") return mode;
+    if (mode === "direct" || mode === "workflow" || mode === "template") return mode;
   }
   return "auto";
 }

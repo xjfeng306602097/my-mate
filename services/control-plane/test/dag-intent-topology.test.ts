@@ -618,3 +618,45 @@ test("count-before-parallel Chinese syntax still rejects a missing all-join synt
   assert.ok(result.gaps.some((gap) => gap.includes("all-join synthesis")));
   assert.deepEqual(result.gaps.filter((gap) => gap.includes("Unsupported explicit topology")), []);
 });
+
+test("an unreadable topology sentence is a reviewer note when the plan has that structure (docs/146 U-04)", () => {
+  const objective = "\u7528\u5de5\u4f5c\u6d41\u5e76\u884c\u8c03\u7814 Alpha \u548c Beta \u7684\u5b9a\u4ef7\uff0c\u6700\u540e\u6c47\u603b\u3002";
+  const node = (node_id: string, depends_on: string[] = []) => ({
+    node_id,
+    name: node_id,
+    kind: "agent_task" as const,
+    objective: node_id,
+    agent_selector: { agent_id: `${node_id}-agent`, agent_version: null, role: "worker" as const, capability_tags: [] },
+    depends_on, join_policy: "all" as const, join_quorum: null, condition: null, state_input: {}, state_output: [], human_gate: null,
+    allowed_skills: [], allowed_tools: [], input_contract: {}, output_contract: {}, acceptance_criteria: [], verification_steps: [],
+    retry_policy: { max_attempts: 1, backoff_seconds: 0 }, autonomy_mode: "assisted" as const,
+    max_tool_rounds: null, max_runtime_seconds: null, reviewer_node_id: null, metadata: {},
+  });
+  const definition = (nodes: ReturnType<typeof node>[]) => ({
+    schema_version: 1,
+    revision: 1,
+    title: "Pricing research",
+    objective,
+    source: { kind: "model" as const, template_id: null, message_id: null },
+    nodes,
+    edges: [],
+    initial_state: {}, state_schema: {}, policy: {}, metadata: {}, created_at: new Date().toISOString(),
+  }) as unknown as DagDefinition;
+
+  const parallelPlan = evaluateExplicitDagIntentConformance({
+    objective,
+    definition: definition([node("alpha"), node("beta"), node("summary", ["alpha", "beta"])]),
+  });
+  assert.equal(parallelPlan.required, true);
+  assert.equal(parallelPlan.status, "passed", parallelPlan.gaps.join("\n"));
+  assert.equal(parallelPlan.warnings.length, 1);
+  assert.match(parallelPlan.warnings[0]!, /^Unsupported explicit topology statement: /u);
+
+  const serialPlan = evaluateExplicitDagIntentConformance({
+    objective,
+    definition: definition([node("alpha")]),
+  });
+  assert.equal(serialPlan.status, "failed");
+  assert.match(serialPlan.gaps.join("\n"), /asks for parallel work/u);
+  assert.deepEqual(serialPlan.warnings, []);
+});

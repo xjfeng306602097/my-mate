@@ -148,11 +148,20 @@ import {
   resolveAsyncResource,
 } from "./async-resource-model.js";
 import {
+  createTaskUserStatusCache,
+  userTaskStatus,
+  workflowStepStatusLabel,
+} from "./task-status-vocabulary.js";
+import { renderAutomaticRetryNote, renderProposalWarningsMarkup, renderRecoveryGateMarkup } from "./task-recovery-view.js";
+import {
   createFeedbackCenter,
   dismissFeedback,
   enqueueFeedback,
   feedbackAriaRole,
   feedbackSessionIdForChangeSet,
+  installNoticeRouting,
+  scheduleFeedbackDismissal,
+  uiLanguageMessage,
   visibleFeedback,
 } from "./feedback-center-model.js";
 import {
@@ -1057,6 +1066,8 @@ const state = {
   editor: emptyEditor(),
 };
 
+installNoticeRouting(state, (...args) => pushStudioFeedback(...args));
+
 let pendingCommandPaletteFocus = null;
 let pendingSetupReturnFocus = null;
 let pendingWorkspaceFocus = null;
@@ -1460,12 +1471,11 @@ function pushStudioFeedback(tone, message, options = {}) {
     scope: options.scope || "global",
     sessionId: options.sessionId || null,
   });
-}
-
-function compactSessionId(sessionId) {
-  const value = String(sessionId || "").trim();
-  if (value.length <= 22) return value;
-  return `${value.slice(0, 9)}...${value.slice(-7)}`;
+  scheduleFeedbackDismissal(state.feedback.items.at(-1), (id) => {
+    if (!state.feedback.items.some((item) => item.id === id)) return;
+    state.feedback = dismissFeedback(state.feedback, id);
+    render();
+  });
 }
 
 async function copySessionId(sessionId) {
@@ -1493,9 +1503,9 @@ async function copySessionId(sessionId) {
       fallback.remove();
       if (!copied) throw new Error("Clipboard command was rejected.");
     }
-    pushStudioFeedback("success", "Session ID copied.", { title: "Copied", scope: "conversation", sessionId: value });
+    pushStudioFeedback("success", "Task ID copied.", { title: "Copied", scope: "conversation", sessionId: value });
   } catch {
-    pushStudioFeedback("danger", "Session ID could not be copied.", { title: "Copy failed", scope: "conversation", sessionId: value });
+    pushStudioFeedback("danger", "Task ID could not be copied.", { title: "Copy failed", scope: "conversation", sessionId: value });
   }
   render();
 }
@@ -1514,7 +1524,6 @@ function renderFeedbackCenter() {
 
 function renderLegacyGlobalFeedback() {
   return `${state.error && !isConnectivityError(state.error) && state.activeNav !== "agents" ? `<div class="alert danger" role="alert">${escapeHtml(state.error)}</div>` : ""}
-    ${state.notice ? `<div class="alert success" role="status" aria-live="polite">${escapeHtml(state.notice)}</div>` : ""}
     ${state.streamError ? `<div class="alert warn" role="alert">${escapeHtml(state.streamError)}</div>` : ""}`;
 }
 const sessionWorkspaceCache = new Map();
@@ -7513,9 +7522,12 @@ async function handleConversationSocketEvent(event, sourceSessionId = conversati
     state.conversationSocketStatus = "open";
     state.conversationSocketError = null;
     const blocked = payload.type === "conversation.blocked";
-    state.notice = payload.message || (blocked
-      ? "This response needs user action before it can continue."
-      : "The response was interrupted. Completed progress is saved and can be continued later.");
+    state.notice = {
+      tone: "warn",
+      text: uiLanguageMessage(payload.message) || (blocked
+        ? "This response needs your input before it can continue."
+        : "The response was interrupted. Completed progress is saved and can be continued later."),
+    };
     if (state.pendingDesktopAction?.session_id === payload.session_id) state.pendingDesktopAction = null;
     if (payload.session_id === getWorkspaceSessionId(state.workspaceDetail)) {
       if (state.conversationStream?.requestId === requestId) {
@@ -11811,7 +11823,6 @@ function enqueueConversationMessage(content, conversationTarget = null) {
   };
   const queue = conversationQueueForSession(sessionId);
   setConversationQueueForSession(sessionId, [...queue, item]);
-  state.notice = "Saving message to the server queue…";
   void drainConversationQueue(sessionId);
   state.planner.error = null;
   return true;
@@ -13229,7 +13240,7 @@ function filterTaskExecutionRouteChoices(input) {
 }
 
 function renderSidebarConversationUsage(detail = state.workspaceDetail) {
-  if (!detail?.session?.session_id) return "";
+  if (!detail?.session?.session_id || state.activeNav !== "orchestrator") return "";
   const conversationTarget = getTaskConversationTarget(detail);
   const maxInputTokens = conversationTarget?.connection?.max_input_tokens || null;
   const usage = buildConversationUsageModel(detail, maxInputTokens);
@@ -13401,6 +13412,9 @@ async function sendOrchestratorMessage() {
   state.error = null;
   state.notice = null;
   state.planner.intent = "";
+  // Sent text must not come back via the snapshot or a late "change" (U-14).
+  for (const field of globalThis.document?.querySelectorAll?.('textarea[data-field="planner.intent"]') || []) field.value = "";
+  saveTaskComposerContinuity(sessionId || "");
   state.conversationStream = {
     requestId,
     sessionId: sessionId || "",
@@ -13430,7 +13444,7 @@ async function sendOrchestratorMessage() {
         execution_route: taskExecutionRouteRequest(
           selectedTemplateId ? "template" : state.planner.executionRouteMode || "auto",
           selectedTemplateId || null,
-          selectedTemplateId ? "user" : "default",
+          selectedTemplateId || state.planner.executionRouteMode === "workflow" ? "user" : "default",
         ),
       };
       const created = await request("/api/sessions", {
@@ -13486,7 +13500,7 @@ async function sendOrchestratorMessage() {
           );
           if (ownsTaskWorkspaceSelection(sessionId, selectionGeneration)) {
             applyDurableProposalToPlanner(proposalResponse.proposal || null);
-            state.notice = `Workflow ${selectedTemplateId} is ready for review.`;
+            state.notice = "The workflow plan is ready for your review.";
             state.planner.templateLocked = false;
           }
         }
@@ -13776,8 +13790,12 @@ async function resolveTaskAgentDagGate(dagId, gateId, decision = "continue") {
     );
     state.notice = decision === "abandon"
       ? "Abandon request submitted. My Mate will try to resume the workflow."
+      : decision === "accept_partial"
+      ? "Keeping what this step produced. The workflow is continuing."
       : decision === "continue"
-      ? "The Agent decision was submitted and the task is continuing."
+      ? gate.category === "completion_contract" || gate.category === "loop_limit"
+        ? "Retrying this step."
+        : "The Agent decision was submitted and the task is continuing."
       : "The Agent step was stopped.";
     if (sessionId) {
       await Promise.all([
@@ -13984,6 +14002,8 @@ function hasCurrentDagAcceptancePending(mission) {
   return mission?.agent_dag_acceptance_pending === true;
 }
 
+const taskUserStatusCache = createTaskUserStatusCache();
+
 function getTaskInventoryLabels(mission) {
   const snapshot = readMissionSnapshot(mission);
   const view = readMissionView(mission);
@@ -13994,31 +14014,19 @@ function getTaskInventoryLabels(mission) {
     spec?.objective ||
     mission?.title ||
     "Untitled task";
-  const persistedStatus = mission?.status || snapshot?.missionStatusLabel || "ready";
+  const persistedStatus = mission?.status || "ready";
   const receiptGate = isCurrentReceiptGateSession(mission?.session_id);
   const acceptancePending = hasCurrentDagAcceptancePending(mission);
-  const presentationStatus = acceptancePending
-    ? "awaiting_acceptance"
-    : currentReceiptGatePresentationStatus(mission?.session_id, persistedStatus);
-  const status = acceptancePending
-    ? "Verification required"
-    : presentationStatus === "waiting_human"
-    ? "Waiting for you"
-    : String(snapshot?.missionStatusLabel || presentationStatus).replaceAll("_", " ");
-  const next = snapshot?.nextActionLabel || view?.nextActionLabel || "";
-  const subtitle = acceptancePending
-    ? "Verification required"
-    : receiptGate ? "Waiting for you" : next && !/route|revision|dag|plan/i.test(next) ? next : status;
-  const statusPresentation = inventoryStatusPresentation(
-    presentationStatus,
-    mission?.session_id,
-    acceptancePending || receiptGate
-      ? "warn"
-      : snapshot?.missionStatusTone || view?.statusTone || statusTone(mission?.status || "ready"),
-  );
+  const status = userTaskStatus(taskUserStatusCache.keyFor(mission, persistedStatus, {
+    acceptancePending,
+    receiptGate,
+    awaitingReply: mission?.metadata?.awaiting_user_reply === true || mission?.awaiting_user_reply === true,
+  }));
+  const statusPresentation = inventoryStatusPresentation(persistedStatus, mission?.session_id, status.tone);
   return {
     title,
-    subtitle: mission?.archived ? `Archived / ${subtitle}` : subtitle,
+    subtitle: mission?.archived ? `Archived / ${status.label}` : status.label,
+    statusKey: status.key,
     ...statusPresentation,
   };
 }
@@ -14027,20 +14035,14 @@ function getSessionInventoryLabels(session) {
   const title = session.title || session.session_id || "Untitled session";
   const receiptGate = isCurrentReceiptGateSession(session.session_id);
   const acceptancePending = hasCurrentDagAcceptancePending(session);
-  const status = acceptancePending
-    ? "awaiting_acceptance"
-    : currentReceiptGatePresentationStatus(
-      session.session_id,
-      session.status || session.workspace_state?.run_status || "idle",
-    );
-  const subtitle = session.archived
-    ? `Archived / ${session.session_id}`
-    : acceptancePending
-      ? "Verification required"
-      : receiptGate
-      ? "Waiting for you"
-      : session.workspace_state?.stage || session.status || "session";
-  return { title, subtitle, ...inventoryStatusPresentation(status, session.session_id, acceptancePending ? "warn" : undefined) };
+  const rawStatus = session.status || session.workspace_state?.run_status || "idle";
+  const status = userTaskStatus(taskUserStatusCache.keyFor(session, rawStatus, {
+    acceptancePending,
+    receiptGate,
+    awaitingReply: session?.metadata?.awaiting_user_reply === true,
+  }));
+  const subtitle = session.archived ? `Archived / ${status.label}` : status.label;
+  return { title, subtitle, statusKey: status.key, ...inventoryStatusPresentation(rawStatus, session.session_id, status.tone) };
 }
 
 function getActiveSessionInventoryItems() {
@@ -14634,9 +14636,14 @@ function applyPendingWorkspaceFocus() {
   const focus = pendingWorkspaceFocus;
   pendingWorkspaceFocus = null;
   window.setTimeout(() => {
-    const target = document.querySelector(`[data-workspace-focus="${focus}"]`);
+    // "Review plan" lands on the approve control (U-10).
+    const approve = focus === "task-plan"
+      ? [...document.querySelectorAll('[data-action="confirm-dag-proposal"]')].find((element) => element.offsetParent)
+      : null;
+    const target = approve || document.querySelector(`[data-workspace-focus="${focus}"]`);
     if (!target) return;
-    target.scrollIntoView({ block: "start", behavior: "smooth" });
+    target.scrollIntoView({ block: approve ? "center" : "start", behavior: "smooth" });
+    if (approve) approve.focus({ preventScroll: true });
     target.classList.add("workspace-focus-highlight");
     window.setTimeout(() => target.classList.remove("workspace-focus-highlight"), 1200);
   }, 0);
@@ -15622,9 +15629,7 @@ async function createDurableDagProposal() {
       body: JSON.stringify(proposalRequest.body),
     });
     applyDurableProposalToPlanner(response.proposal || null);
-    state.notice = response.proposal?.proposal_id
-      ? `Created DAG proposal ${response.proposal.proposal_id}.`
-      : "Created DAG proposal.";
+    state.notice = "Plan created. Review it before it starts.";
     await Promise.all([loadMissions(false), loadSessions(false), loadSessionWorkspace(sessionId, false)]);
   } catch (error) {
     state.planner.error = error.message || "Failed to create DAG proposal.";
@@ -15658,7 +15663,7 @@ async function saveDurableProposalAssignments() {
       },
     );
     applyDurableProposalToPlanner(response.proposal || null);
-    state.notice = `Saved assignments for ${proposalId}.`;
+    state.notice = "Agent assignments saved.";
     await loadSessionDagProposals(sessionId, false);
   } catch (error) {
     state.planner.error = error.message || "Failed to save proposal assignments.";
@@ -15709,9 +15714,7 @@ async function confirmDurableProposal(proposalIdOverride = "") {
     state.planner.proposalConfirmationError = null;
     applyDurableProposalToPlanner(response.proposal || null);
     const compiledDagId = response.agent_dag?.dag_id || response.proposal?.compiled_agent_dag_id || "";
-    state.notice = compiledDagId
-      ? `Confirmed proposal ${proposalId}. Agent DAG ${compiledDagId} is starting.`
-      : `Confirmed proposal ${proposalId}.`;
+    state.notice = compiledDagId ? "Plan approved. The workflow is starting." : "Plan approved.";
     state.ui.taskRailTab = "task";
     state.ui.taskRailUserSelected = true;
     state.ui.taskRailCollapsed = false;
@@ -20500,6 +20503,7 @@ function renderWorkspaceTaskItem(mission, options = {}) {
     state.workspaceDetail?.session?.session_id === mission.session_id
     ? buildTaskExperience(state.workspaceDetail).guidance
     : null;
+  if (selectedDetail) taskUserStatusCache.remember(state.workspaceDetail, selectedDetail);
   const inventoryLabels = getTaskInventoryLabels(mission);
   const labels = selectedDetail
     ? {
@@ -20536,6 +20540,7 @@ function renderTaskContextMenu() {
     <div class="workspace-external-menu-title">${escapeHtml(menu.title || "Task")}</div>
     <button type="button" data-action="${selectedMenu ? "archive-selected-workspace-tasks" : menu.archived ? "restore-workspace-task" : "archive-workspace-task"}" data-session-id="${escapeHtml(menu.sessionId || "")}">${selectedMenu ? `Archive ${selectedIds.length} selected` : menu.archived ? "Restore to Workspace" : "Archive Task"}</button>
     ${selectedMenu ? '<button type="button" data-action="clear-task-selection">Clear selection</button>' : ""}
+    ${selectedMenu ? "" : `<button type="button" data-action="copy-session-id" data-session-id="${escapeHtml(menu.sessionId || "")}">Copy Task ID</button>`}
   </div>`;
 }
 
@@ -20671,20 +20676,20 @@ function renderDesktopWorkspaceTree() {
           <section class="workspace-tree-project ${project.active ? "active" : ""} ${state.ui.taskMoveProjectId === project.projectId ? "receiving-task" : ""}" data-workspace-drop-project-id="${escapeHtml(project.projectId)}">
             <div class="workspace-project-row" data-workspace-project-context-id="${escapeHtml(project.projectId)}" data-workspace-project-context-name="${escapeHtml(project.name)}">
               <button class="workspace-project-toggle" type="button" data-action="toggle-workspace-project-group" data-project-id="${escapeHtml(project.projectId)}" aria-expanded="${expanded}" title="${escapeHtml(query ? "Search results are expanded" : `${expanded ? "Collapse" : "Expand"} ${project.name}`)}" aria-label="${escapeHtml(query ? "Search results are expanded" : `${expanded ? "Collapse" : "Expand"} ${project.name}`)}" ${query ? "disabled" : ""}><span aria-hidden="true">&#9656;</span></button>
-              <button class="workspace-project-select" type="button" data-action="select-sidebar-project" data-project-id="${escapeHtml(project.projectId)}" data-registered-project-id="${escapeHtml(project.registeredProjectId || "")}">
+              <button class="workspace-project-select" type="button" data-action="select-sidebar-project" data-project-id="${escapeHtml(project.projectId)}" data-registered-project-id="${escapeHtml(project.registeredProjectId || "")}" title="${escapeHtml(project.rootPath)}">
                 <span class="workspace-folder-icon" aria-hidden="true">&#128193;</span>
-                <span><strong>${escapeHtml(project.name)}</strong><small>${escapeHtml(project.rootPath)}</small></span>
+                <span><strong>${escapeHtml(project.name)}</strong></span>
               </button>
               <button class="icon-button workspace-project-archive" type="button" data-action="archive-desktop-project" data-project-id="${escapeHtml(project.projectId)}" title="Archive Workspace reference" aria-label="Archive ${escapeHtml(project.name)}">&#128451;</button>
             </div>
             ${expanded ? `<div class="workspace-task-children">
-              ${project.active ? `<button class="workspace-new-task" type="button" data-action="new-task" data-project-id="${escapeHtml(project.projectId)}"><span aria-hidden="true">+</span> New task</button>` : ""}
+              ${project.active ? `<button class="workspace-new-task" type="button" data-action="new-task" data-project-id="${escapeHtml(project.projectId)}" title="New task in ${escapeHtml(project.name)}" aria-label="New task in ${escapeHtml(project.name)}"><span aria-hidden="true">+</span> New task</button>` : ""}
               ${tasks.length ? tasks.map(renderWorkspaceTaskItem).join("") : resourcePresentation === "loading" ? "" : `<p class="workspace-tree-empty">${query ? "No matching Tasks" : "No Tasks in this Workspace"}</p>`}
               ${archivedTasks.length ? `<div class="workspace-archived-group"><button class="workspace-archived-toggle" type="button" data-action="toggle-archived-task-group" data-group-id="${escapeHtml(archiveKey)}" aria-expanded="${archiveOpen}"><span aria-hidden="true">${archiveOpen ? "&#9662;" : "&#9656;"}</span> Archived <small>${archivedTasks.length}</small></button>${archiveOpen ? `<div class="workspace-archived-items">${archivedTasks.map((item) => renderWorkspaceTaskItem(item, { archived: true })).join("")}</div>` : ""}</div>` : ""}
             </div>` : ""}
           </section>
         `; }).join("")}
-        ${!projectGroups.length && !unassignedTasks.length && !["loading", "error"].includes(resourcePresentation) ? '<div class="workspace-tree-empty-state"><strong>No Workspace connected</strong><span>Add a folder, then start a Task inside it.</span><button class="mini-button" type="button" data-action="open-workspace-creator">Add Workspace</button></div>' : ""}
+        ${!projectGroups.length && !unassignedTasks.length && !["loading", "error"].includes(resourcePresentation) ? '<div class="workspace-tree-empty-state"><strong>No Workspace yet</strong><span>Add a folder with + to start a Task inside it.</span></div>' : ""}
         ${unassignedTasks.length ? `
           <section class="workspace-tree-project unassigned">
             <div class="workspace-unassigned-heading"><strong>Unassigned tasks</strong><small>Choose a workspace to organize these tasks</small></div>
@@ -21093,11 +21098,8 @@ function renderDagProposalSummary() {
     hasDurableProposal && (proposalStatus === "draft" || proposalStatus === "review_ready");
   const hasProposalOverrides = Object.keys(state.planner.proposalOverrides || {}).length > 0;
   const canConfirmProposal = hasDurableProposal && reviewPresentation.canConfirm;
-  const warnings = activeProposal?.warnings || [];
   const checklist = activeProposal?.checklist || [];
-  const proposalWarningsMarkup = warnings.length
-    ? `<div class="alert warn inline-alert proposal-integrity-warning" role="alert"><strong>Plan needs attention</strong><ul>${warnings.slice(0, 6).map((warning) => `<li>${escapeHtml(warning)}</li>`).join("")}</ul></div>`
-    : "";
+  const proposalWarningsMarkup = renderProposalWarningsMarkup(activeProposal?.warnings, escapeHtml);
   const decisionMode = String(activeProposal?.orchestration_decision?.mode || "").toLowerCase();
   const publicPlanLabel = decisionMode === "direct"
     ? "Direct task"
@@ -21190,15 +21192,15 @@ function taskStatusLabel(status) {
   return ({
     satisfied: "Completed",
     completed: "Completed",
-    succeeded: "Succeeded",
-    success: "Succeeded",
-    awaiting_change_review: "Awaiting change review",
+    succeeded: "Completed",
+    success: "Completed",
+    awaiting_change_review: "Needs your decision",
     ready: "Ready",
     running: "In progress",
     working: "In progress",
-    waiting_human: "Waiting for your decision",
-    pending: "Waiting for your decision",
-    blocked: "Blocked",
+    waiting_human: "Needs your decision",
+    pending: "Needs your decision",
+    blocked: "Needs your decision",
     failed: "Failed",
     forming: "Draft",
     draft: "Draft",
@@ -21516,7 +21518,7 @@ function renderGeneratedDecisionQueue(detail, experience = buildTaskExperience(d
     ? ""
     : `<button class="${guidance.actionTone === "secondary" ? "secondary" : "primary"}" data-action="${escapeHtml(guidance.primaryAction)}">${escapeHtml(guidance.primaryLabel || "Continue")}</button>`;
   const proposalOwnsPrimaryAction = proposalReview.visible && guidance.primaryAction === "review-task-plan";
-  const proposalDecision = proposalReview.visible
+  const proposalDecision = proposalReview.visible && !(proposalOwnsPrimaryAction && !confirmationError && options.showPrimaryAction === false)
     ? `<section class="task-generated-band task-decision-band ${confirmationError ? "has-error" : ""}"><div><span class="task-start-kicker">Execution plan</span><h3>${escapeHtml(confirmationError?.title || proposalReview.title)}</h3><p>${escapeHtml(confirmationError?.detail || proposalReview.detail)}</p>${confirmationError ? `<small>${escapeHtml(`${confirmationError.code} / ${confirmationError.stage}`)}</small>` : ""}</div>${proposalOwnsPrimaryAction ? primaryActionButton : ""}</section>`
     : "";
   if (!decisions) return proposalDecision;
@@ -21561,16 +21563,9 @@ function renderTaskExecutionCenterTrigger(detail) {
   });
   const total = runbook.progressTotal ?? runbook.steps.length;
   const active = !receiptGate && (runbook.activeCount > 0 || ["running", "queued", "dispatching"].includes(runbook.dagStatus));
-  const label = proposal.visible
-    ? proposal.blocked ? "Plan blocked" : "Review plan"
-    : receiptGate
-      ? guidance.statusLabel
-      : ["succeeded", "blocked", "failed", "awaiting_change_review"].includes(result.status)
-      ? result.label
-    : total
-      ? active ? "Execution progress" : progress.label
-      : "Task details";
-  const count = total ? `${runbook.progressCompleted ?? runbook.completedCount}/${total}` : "";
+  // Progress only; the status word is the title badge's (U-01).
+  const label = proposal.visible ? "Plan" : total ? "Steps" : "Details";
+  const count = total && !proposal.visible ? `${runbook.progressCompleted ?? runbook.completedCount}/${total}` : "";
   const tone = proposal.blocked ? "warn" : receiptGate ? "warn" : active ? "info" : result.tone || progress.tone;
   const open = !taskRailIsCollapsed();
   const action = proposal.visible ? "review-task-plan" : "open-task-rail-tab";
@@ -21650,7 +21645,7 @@ function delegationStatusTone(status) {
   const value = String(status || "").toLowerCase();
   if (["completed", "accepted"].includes(value)) return "success";
   if (["failed", "cancelled"].includes(value)) return "danger";
-  if (["running", "working"].includes(value)) return "info";
+  if (["running", "working", "retrying"].includes(value)) return "info";
   if (["waiting_human", "blocked", "incomplete"].includes(value)) return "warn";
   return "neutral";
 }
@@ -21662,8 +21657,9 @@ function delegationStatusLabel(status) {
     accepted: "Accepted",
     running: "Working",
     working: "Working",
-    waiting_human: "Waiting for approval",
-    blocked: "Blocked",
+    retrying: "Retrying",
+    waiting_human: "Needs your decision",
+    blocked: "Needs your decision",
     incomplete: "Incomplete",
     completed: "Completed",
     failed: "Failed",
@@ -21912,7 +21908,7 @@ function renderTaskConversationRail(messages, options = {}) {
     : "";
   return `<section class="task-conversation-rail ${options.center ? "task-conversation-center" : ""} ${parentTaskId ? "has-parent-task" : ""}" data-workspace-focus="task-conversation">
     <header class="task-conversation-rail-header">
-      <div class="task-conversation-title-row"><div><span class="task-start-kicker">Conversation</span><h3>Task conversation</h3></div><div class="task-conversation-header-actions">${renderTaskActivityHeaderEntry(state.workspaceDetail)}${renderTaskFilesHeaderEntry(state.workspaceDetail)}<button class="icon-button task-conversation-search-toggle" type="button" data-action="open-conversation-search" title="Search conversation" aria-label="Search conversation" aria-expanded="${conversationSearch.open}">&#128269;</button>${currentSessionId ? `<button class="task-session-id-copy" type="button" data-action="copy-session-id" data-session-id="${escapeHtml(currentSessionId)}" title="Copy Session ID: ${escapeHtml(currentSessionId)}" aria-label="Copy Session ID ${escapeHtml(currentSessionId)}"><span class="task-session-copy-icon" aria-hidden="true"></span><code>${escapeHtml(compactSessionId(currentSessionId))}</code></button>` : ""}<span class="task-conversation-message-count">${escapeHtml(`${conversationMessageCount} message${conversationMessageCount === 1 ? "" : "s"}`)}</span>${options.center ? "" : '<button class="icon-button task-conversation-toggle" data-action="hide-task-conversation" title="Hide conversation" aria-label="Hide conversation">&#10005;</button>'}</div></div>
+      <div class="task-conversation-title-row"><div><span class="task-start-kicker">Conversation</span><h3>Task conversation</h3></div><div class="task-conversation-header-actions">${renderTaskActivityHeaderEntry(state.workspaceDetail)}${renderTaskFilesHeaderEntry(state.workspaceDetail)}<button class="icon-button task-conversation-search-toggle" type="button" data-action="open-conversation-search" title="Search conversation" aria-label="Search conversation" aria-expanded="${conversationSearch.open}">&#128269;</button><span class="task-conversation-message-count">${escapeHtml(`${conversationMessageCount} message${conversationMessageCount === 1 ? "" : "s"}`)}</span>${options.center ? "" : '<button class="icon-button task-conversation-toggle" data-action="hide-task-conversation" title="Hide conversation" aria-label="Hide conversation">&#10005;</button>'}</div></div>
       ${conversationSearch.open ? `<div class="task-conversation-search" role="search"><label><span aria-hidden="true">&#128269;</span><input type="search" data-field="conversation.query" value="${escapeHtml(conversationSearch.query)}" placeholder="Search this conversation" aria-label="Search this conversation" autocomplete="off" /></label><span class="task-conversation-search-status" data-conversation-search-status aria-live="polite">${conversationSearch.query ? "Searching..." : "Type to search"}</span><button class="icon-button" type="button" data-action="previous-conversation-search-match" title="Previous match (Shift + Enter)" aria-label="Previous search match" disabled>&#8593;</button><button class="icon-button" type="button" data-action="next-conversation-search-match" title="Next match (Enter)" aria-label="Next search match" disabled>&#8595;</button><button class="icon-button" type="button" data-action="close-conversation-search" title="Close search" aria-label="Close conversation search">&#10005;</button></div>` : ""}
     </header>
     ${parentTaskId ? `<div class="subagent-parent-banner"><span><strong>Sub Agent task</strong><small>This conversation belongs to a delegated DAG node.</small></span><button class="secondary" type="button" data-action="open-parent-agent-task" data-session-id="${escapeHtml(parentTaskId)}">Back to main task</button></div>` : ""}
@@ -22432,7 +22428,7 @@ function renderTaskWorkspaceHeader(detail = state.workspaceDetail) {
   return `${renderTaskHeaderBreadcrumb(detail)}
     <div class="title-row task-header-title-row">
       <span class="status-dot ${escapeHtml(status.tone)} ${status.running ? "is-running" : ""} task-title-status" data-task-title-status aria-hidden="true"></span>
-      <h2>${escapeHtml(title)}</h2>
+      <h2 title="${escapeHtml(title)}">${escapeHtml(title)}</h2>
       <span class="badge ${escapeHtml(badgeTone)}">${escapeHtml(badgeLabel)}</span>
     </div>
     ${renderTaskHeaderContext(detail)}`;
@@ -22578,7 +22574,7 @@ function guideStepLabel(status) {
   return ({
     queued: "Queued",
     working: "Working",
-    waiting_human: "Waiting for you",
+    waiting_human: "Needs your decision",
     completed: "Completed",
     failed: "Failed",
     skipped: "Skipped",
@@ -22615,17 +22611,17 @@ function renderTaskGuideRail(detail) {
     : "";
   const headerAction = recoveryAction
     || (receiptGate
-    ? '<span class="badge warn">Waiting for you</span>'
+    ? '<span class="badge warn">Needs your decision</span>'
     : guidance.phase === "verification"
-    ? '<span class="badge warn">Verification required</span>'
+    ? '<span class="badge warn">Needs your decision</span>'
     : canStartWorkflow
     ? '<span class="badge success">Ready</span>'
     : blocker
-      ? `<span class="badge ${blocker.status === "failed" ? "danger" : "warn"}">${escapeHtml(blocker.status === "failed" ? "Failed" : "Waiting for your decision")}</span>`
+      ? `<span class="badge ${blocker.status === "failed" ? "danger" : "warn"}">${escapeHtml(blocker.status === "failed" ? "Failed" : "Needs your decision")}</span>`
       : activeStep
         ? '<span class="badge info">In progress</span>'
       : proposalAwaitingReview
-        ? '<span class="badge warn">Waiting for your decision</span>'
+        ? '<span class="badge warn">Needs your decision</span>'
         : "");
   const statusCounts = [
     ["Working", visibleSteps.filter((step) => step.status === "working").length, "info"],
@@ -22645,13 +22641,14 @@ function renderTaskGuideRail(detail) {
       .map((dependencyId) => steps.find((candidate) => candidate.graph_id === dependencyId)?.title || dependencyId)
       .join(", ");
     const isDispatchReceipt = step.gate_category === "dispatch_receipt";
-    const pendingGate = step.status === "waiting_human" && step.gate_id
+    const pendingGate = renderRecoveryGateMarkup(step, step.dag_id || detail?.agent_dag?.dag_id || "", escapeHtml) ||
+      renderAutomaticRetryNote(step, escapeHtml) || (step.status === "waiting_human" && step.gate_id
       ? `<div class="task-guide-gate-actions" data-task-gate="${escapeHtml(step.gate_id)}"><small>${escapeHtml(isDispatchReceipt ? "The previous attempt has no verifiable result. Abandon it to let My Mate try to resume the workflow." : step.gate_prompt || "This step needs your decision.")}</small>${step.gate_type === "input" && !isDispatchReceipt ? `<label><span class="visually-hidden">Response</span><textarea rows="2" data-task-gate-response="${escapeHtml(step.gate_id)}" placeholder="Add a response (optional)"></textarea></label>` : ""}<div>${isDispatchReceipt ? `<button type="button" class="secondary danger-action compact-button" data-action="resolve-task-agent-dag-gate" data-dag-id="${escapeHtml(step.dag_id || detail?.agent_dag?.dag_id || "")}" data-gate-id="${escapeHtml(step.gate_id)}" data-decision="abandon">Abandon previous attempt</button>` : `<button type="button" class="primary compact-button" data-action="resolve-task-agent-dag-gate" data-dag-id="${escapeHtml(step.dag_id || detail?.agent_dag?.dag_id || "")}" data-gate-id="${escapeHtml(step.gate_id)}" data-decision="continue">${step.gate_type === "input" ? "Submit & continue" : "Approve"}</button><button type="button" class="secondary danger-action compact-button" data-action="resolve-task-agent-dag-gate" data-dag-id="${escapeHtml(step.dag_id || detail?.agent_dag?.dag_id || "")}" data-gate-id="${escapeHtml(step.gate_id)}" data-decision="stop">Reject</button>`}</div></div>`
-      : "";
+      : "");
     return `<div class="task-workflow-node-wrap"><button type="button" class="task-workflow-node ${tone} ${step.status === "working" ? "is-running" : ""}" ${inspection.available ? `data-action="open-agent-delegation-conversation" data-dag-id="${escapeHtml(step.dag_id || detail?.agent_dag?.dag_id || "")}" data-node-id="${escapeHtml(step.step_id)}" title="${escapeHtml(inspection.detail)}"` : "disabled"}>
       <span class="task-workflow-node-marker ${tone}" aria-hidden="true">${step.status === "completed" ? "&#10003;" : escapeHtml(String(step.index + 1))}</span>
       <span class="task-workflow-node-copy"><strong>${escapeHtml(step.title)}</strong><small>${escapeHtml([step.agent_name, dependencyNames ? `After ${dependencyNames}` : "Start"].filter(Boolean).join(" / "))}</small></span>
-      <span class="badge ${tone}">${escapeHtml(guideStepLabel(step.status))}</span>
+      <span class="badge ${step.automatic_retry && step.status !== "waiting_human" ? "info" : tone}">${escapeHtml(step.automatic_retry && step.status !== "waiting_human" ? "Retrying" : guideStepLabel(step.status))}</span>
     </button>${pendingGate}</div>`;
   };
   const workflowMap = proposalAwaitingReview
@@ -22663,7 +22660,7 @@ function renderTaskGuideRail(detail) {
   const workflowDisclosureKey = `workflow:${detail?.session?.session_id || ""}`;
   const workflowExpanded = state.ui.taskGuideGroupsExpanded[workflowDisclosureKey] ?? workflowNeedsAttention;
   return `<section class="task-guide-rail task-workflow-rail" aria-label="Task activity">
-    <header><div><h3>Task activity</h3><small>${escapeHtml(`${proposalAwaitingReview ? "Plan ready for your review" : `${completed} of ${visibleSteps.length} succeeded`} / ${taskExecutionRouteLabel(route)}`)}</small></div>${headerAction}</header>
+    <header><div><h3>Progress</h3><small>${escapeHtml(`${proposalAwaitingReview ? "Plan ready for your review" : `${completed} of ${visibleSteps.length} steps done`} · ${taskExecutionRouteLabel(route)}`)}</small></div>${headerAction}</header>
     <details class="task-workflow-details" data-task-guide-group="${escapeHtml(workflowDisclosureKey)}" ${workflowExpanded ? "open" : ""}>
       <summary>Workflow details <span>${escapeHtml(`${completed}/${visibleSteps.length}`)}</span></summary>
       ${statusCounts.length ? `<div class="task-workflow-statuses">${statusCounts.map(([label, count, tone]) => `<span class="${tone}"><i aria-hidden="true"></i>${escapeHtml(label)} <b>${escapeHtml(String(count))}</b></span>`).join("")}</div>` : ""}
@@ -22945,11 +22942,7 @@ function renderDesktopSidebarContent() {
     const count = getInboxOpenCount();
     return `
       <div class="sidebar-section-header">
-        <strong>Needs attention</strong>
-        <button class="mini-button" data-action="refresh-inbox" aria-label="Refresh inbox">${state.inbox.loading ? "..." : "Refresh"}</button>
-      </div>
-      <div class="sidebar-panel">
-        <div class="registry-item"><strong>${count ? `${count} open item${count === 1 ? "" : "s"}` : "All clear"}</strong><small>${count ? "Decisions and missing input are collected here." : "No task is waiting for you."}</small></div>
+        <strong>${count ? "Needs attention" : "All clear"}</strong>
       </div>
     `;
   }
@@ -22961,10 +22954,9 @@ function renderDesktopSidebarContent() {
     return `
       <div class="sidebar-section-header">
         <strong>Scheduled</strong>
-        <button class="mini-button" data-action="refresh-schedules" aria-label="Refresh scheduled tasks">${state.schedules.loading ? "..." : "Refresh"}</button>
       </div>
       <div class="sidebar-panel">
-        <div class="registry-item"><strong>${enabled} enabled</strong><small>${next ? `Next ${formatWorkspaceTimestamp(next.next_run_at)}` : "No upcoming run"}</small></div>
+        <div class="registry-item"><strong>${next ? `Next run ${formatWorkspaceTimestamp(next.next_run_at)}` : "No upcoming run"}</strong><small>${enabled} enabled</small></div>
       </div>
     `;
   }
@@ -23138,7 +23130,7 @@ function renderInboxWorkspace() {
     <section class="product-surface inbox-surface inbox-page-surface">
       <div class="product-surface-heading product-page-heading inbox-page-header">
         <div><h3>${loadingWithoutData ? "Checking for updates" : count ? "Your attention is needed" : "Nothing needs your attention"}</h3><p>${loadingWithoutData ? "Approvals, questions, and blocked Tasks will appear shortly." : count ? "Only decisions that can change or unblock a Task appear here." : "My Mate will bring approvals, questions, and blocked Tasks here."}</p></div>
-        <span class="badge ${loadingWithoutData ? "neutral" : count ? "warn" : "success"}">${loadingWithoutData ? "Loading" : count ? `${count} open` : "All clear"}</span>
+        ${loadingWithoutData ? '<span class="badge neutral">Loading</span>' : ""}
       </div>
       ${resourcePresentation === "stale" || resourcePresentation === "error" ? renderResourceStatus(state.resources.inbox, count, { errorTitle: "Inbox unavailable", staleTitle: "Showing saved Inbox items" }) : ""}
       ${renderWorkspaceReviewSurface()}
@@ -23253,7 +23245,6 @@ function renderScheduleManager() {
     <section class="schedule-settings-panel scheduled-workspace-panel">
       <div class="autonomy-policy-heading">
         <div><h3>Scheduled Tasks</h3><p>${escapeHtml(`${state.schedules.items.length} schedule${state.schedules.items.length === 1 ? "" : "s"}`)}</p></div>
-        <button class="primary" data-action="new-schedule" ${state.schedules.saving ? "disabled" : ""}>New schedule</button>
       </div>
       ${scheduleResourcePresentation === "stale" || scheduleResourcePresentation === "error" ? renderResourceStatus(state.resources.schedules, state.schedules.items.length, { errorTitle: "Scheduled Tasks unavailable", staleTitle: "Showing saved schedules" }) : ""}
       ${state.schedules.editorOpen ? `
@@ -23892,7 +23883,6 @@ function renderTaskWorkspaceSurface() {
   }
   const alerts = [
     state.error && !isConnectivityError(state.error) ? `<div class="alert danger">${escapeHtml(state.error)}</div>` : "",
-    state.notice ? `<div class="alert success">${escapeHtml(state.notice)}</div>` : "",
     state.streamError ? `<div class="alert warn">${escapeHtml(state.streamError)}</div>` : "",
   ].filter(Boolean).join("");
   const statusBanner = controlPlaneBanner();
@@ -23994,7 +23984,7 @@ function render() {
       : state.activeNav === "inbox"
         ? "Approvals, questions, and blocked tasks that specifically need you."
       : state.activeNav === "scheduled"
-        ? "Run model-backed tasks once or on a recurring schedule with bounded pre-authorization."
+        ? "Run a Task once at a set time, or on a repeating schedule."
       : state.activeNav === "library"
         ? "Reusable workflows and results without exposing authoring internals."
       : state.activeNav === "settings"
@@ -24078,7 +24068,7 @@ function render() {
             ${state.activeNav === "orchestrator"
               ? `${workspaceSession && !state.ui.taskConversationVisible ? '<button class="icon-button" data-action="show-task-conversation" title="Show conversation" aria-label="Show conversation">&#9776;</button>' : ""}${workspaceSession ? renderTaskExecutionCenterTrigger(state.workspaceDetail) : ""}`
               : state.activeNav === "inbox"
-                ? `<button class="primary" data-action="refresh-inbox" ${state.inbox.loading ? "disabled" : ""}>${state.inbox.loading ? "Refreshing..." : "Refresh"}</button>`
+                ? `<button class="secondary" data-action="refresh-inbox" ${state.inbox.loading ? "disabled" : ""}>${state.inbox.loading ? "Refreshing..." : "Refresh"}</button>`
               : state.activeNav === "scheduled"
                 ? `<button class="secondary" data-action="refresh-schedules" ${state.schedules.loading ? "disabled" : ""}>${state.schedules.loading ? "Refreshing..." : "Refresh"}</button><button class="primary" data-action="new-schedule">New schedule</button>`
               : state.activeNav === "library"
@@ -24601,6 +24591,8 @@ function handleChange(target) {
     return;
   }
   if (field === "planner.intent") {
+    // Ignore a replaced composer's stale value.
+    if (target.isConnected === false) return;
     state.planner.intent = value;
     if (!state.planner.templateLocked) state.planner.templateId = "";
     state.planner.recommendation = null;
@@ -24935,6 +24927,8 @@ function syncTextareaState(target) {
   }
 
   if (field === "planner.intent") {
+    // Ignore a replaced composer's stale value.
+    if (target.isConnected === false) return;
     state.planner.intent = value;
     if (!state.planner.templateLocked) state.planner.templateId = "";
     state.planner.recommendation = null;
@@ -26442,6 +26436,7 @@ document.addEventListener("change", (event) => {
 });
 
 document.addEventListener("pointerdown", (event) => {
+  if (!event.target.closest?.(".task-execution-options")) taskComposerController.closeRouteMenu();
   const mermaidCanvas = event.target.closest?.(".artifact-mermaid-canvas");
   if (mermaidCanvas && event.button === 0) {
     const diagram = mermaidCanvas.closest(".artifact-mermaid");
@@ -26849,7 +26844,13 @@ document.addEventListener("drop", (event) => {
 });
 
 document.addEventListener("keydown", (event) => {
+  // Enter during IME composition picks a candidate (U-14).
+  if (event.isComposing || event.keyCode === 229) return;
   const key = event.key;
+  if (key === "Escape" && taskComposerController.closeRouteMenu()) {
+    event.preventDefault();
+    return;
+  }
   if ((event.ctrlKey || event.metaKey) && key.toLowerCase() === "f" && state.activeNav === "orchestrator" && state.workspaceDetail?.session) {
     event.preventDefault();
     openConversationSearch();
