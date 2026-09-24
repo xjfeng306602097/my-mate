@@ -173,5 +173,8 @@ export function isRecommendationNewerThanSnapshot(
   if (recommendation.snapshot_version !== null) {
     return recommendation.memory_version > recommendation.snapshot_version;
   }
-  return Boolean(snapshotCreatedAt && recommendation.updated_at > snapshotCreatedAt);
+  // Not frozen into the snapshot at all. A memory written in the same
+  // millisecond the snapshot was taken is still not part of it, so the
+  // comparison is inclusive (timestamps are millisecond ISO strings).
+  return Boolean(snapshotCreatedAt && recommendation.updated_at >= snapshotCreatedAt);
 }

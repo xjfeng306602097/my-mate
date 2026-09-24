@@ -284,3 +284,15 @@ test("M8 proactive recommendation alerts never persist Private Memory plaintext"
     .join("\n");
   assert.doesNotMatch(persisted, /renewal concession|seven percent|nebula-private/i);
 });
+
+test("M8 treats a memory written in the snapshot's own millisecond as newer than the snapshot", () => {
+  // Deterministic reproduction of an intermittent failure: when createSession and
+  // createMemory land in the same millisecond, the memory is still not part of
+  // the frozen snapshot and must be recommended.
+  const at = "2026-09-24T01:00:00.000Z";
+  const recommendation = { snapshot_version: null, memory_version: 1, updated_at: at } as Parameters<typeof isRecommendationNewerThanSnapshot>[0];
+  assert.equal(isRecommendationNewerThanSnapshot(recommendation, at), true);
+  assert.equal(isRecommendationNewerThanSnapshot({ ...recommendation, updated_at: "2026-09-24T00:59:59.999Z" }, at), false);
+  assert.equal(isRecommendationNewerThanSnapshot({ ...recommendation, snapshot_version: 1 }, at), false, "a frozen version is compared by version, not time");
+  assert.equal(isRecommendationNewerThanSnapshot({ ...recommendation, snapshot_version: 1, memory_version: 2 }, at), true);
+});
