@@ -149,7 +149,7 @@ export function renderTaskProgressFloat(model, escapeHtml) {
     const detail = item.detail || (isCurrent && item.state !== "pending" ? STATE_LABEL[item.state] : "");
     return `<li class="task-progress-float-item is-${item.state} ${isCurrent ? "is-focus" : ""}" ${isCurrent ? 'aria-current="step"' : ""}>
       <span class="task-progress-float-marker" aria-hidden="true">${marker(item, index, escapeHtml)}</span>
-      <span class="task-progress-float-copy"><strong>${escapeHtml(item.title)}</strong>${detail ? `<small>${escapeHtml(detail)}</small>` : ""}<span class="visually-hidden">${escapeHtml(STATE_LABEL[item.state])}</span>${isCurrent && inlineAction ? actionButton(model.action, escapeHtml) : ""}</span>
+      <span class="task-progress-float-copy"><strong>${escapeHtml(item.title)}</strong>${detail ? `<small>${escapeHtml(detail)}</small>` : ""}${detail === STATE_LABEL[item.state] ? "" : `<span class="visually-hidden">${escapeHtml(STATE_LABEL[item.state])}</span>`}${isCurrent && inlineAction ? actionButton(model.action, escapeHtml) : ""}</span>
     </li>`;
   }).join("");
   const summary = model.plan ? `${model.total} step${model.total === 1 ? "" : "s"} · waiting for your review` : `${model.done} of ${model.total} done`;
