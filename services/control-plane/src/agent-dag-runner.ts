@@ -1044,6 +1044,24 @@ interface NodeCompletionAssessment {
   issues: string[];
   expected_artifacts: string[];
   missing_artifacts: string[];
+  /** The step needs web evidence but was given no web tool: retrying the same way cannot work. */
+  web_tools_unavailable?: boolean;
+}
+
+/** Web tools this step's Agent is allowed, whatever its task was later narrowed to. */
+function agentWebTools(task: AgentTaskRecord): string[] {
+  const denied = new Set(task.binding_snapshot.tool_policy.denied_tools);
+  return task.binding_snapshot.tool_policy.allowed_tools.filter((tool) => WEB_EVIDENCE_TOOLS.has(tool) && !denied.has(tool));
+}
+
+/** A step that must bring back web evidence but can call no web tool. */
+function webEvidenceStepWithoutWebTools(dag: AgentDagRecord, task: AgentTaskRecord, node: AgentDagNode): boolean {
+  const issues = Array.isArray(node.metadata.completion_contract_issues) ? node.metadata.completion_contract_issues.map(String) : [];
+  const needsWeb = node.metadata.evidence_mode === "live_verified"
+    || node.metadata.requires_live_verification === true
+    || node.metadata.completion_limit_reason === "missing_web_tools"
+    || issues.some((issue) => /requires Web evidence|needs web evidence/iu.test(issue));
+  return needsWeb && !allowedTools(dag, task, node).some((tool) => WEB_EVIDENCE_TOOLS.has(tool));
 }
 
 function semanticResultFailure(value: unknown, summary: string): { status: "blocked" | "failed"; reason: string } | null {
@@ -1244,10 +1262,15 @@ function assessNodeCompletion(input: {
     /\b(?:research|investigate|compare|survey|latest|current|today|weather|live)\b/iu.test(objective) ||
     /(?:权威|实时|今天|今日|调研|研究|搜索|检索|竞品|最新|天气)/u.test(objective)
   )));
-  if (requiresWebEvidence) {
-    const webActions = conversationActionsAcross(input.sessionIds).filter((action) =>
+  const webActions = requiresWebEvidence
+    ? conversationActionsAcross(input.sessionIds).filter((action) =>
       ["web_search", "web_fetch", "browser_navigate", "browser_snapshot"].includes(action.tool_name) && action.status === "succeeded",
-    );
+    )
+    : [];
+  const webToolsUnavailable = requiresWebEvidence && !webActions.length && !effectiveTools.some((tool) => WEB_EVIDENCE_TOOLS.has(tool));
+  if (webToolsUnavailable) {
+    issues.push("This step needs web evidence, but it runs without any web tool (web_search, web_fetch).");
+  } else if (requiresWebEvidence) {
     if (!webActions.length) issues.push("The current node requires Web evidence, but no successful Web action was recorded.");
   } else if (isJoinAggregator && nodeMetadata.requires_upstream_evidence === true && input.node && input.dag) {
     const missingUpstream = input.node.depends_on.filter((dependencyId) => {
@@ -1290,6 +1313,7 @@ function assessNodeCompletion(input: {
     issues,
     expected_artifacts: expectedArtifacts,
     missing_artifacts: missingArtifacts,
+    ...(webToolsUnavailable ? { web_tools_unavailable: true } : {}),
   };
 }
 
@@ -3927,6 +3951,16 @@ export class AgentDagRunner {
         const decision = gate.status === "rejected" ? "stop" : typeof response.decision === "string" ? response.decision : "continue";
         const completedAttempts = Math.max(1, Number(node.metadata.completion_attempts || 1));
         if (decision === "continue") {
+          // A web research step that was started without web tools (for
+          // example a plan approved with an empty tool list) gets its Agent's
+          // own web tools back when the user asks to retry it (docs/146 U-23).
+          const restoredWebTools = task && webEvidenceStepWithoutWebTools(dag, task, node) ? agentWebTools(task) : [];
+          if (task && restoredWebTools.length) {
+            task.permission_ceiling = {
+              ...task.permission_ceiling,
+              allowed_tools: [...new Set([...task.permission_ceiling.allowed_tools, ...restoredWebTools])],
+            };
+          }
           const requestedLimit = Number(response.max_completion_attempts);
           const nextLimit = Number.isInteger(requestedLimit) && requestedLimit > completedAttempts
             ? Math.min(24, requestedLimit)
@@ -3951,7 +3985,7 @@ export class AgentDagRunner {
             task.context = { ...task.context, max_completion_attempts: nextLimit, completion_limit_decision: { decision, gate_id: gate.gate_id, response } };
             saveAgentTask(task, { recovery: true });
           }
-          appendDagNodeEvent({ dag, node, type: "loop.decision.applied", payload: { gate_id: gate.gate_id, decision, next_attempt: completedAttempts + 1, max_completion_attempts: nextLimit }, idempotencySuffix: gate.gate_id });
+          appendDagNodeEvent({ dag, node, type: "loop.decision.applied", payload: { gate_id: gate.gate_id, decision, next_attempt: completedAttempts + 1, max_completion_attempts: nextLimit, ...(restoredWebTools.length ? { restored_tools: restoredWebTools } : {}) }, idempotencySuffix: gate.gate_id });
           this.saveDag(dag, { recovery: true });
           continue;
         }
@@ -4976,8 +5010,10 @@ export class AgentDagRunner {
         ? Math.max(0, Number(node.metadata.completion_no_progress_count || 0)) + 1
         : 0;
       const noProgressThreshold = completionNoProgressLimit(dag, node, task);
-      const completionLimitReason: "completion_attempt_limit" | "no_progress" | "provider_unavailable" | null = unsatisfiedRepeatable
-        ? (transportInterrupted
+      // Without a web tool another attempt cannot bring back web evidence: ask
+      // at once instead of spending the remaining attempts (docs/146 U-23).
+      const completionLimitReason: "completion_attempt_limit" | "no_progress" | "provider_unavailable" | "missing_web_tools" | null = unsatisfiedRepeatable
+        ? completionAssessment.web_tools_unavailable ? "missing_web_tools" : (transportInterrupted
             ? transportRetryExhausted ? "provider_unavailable" : null
             : noProgressCount >= noProgressThreshold
               ? "no_progress"
@@ -5327,6 +5363,8 @@ export class AgentDagRunner {
       } else if (continuationOutcome === "limit") {
         const noProgress = completionLimitReason === "no_progress";
         const providerUnavailable = completionLimitReason === "provider_unavailable";
+        const missingWebTools = completionLimitReason === "missing_web_tools";
+        const retryWebTools = missingWebTools ? agentWebTools(task) : [];
         // The prompt is shown to the user as-is: say what happened in plain
         // words; the internal completion issues stay on the event for audit.
         const openWork = completionAssessment.missing_artifacts.length
@@ -5339,7 +5377,11 @@ export class AgentDagRunner {
           config: {
             gate_type: "input",
             category: COMPLETION_CONTRACT_GATE_CATEGORY,
-            prompt: providerUnavailable
+            prompt: missingWebTools
+              ? retryWebTools.length
+                ? `This step has to search the web, but it was started without web tools, so another attempt the same way cannot work. Retry gives it its Agent's web tools (${retryWebTools.join(", ")}); you can also keep what it has so far, or stop here.`
+                : "This step has to search the web, but neither the step nor its Agent has a web tool. Keep what it has so far or stop here, then give the step an Agent with web_search and web_fetch."
+              : providerUnavailable
               ? `The model service stopped responding on this step. My Mate retried ${transportBackoff.length} ${transportBackoff.length === 1 ? "time" : "times"} and nothing was lost. Retry when the service is back, or stop here.`
               : noProgress
                 ? `This step made no new progress on its last attempts.${openWork} Retry it, keep what it has produced so far, or stop here.`
@@ -5349,7 +5391,7 @@ export class AgentDagRunner {
               properties: {
                 // Offer only the choices that make sense: after an interruption
                 // with no completed work there is nothing partial to keep.
-                decision: { enum: providerUnavailable ? ["continue", "stop"] : ["continue", "accept_partial", "stop"] },
+                decision: { enum: providerUnavailable ? ["continue", "stop"] : missingWebTools && !retryWebTools.length ? ["accept_partial", "stop"] : ["continue", "accept_partial", "stop"] },
                 max_completion_attempts: { type: "integer", minimum: completionAttempts + 1 },
               },
               required: ["decision"],
@@ -5359,7 +5401,7 @@ export class AgentDagRunner {
         });
         node.metadata = { ...node.metadata, completion_limit_gate_id: gate.gate_id };
         appendDagNodeEvent({ dag, node, type: "node.completion.limit_reached", payload: { gate_id: gate.gate_id, attempt: completionAttempts, max_attempts: maxCompletionAttempts, issues: completionAssessment.issues, limit_reason: completionLimitReason ?? "completion_attempt_limit", ...(providerUnavailable ? { transport_interruptions: transportInterruptions } : {}) } });
-        appendDagNodeEvent({ dag, node, type: "node.waiting_human", payload: { gate_id: gate.gate_id, gate_type: gate.gate_type, prompt: gate.prompt, reason: providerUnavailable ? "provider_unavailable" : noProgress ? "completion_no_progress" : "completion_attempt_limit" } });
+        appendDagNodeEvent({ dag, node, type: "node.waiting_human", payload: { gate_id: gate.gate_id, gate_type: gate.gate_type, prompt: gate.prompt, reason: providerUnavailable ? "provider_unavailable" : missingWebTools ? "missing_web_tools" : noProgress ? "completion_no_progress" : "completion_attempt_limit" } });
       } else if (continuationOutcome === "blocked") {
         // If the turn was actually defeated by missing Workspace write
         // authorization (not by semantic incompleteness), convert the dead

@@ -208,6 +208,8 @@ export function resolveAgentCapabilities(input: {
   missionRevisionId: string;
   requirements: AgentRequirement[];
   availableToolNames?: Iterable<string>;
+  /** Gaps the caller found in the plan itself, such as a step's own tool list. */
+  additionalGaps?: AgentCapabilityGap[];
   createdAt?: string;
 }): AgentCapabilityPlanRecord {
   const workspaceId = input.workspaceId || "default";
@@ -235,6 +237,7 @@ export function resolveAgentCapabilities(input: {
       : null;
     if (!selected) gaps.push(...gapsFor(requirement, ranked));
   }
+  gaps.push(...(input.additionalGaps || []));
   const timestamp = input.createdAt || nowIso();
   const readyCount = Object.values(selectedBindings).filter(Boolean).length;
   const status: AgentCapabilityPlanRecord["status"] = gaps.some((gap) => gap.blocking)

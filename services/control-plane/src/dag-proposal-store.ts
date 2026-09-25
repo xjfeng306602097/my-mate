@@ -4,6 +4,7 @@ import { getJsonStorageBackend } from "./storage-backend.js";
 import { resolveAgentCapabilities } from "./agent-capability-resolver.js";
 import { synchronizeMissionEvolution } from "./mission-evolution.js";
 import type {
+  AgentCapabilityGap,
   AgentCapabilityPlanRecord,
   AgentRequirement,
   DagProposalRecord,
@@ -127,6 +128,29 @@ export function buildProposalAgentRequirements(input: {
     });
 }
 
+const WEB_EVIDENCE_TOOLS = new Set(["web_search", "web_fetch", "browser_navigate", "browser_snapshot"]);
+
+/**
+ * A step that must bring back live web evidence while its own tool list
+ * leaves out every web tool can never finish; say so before approval
+ * (docs/146 U-23). An omitted list inherits the Agent's tools and is fine.
+ */
+export function proposalWebToolGaps(definition: NonNullable<DagProposalRecord["dag_definition"]>): AgentCapabilityGap[] {
+  return definition.nodes
+    .filter((node) => !!node.agent_selector
+      && (node.metadata.evidence_mode === "live_verified" || node.metadata.requires_live_verification === true)
+      && node.metadata.allowed_tools_explicit === true
+      && !node.allowed_tools.some((tool) => WEB_EVIDENCE_TOOLS.has(tool)))
+    .map((node) => ({
+      gap_id: `capability_gap_web_tools_${node.node_id}`,
+      requirement_id: `${definition.definition_id}:${node.node_id}`,
+      kind: "tool" as const,
+      value: `${node.name || node.node_id} needs web research but its tool list has no web tool.`,
+      blocking: true,
+      resolution_hint: "Add web_search and web_fetch to this step's Tools, or clear the list so it uses its Agent's tools.",
+    }));
+}
+
 export function saveDagProposal(proposal: DagProposalRecord): DagProposalRecord {
   const normalized = normalizeDagProposalRecord(proposal);
   writePrimaryDagProposal(normalized as unknown as Record<string, unknown>);
@@ -178,6 +202,7 @@ export function createDagProposal(input: {
       sessionId: input.sessionId,
       missionRevisionId: evolution.revision.revision_id,
       requirements,
+      additionalGaps: proposalWebToolGaps(input.dagDefinition),
       createdAt: timestamp,
     });
     capabilityPlanId = capabilityPlan.plan_id;
@@ -255,6 +280,7 @@ export function refreshDagProposalCapabilityPlan(input: {
       assignments: input.proposal.assignments,
     }),
     availableToolNames: input.availableToolNames,
+    additionalGaps: proposalWebToolGaps(input.proposal.dag_definition),
     createdAt: timestamp,
   });
   const warningPattern = /^(?:\d+ Agent capability gap\(s\) must be resolved before execution\.|Agent capability gap:)/u;
