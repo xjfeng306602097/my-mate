@@ -588,6 +588,17 @@ export async function runDesktopConversationResilienceE2e() {
     const agentVersion = await createResilienceAgent();
     evidence.phases.push({ name: "slow_provider_verified", ok: true, endpoint: providerUrl, agent_id: resilienceAgentId, agent_version: agentVersion });
 
+    // Fixture records are hidden by default. Opt in through the real control
+    // in this isolated profile instead of making test Providers look like users'.
+    await navigate(client, `${studioBase}/?nav=operations`);
+    await waitFor(client, "!!document.querySelector('[data-action=\"toggle-test-data-visibility\"]')");
+    const fixtureToggle = '[data-action="toggle-test-data-visibility"]';
+    if (await evaluate(client, `document.querySelector(${JSON.stringify(fixtureToggle)})?.textContent.trim() === 'Show in lists'`)) {
+      await mouseClick(client, fixtureToggle);
+    }
+    await waitFor(client, "document.querySelector('[data-action=\"toggle-test-data-visibility\"]')?.textContent.trim() === 'Hide in lists'");
+    evidence.phases.push({ name: "isolated_fixture_visibility_enabled_through_ui", ok: true });
+
     const sessionId = await createSession(agentVersion);
     evidence.session_id = sessionId;
     await navigate(client, `${studioBase}/?nav=orchestrator&session=${encodeURIComponent(sessionId)}`);
@@ -765,6 +776,7 @@ export async function runDesktopConversationResilienceE2e() {
     );
     await provider?.close().catch(() => null);
     client?.close();
+    console.log(JSON.stringify({ ok: evidence.ok, evidence_file: path.join(outputDir, "evidence.json") }));
   }
 }
 

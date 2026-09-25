@@ -25,6 +25,8 @@ for (const streaming of [false, true]) {
       ["The tasks are running, not waiting for your approval.", false],
       ["The tasks are no longer awaiting permission.", false],
       ["The task isn't waiting for permission.", false],
+      ["The task is not waiting for approval, but once you approve I will execute the export.", true],
+      ["无需等待授权；但你确认后我将执行导出。", true],
       ["正在等待批准。", true],
       ["I am waiting for your approval.", true],
       ["不是等待批准。但导出需要等待授权。", true],

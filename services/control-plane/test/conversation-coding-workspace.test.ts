@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import fs from "node:fs";
+import { createRequire, syncBuiltinESMExports } from "node:module";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
@@ -314,6 +315,33 @@ test("Conversation coding batch rolls back earlier operations when a later opera
     assert.equal(fs.readFileSync(path.join(transaction!.sandbox_root, "src", "edit.ts"), "utf8"), "export const value = 1;\n");
     assert.equal(transaction!.operation_ledger.at(-1)?.status, "failed");
   } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("Windows missing guarded-write receipt fails the workspace operation without a successful replay", { skip: process.platform !== "win32" }, () => {
+  const { root, session } = fixture();
+  const childProcess = createRequire(import.meta.url)("node:child_process") as typeof import("node:child_process");
+  const original = childProcess.spawnSync;
+  try {
+    (childProcess as { spawnSync: typeof childProcess.spawnSync }).spawnSync = (() => (
+      { status: 0, signal: null, output: [], pid: 1, stdout: "", stderr: "", error: undefined }
+    )) as unknown as typeof childProcess.spawnSync;
+    syncBuiltinESMExports();
+    const write = () => applyConversationWorkspaceOperations({
+      session,
+      idempotencyKey: "missing-windows-write-receipt",
+      operations: [{ kind: "write", path: "receipt.txt", content: "must not succeed\n" }],
+    });
+    assert.throws(write, (error: unknown) => (error as { code?: string }).code === "workspace_guarded_write_failed");
+    assert.throws(write, (error: unknown) => (error as { code?: string }).code === "workspace_guarded_write_failed");
+    const transaction = getConversationCodingTransaction(session.session_id)!;
+    assert.equal(transaction.operation_ledger.filter((entry) => entry.idempotency_key === "missing-windows-write-receipt").length, 1);
+    assert.equal(transaction.idempotency_index["missing-windows-write-receipt"]?.status, "failed");
+    assert.equal(fs.existsSync(path.join(transaction.sandbox_root, "receipt.txt")), false);
+  } finally {
+    (childProcess as { spawnSync: typeof childProcess.spawnSync }).spawnSync = original;
+    syncBuiltinESMExports();
     fs.rmSync(root, { recursive: true, force: true });
   }
 });

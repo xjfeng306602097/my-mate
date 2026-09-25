@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
+import { createHash } from "node:crypto";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import http from "node:http";
 import path from "node:path";
@@ -17,11 +18,16 @@ const gateway = "http://127.0.0.1:" + (portBase + 1);
 const studio = "http://127.0.0.1:" + (portBase + 2);
 const model = "dag-file-contract-fixture";
 const connectionId = "dag-file-contract-fixture-provider";
-const markdown = "# Salary report\n\nDAG_FILE_PREVIEW_VERIFIED\n\nA: 100 units. B: 120 units.\n";
+const sourceA = "SOURCE_A_RECEIPT_731";
+const sourceB = "SOURCE_B_RECEIPT_947";
+const markdown = `# Salary report\n\nDAG_FILE_PREVIEW_VERIFIED\n\nA: 100 units (${sourceA}). B: 120 units (${sourceB}).\n`;
 const delay = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 const evidence = { scope: "Real source Electron input, local deterministic Provider, isolated profile and services", profile, workspace, port_base: portBase, steps: [], screenshots: [], provider_calls: [], ok: false };
 let desktop, client, provider;
 let desktopLog = "";
+const heldChildResponses = [];
+let holdChildResponses = false;
+function releaseHeldChildResponses() { while (heldChildResponses.length) heldChildResponses.shift()(); }
 
 async function json(url, options = {}) {
   const response = await fetch(url, { ...options, headers: { "content-type": "application/json", ...options.headers }, signal: AbortSignal.timeout(15_000) });
@@ -80,7 +86,7 @@ async function createProvider() {
         const reducer = user.includes("Act as the Main Agent completing a multi-Agent task.");
         const child = /Runtime capabilities \(authoritative|Your assigned task|Direct dependency results \(durable/u.test(user);
         const writeGoal = child && user.includes("SALARY_WRITER_NODE");
-        const requestedCase = user.includes("BATCH_CAPABILITY_E2E") ? "blocked" : user.includes("BATCH_WRITER_E2E") ? "writer" : null;
+        const requestedCase = user.includes("BATCH_CAPABILITY_E2E") ? "blocked" : user.includes("BATCH_ROLE_CORRECTION_E2E") ? "role" : user.includes("BATCH_WRITER_E2E") ? "writer" : null;
         let toolCall = null;
         let content = "Hi! Ready for the isolated DAG validation.";
         const call = (name, args, id) => ({ id, type: "function", function: { name, arguments: JSON.stringify(args) } });
@@ -90,24 +96,31 @@ async function createProvider() {
         } else if (reducer) {
           content = "The specialist notes and salary report are complete. salary_report_2025.md is ready to preview and review in Files.";
         } else if (child) {
+          const childFact = user.includes("Notes A") || user.includes("note A=100") ? `A=100 ${sourceA}` : user.includes("Notes B") || user.includes("note B=120") ? `B=120 ${sourceB}` : null;
+          if (!writeGoal && !childFact) throw new Error("Reader request did not identify its assigned A or B fact.");
           if (writeGoal && !results.includes("salary_report_2025.md")) {
+            if (!user.includes(sourceA) || !user.includes(sourceB)) throw new Error("Writer did not receive both durable child receipts before file generation.");
+            evidence.writer_dependency_input = { contains_source_a: user.includes(sourceA), contains_source_b: user.includes(sourceB) };
             toolCall = call("workspace_apply_operations", { idempotency_key: "salary-write", operations: [{ kind: "write", path: "salary_report_2025.md", content: markdown }] }, "salary-write-call");
-          } else content = JSON.stringify({ text: writeGoal ? "The salary report has been written to the workspace." : "Supplied note verified: salary A=100, salary B=120." });
+          } else content = JSON.stringify({ text: writeGoal ? "The salary report has been written to the workspace." : `Supplied note verified: salary ${childFact}.` });
         } else if (requestedCase) {
-          if (!toolResults.some((message) => /agent_capability_gap|dag_id/.test(String(message.content)))) {
+          const roleMismatch = results.includes("agent_role_binding_mismatch");
+          if (!toolResults.some((message) => /agent_capability_gap|dag_id/.test(String(message.content))) || (requestedCase === "role" && roleMismatch && !results.includes("dag_id"))) {
             toolCall = call("delegate_batch", {
-              name: "Salary notes and report", objective: "Combine supplied salary notes into a report.", idempotency_key: `salary-${requestedCase}`,
+              name: "Salary notes and report", objective: "Combine supplied salary notes into a report.", idempotency_key: requestedCase === "role" ? `salary-role-${roleMismatch ? "corrected" : "invalid"}` : `salary-${requestedCase}`,
               tasks: [
                 { name: "Notes A", objective: "Return the supplied salary note A=100. Do not browse or create files.", agent_id: "salary-notes-reader" },
                 { name: "Notes B", objective: "Return the supplied salary note B=120. Do not browse or create files.", agent_id: "salary-notes-reader" },
               ],
-              synthesis: { name: "Salary report", objective: "SALARY_WRITER_NODE: 汇总所有上游结果，把最终报告同时写入工作区文件 salary_report_2025.md。", agent_id: requestedCase === "blocked" ? "salary-notes-reader" : "salary-report-writer" },
-            }, `batch-${requestedCase}`);
+              synthesis: { name: "Salary report", objective: "SALARY_WRITER_NODE: 汇总所有上游结果，把最终报告同时写入工作区文件 salary_report_2025.md。", agent_id: requestedCase === "blocked" ? "salary-notes-reader" : "salary-report-writer", ...(requestedCase === "role" ? { role: roleMismatch ? "worker" : "reviewer" } : {}) },
+            }, requestedCase === "role" ? `batch-role-${roleMismatch ? "corrected" : "invalid"}` : `batch-${requestedCase}`);
           } else content = results.includes("agent_capability_gap")
             ? "无法启动这次派工：汇总 Agent 没有工作区写权限。请改用有写权限的 Agent，或先返回研究文本再交给 Writer 保存 salary_report_2025.md。"
             : "The specialist DAG is running with its authorized Writer. The result will appear when execution finishes.";
         }
-        evidence.provider_calls.push({ child, reducer, requested_case: requestedCase, tools, tool: toolCall?.function.name || null, tool_results: toolResults.map((message) => message.content), user_excerpt: user.slice(0, 450), system_excerpt: system.slice(0, 120) });
+        const heldChild = holdChildResponses && child && !writeGoal;
+        evidence.provider_calls.push({ child, held_child: heldChild, reducer, requested_case: requestedCase, tools, tool: toolCall?.function.name || null, tool_args: toolCall ? JSON.parse(toolCall.function.arguments) : null, tool_results: toolResults.map((message) => message.content), user_excerpt: user.slice(0, 450), system_excerpt: system.slice(0, 120) });
+        const respond = () => {
         if (!payload.stream) {
           response.writeHead(200, { "content-type": "application/json" });
           response.end(JSON.stringify({ choices: [{ message: { role: "assistant", content: toolCall ? null : content, ...(toolCall ? { tool_calls: [toolCall] } : {}) }, finish_reason: toolCall ? "tool_calls" : "stop" }], usage: { prompt_tokens: 32, completion_tokens: 24 } })); return;
@@ -115,6 +128,8 @@ async function createProvider() {
         response.writeHead(200, { "content-type": "text/event-stream" });
         for (const chunk of [{ choices: [{ index: 0, delta: toolCall ? { tool_calls: [{ index: 0, ...toolCall }] } : { content }, finish_reason: null }] }, { choices: [{ index: 0, delta: {}, finish_reason: toolCall ? "tool_calls" : "stop" }], usage: { prompt_tokens: 32, completion_tokens: 24 } }]) response.write(`data: ${JSON.stringify({ id: "salary-fixture", object: "chat.completion.chunk", model, ...chunk })}\n\n`);
         response.end("data: [DONE]\n\n");
+        };
+        if (heldChild) heldChildResponses.push(respond); else respond();
       } catch (error) { response.writeHead(500); response.end(String(error)); }
     });
   });
@@ -180,23 +195,73 @@ try {
   assert.equal(evidence.provider_calls.filter((call) => call.child).length, 0, "No upstream research node may start before full batch validation");
   const blockedDispatches = evidence.provider_calls.filter((call) => call.requested_case === "blocked" && call.tool === "delegate_batch").length;
   assert.equal(blockedDispatches, 1, "A capability gap must not automatically repeat the same impossible delegation");
-  await wait(() => evaluate("document.querySelector('.task-header-title-row > .badge')?.textContent === 'Waiting for you' && !!document.querySelector('[data-action=\"review-task-conversation\"]')"), "blocked status and recovery action rendered");
+  await wait(() => evaluate("document.querySelector('.task-header-title-row > .badge')?.textContent === 'Needs your decision' && document.body.innerText.includes('The task is blocked') && document.body.innerText.includes('Step needs your decision')"), "blocked status and recovery guidance rendered");
   assert.equal(await evaluate("document.body.innerText.includes('Model response interrupted')"), false);
   assert.equal(await evaluate("document.body.innerText.includes('The task is ready to start')"), false, "A blocked task must not be presented as ready to start");
   evidence.blocked_result = { checkpoint_status: blocked.task_checkpoint.status, completion_contract: blocked.task_checkpoint.provider_state.completion_contract, delegation_attempts: blockedDispatches };
   evidence.steps.push({ name: "readonly_synthesis_rejected_atomically_with_recovery_and_no_repeated_delegation", ok: true });
   await capture("01-readonly-batch-rejected");
+  const roleSession = await newSession(); evidence.role_correction_session_id = roleSession;
+  await type('[aria-label="Message My Mate"]', "Use parallel specialist help on the supplied salary notes. BATCH_ROLE_CORRECTION_E2E"); await click('[data-action="orchestrator-send-message"]');
+  const roleCorrected = await wait(async () => { const detail = await json(`${gateway}/api/sessions/${roleSession}`); return detail.agent_dag?.status === "completed" && detail.workspace_change_set?.changes?.some((change) => change.relative_path === "salary_report_2025.md") ? detail : null; }, "same-conversation invalid role corrected with a new idempotency key", 90_000);
+  const roleDispatches = evidence.provider_calls.filter((call) => call.requested_case === "role" && call.tool === "delegate_batch");
+  assert.equal(roleDispatches.length, 2, "Invalid role must be retried exactly once with a different delegate_batch idempotency key");
+  assert.deepEqual({ ...roleDispatches[0].tool_args, idempotency_key: "", synthesis: { ...roleDispatches[0].tool_args.synthesis, role: "" } }, { ...roleDispatches[1].tool_args, idempotency_key: "", synthesis: { ...roleDispatches[1].tool_args.synthesis, role: "" } }, "Role correction must preserve the delegation contract");
+  assert.notEqual(roleDispatches[0].tool_args.idempotency_key, roleDispatches[1].tool_args.idempotency_key, "Role correction must use a new durable idempotency key");
+  assert.ok(evidence.provider_calls.some((call) => call.requested_case === "role" && call.tool_results.some((result) => String(result).includes("agent_role_binding_mismatch"))), "The corrected role retry must follow a durable role mismatch result");
+  const roleDags = await json(`${gateway}/api/agent-dags?session_id=${encodeURIComponent(roleSession)}`);
+  assert.equal(roleDags.items?.length, 1, "Role correction must produce one durable DAG");
+  evidence.steps.push({ name: "invalid_delegate_role_corrected_in_same_conversation_with_new_key_and_one_durable_dag", ok: true, dag_id: roleCorrected.agent_dag.dag_id });
   const writerSession = await newSession(); evidence.writer_session_id = writerSession;
+  holdChildResponses = true;
   await type('[aria-label="Message My Mate"]', "Use parallel specialist help on the supplied salary notes. BATCH_WRITER_E2E"); await click('[data-action="orchestrator-send-message"]');
+  const activeWriter = await wait(async () => { const detail = await json(`${gateway}/api/sessions/${writerSession}`); return detail.agent_dag?.status === "running" && detail.agent_dag.nodes.filter((node) => node.status === "running").length >= 2 && await evaluate("!document.querySelector('.orchestrator-message.streaming') && document.body.innerText.includes('specialist DAG is running')") ? detail : null; }, "parent response completed while parallel child DAG remains active", 45_000);
+  assert.ok(evidence.provider_calls.filter((call) => call.held_child).length >= 2, "Two parallel child responses must be held for the task-switch lifecycle probe");
+  evidence.active_writer_result = { dag_id: activeWriter.agent_dag.dag_id, running_nodes: activeWriter.agent_dag.nodes.filter((node) => node.status === "running").map((node) => node.name), held_responses: heldChildResponses.length };
+  await capture("02-parent-complete-children-running");
+  const switchedSession = await newSession(); evidence.switched_session_id = switchedSession;
+  const afterSwitch = await json(`${gateway}/api/sessions/${writerSession}`);
+  assert.equal(afterSwitch.agent_dag?.status, "running", "Creating and switching to a new Task must not abort the active child DAG");
+  assert.ok(JSON.stringify(afterSwitch.messages || []).includes("specialist DAG is running"), "Task switch must preserve the completed parent response");
+  const parentContract = afterSwitch.task_checkpoint?.provider_state?.completion_contract;
+  assert.equal(parentContract?.status, "satisfied", "The stored parent response must satisfy its completion contract while children run");
+  assert.deepEqual(parentContract?.failed_action_ids || [], [], "The stored parent response must not retain failed actions");
+  evidence.parent_completion_contract = parentContract;
+  evidence.steps.push({ name: "parent_completed_and_new_task_switch_did_not_abort_held_parallel_children", ok: true, dag_id: activeWriter.agent_dag.dag_id, switched_session_id: switchedSession });
+  releaseHeldChildResponses();
+  holdChildResponses = false;
   const written = await wait(async () => { const detail = await json(`${gateway}/api/sessions/${writerSession}`); return detail.agent_dag?.status === "completed" && detail.workspace_change_set?.changes?.some((change) => change.relative_path === "salary_report_2025.md") ? detail : null; }, "writer DAG completes with real file change", 90_000);
-  evidence.writer_result = { dag_id: written.agent_dag.dag_id, dag_status: written.agent_dag.status, nodes: written.agent_dag.nodes.map((node) => ({ name: node.name, status: node.status })), artifacts: written.agent_dag_artifacts, change_set: written.workspace_change_set };
-  assert.ok(written.agent_dag_artifacts.some((artifact) => artifact.kind === "workspace_file" && artifact.name === "salary_report_2025.md"));
-  await wait(() => evaluate("!!document.querySelector('.task-files-header-entry')"), "DAG Files entry");
-  assert.equal(await evaluate("document.querySelector('.task-files-header-entry b')?.textContent"), "1", "DAG artifact receipt and Change Set represent one file");
-  await click('.task-files-header-entry[data-action="open-task-rail-tab"][data-tab="outputs"]');
+  await click(`.workspace-task-item[data-session-id="${writerSession}"]`);
+  await wait(() => evaluate(`new URL(location.href).searchParams.get('session') === ${JSON.stringify(writerSession)} && !!document.querySelector('[data-action="review-task-results"], .task-files-header-entry')`), "switched back to completed writer Task through sidebar UI");
+  const dagDetail = await json(`${gateway}/api/agent-dags/${written.agent_dag.dag_id}`);
+  const writerNode = dagDetail.dag.nodes.filter((node) => node.name === "Salary report" && node.status === "completed");
+  assert.equal(writerNode.length, 1, "Writer DAG must have exactly one completed synthesis node");
+  const writerTask = dagDetail.tasks.find((task) => task.node_id === writerNode[0].node_id);
+  assert.ok(writerTask, "Writer synthesis node must have a durable task");
+  const writerRun = dagDetail.agent_runs.find((run) => run.node_run_id === writerNode[0].node_id && run.status === "completed");
+  assert.ok(writerRun, "Writer synthesis node must have a completed Agent Run");
+  const artifacts = written.agent_dag_artifacts.filter((artifact) => artifact.kind === "workspace_file" && artifact.name === "salary_report_2025.md");
+  assert.equal(artifacts.length, 1, "Writer DAG must produce exactly one salary report artifact");
+  const artifact = artifacts[0];
+  assert.equal(artifact.source_dag_id, written.agent_dag.dag_id, "Artifact must belong to the current writer DAG");
+  assert.equal(artifact.source_node_id, writerNode[0].node_id, "Artifact must belong to the completed writer node");
+  assert.equal(artifact.metadata?.agent_task_id, writerTask.task_id, "Artifact must belong to the writer task");
+  assert.equal(artifact.producer_agent_run_id, writerRun.agent_run_id, "Artifact must belong to the writer Agent Run");
+  assert.equal(artifact.source_agent_id, "salary-report-writer", "Artifact must be produced by the writer Agent");
+  const changeSet = await json(`${gateway}/api/runtime/workspace-change-sets/${written.workspace_change_set.change_set_id}`);
+  const reportChange = changeSet.changes.find((change) => change.relative_path === "salary_report_2025.md");
+  assert.ok(reportChange, "Current writer Change Set must include the report Markdown");
+  assert.equal(reportChange.after_sha256, createHash("sha256").update(markdown).digest("hex"), "Change Set Markdown snapshot must match the expected report content");
+  assert.equal(reportChange.after_sha256, artifact.sha256, "Artifact SHA-256 must match the real pending Change Set Markdown snapshot");
+  assert.equal(reportChange.after_size_bytes, Buffer.byteLength(markdown), "Change Set Markdown bytes must match the generated report");
+  evidence.writer_result = { dag_id: written.agent_dag.dag_id, dag_status: written.agent_dag.status, nodes: written.agent_dag.nodes.map((node) => ({ name: node.name, status: node.status })), artifacts, change_set: written.workspace_change_set, lineage: { node_id: writerNode[0].node_id, task_id: writerTask.task_id, agent_run_id: writerRun.agent_run_id, agent_id: artifact.source_agent_id, sha256: reportChange.after_sha256 } };
+  await wait(() => evaluate("!!document.querySelector('[data-action=\"review-task-results\"], .task-files-header-entry')"), "DAG Files entry");
+  const fileCount = await evaluate("document.querySelector('.task-files-header-entry b')?.textContent || document.body.innerText.match(/1 file is ready to preview/)?.[0] || ''");
+  assert.ok(fileCount === "1" || fileCount === "1 file is ready to preview", "DAG artifact receipt and Change Set represent one file");
+  await click('[data-action="review-task-results"], .task-files-header-entry[data-action="open-task-rail-tab"][data-tab="outputs"]');
   await capture("02-dag-file-entry");
   await click('.task-result-preview-action[data-action="open-workspace-file-preview"]');
-  await wait(() => evaluate("document.querySelector('.artifact-markdown-preview')?.textContent.includes('DAG_FILE_PREVIEW_VERIFIED')"), "DAG real markdown preview");
+  await wait(() => evaluate(`document.querySelector('.artifact-markdown-preview')?.textContent.includes('DAG_FILE_PREVIEW_VERIFIED') && document.querySelector('.artifact-markdown-preview')?.textContent.includes(${JSON.stringify(sourceA)}) && document.querySelector('.artifact-markdown-preview')?.textContent.includes(${JSON.stringify(sourceB)})`), "DAG real markdown preview with both forwarded receipts");
   await capture("03-dag-file-preview");
   evidence.steps.push({ name: "writer_dag_produces_workspace_file_and_ui_preview", ok: true });
   evidence.ok = true;
@@ -204,6 +269,7 @@ try {
   evidence.error = error.stack || String(error); process.exitCode = 1;
   if (client) { evidence.body_text = await evaluate("document.body.innerText").catch(() => ""); await capture("99-failure").catch(() => null); }
 } finally {
+  releaseHeldChildResponses();
   client?.close();
   if (desktop?.pid && desktop.exitCode === null) await new Promise((resolve) => { const stop = spawn("taskkill", ["/PID", String(desktop.pid), "/T", "/F"], { windowsHide: true }); stop.once("close", resolve); stop.once("error", resolve); });
   if (provider) { provider.closeAllConnections(); await new Promise((resolve) => provider.close(resolve)); }

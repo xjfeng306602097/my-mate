@@ -1449,9 +1449,9 @@ test("persisted completion contracts resolve only the current delegated retry", 
   const unresolved = await continueReply();
   assert.equal(unresolved.evidence.completion_contract.status, "incomplete");
   assert.deepEqual(unresolved.evidence.completion_contract.failed_action_ids, [current.action_id]);
-  completeConversationAction({ action: createConversationAction({ workspaceId: session.workspace_id || "default", sessionId: session.session_id, toolCallId: "unrelated", toolName: "delegate_task", arguments: { idempotency_key: "another-task" }, riskLevel: "T1" }), result: { ok: true } });
+  completeConversationAction({ action: createConversationAction({ workspaceId: session.workspace_id || "default", sessionId: session.session_id, toolCallId: "unrelated", toolName: "delegate_task", arguments: { idempotency_key: "another-task" }, riskLevel: "T1" }), result: { ok: true, dag_id: "unrelated-dag" } });
   assert.equal((await continueReply()).evidence.completion_contract.status, "incomplete");
-  completeConversationAction({ action: createConversationAction({ workspaceId: session.workspace_id || "default", sessionId: session.session_id, toolCallId: "retry", toolName: "delegate_task", arguments: { idempotency_key: "current-task" }, riskLevel: "T1" }), result: { ok: true } });
+  completeConversationAction({ action: createConversationAction({ workspaceId: session.workspace_id || "default", sessionId: session.session_id, toolCallId: "retry", toolName: "delegate_task", arguments: { idempotency_key: "current-task" }, riskLevel: "T1" }), result: { ok: true, dag_id: "current-dag" } });
   const reply = await continueReply();
   assert.equal(reply.evidence.completion_contract.status, "satisfied");
   createSessionMessage({ session_id: session.session_id, role: "orchestrator", kind: "text", content: { text: reply.text, completion_contract: reply.evidence.completion_contract } });
@@ -1509,7 +1509,7 @@ for (const stream of [false, true]) {
         toolExecutor: async ({ call }: Parameters<NonNullable<Parameters<typeof generateProviderConversationReply>[0]["toolExecutor"]>>[0]) => {
           executions += 1;
           const isError = executions === 1;
-          const content = isError ? failure : { ok: true, task_id: "writer-task" };
+          const content = isError ? failure : { ok: true, dag_id: "writer-dag", task_id: "writer-task" };
           const action = createConversationAction({ workspaceId: "default", sessionId: session.session_id, toolCallId: call.id, toolName: call.name, arguments: call.arguments, riskLevel: "T1" });
           completeConversationAction({ action, result: content, errorCode: isError ? "agent_capability_gap" : null });
           return { tool_call_id: call.id, tool_name: call.name, action_id: action.action_id, is_error: isError, content };
@@ -1543,7 +1543,7 @@ test("carried capability gaps retain their blocked boundary until the same assig
   assert.deepEqual(blocked.evidence.completion_contract.failed_action_ids, [action.action_id]);
   completeConversationAction({
     action: createConversationAction({ workspaceId: "default", sessionId: session.session_id, toolCallId: "writer-retry", toolName: "delegate_task", arguments: { idempotency_key: "write-report", agent_id: "writer" }, riskLevel: "T1" }),
-    result: { ok: true, task_id: "writer-task" },
+    result: { ok: true, dag_id: "writer-dag", task_id: "writer-task" },
   });
   assert.equal((await reply()).evidence.completion_contract.status, "satisfied");
 });

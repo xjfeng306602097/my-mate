@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import http from "node:http";
+import net from "node:net";
 import path from "node:path";
 import { CdpWebSocket } from "./cdp-websocket.mjs";
 
@@ -101,6 +102,13 @@ async function openDag(dagId) {
 
 try {
   await mkdir(output, { recursive: true }); await mkdir(profile, { recursive: true });
+  assert.ok(Number.isInteger(portBase) && portBase > 0 && portBase <= 65532 && portBase !== 6372, "Human-gate E2E requires isolated valid ports");
+  for (let port = portBase; port <= portBase + 3; port += 1) {
+    await new Promise((resolve, reject) => {
+      const probe = net.createServer(); probe.once("error", reject);
+      probe.listen(port, "127.0.0.1", () => probe.close(resolve));
+    });
+  }
   const env = { ...process.env, MY_MATE_DATA_DIR: path.join(profile, "runtime"), MY_MATE_STORAGE_BACKEND: "sqlite", MY_MATE_PROVIDER_SECRET_KEY: "human-gate-e2e-fixture-secret-key-32", MY_MATE_DESKTOP_PORT_BASE: String(portBase), MY_MATE_DESKTOP_CDP_PORT: String(cdp), MY_MATE_DESKTOP_DISABLE_GPU: "1" };
   delete env.ELECTRON_RUN_AS_NODE;
   const executable = process.env.MY_MATE_E2E_DESKTOP_EXECUTABLE || path.join(root, "apps/desktop/node_modules/electron/dist/electron.exe");

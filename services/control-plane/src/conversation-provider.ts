@@ -3041,11 +3041,20 @@ function delegationActionIdentity(action: { tool_name: string; arguments: Record
     : null;
 }
 
-function hasSuccessfulDelegationRoleCorrection(
+function hasSuccessfulDelegationRetry(
   failure: ReturnType<typeof getConversationAction>,
   successes: Array<ReturnType<typeof createConversationAction>>,
 ): boolean {
-  if (!failure || failure.error_code !== "agent_role_binding_mismatch") return false;
+  if (!failure || failure.status !== "failed") return false;
+  const identity = delegationActionIdentity(failure);
+  const laterSuccesses = successes.filter((success) => success.status === "succeeded" && success.result?.ok === true &&
+    typeof success.result.dag_id === "string" && success.result.dag_id.trim() &&
+    success.tool_name === failure.tool_name && success.created_at >= (failure.completed_at || failure.created_at) &&
+    // Action IDs contain a timestamp and a monotonic sequence, so retries
+    // created within the same millisecond still have an explicit order.
+    (success.created_at > failure.created_at || success.action_id > failure.action_id));
+  if (identity && laterSuccesses.some((success) => delegationActionIdentity(success) === identity)) return true;
+  if (failure.error_code !== "agent_role_binding_mismatch") return false;
   // This validation error precedes dispatch. Bind the repair to the same batch
   // goal, named tasks, Agents, capabilities and synthesis contract. Child
   // instructions may be reworded on retry; runtime failures remain unresolved.
@@ -3062,12 +3071,10 @@ function hasSuccessfulDelegationRoleCorrection(
     return result;
   };
   if (typeof failure.arguments.objective !== "string" || !failure.arguments.objective.trim()) return false;
-  return successes.some((success) => success.status === "succeeded" && success.result?.ok === true &&
-    typeof success.result.dag_id === "string" && success.created_at >= failure.created_at &&
-    success.tool_name === failure.tool_name && isDeepStrictEqual(work(failure.arguments), work(success.arguments)));
+  return laterSuccesses.some((success) => isDeepStrictEqual(work(failure.arguments), work(success.arguments)));
 }
 
-function carriedDelegationFailures(session: SessionRecord, messages: SessionMessageRecord[]): Array<{ actionId: string; identity: string | null }> {
+function carriedDelegationFailures(session: SessionRecord, messages: SessionMessageRecord[]): Array<{ actionId: string }> {
   let latestUserIndex = -1;
   for (let index = messages.length - 1; index >= 0; index -= 1) {
     if (messages[index]?.role === "user") {
@@ -3086,29 +3093,18 @@ function carriedDelegationFailures(session: SessionRecord, messages: SessionMess
   return actionIds.flatMap((actionId) => {
     const action = getConversationAction(session.session_id, actionId);
     return action?.status === "failed" && (action.tool_name === "delegate_task" || action.tool_name === "delegate_batch")
-      ? [{ actionId, identity: delegationActionIdentity(action) }]
+      ? [{ actionId }]
       : [];
   });
 }
 
-export function unresolvedCarriedDelegationFailureActionIds(session: SessionRecord, messages: SessionMessageRecord[], results: ConversationToolResult[]): string[] {
+export function unresolvedCarriedDelegationFailureActionIds(session: SessionRecord, messages: SessionMessageRecord[], _results: ConversationToolResult[]): string[] {
   const latestUserAt = [...messages].reverse().find((message) => message.role === "user")?.created_at || "";
   const successfulActions = listConversationActions(session.session_id).filter((action) =>
     (!latestUserAt || action.created_at >= latestUserAt) && action.status === "succeeded" &&
     (action.tool_name === "delegate_task" || action.tool_name === "delegate_batch"));
-  const successfulIdentities = new Set(successfulActions.flatMap((action) => {
-    const identity = delegationActionIdentity(action);
-    return identity ? [identity] : [];
-  }));
-  for (const result of results) {
-    if (result.is_error || (result.tool_name !== "delegate_task" && result.tool_name !== "delegate_batch")) continue;
-    const action = getConversationAction(session.session_id, result.action_id);
-    const identity = action ? delegationActionIdentity(action) : null;
-    if (identity) successfulIdentities.add(identity);
-  }
   return carriedDelegationFailures(session, messages)
-    .filter((failure) => !failure.identity || !successfulIdentities.has(failure.identity))
-    .filter((failure) => !hasSuccessfulDelegationRoleCorrection(getConversationAction(session.session_id, failure.actionId), successfulActions))
+    .filter((failure) => !hasSuccessfulDelegationRetry(getConversationAction(session.session_id, failure.actionId), successfulActions))
     .map((failure) => failure.actionId);
 }
 
@@ -3118,12 +3114,6 @@ export function completionContractToolResults(session: SessionRecord, results: C
       ? getConversationAction(session.session_id, result.action_id) : null;
     return action ? [action] : [];
   });
-  const successfulIdentities = new Set(results.flatMap((result) => {
-    if (result.is_error || (result.tool_name !== "delegate_task" && result.tool_name !== "delegate_batch")) return [];
-    const action = getConversationAction(session.session_id, result.action_id);
-    const identity = action ? delegationActionIdentity(action) : null;
-    return identity ? [identity] : [];
-  }));
   // Restore the structured boundary from durable failed Actions. IDs alone
   // cannot distinguish a capability gap from an ordinary retryable failure.
   const carriedResults = priorFailureActionIds.flatMap((actionId): ConversationToolResult[] => {
@@ -3141,8 +3131,7 @@ export function completionContractToolResults(session: SessionRecord, results: C
   return [...carriedResults, ...results].filter((result) => {
     if (!result.is_error || (result.tool_name !== "delegate_task" && result.tool_name !== "delegate_batch")) return true;
     const action = getConversationAction(session.session_id, result.action_id);
-    const identity = action ? delegationActionIdentity(action) : null;
-    return (!identity || !successfulIdentities.has(identity)) && !hasSuccessfulDelegationRoleCorrection(action, successfulActions);
+    return !hasSuccessfulDelegationRetry(action, successfulActions);
   });
 }
 

@@ -1,4 +1,5 @@
 import { spawnSync } from "node:child_process";
+import { randomUUID } from "node:crypto";
 import path from "node:path";
 
 // Windows has no openat API in Node. Pin every ancestor without write/delete
@@ -113,15 +114,21 @@ public static class GuardedWorkspaceWrite {
 }
 `;
 
-const script = `$ErrorActionPreference = 'Stop'\n$ProgressPreference = 'SilentlyContinue'\n[Console]::OutputEncoding = [System.Text.Encoding]::UTF8\nAdd-Type -TypeDefinition @'\n${source}\n'@\ntry {\n $request = [Console]::In.ReadToEnd() | ConvertFrom-Json\n [GuardedWorkspaceWrite]::Write($request.root, $request.relative, [Convert]::FromBase64String($request.content))\n} catch { [Console]::Error.WriteLine($_.Exception.ToString()); exit 1 }`;
+const script = `$ErrorActionPreference = 'Stop'\n$ProgressPreference = 'SilentlyContinue'\n[Console]::OutputEncoding = [System.Text.Encoding]::UTF8\nAdd-Type -TypeDefinition @'\n${source}\n'@\ntry {\n $request = [Console]::In.ReadToEnd() | ConvertFrom-Json\n if ([string]::IsNullOrWhiteSpace([string]$request.receipt)) { throw "workspace_write_receipt_missing" }\n [GuardedWorkspaceWrite]::Write($request.root, $request.relative, [Convert]::FromBase64String($request.content))\n [Console]::Out.WriteLine("my-mate-guarded-write:" + [string]$request.receipt)\n} catch { [Console]::Error.WriteLine($_.Exception.ToString()); exit 1 }`;
 
 export function writeWindowsWorkspaceFile(root: string, relative: string, content: string | Buffer): void {
   const executable = path.join(process.env.SystemRoot || "C:\\Windows", "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
+  const receipt = randomUUID();
+  const acknowledgement = `my-mate-guarded-write:${receipt}`;
+  const startedAt = Date.now();
   const result = spawnSync(executable, ["-NoLogo", "-NoProfile", "-NonInteractive", "-EncodedCommand", Buffer.from(script, "utf16le").toString("base64")], {
-    input: JSON.stringify({ root: path.resolve(root), relative, content: Buffer.from(content).toString("base64") }),
+    input: JSON.stringify({ root: path.resolve(root), relative, content: Buffer.from(content).toString("base64"), receipt }),
     encoding: "utf8", windowsHide: true, timeout: 30_000, maxBuffer: 64 * 1024,
   });
-  if (result.error || result.status !== 0) {
-    throw Object.assign(new Error(`Guarded Windows write failed: ${result.error?.message || result.stderr.trim()}`), { code: "workspace_guarded_write_failed" });
+  if (result.error || result.status !== 0 || String(result.stdout || "").trim() !== acknowledgement) {
+    const output = String(result.stdout || "").trim();
+    const acknowledgementState = output === acknowledgement ? "matched" : output ? "mismatched" : "missing";
+    const diagnostics = `status=${result.status ?? "null"} signal=${result.signal || "none"} error=${result.error ? "spawn_error" : "none"} pid=${result.pid} elapsed_ms=${Date.now() - startedAt} acknowledgement=${acknowledgementState} stdout_bytes=${Buffer.byteLength(String(result.stdout || ""))} stderr_bytes=${Buffer.byteLength(String(result.stderr || ""))}`;
+    throw Object.assign(new Error(`Guarded Windows write failed: ${diagnostics}`), { code: "workspace_guarded_write_failed" });
   }
 }
