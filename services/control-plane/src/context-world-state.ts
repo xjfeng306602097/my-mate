@@ -5,6 +5,7 @@ import { listBrowserPreviews, publicBrowserPreview } from "./browser-preview-sto
 import { resolvePreviewOwnerSession } from "./preview-owner.js";
 import type { SessionRecord } from "./types.js";
 import { getWorkspaceBinding } from "./workspace-binding-store.js";
+import { taskChecklistFromSession } from "./task-checklist.js";
 
 function compactJson(value: unknown, maxCharacters: number): string {
   const encoded = JSON.stringify(value);
@@ -80,6 +81,7 @@ export function buildConversationWorldState(session: SessionRecord): Conversatio
       plan_summary: session.current_plan_summary,
       pending_decision: metadataString(session, "pending_decision"),
       autonomy_mode: metadataString(session, "autonomy_mode"),
+      task_checklist: taskChecklistFromSession(session)?.items || null,
     },
     mission: session.mission_spec_contract || session.mission_spec || null,
     registered_browser_previews: browserPreviews,

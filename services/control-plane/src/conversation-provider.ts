@@ -739,6 +739,7 @@ function baseSystemPrompt(session: SessionRecord, toolsEnabled = true, allowedTo
   const browserDebugAvailable = availableTools.has("browser_navigate") && availableTools.has("browser_console");
   const dagProposalAvailable = availableTools.has("dag_propose") && availableTools.has("dag_status");
   const workflowRecommendationAvailable = availableTools.has("workflow_recommend");
+  const checklistAvailable = availableTools.has("task_checklist_update");
   const memorySettings = getMemorySettings(session.workspace_id || "default");
   const frozenMemory = memoryPolicy.enabled && memoryPolicy.automatic_recall
     ? renderCoreMemorySnapshot(ensureCoreMemorySnapshot(session))
@@ -768,6 +769,9 @@ function baseSystemPrompt(session: SessionRecord, toolsEnabled = true, allowedTo
     "Never invent file creation results, artifact identifiers, or download URLs. Only the server can create downloadable artifacts.",
     "After using tools, the final response must deliver the requested answer from the evidence already collected. Never end the turn with only a promise such as 'let me search more', 'I am processing this', 'please wait', or an equivalent progress update.",
     "Use the provided tools when the answer depends on current system facts or files in the authorized Workspace.",
+    checklistAvailable
+      ? "When the work has three or more distinct steps, keep the user's view of progress current with task_checklist_update: write the steps before you start, keep the step you are on in_progress, and mark each step completed as soon as it is done. Skip it for a quick single answer. When a Workflow or delegation runs the steps, its own progress is shown instead."
+      : null,
     scheduleManagementAvailable
       ? "When the user asks for future or recurring work, call schedule_create before doing the work. For recurring requests, convert the requested local time into a five-field cron_expression. For one-time relative requests such as 'in 5 minutes', first use system_clock_read when needed, then pass an exact ISO timestamp in run_at instead of creating a recurring cron. Never claim a schedule exists until the tool returns a real schedule_id and next_run_at. Use schedule_list before changing or deleting an existing schedule."
       : null,
@@ -2893,7 +2897,7 @@ export function completionContractForReply(input: {
   const nonBlockingObservationTools = new Set([
     "agent_list", "agent_team_list", "browser_console", "browser_network_failures", "browser_snapshot",
     "memory_search", "schedule_list", "session_recall", "skill_load", "skill_resource_read", "skill_search",
-    "system_clock_read", "system_hardware_info", "system_host_info", "system_recycle_bin_inspect", "system_storage_info", "tool_result_read", "tool_search",
+    "system_clock_read", "system_hardware_info", "system_host_info", "system_recycle_bin_inspect", "system_storage_info", "task_checklist_update", "tool_result_read", "tool_search",
     "web_fetch", "web_search", "workflow_recommend", "workspace_list", "workspace_read_text", "workspace_search", "workspace_status",
   ]);
   const unresolvedFailures = failed.filter((result) => {

@@ -276,6 +276,7 @@ tickets:
   - {id: U-19, pri: P2, status: done, area: 侧栏, title: "Workspace 卡片占满宽度、不显示路径、去掉横向滚动条"}
   - {id: U-20, pri: P2, status: open, area: 语言, title: "后端只返回错误码与参数，前端按语言渲染；评估 zh-CN 本地化"}
   - {id: U-21, pri: P2, status: open, area: 无障碍, title: "修 heading-order 与 .task-workflow-map 的 aria-required-children"}
+  - {id: U-22, pri: P1, status: done, area: 进度, title: "进度悬浮在会话上方、不占版面，可收成一行只显示当前步骤；直接执行的任务也有可跟踪的子任务（主 Agent 清单）", anchors: "studio: task-progress-float.js; control-plane: task-checklist.ts, task-workspace-projection.ts", verify: "需要你决定 / 执行中 / 计划待审 / 已完成四种状态下会话区高度不因进度变化；直接任务拆成 3 步时进度逐项勾选"}
 ```
 
 进展记录格式：`YYYY-MM-DD · 工单 · 做了什么 · 证据（commit / 截图 / 测试名）`，追加在本文件末尾。
@@ -327,6 +328,12 @@ tickets:
 | A13 | 1440×900 | `after-13-1440x900.jpg` |
 | A14 | Inbox（未改，见 U-11） | `after-14-inbox.jpg` |
 | A15 | Scheduled：一个 New schedule，侧栏只显示下次运行 | `after-15-scheduled.jpg` |
+| A16 | 需要你决定：悬浮进度展开，关卡按钮在出错的步骤上（1440×900） | `F01-crm-gate-1440.png` |
+| A17 | 同一状态收成一行：当前步骤 + 0/2 + Review decision（1280×720、1024×768） | `F03-crm-gate-collapsed-1280.png`、`F04-crm-gate-collapsed-1024.png` |
+| A18 | 直接任务的主 Agent 清单：执行到第 2 步 | `F06-checklist-step2-1440.png` |
+| A19 | 清单全部完成（收起 / 展开） | `F07-checklist-done-collapsed-1440.png`、`F08-checklist-done-expanded-1440.png` |
+| A20 | 计划待审：收起时显示 Review plan，展开列出 4 步 | `F09-plan-review-pill-1440.png`、`F10-plan-review-expanded-1440.png` |
+| A21 | 工作流执行中：两步并行 | `F12-workflow-running-pill-1440.png`、`F13-workflow-running-expanded-1440.png` |
 
 ---
 
@@ -346,4 +353,4 @@ tickets:
 - 2026-09-24 · 语言 · 保持英文界面，只统一用词。会话里的系统消息仍按用户输入的语言返回（中文输入得到中文说明），这是既有设计且有测试；toast 统一英文。整体中文化见 U-20。
 - 2026-09-24 · 测试 · Studio `node scripts/test.mjs` 517/517；Control Plane `tsc --noEmit` 通过，全量结果见提交说明。改了断言的旧用例都是状态词变化（Waiting for you → Needs your decision 等），不是放宽校验。
 - 2026-09-25 · U-03（返工） · 上一版只在「已完成」状态下量了会话高度；在「计划待审 / 需要你决定」时，顶部 NEXT STEP 卡片（含 4 步流程条）和会话里的 Workflow progress 条仍占掉约 40% 高度。本次改为：会话独占主列；NEXT STEP 移到右侧 Task 面板，作为第一个可折叠分区（需要你处理时默认展开，运行中/已完成时折叠成一行状态），下面依次是 Progress、Recent activity；会话里的 Workflow progress 条删除（与 Progress 重复）；面板关闭或窗口 ≤1150px 时，输入框上方出现一行动作条（标题 + 主操作 + Details），窄屏不再自动弹出覆盖会话的面板；步骤关卡的「Review decision」直接定位到该步骤的 Retry this step，而不是跳到 Inbox；Agent 结果预览把 Markdown 转成纯文本（原来直接显示「## 对比结论 | 维度 | …」）。实测（需要你决定的状态，1280×720 / 1440×900）：会话区 298→453px（41%→63%）、394→633px（44%→70%）；面板关闭时 1280×720 为 395px（含动作条）。新增逻辑在 `apps/studio/src/task-panel-view.js`，app.js 仍低于体积基线。· 测试 `task-panel-layout.test.mjs`（7 条）、`task-primary-path-simplification.test.mjs` 改为断言新布局
-
+- 2026-09-25 · U-03 / U-22（第二次返工） · 反馈：右侧面板里的 Next step 仍会在需要决定时自动展开、挤占会话宽度，窄屏的动作条也占一行；另外直接执行的任务看不到拆解后的步骤。改为：① 进度悬浮在会话右上角（和会话工具同一行），不占版面。默认收成一行：当前步骤（并行时「标题 +1」）、n/m、需要处理时的主操作（Review decision / Review plan）和展开按钮；展开后是清单：已完成打勾划线、当前步骤高亮、其余编号，关卡按钮放在出问题的那一步上，底部 Details 打开 Task 面板。展开/收起记在本机，跨任务保留。② Task 面板不再自动打开（任何宽度），由悬浮进度承接决定；输入框上方的动作条删除；顶栏 Steps 按钮在悬浮进度出现时不再显示计数（原计数把 End 节点也算进去，与悬浮进度不一致）。③ 子任务：新增主 Agent 工具 `task_checklist_update`（T0、无需审批、每次提交完整清单，状态 pending / in_progress / completed，最多 20 项），清单存在 Session 元数据 `task_checklist`，同时写进运行中的 Session 对象，回合结束保存时不会被覆盖；Task guide 对直接任务改为投影清单（有工作流或委派时仍显示它们的节点）；世界状态带上清单，压缩上下文后模型仍知道进度；清单只对通用直接执行、改 Workspace、生成文件三类能力画像开放，查时间 / 查网页这类一次性请求不暴露；系统提示要求三步以上的工作先写清单、逐项勾选。Studio 在工具成功时刷新任务详情，清单实时更新。实测（需要你决定，面板关闭）：会话区 1280×720 453px（63%，宽 1012px）、1440×900 633px（70%，宽 1172px）、1024×768 501px（65%）；上一版在 1280×720 面板关闭时是 395px（含动作条）。**已知**：展开的清单宽 320px，会盖住右对齐的用户消息的一部分，所以默认收起；工作流的 End 节点不计入悬浮进度。· 截图 A16–A21 · 测试 Studio `task-progress-float.test.mjs`（6 条）、`task-panel-layout.test.mjs`、`task-workspace-rail-ui.test.mjs`；Control Plane `task-checklist.test.ts`（4 条）

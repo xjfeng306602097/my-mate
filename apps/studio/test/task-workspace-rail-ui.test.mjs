@@ -234,11 +234,13 @@ test("a pending approval keeps Task activity visible without other execution rec
   assert.match(html, /Task activity/);
 });
 
-test("Reviewer rejection opens the Guide rail without duplicating main recovery", () => {
+test("Reviewer rejection shows in the opened Guide rail without duplicating main recovery", () => {
+  // The panel no longer opens by itself; the progress float carries the decision.
+  const untouched = createRailHarness({ ui: { taskRailCollapsed: false, taskRailVisibilityTouched: false } });
   const { renderTaskWorkspaceRail } = createRailHarness({
-    ui: { taskRailCollapsed: false, taskRailVisibilityTouched: false },
+    ui: { taskRailCollapsed: false, taskRailVisibilityTouched: true },
   });
-  const html = renderTaskWorkspaceRail(railDetail({
+  const rejected = () => railDetail({
     session: { session_id: "session-review", status: "waiting_human", metadata: {} },
     agent_dag: {
       dag_id: "dag-review",
@@ -255,7 +257,9 @@ test("Reviewer rejection opens the Guide rail without duplicating main recovery"
       }],
     },
     agent_delegations: [{ node_id: "review", status: "blocked", agent_name: "Reviewer" }],
-  }));
+  });
+  assert.equal(untouched.renderTaskWorkspaceRail(rejected()), "");
+  const html = renderTaskWorkspaceRail(rejected());
   assert.doesNotMatch(html, /data-action="retry-task-agent-dag"/);
   assert.match(html, /Needs your decision/);
 });
@@ -616,7 +620,7 @@ test("app.js source contract: rail tabs, Preview docking, and pin threshold stay
   // one-line action bar stands in while the panel is out of view.
   assert.match(source, /data-task-center-mode="\$\{previewExpanded \? "preview" : "conversation"\}"/);
   assert.match(source, /railBody = `\$\{renderTaskNextStep\(detail\)\}\$\{renderTaskGuideRail\(detail\)\}/);
-  assert.match(source, /\$\{renderConversationActionBar\(\)\}/);
+  assert.match(source, /\$\{renderProgressFloat\(\)\}/);
   // Scroll pin threshold is shared between streaming and snapshot restore.
   assert.match(source, /chatPinnedToBottom: distanceFromChatBottom <= TASK_CONVERSATION_PIN_THRESHOLD_PX/);
   // Debug console truncation is signposted.

@@ -153,7 +153,8 @@ import {
   workflowStepStatusLabel,
 } from "./task-status-vocabulary.js";
 import { renderAutomaticRetryNote, renderProposalWarningsMarkup, renderRecoveryGateMarkup } from "./task-recovery-view.js";
-import { markdownPreviewText, nextStepToggleChoice, renderNextStepSection, renderTaskActionBar, taskNeedsUserAction } from "./task-panel-view.js";
+import { markdownPreviewText, nextStepToggleChoice, renderNextStepSection, taskNeedsUserAction } from "./task-panel-view.js";
+import { buildTaskProgressFloatModel, renderTaskProgressFloat, setProgressFloatPreference } from "./task-progress-float.js";
 import {
   createFeedbackCenter,
   dismissFeedback,
@@ -7489,6 +7490,7 @@ async function handleConversationSocketEvent(event, sourceSessionId = conversati
       else state.conversationStream.toolProgress.push(progress);
       state.conversationStream.toolProgressRevision = Number(state.conversationStream.toolProgressRevision || 0) + 1;
       scheduleConversationStreamDomUpdate(true);
+      if (progress.toolName === "task_checklist_update" && progress.status === "succeeded") scheduleConversationWorkspaceRefresh(eventSessionId);
     }
     return;
   }
@@ -21890,7 +21892,7 @@ function renderTaskConversationRail(messages, options = {}) {
     : "";
   return `<section class="task-conversation-rail ${options.center ? "task-conversation-center" : ""} ${parentTaskId ? "has-parent-task" : ""}" data-workspace-focus="task-conversation">
     <header class="task-conversation-rail-header">
-      <div class="task-conversation-title-row"><div><span class="task-start-kicker">Conversation</span><h3>Task conversation</h3></div><div class="task-conversation-header-actions">${renderTaskActivityHeaderEntry(state.workspaceDetail)}${renderTaskFilesHeaderEntry(state.workspaceDetail)}<button class="icon-button task-conversation-search-toggle" type="button" data-action="open-conversation-search" title="Search conversation" aria-label="Search conversation" aria-expanded="${conversationSearch.open}">&#128269;</button><span class="task-conversation-message-count">${escapeHtml(`${conversationMessageCount} message${conversationMessageCount === 1 ? "" : "s"}`)}</span>${options.center ? "" : '<button class="icon-button task-conversation-toggle" data-action="hide-task-conversation" title="Hide conversation" aria-label="Hide conversation">&#10005;</button>'}</div></div>
+      <div class="task-conversation-title-row"><div><span class="task-start-kicker">Conversation</span><h3>Task conversation</h3></div>${renderProgressFloat()}<div class="task-conversation-header-actions">${renderTaskActivityHeaderEntry(state.workspaceDetail)}${renderTaskFilesHeaderEntry(state.workspaceDetail)}<button class="icon-button task-conversation-search-toggle" type="button" data-action="open-conversation-search" title="Search conversation" aria-label="Search conversation" aria-expanded="${conversationSearch.open}">&#128269;</button><span class="task-conversation-message-count">${escapeHtml(`${conversationMessageCount} message${conversationMessageCount === 1 ? "" : "s"}`)}</span>${options.center ? "" : '<button class="icon-button task-conversation-toggle" data-action="hide-task-conversation" title="Hide conversation" aria-label="Hide conversation">&#10005;</button>'}</div></div>
       ${conversationSearch.open ? `<div class="task-conversation-search" role="search"><label><span aria-hidden="true">&#128269;</span><input type="search" data-field="conversation.query" value="${escapeHtml(conversationSearch.query)}" placeholder="Search this conversation" aria-label="Search this conversation" autocomplete="off" /></label><span class="task-conversation-search-status" data-conversation-search-status aria-live="polite">${conversationSearch.query ? "Searching..." : "Type to search"}</span><button class="icon-button" type="button" data-action="previous-conversation-search-match" title="Previous match (Shift + Enter)" aria-label="Previous search match" disabled>&#8593;</button><button class="icon-button" type="button" data-action="next-conversation-search-match" title="Next match (Enter)" aria-label="Next search match" disabled>&#8595;</button><button class="icon-button" type="button" data-action="close-conversation-search" title="Close search" aria-label="Close conversation search">&#10005;</button></div>` : ""}
     </header>
     ${parentTaskId ? `<div class="subagent-parent-banner"><span><strong>Sub Agent task</strong><small>This conversation belongs to a delegated DAG node.</small></span><button class="secondary" type="button" data-action="open-parent-agent-task" data-session-id="${escapeHtml(parentTaskId)}">Back to main task</button></div>` : ""}
@@ -21905,7 +21907,6 @@ function renderTaskConversationRail(messages, options = {}) {
         <div class="task-memory-recommendations" data-task-memory-recommendations>${renderTaskMemoryRecommendationContent()}</div>
       </div>
       <div class="orchestrator-composer task-chat-composer" data-conversation-file-drop="true">
-        ${renderConversationActionBar()}
         <div class="task-composer-context" aria-live="polite"><span class="status-dot ${escapeHtml(conversationGuidance?.tone || "neutral")} ${activeConversation ? "is-running" : ""}" aria-hidden="true"></span><span class="task-composer-context-status">${escapeHtml(activeConversation ? activeConversation.phase?.summary || "Working on the previous message" : conversationGuidance?.statusLabel || "Ready for your next instruction")}</span></div>
         ${attachments.length ? `<div class="task-chat-attachments">${attachments.slice(-6).map((attachment) => `<span class="task-chat-attachment" title="${escapeHtml(attachment.summary || attachment.storage_uri || attachment.name)}"><span>${escapeHtml(attachment.name || "Attached file")}</span><button class="icon-button" type="button" data-action="remove-conversation-attachment" data-attachment-id="${escapeHtml(attachment.attachment_id)}" title="Remove attachment" aria-label="Remove ${escapeHtml(attachment.name || "attachment")}" ${state.attachmentSaving ? "disabled" : ""}>&#10005;</button></span>`).join("")}</div>` : ""}
         ${pendingConversationFiles.length ? `<div class="task-chat-attachments" aria-label="Files waiting to attach">${pendingConversationFiles.map((file, index) => `<span class="task-chat-attachment" title="Will attach when the Task starts"><span>${escapeHtml(file?.name || `pasted-file-${index + 1}`)}</span><button class="icon-button" type="button" data-action="remove-pending-conversation-file" data-file-index="${index}" title="Remove pending file" aria-label="Remove pending file">&#10005;</button></span>`).join("")}</div>` : ""}
@@ -22876,12 +22877,11 @@ function taskRailNeedsImmediateAttention(detail = state.workspaceDetail) {
   return taskNeedsUserAction(experience.guidance, detail, experience);
 }
 
-// Shown only while the panel's Next step is out of view.
-function renderConversationActionBar(detail = state.workspaceDetail) {
+// Floats over the conversation; takes no layout space.
+function renderProgressFloat(detail = state.workspaceDetail) {
   const experience = buildTaskExperience(detail);
-  if (!taskNeedsUserAction(experience.guidance, detail, experience)) return "";
-  if (taskRailIsVisible(detail) && activeTaskRailTabId(detail) === "task") return "";
-  return renderTaskActionBar(experience.guidance, escapeHtml);
+  const plan = ["draft", "review_ready"].includes(state.planner.activeProposal?.status || "");
+  return renderTaskProgressFloat(buildTaskProgressFloatModel({ detail, guidance: experience.guidance, needsAction: taskNeedsUserAction(experience.guidance, detail, experience), proposalNodes: plan ? getProposalSourceNodes() : null }), escapeHtml);
 }
 
 function renderTaskNextStep(detail, experience = buildTaskExperience(detail)) {
@@ -22891,9 +22891,8 @@ function renderTaskNextStep(detail, experience = buildTaskExperience(detail)) {
 }
 
 function taskRailIsCollapsed(detail = state.workspaceDetail) {
-  if (state.ui.taskRailVisibilityTouched) return state.ui.taskRailCollapsed;
-  // Narrow windows overlay the panel on the conversation; the action bar asks instead.
-  return globalThis.innerWidth <= 1150 || !taskRailNeedsImmediateAttention(detail);
+  // Closed until opened: the progress float carries the decision.
+  return state.ui.taskRailVisibilityTouched ? state.ui.taskRailCollapsed : true;
 }
 
 function taskRailIsVisible(detail = state.workspaceDetail) {
@@ -25386,6 +25385,11 @@ document.addEventListener("click", (event) => {
   if (action === "select-conversation-model") {
     // state.planner.conversationProviderConnectionId = button.dataset.connectionId; state.planner.conversationModel = button.dataset.model
     taskComposerController.selectConversationModel(button.dataset.connectionId || "", button.dataset.model || "");
+    return;
+  }
+  if (action === "toggle-task-progress-float") {
+    setProgressFloatPreference(button.getAttribute("aria-expanded") !== "true");
+    renderTaskWorkspaceSurface();
     return;
   }
   if (action === "open-task-next-step") {

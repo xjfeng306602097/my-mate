@@ -55,6 +55,7 @@ export const STABLE_DIRECT_TOOL_NAMES = [
   "memory_remember",
   "memory_forget",
   "session_recall",
+  "task_checklist_update",
 ] as const;
 
 export interface ConversationCapabilityProjectionInput {
@@ -76,8 +77,11 @@ const WORKSPACE_READ_TOOLS = [
   "workspace_search",
   "workspace_status",
 ];
+// The Main Agent's own step list; multi-step work keeps the user's view of progress current.
+const CHECKLIST_TOOLS = ["task_checklist_update"];
 const WORKSPACE_CHANGE_TOOLS = [
   ...WORKSPACE_READ_TOOLS,
+  ...CHECKLIST_TOOLS,
   "workspace_apply_operations",
   "workspace_run_command",
   "workspace_start_service",
@@ -195,8 +199,8 @@ export function projectConversationCapabilities(
       profile: "artifact_generation",
       confidence: "high",
       tool_names: webIntent
-        ? [...WORKSPACE_READ_TOOLS, ...ARTIFACT_TOOLS, ...WEB_TOOLS]
-        : [...WORKSPACE_READ_TOOLS, ...ARTIFACT_TOOLS],
+        ? [...WORKSPACE_READ_TOOLS, ...ARTIFACT_TOOLS, ...WEB_TOOLS, ...CHECKLIST_TOOLS]
+        : [...WORKSPACE_READ_TOOLS, ...ARTIFACT_TOOLS, ...CHECKLIST_TOOLS],
       finalization_mode: "agent_loop",
       reason: "The request explicitly asks for a supported generated artifact.",
     });

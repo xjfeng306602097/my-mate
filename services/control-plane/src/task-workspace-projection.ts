@@ -9,6 +9,7 @@ import type {
   TaskGuideStepProjection,
   TaskGuideStepStatus,
 } from "./types.js";
+import { taskChecklistGuideSteps } from "./task-checklist.js";
 
 function bounded(value: unknown, limit = 280): string {
   return typeof value === "string" ? value.trim().replace(/\s+/gu, " ").slice(0, limit) : "";
@@ -94,16 +95,19 @@ export function projectTaskGuide(input: {
     }));
   }
 
+  // Direct work the Main Agent broke into a checklist shows those steps.
+  const checklist = taskChecklistGuideSteps(input.session);
   const checkpointStatus = guideStatus(input.checkpoint?.status || input.session.status);
   const objective = bounded(input.missionSpec?.objective || input.session.current_goal || input.session.title, 160) || "Complete task objective";
-  const steps: TaskGuideStepProjection[] = [{
+  const steps: TaskGuideStepProjection[] = checklist.length ? checklist : [{
     step_id: "direct-objective",
     title: objective,
     status: checkpointStatus,
     summary: bounded(input.checkpoint?.next_action || input.missionSpec?.sourceBrief || objective),
     output_count: 0,
   }];
-  const latestAction = [...(input.actions || [])].reverse().find((action) => action.status === "running" || action.status === "pending_approval");
+  const latestAction = [...(input.actions || [])].reverse().find((action) =>
+    action.status === "pending_approval" || (!checklist.length && action.status === "running"));
   if (latestAction) {
     steps.push({
       step_id: `action:${latestAction.action_id}`,
@@ -114,7 +118,7 @@ export function projectTaskGuide(input: {
       ...(latestAction.status === "pending_approval" ? { blocked_reason: "User approval is required." } : {}),
     });
   }
-  return steps.slice(0, 3);
+  return checklist.length ? steps : steps.slice(0, 3);
 }
 
 export function projectBrowserDebugSummary(

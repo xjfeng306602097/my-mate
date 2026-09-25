@@ -77,6 +77,7 @@ import { evaluateOrchestrationPolicy, hasExplicitDurableWorkflowRequest } from "
 import { recommendTemplate } from "./planner/index.js";
 import { buildPlannerNodeContract } from "./planner/node-contract.js";
 import { getSession, saveSession } from "./session-store.js";
+import { TASK_CHECKLIST_TOOL_DEFINITION, TASK_CHECKLIST_TOOL_NAME, updateTaskChecklist } from "./task-checklist.js";
 import { getTemplate } from "./template-store.js";
 import {
   assertTaskExecutionRouteAllowsOrchestration,
@@ -828,6 +829,7 @@ const BUILT_IN_CONVERSATION_TOOL_DEFINITIONS = [
       additionalProperties: false,
     },
   },
+  TASK_CHECKLIST_TOOL_DEFINITION,
 ] as const;
 
 getCapabilityRegistry().reserveCapabilityIds(
@@ -1267,7 +1269,7 @@ function toolRiskLevel(toolName: string, workspaceId: string): ConversationActio
   if (toolName === "workspace_apply_operations" || toolName === "workspace_run_command" || toolName === "workspace_start_service" ||
       toolName === "workspace_stop_service" || toolName === "presentation_create" ||
       toolName === "document_create" || toolName === "spreadsheet_create" || toolName === "pdf_create") return "T2";
-  if (["tool_search", "system_clock_read", "system_host_info", "system_hardware_info", "system_storage_info", "system_recycle_bin_inspect", "workspace_list", "workspace_read_text", "workspace_search", "workspace_status", "workspace_service_status", "schedule_list", "agent_list", "agent_team_list", "workflow_recommend", "dag_status"].includes(toolName)) return "T0";
+  if (["tool_search", "system_clock_read", "system_host_info", "system_hardware_info", "system_storage_info", "system_recycle_bin_inspect", "workspace_list", "workspace_read_text", "workspace_search", "workspace_status", "workspace_service_status", "schedule_list", "agent_list", "agent_team_list", "workflow_recommend", "dag_status", TASK_CHECKLIST_TOOL_NAME].includes(toolName)) return "T0";
   if (["schedule_create", "schedule_update", "schedule_delete", "dag_propose", "dag_run", "dag_cancel", "delegate_task", "delegate_batch"].includes(toolName)) return "T1";
   if (toolName.startsWith("system_")) return "T0";
   const capabilityRisk = getCapabilityRegistry().toolRiskLevel(toolName, workspaceId);
@@ -1386,6 +1388,8 @@ function progressSummary(
         ? "Reading storage capacity"
         : toolName === "system_recycle_bin_inspect"
           ? "Inspecting recycle bin"
+          : toolName === TASK_CHECKLIST_TOOL_NAME
+            ? "Updating the Task checklist"
           : toolName === "desktop_application_open"
             ? "Opening Desktop application"
       : toolName === "workspace_list"
@@ -3207,6 +3211,7 @@ export async function executeConversationTool(input: {
       page: input.call.arguments.page,
       pageBytes: input.call.arguments.page_bytes,
     });
+    else if (input.call.name === TASK_CHECKLIST_TOOL_NAME) result = updateTaskChecklist(input.session, input.call.arguments);
     else if (input.call.name === "system_recycle_bin_inspect") result = await inspectRecycleBin(input.call.arguments);
     else if (input.call.name === "desktop_application_open") {
       if (!input.onDesktopCapability) {

@@ -77,6 +77,23 @@ const NODE_RESULTS = {
 
 const reviewAttempts = new Map();
 
+// A direct task the Main Agent breaks into a checklist and works through step
+// by step. UIUX_STEP_DELAY_MS pauses between steps so screenshots can catch
+// the progress float mid-way.
+const CHECKLIST_STEPS = ["梳理 3.2 版的全部改动", "按用户价值分组", "写成一页中文发布说明"];
+const stepDelayMs = Number(process.env.UIUX_STEP_DELAY_MS || 0);
+function checklistReply(request) {
+  const round = [1, 2, 3, 4].find((index) => !hasToolResult(request, `checklist_${index}`));
+  if (!round) {
+    return { kind: "text", content: "## Runwise 3.2 发布说明\n\n**更好协作**\n\n- 任务页的进度改为悬浮显示，会话区更宽；\n- 主 Agent 会把任务拆成清单并逐项勾选。\n\n**更少打断**\n\n- 服务短暂中断时自动重试，恢复后可一键重试该步骤。\n\n**更清楚的状态**\n\n- 所有页面使用同一套任务状态说法。" };
+  }
+  const items = CHECKLIST_STEPS.map((title, index) => ({
+    title,
+    status: index < round - 1 ? "completed" : index === round - 1 ? "in_progress" : "pending",
+  }));
+  return { kind: "tool_call", name: "task_checklist_update", id: `checklist_${round}`, args: { items }, delayMs: round > 1 ? stepDelayMs : 0 };
+}
+
 function reply(request) {
   const tools = toolNames(request);
   const user = latestUser(request);
@@ -117,8 +134,9 @@ function reply(request) {
         ? { kind: "error" }
         : { kind: "text", content: "## 上季度销售明细（模拟）\n\n已导出 1,284 条订单记录，覆盖华东、华南、华北三个区域。" };
     }
-    return result === null ? { kind: "error" } : { kind: "text", content: result };
+    return result === null ? { kind: "error" } : { kind: "text", content: result, delayMs: stepDelayMs };
   }
+  if (/发布说明/u.test(user) && tools.includes("task_checklist_update")) return checklistReply(request);
   if (tools.includes("dag_propose")) {
     const plan = /竞品|定价/u.test(user) ? PLAN : /销售数据|CRM/u.test(user) ? FAIL_PLAN : null;
     if (plan) {
@@ -158,6 +176,7 @@ http.createServer(async (request, response) => {
   let body = {};
   try { body = raw ? JSON.parse(raw) : {}; } catch {}
   const r = reply(body);
+  if (r.delayMs) await new Promise((resolve) => setTimeout(resolve, r.delayMs));
   log(url.pathname, body.stream ? "stream" : "json", r.kind, (r.name || r.content || "").toString().slice(0, 60).replace(/\n/gu, " "), "| user:", latestUser(body).slice(0, 50).replace(/\n/gu, " "), "| tools:", toolNames(body).join(","), "| lastTool:", text([...messages(body)].reverse().find((m) => m.role === "tool")?.content).slice(0, 600).replace(/\n/gu, " "));
   if (r.kind === "error") {
     response.writeHead(503, { "content-type": "application/json" });

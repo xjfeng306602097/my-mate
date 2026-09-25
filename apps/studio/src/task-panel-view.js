@@ -1,7 +1,7 @@
 // Task page layout (docs/146 U-03 follow-up): the conversation owns the main
-// column; "Next step", progress and activity live in the right-hand Task panel
-// as collapsible sections. When the panel is closed and the Task needs the
-// user, a one-line action bar above the composer keeps the decision in reach.
+// column; "Next step" details and activity live in the right-hand Task panel
+// as collapsible sections. Progress and the action the Task is waiting for
+// float over the conversation (task-progress-float.js).
 
 const ACTION_PHASES = new Set(["decision", "recovery", "verification", "paused"]);
 
@@ -21,16 +21,6 @@ export function renderNextStepSection({ guidance, body, open, defaultOpen = open
     ? `<span class="badge ${escapeHtml(guidance.tone || "neutral")}">${escapeHtml(guidance.statusLabel)}</span>`
     : "";
   return `<details class="task-panel-section task-next-step-section" data-task-panel-section="next" data-default-open="${defaultOpen ? "true" : "false"}" ${open ? "open" : ""}><summary><span class="task-panel-section-title">Next step</span>${badge}</summary><div class="task-panel-section-body">${body}</div></details>`;
-}
-
-/** One line above the composer: what is needed, the main action, and a way to the details. */
-export function renderTaskActionBar(guidance, escapeHtml) {
-  if (!guidance?.title) return "";
-  const tone = escapeHtml(guidance.tone || "warn");
-  const primary = guidance.primaryAction
-    ? `<button class="primary compact-button" type="button" data-action="${escapeHtml(guidance.primaryAction)}">${escapeHtml(guidance.primaryLabel || "Open")}</button>`
-    : "";
-  return `<div class="task-action-bar ${tone}" data-task-action-bar><span class="status-dot ${tone}" aria-hidden="true"></span><span class="task-action-bar-copy"><strong>${escapeHtml(guidance.title)}</strong><small>${escapeHtml(guidance.statusLabel || "")}</small></span>${primary}<button class="secondary compact-button" type="button" data-action="open-task-next-step">Details</button></div>`;
 }
 
 /**

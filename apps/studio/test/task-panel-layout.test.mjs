@@ -1,5 +1,5 @@
-// Task page layout: the conversation owns the main column; Next step, progress
-// and activity live in the right-hand Task panel (docs/146 U-03 follow-up).
+// Task page layout: the conversation owns the main column; progress floats over
+// it and Next step details live in the right-hand Task panel (docs/146 U-03).
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import test from "node:test";
@@ -9,7 +9,6 @@ import {
   markdownPreviewText,
   nextStepToggleChoice,
   renderNextStepSection,
-  renderTaskActionBar,
   taskNeedsUserAction,
 } from "../src/task-panel-view.js";
 import { deriveTaskGuidance } from "../src/task-guidance-model.js";
@@ -38,14 +37,6 @@ test("the Next step section is collapsible and remembers only real user choices"
   assert.equal(nextStepToggleChoice({ open: true, dataset: { defaultOpen: "false" } }), true);
 });
 
-test("the action bar is one line with the main action and a way to the details", () => {
-  const html = renderTaskActionBar({ title: "Execution plan needs your review", statusLabel: "Needs your decision", tone: "warn", primaryAction: "review-task-plan", primaryLabel: "Review plan" }, escape);
-  assert.match(html, /data-task-action-bar/u);
-  assert.match(html, /<strong>Execution plan needs your review<\/strong><small>Needs your decision<\/small>/u);
-  assert.match(html, /data-action="review-task-plan">Review plan<\/button><button class="secondary compact-button" type="button" data-action="open-task-next-step">Details<\/button>/u);
-  assert.equal(renderTaskActionBar(null, escape), "");
-});
-
 test("Agent result previews show text, not Markdown syntax", () => {
   const preview = markdownPreviewText("## 对比结论\n\n| 维度 | Notion AI | 飞书 |\n|---|---|---|\n| 计费 | 每席位 | 按租户 |\n\n1. **Starter**：每席位每月 ¥39；\n> 情景分析");
   assert.equal(preview, "对比结论 维度 · Notion AI · 飞书 计费 · 每席位 · 按租户 Starter：每席位每月 ¥39； 情景分析");
@@ -63,32 +54,25 @@ test("a workflow step's own gate is answered on the step, not in the Inbox", () 
   assert.match(readAppSource(), /action === "review-task-receipt" \|\| action === "review-task-gate"/u);
 });
 
-test("narrow windows keep the Task panel closed and let the action bar ask", () => {
+test("the Task panel stays closed until the user opens it, even when a decision is waiting", () => {
   const state = createStudioState({ ui: { taskRailVisibilityTouched: false } });
   const { fns } = createAppRenderHarness({
     functions: ["taskRailIsCollapsed"],
-    exclude: ["taskRailNeedsImmediateAttention"],
-    globals: { taskRailNeedsImmediateAttention: () => true },
     state,
   });
-  // The harness resolves globalThis to the host global.
-  const previous = globalThis.innerWidth;
-  try {
-    globalThis.innerWidth = 1440;
-    assert.equal(fns.taskRailIsCollapsed({ session: {} }), false);
-    globalThis.innerWidth = 1024;
-    assert.equal(fns.taskRailIsCollapsed({ session: {} }), true);
-  } finally {
-    if (previous === undefined) delete globalThis.innerWidth;
-    else globalThis.innerWidth = previous;
-  }
+  assert.equal(fns.taskRailIsCollapsed({ session: {} }), true);
+  state.ui.taskRailVisibilityTouched = true;
+  state.ui.taskRailCollapsed = false;
+  assert.equal(fns.taskRailIsCollapsed({ session: {} }), false);
 });
 
-test("the Task page stylesheet styles the panel section and the action bar", () => {
+test("the Task page stylesheet styles the panel section and the floating progress", () => {
   const css = fs.readFileSync(new URL("../src/styles/task-clarity.css", import.meta.url), "utf8");
   assert.match(css, /\.task-next-step-section\s*\{/u);
   assert.match(css, /\.task-next-step-section \.task-guidance-panel\s*\{[\s\S]*?margin:\s*0;/u);
-  assert.match(css, /\.task-action-bar\s*\{[\s\S]*?display:\s*flex;/u);
-  // The old in-conversation Next step compaction rules are gone with the card.
-  assert.doesNotMatch(css, /\.task-guidance-panel\.task-guidance-running\s*\{/u);
+  assert.match(css, /\.task-progress-float\.is-collapsed\s*\{[\s\S]*?border-radius:\s*999px/u);
+  assert.match(css, /\.task-progress-float\.is-expanded\s*\{[\s\S]*?max-height:/u);
+  // The one-line bar above the composer is gone; the float carries the action.
+  assert.doesNotMatch(css, /\.task-action-bar/u);
+  assert.doesNotMatch(readAppSource(), /renderConversationActionBar|renderTaskActionBar/u);
 });
