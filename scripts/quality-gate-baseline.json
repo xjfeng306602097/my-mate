@@ -8,6 +8,7 @@
     "apps/studio/src/styles.css": { "bytes": 412987, "allowedGrowthBytes": 0 }
   },
   "migrationExemptions": {
+    "controlPlaneAppRouteRevision": "3a0c7480ceaf2f83bbe11a78a8603b551cda4ca8",
     "controlPlaneAppRouteLines": [
       "app.get(\"/api/sessions/:sessionId/memory-reviews\", (req: Request, res: Response) => {",
       "app.get(\"/api/execution-effectiveness\", (_req: Request, res: Response) => {",

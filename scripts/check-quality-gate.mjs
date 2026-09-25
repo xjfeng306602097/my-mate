@@ -8,7 +8,7 @@ const defaultBaseline = "scripts/quality-gate-baseline.json";
 const maintainedRoots = new Set(["apps", "packages", "scripts", "services", "src"]);
 const ignoredPathSegments = new Set([".git", "node_modules", "output", "coverage", "dist", "build", ".my-mate", "artifacts", "data", "tmp", "research", "third_party", "vendor"]);
 const forbiddenPatterns = [
-  { pattern: /:\s*any\b|\bas\s+any\b|<any>\b/u, message: "new explicit any is not allowed; use an unknown or a domain type" },
+  { pattern: /(?<!\?):\s*any\b|\bas\s+any\b|<any>\b/u, message: "new explicit any is not allowed; use an unknown or a domain type" },
   { pattern: /@ts-(?:ignore|expect-error)\b/u, message: "TypeScript suppression is not allowed in new code" },
 ];
 const appExportAllowlist = new Set(["filterActionableDagProposals", "checkpointResumeToolHistory", "guardConversationArtifactClaims", "createApp"]);
@@ -150,6 +150,17 @@ function checkMonolithBudget(baseline, changedFiles, revisions) {
 function check(records, baseline) {
   const problems = [];
   const exemptRoutes = new Set(baseline.migrationExemptions?.controlPlaneAppRouteLines ?? []);
+  // Whole-tree scans must distinguish existing registrations from additions,
+  // just as diff scans already do. Pin the migration snapshot, never HEAD.
+  const existingRoutes = new Map();
+  if (allFiles && baseline.migrationExemptions?.controlPlaneAppRouteRevision) {
+    const revision = baseline.migrationExemptions.controlPlaneAppRouteRevision;
+    const source = readRevisionFile(revision, "services/control-plane/src/app.ts");
+    if (!source) throw new Error(`Unable to read route migration snapshot ${revision}`);
+    for (const line of source.toString("utf8").split(/\r?\n/u)) {
+      if (appRoutePattern.test(line)) existingRoutes.set(line.trim(), (existingRoutes.get(line.trim()) || 0) + 1);
+    }
+  }
   for (const { file, line, movedRoute } of records) {
     if (file.endsWith(".ts") || file.endsWith(".tsx")) {
       const code = line.replace(/(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|`(?:\\.|[^`\\])*")/gu, "");
@@ -161,7 +172,11 @@ function check(records, baseline) {
     }
     const appExport = line.match(/^\s*export\s+(?:async\s+)?function\s+([A-Za-z0-9_$]+)/u);
     if (file === "services/control-plane/src/app.ts" && appExport && !appExportAllowlist.has(appExport[1])) problems.push(`${file}: new exported domain functions must live in a route/domain module, not app.ts`);
-    if (file === "services/control-plane/src/app.ts" && appRoutePattern.test(line) && !movedRoute && !exemptRoutes.has(line.trim())) problems.push(`${file}: new HTTP routes must be registered from services/control-plane/src/routes`);
+    if (file === "services/control-plane/src/app.ts" && appRoutePattern.test(line) && !movedRoute && !exemptRoutes.has(line.trim())) {
+      const existing = existingRoutes.get(line.trim()) || 0;
+      if (existing > 0) existingRoutes.set(line.trim(), existing - 1);
+      else problems.push(`${file}: new HTTP routes must be registered from services/control-plane/src/routes`);
+    }
   }
   return [...new Set(problems)];
 }

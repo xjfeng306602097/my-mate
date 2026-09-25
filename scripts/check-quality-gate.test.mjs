@@ -152,3 +152,36 @@ test("TypeScript syntax is checked without treating JavaScript and fixture strin
     assert.equal(result.status, 0, result.output);
   } finally { fs.rmSync(dir, { recursive: true, force: true }); }
 });
+
+test("a regex non-capturing any group is not a TypeScript any annotation", () => {
+  const dir = repository();
+  try {
+    write(dir, "src/regex.ts", 'const pattern = /(?:any\\s+)?command/u;\n');
+    assert.equal(run(dir, ["--baseline", baseline(dir)]).status, 0);
+    write(dir, "src/regex.ts", 'const pattern = /(?:any\\s+)?command/u;\nconst unsafe: any = 1;\n');
+    assert.equal(run(dir, ["--baseline", baseline(dir)]).status, 1);
+  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
+test("whole-tree route checks permit a pinned migration but reject new and duplicate routes", () => {
+  const dir = repository();
+  try {
+    const file = "services/control-plane/src/app.ts";
+    const route = 'app.get("/api/existing", handler);\n';
+    write(dir, file, route);
+    git(dir, ["add", file]); git(dir, ["commit", "--quiet", "-m", "migration"]);
+    const revision = git(dir, ["rev-parse", "HEAD"]).trim();
+    const baselinePath = baseline(dir, { [file]: { bytes: 10000 }, "apps/studio/src/app.js": { bytes: 10000 }, "apps/studio/src/styles.css": { bytes: 10000 } });
+    const config = JSON.parse(fs.readFileSync(baselinePath, "utf8"));
+    config.migrationExemptions.controlPlaneAppRouteRevision = revision;
+    fs.writeFileSync(baselinePath, JSON.stringify(config));
+    const initial = run(dir, ["--all", "--baseline", baselinePath]);
+    assert.equal(initial.status, 0, initial.output);
+    for (const added of [route, 'app.post("/api/new", handler);\n']) {
+      write(dir, file, route + added);
+      assert.equal(run(dir, ["--all", "--baseline", baselinePath]).status, 1);
+    }
+    write(dir, file, route + 'const unsafe: any = 1;\n');
+    assert.match(run(dir, ["--all", "--baseline", baselinePath]).output, /explicit any/);
+  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+});

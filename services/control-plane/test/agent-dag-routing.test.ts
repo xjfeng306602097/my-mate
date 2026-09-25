@@ -19,6 +19,11 @@ import { createDagPatch } from "../src/dag-patch-store.js";
 import type { AgentDagRouteDecision, DagProposalRecord, WorkflowTemplateRecord } from "../src/types.js";
 import { resetTestRoot, seedAgentProfile, startTestServer } from "./helpers.js";
 
+function asRecord(value: unknown): Record<string, unknown> {
+  if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error("Expected an object.");
+  return value as Record<string, unknown>;
+}
+
 function configureRoutingAgents(relationalFixture = false) {
   const connection = upsertProviderConnection({
     connection_id: "routing-provider",
@@ -529,9 +534,9 @@ test("DAG evidence freezes redacted large I/O and rejects a corrupted external p
   const view = getNodeExecutionEvidenceView({ workspaceId: "default", dagId: dag.dag_id, nodeId: workerNode.node.node_id })!;
   assert.equal(view.input.capture_status, "externalized");
   assert.equal(view.input.redaction_status, "redacted");
-  assert.equal(((view.input.inline_value as any).state_input.payload.api_key), "[REDACTED]");
+  assert.equal(asRecord(asRecord(asRecord(view.input.inline_value).state_input).payload).api_key, "[REDACTED]");
   assert.equal(view.output.capture_status, "externalized");
-  assert.equal(((view.output.inline_value as any).output.report).length, 40_000);
+  assert.equal(String(asRecord(asRecord(view.output.inline_value).output).report).length, 40_000);
   assert.equal(view.attempts.length, 1);
   assert.ok(view.agent_events.some((event) => event.type === "agent.completed"));
   assert.equal(view.attempt_evidence.length, 1);
@@ -572,8 +577,8 @@ test("DAG retries retain independent attempt evidence and parent event links", a
   assert.deepEqual(view.attempt_evidence.map((attempt) => attempt.execution_generation), [1, 2]);
   assert.equal(view.attempt_evidence[0]?.input.capture_status, "captured");
   assert.equal(view.attempt_evidence[0]?.output.capture_status, "captured");
-  assert.equal((view.attempt_evidence[0]?.output.inline_value as any).error_code, "provider_transport_failed");
-  assert.equal((view.attempt_evidence[1]?.output.inline_value as any).output.recovered, true);
+  assert.equal(asRecord(view.attempt_evidence[0]?.output.inline_value).error_code, "provider_transport_failed");
+  assert.equal(asRecord(asRecord(view.attempt_evidence[1]?.output.inline_value).output).recovered, true);
   assert.equal(new Set(view.attempt_evidence.map((attempt) => attempt.orchestration_event_id)).size, 2);
   assert.ok(view.agent_events.every((event) => view.attempt_evidence.some((attempt) => attempt.orchestration_event_id === event.orchestration_event_id)));
 });
@@ -650,8 +655,8 @@ test("confirmed runtime patches are recorded on the AgentDag timeline", async ()
     assert.equal(response.status, 200);
     const events = listAgentDagEvents({ workspaceId: "default", dagId: dag.dag_id }).filter((event) => event.type === "runtime.patch.applied");
     assert.equal(events.length, 1);
-    assert.equal((events[0]?.payload as any).patch_id, patch.patch_id);
-    assert.deepEqual((events[0]?.payload as any).operation_types, ["record_guidance"]);
+    assert.equal(asRecord(events[0]?.payload).patch_id, patch.patch_id);
+    assert.deepEqual(asRecord(events[0]?.payload).operation_types, ["record_guidance"]);
   } finally {
     await server.close();
   }

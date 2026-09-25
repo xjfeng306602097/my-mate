@@ -10,6 +10,7 @@ import {
 } from "../src/conversation-action-store.js";
 import { appendConversationEvent } from "../src/conversation-event-store.js";
 import { ConversationWebSocketHub } from "../src/conversation-websocket.js";
+import type { ConversationProviderEvidence } from "../src/conversation-provider.js";
 import { recordProviderConnectionVerification, upsertProviderConnection } from "../src/provider-connection-store.js";
 import { createSessionMessage } from "../src/session-message-store.js";
 import { createSession, getSession } from "../src/session-store.js";
@@ -510,18 +511,25 @@ test("conversation WebSocket publishes blocked when the completion contract need
               failed_action_ids: [],
             },
           },
-          created_at: new Date().toISOString(),
-          linked_run_id: null,
-          linked_node_run_id: null,
-        } as any,
+          created_at: new Date().toISOString(), linked_run_id: null, linked_node_run_id: null,
+        },
         providerEvidence: {
+          response_source: "provider", provider_connection_id: "blocked-fixture", provider: "fixture",
+          protocol: "openai-compatible", model: "fixture", requested_model: "fixture", response_model: "fixture",
+          usage: { input_tokens: 1, output_tokens: 1 }, finish_reason: "stop",
+          continuation_rounds: 0, semantic_repair_rounds: 0, continuation_limit_reached: false,
+          context_compacted: false, compaction_count: 0, in_loop_compaction_count: 0,
+          context_snapshot_id: null, context_pressure_peak_tokens: 1, active_context_tokens: 1,
+          pruned_tool_result_count: 0, repeated_tool_call_limit_reached: false,
+          tool_rounds: 1, tool_round_limit_reached: false, action_ids: ["plan-action"],
+          memory_context_id: null, active_skills: [],
           completion_contract: {
             status: "blocked",
             reason: "Approve the prepared plan before execution.",
             successful_action_ids: ["plan-action"],
             failed_action_ids: [],
           },
-        } as any,
+        } satisfies ConversationProviderEvidence,
       };
     },
   });

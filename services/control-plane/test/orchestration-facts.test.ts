@@ -22,6 +22,8 @@ import { recordProviderConnectionVerification, upsertProviderConnection } from "
 import { upsertSkill } from "../src/registry-store.js";
 import type {
   AgentRequirement,
+  DagDefinition,
+  DagDefinitionNode,
   InterviewDecisionRecord,
   MissionSpecContract,
   MissionSpecRevisionRecord,
@@ -291,11 +293,15 @@ test("Agent Capability Resolver binds only a ready Agent and exposes real capabi
 });
 
 test("DAG proposal derives Workspace permissions only from declared Workspace tools", () => {
-  const baseNode = {
+  const baseNode: DagDefinitionNode = {
     node_id: "state-only",
     name: "State-only analysis",
     kind: "agent_task",
-    role: "specialist",
+    objective: "Analyze declared input",
+    depends_on: [], join_policy: "all", join_quorum: null, condition: null,
+    state_input: {}, state_output: [], human_gate: null,
+    retry_policy: { max_attempts: 1, backoff_seconds: 0 },
+    max_tool_rounds: null, max_runtime_seconds: null, reviewer_node_id: null,
     agent_selector: { agent_id: "analyst", agent_version: 1, role: "specialist", capability_tags: [] },
     allowed_skills: [],
     allowed_tools: [],
@@ -304,15 +310,18 @@ test("DAG proposal derives Workspace permissions only from declared Workspace to
     output_contract: {},
     metadata: {},
   };
-  const definition = {
+  const definition: DagDefinition = {
     definition_id: "permission-shape",
+    schema_version: 1, revision: 1, source: { kind: "manual", template_id: null, message_id: null },
+    title: "Permission shape", objective: "Check workspace permissions", edges: [],
+    state_schema: {}, initial_state: {}, policy: {}, metadata: {}, created_at: "2026-09-25T00:00:00.000Z",
     nodes: [
       baseNode,
       { ...baseNode, node_id: "workspace-reader", allowed_tools: ["workspace_read_text"] },
       { ...baseNode, node_id: "workspace-writer", allowed_tools: ["workspace_apply_operations"] },
     ],
   };
-  const requirements = buildProposalAgentRequirements({ definition: definition as any, assignments: [] });
+  const requirements = buildProposalAgentRequirements({ definition, assignments: [] });
   assert.deepEqual(requirements[0].permission_policy, {
     workspace_read: false,
     workspace_write: false,

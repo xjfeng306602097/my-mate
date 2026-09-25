@@ -260,7 +260,7 @@ async function createLongTaskProposal(baseUrl: string) {
 
 async function waitForLongTask(baseUrl: string, sessionId: string, dagId: string) {
   const deadline = Date.now() + LONG_TASK_TIMEOUT_MS;
-  let lastDagBody: any = null;
+  let lastDagBody: LongTaskDagBody | null = null;
   while (Date.now() < deadline) {
     const [dagResponse, messagesResponse] = await Promise.all([
       getJson(`${baseUrl}/api/agent-dags/${encodeURIComponent(dagId)}`),
@@ -268,10 +268,12 @@ async function waitForLongTask(baseUrl: string, sessionId: string, dagId: string
     ]);
     assert.equal(dagResponse.status, 200, JSON.stringify(dagResponse.body));
     assert.equal(messagesResponse.status, 200, JSON.stringify(messagesResponse.body));
-    lastDagBody = dagResponse.body;
-    const summary = messagesResponse.body.items.find((message: any) => message.content?.orchestration_summary === true);
-    if (dagResponse.body.dag?.status === "completed" && summary) {
-      return { dagBody: dagResponse.body, messages: messagesResponse.body.items };
+    const dagBody = dagResponse.body as LongTaskDagBody;
+    const messages = messagesResponse.body as { items: MessageWithContent[] };
+    lastDagBody = dagBody;
+    const summary = messages.items.find((message) => message.content?.orchestration_summary === true);
+    if (dagBody.dag?.status === "completed" && summary) {
+      return { dagBody, messages: messages.items };
     }
     await new Promise((resolve) => setTimeout(resolve, 40));
   }
@@ -280,31 +282,31 @@ async function waitForLongTask(baseUrl: string, sessionId: string, dagId: string
 
 function assertLongTaskEvidence(input: {
   dagId: string;
-  dagBody: any;
-  events: any[];
-  messages: any[];
+  dagBody: LongTaskDagBody;
+  events: LongTaskEvent[];
+  messages: MessageWithContent[];
   callsByPhase: Map<string, number>;
   userMessagesBeforeConfirmation: number;
 }) {
   assert.equal(input.dagBody.dag.status, "completed");
   assert.equal(input.dagBody.dag.nodes.length, 5);
-  assert.equal(input.dagBody.dag.nodes.every((node: any) => node.status === "completed"), true);
-  const executableNodes = input.dagBody.dag.nodes.filter((node: any) => node.kind !== "end");
-  assert.equal(new Set(executableNodes.map((node: any) => node.objective)).size, executableNodes.length);
-  assert.equal(executableNodes.every((node: any) => node.acceptance_criteria?.length > 0 && node.verification_steps?.length > 0), true);
-  assert.equal(executableNodes.every((node: any) => Object.keys(node.output_contract || {}).length > 0), true);
+  assert.equal(input.dagBody.dag.nodes.every((node) => node.status === "completed"), true);
+  const executableNodes = input.dagBody.dag.nodes.filter((node) => node.kind !== "end");
+  assert.equal(new Set(executableNodes.map((node) => node.objective)).size, executableNodes.length);
+  assert.equal(executableNodes.every((node) => (node.acceptance_criteria?.length || 0) > 0 && (node.verification_steps?.length || 0) > 0), true);
+  assert.equal(executableNodes.every((node) => Object.keys(node.output_contract || {}).length > 0), true);
 
-  const nodeByName = new Map(input.dagBody.dag.nodes.map((node: any) => [node.name, node]));
-  const discovery = nodeByName.get("Discovery") as any;
-  const design = nodeByName.get("Design") as any;
-  const implementation = nodeByName.get("Implementation") as any;
-  const verification = nodeByName.get("Verification") as any;
+  const nodeByName = new Map(input.dagBody.dag.nodes.map((node) => [node.name, node]));
+  const discovery = requireLongTaskNode(nodeByName, "Discovery");
+  const design = requireLongTaskNode(nodeByName, "Design");
+  const implementation = requireLongTaskNode(nodeByName, "Implementation");
+  const verification = requireLongTaskNode(nodeByName, "Verification");
   // Semantic continuation is completed inside one durable node attempt.
   assert.equal(discovery.metadata.completion_attempts, 1);
   assert.ok((input.callsByPhase.get("discovery") || 0) >= 2);
   assert.equal(input.events.filter((event) => event.node_id === discovery.node_id && event.type === "node.completed").length, 1);
 
-  const sequence = (node: any, type: string) => input.events.find((event) => event.node_id === node.node_id && event.type === type)?.sequence || 0;
+  const sequence = (node: LongTaskNode, type: string) => input.events.find((event) => event.node_id === node.node_id && event.type === type)?.sequence || 0;
   assert.ok(sequence(implementation, "node.started") > sequence(discovery, "node.completed"));
   assert.ok(sequence(implementation, "node.started") > sequence(design, "node.completed"));
   assert.ok(sequence(verification, "node.started") > sequence(implementation, "node.completed"));
@@ -352,7 +354,30 @@ type JoinDependencyBundle = {
 
 type MessageWithContent = {
   content?: Record<string, unknown>;
+  role?: string;
+  kind?: string;
 };
+
+type LongTaskNode = {
+  node_id: string;
+  name: string;
+  kind: string;
+  objective: string;
+  status: string;
+  metadata: Record<string, unknown>;
+  acceptance_criteria?: unknown[];
+  verification_steps?: unknown[];
+  output_contract?: Record<string, unknown>;
+};
+
+type LongTaskDagBody = { dag: { status: string; nodes: LongTaskNode[] } };
+type LongTaskEvent = { node_id?: string; type?: string; sequence?: number };
+
+function requireLongTaskNode(nodes: Map<string, LongTaskNode>, name: string): LongTaskNode {
+  const node = nodes.get(name);
+  if (!node) throw new Error(`Long task node ${name} was not found.`);
+  return node;
+}
 
 function immediateSse(text: string): Response {
   return new Response(
@@ -607,7 +632,7 @@ test("confirmed long task runs every dependent node and returns a final answer w
   try {
     const { sessionId, proposalId } = await createLongTaskProposal(server.baseUrl);
     const before = await getJson(`${server.baseUrl}/api/sessions/${sessionId}/messages?limit=500`);
-    const userMessagesBeforeConfirmation = before.body.items.filter((message: any) => message.role === "user").length;
+    const userMessagesBeforeConfirmation = (before.body as { items: MessageWithContent[] }).items.filter((message) => message.role === "user").length;
     assert.equal(userMessagesBeforeConfirmation, 1);
 
     const confirmed = await postJson(`${server.baseUrl}/api/sessions/${sessionId}/dag-proposals/${proposalId}/confirm`, {
@@ -643,7 +668,7 @@ test("supervisor takes over a confirmed but undispatched long task without user 
   try {
     const { sessionId, proposalId } = await createLongTaskProposal(server.baseUrl);
     const before = await getJson(`${server.baseUrl}/api/sessions/${sessionId}/messages?limit=500`);
-    const userMessagesBeforeConfirmation = before.body.items.filter((message: any) => message.role === "user").length;
+    const userMessagesBeforeConfirmation = (before.body as { items: MessageWithContent[] }).items.filter((message) => message.role === "user").length;
     const confirmed = await postJson(`${server.baseUrl}/api/sessions/${sessionId}/dag-proposals/${proposalId}/confirm`, {
       confirmed_by: "long-task-e2e-user",
       start: false,
