@@ -81,7 +81,9 @@ test("failed activation restores the previous directory and package links are re
   assert.throws(() => readPluginPackage(sourcePath), /symbolic links or junctions/);
 });
 
-test("activation retries transient Windows rename failures", (t) => {
+// renameWithRetry only retries on win32 (storage-backend.ts); on POSIX a rename
+// EPERM is a real error and is surfaced immediately.
+test("activation retries transient Windows rename failures", { skip: process.platform !== "win32" }, (t) => {
   resetTestRoot();
   const sourcePath = sourcePackage();
   const first = installPluginPackage({ sourcePath, installedBy: "test" });

@@ -1,5 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 import type { ExecutionAdapter } from "../src/execution-adapter.js";
 import type { NodeAction, RunAction } from "../src/control-actions.js";
 import { createApp } from "../src/app.js";
@@ -45,10 +46,14 @@ import type { DispatchEnvelope, UpsertSkillRequest } from "../src/types.js";
 import { resetProviderCircuitBreakersForTest } from "../src/provider-circuit-breaker.js";
 import { createJsonStorageBackend, setJsonStorageBackend } from "../src/storage-backend.js";
 
-export const TEST_ROOT = path.join(
-  path.resolve("C:/project/my-mate"),
-  "tmp",
-  "test-control-plane",
+// Repository-relative scratch root (tmp/ is gitignored). The previous value was the
+// literal "C:/project/my-mate", which on Linux/macOS resolved to a relative directory
+// literally named "C:" under the current working directory, and broke every consumer
+// that splits PATH-style lists on ":" (MY_MATE_PLUGIN_DIRS on POSIX). Override with
+// MY_MATE_TEST_ROOT when a different location is needed.
+export const TEST_ROOT = path.resolve(
+  process.env.MY_MATE_TEST_ROOT
+    || path.join(path.dirname(fileURLToPath(import.meta.url)), "..", "..", "..", "tmp", "test-control-plane"),
 );
 
 function ensureDir(dirPath: string): void {
@@ -466,7 +471,10 @@ export async function startTestServer(input?: {
   }) => void;
   synthesizeProviderToolProbe?: boolean;
 }) {
-  const { synthesizeProviderToolProbe = true, ...appInput } = input || {};
+  const { synthesizeProviderToolProbe = true, ...rawAppInput } = input || {};
+  const appInput = rawAppInput.conversation?.fetchImpl
+    ? { ...rawAppInput, conversation: { ...rawAppInput.conversation, fetchImpl: streamingProviderFetch(rawAppInput.conversation.fetchImpl) } }
+    : rawAppInput;
   const app = createApp(appInput.doctor?.fetchImpl && synthesizeProviderToolProbe
     ? {
         ...appInput,
@@ -550,5 +558,63 @@ export async function getJson(url: string, headers: Record<string, string> = {})
     status: response.status,
     ok: response.ok,
     body: text.trim() ? JSON.parse(text) : null,
+  };
+}
+
+/**
+ * HTTP and streaming Conversation turns share one executor (docs/144 C-09), which
+ * always requests a streamed Provider response. Fixtures written as one JSON
+ * Provider reply are replayed as the equivalent SSE stream when the request asks
+ * for `stream: true`; SSE and error responses pass through unchanged.
+ */
+export function streamingProviderFetch(fetchImpl: typeof fetch): typeof fetch {
+  return async (url, init) => {
+    const response = await fetchImpl(url, init);
+    let request: Record<string, unknown> = {};
+    try {
+      request = JSON.parse(String(init?.body || "{}")) as Record<string, unknown>;
+    } catch {
+      return response;
+    }
+    if (request.stream !== true || !response.ok || !(response.headers.get("content-type") || "").includes("json")) return response;
+    const payload = await response.clone().json() as Record<string, unknown>;
+    const sse = (frames: Array<[string | null, unknown]>) => new Response(
+      frames.map(([event, data]) => `${event ? `event: ${event}\n` : ""}data: ${typeof data === "string" ? data : JSON.stringify(data)}\n\n`).join(""),
+      { status: 200, headers: { "content-type": "text/event-stream" } },
+    );
+    if (Array.isArray(payload.content)) {
+      const usage = (payload.usage || {}) as Record<string, number>;
+      const frames: Array<[string, unknown]> = [["message_start", {
+        type: "message_start",
+        message: { id: payload.id || "msg_fixture", type: "message", role: "assistant", model: payload.model, content: [], stop_reason: null, usage: { input_tokens: usage.input_tokens || 0, output_tokens: 0 } },
+      }]];
+      (payload.content as Array<Record<string, unknown>>).forEach((block, index) => {
+        if (block.type === "tool_use") {
+          frames.push(["content_block_start", { type: "content_block_start", index, content_block: { type: "tool_use", id: block.id, name: block.name, input: {} } }]);
+          frames.push(["content_block_delta", { type: "content_block_delta", index, delta: { type: "input_json_delta", partial_json: JSON.stringify(block.input ?? {}) } }]);
+        } else if (block.type === "thinking") {
+          frames.push(["content_block_start", { type: "content_block_start", index, content_block: { type: "thinking", thinking: "" } }]);
+          frames.push(["content_block_delta", { type: "content_block_delta", index, delta: { type: "thinking_delta", thinking: String(block.thinking || "") } }]);
+        } else {
+          frames.push(["content_block_start", { type: "content_block_start", index, content_block: { type: "text", text: "" } }]);
+          frames.push(["content_block_delta", { type: "content_block_delta", index, delta: { type: "text_delta", text: String(block.text || "") } }]);
+        }
+        frames.push(["content_block_stop", { type: "content_block_stop", index }]);
+      });
+      frames.push(["message_delta", { type: "message_delta", delta: { stop_reason: payload.stop_reason ?? "end_turn", stop_sequence: null }, usage: { output_tokens: usage.output_tokens || 0 } }]);
+      frames.push(["message_stop", { type: "message_stop" }]);
+      return sse(frames);
+    }
+    if (Array.isArray(payload.choices)) {
+      const choices = (payload.choices as Array<Record<string, unknown>>).map((choice, index) => {
+        const message = (choice.message || {}) as Record<string, unknown>;
+        const toolCalls = Array.isArray(message.tool_calls)
+          ? (message.tool_calls as Array<Record<string, unknown>>).map((call, callIndex) => ({ index: callIndex, ...call }))
+          : undefined;
+        return { index, delta: { ...message, ...(toolCalls ? { tool_calls: toolCalls } : {}) }, finish_reason: choice.finish_reason ?? "stop" };
+      });
+      return sse([[null, { ...payload, object: "chat.completion.chunk", choices }], [null, "[DONE]"]]);
+    }
+    return response;
   };
 }
