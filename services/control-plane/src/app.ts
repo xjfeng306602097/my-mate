@@ -13587,6 +13587,8 @@ export function createApp(options?: {
       active_run_ids: session.active_run_ids,
       message_count: session.message_count,
       agent_dag_acceptance_pending: acceptancePending,
+      workspace_change_review_pending: session.status === "waiting_human"
+        && getSessionMetadataObject(session).latest_orchestrator_intent === "workspace_change_review",
       mission_projection: {
         spec: session.mission_spec_contract || null,
         view: missionView,
@@ -13913,6 +13915,7 @@ export function createApp(options?: {
           archived_at: compact.archived_at,
           hidden: compact.hidden,
           agent_dag_acceptance_pending: presentation.acceptancePending,
+          workspace_change_review_pending: compact.status === "waiting_human" && metadata.latest_orchestrator_intent === "workspace_change_review",
           mission_spec_contract: presentation.acceptancePending ? compact.mission_spec_contract || null : null,
           metadata: { local_project_id: localProjectId, awaiting_user_reply: metadata.awaiting_user_reply === true },
           awaiting_user_reply: metadata.awaiting_user_reply === true,

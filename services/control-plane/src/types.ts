@@ -598,6 +598,8 @@ export interface MissionListItem {
   message_count: number;
   /** The latest completed DAG has unverified results; distinct from generic human waits. */
   agent_dag_acceptance_pending?: boolean;
+  /** Sandbox changes are ready to apply; the Task is not blocked (docs/146 U-24). */
+  workspace_change_review_pending?: boolean;
   /** Canonical projection; prefer this over the legacy duplicated mission_* fields. */
   mission_projection: MissionProjection;
   /** @deprecated Use mission_projection.spec. */

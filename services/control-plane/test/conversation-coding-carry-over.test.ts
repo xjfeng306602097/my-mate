@@ -13,7 +13,7 @@ import {
   getConversationCodingTransaction,
 } from "../src/conversation-coding-workspace.js";
 import { applyRuntimeWorkspaceChangeSet, getRuntimeWorkspaceChangeSet, rejectRuntimeWorkspaceChangeSet } from "../src/runtime/workspace-change-set.js";
-import { createSession, getSession } from "../src/session-store.js";
+import { createSession, getSession, saveSession } from "../src/session-store.js";
 import { registerWorkspaceBinding } from "../src/workspace-binding-store.js";
 import { postJson, resetTestRoot, startTestServer } from "./helpers.js";
 
@@ -198,5 +198,25 @@ test("a second reply keeps editing through the HTTP turn while the first review 
   } finally {
     await server.close();
     fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("the Task list says when sandbox changes are ready to apply", async () => {
+  resetTestRoot();
+  const server = await startTestServer();
+  try {
+    const ready = createSession({ initial_message: "Write a report", created_by: "test" });
+    ready.status = "waiting_human";
+    ready.metadata = { ...ready.metadata, latest_orchestrator_intent: "workspace_change_review" };
+    saveSession(ready);
+    const blocked = createSession({ initial_message: "Needs approval", created_by: "test" });
+    blocked.status = "waiting_human";
+    saveSession(blocked);
+    const listed = await (await fetch(`${server.baseUrl}/api/missions`)).json() as { items: Array<{ session_id: string; workspace_change_review_pending?: boolean }> };
+    const byId = new Map(listed.items.map((item) => [item.session_id, item]));
+    assert.equal(byId.get(ready.session_id)?.workspace_change_review_pending, true);
+    assert.equal(byId.get(blocked.session_id)?.workspace_change_review_pending, false);
+  } finally {
+    await server.close();
   }
 });

@@ -50,5 +50,6 @@ test("pending sandbox changes read as ready to apply, not as a blocked Task", ()
   // The Task list says the same for Tasks that are not open.
   assert.equal(userTaskStatus(userTaskStatusKeyFromRaw("waiting_human", { changesReady: true })).label, "Changes ready to apply");
   assert.equal(userTaskStatusKeyFromRaw("waiting_human"), "needs_decision");
-  assert.equal((readAppSource().match(/changesReady: (?:mission|session)\?\.metadata\?\.latest_orchestrator_intent === "workspace_change_review"/gu) || []).length, 2);
+  // Unopened Tasks read the compact list fact the Control Plane now sends.
+  assert.equal((readAppSource().match(/changesReady: (mission|session)\?\.workspace_change_review_pending === true \|\| \1\?\.metadata\?\.latest_orchestrator_intent === "workspace_change_review"/gu) || []).length, 2);
 });
