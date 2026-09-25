@@ -152,7 +152,7 @@ import {
   userTaskStatus,
   workflowStepStatusLabel,
 } from "./task-status-vocabulary.js";
-import { renderAutomaticRetryNote, renderProposalWarningsMarkup, renderRecoveryGateMarkup } from "./task-recovery-view.js";
+import { agentActivityStopNote, recoveryGateGroups, renderAutomaticRetryNote, renderProposalWarningsMarkup, renderRecoveryGateGroupMarkup, renderRecoveryGateMarkup } from "./task-recovery-view.js";
 import { markdownPreviewText, nextStepToggleChoice, renderNextStepSection, taskNeedsUserAction } from "./task-panel-view.js";
 import { buildTaskProgressFloatModel, renderTaskProgressFloat, setProgressFloatPreference } from "./task-progress-float.js";
 import {
@@ -2139,7 +2139,9 @@ function proposalOverridesFromAssignments(proposal) {
     overrides[assignment.node_id] = {
       agentId: assignment.agent_id || "",
       skillsText: (assignment.allowed_skills || []).join(", "),
-      toolsText: (assignment.allowed_tools || []).join(", "),
+      // An empty, never-edited tool list means "use the Agent's tools"; only a
+      // real list counts as the user's choice (docs/146 U-23).
+      ...(assignment.metadata?.allowed_tools_explicit === true || assignment.allowed_tools?.length ? { toolsText: (assignment.allowed_tools || []).join(", ") } : {}),
       provider: assignment.provider || "",
       model: assignment.model || "",
       contextText: assignment.input_context || "",
@@ -13755,14 +13757,18 @@ async function resolvePendingTaskAgentDagGate(sessionId, options = {}) {
   return true;
 }
 
-async function resolveTaskAgentDagGate(dagId, gateId, decision = "continue") {
+async function resolveTaskAgentDagGate(dagId, gateIdList, decision = "continue") {
+  // One decision box can cover several stopped steps: "g1,g2,g3".
+  const gateIds = String(gateIdList || "").split(",").filter(Boolean);
+  const gateId = gateIds.join(",");
   if (!dagId || !gateId) return;
   // Idempotency by Gate ID: a redraw can re-render the button mid-submit, so
   // ignore any duplicate click for a gate that is already resolving instead of
   // letting the interaction get swallowed by the DOM swap.
   if (isActionLoading("resolve-task-agent-dag-gate", gateId)) return;
   const sessionId = state.workspaceDetail?.session?.session_id || state.selectedSessionId || "";
-  const gate = (state.workspaceDetail?.agent_dag_gates || []).find((item) => item.gate_id === gateId) || {};
+  const gates = gateIds.map((id) => (state.workspaceDetail?.agent_dag_gates || []).find((item) => item.gate_id === id) || {});
+  const gate = gates[0];
   setActionLoading("resolve-task-agent-dag-gate", gateId, true);
   state.planning = true;
   state.error = null;
@@ -13776,28 +13782,30 @@ async function resolveTaskAgentDagGate(dagId, gateId, decision = "continue") {
     const responseFields = [...document.querySelectorAll(`[data-task-gate-response="${CSS.escape(gateId)}"]`)];
     const responseField = responseFields.find((field) => field?.value?.trim()) || responseFields[0];
     const rawResponse = responseField?.value?.trim() || "";
-    const resolution = agentDagGateResolutionPayload(gate, decision);
-    if (rawResponse && gate.category !== "dispatch_receipt") {
-      try {
-        resolution.response = { ...resolution.response, value: JSON.parse(rawResponse) };
-      } catch {
-        resolution.response = { ...resolution.response, value: rawResponse };
+    for (const [index, id] of gateIds.entries()) {
+      const resolution = agentDagGateResolutionPayload(gates[index], decision);
+      if (rawResponse && gates[index].category !== "dispatch_receipt") {
+        try {
+          resolution.response = { ...resolution.response, value: JSON.parse(rawResponse) };
+        } catch {
+          resolution.response = { ...resolution.response, value: rawResponse };
+        }
       }
+      await request(
+        `/api/agent-dags/${encodeURIComponent(dagId)}/gates/${encodeURIComponent(id)}/resolve`,
+        {
+          method: "POST",
+          body: JSON.stringify(resolution),
+        },
+      );
     }
-    await request(
-      `/api/agent-dags/${encodeURIComponent(dagId)}/gates/${encodeURIComponent(gateId)}/resolve`,
-      {
-        method: "POST",
-        body: JSON.stringify(resolution),
-      },
-    );
     state.notice = decision === "abandon"
       ? "Abandon request submitted. My Mate will try to resume the workflow."
       : decision === "accept_partial"
       ? "Keeping what this step produced. The workflow is continuing."
       : decision === "continue"
       ? gate.category === "completion_contract" || gate.category === "loop_limit"
-        ? "Retrying this step."
+        ? gateIds.length > 1 ? `Retrying ${gateIds.length} steps.` : "Retrying this step."
         : "The Agent decision was submitted and the task is continuing."
       : "The Agent step was stopped.";
     if (sessionId) {
@@ -20808,19 +20816,20 @@ function renderAgentActivityMessage(message) {
     objective: delegation?.objective,
     latestSummary: status === "completed" ? content.summary || delegation?.latest_summary : "",
   });
+  // A stopped step reads as its plain reason; the Agent's own last output
+  // stays behind "show more" (docs/146 U-23).
+  const stop = ["waiting_human", "blocked"].includes(displayStatus) ? agentActivityStopNote(state.workspaceDetail, content) : null;
   const activitySummary = status === "completed"
     ? subAgentResultPreview(activityPresentation)
-    : content.summary || content.text || "Agent activity recorded.";
+    : stop?.summary || content.summary || content.text || "Agent activity recorded.";
   const inspection = agentStepInspectionPresentation(content, delegation);
   const activityKey = String(message.message_id || `${content.node_id || "agent"}:${content.event || "activity"}`);
-  const needsAttention = ["waiting_human", "blocked", "failed", "cancelled"].includes(displayStatus);
-  // Keep the progress visible while disclosing model and inspection details.
-  const activityOpen = state.ui.agentActivityExpanded[activityKey] ?? needsAttention;
+  const activityOpen = state.ui.agentActivityExpanded[activityKey] ?? false;
   return `<article class="conversation-agent-activity ${tone} ${running ? "is-running" : ""}" data-conversation-search-item ${running ? 'aria-busy="true"' : ""}>
     <span class="status-dot ${tone} ${running ? "agent-running-indicator" : ""}" aria-hidden="true"></span>
     <details class="conversation-agent-activity-detail" data-agent-activity-key="${escapeHtml(activityKey)}" ${activityOpen ? "open" : ""}>
       <summary><header><strong>${escapeHtml(content.agent_name || delegation?.agent_name || "Agent")}</strong><span class="badge ${tone}">${escapeHtml(delegationStatusLabel(displayStatus))}</span></header><span class="conversation-activity-summary" data-conversation-search-text>${escapeHtml(activitySummary)}</span></summary>
-      <div><small>${escapeHtml(content.model || delegation?.model || "Model unavailable")}</small><button class="secondary" type="button" data-action="open-agent-delegation-conversation" data-dag-id="${escapeHtml(content.agent_dag_id || delegation?.dag_id || state.workspaceDetail?.agent_dag?.dag_id || "")}" data-node-id="${escapeHtml(content.node_id || delegation?.node_id || "")}" title="${escapeHtml(inspection.detail)}" ${inspection.available ? "" : "disabled"}>${escapeHtml(inspection.label)}</button></div>
+      <div>${stop?.output ? `<p class="conversation-activity-output" data-conversation-search-text>${escapeHtml(stop.output)}</p>` : ""}<small>${escapeHtml(content.model || delegation?.model || "Model unavailable")}</small><button class="secondary" type="button" data-action="open-agent-delegation-conversation" data-dag-id="${escapeHtml(content.agent_dag_id || delegation?.dag_id || state.workspaceDetail?.agent_dag?.dag_id || "")}" data-node-id="${escapeHtml(content.node_id || delegation?.node_id || "")}" title="${escapeHtml(inspection.detail)}" ${inspection.available ? "" : "disabled"}>${escapeHtml(inspection.label)}</button></div>
     </details>
   </article>`;
 }
@@ -21642,8 +21651,8 @@ function delegationStatusLabel(status) {
     running: "Working",
     working: "Working",
     retrying: "Retrying",
-    waiting_human: "Needs your decision",
-    blocked: "Needs your decision",
+    waiting_human: "Waiting",
+    blocked: "Waiting",
     incomplete: "Incomplete",
     completed: "Completed",
     failed: "Failed",
@@ -21892,7 +21901,7 @@ function renderTaskConversationRail(messages, options = {}) {
     : "";
   return `<section class="task-conversation-rail ${options.center ? "task-conversation-center" : ""} ${parentTaskId ? "has-parent-task" : ""}" data-workspace-focus="task-conversation">
     <header class="task-conversation-rail-header">
-      <div class="task-conversation-title-row"><div><span class="task-start-kicker">Conversation</span><h3>Task conversation</h3></div>${renderProgressFloat()}<div class="task-conversation-header-actions">${renderTaskActivityHeaderEntry(state.workspaceDetail)}${renderTaskFilesHeaderEntry(state.workspaceDetail)}<button class="icon-button task-conversation-search-toggle" type="button" data-action="open-conversation-search" title="Search conversation" aria-label="Search conversation" aria-expanded="${conversationSearch.open}">&#128269;</button><span class="task-conversation-message-count">${escapeHtml(`${conversationMessageCount} message${conversationMessageCount === 1 ? "" : "s"}`)}</span>${options.center ? "" : '<button class="icon-button task-conversation-toggle" data-action="hide-task-conversation" title="Hide conversation" aria-label="Hide conversation">&#10005;</button>'}</div></div>
+      <div class="task-conversation-title-row"><div><span class="task-start-kicker">Conversation</span><h3>Task conversation</h3></div>${renderProgressFloat()}<div class="task-conversation-header-actions">${renderTaskActivityHeaderEntry(state.workspaceDetail)}${renderTaskFilesHeaderEntry(state.workspaceDetail)}<button class="icon-button task-conversation-search-toggle" type="button" data-action="open-conversation-search" title="Search conversation" aria-label="Search conversation" aria-expanded="${conversationSearch.open}">&#128269;</button>${currentSessionId ? `<button class="icon-button task-session-id-copy" type="button" data-action="copy-session-id" data-session-id="${escapeHtml(currentSessionId)}" title="Copy Task ID: ${escapeHtml(currentSessionId)}" aria-label="Copy Task ID"><span class="task-session-copy-icon" aria-hidden="true"></span></button>` : ""}<span class="task-conversation-message-count">${escapeHtml(`${conversationMessageCount} message${conversationMessageCount === 1 ? "" : "s"}`)}</span>${options.center ? "" : '<button class="icon-button task-conversation-toggle" data-action="hide-task-conversation" title="Hide conversation" aria-label="Hide conversation">&#10005;</button>'}</div></div>
       ${conversationSearch.open ? `<div class="task-conversation-search" role="search"><label><span aria-hidden="true">&#128269;</span><input type="search" data-field="conversation.query" value="${escapeHtml(conversationSearch.query)}" placeholder="Search this conversation" aria-label="Search this conversation" autocomplete="off" /></label><span class="task-conversation-search-status" data-conversation-search-status aria-live="polite">${conversationSearch.query ? "Searching..." : "Type to search"}</span><button class="icon-button" type="button" data-action="previous-conversation-search-match" title="Previous match (Shift + Enter)" aria-label="Previous search match" disabled>&#8593;</button><button class="icon-button" type="button" data-action="next-conversation-search-match" title="Next match (Enter)" aria-label="Next search match" disabled>&#8595;</button><button class="icon-button" type="button" data-action="close-conversation-search" title="Close search" aria-label="Close conversation search">&#10005;</button></div>` : ""}
     </header>
     ${parentTaskId ? `<div class="subagent-parent-banner"><span><strong>Sub Agent task</strong><small>This conversation belongs to a delegated DAG node.</small></span><button class="secondary" type="button" data-action="open-parent-agent-task" data-session-id="${escapeHtml(parentTaskId)}">Back to main task</button></div>` : ""}
@@ -22554,7 +22563,7 @@ function guideStepLabel(status) {
   return ({
     queued: "Queued",
     working: "Working",
-    waiting_human: "Needs your decision",
+    waiting_human: "Waiting",
     completed: "Completed",
     failed: "Failed",
     skipped: "Skipped",
@@ -22611,6 +22620,8 @@ function renderTaskGuideRail(detail) {
     ["Skipped", skipped, "neutral"],
     ["Queued", visibleSteps.filter((step) => step.status === "queued").length, "neutral"],
   ].filter(([, count]) => count > 0);
+  const recoveryGroups = recoveryGateGroups(visibleSteps);
+  const groupedGateIds = new Set(recoveryGroups.flat().map((step) => step.gate_id));
   const renderWorkflowNode = (step) => {
     const tone = guideStepTone(step.status);
     const inspection = agentStepInspectionPresentation(
@@ -22621,7 +22632,7 @@ function renderTaskGuideRail(detail) {
       .map((dependencyId) => steps.find((candidate) => candidate.graph_id === dependencyId)?.title || dependencyId)
       .join(", ");
     const isDispatchReceipt = step.gate_category === "dispatch_receipt";
-    const pendingGate = renderRecoveryGateMarkup(step, step.dag_id || detail?.agent_dag?.dag_id || "", escapeHtml) ||
+    const pendingGate = groupedGateIds.has(step.gate_id) ? "" : renderRecoveryGateMarkup(step, step.dag_id || detail?.agent_dag?.dag_id || "", escapeHtml) ||
       renderAutomaticRetryNote(step, escapeHtml) || (step.status === "waiting_human" && step.gate_id
       ? `<div class="task-guide-gate-actions" data-task-gate="${escapeHtml(step.gate_id)}"><small>${escapeHtml(isDispatchReceipt ? "The previous attempt has no verifiable result. Abandon it to let My Mate try to resume the workflow." : step.gate_prompt || "This step needs your decision.")}</small>${step.gate_type === "input" && !isDispatchReceipt ? `<label><span class="visually-hidden">Response</span><textarea rows="2" data-task-gate-response="${escapeHtml(step.gate_id)}" placeholder="Add a response (optional)"></textarea></label>` : ""}<div>${isDispatchReceipt ? `<button type="button" class="secondary danger-action compact-button" data-action="resolve-task-agent-dag-gate" data-dag-id="${escapeHtml(step.dag_id || detail?.agent_dag?.dag_id || "")}" data-gate-id="${escapeHtml(step.gate_id)}" data-decision="abandon">Abandon previous attempt</button>` : `<button type="button" class="primary compact-button" data-action="resolve-task-agent-dag-gate" data-dag-id="${escapeHtml(step.dag_id || detail?.agent_dag?.dag_id || "")}" data-gate-id="${escapeHtml(step.gate_id)}" data-decision="continue">${step.gate_type === "input" ? "Submit & continue" : "Approve"}</button><button type="button" class="secondary danger-action compact-button" data-action="resolve-task-agent-dag-gate" data-dag-id="${escapeHtml(step.dag_id || detail?.agent_dag?.dag_id || "")}" data-gate-id="${escapeHtml(step.gate_id)}" data-decision="stop">Reject</button>`}</div></div>`
       : "");
@@ -22644,7 +22655,7 @@ function renderTaskGuideRail(detail) {
     <details class="task-workflow-details" data-task-guide-group="${escapeHtml(workflowDisclosureKey)}" ${workflowExpanded ? "open" : ""}>
       <summary>Workflow details <span>${escapeHtml(`${completed}/${visibleSteps.length}`)}</span></summary>
       ${statusCounts.length ? `<div class="task-workflow-statuses">${statusCounts.map(([label, count, tone]) => `<span class="${tone}"><i aria-hidden="true"></i>${escapeHtml(label)} <b>${escapeHtml(String(count))}</b></span>`).join("")}</div>` : ""}
-      ${workflowMap}
+      ${recoveryGroups.map((group) => renderRecoveryGateGroupMarkup(group, detail?.agent_dag?.dag_id || "", escapeHtml)).join("")}${workflowMap}
     </details>
   </section>`;
 }

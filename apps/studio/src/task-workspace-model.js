@@ -227,9 +227,9 @@ export function pendingAgentDagGateForStep(detail = {}, nodeId = "", dagId = "")
 
 const RECOVERY_GATE_CATEGORIES = new Set(["completion_contract", "loop_limit"]);
 const RECOVERY_GATE_CHOICES = Object.freeze({
-  continue: Object.freeze({ decision: "continue", label: "Retry this step", tone: "primary" }),
+  continue: Object.freeze({ decision: "continue", label: "Retry", tone: "primary" }),
   accept_partial: Object.freeze({ decision: "accept_partial", label: "Use what's done", tone: "secondary" }),
-  stop: Object.freeze({ decision: "stop", label: "Stop here", tone: "danger" }),
+  stop: Object.freeze({ decision: "stop", label: "Stop", tone: "danger" }),
 });
 
 /**

@@ -29,7 +29,7 @@ import {
   parseAgentStructuredResult,
   visibleAgentResultEntries,
 } from "../src/agent-conversation-presenter.js";
-import { renderAutomaticRetryNote, renderRecoveryGateMarkup } from "../src/task-recovery-view.js";
+import { agentActivityStopNote, recoveryGateGroups, renderRecoveryGateGroupMarkup, renderAutomaticRetryNote, renderRecoveryGateMarkup } from "../src/task-recovery-view.js";
 import { markdownPreviewText, taskNeedsUserAction } from "../src/task-panel-view.js";
 
 const agentInspectionViewSource = readFileSync(new URL("../src/agent-inspection-view.js", import.meta.url), "utf8");
@@ -74,6 +74,9 @@ function createPanelHarness(stateOverrides = {}) {
     exclude: ["activeTaskPreview", "buildTaskExperience", "renderTaskTechnicalSection", "getWorkspaceMissionSpec"],
     globals: {
       renderRecoveryGateMarkup,
+      recoveryGateGroups,
+      renderRecoveryGateGroupMarkup,
+      agentActivityStopNote,
       renderAutomaticRetryNote,
       markdownPreviewText,
       taskNeedsUserAction,
@@ -304,11 +307,11 @@ function activityDetailsTag(html) {
   return html.match(/<details class="conversation-agent-activity-detail"[^>]*>/)?.[0] || "";
 }
 
-test("agent_activity entries needing attention start expanded; routine ones stay folded", () => {
+test("agent_activity entries start folded, even when the step needs attention (docs/146 U-23)", () => {
   const { renderAgentActivityMessage } = createPanelHarness();
   for (const event of ["blocked", "waiting_human", "failed"]) {
     const tag = activityDetailsTag(renderAgentActivityMessage(activityMessage(event)));
-    assert.match(tag, /\bopen>$/, `${event} should start expanded`);
+    assert.ok(!/\bopen>$/.test(tag), `${event} should start folded`);
   }
   const completed = activityDetailsTag(renderAgentActivityMessage(activityMessage("completed", { summary: "All done." })));
   assert.ok(!/\bopen>$/.test(completed));

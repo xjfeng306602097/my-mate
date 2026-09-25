@@ -11,7 +11,7 @@ const appSource = fs.readFileSync(path.join(testRoot, "..", "src", "app.js"), "u
 const agentInspectionViewSource = fs.readFileSync(path.join(testRoot, "..", "src", "agent-inspection-view.js"), "utf8");
 
 test("Task Agent DAG gate resolve is idempotent per Gate ID and survives redraws", () => {
-  const handler = appSource.match(/async function resolveTaskAgentDagGate\(dagId, gateId, decision = "continue"\) \{([\s\S]*?)\n\}\n\nasync function resumeLatestTaskInstruction/u)?.[1] || "";
+  const handler = appSource.match(/async function resolveTaskAgentDagGate\(dagId, gateIdList, decision = "continue"\) \{([\s\S]*?)\n\}\n\nasync function resumeLatestTaskInstruction/u)?.[1] || "";
   assert.ok(handler, "resolveTaskAgentDagGate body not found");
   // A redraw swaps the button mid-submit, so the resolve must be guarded by a
   // per-Gate-ID in-flight flag instead of trusting the DOM.

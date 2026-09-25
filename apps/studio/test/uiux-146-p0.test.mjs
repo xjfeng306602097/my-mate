@@ -35,7 +35,7 @@ import {
 } from "../src/task-execution-route-model.js";
 import { buildTaskExecutionRouteRequest } from "../src/task-composer-model.js";
 import { createTaskComposerView } from "../src/task-composer-view.js";
-import { renderAutomaticRetryNote, renderProposalWarningsMarkup, renderRecoveryGateMarkup } from "../src/task-recovery-view.js";
+import { agentActivityStopNote, recoveryGateGroups, renderRecoveryGateGroupMarkup, renderAutomaticRetryNote, renderProposalWarningsMarkup, renderRecoveryGateMarkup } from "../src/task-recovery-view.js";
 
 test("U-01: the Task status set is small and every raw status maps into it", () => {
   assert.deepEqual(Object.values(USER_TASK_STATUS).map((status) => status.label), [
@@ -91,7 +91,9 @@ test("U-03: the Task page stylesheet gives the conversation the room", () => {
   assert.match(css, /\.task-header-title-row h2\s*\{[\s\S]*?white-space:\s*nowrap/u);
   assert.match(css, /textarea\s*\{[\s\S]*?max-height:\s*40vh;[\s\S]*?field-sizing:\s*content/u);
   assert.match(css, /\.task-conversation-rail-header\s*\{[\s\S]*?position:\s*absolute/u);
-  assert.match(css, /\.task-session-id-copy,[\s\S]*?display:\s*none/u);
+  assert.match(css, /\.task-conversation-message-count\s*\{[\s\S]*?display:\s*none/u);
+  // U-23: the Task ID can be copied again from the conversation tools.
+  assert.doesNotMatch(css, /\.task-session-id-copy,[\s\S]*?display:\s*none/u);
 });
 
 test("U-03: token usage shows only for an open Task", () => {
@@ -162,7 +164,7 @@ test("U-05: recovery gates show the gate's own choices in plain words", () => {
     input_schema: { properties: { decision: { enum: ["continue", "accept_partial", "stop"] } } },
   };
   assert.deepEqual(agentDagGateDecisionChoices(completion).map((choice) => choice.label), [
-    "Retry this step", "Use what's done", "Stop here",
+    "Retry", "Use what's done", "Stop",
   ]);
   const outage = { ...completion, input_schema: { properties: { decision: { enum: ["continue", "stop"] } } } };
   assert.deepEqual(agentDagGateDecisionChoices(outage).map((choice) => choice.decision), ["continue", "stop"]);

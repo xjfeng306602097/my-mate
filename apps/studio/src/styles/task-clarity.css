@@ -55,11 +55,18 @@
   white-space: nowrap;
 }
 
-/* Internal identifiers and raw message counts are not user information; the
- * Task ID stays available from the Task's ⋯ menu. */
-.task-shell-active .task-session-id-copy,
+/* Raw message counts are not user information. The Task ID is copied from a
+ * small icon next to search (docs/146 U-23); the full ID is in its tooltip. */
 .task-shell-active .task-conversation-message-count {
   display: none;
+}
+
+.task-shell-active .task-session-id-copy {
+  width: 30px;
+  max-width: none;
+  height: 30px;
+  justify-content: center;
+  padding: 0;
 }
 
 /* Composer: grows with its text, and only shows a status line while a reply is
@@ -186,11 +193,64 @@
 }
 
 
-/* Recovery gates and automatic retries on a workflow step (docs/146 U-05). */
+/* Recovery gates and automatic retries on a workflow step (docs/146 U-05).
+ * The choices share one row when the Task panel is wide enough and fill a
+ * second row otherwise, never one button per line (U-23). */
 .task-guide-gate-actions.is-recovery > div {
   display: flex;
   flex-wrap: wrap;
   gap: 6px;
+}
+
+.task-guide-gate-actions.is-recovery > div > button {
+  flex: 1 1 auto;
+  min-height: 30px;
+  height: auto;
+  padding: 4px 8px;
+  font-size: 12px;
+  line-height: 1.2;
+  white-space: nowrap;
+}
+
+/* The box never grows past the panel: long labels shorten instead. */
+.task-guide-gate-actions.is-recovery {
+  grid-template-columns: minmax(0, 1fr);
+}
+
+/* Several steps stopped at once: one box above the workflow for all of them. */
+.task-guide-gate-actions.is-group {
+  margin: 0 0 10px;
+}
+
+.task-guide-gate-actions.is-group > strong {
+  color: #7a2e0e;
+  font-size: 13px;
+}
+
+.task-guide-gate-actions.is-group > ul {
+  margin: 0;
+  padding-left: 18px;
+  color: #7a2e0e;
+  font-size: 12px;
+  line-height: 1.5;
+}
+
+/* A stopped Agent's card: its reason in two lines; the Agent's own output,
+ * when opened, scrolls inside a bounded box instead of filling the page. */
+.conversation-agent-activity-detail[open] .conversation-activity-summary,
+.conversation-activity-output {
+  max-height: 240px;
+  overflow: auto;
+}
+
+.conversation-agent-activity .conversation-activity-output {
+  justify-self: stretch;
+  margin: 0;
+  padding: 8px 10px;
+  border-radius: 8px;
+  background: var(--color-surface-muted, #f5f7fa);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
 }
 
 .task-guide-retry-note {
@@ -431,6 +491,11 @@
   white-space: nowrap;
 }
 
+.task-progress-float-more {
+  flex: none;
+  font-weight: 600;
+}
+
 .task-progress-float-count {
   flex: none;
   color: var(--color-text-muted, #566174);
@@ -646,7 +711,13 @@
   display: none;
 }
 
-/* The first message starts below the float and the conversation tools. */
+/* The first message starts below the float and the conversation tools, and
+ * text scrolling up fades out before it reaches them (docs/146 U-23). */
 .task-shell-active .task-conversation-center .task-conversation-scroll {
   padding-top: 48px;
+}
+
+.task-shell-active .task-conversation-scroll {
+  -webkit-mask-image: linear-gradient(to bottom, transparent 0, transparent 30px, #000 52px);
+  mask-image: linear-gradient(to bottom, transparent 0, transparent 30px, #000 52px);
 }

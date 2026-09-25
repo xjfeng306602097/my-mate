@@ -42,7 +42,7 @@ import {
   parseAgentStructuredResult,
   visibleAgentResultEntries,
 } from "../src/agent-conversation-presenter.js";
-import { renderAutomaticRetryNote, renderRecoveryGateMarkup } from "../src/task-recovery-view.js";
+import { agentActivityStopNote, recoveryGateGroups, renderRecoveryGateGroupMarkup, renderAutomaticRetryNote, renderRecoveryGateMarkup } from "../src/task-recovery-view.js";
 import { taskNeedsUserAction } from "../src/task-panel-view.js";
 
 function railDetail(overrides = {}) {
@@ -97,6 +97,9 @@ function createRailHarness(stateOverrides = {}) {
     ],
     globals: {
       renderRecoveryGateMarkup,
+      recoveryGateGroups,
+      renderRecoveryGateGroupMarkup,
+      agentActivityStopNote,
       renderAutomaticRetryNote,
       taskNeedsUserAction,
       renderTaskNextStep: () => '<details data-task-panel-section="next">NEXT STEP</details>',

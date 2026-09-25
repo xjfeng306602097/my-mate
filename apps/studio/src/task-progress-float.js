@@ -87,6 +87,16 @@ export function buildTaskProgressFloatModel({ detail, guidance, needsAction = fa
     (plan ? null : items.find((item) => item.state === "pending")) || null;
   const running = !plan && !needsAction && items.some((item) => item.state === "current");
   const parallel = items.filter((item) => item.state === "current").length;
+  // Several steps can stop at once: name the first, count the rest (docs/146 U-23).
+  const waiting = items.filter((item) => item.state === "waiting").length;
+  const pillLabel = plan
+    ? "Plan ready for your review"
+    : needsAction
+      ? current?.state === "waiting" ? current.title : guidance?.title || current?.title || "Needs your decision"
+      : allDone ? "All steps done" : current?.title || guidance?.title || "";
+  // The count of the other steps stays visible when a long title is cut.
+  const others = plan || allDone ? 0 : needsAction ? current?.state === "waiting" ? waiting - 1 : 0 : current?.title ? parallel - 1 : 0;
+  const pillMore = others > 0 ? `+${others}` : "";
   return {
     visible: true,
     plan,
@@ -99,11 +109,9 @@ export function buildTaskProgressFloatModel({ detail, guidance, needsAction = fa
     action,
     tone: needsAction ? guidance?.tone || "warn" : allDone ? "success" : "info",
     statusLabel: guidance?.statusLabel || "",
-    pillText: plan
-      ? "Plan ready for your review"
-      : needsAction
-        ? current?.state === "waiting" ? current.title : guidance?.title || current?.title || "Needs your decision"
-        : allDone ? "All steps done" : current?.title ? `${current.title}${parallel > 1 ? ` +${parallel - 1}` : ""}` : guidance?.title || "",
+    pillLabel,
+    pillMore,
+    pillText: pillMore ? `${pillLabel} ${pillMore}` : pillLabel,
     // Nothing to expand without steps. Expanded, the card covers part of the
     // conversation, so it starts as the pill until the user opens it.
     expandable: items.length > 0,
@@ -138,7 +146,7 @@ export function renderTaskProgressFloat(model, escapeHtml) {
     const pillMarker = model.allDone ? "&#10003;" : model.action ? "!" : model.running ? '<i class="task-progress-float-spinner" aria-hidden="true"></i>' : "&#8226;";
     return `<section class="task-progress-float is-collapsed ${escapeHtml(model.tone)}" aria-label="Task progress" data-task-progress-float>
       <span class="task-progress-float-marker" aria-hidden="true">${pillMarker}</span>
-      <span class="task-progress-float-pill-text" title="${escapeHtml(model.pillText)}">${escapeHtml(model.pillText)}</span>
+      <span class="task-progress-float-pill-text" title="${escapeHtml(model.pillText)}">${escapeHtml(model.pillLabel ?? model.pillText)}</span>${model.pillMore ? `<span class="task-progress-float-more">${escapeHtml(model.pillMore)}</span>` : ""}
       ${count ? `<span class="task-progress-float-count">${escapeHtml(count)}</span>` : ""}
       ${actionButton(model.action, escapeHtml)}${toggle}
     </section>`;
