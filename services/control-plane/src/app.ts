@@ -35,7 +35,7 @@ import {
   recoverInterruptedRuntimeWorkspaceChangeSetApplies,
   rejectRuntimeWorkspaceChangeSet,
 } from "./runtime/workspace-change-set.js";
-import { finalizeConversationCodingTransaction, getConversationCodingTransaction, reconcileConversationWorkspaceOperation } from "./conversation-coding-workspace.js";
+import { conversationChangeSetUpdating, finalizeConversationCodingTransaction, getConversationCodingTransaction, reconcileConversationWorkspaceOperation } from "./conversation-coding-workspace.js";
 import { listArtifacts } from "./artifact-store.js";
 import { summaryContradictsAcceptedReviewer } from "./agent-dag-aggregation.js";
 import {
@@ -4139,6 +4139,12 @@ function buildLongTaskRuntimeState(
     exhausted_reason: exhaustedReason,
   };
 }
+
+/** A reply is still adding to this Change Set (docs/146 U-24). */
+const CHANGE_SET_UPDATING_RESPONSE = Object.freeze({
+  code: "workspace_change_set_updating",
+  message: "My Mate is still working on these files. Apply or reject them when this reply finishes.",
+});
 
 export function createApp(options?: {
   executionAdapter?: ExecutionAdapter;
@@ -9551,14 +9557,18 @@ export function createApp(options?: {
       conversationEvidence.continuation_limit_reached ||
       conversationEvidence.completion_contract.status !== "satisfied"
     );
-    if (!conversationTurnFailed && !codingExecutionInterrupted) {
-      const codingChangeSet = finalizeConversationCodingTransaction(session);
+    {
+      // An interrupted reply only refreshes a Change Set it kept working on;
+      // it never opens a new review of half-done work (docs/146 U-24).
+      const previousChangeSetId = String(getSessionMetadataObject(session).latest_workspace_change_set_id || "");
+      const codingChangeSet = finalizeConversationCodingTransaction(session, { carriedOnly: conversationTurnFailed || codingExecutionInterrupted });
       if (codingChangeSet) {
         turnWorkspaceChangeSummary = summarizeConversationWorkspaceChangeSet(codingChangeSet);
         const usesChinese = /[\u3400-\u9fff]/u.test(userText);
+        const updated = codingChangeSet.change_set_id === previousChangeSetId;
         const notice = usesChinese
-          ? `已在隔离工作区完成 ${codingChangeSet.changes.length} 个文件变更，并创建可视化 Change Set。真实工作目录尚未修改，请在 Inbox 中审阅 Diff 后应用。`
-          : `Completed ${codingChangeSet.changes.length} file changes in the isolated Workspace and created a visual Change Set. The source folder is unchanged until you review and apply it from Inbox.`;
+          ? `${updated ? "已更新隔离工作区里的同一份改动" : "已在隔离工作区完成改动"}（共 ${codingChangeSet.changes.length} 个文件），真实工作目录尚未修改。你可以继续让我改，满意后在 Inbox 审阅并一次应用。`
+          : `${updated ? "Updated the same Change Set in the isolated Workspace" : "Made the changes in the isolated Workspace"} (${codingChangeSet.changes.length} file${codingChangeSet.changes.length === 1 ? "" : "s"} so far). Your folder is unchanged. Keep asking for changes, then review and apply them once from Inbox.`;
         streamedText = `${streamedText.trim()}\n\n${notice}`;
         await input.onDelta(`\n\n${notice}`);
         session.status = "waiting_human";
@@ -24310,6 +24320,7 @@ export function createApp(options?: {
       return res.status(400).json({ code: "invalid_request", message: "changeSetId is required." });
     }
     const protectedChangeSet = getRuntimeWorkspaceChangeSet(changeSetId);
+    if (conversationChangeSetUpdating(protectedChangeSet)) return res.status(409).json(CHANGE_SET_UPDATING_RESPONSE);
     const protectedRun = protectedChangeSet ? getRun(protectedChangeSet.run_id) : null;
     if (protectedChangeSet?.workspace_binding_id || protectedRun?.workspace_binding_id) {
       return res.status(409).json({
@@ -24397,6 +24408,7 @@ export function createApp(options?: {
         message: "The Desktop Workspace Binding no longer authorizes this source folder.",
       });
     }
+    if (conversationChangeSetUpdating(changeSet)) return res.status(409).json(CHANGE_SET_UPDATING_RESPONSE);
     const acceptance = workspaceChangeSetAcceptanceGate(changeSet);
     if (!acceptance.allowed) {
       return res.status(409).json({
@@ -24544,6 +24556,7 @@ export function createApp(options?: {
     if (!changeSetId) {
       return res.status(400).json({ code: "invalid_request", message: "changeSetId is required." });
     }
+    if (conversationChangeSetUpdating(getRuntimeWorkspaceChangeSet(changeSetId))) return res.status(409).json(CHANGE_SET_UPDATING_RESPONSE);
     try {
       const rejected = rejectRuntimeWorkspaceChangeSet({
         changeSetId,

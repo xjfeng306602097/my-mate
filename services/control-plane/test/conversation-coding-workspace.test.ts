@@ -1341,7 +1341,7 @@ test("HTTP Conversation tool loop finalizes sandbox edits into one visual Change
       workspace.ui_plan.blocks.find((block: Record<string, any>) => block.component === "result_gallery")?.data?.count,
       1,
     );
-    assert.match(JSON.stringify(response.body), /visual Change Set|可视化 Change Set/u);
+    assert.match(JSON.stringify(response.body), /Made the changes in the isolated Workspace|已在隔离工作区完成改动/u);
   } finally {
     await server.close();
     fs.rmSync(root, { recursive: true, force: true });

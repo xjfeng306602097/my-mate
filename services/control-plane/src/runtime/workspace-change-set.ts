@@ -736,6 +736,31 @@ export function finalizeSandboxWorkspace(input: {
   return saveChangeSet(changeSet);
 }
 
+/**
+ * Re-read a sandbox into the Change Set that already describes it, so one
+ * review covers everything the Task has changed so far (docs/146 U-24). The
+ * baseline stays the source snapshot taken when the sandbox was created; a
+ * previous apply attempt no longer applies to the refreshed content.
+ */
+export function refreshSandboxChangeSet(changeSetId: string): RuntimeWorkspaceChangeSet | null {
+  const existing = getRuntimeWorkspaceChangeSet(changeSetId);
+  if (!existing || !["pending", "blocked", "apply_failed"].includes(existing.status)) return null;
+  const preview = inspectSandboxWorkspace(existing.sandbox_root);
+  const { apply_idempotency: _previousApply, ...rest } = existing;
+  if (!preview) {
+    return saveChangeSet({ ...rest, status: "rejected", changes: [], blocked_reason: null, resolved_at: nowIso(), resolved_by: "my-mate", resolution_comment: "No changes remain in the sandbox." });
+  }
+  return saveChangeSet({
+    ...rest,
+    status: preview.blocked_reason ? "blocked" : "pending",
+    changes: preview.changes,
+    blocked_reason: preview.blocked_reason,
+    resolved_at: null,
+    resolved_by: null,
+    resolution_comment: null,
+  });
+}
+
 function assertNoSymlinkTraversal(root: string, target: string): void {
   const relative = path.relative(root, target);
   let cursor = root;

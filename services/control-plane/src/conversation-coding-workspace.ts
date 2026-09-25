@@ -18,6 +18,7 @@ import {
   inspectSandboxWorkspace,
   prepareSandboxWorkspace,
   prepareSandboxWorkspaceAsync,
+  refreshSandboxChangeSet,
   type RuntimeWorkspaceChangeSet,
 } from "./runtime/workspace-change-set.js";
 import { getJsonStorageBackend } from "./storage-backend.js";
@@ -404,9 +405,42 @@ function reusableTransaction(
     return current;
   }
   if (current?.status === "awaiting_review") {
+    const reopened = reopenForNextReply(current, binding);
+    if (reopened) return reopened;
     throw new ConversationCodingError("workspace_review_pending", "Apply or reject the pending Workspace Change Set before starting another write transaction.");
   }
   return null;
+}
+
+/**
+ * A reply may keep working in the sandbox while the previous reply's Change
+ * Set still waits for review: the Task's edits accumulate in one sandbox and
+ * one Change Set, which the user applies once, when they are ready
+ * (docs/146 U-24). Apply and reject wait until this reply ends and the Change
+ * Set is refreshed. A changed Workspace authorization, a missing sandbox or a
+ * Change Set that is not open keeps the old rule: resolve it first.
+ */
+function reopenForNextReply(
+  current: ConversationCodingTransaction,
+  binding: WorkspaceBindingRecord,
+): ConversationCodingTransaction | null {
+  if (current.workspace_binding_id !== binding.binding_id || current.source_root !== binding.root_path) return null;
+  const changeSet = current.change_set_id ? getRuntimeWorkspaceChangeSet(current.change_set_id) : null;
+  if (!changeSet || !["pending", "apply_failed"].includes(changeSet.status) || !fs.existsSync(current.sandbox_root)) return null;
+  // Finished operations belong to earlier replies; a new reply may reuse an
+  // idempotency key for new content. Unresolved outcomes stay until reconciled.
+  current.idempotency_index = Object.fromEntries(Object.entries(current.idempotency_index)
+    .filter(([, entry]) => entry.status === "running" || entry.status === "unknown"));
+  current.status = "active";
+  current.updated_at = nowIso();
+  return saveTransaction(current);
+}
+
+/** True while a reply is adding to this Change Set; apply and reject wait for it to end. */
+export function conversationChangeSetUpdating(changeSet: Pick<RuntimeWorkspaceChangeSet, "change_set_id" | "origin" | "session_id"> | null): boolean {
+  if (!changeSet || changeSet.origin !== "conversation" || !changeSet.session_id) return false;
+  const transaction = readTransaction(changeSet.session_id);
+  return transaction?.status === "active" && transaction.change_set_id === changeSet.change_set_id;
 }
 
 function newCodingTransaction(input: {
@@ -1109,11 +1143,26 @@ export async function runConversationWorkspaceCommand(input: {
   }
 }
 
-export function finalizeConversationCodingTransaction(session: SessionRecord): RuntimeWorkspaceChangeSet | null {
+export function finalizeConversationCodingTransaction(
+  session: SessionRecord,
+  options: { carriedOnly?: boolean } = {},
+): RuntimeWorkspaceChangeSet | null {
   if (session.metadata?.defer_workspace_finalization === true) return null;
   const ownerSessionId = conversationWorkspaceSessionId(session);
   const transaction = getConversationCodingTransaction(ownerSessionId);
   if (!transaction || transaction.status !== "active") return null;
+  // A reply that kept working on an open Change Set refreshes that same
+  // Change Set, even when the reply itself was interrupted, so the review
+  // never shows content the sandbox no longer has (docs/146 U-24).
+  const carried = transaction.change_set_id ? refreshSandboxChangeSet(transaction.change_set_id) : null;
+  if (carried) {
+    transaction.status = carried.status === "rejected" ? "closed" : "awaiting_review";
+    transaction.closed_at = carried.status === "rejected" ? nowIso() : transaction.closed_at;
+    transaction.updated_at = nowIso();
+    saveTransaction(transaction);
+    return carried.status === "rejected" ? null : carried;
+  }
+  if (options.carriedOnly) return null;
   const preview = inspectSandboxWorkspace(transaction.sandbox_root);
   if (!preview?.changes.length && !preview?.blocked_reason) return null;
   const changeSet = finalizeSandboxWorkspace({
