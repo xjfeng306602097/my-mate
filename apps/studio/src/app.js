@@ -15216,18 +15216,20 @@ function finishStudioSetup() {
 
 async function archiveTestData() {
   const archive = state.ui.testDataArchive;
-  if (archive.running) return;
-  const plan = testFixtureArchivePlan(currentTestFixtureSummary());
+  if (archive.running || !archive.confirming || archive.workspaceId !== state.security.workspaceId) return;
+  const currentPlan = testFixtureArchivePlan(currentTestFixtureSummary());
+  const plan = (archive.plan || []).filter((item) => currentPlan.some((current) => current.path === item.path));
   if (!plan.length) return;
-  if (["agent.disable", "template.archive"].some(isGovernedAction)) {
+  if (plan.some((item) => item.kind === "agent" && isGovernedAction("agent.disable") || item.kind === "workflow" && isGovernedAction("template.archive"))) {
     archive.confirming = false;
-    state.error = "Change governance requires approval to disable Agents or archive Workflows. Switch Governance to advisory, then archive again.";
+    state.error = "Change governance requires approval. Use the individual record's approval flow to archive it.";
     render();
     return;
   }
   Object.assign(archive, { running: true, done: 0, total: plan.length, failed: [] });
   render();
   for (const item of plan) {
+    if (archive.workspaceId !== state.security.workspaceId) break;
     try {
       await request(item.path, { method: "POST", body: JSON.stringify({}) });
       archive.done += 1;
@@ -15235,8 +15237,13 @@ async function archiveTestData() {
       archive.failed.push(`${item.label}: ${error.message || "request failed"}`);
     }
   }
+  if (archive.workspaceId !== state.security.workspaceId) {
+    Object.assign(archive, { running: false, confirming: false, plan: [] });
+    return;
+  }
   await Promise.all([loadRegistry(false), loadTemplates(state.selectedId)]).catch(() => {});
   Object.assign(archive, { running: false, confirming: false });
+  if (archive.workspaceId !== state.security.workspaceId) return;
   state.notice = archive.failed.length
     ? `Archived ${archive.done} of ${archive.total} test records. ${archive.failed.length} could not be changed.`
     : `Archived ${archive.done} test records. Nothing was deleted.`;
@@ -20377,7 +20384,7 @@ function renderTestDataPanel() {
   const total = testFixtureCount(summary);
   if (!total) return "";
   const archive = state.ui.testDataArchive;
-  const plan = testFixtureArchivePlan(summary);
+  const plan = archive.confirming ? archive.plan || [] : testFixtureArchivePlan(summary);
   const disabling = describeTestFixtureSummary({
     connections: plan.filter((item) => item.kind === "connection"),
     agents: plan.filter((item) => item.kind === "agent"),
@@ -20398,7 +20405,8 @@ function renderTestDataPanel() {
       <div class="subpanel-header">
         <div><strong>Test data</strong><p>${escapeHtml(`E2E and resilience runs left ${describeTestFixtureSummary(summary)}. ${!plan.length ? "They are archived and hidden from lists and pickers." : state.ui.showTestData ? "They are shown in lists right now." : "They are hidden from lists and pickers."}`)}</p></div>
       </div>
-      ${archive.confirming && plan.length ? `<p class="system-test-data-plan">${escapeHtml(`This ${planSentence} so Tasks cannot pick them. Nothing is deleted. A connection or Agent can be turned back on from its editor.`)}</p>` : ""}
+      ${archive.confirming && plan.length ? `<p class="system-test-data-plan">${escapeHtml(`This ${planSentence} so Tasks cannot pick them. Nothing is deleted.`)}</p>` : ""}
+      ${archive.confirming ? `<ul class="system-test-data-records">${plan.map((item) => `<li>${escapeHtml(item.kind)}: ${escapeHtml(item.label)} <code>${escapeHtml(item.id)}</code></li>`).join("")}</ul>` : ""}
       ${archive.failed.length ? `<ul class="warning-list compact">${archive.failed.slice(0, 6).map((line) => `<li>${escapeHtml(line)}</li>`).join("")}</ul>` : ""}
       <div class="system-test-data-actions">${archive.confirming || archive.running ? "" : toggle}${action}</div>
     </section>
@@ -25583,7 +25591,7 @@ document.addEventListener("click", (event) => {
     render();
   }
   if (action === "confirm-test-data-archive") {
-    state.ui.testDataArchive.confirming = true;
+    Object.assign(state.ui.testDataArchive, { confirming: true, plan: testFixtureArchivePlan(currentTestFixtureSummary()), workspaceId: state.security.workspaceId });
     render();
   }
   if (action === "cancel-test-data-archive") {

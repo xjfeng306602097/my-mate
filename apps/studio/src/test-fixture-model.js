@@ -3,36 +3,26 @@
 // one step. Nothing here deletes a record: connections and Agents are
 // disabled (both can be turned back on), and Workflows are archived.
 
-const FIXTURE_CONNECTION_PREFIXES = ["desktop-resilience-", "e2e-mock-"];
-const FIXTURE_AGENT_PREFIXES = ["desktop-resilience-agent-", "e2e-"];
-const FIXTURE_TEMPLATE_PATTERN = /^(desktop-dag-e2e|production-incident-response)-\d{10,}/u;
-
 function hasFixtureMarker(metadata) {
   if (!metadata || typeof metadata !== "object") return false;
-  return Boolean(metadata.test_fixture) || metadata.deterministic_mock === true;
-}
-
-function startsWithAny(value, prefixes) {
-  const text = String(value || "");
-  return prefixes.some((prefix) => text.startsWith(prefix));
+  return metadata.test_fixture === true
+    || (typeof metadata.test_fixture === "string" && Boolean(metadata.test_fixture.trim()) && metadata.test_fixture !== "false")
+    || metadata.deterministic_mock === true;
 }
 
 export function isTestFixtureConnection(connection) {
   if (!connection) return false;
-  return hasFixtureMarker(connection.metadata) || startsWithAny(connection.connection_id, FIXTURE_CONNECTION_PREFIXES);
+  return hasFixtureMarker(connection.metadata);
 }
 
 export function isTestFixtureAgent(agent) {
   if (!agent) return false;
-  return hasFixtureMarker(agent.metadata)
-    || startsWithAny(agent.agent_id, FIXTURE_AGENT_PREFIXES)
-    || /^E2E\b/u.test(String(agent.name || ""));
+  return hasFixtureMarker(agent.metadata);
 }
 
 export function isTestFixtureTemplate(template) {
   if (!template) return false;
-  if (hasFixtureMarker(template.metadata)) return true;
-  return template.metadata?.domain === "demo" && FIXTURE_TEMPLATE_PATTERN.test(String(template.template_id || ""));
+  return hasFixtureMarker(template.metadata);
 }
 
 export function summarizeTestFixtures({ connections = [], agents = [], templates = [] } = {}) {

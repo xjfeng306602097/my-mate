@@ -20,16 +20,16 @@ const connections = [
 const agents = [
   { agent_id: "default-agent", name: "My Mate Agent", status: "active", metadata: { migrated_from: "connection" } },
   { agent_id: "web-research-deepseek-flash", name: "Web Research · DeepSeek Flash", status: "active", metadata: {} },
-  { agent_id: "desktop-resilience-agent-2026-09-24t03-24-06-123z", name: "Desktop resilience local Agent", status: "active", metadata: {} },
-  { agent_id: "e2e-dsfl-backend", name: "E2E DeepSeek Backend Engineer", status: "active", metadata: {} },
-  { agent_id: "ops-runner", name: "E2E Operations Specialist", status: "active", metadata: {} },
-  { agent_id: "release-approver", name: "E2E Release Reviewer", status: "disabled", metadata: {} },
+  { agent_id: "desktop-resilience-agent-2026-09-24t03-24-06-123z", name: "Desktop resilience local Agent", status: "active", metadata: { test_fixture: "settings-acceptance" } },
+  { agent_id: "e2e-dsfl-backend", name: "E2E DeepSeek Backend Engineer", status: "active", metadata: { test_fixture: "settings-acceptance" } },
+  { agent_id: "ops-runner", name: "E2E Operations Specialist", status: "active", metadata: { test_fixture: "settings-acceptance" } },
+  { agent_id: "release-approver", name: "E2E Release Reviewer", status: "disabled", metadata: { test_fixture: "settings-acceptance" } },
 ];
 const templates = [
   { template_id: "customer-triage", name: "Customer triage", status: "published", metadata: { domain: "demo" } },
-  { template_id: "production-incident-response-1790219602380", name: "Production Incident Response 1790219602380", status: "published", metadata: { domain: "demo" } },
-  { template_id: "desktop-dag-e2e-1788231528876", name: "Desktop DAG E2E 1788231528876", status: "archived", metadata: { domain: "demo", versioning: { family_id: "desktop-dag-e2e-1788231528876" } } },
-  { template_id: "desktop-dag-e2e-1788231528876-v2", name: "Desktop DAG E2E 1788231528876", status: "published", metadata: { domain: "demo", versioning: { family_id: "desktop-dag-e2e-1788231528876" } } },
+  { template_id: "production-incident-response-1790219602380", name: "Production Incident Response 1790219602380", status: "published", metadata: { domain: "demo", test_fixture: "settings-acceptance" } },
+  { template_id: "desktop-dag-e2e-1788231528876", name: "Desktop DAG E2E 1788231528876", status: "archived", metadata: { domain: "demo", test_fixture: "settings-acceptance", versioning: { family_id: "desktop-dag-e2e-1788231528876" } } },
+  { template_id: "desktop-dag-e2e-1788231528876-v2", name: "Desktop DAG E2E 1788231528876", status: "published", metadata: { domain: "demo", test_fixture: "settings-acceptance", versioning: { family_id: "desktop-dag-e2e-1788231528876" } } },
 ];
 
 test("E2E records are recognised and the user's own records are not", () => {
@@ -40,6 +40,18 @@ test("E2E records are recognised and the user's own records are not", () => {
   assert.equal(fixtures.isTestFixtureAgent({ agent_id: "research", name: "Research", metadata: { test_fixture: "multi-agent" } }), true);
   // Versions of one Workflow count once.
   assert.equal(fixtures.describeTestFixtureSummary(summary), "2 model connections, 4 Agents, 2 Workflows");
+});
+
+test("names and ID prefixes alone never hide or archive user records", () => {
+  for (const metadata of [{}, { test_fixture: false }, { test_fixture: "false" }, { test_fixture: {} }]) {
+    const summary = fixtures.summarizeTestFixtures({
+      agents: [{ agent_id: "e2e-quality", name: "E2E Operations Specialist", status: "active", metadata }],
+      connections: [{ connection_id: "e2e-mock-production", status: "active", metadata }],
+      templates: [{ template_id: "production-incident-response-1790219602380", status: "published", metadata: { domain: "demo", ...metadata } }],
+    });
+    assert.equal(fixtures.testFixtureCount(summary), 0);
+    assert.deepEqual(fixtures.testFixtureArchivePlan(summary), []);
+  }
 });
 
 test("archiving disables or archives only what is still usable, and deletes nothing", () => {
@@ -124,13 +136,55 @@ test("test records are hidden from lists until asked for, with a two-step archiv
   assert.match(panel, /data-action="confirm-test-data-archive">Archive test data/u);
   assert.doesNotMatch(panel, /data-action="archive-test-data"/u, "the first click only previews");
 
-  const confirming = testDataHarness({ testDataArchive: { confirming: true, running: false, done: 0, total: 0, failed: [] } }).renderTestDataPanel();
+  const confirming = testDataHarness({ testDataArchive: { confirming: true, running: false, done: 0, total: 0, failed: [], plan: fixtures.testFixtureArchivePlan(fixtures.summarizeTestFixtures({ connections, agents, templates })) } }).renderTestDataPanel();
   assert.match(confirming, /This disables 1 model connection, 3 Agents and archives 2 Workflows so Tasks cannot pick them\. Nothing is deleted\./u);
   assert.match(confirming, /data-action="archive-test-data">Archive now/u);
+  assert.match(confirming, /<code>ops-runner<\/code>/u, "confirmation identifies the exact records");
 
   const shown = testDataHarness({ showTestData: true }).renderProviderConnectionManager();
   assert.match(shown, /Desktop resilience local Provider/u);
   assert.doesNotMatch(shown, /test connections hidden/u);
+});
+
+test("archive executes only the reviewed records, once, in their owning workspace", async () => {
+  const state = createStudioState({
+    providerConnections: connections, agentDefinitions: agents, templates,
+    security: { workspaceId: "workspace-a" },
+    ui: { testDataArchive: { confirming: true, workspaceId: "workspace-a", running: false, failed: [], plan: fixtures.testFixtureArchivePlan(fixtures.summarizeTestFixtures({ connections, agents, templates })) } },
+  });
+  const calls = [];
+  const { fns } = createAppRenderHarness({ functions: ["archiveTestData"], state,
+    exclude: ["request", "render", "loadRegistry", "loadTemplates", "isGovernedAction"],
+    globals: { ...fixtures, render: () => {}, isGovernedAction: () => false, loadRegistry: async () => {}, loadTemplates: async () => {},
+      request: async (path) => { calls.push(path); if (calls.length === 1) state.security.workspaceId = "workspace-b"; },
+    },
+  });
+  await fns.archiveTestData();
+  assert.equal(calls.length, 1, "a workspace switch stops the remaining mutations");
+  state.security.workspaceId = "workspace-a";
+  await fns.archiveTestData();
+  assert.equal(calls.length, 1, "a finished or unconfirmed archive cannot be repeated");
+});
+
+test("archive cannot add newly discovered records after confirmation or bypass governance", async () => {
+  const plan = fixtures.testFixtureArchivePlan(fixtures.summarizeTestFixtures({ agents }));
+  const state = createStudioState({ providerConnections: [], agentDefinitions: agents, templates: [], security: { workspaceId: "a" },
+    ui: { testDataArchive: { confirming: true, running: false, workspaceId: "a", plan, failed: [] } },
+  });
+  let governed = true;
+  const calls = [];
+  const { fns } = createAppRenderHarness({ functions: ["archiveTestData"], state,
+    exclude: ["request", "render", "loadRegistry", "loadTemplates", "isGovernedAction"],
+    globals: { ...fixtures, render: () => {}, isGovernedAction: () => governed, loadRegistry: async () => {}, loadTemplates: async () => {}, request: async (path) => { calls.push(path); } },
+  });
+  await fns.archiveTestData();
+  assert.equal(calls.length, 0);
+  assert.match(state.error, /approval flow/u);
+  governed = false;
+  state.ui.testDataArchive.confirming = true;
+  state.agentDefinitions = [...agents, { agent_id: "new-fixture", status: "active", metadata: { test_fixture: true } }];
+  await fns.archiveTestData();
+  assert.deepEqual(calls, plan.map((item) => item.path));
 });
 
 test("E2E scripts that create records refuse the everyday Desktop unless told otherwise", () => {

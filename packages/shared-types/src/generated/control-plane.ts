@@ -10084,6 +10084,10 @@ export interface operations {
                 readonly "application/json": {
                     readonly agent_id?: string;
                     readonly description?: string;
+                    /** @description Definition metadata merged into the stored Agent. E2E fixtures set test_fixture so Studio can hide and archive them. */
+                    readonly metadata?: {
+                        readonly [key: string]: unknown;
+                    };
                     readonly name: string;
                     readonly version?: {
                         readonly [key: string]: unknown;

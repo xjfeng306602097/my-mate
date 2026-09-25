@@ -110,6 +110,12 @@ input:where([type="checkbox"], [type="radio"]) {
   margin-top: 12px;
 }
 
+.system-test-data-records {
+  max-height: 220px;
+  overflow: auto;
+  overflow-wrap: anywhere;
+}
+
 .system-details-stack {
   display: grid;
   gap: 10px;
