@@ -3156,7 +3156,11 @@ function resolvedWorkspaceAuthorizationFailureActionIds(session: SessionRecord |
       !candidate.is_error &&
       candidate.tool_name === "workspace_apply_operations" &&
       candidate.content.ok !== false &&
-      failedTarget !== null && targetFingerprint(candidate.action_id) === failedTarget,
+      // A known target must be written again. When the target cannot be read
+      // back (no Session in scope, or a Runtime Worker call that never went
+      // through the Conversation Action store), any later successful write
+      // resolves the authorization failure, as before.
+      (failedTarget === null || targetFingerprint(candidate.action_id) === failedTarget),
     );
     if (laterSuccessfulWorkspaceWrite) resolved.add(result.action_id);
   }

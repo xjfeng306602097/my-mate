@@ -66,6 +66,12 @@ export interface ConversationCapabilityProjectionInput {
   hasConfirmedDag?: boolean;
   isCheckpointResume?: boolean;
   hasUnfinishedToolChain?: boolean;
+  /**
+   * The Control Plane recognised a request to do the work later ("in 5 minutes,
+   * create an Excel …"). The Turn creates the schedule now; the artifact is made
+   * by the scheduled Task, so schedule tools — not artifact tools — are needed.
+   */
+  deferredSchedule?: boolean;
   callerAllowedToolNames?: Iterable<string>;
 }
 
@@ -109,7 +115,8 @@ const CURRENT_FACT_PATTERN = /(?:\b(?:current|currently|latest|today(?:'s)?|toni
 const WEB_FACT_DOMAIN_PATTERN = /(?:\b(?:weather|forecast|temperature|exchange\s+rate|currency|price|stock|market|news|score|schedule|flight|traffic|availability|release|version|rate|ranking)\b|天气|预报|气温|汇率|币价|价格|股价|行情|新闻|比分|赛程|航班|路况|库存|可用性|发布|版本|利率|排名)/iu;
 const EXPLICIT_WEB_PATTERN = /(?:\b(?:web|online|internet|website|url|source\s+(?:url|link)|online\s+source)\b|网页|网站|联网|互联网|来源链接)/iu;
 const WRITE_OR_COMMAND_PATTERN = /(?:\b(?:create|write|edit|modify|update|delete|move|rename|refactor|implement|fix|build|install|run|test|format|lint|compile|save|export)\b|创建|新建|写入|写到|保存到|修改|编辑|更新|删除|移动|重命名|重构|实现|修复|开发|构建|安装|运行|执行|测试|格式化|编译|导出)/iu;
-const WORKSPACE_TARGET_PATTERN = /(?:\b(?:file|folder|directory|repo|repository|workspace|code|source|project|page|component|test|build|\.\w{1,12})\b|文件|目录|仓库|工作区|代码|源码|项目|页面|组件|测试|构建|登录页)/iu;
+// A file extension starts with a letter: "glm-5.2" or "v1.4" is a version, not a file.
+const WORKSPACE_TARGET_PATTERN = /(?:\b(?:file|folder|directory|repo|repository|workspace|code|source|project|page|component|test|build)\b|\.[A-Za-z]\w{0,11}\b|文件|目录|仓库|工作区|代码|源码|项目|页面|组件|测试|构建|登录页)/iu;
 const WORKSPACE_READ_PATTERN = /(?:\b(?:read|inspect|search|find|list|review|explain|summari[sz]e|analy[sz]e)\b|读取|查看|检查|搜索|查找|列出|评审|解释|总结|分析)/iu;
 const ARTIFACT_PATTERN = /(?:\b(?:pptx?|presentation|slides?|docx?|document|xlsx?|spreadsheet|pdf)\b|演示文稿|幻灯片|文档|表格|电子表格)/iu;
 const SCHEDULE_PATTERN = /(?:\b(?:reminders?|remind\s+me|recurring\s+tasks?|cron(?:\s+jobs?)?|scheduled\s+tasks?|my\s+schedules?)\b|定时任务|计划任务|日程提醒|提醒我|创建日程|查看日程|修改日程|删除日程|每隔.+(?:提醒|执行)|每天.+(?:提醒|执行)|每周.+(?:提醒|执行)|每月.+(?:提醒|执行))/iu;
@@ -173,6 +180,16 @@ export function projectConversationCapabilities(
       "general_direct",
       "Persisted attachments, DAG state, checkpoint state, or an unfinished tool chain requires the general path.",
     );
+  }
+
+  if (input.deferredSchedule) {
+    return narrowedProjection(input, {
+      profile: "schedule_operation",
+      confidence: "high",
+      tool_names: SCHEDULE_TOOLS,
+      finalization_mode: "agent_loop",
+      reason: "The request defers its work to a later time, so this Turn creates the schedule.",
+    });
   }
 
   const explicitWebIntent = EXPLICIT_WEB_PATTERN.test(intentMessage);

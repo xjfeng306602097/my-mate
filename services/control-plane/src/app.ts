@@ -6671,6 +6671,35 @@ export function createApp(options?: {
     return orchestratorMessage;
   }
 
+  /** Lock the unambiguous plan route resolved from the thread (moved from the HTTP-only path). */
+  function lockSessionPlanRoute(
+    session: SessionRecord,
+    target: ReturnType<typeof resolveSessionConfirmationTarget>,
+    interpretation: Awaited<ReturnType<typeof interpretSessionMessage>>,
+  ): void {
+    if (target.revision === null || target.option === null) return;
+    session.confirmed_plan_revision = target.revision;
+    session.confirmed_plan_option = target.option;
+    const executionConfig = extractPlanOptionExecutionConfig(
+      target.planningMessage && target.planningMessage.kind === "plan_options_card"
+        ? { ...target.planningMessage, content: { ...target.planningMessage.content, selected_option: target.option } }
+        : target.planningMessage,
+    );
+    session.current_plan_summary = executionConfig
+      ? `Confirmed plan v${target.revision} (${target.option}) using ${executionConfig.template_id}.`
+      : `Confirmed plan v${target.revision} (${target.option}).`;
+    session.metadata = {
+      ...clearSessionRouteStaleState(session),
+      working_goal: session.current_goal,
+      constraints_summary: typeof session.metadata?.constraints_summary === "string"
+        ? session.metadata.constraints_summary as string
+        : interpretation.constraintsSummary,
+      open_questions: interpretation.openQuestions,
+      pending_decision: "The execution source is locked. Run it when you are ready, or revise from this confirmed route.",
+      latest_orchestrator_intent: "confirm_ready",
+    };
+  }
+
   function buildSessionConversationReply(input: {
     session: SessionRecord;
     sessionId: string;
@@ -8142,8 +8171,57 @@ export function createApp(options?: {
           response_source: "deterministic_fallback",
           fallback_reason: "Control Plane created the canonical DAG proposal from the resolved orchestration intent.",
         };
+      } else if (
+        (interpretation.shouldAutoPlan && interpretation.workingGoal) ||
+        (interpretation.shouldAutoRevise && interpretation.workingGoal && interpretation.reviseInstructions)
+      ) {
+        // Plan/route transitions (docs/144 C-09: previously only on the HTTP path).
+        const revising = !interpretation.shouldAutoPlan;
+        await input.onPhase?.({
+          phase: "planning",
+          summary: revising ? "Revising the plan from the latest instruction" : "Compiling comparable plan options",
+        });
+        const transition = revising
+          ? await performSessionRevise({
+              sessionId: input.sessionId,
+              session,
+              latestGoal: interpretation.workingGoal!,
+              instructions: interpretation.reviseInstructions!,
+              appendRequestMessage: false,
+            })
+          : await performSessionPlan({ sessionId: input.sessionId, session, latestGoal: interpretation.workingGoal! });
+        if (transition.ok) {
+          Object.assign(session, getSession(input.sessionId) || session);
+          streamedText = interpretation.turnText;
+        } else {
+          const reason = typeof transition.body.message === "string" ? transition.body.message : null;
+          streamedText = revising
+            ? reason ? `I could not revise the plan yet. ${reason}` : "I could not revise the plan yet from the current thread state."
+            : reason ? `I could not compile a plan yet. ${reason}` : "I could not compile a plan yet from the current thread state.";
+          session.metadata = {
+            ...getSessionMetadataObject(session),
+            pending_decision: revising
+              ? "Create or refresh a plan revision first, then apply the next revise instruction."
+              : "Tighten the brief or draft the workflow again before compiling the next plan options.",
+            latest_orchestrator_intent: interpretation.intent,
+            failed_transition: revising ? "revise" : "plan",
+            failed_transition_code: isPlainObject(transition.body) && typeof transition.body.code === "string" ? transition.body.code : null,
+          };
+        }
+        await input.onDelta(streamedText);
+        conversationEvidence = {
+          response_source: "deterministic_fallback",
+          fallback_reason: "Control Plane applied the plan transition resolved from the conversation intent.",
+        };
       } else if (interpretation.intent === "ask_status") {
-        streamedText = buildAuthoritativeConversationStatus(input.sessionId, userText);
+        // Durable orchestration state (a DAG Proposal or Agent DAG) is reported
+        // from its record; a Task still on the plan/route model gets the
+        // narrative status that explains its route and next step.
+        const hasDurableOrchestration = listSessionDagProposals(input.sessionId).length > 0 ||
+          listAgentDags(session.workspace_id || "default", input.sessionId).length > 0;
+        streamedText = hasDurableOrchestration
+          ? buildAuthoritativeConversationStatus(input.sessionId, userText)
+          : buildSessionConversationReply({ session, sessionId: input.sessionId, userText, seededGoal });
         await input.onDelta(streamedText);
         conversationEvidence = {
           response_source: "deterministic_fallback",
@@ -8160,10 +8238,25 @@ export function createApp(options?: {
         ) || proposals.find((candidate) =>
           candidate.status === "review_ready"
         ) || null;
+        const routeTarget = proposal ? null : resolveSessionConfirmationTarget(input.sessionId, session);
         if (proposal) {
           streamedText = /[\u3400-\u9fff]/u.test(userText)
             ? `Proposal ${proposal.proposal_id} 已准备好。请在 Proposal 审批界面使用该 Proposal ID 执行明确确认；聊天中的“确认”“好的”等短语不会启动 DAG。`
             : `Proposal ${proposal.proposal_id} is ready. Confirm this exact Proposal ID with the Proposal approval action; conversational short phrases such as “confirm” or “okay” never start a DAG.`;
+        } else if (routeTarget?.available && routeTarget.revision !== null && routeTarget.option !== null) {
+          // A plan route (not a DAG) is locked, never started, by a chat confirmation;
+          // running it remains a separate, strictly validated step.
+          lockSessionPlanRoute(session, routeTarget, interpretation);
+          streamedText = routeTarget.alreadyConfirmed
+            ? `Plan v${routeTarget.revision} / ${routeTarget.option} was already confirmed and stays locked for execution.`
+            : `Confirmed plan v${routeTarget.revision} / ${routeTarget.option}. The execution source is now locked for this thread.`;
+        } else if (routeTarget?.blocked === "stale") {
+          streamedText = `I did not confirm the current route because the latest instruction made it stale. ${getSessionRouteStaleState(input.sessionId, session).staleReason || "Revise the route first."}`;
+          session.metadata = {
+            ...getSessionMetadataObject(session),
+            pending_decision: "Revise the route so the confirmed execution source matches the latest brief.",
+            latest_orchestrator_intent: interpretation.intent,
+          };
         } else {
           streamedText = /[\u3400-\u9fff]/u.test(userText)
             ? "当前没有待确认的 DAG Proposal。请先生成工作流 Proposal。"
@@ -8192,10 +8285,21 @@ export function createApp(options?: {
           validationMode: "strict",
         });
         if (!started.ok) {
+          const strictBlock = started.status === 409 && started.body.code === "run_validation_failed";
           streamedText = /[\u3400-\u9fff]/u.test(userText)
             ? `未启动 DAG：${String(started.body.message || "执行条件尚未满足。")} `
-            : `DAG was not started: ${String(started.body.message || "Execution prerequisites are not satisfied.")}`;
+            : strictBlock
+              ? "I did not open the run because strict validation still blocks execution. Revise the plan or run an explicitly selected option after clearing the warnings."
+              : `I could not open the run yet. ${String(started.body.message || "Execution prerequisites are not satisfied.")}`;
           session.status = "waiting_human";
+          session.metadata = {
+            ...getSessionMetadataObject(session),
+            pending_decision: strictBlock
+              ? "Revise the route or clear the remaining warnings before opening a strict run."
+              : "Confirm a valid route and reopen execution when the thread is ready.",
+            failed_transition: "run",
+            failed_transition_code: isPlainObject(started.body) && typeof started.body.code === "string" ? started.body.code : null,
+          };
         } else {
           const refreshed = getSession(input.sessionId);
           const dagId = typeof refreshed?.metadata?.latest_agent_dag_id === "string"
@@ -8905,6 +9009,7 @@ export function createApp(options?: {
               // for every later child in the same lineage.
               isCheckpointResume: Boolean(resumeSource) || input.automaticResume === true,
               hasUnfinishedToolChain: resumeToolHistory.length > 0,
+              deferredSchedule: deferredScheduleRequest,
               callerAllowedToolNames: allProviderToolNames,
             });
         const directDiscoverableToolNames = turnExecutionShape === "direct"
@@ -9796,10 +9901,19 @@ export function createApp(options?: {
       };
     } else if (latestCheckpoint.status === "in_progress") {
       const waitingHuman = session.status === "waiting_human";
+      // A reply the Control Plane wrote itself from durable state (status,
+      // Proposal guidance, a drafted Proposal, a plan transition, a started
+      // route) is the whole answer; there is no Provider contract to wait for.
+      // Treating it as incomplete made the turn auto-resume until the resume
+      // budget ran out.
+      const controlPlaneReplyReason = !conversationTurnFailed && conversationEvidence.response_source === "deterministic_fallback"
+        ? conversationEvidence.fallback_reason
+        : null;
       const terminalOutcome = classifyTurnOutcome({
         providerEvidencePresent: Boolean(providerEvidence),
         providerFinishReason: providerEvidence?.finish_reason || null,
-        completionContract: providerEvidence?.completion_contract || null,
+        completionContract: providerEvidence?.completion_contract ||
+          (controlPlaneReplyReason !== null ? { status: "satisfied", reason: controlPlaneReplyReason } : null),
         blockedReason: waitingHuman
           ? String(session.metadata?.pending_decision || "The task requires user input or approval before it can continue.")
           : null,

@@ -1750,10 +1750,12 @@ test("new task conversation uses the verified Provider Connection without auto-c
     });
     assert.equal(initialMessages.some((message) => message.kind === "draft_card"), false);
     assert.equal(initialMessages.some((message) => message.kind === "plan_card"), false);
-    assert.equal(created.body.session.workspace_state.stage, "understand");
-    assert.equal(created.body.session.workspace_state.next_recommended_action, "clarify");
-    assert.equal(created.body.session.workspace_state.next_recommended_label, "Continue the conversation");
-    assert.notEqual(created.body.session.status, "completed");
+    // One executor for every entry point (docs/144 C-09): a Provider clarification
+    // is a completed chat turn with no structured gate — the same state a Desktop
+    // (deferred + WebSocket) Session reaches. No workflow is auto-created.
+    assert.equal(created.body.session.status, "completed");
+    assert.equal(created.body.session.workspace_state.has_active_draft, false);
+    assert.equal(created.body.session.workspace_state.has_active_plan, false);
 
     const attachedContext = await postJson(`${server.baseUrl}/api/sessions/${sessionId}/attachments`, {
       name: "release-notes.md",
@@ -1896,9 +1898,12 @@ test("new task conversation uses the verified Provider Connection without auto-c
     );
     const fallbackReply = (failedProviderTurn.body.messages as Array<Record<string, any>>)
       .find((message) => message.role === "orchestrator" && message.kind === "text");
-    assert.equal(fallbackReply?.content.response_source, "deterministic_fallback");
-    assert.match(String(fallbackReply?.content.fallback_reason || ""), /HTTP 503/);
-    assert.match(String(fallbackReply?.content.text || ""), /Model connection failed: Conversation Provider returned HTTP 503/);
+    // HTTP and streaming turns share one executor (docs/144 C-09): a 503 is a
+    // transient outage, so the reply keeps the partial Provider evidence with an
+    // incomplete completion contract and the Turn is paused at a resumable checkpoint.
+    assert.equal(fallbackReply?.content.response_source, "provider");
+    assert.equal(fallbackReply?.content.completion_contract?.status, "incomplete");
+    assert.match(String(fallbackReply?.content.text || ""), /temporarily unavailable.*paused/iu);
     assert.doesNotMatch(
       String(fallbackReply?.content.text || ""),
       /Turn the current brief|initial DAG|plan options/i,
