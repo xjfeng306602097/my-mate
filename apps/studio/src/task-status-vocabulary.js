@@ -12,6 +12,9 @@ export const USER_TASK_STATUS = Object.freeze({
   in_progress: Object.freeze({ label: "In progress", tone: "info" }),
   waiting_reply: Object.freeze({ label: "Waiting for your reply", tone: "warn" }),
   needs_decision: Object.freeze({ label: "Needs your decision", tone: "warn" }),
+  // Sandbox changes the user can apply whenever they like; My Mate can keep
+  // working on them meanwhile (docs/146 U-24).
+  changes_ready: Object.freeze({ label: "Changes ready to apply", tone: "info" }),
   paused: Object.freeze({ label: "Paused", tone: "warn" }),
   completed: Object.freeze({ label: "Completed", tone: "success" }),
   failed: Object.freeze({ label: "Failed", tone: "danger" }),
@@ -40,6 +43,7 @@ export function userTaskStatusKeyFromRaw(status, hints = {}) {
   if (hints.acceptancePending || hints.receiptGate) return "needs_decision";
   const raw = String(status || "").trim().toLowerCase();
   const key = RAW_STATUS_KEYS.get(raw) || "ready";
+  if (key === "needs_decision" && hints.changesReady) return "changes_ready";
   if (key === "completed" && hints.awaitingReply) return "waiting_reply";
   return key;
 }

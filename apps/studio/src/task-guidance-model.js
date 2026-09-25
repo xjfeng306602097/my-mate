@@ -333,16 +333,19 @@ function deriveTaskGuidanceBase(detail, options = {}) {
 
   if (pendingWorkspaceChangeSet) {
     const changeCount = detail.workspace_change_set?.changes?.length || 0;
+    // The sandbox keeps the Task's changes and My Mate can keep working on
+    // them; applying is the user's step whenever they are ready (docs/146 U-24).
     return {
       phase: "decision",
-      tone: "warn",
-      statusLabel: pendingGeneratedFiles ? "Files ready" : "Waiting for your decision",
+      tone: "info",
+      statusKey: "changes_ready",
+      statusLabel: "Changes ready to apply",
       title: changeCount
-        ? `${changeCount} file${changeCount === 1 ? " is" : "s are"} ready${pendingGeneratedFiles ? " to preview" : " for review"}`
-        : "Changes are ready for review",
+        ? `${changeCount} file${changeCount === 1 ? " is" : "s are"} ready${pendingGeneratedFiles ? " to preview" : " to apply"}`
+        : "Changes are ready to apply",
       detail: pendingGeneratedFiles
         ? "Preview the generated files, then save them to your workspace when ready."
-        : "Review the file changes, then apply or reject them before this task can be completed.",
+        : "The changes stay in the sandbox. Keep asking My Mate for more; each reply adds to the same review. Apply them to your Workspace once you are happy with the result.",
       primaryAction: pendingGeneratedFiles ? "review-task-results" : "review-task-workspace-change",
       primaryLabel: pendingGeneratedFiles ? "Preview files" : "Review changes",
       decisionKind: "delivery_review",

@@ -31,6 +31,8 @@ export function createWorkspaceReviewView(dependencies = {}) {
   const formatWorkspaceTimestamp = dependencies.formatWorkspaceTimestamp || ((value) => String(value || ""));
   const renderArtifactTablePreview = dependencies.renderArtifactTablePreview || (() => "");
   const isActionLoading = dependencies.isActionLoading || (() => false);
+  // A reply is still adding to this Change Set; apply and reject wait for it.
+  const isChangeSetUpdating = dependencies.isChangeSetUpdating || (() => false);
 
   function renderWorkspaceDiff(change, artifactDetail = null) {
     const diff = change?.diff;
@@ -90,8 +92,9 @@ export function createWorkspaceReviewView(dependencies = {}) {
     const acceptance = selected.session_id && workspaceDetail?.session?.session_id === selected.session_id
       ? taskResultPresentation(workspaceDetail)
       : null;
-    const actionable = selected.status === "pending" && (!acceptance || acceptance.canApplyChangeSet);
-    const rejectable = ["pending", "blocked", "apply_failed"].includes(selected.status);
+    const updating = isChangeSetUpdating(selected);
+    const actionable = !updating && selected.status === "pending" && (!acceptance || acceptance.canApplyChangeSet);
+    const rejectable = !updating && ["pending", "blocked", "apply_failed"].includes(selected.status);
     const sourceProject = (desktop.projects || []).find(
       (project) => String(project.rootPath || "").toLocaleLowerCase() === String(selected.source_root || "").toLocaleLowerCase(),
     );
@@ -120,6 +123,7 @@ export function createWorkspaceReviewView(dependencies = {}) {
             ${selected.status === "applied" && desktop.available ? `<button class="primary" data-action="open-applied-workspace-file" data-target="${selectedFile?.kind === "deleted" ? "explorer" : "open-with"}" data-path="${escapeHtml(appliedFilePath)}" data-project-id="${escapeHtml(sourceProject?.projectId || "")}" ${canOpenAppliedFile ? "" : "disabled"}>${selectedFile?.kind === "deleted" ? "Open folder" : "Open with..."}</button>` : `<button class="secondary danger-action" data-action="stage-workspace-change-action" data-mode="reject" ${!rejectable || isActionLoading("workspace-change", selected.change_set_id) ? "disabled" : ""}>${generatedOutputReview ? "Keep in task only" : "Reject"}</button><button class="primary" data-action="apply-workspace-change" ${!actionable || isActionLoading("workspace-change", selected.change_set_id) ? "disabled" : ""}>${generatedOutputReview ? "Save to workspace" : "Apply changes"}</button>`}
           </div>
         </header>
+        ${updating ? `<div class="workspace-change-updating" role="status"><strong>My Mate is still working on these files</strong><span>Apply or reject them when this reply finishes; the review will then show everything changed so far.</span></div>` : ""}
         ${selected.blocked_reason ? `<div class="workspace-change-blocked"><strong>Application blocked</strong><span>${escapeHtml(selected.blocked_reason)}</span></div>` : ""}
         ${selected.status === "pending" && acceptance && !acceptance.canApplyChangeSet ? `<div class="workspace-change-blocked"><strong>Application blocked</strong><span>${escapeHtml(acceptance.detail || (workspaceDetail?.agent_dag ? `Required DAG acceptance checks have not all passed (${acceptance.label}).` : `Required task acceptance evidence has not passed (${acceptance.label}).`))}</span></div>` : ""}
         ${confirmAction ? `

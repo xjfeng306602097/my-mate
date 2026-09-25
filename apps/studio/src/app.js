@@ -266,6 +266,7 @@ const workspaceReviewView = createWorkspaceReviewView({
   formatWorkspaceTimestamp,
   renderArtifactTablePreview,
   isActionLoading,
+  isChangeSetUpdating: (changeSet) => Boolean(changeSet?.session_id && state.conversationStream && !state.conversationStream.completed && state.conversationStream.sessionId === changeSet.session_id),
 });
 
 const NODE_TYPES = [
@@ -14032,6 +14033,7 @@ function getTaskInventoryLabels(mission) {
     acceptancePending,
     receiptGate,
     awaitingReply: mission?.metadata?.awaiting_user_reply === true || mission?.awaiting_user_reply === true,
+    changesReady: mission?.metadata?.latest_orchestrator_intent === "workspace_change_review",
   }));
   const statusPresentation = inventoryStatusPresentation(persistedStatus, mission?.session_id, status.tone);
   return {
@@ -14051,6 +14053,7 @@ function getSessionInventoryLabels(session) {
     acceptancePending,
     receiptGate,
     awaitingReply: session?.metadata?.awaiting_user_reply === true,
+    changesReady: session?.metadata?.latest_orchestrator_intent === "workspace_change_review",
   }));
   const subtitle = session.archived ? `Archived / ${status.label}` : status.label;
   return { title, subtitle, statusKey: status.key, ...inventoryStatusPresentation(rawStatus, session.session_id, status.tone) };

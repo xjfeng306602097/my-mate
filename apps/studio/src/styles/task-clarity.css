@@ -721,3 +721,21 @@
   -webkit-mask-image: linear-gradient(to bottom, transparent 0, transparent 30px, #000 52px);
   mask-image: linear-gradient(to bottom, transparent 0, transparent 30px, #000 52px);
 }
+
+/* A reply is still adding to this Change Set (docs/146 U-24): an in-progress
+ * note, not an error. */
+.workspace-change-updating {
+  display: grid;
+  gap: 2px;
+  margin: 8px 0;
+  padding: 8px 12px;
+  border: 1px solid var(--color-info-border, #c7d7fe);
+  border-radius: 8px;
+  background: var(--color-info-soft, #eef4ff);
+  color: var(--color-text, #172033);
+  font-size: 12px;
+}
+
+.workspace-change-updating strong {
+  font-size: 13px;
+}

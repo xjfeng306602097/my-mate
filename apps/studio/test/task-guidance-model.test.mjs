@@ -254,7 +254,9 @@ test("task guidance treats a pending Conversation Change Set as a review decisio
   );
   assert.equal(guidance.phase, "decision");
   assert.equal(guidance.decisionKind, "delivery_review");
-  assert.equal(guidance.statusLabel, "Needs your decision");
+  // docs/146 U-24: sandbox changes wait for the user without blocking the Task.
+  assert.equal(guidance.statusLabel, "Changes ready to apply");
+  assert.equal(guidance.tone, "info");
   assert.equal(guidance.primaryAction, "review-task-workspace-change");
   assert.equal(guidance.primaryLabel, "Review changes");
   assert.equal(guidance.signals[1].value, "1");
@@ -413,7 +415,7 @@ test("task guidance keeps generated file review inside the Task", () => {
   assert.equal(guidance.phase, "decision");
   assert.equal(guidance.primaryAction, "review-task-results");
   assert.equal(guidance.primaryLabel, "Preview files");
-  assert.equal(guidance.statusLabel, "Needs your decision");
+  assert.equal(guidance.statusLabel, "Changes ready to apply");
   assert.equal(guidance.signals[2].value, "2");
 });
 
@@ -431,7 +433,7 @@ test("new conversational documents invite content preview while source edits kee
   ]) {
     const edited = deriveTaskGuidance(detail({ workspace_change_set: { ...changeSet, changes } }));
     assert.equal(edited.primaryAction, "review-task-workspace-change");
-    assert.match(edited.detail, /apply or reject/u);
+    assert.match(edited.detail, /each reply adds to the same review[\s\S]*Apply them to your Workspace/u);
   }
 });
 
