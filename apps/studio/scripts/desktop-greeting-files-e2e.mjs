@@ -115,7 +115,7 @@ async function verifyReopenedResult() {
   await client.send("Page.navigate", { url: `${studio}/?nav=orchestrator&session=${encodeURIComponent(sessionId)}` });
   await wait(() => evaluate("document.querySelector('.task-header-title-row > .badge')?.textContent === 'Completed' && document.querySelector('.task-files-header-entry b')?.textContent === '1'"), "reopened completed Task");
   await wait(() => evaluate(`!!document.querySelector('.workspace-tree-project:not(.unassigned) .workspace-task-item[data-session-id="${sessionId}"]') && !document.body.innerText.includes('Loading models...') && !document.body.innerText.includes('Showing saved Tasks')`), "reopened sidebar and model inventory settled");
-  await click('.task-files-header-entry[data-action="open-task-rail-tab"][data-tab="outputs"]');
+  await click('[data-action="review-task-results"], .task-files-header-entry[data-action="open-task-rail-tab"][data-tab="outputs"]');
   await wait(() => evaluate("document.querySelector('.task-output-status strong')?.textContent === 'Completed' && !document.querySelector('.task-output-review-bar')"), "Outputs agrees with the completed task");
   assert.equal(await evaluate(`!!document.querySelector('[data-task-title-status].is-running, .workspace-task-item[data-session-id="${sessionId}"] .is-running')`), false);
   await capture("07-reopened-completed");
@@ -184,7 +184,7 @@ try {
   evidence.final_session = { title: report.session?.title, intent: report.task_intent, workspace_change_set: report.workspace_change_set, checkpoint_status: report.task_checkpoint?.status, checkpoint_reason: report.task_checkpoint?.reason, latest_orchestrator_intent: report.session?.metadata?.latest_orchestrator_intent };
   assert.notEqual(report.session?.title?.toLowerCase(), "hi", "First substantive goal must replace greeting title");
   assert.equal(await evaluate("!!document.querySelector('.task-decision-band')"), false, "Generated report must not duplicate approval banners");
-  assert.equal(await evaluate("document.body.innerText.includes('Files ready')"), true);
+  assert.equal(await evaluate("document.querySelector('.task-header-title-row > .badge')?.textContent"), "Changes ready to apply");
   assert.equal(await evaluate("/repeatedly returned explanatory text|retry file generation/i.test(document.body.innerText)"), false, "Verified generated file must not be reported as missing or incomplete");
   assert.notEqual(report.task_checkpoint?.reason, "completion_contract_incomplete", "Verified file delivery must not fail its completion contract");
   assert.equal(report.workspace_change_set?.changes?.length, 1, "One requested file must produce one workspace change");
@@ -193,7 +193,7 @@ try {
   assert.equal(pendingChangeSets.length, 1, "One deliverable must not be staged into duplicate Change Sets");
   assert.equal(await evaluate("document.querySelector('.task-files-header-entry b')?.textContent"), "1", "Files badge must count the generated file once");
   await capture("02-generated-files-entry");
-  await click('.task-files-header-entry[data-action="open-task-rail-tab"][data-tab="outputs"]');
+  await click('[data-action="review-task-results"], .task-files-header-entry[data-action="open-task-rail-tab"][data-tab="outputs"]');
   evidence.preview_action = await evaluate("document.querySelector('.task-result-preview-action[data-action=\"open-workspace-file-preview\"], .task-result-preview-action[data-action=\"open-artifact-preview\"]')?.dataset.action");
   assert.ok(["open-workspace-file-preview", "open-artifact-preview"].includes(evidence.preview_action), "A real generated file preview control must be available");
   await click(`.task-result-preview-action[data-action="${evidence.preview_action}"]`);
@@ -220,7 +220,7 @@ try {
     assert.equal((applied.pending_human_inputs || []).length, 0, "Saved task must not leave an unanswered input request");
     assert.equal((applied.pending_approvals || []).length, 0, "Saved task must not leave a pending approval");
     await capture("05-file-saved");
-    await click('.task-files-header-entry[data-action="open-task-rail-tab"][data-tab="outputs"]');
+    await click('[data-action="review-task-results"], .task-files-header-entry[data-action="open-task-rail-tab"][data-tab="outputs"]');
     await click('.task-result-preview-action[data-action="open-artifact-preview"], .task-result-preview-action[data-action="open-workspace-file-preview"]');
     await wait(() => evaluate("document.querySelector('.artifact-markdown-preview')?.textContent.includes('GENERATED_PREVIEW_ACCEPTANCE_OK')"), "saved result remains previewable");
     await capture("06-saved-file-preview");

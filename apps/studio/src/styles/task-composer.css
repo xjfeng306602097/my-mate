@@ -44,3 +44,13 @@
     width: 100%;
   }
 }
+.task-chat-composer,
+.task-start-composer {
+  anchor-name: --task-composer;
+}
+
+/* Notices sit above the composer, leaving Send and the header Files entry usable. */
+body:has(.task-chat-composer, .task-start-composer) .feedback-center {
+  bottom: 180px;
+  bottom: calc(anchor(--task-composer top, 162px) + 18px);
+}
