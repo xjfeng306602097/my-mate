@@ -19,11 +19,16 @@ public static class GuardedWorkspaceWrite {
   }
   [DllImport("kernel32.dll", CharSet=CharSet.Unicode, SetLastError=true)]
   static extern SafeFileHandle CreateFile(string name, uint access, uint share, IntPtr security, uint creation, uint flags, IntPtr template);
+  [DllImport("kernel32.dll", CharSet=CharSet.Unicode, SetLastError=true)]
+  static extern bool CreateDirectory(string name, IntPtr security);
   [DllImport("kernel32.dll", SetLastError=true)]
   static extern bool GetFileInformationByHandle(SafeFileHandle handle, out Info info);
   [DllImport("kernel32.dll", SetLastError=true)]
   static extern bool SetFileInformationByHandle(SafeFileHandle handle, int kind, IntPtr info, uint size);
   static Exception Error(string operation) { return new IOException(operation + ": " + new Win32Exception(Marshal.GetLastWin32Error()).Message); }
+  // Node supplies an absolute drive path. Extended Win32 names keep both the
+  // output and its longer temporary name independent of legacy MAX_PATH.
+  static string NativePath(string value) { return @"\\?\" + value; }
   static Info Inspect(SafeFileHandle handle) {
     Info info;
     if (!GetFileInformationByHandle(handle, out info)) throw Error("Inspect handle");
@@ -31,7 +36,7 @@ public static class GuardedWorkspaceWrite {
     return info;
   }
   static void Pin(string directory, List<SafeFileHandle> pins) {
-    var handle = CreateFile(directory, 0x80, 1, IntPtr.Zero, 3, 0x02200000, IntPtr.Zero);
+    var handle = CreateFile(NativePath(directory), 0x80, 1, IntPtr.Zero, 3, 0x02200000, IntPtr.Zero);
     if (handle.IsInvalid) { handle.Dispose(); throw Error("Pin workspace directory"); }
     pins.Add(handle);
     if ((Inspect(handle).Attributes & 0x10) == 0) throw new IOException("workspace_parent_not_directory");
@@ -40,7 +45,6 @@ public static class GuardedWorkspaceWrite {
     var pins = new List<SafeFileHandle>();
     SafeFileHandle temporary = null;
     try {
-      root = Path.GetFullPath(root);
       string volume = Path.GetPathRoot(root);
       if (volume.Length != 3 || volume[1] != ':') throw new IOException("workspace_root_unsupported");
       string current = volume;
@@ -54,11 +58,11 @@ public static class GuardedWorkspaceWrite {
         current = Path.Combine(current, segments[index]);
         // Its parent remains pinned; a competing creator can only cause this
         // operation or the subsequent no-follow open to fail closed.
-        Directory.CreateDirectory(current);
+        if (!CreateDirectory(NativePath(current), IntPtr.Zero) && Marshal.GetLastWin32Error() != 183) throw Error("Create workspace directory");
         Pin(current, pins);
       }
       string target = Path.Combine(current, segments[segments.Length - 1]);
-      using (var existing = CreateFile(target, 0x80, 1, IntPtr.Zero, 3, 0x02200000, IntPtr.Zero)) {
+      using (var existing = CreateFile(NativePath(target), 0x80, 1, IntPtr.Zero, 3, 0x02200000, IntPtr.Zero)) {
         if (!existing.IsInvalid) {
           var info = Inspect(existing);
           if ((info.Attributes & 0x10) != 0 || info.Links > 1) throw new IOException("workspace_target_rejected");
@@ -68,7 +72,7 @@ public static class GuardedWorkspaceWrite {
         }
       }
       string tempName = Path.Combine(current, ".my-mate-" + Guid.NewGuid().ToString("N") + ".tmp");
-      temporary = CreateFile(tempName, 0x40010000, 0, IntPtr.Zero, 1, 0x00200080, IntPtr.Zero);
+      temporary = CreateFile(NativePath(tempName), 0x40010000, 0, IntPtr.Zero, 1, 0x00200080, IntPtr.Zero);
       if (temporary.IsInvalid) throw Error("Create workspace file");
       using (var stream = new FileStream(temporary, FileAccess.Write)) {
         try {

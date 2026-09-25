@@ -38,6 +38,26 @@ test("guarded writes create missing parents and replace ordinary files atomicall
   }
 });
 
+test("Windows guarded writes support deep sandbox paths including longer staging names", { skip: process.platform !== "win32" }, () => {
+  const fixture = fs.mkdtempSync(path.join(os.tmpdir(), "my-mate-long-write-"));
+  const root = path.join(fixture, "sandbox-".repeat(15));
+  fs.mkdirSync(root);
+  try {
+    const relative = `nested-${"x".repeat(50)}/report.txt`;
+    const target = writeFileGuarded(root, relative, "long-path evidence");
+    assert.equal(fs.readFileSync(target, "utf8"), "long-path evidence");
+    writeFileGuarded(root, relative, "updated evidence");
+    assert.equal(fs.readFileSync(target, "utf8"), "updated evidence");
+    const deepRoot = path.join(root, "deep-".repeat(20));
+    assert.ok(deepRoot.length > 260, "Exercise native Windows paths beyond MAX_PATH.");
+    fs.mkdirSync(deepRoot);
+    const deepFile = writeFileGuarded(deepRoot, "new/sub/report.txt", "deep evidence");
+    assert.equal(fs.readFileSync(deepFile, "utf8"), "deep evidence");
+  } finally {
+    fs.rmSync(fixture, { recursive: true, force: true });
+  }
+});
+
 test("guarded write rejects a parent replaced after path validation", () => {
   const fixture = fs.mkdtempSync(path.join(os.tmpdir(), "my-mate-path-swap-"));
   const root = path.join(fixture, "root");
