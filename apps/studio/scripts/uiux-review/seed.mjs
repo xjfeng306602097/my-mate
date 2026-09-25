@@ -10,12 +10,16 @@ fs.mkdirSync(dataDir, { recursive: true });
 process.env.MY_MATE_SQLITE_PATH ||= path.join(dataDir, "_storage", "control-plane.sqlite3");
 process.env.MY_MATE_STORAGE_BACKEND = "sqlite";
 process.env.MY_MATE_ALLOW_DEV_IDENTITY = "1";
-const dist = new URL("../../../../services/control-plane/dist/src", import.meta.url).href;
+// MY_MATE_SEED_FROM_SOURCE=1 imports the Control Plane sources (run with
+// `node --import tsx`) so no build is needed; otherwise the built dist is used.
+const fromSource = process.env.MY_MATE_SEED_FROM_SOURCE === "1";
+const dist = new URL(`../../../../services/control-plane/${fromSource ? "src" : "dist/src"}`, import.meta.url).href;
+const ext = fromSource ? ".ts" : ".js";
 const port = Number(process.env.REVIEW_PROVIDER_PORT || 4741);
 const model = "review-model-1";
 const [config, storage, workspaces, requestSecurity, providers, agents] = await Promise.all([
-  import(`${dist}/config.js`), import(`${dist}/storage-backend.js`), import(`${dist}/workspace-store.js`),
-  import(`${dist}/request-security.js`), import(`${dist}/provider-connection-store.js`), import(`${dist}/agent-runtime-store.js`),
+  import(`${dist}/config${ext}`), import(`${dist}/storage-backend${ext}`), import(`${dist}/workspace-store${ext}`),
+  import(`${dist}/request-security${ext}`), import(`${dist}/provider-connection-store${ext}`), import(`${dist}/agent-runtime-store${ext}`),
 ]);
 config.overrideDataDir(dataDir);
 storage.setJsonStorageBackend(storage.createJsonStorageBackend("sqlite"));
