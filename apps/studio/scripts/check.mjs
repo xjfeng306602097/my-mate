@@ -4,6 +4,7 @@ import { readFileSync, readdirSync } from "node:fs";
 const files = [
   "server.mjs",
   "src/app.js",
+  "src/ui-theme.js",
   "src/mcp-settings-actions.js",
   "src/dag-layout.js",
   "src/graph-editor-model.js",
