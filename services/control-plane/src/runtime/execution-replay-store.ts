@@ -3,6 +3,7 @@ import { EXECUTION_REPLAYS_DIR } from "../config.js";
 import { getJsonStorageBackend } from "../storage-backend.js";
 import { ensureDir, writeJsonAtomic } from "../utils.js";
 import type { ExecutionReplayRecord, ExecutionReplayView } from "./recovery-contracts.js";
+import { listPrimaryExecutionReplays, readPrimaryExecutionReplay, writePrimaryExecutionReplay } from "../relational/artifact-governance/extended-primary-store.js";
 
 function runDir(runId: string): string {
   return path.join(EXECUTION_REPLAYS_DIR, encodeURIComponent(runId));
@@ -13,18 +14,23 @@ function recordPath(runId: string, replayId: string): string {
 }
 
 export function saveExecutionReplay(record: ExecutionReplayRecord): ExecutionReplayRecord {
+  writePrimaryExecutionReplay(record);
   ensureDir(runDir(record.run_id));
   writeJsonAtomic(recordPath(record.run_id, record.replay_id), record);
   return record;
 }
 
 export function getExecutionReplay(runId: string, replayId: string): ExecutionReplayRecord | null {
+  const relational = readPrimaryExecutionReplay(runId, replayId);
+  if (relational !== undefined) return relational;
   const storage = getJsonStorageBackend();
   const file = recordPath(runId, replayId);
   return storage.exists(file) ? storage.readJson<ExecutionReplayRecord>(file) : null;
 }
 
 export function listExecutionReplays(runId?: string): ExecutionReplayRecord[] {
+  const relational = listPrimaryExecutionReplays(runId);
+  if (relational !== undefined) return relational;
   const storage = getJsonStorageBackend();
   const files = runId
     ? storage.listJsonFiles(runDir(runId))

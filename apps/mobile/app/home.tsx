@@ -4,6 +4,7 @@ import { Pressable, RefreshControl, ScrollView, StyleSheet, Text, View } from "r
 import { getMobileHome } from "@/lib/api";
 import { formatStatus, formatTime } from "@/lib/format";
 import type { MobileHomeResponse } from "@/lib/types";
+import { missionViewOf } from "@/lib/mission-projection";
 import { EmptyState } from "@/components/empty-state";
 import { RunCard } from "@/components/run-card";
 import { Badge, Panel, PrimaryButton, Screen, Section } from "@/components/ui";
@@ -32,7 +33,7 @@ export default function HomeScreen() {
   }, [load]);
 
   const focusSession = data?.focus_session || null;
-  const focusView = focusSession?.mission_view || null;
+  const focusView = missionViewOf(focusSession);
 
   return (
     <Screen>
@@ -154,20 +155,20 @@ export default function HomeScreen() {
                   <Panel>
                     <View style={styles.rowHeader}>
                       <Text style={styles.rowTitle} numberOfLines={2}>
-                        {session.mission_view?.title || session.mission_snapshot?.missionTitle || session.title}
+                        {missionViewOf(session)?.title || session.mission_snapshot?.missionTitle || session.title}
                       </Text>
                       <Badge
                         label={
-                          session.mission_view?.statusLabel ||
+                          missionViewOf(session)?.statusLabel ||
                           session.mission_snapshot?.missionStatusLabel ||
                           formatStatus(session.status)
                         }
-                        tone={session.mission_view?.statusTone || session.mission_snapshot?.missionStatusTone || "neutral"}
+                        tone={missionViewOf(session)?.statusTone || session.mission_snapshot?.missionStatusTone || "neutral"}
                       />
                     </View>
                     <Text style={styles.rowSummary} numberOfLines={2}>
-                      {session.mission_view?.nextActionDetail ||
-                        session.mission_view?.summary ||
+                      {missionViewOf(session)?.nextActionDetail ||
+                        missionViewOf(session)?.summary ||
                         session.mission_snapshot?.nextActionDetail ||
                         session.mission_snapshot?.missionSummary ||
                         "No mission summary yet."}
@@ -194,10 +195,52 @@ export default function HomeScreen() {
         <Section title="Focus Run">
           {data?.focus_run ? (
             <RunCard run={data.focus_run} />
+          ) : data?.focus_workflow ? (
+            <Link href={`/workflows/${data.focus_workflow.workflow_run_id}` as never} asChild>
+              <Pressable>
+                <Panel>
+                  <View style={styles.header}>
+                    <Text style={styles.title} numberOfLines={2}>{data.focus_workflow.title}</Text>
+                    <Badge label={formatStatus(data.focus_workflow.status)} tone={data.focus_workflow.status === "failed" ? "danger" : data.focus_workflow.status === "waiting_human" ? "warn" : data.focus_workflow.active ? "neutral" : "success"} />
+                  </View>
+                  <Text style={styles.objective} numberOfLines={2}>{data.focus_workflow.objective}</Text>
+                  <Text style={styles.summary} numberOfLines={2}>
+                    {data.focus_workflow.current_blocker || data.focus_workflow.next_action || `${data.focus_workflow.progress.completed + data.focus_workflow.progress.skipped}/${data.focus_workflow.progress.total} steps complete`}
+                  </Text>
+                  <Text style={styles.meta}>Updated {formatTime(data.focus_workflow.updated_at)}</Text>
+                </Panel>
+              </Pressable>
+            </Link>
           ) : (
-            <EmptyState title="No focus run" description="No run currently needs your attention." />
+            <EmptyState title="No focus execution" description="No workflow currently needs your attention." />
           )}
         </Section>
+
+        {data?.recent_workflows?.length ? (
+          <Section title="Recent Workflows">
+            {data.recent_workflows.slice(0, 5).map((workflow) => (
+              <Link key={workflow.workflow_run_id} href={`/workflows/${workflow.workflow_run_id}` as never} asChild>
+                <Pressable>
+                  <Panel>
+                    <View style={styles.rowHeader}>
+                      <Text style={styles.rowTitle} numberOfLines={2}>{workflow.title}</Text>
+                      <Badge
+                        label={formatStatus(workflow.status)}
+                        tone={workflow.status === "failed" || workflow.status === "cancelled"
+                          ? "danger"
+                          : workflow.status === "waiting_human" ? "warn" : workflow.active ? "neutral" : "success"}
+                      />
+                    </View>
+                    <Text style={styles.rowSummary} numberOfLines={2}>
+                      {workflow.current_blocker || workflow.next_action || `${workflow.progress.completed + workflow.progress.skipped}/${workflow.progress.total} steps complete`}
+                    </Text>
+                    <Text style={styles.meta}>Updated {formatTime(workflow.updated_at)}</Text>
+                  </Panel>
+                </Pressable>
+              </Link>
+            ))}
+          </Section>
+        ) : null}
       </ScrollView>
     </Screen>
   );

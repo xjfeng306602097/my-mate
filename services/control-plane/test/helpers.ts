@@ -43,6 +43,7 @@ import { listHumanInputs } from "../src/human-input-store.js";
 import { upsertSkill } from "../src/registry-store.js";
 import type { DispatchEnvelope, UpsertSkillRequest } from "../src/types.js";
 import { resetProviderCircuitBreakersForTest } from "../src/provider-circuit-breaker.js";
+import { createJsonStorageBackend, setJsonStorageBackend } from "../src/storage-backend.js";
 
 export const TEST_ROOT = path.join(
   path.resolve("C:/project/my-mate"),
@@ -63,6 +64,10 @@ export function resetTestRoot(): void {
   ensureDir(TEST_ROOT);
   const nextDataDir = path.join(TEST_ROOT, `case-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`);
   process.env.MY_MATE_DATA_DIR = nextDataDir;
+  // The production default is SQLite for a fresh install. Most unit fixtures
+  // intentionally exercise the legacy file-json stores unless a test opts in
+  // to SQLite explicitly.
+  process.env.MY_MATE_STORAGE_BACKEND = "file-json";
   // Provider circuits are process-local runtime state. A new test data root
   // must not inherit an open circuit from a previous scenario.
   resetProviderCircuitBreakersForTest();
@@ -75,6 +80,11 @@ export function resetTestRoot(): void {
   process.env.MY_MATE_ALLOW_DEV_IDENTITY = "1";
   process.env.MY_MATE_PROVIDER_SECRET_KEY ||= "test-provider-secret-key-with-at-least-32-characters";
   overrideDataDir(nextDataDir);
+  // The storage backend is initialized when modules are imported, before a
+  // test calls resetTestRoot. Explicitly replace it here so test fixtures do
+  // not accidentally keep the production SQLite connection (and its locks or
+  // encrypted records) after switching to a fresh temporary data directory.
+  setJsonStorageBackend(createJsonStorageBackend("file-json"), "legacy_file_json");
 }
 
 export function buildPublishedTemplate(overrides: Record<string, unknown> = {}) {
@@ -439,6 +449,17 @@ export async function startTestServer(input?: {
     run?: typeof runArtifactWorker;
   };
   runtimeMemoryMonitor?: RuntimeMemoryMonitor;
+  sessionWorkspaceProjectionTuning?: {
+    activeCacheTtlMs?: number;
+    quiescentCacheTtlMs?: number;
+    streamBackstopIntervalMs?: number;
+    streamPollIntervalMs?: number;
+    streamBackstopJitterMs?: number;
+  };
+  onSessionWorkspaceProjectionBuild?: (event: {
+    sessionId: string;
+    quiescent: boolean;
+  }) => void;
   synthesizeProviderToolProbe?: boolean;
 }) {
   const { synthesizeProviderToolProbe = true, ...appInput } = input || {};

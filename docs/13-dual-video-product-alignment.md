@@ -9,7 +9,7 @@ reading:
   - `https://www.bilibili.com/video/BV1cuJH6LEvU/`
 
 The earlier review in
-[`docs/10-bilibili-reference-video-review.md`](/C:/project/my-mate/docs/10-bilibili-reference-video-review.md)
+[`docs/10-bilibili-reference-video-review.md`](10-bilibili-reference-video-review.md)
 focused mainly on the front-stage product shell.
 
 This document adds the missing second half:

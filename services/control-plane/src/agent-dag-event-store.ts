@@ -6,6 +6,8 @@ import type { AgentDagEventRecord, AgentDagEventType, AgentDagRouteDecision } fr
 import { generateEventId, nowIso } from "./utils.js";
 import { redactAgentDagEvidenceValue } from "./agent-dag-evidence-store.js";
 import { assertAgentDagLeaseFence } from "./agent-dag-lease-store.js";
+import { withWorkflowRuntimeRelationalPrimary } from "./relational/workflow/primary-store.js";
+import { afterWorkflowRuntimeTransactionCommit } from "./relational/workflow/transaction-scope.js";
 
 export type AgentDagEventListener = (event: AgentDagEventRecord) => void;
 const listeners = new Map<string, Set<AgentDagEventListener>>();
@@ -97,6 +99,27 @@ function scanStoredEvents(dagId: string, visit: (event: AgentDagEventRecord) => 
   }
 }
 
+function relationalDagEventRow(value: unknown): AgentDagEventRecord | null {
+  const row = value && typeof value === "object" ? value as Record<string, unknown> : null;
+  if (!row) return null;
+  let payload: unknown;
+  try { payload = JSON.parse(String(row.payload_json)); } catch { throw new Error("Workflow relational DAG event payload is invalid."); }
+  return {
+    event_id: String(row.event_id), workspace_id: String(row.workspace_id), dag_id: String(row.dag_id),
+    sequence: Number(row.sequence), type: String(row.type) as AgentDagEventType, node_id: String(row.node_id),
+    state_revision: Number(row.state_revision), payload, idempotency_key: String(row.idempotency_key), created_at: String(row.created_at),
+  };
+}
+
+function readPrimaryDagEvents(input: { workspaceId: string; dagId: string; afterSequence: number; limit: number }): AgentDagEventRecord[] | undefined {
+  return withWorkflowRuntimeRelationalPrimary((database) => database.prepare(`
+    SELECT e.event_id, d.workspace_id, e.dag_id, e.sequence, e.type, e.node_id, e.state_revision,
+      e.payload_json, e.idempotency_key, e.created_at
+    FROM relational_agent_dag_events e JOIN relational_agent_dags d ON d.dag_id=e.dag_id
+    WHERE e.dag_id=? AND d.workspace_id=? AND e.sequence>? ORDER BY e.sequence ASC LIMIT ?
+  `).all(input.dagId, input.workspaceId, input.afterSequence, input.limit).map(relationalDagEventRow).filter((event): event is AgentDagEventRecord => !!event));
+}
+
 function loadOrRebuildCursor(workspaceId: string, dagId: string): AgentDagEventCursor {
   const storage = getJsonStorageBackend();
   const target = cursorPath(dagId);
@@ -133,6 +156,15 @@ export function listLatestAgentDagRouteEvents(input: {
   workspaceId: string;
   dagId: string;
 }): AgentDagEventRecord<AgentDagRouteDecision>[] {
+  const relational = withWorkflowRuntimeRelationalPrimary((database) => database.prepare(`
+    SELECT e.event_id, d.workspace_id, e.dag_id, e.sequence, e.type, e.node_id, e.state_revision,
+      e.payload_json, e.idempotency_key, e.created_at
+    FROM relational_agent_dag_events e JOIN relational_agent_dags d ON d.dag_id=e.dag_id
+    WHERE e.dag_id=? AND d.workspace_id=? AND e.type='route.evaluated'
+      AND e.sequence IN (SELECT MAX(sequence) FROM relational_agent_dag_events WHERE dag_id=? AND type='route.evaluated' GROUP BY node_id)
+    ORDER BY e.sequence ASC
+  `).all(input.dagId, input.workspaceId, input.dagId).map(relationalDagEventRow).filter((event): event is AgentDagEventRecord => !!event) as AgentDagEventRecord<AgentDagRouteDecision>[]);
+  if (relational !== undefined) return relational;
   const storage = getJsonStorageBackend();
   const latestDir = path.join(dagDir(input.dagId), "_latest");
   let events = storage.listJsonFilesPage(latestDir, { limit: 1_000 })
@@ -160,6 +192,8 @@ export function listAgentDagEvents(input: {
 }): AgentDagEventRecord[] {
   const afterSequence = Number.isInteger(input.afterSequence) ? Math.max(0, input.afterSequence!) : 0;
   const limit = Number.isInteger(input.limit) ? Math.max(1, Math.min(1_000, input.limit!)) : 250;
+  const relational = readPrimaryDagEvents({ workspaceId: input.workspaceId, dagId: input.dagId, afterSequence, limit });
+  if (relational !== undefined) return relational;
   return listStoredEventPage(input.dagId, afterSequence, limit)
     .filter((event) => event.workspace_id === input.workspaceId && event.sequence > afterSequence)
     .slice(0, limit);
@@ -181,6 +215,15 @@ export function getLatestAgentDagEvent(input: {
   nodeId: string;
   type: AgentDagEventType;
 }): AgentDagEventRecord | null {
+  const relational = withWorkflowRuntimeRelationalPrimary((database) => {
+    const value = database.prepare(`SELECT e.event_id, d.workspace_id, e.dag_id, e.sequence, e.type, e.node_id,
+      e.state_revision, e.payload_json, e.idempotency_key, e.created_at
+      FROM relational_agent_dag_events e JOIN relational_agent_dags d ON d.dag_id=e.dag_id
+      WHERE e.dag_id=? AND d.workspace_id=? AND e.node_id=? AND e.type=? ORDER BY e.sequence DESC LIMIT 1`
+    ).get(input.dagId, input.workspaceId, input.nodeId, input.type);
+    return relationalDagEventRow(value);
+  });
+  if (relational !== undefined) return relational;
   const storage = getJsonStorageBackend();
   const target = nodeLatestPath(input.dagId, input.nodeId, input.type);
   if (storage.exists(target)) {
@@ -215,6 +258,62 @@ export function appendAgentDagEvent<TPayload>(input: {
   }
   const storage = getJsonStorageBackend();
   const idempotencyKey = input.idempotencyKey.trim();
+  const normalizedPayload = redactAgentDagEvidenceValue(input.payload).value;
+  const relational = withWorkflowRuntimeRelationalPrimary((database) => database.transaction(() => {
+    // The preflight above also covers the file-json compatibility backend.
+    // Relational primary must repeat the check in this transaction: otherwise
+    // an expired reader could pass preflight and append after a new owner wins.
+    if (input.fence) {
+      const activeLease = database.prepare(`SELECT 1 FROM relational_agent_dag_execution_leases
+        WHERE workspace_id=? AND dag_id=? AND lease_id=? AND fencing_token=?
+          AND status='active' AND expires_at>?`).get(
+        input.workspaceId, input.dagId, input.fence.lease_id, input.fence.fencing_token, nowIso(),
+      );
+      if (!activeLease) {
+        throw Object.assign(new Error("Agent DAG event write was fenced by a newer lease owner."), { code: "agent_dag_lease_fenced" });
+      }
+    }
+    const existing = database.prepare(`SELECT e.event_id, d.workspace_id, e.dag_id, e.sequence, e.type, e.node_id,
+      e.state_revision, e.payload_json, e.idempotency_key, e.created_at
+      FROM relational_agent_dag_events e JOIN relational_agent_dags d ON d.dag_id=e.dag_id
+      WHERE e.dag_id=? AND e.idempotency_key=?`).get(input.dagId, idempotencyKey);
+    if (existing) return relationalDagEventRow(existing) as AgentDagEventRecord<TPayload>;
+    const nodeExists = database.prepare("SELECT 1 FROM relational_agent_dag_nodes WHERE dag_id=? AND node_id=?").get(input.dagId, input.nodeId);
+    if (!nodeExists) {
+      if (input.nodeId !== input.dagId) {
+        throw new Error("WORKFLOW_RUNTIME_DAG_EVENT_TOPOLOGY_INCOMPLETE: event node is not part of the DAG.");
+      }
+      const dag = database.prepare("SELECT workspace_id,status,created_at,updated_at FROM relational_agent_dags WHERE dag_id=?").get(input.dagId) as Record<string, unknown> | undefined;
+      if (!dag || dag.workspace_id !== input.workspaceId) {
+        throw new Error("WORKFLOW_RUNTIME_DAG_EVENT_TOPOLOGY_INCOMPLETE: event DAG identity is invalid.");
+      }
+      const ordinal = Number((database.prepare("SELECT COALESCE(MAX(ordinal),-1)+1 AS ordinal FROM relational_agent_dag_nodes WHERE dag_id=?").get(input.dagId) as { ordinal?: unknown })?.ordinal || 0);
+      database.prepare(`INSERT INTO relational_agent_dag_nodes(dag_id,node_id,ordinal,status,input_json,created_at,updated_at)
+        VALUES(?,?,?,?,?,?,?)`).run(
+        input.dagId, input.dagId, ordinal, String(dag.status), JSON.stringify({ internal_run_event_anchor: true, dag_id: input.dagId }), String(dag.created_at), String(dag.updated_at),
+      );
+    }
+    const sequence = Number((database.prepare("SELECT COALESCE(MAX(sequence),0)+1 AS sequence FROM relational_agent_dag_events WHERE dag_id=?").get(input.dagId) as { sequence?: unknown })?.sequence || 1);
+    const event: AgentDagEventRecord<TPayload> = { event_id: generateEventId(), workspace_id: input.workspaceId, dag_id: input.dagId,
+      sequence, type: input.type, node_id: input.nodeId, state_revision: input.stateRevision, payload: normalizedPayload as TPayload,
+      idempotency_key: idempotencyKey, created_at: nowIso() };
+    database.prepare(`INSERT INTO relational_agent_dag_events(event_id,dag_id,node_id,sequence,state_revision,type,payload_json,idempotency_key,lease_id,fencing_token,created_at)
+      VALUES(?,?,?,?,?,?,?,?,?,?,?)`).run(event.event_id, event.dag_id, event.node_id, event.sequence, event.state_revision,
+      event.type, JSON.stringify(event.payload), event.idempotency_key, input.fence?.lease_id || null, input.fence?.fencing_token || null, event.created_at);
+    return event;
+  }));
+  if (relational !== undefined) {
+    afterWorkflowRuntimeTransactionCommit(() => publishAgentDagEvent(relational));
+    // JSON remains a compatibility mirror until compatibility_removed.
+    const event = relational as AgentDagEventRecord<TPayload>;
+    const cursor: AgentDagEventCursor = { workspace_id: input.workspaceId, dag_id: input.dagId, last_sequence: event.sequence, updated_at: event.created_at };
+    storage.writeJson(cursorPath(input.dagId), cursor);
+    storage.writeJson(idempotencyPath(input.dagId, idempotencyKey), { workspace_id: input.workspaceId, dag_id: input.dagId, idempotency_key: idempotencyKey, event });
+    storage.writeJson(eventPath(input.dagId, event.sequence, event.event_id), event);
+    if (event.type === "route.evaluated") storage.writeJson(latestPath(input.dagId, event.node_id), event);
+    storage.writeJson(nodeLatestPath(input.dagId, event.node_id, event.type), event);
+    return event;
+  }
   const indexPath = idempotencyPath(input.dagId, idempotencyKey);
   if (storage.exists(indexPath)) {
     const indexed = storage.readJson<AgentDagEventIdempotencyRecord>(indexPath);
@@ -229,7 +328,6 @@ export function appendAgentDagEvent<TPayload>(input: {
   }
   const cursor = loadOrRebuildCursor(input.workspaceId, input.dagId);
   const sequence = cursor.last_sequence + 1;
-  const normalizedPayload = redactAgentDagEvidenceValue(input.payload).value;
   const event: AgentDagEventRecord<TPayload> = {
     event_id: generateEventId(),
     workspace_id: input.workspaceId,

@@ -5,15 +5,19 @@ import { getCapabilityRegistry } from "./capability-registry.js";
 import { DATA_DIR, REPO_ROOT, SKILL_INVOCATIONS_DIR, SKILL_PACKAGES_DIR } from "./config.js";
 import { getJsonStorageBackend, renameWithRetry } from "./storage-backend.js";
 import { getSkillWorkspaceProfile, recordSkillEvaluation } from "./skill-platform-store.js";
+import { scanSkillPackage } from "./skill-marketplace.js";
 import type {
   SessionRecord,
   SkillInvocationRecord,
   SkillPackageManifest,
   SkillPackageSource,
   SkillPackageStatus,
+  SkillPackageCatalogRecord,
   SkillScriptDeclaration,
 } from "./types.js";
 import { nowIso } from "./utils.js";
+import { grantCapabilityScopes, hasCapabilityGrant } from "./capability-grant-store.js";
+import { listPrimarySkillInvocations, writePrimarySkillInvocation, writePrimarySkillPackageCatalog } from "./relational/registry/primary-store.js";
 
 const MANIFEST_NAME = "my-mate.skill.json";
 const INSTRUCTIONS_NAME = "SKILL.md";
@@ -28,6 +32,10 @@ const CONTROL_TOOLS = ["skill_search", "skill_load", "skill_resource_read"] as c
 const SENSITIVE_SEGMENTS = new Set([".git", ".ssh", ".aws", ".azure", ".gnupg", "node_modules", "credentials", "secrets"]);
 const SENSITIVE_NAMES = /^(?:\.env(?:\..+)?|id_(?:rsa|dsa|ecdsa|ed25519)|.*\.(?:pem|p12|pfx|key|keystore))$/iu;
 
+export function skillPermissionApprovalOptions(input: unknown, grantedBy?: string): { approvePermissionScopes: boolean; grantedBy?: string } {
+  return { approvePermissionScopes: Boolean(input && typeof input === "object" && (input as { approve_permission_scopes?: unknown }).approve_permission_scopes === true), grantedBy };
+}
+
 interface SkillHostState {
   schema_version: 1;
   workspaces: Record<string, { enabled: string[]; disabled: string[] }>;
@@ -41,6 +49,9 @@ interface DiscoveredSkillPackage {
   manifestPath: string;
   instructions: string;
   instructionsDigest: string;
+  manifestDigest: string;
+  packageDigest: string;
+  installedAt: string | null;
   error: string | null;
 }
 
@@ -54,6 +65,17 @@ function uniqueStrings(value: unknown, label: string): string[] {
     throw new Error(`${label} must be an array of strings.`);
   }
   return [...new Set(value.map((item) => item.trim()).filter(Boolean))];
+}
+
+function containsExplicitSkillId(text: string, skillId: string): boolean {
+  let offset = text.indexOf(skillId);
+  while (offset !== -1) {
+    const before = text[offset - 1] || "";
+    const after = text[offset + skillId.length] || "";
+    if (!/[a-z0-9_-]/iu.test(before) && !/[a-z0-9_-]/iu.test(after)) return true;
+    offset = text.indexOf(skillId, offset + skillId.length);
+  }
+  return false;
 }
 
 function safeResourcePath(value: string): string {
@@ -158,7 +180,8 @@ function readPackage(rootPath: string, source: SkillPackageSource, workspaceId: 
   if (!fs.existsSync(manifestPath) || !fs.existsSync(instructionsPath)) {
     throw new Error(`${rootPath} requires ${MANIFEST_NAME} and ${INSTRUCTIONS_NAME}.`);
   }
-  const manifest = parseManifest(JSON.parse(fs.readFileSync(manifestPath, "utf-8")), manifestPath);
+  const manifestContent = fs.readFileSync(manifestPath, "utf-8");
+  const manifest = parseManifest(JSON.parse(manifestContent), manifestPath);
   const instructionStat = fs.lstatSync(instructionsPath);
   if (!instructionStat.isFile() || instructionStat.isSymbolicLink() || instructionStat.size > MAX_RESOURCE_BYTES) {
     throw new Error(`${instructionsPath} must be a bounded regular file.`);
@@ -188,8 +211,42 @@ function readPackage(rootPath: string, source: SkillPackageSource, workspaceId: 
     manifestPath,
     instructions,
     instructionsDigest: createHash("sha256").update(instructions).digest("hex"),
+    // Keep this byte-level digest aligned with Skill lockfiles and package
+    // provenance. Parsed JSON canonicalization would hide formatting changes.
+    manifestDigest: createHash("sha256").update(manifestContent).digest("hex"),
+    packageDigest: packageDigest(realRoot),
+    installedAt: (() => {
+      try {
+        const value = JSON.parse(fs.readFileSync(path.join(realRoot, INSTALLATION_NAME), "utf-8")) as Record<string, unknown>;
+        return typeof value.installed_at === "string" ? value.installed_at : null;
+      } catch { return null; }
+    })(),
     error: null,
   };
+}
+
+function indexPackage(item: DiscoveredSkillPackage, workspaceId: string | null): void {
+  const catalogWorkspaceId = workspaceId || "default";
+  const timestamp = nowIso();
+  const record: SkillPackageCatalogRecord = {
+    catalog_id: `${encodeURIComponent(catalogWorkspaceId)}:${item.manifest.id}:${item.manifest.version}:${createHash("sha256").update(item.rootPath).digest("hex").slice(0, 16)}`,
+    workspace_id: catalogWorkspaceId,
+    skill_id: item.manifest.id,
+    version: item.manifest.version,
+    instructions_digest: item.instructionsDigest,
+    manifest_digest: item.manifestDigest,
+    package_digest: item.packageDigest,
+    source: item.source,
+    trust_level: item.source === "bundled" ? "bundled" : item.manifest.trust_level,
+    root_path: item.rootPath,
+    manifest_path: item.manifestPath,
+    resources: [...item.manifest.resources],
+    scripts: structuredClone(item.manifest.scripts),
+    discovered_at: timestamp,
+    installed_at: item.installedAt,
+    updated_at: timestamp,
+  };
+  writePrimarySkillPackageCatalog(record);
 }
 
 function statePath(): string {
@@ -238,6 +295,16 @@ function versionRoot(workspaceId: string, skillId: string): string {
 }
 
 function copyPackageSource(sourceRoot: string, targetRoot: string): void {
+  const files = packageFiles(sourceRoot);
+  fs.mkdirSync(targetRoot, { recursive: true });
+  for (const file of files) {
+    const destination = path.join(targetRoot, file.relative);
+    fs.mkdirSync(path.dirname(destination), { recursive: true });
+    fs.copyFileSync(file.source, destination);
+  }
+}
+
+function packageFiles(sourceRoot: string): Array<{ source: string; relative: string; size: number }> {
   const files: Array<{ source: string; relative: string; size: number }> = [];
   const visit = (current: string, relativeRoot: string) => {
     for (const entry of fs.readdirSync(current, { withFileTypes: true })) {
@@ -257,12 +324,18 @@ function copyPackageSource(sourceRoot: string, targetRoot: string): void {
   if (files.length > MAX_PACKAGE_FILES || total > MAX_PACKAGE_BYTES || files.some((file) => file.size > MAX_RESOURCE_BYTES)) {
     throw new Error("Skill package exceeds the file or size limit.");
   }
-  fs.mkdirSync(targetRoot, { recursive: true });
-  for (const file of files) {
-    const destination = path.join(targetRoot, file.relative);
-    fs.mkdirSync(path.dirname(destination), { recursive: true });
-    fs.copyFileSync(file.source, destination);
+  return files.sort((left, right) => left.relative < right.relative ? -1 : left.relative > right.relative ? 1 : 0);
+}
+
+function packageDigest(rootPath: string): string {
+  const digest = createHash("sha256");
+  for (const file of packageFiles(rootPath)) {
+    digest.update(file.relative.split(path.sep).join("/"));
+    digest.update("\0");
+    digest.update(fs.readFileSync(file.source));
+    digest.update("\0");
   }
+  return digest.digest("hex");
 }
 
 function installedPackageSource(directory: string): "installed" | "marketplace" {
@@ -288,6 +361,7 @@ export class SkillHost {
         const key = packageKey(workspaceId, item.manifest.id);
         if (this.packages.has(key)) throw new Error(`Duplicate Skill package ${item.manifest.id}.`);
         this.packages.set(key, item);
+        indexPackage(item, workspaceId);
       } catch (error) {
         this.errors.push({
           skill_id: path.basename(directory), workspace_id: workspaceId, name: path.basename(directory), version: "0.0.0",
@@ -377,9 +451,9 @@ export class SkillHost {
     ].sort((left, right) => left.skill_id.localeCompare(right.skill_id));
   }
 
-  getPackage(workspaceId: string, skillId: string): { status: SkillPackageStatus; instructions: string } | null {
+  getPackage(workspaceId: string, skillId: string): { status: SkillPackageStatus; instructions: string; packageDigest: string } | null {
     const item = this.resolvedPackages(workspaceId).find((candidate) => candidate.manifest.id === skillId);
-    return item ? { status: this.status(item, workspaceId), instructions: item.instructions } : null;
+    return item ? { status: this.status(item, workspaceId), instructions: item.instructions, packageDigest: item.packageDigest } : null;
   }
 
   search(workspaceId: string, query: string, limit = 5): SkillPackageStatus[] {
@@ -406,7 +480,7 @@ export class SkillHost {
       profile.trusted_sources.includes(item.trust_level) &&
       (!profile.enabled_categories.length || profile.enabled_categories.includes(item.category)));
     const explicit = ready.find((item) =>
-      normalized.includes(item.skill_id.toLowerCase()) &&
+      containsExplicitSkillId(normalized, item.skill_id.toLowerCase()) &&
       /(?:use|using|with|activate|load|使用|启用|调用|用)/iu.test(normalized));
     if (explicit) return { status: explicit, source: "explicit" };
     if (!profile.auto_activation) return null;
@@ -451,7 +525,12 @@ export class SkillHost {
     if (resolved.status.status !== "ready") throw new Error(resolved.status.error || "SKILL_PACKAGE_NOT_READY");
     const existing = this.listInvocations(input.workspaceId, input.session.session_id)
       .find((item) => item.status === "loaded" && item.skill_id === input.skillId);
-    if (existing) return { status: resolved.status, instructions: resolved.instructions, invocation: existing };
+    if (existing) {
+      if (existing.skill_version !== resolved.status.version || existing.instructions_digest !== resolved.status.instructions_digest || existing.package_digest !== resolved.packageDigest) {
+        throw Object.assign(new Error("Active Skill invocation is bound to a different package version."), { code: "SKILL_INVOCATION_VERSION_MISMATCH" });
+      }
+      return { status: resolved.status, instructions: resolved.instructions, invocation: existing };
+    }
     const timestamp = nowIso();
     const invocation: SkillInvocationRecord = {
       schema_version: 1,
@@ -461,6 +540,7 @@ export class SkillHost {
       skill_id: resolved.status.skill_id,
       skill_version: resolved.status.version,
       instructions_digest: resolved.status.instructions_digest,
+      package_digest: resolved.packageDigest,
       action_id: input.actionId,
       activation_source: input.activationSource || "model",
       status: "loaded",
@@ -474,6 +554,7 @@ export class SkillHost {
       updated_at: timestamp,
       completed_at: null,
     };
+    writePrimarySkillInvocation(invocation);
     getJsonStorageBackend().writeJson(invocationPath(invocation), invocation);
     return { status: resolved.status, instructions: resolved.instructions, invocation };
   }
@@ -484,8 +565,9 @@ export class SkillHost {
     if (!resolved) throw new Error("SKILL_PACKAGE_NOT_FOUND");
     if (resolved.status.status !== "ready") throw new Error("SKILL_PACKAGE_NOT_READY");
     if (sessionId) {
-      const active = this.listInvocations(workspaceId, sessionId).find((item) => item.status === "loaded");
+      const active = this.listInvocations(workspaceId, sessionId).find((item) => item.status === "loaded" && item.skill_id === skillId);
       if (!active || active.skill_id !== skillId) throw new Error("SKILL_NOT_ACTIVE_FOR_SESSION");
+      if (active.skill_version !== resolved.status.version || active.instructions_digest !== resolved.status.instructions_digest || active.package_digest !== resolved.packageDigest) throw new Error("SKILL_INVOCATION_VERSION_MISMATCH");
     }
     if (!resolved.status.resources.includes(normalized)) throw new Error("SKILL_RESOURCE_NOT_DECLARED");
     const root = fs.realpathSync(resolved.status.root_path);
@@ -500,15 +582,17 @@ export class SkillHost {
   resolveActiveScript(workspaceId: string, sessionId: string, skillId: string, scriptId: string) {
     const resolved = this.getPackage(workspaceId, skillId);
     if (!resolved || resolved.status.status !== "ready") throw new Error("SKILL_PACKAGE_NOT_READY");
-    const active = this.listInvocations(workspaceId, sessionId).find((item) => item.status === "loaded");
+    const active = this.listInvocations(workspaceId, sessionId).find((item) => item.status === "loaded" && item.skill_id === skillId);
     if (!active || active.skill_id !== skillId) throw new Error("SKILL_NOT_ACTIVE_FOR_SESSION");
+    if (active.skill_version !== resolved.status.version || active.instructions_digest !== resolved.status.instructions_digest || active.package_digest !== resolved.packageDigest) throw new Error("SKILL_INVOCATION_VERSION_MISMATCH");
     const script = resolved.status.scripts.find((item) => item.id === scriptId);
     if (!script) throw new Error("SKILL_SCRIPT_NOT_DECLARED");
-    return { script, packageRoot: resolved.status.root_path, status: resolved.status };
+    return { script, packageRoot: resolved.status.root_path, status: resolved.status, packageDigest: resolved.packageDigest };
   }
 
-  setEnabled(workspaceId: string, skillId: string, enabled: boolean): SkillPackageStatus {
-    if (!this.getPackage(workspaceId, skillId)) throw new Error("SKILL_PACKAGE_NOT_FOUND");
+  setEnabled(workspaceId: string, skillId: string, enabled: boolean, approval: { approvePermissionScopes?: boolean; grantedBy?: string } = {}): SkillPackageStatus {
+    const item = this.getPackage(workspaceId, skillId);
+    if (!item) throw new Error("SKILL_PACKAGE_NOT_FOUND");
     const state = readState();
     const current = workspaceState(state, workspaceId);
     const next = {
@@ -517,6 +601,9 @@ export class SkillHost {
     };
     state.workspaces[workspaceId] = next;
     writeState(state);
+    if (enabled && approval.approvePermissionScopes && item.status.source !== "bundled") {
+      grantCapabilityScopes({ workspace_id: workspaceId, subject_kind: "skill", subject_id: skillId, version: item.status.version, digest: item.packageDigest }, item.status.permission_scopes, approval.grantedBy || "registry.manage");
+    }
     return this.getPackage(workspaceId, skillId)!.status;
   }
 
@@ -600,28 +687,39 @@ export class SkillHost {
       skill_id: source.manifest.id,
       from_version: current?.version || null,
       to_version: source.manifest.version,
+      requested_permission_scopes: [...source.manifest.permission_scopes],
       added_tools: added(source.manifest.allowed_tools, current?.allowed_tools || []),
       added_capabilities: added(source.manifest.required_capabilities, current?.required_capabilities || []),
       added_permission_scopes: added(source.manifest.permission_scopes, current?.permission_scopes || []),
       added_scripts: added(nextScripts, currentScripts),
+      needs_runtime_grant: source.manifest.permission_scopes.length > 0 && !hasCapabilityGrant({
+        workspace_id: workspaceId,
+        subject_kind: "skill",
+        subject_id: source.manifest.id,
+        version: source.manifest.version,
+        digest: source.packageDigest,
+      }, source.manifest.permission_scopes),
       requires_review: false,
     };
-    delta.requires_review = current !== null && [
+    delta.requires_review = delta.needs_runtime_grant || (current !== null && [
       ...delta.added_tools,
       ...delta.added_capabilities,
       ...delta.added_permission_scopes,
       ...delta.added_scripts,
-    ].length > 0;
+    ].length > 0);
     return delta;
   }
 
   install(
     workspaceId: string,
     sourcePath: string,
-    options: { source?: "installed" | "marketplace"; sourceId?: string | null } = {},
+    options: { source?: "installed" | "marketplace"; sourceId?: string | null; approvePermissionScopes?: boolean; grantedBy?: string; expectedPackageDigest?: string } = {},
   ): SkillPackageStatus {
     const sourceRoot = fs.realpathSync(path.resolve(sourcePath));
     const source = readPackage(sourceRoot, "installed", workspaceId);
+    if (options.expectedPackageDigest && options.expectedPackageDigest !== scanSkillPackage(sourceRoot).package_digest) {
+      throw new Error("SKILL_PACKAGE_DIGEST_MISMATCH");
+    }
     const workspaceRoot = path.resolve(SKILL_PACKAGES_DIR, encodeURIComponent(workspaceId));
     const target = path.resolve(workspaceRoot, source.manifest.id);
     if (!target.startsWith(`${workspaceRoot}${path.sep}`) || sourceRoot === target || sourceRoot.startsWith(`${target}${path.sep}`)) {
@@ -632,11 +730,13 @@ export class SkillHost {
     const backup = path.join(workspaceRoot, `.backup-${source.manifest.id}-${randomUUID()}`);
     try {
       copyPackageSource(sourceRoot, staging);
-      readPackage(staging, "installed", workspaceId);
+      const staged = readPackage(staging, "installed", workspaceId);
+      if (staged.packageDigest !== source.packageDigest || options.expectedPackageDigest && options.expectedPackageDigest !== scanSkillPackage(staging).package_digest) throw new Error("SKILL_PACKAGE_DIGEST_MISMATCH");
       if (fs.existsSync(target)) {
         const previous = readPackage(target, "installed", workspaceId);
-        const snapshot = path.join(versionRoot(workspaceId, previous.manifest.id), `${previous.manifest.version}-${previous.instructionsDigest.slice(0, 12)}`);
+        const snapshot = path.join(versionRoot(workspaceId, previous.manifest.id), `${previous.manifest.version}-${previous.packageDigest.slice(0, 12)}`);
         if (!fs.existsSync(snapshot)) copyPackageSource(target, snapshot);
+        indexPackage(readPackage(snapshot, "installed", workspaceId), workspaceId);
         renameWithRetry(target, backup);
       }
       renameWithRetry(staging, target);
@@ -660,28 +760,39 @@ export class SkillHost {
     };
     writeState(state);
     this.discover();
-    return this.getPackage(workspaceId, source.manifest.id)!.status;
+    const installed = this.getPackage(workspaceId, source.manifest.id)!;
+    if (options.approvePermissionScopes) {
+      grantCapabilityScopes({ workspace_id: workspaceId, subject_kind: "skill", subject_id: installed.status.skill_id, version: installed.status.version, digest: installed.packageDigest }, installed.status.permission_scopes, options.grantedBy || "registry.manage");
+    }
+    return installed.status;
   }
 
   listVersions(workspaceId: string, skillId: string): Array<{ version: string; digest: string; path: string }> {
     return scanDirectories(versionRoot(workspaceId, skillId)).flatMap((directory) => {
       try {
         const item = readPackage(directory, "installed", workspaceId);
-        return [{ version: item.manifest.version, digest: item.instructionsDigest, path: directory }];
+        return [{ version: item.manifest.version, digest: item.packageDigest, path: directory }];
       } catch { return []; }
-    }).sort((left, right) => right.version.localeCompare(left.version));
+    }).sort((left, right) => {
+      const parse = (value: string) => value.replace(/^v/i, "").split(/[+-]/, 1)[0].split(".").map((part) => Number.isFinite(Number(part)) ? Number(part) : 0);
+      const a = parse(left.version); const b = parse(right.version);
+      for (let index = 0; index < Math.max(a.length, b.length); index += 1) { const delta = (b[index] || 0) - (a[index] || 0); if (delta) return delta; }
+      return right.version.localeCompare(left.version);
+    });
   }
 
-  rollback(workspaceId: string, skillId: string, version: string): SkillPackageStatus {
+  rollback(workspaceId: string, skillId: string, version: string, options: { approvePermissionScopes?: boolean; grantedBy?: string } = {}): SkillPackageStatus {
     const candidate = this.listVersions(workspaceId, skillId).find((item) => item.version === version);
     if (!candidate) throw new Error("SKILL_VERSION_NOT_FOUND");
     const currentSource = this.getPackage(workspaceId, skillId)?.status.source;
     return this.install(workspaceId, candidate.path, {
-      source: currentSource === "marketplace" ? "marketplace" : "installed",
+      source: currentSource === "marketplace" ? "marketplace" : "installed", ...options,
     });
   }
 
   listInvocations(workspaceId: string, sessionId?: string): SkillInvocationRecord[] {
+    const relational = listPrimarySkillInvocations(workspaceId, sessionId);
+    if (relational !== undefined) return relational;
     const workspaceRoot = path.join(SKILL_INVOCATIONS_DIR, encodeURIComponent(workspaceId));
     const sessionRoots = sessionId ? [path.join(workspaceRoot, encodeURIComponent(sessionId))] : scanDirectories(workspaceRoot);
     return sessionRoots.flatMap((root) => getJsonStorageBackend().listJsonFiles(root)
@@ -706,6 +817,7 @@ export class SkillHost {
         updated_at: timestamp,
         completed_at: timestamp,
       } satisfies SkillInvocationRecord;
+      writePrimarySkillInvocation(completed);
       getJsonStorageBackend().writeJson(invocationPath(invocation), completed);
       recordSkillEvaluation({
         workspace_id: workspaceId,
@@ -741,6 +853,7 @@ export class SkillHost {
         updated_at: timestamp,
         completed_at: invocation.completed_at || timestamp,
       } satisfies SkillInvocationRecord;
+      writePrimarySkillInvocation(verified);
       getJsonStorageBackend().writeJson(invocationPath(invocation), verified);
       recordSkillEvaluation({
         workspace_id: workspaceId,
@@ -770,6 +883,7 @@ export class SkillHost {
         updated_at: timestamp,
         completed_at: timestamp,
       } satisfies SkillInvocationRecord;
+      writePrimarySkillInvocation(failed);
       getJsonStorageBackend().writeJson(invocationPath(invocation), failed);
       recordSkillEvaluation({
         workspace_id: workspaceId,

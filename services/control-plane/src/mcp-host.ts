@@ -6,7 +6,9 @@ import {
 } from "@modelcontextprotocol/sdk/client/stdio.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import type { Tool } from "@modelcontextprotocol/sdk/types.js";
-import { CapabilityToolError, getCapabilityRegistry } from "./capability-registry.js";
+import { assertCapabilityExecutionAuthorized, CapabilityToolError, getCapabilityRegistry } from "./capability-registry.js";
+import { grantCapabilityScopes } from "./capability-grant-store.js";
+import { capabilityGrantSubject } from "./capability-registry.js";
 import { SERVICE_ROOT } from "./config.js";
 import { getMcpServerSecrets } from "./mcp-secret-store.js";
 import {
@@ -344,6 +346,24 @@ export class McpHost {
             destructive: tool.annotations?.destructiveHint === true,
             open_world: tool.annotations?.openWorldHint !== false,
             untrusted_description: true,
+            permission_enforcement: "required",
+            authorization_subject_kind: "mcp",
+            authorization_subject_id: connection.record.server_id,
+            authorization_digest: createHash("sha256").update(JSON.stringify({
+              server_id: connection.record.server_id,
+              transport: connection.record.transport,
+              command: connection.record.command,
+              args: connection.record.args,
+              url: connection.record.url,
+              headers: connection.record.headers,
+              environment: connection.record.environment,
+              tool_filter: connection.record.tool_filter,
+              default_risk_level: connection.record.default_risk_level,
+              tool_risk_overrides: connection.record.tool_risk_overrides,
+              tool_name: tool.name,
+              tool_schema: tool.inputSchema,
+              server_version: connection.client.getServerVersion()?.version || "0.0.0",
+            })).digest("hex"),
           },
         },
         input_schema: normalizeSchema(tool.inputSchema),
@@ -363,6 +383,10 @@ export class McpHost {
   async callTool(workspaceId: string, serverId: string, toolName: string, args: Record<string, unknown>): Promise<Record<string, unknown>> {
     const connection = this.connections.get(connectionKey(workspaceId, serverId));
     if (!connection) throw new CapabilityToolError("mcp_server_unavailable", `MCP server ${serverId} is not connected.`);
+    const capabilityId = [...connection.toolNames.entries()].find(([, name]) => name === toolName)?.[0];
+    const descriptor = capabilityId ? getCapabilityRegistry().getCapability(capabilityId) : null;
+    if (!descriptor) throw new CapabilityToolError("mcp_tool_unregistered", `MCP tool ${toolName} is not registered.`);
+    assertCapabilityExecutionAuthorized(descriptor, workspaceId);
     try {
       const result = await connection.client.callTool(
         { name: toolName, arguments: args },
@@ -401,7 +425,19 @@ export class McpHost {
     }
   }
 
-  async setEnabled(serverId: string, enabled: boolean, workspaceId?: string): Promise<McpServerRecord> {
+  grantCurrentToolScopes(serverId: string, workspaceId: string, grantedBy: string): void {
+    const connection = this.connections.get(connectionKey(workspaceId, serverId));
+    if (!connection) return;
+    for (const capabilityId of connection.toolNames.keys()) {
+      const descriptor = getCapabilityRegistry().getCapability(capabilityId);
+      const subject = descriptor && capabilityGrantSubject(descriptor, workspaceId);
+      if (descriptor && subject) {
+        grantCapabilityScopes(subject, descriptor.permission_scopes, grantedBy);
+      }
+    }
+  }
+
+  async setEnabled(serverId: string, enabled: boolean, workspaceId?: string, approval?: { approvePermissionScopes?: boolean; grantedBy?: string }): Promise<McpServerRecord> {
     const record = getMcpServer(serverId, workspaceId);
     if (!record) throw new Error("MCP server not found.");
     const updated = saveMcpServer({
@@ -411,7 +447,11 @@ export class McpHost {
       last_error: null,
       updated_at: nowIso(),
     });
-    if (enabled) return await this.connect(serverId, record.workspace_id);
+    if (enabled) {
+      const ready = await this.connect(serverId, record.workspace_id);
+      if (approval?.approvePermissionScopes) this.grantCurrentToolScopes(serverId, record.workspace_id, approval.grantedBy || "registry.manage");
+      return ready;
+    }
     await this.disconnect(serverId, { workspaceId: record.workspace_id });
     return getMcpServer(serverId, record.workspace_id) || updated;
   }

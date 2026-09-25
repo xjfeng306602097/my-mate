@@ -20,10 +20,10 @@ class RuntimeProvisioner {
       },
       {
         id: "artifact-worker",
-        reference: process.env.MY_MATE_ARTIFACT_WORKER_IMAGE || "my-mate-artifact-worker:0.1.0",
+        reference: process.env.MY_MATE_ARTIFACT_WORKER_IMAGE || "my-mate-artifact-worker:0.2.0",
         archive: "artifact-worker-image.tar",
         dockerfile: path.join("services", "artifact-worker", "Dockerfile"),
-        buildArgs: ["--build-arg", "MY_MATE_ARTIFACT_WORKER_VERSION=0.1.0"],
+        buildArgs: ["--build-arg", "MY_MATE_ARTIFACT_WORKER_VERSION=0.2.0"],
       },
     ];
     this.lastStatus = null;

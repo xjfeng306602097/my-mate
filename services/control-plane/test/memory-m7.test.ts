@@ -19,8 +19,19 @@ import {
 } from "../src/provider-connection-store.js";
 import { createSessionMessage, listSessionMessages } from "../src/session-message-store.js";
 import { createSession, saveSession } from "../src/session-store.js";
-import type { SessionRecord } from "../src/types.js";
+import { runWithRequestContext } from "../src/request-security.js";
+import type { AgentBindingSnapshot, SessionRecord } from "../src/types.js";
 import { getJson, resetTestRoot, startTestServer } from "./helpers.js";
+
+function runAsMemoryOwner<T>(principalId: string, callback: () => T): T {
+  return runWithRequestContext({
+    schema_version: 1,
+    principal: { principal_id: principalId, display_name: principalId, principal_type: "user" },
+    memberships: [{ workspace_id: "default", workspace_name: "Default", role: "owner" }],
+    selected_workspace: { workspace_id: "default", workspace_name: "Default", role: "owner" },
+    permissions: ["memory.read"], auth_method: "bearer", issued_at: new Date().toISOString(), request_id: `test-${principalId}`,
+  }, callback);
+}
 
 function configureIntelligence(): string {
   const connection = upsertProviderConnection({
@@ -199,6 +210,11 @@ test("M7 model Intent Router owns semantic intents but cannot select protected s
   const modeledStatus = await refineConversationIntent(session, statusDeterministic, { fetchImpl: validFetch });
   assert.equal(modeledStatus.source, "model", "high-confidence ordinary intents still use semantic routing");
 
+  const actionable = routeConversationIntent("请帮我分析这份研报并整理成结论");
+  assert.equal(actionable.intent, "capture_goal");
+  const downgraded = await refineConversationIntent(session, actionable, { fetchImpl: validFetch });
+  assert.equal(downgraded, actionable, "the intent model cannot downgrade an actionable brief to a status readback");
+
   const failed = await refineConversationIntent(session, deterministic, {
     fetchImpl: async () => { throw new Error("network down"); },
   });
@@ -295,7 +311,7 @@ test("M7 governed update, supersede, delete, and ignore mutations preserve canon
   assert.equal(ignoreReview.extractor, "model");
   assert.equal(ignoreReview.candidate_ids.length, 0);
   assert.equal(ignoreReview.committed_memory_ids.length, 0);
-  assert.equal(ignoreReview.reason, "no_durable_memory_detected");
+  assert.equal(ignoreReview.reason, "filtered");
 });
 
 test("M7 automatic recall enforces user and Agent scope plus character budget", async () => {
@@ -311,7 +327,11 @@ test("M7 automatic recall enforces user and Agent scope plus character budget", 
   createMemory({ scope_kind: "agent", scope_id: "other-agent", content: "Saturn unrelated agent lesson." });
   createMemory({ scope_kind: "workspace", scope_id: "default", content: `Saturn ${"oversized ".repeat(80)}` });
   const session = sessionWithTurn("What do we remember about Saturn?");
-  const recall = await buildAutomaticMemoryRecall(session, listSessionMessages(session.session_id));
+  session.metadata = {
+    ...session.metadata,
+    agent_binding_snapshot: { agent_id: "m7-agent" } as AgentBindingSnapshot,
+  };
+  const recall = await runAsMemoryOwner("m7-owner", () => buildAutomaticMemoryRecall(session, listSessionMessages(session.session_id)));
   assert.ok(recall);
   assert.ok(recall.length <= 500 + 160);
   assert.match(recall, /Saturn workspace convention/);

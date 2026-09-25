@@ -11,6 +11,7 @@ import {
   getAgentDag,
   getAgentTask,
   listAgentDagGates,
+  listAgentResults,
   resolveAgentDagGate,
   saveAgentDag,
   saveAgentResult,
@@ -24,7 +25,9 @@ import {
 import { recordProviderConnectionVerification, upsertProviderConnection } from "../src/provider-connection-store.js";
 import { createSession, getSession } from "../src/session-store.js";
 import { createSessionMessage } from "../src/session-message-store.js";
+import { createSessionAttachment } from "../src/session-attachment-store.js";
 import { getActiveSessionWorkspaceBinding, registerWorkspaceBinding } from "../src/workspace-binding-store.js";
+import { applyConversationWorkspaceOperations } from "../src/conversation-coding-workspace.js";
 import { getJson, resetTestRoot, startTestServer } from "./helpers.js";
 
 const GATE_CATEGORY = "workspace_authorization";
@@ -82,7 +85,7 @@ function configureWorkspaceAgents() {
   };
 }
 
-function createWorkspaceDagFixture() {
+function createWorkspaceDagFixture(expectedOutput?: Record<string, unknown>) {
   const { main, worker } = configureWorkspaceAgents();
   const session = createSession({
     title: "Workspace authorization",
@@ -104,6 +107,7 @@ function createWorkspaceDagFixture() {
     objective: "Write the deliverable file.",
     binding: worker,
     retryPolicy: { max_attempts: 1, backoff_seconds: 0 },
+    expectedOutput,
     idempotencyKey: `workspace-auth-writer-${Math.random().toString(36).slice(2, 10)}`,
   });
   return { dag, node: added.node, session };
@@ -258,6 +262,28 @@ test("unbound Sessions without a Desktop channel run without the pre-flight hold
   assert.equal(outcome.status, "completed");
   assert.equal(turn.calls(), 1);
   assert.equal(pendingAuthorizationGates(dag.dag_id).length, 0);
+});
+
+test("background DAG execution creates child Sessions in the persisted DAG Workspace", async () => {
+  resetTestRoot();
+  const { main, worker } = configureWorkspaceAgents();
+  const workspaceId = "recovery-workspace";
+  const session = createSession({ workspace_id: workspaceId, title: "Recovered DAG", provider_connection_id: main.provider_connection_id, model: main.model });
+  const dag = createAgentDag({ workspaceId, sessionId: session.session_id, idempotencyKey: "recovery-workspace-dag", title: "Recovered DAG", objective: "Resume without request context.", orchestratorBinding: main, createdBy: "recovery" });
+  addAgentDagTask({ dag, name: "Recovered worker", objective: "Complete in the persisted Workspace.", binding: worker, idempotencyKey: "recovery-workspace-task" });
+  const runner = new AgentDagRunner({
+    turnHandler: async (input) => {
+      const child = getSession(input.sessionId)!;
+      assert.equal(child.workspace_id, workspaceId);
+      return {
+        session: child,
+        assistantMessage: createSessionMessage({ session_id: child.session_id, role: "orchestrator", kind: "text", content: { text: "{\"result\":\"recovered\"}" } }),
+        providerEvidence: { response_source: "provider", provider: "glm", model: "workspace-auth-model", usage: { input_tokens: 1, output_tokens: 1 } } as never,
+      };
+    },
+  });
+  const outcome = await runner.run({ workspaceId, dagId: dag.dag_id });
+  assert.equal(outcome.status, "completed");
 });
 
 test("a stale pending authorization Gate auto-resolves once the binding is authorized", async () => {
@@ -598,3 +624,130 @@ test("a thrown Workspace interruption is also preserved as a recoverable runtime
   assert.equal(blockedNode.metadata.error_code, "workspace_command_docker_unavailable");
   assert.equal(getAgentTask("default", node.task_id)!.status, "blocked");
 });
+
+test("sandbox Workspace writes satisfy the completion contract instead of looping", async () => {
+  resetTestRoot();
+  const { dag, node, session } = createWorkspaceDagFixture({ expected_artifacts: ["outputs/r16/DESIGN.md"] });
+  bindWorkspace(session.session_id, "sandbox-write");
+  const turn = successTurnHandler((input) => {
+    const child = getSession(input.sessionId)!;
+    applyConversationWorkspaceOperations({
+      session: child,
+      idempotencyKey: "design-write-v1",
+      operations: [{ kind: "write", path: "outputs/r16/DESIGN.md", content: "# Design\n" }],
+    });
+  });
+  const runner = new AgentDagRunner({ turnHandler: turn.handler });
+  const outcome = await runner.run({ workspaceId: "default", dagId: dag.dag_id });
+  assert.equal(outcome.status, "completed");
+  assert.equal(turn.calls(), 1, "the sandbox deliverable must satisfy the contract on the first attempt");
+  assert.equal(getAgentTask("default", node.task_id)!.status, "completed");
+});
+
+test("a same-content workspace rewrite satisfies the completion contract instead of looping", async () => {
+  resetTestRoot();
+  const { dag, node, session } = createWorkspaceDagFixture({ expected_artifacts: ["index.html"] });
+  const binding = bindWorkspace(session.session_id, "sandbox-write");
+  // Pre-seed the deliverable into the binding root so it becomes part of the
+  // sandbox baseline. The agent then rewrites byte-identical content, which
+  // produces no diff entry, so only the transaction's path_claims ledger can
+  // prove the deliverable exists.
+  const deliverable = "outputs/r16/public/index.html";
+  const content = "<!doctype html><title>same content</title>";
+  fs.mkdirSync(path.join(binding.root_path, path.dirname(deliverable)), { recursive: true });
+  fs.writeFileSync(path.join(binding.root_path, deliverable), content, "utf8");
+  const turn = successTurnHandler((input) => {
+    const child = getSession(input.sessionId)!;
+    applyConversationWorkspaceOperations({
+      session: child,
+      idempotencyKey: "same-content-write-v1",
+      operations: [{ kind: "write", path: deliverable, content }],
+    });
+  });
+  const runner = new AgentDagRunner({ turnHandler: turn.handler });
+  const outcome = await runner.run({ workspaceId: "default", dagId: dag.dag_id });
+  assert.equal(outcome.status, "completed");
+  assert.equal(turn.calls(), 1, "a byte-identical rewrite must satisfy the contract without a second attempt");
+  assert.equal(getAgentTask("default", node.task_id)!.status, "completed");
+});
+
+for (const scenario of ["read-only", "denied-tool", "attachment-only", "disk-attachment", "structured-attachment", "structured-wrong-format", "wrong-format", "written", "text-only"] as const) {
+  test(`historical empty output contract preserves explicit file delivery: ${scenario}`, async () => {
+    resetTestRoot();
+    const { dag, node, session } = createWorkspaceDagFixture();
+    bindWorkspace(session.session_id, "sandbox-write");
+    // Persist the pre-fix task shape directly: newly dispatched tasks now
+    // compile the explicit filename into their output contract at creation.
+    const structuredAttachment = scenario.startsWith("structured-");
+    const objective = scenario === "text-only" || structuredAttachment
+      ? "汇总工资数据并在回复中给出结论，不需要文件。"
+      : scenario === "disk-attachment" ? "Save salary_report_2025.md to disk."
+      : "汇总工资数据，把最终报告同时写入工作区文件 salary_report_2025.md。";
+    const task = getAgentTask("default", node.task_id)!;
+    task.objective = objective;
+    task.expected_output = structuredAttachment ? { expected_artifacts: ["salary_report_2025.md"] } : {};
+    const canWrite = scenario === "written" || scenario === "wrong-format";
+    task.permission_ceiling.workspace_write = canWrite;
+    task.context.max_completion_attempts = 1;
+    if (!canWrite) task.permission_ceiling.allowed_tools = ["workspace_read_text"];
+    if (scenario === "denied-tool") {
+      task.permission_ceiling.workspace_write = true;
+      task.permission_ceiling.allowed_tools = ["workspace_read_text", "workspace_apply_operations"];
+      task.binding_snapshot.tool_policy.denied_tools = ["workspace_apply_operations"];
+    }
+    saveAgentTask(task);
+    const persistedDag = getAgentDag("default", dag.dag_id)!;
+    persistedDag.nodes.find((item) => item.node_id === node.node_id)!.objective = objective;
+    saveAgentDag(persistedDag);
+    let calls = 0;
+    const runner = new AgentDagRunner({ turnHandler: async (input: TurnInput) => {
+      calls += 1;
+      const child = getSession(input.sessionId)!;
+      if (scenario === "denied-tool") assert.ok(!input.allowedToolNames?.includes("workspace_apply_operations"));
+      if (scenario === "attachment-only" || scenario === "disk-attachment" || structuredAttachment) {
+        createSessionAttachment({ sessionId: child.session_id, request: {
+          name: scenario === "structured-wrong-format" ? "salary_report_2025.txt" : "salary_report_2025.md",
+          storage_uri: "fixture://salary-report", mime_type: "text/markdown", kind: "generated_output",
+          metadata: { source: "conversation_generated_output" },
+        } });
+      }
+      if (canWrite) {
+        applyConversationWorkspaceOperations({
+          session: child,
+          idempotencyKey: "historical-salary-report",
+          operations: [{ kind: "write", path: scenario === "wrong-format" ? "salary_report_2025.txt" : "salary_report_2025.md", content: "# 工资报告\n\n汇总结果。\n" }],
+        });
+      }
+      const text = scenario === "read-only"
+        ? "报告内容已整理；当前没有写入权限，无法把报告落盘。"
+        : "汇总结果：工资水平保持稳定。";
+      return {
+        session: child,
+        assistantMessage: createSessionMessage({ session_id: child.session_id, role: "orchestrator", kind: "text", content: { text: JSON.stringify({ text }) } }),
+        providerEvidence: {
+          response_source: "provider", provider: "glm", model: "workspace-auth-model",
+          usage: { input_tokens: 10, output_tokens: 5 },
+          completion_contract: { status: "satisfied", reason: "Terminal response", successful_action_ids: [], failed_action_ids: [] },
+        } as never,
+      };
+    } });
+    const outcome = await runner.run({ workspaceId: "default", dagId: dag.dag_id });
+    assert.equal(calls, 1, "missing write permission must not burn completion retries");
+    const result = listAgentResults(node.task_id).at(-1)!;
+    if (!["written", "text-only", "structured-attachment"].includes(scenario)) {
+      assert.equal(outcome.status, "waiting_human", JSON.stringify(result));
+      assert.equal(result.status, "blocked");
+      assert.equal(result.verification.status, "rejected");
+      assert.deepEqual(result.artifact_refs.map((artifact) => artifact.name), scenario === "wrong-format" || scenario === "structured-wrong-format"
+        ? ["salary_report_2025.txt"] : scenario === "attachment-only" || scenario === "disk-attachment" ? ["salary_report_2025.md"] : []);
+      const contract = result.verification.evidence.completion_contract as { missing_artifacts: string[]; satisfied: boolean };
+      assert.equal(contract.satisfied, false);
+      assert.deepEqual(contract.missing_artifacts, ["salary_report_2025.md"]);
+    } else {
+      assert.equal(outcome.status, "completed", JSON.stringify(result));
+      assert.equal(result.status, "completed");
+      assert.equal(result.verification.status, "verified");
+      assert.deepEqual(result.artifact_refs.map((artifact) => artifact.name), scenario === "text-only" ? [] : ["salary_report_2025.md"]);
+    }
+  });
+}

@@ -1,0 +1,20 @@
+import fs from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+
+const serviceRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+const source = path.join(serviceRoot, "src", "db", "migrations");
+const destination = path.join(serviceRoot, "dist", "src", "db", "migrations");
+
+if (!fs.existsSync(source)) {
+  throw new Error(`Control Plane migration source is missing: ${source}`);
+}
+
+fs.mkdirSync(path.dirname(destination), { recursive: true });
+fs.cpSync(source, destination, { recursive: true, force: true });
+
+const migrations = fs.readdirSync(destination, { withFileTypes: true })
+  .filter((entry) => entry.isFile() && /^\d{4,}-[a-z0-9][a-z0-9_-]*\.sql$/u.test(entry.name));
+if (!migrations.length) {
+  throw new Error(`Control Plane build did not stage any SQL migrations: ${destination}`);
+}

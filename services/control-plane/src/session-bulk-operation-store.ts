@@ -3,6 +3,7 @@ import path from "node:path";
 import { SESSION_BULK_OPERATIONS_DIR } from "./config.js";
 import { getJsonStorageBackend } from "./storage-backend.js";
 import { nowIso } from "./utils.js";
+import { readPrimarySessionBulkArchiveOperation, writePrimarySessionBulkArchiveOperation } from "./relational/conversation/primary-store.js";
 
 export interface SessionBulkArchiveResult {
   session_id: string;
@@ -49,6 +50,8 @@ export function getSessionBulkArchiveOperation(
   workspaceId: string,
   idempotencyKey: string,
 ): SessionBulkArchiveOperation | null {
+  const primary = readPrimarySessionBulkArchiveOperation(workspaceId, idempotencyKey);
+  if (primary !== undefined) return primary;
   const storage = getJsonStorageBackend();
   const target = operationPath(workspaceId, idempotencyKey);
   return storage.exists(target) ? storage.readJson<SessionBulkArchiveOperation>(target) : null;
@@ -73,6 +76,8 @@ export function beginSessionBulkArchiveOperation(input: {
     updated_at: timestamp,
     completed_at: null,
   };
+  const primary = readPrimarySessionBulkArchiveOperation(input.workspaceId, input.idempotencyKey);
+  if (primary !== undefined && !writePrimarySessionBulkArchiveOperation(operation)) throw new Error("CONVERSATION_RELATIONAL_PRIMARY_WRITE_FAILED");
   getJsonStorageBackend().writeJson(operationPath(input.workspaceId, input.idempotencyKey), operation);
   return operation;
 }
@@ -83,6 +88,8 @@ export function saveSessionBulkArchiveProgress(
 ): SessionBulkArchiveOperation {
   const results = operation.results.filter((item) => item.session_id !== result.session_id);
   const next = { ...operation, results: [...results, result], updated_at: nowIso() };
+  const primary = readPrimarySessionBulkArchiveOperation(operation.workspace_id, operation.idempotency_key);
+  if (primary !== undefined && !writePrimarySessionBulkArchiveOperation(next)) throw new Error("CONVERSATION_RELATIONAL_PRIMARY_WRITE_FAILED");
   getJsonStorageBackend().writeJson(operationPath(operation.workspace_id, operation.idempotency_key), next);
   return next;
 }
@@ -99,6 +106,8 @@ export function completeSessionBulkArchiveOperation(
     updated_at: timestamp,
     completed_at: timestamp,
   };
+  const primary = readPrimarySessionBulkArchiveOperation(operation.workspace_id, operation.idempotency_key);
+  if (primary !== undefined && !writePrimarySessionBulkArchiveOperation(next)) throw new Error("CONVERSATION_RELATIONAL_PRIMARY_WRITE_FAILED");
   getJsonStorageBackend().writeJson(operationPath(operation.workspace_id, operation.idempotency_key), next);
   return next;
 }

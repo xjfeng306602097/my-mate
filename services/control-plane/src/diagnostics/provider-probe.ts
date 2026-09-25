@@ -84,6 +84,23 @@ function providerUrl(baseUrl: string, path: string): string {
   return `${base}${path}`;
 }
 
+function requiresOpenCodeSessionHeader(baseUrl: string, provider?: string): boolean {
+  if (provider?.trim().toLowerCase() === "opencode-go") return true;
+  try {
+    const url = new URL(baseUrl);
+    return url.hostname.toLowerCase() === "opencode.ai" && /(?:^|\/)zen\/go(?:\/|$)/u.test(url.pathname);
+  } catch {
+    return false;
+  }
+}
+
+function openAiProbeHeaders(baseUrl: string, apiKey: string, sessionId: string, provider?: string): Record<string, string> {
+  const headers = { "content-type": "application/json", authorization: `Bearer ${apiKey}` };
+  return requiresOpenCodeSessionHeader(baseUrl, provider) && sessionId.trim()
+    ? { ...headers, "x-opencode-session": sessionId }
+    : headers;
+}
+
 function descriptorCredential(runtime: DoctorRuntime, env: NodeJS.ProcessEnv): string | null {
   const descriptor = getProviderDescriptor(runtime);
   if (!descriptor) return null;
@@ -302,8 +319,13 @@ function requireContinuationText(text: string): void {
   throw new Error("Provider accepted a tool result but did not return a final continuation response.");
 }
 
+function isDeepSeekThinkingModel(model: string, provider?: string): boolean {
+  const identity = `${provider || ""} ${model}`.toLowerCase();
+  return /\bdeepseek\b/u.test(identity) && /(?:flash|reasoner)/u.test(identity);
+}
+
 function canRetryWithoutForcedToolChoice(error: unknown): boolean {
-  return error instanceof Error && /Provider returned HTTP (?:400|403)\b/u.test(error.message);
+  return error instanceof Error && /thinking\s+mode\s+does\s+not\s+support\s+(?:this\s+)?tool[_ -]?choice/iu.test(error.message);
 }
 
 async function fetchToolCallWithCompatibilityRetry(input: {
@@ -312,6 +334,7 @@ async function fetchToolCallWithCompatibilityRetry(input: {
   headers: Record<string, string>;
   forcedBody: Record<string, unknown>;
   compatibleBody: Record<string, unknown>;
+  preferCompatible?: boolean;
 }): Promise<Record<string, unknown>> {
   const request = (body: Record<string, unknown>) => fetchJsonOk(input.fetchImpl, input.url, {
     method: "POST",
@@ -319,17 +342,19 @@ async function fetchToolCallWithCompatibilityRetry(input: {
     body: JSON.stringify(body),
     signal: AbortSignal.timeout(25_000),
   });
+  if (input.preferCompatible) return request(input.compatibleBody);
   try {
     return await request(input.forcedBody);
   } catch (error) {
     if (!canRetryWithoutForcedToolChoice(error)) throw error;
-    return await request(input.compatibleBody);
+    return request(input.compatibleBody);
   }
 }
 
 export async function runLiveProviderProbe(input: {
   runtime: DoctorRuntime;
   protocol?: ProviderProtocol;
+  provider?: string;
   env: NodeJS.ProcessEnv;
   fetchImpl?: typeof fetch;
   requiredModel?: string;
@@ -355,7 +380,8 @@ export async function runLiveProviderProbe(input: {
       if (!selectedModel) throw new Error("A Codex model is required for a live generation probe.");
       const useResponses = input.protocol === "openai-responses";
       const url = providerUrl(base, useResponses ? "/v1/responses" : "/v1/chat/completions");
-      const headers = { "content-type": "application/json", authorization: `Bearer ${key}` };
+      const probeSessionId = `provider-probe-${input.runtime}-${selectedModel}`;
+      const headers = openAiProbeHeaders(base, key, probeSessionId, input.provider);
       const tool = {
         type: "function",
         name: PROBE_TOOL_NAME,
@@ -364,7 +390,7 @@ export async function runLiveProviderProbe(input: {
       };
       const catalogPromise = measureProbeStage(timings, "model_catalog_ms", async () => {
         const response = await fetchOk(fetchImpl, providerUrl(base, "/v1/models"), {
-          headers: { authorization: `Bearer ${key}` },
+          headers: openAiProbeHeaders(base, key, probeSessionId, input.provider),
           signal: AbortSignal.timeout(10_000),
         });
         const body = await response.json() as { data?: Array<{ id?: unknown }> };
@@ -397,6 +423,7 @@ export async function runLiveProviderProbe(input: {
           fetchImpl,
           url,
           headers,
+          preferCompatible: !useResponses && isDeepSeekThinkingModel(selectedModel, input.provider),
           compatibleBody,
           forcedBody: useResponses ? {
             model: selectedModel,
@@ -419,11 +446,23 @@ export async function runLiveProviderProbe(input: {
           },
         });
         capabilities.generation = true;
-        const call = requireToolCall(useResponses ? responsesToolCall(first) : openAiToolCall(first));
+        const parsedCall = useResponses ? responsesToolCall(first) : openAiToolCall(first);
+        if (!parsedCall) {
+          // DeepSeek thinking models accept tool schemas but may ignore the
+          // requested invocation. Preserve the basic generation result while
+          // reporting that the continuation capability is unavailable.
+          const text = useResponses ? responsesText(first) : openAiText(first);
+          if (isDeepSeekThinkingModel(selectedModel, input.provider) && text) {
+            capabilities.tool_definitions = true;
+            return null;
+          }
+        }
+        const call = requireToolCall(parsedCall);
         capabilities.tool_definitions = true;
         return call;
       });
       const call = await settleCatalogAndToolCall(catalogPromise, toolCallPromise);
+      if (!call) return { capabilities, timings };
       const second = await measureProbeStage(timings, "tool_continuation_ms", () => fetchJsonOk(fetchImpl, url, {
         method: "POST",
         headers,
@@ -470,7 +509,8 @@ export async function runLiveProviderProbe(input: {
       const selectedModel = descriptorModel(input.runtime, input.env, input.requiredModel);
       if (!selectedModel) throw new Error("A Kimi model is required for a live generation probe.");
       const url = providerUrl(base, "/v1/chat/completions");
-      const headers = { "content-type": "application/json", authorization: `Bearer ${key}` };
+      const probeSessionId = `provider-probe-${input.runtime}-${selectedModel}`;
+      const headers = openAiProbeHeaders(base, key, probeSessionId, input.provider);
       const toolDefinition = {
         type: "function",
         function: {
@@ -481,7 +521,7 @@ export async function runLiveProviderProbe(input: {
       };
       const catalogPromise = measureProbeStage(timings, "model_catalog_ms", async () => {
         const response = await fetchOk(fetchImpl, providerUrl(base, "/v1/models"), {
-          headers: { authorization: `Bearer ${key}` },
+          headers: openAiProbeHeaders(base, key, probeSessionId, input.provider),
           signal: AbortSignal.timeout(10_000),
         });
         const body = await response.json() as { data?: Array<{ id?: unknown }> };
@@ -559,20 +599,32 @@ export async function runLiveProviderProbe(input: {
         "x-api-key": key,
         "anthropic-version": "2023-06-01",
       };
-      const first = await measureProbeStage(timings, "tool_call_ms", () => fetchJsonOk(fetchImpl, url, {
-        method: "POST",
+      const compatibleBody = {
+        model: selectedModel,
+        max_tokens: 32,
+        messages: [{ role: "user", content: PROBE_PROMPT }],
+        tools: [toolDefinition],
+      };
+      const forcedBody = { ...compatibleBody, tool_choice: { type: "tool", name: PROBE_TOOL_NAME } };
+      const first = await measureProbeStage(timings, "tool_call_ms", () => fetchToolCallWithCompatibilityRetry({
+        fetchImpl,
+        url,
         headers,
-        body: JSON.stringify({
-          model: selectedModel,
-          max_tokens: 32,
-          messages: [{ role: "user", content: PROBE_PROMPT }],
-          tools: [toolDefinition],
-          tool_choice: { type: "tool", name: PROBE_TOOL_NAME },
-        }),
-        signal: AbortSignal.timeout(25_000),
+        compatibleBody,
+        forcedBody,
+        preferCompatible: isDeepSeekThinkingModel(selectedModel, input.provider),
       }));
       capabilities.generation = true;
-      const call = requireToolCall(anthropicToolCall(first));
+      const parsedCall = anthropicToolCall(first);
+      if (!parsedCall) {
+        // DeepSeek thinking models can return prose after accepting the tool
+        // schema. That proves generation and definitions, but not execution.
+        if (isDeepSeekThinkingModel(selectedModel, input.provider) && anthropicText(first)) {
+          capabilities.tool_definitions = true;
+          return { capabilities, timings };
+        }
+      }
+      const call = requireToolCall(parsedCall);
       capabilities.tool_definitions = true;
       const second = await measureProbeStage(timings, "tool_continuation_ms", () => fetchJsonOk(fetchImpl, url, {
         method: "POST",

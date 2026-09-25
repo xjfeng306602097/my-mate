@@ -10,6 +10,7 @@ import {
   conversationWorkspaceStatus,
   finalizeConversationCodingTransaction,
   getConversationCodingTransaction,
+  reconcileConversationWorkspaceOperation,
   runConversationWorkspaceCommand,
   searchConversationWorkspace,
 } from "../src/conversation-coding-workspace.js";
@@ -24,12 +25,13 @@ import {
 } from "../src/storage-backend.js";
 import { executeConversationTool } from "../src/conversation-tools.js";
 import { generateProviderConversationReply } from "../src/conversation-provider.js";
-import { completeConversationAction, createConversationAction, getConversationAction, listConversationActions } from "../src/conversation-action-store.js";
+import { completeConversationAction, createConversationAction, getConversationAction, listConversationActions, reconcileConversationAction, saveConversationAction } from "../src/conversation-action-store.js";
 import { createSession, getSession, saveSession } from "../src/session-store.js";
 import { createSessionMessage } from "../src/session-message-store.js";
 import { beginTaskCheckpoint, getLatestTaskCheckpoint, transitionTaskCheckpoint } from "../src/task-checkpoint-store.js";
 import { getActiveSessionWorkspaceBinding, registerWorkspaceBinding } from "../src/workspace-binding-store.js";
 import { postJson, resetTestRoot, startTestServer } from "./helpers.js";
+import { CONVERSATION_CODING_WORKSPACES_DIR } from "../src/config.js";
 
 function fixture() {
   resetTestRoot();
@@ -118,6 +120,40 @@ test("Workspace search yields to timers and observes cancellation", async () => 
         signal: controller.signal,
       }),
       (error: unknown) => (error as { code?: string }).code === "test_search_cancelled",
+    );
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("Workspace search timeout preserves its error code through the tool Action lifecycle", async () => {
+  const { root, session } = fixture();
+  try {
+    const timedOut = await executeConversationTool({
+      session,
+      call: {
+        id: "workspace-search-timeout",
+        name: "workspace_search",
+        arguments: { query: "not-present" },
+      },
+      searchWorkspace: async (input) => {
+        const originalNow = Date.now;
+        let calls = 0;
+        Date.now = () => calls++ === 0 ? 0 : 60_001;
+        try {
+          return await searchConversationWorkspace({ ...input, timeoutMs: 60_000 });
+        } finally {
+          Date.now = originalNow;
+        }
+      },
+    });
+
+    assert.equal(timedOut.is_error, true);
+    assert.equal(timedOut.content.code, "conversation_workspace_timed_out");
+    assert.equal(getConversationAction(session.session_id, timedOut.action_id)?.status, "failed");
+    assert.equal(
+      getConversationAction(session.session_id, timedOut.action_id)?.error_code,
+      "conversation_workspace_timed_out",
     );
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
@@ -332,12 +368,27 @@ test("Conversation sandbox commands are network-isolated and idempotent", async 
       execDocker: execute,
     });
     assert.equal(first.ok, true);
+    assert.equal((first.effective_execution_contract as { network: { effective: string } }).network.effective, "none");
     assert.equal(replay.idempotent_replay, true);
     assert.equal(calls, 1);
     assert.ok(capturedArgs.includes("none"));
     assert.ok(capturedArgs.includes("--cap-drop"));
+    assert.ok(capturedArgs.includes("--read-only"));
+    assert.ok(capturedArgs.includes("--tmpfs"));
     assert.ok(capturedArgs.includes("--mount"));
     assert.equal(getConversationCodingTransaction(session.session_id)?.operation_ledger.length, 1);
+
+    const publicResult = await runConversationWorkspaceCommand({
+      session,
+      idempotencyKey: "test-command-public",
+      command: "node",
+      network: "public",
+      execDocker: execute,
+    });
+    assert.equal(publicResult.ok, true);
+    assert.equal((publicResult.effective_execution_contract as { network: { effective: string; enforcement: string } }).network.effective, "public_unrestricted");
+    assert.equal((publicResult.effective_execution_contract as { network: { enforcement: string } }).network.enforcement, "docker_network_unrestricted");
+    assert.equal(capturedArgs[capturedArgs.indexOf("--network") + 1], "bridge");
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }
@@ -409,6 +460,120 @@ test("Large command output is stored outside the transaction record and restored
   }
 });
 
+test("Recovered running workspace intent is unknown and never re-executes", async () => {
+  const { root, session } = fixture();
+  try {
+    applyConversationWorkspaceOperations({ session, idempotencyKey: "seed-recovery", operations: [{ kind: "write", path: "seed.txt", content: "seed\n" }] });
+    const transaction = getConversationCodingTransaction(session.session_id)!;
+    transaction.operation_ledger.push({
+      idempotency_key: "crash-before-receipt",
+      kind: "command",
+      status: "running",
+      summary: "node started.",
+      result: { ok: false, operation_intent: true },
+      created_at: "2026-08-18T00:00:00.000Z",
+    });
+    transaction.idempotency_index["crash-before-receipt"] = transaction.operation_ledger.at(-1)!;
+    const storage = getJsonStorageBackend();
+    storage.writeJson(path.join(CONVERSATION_CODING_WORKSPACES_DIR, encodeURIComponent(session.session_id), "current.json"), transaction);
+    let calls = 0;
+    await assert.rejects(
+      runConversationWorkspaceCommand({ session, idempotencyKey: "crash-before-receipt", command: "node", execDocker: async () => { calls += 1; return { stdout: "", stderr: "" }; } }),
+      (error: unknown) => (error as { code?: string }).code === "workspace_operation_unknown",
+    );
+    assert.equal(calls, 0);
+    assert.equal(getConversationCodingTransaction(session.session_id)?.idempotency_index["crash-before-receipt"]?.status, "unknown");
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("Recovered unknown Conversation Action fails closed for idempotent side effects", async () => {
+  const { root, session } = fixture();
+  try {
+    const prior = createConversationAction({
+      workspaceId: session.workspace_id || "default",
+      sessionId: session.session_id,
+      toolCallId: "crashed-action",
+      toolName: "workspace_run_command",
+      arguments: { idempotency_key: "crashed-action", command: "node" },
+      idempotencyKey: "crashed-action",
+      riskLevel: "T2",
+    });
+    saveConversationAction({ ...prior, status: "unknown", updated_at: new Date().toISOString() });
+    let calls = 0;
+    const result = await executeConversationTool({
+      session,
+      call: { id: "retry-crashed-action", name: "workspace_run_command", arguments: { idempotency_key: "crashed-action", command: "node" } },
+      runWorkspaceCommand: async () => { calls += 1; return { ok: true }; },
+    });
+    assert.equal(result.is_error, true);
+    assert.equal(result.content.code, "idempotency_action_unknown");
+    assert.equal(calls, 0);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("Unknown outcomes require explicit reconciliation before replay", async () => {
+  const { root, session } = fixture();
+  try {
+    const prior = createConversationAction({
+      workspaceId: session.workspace_id || "default",
+      sessionId: session.session_id,
+      toolCallId: "reconcile-action",
+      toolName: "workspace_run_command",
+      arguments: { idempotency_key: "reconcile-action", command: "node" },
+      idempotencyKey: "reconcile-action",
+      riskLevel: "T2",
+    });
+    saveConversationAction({ ...prior, status: "unknown", updated_at: new Date().toISOString() });
+    const resolved = reconcileConversationAction({ action: getConversationAction(session.session_id, prior.action_id)!, outcome: "succeeded", response: { operator: "test" } });
+    assert.equal(resolved.status, "succeeded");
+    assert.equal(resolved.result?.reconciliation && typeof resolved.result.reconciliation === "object", true);
+
+    applyConversationWorkspaceOperations({ session, idempotencyKey: "reconcile-workspace", operations: [{ kind: "write", path: "reconcile.txt", content: "ok\n" }] });
+    const transaction = getConversationCodingTransaction(session.session_id)!;
+    const entry = transaction.idempotency_index["reconcile-workspace"]!;
+    entry.status = "unknown";
+    transaction.idempotency_index[entry.idempotency_key] = entry;
+    transaction.operation_ledger[transaction.operation_ledger.findIndex((item) => item.idempotency_key === entry.idempotency_key)] = entry;
+    const storage = getJsonStorageBackend();
+    storage.writeJson(path.join(CONVERSATION_CODING_WORKSPACES_DIR, encodeURIComponent(session.session_id), "current.json"), transaction);
+    const reconciled = reconcileConversationWorkspaceOperation({ sessionId: session.session_id, idempotencyKey: "reconcile-workspace", outcome: "failed", response: { operator: "test" } });
+    assert.equal(reconciled.idempotency_index["reconcile-workspace"]?.status, "failed");
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("Unknown Conversation Action is exposed as a Human reconciliation gate", async () => {
+  const { root, session } = fixture();
+  const server = await startTestServer();
+  try {
+    const prior = createConversationAction({
+      workspaceId: session.workspace_id || "default",
+      sessionId: session.session_id,
+      toolCallId: "http-reconcile-action",
+      toolName: "workspace_run_command",
+      arguments: { idempotency_key: "http-reconcile-action", command: "node" },
+      idempotencyKey: "http-reconcile-action",
+      riskLevel: "T2",
+    });
+    saveConversationAction({ ...prior, status: "unknown", updated_at: new Date().toISOString() });
+    const listed = await fetch(`${server.baseUrl}/api/approvals`);
+    const body = await listed.json() as { items: Array<{ approval_id: string; reconciliation_type?: string }> };
+    const gate = body.items.find((item) => item.reconciliation_type === "conversation_action");
+    assert.ok(gate);
+    const resolved = await postJson(`${server.baseUrl}/api/approvals/${gate!.approval_id}/reconcile`, { outcome: "succeeded", response: { observed: true } });
+    assert.equal(resolved.status, 200);
+    assert.equal((getConversationAction(session.session_id, prior.action_id)!).status, "succeeded");
+  } finally {
+    await server.close();
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
 test("Agent Workspace scopes block direct writes and isolate command changes", async () => {
   const { root, session } = fixture();
   const scope = [{ read_globs: ["**/*"], write_globs: ["test/**"], deny_globs: [] }];
@@ -461,6 +626,31 @@ test("Agent Workspace scopes block direct writes and isolate command changes", a
     assert.equal(allowed.ok, true);
     assert.deepEqual(allowed.changed_paths, ["test/generated.test.ts"]);
     assert.equal(fs.readFileSync(path.join(transaction.sandbox_root, "test", "generated.test.ts"), "utf8"), "allowed\n");
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("Agent Workspace mkdir may create the parent directory of an allowed write glob", () => {
+  const { root, session } = fixture();
+  const scope = [{ read_globs: ["**/*"], write_globs: ["outputs/r16/**"], deny_globs: [] }];
+  try {
+    const created = applyConversationWorkspaceOperations({
+      session,
+      idempotencyKey: "scope-mkdir-parent-allowed",
+      operations: [{ kind: "mkdir", path: "outputs/r16" }],
+      workspaceScopes: scope,
+    });
+    assert.equal(created.ok, true);
+    const transaction = getConversationCodingTransaction(session.session_id)!;
+    assert.equal(fs.existsSync(path.join(transaction.sandbox_root, "outputs", "r16")), true);
+
+    assert.throws(() => applyConversationWorkspaceOperations({
+      session,
+      idempotencyKey: "scope-mkdir-elsewhere-denied",
+      operations: [{ kind: "mkdir", path: "forbidden" }],
+      workspaceScopes: scope,
+    }), (error: unknown) => (error as { code?: string }).code === "workspace_scope_denied");
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }
@@ -541,13 +731,13 @@ test("Conversation command records an externally stopped Docker container as a r
     let containerName = "";
     const executeDockerControl = async (_executable: string, args: string[]) => {
       calls.push(args);
-      if (args[0] === "run") {
-        assert.ok(args.includes("--detach"));
+      if (args[0] === "create") {
         assert.equal(args.includes("--rm"), false);
         containerName = args[args.indexOf("--name") + 1] || "";
         assert.match(containerName, /^my-mate-command-/u);
         return { stdout: `${containerName}\n`, stderr: "" };
       }
+      if (args[0] === "start") return { stdout: "", stderr: "" };
       if (args[0] === "inspect") {
         assert.equal(args.at(-1), containerName);
         return { stdout: JSON.stringify({ Running: false, ExitCode: 137, OOMKilled: false, Error: "" }), stderr: "" };
@@ -567,7 +757,7 @@ test("Conversation command records an externally stopped Docker container as a r
     assert.equal(interrupted.ok, false);
     assert.equal(interrupted.error_code, "workspace_runtime_interrupted");
     assert.equal(interrupted.stdout, "COMMAND_STARTED\n");
-    assert.deepEqual(calls.map((args) => args[0]), ["run", "inspect", "logs", "rm"]);
+    assert.deepEqual(calls.map((args) => args[0]), ["create", "start", "inspect", "logs", "rm"]);
     const ledger = getConversationCodingTransaction(session.session_id)?.operation_ledger;
     assert.equal(ledger?.at(-1)?.status, "failed");
     assert.equal(ledger?.at(-1)?.result.error_code, "workspace_runtime_interrupted");
@@ -582,7 +772,8 @@ test("Conversation command collects detached Docker output and removes the compl
     const calls: string[][] = [];
     const executeDockerControl = async (_executable: string, args: string[]) => {
       calls.push(args);
-      if (args[0] === "run") return { stdout: "container-id\n", stderr: "" };
+      if (args[0] === "create") return { stdout: "container-id\n", stderr: "" };
+      if (args[0] === "start") return { stdout: "", stderr: "" };
       if (args[0] === "inspect") {
         return { stdout: JSON.stringify({ Running: false, ExitCode: 0, OOMKilled: false, Error: "" }), stderr: "" };
       }
@@ -600,7 +791,7 @@ test("Conversation command collects detached Docker output and removes the compl
     assert.equal(completed.ok, true);
     assert.equal(completed.stdout, "PASS\n");
     assert.equal(completed.stderr, "warning\n");
-    assert.deepEqual(calls.map((args) => args[0]), ["run", "inspect", "logs", "rm"]);
+    assert.deepEqual(calls.map((args) => args[0]), ["create", "start", "inspect", "logs", "rm"]);
     assert.equal(getConversationCodingTransaction(session.session_id)?.operation_ledger.at(-1)?.status, "succeeded");
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
@@ -613,7 +804,8 @@ test("Conversation coding reuses one persistent transaction with SQLite storage"
   const previousBackend = getJsonStorageBackend();
   const previousSqlitePath = process.env.MY_MATE_SQLITE_PATH;
   process.env.MY_MATE_SQLITE_PATH = path.join(root, "control-plane.sqlite3");
-  setJsonStorageBackend(createJsonStorageBackend("sqlite"));
+  const sqliteBackend = createJsonStorageBackend("sqlite");
+  setJsonStorageBackend(sqliteBackend);
   try {
     const session = createSession({ initial_message: "Persist this coding transaction", created_by: "test" });
     registerWorkspaceBinding({
@@ -652,6 +844,7 @@ test("Conversation coding reuses one persistent transaction with SQLite storage"
     assert.equal(getRuntimeWorkspaceChangeSet(changeSet!.change_set_id)?.change_set_id, changeSet!.change_set_id);
     assert.equal(getConversationCodingTransaction(session.session_id)?.status, "awaiting_review");
   } finally {
+    sqliteBackend.dispose?.();
     setJsonStorageBackend(previousBackend);
     if (previousSqlitePath === undefined) delete process.env.MY_MATE_SQLITE_PATH;
     else process.env.MY_MATE_SQLITE_PATH = previousSqlitePath;
@@ -863,7 +1056,8 @@ test("Conversation Change Set requires Desktop authorization and completes the T
     const completedSession = getSession(session.session_id);
     assert.equal(completedSession?.status, "completed", "Applying reviewed files must complete the Task.");
     assert.equal((completedSession?.metadata.workspace_state as Record<string, unknown>)?.stage, "deliver");
-    assert.equal((completedSession?.metadata.mission_route_state as Record<string, unknown>)?.selected_template_id, "conversation-direct");
+    assert.equal((completedSession?.metadata.mission_route_state as Record<string, unknown>)?.selected_template_id, null);
+    assert.equal(completedSession?.metadata.execution_shape_recommended, "direct");
     assert.equal(completedSession?.metadata.latest_workspace_change_set_status, "applied");
     const completedCheckpoint = getLatestTaskCheckpoint(session.session_id);
     assert.equal(completedCheckpoint?.status, "completed", "Apply must settle the stale human-review checkpoint.");
@@ -874,7 +1068,7 @@ test("Conversation Change Set requires Desktop authorization and completes the T
     const detail = await detailResponse.json() as Record<string, any>;
     assert.equal(detail.session.status, "completed");
     assert.equal(detail.workspace_state.stage, "deliver");
-    assert.equal(detail.mission_spec.route.selectedTemplateId, "conversation-direct");
+    assert.equal(detail.mission_spec.route.selectedTemplateId, null);
     assert.equal(detail.workspace_change_set.status, "applied");
     assert.equal(detail.task_checkpoint.status, "completed");
     assert.equal(detail.task_checkpoint.next_action, null);
@@ -1017,7 +1211,7 @@ test("HTTP Conversation tool loop finalizes sandbox edits into one visual Change
         usage: { input_tokens: 1, output_tokens: 1 },
       }), { status: 200, headers: { "content-type": "application/json" } });
     }
-    if (!Array.isArray(body.tools)) {
+    if (body.stream !== true) {
       return new Response(JSON.stringify({
         model: "glm-5.2",
         stop_reason: "end_turn",
@@ -1027,27 +1221,29 @@ test("HTTP Conversation tool loop finalizes sandbox edits into one visual Change
     }
     toolRound += 1;
     if (toolRound === 1) {
-      return new Response(JSON.stringify({
-        model: "glm-5.2",
-        stop_reason: "tool_use",
-        content: [{
-          type: "tool_use",
-          id: "coding_write_1",
-          name: "workspace_apply_operations",
-          input: {
+      return new Response([
+        'event: message_start\ndata: {"type":"message_start","message":{"model":"glm-5.2","usage":{"input_tokens":20}}}\n\n',
+        `event: content_block_start\ndata: ${JSON.stringify({
+          type: "content_block_start",
+          index: 0,
+          content_block: {
+            type: "tool_use",
+            id: "coding_write_1",
+            name: "workspace_apply_operations",
+            input: {
             idempotency_key: "http-repository-edit",
             operations: [{ kind: "replace", path: "README.md", old_text: "before", new_text: "after" }],
+            },
           },
-        }],
-        usage: { input_tokens: 20, output_tokens: 10 },
-      }), { status: 200, headers: { "content-type": "application/json" } });
+        })}\n\n`,
+        'event: message_delta\ndata: {"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":{"output_tokens":10}}\n\n',
+      ].join(""), { status: 200, headers: { "content-type": "text/event-stream" } });
     }
-    return new Response(JSON.stringify({
-      model: "glm-5.2",
-      stop_reason: "end_turn",
-      content: [{ type: "text", text: "The repository update is complete and ready for review." }],
-      usage: { input_tokens: 30, output_tokens: 12 },
-    }), { status: 200, headers: { "content-type": "application/json" } });
+    return new Response([
+      'event: message_start\ndata: {"type":"message_start","message":{"model":"glm-5.2","usage":{"input_tokens":30}}}\n\n',
+      'event: content_block_delta\ndata: {"type":"content_block_delta","delta":{"type":"text_delta","text":"The repository update is complete and ready for review."}}\n\n',
+      'event: message_delta\ndata: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":12}}\n\n',
+    ].join(""), { status: 200, headers: { "content-type": "text/event-stream" } });
   };
   const server = await startTestServer({
     doctor: { fetchImpl: providerFetch },
@@ -1108,6 +1304,9 @@ test("HTTP Conversation tool loop finalizes sandbox edits into one visual Change
     assert.equal(workspace.latest_run, null);
     assert.equal(workspace.workspace_change_set.change_set_id, session.metadata.latest_workspace_change_set_id);
     assert.equal(workspace.workspace_change_set.status, "pending");
+    assert.equal(workspace.workspace_change_set.can_apply, true);
+    assert.equal(workspace.workspace_change_set.acceptance_state, "ready");
+    assert.equal(workspace.workspace_change_set.acceptance_reason, null);
     const receiptMessage = workspace.messages.find((message: Record<string, any>) =>
       message.role === "orchestrator" &&
       message.kind === "text" &&

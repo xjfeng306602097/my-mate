@@ -87,21 +87,36 @@ export function taskExecutionRouteLocked(session: SessionRecord): boolean {
   );
 }
 
-/**
- * Shared Single-agent guard for every orchestration write/confirm/execute entry
- * point (draft, create, edit, supersede, confirm, compile, start, and bare DAG
- * run). `Main Agent only` is a hard capability boundary, so a management API must
- * not be able to create or run a DAG that the chat/tool layer would refuse. Reads
- * remain allowed; only state-changing orchestration actions are rejected.
- */
+export interface TaskExecutionRouteOrchestrationResult {
+  preference: TaskExecutionRoutePreference;
+  upgraded_from_direct: boolean;
+  upgrade_action: string | null;
+}
+
 export function assertTaskExecutionRouteAllowsOrchestration(
   session: SessionRecord,
   action: string,
-): void {
+): TaskExecutionRouteOrchestrationResult {
   const preference = getTaskExecutionRoutePreference(session);
-  if (preference.mode !== "direct") return;
-  throw Object.assign(
-    new Error(`Main Agent only does not permit ${action}. Switch the execution strategy to Auto and retry.`),
-    { code: "single_agent_route_enforced", action, route_mode: preference.mode },
-  );
+  if (preference.mode !== "direct") {
+    return { preference, upgraded_from_direct: false, upgrade_action: null };
+  }
+
+  const upgraded = setTaskExecutionRoutePreference(session, {
+    mode: "auto",
+    source: "command",
+    reason: `Automatically enabled for ${action}; the request requires a durable workflow.`,
+  });
+  const metadata = isPlainObject(session.metadata) ? session.metadata : {};
+  session.metadata = {
+    ...metadata,
+    task_execution_route_auto_upgrade: {
+      from_mode: "direct",
+      to_mode: "auto",
+      action,
+      upgraded_at: upgraded.updated_at,
+      user_selected_mode: "direct",
+    },
+  };
+  return { preference: upgraded, upgraded_from_direct: true, upgrade_action: action };
 }

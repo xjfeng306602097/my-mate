@@ -10,6 +10,9 @@ import {
 } from "../src/conversation-action-store.js";
 import { appendConversationEvent } from "../src/conversation-event-store.js";
 import { ConversationWebSocketHub } from "../src/conversation-websocket.js";
+import { recordProviderConnectionVerification, upsertProviderConnection } from "../src/provider-connection-store.js";
+import { createSessionMessage } from "../src/session-message-store.js";
+import { createSession, getSession } from "../src/session-store.js";
 import { getJson, postJson, resetTestRoot, withSyntheticProviderToolProbe } from "./helpers.js";
 
 async function listen(server: http.Server): Promise<number> {
@@ -25,6 +28,116 @@ async function listen(server: http.Server): Promise<number> {
 async function close(server: http.Server): Promise<void> {
   await new Promise<void>((resolve, reject) => server.close((error) => error ? reject(error) : resolve()));
 }
+
+test("conversation WebSocket replays a durable request receipt instead of starting a duplicate turn", async () => {
+  resetTestRoot();
+  const app = createApp();
+  let executions = 0;
+  let release!: () => void;
+  const turnGate = new Promise<void>((resolve) => { release = resolve; });
+  const server = http.createServer(app);
+  const hub = new ConversationWebSocketHub({
+    security: app.locals.conversationSecurity,
+    turnHandler: async (input) => {
+      executions += 1;
+      const session = getSession(input.sessionId);
+      assert.ok(session);
+      const userMessage = createSessionMessage({
+        session_id: input.sessionId,
+        role: "user",
+        kind: "text",
+        content: { text: input.content || "" },
+      });
+      await input.onStarted?.({ userMessage, providerConnectionId: null, model: null, checkpointId: "receipt-checkpoint" });
+      await turnGate;
+      const assistantMessage = createSessionMessage({ session_id: input.sessionId, role: "orchestrator", kind: "text", content: { text: "Durable response" } });
+      return { session, assistantMessage };
+    },
+  });
+  hub.attach(server);
+  const port = await listen(server);
+  const baseUrl = `http://127.0.0.1:${port}`;
+  const created = await postJson(`${baseUrl}/api/sessions`, { initial_message: "receipt test", defer_conversation_reply: true });
+  const sessionId = created.body.session.session_id as string;
+  const socket = new WebSocket(`ws://127.0.0.1:${port}/api/sessions/${sessionId}/conversation`);
+  const events: Array<Record<string, unknown>> = [];
+  try {
+    await new Promise<void>((resolve, reject) => { socket.once("open", resolve); socket.once("error", reject); });
+    socket.on("message", (data) => { events.push(JSON.parse(data.toString()) as Record<string, unknown>); });
+    socket.send(JSON.stringify({ type: "conversation.status", request_id: "receipt-not-found" }));
+    await new Promise<void>((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error("not-found receipt was not returned")), 2_000);
+      const poll = () => {
+        if (events.some((event) => event.type === "conversation.receipt" && event.status === "not_found" && event.request_id === "receipt-not-found")) {
+          clearTimeout(timer);
+          resolve();
+          return;
+        }
+        setTimeout(poll, 10);
+      };
+      poll();
+    });
+    socket.send(JSON.stringify({ type: "conversation.send", request_id: "receipt-turn", content: "Run once" }));
+    await new Promise<void>((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error("first turn did not start")), 2_000);
+      const poll = () => {
+        if (events.some((event) => event.type === "conversation.started")) { clearTimeout(timer); resolve(); return; }
+        setTimeout(poll, 10);
+      };
+      poll();
+    });
+    socket.send(JSON.stringify({ type: "conversation.send", request_id: "receipt-turn", content: "Run once" }));
+    await new Promise<void>((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error("active receipt was not returned")), 2_000);
+      const poll = () => {
+        if (events.some((event) => event.type === "conversation.receipt" && event.status === "active")) { clearTimeout(timer); resolve(); return; }
+        setTimeout(poll, 10);
+      };
+      poll();
+    });
+    assert.equal(executions, 1);
+    release();
+    await new Promise<void>((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error("first turn did not complete")), 2_000);
+      const poll = () => {
+        if (events.some((event) => event.type === "conversation.completed" && event.replayed !== true)) { clearTimeout(timer); resolve(); return; }
+        setTimeout(poll, 10);
+      };
+      poll();
+    });
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    socket.send(JSON.stringify({ type: "conversation.send", request_id: "receipt-turn", content: "Run once" }));
+    await new Promise<void>((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error("terminal receipt was not replayed")), 2_000);
+      const poll = () => {
+        const terminalReceipt = events.some((event) => event.type === "conversation.receipt" && event.status === "terminal");
+        const terminalReplay = events.some((event) => event.type === "conversation.completed" && event.replayed === true);
+        if (terminalReceipt && terminalReplay) { clearTimeout(timer); resolve(); return; }
+        setTimeout(poll, 10);
+      };
+      poll();
+    });
+    assert.equal(executions, 1);
+    socket.send(JSON.stringify({ type: "conversation.send", request_id: "receipt-turn", content: "Changed input must conflict" }));
+    await new Promise<void>((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error("request payload conflict was not returned")), 2_000);
+      const poll = () => {
+        if (events.some((event) => event.type === "conversation.error" && event.code === "conversation_request_conflict")) {
+          clearTimeout(timer);
+          resolve();
+          return;
+        }
+        setTimeout(poll, 10);
+      };
+      poll();
+    });
+    assert.equal(executions, 1);
+  } finally {
+    socket.close();
+    hub.close();
+    await close(server);
+  }
+});
 
 test("conversation WebSocket streams Provider deltas and persists the completed reply", async () => {
   resetTestRoot();
@@ -195,6 +308,78 @@ test("conversation WebSocket streams Provider deltas and persists the completed 
   }
 });
 
+test("conversation WebSocket persists safe reasoning progress and replays it without raw provider reasoning", async () => {
+  resetTestRoot();
+  const providerFetch: typeof fetch = async (_url, init) => {
+    const body = JSON.parse(String(init?.body || "{}")) as Record<string, unknown>;
+    if (body.stream === true) return new Response([
+      'data: {"model":"reasoning-model","choices":[{"delta":{"reasoning_content":"Checking the workspace. authorization: Bearer hidden-token"}}]}\n\n',
+      'data: {"model":"reasoning-model","choices":[{"delta":{"content":"Done."},"finish_reason":"stop"}]}\n\n',
+      'data: [DONE]\n\n',
+    ].join(""), { status: 200, headers: { "content-type": "text/event-stream" } });
+    return Response.json({ model: "reasoning-model", choices: [{ message: { content: "OK" }, finish_reason: "stop" }] });
+  };
+  const app = createApp({
+    doctor: { fetchImpl: withSyntheticProviderToolProbe(providerFetch) },
+    conversation: { fetchImpl: providerFetch },
+  });
+  const server = http.createServer(app);
+  const hub = new ConversationWebSocketHub({ security: app.locals.conversationSecurity, turnHandler: app.locals.streamConversationTurn });
+  hub.attach(server);
+  const port = await listen(server);
+  const baseUrl = `http://127.0.0.1:${port}`;
+  try {
+    const connection = upsertProviderConnection({
+      connection_id: "reasoning-ws", name: "Reasoning WS", agent_runtime: "codex", provider: "openai-compatible", protocol: "openai-compatible",
+      base_url: "https://provider.example", models: ["reasoning-model"], default_model: "reasoning-model", credential_source: "managed", credential_env: "OPENAI_API_KEY", api_key: "reasoning-secret", status: "active", metadata: {},
+    });
+    recordProviderConnectionVerification(connection.connection_id, {
+      status: "verified",
+      tested_at: new Date().toISOString(),
+      detail: "deterministic reasoning fixture",
+      duration_ms: 1,
+      model: "reasoning-model",
+      capabilities: { generation: true, tool_definitions: true, tool_continuation: true },
+    });
+    const created = await postJson(`${baseUrl}/api/sessions`, { initial_message: "Reason about this", provider_connection_id: "reasoning-ws", model: "reasoning-model", defer_conversation_reply: true });
+    assert.equal(created.ok, true, JSON.stringify(created.body));
+    const sessionId = String(created.body.session.session_id);
+    const socket = new WebSocket(`ws://127.0.0.1:${port}/api/sessions/${sessionId}/conversation`);
+    const events: Array<Record<string, unknown>> = [];
+    await new Promise<void>((resolve, reject) => { socket.once("open", resolve); socket.once("error", reject); });
+    await new Promise<void>((resolve, reject) => {
+      socket.on("message", (data) => {
+        const event = JSON.parse(data.toString()) as Record<string, unknown>;
+        events.push(event);
+        if (event.type === "conversation.completed") resolve();
+        if (event.type === "conversation.error") reject(new Error(String(event.message || "failed")));
+      });
+      socket.send(JSON.stringify({ type: "conversation.send", request_id: "reasoning-turn", resume_latest_user: true, provider_connection_id: "reasoning-ws", model: "reasoning-model" }));
+    });
+    const reasoning = events.find((event) => event.type === "conversation.reasoning");
+    assert.equal(reasoning?.request_id, "reasoning-turn");
+    assert.equal(reasoning?.session_id, sessionId);
+    assert.match(String(reasoning?.progress || ""), /Checking the workspace/);
+    assert.doesNotMatch(JSON.stringify(reasoning), /hidden-token|reasoning_content/u);
+    const replay = new WebSocket(`ws://127.0.0.1:${port}/api/sessions/${sessionId}/conversation`);
+    const replayed: Array<Record<string, unknown>> = [];
+    await new Promise<void>((resolve, reject) => { replay.once("open", resolve); replay.once("error", reject); });
+    await new Promise<void>((resolve) => {
+      replay.on("message", (data) => {
+        const event = JSON.parse(data.toString()) as Record<string, unknown>;
+        replayed.push(event);
+        if (event.type === "conversation.replay") resolve();
+      });
+      replay.send(JSON.stringify({ type: "conversation.attach", after_sequence: 0 }));
+    });
+    assert.equal(replayed.some((event) => event.type === "conversation.reasoning" && event.progress === reasoning?.progress), true);
+    socket.close(); replay.close();
+  } finally {
+    hub.close();
+    await close(server);
+  }
+});
+
 test("conversation WebSocket publishes interrupted instead of completed for an incomplete Provider turn", async () => {
   resetTestRoot();
   let streamRound = 0;
@@ -247,7 +432,7 @@ test("conversation WebSocket publishes interrupted instead of completed for an i
     });
     await postJson(`${baseUrl}/api/registry/provider-connections/ws-incomplete-deepseek/test`, {});
     const created = await postJson(`${baseUrl}/api/sessions`, {
-      initial_message: "Inspect the host before preparing a workflow.",
+      initial_message: "Inspect the host information.",
       provider_connection_id: "ws-incomplete-deepseek",
       model: "deepseek-test",
       defer_conversation_reply: true,
@@ -290,6 +475,8 @@ test("conversation WebSocket publishes interrupted instead of completed for an i
       assert.equal(detail.body.task_checkpoint.reason, "provider_interrupted");
       assert.equal(detail.body.session.status, "waiting_human");
       assert.equal(detail.body.conversation_actions.length, 1);
+      assert.equal(detail.body.conversation_actions[0]?.tool_name, "system_host_info");
+      assert.equal(detail.body.conversation_actions[0]?.status, "succeeded");
     } finally {
       socket.close();
     }
@@ -301,16 +488,17 @@ test("conversation WebSocket publishes interrupted instead of completed for an i
 
 test("conversation WebSocket publishes blocked when the completion contract needs user action", async () => {
   resetTestRoot();
+  const sessionId = createSession({ initial_message: "blocked fixture" }).session_id;
   const server = http.createServer();
   const hub = new ConversationWebSocketHub({
     security: { allowDevelopmentIdentity: true },
     turnHandler: async (input) => {
       await input.onDelta("The plan is prepared but needs approval.");
       return {
-        session: { session_id: "ws-blocked-session", workspace_id: "default", status: "waiting_human" } as any,
+        session: getSession(sessionId)!,
         assistantMessage: {
           message_id: "blocked-assistant",
-          session_id: "ws-blocked-session",
+          session_id: sessionId,
           role: "orchestrator",
           kind: "text",
           content: {
@@ -339,7 +527,7 @@ test("conversation WebSocket publishes blocked when the completion contract need
   });
   hub.attach(server);
   const port = await listen(server);
-  const socket = new WebSocket(`ws://127.0.0.1:${port}/api/sessions/ws-blocked-session/conversation`);
+  const socket = new WebSocket(`ws://127.0.0.1:${port}/api/sessions/${sessionId}/conversation`);
   try {
     await new Promise<void>((resolve, reject) => {
       socket.once("open", resolve);
@@ -742,7 +930,7 @@ test("conversation WebSocket reattaches a pending recovery Desktop capability af
   });
   hub.attach(server);
   const port = await listen(server);
-  const sessionId = "ws-recovery-desktop-capability";
+  const sessionId = createSession({ initial_message: "ws-recovery-desktop-capability" }).session_id;
   const pending = hub.requestDesktopCapability({
     session_id: sessionId,
     action_id: "recovery-workspace-action",
@@ -780,6 +968,66 @@ test("conversation WebSocket reattaches a pending recovery Desktop capability af
     assert.equal(event.request_id, "recovery:checkpoint-1");
     assert.equal(event.action_id, "recovery-workspace-action");
     await pending;
+  } finally {
+    socket.close();
+    hub.close();
+    await close(server);
+  }
+});
+
+test("conversation WebSocket notifies the parent Task while attesting a child action", async () => {
+  resetTestRoot();
+  const app = createApp();
+  const server = http.createServer(app);
+  const hub = new ConversationWebSocketHub({
+    security: app.locals.conversationSecurity,
+    turnHandler: app.locals.streamConversationTurn,
+  });
+  hub.attach(server);
+  const port = await listen(server);
+  const parentSessionId = createSession({ initial_message: "parent task" }).session_id;
+  const childSessionId = "ws-child-agent";
+  const action = markConversationActionPendingApproval(createConversationAction({
+    workspaceId: "default",
+    sessionId: childSessionId,
+    toolCallId: "child-browser-call",
+    toolName: "browser_navigate",
+    arguments: { url: "https://example.test" },
+    riskLevel: "T1",
+    executor: "browser",
+  }));
+  const socket = new WebSocket(`ws://127.0.0.1:${port}/api/sessions/${parentSessionId}/conversation`);
+  try {
+    await new Promise<void>((resolve, reject) => {
+      socket.once("open", resolve);
+      socket.once("error", reject);
+    });
+    const desktopAction = new Promise<Record<string, unknown>>((resolve, reject) => {
+      socket.on("message", (data) => {
+        const candidate = JSON.parse(data.toString()) as Record<string, unknown>;
+        if (candidate.type === "conversation.desktop_action") resolve(candidate);
+      });
+      socket.once("error", reject);
+    });
+    const pending = hub.requestDesktopCapability({
+      session_id: childSessionId,
+      notification_session_id: parentSessionId,
+      action_id: action.action_id,
+      type: "capability.execute",
+      capability_id: "browser_navigate",
+      executor: "browser",
+      risk_level: "T1",
+      arguments: action.arguments,
+    }, "dag-child-browser");
+    const event = await desktopAction;
+    assert.equal(event.session_id, parentSessionId);
+    assert.equal(event.action_session_id, childSessionId);
+    assert.equal(event.action_id, action.action_id);
+    markConversationActionApproved(action);
+    await Promise.race([
+      pending,
+      new Promise((_, reject) => setTimeout(() => reject(new Error("child action attestation did not resolve")), 2_000)),
+    ]);
   } finally {
     socket.close();
     hub.close();
@@ -840,7 +1088,7 @@ test("conversation WebSocket replay exposes pagination until more than 1000 even
   });
   hub.attach(server);
   const port = await listen(server);
-  const sessionId = "ws-replay-pagination";
+  const sessionId = createSession({ initial_message: "ws-replay-pagination" }).session_id;
   for (let index = 1; index <= 1_005; index += 1) {
     appendConversationEvent({
       workspaceId: "default",
@@ -1004,6 +1252,7 @@ test("conversation WebSocket stop saves a resumable checkpoint and later continu
       assert.equal(pausedDetail.body.session.status, "waiting_human");
       assert.equal(pausedDetail.body.task_checkpoint.status, "resumable");
       assert.equal(pausedDetail.body.task_checkpoint.reason, "manual_interrupt");
+      assert.equal(pausedDetail.body.task_checkpoint.auto_resume_eligible, false);
       assert.match(String(pausedDetail.body.task_checkpoint.next_action || ""), /Continue from the saved task state/u);
       assert.equal(
         (pausedDetail.body.messages as Array<Record<string, unknown>>).some((message) => message.role === "user"),

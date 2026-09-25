@@ -1,3 +1,5 @@
+import { missionSpecOf } from "./mission-projection-model.js";
+
 export const AUTONOMY_MODES = ["review_first", "assisted", "autopilot"];
 
 export function normalizeAutonomyMode(value) {
@@ -41,9 +43,9 @@ function latestTransitionFailure(messages) {
 export function deriveRepairGuidance(detail, context = {}) {
   const failure = latestTransitionFailure(detail?.messages);
   const runStatus = String(detail?.latest_run?.status || detail?.workspace_state?.run_status || "").toLowerCase();
+  const missionSpec = missionSpecOf(detail);
   const routeStale = Boolean(
-    detail?.mission_spec?.route?.stale ||
-      detail?.mission_snapshot?.spec?.route?.stale ||
+    missionSpec?.route?.stale ||
       detail?.session?.metadata?.route_stale,
   );
 

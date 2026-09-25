@@ -7,6 +7,13 @@ import { appendMemoryRetrievalJournal } from "./memory-retrieval-index.js";
 import { syncMemoryKnowledgeProvider } from "./memory-knowledge-provider.js";
 import { recordMemoryCandidateDecision } from "./memory-observability.js";
 import {
+  appendDerivedMemoryLifecycleEvent,
+  appendMemoryLifecycleEvent,
+  createMemoryLifecycleEvent,
+  memoryContentDigest,
+  queueMemoryMirrorExport,
+} from "./memory-lifecycle-events.js";
+import {
   deserializeMemoryCandidate,
   deserializeMemoryRecord,
   serializeMemoryCandidate,
@@ -27,6 +34,15 @@ import type {
   MemoryStatus,
 } from "./types.js";
 import { nowIso } from "./utils.js";
+import {
+  listPrimaryMemoryCandidates,
+  listPrimaryMemories,
+  readPrimaryMemory,
+  readPrimaryMemoryCandidate,
+  writePrimaryMemory,
+  writePrimaryMemoryCandidate,
+  writePrimaryMemoryTransaction,
+} from "./relational/memory/primary-store.js";
 
 const MEMORY_KINDS = new Set<MemoryKind>(["preference", "fact", "convention", "decision", "lesson"]);
 const MEMORY_SCOPE_KINDS = new Set<MemoryScopeKind>(["user", "workspace", "project", "agent"]);
@@ -243,10 +259,16 @@ function hasOwn(input: MemoryProposalInput, key: keyof MemoryProposalInput): boo
 }
 
 function saveMemoryRecord(record: MemoryRecord): MemoryRecord {
-  getJsonStorageBackend().writeJson(
-    memoryPath(record.memory_id, record.workspace_id),
-    serializeMemoryRecord(record),
-  );
+  // Once Memory is relational-primary, the normalized canonical row, version,
+  // and source lineage are committed before the compatibility mirror. The
+  // mirror remains available for rollback/older readers but is never the
+  // authoritative read path.
+  writePrimaryMemory(record);
+  try {
+    getJsonStorageBackend().writeJson(memoryPath(record.memory_id, record.workspace_id), serializeMemoryRecord(record));
+  } catch (error) {
+    queueMemoryMirrorExport(memoryPath(record.memory_id, record.workspace_id), serializeMemoryRecord(record), error);
+  }
   try {
     appendMemoryRetrievalJournal(record);
   } catch {
@@ -256,11 +278,76 @@ function saveMemoryRecord(record: MemoryRecord): MemoryRecord {
   return record;
 }
 
+/** Commit canonical rows and their lifecycle evidence before compatibility exports. */
+function saveMemoryMutation(
+  records: readonly MemoryRecord[],
+  eventInputs: readonly import("./memory-lifecycle-events.js").MemoryLifecycleEventInput[],
+  expectedMemoryVersions: readonly { memory_id: string; workspace_id: string; version: number }[] = [],
+): MemoryRecord[] {
+  const events = eventInputs.map(createMemoryLifecycleEvent);
+  let relational: boolean | undefined;
+  try {
+    relational = writePrimaryMemoryTransaction({ records, events, expectedMemoryVersions });
+  } catch (error) {
+    rethrowMemoryTransactionConflict(error);
+  }
+  if (relational === true) {
+    for (const record of records) {
+      const file = memoryPath(record.memory_id, record.workspace_id);
+      const data = serializeMemoryRecord(record);
+      try { getJsonStorageBackend().writeJson(file, data); } catch (error) { queueMemoryMirrorExport(file, data, error); }
+      try { syncMemoryKnowledgeProvider(record); } catch { /* derived index can be rebuilt */ }
+    }
+    for (const event of events) appendDerivedMemoryLifecycleEvent(event);
+    return [...records];
+  }
+  // File-json remains a supported legacy backend. Its historical fail-open
+  // lifecycle semantics are preserved while SQLite uses the atomic path.
+  for (const record of records) {
+    getJsonStorageBackend().writeJson(memoryPath(record.memory_id, record.workspace_id), serializeMemoryRecord(record));
+    try { appendMemoryRetrievalJournal(record); } catch { /* derived index is rebuildable */ }
+    syncMemoryKnowledgeProvider(record);
+  }
+  for (const input of eventInputs) appendMemoryLifecycleEvent(input);
+  return [...records];
+}
+
 function saveCandidateRecord(record: MemoryCandidateRecord): MemoryCandidateRecord {
+  writePrimaryMemoryCandidate(record);
   getJsonStorageBackend().writeJson(
     candidatePath(record.candidate_id, record.workspace_id),
     serializeMemoryCandidate(record),
   );
+  return record;
+}
+
+function rethrowMemoryTransactionConflict(error: unknown): never {
+  if (error instanceof Error && error.message === "MEMORY_CANDIDATE_CONFLICT") {
+    throw new MemoryStoreError("memory_candidate_resolved", "Memory candidate has already been resolved.", 409);
+  }
+  if (error instanceof Error && error.message === "MEMORY_VERSION_CONFLICT") {
+    throw new MemoryStoreError("memory_conflict", "Memory changed before this mutation could be committed.", 409);
+  }
+  throw error;
+}
+
+function saveCandidateMutation(record: MemoryCandidateRecord, eventInput: import("./memory-lifecycle-events.js").MemoryLifecycleEventInput, requirePending = false): MemoryCandidateRecord {
+  const event = createMemoryLifecycleEvent(eventInput);
+  let relational: boolean | undefined;
+  try {
+    relational = writePrimaryMemoryTransaction({ candidates: [record], events: [event], pendingCandidate: requirePending
+      ? { candidate_id: record.candidate_id, workspace_id: record.workspace_id, proposed_at: record.proposed_at }
+      : undefined });
+  } catch (error) { rethrowMemoryTransactionConflict(error); }
+  const file = candidatePath(record.candidate_id, record.workspace_id);
+  const data = serializeMemoryCandidate(record);
+  if (relational === true) {
+    try { getJsonStorageBackend().writeJson(file, data); } catch (error) { queueMemoryMirrorExport(file, data, error); }
+    appendDerivedMemoryLifecycleEvent(event);
+    return record;
+  }
+  getJsonStorageBackend().writeJson(file, data);
+  appendMemoryLifecycleEvent(eventInput);
   return record;
 }
 
@@ -307,7 +394,7 @@ export function createMemory(
   }
   const timestamp = nowIso();
   const createdBy = options.createdBy || actorId("user");
-  const created = saveMemoryRecord({
+  const createdRecord: MemoryRecord = {
     schema_version: 1,
     memory_id: `mem_${randomUUID()}`,
     workspace_id: targetWorkspaceId,
@@ -318,21 +405,46 @@ export function createMemory(
     created_at: timestamp,
     updated_by: createdBy,
     updated_at: timestamp,
-  });
-  if (superseded) {
-    try {
-      saveMemoryRecord({
-        ...superseded,
-        status: "superseded",
-        version: superseded.version + 1,
-        updated_by: createdBy,
-        updated_at: timestamp,
-      });
-    } catch (error) {
-      getJsonStorageBackend().removeJson(memoryPath(created.memory_id, created.workspace_id));
-      throw error;
-    }
-  }
+  };
+  const supersededRecord = superseded ? {
+    ...superseded,
+    status: "superseded" as const,
+    version: superseded.version + 1,
+    updated_by: createdBy,
+    updated_at: timestamp,
+  } : null;
+  const created = saveMemoryMutation(
+    supersededRecord ? [createdRecord, supersededRecord] : [createdRecord],
+    [
+      ...(supersededRecord ? [{
+        event_type: "memory_superseded" as const,
+        workspace_id: superseded!.workspace_id,
+        actor: createdBy,
+        memory_id: superseded!.memory_id,
+        version: supersededRecord.version,
+        data: {
+          content_sha256: memoryContentDigest(superseded!.content),
+          superseded_by_memory_id: createdRecord.memory_id,
+        },
+      }] : []),
+      {
+        event_type: "memory_created" as const,
+        workspace_id: createdRecord.workspace_id,
+        actor: createdBy,
+        memory_id: createdRecord.memory_id,
+        version: createdRecord.version,
+        data: {
+          scope_kind: createdRecord.scope_kind,
+          scope_id: createdRecord.scope_id,
+          kind: createdRecord.kind,
+          content_sha256: memoryContentDigest(createdRecord.content),
+          origin: createdRecord.source.origin,
+          supersedes_memory_id: createdRecord.supersedes_memory_id ?? null,
+        },
+      },
+    ],
+    superseded ? [{ memory_id: superseded.memory_id, workspace_id: superseded.workspace_id, version: superseded.version }] : [],
+  )[0]!;
   return created;
 }
 
@@ -341,6 +453,8 @@ export function listMemories(filters: MemoryListFilters = {}): MemoryRecord[] {
 }
 
 export function listAllMemories(filters: Omit<MemoryListFilters, "limit"> = {}): MemoryRecord[] {
+  const relational = listPrimaryMemories(workspaceId(), filters);
+  if (relational !== undefined) return relational;
   const storage = getJsonStorageBackend();
   const records = storage.listJsonFiles(workspaceDir(MEMORIES_DIR)).map(readMemoryFile);
   const query = filters.query?.trim().toLowerCase();
@@ -355,6 +469,8 @@ export function listAllMemories(filters: Omit<MemoryListFilters, "limit"> = {}):
 }
 
 export function getMemory(memoryId: string): MemoryRecord | null {
+  const relational = readPrimaryMemory(memoryId, workspaceId());
+  if (relational !== undefined) return relational;
   const storage = getJsonStorageBackend();
   const file = memoryPath(memoryId);
   if (!storage.exists(file)) return null;
@@ -407,33 +523,56 @@ export function updateMemory(
       ? input.supersedes_memory_id
       : existing.supersedes_memory_id,
   }, existing.workspace_id, existing.source.origin);
-  return saveMemoryRecord({
+  const updatedRecord: MemoryRecord = {
     ...existing,
     ...proposal,
     version: existing.version + 1,
     updated_by: updatedBy,
     updated_at: nowIso(),
-  });
+  };
+  const updated = saveMemoryMutation([updatedRecord], [{
+    event_type: "memory_updated",
+    workspace_id: updatedRecord.workspace_id,
+    actor: updatedBy,
+    memory_id: updatedRecord.memory_id,
+    version: updatedRecord.version,
+    data: {
+      kind: updatedRecord.kind,
+      content_sha256: memoryContentDigest(updatedRecord.content),
+    },
+  }], [{ memory_id: existing.memory_id, workspace_id: existing.workspace_id, version: existing.version }])[0]!;
+  return updated;
 }
 
 export function deleteMemory(memoryId: string, deletedBy = actorId("user")): MemoryRecord | null {
   const existing = getMemory(memoryId);
   if (!existing) return null;
   if (existing.status === "deleted") return existing;
-  return saveMemoryRecord({
+  const deletedRecord: MemoryRecord = {
     ...existing,
     status: "deleted",
     version: existing.version + 1,
     updated_by: deletedBy,
     updated_at: nowIso(),
-  });
+  };
+  const deleted = saveMemoryMutation([deletedRecord], [{
+    event_type: "memory_deleted",
+    workspace_id: deletedRecord.workspace_id,
+    actor: deletedBy,
+    memory_id: deletedRecord.memory_id,
+    version: deletedRecord.version,
+    data: {
+      content_sha256: memoryContentDigest(deletedRecord.content),
+    },
+  }], [{ memory_id: existing.memory_id, workspace_id: existing.workspace_id, version: existing.version }])[0]!;
+  return deleted;
 }
 
 export function restoreMemory(memoryId: string, restoredBy = actorId("user")): MemoryRecord | null {
   const existing = getMemory(memoryId);
   if (!existing) return null;
   if (existing.status === "active") return existing;
-  return saveMemoryRecord({
+  const restoredRecord: MemoryRecord = {
     ...existing,
     status: "active",
     expires_at: null,
@@ -441,19 +580,41 @@ export function restoreMemory(memoryId: string, restoredBy = actorId("user")): M
     version: existing.version + 1,
     updated_by: restoredBy,
     updated_at: nowIso(),
-  });
+  };
+  const restored = saveMemoryMutation([restoredRecord], [{
+    event_type: "memory_restored",
+    workspace_id: restoredRecord.workspace_id,
+    actor: restoredBy,
+    memory_id: restoredRecord.memory_id,
+    version: restoredRecord.version,
+    data: {
+      content_sha256: memoryContentDigest(restoredRecord.content),
+    },
+  }], [{ memory_id: existing.memory_id, workspace_id: existing.workspace_id, version: existing.version }])[0]!;
+  return restored;
 }
 
 export function expireMemory(memoryId: string, expiredBy = "system:memory-maintenance"): MemoryRecord | null {
   const existing = getMemory(memoryId);
   if (!existing || existing.status !== "active") return existing;
-  return saveMemoryRecord({
+  const expiredRecord: MemoryRecord = {
     ...existing,
     status: "expired",
     version: existing.version + 1,
     updated_by: expiredBy,
     updated_at: nowIso(),
-  });
+  };
+  const expired = saveMemoryMutation([expiredRecord], [{
+    event_type: "memory_expired",
+    workspace_id: expiredRecord.workspace_id,
+    actor: expiredBy,
+    memory_id: expiredRecord.memory_id,
+    version: expiredRecord.version,
+    data: {
+      content_sha256: memoryContentDigest(expiredRecord.content),
+    },
+  }], [{ memory_id: existing.memory_id, workspace_id: existing.workspace_id, version: existing.version }])[0]!;
+  return expired;
 }
 
 export function createMemoryCandidate(input: {
@@ -482,7 +643,7 @@ export function createMemoryCandidate(input: {
   const proposedMemory = operation === "delete"
     ? null
     : normalizeProposal(input.proposed_memory || {}, targetWorkspaceId, "inferred");
-  return saveCandidateRecord({
+  const candidateRecord: MemoryCandidateRecord = {
     schema_version: 1,
     candidate_id: `memcand_${randomUUID()}`,
     workspace_id: targetWorkspaceId,
@@ -500,10 +661,26 @@ export function createMemoryCandidate(input: {
     resolved_at: null,
     resolution_note: null,
     committed_memory_id: null,
+  };
+  return saveCandidateMutation(candidateRecord, {
+    event_type: "candidate_proposed",
+    workspace_id: candidateRecord.workspace_id,
+    actor: candidateRecord.proposed_by,
+    candidate_id: candidateRecord.candidate_id,
+    data: {
+      operation: candidateRecord.operation,
+      target_memory_id: candidateRecord.target_memory_id,
+      kind: candidateRecord.proposed_memory?.kind ?? null,
+      content_sha256: memoryContentDigest(candidateRecord.proposed_memory?.content ?? null),
+      risk: candidateRecord.risk,
+      autonomy_mode: candidateRecord.autonomy_mode,
+    },
   });
 }
 
 export function listMemoryCandidates(status: MemoryCandidateRecord["status"] | "all" = "pending"): MemoryCandidateRecord[] {
+  const relational = listPrimaryMemoryCandidates(workspaceId(), status);
+  if (relational !== undefined) return relational;
   const storage = getJsonStorageBackend();
   return storage.listJsonFiles(workspaceDir(MEMORY_CANDIDATES_DIR))
     .map((file) => normalizeCandidateRecord(readCandidateFile(file)))
@@ -513,6 +690,8 @@ export function listMemoryCandidates(status: MemoryCandidateRecord["status"] | "
 }
 
 export function getMemoryCandidate(candidateId: string): MemoryCandidateRecord | null {
+  const relational = readPrimaryMemoryCandidate(candidateId, workspaceId());
+  if (relational !== undefined) return relational;
   const storage = getJsonStorageBackend();
   const file = candidatePath(candidateId);
   if (!storage.exists(file)) return null;
@@ -546,6 +725,7 @@ export function approveMemoryCandidate(
   candidateId: string,
   input: { note?: unknown } = {},
 ): { candidate: MemoryCandidateRecord; memory: MemoryRecord } | null {
+  const note = optionalText(input.note, "note", 500);
   const candidate = getMemoryCandidate(candidateId);
   if (!candidate) return null;
   if (candidate.status !== "pending") {
@@ -553,68 +733,121 @@ export function approveMemoryCandidate(
   }
   const resolver = actorId("reviewer");
   const previous = candidate.target_memory_id ? getMemory(candidate.target_memory_id) : null;
+  if ((candidate.operation === "update" || candidate.operation === "delete") && !previous) {
+    throw new MemoryStoreError("memory_not_found", "Target memory was not found in this Workspace.", 404);
+  }
+  if (candidate.operation === "update" && previous?.status === "deleted") {
+    throw new MemoryStoreError("memory_deleted", "Deleted memory cannot be updated.", 409);
+  }
+
+  const timestamp = nowIso();
+  const proposal = candidate.proposed_memory;
+  const records: MemoryRecord[] = [];
+  const expectedMemoryVersions: { memory_id: string; workspace_id: string; version: number }[] = [];
   let memory: MemoryRecord;
-  if (candidate.operation === "delete") {
-    const deleted = candidate.target_memory_id
-      ? deleteMemory(candidate.target_memory_id, resolver)
-      : null;
-    if (!deleted) {
-      throw new MemoryStoreError("memory_not_found", "Target memory was not found in this Workspace.", 404);
+  const events: import("./memory-lifecycle-events.js").MemoryLifecycleEventInput[] = [];
+  if (candidate.operation === "create") {
+    if (!proposal) throw new MemoryStoreError("memory_invalid", "proposed_memory is required for create candidates.");
+    const superseded = proposal.supersedes_memory_id ? getMemory(proposal.supersedes_memory_id) : null;
+    if (proposal.supersedes_memory_id && !superseded) throw new MemoryStoreError("memory_not_found", "Superseded memory was not found in this Workspace.", 404);
+    if (superseded && (superseded.status !== "active" || superseded.scope_kind !== proposal.scope_kind || superseded.scope_id !== proposal.scope_id)) {
+      throw new MemoryStoreError("memory_invalid", "Superseding memory must replace an active memory in the same scope.", 409);
     }
-    memory = deleted;
+    memory = {
+      schema_version: 1, memory_id: `mem_${randomUUID()}`, workspace_id: candidate.workspace_id,
+      ...proposal, status: "active", version: 1, created_by: resolver, created_at: timestamp, updated_by: resolver, updated_at: timestamp,
+    };
+    records.push(memory);
+    events.push({ event_type: "memory_created", workspace_id: memory.workspace_id, actor: resolver, memory_id: memory.memory_id, version: memory.version, data: {
+      scope_kind: memory.scope_kind, scope_id: memory.scope_id, kind: memory.kind, content_sha256: memoryContentDigest(memory.content), origin: memory.source.origin, supersedes_memory_id: memory.supersedes_memory_id ?? null,
+    } });
+    if (superseded) {
+      expectedMemoryVersions.push({ memory_id: superseded.memory_id, workspace_id: superseded.workspace_id, version: superseded.version });
+      records.push({ ...superseded, status: "superseded", version: superseded.version + 1, updated_by: resolver, updated_at: timestamp });
+      events.push({ event_type: "memory_superseded", workspace_id: superseded.workspace_id, actor: resolver, memory_id: superseded.memory_id, version: superseded.version + 1, data: { content_sha256: memoryContentDigest(superseded.content), superseded_by_memory_id: memory.memory_id } });
+    }
   } else if (candidate.operation === "update") {
-    const updated = candidate.target_memory_id
-      ? updateMemory(candidate.target_memory_id, candidate.proposed_memory || {}, resolver)
-      : null;
-    if (!updated) {
-      throw new MemoryStoreError("memory_not_found", "Target memory was not found in this Workspace.", 404);
-    }
-    memory = updated;
+    if (!proposal || !previous) throw new MemoryStoreError("memory_not_found", "Target memory was not found in this Workspace.", 404);
+    memory = { ...previous, ...normalizeProposal({ ...proposal, source: proposal.source ?? previous.source }, previous.workspace_id, previous.source.origin), version: previous.version + 1, updated_by: resolver, updated_at: timestamp };
+    records.push(memory);
+    expectedMemoryVersions.push({ memory_id: previous.memory_id, workspace_id: previous.workspace_id, version: previous.version });
+    events.push({ event_type: "memory_updated", workspace_id: memory.workspace_id, actor: resolver, memory_id: memory.memory_id, version: memory.version, data: { kind: memory.kind, content_sha256: memoryContentDigest(memory.content) } });
   } else {
-    memory = createMemory(candidate.proposed_memory || {}, {
-      origin: candidate.proposed_memory?.source.origin || "inferred",
-      createdBy: resolver,
-      workspaceId: candidate.workspace_id,
-    });
-  }
-  try {
-    const resolved = saveCandidateRecord({
-      ...candidate,
-      status: "approved",
-      resolved_by: resolver,
-      resolved_at: nowIso(),
-      resolution_note: optionalText(input.note, "note", 500),
-      committed_memory_id: memory.memory_id,
-    });
-    recordMemoryCandidateDecision("approved");
-    return { candidate: resolved, memory };
-  } catch (error) {
-    if (candidate.operation === "create") {
-      getJsonStorageBackend().removeJson(memoryPath(memory.memory_id, memory.workspace_id));
-      if (previous) saveMemoryRecord(previous);
-    } else if (previous) {
-      saveMemoryRecord(previous);
+    memory = previous!;
+    expectedMemoryVersions.push({ memory_id: previous!.memory_id, workspace_id: previous!.workspace_id, version: previous!.version });
+    if (previous!.status !== "deleted") {
+      memory = { ...previous!, status: "deleted", version: previous!.version + 1, updated_by: resolver, updated_at: timestamp };
+      records.push(memory);
+      events.push({ event_type: "memory_deleted", workspace_id: memory.workspace_id, actor: resolver, memory_id: memory.memory_id, version: memory.version, data: { content_sha256: memoryContentDigest(memory.content) } });
     }
-    throw error;
   }
+  const resolvedRecord: MemoryCandidateRecord = {
+    ...candidate, status: "approved", resolved_by: resolver, resolved_at: timestamp, resolution_note: note, committed_memory_id: memory.memory_id,
+  };
+  const lifecycleEvents = [...events, {
+    event_type: "candidate_approved" as const, workspace_id: resolvedRecord.workspace_id, actor: resolver, candidate_id: resolvedRecord.candidate_id, memory_id: memory.memory_id,
+    data: { operation: resolvedRecord.operation, committed_memory_id: resolvedRecord.committed_memory_id, content_sha256: memoryContentDigest(memory.content) },
+  }].map(createMemoryLifecycleEvent);
+  let relational: boolean | undefined;
+  try {
+    relational = writePrimaryMemoryTransaction({
+      records, candidates: [resolvedRecord], events: lifecycleEvents, expectedMemoryVersions,
+      pendingCandidate: { candidate_id: candidate.candidate_id, workspace_id: candidate.workspace_id, proposed_at: candidate.proposed_at },
+    });
+  } catch (error) { rethrowMemoryTransactionConflict(error); }
+  if (relational === true) {
+    for (const record of records) {
+      const file = memoryPath(record.memory_id, record.workspace_id); const data = serializeMemoryRecord(record);
+      try { getJsonStorageBackend().writeJson(file, data); } catch (error) { queueMemoryMirrorExport(file, data, error); }
+      try { syncMemoryKnowledgeProvider(record); } catch { /* derived index can be rebuilt */ }
+    }
+    const candidateFile = candidatePath(resolvedRecord.candidate_id, resolvedRecord.workspace_id); const candidateData = serializeMemoryCandidate(resolvedRecord);
+    try { getJsonStorageBackend().writeJson(candidateFile, candidateData); } catch (error) { queueMemoryMirrorExport(candidateFile, candidateData, error); }
+    for (const event of lifecycleEvents) appendDerivedMemoryLifecycleEvent(event);
+    recordMemoryCandidateDecision("approved");
+    return { candidate: resolvedRecord, memory };
+  }
+
+  // Legacy file-json has no multi-file transaction. Preserve its compatibility path.
+  if (candidate.operation === "delete") memory = deleteMemory(candidate.target_memory_id!, resolver)!;
+  else if (candidate.operation === "update") memory = updateMemory(candidate.target_memory_id!, candidate.proposed_memory || {}, resolver)!;
+  else memory = createMemory(candidate.proposed_memory || {}, { origin: candidate.proposed_memory?.source.origin || "inferred", createdBy: resolver, workspaceId: candidate.workspace_id });
+  const resolved = saveCandidateMutation({ ...resolvedRecord, committed_memory_id: memory.memory_id }, {
+    event_type: "candidate_approved", workspace_id: candidate.workspace_id, actor: resolver, candidate_id: candidate.candidate_id, memory_id: memory.memory_id,
+    data: { operation: candidate.operation, committed_memory_id: memory.memory_id, content_sha256: memoryContentDigest(memory.content) },
+  });
+  recordMemoryCandidateDecision("approved");
+  return { candidate: resolved, memory };
 }
 
 export function rejectMemoryCandidate(
   candidateId: string,
   input: { note?: unknown } = {},
 ): MemoryCandidateRecord | null {
+  const note = optionalText(input.note, "note", 500);
   const candidate = getMemoryCandidate(candidateId);
   if (!candidate) return null;
   if (candidate.status !== "pending") {
     throw new MemoryStoreError("memory_candidate_resolved", "Memory candidate has already been resolved.", 409);
   }
-  const resolved = saveCandidateRecord({
+  const resolvedRecord: MemoryCandidateRecord = {
     ...candidate,
     status: "rejected",
     resolved_by: actorId("reviewer"),
     resolved_at: nowIso(),
-    resolution_note: optionalText(input.note, "note", 500),
-  });
+    resolution_note: note,
+  };
+  const resolved = saveCandidateMutation(resolvedRecord, {
+    event_type: "candidate_rejected",
+    workspace_id: resolvedRecord.workspace_id,
+    actor: resolvedRecord.resolved_by || actorId("reviewer"),
+    candidate_id: resolvedRecord.candidate_id,
+    data: {
+      operation: resolvedRecord.operation,
+      target_memory_id: resolvedRecord.target_memory_id,
+      resolution_note: resolvedRecord.resolution_note,
+    },
+  }, true);
   recordMemoryCandidateDecision("rejected");
   return resolved;
 }

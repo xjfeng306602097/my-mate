@@ -60,3 +60,7 @@ boundaries without treating them as text. Provider-native D2 adapters set
 `source.synthetic=false`; deterministic and unrecognized compatibility paths
 set it to true and report unavailable usage. Provider-reported and estimated
 cost are separate nullable fields by contract.
+
+## Known Limitations and Deferred Work
+
+Generated client contracts still require an explicit protocol build before release.

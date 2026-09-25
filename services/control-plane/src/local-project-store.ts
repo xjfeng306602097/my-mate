@@ -7,6 +7,7 @@ import { getJsonStorageBackend } from "./storage-backend.js";
 import type { LocalProjectRecord, PublicLocalProject } from "./types.js";
 import { ensureDir, nowIso, writeJsonAtomic } from "./utils.js";
 import { workspaceCapabilityDigest } from "./workspace-binding-store.js";
+import { listPrimaryProjects, readPrimaryProject, writePrimaryProject } from "./relational/registry/primary-store.js";
 
 function projectPath(projectId: string): string {
   return path.join(LOCAL_PROJECTS_DIR, `${encodeURIComponent(projectId)}.json`);
@@ -45,11 +46,14 @@ export function publicLocalProject(project: LocalProjectRecord): PublicLocalProj
 
 export function saveLocalProject(project: LocalProjectRecord): LocalProjectRecord {
   ensureDir(LOCAL_PROJECTS_DIR);
+  writePrimaryProject(project);
   writeJsonAtomic(projectPath(project.project_id), project);
   return project;
 }
 
 export function listLocalProjects(options?: { includeArchived?: boolean }): LocalProjectRecord[] {
+  const relational = listPrimaryProjects(getActiveWorkspaceId() || undefined);
+  if (relational !== undefined) return relational.filter((project) => options?.includeArchived || project.status !== "archived");
   const storage = getJsonStorageBackend();
   const activeWorkspaceId = getActiveWorkspaceId();
   return storage.listJsonFiles(LOCAL_PROJECTS_DIR)
@@ -60,6 +64,8 @@ export function listLocalProjects(options?: { includeArchived?: boolean }): Loca
 }
 
 export function getLocalProject(projectId: string): LocalProjectRecord | null {
+  const relational = readPrimaryProject(projectId, getActiveWorkspaceId() || undefined);
+  if (relational !== undefined) return relational;
   const storage = getJsonStorageBackend();
   const file = projectPath(projectId);
   if (!storage.exists(file)) return null;
@@ -82,7 +88,9 @@ export function registerLocalProject(input: {
   const fingerprint = rootFingerprint(resolvedRoot);
   const timestamp = nowIso();
   const existing = listLocalProjects({ includeArchived: true }).find(
-    (project) => project.desktop_instance_id === input.desktopInstanceId && project.root_fingerprint === fingerprint,
+    (project) => project.workspace_id === input.workspaceId &&
+      project.desktop_instance_id === input.desktopInstanceId &&
+      project.root_fingerprint === fingerprint,
   );
   if (existing) {
     existing.capability_digest = workspaceCapabilityDigest(input.capabilityId);

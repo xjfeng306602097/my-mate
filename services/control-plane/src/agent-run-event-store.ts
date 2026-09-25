@@ -8,6 +8,7 @@ import type {
   AgentRunEventType,
 } from "./types.js";
 import { generateEventId, nowIso } from "./utils.js";
+import { withWorkflowRuntimeRelationalPrimary } from "./relational/workflow/primary-store.js";
 
 export type AgentRunEventListener = (event: AgentRunEventRecord) => void;
 const listeners = new Map<string, Set<AgentRunEventListener>>();
@@ -65,6 +66,21 @@ function isAgentRunEvent(value: unknown): value is AgentRunEventRecord {
     Number(event.sequence) > 0;
 }
 
+function relationalAgentRunEventRow(value: unknown): AgentRunEventRecord | null {
+  const row = value && typeof value === "object" ? value as Record<string, unknown> : null;
+  if (!row) return null;
+  let envelope: Record<string, unknown> = {};
+  try { envelope = JSON.parse(String(row.payload_json)) as Record<string, unknown>; } catch { throw new Error("Workflow relational AgentRun event payload is invalid."); }
+  return {
+    event_id: String(row.event_id), workspace_id: String(row.workspace_id), dag_id: String(row.dag_id), node_id: String(row.node_id),
+    task_id: String(row.task_id), agent_run_id: String(row.agent_run_id), child_session_id: (envelope.child_session_id as string | null) || null,
+    orchestration_event_id: (envelope.orchestration_event_id as string | null) || null, sequence: Number(row.sequence),
+    type: String(row.type) as AgentRunEventType, status: String(envelope.status || "info") as AgentRunEventStatus,
+    summary: String(envelope.summary || "Agent activity recorded."), payload: (envelope.payload && typeof envelope.payload === "object" ? envelope.payload : {}) as Record<string, unknown>,
+    idempotency_key: (row.idempotency_key as string | null) || null, created_at: String(row.created_at),
+  };
+}
+
 function listStoredAgentRunEvents(agentRunId: string): AgentRunEventRecord[] {
   const storage = getJsonStorageBackend();
   return storage.listJsonFiles(runDir(agentRunId))
@@ -118,9 +134,31 @@ export function listAgentRunEvents(input: {
 }): AgentRunEventRecord[] {
   const afterSequence = Number.isInteger(input.afterSequence) ? Math.max(0, input.afterSequence!) : 0;
   const limit = Number.isInteger(input.limit) ? Math.max(1, Math.min(1_000, input.limit!)) : 250;
-  return listStoredAgentRunEvents(input.agentRunId)
-    .filter((event) => event.workspace_id === input.workspaceId && event.agent_run_id === input.agentRunId)
-    .filter((event) => event.sequence > afterSequence)
+  const relational = withWorkflowRuntimeRelationalPrimary((database) => database.prepare(`
+    SELECT e.event_id, r.workspace_id, r.dag_id, r.node_id, e.agent_run_id, e.sequence, e.type,
+      e.payload_json, e.idempotency_key, e.created_at
+    FROM relational_agent_run_events e JOIN relational_agent_runs r ON r.agent_run_id=e.agent_run_id
+    WHERE e.agent_run_id=? AND r.workspace_id=? AND e.sequence>? ORDER BY e.sequence ASC LIMIT ?
+  `).all(input.agentRunId, input.workspaceId, afterSequence, limit).map(relationalAgentRunEventRow).filter((event): event is AgentRunEventRecord => !!event));
+  if (relational !== undefined) return relational;
+  const storage = getJsonStorageBackend();
+  // Event filenames start with a zero-padded sequence. Page the durable index
+  // directly instead of reading every historical event before applying the
+  // cursor in memory. The high Unicode suffix skips the already-consumed
+  // sequence regardless of the encoded event id that follows it.
+  const afterName = afterSequence > 0
+    ? `${String(afterSequence).padStart(10, "0")}-\uffff`
+    : "";
+  return storage
+    .listJsonFilesPage(runDir(input.agentRunId), { afterName, limit: limit + 1 })
+    .filter((file) => path.basename(file) !== "_cursor.json")
+    .map((file) => storage.readJson<unknown>(file))
+    .filter(isAgentRunEvent)
+    .filter((event) =>
+      event.workspace_id === input.workspaceId &&
+      event.agent_run_id === input.agentRunId &&
+      event.sequence > afterSequence
+    )
     .sort((left, right) => left.sequence - right.sequence)
     .slice(0, limit);
 }
@@ -151,6 +189,26 @@ export function appendAgentRunEvent(input: {
 }): AgentRunEventRecord {
   const storage = getJsonStorageBackend();
   const idempotencyKey = input.idempotencyKey?.trim() || null;
+  const relational = withWorkflowRuntimeRelationalPrimary((database) => database.transaction(() => {
+    const existing = idempotencyKey ? database.prepare(`SELECT e.event_id, r.workspace_id, r.dag_id, r.node_id, e.agent_run_id, e.sequence, e.type, e.payload_json, e.idempotency_key, e.created_at
+      FROM relational_agent_run_events e JOIN relational_agent_runs r ON r.agent_run_id=e.agent_run_id WHERE e.agent_run_id=? AND e.idempotency_key=?`).get(input.agentRunId, idempotencyKey) : undefined;
+    if (existing) return relationalAgentRunEventRow(existing)!;
+    const sequence = Number((database.prepare("SELECT COALESCE(MAX(sequence),0)+1 AS sequence FROM relational_agent_run_events WHERE agent_run_id=?").get(input.agentRunId) as { sequence?: unknown })?.sequence || 1);
+    const event: AgentRunEventRecord = { event_id: generateEventId(), workspace_id: input.workspaceId, dag_id: input.dagId, node_id: input.nodeId, task_id: input.taskId,
+      agent_run_id: input.agentRunId, child_session_id: input.childSessionId || null, orchestration_event_id: input.orchestrationEventId || null,
+      sequence, type: input.type, status: input.status, summary: input.summary.trim().slice(0, 4_000) || "Agent activity recorded.", payload: input.payload || {}, idempotency_key: idempotencyKey, created_at: nowIso() };
+    database.prepare(`INSERT INTO relational_agent_run_events(event_id,agent_run_id,sequence,type,payload_json,idempotency_key,created_at)
+      VALUES(?,?,?,?,?,?,?)`).run(event.event_id, event.agent_run_id, event.sequence, event.type, JSON.stringify({ child_session_id: event.child_session_id, orchestration_event_id: event.orchestration_event_id, summary: event.summary, status: event.status, payload: event.payload }), event.idempotency_key || `event:${event.event_id}`, event.created_at);
+    return event;
+  }));
+  if (relational !== undefined) {
+    const event = relational as AgentRunEventRecord;
+    storage.writeJson(cursorPath(input.agentRunId), { workspace_id: input.workspaceId, agent_run_id: input.agentRunId, last_sequence: event.sequence, updated_at: event.created_at });
+    if (idempotencyKey) storage.writeJson(idempotencyPath(input.agentRunId, idempotencyKey), { workspace_id: input.workspaceId, agent_run_id: input.agentRunId, idempotency_key: idempotencyKey, event });
+    storage.writeJson(eventPath(input.agentRunId, event.sequence, event.event_id), event);
+    publishAgentRunEvent(event);
+    return event;
+  }
   if (idempotencyKey) {
     const indexPath = idempotencyPath(input.agentRunId, idempotencyKey);
     if (storage.exists(indexPath)) {

@@ -125,3 +125,25 @@ test("Workboard counts DOCX and PDF once while retaining source-code changes", (
   assert.equal(merged.length, 3);
   assert.deepEqual(merged.map((item) => item.title), ["solar-terms.docx", "solar-terms.pdf", "src/app.ts"]);
 });
+
+test("conversation outputs merge only with their explicit Change Set and full relative path", () => {
+  const artifact = { title: "report.md", artifactId: "report", uri: "/api/report/download" };
+  const workspace = [
+    { title: "draft/report.md", relativePath: "draft/report.md", origin: "conversation", changeSetId: "other" },
+    { title: "final/report.md", relativePath: "final/report.md", origin: "conversation", changeSetId: "source" },
+  ];
+  const detail = { messages: [{ kind: "artifact_card", content: { artifact_id: "report", pending_change_set_id: "source", pending_relative_path: "final/report.md" } }] };
+  const merged = mergeArtifactWorkspaceItems([artifact], workspace, detail);
+  assert.equal(merged.length, 2);
+  assert.equal(merged[0].artifactId, undefined);
+  assert.equal(merged[1].artifactId, "report");
+  assert.equal(merged[1].uri, "/api/report/download");
+  assert.equal(mergeArtifactWorkspaceItems([artifact], workspace).length, 3);
+  assert.equal(mergeArtifactWorkspaceItems([artifact], [{ ...workspace[1], changeSetId: "other", origin: "artifact" }], detail).length, 2);
+  assert.equal(mergeArtifactWorkspaceItems([artifact], [{ ...workspace[1], relativePath: "draft/report.md" }], detail).length, 2);
+  const attachmentDetail = { attachments: [{ attachment_id: "report", metadata: detail.messages[0].content }] };
+  assert.equal(mergeArtifactWorkspaceItems([artifact], workspace, attachmentDetail).length, 2);
+  const published = { attachment_id: "report", metadata: { publication_status: "published", pending_change_set_id: null, pending_relative_path: null, applied_change_set_id: "source", published_relative_path: "final/report.md" } };
+  assert.equal(mergeArtifactWorkspaceItems([artifact], workspace, { attachments: [published] }).length, 2);
+  assert.equal(mergeArtifactWorkspaceItems([artifact], workspace, { messages: [{ kind: "artifact_card", content: { ...published.metadata, artifact_id: "report" } }] }).length, 2);
+});

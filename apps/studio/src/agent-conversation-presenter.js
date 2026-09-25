@@ -129,6 +129,21 @@ export function buildAgentEventConversation(events = []) {
       current.text += event.payload.text;
       continue;
     }
+    if (event?.type === "agent.message.completed" && typeof event.payload?.text === "string") {
+      const text = event.payload.text.trim();
+      if (current) {
+        flush();
+      } else if (text && !conversation.some((entry) => entry.role === "agent" && entry.text === text)) {
+        conversation.push({
+          role: "agent",
+          source: "event",
+          text,
+          created_at: event.created_at || null,
+          sequence: Number(event.sequence || 0),
+        });
+      }
+      continue;
+    }
     flush();
     if (event?.type === "agent.progress" && typeof event.summary === "string" && event.summary.trim()) {
       conversation.push({

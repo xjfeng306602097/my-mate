@@ -1,4 +1,5 @@
 import path from "node:path";
+import { createHash } from "node:crypto";
 import { getProviderDescriptor, providerCredentialEnvNames } from "@my-mate/shared-types/provider-descriptor";
 import { PROVIDER_CONNECTIONS_DIR } from "./config.js";
 import { getActiveWorkspaceId } from "./request-security.js";
@@ -14,9 +15,11 @@ import type {
 import { ensureDir, nowIso, slugify, writeJsonAtomic } from "./utils.js";
 import { validateProviderConnection } from "./validators.js";
 import {
-  hasManagedProviderCredential,
-  setManagedProviderCredential,
+  createManagedProviderCredentialEnvelope,
+  managedProviderCredentialStatus,
+  writeManagedProviderCredentialCompatibilityEnvelope,
 } from "./provider-secret-store.js";
+import { deletePrimaryProvider, listPrimaryProviders, readPrimaryProvider, writePrimaryModelDeployment, writePrimaryProvider, writePrimaryProviderDefinition, writePrimaryProviderWithSecretEnvelope } from "./relational/registry/primary-store.js";
 
 export const DEFAULT_PROVIDER_MAX_INPUT_TOKENS = 524_288;
 export const DEFAULT_PROVIDER_MAX_OUTPUT_TOKENS = 65_536;
@@ -28,15 +31,30 @@ export const MAX_PROVIDER_INPUT_TOKENS = 1_048_576;
 export const MAX_PROVIDER_OUTPUT_TOKENS = 131_072;
 export const MAX_PROVIDER_TOOL_ROUNDS = 128;
 
+function syncRelationalProviderIdentity(record: ProviderConnectionRecord): void {
+  const providerId = `provider_${slugify(record.provider || record.name || record.connection_id)}`;
+  const provider = {
+    provider_id: providerId, workspace_id: record.workspace_id || "default", name: record.provider || record.name,
+    protocol: record.protocol, provider_family: record.provider || "custom", capabilities: ["chat", "streaming", ...(record.max_tool_rounds > 0 ? ["tools"] : [])],
+    status: record.status, metadata: { source: "provider-connection", connection_id: record.connection_id }, created_at: record.created_at, updated_at: record.updated_at,
+  };
+  writePrimaryProviderDefinition(provider);
+  for (const model of [...new Set([record.default_model, ...record.models].filter((value): value is string => typeof value === "string" && !!value.trim()))]) {
+    const limits = resolveProviderModelLimits(record, model);
+    writePrimaryModelDeployment({ deployment_id: `deployment_${record.connection_id}_${slugify(model)}`, workspace_id: record.workspace_id || "default", provider_id: providerId, connection_id: record.connection_id, model, display_name: `${record.name} / ${model}`, modalities: ["text"], context_window: limits.context_window, max_output_tokens: limits.max_output_tokens, supports_tools: record.max_tool_rounds > 0, supports_streaming: true, status: record.status, connection_revision: createHash("sha256").update(JSON.stringify({ updated_at: record.updated_at, model, context_window: limits.context_window, max_output_tokens: limits.max_output_tokens })).digest("hex"), metadata: { source: "provider-connection" }, created_at: record.created_at, updated_at: record.updated_at });
+  }
+}
+
 function normalizeTokenLimit(
   value: unknown,
   fallback: number,
   minimum: number,
   maximum: number,
+  field = "token_limit",
 ): number {
-  return typeof value === "number" && Number.isInteger(value) && value >= minimum && value <= maximum
-    ? value
-    : fallback;
+  if (value === undefined || value === null) return fallback;
+  if (typeof value === "number" && Number.isInteger(value) && value >= minimum && value <= maximum) return value;
+  throw new Error(`${field} must be an integer between ${minimum} and ${maximum}.`);
 }
 
 function finiteNonNegativeNumber(value: unknown): number | null {
@@ -129,10 +147,10 @@ function normalizeVerification(
     tool_definitions: hasCompleteCapabilities ? stored.capabilities!.tool_definitions! : legacyVerified,
     tool_continuation: hasCompleteCapabilities ? stored.capabilities!.tool_continuation! : legacyVerified,
   };
-  const fullyVerified = stored.status === "verified" &&
-    capabilities.generation && capabilities.tool_definitions && capabilities.tool_continuation;
+  const basicVerified = stored.status === "verified" &&
+    capabilities.generation && capabilities.tool_definitions;
   return {
-    status: fullyVerified ? "verified" : "failed",
+    status: basicVerified ? "verified" : "failed",
     tested_at: stored.tested_at,
     detail: !hasCompleteCapabilities && stored.status === "verified" && !trustExplicitLegacyVerification
       ? "Retest required: the previous Connection test did not verify tool-result continuation."
@@ -146,6 +164,29 @@ function normalizeVerification(
       tool_continuation_ms: finiteNonNegativeNumber(stored.timings?.tool_continuation_ms),
     },
   };
+}
+
+function modelVerifications(record: ProviderConnectionRecord): ProviderConnectionVerification[] {
+  const byModel = new Map<string, ProviderConnectionVerification>();
+  // The legacy latest probe remains authoritative for its model, including failures.
+  for (const candidate of [...(record.model_verifications || []), record.verification]) {
+    const verification = normalizeVerification(candidate);
+    if (verification?.model && record.models.includes(verification.model)) {
+      byModel.set(verification.model, verification);
+    }
+  }
+  return [...byModel.values()];
+}
+
+export function providerModelVerification(
+  record: ProviderConnectionRecord,
+  model: string | null | undefined,
+): ProviderConnectionVerification | null {
+  return modelVerifications(record).find((item) => item.model === model) || null;
+}
+
+export function hasVerifiedProviderModel(record: ProviderConnectionRecord): boolean {
+  return modelVerifications(record).some((item) => item.status === "verified");
 }
 
 function normalizeRecord(record: ProviderConnectionRecord): ProviderConnectionRecord {
@@ -162,12 +203,14 @@ function normalizeRecord(record: ProviderConnectionRecord): ProviderConnectionRe
       DEFAULT_PROVIDER_MAX_INPUT_TOKENS,
       4_096,
       MAX_PROVIDER_INPUT_TOKENS,
+      "max_input_tokens",
     ),
     max_output_tokens: normalizeTokenLimit(
       record.max_output_tokens,
       DEFAULT_PROVIDER_MAX_OUTPUT_TOKENS,
       1_024,
       MAX_PROVIDER_OUTPUT_TOKENS,
+      "max_output_tokens",
     ),
     context_compression_enabled:
       typeof record.context_compression_enabled === "boolean"
@@ -178,21 +221,25 @@ function normalizeRecord(record: ProviderConnectionRecord): ProviderConnectionRe
       DEFAULT_CONTEXT_COMPRESSION_THRESHOLD_PERCENT,
       50,
       95,
+      "context_compression_threshold_percent",
     ),
     max_continuation_rounds: normalizeTokenLimit(
       record.max_continuation_rounds,
       DEFAULT_MAX_CONTINUATION_ROUNDS,
       0,
       32,
+      "max_continuation_rounds",
     ),
     max_tool_rounds: normalizeTokenLimit(
       record.max_tool_rounds,
       DEFAULT_MAX_TOOL_ROUNDS,
       1,
       MAX_PROVIDER_TOOL_ROUNDS,
+      "max_tool_rounds",
     ),
     credential_source: record.credential_source || "environment",
     verification: normalizeVerification(record.verification),
+    model_verifications: modelVerifications({ ...record, models }),
   };
 }
 
@@ -263,6 +310,8 @@ function assertValid(record: ProviderConnectionRecord): void {
 
 export function listProviderConnections(status?: RegistryStatus): ProviderConnectionRecord[] {
   const workspaceId = getActiveWorkspaceId();
+  const relational = listPrimaryProviders(workspaceId || undefined);
+  if (relational !== undefined) return relational.map(normalizeRecord).filter((item) => !status || item.status === status);
   return getJsonStorageBackend().listJsonFiles(PROVIDER_CONNECTIONS_DIR)
     .map((file) => readAndMigrateRecord(file))
     .filter((item) => !workspaceId || item.workspace_id === workspaceId)
@@ -271,6 +320,8 @@ export function listProviderConnections(status?: RegistryStatus): ProviderConnec
 }
 
 export function getProviderConnection(connectionId: string): ProviderConnectionRecord | null {
+  const relational = readPrimaryProvider(connectionId, getActiveWorkspaceId() || undefined);
+  if (relational !== undefined) return relational ? normalizeRecord(relational) : null;
   const file = connectionPath(connectionId);
   if (!getJsonStorageBackend().exists(file)) return null;
   const record = readAndMigrateRecord(file);
@@ -278,25 +329,23 @@ export function getProviderConnection(connectionId: string): ProviderConnectionR
   return workspaceId && record.workspace_id !== workspaceId ? null : record;
 }
 
-function retainedVerification(
+function canRetainVerification(
   current: ProviderConnectionRecord | null,
   next: ProviderConnectionRecord,
   apiKeyChanged: boolean,
-): ProviderConnectionRecord["verification"] {
-  if (!current?.verification || apiKeyChanged) return null;
-  const verifiedModel = current.verification.model?.trim();
-  if (!verifiedModel || !next.models.includes(verifiedModel)) return null;
+): boolean {
+  if (!current || apiKeyChanged) return false;
 
   const connectionChanged =
     current.agent_runtime !== next.agent_runtime ||
     current.provider !== next.provider ||
     current.protocol !== next.protocol ||
     current.base_url !== next.base_url ||
-    current.default_model !== next.default_model ||
+    current.workspace_id !== next.workspace_id ||
     current.credential_source !== next.credential_source ||
     current.credential_env !== next.credential_env ||
     current.status !== next.status;
-  return connectionChanged ? null : current.verification;
+  return !connectionChanged;
 }
 
 export function upsertProviderConnection(input: UpsertProviderConnectionRequest): ProviderConnectionRecord {
@@ -361,18 +410,21 @@ export function upsertProviderConnection(input: UpsertProviderConnectionRequest)
       current?.context_compression_threshold_percent || DEFAULT_CONTEXT_COMPRESSION_THRESHOLD_PERCENT,
       50,
       95,
+      "context_compression_threshold_percent",
     ),
     max_continuation_rounds: normalizeTokenLimit(
       input.max_continuation_rounds,
       current?.max_continuation_rounds ?? DEFAULT_MAX_CONTINUATION_ROUNDS,
       0,
       32,
+      "max_continuation_rounds",
     ),
     max_tool_rounds: normalizeTokenLimit(
       input.max_tool_rounds,
       current?.max_tool_rounds ?? DEFAULT_MAX_TOOL_ROUNDS,
       1,
       MAX_PROVIDER_TOOL_ROUNDS,
+      "max_tool_rounds",
     ),
     credential_source: credentialSource,
     credential_env: credentialEnv,
@@ -382,16 +434,37 @@ export function upsertProviderConnection(input: UpsertProviderConnectionRequest)
     created_at: current?.created_at || timestamp,
     updated_at: timestamp,
   };
-  record.verification = retainedVerification(current, record, Boolean(input.api_key?.trim()));
+  if (current && canRetainVerification(current, record, Boolean(input.api_key?.trim()))) {
+    record.verification = current.verification?.model && record.models.includes(current.verification.model)
+      ? current.verification : null;
+    record.model_verifications = modelVerifications(current).filter((item) => record.models.includes(item.model!));
+  } else {
+    record.model_verifications = [];
+  }
   assertValid(record);
-  if (input.api_key?.trim()) {
-    setManagedProviderCredential({
+  const credential = input.api_key?.trim()
+    ? createManagedProviderCredentialEnvelope({
       connectionId,
       workspaceId: record.workspace_id,
       apiKey: input.api_key,
-    });
+    })
+    : null;
+  const relationalPrimary = credential
+    ? writePrimaryProviderWithSecretEnvelope(record, credential)
+    : writePrimaryProvider(record);
+  syncRelationalProviderIdentity(record);
+  const writeMirrors = () => {
+    writeJsonAtomic(connectionPath(connectionId), record);
+    if (credential) writeManagedProviderCredentialCompatibilityEnvelope(credential);
+  };
+  // Legacy storage can commit both mirror records together. Relational-primary
+  // has already committed its authoritative pair in one SQLite transaction.
+  if (relationalPrimary) writeMirrors();
+  else {
+    const storage = getJsonStorageBackend();
+    if (storage.transaction) storage.transaction(writeMirrors);
+    else writeMirrors();
   }
-  writeJsonAtomic(connectionPath(connectionId), record);
   return record;
 }
 
@@ -417,11 +490,17 @@ export function recordProviderConnectionVerification(
 ): ProviderConnectionRecord {
   const current = getProviderConnection(connectionId);
   if (!current) throw new Error("PROVIDER_CONNECTION_NOT_FOUND");
+  if (verification.model && !current.models.includes(verification.model)) {
+    throw new Error("PROVIDER_VERIFICATION_MODEL_NOT_DECLARED");
+  }
   // Direct callers are trusted internal fixtures/services that historically
   // used status=verified as the complete assertion. Persist the explicit
   // capability shape for them; stored legacy records still require a retest.
   const next = { ...current, verification: normalizeVerification(verification, true) };
+  next.model_verifications = modelVerifications(next);
   assertValid(next);
+  writePrimaryProvider(next);
+  syncRelationalProviderIdentity(next);
   writeJsonAtomic(connectionPath(connectionId), next);
   return next;
 }
@@ -431,6 +510,19 @@ export function disableProviderConnection(connectionId: string): ProviderConnect
   if (!current) throw new Error("PROVIDER_CONNECTION_NOT_FOUND");
   const next = { ...current, status: "disabled" as const, updated_at: nowIso() };
   assertValid(next);
+  writePrimaryProvider(next);
+  syncRelationalProviderIdentity(next);
+  writeJsonAtomic(connectionPath(connectionId), next);
+  return next;
+}
+
+export function enableProviderConnection(connectionId: string): ProviderConnectionRecord {
+  const current = getProviderConnection(connectionId);
+  if (!current) throw new Error("PROVIDER_CONNECTION_NOT_FOUND");
+  const next = { ...current, status: "active" as const, updated_at: nowIso() };
+  assertValid(next);
+  writePrimaryProvider(next);
+  syncRelationalProviderIdentity(next);
   writeJsonAtomic(connectionPath(connectionId), next);
   return next;
 }
@@ -440,6 +532,7 @@ export function deleteProviderConnectionRecord(connectionId: string): boolean {
   if (!current) throw new Error("PROVIDER_CONNECTION_NOT_FOUND");
   if (current.status !== "disabled") throw new Error("PROVIDER_CONNECTION_MUST_BE_DISABLED");
   const file = connectionPath(connectionId);
+  deletePrimaryProvider(connectionId);
   getJsonStorageBackend().removeJson(file);
   return true;
 }
@@ -465,10 +558,15 @@ export function snapshotProviderConnection(
 
 export function providerConnectionStatus(record: ProviderConnectionRecord): {
   credential_configured: boolean;
+  credential_status: "configured" | "missing" | "unavailable";
 } {
+  const credentialStatus = record.credential_source === "managed"
+    ? managedProviderCredentialStatus(record.connection_id)
+    : typeof process.env[record.credential_env] === "string" && !!process.env[record.credential_env]?.trim()
+      ? "configured"
+      : "missing";
   return {
-    credential_configured: record.credential_source === "managed"
-      ? hasManagedProviderCredential(record.connection_id)
-      : typeof process.env[record.credential_env] === "string" && !!process.env[record.credential_env]?.trim(),
+    credential_configured: credentialStatus === "configured",
+    credential_status: credentialStatus,
   };
 }

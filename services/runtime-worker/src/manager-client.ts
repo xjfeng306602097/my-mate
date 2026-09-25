@@ -1,18 +1,34 @@
 import WebSocket, { type RawData } from "ws";
-import { getHarnessCapabilities, getSupportedHarnesses } from "./harness/factory.js";
+import {
+  getHarnessCapabilities,
+  getHarnessTelemetry,
+  getMissingWorkerCapabilities,
+  getSupportedHarnesses,
+  getWorkerCapabilities,
+} from "./harness/factory.js";
 import { getRuntimeWorkerBuildInfo } from "./build-info.js";
 import { buildWorkerEvidenceV2 } from "./evidence-normalizer.js";
 import { runRuntimeWorkerJob } from "./worker-runtime.js";
 import {
+  acknowledgeWorkerMessage,
+  listPendingWorkerMessages,
+  persistWorkerMessage,
+  WorkerMessageSpoolCapacityError,
+} from "./message-spool.js";
+import {
   createRuntimeMessageBase,
   isRuntimeProtocolMessage,
   runtimeEventIdempotencyKey,
+  conversationTurnJobValidationError,
   type JobAckMessage,
   type JobControlAckMessage,
   type JobControlMessage,
   type ManagerToWorkerMessage,
   type NormalizedExecutionReport,
   type RuntimeWorkerJob,
+  type ConversationTurnDispatchMessage,
+  type ConversationTurnJob,
+  type ConversationTurnMessage,
   type WorkerEvidence,
   type WorkerEvent,
   type WorkerToManagerMessage,
@@ -52,23 +68,11 @@ function isRuntimeWorkerJob(value: unknown): value is RuntimeWorkerJob {
   );
 }
 
-function configuredWorkerCapabilities(): string[] {
-  const configured = (process.env.MY_MATE_WORKER_CAPABILITIES || "")
-    .split(/[\s,]+/)
-    .map((value) => value.trim())
-    .filter(Boolean);
-  return [
-    ...new Set([
-      "workspace",
-      "artifacts",
-      "handoff",
-      "evidence",
-      "control.cancel",
-      "control.resume",
-      "human-gate.native",
-      ...configured,
-    ]),
-  ];
+function hasFiniteToolRoundBudget(job: RuntimeWorkerJob): boolean {
+  const inputPayload = (job.envelope as { input_payload?: unknown }).input_payload;
+  return Boolean(inputPayload && typeof inputPayload === "object" && !Array.isArray(inputPayload) &&
+    typeof (inputPayload as Record<string, unknown>).max_tool_rounds === "number" &&
+    Number.isFinite((inputPayload as Record<string, unknown>).max_tool_rounds));
 }
 
 export class RuntimeWorkerManagerClient {
@@ -86,6 +90,12 @@ export class RuntimeWorkerManagerClient {
     reject: (error: Error) => void;
   } | null = null;
   private readonly completedJobs = new Set<string>();
+  // Keep protocol messages produced while the socket is reconnecting. This
+  // is intentionally bounded: a worker process restart still requires the
+  // Control Plane's durable job recovery path, while a transient WebSocket
+  // flap can replay the exact event/evidence envelopes without loss.
+  private readonly outboundQueue: WorkerToManagerMessage[] = [];
+  private readonly maxOutboundQueue = 4096;
   private messageChain: Promise<void> = Promise.resolve();
 
   constructor(private readonly options: RuntimeWorkerManagerClientOptions) {}
@@ -125,7 +135,10 @@ export class RuntimeWorkerManagerClient {
         this.scheduleReconnect();
       }
     });
-    socket.on("error", () => {
+    socket.on("error", (error) => {
+      if (process.env.MY_MATE_RUNTIME_WORKER_DEBUG === "1") {
+        console.error(`Runtime Worker manager socket error: ${error instanceof Error ? error.message : String(error)}`);
+      }
       // The close handler owns reconnection.
     });
   }
@@ -138,7 +151,7 @@ export class RuntimeWorkerManagerClient {
       worker_id: this.options.workerId,
       token: this.options.token,
       version: this.options.version || build.version,
-      capabilities: configuredWorkerCapabilities(),
+      capabilities: getWorkerCapabilities(),
       supported_harnesses: getSupportedHarnesses(),
       harness_capabilities: getHarnessCapabilities(),
       metadata: {
@@ -148,6 +161,7 @@ export class RuntimeWorkerManagerClient {
         lease_id: process.env.MY_MATE_WORKER_LEASE_ID || null,
         workspace: process.env.MY_MATE_WORKSPACE || null,
         build,
+        harness_telemetry: getHarnessTelemetry(),
         ...(this.options.metadata || {}),
       },
     });
@@ -168,10 +182,41 @@ export class RuntimeWorkerManagerClient {
       this.registered = true;
       this.heartbeatIntervalMs = Math.max(1000, message.heartbeat_interval_ms);
       this.startHeartbeat();
+      await this.flushOutboundQueue();
+      return;
+    }
+    if (message.kind === "worker.message_ack") {
+      if (
+        message.worker_id === this.options.workerId &&
+        (message.status === "durable" || message.status === "duplicate" ||
+          (message.status === "rejected" && message.reason === "spool_quarantined"))
+      ) {
+        // A quarantined message is permanently rejected by the Manager after
+        // bounded handler failures. Drop only that exact poison record so a
+        // reconnect cannot replay it forever; other rejected messages remain
+        // durable for operator diagnosis.
+        acknowledgeWorkerMessage(message.acknowledged_message_id);
+      }
+      return;
+    }
+    if (message.kind === "protocol.error") {
+      if (process.env.MY_MATE_RUNTIME_WORKER_DEBUG === "1") {
+        console.error(`Runtime Worker manager protocol error: ${message.code} ${message.message}`);
+      }
+      if (message.code === "event_sequence_gap" || message.code === "evidence_sequence_gap") {
+        // The Hub deliberately rejects a non-contiguous event and closes the
+        // socket. Closing here as well handles peers that only send the error;
+        // reconnecting replays the durable worker spool in sequence.
+        this.socket?.close(1012, `${message.code} recovery`);
+      }
       return;
     }
     if (message.kind === "job.dispatch") {
       void this.handleJob(message.job);
+      return;
+    }
+    if (message.kind === "turn.dispatch") {
+      void this.rejectConversationTurn(message);
       return;
     }
     if (message.kind === "job.control") {
@@ -184,6 +229,32 @@ export class RuntimeWorkerManagerClient {
         setTimeout(() => process.exit(0), 25).unref();
       }
     }
+  }
+
+  /**
+   * The base Worker image deliberately has no privileged conversation executor.
+   * A deployment must inject one and advertise that capability; pretending the
+   * generic RuntimeWorkerJob harness executed this envelope would bypass the
+   * Control Plane tool/checkpoint authority boundary.
+   */
+  private async rejectConversationTurn(message: ConversationTurnDispatchMessage): Promise<void> {
+    const job = message.job as ConversationTurnJob;
+    const validationError = conversationTurnJobValidationError(job);
+    const sentAt = new Date().toISOString();
+    const failure: ConversationTurnMessage = {
+      ...createRuntimeMessageBase({ sentAt }),
+      kind: "turn.failed",
+      worker_id: this.options.workerId,
+      turn_protocol_version: 1,
+      turn_id: validationError ? "invalid-turn" : job.turn_id,
+      job_id: validationError ? "invalid-job" : job.job_id,
+      channel: "conversation",
+      sequence: 1,
+      code: validationError ? "invalid_conversation_turn_job" : "conversation_turn_executor_unavailable",
+      message: validationError || "This Runtime Worker has no registered ConversationTurn executor.",
+      retryable: true,
+    };
+    await this.send(failure);
   }
 
   private async handleJob(jobValue: unknown): Promise<void> {
@@ -200,6 +271,10 @@ export class RuntimeWorkerManagerClient {
       this.sendAck({ jobId: job.job_id, status: "duplicate", reason: null });
       return;
     }
+    if (this.activeJobId === job.job_id) {
+      this.sendAck({ jobId: job.job_id, status: "duplicate", reason: "Job is already active on this worker." });
+      return;
+    }
     if (this.activeJobId) {
       this.sendAck({
         jobId: job.job_id,
@@ -208,11 +283,39 @@ export class RuntimeWorkerManagerClient {
       });
       return;
     }
-    if (!getSupportedHarnesses().includes(job.harness.agent_runtime)) {
+    const jobEnv = { ...process.env, ...job.provision.env };
+    if (!getSupportedHarnesses(jobEnv).includes(job.harness.agent_runtime)) {
       this.sendAck({
         jobId: job.job_id,
         status: "unsupported_runtime",
         reason: `Harness ${job.harness.agent_runtime} is not available in this worker image.`,
+      });
+      return;
+    }
+    const missingCapabilities = getMissingWorkerCapabilities(
+      job.provision.required_capabilities,
+      job.harness.agent_runtime,
+      jobEnv,
+    );
+    if (missingCapabilities.length > 0) {
+      this.sendAck({
+        jobId: job.job_id,
+        status: "rejected",
+        reason: `Runtime worker is missing capabilities: ${missingCapabilities.join(", ")}.`,
+      });
+      return;
+    }
+    // A finite budget is a hard admission contract. Reject before the ACK and
+    // before getHarness() can start a provider when this Worker does not have
+    // a pre-tool admission callback for the requested harness. The Control
+    // Plane normally routes these jobs to Direct, but this check also protects
+    // against stale Worker registrations and dispatch races.
+    if (hasFiniteToolRoundBudget(job) &&
+        getHarnessCapabilities(jobEnv)[job.harness.agent_runtime]?.tool_budget_admission !== "pre_tool") {
+      this.sendAck({
+        jobId: job.job_id,
+        status: "rejected",
+        reason: `Harness ${job.harness.agent_runtime} cannot enforce a finite tool-round budget before tool execution.`,
       });
       return;
     }
@@ -228,7 +331,7 @@ export class RuntimeWorkerManagerClient {
         signal: this.activeAbortController.signal,
         emitEvidence: async (evidence) => {
           lastEvidenceSequence = evidence.sequence || lastEvidenceSequence;
-          this.sendEvidence(evidence);
+          await this.sendEvidence(evidence);
         },
       });
       for (const event of result.events) {
@@ -248,12 +351,12 @@ export class RuntimeWorkerManagerClient {
           const resumed = new Promise<Record<string, unknown> | null>((resolve, reject) => {
             this.activeHumanGate = { gateId: gate.gate_id, resolve, reject };
           });
-          this.sendEvent(event);
+          await this.sendEvent(event);
           await resumed;
           this.activeHumanGate = null;
           continue;
         }
-        this.sendEvent(event);
+        await this.sendEvent(event);
       }
       this.completedJobs.add(job.job_id);
       if (this.completedJobs.size > 128) {
@@ -317,8 +420,8 @@ export class RuntimeWorkerManagerClient {
           created_at: report.created_at,
         },
       });
-      this.sendEvidence(errorEvidence);
-      this.sendEvent(event);
+      await this.sendEvidence(errorEvidence);
+      await this.sendEvent(event);
     } finally {
       this.activeHumanGate = null;
       this.activeJobId = null;
@@ -388,8 +491,8 @@ export class RuntimeWorkerManagerClient {
     });
   }
 
-  private sendEvent(event: WorkerEvent): void {
-    this.send({
+  private sendEvent(event: WorkerEvent): Promise<void> {
+    return this.send({
       ...createRuntimeMessageBase(),
       kind: "worker.event",
       worker_id: this.options.workerId,
@@ -397,8 +500,8 @@ export class RuntimeWorkerManagerClient {
     });
   }
 
-  private sendEvidence(evidence: WorkerEvidence): void {
-    this.send({
+  private sendEvidence(evidence: WorkerEvidence): Promise<void> {
+    return this.send({
       ...createRuntimeMessageBase(),
       kind: "worker.evidence",
       worker_id: this.options.workerId,
@@ -415,7 +518,7 @@ export class RuntimeWorkerManagerClient {
       kind: "worker.heartbeat",
       worker_id: this.options.workerId,
       active_job_id: this.activeJobId,
-    });
+    }, { queueWhenOffline: false });
   }
 
   private startHeartbeat(): void {
@@ -446,10 +549,58 @@ export class RuntimeWorkerManagerClient {
     this.reconnectTimer.unref();
   }
 
-  private send(message: WorkerToManagerMessage): void {
+  private async flushOutboundQueue(): Promise<void> {
+    if (this.socket?.readyState !== WebSocket.OPEN) return;
+    const queued = this.outboundQueue.splice(0, this.outboundQueue.length);
+    const replayedIds = new Set<string>();
+    for (const message of listPendingWorkerMessages(this.options.workerId)) {
+      replayedIds.add(message.message_id);
+      await this.send(message, { queueWhenOffline: true });
+    }
+    for (const message of queued) {
+      if (replayedIds.has(message.message_id)) continue;
+      await this.send(message, { queueWhenOffline: true });
+    }
+  }
+
+  private async send(
+    message: WorkerToManagerMessage,
+    options: { queueWhenOffline?: boolean } = {},
+  ): Promise<void> {
+    if (message.kind === "worker.event" || message.kind === "worker.evidence" || message.kind.startsWith("turn.")) {
+      await this.persistDurableMessage(message);
+    }
     if (this.socket?.readyState !== WebSocket.OPEN) {
+      if (options.queueWhenOffline !== false && message.kind !== "worker.heartbeat") {
+        if (this.outboundQueue.length >= this.maxOutboundQueue) this.outboundQueue.shift();
+        this.outboundQueue.push(message);
+      }
       return;
     }
-    this.socket.send(JSON.stringify(message));
+    try {
+      this.socket.send(JSON.stringify(message));
+    } catch {
+      if (options.queueWhenOffline !== false && message.kind !== "worker.heartbeat") {
+        if (this.outboundQueue.length >= this.maxOutboundQueue) this.outboundQueue.shift();
+        this.outboundQueue.push(message);
+      }
+    }
+  }
+
+  private async persistDurableMessage(message: WorkerToManagerMessage): Promise<void> {
+    for (;;) {
+      try {
+        persistWorkerMessage(message);
+        return;
+      } catch (error) {
+        if (!(error instanceof WorkerMessageSpoolCapacityError) || this.stopping) {
+          throw error;
+        }
+        // Durable output is backpressured until an acknowledgement frees a
+        // slot. It remains on the worker's filesystem and will be replayed
+        // after reconnect; dropping it would violate the delivery contract.
+        await new Promise((resolve) => setTimeout(resolve, 100));
+      }
+    }
   }
 }

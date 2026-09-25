@@ -1,0 +1,193 @@
+/* Task Activity feature layer. Keep layout ownership out of the global sheet. */
+.task-workspace-rail {
+  contain: layout paint;
+}
+
+/* Agent and Workflow inspection use the same quiet, task-first surface. */
+.prototype-secondary-surface { color: var(--color-text, #172033); }
+
+.prototype-secondary-surface .agent-delegation-drawer-header,
+.prototype-secondary-surface .agent-delegation-drawer-meta,
+.prototype-secondary-surface .agent-delegation-drawer-footer {
+  padding-right: 20px;
+  padding-left: 20px;
+}
+
+.prototype-secondary-surface .agent-delegation-drawer-header {
+  padding-top: 20px;
+  padding-bottom: 18px;
+  background: var(--color-surface, #fff);
+}
+
+.prototype-secondary-surface .agent-delegation-drawer-header h3 {
+  font-size: 18px;
+  line-height: 1.45;
+}
+
+.agent-drawer-context { display: flex; flex-wrap: wrap; gap: 0; }
+.agent-drawer-context span + span::before { padding: 0 7px; color: var(--color-text-muted, #566174); content: "·"; }
+
+.prototype-secondary-surface .agent-delegation-drawer-meta {
+  justify-content: space-between;
+  background: var(--color-canvas, #f5f7fa);
+}
+
+.agent-delegation-current-work {
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 9px;
+}
+
+.agent-delegation-current-work > span:last-child {
+  min-width: 0;
+  color: var(--color-text-muted, #566174);
+  font-size: 12px;
+  line-height: 1.45;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.prototype-secondary-surface .agent-delegation-tabs {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  padding: 0 20px;
+}
+
+.prototype-secondary-surface .agent-delegation-tabs button::after { right: 0; left: 0; }
+
+.prototype-secondary-surface .agent-delegation-drawer-body,
+.prototype-secondary-surface .task-workflow-inspection-body {
+  padding: 20px;
+  background: var(--color-canvas, #f5f7fa);
+}
+
+.agent-panel-heading,
+.agent-delegation-actions > header,
+.prototype-secondary-surface .task-workflow-run-summary > header {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.agent-panel-heading strong,
+.agent-delegation-actions > header strong {
+  display: block;
+  color: var(--color-text, #172033);
+  font-size: 14px;
+}
+
+.agent-panel-heading small,
+.agent-delegation-actions > header small,
+.agent-delegation-section-hint {
+  color: var(--color-text-muted, #566174);
+  font-size: 12px;
+  line-height: 1.55;
+}
+
+.agent-panel-heading small { display: block; margin-top: 3px; }
+
+.agent-outputs-panel,
+.prototype-secondary-surface .agent-conversation-transcript,
+.prototype-secondary-surface .agent-conversation-process,
+.prototype-secondary-surface .agent-delegation-actions,
+.prototype-secondary-surface .task-workflow-run-summary,
+.prototype-secondary-surface .task-workflow-final-result,
+.prototype-secondary-surface .task-workflow-steps {
+  border: 1px solid var(--color-border-subtle, #e1e6ee);
+  border-radius: var(--radius-panel, 12px);
+  background: var(--color-surface, #fff);
+}
+
+.agent-outputs-panel,
+.prototype-secondary-surface .agent-conversation-transcript,
+.prototype-secondary-surface .agent-conversation-process { padding: 16px; }
+
+.prototype-secondary-surface .agent-conversation-transcript > header,
+.prototype-secondary-surface .agent-conversation-process > header { margin-bottom: 12px; }
+
+.prototype-secondary-surface .agent-delegation-actions {
+  margin-top: 12px;
+  margin-bottom: 0;
+  padding: 14px;
+}
+
+.agent-delegation-section-hint { margin: 5px 0 10px; }
+.prototype-secondary-surface .agent-readable-result { padding-right: 0; padding-left: 0; }
+
+.prototype-secondary-surface .agent-delegation-artifacts {
+  margin: 12px 0 0;
+  border-radius: var(--radius-control, 9px);
+  background: var(--color-primary-soft, #edf3ff);
+}
+
+.prototype-secondary-surface .task-workflow-inspection-body { gap: 12px; }
+.prototype-secondary-surface .task-workflow-run-summary { gap: 11px; padding: 16px; }
+
+.prototype-secondary-surface .task-workflow-run-summary h4 {
+  margin: 3px 0 0;
+  font-size: 16px;
+  line-height: 1.45;
+}
+
+.task-workflow-progress-copy {
+  display: flex;
+  justify-content: space-between;
+  gap: 12px;
+  color: var(--color-text-muted, #566174);
+  font-size: 12px;
+}
+
+.task-workflow-progress-copy strong { color: var(--color-text, #172033); }
+
+.task-workflow-progress-bar {
+  height: 5px;
+  overflow: hidden;
+  border-radius: 5px;
+  background: var(--color-border-subtle, #e4eaf2);
+}
+
+.task-workflow-progress-bar span {
+  display: block;
+  height: 100%;
+  border-radius: inherit;
+  background: var(--color-primary, #2563eb);
+}
+
+.prototype-secondary-surface .task-workflow-run-summary dl { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+.prototype-secondary-surface .task-workflow-run-summary dl > div { padding: 8px; background: var(--color-canvas, #f5f7fa); }
+
+.prototype-secondary-surface .task-workflow-step-meta { justify-items: end; max-width: 128px; text-align: right; }
+.prototype-secondary-surface .task-workflow-step-meta .badge { font-size: 10px; }
+
+.task-workflow-technical-record { min-width: 0; }
+.task-workflow-technical-record summary { cursor: pointer; }
+.task-workflow-technical-record code { display: block; max-width: 280px; margin-top: 6px; overflow-wrap: anywhere; }
+
+@media (min-width: 1261px) {
+  .task-workspace-rail {
+    max-width: calc(100% - 48px);
+  }
+}
+
+@media (max-width: 700px) {
+  .task-workspace-rail {
+    max-width: 100%;
+  }
+
+  .prototype-secondary-surface .agent-delegation-drawer-header,
+  .prototype-secondary-surface .agent-delegation-drawer-meta,
+  .prototype-secondary-surface .agent-delegation-drawer-footer,
+  .prototype-secondary-surface .agent-delegation-tabs,
+  .prototype-secondary-surface .agent-delegation-drawer-body,
+  .prototype-secondary-surface .task-workflow-inspection-body {
+    padding-right: 14px;
+    padding-left: 14px;
+  }
+
+  .agent-delegation-current-work { flex-basis: 100%; }
+  .agent-delegation-current-work > span:last-child { white-space: normal; }
+  .task-workflow-progress-copy { display: grid; gap: 3px; }
+  .prototype-secondary-surface .task-workflow-run-summary dl { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+}

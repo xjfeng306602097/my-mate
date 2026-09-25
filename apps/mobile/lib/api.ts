@@ -9,6 +9,8 @@ import type {
   MissionListItem,
   MobileRunFollowUp,
   MobileRunSummary,
+  MobileWorkflowDetail,
+  MobileWorkflowSummary,
   PlannerCandidatePlanResponse,
   PlannerValidationResult,
   PlannerTemplateSelectionResponse,
@@ -165,6 +167,16 @@ export async function getMobileInbox(): Promise<{ items: MobileInboxItem[] }> {
 
 export async function getMobileRuns(): Promise<{ items: MobileRunSummary[] }> {
   return await request<{ items: MobileRunSummary[] }>("/api/mobile/runs");
+}
+
+export async function getMobileWorkflow(workflowRunId: string): Promise<MobileWorkflowDetail> {
+  return await request<MobileWorkflowDetail>(
+    `/api/mobile/workflows/${encodeURIComponent(workflowRunId)}`,
+  );
+}
+
+export async function getMobileWorkflows(): Promise<{ items: MobileWorkflowSummary[] }> {
+  return await request<{ items: MobileWorkflowSummary[] }>("/api/mobile/workflows");
 }
 
 export async function getRuns(): Promise<{ items: RunSummary[] }> {
@@ -595,6 +607,55 @@ export async function submitHumanInput(
       body: JSON.stringify({ payload }),
     },
   );
+}
+
+export async function resolveWorkflowGate(input: {
+  workflowRunId: string;
+  gateId: string;
+  approved: boolean;
+  response?: Record<string, unknown>;
+}) {
+  return await request(`/api/agent-dags/${encodeURIComponent(input.workflowRunId)}/gates/${encodeURIComponent(input.gateId)}/resolve`, {
+    method: "POST",
+    body: JSON.stringify({
+      approved: input.approved,
+      response: input.response || {},
+    }),
+  });
+}
+
+async function applyWorkflowAction(
+  workflowRunId: string,
+  action: "run" | "pause" | "resume" | "cancel" | "retry",
+  reason: string,
+): Promise<Record<string, unknown>> {
+  return await request<Record<string, unknown>>(
+    `/api/agent-dags/${encodeURIComponent(workflowRunId)}/${action}`,
+    {
+      method: "POST",
+      body: JSON.stringify({ reason }),
+    },
+  );
+}
+
+export function runWorkflow(workflowRunId: string) {
+  return applyWorkflowAction(workflowRunId, "run", "Started from mobile workflow detail");
+}
+
+export function pauseWorkflow(workflowRunId: string) {
+  return applyWorkflowAction(workflowRunId, "pause", "Paused from mobile workflow detail");
+}
+
+export function resumeWorkflow(workflowRunId: string) {
+  return applyWorkflowAction(workflowRunId, "resume", "Resumed from mobile workflow detail");
+}
+
+export function cancelWorkflow(workflowRunId: string) {
+  return applyWorkflowAction(workflowRunId, "cancel", "Cancelled from mobile workflow detail");
+}
+
+export function retryWorkflow(workflowRunId: string) {
+  return applyWorkflowAction(workflowRunId, "retry", "Retried from mobile workflow detail");
 }
 
 export async function pauseRun(runId: string) {

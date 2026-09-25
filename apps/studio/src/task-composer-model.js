@@ -1,0 +1,20 @@
+export function buildTaskExecutionRouteRequest({ mode, templateId = null, source = "user", templates = [] } = {}) {
+  const template = templates.find((item) => item.template_id === templateId) || null;
+  return {
+    mode,
+    template_id: mode === "template" ? templateId : null,
+    template_version: mode === "template" ? template?.version || null : null,
+    source,
+    reason: mode === "template"
+      ? `The user selected published Workflow ${template?.name || templateId}.`
+      : mode === "direct"
+        ? "The user selected Main Agent only execution."
+        : "The user asked My Mate to choose the smallest suitable execution path.",
+  };
+}
+
+export function taskComposerWorkflowSearchValue(template = {}) {
+  const name = template.name || template.template_id;
+  const stepCount = template.nodes?.length || template.node_count || 0;
+  return `${name} ${template.template_id} v${template.version} ${stepCount} steps`.toLocaleLowerCase();
+}

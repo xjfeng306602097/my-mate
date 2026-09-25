@@ -1,7 +1,13 @@
 import { useCallback, useEffect, useState } from "react";
 import { Link } from "expo-router";
 import { Alert, Pressable, RefreshControl, ScrollView, StyleSheet, Text, View } from "react-native";
-import { approve, getMobileInbox, reject, submitHumanInput } from "@/lib/api";
+import {
+  approve,
+  getMobileInbox,
+  reject,
+  resolveWorkflowGate,
+  submitHumanInput,
+} from "@/lib/api";
 import {
   buildSchemaPayload,
   SchemaForm,
@@ -12,6 +18,17 @@ import { EmptyState } from "@/components/empty-state";
 import { Badge, Panel, PrimaryButton, Screen, Section, uiStyles } from "@/components/ui";
 import { formatStatus, formatTime } from "@/lib/format";
 import type { MobileInboxItem } from "@/lib/types";
+
+function categoryLabel(category: string | null | undefined): string | null {
+  switch (category) {
+    case "provider_configuration": return "Provider setup";
+    case "workspace_runtime": return "Workspace runtime";
+    case "workspace_authorization": return "Desktop authorization";
+    case "completion_contract": return "Verification";
+    case "loop_limit": return "Execution limit";
+    default: return null;
+  }
+}
 
 export default function InboxScreen() {
   const [items, setItems] = useState<MobileInboxItem[]>([]);
@@ -82,6 +99,9 @@ export default function InboxScreen() {
           ) : (
             items.map((item) => {
               const busy = busyId === item.request_id;
+              const isWorkflowGate = Boolean(item.workflow_run_id && item.gate_id);
+              const isDesktopApproval = item.source === "conversation_action" && item.desktop_required;
+              const canAct = item.actionable !== false && !isDesktopApproval;
               const draft = inputDrafts[item.request_id] || {};
               const inputSchema = item.input_schema || { properties: {}, required: [] };
 
@@ -89,16 +109,43 @@ export default function InboxScreen() {
                 <Panel key={item.request_id}>
                   <View style={[uiStyles.row, styles.header]}>
                     <Badge label={item.kind === "approval" ? "Approval" : "Input"} tone="warn" />
-                    <Badge label={formatStatus(item.run_status)} />
+                    <View style={[uiStyles.row, uiStyles.gap8]}>
+                      {isDesktopApproval ? <Badge label="Desktop required" tone="danger" /> : null}
+                      <Badge label={formatStatus(item.run_status)} />
+                    </View>
                   </View>
 
-                  <Link href={`/runs/${item.run_id}`} asChild>
-                    <Pressable>
-                      <Text style={styles.intent}>{item.intent}</Text>
-                    </Pressable>
-                  </Link>
+                  {isWorkflowGate ? (
+                    <Link href={`/workflows/${item.workflow_run_id}` as never} asChild>
+                      <Pressable>
+                        <Text style={styles.intent}>{item.intent}</Text>
+                      </Pressable>
+                    </Link>
+                  ) : item.run_id ? (
+                    <Link href={`/runs/${item.run_id}` as never} asChild>
+                      <Pressable>
+                        <Text style={styles.intent}>{item.intent}</Text>
+                      </Pressable>
+                    </Link>
+                  ) : item.session_id ? (
+                    <Link href={`/tasks/${item.session_id}` as never} asChild>
+                      <Pressable>
+                        <Text style={styles.intent}>{item.intent}</Text>
+                      </Pressable>
+                    </Link>
+                  ) : (
+                    <Text style={styles.intent}>{item.intent}</Text>
+                  )}
 
                   <Text style={styles.summary}>{item.summary}</Text>
+
+                  {categoryLabel(item.category) ? (
+                    <Badge label={categoryLabel(item.category)!} tone="warn" />
+                  ) : null}
+
+                  {isDesktopApproval && item.blocked_reason ? (
+                    <Text style={styles.blockedReason}>{item.blocked_reason}</Text>
+                  ) : null}
 
                   {item.task ? (
                     <View style={styles.taskBox}>
@@ -110,15 +157,23 @@ export default function InboxScreen() {
                     </View>
                   ) : null}
 
-                  {item.kind === "approval" ? (
+                  {item.kind === "approval" && isDesktopApproval ? null : item.kind === "approval" ? (
                     <View style={[uiStyles.row, uiStyles.gap8]}>
                       <PrimaryButton
                         label="Approve"
-                        loading={busy}
+                        loading={busy && canAct}
+                        disabled={!canAct}
                         onPress={() => {
                           setBusyId(item.request_id);
                           void runAction(
-                            () => approve(item.request_id, "Approved from mobile inbox"),
+                            () =>
+                              isWorkflowGate
+                                ? resolveWorkflowGate({
+                                    workflowRunId: item.workflow_run_id!,
+                                    gateId: item.gate_id!,
+                                    approved: true,
+                                  })
+                                : approve(item.request_id, "Approved from mobile inbox"),
                             "Approval accepted.",
                           );
                         }}
@@ -126,11 +181,19 @@ export default function InboxScreen() {
                       <PrimaryButton
                         label="Reject"
                         tone="danger"
-                        loading={busy}
+                        loading={busy && canAct}
+                        disabled={!canAct}
                         onPress={() => {
                           setBusyId(item.request_id);
                           void runAction(
-                            () => reject(item.request_id, "Rejected from mobile inbox"),
+                            () =>
+                              isWorkflowGate
+                                ? resolveWorkflowGate({
+                                    workflowRunId: item.workflow_run_id!,
+                                    gateId: item.gate_id!,
+                                    approved: false,
+                                  })
+                                : reject(item.request_id, "Rejected from mobile inbox"),
                             "Approval rejected.",
                           );
                         }}
@@ -153,7 +216,8 @@ export default function InboxScreen() {
                       />
                       <PrimaryButton
                         label="Submit input"
-                        loading={busy}
+                        loading={busy && canAct}
+                        disabled={!canAct}
                         onPress={() => {
                           const missing = validateRequiredFields(inputSchema, draft);
                           if (missing) {
@@ -164,10 +228,17 @@ export default function InboxScreen() {
                           setBusyId(item.request_id);
                           void runAction(
                             () =>
-                              submitHumanInput(
-                                item.request_id,
-                                buildSchemaPayload(inputSchema, draft),
-                              ),
+                              isWorkflowGate
+                                ? resolveWorkflowGate({
+                                    workflowRunId: item.workflow_run_id!,
+                                    gateId: item.gate_id!,
+                                    approved: true,
+                                    response: buildSchemaPayload(inputSchema, draft),
+                                  })
+                                : submitHumanInput(
+                                    item.request_id,
+                                    buildSchemaPayload(inputSchema, draft),
+                                  ),
                             "Human input submitted.",
                           );
                         }}
@@ -201,6 +272,11 @@ const styles = StyleSheet.create({
     fontSize: 14,
     lineHeight: 20,
     color: "#475569",
+  },
+  blockedReason: {
+    fontSize: 13,
+    lineHeight: 18,
+    color: "#92400e",
   },
   taskBox: {
     backgroundColor: "#f8fafc",

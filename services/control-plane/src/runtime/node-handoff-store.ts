@@ -4,6 +4,7 @@ import { getJsonStorageBackend } from "../storage-backend.js";
 import type { NodeHandoff } from "../runtime-protocol.js";
 import type { EdgeOutcomeStatus } from "./edge-condition.js";
 import { ensureDir, writeJsonAtomic } from "../utils.js";
+import { listPrimaryNodeHandoffs, writePrimaryNodeHandoff } from "../relational/workflow/legacy-primary-store.js";
 
 export interface NodeHandoffRoutingDecision {
   edge_key: string;
@@ -37,12 +38,15 @@ function handoffPath(record: NodeHandoffRecord): string {
 }
 
 export function saveNodeHandoffRecord(record: NodeHandoffRecord): NodeHandoffRecord {
+  writePrimaryNodeHandoff(record as unknown as Record<string, unknown>);
   ensureDir(runHandoffsDir(record.run_id));
   writeJsonAtomic(handoffPath(record), record);
   return record;
 }
 
 export function listNodeHandoffRecords(runId: string): NodeHandoffRecord[] {
+  const primary = listPrimaryNodeHandoffs<NodeHandoffRecord>(runId);
+  if (primary !== undefined) return primary;
   const storage = getJsonStorageBackend();
   return storage
     .listJsonFiles(runHandoffsDir(runId))

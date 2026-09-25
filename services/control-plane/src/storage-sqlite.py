@@ -41,6 +41,7 @@ def row_path(parent_path: str, name: str) -> str:
 
 
 def ensure_schema(connection: sqlite3.Connection) -> None:
+    connection.execute("PRAGMA busy_timeout = 30000")
     connection.execute(
         """
         CREATE TABLE IF NOT EXISTS json_records (
@@ -138,8 +139,8 @@ def list_json_files_page(
     bounded_limit = max(1, min(10000, int(limit)))
     if descending:
         rows = connection.execute(
-            "SELECT path FROM json_records WHERE parent_path = ? ORDER BY name DESC LIMIT ?",
-            (normalized, bounded_limit),
+            "SELECT path FROM json_records WHERE parent_path = ? AND (? = '' OR name < ?) ORDER BY name DESC LIMIT ?",
+            (normalized, str(after_name or ""), str(after_name or ""), bounded_limit),
         ).fetchall()
     else:
         rows = connection.execute(

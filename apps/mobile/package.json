@@ -11,7 +11,7 @@
     "web": "expo start --web",
     "check": "tsc --noEmit",
     "pretest": "npm --prefix ../../packages/shared-types run build",
-    "test": "node --import tsx --require ./test/register-paths.cjs --test ./test/planner.test.ts ./test/schema-form.test.ts ./test/task-thread.test.ts ./test/mission-workspace-contract.test.ts ./test/runtime-evaluation.test.ts ./test/identity-workspace.test.ts"
+    "test": "node --import tsx --require ./test/register-paths.cjs --test ./test/planner.test.ts ./test/schema-form.test.ts ./test/task-thread.test.ts ./test/mission-workspace-contract.test.ts ./test/runtime-evaluation.test.ts ./test/identity-workspace.test.ts ./test/mobile-executions.test.ts ./test/mission-projection.test.ts"
   },
   "dependencies": {
     "@my-mate/shared-types": "file:../../packages/shared-types",
@@ -29,7 +29,7 @@
     "react-native-web": "^0.20.0"
   },
   "devDependencies": {
-    "@types/node": "^24.0.1",
+    "@types/node": "^22.0.0",
     "@types/react": "~19.0.10",
     "tsx": "^4.20.6",
     "typescript": "~5.8.3"

@@ -253,10 +253,23 @@ test("Desktop can move assigned and unassigned Tasks between authorized Projects
       defer_conversation_reply: true,
     });
     const assignedSessionId = assigned.body.session.session_id as string;
+    const completedSession = getSession(assignedSessionId)!;
+    completedSession.status = "completed";
+    saveSession(completedSession);
     const firstBinding = await bind(assignedSessionId, projectRootA, "capability-a");
     assert.equal(firstBinding.status, 201);
+    const warmedDetail = await getJson(`${server.baseUrl}/api/sessions/${assignedSessionId}`);
+    assert.equal(warmedDetail.body.task_workspace.project.project_id, firstBinding.body.project.project_id);
+    const cacheHitResponse = await fetch(`${server.baseUrl}/api/sessions/${assignedSessionId}`);
+    const cacheHitDetail = await cacheHitResponse.json() as Record<string, any>;
+    assert.equal(cacheHitResponse.headers.get("x-my-mate-session-projection-cache"), "hit");
+    assert.equal(cacheHitDetail.session.metadata.local_project_id, firstBinding.body.project.project_id);
     const moved = await bind(assignedSessionId, projectRootB, "capability-b");
     assert.equal(moved.status, 201);
+    const reboundDetail = await getJson(`${server.baseUrl}/api/sessions/${assignedSessionId}`);
+    assert.equal(reboundDetail.body.task_workspace.project.project_id, moved.body.project.project_id);
+    assert.equal(reboundDetail.body.task_workspace.task_workspace_id, moved.body.task_workspace.task_workspace_id);
+    assert.equal(reboundDetail.body.session.metadata.local_project_id, moved.body.project.project_id);
     assert.notEqual(moved.body.project.project_id, firstBinding.body.project.project_id);
     assert.equal(getTaskWorkspace(assignedSessionId)?.project_id, moved.body.project.project_id);
     assert.equal(getSession(assignedSessionId)?.metadata?.local_project_id, moved.body.project.project_id);

@@ -33,6 +33,7 @@ import {
   type ProviderProbeTimings,
 } from "./provider-probe.js";
 import { runStorageProbe } from "./storage-probe.js";
+import { inspectRelationalRuntimeGate } from "../relational-runtime-gate.js";
 import type {
   DoctorCheck,
   DoctorCommandRunner,
@@ -219,6 +220,24 @@ export async function runDoctor(
     },
     `Workspace root is ${workspaceRoot}.`,
   );
+
+  const relational = inspectRelationalRuntimeGate();
+  const relationalPrimaryBlocked = relational.primary_domains.length > 0 &&
+    (!relational.available || !relational.primary_compatible);
+  add({
+    id: "storage.relational_cutover",
+    category: "storage",
+    status: relationalPrimaryBlocked ? "fail" : relational.primary_domains.length ? "pass" : relational.available ? "warn" : "pass",
+    required_for: relationalPrimaryBlocked ? ["runtime", "deterministic", "model"] : [],
+    summary: relationalPrimaryBlocked
+      ? "Relational primary cutover is incompatible with the installed runtime."
+      : relational.primary_domains.length
+        ? "Relational primary cutover is active and compatible."
+        : "Relational cutover is not primary; JSON/KV compatibility remains authoritative.",
+    detail: relational.failure || `phases=${relational.domains.map((entry) => `${entry.domain}:${entry.phase}`).join(",") || "none"}; unknown_roots=${relational.unknown_roots.length}`,
+    remediation: relationalPrimaryBlocked ? "Repair the relational schema/adapter or roll back the affected domain to json_primary before restarting." : null,
+    duration_ms: 0,
+  });
 
   if (request.web_probe) {
     await execute(
@@ -576,6 +595,7 @@ export async function runDoctor(
       const probe = await runLiveProviderProbe({
         runtime: providerRuntime,
         protocol: providerConnection?.protocol,
+        provider: providerConnection?.provider,
         env: providerEnv,
         fetchImpl: options.fetchImpl,
         requiredModel: request.model?.trim() || undefined,

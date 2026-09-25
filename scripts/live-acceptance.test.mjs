@@ -112,6 +112,21 @@ test("live acceptance extracts the actual failure from Node TAP output", async (
   );
 });
 
+test("live acceptance rejects successful exits without verified native evidence", async () => {
+  for (const evidence of [null, {}, {
+    scenario: "workspace_tool_usage", output_verified: true, native_evidence_count: 1,
+    usage_availability: "available", tool_call_count: 1, tool_result_count: 1,
+    tool_correlation_verified: false,
+  }]) {
+    const result = await runLiveAcceptance({
+      manifest, env: { MY_MATE_LIVE_PROVIDERS: "codex" },
+      async execute() { return { exitCode: 0, evidence }; },
+    });
+    assert.equal(result.status, "failed");
+    assert.match(result.lanes[0].error, /without complete live acceptance evidence/);
+  }
+});
+
 test("live acceptance records passed, skipped, and digest-only output evidence", async () => {
   const result = await runLiveAcceptance({
     manifest,

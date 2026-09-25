@@ -5,6 +5,7 @@ import type {
 } from "../types.js";
 import type { ProviderAdapterSession } from "./types.js";
 import { eventIdFrom, modelFrom } from "./utils.js";
+import type { TerminalOutcome } from "../types.js";
 
 interface EventOptions {
   nativeId?: string | null;
@@ -24,6 +25,7 @@ export abstract class BaseProviderSession implements ProviderAdapterSession {
   private recognized = 0;
   private usageEvents = 0;
   private readonly outputParts: string[] = [];
+  protected terminalOutcome: TerminalOutcome | null = null;
 
   constructor(
     protected readonly provider: string,
@@ -53,6 +55,10 @@ export abstract class BaseProviderSession implements ProviderAdapterSession {
 
   usageEventCount(): number {
     return this.usageEvents;
+  }
+
+  getTerminalOutcome(): TerminalOutcome | null {
+    return this.terminalOutcome;
   }
 
   protected begin(value: unknown): void {

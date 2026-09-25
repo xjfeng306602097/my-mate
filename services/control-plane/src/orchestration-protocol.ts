@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { explicitDagArtifactPaths } from "./agent-task-file-contract.js";
 import {
   addAgentDagTask,
   createAgentDag,
@@ -7,6 +8,7 @@ import {
   saveAgentDag,
 } from "./agent-orchestration-store.js";
 import { createAgentBindingSnapshot, getAgentDefinition, getAgentVersion } from "./agent-runtime-store.js";
+import { recordLegacyCompatibilityRead, recordLegacyCompatibilityReads } from "./legacy-compatibility-telemetry.js";
 import type {
   AgentAutonomyMode,
   AgentBindingSnapshot,
@@ -45,6 +47,7 @@ import {
   parseParallelJoinIntent,
   resolveExplicitDagIntentTopology,
 } from "./dag-intent-topology.js";
+import { applyRuntimeNodeDefinitionIdentity } from "./dag-definition-runtime-adapter.js";
 
 const AGENT_ROLES = new Set<AgentRole>(["orchestrator", "supervisor", "worker", "reviewer", "specialist"]);
 const AUTONOMY_MODES = new Set<AgentAutonomyMode>(["review_first", "assisted", "autopilot"]);
@@ -56,8 +59,18 @@ const LEGACY_TOOL_ALIASES: Record<string, string> = {
   search: "workspace_search",
 };
 
-function normalizeToolName(value: string): string {
-  return LEGACY_TOOL_ALIASES[value.trim()] || value.trim();
+function normalizeToolName(value: string, context?: { workspaceId?: string | null; resourceId?: string | null }): string {
+  const normalized = value.trim();
+  const canonical = LEGACY_TOOL_ALIASES[normalized];
+  if (canonical && context?.workspaceId) {
+    recordLegacyCompatibilityRead({
+      workspaceId: context.workspaceId,
+      kind: "legacy_tool_alias_read",
+      resourceId: context.resourceId,
+      field: "dag_definition.nodes.allowed_tools",
+    });
+  }
+  return canonical || normalized;
 }
 
 function confirmedExecutionObjective(node: DagDefinitionNode, missionObjective: string): string {
@@ -122,6 +135,7 @@ type ExplicitDagNodeExpectation = {
   count: number;
   scope: "total" | "executable";
   operator: "exact" | "minimum";
+  source: "node_count" | "branch_count";
 };
 
 const DAG_COUNT_WORDS: Record<string, number> = {
@@ -139,27 +153,8 @@ function dagCount(value: string | undefined): number | null {
   return null;
 }
 
-const DAG_INTENT_TECHNOLOGY_NAMES = new Set([
-  "chart.js",
-  "d3.js",
-  "express.js",
-  "next.js",
-  "node.js",
-  "nuxt.js",
-  "react.js",
-  "three.js",
-  "vue.js",
-]);
-
 function normalizeArtifactPath(value: string): string {
   return value.replaceAll("\\", "/").replace(/^\.\//u, "").trim();
-}
-
-function explicitDagArtifactPaths(value: string): string[] {
-  const matches = [...value.matchAll(/(?:^|[\s`"'（(【\[])([\p{L}\p{N}_.:\\/-]+\.(?:md|html?|css|jsx?|tsx?|json|ya?ml|pdf|pptx?|docx?|xlsx?|csv|png|jpe?g|svg))(?![\p{L}\p{N}_-])/giu)];
-  return [...new Set(matches
-    .map((match) => normalizeArtifactPath(String(match[1] || "")))
-    .filter((artifact) => artifact && !DAG_INTENT_TECHNOLOGY_NAMES.has(artifact.toLowerCase())))];
 }
 
 function declaredArtifactSatisfiesRequired(required: string, declared: string): boolean {
@@ -197,6 +192,7 @@ function explicitDagNodeExpectation(value: string): ExplicitDagNodeExpectation |
         // End node that the user intends to count.
         scope: /\bagent\b/iu.test(match?.[0] || "") || !includesExplicitEnd ? "executable" : "total",
         operator: entry.operator,
+        source: "node_count",
       };
     }
   }
@@ -206,10 +202,11 @@ function explicitDagNodeExpectation(value: string): ExplicitDagNodeExpectation |
       count: DAG_COUNT_WORDS[wordMatch[1].toLowerCase()] || 0,
       scope: /\b(?:agent|roles?|steps?)\b/iu.test(wordMatch[0]) || !includesExplicitEnd ? "executable" : "total",
       operator: "exact",
+      source: /\bbranches?\b/iu.test(wordMatch[0]) ? "branch_count" : "node_count",
     };
   }
   if (numberedKinds.length > 0) {
-    return { count: numberedKinds.filter((kind) => kind !== "end").length, scope: "executable", operator: "exact" };
+    return { count: numberedKinds.filter((kind) => kind !== "end").length, scope: "executable", operator: "exact", source: "node_count" };
   }
   return null;
 }
@@ -222,6 +219,11 @@ export function inferExplicitDagNodeCount(value: string): number | null {
   const objective = String(value || "");
   const expectation = explicitDagNodeExpectation(objective);
   if (!expectation) return null;
+  const parallelJoinIntent = parseParallelJoinIntent(objective);
+  if (expectation.source === "branch_count" &&
+    parallelJoinIntent.required && parallelJoinIntent.fan_out_kind === "independent_branches") {
+    return null;
+  }
   // When a prompt gives a total node count and also enumerates End nodes,
   // planner sizing must reserve only the executable portion.
   if (expectation.scope === "total") {
@@ -248,11 +250,13 @@ export function evaluateExplicitDagIntentConformance(input: {
 }): ExplicitDagIntentConformance {
   const objective = String(input.objective || "");
   const nodeExpectation = explicitDagNodeExpectation(objective);
-  const expectedNodeCount = nodeExpectation?.count ?? null;
   const requestedAgentIds = explicitDagAgentIds(objective);
   const requiredArtifacts = explicitDagArtifactPaths(objective);
   const permissionIntent = parseExplicitPermissionIntent(objective);
   const parallelJoinIntent = parseParallelJoinIntent(objective);
+  const branchFanOutControlsCount = nodeExpectation?.source === "branch_count" &&
+    parallelJoinIntent.required && parallelJoinIntent.fan_out_kind === "independent_branches";
+  const expectedNodeCount = branchFanOutControlsCount ? null : nodeExpectation?.count ?? null;
   const actualNodeCount = input.definition.nodes.filter((node) => node.kind !== "end").length;
   const actualTotalNodeCount = input.definition.nodes.length;
   const actualByAgentId = new Map(input.definition.nodes.flatMap((node) => {
@@ -423,7 +427,15 @@ function normalizeInitialStateContainers(value: unknown, schema: unknown): unkno
     return declaredTypes.length ? OMIT_INITIAL_STATE_VALUE : null;
   }
   if (isPlainObject(value)) {
-    const properties = isPlainObject(schema.properties) ? schema.properties : {};
+    // State schemas emitted by model tools may use the compact
+    // `{ field: { type: ... } }` form without a root `type/properties` pair.
+    // Treat that shape as an object map so null placeholders are hydrated at
+    // every declared object boundary before runtime contract validation.
+    const properties = isPlainObject(schema.properties)
+      ? schema.properties
+      : declaredTypes.length === 0
+        ? schema
+        : {};
     return Object.fromEntries(Object.entries(value).flatMap(([key, child]) => {
       const normalized = normalizeInitialStateContainers(child, properties[key]);
       return normalized === OMIT_INITIAL_STATE_VALUE ? [] : [[key, normalized]];
@@ -601,6 +613,7 @@ export function dagDefinitionFromPlannerDraft(input: {
   sourceKind: "template" | "model";
   templateId?: string | null;
   sourceMessageId?: string | null;
+  workspaceId?: string | null;
   title: string;
   objective: string;
 }): DagDefinition {
@@ -703,7 +716,10 @@ export function dagDefinitionFromPlannerDraft(input: {
       retry_policy: retryPolicy(item.retry_policy),
       allowed_tools: narrowToolsToExplicitPermissionIntent(
         input.objective,
-        configuredTools.map(normalizeToolName),
+        configuredTools.map((tool) => normalizeToolName(tool, {
+          workspaceId: input.workspaceId,
+          resourceId: nodeId,
+        })),
       ),
       allowed_skills: assignment?.allowed_skills || strings(item.allowed_skills),
       input_contract: Object.keys(configuredInputContract).length || !synthesizeContract ? configuredInputContract : plannerContract.input_contract,
@@ -815,6 +831,7 @@ export function dagDefinitionFromWorkflowTemplate(input: {
     sourceKind: "template",
     templateId: template.template_id,
     sourceMessageId: input.sourceMessageId || null,
+    workspaceId: template.workspace_scope,
     title: template.name,
     objective: input.objective || template.description,
   });
@@ -822,6 +839,12 @@ export function dagDefinitionFromWorkflowTemplate(input: {
 
 export function upgradeLegacyDagProposal(proposal: DagProposalRecord): DagProposalRecord {
   if (proposal.dag_definition && proposal.orchestration_decision) return proposal;
+  recordLegacyCompatibilityReads([{
+    workspaceId: typeof proposal.metadata?.workspace_id === "string" ? proposal.metadata.workspace_id : "default",
+    kind: "upgrade_legacy_dag_proposal",
+    resourceId: proposal.proposal_id,
+    field: "dag_definition/orchestration_decision",
+  }]);
   const templateId = typeof proposal.metadata.execution_template_id === "string"
     ? proposal.metadata.execution_template_id
     : null;
@@ -832,6 +855,7 @@ export function upgradeLegacyDagProposal(proposal: DagProposalRecord): DagPropos
     sourceKind: templateId ? "template" : "model",
     templateId,
     sourceMessageId: proposal.source_message_id,
+    workspaceId: typeof proposal.metadata?.workspace_id === "string" ? proposal.metadata.workspace_id : null,
     title: proposal.title,
     objective: proposal.mission_spec_contract?.objective || proposal.summary,
   });
@@ -1113,7 +1137,10 @@ export function compileDagProposalToAgentDag(input: {
     if (!agentRolesCompatible(selector?.role || null, binding.agent_role)) {
       throw Object.assign(new Error(`Node ${node.node_id} requires role ${selector?.role}, but ${binding.agent_id} is ${binding.agent_role}.`), { code: "agent_role_binding_mismatch" });
     }
-    const requestedTools = node.allowed_tools.map(normalizeToolName);
+    const requestedTools = node.allowed_tools.map((tool) => normalizeToolName(tool, {
+      workspaceId: input.workspaceId,
+      resourceId: node.node_id,
+    }));
     const missingTools = availableTools ? requestedTools.filter((tool) => !availableTools.has(tool)) : [];
     if (missingTools.length) {
       throw Object.assign(new Error(`Node ${node.node_id} references unavailable tools: ${missingTools.join(", ")}.`), {
@@ -1131,6 +1158,28 @@ export function compileDagProposalToAgentDag(input: {
     }
     return { node, binding, kind, requiresUpstreamEvidence };
   });
+  const plannedByDefinitionId = new Map(planned.map((item) => [item.node.node_id, item]));
+  const upstreamOf = (candidateId: string, nodeId: string, visited = new Set<string>()): boolean => {
+    if (candidateId === nodeId || visited.has(nodeId)) return false;
+    visited.add(nodeId);
+    const node = plannedByDefinitionId.get(nodeId)?.node;
+    return Boolean(node?.depends_on.some((dependency) =>
+      dependency === candidateId || upstreamOf(candidateId, dependency, visited)
+    ));
+  };
+  const explicitlyReviewedBy = new Map<string, string[]>();
+  for (const item of planned) {
+    const reviewerId = item.node.reviewer_node_id;
+    if (!reviewerId) continue;
+    const reviewer = plannedByDefinitionId.get(reviewerId);
+    if (!reviewer || reviewer.kind !== "reviewer" || !upstreamOf(item.node.node_id, reviewerId)) {
+      throw Object.assign(
+        new Error(`Node ${item.node.node_id} has an invalid Reviewer assignment ${reviewerId}.`),
+        { code: "agent_reviewer_assignment_invalid", node_id: item.node.node_id, reviewer_node_id: reviewerId },
+      );
+    }
+    explicitlyReviewedBy.set(reviewerId, [...new Set([...(explicitlyReviewedBy.get(reviewerId) || []), item.node.node_id])]);
+  }
   const missionDeliverables = input.proposal.mission_spec_contract?.executionContract?.deliverables || [];
   const declaredDeliverables = new Set(definition.nodes.flatMap((node) => expectedContractArtifacts(node.output_contract)));
   const unassignedMissionDeliverables = missionDeliverables.filter((deliverable) => !declaredDeliverables.has(deliverable));
@@ -1201,8 +1250,11 @@ export function compileDagProposalToAgentDag(input: {
     const runtimeNodeIds = new Map<string, string>();
     const runtimeTaskIds = new Map<string, string>();
     for (const { node, binding, kind, requiresUpstreamEvidence } of planned) {
+      const reviewedDefinitionIds = kind === "reviewer"
+        ? [...new Set([...node.depends_on, ...(explicitlyReviewedBy.get(node.node_id) || [])])]
+        : [];
       const reviewedTaskIds = kind === "reviewer"
-        ? node.depends_on.map((dependency) => runtimeTaskIds.get(dependency)).filter((taskId): taskId is string => Boolean(taskId))
+        ? reviewedDefinitionIds.map((dependency) => runtimeTaskIds.get(dependency)).filter((taskId): taskId is string => Boolean(taskId))
         : [];
       const reviewedTaskId = reviewedTaskIds[0] || null;
       const declaredExpectedOutput = node.node_id === fallbackDeliveryNodeId
@@ -1238,7 +1290,9 @@ export function compileDagProposalToAgentDag(input: {
           ...(reviewedTaskId ? { review_task_id: reviewedTaskId } : {}),
         },
         requestedAutonomy: node.autonomy_mode,
-        allowedTools: node.metadata.allowed_tools_explicit === false ? undefined : node.allowed_tools,
+        allowedTools: !["agent_task", "reviewer", "repeat_until", "review_loop", "subworkflow"].includes(node.kind)
+          ? []
+          : node.metadata.allowed_tools_explicit === false ? undefined : node.allowed_tools,
         joinPolicy: node.join_policy,
         joinQuorum: node.join_quorum,
         condition: node.condition,
@@ -1263,6 +1317,7 @@ export function compileDagProposalToAgentDag(input: {
         definition_node_id: node.node_id,
         proposal_id: input.proposal.proposal_id,
       };
+      applyRuntimeNodeDefinitionIdentity(added.node, node);
       runtimeNodeIds.set(node.node_id, added.node.node_id);
       runtimeTaskIds.set(node.node_id, added.task.task_id);
     }

@@ -1,25 +1,6 @@
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
-import { createApp } from "../src/app.js";
-import { overrideDataDir } from "../src/config.js";
-import { executeConversationTool } from "../src/conversation-tools.js";
-import { getConversationCodingTransaction } from "../src/conversation-coding-workspace.js";
-import {
-  recordProviderConnectionVerification,
-  upsertProviderConnection,
-} from "../src/provider-connection-store.js";
-import { createSessionMessage } from "../src/session-message-store.js";
-import { createSession, getSession } from "../src/session-store.js";
-import {
-  beginTaskCheckpoint,
-  getLatestTaskCheckpoint,
-} from "../src/task-checkpoint-store.js";
-import {
-  applyRuntimeWorkspaceChangeSet,
-  getRuntimeWorkspaceChangeSet,
-} from "../src/runtime/workspace-change-set.js";
-import { registerWorkspaceBinding } from "../src/workspace-binding-store.js";
 
 const startedAt = Date.now();
 const runId = new Date().toISOString().replace(/[:.]/gu, "-");
@@ -33,6 +14,32 @@ fs.writeFileSync(
   "utf8",
 );
 process.env.MY_MATE_DATA_DIR = dataRoot;
+process.env.MY_MATE_STORAGE_BACKEND ||= "sqlite";
+process.env.MY_MATE_PROVIDER_SECRET_KEY ||= "long-task-stress-isolated-provider-secret";
+
+// Load application modules only after the isolated data directory and
+// encryption/storage environment are fixed. Static imports would initialize
+// the storage singleton against the caller's real data directory first.
+const { createApp } = await import("../src/app.js");
+const { overrideDataDir } = await import("../src/config.js");
+const { executeConversationTool } = await import("../src/conversation-tools.js");
+const { getConversationCodingTransaction } = await import("../src/conversation-coding-workspace.js");
+const {
+  recordProviderConnectionVerification,
+  upsertProviderConnection,
+} = await import("../src/provider-connection-store.js");
+const { createSessionMessage } = await import("../src/session-message-store.js");
+const { createSession, getSession } = await import("../src/session-store.js");
+const {
+  beginTaskCheckpoint,
+  getTaskCheckpointSessionAggregate,
+  getLatestTaskCheckpoint,
+} = await import("../src/task-checkpoint-store.js");
+const {
+  applyRuntimeWorkspaceChangeSet,
+  getRuntimeWorkspaceChangeSet,
+} = await import("../src/runtime/workspace-change-set.js");
+const { registerWorkspaceBinding } = await import("../src/workspace-binding-store.js");
 overrideDataDir(dataRoot);
 
 const connection = upsertProviderConnection({
@@ -207,15 +214,16 @@ assert.equal(recovery.results[0]?.status, "resumed", JSON.stringify(recovery));
 
 const recoveredSession = getSession(session.session_id)!;
 const checkpoint = getLatestTaskCheckpoint(session.session_id)!;
+const checkpointAggregate = getTaskCheckpointSessionAggregate(session.session_id)!;
 const transaction = getConversationCodingTransaction(session.session_id)!;
 const changeSetId = String(recoveredSession.metadata.latest_workspace_change_set_id || "");
 const changeSet = getRuntimeWorkspaceChangeSet(changeSetId);
 
 assert.equal(initialCheckpoint.auto_resume_eligible, true);
 assert.equal(checkpoint.status, "waiting_human");
-assert.ok(checkpoint.transitions.some((transition) => transition.reason === "server_restart"));
-assert.ok(checkpoint.transitions.some((transition) => transition.reason === "automatic_resume"));
-assert.ok(checkpoint.transitions.some((transition) => transition.reason === "continuation_limit"));
+assert.ok(checkpointAggregate.lineage_transitions.some((transition) => transition.reason === "server_restart"));
+assert.ok(checkpointAggregate.lineage_transitions.some((transition) => transition.reason === "automatic_resume"));
+assert.ok(checkpointAggregate.lineage_transitions.some((transition) => transition.reason === "continuation_limit"));
 assert.equal(checkpoint.provider_state?.completion_contract.status, "satisfied");
 assert.equal(checkpoint.long_task_runtime.exhausted, false);
 assert.equal(checkpoint.long_task_runtime.turn_attempts, checkpoint.resume_attempts + 1);

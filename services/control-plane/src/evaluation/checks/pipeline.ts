@@ -4,9 +4,10 @@ import type {
   ScorecardFinding,
 } from "../types.js";
 import { isFailureRoutingPort } from "../../runtime/edge-condition.js";
+import { NODE_LIFECYCLE, RUN_LIFECYCLE } from "@my-mate/shared-types/domain-lifecycle";
 
-const TERMINAL_RUN = new Set(["completed", "failed", "cancelled"]);
-const TERMINAL_NODE = new Set(["completed", "failed", "skipped", "cancelled"]);
+const TERMINAL_RUN = new Set(RUN_LIFECYCLE.terminal);
+const TERMINAL_NODE = new Set(NODE_LIFECYCLE.terminal);
 const ACTIVE_JOB = new Set(["created", "queued", "dispatching", "accepted", "running", "waiting_human"]);
 const ACTIVE_LEASE = new Set(["provisioning", "ready", "active", "stale"]);
 const ACTIVE_WORKER = new Set(["expected", "connected", "busy", "stale"]);

@@ -1,6 +1,6 @@
 import { Link } from "expo-router";
 import { Pressable, StyleSheet, Text, View } from "react-native";
-import type { MobileRunSummary } from "@/lib/types";
+import type { MobileRunSummary, MobileWorkflowSummary } from "@/lib/types";
 import { formatStatus, formatTime } from "@/lib/format";
 import { Badge, Panel, uiStyles } from "./ui";
 
@@ -73,6 +73,54 @@ export function RunCard({ run, highlighted = false }: { run: MobileRunSummary; h
   );
 }
 
+export function WorkflowCard({
+  workflow,
+  highlighted = false,
+}: {
+  workflow: MobileWorkflowSummary;
+  highlighted?: boolean;
+}) {
+  const status = workflow.status;
+  return (
+    <Link href={`/workflows/${workflow.workflow_run_id}` as never} asChild>
+      <Pressable>
+        <Panel style={highlighted ? styles.highlightedPanel : undefined}>
+          <View style={[uiStyles.row, styles.header]}>
+            <View style={styles.titleBlock}>
+              <Text style={styles.typeLabel}>Workflow</Text>
+              <Text style={styles.title} numberOfLines={2}>
+                {workflow.title}
+              </Text>
+            </View>
+            <Badge label={formatStatus(status)} tone={statusTone(status)} />
+          </View>
+
+          <Text style={styles.summary} numberOfLines={2}>
+            {workflow.current_blocker ||
+              workflow.next_action ||
+              `${workflow.progress.completed + workflow.progress.skipped}/${workflow.progress.total} steps complete`}
+          </Text>
+
+          <View style={[uiStyles.row, uiStyles.wrap, uiStyles.gap8]}>
+            <Badge
+              label={`${workflow.progress.completed + workflow.progress.skipped}/${workflow.progress.total} steps`}
+            />
+            {workflow.progress.waiting > 0 ? (
+              <Badge label={`Waiting ${workflow.progress.waiting}`} tone="warn" />
+            ) : null}
+            {workflow.progress.failed > 0 ? (
+              <Badge label={`Failed ${workflow.progress.failed}`} tone="danger" />
+            ) : null}
+            <Badge label={`Outputs ${workflow.artifact_count}`} />
+          </View>
+
+          <Text style={styles.updatedAt}>Updated {formatTime(workflow.updated_at)}</Text>
+        </Panel>
+      </Pressable>
+    </Link>
+  );
+}
+
 const styles = StyleSheet.create({
   highlightedPanel: {
     borderColor: "#2563eb",
@@ -87,6 +135,17 @@ const styles = StyleSheet.create({
     fontSize: 16,
     fontWeight: "700",
     color: "#111827",
+  },
+  titleBlock: {
+    flex: 1,
+    gap: 2,
+  },
+  typeLabel: {
+    fontSize: 11,
+    fontWeight: "700",
+    letterSpacing: 0.6,
+    textTransform: "uppercase",
+    color: "#64748b",
   },
   summary: {
     fontSize: 14,

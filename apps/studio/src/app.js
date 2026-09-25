@@ -1,16 +1,24 @@
-import DOMPurify from "/node_modules/dompurify/dist/purify.es.mjs";
-import hljs from "/node_modules/@highlightjs/cdn-assets/es/highlight.min.js";
-import { marked } from "/node_modules/marked/lib/marked.esm.js";
-import mermaid from "/node_modules/mermaid/dist/mermaid.esm.min.mjs";
+import { sendQueueControl, synchronizeQueue } from "./conversation-queue-client.js";
+import { createMcpSettingsActions } from "./mcp-settings-actions.js";
 import { buildDagLayout } from "./dag-layout.js";
 import { buildRuntimeGraphModel, findRuntimeNeighbor } from "./runtime-graph-model.js";
 import { renderRuntimeGraphView } from "./runtime-graph-view.js";
-import { deriveTaskGuidance, taskGuidanceDirective } from "./task-guidance-model.js";
-import {
-  buildTaskTimeline,
-  filterTaskTimeline,
-  taskTimelineFilters,
-} from "./task-timeline-model.js";
+import { deriveTaskGuidance, hasPendingDispatchReceiptGate, taskGuidanceDirective } from "./task-guidance-model.js";
+import { createTaskActivityController } from "./task-activity-controller.js";
+import { emptyTaskWorkflowInspection } from "./task-activity-store.js";
+import { createTaskActivityView } from "./task-activity-view.js";
+import { createAgentInspectionController } from "./agent-inspection-controller.js";
+import { emptyAgentInspectionState } from "./agent-inspection-store.js";
+import { createAgentInspectionView } from "./agent-inspection-view.js";
+import { createWorkspaceReviewController } from "./workspace-review-controller.js";
+import { createWorkspaceFilePreviewController } from "./workspace-file-preview-controller.js";
+import { renderTaskFilesEntry, renderWorkspaceSnapshotAction } from "./task-files-view.js";
+import { emptyWorkspaceReviewState } from "./workspace-review-store.js";
+import { createWorkspaceReviewView } from "./workspace-review-view.js";
+import { createTaskComposerController } from "./task-composer-controller.js";
+import { createTaskComposerView, filterTaskExecutionRouteChoices as filterTaskExecutionRouteChoicesDom } from "./task-composer-view.js";
+import { buildTaskExecutionRouteRequest } from "./task-composer-model.js";
+import { setTaskComposerConversationModel, setTaskComposerExecutionRoute, toggleTaskComposerRouteMenu } from "./task-composer-store.js";
 import {
   buildConversationTurnTimeline,
   conversationTimelineCopy,
@@ -35,21 +43,21 @@ import {
 import {
   NEW_SETUP_CONNECTION_ID,
   canTestProviderConnection,
+  providerConnectionSetupState,
   selectSetupConnection,
 } from "./setup-connection-model.js";
 import {
-  countWorkspaceChangeKinds,
+  canPreviewWorkspaceText,
   formatWorkspaceBytes,
-  mergeWorkspaceChangeSet,
-  mergeWorkspaceChangeSets,
-  openWorkspaceChangeSets,
-  reconcileWorkspaceChangeSelection,
-  selectWorkspaceChangeSet,
-  selectWorkspaceFile,
-  workspaceChangeKindSymbol,
-  workspaceChangeTone,
 } from "./workspace-change-diff-model.js";
 import { groupWorkspaceTasks, reassignSessionProjectMetadata } from "./workspace-task-tree-model.js";
+import {
+  missionProjectionOf as readMissionProjection,
+  missionSnapshotOf as readMissionSnapshot,
+  missionSpecOf as readMissionSpec,
+  missionSpecContractOf as readMissionSpecContract,
+  missionViewOf as readMissionView,
+} from "./mission-projection-model.js";
 import {
   nextTaskAfterBulkArchive,
   resolveTaskBulkArchiveOperation,
@@ -60,6 +68,7 @@ import {
 import {
   buildWorkboardPage,
   filterWorkboardFileDeliverables,
+  isGeneratedFileChangeSet,
   mergeArtifactWorkspaceItems,
   mergeWorkspaceChangeSetHistory,
 } from "./workboard-files-model.js";
@@ -103,13 +112,11 @@ import {
 } from "./agent-editor-model.js";
 import {
   agentFieldLabel,
-  buildAgentEventConversation,
   buildSubAgentConversationPresentation,
   visibleAgentResultEntries,
 } from "./agent-conversation-presenter.js";
 import {
   agentActivityDisplayStatus,
-  agentDelegationStatusFromEvent,
   isAgentDelegationRunning,
 } from "./agent-run-status-model.js";
 import {
@@ -153,7 +160,6 @@ import {
   buildTaskExecutionRouteModel,
   currentPlannerTemplateId,
   parseWorkflowCommand,
-  taskExecutionRouteHasOverride,
   taskExecutionRouteLabel,
   taskExecutionRoutePreferenceLabel,
 } from "./task-execution-route-model.js";
@@ -172,16 +178,19 @@ import {
   buildConversationExecutionCards,
   clampTaskRailWidth,
   conversationMessageIdentity,
+  conversationMessageContent,
+  mergeConversationMessages,
   conversationTurnStatusPresentation,
+  taskAttentionPresentation,
   canPreviewAppliedWorkspaceHtml,
   dagProposalReviewPresentation,
   effectiveAgentDelegationForInspection,
   groupAgentOutputs,
+  hasTaskActivity,
   hasTaskBreakdown,
   isCurrentConversationRequestEvent,
   mergeAgentDelegationSnapshots,
   normalizeGuideSteps,
-  pendingAgentDagGateForStep,
   preferredDagProposalId,
   proposalConfirmationErrorPresentation,
   resolveAgentDelegationForNode,
@@ -200,6 +209,54 @@ import {
   STUDIO_SIDEBAR_MAX_WIDTH,
   STUDIO_SIDEBAR_MIN_WIDTH,
 } from "./studio-sidebar-resize-model.js";
+import { createArtifactMarkdownRenderer, MERMAID_ZOOM_STEP } from "./artifact-markdown-renderer.js";
+import { appendStructuredGenui } from "./genui-renderer.js";
+import {
+  appendWorkspaceMention,
+  createWorkspaceMentionComposer,
+  filterWorkspaceMentionIndex,
+  removeWorkspaceMention,
+  serializeWorkspaceMentionComposer,
+} from "./workspace-mention-model.js";
+import { createTaskWorkbenchModel } from "./task-workbench-model.js";
+import hljs from "/node_modules/@highlightjs/cdn-assets/es/highlight.min.js";
+
+// Initialize renderer callbacks before passing them to dependent views.
+const {
+  hydrateArtifactMermaidDiagrams,
+  mermaidViewportState,
+  renderArtifactMarkdown,
+  renderMarkdown,
+  resetMermaidViewport,
+  toggleArtifactMermaidSource,
+  updateMermaidViewport,
+} = createArtifactMarkdownRenderer({ escapeHtml });
+
+const taskActivityView = createTaskActivityView({
+  escapeHtml,
+  formatWorkspaceTimestamp,
+  statusTone,
+  taskStatusLabel,
+});
+
+const agentInspectionView = createAgentInspectionView({
+  escapeHtml,
+  formatWorkspaceTimestamp,
+  renderMarkdown,
+  statusTone: delegationStatusTone,
+  statusLabel: delegationStatusLabel,
+  cachedConversationHistoryTimeline,
+  renderConversationTurnTimelineBlock,
+  isActionLoading,
+  getPlanning: () => state.planning,
+});
+
+const workspaceReviewView = createWorkspaceReviewView({
+  escapeHtml,
+  formatWorkspaceTimestamp,
+  renderArtifactTablePreview,
+  isActionLoading,
+});
 
 const NODE_TYPES = [
   "agent_task",
@@ -222,19 +279,10 @@ const CONVERSATION_TEXT_EXTENSIONS = new Set([
   ".py", ".rb", ".rs", ".sh", ".sql", ".svg", ".toml", ".ts", ".tsx", ".txt", ".xml", ".yaml", ".yml",
 ]);
 const CONVERSATION_BINARY_EXTENSIONS = new Set([".pdf", ".docx", ".pptx", ".xlsx"]);
+const CONVERSATION_PASTED_IMAGE_TYPES = new Set(["image/png", "image/jpeg", "image/webp", "image/gif"]);
 const CONVERSATION_SENSITIVE_FILE_PATTERN = /(^|[.])(env|key|pem|p12|pfx|crt|cer|der|keystore)$/i;
 
-marked.setOptions({ gfm: true, breaks: true });
-mermaid.initialize({
-  startOnLoad: false,
-  securityLevel: "strict",
-  theme: "neutral",
-  fontFamily: 'Inter, "Segoe UI", Arial, sans-serif',
-  flowchart: { htmlLabels: false, useMaxWidth: false },
-  sequence: { useMaxWidth: false },
-});
-
-let artifactMermaidRenderSequence = 0;
+let mermaidPanGesture = null;
 
 const APPROVAL_KINDS = [
   "human_review",
@@ -368,6 +416,7 @@ const STUDIO_SIDEBAR_WIDTH_STORAGE = "my-mate.studio.sidebar-width";
 const STUDIO_WORKSPACE_TREE_STORAGE = "my-mate.studio.workspace-tree-groups";
 const SESSION_WORKSPACE_CACHE_TTL_MS = 120_000;
 const desktopHost = globalThis.myMateDesktop || null;
+const taskWorkbenchModel = createTaskWorkbenchModel();
 
 function hasDesktopCredentialVault() {
   return Boolean(
@@ -635,7 +684,7 @@ const state = {
     schedules: createAsyncResourceState(),
   },
   feedback: createFeedbackCenter(),
-  registryLoading: false,
+  registryLoading: true,
   missionsLoading: false,
   sessionsLoading: false,
   sessionVisibilitySaving: false,
@@ -662,6 +711,7 @@ const state = {
   proposalDispatching: false,
   registrySaving: false,
   registryDisabling: false,
+  providerConnectionEnablingId: "",
   providerConnectionTestingId: "",
   mcpServerTestingId: "",
   product: {
@@ -685,6 +735,7 @@ const state = {
     contexts: null,
     onboarding: null,
     effectiveness: null,
+    funnel: null,
     operations: null,
     operationResult: null,
     backupPassphrase: "",
@@ -721,6 +772,8 @@ const state = {
     importStrategy: "skip",
     importDryRun: true,
     importResult: null,
+    partialError: "",
+    coreUnavailable: false,
   },
   inbox: {
     approvals: [],
@@ -729,13 +782,10 @@ const state = {
     memoryCandidates: [],
     workspaceChanges: [],
     notifications: [],
-    selectedWorkspaceChangeId: "",
-    selectedWorkspaceFile: "",
-    workspaceChangeArtifactDetails: {},
-    confirmWorkspaceChangeAction: "",
     loading: false,
     error: null,
   },
+  workspaceReview: emptyWorkspaceReviewState(),
   schedules: {
     items: [],
     runs: {},
@@ -792,6 +842,20 @@ const state = {
     },
     error: null,
   },
+  workspaceMentions: {
+    capabilityId: "",
+    selectionCapabilityId: "",
+    entries: [],
+    composer: createWorkspaceMentionComposer(),
+    loading: false,
+    loadPromise: null,
+    error: null,
+    queryError: null,
+    open: false,
+    query: "",
+    triggerStart: -1,
+    triggerEnd: -1,
+  },
   governance: emptyGovernanceState(),
   dashboardFilters: {
     windowHours: 24,
@@ -800,6 +864,8 @@ const state = {
     costGroupBy: "agent",
   },
   workspaceDetail: null,
+  taskWorkflowInspection: emptyTaskWorkflowInspection(),
+  agentInspection: emptyAgentInspectionState(),
   missionQuery: "",
   sessionQuery: "",
   missionVisibility: "active",
@@ -818,21 +884,16 @@ const state = {
     detail: null,
     compare: null,
   },
-  workspaceDiffPreview: {
-    open: false,
-    loading: false,
-    error: null,
-    changeSetId: "",
-    relativePath: "",
-    detail: null,
-    artifactDetails: {},
-  },
   streamStatus: "idle",
   streamError: null,
   streamSource: null,
   conversationSocketStatus: "idle",
   conversationSocketError: null,
   conversationStream: null,
+  conversationQueue: [],
+  conversationQueueSessionId: "",
+  conversationQueueDraining: false,
+  pendingConversationFiles: [],
   pendingDesktopAction: null,
   actionLoading: {},
   humanInputDrafts: emptyHumanInputDrafts(),
@@ -905,14 +966,13 @@ const state = {
     agentActivityExpanded: {},
     taskGuideGroupsExpanded: {},
     taskProgressTouched: false,
-    agentDelegationNodeId: "",
-    agentDelegationDagId: "",
-    agentDelegationTab: "conversation",
     taskRailTab: "task",
     taskRailUserSelected: false,
     taskRailVisibilityTouched: false,
     taskRailCollapsed: false,
-    taskRailWidth: 420,
+    // clampTaskRailWidth currently enforces a 320px minimum; keep the first
+    // render at that compact bound while retaining all resize behavior.
+    taskRailWidth: 320,
     studioSidebarWidth: clampStudioSidebarWidth(savedStudioSidebarWidth(), globalThis.innerWidth),
     taskContextExpanded: false,
     taskRuntimeExpanded: false,
@@ -926,6 +986,7 @@ const state = {
     taskContextMenu: null,
     archivedTaskGroups: {},
     workspaceProjectGroups: savedWorkspaceProjectGroups(),
+    workspaceNavigationExpanded: false,
     taskSelectionIds: [],
     taskBulkArchiving: false,
     taskBulkArchiveOperation: null,
@@ -997,9 +1058,11 @@ const state = {
 };
 
 let pendingCommandPaletteFocus = null;
+let pendingSetupReturnFocus = null;
 let pendingWorkspaceFocus = null;
 let pendingSessionInventoryScroll = false;
 let pendingWorkspaceFeedEntryKey = null;
+let taskWorkflowInspectionTrigger = null;
 let draggedWorkspaceTaskSessionId = "";
 let pendingAuthoringGraphFocus = null;
 let authoringGraphHistory = createGraphHistory({ nodes: [], edges: [], metadataText: "{}" });
@@ -1012,6 +1075,7 @@ let taskRailResize = null;
 let studioSidebarResize = null;
 let restoreWorkspaceFocusFromLocation = false;
 let workspaceLoadSeq = 0;
+let workspaceSelectionGeneration = 0;
 let templateLoadSeq = 0;
 let templateListLoadSeq = 0;
 let unsavedBlankWorkflowActive = false;
@@ -1034,17 +1098,13 @@ let sessionStreamReconnectTimer = null;
 let sessionStreamReconnectAttempt = 0;
 let sessionStreamSessionId = "";
 let sessionStreamRunId = "";
-let agentEventStreamSource = null;
-let agentEventStreamRunId = "";
-let agentEventStreamStatus = "idle";
-let agentEventStreamError = "";
 let pendingRuntimeNodeFocus = false;
 let conversationSocket = null;
 let conversationSocketSessionId = "";
 let conversationSocketOpenPromise = null;
 let conversationSocketReconnectTimer = null;
 let conversationSocketReconnectAttempt = 0;
-let conversationReplayAfterSequence = null;
+const conversationReplayAfterSequenceBySession = new Map();
 let conversationReplayRepairing = false;
 let conversationStreamRenderTimer = null;
 let conversationWorkspaceRefreshTimer = null;
@@ -1052,13 +1112,200 @@ let controlPlaneReconnectTimer = null;
 let controlPlaneReconnectAttempt = 0;
 const conversationEventSequences = new Map();
 const intentionallyClosedConversationSockets = new WeakSet();
+const conversationSocketsBySession = new Map();
+const conversationSocketPromisesBySession = new Map();
 const conversationSocketRequests = new Map();
+const conversationQueueControls = new Map();
+const conversationReceiptRequests = new Map();
+const conversationQueueDrainingSessions = new Set();
+const conversationQueueRecoverySessions = new Set();
+const conversationQueueRecoveryAttempts = new Map();
+const taskComposerContinuityByScope = new Map();
 const autopilotAdvanceAttempts = new Set();
 const pendingTaskMoveStreamSessions = new Set();
 const studioDialogQueue = [];
 
+function taskComposerScopeKey(sessionId = state.selectedSessionId || getWorkspaceSessionId(state.workspaceDetail) || "") {
+  if (sessionId) return `session:${sessionId}`;
+  const workspaceId = state.desktop?.workspace?.projectId || state.desktop?.workspace?.capabilityId || state.security?.workspaceId || "default";
+  return `workspace:${workspaceId}`;
+}
+
+function conversationQueueStorageKey(sessionId) {
+  return `my-mate:conversation-queue:${state.security?.workspaceId || "default"}:${sessionId}`;
+}
+
+function readPersistedConversationQueue(sessionId) {
+  if (!sessionId) return [];
+  try {
+    const parsed = JSON.parse(globalThis.sessionStorage?.getItem(conversationQueueStorageKey(sessionId)) || "[]");
+    if (!Array.isArray(parsed)) return [];
+    return parsed.filter((item) => item && typeof item.queue_id === "string" && typeof item.request_id === "string" && typeof item.content === "string" && item.content.trim())
+      .map((item) => ({ ...item, content: item.content.trim() }));
+  } catch {
+    return [];
+  }
+}
+
+function persistConversationQueue(sessionId, queue) {
+  if (!sessionId) return;
+  try {
+    const items = Array.isArray(queue) ? queue : [];
+    if (items.length) globalThis.sessionStorage?.setItem(conversationQueueStorageKey(sessionId), JSON.stringify(items));
+    else globalThis.sessionStorage?.removeItem(conversationQueueStorageKey(sessionId));
+  } catch {
+    // Browser storage is optional; the in-memory Task snapshot remains usable.
+  }
+}
+
+function saveTaskComposerContinuity(sessionId = state.selectedSessionId || getWorkspaceSessionId(state.workspaceDetail) || "") {
+  const scopeKey = taskComposerScopeKey(sessionId);
+  const mentions = state.workspaceMentions || {};
+  const queue = sessionId && state.conversationQueueSessionId === sessionId
+    ? [...(Array.isArray(state.conversationQueue) ? state.conversationQueue : [])]
+    : sessionId
+      ? readPersistedConversationQueue(sessionId)
+      : [];
+  taskComposerContinuityByScope.set(scopeKey, {
+    intent: state.planner?.intent || "",
+    pendingConversationFiles: [...(Array.isArray(state.pendingConversationFiles) ? state.pendingConversationFiles : [])],
+    mentionComposer: createWorkspaceMentionComposer(mentions.composer?.parts || []),
+    mentionSelectionCapabilityId: mentions.selectionCapabilityId || "",
+    queue,
+  });
+  if (sessionId) persistConversationQueue(sessionId, queue);
+}
+
+function restoreTaskComposerContinuity(sessionId = state.selectedSessionId || getWorkspaceSessionId(state.workspaceDetail) || "") {
+  const scopeKey = taskComposerScopeKey(sessionId);
+  const existing = taskComposerContinuityByScope.get(scopeKey) || {};
+  const queue = sessionId ? readPersistedConversationQueue(sessionId) : [];
+  const snapshot = {
+    intent: existing.intent || "",
+    pendingConversationFiles: [...(Array.isArray(existing.pendingConversationFiles) ? existing.pendingConversationFiles : [])],
+    mentionComposer: createWorkspaceMentionComposer(existing.mentionComposer?.parts || []),
+    mentionSelectionCapabilityId: existing.mentionSelectionCapabilityId || "",
+    queue: queue.length || !sessionId ? queue : [...(Array.isArray(existing.queue) ? existing.queue : [])],
+  };
+  taskComposerContinuityByScope.set(scopeKey, snapshot);
+  state.planner.intent = snapshot.intent;
+  state.pendingConversationFiles = snapshot.pendingConversationFiles;
+  if (state.workspaceMentions) {
+    state.workspaceMentions.composer = snapshot.mentionComposer;
+    state.workspaceMentions.selectionCapabilityId = snapshot.mentionSelectionCapabilityId;
+  }
+  state.conversationQueue = snapshot.queue;
+  state.conversationQueueSessionId = sessionId || "";
+  state.conversationQueueDraining = conversationQueueDrainingSessions.has(sessionId);
+  if (sessionId && snapshot.queue.length && !activeConversationForSession(sessionId)) {
+    void drainConversationQueue(sessionId);
+  }
+}
+
+function restorePersistedConversationQueuesForKnownSessions() {
+  const knownSessionIds = new Set([
+    ...state.sessions,
+    ...state.missions,
+    ...state.workspaceSessions,
+    ...state.workspaceMissions,
+  ].map((session) => session?.session_id).filter(Boolean));
+  if (!knownSessionIds.size) return;
+  const prefix = `my-mate:conversation-queue:${state.security?.workspaceId || "default"}:`;
+  try {
+    for (let index = 0; index < globalThis.sessionStorage.length; index += 1) {
+      const key = globalThis.sessionStorage.key(index);
+      if (!key?.startsWith(prefix)) continue;
+      const sessionId = key.slice(prefix.length);
+      if (!knownSessionIds.has(sessionId)) continue;
+      const queue = readPersistedConversationQueue(sessionId);
+      if (!queue.length) continue;
+      const scopeKey = taskComposerScopeKey(sessionId);
+      const snapshot = taskComposerContinuityByScope.get(scopeKey) || {};
+      taskComposerContinuityByScope.set(scopeKey, { ...snapshot, queue });
+      void drainConversationQueue(sessionId);
+    }
+  } catch {
+    // Storage can be unavailable in embedded or privacy-restricted browser contexts.
+  }
+}
+
+function setConversationQueueForSession(sessionId, queue) {
+  const items = [...(Array.isArray(queue) ? queue : [])];
+  const scopeKey = taskComposerScopeKey(sessionId);
+  const snapshot = taskComposerContinuityByScope.get(scopeKey) || {};
+  taskComposerContinuityByScope.set(scopeKey, { ...snapshot, queue: items });
+  persistConversationQueue(sessionId, items);
+  const currentSessionId = state.selectedSessionId || getWorkspaceSessionId(state.workspaceDetail) || "";
+  if (currentSessionId === sessionId) {
+    state.conversationQueue = items;
+    state.conversationQueueSessionId = sessionId;
+  }
+}
+
+function conversationQueueForSession(sessionId) {
+  if (!sessionId) return [];
+  const currentSessionId = state.selectedSessionId || getWorkspaceSessionId(state.workspaceDetail) || "";
+  if (currentSessionId === sessionId && state.conversationQueueSessionId === sessionId) {
+    return [...(Array.isArray(state.conversationQueue) ? state.conversationQueue : [])];
+  }
+  const snapshot = taskComposerContinuityByScope.get(taskComposerScopeKey(sessionId));
+  return snapshot?.queue ? [...snapshot.queue] : readPersistedConversationQueue(sessionId);
+}
+
+function settleQueuedConversationRequest(sessionId, requestId, status) {
+  const queue = conversationQueueForSession(sessionId);
+  if (!queue.some((item) => item?.request_id === requestId)) return false;
+  setConversationQueueForSession(sessionId, status === "terminal"
+    ? queue.filter((item) => item?.request_id !== requestId)
+    : queue.map((item) => item?.request_id === requestId
+      ? {
+        ...item,
+        delivery_state: status === "active"
+          ? "awaiting_completion"
+          : status === "recovery_required"
+            ? "recovery_required"
+            : "awaiting_receipt",
+      }
+      : item));
+  if (status === "terminal" && !conversationQueueForSession(sessionId).length) {
+    conversationQueueRecoverySessions.delete(sessionId);
+    conversationQueueRecoveryAttempts.delete(sessionId);
+  }
+  return true;
+}
+
+function scheduleConversationQueueRecovery(sessionId) {
+  if (!sessionId || conversationQueueRecoverySessions.has(sessionId)) return;
+  const attempts = Number(conversationQueueRecoveryAttempts.get(sessionId) || 0);
+  if (attempts >= 3) return;
+  conversationQueueRecoverySessions.add(sessionId);
+  conversationQueueRecoveryAttempts.set(sessionId, attempts + 1);
+  window.setTimeout(() => {
+    conversationQueueRecoverySessions.delete(sessionId);
+    if (!conversationQueueForSession(sessionId).length) {
+      conversationQueueRecoveryAttempts.delete(sessionId);
+      return;
+    }
+    void drainConversationQueue(sessionId);
+  }, [250, 1_000, 4_000][attempts]);
+}
+
+function moveNewTaskComposerContinuityToSession(newTaskScopeKey, sessionId) {
+  const snapshot = taskComposerContinuityByScope.get(newTaskScopeKey) || {};
+  taskComposerContinuityByScope.set(taskComposerScopeKey(sessionId), {
+    ...snapshot,
+    intent: "",
+    queue: readPersistedConversationQueue(sessionId),
+  });
+  taskComposerContinuityByScope.delete(newTaskScopeKey);
+}
+
 function conversationEventSequenceKey(sessionId) {
   return `my-mate:conversation-sequence:${sessionId}`;
+}
+
+function conversationReceiptKey(sessionId, requestId) {
+  return `${sessionId}:${requestId}`;
 }
 
 function getConversationEventSequence(sessionId) {
@@ -1085,16 +1332,16 @@ function setConversationEventSequence(sessionId, sequence) {
 }
 
 function requestConversationReplay(sessionId, afterSequence = getConversationEventSequence(sessionId)) {
+  const sessionSocket = conversationSocketsBySession.get(sessionId);
   if (
     !sessionId ||
-    conversationSocketSessionId !== sessionId ||
-    !conversationSocket ||
-    conversationSocket.readyState !== WebSocket.OPEN
+    !sessionSocket ||
+    sessionSocket.readyState !== WebSocket.OPEN
   ) return false;
   const normalizedAfter = Number.isInteger(afterSequence) ? Math.max(0, afterSequence) : 0;
-  if (conversationReplayAfterSequence === normalizedAfter) return false;
-  conversationReplayAfterSequence = normalizedAfter;
-  conversationSocket.send(JSON.stringify({
+  if (conversationReplayAfterSequenceBySession.get(sessionId) === normalizedAfter) return false;
+  conversationReplayAfterSequenceBySession.set(sessionId, normalizedAfter);
+  sessionSocket.send(JSON.stringify({
     type: "conversation.attach",
     auth: conversationSocketAuth(),
     after_sequence: normalizedAfter,
@@ -1324,6 +1571,7 @@ function emptyProviderConnectionEditor() {
     credentialEnv: "OPENAI_API_KEY",
     apiKey: "",
     credentialConfigured: false,
+    credentialStatus: "missing",
     metadataText: prettyJson(DEFAULT_REGISTRY_METADATA),
   };
 }
@@ -1429,6 +1677,7 @@ function editorFromProviderConnection(connection) {
     credentialEnv: connection.credential_env || "",
     apiKey: "",
     credentialConfigured: connection.credential_configured === true,
+    credentialStatus: connection.credential_status || (connection.credential_configured === true ? "configured" : "missing"),
     metadataText: prettyJson(connection.metadata || {}),
   };
 }
@@ -1961,146 +2210,22 @@ function escapeHtml(value) {
     .replaceAll("'", "&#039;");
 }
 
-function renderMarkdown(value) {
-  const dirty = marked.parse(String(value || ""), { async: false });
-  const clean = DOMPurify.sanitize(dirty, {
-    USE_PROFILES: { html: true },
-    FORBID_TAGS: ["audio", "button", "embed", "form", "iframe", "img", "input", "object", "select", "source", "style", "textarea", "video"],
-    FORBID_ATTR: ["style", "srcset"],
-  });
-  const template = document.createElement("template");
-  template.innerHTML = clean;
-  template.content.querySelectorAll("a").forEach((link) => {
-    link.target = "_blank";
-    link.rel = "noopener noreferrer";
-  });
-  return template.innerHTML;
-}
-
-function artifactCodeLanguage(code) {
-  const languageClass = [...code.classList].find((name) => name.startsWith("language-"));
-  return languageClass ? languageClass.slice("language-".length).trim().toLowerCase() : "";
-}
-
-function looksLikeMermaidSource(value) {
-  const firstMeaningfulLine = String(value || "")
-    .split("\n")
-    .map((line) => line.trim())
-    .find(Boolean) || "";
-  return /^(?:%%|graph\s+(?:TB|TD|BT|RL|LR)\b|flowchart\s+(?:TB|TD|BT|RL|LR)\b|sequenceDiagram\b|classDiagram\b|stateDiagram(?:-v2)?\b|erDiagram\b|journey\b|gantt\b|pie\b|mindmap\b|timeline\b|gitGraph\b|quadrantChart\b|xychart-beta\b|block-beta\b|architecture-beta\b|packet-beta\b|kanban\b)/i.test(firstMeaningfulLine);
-}
-
-function createArtifactCodeToolbar(label, actions) {
-  const toolbar = document.createElement("div");
-  toolbar.className = "artifact-code-toolbar";
-  const language = document.createElement("span");
-  language.className = "artifact-code-language";
-  language.textContent = label || "Code";
-  const actionGroup = document.createElement("div");
-  actionGroup.className = "artifact-code-actions";
-  for (const action of actions) {
-    const button = document.createElement("button");
-    button.className = "artifact-code-action";
-    button.type = "button";
-    button.dataset.action = action.action;
-    button.textContent = action.label;
-    if (action.title) button.title = action.title;
-    actionGroup.append(button);
-  }
-  toolbar.append(language);
-  if (actions.length) toolbar.append(actionGroup);
-  return toolbar;
-}
-
-function renderArtifactMarkdown(value) {
-  const template = document.createElement("template");
-  template.innerHTML = renderMarkdown(value);
-  template.content.querySelectorAll("pre > code").forEach((code) => {
+// Keep the hydration entrypoint at the application boundary. Besides making
+// the renderer dependency explicit, this preserves the small top-level seam
+// used by the browser render harness and by both conversation mount paths.
+function hydrateStructuredGenuiBlocks(root = document) {
+  root.querySelectorAll?.([
+    ".conversation-markdown pre > code.language-genui",
+    ".conversation-markdown pre > code.language-my-mate-genui",
+  ].join(", ")).forEach((code) => {
     const pre = code.parentElement;
-    if (!pre) return;
-    const source = code.textContent || "";
-    const language = artifactCodeLanguage(code);
-    if (language === "mermaid" || (!language && looksLikeMermaidSource(source))) {
-      const diagram = document.createElement("section");
-      diagram.className = "artifact-mermaid";
-      diagram.dataset.mermaidStatus = "pending";
-      const toolbar = createArtifactCodeToolbar("Mermaid diagram", [
-        { action: "toggle-artifact-mermaid-source", label: "Source", title: "Show Mermaid source" },
-      ]);
-      const canvas = document.createElement("div");
-      canvas.className = "artifact-mermaid-canvas";
-      canvas.dataset.mermaidCanvas = "true";
-      canvas.innerHTML = '<span class="artifact-mermaid-loading">Rendering diagram...</span>';
-      const sourcePre = document.createElement("pre");
-      sourcePre.className = "artifact-mermaid-source";
-      sourcePre.hidden = true;
-      const sourceCode = document.createElement("code");
-      sourceCode.textContent = source;
-      sourcePre.append(sourceCode);
-      diagram.append(toolbar, canvas, sourcePre);
-      pre.replaceWith(diagram);
-      return;
-    }
-
-    let highlighted;
-    try {
-      highlighted = language && hljs.getLanguage(language)
-        ? hljs.highlight(source, { language, ignoreIllegals: true })
-        : hljs.highlightAuto(source);
-    } catch {
-      highlighted = { value: escapeHtml(source), language: language || "text" };
-    }
-    code.className = "hljs";
-    code.innerHTML = highlighted.value;
-    const block = document.createElement("section");
-    block.className = "artifact-code-block";
-    const label = language || highlighted.language || "text";
-    block.append(
-      createArtifactCodeToolbar(label, []),
-    );
-    pre.replaceWith(block);
-    block.append(pre);
+    if (!pre || pre.dataset.genuiHydrated === "true") return;
+    pre.dataset.genuiHydrated = "true";
+    const host = document.createElement("div");
+    host.className = "genui-host";
+    appendStructuredGenui(host, code.textContent || "", document);
+    pre.replaceWith(host);
   });
-  return template.innerHTML;
-}
-
-async function hydrateArtifactMermaidDiagrams() {
-  const diagrams = [...document.querySelectorAll('.artifact-mermaid[data-mermaid-status="pending"]')];
-  for (const diagram of diagrams) {
-    diagram.dataset.mermaidStatus = "rendering";
-    const source = diagram.querySelector(".artifact-mermaid-source code")?.textContent || "";
-    const canvas = diagram.querySelector("[data-mermaid-canvas]");
-    if (!canvas || !source.trim()) {
-      diagram.dataset.mermaidStatus = "error";
-      continue;
-    }
-    const renderId = `artifact-mermaid-${++artifactMermaidRenderSequence}`;
-    try {
-      const result = await mermaid.render(renderId, source);
-      if (!diagram.isConnected) continue;
-      canvas.innerHTML = DOMPurify.sanitize(result.svg, {
-        USE_PROFILES: { svg: true, svgFilters: true },
-        ADD_TAGS: ["foreignObject"],
-      });
-      result.bindFunctions?.(canvas);
-      diagram.dataset.mermaidStatus = "ready";
-    } catch (error) {
-      if (!diagram.isConnected) continue;
-      diagram.dataset.mermaidStatus = "error";
-      canvas.innerHTML = `<div class="artifact-mermaid-error"><strong>Diagram could not be rendered.</strong><span>${escapeHtml(error instanceof Error ? error.message : "Invalid Mermaid syntax")}</span></div>`;
-      const sourcePre = diagram.querySelector(".artifact-mermaid-source");
-      if (sourcePre) sourcePre.hidden = false;
-    }
-  }
-}
-
-function toggleArtifactMermaidSource(button) {
-  const diagram = button.closest(".artifact-mermaid");
-  const source = diagram?.querySelector(".artifact-mermaid-source");
-  if (!source) return;
-  source.hidden = !source.hidden;
-  button.textContent = source.hidden ? "Source" : "Hide source";
-  button.setAttribute("aria-expanded", String(!source.hidden));
 }
 
 function slugify(value) {
@@ -2186,6 +2311,7 @@ function routeCompareSideSubtitle(side) {
 
 function listWorkspacePlanningRoutes(detail = state.workspaceDetail) {
   const messages = Array.isArray(detail?.messages) ? detail.messages : [];
+  const missionSpec = getWorkspaceMissionSpec(detail);
   const entries = [];
   const seen = new Set();
   for (const message of messages) {
@@ -2239,8 +2365,8 @@ function listWorkspacePlanningRoutes(detail = state.workspaceDetail) {
           detail?.session?.confirmed_plan_revision === revision &&
           (detail?.session?.confirmed_plan_option || "primary") === option,
         selected:
-          detail?.mission_spec?.route?.activeRevision === revision &&
-          (detail?.mission_spec?.route?.activeOption || "primary") === option,
+          missionSpec?.route?.activeRevision === revision &&
+          (missionSpec?.route?.activeOption || "primary") === option,
       });
     }
   }
@@ -2716,7 +2842,7 @@ function patchStatusTone(status) {
 }
 
 function getWorkspaceContractVersion(detail) {
-  const snapshotVersion = detail?.mission_snapshot?.workspace_contract_version;
+  const snapshotVersion = readMissionSnapshot(detail)?.workspace_contract_version;
   if (typeof snapshotVersion === "number" && Number.isFinite(snapshotVersion)) {
     return snapshotVersion;
   }
@@ -2735,11 +2861,11 @@ function hasVersionedMissionWorkspaceSnapshot(snapshot) {
 }
 
 function getWorkspaceMissionSpec(detail) {
-  const snapshot = detail?.mission_snapshot || null;
-  if (hasVersionedMissionWorkspaceSnapshot(snapshot)) {
-    return snapshot.spec || detail?.mission_spec || detail?.session?.mission_spec || null;
-  }
-  return detail?.mission_spec || snapshot?.spec || detail?.session?.mission_spec || null;
+  return readMissionSpec(detail);
+}
+
+function getMissionProjection(value) {
+  return readMissionProjection(value);
 }
 
 function getWorkspaceLatestRunId(detail) {
@@ -2748,6 +2874,31 @@ function getWorkspaceLatestRunId(detail) {
 
 function getWorkspaceSelectedRunId(detail) {
   return detail?.selected_run_id || detail?.latest_run?.run_id || null;
+}
+
+function canonicalWorkspaceTerminalStatus(detail) {
+  const terminalStatuses = new Set(["completed", "failed", "cancelled"]);
+  const workflows = Array.isArray(detail?.workflow_runs) ? detail.workflow_runs : [];
+  const selectedRunId = getWorkspaceSelectedRunId(detail);
+  const selectedWorkflow = selectedRunId
+    ? workflows.find((run) => run?.workflow_run_id === selectedRunId) || null
+    : null;
+  const activeWorkflow = workflows.find((run) => run?.active === true) || null;
+  const workflow = selectedWorkflow || activeWorkflow;
+  if (workflow) {
+    const status = String(workflow.status || "").toLowerCase();
+    return terminalStatuses.has(status) ? status : null;
+  }
+
+  // A projection with historical runs but no selected/active run must not
+  // close a live stream because an old run happened to be terminal.
+  if (workflows.length > 0) return null;
+
+  for (const candidate of [detail?.session?.status, detail?.latest_run?.status]) {
+    const status = String(candidate || "").toLowerCase();
+    if (terminalStatuses.has(status)) return status;
+  }
+  return null;
 }
 
 function formatMissionRouteLabel(route) {
@@ -3303,7 +3454,7 @@ function buildMissionDeliveryTrace(detail) {
       })
       .filter(Boolean),
   );
-  const routeLabel = formatMissionRouteLabel(detail?.mission_spec?.route || null);
+  const routeLabel = formatMissionRouteLabel(getWorkspaceMissionSpec(detail)?.route || null);
 
   const pipelineMap = new Map(pipelines.map((pipeline) => [pipeline.key, pipeline]));
   const nodeRunsByPackage = new Map();
@@ -3377,7 +3528,7 @@ function buildMissionOutputHistory(detail) {
       })
       .filter(Boolean),
   );
-  const routeLabel = formatMissionRouteLabel(detail?.mission_spec?.route || null);
+  const routeLabel = formatMissionRouteLabel(getWorkspaceMissionSpec(detail)?.route || null);
 
   return outputs
     .map((output) => {
@@ -3464,12 +3615,16 @@ function resetWorkspaceDrilldownState({ resetFeed = true } = {}) {
   state.ui.taskContextExpanded = false;
   state.ui.taskRuntimeExpanded = false;
   state.ui.taskPlanExpanded = false;
+  state.taskWorkflowInspection = emptyTaskWorkflowInspection();
+  state.agentInspection = emptyAgentInspectionState();
   document.body.classList.remove("runtime-overlay-active");
 }
 
 function prepareWorkspaceSessionChange(nextSessionId) {
   const currentSessionId = state.selectedSessionId || getWorkspaceSessionId(state.workspaceDetail);
   if (currentSessionId === nextSessionId) return;
+  saveTaskComposerContinuity(currentSessionId || "");
+  workspaceSelectionGeneration += 1;
   workspaceLoadSeq += 1;
   closeSessionStream();
   resetWorkspaceDrilldownState();
@@ -3480,12 +3635,33 @@ function prepareWorkspaceSessionChange(nextSessionId) {
     workspaceLoadController.abort();
     workspaceLoadController = null;
   }
-  closeConversationSocket();
+  detachConversationSocketFromWorkspace();
   state.conversationStream = null;
+  state.attachmentSaving = false;
+  resetWorkspaceMentionComposer();
+  restoreTaskComposerContinuity(nextSessionId || "");
   state.artifactPreview.open = false;
-  state.workspaceDiffPreview.open = false;
+  workspaceReviewController.resetForTaskSwitch();
   state.ui.workboardQuery = "";
   state.ui.workboardPage = 1;
+}
+
+function ownsTaskWorkspaceSelection(sessionId, selectionGeneration) {
+  return state.selectedSessionId === sessionId && workspaceSelectionGeneration === selectionGeneration;
+}
+
+function ownsTaskConversationRequest(sessionId, requestId, selectionGeneration) {
+  return ownsTaskWorkspaceSelection(sessionId, selectionGeneration) &&
+    state.conversationStream?.requestId === requestId &&
+    state.conversationStream?.sessionId === sessionId;
+}
+
+function ownsNewTaskConversationRequest(scopeKey, requestId, selectionGeneration) {
+  return !state.selectedSessionId &&
+    workspaceSelectionGeneration === selectionGeneration &&
+    taskComposerScopeKey("") === scopeKey &&
+    state.conversationStream?.requestId === requestId &&
+    !state.conversationStream?.sessionId;
 }
 
 function getSessionWorkspaceCacheKey(sessionId, runId = "") {
@@ -3547,6 +3723,31 @@ function syncTaskInventoryMission(mission) {
   if (!mission) return;
   state.missions = upsertTaskInventoryMission(state.missions, mission);
   state.workspaceMissions = upsertTaskInventoryMission(state.workspaceMissions, mission);
+}
+
+function syncTaskInventoryFromDetail(detail) {
+  if (!detail?.mission) return;
+  const sessionStatus = String(detail.session?.status || "").toLowerCase();
+  const terminalStatus = ["queued", "running", "provisioning", "dispatching"].includes(sessionStatus)
+    ? ""
+    : [detail.task_checkpoint?.status, detail.session?.status, detail.workspace_state?.run_status]
+    .map((status) => String(status || "").toLowerCase())
+    .find((status) => ["completed", "failed", "cancelled"].includes(status)) || "";
+  const snapshot = readMissionSnapshot(detail);
+  const view = readMissionView(detail);
+  syncTaskInventoryMission({
+    ...detail.mission,
+    ...(terminalStatus ? { status: terminalStatus } : {}),
+    mission_projection: readMissionProjection(detail),
+    mission_spec: readMissionSpec(detail),
+    mission_spec_contract: readMissionSpecContract(detail),
+    mission_snapshot: terminalStatus
+      ? { ...(snapshot || {}), missionStatusLabel: terminalStatus, missionStatusTone: statusTone(terminalStatus) }
+      : snapshot,
+    mission_view: terminalStatus
+      ? { ...(view || {}), statusTone: statusTone(terminalStatus), nextActionLabel: terminalStatus }
+      : view,
+  });
 }
 
 function reconcileWorkspaceSelection(detail = state.workspaceDetail) {
@@ -3983,7 +4184,8 @@ function buildSelectedCheckpointRailModel(detail) {
 function buildMissionInspectorRailModel(detail) {
   const session = detail?.session || null;
   const snapshot = detail?.mission_snapshot || null;
-  const view = detail?.mission_view || detail?.mission?.mission_view || null;
+  const projection = getMissionProjection(detail);
+  const view = readMissionView(detail);
   const spec = getWorkspaceMissionSpec(detail);
   const workspace = detail?.workspace_state || {};
   const route = spec?.route || null;
@@ -4178,8 +4380,9 @@ function buildMissionCheckpointEvidence(detail, checkpoint) {
   const evidence = [];
   const lines = [];
 
-  if (checkpoint?.key === "launch-gate" && detail?.mission_spec?.route) {
-    const route = detail.mission_spec.route;
+  const missionSpec = getWorkspaceMissionSpec(detail);
+  if (checkpoint?.key === "launch-gate" && missionSpec?.route) {
+    const route = missionSpec.route;
     evidence.push({
       tone: typeof route.confirmedRevision === "number" ? "success" : "warn",
       label: typeof route.confirmedRevision === "number" ? "Confirmed route" : "Needs confirm",
@@ -5359,9 +5562,17 @@ function renderExecutionRunControls(detail) {
   const pauseLoading = isActionLoading("run-pause", runId);
   const resumeLoading = isActionLoading("run-resume", runId);
   const cancelLoading = isActionLoading("run-cancel", runId);
-  const canPause = runStatus === "running";
-  const canResume = runStatus === "paused";
+  const workerRecords = Array.isArray(detail?.runtime_projection?.workers) ? detail.runtime_projection.workers : [];
+  const activeWorkers = workerRecords.filter((worker) => worker.active_job_id === runId);
+  const capabilityEntries = activeWorkers.flatMap((worker) => Object.values(worker.harness_capabilities || {}));
+  const supportsControl = (control) => capabilityEntries.length > 0 && capabilityEntries.some((entry) => entry?.controls?.includes(control));
+  const pauseSupported = capabilityEntries.length === 0 ? false : supportsControl("pause");
+  const resumeSupported = capabilityEntries.length === 0 ? false : supportsControl("resume");
+  const canPause = runStatus === "running" && pauseSupported;
+  const canResume = runStatus === "paused" && resumeSupported;
   const canCancel = runStatus === "running" || runStatus === "paused" || runStatus === "waiting_human";
+  const pauseHint = runStatus === "running" && !pauseSupported ? "The active Provider does not support native pause. Use Stop in the active Task conversation to save a resumable checkpoint." : "Pause preserves this run.";
+  const resumeHint = runStatus === "paused" && !resumeSupported ? "Resume is unavailable until a Provider with native resume support is connected." : "Resume this run.";
 
   return `
     <section class="subpanel execution-control-panel" data-workspace-focus="run-controls">
@@ -5370,11 +5581,11 @@ function renderExecutionRunControls(detail) {
         <span class="badge ${statusTone(runStatus)}">${escapeHtml(runStatus)}</span>
       </div>
       <div class="orchestrator-actions execution-control-actions">
-        <button class="secondary" data-action="run-pause" data-run-id="${escapeHtml(runId)}" ${pauseLoading || !canPause ? "disabled" : ""}>${pauseLoading ? "Pausing..." : "Pause"}</button>
-        <button class="secondary" data-action="run-resume" data-run-id="${escapeHtml(runId)}" ${resumeLoading || !canResume ? "disabled" : ""}>${resumeLoading ? "Resuming..." : "Resume"}</button>
+        <button class="secondary" title="${escapeHtml(pauseHint)}" data-action="run-pause" data-run-id="${escapeHtml(runId)}" ${pauseLoading || !canPause ? "disabled" : ""}>${pauseLoading ? "Pausing..." : "Pause"}</button>
+        <button class="secondary" title="${escapeHtml(resumeHint)}" data-action="run-resume" data-run-id="${escapeHtml(runId)}" ${resumeLoading || !canResume ? "disabled" : ""}>${resumeLoading ? "Resuming..." : "Resume"}</button>
         <details class="execution-control-more"><summary>More</summary><button class="secondary danger-action" data-action="run-cancel" data-run-id="${escapeHtml(runId)}" ${cancelLoading || !canCancel ? "disabled" : ""}>${cancelLoading ? "Cancelling..." : "Cancel permanently"}</button></details>
       </div>
-      <small>${escapeHtml(detail?.workspace_state?.latest_run_summary || detail?.latest_run?.current_summary || "Pause preserves this run. Use Stop in the active Task conversation to interrupt the current response and save a resumable checkpoint.")}</small>
+      <small>${escapeHtml(detail?.workspace_state?.latest_run_summary || detail?.latest_run?.current_summary || pauseHint)}</small>
     </section>
   `;
 }
@@ -5971,7 +6182,7 @@ async function request(path, options = {}) {
     return body;
   } catch (error) {
     const networkFailure = !error.status && (error.name === "TypeError" || /fetch|network|failed to fetch|load failed/i.test(error.message || ""));
-    const gatewayUnavailable = /gateway route is not exposed|control plane is unavailable/i.test(error.message || "");
+    const gatewayUnavailable = /control plane is unavailable/i.test(error.message || "");
     if (networkFailure || gatewayUnavailable) {
       state.controlPlane.status = "disconnected";
       state.controlPlane.lastError = error.message || "Control Plane is unavailable.";
@@ -6007,7 +6218,7 @@ function scheduleControlPlaneReconnect() {
 }
 
 function isConnectivityError(message = "") {
-  return /fetch failed|failed to fetch|network error|load failed|control plane|gateway route/i.test(String(message));
+  return /fetch failed|failed to fetch|network error|load failed|control plane/i.test(String(message));
 }
 
 function controlPlaneBanner() {
@@ -6053,6 +6264,7 @@ function resetWorkspaceScopedState() {
   state.agentReadiness = [];
   state.agentOrchestration = emptyAgentOrchestrationState();
   state.providerConnections = [];
+  state.registryLoading = true;
   state.mcpServers = [];
   state.skills = [];
   state.skillHost = { packages: [], invocations: [], selectedId: "", detail: null, sourcePath: "", loading: false, profile: null, lockfile: null, observability: null, sources: [], scan: null, procedureOpen: false, procedureSaving: false, procedureDraft: emptyProcedureSkillDraft(), procedureError: null };
@@ -6061,6 +6273,7 @@ function resetWorkspaceScopedState() {
   state.selectedId = null;
   state.selectedSessionId = null;
   state.workspaceDetail = null;
+  resetWorkspaceMentionComposer({ keepIndex: false });
   state.runtimeSummary = null;
   state.dashboardSummary = null;
   state.memory = {
@@ -6096,6 +6309,7 @@ function resetWorkspaceScopedState() {
     importStrategy: "skip",
     importDryRun: true,
     importResult: null,
+    partialError: "",
   };
   state.inbox = {
     approvals: [],
@@ -6103,12 +6317,10 @@ function resetWorkspaceScopedState() {
     alerts: [],
     memoryCandidates: [],
     workspaceChanges: [],
-    selectedWorkspaceChangeId: "",
-    selectedWorkspaceFile: "",
-    confirmWorkspaceChangeAction: "",
     loading: false,
     error: null,
   };
+  state.workspaceReview = emptyWorkspaceReviewState();
   state.preview = { type: "workspace", key: null };
   state.registryEditor = {
     connection: emptyProviderConnectionEditor(),
@@ -6199,13 +6411,6 @@ async function loadSecurity(shouldRender = true) {
     state.security.identity = identity;
     state.security.workspaceId = identity.selected_workspace.workspace_id;
     globalThis.localStorage?.setItem(STUDIO_WORKSPACE_STORAGE, state.security.workspaceId);
-    const [members, audit] = await Promise.all([
-      request(`/api/workspaces/${encodeURIComponent(state.security.workspaceId)}/members`),
-      request("/api/audit-events?limit=50"),
-    ]);
-    state.security.members = members.items || [];
-    state.security.auditEvents = audit.items || [];
-    state.security.auditChainVerified = audit.chain_verified === true;
     state.error = null;
     return true;
   } catch (error) {
@@ -6218,6 +6423,24 @@ async function loadSecurity(shouldRender = true) {
   } finally {
     state.security.loading = false;
     if (shouldRender) render();
+  }
+}
+
+async function loadSecurityAdministration(shouldRender = false) {
+  const workspaceId = state.security.workspaceId;
+  if (!workspaceId) return;
+  try {
+    const [members, audit] = await Promise.all([
+      request(`/api/workspaces/${encodeURIComponent(workspaceId)}/members`),
+      request("/api/audit-events?limit=50"),
+    ]);
+    if (state.security.workspaceId !== workspaceId) return;
+    state.security.members = members.items || [];
+    state.security.auditEvents = audit.items || [];
+    state.security.auditChainVerified = audit.chain_verified === true;
+    if (shouldRender) render();
+  } catch {
+    // Security administration history is secondary to the active identity.
   }
 }
 
@@ -6636,7 +6859,7 @@ function startRuntimeSupervision(runId) {
 
 function closeSessionStream(options = {}) {
   stopRuntimeSupervision();
-  closeAgentEventStream();
+  agentInspectionController.closeStream();
   if (sessionStreamErrorTimer) {
     window.clearTimeout(sessionStreamErrorTimer);
     sessionStreamErrorTimer = null;
@@ -6660,16 +6883,9 @@ function closeSessionStream(options = {}) {
   state.streamError = null;
 }
 
-function closeAgentEventStream() {
-  if (agentEventStreamSource) agentEventStreamSource.close();
-  agentEventStreamSource = null;
-  agentEventStreamRunId = "";
-  agentEventStreamStatus = "idle";
-  agentEventStreamError = "";
-}
-
 function closeConversationSocket(reason = "Conversation changed.") {
   const socket = conversationSocket;
+  const targetSessionId = conversationSocketSessionId;
   if (conversationSocketReconnectTimer) {
     window.clearTimeout(conversationSocketReconnectTimer);
     conversationSocketReconnectTimer = null;
@@ -6686,18 +6902,59 @@ function closeConversationSocket(reason = "Conversation changed.") {
   conversationSocketSessionId = "";
   conversationSocketOpenPromise = null;
   conversationSocketReconnectAttempt = 0;
-  conversationReplayAfterSequence = null;
+  conversationReplayAfterSequenceBySession.clear();
   conversationReplayRepairing = false;
   state.conversationSocketStatus = "idle";
   state.conversationSocketError = null;
-  for (const pending of conversationSocketRequests.values()) {
-    pending.reject(new Error(reason));
+  if (targetSessionId) conversationSocketsBySession.delete(targetSessionId);
+  if (!targetSessionId) {
+    for (const [sessionId, backgroundSocket] of conversationSocketsBySession.entries()) {
+      conversationSocketsBySession.delete(sessionId);
+      intentionallyClosedConversationSockets.add(backgroundSocket);
+      if (backgroundSocket.readyState < WebSocket.CLOSING) backgroundSocket.close(1000, reason);
+    }
   }
-  conversationSocketRequests.clear();
+  for (const [requestId, pending] of conversationSocketRequests.entries()) {
+    if (!socket || pending.sessionId === targetSessionId || !pending.sessionId) {
+      pending.reject(new Error(reason));
+      conversationSocketRequests.delete(requestId);
+    }
+  }
   if (socket && socket.readyState < WebSocket.CLOSING) {
     intentionallyClosedConversationSockets.add(socket);
     socket.close(1000, reason);
   }
+}
+
+function detachConversationSocketFromWorkspace() {
+  const detachedSessionId = conversationSocketSessionId;
+  const detachedSocket = conversationSocket;
+  const keepAttached = detachedSessionId && (
+    [...conversationSocketRequests.values()].some((pending) => pending.sessionId === detachedSessionId) ||
+    (state.conversationStream?.sessionId === detachedSessionId && state.conversationStream.completed !== true)
+  );
+  conversationSocket = null;
+  conversationSocketSessionId = "";
+  conversationSocketOpenPromise = null;
+  conversationReplayAfterSequenceBySession.clear();
+  conversationReplayRepairing = false;
+  state.conversationSocketStatus = "idle";
+  state.conversationSocketError = null;
+  if (detachedSessionId && detachedSocket && !keepAttached) {
+    conversationSocketsBySession.delete(detachedSessionId);
+    intentionallyClosedConversationSockets.add(detachedSocket);
+    if (detachedSocket.readyState < WebSocket.CLOSING) detachedSocket.close(1000, "Conversation session changed.");
+  }
+}
+
+function closeIdleBackgroundConversationSocket(sessionId) {
+  if (!sessionId || sessionId === conversationSocketSessionId) return;
+  if ([...conversationSocketRequests.values()].some((pending) => pending.sessionId === sessionId)) return;
+  const socket = conversationSocketsBySession.get(sessionId);
+  if (!socket) return;
+  conversationSocketsBySession.delete(sessionId);
+  intentionallyClosedConversationSockets.add(socket);
+  if (socket.readyState < WebSocket.CLOSING) socket.close(1000, "Conversation turn completed.");
 }
 
 function conversationSocketAuth() {
@@ -6743,17 +7000,26 @@ function conversationStreamHasDurableReply(stream, messages) {
   });
 }
 
-function scheduleConversationWorkspaceRefresh(sessionId, immediate = false, completedRequestId = "") {
-  if (!sessionId || sessionId !== getWorkspaceSessionId(state.workspaceDetail)) return;
+function scheduleConversationWorkspaceRefresh(
+  sessionId,
+  immediate = false,
+  completedRequestId = "",
+  selectionGeneration = workspaceSelectionGeneration,
+) {
+  if (!sessionId || !ownsTaskWorkspaceSelection(sessionId, selectionGeneration)) return;
   if (conversationWorkspaceRefreshTimer) {
     if (!immediate) return;
     window.clearTimeout(conversationWorkspaceRefreshTimer);
   }
   conversationWorkspaceRefreshTimer = window.setTimeout(() => {
     conversationWorkspaceRefreshTimer = null;
-    if (sessionId !== getWorkspaceSessionId(state.workspaceDetail)) return;
-    void loadSessionWorkspace(sessionId, false, { forceFresh: true }).then(() => {
-      if (sessionId !== getWorkspaceSessionId(state.workspaceDetail)) return;
+    if (!ownsTaskWorkspaceSelection(sessionId, selectionGeneration)) return;
+    void loadSessionWorkspace(sessionId, false, {
+      forceFresh: true,
+      requiresSelectedSession: true,
+      selectionGeneration,
+    }).then(() => {
+      if (!ownsTaskWorkspaceSelection(sessionId, selectionGeneration)) return;
       const stream = state.conversationStream;
       // A workspace_updated event does not carry the request id. If the
       // latest live turn already completed, use its own id so a refresh that
@@ -6771,10 +7037,13 @@ function scheduleConversationWorkspaceRefresh(sessionId, immediate = false, comp
           // list projection catches up. Keep the final live response visible
           // and retry the reconciliation instead of flashing an empty feed.
           stream.workspaceRefreshAttempts = Number(stream.workspaceRefreshAttempts || 0) + 1;
-          scheduleConversationWorkspaceRefresh(sessionId, false, completedRequestId);
+          scheduleConversationWorkspaceRefresh(sessionId, false, completedRequestId, selectionGeneration);
         }
       }
       renderTaskWorkspaceSurface();
+      if (!state.conversationStream && state.conversationQueue.length) {
+        void drainConversationQueue(sessionId);
+      }
     });
   }, immediate ? 0 : 100);
 }
@@ -6867,7 +7136,11 @@ function updateConversationStreamDom() {
   const textNode = document.querySelector(
     `[data-conversation-stream-id="${CSS.escape(stream.requestId)}"] [data-conversation-stream-text]`,
   );
-  if (textNode) textNode.innerHTML = renderMarkdown(stream.text);
+  if (textNode) {
+    textNode.innerHTML = renderMarkdown(stream.text);
+    hydrateStructuredGenuiBlocks(textNode);
+    void hydrateArtifactMermaidDiagrams();
+  }
   const phaseNode = document.querySelector(
     `[data-conversation-stream-id="${CSS.escape(stream.requestId)}"] [data-conversation-phase]`,
   );
@@ -6875,6 +7148,10 @@ function updateConversationStreamDom() {
     phaseNode.textContent = stream.phase?.summary || "Working on the request";
     phaseNode.dataset.phase = stream.phase?.phase || "accepted";
   }
+  const reasoningNode = document.querySelector(
+    `[data-conversation-stream-id="${CSS.escape(stream.requestId)}"] [data-conversation-reasoning]`,
+  );
+  if (reasoningNode) reasoningNode.innerHTML = renderConversationReasoningProgress(stream.reasoningProgress);
   const toolNode = document.querySelector(
     `[data-conversation-stream-id="${CSS.escape(stream.requestId)}"] [data-conversation-tool-progress]`,
   );
@@ -6913,6 +7190,7 @@ function scheduleConversationStreamDomUpdate(immediate = false) {
 }
 
 async function handleConversationDesktopAction(payload) {
+  const actionSessionId = payload.action_session_id || payload.session_id || "";
   if (!desktopHost) {
     state.pendingDesktopAction = payload;
     state.conversationSocketError = "This task is waiting for one-time approval in My Mate Desktop. Open the same task in Desktop; it will resume automatically after you approve.";
@@ -6927,7 +7205,8 @@ async function handleConversationDesktopAction(payload) {
       }
       const response = await desktopHost.workspace.authorize({
         capabilityId: state.desktop.workspace.capabilityId,
-        sessionId: payload.session_id || "",
+        sessionId: actionSessionId,
+        workspaceId: state.security.workspaceId || "default",
         access: payload.workspace_access === "sandbox-write" ? "sandbox-write" : "snapshot-read",
         scope: payload.workspace_scope || "session",
       });
@@ -6939,7 +7218,7 @@ async function handleConversationDesktopAction(payload) {
     } else if (payload.action_type === "capability.execute") {
       if (!desktopHost?.capability?.execute) throw new Error("This capability requires an updated My Mate Desktop.");
       await desktopHost.capability.execute({
-        sessionId: payload.session_id || "",
+        sessionId: actionSessionId,
         actionId: payload.action_id || "",
         capabilityId: payload.capability_id || "",
         executor: payload.executor || "",
@@ -6950,7 +7229,7 @@ async function handleConversationDesktopAction(payload) {
     } else if (payload.action_type === "capability.approve") {
       if (!desktopHost?.capability?.approve) throw new Error("This capability action requires an updated My Mate Desktop.");
       await desktopHost.capability.approve({
-        sessionId: payload.session_id || "",
+        sessionId: actionSessionId,
         actionId: payload.action_id || "",
         capabilityId: payload.capability_id || "",
         executor: payload.executor || "mcp",
@@ -6961,7 +7240,7 @@ async function handleConversationDesktopAction(payload) {
     } else {
       if (!desktopHost?.application?.open) throw new Error("This action requires My Mate Desktop.");
       await desktopHost.application.open({
-        sessionId: payload.session_id || "",
+        sessionId: actionSessionId,
         actionId: payload.action_id || "",
         applicationName: payload.application_name || "",
       });
@@ -6986,40 +7265,85 @@ async function handleConversationDesktopAction(payload) {
   }
 }
 
-async function handleConversationSocketEvent(event) {
+async function handleConversationSocketEvent(event, sourceSessionId = conversationSocketSessionId) {
   let payload;
   try {
     payload = JSON.parse(event.data);
   } catch {
-    state.conversationSocketError = "Conversation stream returned invalid data.";
+    if (sourceSessionId === conversationSocketSessionId) {
+      state.conversationSocketError = "Conversation stream returned invalid data.";
+    }
+    return;
+  }
+  const eventSessionId = payload.session_id || sourceSessionId || conversationSocketSessionId;
+  if (payload.type === "conversation.queue" || payload.type === "conversation.queue_error") {
+    const pendingControl = conversationQueueControls.get(payload.control_id);
+    if (pendingControl?.sessionId === eventSessionId) {
+      conversationQueueControls.delete(payload.control_id);
+      if (payload.type === "conversation.queue_error") pendingControl.reject(new Error(payload.message));
+      else pendingControl.resolve(payload);
+    }
+    if (payload.type === "conversation.queue") applyConversationQueueSnapshot(eventSessionId, payload.items);
+    if (eventSessionId === getWorkspaceSessionId(state.workspaceDetail)) renderTaskWorkspaceSurface();
+    return;
+  }
+  if (payload.type === "conversation.queued") {
+    if (eventSessionId === getWorkspaceSessionId(state.workspaceDetail)) state.notice = "Message saved in server queue.";
+    return;
+  }
+  if (payload.type === "conversation.receipt") {
+    const requestId = typeof payload.request_id === "string" ? payload.request_id : "";
+    const receiptKey = conversationReceiptKey(eventSessionId, requestId);
+    const pendingReceipt = conversationReceiptRequests.get(receiptKey);
+    if (pendingReceipt) {
+      conversationReceiptRequests.delete(receiptKey);
+      pendingReceipt.resolve(payload);
+    }
+    const pendingTurn = conversationSocketRequests.get(requestId);
+    if (payload.status === "terminal" && pendingTurn?.sessionId === eventSessionId) {
+      conversationSocketRequests.delete(requestId);
+      pendingTurn.resolve(payload);
+    } else if (payload.status === "recovery_required" && pendingTurn?.sessionId === eventSessionId) {
+      conversationSocketRequests.delete(requestId);
+      const error = new Error(payload.message || "Queued message needs recovery before it can continue.");
+      error.code = payload.code || "conversation_request_recovery_required";
+      error.started = true;
+      pendingTurn.reject(error);
+    }
+    if (payload.status === "terminal" || payload.status === "active" || payload.status === "recovery_required") {
+      settleQueuedConversationRequest(eventSessionId, requestId, payload.status);
+    }
+    if (eventSessionId === getWorkspaceSessionId(state.workspaceDetail)) renderTaskWorkspaceSurface();
     return;
   }
   const eventSequence = Number(payload.sequence || 0);
   if (Number.isInteger(eventSequence) && eventSequence > 0) {
-    const sessionId = payload.session_id || conversationSocketSessionId;
+    const sessionId = eventSessionId;
     const currentSequence = getConversationEventSequence(sessionId);
     if (eventSequence <= currentSequence) return;
     if (eventSequence !== currentSequence + 1) {
-      state.conversationSocketError = `Conversation history is missing events ${currentSequence + 1}-${eventSequence - 1}. Resynchronizing...`;
+      if (sessionId === conversationSocketSessionId) {
+        state.conversationSocketError = `Conversation history is missing events ${currentSequence + 1}-${eventSequence - 1}. Resynchronizing...`;
+      }
       requestConversationReplay(sessionId, currentSequence);
-      renderTaskWorkspaceSurface();
+      if (sessionId === conversationSocketSessionId) renderTaskWorkspaceSurface();
       return;
     }
     setConversationEventSequence(sessionId, eventSequence);
   }
   if (payload.type === "conversation.replay") {
-    conversationReplayAfterSequence = null;
+    conversationReplayAfterSequenceBySession.delete(eventSessionId);
     if (payload.sequence_gap) {
       await repairConversationSequenceGap(payload);
       return;
     }
-    const sessionId = payload.session_id || conversationSocketSessionId;
+    const sessionId = eventSessionId;
     const currentSequence = getConversationEventSequence(sessionId);
     const nextSequence = Number(payload.next_after_sequence || currentSequence);
     const latestSequence = Number(payload.latest_sequence || currentSequence);
     if (payload.has_more === true) {
       if (Number.isInteger(nextSequence) && nextSequence >= currentSequence) {
-        if (nextSequence === currentSequence) conversationReplayAfterSequence = null;
+        if (nextSequence === currentSequence) conversationReplayAfterSequenceBySession.delete(sessionId);
         requestConversationReplay(sessionId, nextSequence);
       }
     } else if (Number.isInteger(latestSequence) && currentSequence < latestSequence) {
@@ -7027,14 +7351,41 @@ async function handleConversationSocketEvent(event) {
     }
     return;
   }
-  if (payload.type === "conversation.connected" || payload.type === "conversation.idle") return;
+  if (payload.type === "conversation.connected") return;
+  if (payload.type === "conversation.idle") {
+    conversationQueueRecoveryAttempts.delete(eventSessionId);
+    void drainConversationQueue(eventSessionId);
+    return;
+  }
   if (payload.type === "conversation.workspace_updated") {
-    scheduleConversationWorkspaceRefresh(payload.session_id || conversationSocketSessionId);
+    scheduleConversationWorkspaceRefresh(eventSessionId);
+    return;
+  }
+  const pending = conversationSocketRequests.get(typeof payload.request_id === "string" ? payload.request_id : "");
+  if (eventSessionId !== conversationSocketSessionId) {
+    if (pending && (payload.type === "conversation.completed" || payload.type === "conversation.interrupted" || payload.type === "conversation.blocked")) {
+      conversationSocketRequests.delete(payload.request_id);
+      pending.resolve(payload);
+      closeIdleBackgroundConversationSocket(eventSessionId);
+    }
+    if (payload.type === "conversation.completed" || payload.type === "conversation.interrupted" || payload.type === "conversation.blocked") {
+      settleQueuedConversationRequest(eventSessionId, payload.request_id || "", "terminal");
+      if (payload.type !== "conversation.blocked") void drainConversationQueue(eventSessionId);
+    } else if (pending && payload.type === "conversation.error") {
+      conversationSocketRequests.delete(payload.request_id);
+      const error = new Error(payload.message || "Conversation stream failed.");
+      error.code = payload.code || "conversation_failed";
+      error.started = pending.started === true;
+      pending.reject(error);
+      closeIdleBackgroundConversationSocket(eventSessionId);
+    }
     return;
   }
   const requestId = typeof payload.request_id === "string" ? payload.request_id : "";
   if (payload.type === "conversation.active") {
     if (payload.session_id !== conversationSocketSessionId) return;
+    if (payload.provider_connection_id) state.planner.conversationProviderConnectionId = payload.provider_connection_id;
+    if (payload.model) state.planner.conversationModel = payload.model;
     state.conversationStream = {
       requestId,
       sessionId: payload.session_id || conversationSocketSessionId,
@@ -7049,6 +7400,7 @@ async function handleConversationSocketEvent(event) {
         : [],
       waterfall: true,
       toolProgressRevision: 0,
+      reasoningProgress: typeof payload.reasoning_progress === "string" ? payload.reasoning_progress : "",
       completed: false,
       completedMessageId: "",
       workspaceRefreshAttempts: 0,
@@ -7081,17 +7433,17 @@ async function handleConversationSocketEvent(event) {
     await handleConversationDesktopAction(payload);
     return;
   }
-  const pending = conversationSocketRequests.get(requestId);
+  const activePending = conversationSocketRequests.get(requestId);
   const activeRequestMatches = isCurrentConversationRequestEvent({
     requestId,
-    hasPendingRequest: Boolean(pending),
+    hasPendingRequest: Boolean(activePending),
     activeRequestId: state.conversationStream?.requestId || "",
-    eventSessionId: payload.session_id || "",
+    eventSessionId,
     activeSessionId: state.conversationStream?.sessionId || "",
   });
   if (!activeRequestMatches) return;
   if (payload.type === "conversation.started") {
-    if (pending) pending.started = true;
+    if (activePending) activePending.started = true;
     state.conversationSocketStatus = "streaming";
     if (state.conversationStream?.requestId === requestId) {
       state.conversationStream.providerConnectionId = payload.provider_connection_id || "";
@@ -7102,6 +7454,13 @@ async function handleConversationSocketEvent(event) {
   if (payload.type === "conversation.delta") {
     if (state.conversationStream?.requestId === requestId && typeof payload.delta === "string") {
       state.conversationStream.text += payload.delta;
+      scheduleConversationStreamDomUpdate();
+    }
+    return;
+  }
+  if (payload.type === "conversation.reasoning") {
+    if (state.conversationStream?.requestId === requestId && typeof payload.progress === "string") {
+      state.conversationStream.reasoningProgress = payload.progress;
       scheduleConversationStreamDomUpdate();
     }
     return;
@@ -7129,6 +7488,7 @@ async function handleConversationSocketEvent(event) {
     state.conversationSocketStatus = "open";
     state.conversationSocketError = null;
     if (state.conversationStream?.requestId === requestId) {
+      state.planning = false;
       state.conversationStream.completed = true;
       state.conversationStream.completedMessageId = typeof payload.assistant_message?.message_id === "string"
         ? payload.assistant_message.message_id
@@ -7144,7 +7504,7 @@ async function handleConversationSocketEvent(event) {
       // arrives. Clearing it first produces a blank flash on slower refreshes.
       scheduleConversationWorkspaceRefresh(payload.session_id, true, requestId);
     }
-    if (pending) pending.resolve(payload);
+    if (activePending) activePending.resolve(payload);
     return;
   }
   if (payload.type === "conversation.interrupted" || payload.type === "conversation.blocked") {
@@ -7159,6 +7519,7 @@ async function handleConversationSocketEvent(event) {
     if (state.pendingDesktopAction?.session_id === payload.session_id) state.pendingDesktopAction = null;
     if (payload.session_id === getWorkspaceSessionId(state.workspaceDetail)) {
       if (state.conversationStream?.requestId === requestId) {
+        state.planning = false;
         if (payload.assistant_message) {
           state.conversationStream.completed = true;
           state.conversationStream.completedMessageId = typeof payload.assistant_message?.message_id === "string"
@@ -7178,8 +7539,11 @@ async function handleConversationSocketEvent(event) {
       }
       scheduleConversationWorkspaceRefresh(payload.session_id, true, payload.assistant_message ? requestId : "");
     }
-    if (pending) pending.resolve(payload);
+    if (activePending) activePending.resolve(payload);
     renderTaskWorkspaceSurface();
+    if (!blocked && !state.conversationStream && state.conversationQueue.length) {
+      void drainConversationQueue(payload.session_id || conversationSocketSessionId);
+    }
     return;
   }
   if (payload.type === "conversation.error") {
@@ -7194,47 +7558,58 @@ async function handleConversationSocketEvent(event) {
     conversationSocketRequests.delete(requestId);
     const error = new Error(payload.message || "Conversation stream failed.");
     error.code = payload.code || "conversation_failed";
-    error.started = pending?.started === true;
+    error.started = activePending?.started === true;
     if (payload.session_id === getWorkspaceSessionId(state.workspaceDetail)) {
       state.conversationSocketError = error.message;
       if (state.pendingDesktopAction?.session_id === payload.session_id) state.pendingDesktopAction = null;
-      if (state.conversationStream?.requestId === requestId) state.conversationStream = null;
+      if (state.conversationStream?.requestId === requestId) {
+        state.planning = false;
+        state.conversationStream = null;
+      }
       scheduleConversationWorkspaceRefresh(payload.session_id, true);
     }
-    if (pending) pending.reject(error);
+    if (activePending) activePending.reject(error);
   }
 }
 
 function openConversationSocket(sessionId, options = {}) {
+  const background = options.background === true;
+  const sessionSocket = conversationSocketsBySession.get(sessionId);
   if (
-    conversationSocket &&
-    conversationSocketSessionId === sessionId &&
-    conversationSocket.readyState === WebSocket.OPEN
+    sessionSocket &&
+    sessionSocket.readyState === WebSocket.OPEN
   ) {
-    return Promise.resolve(conversationSocket);
+    if (!background) {
+      conversationSocket = sessionSocket;
+      conversationSocketSessionId = sessionId;
+    }
+    return Promise.resolve(sessionSocket);
   }
+  const sessionPromise = conversationSocketPromisesBySession.get(sessionId);
   if (
-    conversationSocket &&
-    conversationSocketSessionId === sessionId &&
-    conversationSocket.readyState === WebSocket.CONNECTING &&
-    conversationSocketOpenPromise
+    sessionSocket &&
+    sessionSocket.readyState === WebSocket.CONNECTING &&
+    sessionPromise
   ) {
-    return conversationSocketOpenPromise;
-  }
-
-  if (conversationSocket && conversationSocketSessionId !== sessionId) {
-    closeConversationSocket("Conversation session changed.");
+    if (!background) {
+      conversationSocket = sessionSocket;
+      conversationSocketSessionId = sessionId;
+      conversationSocketOpenPromise = sessionPromise;
+    }
+    return sessionPromise;
   }
   if (!sessionId) return Promise.reject(new Error("Conversation session is required."));
-  conversationSocketSessionId = sessionId;
   const protocol = window.location.protocol === "https:" ? "wss:" : "ws:";
   const url = `${protocol}//${window.location.host}/api/sessions/${encodeURIComponent(sessionId)}/conversation`;
   const socket = new WebSocket(url);
-  conversationSocket = socket;
-  conversationSocketSessionId = sessionId;
-  state.conversationSocketStatus = "connecting";
-  state.conversationSocketError = null;
-  conversationSocketOpenPromise = new Promise((resolve, reject) => {
+  conversationSocketsBySession.set(sessionId, socket);
+  if (!background) {
+    conversationSocket = socket;
+    conversationSocketSessionId = sessionId;
+    state.conversationSocketStatus = "connecting";
+    state.conversationSocketError = null;
+  }
+  const openPromise = new Promise((resolve, reject) => {
     const timeout = window.setTimeout(() => {
       if (socket.readyState === WebSocket.CONNECTING) socket.close();
       reject(new Error("Conversation stream connection timed out."));
@@ -7242,11 +7617,15 @@ function openConversationSocket(sessionId, options = {}) {
     socket.addEventListener("open", () => {
       window.clearTimeout(timeout);
       conversationSocketReconnectAttempt = 0;
-      state.conversationSocketStatus = "open";
-      state.conversationSocketError = null;
-      conversationSocketOpenPromise = null;
-      conversationReplayAfterSequence = null;
+      if (conversationSocket === socket) {
+        state.conversationSocketStatus = "open";
+        state.conversationSocketError = null;
+      }
+      if (conversationSocket === socket) conversationSocketOpenPromise = null;
+      conversationSocketPromisesBySession.delete(sessionId);
+      conversationReplayAfterSequenceBySession.delete(sessionId);
       requestConversationReplay(sessionId, getConversationEventSequence(sessionId));
+      socket.send(JSON.stringify({ type: "conversation.queue" }));
       resolve(socket);
     }, { once: true });
     socket.addEventListener("error", () => {
@@ -7254,26 +7633,76 @@ function openConversationSocket(sessionId, options = {}) {
       if (socket.readyState !== WebSocket.OPEN) reject(new Error("Conversation stream is unavailable."));
     }, { once: true });
   });
-  socket.addEventListener("message", handleConversationSocketEvent);
+  if (!background) conversationSocketOpenPromise = openPromise;
+  conversationSocketPromisesBySession.set(sessionId, openPromise);
+  socket.addEventListener("message", (event) => handleConversationSocketEvent(event, sessionId));
   socket.addEventListener("close", () => {
-    if (conversationSocket !== socket) return;
+    conversationSocketsBySession.delete(sessionId);
+    conversationSocketPromisesBySession.delete(sessionId);
+    const closeError = new Error("Conversation stream connection closed.");
+    for (const [controlId, pending] of conversationQueueControls) {
+      if (pending.sessionId !== sessionId) continue;
+      conversationQueueControls.delete(controlId);
+      pending.reject(closeError);
+    }
+    closeError.uncertain = true;
+    for (const [requestId, pending] of conversationSocketRequests.entries()) {
+      if (pending.sessionId !== sessionId) continue;
+      conversationSocketRequests.delete(requestId);
+      pending.reject(closeError);
+    }
+    for (const [key, pending] of conversationReceiptRequests.entries()) {
+      if (!key.startsWith(`${sessionId}:`)) continue;
+      conversationReceiptRequests.delete(key);
+      pending.reject(closeError);
+    }
+    if (conversationSocket !== socket) {
+      if (!intentionallyClosedConversationSockets.has(socket)) scheduleConversationQueueRecovery(sessionId);
+      return;
+    }
     conversationSocket = null;
     conversationSocketOpenPromise = null;
-    conversationReplayAfterSequence = null;
+    conversationReplayAfterSequenceBySession.delete(sessionId);
     if (intentionallyClosedConversationSockets.has(socket)) return;
     scheduleConversationSocketReconnect(sessionId);
   });
-  return conversationSocketOpenPromise;
+  return openPromise;
 }
 
-async function sendConversationSocketTurn(sessionId, input) {
-  const socket = await openConversationSocket(sessionId);
+async function sendConversationSocketTurn(sessionId, input, options = {}) {
+  const socket = await openConversationSocket(sessionId, options);
   return await new Promise((resolve, reject) => {
-    const pending = { resolve, reject, started: false };
+    const pending = { resolve, reject, started: false, sessionId };
     conversationSocketRequests.set(input.request_id, pending);
     socket.send(JSON.stringify({
       type: "conversation.send",
       ...input,
+      auth: conversationSocketAuth(),
+    }));
+  });
+}
+
+async function requestConversationReceipt(sessionId, requestId, options = {}) {
+  const socket = await openConversationSocket(sessionId, options);
+  return await new Promise((resolve, reject) => {
+    const key = conversationReceiptKey(sessionId, requestId);
+    const timeout = window.setTimeout(() => {
+      conversationReceiptRequests.delete(key);
+      reject(new Error("Queued message receipt check timed out."));
+    }, 8_000);
+    conversationReceiptRequests.set(key, {
+      resolve: (receipt) => {
+        window.clearTimeout(timeout);
+        resolve(receipt);
+      },
+      reject: (error) => {
+        window.clearTimeout(timeout);
+        reject(error);
+      },
+    });
+    socket.send(JSON.stringify({
+      type: "conversation.status",
+      request_id: requestId,
       auth: conversationSocketAuth(),
     }));
   });
@@ -7316,6 +7745,10 @@ async function interruptConversationTurn() {
 
 function getWorkspaceRenderSignature(detail) {
   if (!detail) return "";
+  const missionProjection = readMissionProjection(detail);
+  const missionSnapshot = readMissionSnapshot(detail);
+  const missionSpec = readMissionSpec(detail);
+  const missionView = readMissionView(detail);
   return JSON.stringify({
     session: detail.session || null,
     messages: detail.messages || [],
@@ -7323,9 +7756,11 @@ function getWorkspaceRenderSignature(detail) {
     selected_run_id: detail.selected_run_id || null,
     workspace_state: detail.workspace_state || {},
     next_actions: detail.next_actions || [],
-    mission_snapshot: detail.mission_snapshot || null,
-    mission_spec: detail.mission_spec || null,
-    mission_view: detail.mission_view || null,
+    wait_state: detail.wait_state || null,
+    mission_projection: missionProjection,
+    mission_snapshot: missionSnapshot,
+    mission_spec: missionSpec,
+    mission_view: missionView,
     attachments: detail.attachments || [],
     route_compare: detail.route_compare || null,
     runtime_graph: detail.runtime_graph || null,
@@ -7343,6 +7778,17 @@ function getWorkspaceRenderSignature(detail) {
       status: dag.status || null,
       state_revision: dag.state_revision || 0,
     })),
+    workflow_runs: (detail.workflow_runs || []).map((run) => ({
+      workflow_run_id: run.workflow_run_id || null,
+      status: run.status || null,
+      updated_at: run.updated_at || null,
+      progress: run.progress || null,
+      result_summary: run.result_summary || null,
+      next_action: run.next_action || null,
+      current_blocker: run.current_blocker || null,
+      wait_state: run.wait_state || null,
+    })),
+    workflow_runs_summary: detail.workflow_runs_summary || null,
     agent_dag_retry: detail.agent_dag_retry || null,
     agent_dag_artifacts: detail.agent_dag_artifacts || [],
     agent_delegations: detail.agent_delegations || [],
@@ -7390,6 +7836,11 @@ function applyWorkspaceSnapshot(snapshot) {
   const currentRuntimeScorecards = state.workspaceDetail?.runtime_scorecards || [];
   const currentRuntimeEvaluations = state.workspaceDetail?.runtime_evaluations || [];
   const currentRuntimeReplay = state.workspaceDetail?.runtime_replay || null;
+  const missionProjection = readMissionProjection(snapshot);
+  const missionSnapshot = readMissionSnapshot(snapshot);
+  const missionSpec = readMissionSpec(snapshot);
+  const missionSpecContract = readMissionSpecContract(snapshot);
+  const missionView = readMissionView(snapshot);
   const snapshotGraph = snapshot.runtime_graph || snapshot.runtimeGraph || null;
   const previousDagId = state.workspaceDetail?.agent_dag?.dag_id || "";
   const incomingDagId = snapshot?.agent_dag?.dag_id || "";
@@ -7411,9 +7862,14 @@ function applyWorkspaceSnapshot(snapshot) {
     selected_run_id: snapshot.selected_run_id || snapshot.latest_run?.run_id || null,
     workspace_state: snapshot.workspace_state || {},
     next_actions: snapshot.next_actions || [],
-    mission_snapshot: snapshot.mission_snapshot || null,
-    mission_spec: snapshot.mission_spec || null,
-    mission_view: snapshot.mission_view || snapshot.mission?.mission_view || null,
+    wait_state: snapshot.wait_state ?? (preserveSessionState ? state.workspaceDetail?.wait_state || null : null),
+    mission_projection:
+      missionProjection ||
+      (preserveSessionState ? state.workspaceDetail?.mission_projection || null : null),
+    mission_snapshot: missionSnapshot,
+    mission_spec: missionSpec,
+    mission_spec_contract: missionSpecContract || missionProjection?.spec || null,
+    mission_view: missionView,
     workspace_contract_version: snapshot.workspace_contract_version || null,
     mission: snapshot.mission || null,
     attachments: filterConversationInputAttachments(
@@ -7441,6 +7897,8 @@ function applyWorkspaceSnapshot(snapshot) {
     artifacts: snapshot.artifacts ?? (preserveRunState ? state.workspaceDetail?.artifacts || [] : []),
     agent_dag: snapshot.agent_dag === undefined && preserveSessionState ? state.workspaceDetail?.agent_dag || null : snapshot.agent_dag || null,
     agent_dags: snapshot.agent_dags ?? (preserveSessionState ? state.workspaceDetail?.agent_dags || [] : []),
+    workflow_runs: snapshot.workflow_runs ?? (preserveSessionState ? state.workspaceDetail?.workflow_runs || [] : []),
+    workflow_runs_summary: snapshot.workflow_runs_summary ?? (preserveSessionState ? state.workspaceDetail?.workflow_runs_summary || null : null),
     agent_dag_retry: snapshot.agent_dag_retry === undefined && preserveSessionState ? state.workspaceDetail?.agent_dag_retry || null : snapshot.agent_dag_retry || null,
     agent_dag_gates: snapshot.agent_dag_gates ?? (preserveSessionState ? state.workspaceDetail?.agent_dag_gates || [] : []),
     agent_dag_artifacts: snapshot.agent_dag_artifacts ?? (preserveSessionState ? state.workspaceDetail?.agent_dag_artifacts || [] : []),
@@ -7454,6 +7912,8 @@ function applyWorkspaceSnapshot(snapshot) {
       },
     ),
     conversation_actions: snapshot.conversation_actions ?? (preserveSessionState ? state.workspaceDetail?.conversation_actions || [] : []),
+    conversation_summary: snapshot.conversation_summary ?? (preserveSessionState ? state.workspaceDetail?.conversation_summary || null : null),
+    timeline_summary: snapshot.timeline_summary ?? (preserveSessionState ? state.workspaceDetail?.timeline_summary || null : null),
     task_guide: snapshot.task_guide ?? (preserveSessionState ? state.workspaceDetail?.task_guide || [] : []),
     browser_sessions: snapshot.browser_sessions ?? (preserveSessionState ? state.workspaceDetail?.browser_sessions || [] : []),
     browser_debug_summary: snapshot.browser_debug_summary ?? (preserveSessionState ? state.workspaceDetail?.browser_debug_summary || null : null),
@@ -7500,8 +7960,9 @@ function applyWorkspaceSnapshot(snapshot) {
       lastBoundsKey: "",
     };
   }
-  syncTaskWorkspaceChangeSet(state.workspaceDetail.workspace_change_set);
+  workspaceReviewController.syncChangeSet(state.workspaceDetail.workspace_change_set);
   reconcileWorkspaceSelection(state.workspaceDetail);
+  syncTaskInventoryFromDetail(state.workspaceDetail);
   return previousSignature !== getWorkspaceRenderSignature(state.workspaceDetail);
 }
 
@@ -7869,13 +8330,7 @@ function openSessionStream(sessionId, options = {}) {
       if (payload?.data && (payload.type === "snapshot" || payload.type === "workspace.updated")) {
         const workspaceChanged = applyWorkspaceSnapshot(payload.data);
         if (!workspaceChanged) return;
-        const sessionStatus = state.workspaceDetail?.session?.status || "";
-        const latestRunStatus = state.workspaceDetail?.latest_run?.status || "";
-        const hasReturnedArtifacts = (state.workspaceDetail?.artifacts || []).length > 0 ||
-          (state.workspaceDetail?.attachments || []).length > 0;
-        const reachedTerminalState = ["completed", "failed", "cancelled"].includes(sessionStatus) ||
-          ["completed", "failed", "cancelled"].includes(latestRunStatus) ||
-          (sessionStatus === "draft" && hasReturnedArtifacts);
+        const reachedTerminalState = canonicalWorkspaceTerminalStatus(state.workspaceDetail) !== null;
         if (reachedTerminalState) {
           if (sessionStreamErrorTimer) {
             window.clearTimeout(sessionStreamErrorTimer);
@@ -7906,13 +8361,7 @@ function openSessionStream(sessionId, options = {}) {
   });
   source.addEventListener("error", () => {
     if (!isCurrentStream()) return;
-    const sessionStatus = state.workspaceDetail?.session?.status || "";
-    const latestRunStatus = state.workspaceDetail?.latest_run?.status || "";
-    const hasReturnedArtifacts = (state.workspaceDetail?.artifacts || []).length > 0 ||
-      (state.workspaceDetail?.attachments || []).length > 0;
-    if (["completed", "failed", "cancelled"].includes(sessionStatus) ||
-      ["completed", "failed", "cancelled"].includes(latestRunStatus) ||
-      (sessionStatus === "draft" && hasReturnedArtifacts)) {
+    if (canonicalWorkspaceTerminalStatus(state.workspaceDetail) !== null) {
       state.streamStatus = "closed";
       state.streamError = null;
       source.close();
@@ -8207,6 +8656,7 @@ function syncSetupConnectionFromRegistry(force = false) {
 }
 
 function openStudioSetup(tab = "model", shouldRender = true, refreshRegistry = true) {
+  if (!state.setup.open) rememberSetupReturnFocus();
   const connection = getSetupConnection();
   if (connection) {
     state.registryEditor.connection = editorFromProviderConnection(connection);
@@ -8228,7 +8678,7 @@ function openStudioSetup(tab = "model", shouldRender = true, refreshRegistry = t
 function maybeOpenStudioSetup() {
   if (state.setup.initialized) return;
   state.setup.initialized = true;
-  if (!getSetupConnection() && !state.setup.dismissed) {
+  if (!state.providerConnections.length && !state.setup.dismissed) {
     openStudioSetup("model", false, false);
   }
 }
@@ -8745,18 +9195,18 @@ function reviseAgentDagProposalFromRuns() {
   openAgentDagDesigner("", context);
 }
 
-async function resolveAgentDagGateFromStudio(dagId, gateId, approved) {
+async function resolveAgentDagGateFromStudio(dagId, gateId, approved, decision = "") {
   const field = document.querySelector(`[data-agent-gate-response="${CSS.escape(gateId)}"]`);
   const raw = field?.value?.trim() || "";
-  let response = raw ? { value: raw } : {};
-  if (raw) {
+  let response = decision === "abandon" ? { decision } : raw ? { value: raw } : {};
+  if (raw && decision !== "abandon") {
     try { response = JSON.parse(raw); } catch { /* Preserve plain user input. */ }
   }
   state.agentOrchestration.saving = true;
   state.agentOrchestration.error = null;
   render();
   try {
-    if (approved) {
+    if (approved && decision !== "abandon") {
       const detail = state.agentOrchestration.detail?.dag?.dag_id === dagId
         ? state.agentOrchestration.detail
         : await request(`/api/agent-dags/${encodeURIComponent(dagId)}`);
@@ -8972,18 +9422,9 @@ async function loadInbox(shouldRender = true) {
     state.inbox.approvals = approvals.items || [];
     state.inbox.humanInputs = humanInputs.items || [];
     state.inbox.alerts = alerts.items || [];
-    state.inbox.workspaceChanges = mergeWorkspaceChangeSets(
-      state.inbox.workspaceChanges,
-      workspaceChanges.items || [],
-    );
+    workspaceReviewController.mergeChanges(workspaceChanges.items || []);
     state.inbox.memoryCandidates = memoryCandidates.items || [];
     state.inbox.notifications = notifications.items || [];
-    const selection = reconcileWorkspaceChangeSelection(state.inbox.workspaceChanges, {
-      changeSetId: state.inbox.selectedWorkspaceChangeId,
-      relativePath: state.inbox.selectedWorkspaceFile,
-    });
-    state.inbox.selectedWorkspaceChangeId = selection.changeSetId;
-    state.inbox.selectedWorkspaceFile = selection.relativePath;
     completeResourceLoad("inbox", getInboxOpenCount());
   } catch (error) {
     state.inbox.error = error.message || "Failed to load items that need attention.";
@@ -9175,129 +9616,6 @@ async function updateNotification(notificationId, action) {
   render();
 }
 
-async function selectWorkspaceChangeSetForReview(changeSetId) {
-  const selected = selectWorkspaceChangeSet(state.inbox.workspaceChanges, changeSetId);
-  state.inbox.selectedWorkspaceChangeId = selected?.change_set_id || "";
-  state.inbox.selectedWorkspaceFile = selectWorkspaceFile(selected)?.relative_path || "";
-  state.inbox.confirmWorkspaceChangeAction = "";
-  state.error = null;
-  render();
-  await loadWorkspaceChangeArtifactPreview(
-    state.inbox.selectedWorkspaceChangeId,
-    state.inbox.selectedWorkspaceFile,
-  );
-  render();
-}
-
-async function selectWorkspaceChangeFileForReview(relativePath) {
-  const selected = selectWorkspaceChangeSet(
-    state.inbox.workspaceChanges,
-    state.inbox.selectedWorkspaceChangeId,
-  );
-  state.inbox.selectedWorkspaceFile = selectWorkspaceFile(selected, relativePath)?.relative_path || "";
-  state.inbox.confirmWorkspaceChangeAction = "";
-  render();
-  await loadWorkspaceChangeArtifactPreview(
-    state.inbox.selectedWorkspaceChangeId,
-    state.inbox.selectedWorkspaceFile,
-  );
-  render();
-}
-
-function openWorkspaceChangeFileReview(changeSetId, relativePath) {
-  state.workspaceDiffPreview.open = false;
-  state.inbox.selectedWorkspaceChangeId = changeSetId || "";
-  state.inbox.selectedWorkspaceFile = relativePath || "";
-  state.inbox.confirmWorkspaceChangeAction = "";
-  switchDesktopNav("inbox");
-}
-
-async function openTaskWorkspaceChangeReview() {
-  const changeSet = state.workspaceDetail?.workspace_change_set || null;
-  if (!changeSet || changeSet.status !== "pending") return;
-  syncTaskWorkspaceChangeSet(changeSet);
-  state.inbox.selectedWorkspaceChangeId = changeSet.change_set_id;
-  state.inbox.selectedWorkspaceFile = changeSet.changes?.[0]?.relative_path || "";
-  state.inbox.confirmWorkspaceChangeAction = "";
-  state.ui.taskWorkspaceChangeOpen = true;
-  state.error = null;
-  render();
-  await loadWorkspaceChangeArtifactPreview(
-    state.inbox.selectedWorkspaceChangeId,
-    state.inbox.selectedWorkspaceFile,
-  );
-  if (state.ui.taskWorkspaceChangeOpen) render();
-}
-
-async function resolveWorkspaceChangeSet(mode) {
-  const selected = selectWorkspaceChangeSet(
-    state.inbox.workspaceChanges,
-    state.inbox.selectedWorkspaceChangeId,
-  );
-  if (!selected || !["apply", "reject"].includes(mode)) return;
-  const feedbackSessionId = feedbackSessionIdForChangeSet(
-    selected,
-    state.selectedSessionId,
-    state.workspaceDetail?.session?.session_id,
-  );
-  setActionLoading("workspace-change", selected.change_set_id, true);
-  state.error = null;
-  state.notice = null;
-  render();
-  try {
-    let result = null;
-    const idempotencyKey = `studio-workspace-change:${selected.change_set_id}`;
-    if (mode === "apply" && desktopHost?.workspace?.applyChangeSet && state.desktop.workspace) {
-      result = await desktopHost.workspace.applyChangeSet({
-        capabilityId: state.desktop.workspace.capabilityId,
-        changeSetId: selected.change_set_id,
-        idempotencyKey,
-      });
-    } else {
-      result = await request(
-        `/api/runtime/workspace-change-sets/${encodeURIComponent(selected.change_set_id)}/${mode}`,
-        { method: "POST", body: JSON.stringify({ comment: "Reviewed in My Mate Studio", ...(mode === "apply" ? { idempotency_key: idempotencyKey } : {}) }) },
-      );
-    }
-    if (result?.cancelled === true) {
-      state.inbox.confirmWorkspaceChangeAction = "";
-      return;
-    }
-    state.inbox.confirmWorkspaceChangeAction = "";
-    // Keep an applied Change Set selected so its verified diff remains inspectable.
-    state.inbox.selectedWorkspaceChangeId = mode === "apply" ? selected.change_set_id : "";
-    state.inbox.selectedWorkspaceFile = mode === "apply" ? (selected.changes?.[0]?.relative_path || "") : "";
-    await Promise.all([
-      loadInbox(false),
-      state.selectedSessionId ? loadSessionWorkspace(state.selectedSessionId, false) : Promise.resolve(),
-    ]);
-    const generatedOutputReview = selected.origin === "artifact";
-    state.ui.taskWorkspaceChangeOpen = false;
-    state.notice = mode === "apply"
-      ? generatedOutputReview
-        ? "Generated files were saved to the Task Workspace."
-        : "Reviewed workspace changes were applied. The verified Diff remains available for preview."
-      : generatedOutputReview
-        ? "Generated files remain available in the Task, but were not saved to the Workspace."
-        : "Workspace changes were rejected. The source folder was not modified.";
-    pushStudioFeedback(mode === "apply" ? "success" : "neutral", state.notice, {
-      title: mode === "apply" ? (generatedOutputReview ? "Files saved" : "Changes applied") : "Review completed",
-      scope: "workspace-change",
-      sessionId: feedbackSessionId,
-    });
-  } catch (error) {
-    state.error = error.message || `Failed to ${mode} workspace changes.`;
-    pushStudioFeedback("danger", state.error, {
-      title: "Workspace review failed",
-      scope: "workspace-change",
-      sessionId: feedbackSessionId,
-    });
-  } finally {
-    setActionLoading("workspace-change", selected.change_set_id, false);
-    render();
-  }
-}
-
 async function resolveSupervisionAlert(alertId) {
   if (!alertId) return;
   setActionLoading("supervision-alert", alertId, true);
@@ -9358,6 +9676,7 @@ async function loadSessions(shouldRender = true) {
       `/api/sessions${inventoryQuery}${inventoryQuery ? "&" : "?"}projection=compact`,
     );
     state.sessions = response.items || [];
+    restorePersistedConversationQueuesForKnownSessions();
     completeResourceLoad("sessions", state.sessions.length);
     buildStudioLocationState();
   } catch (error) {
@@ -9402,6 +9721,8 @@ async function loadDashboardSummary(shouldRender = true) {
 
 async function loadMemoryStatus(shouldRender = true) {
   state.memoryLoading = true;
+  state.memory.partialError = "";
+  state.memory.coreUnavailable = false;
   if (shouldRender) render();
   try {
     const params = new URLSearchParams({
@@ -9412,7 +9733,7 @@ async function loadMemoryStatus(shouldRender = true) {
     if (state.memory.kindFilter !== "all") params.set("kind", state.memory.kindFilter);
     if (state.memory.query.trim()) params.set("query", state.memory.query.trim());
     const recommendationSessionId = state.selectedSessionId || state.workspaceDetail?.session?.session_id || "";
-    const [retrievalStatus, knowledgeStatus, memories, candidates, settings, observability, maintenance, intelligenceEvaluation, recommendations, overlays, contexts, onboarding, effectiveness, operations, collections, shares, conflicts, externalSources] = await Promise.all([
+    const results = await Promise.allSettled([
       request("/api/memory-retrieval/status"),
       request("/api/memory-knowledge/status"),
       request(`/api/memories?${params.toString()}`),
@@ -9432,32 +9753,60 @@ async function loadMemoryStatus(shouldRender = true) {
         : Promise.resolve(null),
       request("/api/memory-onboarding"),
       request("/api/memory-effectiveness"),
+      recommendationSessionId
+        ? request(`/api/sessions/${encodeURIComponent(recommendationSessionId)}/memory-reviews`).catch(() => null)
+        : Promise.resolve(null),
       request("/api/memory-operations"),
       request("/api/memory-collections"),
       request("/api/memory-shares"),
       request("/api/memory-conflicts?status=pending"),
       request("/api/memory-external-sources"),
     ]);
+    const value = (index, fallback = null) => results[index]?.status === "fulfilled" ? results[index].value : fallback;
+    const failures = results.filter((result) => result.status === "rejected");
+    const retrievalStatus = value(0, state.memory.retrievalStatus);
+    const knowledgeStatus = value(1, state.memory.knowledgeStatus);
+    const memories = value(2, { items: state.memory.records });
+    const candidates = value(3, { items: state.memory.candidates });
+    const settings = value(4, state.memory.settings);
+    const observability = value(5, state.memory.observability);
+    const maintenance = value(6, { last_run: state.memory.maintenance });
+    const intelligenceEvaluation = value(7, state.memory.intelligenceEvaluation);
+    const recommendations = value(8, state.memory.recommendations);
+    const overlays = value(9, state.memory.overlays);
+    const contexts = value(10, state.memory.contexts);
+    const onboarding = value(11, state.memory.onboarding);
+    const effectiveness = value(12, state.memory.effectiveness);
+    const funnel = value(13, state.memory.funnel);
+    const operations = value(14, state.memory.operations);
+    const collections = value(15, { items: state.memory.collections });
     state.memory.retrievalStatus = retrievalStatus;
     state.memory.knowledgeStatus = knowledgeStatus;
-    state.memory.records = memories.items || [];
-    state.memory.candidates = candidates.items || [];
+    state.memory.records = memories?.items || state.memory.records;
+    state.memory.candidates = candidates?.items || state.memory.candidates;
     state.memory.settings = settings;
     state.memory.observability = observability;
-    state.memory.maintenance = maintenance.last_run || null;
+    state.memory.maintenance = maintenance?.last_run || state.memory.maintenance;
     state.memory.intelligenceEvaluation = intelligenceEvaluation;
     state.memory.recommendations = recommendations;
     state.memory.overlays = overlays;
     state.memory.contexts = contexts;
     state.memory.onboarding = onboarding;
     state.memory.effectiveness = effectiveness;
+    state.memory.funnel = funnel;
     state.memory.operations = operations;
-    state.memory.collections = collections.items || [];
-    state.memory.shares = shares.items || [];
-    state.memory.sharedViews = shares.views || [];
-    state.memory.conflicts = conflicts.items || [];
-    state.memory.externalSources = externalSources.items || [];
-    state.memory.syncRuns = externalSources.runs || [];
+    state.memory.collections = collections?.items || state.memory.collections;
+    const shareData = value(16, { items: state.memory.shares, views: state.memory.sharedViews });
+    state.memory.shares = shareData?.items || state.memory.shares;
+    state.memory.sharedViews = shareData?.views || state.memory.sharedViews;
+    state.memory.conflicts = value(17, { items: state.memory.conflicts })?.items || state.memory.conflicts;
+    const sourceData = value(18, { items: state.memory.externalSources, runs: state.memory.syncRuns });
+    state.memory.externalSources = sourceData?.items || state.memory.externalSources;
+    state.memory.syncRuns = sourceData?.runs || state.memory.syncRuns;
+    state.memory.coreUnavailable = results[0]?.status === "rejected" || results[2]?.status === "rejected";
+    if (failures.length) state.memory.partialError = state.memory.coreUnavailable
+      ? "Core Memory data could not refresh. Retry before treating this view as current."
+      : `${failures.length} Memory panels could not refresh; showing the last saved data.`;
   } catch (error) {
     state.error = error.message || "Failed to load memory status.";
   } finally {
@@ -10157,6 +10506,13 @@ async function hydrateSessionWorkspaceSecondary({
 }
 
 async function loadSessionWorkspace(sessionId, shouldRender = true, options = {}) {
+  const requiresSelectedSession = options?.requiresSelectedSession === true;
+  const selectionGeneration = options?.selectionGeneration;
+  const ownsSelectedSession = () => !requiresSelectedSession || (
+    state.selectedSessionId === sessionId &&
+    (selectionGeneration === undefined || workspaceSelectionGeneration === selectionGeneration)
+  );
+  if (!ownsSelectedSession()) return;
   const selectedRunId = options?.runId || "";
   const loadSeq = ++workspaceLoadSeq;
   if (workspaceLoadController) workspaceLoadController.abort();
@@ -10176,6 +10532,7 @@ async function loadSessionWorkspace(sessionId, shouldRender = true, options = {}
 
   const currentSessionId = state.workspaceDetail?.session?.session_id || null;
   const enteringSession = currentSessionId !== sessionId;
+  if (enteringSession) restoreTaskComposerContinuity(sessionId);
   if (enteringSession) {
     state.memory.recommendations = null;
     state.memory.overlays = null;
@@ -10206,14 +10563,14 @@ async function loadSessionWorkspace(sessionId, shouldRender = true, options = {}
     const sessionQuery = new URLSearchParams({ include: "summary" });
     if (selectedRunId) sessionQuery.set("run_id", selectedRunId);
     const conversationPromise = request(
-      `/api/sessions/${encodeURIComponent(sessionId)}/messages?limit=500`,
+      `/api/sessions/${encodeURIComponent(sessionId)}/messages?limit=12`,
       { signal },
     ).catch(() => null);
     const detail = await request(
       `/api/sessions/${encodeURIComponent(sessionId)}?${sessionQuery.toString()}`,
       { signal },
     );
-    if (signal.aborted || loadSeq !== workspaceLoadSeq) return;
+    if (signal.aborted || loadSeq !== workspaceLoadSeq || !ownsSelectedSession()) return;
     if (state.error === "Mission not found." || state.error === "Session not found.") state.error = null;
 
     if (getWorkspaceSessionId(state.workspaceDetail) !== sessionId) state.workspaceDetail = null;
@@ -10238,19 +10595,39 @@ async function loadSessionWorkspace(sessionId, shouldRender = true, options = {}
       state.ui.taskConversationExpanded = true;
     }
     if (enteringSession) {
+      const providerMessage = [...(state.workspaceDetail?.messages || [])].reverse().find(
+        (message) => conversationMessageContent(message).response_source === "provider",
+      );
+      const providerContent = providerMessage ? conversationMessageContent(providerMessage) : null;
+      const persistedConnectionId = detail?.session?.metadata?.conversation_provider_connection_id || providerContent?.provider_connection_id || "";
+      const persistedModel = detail?.session?.metadata?.conversation_model || providerContent?.model || "";
       const conversationTarget = getTaskConversationTarget(state.workspaceDetail);
-      state.planner.conversationProviderConnectionId = conversationTarget?.connection.connection_id || "";
-      state.planner.conversationModel = conversationTarget?.model || "";
+      // Keep the Task's durable binding while the registry is still loading.
+      // getSelectedConversationTarget() falls back to the first global model,
+      // which can belong to a different task after a renderer reload.
+      state.planner.conversationProviderConnectionId = persistedConnectionId || conversationTarget?.connection.connection_id || "";
+      state.planner.conversationModel = persistedModel || conversationTarget?.model || "";
     }
     synchronizeRouteCompareSelection(state.workspaceDetail);
     state.selectedSessionId = sessionId;
     state.workspaceLoadingSessionId = "";
-    syncTaskInventoryMission(detail.mission);
+    syncTaskInventoryFromDetail(detail);
     buildStudioLocationState();
     const activeRunId = getWorkspaceSelectedRunId(state.workspaceDetail) || "";
     cacheSessionWorkspace(sessionId, selectedRunId, state.workspaceDetail);
     if (activeRunId) cacheSessionWorkspace(sessionId, activeRunId, state.workspaceDetail);
     openSessionStream(sessionId, { runId: activeRunId });
+    // A page reload has no in-memory stream to keep the socket attached. The
+    // checkpoint is durable, so reconnect to receive the server's active-turn
+    // snapshot and continued deltas instead of leaving the Task at Clarifying.
+    if (["in_progress", "running"].includes(String(detail.task_checkpoint?.status || "").toLowerCase())) {
+      void openConversationSocket(sessionId).catch(() => {
+        if (state.selectedSessionId !== sessionId) return;
+        state.conversationSocketError = "The active response is still running. Reconnecting...";
+        scheduleConversationSocketReconnect(sessionId);
+        renderTaskWorkspaceSurface();
+      });
+    }
     queueRestoredWorkspaceFocusFromLocation();
     if (shouldRender) {
       renderDesktopWorkspaceTreeSurface();
@@ -10269,6 +10646,7 @@ async function loadSessionWorkspace(sessionId, shouldRender = true, options = {}
     if (
       !signal.aborted &&
       loadSeq === workspaceLoadSeq &&
+      ownsSelectedSession() &&
       conversation?.items &&
       state.workspaceDetail &&
       getWorkspaceSessionId(state.workspaceDetail) === sessionId
@@ -10277,13 +10655,20 @@ async function loadSessionWorkspace(sessionId, shouldRender = true, options = {}
         state.workspaceDetail.messages,
         conversation.items,
       );
+      state.workspaceDetail.conversation_summary = {
+        ...(state.workspaceDetail.conversation_summary || {}),
+        has_more: conversation.has_more === true || conversation.truncated === true,
+        next_before_message_id: conversation.next_before_message_id || conversation.items[0]?.message_id || null,
+        loading_older: false,
+        error: "",
+      };
       cacheSessionWorkspace(sessionId, selectedRunId, state.workspaceDetail);
       if (activeRunId) cacheSessionWorkspace(sessionId, activeRunId, state.workspaceDetail);
       if (shouldRender) renderTaskWorkspaceSurface();
     }
     await secondaryHydration;
   } catch (error) {
-    if (signal.aborted || error?.name === "AbortError" || loadSeq !== workspaceLoadSeq) return;
+    if (signal.aborted || error?.name === "AbortError" || loadSeq !== workspaceLoadSeq || !ownsSelectedSession()) return;
     state.workspaceLoadingSessionId = "";
     if (error?.status === 404 || error?.code === "not_found") {
       closeSessionStream();
@@ -10308,35 +10693,177 @@ async function loadSessionWorkspace(sessionId, shouldRender = true, options = {}
   }
 }
 
+async function loadEarlierConversationMessages() {
+  const detail = state.workspaceDetail;
+  const sessionId = getWorkspaceSessionId(detail);
+  const summary = detail?.conversation_summary || {};
+  const beforeMessageId = summary.next_before_message_id || detail?.messages?.[0]?.message_id || "";
+  if (!sessionId || !summary.has_more || !beforeMessageId || summary.loading_older) return;
+  summary.loading_older = true;
+  summary.error = "";
+  renderTaskWorkspaceSurface();
+  try {
+    const page = await request(
+      `/api/sessions/${encodeURIComponent(sessionId)}/messages?limit=20&before=${encodeURIComponent(beforeMessageId)}`,
+    );
+    if (!state.workspaceDetail || getWorkspaceSessionId(state.workspaceDetail) !== sessionId) return;
+    state.workspaceDetail.messages = mergeWorkspaceMessages(page.items || [], state.workspaceDetail.messages || []);
+    state.workspaceDetail.conversation_summary = {
+      ...(state.workspaceDetail.conversation_summary || {}),
+      has_more: page.has_more === true || page.truncated === true,
+      next_before_message_id: page.next_before_message_id || page.items?.[0]?.message_id || null,
+      loading_older: false,
+      error: "",
+    };
+    cacheSessionWorkspace(sessionId, "", state.workspaceDetail);
+  } catch (error) {
+    if (!state.workspaceDetail || getWorkspaceSessionId(state.workspaceDetail) !== sessionId) return;
+    state.workspaceDetail.conversation_summary = {
+      ...(state.workspaceDetail.conversation_summary || {}),
+      loading_older: false,
+      error: error.message || "Earlier messages could not be loaded.",
+    };
+  }
+  renderTaskWorkspaceSurface();
+}
+
+const taskActivityController = createTaskActivityController({
+  getWorkspaceDetail: () => state.workspaceDetail,
+  getWorkspaceSessionId,
+  getInspection: () => state.taskWorkflowInspection,
+  setInspection: (inspection) => { state.taskWorkflowInspection = inspection; },
+  getUi: () => state.ui,
+  setUi: (ui) => { state.ui = ui; },
+  request,
+  renderTimeline: renderTaskWorkspaceSurface,
+  renderInspection: render,
+  focusInspection: () => {
+    const sessionId = getWorkspaceSessionId(state.workspaceDetail);
+    const dagId = state.taskWorkflowInspection?.dagId;
+    window.setTimeout(() => {
+      const drawer = document.querySelector("[data-task-workflow-inspection-drawer]");
+      if (state.taskWorkflowInspection?.dagId !== dagId || getWorkspaceSessionId(state.workspaceDetail) !== sessionId || !drawer || activeStudioModal() !== drawer) return;
+      drawer.querySelector("[data-action='close-task-workflow-detail']")?.focus({ preventScroll: true });
+    }, 0);
+  },
+  restoreInspectionFocus: () => {
+    const trigger = taskWorkflowInspectionTrigger;
+    const dagId = trigger?.dataset?.dagId;
+    const sessionId = getWorkspaceSessionId(state.workspaceDetail);
+    taskWorkflowInspectionTrigger = null;
+    window.setTimeout(() => {
+      if (state.taskWorkflowInspection?.dagId || getWorkspaceSessionId(state.workspaceDetail) !== sessionId) return;
+      // A full render replaces the original button. Resolve its logical
+      // identity in the same Task before restoring keyboard focus.
+      const target = trigger?.isConnected ? trigger : [...document.querySelectorAll("[data-action='open-task-workflow-detail']")]
+        .find((button) => button.dataset.dagId === dagId);
+      target?.focus({ preventScroll: true });
+    }, 0);
+  },
+});
+
+const agentInspectionController = createAgentInspectionController({
+  getWorkspaceDetail: () => state.workspaceDetail,
+  getWorkspaceSessionId,
+  getInspection: () => state.agentInspection,
+  setInspection: (inspection) => { state.agentInspection = inspection; },
+  request,
+  render,
+  renderLive: () => agentInspectionView.refreshAgentDelegationLiveSurface(
+    document,
+    state.workspaceDetail,
+    state.agentInspection,
+  ),
+  openSession: (sessionId) => openSessionFromCommand("orchestrator", sessionId),
+});
+
+const openWorkspaceFilePreview = createWorkspaceFilePreviewController({ getState: () => state, request, render });
+
+const workspaceReviewController = createWorkspaceReviewController({
+  getWorkspaceChanges: () => state.inbox.workspaceChanges,
+  setWorkspaceChanges: (items) => { state.inbox.workspaceChanges = items; },
+  getReview: () => state.workspaceReview,
+  setReview: (review) => { state.workspaceReview = review; },
+  getWorkspaceDetail: () => state.workspaceDetail,
+  getSelectedSessionId: () => state.selectedSessionId || "",
+  getDesktop: () => state.desktop,
+  getDesktopHost: () => desktopHost,
+  getTaskReviewOpen: () => state.ui.taskWorkspaceChangeOpen,
+  setTaskReviewOpen: (open) => { state.ui.taskWorkspaceChangeOpen = open; },
+  findArtifactResult: (changeSetId, relativePath) => buildTaskResultItems(state.workspaceDetail).resultItems.find((item) =>
+    item.changeSetId === changeSetId &&
+    item.relativePath === relativePath &&
+    item.artifactId
+  ) || null,
+  request,
+  render,
+  switchDesktopNav,
+  loadInbox,
+  loadSecurityAdministration,
+  loadSessionWorkspace,
+  isActionLoading,
+  setActionLoading,
+  feedbackSessionIdForChangeSet,
+  pushStudioFeedback,
+  setError: (error) => { state.error = error; },
+  setNotice: (notice) => { state.notice = notice; },
+});
+
+const taskComposerController = createTaskComposerController({
+  getComposer: () => ({ ...state.planner, routeMenuOpen: state.ui.taskRouteMenuOpen }),
+  setComposer: (composer) => {
+    state.ui.taskRouteMenuOpen = composer.routeMenuOpen === true;
+    state.planner.conversationProviderConnectionId = composer.conversationProviderConnectionId || "";
+    state.planner.conversationModel = composer.conversationModel || "";
+    state.planner.executionRouteMode = composer.executionRouteMode || "auto";
+    state.planner.templateId = composer.templateId || "";
+    state.planner.templateLocked = composer.templateLocked === true;
+  },
+  getPlanner: () => state.planner,
+  setPlanner: (planner) => { Object.assign(state.planner, planner); },
+  getTemplates: () => state.templates,
+  getSessionId: () => state.selectedSessionId || state.workspaceDetail?.session?.session_id || "",
+  getSelectionGeneration: () => workspaceSelectionGeneration,
+  ownsSessionSelection: ownsTaskWorkspaceSelection,
+  request,
+  loadSessionWorkspace,
+  render,
+});
+
 async function loadWorkspaceData(nextSelectedId = state.selectedId) {
   const initialSessionId = state.selectedSessionId;
-  const baseLoads = [
-    loadTemplates(nextSelectedId),
-    loadRegistry(false),
-    loadGovernance(false),
-    loadRuntimeSummary(false),
-    loadDashboardSummary(false),
-    loadInbox(false),
-    // The Task tree is the primary Desktop navigation surface. Render it as
-    // soon as its own request settles instead of waiting on unrelated data.
-    loadWorkspaceTaskInventory(true),
-  ];
-  if (state.activeNav === "memory") {
-    baseLoads.push(loadMemoryStatus(false));
-  }
+  const startBaseLoads = () => {
+    const loads = [
+      loadTemplates(nextSelectedId),
+      loadRegistry(false),
+      loadGovernance(false),
+      loadRuntimeSummary(false),
+      loadDashboardSummary(false),
+      loadInbox(false),
+      // The Task tree is the primary Desktop navigation surface. Render it as
+      // soon as its own request settles instead of waiting on unrelated data.
+      loadWorkspaceTaskInventory(true),
+    ];
+    if (state.activeNav === "memory") loads.push(loadMemoryStatus(false));
+    return loads;
+  };
 
   if (initialSessionId) {
-    await loadSessionWorkspace(initialSessionId, false);
+    // Restored deep links must paint the primary Task surface as soon as the
+    // lightweight summary arrives. Secondary hydration continues inside the
+    // loader and must not hold the first visible Conversation behind it.
+    await loadSessionWorkspace(initialSessionId, true);
     queueRestoredWorkspaceFocusFromLocation();
     render();
     void Promise.all([
-      ...baseLoads,
+      ...startBaseLoads(),
       loadMissions(false),
       loadSessions(false),
     ]).then(() => render());
     return;
   }
 
+  const baseLoads = startBaseLoads();
   await Promise.all([
     ...baseLoads,
     loadMissions(false),
@@ -10887,6 +11414,7 @@ async function updateTaskVisibility(sessionId, action) {
         workspaceCapabilityId: state.desktop.workspace.capabilityId,
       }).catch(() => undefined);
     }
+    if (action === "archive") await taskWorkbenchModel.disposeSession(sessionId);
     state.notice = `${action === "archive" ? "Archived" : "Restored"} ${
       response.session?.title || sessionId
     }`;
@@ -11003,6 +11531,7 @@ async function archiveSelectedWorkspaceTasks(options = {}) {
         workspaceCapabilityId: state.desktop.workspace.capabilityId,
       }).catch(() => undefined)));
     }
+    await Promise.all(succeededIds.map((sessionId) => taskWorkbenchModel.disposeSession(sessionId)));
     const succeededIdSet = new Set(succeededIds);
     const failedIds = selectedIds.filter((sessionId) => !succeededIdSet.has(sessionId));
     state.ui.taskSelectionIds = failedIds;
@@ -11108,7 +11637,10 @@ async function deleteSelectedSession() {
   }
 }
 async function createWorkspaceAttachment() {
-  if (!state.selectedSessionId) {
+  const sessionId = state.selectedSessionId;
+  const selectionGeneration = workspaceSelectionGeneration;
+  const ownsAttachment = () => ownsTaskWorkspaceSelection(sessionId, selectionGeneration);
+  if (!sessionId) {
     state.error = "Select a mission or session before attaching context.";
     state.notice = null;
     render();
@@ -11127,7 +11659,7 @@ async function createWorkspaceAttachment() {
   state.notice = null;
   render();
   try {
-    const response = await createWorkspaceAttachmentRequest({
+    const response = await createWorkspaceAttachmentRequest(sessionId, {
       name: editor.name.trim() || undefined,
       storage_uri: storageUri,
       mime_type: editor.mimeType.trim() || undefined,
@@ -11135,27 +11667,33 @@ async function createWorkspaceAttachment() {
       kind: "context",
       created_by: "studio",
     });
-    if (state.workspaceDetail) {
+    if (ownsAttachment() && state.workspaceDetail) {
       state.workspaceDetail.attachments = response.items || [response.attachment].filter(Boolean);
     }
-    state.attachmentEditor = {
-      name: "",
-      storageUri: "",
-      mimeType: "",
-      summary: "",
-    };
-    state.notice = `Attached ${response.attachment?.name || "context file"}.`;
+    if (ownsAttachment()) {
+      state.attachmentEditor = {
+        name: "",
+        storageUri: "",
+        mimeType: "",
+        summary: "",
+      };
+      state.notice = `Attached ${response.attachment?.name || "context file"}.`;
+    }
     await Promise.all([loadMissions(false), loadSessions(false)]);
   } catch (error) {
-    state.error = error.message || "Failed to attach context.";
+    if (ownsAttachment()) state.error = error.message || "Failed to attach context.";
   } finally {
-    state.attachmentSaving = false;
-    render();
+    if (ownsAttachment()) {
+      state.attachmentSaving = false;
+      render();
+    }
   }
 }
 
 function buildBrowserFileStorageUri(file) {
-  const fileName = file?.name || "local-file";
+  const fileName = file?.name || (CONVERSATION_PASTED_IMAGE_TYPES.has(String(file?.type || "").toLowerCase())
+    ? `pasted-image.${String(file.type).split("/")[1] === "jpeg" ? "jpg" : String(file.type).split("/")[1]}`
+    : "local-file");
   return `browser-file://${encodeURIComponent(fileName)}`;
 }
 
@@ -11165,13 +11703,16 @@ function conversationFileExtension(fileName) {
 }
 
 function assertConversationFileSupported(file) {
-  const name = file?.name || "Local file";
+  const mimeType = String(file?.type || "").toLowerCase();
+  const name = file?.name || (CONVERSATION_PASTED_IMAGE_TYPES.has(mimeType)
+    ? `pasted-image.${mimeType.split("/")[1] === "jpeg" ? "jpg" : mimeType.split("/")[1]}`
+    : "Local file");
   const extension = conversationFileExtension(name);
   if (CONVERSATION_SENSITIVE_FILE_PATTERN.test(name)) {
     throw new Error(`${name} is blocked because credential and certificate files cannot be attached.`);
   }
   const isText = CONVERSATION_TEXT_EXTENSIONS.has(extension) || String(file?.type || "").startsWith("text/");
-  const isBinary = CONVERSATION_BINARY_EXTENSIONS.has(extension);
+  const isBinary = CONVERSATION_BINARY_EXTENSIONS.has(extension) || CONVERSATION_PASTED_IMAGE_TYPES.has(mimeType);
   if (!isText && !isBinary) {
     throw new Error(`${name} is not supported. Upload a text/source file, PDF, DOCX, PPTX, or XLSX.`);
   }
@@ -11196,7 +11737,10 @@ async function readConversationFileBase64(file) {
 
 async function buildAttachmentPayloadFromFile(file) {
   const fileKind = assertConversationFileSupported(file);
-  const name = file?.name || "Local file";
+  const mimeType = String(file?.type || "").toLowerCase();
+  const name = file?.name || (CONVERSATION_PASTED_IMAGE_TYPES.has(mimeType)
+    ? `pasted-image.${mimeType.split("/")[1] === "jpeg" ? "jpg" : mimeType.split("/")[1]}`
+    : "Local file");
   const size = typeof file?.size === "number" && Number.isFinite(file.size) ? Math.max(0, Math.floor(file.size)) : null;
   const content = fileKind.isText ? await file.text() : null;
   if (content?.includes("\0")) throw new Error(`${name} appears to be binary and cannot be added as text context.`);
@@ -11227,9 +11771,147 @@ async function buildAttachmentPayloadFromFile(file) {
   };
 }
 
-async function createWorkspaceAttachmentRequest(payload) {
+function activeConversationForSelectedSession() {
+  const sessionId = state.selectedSessionId || getWorkspaceSessionId(state.workspaceDetail) || "";
+  return activeConversationForSession(sessionId);
+}
+
+function activeConversationForSession(sessionId) {
+  const stream = state.conversationStream;
+  return sessionId && stream?.sessionId === sessionId && stream.completed !== true ? stream : null;
+}
+
+function isInventoryRunningStatus(status) {
+  return ["running", "in_progress", "in progress", "working", "dispatching", "accepted"].includes(
+    String(status || "").toLowerCase(),
+  );
+}
+
+function inventoryStatusPresentation(status, sessionId, tone = statusTone(status)) {
+  const running = Boolean(activeConversationForSession(sessionId)) || isInventoryRunningStatus(status);
+  return { running, tone: running ? "info" : tone };
+}
+
+function planningBlocksTaskComposerSend() {
+  const sessionId = state.selectedSessionId || getWorkspaceSessionId(state.workspaceDetail) || "";
+  return Boolean(state.planning && sessionId && !activeConversationForSelectedSession());
+}
+
+function enqueueConversationMessage(content, conversationTarget = null) {
+  const sessionId = state.selectedSessionId || getWorkspaceSessionId(state.workspaceDetail) || "";
+  if (!sessionId || !content?.trim()) return false;
+  const item = {
+    queue_id: globalThis.crypto?.randomUUID?.() || `queued-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}`,
+    request_id: globalThis.crypto?.randomUUID?.() || `queued-request-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}`,
+    content: content.trim(),
+    queued_at: new Date().toISOString(),
+    provider_connection_id: conversationTarget?.connection?.connection_id || "",
+    model: conversationTarget?.model || "",
+    delivery_state: "pending_acceptance",
+  };
+  const queue = conversationQueueForSession(sessionId);
+  setConversationQueueForSession(sessionId, [...queue, item]);
+  state.notice = "Saving message to the server queue…";
+  void drainConversationQueue(sessionId);
+  state.planner.error = null;
+  return true;
+}
+
+async function removeQueuedConversationMessage(queueId) {
+  const sessionId = state.selectedSessionId || getWorkspaceSessionId(state.workspaceDetail) || "";
+  const item = conversationQueueForSession(sessionId).find((entry) => entry.queue_id === queueId);
+  if (!item) return;
+  try {
+    // Even an unacknowledged send may have been persisted. Ask the server first.
+    await conversationQueueControl(sessionId, { type: "conversation.cancel_queued", request_id: item.request_id });
+    setConversationQueueForSession(sessionId, conversationQueueForSession(sessionId).filter((entry) => entry.request_id !== item.request_id));
+  } catch (error) {
+    if (state.selectedSessionId === sessionId) state.planner.error = error.message || "Could not confirm cancellation. Message retained.";
+  }
+  renderTaskWorkspaceSurface();
+}
+
+function retryQueuedConversationMessages() {
+  const sessionId = state.selectedSessionId || getWorkspaceSessionId(state.workspaceDetail) || "";
+  const queue = conversationQueueForSession(sessionId);
+  const retryable = queue.some((item) => item?.delivery_state !== "recovery_required");
+  if (!sessionId || !queue.length || !retryable) return;
+  conversationQueueRecoveryAttempts.delete(sessionId);
+  setConversationQueueForSession(sessionId, queue.map((item) => item?.delivery_state === "recovery_required"
+    ? item
+    : {
+      ...item,
+      delivery_state: "awaiting_receipt",
+      last_error: "",
+    }));
+  state.planner.error = null;
+  renderTaskWorkspaceSurface();
+  void drainConversationQueue(sessionId);
+}
+
+function reviewQueuedConversationRecovery() {
+  const sessionId = state.selectedSessionId || getWorkspaceSessionId(state.workspaceDetail) || "";
+  const hasRecovery = conversationQueueForSession(sessionId).some((item) => item?.delivery_state === "recovery_required");
+  if (!sessionId || !hasRecovery) return;
+  const selectionGeneration = workspaceSelectionGeneration;
+  state.notice = "Reviewing the saved task state.";
+  renderTaskWorkspaceSurface();
+  void loadSessionWorkspace(sessionId, true, {
+    forceFresh: true,
+    requiresSelectedSession: true,
+    selectionGeneration,
+  }).catch((error) => {
+    if (!ownsTaskWorkspaceSelection(sessionId, selectionGeneration)) return;
+    state.planner.error = error.message || "Failed to load the saved task state.";
+    renderTaskWorkspaceSurface();
+  });
+}
+
+function removePendingConversationFile(index) {
+  state.pendingConversationFiles = (Array.isArray(state.pendingConversationFiles) ? state.pendingConversationFiles : [])
+    .filter((_file, fileIndex) => fileIndex !== Number(index));
+  saveTaskComposerContinuity();
+  renderTaskWorkspaceSurface();
+}
+
+function applyConversationQueueSnapshot(sessionId, items) {
+  const serverItems = Array.isArray(items) ? items : [];
+  const serverIds = new Set(serverItems.map((item) => item.request_id));
+  const local = conversationQueueForSession(sessionId).filter((item) => !item.server_accepted && !serverIds.has(item.request_id));
+  setConversationQueueForSession(sessionId, [...serverItems, ...local]);
+}
+
+function conversationQueueControl(sessionId, payload) {
+  return sendQueueControl(sessionId, payload, (id) => openConversationSocket(id, {
+    background: (state.selectedSessionId || getWorkspaceSessionId(state.workspaceDetail) || "") !== id,
+  }), conversationQueueControls);
+}
+
+async function drainConversationQueue(sessionId) {
+  if (!sessionId || conversationQueueDrainingSessions.has(sessionId)) return;
+  conversationQueueDrainingSessions.add(sessionId);
+  try {
+    await synchronizeQueue({
+      control: (payload) => conversationQueueControl(sessionId, payload),
+      applySnapshot: (items) => applyConversationQueueSnapshot(sessionId, items),
+      readQueue: () => conversationQueueForSession(sessionId),
+      writeQueue: (items) => setConversationQueueForSession(sessionId, items),
+    });
+  } catch (error) {
+    const queue = conversationQueueForSession(sessionId);
+    setConversationQueueForSession(sessionId, queue.map((item) => item.server_accepted ? item : {
+      ...item, delivery_state: "pending_acceptance", last_error: error.message || "Not yet confirmed by the server.",
+    }));
+    if ((state.selectedSessionId || getWorkspaceSessionId(state.workspaceDetail) || "") === sessionId) state.planner.error = error.message;
+  } finally {
+    conversationQueueDrainingSessions.delete(sessionId);
+    if ((state.selectedSessionId || getWorkspaceSessionId(state.workspaceDetail) || "") === sessionId) renderTaskWorkspaceSurface();
+  }
+}
+
+async function createWorkspaceAttachmentRequest(sessionId, payload) {
   return await request(
-    `/api/sessions/${encodeURIComponent(state.selectedSessionId)}/attachments`,
+    `/api/sessions/${encodeURIComponent(sessionId)}/attachments`,
     {
       method: "POST",
       body: JSON.stringify(payload),
@@ -11237,15 +11919,27 @@ async function createWorkspaceAttachmentRequest(payload) {
   );
 }
 
-async function createWorkspaceAttachmentsFromFiles(fileList) {
-  if (!state.selectedSessionId) {
-    state.error = "Select a mission or session before attaching context.";
+async function createWorkspaceAttachmentsFromFiles(fileList, options = {}) {
+  const files = Array.from(fileList || []).filter(Boolean);
+  if (!files.length) {
+    return;
+  }
+  try {
+    files.forEach((file) => assertConversationFileSupported(file));
+  } catch (error) {
+    state.error = error.message || "This file cannot be attached.";
     state.notice = null;
     render();
     return;
   }
-  const files = Array.from(fileList || []).filter(Boolean);
-  if (!files.length) {
+  const sessionId = options.sessionId || state.selectedSessionId;
+  const selectionGeneration = options.selectionGeneration ?? workspaceSelectionGeneration;
+  const ownsAttachment = () => ownsTaskWorkspaceSelection(sessionId, selectionGeneration);
+  if (!sessionId) {
+    state.pendingConversationFiles = [...(Array.isArray(state.pendingConversationFiles) ? state.pendingConversationFiles : []), ...files];
+    state.error = null;
+    state.notice = `${files.length} file${files.length === 1 ? "" : "s"} will be attached when this Task starts.`;
+    render();
     return;
   }
   state.attachmentSaving = true;
@@ -11256,38 +11950,45 @@ async function createWorkspaceAttachmentsFromFiles(fileList) {
     const payloads = await Promise.all(files.map((file) => buildAttachmentPayloadFromFile(file)));
     let latestResponse = null;
     for (const payload of payloads) {
-      latestResponse = await createWorkspaceAttachmentRequest(payload);
+      latestResponse = await createWorkspaceAttachmentRequest(sessionId, payload);
     }
-    if (state.workspaceDetail && latestResponse) {
+    if (ownsAttachment() && state.workspaceDetail && latestResponse) {
       state.workspaceDetail.attachments = latestResponse.items || [latestResponse.attachment].filter(Boolean);
     }
-    state.notice = `Attached ${files.length} file${files.length === 1 ? "" : "s"} as model context.`;
+    if (ownsAttachment()) state.notice = `Attached ${files.length} file${files.length === 1 ? "" : "s"} as model context.`;
     await Promise.all([loadMissions(false), loadSessions(false)]);
   } catch (error) {
-    state.error = error.message || "Failed to attach local file reference.";
+    if (ownsAttachment()) state.error = error.message || "Failed to attach local file reference.";
   } finally {
-    state.attachmentSaving = false;
-    state.attachmentFilePickerKey += 1;
-    render();
+    if (ownsAttachment()) {
+      state.attachmentSaving = false;
+      state.attachmentFilePickerKey += 1;
+      render();
+    }
   }
 }
 
 async function removeWorkspaceAttachment(attachmentId) {
-  if (!state.selectedSessionId || !attachmentId) return;
+  const sessionId = state.selectedSessionId;
+  const selectionGeneration = workspaceSelectionGeneration;
+  const ownsAttachment = () => ownsTaskWorkspaceSelection(sessionId, selectionGeneration);
+  if (!sessionId || !attachmentId) return;
   state.attachmentSaving = true;
   state.error = null;
   try {
     const response = await request(
-      `/api/sessions/${encodeURIComponent(state.selectedSessionId)}/attachments/${encodeURIComponent(attachmentId)}`,
+      `/api/sessions/${encodeURIComponent(sessionId)}/attachments/${encodeURIComponent(attachmentId)}`,
       { method: "DELETE" },
     );
-    if (state.workspaceDetail) state.workspaceDetail.attachments = response.items || [];
-    state.notice = `Removed ${response.attachment?.name || "attachment"} from model context.`;
+    if (ownsAttachment() && state.workspaceDetail) state.workspaceDetail.attachments = response.items || [];
+    if (ownsAttachment()) state.notice = `Removed ${response.attachment?.name || "attachment"} from model context.`;
   } catch (error) {
-    state.error = error.message || "Failed to remove the attachment.";
+    if (ownsAttachment()) state.error = error.message || "Failed to remove the attachment.";
   } finally {
-    state.attachmentSaving = false;
-    render();
+    if (ownsAttachment()) {
+      state.attachmentSaving = false;
+      render();
+    }
   }
 }
 
@@ -11304,6 +12005,16 @@ function reconcileDesktopWorkspace(workspace, projectsResponse) {
         outputRelativePath: active.outputRelativePath || workspace.outputRelativePath || "outputs",
       }
     : workspace;
+}
+
+function setDesktopWorkspace(workspace) {
+  const previousCapabilityId = state.desktop.workspace?.capabilityId || "";
+  const nextCapabilityId = workspace?.capabilityId || "";
+  state.desktop.workspace = workspace || null;
+  if (previousCapabilityId && previousCapabilityId !== nextCapabilityId) {
+    resetWorkspaceMentionComposer({ keepIndex: false });
+  }
+  return state.desktop.workspace;
 }
 
 async function initializeDesktopHost() {
@@ -11338,14 +12049,14 @@ async function initializeDesktopHost() {
       desktopHost.getHostInfo(),
       desktopHost.getServiceStatus(),
       desktopHost.workspace.get(),
-      desktopHost.workspace.projects?.() || Promise.resolve({ items: [] }),
+      desktopHost.workspace.projects?.({ workspaceId: state.security.workspaceId || "default" }) || Promise.resolve({ items: [] }),
       desktopHost.runtime?.status?.() || Promise.resolve(null),
     ]);
     state.desktop.hostInfo = hostInfo;
     state.desktop.services = services;
     state.desktop.projects = projects?.items || [];
     state.desktop.runtimeStatus = runtimeStatus;
-    state.desktop.workspace = reconcileDesktopWorkspace(workspace, projects);
+    setDesktopWorkspace(reconcileDesktopWorkspace(workspace, projects));
     if (workspace) await loadDesktopWorkspaceDirectory("");
     desktopHost.onServiceStatus?.((nextServices) => {
       state.desktop.services = Array.isArray(nextServices) ? nextServices : [];
@@ -11421,9 +12132,9 @@ async function chooseDesktopWorkspace(openNewTask = false) {
   render();
   try {
     const workspace = await desktopHost.workspace.choose();
-    const projects = await desktopHost.workspace.projects?.();
+    const projects = await desktopHost.workspace.projects?.({ workspaceId: state.security.workspaceId || "default" });
     state.desktop.projects = projects?.items || state.desktop.projects;
-    state.desktop.workspace = reconcileDesktopWorkspace(workspace, projects);
+    setDesktopWorkspace(reconcileDesktopWorkspace(workspace, projects));
     state.desktop.listing = null;
     if (state.desktop.workspace) await loadDesktopWorkspaceDirectory("");
     if (state.desktop.workspace && state.setup.open) {
@@ -11452,9 +12163,9 @@ async function createDesktopProject(openNewTask = false) {
       description: state.desktop.projectDraft.description,
       outputRelativePath: state.desktop.projectDraft.outputRelativePath,
     });
-    const projects = await desktopHost.workspace.projects();
+    const projects = await desktopHost.workspace.projects({ workspaceId: state.security.workspaceId || "default" });
     state.desktop.projects = projects?.items || [];
-    state.desktop.workspace = reconcileDesktopWorkspace(workspace, projects);
+    setDesktopWorkspace(reconcileDesktopWorkspace(workspace, projects));
     state.desktop.projectDraft = { name: "", description: "", outputRelativePath: "outputs" };
     state.desktop.listing = null;
     if (state.desktop.workspace) await loadDesktopWorkspaceDirectory("");
@@ -11476,9 +12187,9 @@ async function selectDesktopProject(projectId, registeredProjectId = "") {
   render();
   try {
     const workspace = await desktopHost.workspace.select({ projectId, registeredProjectId });
-    const projects = await desktopHost.workspace.projects();
+    const projects = await desktopHost.workspace.projects({ workspaceId: state.security.workspaceId || "default" });
     state.desktop.projects = projects?.items || [];
-    state.desktop.workspace = reconcileDesktopWorkspace(workspace, projects);
+    setDesktopWorkspace(reconcileDesktopWorkspace(workspace, projects));
     state.desktop.listing = null;
     if (workspace) await loadDesktopWorkspaceDirectory("");
   } catch (error) {
@@ -11495,8 +12206,11 @@ async function selectNewTaskWorkspace(projectId, registeredProjectId = "") {
     document.querySelector('textarea[data-field="planner.intent"]')?.focus();
     return;
   }
+  const isNewTask = !state.selectedSessionId && !getWorkspaceSessionId(state.workspaceDetail);
+  if (isNewTask) saveTaskComposerContinuity("");
   await selectDesktopProject(projectId, registeredProjectId);
   if (state.desktop.workspace?.projectId === projectId) {
+    if (isNewTask) restoreTaskComposerContinuity("");
     state.planner.error = null;
     render();
     document.querySelector('textarea[data-field="planner.intent"]')?.focus();
@@ -11508,7 +12222,6 @@ function resetToNewTaskSurface() {
   state.activeNav = "orchestrator";
   state.selectedSessionId = null;
   state.workspaceDetail = null;
-  state.planner.intent = "";
   state.planner.templateId = "";
   state.planner.templateLocked = false;
   state.planner.executionRouteMode = "auto";
@@ -11595,7 +12308,7 @@ async function moveTaskToDesktopProject(sessionId, projectId) {
     });
     if (Array.isArray(response?.projects)) state.desktop.projects = response.projects;
     if (activateTarget && response?.workspace) {
-      state.desktop.workspace = response.workspace;
+      setDesktopWorkspace(response.workspace);
       state.desktop.listing = null;
     }
     applyTaskProjectReassignment(sessionId, response);
@@ -11725,10 +12438,10 @@ async function archiveDesktopProject(projectId) {
   try {
     const result = await desktopHost.workspace.archiveProject({ projectId });
     state.desktop.projects = result?.items || [];
-    state.desktop.workspace = reconcileDesktopWorkspace(
+    setDesktopWorkspace(reconcileDesktopWorkspace(
       await desktopHost.workspace.get(),
       { items: state.desktop.projects },
-    );
+    ));
     state.desktop.listing = null;
     if (state.desktop.workspace) await loadDesktopWorkspaceDirectory("");
     if (archivedActiveProject) resetToNewTaskSurface();
@@ -11743,7 +12456,7 @@ async function archiveDesktopProject(projectId) {
 async function synchronizeDesktopProjectForTask(detail) {
   const registeredProjectId = detail?.task_workspace?.project?.project_id || "";
   if (!registeredProjectId || !desktopHost?.workspace?.select) return;
-  const project = state.desktop.projects.find((item) => item.registeredProjectId === registeredProjectId && !item.archived);
+  const project = (state.desktop.projects || []).find((item) => item.registeredProjectId === registeredProjectId && !item.archived);
   if (!project || project.active) return;
   await selectDesktopProject(project.projectId, registeredProjectId);
 }
@@ -11757,6 +12470,7 @@ async function ensureDesktopWorkspaceBinding(sessionId, access = "snapshot-read"
   const current = currentResponse.binding || null;
   if (
     current?.status === "active" &&
+    current.workspace_id === (state.security.workspaceId || "default") &&
     (current.access === access || current.access === "sandbox-write")
   ) {
     if (state.workspaceDetail?.session?.session_id === sessionId) {
@@ -11767,17 +12481,18 @@ async function ensureDesktopWorkspaceBinding(sessionId, access = "snapshot-read"
   const response = await desktopHost.workspace.authorize({
     capabilityId: workspace.capabilityId,
     sessionId,
+    workspaceId: state.security.workspaceId || "default",
     access,
     scope: "session",
   });
   const binding = response?.binding || null;
-  const projects = await desktopHost.workspace.projects?.();
+  const projects = await desktopHost.workspace.projects?.({ workspaceId: state.security.workspaceId || "default" });
   if (projects?.items) {
     state.desktop.projects = projects.items;
-    state.desktop.workspace = reconcileDesktopWorkspace(
+    setDesktopWorkspace(reconcileDesktopWorkspace(
       await desktopHost.workspace.get(),
       projects,
-    );
+    ));
   }
   if (state.workspaceDetail?.session?.session_id === sessionId) {
     state.workspaceDetail.workspace_binding = binding;
@@ -11830,6 +12545,197 @@ async function loadDesktopWorkspaceDirectory(relativePath = "") {
     state.desktop.loading = false;
     render();
   }
+}
+
+function resetWorkspaceMentionComposer({ keepIndex = true } = {}) {
+  state.workspaceMentions.composer = createWorkspaceMentionComposer();
+  state.workspaceMentions.selectionCapabilityId = "";
+  state.workspaceMentions.open = false;
+  state.workspaceMentions.query = "";
+  state.workspaceMentions.triggerStart = -1;
+  state.workspaceMentions.triggerEnd = -1;
+  state.workspaceMentions.error = null;
+  state.workspaceMentions.queryError = null;
+  if (!keepIndex) {
+    state.workspaceMentions.capabilityId = "";
+    state.workspaceMentions.entries = [];
+    state.workspaceMentions.loadPromise = null;
+  }
+}
+
+function workspaceMentionFiles() {
+  return serializeWorkspaceMentionComposer(state.workspaceMentions.composer).workspaceFiles;
+}
+
+async function ensureWorkspaceReferenceIndex({ refresh = false } = {}) {
+  const workspace = state.desktop.workspace;
+  if (!desktopHost?.workspace?.references || !workspace?.capabilityId) {
+    state.workspaceMentions.error = "Workspace file references are available in the Desktop app.";
+    renderWorkspaceMentionPickerDom();
+    return [];
+  }
+  if (state.workspaceMentions.capabilityId && state.workspaceMentions.capabilityId !== workspace.capabilityId) {
+    resetWorkspaceMentionComposer({ keepIndex: false });
+  }
+  if (!refresh && state.workspaceMentions.capabilityId === workspace.capabilityId) {
+    return state.workspaceMentions.entries;
+  }
+  if (state.workspaceMentions.loadPromise) return state.workspaceMentions.loadPromise;
+  state.workspaceMentions.loading = true;
+  state.workspaceMentions.error = null;
+  const capabilityId = workspace.capabilityId;
+  const pending = desktopHost.workspace.references({ capabilityId, refresh })
+    .then((snapshot) => {
+      if (state.desktop.workspace?.capabilityId !== capabilityId) return [];
+      state.workspaceMentions.capabilityId = capabilityId;
+      state.workspaceMentions.entries = Array.isArray(snapshot?.entries) ? snapshot.entries : [];
+      return state.workspaceMentions.entries;
+    })
+    .catch((error) => {
+      if (state.desktop.workspace?.capabilityId === capabilityId) {
+        state.workspaceMentions.error = error.message || "Workspace file references could not be indexed.";
+      }
+      return [];
+    })
+    .finally(() => {
+      state.workspaceMentions.loading = false;
+      state.workspaceMentions.loadPromise = null;
+      renderWorkspaceMentionPickerDom();
+    });
+  state.workspaceMentions.loadPromise = pending;
+  return pending;
+}
+
+function workspaceMentionTrigger(value, cursor) {
+  const end = Number.isFinite(Number(cursor)) ? Number(cursor) : String(value || "").length;
+  const before = String(value || "").slice(0, end);
+  const match = before.match(/(?:^|[\s(])@([^\r\n@]*)$/u);
+  if (!match) return null;
+  const query = match[1] || "";
+  return { query, start: end - query.length - 1, end };
+}
+
+function renderWorkspaceMentionPickerContent() {
+  const mention = state.workspaceMentions;
+  if (!mention.open) return "";
+  let results = [];
+  try {
+    results = filterWorkspaceMentionIndex(mention.entries, mention.query, { limit: 12 });
+  } catch (error) {
+    mention.queryError = error.message || "Workspace reference query is invalid.";
+  }
+  const status = mention.loading
+    ? '<p class="workspace-mention-status">Indexing Workspace files...</p>'
+    : mention.queryError || mention.error
+      ? `<p class="workspace-mention-status danger">${escapeHtml(mention.queryError || mention.error)}</p>`
+      : results.length
+        ? results.map((entry, index) => `<button type="button" class="workspace-mention-option" role="option" aria-selected="${index === 0}" data-action="select-workspace-mention" data-path="${escapeHtml(entry.relativePath)}"><strong>${escapeHtml(entry.label)}</strong><small>${escapeHtml(entry.relativePath)}</small></button>`).join("")
+        : '<p class="workspace-mention-status">No matching Workspace files.</p>';
+  return `<div class="workspace-mention-menu" role="listbox" aria-label="Workspace files">${status}</div>`;
+}
+
+function renderWorkspaceMentionPickerDom() {
+  const host = document.querySelector("[data-workspace-mention-picker]");
+  if (host) host.innerHTML = renderWorkspaceMentionPickerContent();
+}
+
+function updateWorkspaceMentionQuery(target) {
+  const trigger = workspaceMentionTrigger(target.value, target.selectionStart);
+  if (!trigger) {
+    state.workspaceMentions.open = false;
+    state.workspaceMentions.query = "";
+    state.workspaceMentions.triggerStart = -1;
+    state.workspaceMentions.triggerEnd = -1;
+    renderWorkspaceMentionPickerDom();
+    return;
+  }
+  state.workspaceMentions.open = true;
+  state.workspaceMentions.query = trigger.query;
+  state.workspaceMentions.queryError = null;
+  state.workspaceMentions.triggerStart = trigger.start;
+  state.workspaceMentions.triggerEnd = trigger.end;
+  renderWorkspaceMentionPickerDom();
+  void ensureWorkspaceReferenceIndex();
+}
+
+function selectWorkspaceMention(relativePath) {
+  state.workspaceMentions.composer = appendWorkspaceMention(state.workspaceMentions.composer, { relativePath });
+  state.workspaceMentions.selectionCapabilityId = state.desktop.workspace?.capabilityId || "";
+  const start = state.workspaceMentions.triggerStart;
+  const end = state.workspaceMentions.triggerEnd;
+  const current = state.planner.intent;
+  const before = start >= 0 ? current.slice(0, start) : current;
+  const after = end >= 0 ? current.slice(end) : "";
+  state.planner.intent = `${before}${after}`;
+  resetWorkspaceMentionComposerSelection();
+  renderTaskWorkspaceSurface();
+  window.requestAnimationFrame(() => {
+    const input = document.querySelector('textarea[data-field="planner.intent"]');
+    input?.focus();
+    input?.setSelectionRange?.(before.length, before.length);
+  });
+}
+
+function resetWorkspaceMentionComposerSelection() {
+  state.workspaceMentions.open = false;
+  state.workspaceMentions.query = "";
+  state.workspaceMentions.triggerStart = -1;
+  state.workspaceMentions.triggerEnd = -1;
+  state.workspaceMentions.queryError = null;
+}
+
+function removeSelectedWorkspaceMention(relativePath) {
+  state.workspaceMentions.composer = removeWorkspaceMention(state.workspaceMentions.composer, relativePath);
+  if (!workspaceMentionFiles().length) state.workspaceMentions.selectionCapabilityId = "";
+  renderTaskWorkspaceSurface();
+}
+
+async function materializeWorkspaceMentions(options = {}) {
+  const workspace = options.workspace || state.desktop.workspace;
+  const sessionId = options.sessionId || state.selectedSessionId;
+  const selectionGeneration = options.selectionGeneration ?? workspaceSelectionGeneration;
+  const ownsAttachment = () => ownsTaskWorkspaceSelection(sessionId, selectionGeneration);
+  const relativePaths = options.relativePaths || [...workspaceMentionFiles()];
+  if (!relativePaths.length) return;
+  if (!workspace?.capabilityId || !desktopHost?.workspace?.readText || !sessionId) {
+    throw new Error("Open a Desktop Task and Workspace before referencing files.");
+  }
+  const mentionCapabilityId = options.mentionCapabilityId ?? state.workspaceMentions.selectionCapabilityId;
+  if (mentionCapabilityId !== workspace.capabilityId) {
+    if (ownsAttachment()) resetWorkspaceMentionComposer({ keepIndex: false });
+    throw new Error("The Workspace changed after these file references were selected. Select them again.");
+  }
+  const existing = new Set((state.workspaceDetail?.attachments || [])
+    .map((attachment) => attachment?.metadata?.relative_path)
+    .filter(Boolean));
+  for (const relativePath of relativePaths) {
+    if (existing.has(relativePath)) continue;
+    const file = await desktopHost.workspace.readText({
+      capabilityId: workspace.capabilityId,
+      relativePath,
+    });
+    const virtualUri = `workspace:///${relativePath.split("/").map(encodeURIComponent).join("/")}`;
+    const response = await createWorkspaceAttachmentRequest(sessionId, {
+      name: file.name,
+      storage_uri: virtualUri,
+      mime_type: file.mimeType,
+      size_bytes: file.sizeBytes,
+      summary: `Read-only Workspace reference from ${file.relativePath}.`,
+      kind: "context",
+      created_by: "studio-workspace-mention",
+      metadata: {
+        source: "workspace_mention",
+        relative_path: file.relativePath,
+        modified_at: file.modifiedAt,
+        desktop_text_content: file.content,
+      },
+    });
+    if (ownsAttachment() && state.workspaceDetail) {
+      state.workspaceDetail.attachments = response.items || [response.attachment].filter(Boolean);
+    }
+    existing.add(relativePath);
+  }
+  if (ownsAttachment()) resetWorkspaceMentionComposer();
 }
 
 async function openDesktopWorkspaceExternal(target, relativePath = "", editorId = "default", projectId = "") {
@@ -11967,9 +12873,14 @@ function applyTaskRailWidth(value, grid = document.querySelector(".task-workspac
 
 function savedStudioSidebarWidth() {
   try {
-    return clampStudioSidebarWidth(globalThis.localStorage?.getItem(STUDIO_SIDEBAR_WIDTH_STORAGE));
+    const saved = globalThis.localStorage?.getItem(STUDIO_SIDEBAR_WIDTH_STORAGE);
+    // Keep a user's explicit resize, but make new profiles match the compact
+    // navigation shell rather than inheriting the legacy wide default.
+    return saved === null || saved === undefined || saved === ""
+      ? clampStudioSidebarWidth(240)
+      : clampStudioSidebarWidth(saved);
   } catch {
-    return clampStudioSidebarWidth();
+    return clampStudioSidebarWidth(240);
   }
 }
 
@@ -12142,7 +13053,10 @@ async function syncEmbeddedPreviewSurfaceNow(syncVersion) {
 
 async function attachDesktopWorkspaceFile(relativePath) {
   const workspace = state.desktop.workspace;
-  if (!desktopHost || !workspace || !state.selectedSessionId) return;
+  const sessionId = state.selectedSessionId;
+  const selectionGeneration = workspaceSelectionGeneration;
+  const ownsAttachment = () => ownsTaskWorkspaceSelection(sessionId, selectionGeneration);
+  if (!desktopHost || !workspace || !sessionId) return;
   state.attachmentSaving = true;
   state.desktop.error = null;
   state.error = null;
@@ -12153,7 +13067,7 @@ async function attachDesktopWorkspaceFile(relativePath) {
       capabilityId: workspace.capabilityId,
       relativePath,
     });
-    const response = await createWorkspaceAttachmentRequest({
+    const response = await createWorkspaceAttachmentRequest(sessionId, {
       name: file.name,
       storage_uri: file.fileUrl,
       mime_type: file.mimeType,
@@ -12170,17 +13084,21 @@ async function attachDesktopWorkspaceFile(relativePath) {
         desktop_text_content: file.content,
       },
     });
-    if (state.workspaceDetail) {
+    if (ownsAttachment() && state.workspaceDetail) {
       state.workspaceDetail.attachments = response.items || [response.attachment].filter(Boolean);
     }
-    state.notice = `Attached ${file.name} with readable local content.`;
+    if (ownsAttachment()) state.notice = `Attached ${file.name} with readable local content.`;
     await Promise.all([loadMissions(false), loadSessions(false)]);
   } catch (error) {
-    state.desktop.error = error.message || "Failed to attach the desktop file.";
-    state.error = state.desktop.error;
+    if (ownsAttachment()) {
+      state.desktop.error = error.message || "Failed to attach the desktop file.";
+      state.error = state.desktop.error;
+    }
   } finally {
-    state.attachmentSaving = false;
-    render();
+    if (ownsAttachment()) {
+      state.attachmentSaving = false;
+      render();
+    }
   }
 }
 
@@ -12191,7 +13109,10 @@ function getWorkspaceContextReferenceByKey(key) {
 }
 
 async function attachWorkspaceContextReference(key) {
-  if (!state.selectedSessionId) {
+  const sessionId = state.selectedSessionId;
+  const selectionGeneration = workspaceSelectionGeneration;
+  const ownsAttachment = () => ownsTaskWorkspaceSelection(sessionId, selectionGeneration);
+  if (!sessionId) {
     state.error = "Select a mission or session before attaching context.";
     state.notice = null;
     render();
@@ -12209,7 +13130,7 @@ async function attachWorkspaceContextReference(key) {
   state.notice = null;
   render();
   try {
-    const response = await createWorkspaceAttachmentRequest({
+    const response = await createWorkspaceAttachmentRequest(sessionId, {
       name: item.title,
       storage_uri: item.storageUri,
       mime_type: item.mimeType || undefined,
@@ -12223,16 +13144,18 @@ async function attachWorkspaceContextReference(key) {
         source_key: item.key,
       },
     });
-    if (state.workspaceDetail) {
+    if (ownsAttachment() && state.workspaceDetail) {
       state.workspaceDetail.attachments = response.items || [response.attachment].filter(Boolean);
     }
-    state.notice = `Attached ${response.attachment?.name || item.title || "workspace item"}.`;
+    if (ownsAttachment()) state.notice = `Attached ${response.attachment?.name || item.title || "workspace item"}.`;
     await Promise.all([loadMissions(false), loadSessions(false)]);
   } catch (error) {
-    state.error = error.message || "Failed to attach workspace reference.";
+    if (ownsAttachment()) state.error = error.message || "Failed to attach workspace reference.";
   } finally {
-    state.attachmentSaving = false;
-    render();
+    if (ownsAttachment()) {
+      state.attachmentSaving = false;
+      render();
+    }
   }
 }
 
@@ -12267,123 +13190,42 @@ function currentTaskExecutionRouteModel(detail = state.workspaceDetail) {
   });
 }
 
+const taskComposerView = createTaskComposerView({
+  getComposer: () => ({ ...state.planner, routeMenuOpen: state.ui.taskRouteMenuOpen }),
+  getPlanner: () => ({ ...state.planner, planning: state.planning }),
+  getTemplates: () => state.templates,
+  getPublishedTemplates: currentPublishedWorkflowTemplates,
+  getDetail: () => state.workspaceDetail,
+});
+
 function taskExecutionRouteRequest(mode, templateId = null, source = "user") {
-  const template = state.templates.find((item) => item.template_id === templateId) || null;
-  return {
-    mode,
-    template_id: mode === "template" ? templateId : null,
-    template_version: mode === "template" ? template?.version || null : null,
-    source,
-    reason: mode === "template"
-      ? `The user selected published Workflow ${template?.name || templateId}.`
-      : mode === "direct"
-        ? "The user selected Main Agent only execution."
-        : "The user asked My Mate to choose the smallest suitable execution path.",
-  };
+  return buildTaskExecutionRouteRequest({ mode, templateId, source, templates: state.templates });
 }
 
 async function selectTaskExecutionRoute(mode, templateId = null, source = "user") {
-  const next = taskExecutionRouteRequest(mode, templateId, source);
-  const sessionId = state.selectedSessionId || state.workspaceDetail?.session?.session_id || "";
-  state.planner.executionRouteMode = mode;
-  state.planner.templateId = mode === "template" ? templateId || "" : "";
-  state.planner.templateLocked = mode === "template";
-  state.ui.taskRouteMenuOpen = false;
-  state.planner.error = null;
-  if (!sessionId) {
-    state.notice = mode === "template"
-      ? `Workflow ${state.templates.find((item) => item.template_id === templateId)?.name || templateId} selected for the new Task.`
-      : `Execution route set to ${mode === "direct" ? "Main Agent only" : "automatic"}.`;
-    render();
-    return;
-  }
-  render();
-  try {
-    await request(`/api/sessions/${encodeURIComponent(sessionId)}/execution-route`, {
-      method: "PUT",
-      body: JSON.stringify(next),
-    });
-    state.notice = mode === "template"
-      ? "Workflow selected. Continue the conversation to review its Proposal."
-      : `Execution route changed to ${mode === "direct" ? "Main Agent only" : "automatic"}.`;
-    await loadSessionWorkspace(sessionId, false);
-  } catch (error) {
-    state.planner.error = error.message || "Failed to update the Task execution route.";
-  } finally {
-    render();
-  }
+  return taskComposerController.selectExecutionRoute(mode, templateId, source);
 }
 
 function renderTaskExecutionRouteChoices(model, workflows) {
-  return `<div class="task-route-menu task-route-option-list" role="menu">
-    ${taskExecutionRouteHasOverride(model) ? `<button type="button" role="menuitem" data-action="select-task-route" data-mode="auto" ${model.locked ? "disabled" : ""}><span><strong>Reset to automatic</strong><small>Let My Mate choose the smallest suitable route.</small></span></button>` : ""}
-    <button type="button" role="menuitem" data-action="select-task-route" data-mode="direct" ${model.locked ? "disabled" : ""}><span><strong>Main Agent only</strong><small>Keep the Task in the Main Agent without delegation.</small></span>${model.preference.mode === "direct" ? '<span class="badge success">Selected</span>' : ""}</button>
-    ${workflows.length ? `<div class="task-route-menu-section"><span>Published Workflows</span>${workflows.map((template) => {
-      const name = template.name || template.template_id;
-      const stepCount = template.nodes?.length || template.node_count || 0;
-      const searchValue = `${name} ${template.template_id} v${template.version} ${stepCount} steps`.toLocaleLowerCase();
-      return `<button type="button" role="menuitem" data-action="select-task-route" data-mode="template" data-template-id="${escapeHtml(template.template_id)}" data-task-route-search-value="${escapeHtml(searchValue)}" ${model.locked ? "disabled" : ""}><span><strong>${escapeHtml(name)}</strong><small>${escapeHtml(`v${template.version} / ${stepCount} steps`)}</small></span>${model.preference.template_id === template.template_id ? '<span class="badge success">Selected</span>' : ""}</button>`;
-    }).join("")}<p class="task-route-empty-filter" data-task-route-empty-filter hidden>No matching Workflows.</p></div>` : ""}
-  </div>`;
-}
-
-function filterTaskExecutionRouteChoices(input) {
-  const popover = input.closest(".task-execution-options-popover");
-  if (!popover) return;
-  const query = String(input.value || "").trim().toLocaleLowerCase();
-  const workflowButtons = [...popover.querySelectorAll("[data-task-route-search-value]")];
-  let visibleCount = 0;
-  workflowButtons.forEach((button) => {
-    const visible = !query || button.dataset.taskRouteSearchValue.includes(query);
-    button.hidden = !visible;
-    if (visible) visibleCount += 1;
-  });
-  const count = popover.querySelector("[data-task-route-filter-count]");
-  if (count) count.textContent = query ? `${visibleCount} of ${workflowButtons.length}` : `${workflowButtons.length}`;
-  const empty = popover.querySelector("[data-task-route-empty-filter]");
-  if (empty) empty.hidden = visibleCount !== 0;
+  // Markup ownership lives in task-composer-view.js; this adapter keeps the
+  // legacy function seam available to existing render harnesses.
+  // Main Agent only / Reset to automatic / data-task-route-search-value
+  return taskComposerView.renderTaskExecutionRouteChoices(model, workflows);
 }
 
 function renderConversationModelPicker(options = {}) {
-  const conversationTargets = Array.isArray(options.conversationTargets) ? options.conversationTargets : [];
-  const selectedTarget = options.selectedTarget || conversationTargets[0] || null;
-  const targetDetail = options.targetDetail || "Model used by the Main Agent for this conversation.";
-  if (!conversationTargets.length) return "";
-  const selectedLabel = selectedTarget
-    ? `${selectedTarget.connection.name} / ${selectedTarget.model}`
-    : "Choose a model";
-  return `<details class="task-chat-model-picker">
-    <summary title="${escapeHtml(`${targetDetail} ${selectedLabel}`)}" aria-label="Conversation model: ${escapeHtml(selectedLabel)}">
-      <span class="task-chat-model-label">Model</span>
-      <strong>${escapeHtml(selectedTarget?.model || "Choose model")}</strong>
-      <span class="task-chat-model-chevron" aria-hidden="true">&#8964;</span>
-    </summary>
-    <div class="conversation-model-popover">
-      <header><strong>Conversation model</strong><small>Main Agent replies only</small></header>
-      <div class="task-route-menu task-route-option-list" role="menu">
-        ${conversationTargets.map((target) => {
-          const selected = selectedTarget?.connection.connection_id === target.connection.connection_id && selectedTarget.model === target.model;
-          return `<button type="button" role="menuitem" data-action="select-conversation-model" data-connection-id="${escapeHtml(target.connection.connection_id)}" data-model="${escapeHtml(target.model)}" ${state.planning ? "disabled" : ""}><span><strong>${escapeHtml(target.model)}</strong><small>${escapeHtml(target.connection.name)}</small></span>${selected ? '<span class="badge success">Selected</span>' : ""}</button>`;
-        }).join("")}
-      </div>
-    </div>
-  </details>`;
+  // <details class="task-chat-model-picker"> <span class="task-chat-model-label">Model</span> data-action="select-conversation-model" if (!conversationTargets.length) return ""
+  return taskComposerView.renderConversationModelPicker(options);
 }
 
 function renderTaskExecutionOptions(detail = state.workspaceDetail) {
-  const routeModel = currentTaskExecutionRouteModel(detail);
-  const workflows = currentPublishedWorkflowTemplates(state.templates);
-  const routeLabel = taskExecutionRoutePreferenceLabel(routeModel);
-  const currentPathLabel = taskExecutionRouteLabel(routeModel);
-  const currentPath = routeModel.preference.mode === "auto" && routeModel.actualMode !== "pending"
-    ? `<p class="task-route-current"><span>Current request</span><strong>${escapeHtml(currentPathLabel)}</strong></p>`
-    : "";
-  return `<details class="task-execution-options" ${state.ui.taskRouteMenuOpen ? "open" : ""}>
-    <summary title="Execution mode: ${escapeHtml(routeLabel)}" aria-label="Execution mode: ${escapeHtml(routeLabel)}" data-action="toggle-task-execution-options"><span aria-hidden="true">&#8649;</span><strong>${escapeHtml(routeLabel)}</strong><span class="task-execution-options-chevron" aria-hidden="true">&#8964;</span></summary>
-    <div class="task-execution-options-popover">
-      <section><strong>Execution mode</strong><small>Auto re-evaluates each new request and can use the Main Agent, temporary delegation, or a reviewable DAG Proposal. A DAG starts only after you approve it.</small>${currentPath}${workflows.length > 5 ? `<div class="task-route-search"><input type="search" data-field="taskRoute.query" aria-label="Search Workflows" placeholder="Search Workflows" autocomplete="off" spellcheck="false" /><span data-task-route-filter-count>${workflows.length}</span></div>` : ""}${renderTaskExecutionRouteChoices(routeModel, workflows)}</section>
-    </div>
-  </details>`;
+  // <details class="task-execution-options" state.ui.taskRouteMenuOpen ? "open" : "" data-action="toggle-task-execution-options" aria-label="DAG execution: Auto" <span class="task-execution-options-label">DAG</span> <strong>Execution mode</strong> workflows.length > 5 data-field="taskRoute.query"
+  return taskComposerView.renderTaskExecutionOptions(detail);
+}
+
+function filterTaskExecutionRouteChoices(input) {
+  // data-task-route-search-value button.hidden = !visible data-task-route-empty-filter
+  return filterTaskExecutionRouteChoicesDom(input);
 }
 
 function renderSidebarConversationUsage(detail = state.workspaceDetail) {
@@ -12402,12 +13244,8 @@ function renderSidebarConversationUsage(detail = state.workspaceDetail) {
   const activeMainAgentTurn = state.conversationStream?.sessionId === currentSessionId &&
     state.conversationStream.completed !== true;
   const persistedRuntimeStatus = completion?.status || checkpoint?.status || "running";
-  const runtimeStatus = !activeMainAgentTurn && ["running", "in_progress", "active"].includes(String(persistedRuntimeStatus).toLowerCase())
-    ? "completed"
-    : activeMainAgentTurn
-      ? "running"
-      : persistedRuntimeStatus;
-  const runtimePresentation = conversationTurnStatusPresentation(runtimeStatus);
+  const runtimeStatus = activeMainAgentTurn ? "running" : persistedRuntimeStatus;
+  const runtimePresentation = taskAttentionPresentation(detail.wait_state, runtimeStatus);
   const tokenMetricLabel = runtime?.input_token_accounting === "estimated"
     ? "tokens estimated"
     : runtime?.input_token_accounting === "mixed"
@@ -12464,6 +13302,29 @@ async function sendOrchestratorMessage() {
     return;
   }
 
+  const conversationTarget = getSelectedConversationTarget();
+  if (!conversationTarget) {
+    state.planner.error = "Choose or verify a conversation model in Settings first.";
+    render();
+    return;
+  }
+
+  // The Control Plane holds one conversation turn lease at a time. Keep user
+  // input visible and FIFO-ordered while that lease is active.
+  if (activeConversationForSelectedSession() || conversationQueueForSession(state.selectedSessionId).length) {
+    if (state.attachmentSaving || state.pendingConversationFiles?.length || workspaceMentionFiles().length) {
+      state.planner.error = "Finish attaching files before queuing this message. Your draft and file selections are retained.";
+      renderTaskWorkspaceSurface();
+      return;
+    }
+    enqueueConversationMessage(content, conversationTarget);
+    state.planner.intent = "";
+    saveTaskComposerContinuity();
+    renderTaskWorkspaceSurface();
+    return;
+  }
+  if (planningBlocksTaskComposerSend() || state.attachmentSaving) return;
+
   if (state.desktop.loading) {
     state.planner.error = "Wait for the Workspace selection to finish before starting the task.";
     render();
@@ -12496,14 +13357,39 @@ async function sendOrchestratorMessage() {
     return;
   }
 
-  const conversationTarget = getSelectedConversationTarget();
-  if (!conversationTarget) {
-    state.planner.error = "Choose or verify a conversation model in Settings first.";
+  const mentionSessionId = state.selectedSessionId;
+  const mentionSelectionGeneration = workspaceSelectionGeneration;
+  const mentionContext = {
+    relativePaths: [...workspaceMentionFiles()],
+    mentionCapabilityId: state.workspaceMentions?.selectionCapabilityId || "",
+    workspace: state.desktop.workspace,
+  };
+  if (mentionSessionId && mentionContext.relativePaths.length) {
+    state.attachmentSaving = true;
+    state.planner.error = null;
     render();
-    return;
+    try {
+      await materializeWorkspaceMentions({
+        sessionId: mentionSessionId,
+        selectionGeneration: mentionSelectionGeneration,
+        ...mentionContext,
+      });
+    } catch (error) {
+      if (ownsTaskWorkspaceSelection(mentionSessionId, mentionSelectionGeneration)) {
+        state.planner.error = error.message || "Workspace file references could not be attached.";
+        state.attachmentSaving = false;
+        render();
+      }
+      return;
+    }
+    if (!ownsTaskWorkspaceSelection(mentionSessionId, mentionSelectionGeneration)) return;
+    state.attachmentSaving = false;
   }
   const requestId = globalThis.crypto?.randomUUID?.() || `conversation-${Date.now().toString(36)}`;
   let sessionId = state.selectedSessionId;
+  const initialSessionId = sessionId;
+  const selectionGeneration = workspaceSelectionGeneration;
+  const newTaskScopeKey = !sessionId ? taskComposerScopeKey("") : "";
   const selectedTemplateId = sessionId || !state.planner.templateLocked ? "" : state.planner.templateId.trim();
   let resumeLatestUser = false;
   let workspaceBound = false;
@@ -12526,6 +13412,7 @@ async function sendOrchestratorMessage() {
     toolProgress: [],
     waterfall: true,
     toolProgressRevision: 0,
+    reasoningProgress: "",
     completed: false,
     completedMessageId: "",
     workspaceRefreshAttempts: 0,
@@ -12553,8 +13440,13 @@ async function sendOrchestratorMessage() {
       sessionId = created.session?.session_id || created.session?.id || null;
       resumeLatestUser = created.conversation_deferred === true;
       if (sessionId) {
-        state.selectedSessionId = sessionId;
-        state.conversationStream.sessionId = sessionId;
+        const ownsInitialSelection = workspaceSelectionGeneration === selectionGeneration &&
+          state.selectedSessionId === initialSessionId;
+        if (ownsInitialSelection) {
+          state.selectedSessionId = sessionId;
+          state.conversationStream.sessionId = sessionId;
+        }
+        moveNewTaskComposerContinuityToSession(newTaskScopeKey, sessionId);
         workspaceBindingStarted = Boolean(state.desktop.workspace && desktopHost);
         workspaceBindingPromise = workspaceBindingStarted
           ? ensureDesktopWorkspaceBinding(sessionId, "snapshot-read")
@@ -12563,14 +13455,22 @@ async function sendOrchestratorMessage() {
                 state.desktop.error = error.message || "The selected Desktop workspace could not be linked to this task.";
               })
           : Promise.resolve();
-        workspaceRefreshPromise = Promise.all([
+        const refreshWorkspaceInventory = () => Promise.all([
           loadMissions(false),
           loadSessions(false),
           loadWorkspaceTaskInventory(false),
-          loadSessionWorkspace(sessionId, false),
-        ]).catch((error) => {
-          state.error = error.message || "The new task workspace could not be refreshed.";
-        });
+          loadSessionWorkspace(sessionId, false, {
+            requiresSelectedSession: true,
+            selectionGeneration,
+          }),
+        ]);
+        workspaceRefreshPromise = workspaceBindingPromise
+          .then(refreshWorkspaceInventory, refreshWorkspaceInventory)
+          .catch((error) => {
+            if (ownsTaskWorkspaceSelection(sessionId, selectionGeneration)) {
+              state.error = error.message || "The new task workspace could not be refreshed.";
+            }
+          });
         if (selectedTemplateId) {
           const parsedInputs = parseJsonObject(state.planner.inputsText);
           const proposalInputs = parsedInputs.ok ? parsedInputs.value : {};
@@ -12584,15 +13484,32 @@ async function sendOrchestratorMessage() {
               }),
             },
           );
-          applyDurableProposalToPlanner(proposalResponse.proposal || null);
-          state.notice = `Workflow ${selectedTemplateId} is ready for review.`;
-          state.planner.templateLocked = false;
+          if (ownsTaskWorkspaceSelection(sessionId, selectionGeneration)) {
+            applyDurableProposalToPlanner(proposalResponse.proposal || null);
+            state.notice = `Workflow ${selectedTemplateId} is ready for review.`;
+            state.planner.templateLocked = false;
+          }
         }
-        render();
+        if (ownsTaskWorkspaceSelection(sessionId, selectionGeneration)) render();
       }
     }
 
     if (!sessionId) throw new Error("The new task did not return a Session id.");
+    const pendingFiles = taskComposerContinuityByScope.get(taskComposerScopeKey(sessionId))?.pendingConversationFiles || [];
+    if (Array.isArray(pendingFiles) && pendingFiles.length) {
+      await createWorkspaceAttachmentsFromFiles(pendingFiles, { sessionId, selectionGeneration });
+      if (ownsTaskWorkspaceSelection(sessionId, selectionGeneration) && state.error) throw new Error(state.error);
+      const sessionComposer = taskComposerContinuityByScope.get(taskComposerScopeKey(sessionId));
+      if (sessionComposer) {
+        taskComposerContinuityByScope.set(taskComposerScopeKey(sessionId), { ...sessionComposer, pendingConversationFiles: [] });
+      }
+      if (ownsTaskWorkspaceSelection(sessionId, selectionGeneration)) state.pendingConversationFiles = [];
+    }
+    if (mentionContext.relativePaths.length) {
+      if (ownsTaskWorkspaceSelection(sessionId, selectionGeneration)) state.attachmentSaving = true;
+      await materializeWorkspaceMentions({ sessionId, selectionGeneration, ...mentionContext });
+      if (ownsTaskWorkspaceSelection(sessionId, selectionGeneration)) state.attachmentSaving = false;
+    }
     if (state.desktop.workspace && desktopHost && !workspaceBindingStarted) {
       workspaceBindingStarted = true;
       workspaceBindingPromise = ensureDesktopWorkspaceBinding(sessionId, "snapshot-read")
@@ -12601,25 +13518,56 @@ async function sendOrchestratorMessage() {
           state.desktop.error = error.message || "The selected Desktop workspace could not be linked to this task.";
         });
     }
+    // The binding request and the first turn start concurrently otherwise. A
+    // turn can read and later save a stale Session snapshot, erasing the
+    // Project metadata written by the binding route.
+    await workspaceBindingPromise;
     await sendConversationSocketTurn(sessionId, {
       request_id: requestId,
       ...(resumeLatestUser ? { resume_latest_user: true } : { content }),
       provider_connection_id: conversationTarget.connection.connection_id,
       model: conversationTarget.model,
+    }, {
+      background: !ownsTaskWorkspaceSelection(sessionId, selectionGeneration),
     });
-    await Promise.all([workspaceBindingPromise, workspaceRefreshPromise]);
+    await workspaceRefreshPromise;
     await Promise.all([
-      loadSessionWorkspace(sessionId, false),
+      loadSessionWorkspace(sessionId, false, {
+        requiresSelectedSession: true,
+        selectionGeneration,
+      }),
       loadMissions(false),
       loadSessions(false),
       loadWorkspaceTaskInventory(false),
       loadInbox(false),
     ]);
   } catch (error) {
-    if (sessionId && error?.started) await loadSessionWorkspace(sessionId, false);
-    state.planner.error = error.message || "Failed to send message to My Mate.";
+    if (sessionId && error?.started && ownsTaskWorkspaceSelection(sessionId, selectionGeneration)) {
+      await loadSessionWorkspace(sessionId, false, {
+        requiresSelectedSession: true,
+        selectionGeneration,
+      });
+    }
+    const ownsVisibleRequest = ownsTaskConversationRequest(sessionId, requestId, selectionGeneration);
+    const ownsFailedCreateRequest = !sessionId && ownsNewTaskConversationRequest(newTaskScopeKey, requestId, selectionGeneration);
+    if (ownsVisibleRequest) state.planner.error = error.message || "Failed to send message to My Mate.";
+    if (ownsFailedCreateRequest) {
+      if (!state.planner.intent) state.planner.intent = content;
+      state.planner.error = error.message || "Failed to create the Task.";
+      saveTaskComposerContinuity(sessionId || "");
+    }
   } finally {
+    // A request may finish after the user has switched to another Task. Its
+    // cleanup must not clear the newer Task's planning state or stream.
+    const ownsVisibleRequest = sessionId
+      ? ownsTaskWorkspaceSelection(sessionId, selectionGeneration)
+      : ownsNewTaskConversationRequest(newTaskScopeKey, requestId, selectionGeneration);
+    if (!ownsVisibleRequest) return;
+    // A queued turn may have started before this async cleanup finishes. Do
+    // not let the older request hide the newer turn's running state.
+    if (state.conversationStream && state.conversationStream.requestId !== requestId) return;
     state.planning = false;
+    state.attachmentSaving = false;
     // Keep a completed socket response visible until the durable assistant
     // message is present in the refreshed workspace. Clearing it here races
     // the persistence projection and causes the full-response blank flash.
@@ -12634,9 +13582,12 @@ async function resumeTaskCheckpoint() {
   const sessionId = state.workspaceDetail?.session?.session_id || state.selectedSessionId || "";
   const checkpoint = state.workspaceDetail?.task_checkpoint || null;
   if (!sessionId || !checkpoint?.checkpoint_id || checkpoint.status !== "resumable") return;
+  if (state.planning) return;
   // A user-selected model must override the Session's historical Provider binding when recovering a timed-out response.
   const target = getSelectedConversationTarget(getConversationTargets()) || getTaskConversationTarget(state.workspaceDetail);
   const requestId = globalThis.crypto?.randomUUID?.() || `checkpoint-resume-${Date.now().toString(36)}`;
+  let accepted = false;
+  let handedOffToActiveRequest = false;
   state.planning = true;
   state.planner.error = null;
   state.error = null;
@@ -12651,6 +13602,7 @@ async function resumeTaskCheckpoint() {
     toolProgress: [],
     waterfall: true,
     toolProgressRevision: 0,
+    reasoningProgress: "",
     phase: { phase: "accepted", summary: "Resuming from the saved checkpoint" },
     completed: false,
     completedMessageId: "",
@@ -12661,7 +13613,7 @@ async function resumeTaskCheckpoint() {
     // Establish the durable-event subscription and visible request state before
     // the HTTP accept call so a very fast background turn cannot race the UI.
     await openConversationSocket(sessionId);
-    const accepted = await request(
+    const acceptedResponse = await request(
       `/api/sessions/${encodeURIComponent(sessionId)}/checkpoints/${encodeURIComponent(checkpoint.checkpoint_id)}/resume`,
       {
         method: "POST",
@@ -12674,15 +13626,31 @@ async function resumeTaskCheckpoint() {
         }),
       },
     );
-    if (accepted?.accepted !== true || accepted?.request_id !== requestId) {
+    if (acceptedResponse?.accepted !== true || acceptedResponse?.request_id !== requestId) {
       throw new Error("The Control Plane did not accept the checkpoint resume request.");
     }
+    accepted = true;
     state.notice = "Checkpoint resume accepted. Progress will continue updating here.";
   } catch (error) {
-    state.planner.error = error.message || "The interrupted task could not be resumed.";
-    if (state.conversationStream?.requestId === requestId) state.conversationStream = null;
+    const activeRequestId = typeof error?.body?.active_request_id === "string"
+      ? error.body.active_request_id.trim()
+      : "";
+    if (error?.code === "conversation_turn_in_progress" && activeRequestId) {
+      handedOffToActiveRequest = true;
+      if (state.conversationStream?.requestId === requestId) {
+        state.conversationStream.requestId = activeRequestId;
+        state.conversationStream.phase = {
+          phase: "resuming",
+          summary: "This Task is already continuing; showing its current progress",
+        };
+      }
+      state.notice = "This Task is already continuing; showing its current progress.";
+    } else {
+      state.planner.error = error.message || "The interrupted task could not be resumed.";
+      if (state.conversationStream?.requestId === requestId) state.conversationStream = null;
+    }
   } finally {
-    state.planning = false;
+    if (!accepted && !handedOffToActiveRequest) state.planning = false;
     render();
   }
 }
@@ -12728,8 +13696,9 @@ async function sendTaskGuidanceDirective(action) {
   }
 }
 
-async function resolvePendingTaskAgentDagGate(sessionId) {
+async function resolvePendingTaskAgentDagGate(sessionId, options = {}) {
   if (!sessionId) return false;
+  const ownsSelection = options.ownsSelection || (() => true);
   const listing = await request(`/api/agent-dags?session_id=${encodeURIComponent(sessionId)}`);
   const dags = Array.isArray(listing?.items) ? listing.items : [];
   const dag = dags
@@ -12740,6 +13709,7 @@ async function resolvePendingTaskAgentDagGate(sessionId) {
   const detail = await request(`/api/agent-dags/${encodeURIComponent(dag.dag_id)}`);
   const gate = (Array.isArray(detail?.gates) ? detail.gates : []).find((item) => item?.status === "pending");
   if (!gate?.gate_id) return false;
+  if (gate.category === "dispatch_receipt") return false;
 
   const requiresWorkspaceWrite = (Array.isArray(detail?.tasks) ? detail.tasks : []).some((task) =>
     task?.permission_ceiling?.workspace_write === true ||
@@ -12764,14 +13734,19 @@ async function resolvePendingTaskAgentDagGate(sessionId) {
       }),
     },
   );
-  state.notice = "The Agent decision was submitted and the task is continuing.";
+  if (ownsSelection()) state.notice = "The Agent decision was submitted and the task is continuing.";
   return true;
 }
 
 async function resolveTaskAgentDagGate(dagId, gateId, decision = "continue") {
   if (!dagId || !gateId) return;
+  // Idempotency by Gate ID: a redraw can re-render the button mid-submit, so
+  // ignore any duplicate click for a gate that is already resolving instead of
+  // letting the interaction get swallowed by the DOM swap.
+  if (isActionLoading("resolve-task-agent-dag-gate", gateId)) return;
   const sessionId = state.workspaceDetail?.session?.session_id || state.selectedSessionId || "";
   const gate = (state.workspaceDetail?.agent_dag_gates || []).find((item) => item.gate_id === gateId) || {};
+  setActionLoading("resolve-task-agent-dag-gate", gateId, true);
   state.planning = true;
   state.error = null;
   state.notice = null;
@@ -12785,7 +13760,7 @@ async function resolveTaskAgentDagGate(dagId, gateId, decision = "continue") {
     const responseField = responseFields.find((field) => field?.value?.trim()) || responseFields[0];
     const rawResponse = responseField?.value?.trim() || "";
     const resolution = agentDagGateResolutionPayload(gate, decision);
-    if (rawResponse) {
+    if (rawResponse && gate.category !== "dispatch_receipt") {
       try {
         resolution.response = { ...resolution.response, value: JSON.parse(rawResponse) };
       } catch {
@@ -12799,7 +13774,9 @@ async function resolveTaskAgentDagGate(dagId, gateId, decision = "continue") {
         body: JSON.stringify(resolution),
       },
     );
-    state.notice = decision === "continue"
+    state.notice = decision === "abandon"
+      ? "Abandon request submitted. My Mate will try to resume the workflow."
+      : decision === "continue"
       ? "The Agent decision was submitted and the task is continuing."
       : "The Agent step was stopped.";
     if (sessionId) {
@@ -12812,6 +13789,7 @@ async function resolveTaskAgentDagGate(dagId, gateId, decision = "continue") {
   } catch (error) {
     state.error = error.message || "The Agent decision could not be submitted.";
   } finally {
+    setActionLoading("resolve-task-agent-dag-gate", gateId, false);
     state.planning = false;
     render();
   }
@@ -12820,27 +13798,37 @@ async function resolveTaskAgentDagGate(dagId, gateId, decision = "continue") {
 async function resumeLatestTaskInstruction() {
   const sessionId = state.selectedSessionId || getWorkspaceSessionId(state.workspaceDetail);
   if (!sessionId) return;
+  const selectionGeneration = workspaceSelectionGeneration;
+  let requestId = "";
   state.planning = true;
   state.planner.error = null;
   state.error = null;
   state.notice = null;
   render();
   try {
-    if (await resolvePendingTaskAgentDagGate(sessionId)) {
+    if (await resolvePendingTaskAgentDagGate(sessionId, {
+      ownsSelection: () => ownsTaskWorkspaceSelection(sessionId, selectionGeneration),
+    })) {
       await Promise.all([
-        loadSessionWorkspace(sessionId, false),
+        loadSessionWorkspace(sessionId, false, {
+          requiresSelectedSession: true,
+          selectionGeneration,
+        }),
         loadMissions(false),
         loadSessions(false),
         loadInbox(false),
       ]);
       return;
     }
+    if (!ownsTaskWorkspaceSelection(sessionId, selectionGeneration)) return;
     const target = getSelectedConversationTarget(getConversationTargets()) || getTaskConversationTarget(state.workspaceDetail);
     if (!target) {
-      state.error = "Choose or verify a conversation model in Settings first.";
+      if (ownsTaskWorkspaceSelection(sessionId, selectionGeneration)) {
+        state.error = "Choose or verify a conversation model in Settings first.";
+      }
       return;
     }
-    const requestId = globalThis.crypto?.randomUUID?.() || `conversation-${Date.now().toString(36)}`;
+    requestId = globalThis.crypto?.randomUUID?.() || `conversation-${Date.now().toString(36)}`;
     state.conversationStream = {
       requestId,
       sessionId,
@@ -12851,6 +13839,7 @@ async function resumeLatestTaskInstruction() {
       toolProgress: [],
       waterfall: true,
       toolProgressRevision: 0,
+      reasoningProgress: "",
       phase: { phase: "accepted", summary: "Resuming the task" },
       completed: false,
       completedMessageId: "",
@@ -12864,17 +13853,28 @@ async function resumeLatestTaskInstruction() {
       model: target.model,
     });
     await Promise.all([
-      loadSessionWorkspace(sessionId, false),
+      loadSessionWorkspace(sessionId, false, {
+        requiresSelectedSession: true,
+        selectionGeneration,
+      }),
       loadMissions(false),
       loadSessions(false),
       loadInbox(false),
     ]);
   } catch (error) {
-    if (error?.started) await loadSessionWorkspace(sessionId, false);
-    state.error = error.message || "My Mate could not start the latest task instruction.";
+    if (error?.started && ownsTaskWorkspaceSelection(sessionId, selectionGeneration)) {
+      await loadSessionWorkspace(sessionId, false, {
+        requiresSelectedSession: true,
+        selectionGeneration,
+      });
+    }
+    if (ownsTaskWorkspaceSelection(sessionId, selectionGeneration)) {
+      state.error = error.message || "My Mate could not start the latest task instruction.";
+    }
   } finally {
+    if (!ownsTaskWorkspaceSelection(sessionId, selectionGeneration)) return;
     state.planning = false;
-    if (state.conversationStream?.requestId === requestId && state.conversationStream.completed !== true) {
+    if (requestId && state.conversationStream?.requestId === requestId && state.conversationStream.completed !== true) {
       state.conversationStream = null;
     }
     render();
@@ -12954,45 +13954,93 @@ function getWorkspaceSessionId(detail) {
 }
 
 function getMissionInventoryLabels(mission) {
-  const snapshot = mission.mission_snapshot || null;
-  const spec = hasVersionedMissionWorkspaceSnapshot(snapshot)
-    ? snapshot.spec || mission.mission_spec || null
-    : mission.mission_spec || snapshot?.spec || null;
-  const view = mission.mission_view || null;
+  const snapshot = readMissionSnapshot(mission);
+  const spec = readMissionSpec(mission);
+  const view = readMissionView(mission);
   const title = snapshot?.missionTitle || view?.title || spec?.objective || mission.title || mission.session_id || "Untitled mission";
   const subtitle = spec
     ? formatMissionRouteLabel(spec.route)
     : snapshot?.nextActionLabel || view?.routeLabel || mission.status || "mission";
+  const status = mission?.status || snapshot?.missionStatusLabel || "ready";
   return {
     title,
     subtitle: mission.archived ? `Archived / ${subtitle}` : subtitle,
+    ...inventoryStatusPresentation(status, mission?.session_id, statusTone(status)),
   };
 }
 
+function isCurrentReceiptGateSession(sessionId) {
+  const detail = state.workspaceDetail;
+  return detail?.session?.session_id === sessionId && hasPendingDispatchReceiptGate(detail);
+}
+
+function currentReceiptGatePresentationStatus(sessionId, fallbackStatus) {
+  return isCurrentReceiptGateSession(sessionId)
+    ? "waiting_human"
+    : fallbackStatus;
+}
+
+function hasCurrentDagAcceptancePending(mission) {
+  return mission?.agent_dag_acceptance_pending === true;
+}
+
 function getTaskInventoryLabels(mission) {
-  const snapshot = mission?.mission_snapshot || null;
+  const snapshot = readMissionSnapshot(mission);
+  const view = readMissionView(mission);
+  const spec = readMissionSpec(mission);
   const title =
     snapshot?.missionTitle ||
-    mission?.mission_view?.title ||
-    mission?.mission_spec?.objective ||
+    view?.title ||
+    spec?.objective ||
     mission?.title ||
     "Untitled task";
-  const status = String(snapshot?.missionStatusLabel || mission?.status || "ready").replaceAll("_", " ");
-  const next = snapshot?.nextActionLabel || mission?.mission_view?.nextActionLabel || "";
-  const subtitle = next && !/route|revision|dag|plan/i.test(next) ? next : status;
+  const persistedStatus = mission?.status || snapshot?.missionStatusLabel || "ready";
+  const receiptGate = isCurrentReceiptGateSession(mission?.session_id);
+  const acceptancePending = hasCurrentDagAcceptancePending(mission);
+  const presentationStatus = acceptancePending
+    ? "awaiting_acceptance"
+    : currentReceiptGatePresentationStatus(mission?.session_id, persistedStatus);
+  const status = acceptancePending
+    ? "Verification required"
+    : presentationStatus === "waiting_human"
+    ? "Waiting for you"
+    : String(snapshot?.missionStatusLabel || presentationStatus).replaceAll("_", " ");
+  const next = snapshot?.nextActionLabel || view?.nextActionLabel || "";
+  const subtitle = acceptancePending
+    ? "Verification required"
+    : receiptGate ? "Waiting for you" : next && !/route|revision|dag|plan/i.test(next) ? next : status;
+  const statusPresentation = inventoryStatusPresentation(
+    presentationStatus,
+    mission?.session_id,
+    acceptancePending || receiptGate
+      ? "warn"
+      : snapshot?.missionStatusTone || view?.statusTone || statusTone(mission?.status || "ready"),
+  );
   return {
     title,
     subtitle: mission?.archived ? `Archived / ${subtitle}` : subtitle,
-    tone: snapshot?.missionStatusTone || statusTone(mission?.status || "ready"),
+    ...statusPresentation,
   };
 }
 
 function getSessionInventoryLabels(session) {
   const title = session.title || session.session_id || "Untitled session";
+  const receiptGate = isCurrentReceiptGateSession(session.session_id);
+  const acceptancePending = hasCurrentDagAcceptancePending(session);
+  const status = acceptancePending
+    ? "awaiting_acceptance"
+    : currentReceiptGatePresentationStatus(
+      session.session_id,
+      session.status || session.workspace_state?.run_status || "idle",
+    );
   const subtitle = session.archived
     ? `Archived / ${session.session_id}`
-    : session.workspace_state?.stage || session.status || "session";
-  return { title, subtitle };
+    : acceptancePending
+      ? "Verification required"
+      : receiptGate
+      ? "Waiting for you"
+      : session.workspace_state?.stage || session.status || "session";
+  return { title, subtitle, ...inventoryStatusPresentation(status, session.session_id, acceptancePending ? "warn" : undefined) };
 }
 
 function getActiveSessionInventoryItems() {
@@ -13116,11 +14164,10 @@ function closeCommandPalette() {
 async function openSessionFromCommand(nav, sessionId, options = {}) {
   if (!sessionId) return;
   const delegationDrawer = document.querySelector("[data-agent-delegation-drawer]");
-  const delegationDrawerWasOpen = Boolean(state.ui.agentDelegationNodeId || delegationDrawer);
-  state.ui.agentDelegationNodeId = "";
-  state.ui.agentDelegationDagId = "";
+  const delegationDrawerWasOpen = Boolean(state.agentInspection.nodeId || delegationDrawer);
+  state.agentInspection = emptyAgentInspectionState();
   if (delegationDrawerWasOpen) {
-    closeAgentEventStream();
+    agentInspectionController.closeStream();
     delegationDrawer?.remove();
   }
   prepareWorkspaceSessionChange(sessionId);
@@ -13201,7 +14248,7 @@ function commandSearchText(item) {
 
 function buildCommandPaletteItems() {
   const selected = getSelectedSessionInventoryItem();
-  const selectedLabels = selected?.mission_snapshot || selected?.mission_spec
+  const selectedLabels = selected?.mission_projection || selected?.mission_snapshot || selected?.mission_spec
     ? getMissionInventoryLabels(selected)
     : selected
       ? getSessionInventoryLabels(selected)
@@ -13447,15 +14494,82 @@ function isTextEntryTarget(target) {
 }
 
 function activeStudioModal() {
-  return document.querySelector([
+  return [...document.querySelectorAll([
     ".studio-dialog",
     ".provider-modal",
     ".setup-modal",
     ".workspace-modal",
     ".artifact-preview-modal",
     ".agent-delegation-drawer",
+    ".task-workflow-inspection-drawer",
     ".command-palette",
-  ].join(", "));
+  ].join(", "))].at(-1) || null;
+}
+
+function rememberSetupReturnFocus() {
+  const target = document.activeElement;
+  if (!target || target === document.body || !target.matches) return;
+  if (target.id) {
+    pendingSetupReturnFocus = `#${CSS.escape(target.id)}`;
+    return;
+  }
+  const action = target.dataset?.action;
+  if (action) {
+    pendingSetupReturnFocus = {
+      action,
+      label: target.textContent?.trim() || "",
+      tab: target.dataset?.tab || "",
+    };
+    return;
+  }
+  const field = target.dataset?.field;
+  if (field) {
+    pendingSetupReturnFocus = { field };
+  }
+}
+
+function restoreSetupReturnFocus() {
+  if (state.setup.open || !pendingSetupReturnFocus) return;
+  const focusTarget = pendingSetupReturnFocus;
+  pendingSetupReturnFocus = null;
+  window.setTimeout(() => {
+    const target = typeof focusTarget === "string"
+      ? document.querySelector(focusTarget)
+      : focusTarget.field
+        ? document.querySelector(`[data-field="${CSS.escape(focusTarget.field)}"]`)
+        : [...document.querySelectorAll(`[data-action="${CSS.escape(focusTarget.action || "")}"]`)].find((candidate) =>
+          (!focusTarget.tab || candidate.dataset.tab === focusTarget.tab) &&
+          (!focusTarget.label || candidate.textContent?.trim() === focusTarget.label),
+        );
+    target?.focus({ preventScroll: true });
+  }, 0);
+}
+
+function captureTaskWorkflowInspectionFocus() {
+  const drawer = document.querySelector("[data-task-workflow-inspection-drawer]");
+  const focused = document.activeElement;
+  if (!drawer?.contains(focused)) return null;
+  const action = focused?.dataset?.action || "";
+  return {
+    dagId: drawer.dataset.dagId,
+    action,
+    nodeId: focused?.dataset?.nodeId || "",
+    actionDagId: focused?.dataset?.dagId || "",
+    index: [...drawer.querySelectorAll("[data-action]")].filter((element) => element.dataset.action === action).indexOf(focused),
+  };
+}
+
+function restoreTaskWorkflowInspectionFocus(snapshot) {
+  if (!snapshot) return;
+  const drawer = document.querySelector("[data-task-workflow-inspection-drawer]");
+  if (!drawer || drawer.dataset.dagId !== snapshot.dagId || activeStudioModal() !== drawer) return;
+  const matches = [...drawer.querySelectorAll("[data-action]")].filter((element) =>
+    element.dataset.action === snapshot.action &&
+    (element.dataset.nodeId || "") === snapshot.nodeId &&
+    (element.dataset.dagId || "") === snapshot.actionDagId,
+  );
+  const target = matches[Math.max(0, snapshot.index)] || matches[0] || drawer.querySelector("[data-action='close-task-workflow-detail']");
+  target?.focus({ preventScroll: true });
 }
 
 function keepFocusInsideStudioModal(event) {
@@ -13468,11 +14582,17 @@ function keepFocusInsideStudioModal(event) {
     "input:not([disabled])",
     "select:not([disabled])",
     "textarea:not([disabled])",
+    "summary",
     "[tabindex]:not([tabindex='-1'])",
   ].join(", "))].filter((element) => !element.hidden && element.getClientRects().length > 0);
   if (!focusable.length) return false;
   const first = focusable[0];
   const last = focusable[focusable.length - 1];
+  if (!modal.contains(document.activeElement)) {
+    event.preventDefault();
+    (event.shiftKey ? last : first).focus();
+    return true;
+  }
   if (event.shiftKey && document.activeElement === first) {
     event.preventDefault();
     last.focus();
@@ -13607,6 +14727,11 @@ function afterRender() {
   keepAuthoringGraphSelectionVisible();
   applyPendingSessionInventoryScroll();
   applyPendingRuntimeNodeFocus();
+  const setupModal = document.querySelector(".setup-modal");
+  if (state.setup.open && setupModal && !setupModal.contains(document.activeElement)) {
+    window.setTimeout(() => setupModal.querySelector("[data-autofocus], input, select, button")?.focus({ preventScroll: true }), 0);
+  }
+  restoreSetupReturnFocus();
   applyConversationSearch({ scroll: false });
   if (state.ui.dialog) {
     window.requestAnimationFrame(() => {
@@ -13616,6 +14741,7 @@ function afterRender() {
       input?.setSelectionRange?.(input.value.length, input.value.length);
     });
   }
+  hydrateStructuredGenuiBlocks();
   void hydrateArtifactMermaidDiagrams();
   void syncEmbeddedPreviewSurface();
 }
@@ -13901,88 +15027,9 @@ async function testProviderConnection(connectionId = state.registryEditor.connec
   }
 }
 
-async function saveMcpServer() {
-  const draft = buildMcpServerPayload();
-  if (!draft.ok) {
-    state.error = draft.message;
-    state.notice = null;
-    render();
-    return;
-  }
-  state.registrySaving = true;
-  state.error = null;
-  state.notice = null;
-  render();
-  try {
-    const saved = draft.payload.transport === "stdio"
-      ? await desktopHost.mcp.configure({ operation: "upsert", workspaceId: state.security.workspaceId || "default", config: draft.payload })
-      : await request("/api/registry/mcp-servers", { method: "POST", body: JSON.stringify(draft.payload) });
-    state.registryEditor.mcpServer = editorFromMcpServer(saved);
-    state.ui.mcpServerModalOpen = false;
-    state.notice = saved.status === "error"
-      ? `Saved ${saved.name}, but connection failed: ${saved.last_error || "unknown error"}`
-      : `Saved MCP server ${saved.name}`;
-    await loadRegistry(false);
-  } catch (error) {
-    state.error = error.message || "Failed to save MCP server.";
-  } finally {
-    state.registrySaving = false;
-    render();
-  }
-}
-
-async function testMcpServer(serverId = state.registryEditor.mcpServer.serverId) {
-  const id = serverId.trim();
-  const server = state.mcpServers.find((item) => item.server_id === id);
-  if (!server) {
-    state.error = "Save the MCP server before testing it.";
-    render();
-    return;
-  }
-  state.mcpServerTestingId = id;
-  state.error = null;
-  state.notice = null;
-  render();
-  try {
-    const updated = server.transport === "stdio"
-      ? await desktopHost.mcp.configure({ operation: "test", workspaceId: state.security.workspaceId || "default", serverId: id })
-      : await request(`/api/registry/mcp-servers/${encodeURIComponent(id)}/test`, { method: "POST", body: JSON.stringify({}) });
-    state.notice = `${updated.name} discovered ${(updated.discovered_tools || []).length} MCP tool(s).`;
-    state.registryEditor.mcpServer = editorFromMcpServer(updated);
-    await loadRegistry(false);
-  } catch (error) {
-    state.error = error.message || "MCP connection test failed.";
-    await loadRegistry(false);
-  } finally {
-    state.mcpServerTestingId = "";
-    render();
-  }
-}
-
-async function setMcpServerEnabled(serverId, enabled) {
-  const server = state.mcpServers.find((item) => item.server_id === serverId);
-  if (!server) return;
-  state.registryDisabling = true;
-  state.error = null;
-  state.notice = null;
-  render();
-  try {
-    const updated = enabled && server.transport === "stdio"
-      ? await desktopHost.mcp.configure({ operation: "enable", workspaceId: state.security.workspaceId || "default", serverId })
-      : await request(`/api/registry/mcp-servers/${encodeURIComponent(serverId)}/${enabled ? "enable" : "disable"}`, {
-          method: "POST",
-          body: JSON.stringify({}),
-        });
-    state.notice = `${updated.name} is ${updated.enabled ? "enabled" : "disabled"}.`;
-    state.ui.mcpServerModalOpen = false;
-    await loadRegistry(false);
-  } catch (error) {
-    state.error = error.message || `Failed to ${enabled ? "enable" : "disable"} MCP server.`;
-  } finally {
-    state.registryDisabling = false;
-    render();
-  }
-}
+const { saveMcpServer, testMcpServer, setMcpServerEnabled } = createMcpSettingsActions({
+  state, render, buildMcpServerPayload, desktopHost, request, editorFromMcpServer, loadRegistry,
+});
 
 async function runSetupEnvironmentChecks() {
   state.setup.environmentLoading = true;
@@ -14127,6 +15174,39 @@ async function disableProviderConnection() {
     state.error = error.message || "Failed to disable Provider Connection.";
   } finally {
     state.registryDisabling = false;
+    render();
+  }
+}
+
+async function enableProviderConnection(connectionId = "") {
+  const id = String(connectionId || state.registryEditor.connection.connectionId || "").trim();
+  if (!id) {
+    state.error = "Select a saved Provider Connection before enabling.";
+    render();
+    return;
+  }
+
+  state.providerConnectionEnablingId = id;
+  state.error = null;
+  state.notice = null;
+  render();
+  try {
+    const enabled = await request(
+      `/api/registry/provider-connections/${encodeURIComponent(id)}/enable`,
+      { method: "POST", body: JSON.stringify({}) },
+    );
+    state.notice = `Enabled Provider Connection ${enabled.connection_id || id}`;
+    await Promise.all([
+      loadRegistry(false),
+      loadRuntimeSummary(false),
+    ]);
+    pushStudioFeedback("success", `${enabled.name || id} is enabled for task execution.`, { title: "Model ready", scope: "setup" });
+  } catch (error) {
+    state.error = error.code === "route_not_found"
+      ? "The running API Gateway does not expose Provider enablement yet. Restart it and try again."
+      : error.message || "Failed to enable Provider Connection.";
+  } finally {
+    state.providerConnectionEnablingId = "";
     render();
   }
 }
@@ -15244,7 +16324,7 @@ function renderMissionList() {
       const labels = getMissionInventoryLabels(mission);
       return `
         <button class="template-item ${mission.session_id === state.selectedSessionId ? "selected" : ""}" data-action="select-session" data-id="${escapeHtml(mission.session_id)}" data-session-id="${escapeHtml(mission.session_id)}">
-          <span class="status-dot ${statusTone(mission.status)}"></span>
+          <span class="status-dot ${escapeHtml(labels.tone)} ${labels.running ? "is-running" : ""}" aria-hidden="true"></span>
           <span>
             <strong>${escapeHtml(labels.title)}</strong>
             <small>${escapeHtml(labels.subtitle)}</small>
@@ -15269,7 +16349,7 @@ function renderSessionList() {
       const labels = getSessionInventoryLabels(session);
       return `
         <button class="template-item ${session.session_id === state.selectedSessionId ? "selected" : ""}" data-action="select-session" data-id="${escapeHtml(session.session_id)}" data-session-id="${escapeHtml(session.session_id)}">
-          <span class="status-dot ${statusTone(session.status)}"></span>
+          <span class="status-dot ${escapeHtml(labels.tone)} ${labels.running ? "is-running" : ""}" aria-hidden="true"></span>
           <span>
             <strong>${escapeHtml(labels.title)}</strong>
             <small>${escapeHtml(labels.subtitle)}</small>
@@ -15281,6 +16361,12 @@ function renderSessionList() {
 }
 
 function renderDesktopNav() {
+  const taskInventory = [...(state.workspaceMissions || []), ...(state.missions || [])]
+    .filter((item, index, items) => item?.session_id && items.findIndex((candidate) => candidate?.session_id === item.session_id) === index);
+  const runningTaskCount = taskInventory.filter((item) =>
+    isInventoryRunningStatus(item?.status || item?.workspace_state?.run_status) ||
+    Boolean(activeConversationForSession(item?.session_id)),
+  ).length;
   const buildItems = [
     { id: "agents", label: "Agents", count: state.agentOrchestration.dags.filter((dag) => dag.status === "running" || dag.status === "waiting_human").length },
     { id: "library", label: "Workflow library" },
@@ -15291,7 +16377,6 @@ function renderDesktopNav() {
     { id: "memory", label: "Memory" },
   ];
   const systemItems = [
-    { id: "settings", label: "Settings" },
     { id: "registry", label: "Provider & Skills" },
     { id: "operations", label: "System details" },
   ];
@@ -15313,7 +16398,12 @@ function renderDesktopNav() {
       ${Number(item.count || 0) > 0 ? `<span class="desktop-nav-count">${item.count}</span>` : ""}
     </button>
   `).join("");
-  const renderAdvancedGroup = (label, items) => `
+  const renderAdvancedGroup = (label, items) => label === "Legacy records" ? `
+    <details class="desktop-nav-advanced-group desktop-nav-advanced-group-collapsed" aria-label="${escapeHtml(label)}">
+      <summary><small>${escapeHtml(label)}</small><span aria-hidden="true">&#8250;</span></summary>
+      ${renderItems(items)}
+    </details>
+  ` : `
     <section class="desktop-nav-advanced-group" aria-label="${escapeHtml(label)}">
       <small>${escapeHtml(label)}</small>
       ${renderItems(items)}
@@ -15321,11 +16411,14 @@ function renderDesktopNav() {
   `;
   return `
     <nav class="desktop-nav" aria-label="Main navigation">
-      <div class="desktop-nav-tabs" role="tablist" aria-label="Studio navigation">
-        <button id="nav-tab-task" class="desktop-nav-tab ${activeTab === "task" ? "selected" : ""}" type="button" role="tab" aria-selected="${activeTab === "task"}" aria-controls="nav-panel-task" data-action="switch-navigation-tab" data-tab="task">Tasks</button>
-        <button id="nav-tab-scheduled" class="desktop-nav-tab ${activeTab === "scheduled" ? "selected" : ""}" type="button" role="tab" aria-selected="${activeTab === "scheduled"}" aria-controls="nav-panel-scheduled" data-action="switch-navigation-tab" data-tab="scheduled">Scheduled</button>
-        <button id="nav-tab-inbox" class="desktop-nav-tab ${activeTab === "inbox" ? "selected" : ""}" type="button" role="tab" aria-selected="${activeTab === "inbox"}" aria-controls="nav-panel-inbox" aria-label="${escapeHtml(inboxOpenCount ? `Inbox, ${inboxOpenCount} open` : "Inbox")}" data-action="switch-navigation-tab" data-tab="inbox">Inbox<span class="desktop-nav-tab-count ${inboxOpenCount ? "" : "is-empty"}" aria-hidden="true">${escapeHtml(String(inboxOpenCount || 0))}</span></button>
-        <button id="nav-tab-advanced" class="desktop-nav-tab ${activeTab === "advanced" ? "selected" : ""}" type="button" role="tab" aria-selected="${activeTab === "advanced"}" aria-controls="nav-panel-advanced" data-action="switch-navigation-tab" data-tab="advanced">Advanced</button>
+      <button class="desktop-nav-new-task" type="button" data-action="new-task"><span aria-hidden="true">+</span>New task</button>
+      <div class="desktop-nav-primary">
+        <div class="desktop-nav-tabs" role="tablist" aria-label="Studio navigation">
+          <button id="nav-tab-task" class="desktop-nav-tab ${activeTab === "task" ? "selected" : ""}" type="button" role="tab" aria-selected="${activeTab === "task"}" aria-controls="nav-panel-task" data-action="switch-navigation-tab" data-tab="task" aria-label="${escapeHtml(runningTaskCount ? `Tasks, ${runningTaskCount} running` : "Tasks")}">Tasks${runningTaskCount ? `<span class="desktop-nav-tab-count is-running" aria-hidden="true">${escapeHtml(String(runningTaskCount))}</span>` : ""}</button>
+          <button id="nav-tab-scheduled" class="desktop-nav-tab ${activeTab === "scheduled" ? "selected" : ""}" type="button" role="tab" aria-selected="${activeTab === "scheduled"}" aria-controls="nav-panel-scheduled" data-action="switch-navigation-tab" data-tab="scheduled">Scheduled</button>
+          <button id="nav-tab-inbox" class="desktop-nav-tab ${activeTab === "inbox" ? "selected" : ""}" type="button" role="tab" aria-selected="${activeTab === "inbox"}" aria-controls="nav-panel-inbox" aria-label="${escapeHtml(inboxOpenCount ? `Inbox, ${inboxOpenCount} open` : "Inbox")}" data-action="switch-navigation-tab" data-tab="inbox">Inbox<span class="desktop-nav-tab-count ${inboxOpenCount ? "" : "is-empty"}" aria-hidden="true">${escapeHtml(String(inboxOpenCount || 0))}</span></button>
+          <button id="nav-tab-advanced" class="desktop-nav-tab ${activeTab === "advanced" ? "selected" : ""}" type="button" role="tab" aria-selected="${activeTab === "advanced"}" aria-controls="nav-panel-advanced" data-action="switch-navigation-tab" data-tab="advanced">Advanced</button>
+        </div>
       </div>
       ${activeTab === "advanced" ? `
         <div id="nav-panel-advanced" class="desktop-nav-bookmark-panel advanced" role="tabpanel" aria-labelledby="nav-tab-advanced" aria-label="Advanced navigation">
@@ -15337,6 +16430,10 @@ function renderDesktopNav() {
       ` : `<div id="nav-panel-${activeTab}" class="visually-hidden" role="tabpanel" aria-labelledby="nav-tab-${activeTab}"></div>`}
     </nav>
   `;
+}
+
+function renderDesktopSidebarFooter() {
+  return `<div class="desktop-nav-footer"><button class="desktop-nav-item desktop-nav-settings ${state.activeNav === "settings" ? "selected" : ""}" type="button" data-action="switch-nav" data-nav="settings"><strong>Settings</strong></button></div>`;
 }
 
 function dashboardToneBadgeClass(tone) {
@@ -15740,8 +16837,8 @@ function renderDashboardWorkspace() {
   const tone = dashboard?.runtime_health?.attention_tone || "neutral";
 
   return `
-    <section class="panel dashboard-panel">
-      <div class="panel-header">
+    <section class="panel dashboard-panel advanced-page-surface dashboard-page-surface">
+      <div class="panel-header advanced-page-header dashboard-page-header">
         <div>
           <h3>Unified Dashboard</h3>
           <p>Top-level runtime workload, operator backlog, and waiting or failure hotspots.</p>
@@ -16325,7 +17422,7 @@ function renderMcpServerManager() {
               </button>
               <div class="mcp-server-actions">
                 <button class="mini-button" data-action="test-mcp-server" data-id="${escapeHtml(server.server_id)}" ${testing || desktopRequired || !server.enabled ? "disabled" : ""}>${testing ? "Testing..." : "Test"}</button>
-                <button class="mini-button ${server.enabled ? "danger-action" : ""}" data-action="toggle-mcp-server" data-id="${escapeHtml(server.server_id)}" data-enabled="${server.enabled ? "false" : "true"}" ${state.registryDisabling || desktopRequired && !server.enabled ? "disabled" : ""}>${server.enabled ? "Disable" : "Enable"}</button>
+                <button class="mini-button ${server.enabled ? "danger-action" : ""}" data-action="toggle-mcp-server" data-id="${escapeHtml(server.server_id)}" data-enabled="${server.enabled ? "false" : "true"}" ${state.registryDisabling || desktopRequired && !server.enabled ? "disabled" : ""}>${server.enabled ? "Disable" : "Enable & authorize tools"}</button>
               </div>
               ${server.last_error ? `<p class="mcp-server-error">${escapeHtml(server.last_error)}</p>` : ""}
             </article>
@@ -16360,7 +17457,7 @@ function renderMcpServerModal() {
             ${preset ? `<div class="span-2 mcp-preset-summary"><strong>${escapeHtml(preset.provider)}</strong><span>${escapeHtml(preset.description)}</span></div>` : ""}
             <label class="span-2">Name<input value="${escapeHtml(editor.name)}" data-field="mcp.name" placeholder="GitHub MCP" /></label>
             <label>Transport<select data-field="mcp.transport" ${editor.mode === "edit" ? "disabled" : ""}><option value="stdio" ${editor.transport === "stdio" ? "selected" : ""} ${desktopHost?.mcp?.configure ? "" : "disabled"}>stdio / Desktop</option><option value="streamable-http" ${editor.transport === "streamable-http" ? "selected" : ""}>Streamable HTTP</option></select></label>
-            <label>Enabled<input type="checkbox" data-field="mcp.enabled" ${editor.enabled ? "checked" : ""} /></label>
+            <label>Enable and authorize discovered tools<input type="checkbox" data-field="mcp.enabled" ${editor.enabled ? "checked" : ""} /></label>
             <label class="span-2">Description<textarea rows="2" data-field="mcp.description">${escapeHtml(editor.description)}</textarea></label>
             ${editor.transport === "stdio" ? `
               <label class="span-2">Executable<input value="${escapeHtml(editor.command)}" data-field="mcp.command" placeholder="C:\\path\\to\\mcp-server.exe" /></label>
@@ -16423,8 +17520,10 @@ function renderProviderConnectionManager() {
           state.providerConnections.length
             ? state.providerConnections.map((connection) => {
                 const verification = connection.verification;
-                const testStatus = !connection.credential_configured
-                  ? { label: "Key missing", tone: "warn" }
+                const testStatus = connection.credential_status === "unavailable"
+                  ? { label: "Credential unavailable", tone: "warn" }
+                  : !connection.credential_configured
+                    ? { label: "Key missing", tone: "warn" }
                   : verification?.status === "verified"
                     ? { label: "Verified", tone: "success" }
                     : verification?.status === "failed"
@@ -16570,7 +17669,9 @@ function renderProviderConnectionModal() {
   const presetDefaults = PROVIDER_PRESETS[editor.preset] || PROVIDER_PRESETS.custom;
   const credentialStatus = editor.credentialSource === "environment"
     ? editor.credentialConfigured ? "Environment key detected" : "Environment key not detected"
-    : editor.credentialConfigured ? "API key saved" : "API key required";
+    : editor.credentialStatus === "unavailable"
+      ? "Saved API key cannot be decrypted; enter it again"
+      : editor.credentialConfigured ? "API key saved" : "API key required";
   const endpointRequired = editor.agentRuntime === "glm" || editor.agentRuntime === "kimi" || editor.preset === "custom";
   const savedConnection = state.providerConnections.find(
     (connection) => connection.connection_id === editor.connectionId,
@@ -16714,7 +17815,9 @@ function renderStudioSetupModal() {
   const connection = state.providerConnections.find(
     (item) => item.connection_id === editor.connectionId,
   ) || getSetupConnection();
-  const verification = connection?.verification || null;
+  // A modified setup draft must be re-verified; never inherit the previous
+  // saved connection's green status while endpoint/model/credentials changed.
+  const verification = state.setup.editorTouched ? null : connection?.verification || null;
   const hostCheck = getDoctorCheck(state.setup.hostReport, "host.shell");
   const dockerClient = getDoctorCheck(state.setup.dockerReport, "docker.client");
   const dockerDaemon = getDoctorCheck(state.setup.dockerReport, "docker.daemon");
@@ -16902,6 +18005,24 @@ async function saveSkillHostProfile(patch) {
   }
 }
 
+async function scanSkillPackageForInstall(sourcePath, sourceId = "") {
+  const scan = await request("/api/skill-host/marketplace/scan", {
+    method: "POST",
+    body: JSON.stringify({ source_id: sourceId || undefined, source_path: sourcePath }),
+  });
+  return { ...scan, scanned_source_id: sourceId, scanned_source_path: sourcePath };
+}
+
+function skillPackageScanMatches(scan, sourcePath, sourceId, currentScan) {
+  return scan?.scanned_source_path === sourcePath
+    && scan.scanned_source_id === sourceId
+    && scan.source_path === currentScan?.source_path
+    && scan.package_digest === currentScan.package_digest
+    && scan.file_count === currentScan.file_count
+    && scan.total_bytes === currentScan.total_bytes
+    && scan.signature === currentScan.signature;
+}
+
 async function scanStudioSkillPackage() {
   const sourcePath = state.skillHost.sourcePath.trim();
   if (!sourcePath) return;
@@ -16909,7 +18030,7 @@ async function scanStudioSkillPackage() {
   state.error = null;
   render();
   try {
-    state.skillHost.scan = await request("/api/skill-host/marketplace/scan", { method: "POST", body: JSON.stringify({ source_path: sourcePath }) });
+    state.skillHost.scan = await scanSkillPackageForInstall(sourcePath);
     state.notice = state.skillHost.scan.installable ? "Package passed quarantine scanning." : "Package was blocked by quarantine scanning.";
   } catch (error) {
     state.error = error.message || "Failed to scan Skill package.";
@@ -16930,13 +18051,27 @@ async function installSkillPackage() {
   state.error = null;
   render();
   try {
-    const approvePermissionDelta = state.skillHost.scan?.permission_delta?.requires_review === true;
+    const previousScan = state.skillHost.scan;
+    const currentScan = await scanSkillPackageForInstall(sourcePath);
+    const scanMatches = skillPackageScanMatches(previousScan, sourcePath, "", currentScan);
+    const approvePermissionDelta = scanMatches && previousScan.permission_delta?.requires_review === true;
+    if (!currentScan.installable) {
+      state.skillHost.scan = currentScan;
+      state.notice = "Package was blocked by quarantine scanning.";
+      return;
+    }
+    if ((previousScan && !scanMatches) || (currentScan.permission_delta?.requires_review && !approvePermissionDelta)) {
+      state.skillHost.scan = currentScan;
+      state.notice = previousScan ? "Package changed. Review the new scan before installing." : "Review the added permissions, then approve the upgrade explicitly.";
+      return;
+    }
     const result = await request("/api/skill-host/install", {
       method: "POST",
-      body: JSON.stringify({ source_path: sourcePath, approve_permission_delta: approvePermissionDelta }),
+      body: JSON.stringify({ source_path: sourcePath, expected_package_digest: currentScan.package_digest, approve_permission_delta: approvePermissionDelta, approve_permission_scopes: approvePermissionDelta || currentScan.permission_delta?.requested_permission_scopes?.length === 0 }),
     });
     state.skillHost.selectedId = result.item.skill_id;
     state.skillHost.sourcePath = "";
+    state.skillHost.scan = null;
     await loadRegistry(false);
     state.notice = `Installed ${result.item.name} v${result.item.version}.`;
   } catch (error) {
@@ -16944,6 +18079,8 @@ async function installSkillPackage() {
       state.skillHost.scan = {
         ...(error.body.scan || {}),
         permission_delta: error.body.permission_delta,
+        scanned_source_id: "",
+        scanned_source_path: sourcePath,
       };
       state.notice = "Review the added permissions, then approve the upgrade explicitly.";
       return;
@@ -16960,7 +18097,7 @@ async function toggleSkillPackage(skillId, enabled) {
   state.error = null;
   render();
   try {
-    await request(`/api/skill-host/packages/${encodeURIComponent(skillId)}/${enabled ? "enable" : "disable"}`, { method: "POST", body: "{}" });
+    await request(`/api/skill-host/packages/${encodeURIComponent(skillId)}/${enabled ? "enable" : "disable"}`, { method: "POST", body: JSON.stringify(enabled ? { approve_permission_scopes: true } : {}) });
     await loadRegistry(false);
     state.notice = `${enabled ? "Enabled" : "Disabled"} ${skillId}.`;
   } catch (error) {
@@ -17121,10 +18258,10 @@ function renderSkillManager() {
           <button class="secondary" data-action="scan-skill-package" ${state.skillHost.loading ? "disabled" : ""}>Scan</button>
           <button class="secondary" data-action="install-skill-package" ${state.skillHost.loading ? "disabled" : ""}>${state.skillHost.scan?.permission_delta?.requires_review ? "Approve upgrade" : "Install"}</button>
         </div>
-        ${state.skillHost.scan ? `<div class="skill-scan-result ${state.skillHost.scan.installable ? "ready" : "blocked"}"><strong>${state.skillHost.scan.installable ? "Scan passed" : "Scan blocked"}</strong><span>${state.skillHost.scan.file_count} files / ${state.skillHost.scan.total_bytes} bytes / ${state.skillHost.scan.signature}</span>${(state.skillHost.scan.blockers || []).map((item) => `<small>${escapeHtml(`${item.code}: ${item.message}`)}</small>`).join("")}${state.skillHost.scan.permission_delta?.requires_review ? `<small class="danger-text">Upgrade adds: ${escapeHtml([
+        ${state.skillHost.scan ? `<div class="skill-scan-result ${state.skillHost.scan.installable ? "ready" : "blocked"}"><strong>${state.skillHost.scan.installable ? "Scan passed" : "Scan blocked"}</strong><span>${state.skillHost.scan.file_count} files / ${state.skillHost.scan.total_bytes} bytes / ${state.skillHost.scan.signature}</span>${(state.skillHost.scan.blockers || []).map((item) => `<small>${escapeHtml(`${item.code}: ${item.message}`)}</small>`).join("")}${state.skillHost.scan.permission_delta?.requires_review ? `<small class="danger-text">Requested access: ${escapeHtml([
           ...(state.skillHost.scan.permission_delta.added_tools || []).map((item) => `tool ${item}`),
           ...(state.skillHost.scan.permission_delta.added_capabilities || []).map((item) => `capability ${item}`),
-          ...(state.skillHost.scan.permission_delta.added_permission_scopes || []).map((item) => `scope ${item}`),
+          ...(state.skillHost.scan.permission_delta.requested_permission_scopes || state.skillHost.scan.permission_delta.added_permission_scopes || []).map((item) => `scope ${item}`),
           ...(state.skillHost.scan.permission_delta.added_scripts || []).map((item) => `script ${item}`),
         ].join(", "))}</small>` : ""}</div>` : ""}
         <div class="skill-host-grid">
@@ -17134,7 +18271,7 @@ function renderSkillManager() {
                 <button data-action="select-skill-package" data-id="${escapeHtml(item.skill_id)}">
                   <span><strong>${escapeHtml(item.name)}</strong><small>${escapeHtml(`${item.skill_id} v${item.version} / ${item.source} / ${item.status}`)}</small></span>
                 </button>
-                <button class="mini-button" data-action="toggle-skill-package" data-id="${escapeHtml(item.skill_id)}" data-enabled="${item.enabled ? "false" : "true"}" ${state.skillHost.loading || item.status === "error" ? "disabled" : ""}>${item.enabled ? "Disable" : "Enable"}</button>
+                <button class="mini-button" data-action="toggle-skill-package" data-id="${escapeHtml(item.skill_id)}" data-enabled="${item.enabled ? "false" : "true"}" ${state.skillHost.loading || item.status === "error" ? "disabled" : ""}>${item.enabled ? "Disable" : item.source === "bundled" ? "Enable" : "Enable & approve"}</button>
               </article>
             `).join("") : '<p class="muted">No executable Skill packages discovered.</p>'}
           </div>
@@ -17332,7 +18469,8 @@ function renderRegistryManagerPanel() {
         ? renderGovernancePanel(true)
         : renderProviderConnectionManager();
   return `
-    <section class="panel registry-manager-panel">
+    <section class="panel registry-manager-panel advanced-page-surface registry-page-surface">
+      <header class="advanced-page-header registry-page-header"><div><span class="task-start-kicker">Advanced</span><h3>Provider & Skills</h3><p>Manage the connections, tools, and governance used by Tasks.</p></div></header>
       <div class="registry-section-bar">
         <nav class="registry-section-tabs" role="tablist" aria-label="Registry sections">
           ${tabs.map(([id, label, count]) => `
@@ -18593,13 +19731,7 @@ async function scanAgentSkillHubPackage() {
   orchestration.agentSkillHubScan = null;
   render();
   try {
-    orchestration.agentSkillHubScan = await request("/api/skill-host/marketplace/scan", {
-      method: "POST",
-      body: JSON.stringify({
-        source_id: orchestration.agentSkillHubSourceId || undefined,
-        source_path: sourcePath,
-      }),
-    });
+    orchestration.agentSkillHubScan = await scanSkillPackageForInstall(sourcePath, orchestration.agentSkillHubSourceId);
   } catch (error) {
     orchestration.agentSkillHubError = error.message || "SkillHub package scan failed.";
   } finally {
@@ -18617,17 +19749,32 @@ async function loadAgentSkillHubPackage() {
     return;
   }
   const sourceId = orchestration.agentSkillHubSourceId;
-  const approvePermissionDelta = orchestration.agentSkillHubScan?.permission_delta?.requires_review === true;
   orchestration.agentSkillHubLoading = true;
   orchestration.agentSkillHubError = null;
   render();
   try {
+    const previousScan = orchestration.agentSkillHubScan;
+    const currentScan = await scanSkillPackageForInstall(sourcePath, sourceId);
+    const scanMatches = skillPackageScanMatches(previousScan, sourcePath, sourceId, currentScan);
+    const approvePermissionDelta = scanMatches && previousScan.permission_delta?.requires_review === true;
+    if (!currentScan.installable) {
+      orchestration.agentSkillHubScan = currentScan;
+      orchestration.agentSkillHubError = "Security scan blocked this package.";
+      return;
+    }
+    if ((previousScan && !scanMatches) || (currentScan.permission_delta?.requires_review && !approvePermissionDelta)) {
+      orchestration.agentSkillHubScan = currentScan;
+      orchestration.agentSkillHubError = previousScan ? "Package changed. Review the new scan before loading." : "This update adds permissions. Review the delta, then choose Approve & load.";
+      return;
+    }
     const result = await request(sourceId ? "/api/skill-host/marketplace/install" : "/api/skill-host/install", {
       method: "POST",
       body: JSON.stringify({
         source_id: sourceId || undefined,
         source_path: sourcePath,
+        expected_package_digest: currentScan.package_digest,
         approve_permission_delta: approvePermissionDelta,
+        approve_permission_scopes: approvePermissionDelta || currentScan.permission_delta?.requested_permission_scopes?.length === 0,
       }),
     });
     await loadRegistry(false);
@@ -18647,6 +19794,8 @@ async function loadAgentSkillHubPackage() {
       orchestration.agentSkillHubScan = {
         ...(error.body.scan || {}),
         permission_delta: error.body.permission_delta,
+        scanned_source_id: sourceId,
+        scanned_source_path: sourcePath,
       };
       orchestration.agentSkillHubError = "This update adds permissions. Review the delta, then choose Approve & load.";
     } else {
@@ -18818,10 +19967,10 @@ function renderAgentDefinitionEditor() {
                   <label>Source<select data-field="agentDefinition.skillHubSourceId"><option value="">Local package</option>${(state.skillHost.sources || []).filter((source) => source.enabled !== false).map((source) => `<option value="${escapeHtml(source.source_id)}" ${orchestration.agentSkillHubSourceId === source.source_id ? "selected" : ""}>${escapeHtml(`${source.name} / ${source.kind}`)}</option>`).join("")}</select></label>
                   <label>Package directory<input data-field="agentDefinition.skillHubPath" value="${escapeHtml(orchestration.agentSkillHubPath)}" placeholder="C:\\path\\to\\skill-package" /></label>
                 </div>
-                ${orchestration.agentSkillHubScan ? `<div class="agent-skillhub-scan ${orchestration.agentSkillHubScan.installable ? "ready" : "blocked"}"><strong>${orchestration.agentSkillHubScan.installable ? "Security scan passed" : "Security scan blocked this package"}</strong><small>${escapeHtml(`${orchestration.agentSkillHubScan.file_count || 0} files / ${orchestration.agentSkillHubScan.total_bytes || 0} bytes / ${orchestration.agentSkillHubScan.signature || "unknown signature"}`)}</small>${orchestration.agentSkillHubScan.permission_delta?.requires_review ? `<small class="danger-text">Added permissions: ${escapeHtml([
+                ${orchestration.agentSkillHubScan ? `<div class="agent-skillhub-scan ${orchestration.agentSkillHubScan.installable ? "ready" : "blocked"}"><strong>${orchestration.agentSkillHubScan.installable ? "Security scan passed" : "Security scan blocked this package"}</strong><small>${escapeHtml(`${orchestration.agentSkillHubScan.file_count || 0} files / ${orchestration.agentSkillHubScan.total_bytes || 0} bytes / ${orchestration.agentSkillHubScan.signature || "unknown signature"}`)}</small>${orchestration.agentSkillHubScan.permission_delta?.requires_review ? `<small class="danger-text">Requested access: ${escapeHtml([
                   ...(orchestration.agentSkillHubScan.permission_delta.added_tools || []).map((item) => `tool ${item}`),
                   ...(orchestration.agentSkillHubScan.permission_delta.added_capabilities || []).map((item) => `capability ${item}`),
-                  ...(orchestration.agentSkillHubScan.permission_delta.added_permission_scopes || []).map((item) => `scope ${item}`),
+                  ...(orchestration.agentSkillHubScan.permission_delta.requested_permission_scopes || orchestration.agentSkillHubScan.permission_delta.added_permission_scopes || []).map((item) => `scope ${item}`),
                   ...(orchestration.agentSkillHubScan.permission_delta.added_scripts || []).map((item) => `script ${item}`),
                 ].join(", ") || "review required")}</small>` : ""}</div>` : ""}
                 ${orchestration.agentSkillHubError ? `<p class="agent-field-warning" role="alert">${escapeHtml(orchestration.agentSkillHubError)}</p>` : ""}
@@ -18970,6 +20119,9 @@ function renderAgentDagCheckpointPanel(selectedDag, selectedTasks, stateEdits, e
     </form>`;
   }).join("");
   const timeline = recentEvents.map((event) => `<li><span class="status-dot ${event.type === "state.edit.rejected" ? "danger" : event.type === "state.edit.applied" || event.type === "dag.forked" ? "success" : "neutral"}"></span><div><strong>${escapeHtml(String(event.type || "event").replaceAll(".", " / "))}</strong><small>${escapeHtml(formatWorkspaceTimestamp(event.created_at))}</small><p>${escapeHtml(event.payload?.reason || event.payload?.summary || event.payload?.edit_id || "Durable DAG event recorded.")}</p></div></li>`).join("");
+  if (!editorForms && !editRows) {
+    return `<details class="agent-checkpoint-panel agent-checkpoint-panel-compact"><summary><span>Checkpoint &amp; audit</span><small>${escapeHtml(`${events?.length || 0} recorded event${events?.length === 1 ? "" : "s"}`)}</small></summary><div class="agent-checkpoint-compact-content"><p>No user-editable checkpoint is configured for this run.</p><div class="agent-checkpoint-compact-actions"><button class="secondary" data-action="fork-agent-dag" data-dag-id="${escapeHtml(selectedDag.dag_id)}" ${state.agentOrchestration.checkpointLoading ? "disabled" : ""}>Fork from current state</button></div><details class="agent-event-timeline"><summary>Audit timeline <span>${events?.length || 0}</span></summary><ol>${timeline || '<li class="agent-event-empty">No DAG events have been recorded yet.</li>'}</ol></details></div></details>`;
+  }
   return `<section class="agent-checkpoint-panel"><div class="agent-checkpoint-header"><div><span class="task-start-kicker">Checkpoint & recovery</span><h4>Review state before continuing</h4><p>Revision ${escapeHtml(String(selectedDag.state_revision || 0))}. Changes are recorded before affected nodes are resumed.</p></div><button class="secondary" data-action="fork-agent-dag" data-dag-id="${escapeHtml(selectedDag.dag_id)}" ${state.agentOrchestration.checkpointLoading ? "disabled" : ""}>Fork from current state</button></div>${editorForms || `<div class="agent-checkpoint-empty"><strong>No user-editable checkpoint</strong><span>Human Gates can expose approved state fields here when a run needs a decision.</span></div>`}${editRows ? `<div class="agent-state-edit-history"><div class="section-heading"><strong>State change requests</strong><small>${pendingEdits.length ? `${pendingEdits.length} waiting for review` : "No pending review"}</small></div>${editRows}</div>` : ""}<details class="agent-event-timeline"><summary>Audit timeline <span>${events?.length || 0}</span></summary><ol>${timeline || '<li class="agent-event-empty">No DAG events have been recorded yet.</li>'}</ol></details></section>`;
 }
 
@@ -19084,12 +20236,38 @@ function renderAgentRuns() {
   const aggregationNeedsRecovery = !!selectedDag
     && ["completed", "failed", "cancelled"].includes(selectedDag.status)
     && aggregation?.status !== "completed";
-  const nodes = `<div class="agent-dag-node-grid">${selectedDag?.nodes?.map((node) => { const task = selectedTasks.find((item) => item.task_id === node.task_id); const condition = node.condition ? `${node.condition.path} ${node.condition.operator}` : "Always"; const runs = selectedAgentRuns.filter((run) => run.node_run_id === node.node_id).sort((left, right) => Number(right.attempt || 0) - Number(left.attempt || 0)); const run = runs[0] || null; const usage = run?.metadata?.usage_summary || null; const usedToolRounds = Number(usage?.tool_rounds || 0); const maxToolRounds = Number(task?.budget?.max_tool_rounds || 0); const remainingToolRounds = Math.max(0, maxToolRounds - usedToolRounds); const cost = usage?.estimated_cost_usd; const costKnown = usage?.cost_status === "complete" && typeof cost === "number"; const costLabel = costKnown ? `$${cost.toFixed(4)}` : "Cost unknown"; const costStatusLabel = usage?.cost_status === "partial" ? "partial" : costKnown ? "priced" : "unknown"; return `<article class="agent-dag-node ${escapeHtml(node.status)}"><div><span class="status-dot ${node.status === "completed" ? "success" : node.status === "failed" ? "danger" : node.status === "blocked" ? "warn" : "neutral"}"></span><strong>${escapeHtml(node.name)}</strong><span class="badge neutral">${escapeHtml(node.kind || node.role)}</span></div><small>${escapeHtml(`${node.binding_snapshot.agent_name}@${node.binding_snapshot.agent_version}`)}</small><p>${escapeHtml(task?.objective || "")}</p>${run ? `<div class="agent-node-usage"><span><strong>${escapeHtml(formatTokenCount(usage?.total_tokens ?? null))}</strong><small>tokens</small></span><span><strong>${escapeHtml(`${usedToolRounds}/${maxToolRounds || "-"}`)}</strong><small>${escapeHtml(`${remainingToolRounds} tools left`)}</small></span><span><strong>${escapeHtml(costLabel)}</strong><small>${escapeHtml(costStatusLabel)}</small></span></div>` : ""}${run?.error_code ? `<small class="danger-text">${escapeHtml(`${run.error_code}: ${run.error_message || "Agent run failed"}`)}</small>` : ""}<small>${escapeHtml(node.depends_on.length ? `${node.join_policy || "all"}: ${node.depends_on.join(", ")}` : "Root node")}</small><small>${escapeHtml(`Condition: ${condition}`)}</small><button class="secondary compact-button" type="button" data-action="open-agent-dag-node-evidence" data-dag-id="${escapeHtml(selectedDag.dag_id)}" data-node-id="${escapeHtml(node.node_id)}">Inspect evidence</button></article>`; }).join("") || '<p class="muted">No nodes have been added.</p>'}</div>`;
-  const gates = pendingGates.length ? `<section class="agent-gate-list"><div class="section-heading"><strong>Human gates</strong><small>${pendingGates.length} pending</small></div>${pendingGates.map((gate) => `<article class="agent-gate-row"><div><strong>${escapeHtml(gate.prompt)}</strong><small>${escapeHtml(`${gate.gate_type} / ${gate.node_id}`)}</small></div>${gate.gate_type === "input" ? `<label class="sr-only" for="agent-gate-${escapeHtml(gate.gate_id)}">Response for ${escapeHtml(gate.prompt)}</label><textarea id="agent-gate-${escapeHtml(gate.gate_id)}" rows="2" aria-label="Response for ${escapeHtml(gate.prompt)}" data-agent-gate-response="${escapeHtml(gate.gate_id)}" placeholder='Structured JSON or plain text'></textarea>` : ""}<div class="agent-gate-actions"><button class="secondary danger-action" data-action="resolve-agent-dag-gate" data-dag-id="${escapeHtml(selectedDag.dag_id)}" data-gate-id="${escapeHtml(gate.gate_id)}" data-approved="false">Reject</button><button class="primary" data-action="resolve-agent-dag-gate" data-dag-id="${escapeHtml(selectedDag.dag_id)}" data-gate-id="${escapeHtml(gate.gate_id)}" data-approved="true">${gate.gate_type === "input" ? "Submit" : "Approve"}</button></div></article>`).join("")}</section>` : "";
+  const aggregationRecoveryMessage = selectedDag?.status === "failed"
+    ? "Sub Agent work failed. Retry only the Main Agent summary; completed nodes will not run again."
+    : selectedDag?.status === "cancelled"
+      ? "Sub Agent work was cancelled. Retry only the Main Agent summary; completed nodes will not run again."
+      : "Sub Agent work is complete. Retry only the Main Agent summary; completed nodes will not run again.";
+  const dagNodes = Array.isArray(selectedDag?.nodes) ? selectedDag.nodes : [];
+  const nodeNames = new Map(dagNodes.map((node) => [node.node_id, node.name || node.node_id]));
+  const nodes = `<div class="agent-dag-node-grid">${dagNodes.map((node) => {
+    const task = selectedTasks.find((item) => item.task_id === node.task_id);
+    const dependencyIds = Array.isArray(node.depends_on) ? node.depends_on : [];
+    const dependencies = dependencyIds.map((nodeId) => nodeNames.get(nodeId) || nodeId);
+    const joinPolicy = node.join_policy || "all";
+    const condition = node.condition ? `${node.condition.path} ${node.condition.operator}` : "";
+    const runs = selectedAgentRuns.filter((run) => run.node_run_id === node.node_id).sort((left, right) => Number(right.attempt || 0) - Number(left.attempt || 0));
+    const run = runs[0] || null;
+    const usage = run?.metadata?.usage_summary || null;
+    const usedToolRounds = Number(usage?.tool_rounds || 0);
+    const maxToolRounds = Number(task?.budget?.max_tool_rounds || 0);
+    const remainingToolRounds = Math.max(0, maxToolRounds - usedToolRounds);
+    const rawCost = usage?.estimated_cost_usd;
+    const costAvailable = typeof rawCost === "number" && Number.isFinite(rawCost);
+    const technicalDetails = `<details class="agent-dag-node-technical"><summary>Technical details</summary><small>Node ID: ${escapeHtml(node.node_id)}</small>${dependencyIds.length ? `<small>Join policy: ${escapeHtml(joinPolicy)}</small><small>Dependency IDs: ${escapeHtml(dependencyIds.join(", "))}</small>` : ""}${condition ? `<small>Condition: ${escapeHtml(condition)}</small>` : ""}</details>`;
+    return `<article class="agent-dag-node ${escapeHtml(node.status)}"><div><span class="status-dot ${node.status === "completed" ? "success" : node.status === "failed" ? "danger" : node.status === "blocked" ? "warn" : "neutral"}"></span><strong>${escapeHtml(node.name)}</strong><span class="badge neutral">${escapeHtml(node.kind || node.role)}</span></div><small>${escapeHtml(`${node.binding_snapshot?.agent_name || "Agent"}@${node.binding_snapshot?.agent_version || "unknown"}`)}</small><p>${escapeHtml(task?.objective || "")}</p>${run ? `<div class="agent-node-usage"><span><strong>${escapeHtml(formatTokenCount(usage?.total_tokens ?? null))}</strong><small>tokens</small></span><span><strong>${escapeHtml(`${usedToolRounds}/${maxToolRounds || "-"}`)}</strong><small>${escapeHtml(`${remainingToolRounds} tools left`)}</small></span>${costAvailable ? `<span><strong>${escapeHtml(`$${rawCost.toFixed(4)}`)}</strong><small>${usage?.cost_status === "partial" ? "estimated cost" : "cost"}</small></span>` : ""}</div>` : ""}${run?.error_code ? `<small class="danger-text">${escapeHtml(`${run.error_code}: ${run.error_message || "Agent run failed"}`)}</small>` : ""}<small>${escapeHtml(dependencies.length ? `Depends on: ${dependencies.join(", ")}` : "Root node")}</small>${technicalDetails}<button class="secondary compact-button" type="button" data-action="open-agent-dag-node-evidence" data-dag-id="${escapeHtml(selectedDag.dag_id)}" data-node-id="${escapeHtml(node.node_id)}">Inspect evidence</button></article>`;
+  }).join("") || '<p class="muted">No nodes have been added.</p>'}</div>`;
+  const gates = pendingGates.length ? `<section class="agent-gate-list"><div class="section-heading"><strong>Human gates</strong><small>${pendingGates.length} pending</small></div>${pendingGates.map((gate) => {
+    const isDispatchReceipt = gate.category === "dispatch_receipt";
+    return `<article class="agent-gate-row"><div><strong>${escapeHtml(isDispatchReceipt ? "Previous attempt needs review" : gate.prompt)}</strong><small>${escapeHtml(`${gate.gate_type} / ${gate.node_id}`)}</small>${isDispatchReceipt ? "<p>The previous attempt has no verifiable result. Abandon it to let My Mate try to resume the workflow.</p>" : ""}</div>${gate.gate_type === "input" && !isDispatchReceipt ? `<label class="sr-only" for="agent-gate-${escapeHtml(gate.gate_id)}">Response for ${escapeHtml(gate.prompt)}</label><textarea id="agent-gate-${escapeHtml(gate.gate_id)}" rows="2" aria-label="Response for ${escapeHtml(gate.prompt)}" data-agent-gate-response="${escapeHtml(gate.gate_id)}" placeholder='Structured JSON or plain text'></textarea>` : ""}<div class="agent-gate-actions">${isDispatchReceipt ? `<button class="secondary danger-action" data-action="resolve-agent-dag-gate" data-dag-id="${escapeHtml(selectedDag.dag_id)}" data-gate-id="${escapeHtml(gate.gate_id)}" data-approved="true" data-decision="abandon">Abandon previous attempt</button>` : `<button class="secondary danger-action" data-action="resolve-agent-dag-gate" data-dag-id="${escapeHtml(selectedDag.dag_id)}" data-gate-id="${escapeHtml(gate.gate_id)}" data-approved="false">Reject</button><button class="primary" data-action="resolve-agent-dag-gate" data-dag-id="${escapeHtml(selectedDag.dag_id)}" data-gate-id="${escapeHtml(gate.gate_id)}" data-approved="true">${gate.gate_type === "input" ? "Submit" : "Approve"}</button>`}</div></article>`;
+  }).join("")}</section>` : "";
   const stateView = `<details class="agent-dag-state"><summary>DAG state <span>revision ${selectedDag?.state_revision || 0}</span></summary><pre>${escapeHtml(JSON.stringify(selectedDag?.state || {}, null, 2).slice(0, 12000))}</pre></details>`;
   const messages = `<details class="agent-protocol-log"><summary>Agent communication <span>${selectedMessages.length}</span></summary>${selectedMessages.map((message) => `<div class="agent-message-row"><span class="badge neutral">${escapeHtml(message.message_type)}</span><span><strong>${escapeHtml(message.task_id)}</strong><small>${escapeHtml(message.created_at)}</small></span><p>${escapeHtml(String(message.payload?.summary || message.payload?.message || message.payload?.objective || message.payload?.prompt || ""))}</p></div>`).join("") || '<p class="muted">No Agent messages yet.</p>'}</details>`;
   const aggregationAlert = aggregationNeedsRecovery
-    ? `<div class="alert warn agent-aggregation-alert"><span><strong>Final summary ${aggregation?.status === "failed" ? "failed" : "is missing"}</strong><small>${escapeHtml(aggregation?.error_message || "Sub Agent work is complete. Retry only the Main Agent summary; completed nodes will not run again.")}</small></span><button class="primary" data-action="aggregate-agent-dag" data-dag-id="${escapeHtml(selectedDag.dag_id)}" ${orchestration.saving || aggregation?.status === "running" ? "disabled" : ""}>${aggregation?.status === "running" ? "Summarizing..." : "Retry final summary"}</button></div>`
+    ? `<div class="alert warn agent-aggregation-alert"><span><strong>Final summary ${aggregation?.status === "failed" ? "failed" : "is missing"}</strong><small>${escapeHtml(aggregation?.error_message || aggregationRecoveryMessage)}</small></span><button class="primary" data-action="aggregate-agent-dag" data-dag-id="${escapeHtml(selectedDag.dag_id)}" ${orchestration.saving || aggregation?.status === "running" ? "disabled" : ""}>${aggregation?.status === "running" ? "Summarizing..." : "Retry final summary"}</button></div>`
     : "";
   const dagCanPause = selectedDag?.status === "running";
   const dagCanResume = selectedDag?.status === "paused";
@@ -19156,7 +20334,9 @@ function renderAgentHostingPanel() {
     ["compare", "Compare", orchestration.grid?.totalRunCount || orchestration.dags.length],
   ];
   const body = orchestration.activeTab === "runs" ? renderAgentRuns() : orchestration.activeTab === "compare" ? renderAgentRunGrid() : renderAgentCatalog();
-  return `<div class="agents-page"><section class="agents-page-header"><div><h3>Agents</h3><p>Define reusable responsibilities and inspect their live delegated work.</p></div><div class="panel-actions"><button class="secondary" data-action="design-agent-dag">Design workflow</button><button class="secondary" data-action="refresh-agent-orchestration" ${orchestration.loading ? "disabled" : ""}>${orchestration.loading ? "Refreshing..." : "Refresh"}</button></div></section>${errors.map((message) => `<div class="alert danger">${escapeHtml(message)}</div>`).join("")}<div class="agent-page-tabs" role="tablist" aria-label="Agent workspace">${tabs.map(([id, label, count]) => `<button id="agent-tab-${id}" role="tab" aria-controls="agent-panel-${id}" tabindex="${orchestration.activeTab === id ? "0" : "-1"}" aria-selected="${orchestration.activeTab === id}" class="${orchestration.activeTab === id ? "selected" : ""}" data-action="switch-agent-tab" data-tab="${id}"><span>${label}</span><small>${count}</small></button>`).join("")}</div><div id="agent-panel-${orchestration.activeTab}" class="agent-page-body" role="tabpanel" aria-labelledby="agent-tab-${orchestration.activeTab}">${body}</div></div>`;
+  const pageTitle = orchestration.activeTab === "runs" ? "Workflow activity" : "Agents";
+  const pageDescription = orchestration.activeTab === "runs" ? "Inspect live delegated work and its audit trail." : "Define reusable responsibilities and inspect their live delegated work.";
+  return `<div class="agents-page"><section class="agents-page-header"><div><h3>${pageTitle}</h3><p>${pageDescription}</p></div><div class="panel-actions"><button class="secondary" data-action="design-agent-dag">Design workflow</button><button class="secondary" data-action="refresh-agent-orchestration" ${orchestration.loading ? "disabled" : ""}>${orchestration.loading ? "Refreshing..." : "Refresh"}</button></div></section>${errors.map((message) => `<div class="alert danger">${escapeHtml(message)}</div>`).join("")}<div class="agent-page-tabs" role="tablist" aria-label="Agent workspace">${tabs.map(([id, label, count]) => `<button id="agent-tab-${id}" role="tab" aria-controls="agent-panel-${id}" tabindex="${orchestration.activeTab === id ? "0" : "-1"}" aria-selected="${orchestration.activeTab === id}" class="${orchestration.activeTab === id ? "selected" : ""}" data-action="switch-agent-tab" data-tab="${id}"><span>${label}</span><small>${count}</small></button>`).join("")}</div><div id="agent-panel-${orchestration.activeTab}" class="agent-page-body" role="tabpanel" aria-labelledby="agent-tab-${orchestration.activeTab}">${body}</div></div>`;
 }
 
 function renderSettingsPanel() {
@@ -19172,9 +20352,9 @@ function renderSettingsPanel() {
   const desktopServices = state.desktop.services || [];
 
   return `
-    <section class="panel settings-panel">
-      <div class="panel-header">
-        <div><h3>Desktop Settings</h3><p>Separate runtime, planner, and registry ownership instead of mixing them into one page.</p></div>
+    <section class="panel settings-panel advanced-page-surface operations-page-surface">
+      <div class="panel-header advanced-page-header operations-page-header">
+        <div><span class="task-start-kicker">Advanced</span><h3>System details</h3><p>Inspect local services, identity, and runtime health when you need to diagnose the desktop.</p></div>
         <button class="secondary" data-action="refresh-runtime" ${state.runtimeLoading ? "disabled" : ""}>${state.runtimeLoading ? "Refreshing..." : "Refresh runtime"}</button>
       </div>
       <div class="settings-grid">
@@ -19274,6 +20454,9 @@ function renderSettingsPanel() {
             `).join("") || '<p class="muted">No security audit events.</p>'}
           </div>
         </section>
+        <details class="advanced-technical-details operations-diagnostics">
+          <summary><span>Runtime diagnostics</span><small>Dispatcher, Planner, and Registry details</small></summary>
+          <div class="advanced-technical-grid">
         <section class="subpanel">
           <div class="subpanel-header"><strong>Native Agent Runtime</strong></div>
           <div class="rail-kv-list">
@@ -19306,6 +20489,8 @@ function renderSettingsPanel() {
             <div><strong>Templates</strong><span>${escapeHtml(String(registry?.template_count ?? 0))}</span></div>
           </div>
         </section>
+          </div>
+        </details>
       </div>
     </section>
   `;
@@ -19317,7 +20502,12 @@ function renderWorkspaceTaskItem(mission, options = {}) {
     : null;
   const inventoryLabels = getTaskInventoryLabels(mission);
   const labels = selectedDetail
-    ? { ...inventoryLabels, subtitle: selectedDetail.statusLabel, tone: selectedDetail.tone }
+    ? {
+      ...inventoryLabels,
+      subtitle: selectedDetail.statusLabel,
+      tone: inventoryLabels.running ? "info" : selectedDetail.tone,
+      running: selectedDetail.phase === "recovery" ? false : inventoryLabels.running,
+    }
     : inventoryLabels;
   const moving = mission.session_id === state.ui.taskMoveSessionId;
   const archived = options.archived === true || mission.archived === true || mission.hidden === true;
@@ -19325,7 +20515,7 @@ function renderWorkspaceTaskItem(mission, options = {}) {
   return `
     <div class="workspace-task-row ${archived ? "archived" : ""} ${multiSelected ? "multi-selected" : ""}" data-workspace-task-context-id="${escapeHtml(mission.session_id)}" data-workspace-task-context-title="${escapeHtml(labels.title)}" data-workspace-task-context-archived="${archived}">
       <button class="workspace-task-item ${mission.session_id === state.selectedSessionId ? "selected" : ""} ${multiSelected ? "multi-selected" : ""} ${moving ? "moving" : ""}" type="button" draggable="${archived || moving || multiSelected ? "false" : "true"}" data-action="select-session" data-id="${escapeHtml(mission.session_id)}" data-session-id="${escapeHtml(mission.session_id)}" data-multi-selectable="${!archived}" aria-pressed="${multiSelected}" ${archived ? "" : `data-workspace-task-drag-session-id="${escapeHtml(mission.session_id)}"`} ${moving ? 'aria-busy="true"' : ""}>
-        <span class="status-dot ${escapeHtml(labels.tone)}"></span>
+        <span class="status-dot ${escapeHtml(labels.tone)} ${labels.running ? "is-running" : ""}" aria-hidden="true"></span>
         <span>
           <strong>${escapeHtml(labels.title)}</strong>
           <small>${escapeHtml(moving ? "Moving to Workspace..." : archived ? "Archived" : labels.subtitle)}</small>
@@ -19446,7 +20636,9 @@ function renderDesktopWorkspaceTree() {
   const bulkArchiveStatus = state.ui.taskBulkArchiveStatus;
   const resourcePresentation = asyncResourcePresentation(state.resources.workspaceTasks, workspaceMissions.length);
   return `
-    <section class="sidebar-panel workspace-tree-panel">
+    <section class="sidebar-panel workspace-tree-panel ${state.ui.workspaceNavigationExpanded ? "navigation-expanded" : "navigation-collapsed"}">
+      <button class="workspace-navigation-toggle secondary" type="button" data-action="toggle-workspace-navigation" aria-expanded="${state.ui.workspaceNavigationExpanded === true}" aria-controls="workspace-navigation-content"><span>Workspaces &amp; tasks</span><span aria-hidden="true">${state.ui.workspaceNavigationExpanded ? "&#8963;" : "&#8964;"}</span></button>
+      <div class="workspace-navigation-content" id="workspace-navigation-content">
       <div class="sidebar-panel-header workspace-tree-header">
         <strong>Workspaces</strong>
         <button class="icon-button" type="button" data-action="open-workspace-creator" title="Add Workspace" aria-label="Add Workspace">+</button>
@@ -19495,13 +20687,14 @@ function renderDesktopWorkspaceTree() {
         ${!projectGroups.length && !unassignedTasks.length && !["loading", "error"].includes(resourcePresentation) ? '<div class="workspace-tree-empty-state"><strong>No Workspace connected</strong><span>Add a folder, then start a Task inside it.</span><button class="mini-button" type="button" data-action="open-workspace-creator">Add Workspace</button></div>' : ""}
         ${unassignedTasks.length ? `
           <section class="workspace-tree-project unassigned">
-            <div class="workspace-unassigned-heading"><strong>Unassigned tasks</strong><small>Created before Workspace grouping</small></div>
+            <div class="workspace-unassigned-heading"><strong>Unassigned tasks</strong><small>Choose a workspace to organize these tasks</small></div>
             <div class="workspace-task-children">${unassignedTasks.map(renderWorkspaceTaskItem).join("")}</div>
           </section>
         ` : ""}
         ${archivedGroups.unassigned.length ? `<section class="workspace-tree-project unassigned"><div class="workspace-archived-group"><button class="workspace-archived-toggle" type="button" data-action="toggle-archived-task-group" data-group-id="unassigned" aria-expanded="${state.ui.archivedTaskGroups.unassigned === true}"><span aria-hidden="true">${state.ui.archivedTaskGroups.unassigned === true ? "&#9662;" : "&#9656;"}</span> Archived unassigned <small>${archivedGroups.unassigned.length}</small></button>${state.ui.archivedTaskGroups.unassigned === true ? `<div class="workspace-archived-items">${archivedGroups.unassigned.map((item) => renderWorkspaceTaskItem(item, { archived: true })).join("")}</div>` : ""}</div></section>` : ""}
       </div>
       ${renderSidebarConversationUsage()}
+      </div>
     </section>
   `;
 }
@@ -19524,7 +20717,7 @@ function renderOrchestratorSidebarContent() {
                     const labels = getTaskInventoryLabels(mission);
                     return `
                       <button class="template-item ${mission.session_id === state.selectedSessionId ? "selected" : ""}" data-action="select-session" data-id="${escapeHtml(mission.session_id)}" data-session-id="${escapeHtml(mission.session_id)}">
-                        <span class="status-dot ${escapeHtml(labels.tone)}"></span>
+                        <span class="status-dot ${escapeHtml(labels.tone)} ${labels.running ? "is-running" : ""}" aria-hidden="true"></span>
                         <span>
                           <strong>${escapeHtml(labels.title)}</strong>
                           <small>${escapeHtml(labels.subtitle)}</small>
@@ -19548,23 +20741,39 @@ function renderOrchestratorSidebarContent() {
 }
 
 function getVisibleOrchestratorMessages(messages) {
-  const seen = new Set();
+  const grouped = new Map();
+  const order = [];
   let turnSequence = 0;
-  return messages
-    .filter((message) =>
-      message.role === "user" || message.role === "orchestrator" || message.role === "assistant" ||
-      message.kind === "agent_activity"
-    )
-    .filter((message) => {
-      const text = getMessageText(message).trim();
-      if (!text) return false;
-      if (message.role === "user") turnSequence += 1;
-      const key = conversationMessageIdentity(message, text, turnSequence);
-      if (seen.has(key)) return false;
-      seen.add(key);
-      return true;
-    })
-    .slice(-40);
+  for (const message of messages) {
+    if (
+      !(message.role === "user" || message.role === "orchestrator" || message.role === "assistant" ||
+      message.kind === "agent_activity")
+    ) {
+      continue;
+    }
+    const text = getMessageText(message).trim();
+    if (!text) continue;
+    if (message.role === "user") turnSequence += 1;
+    const key = conversationMessageIdentity(message, text, turnSequence);
+    if (!grouped.has(key)) order.push(key);
+    // Non-activity identities are unique by construction, so overwriting is a
+    // no-op there; for agent_activity the lifecycle key collapses retries into
+    // one card and keeps the latest activity as its content.
+    grouped.set(key, grouped.has(key) ? mergeConversationMessages(grouped.get(key), message) : message);
+  }
+  return order.map((key) => grouped.get(key));
+}
+
+function getConversationMessageCount(detail = state.workspaceDetail, visibleMessages = []) {
+  for (const candidate of [
+    detail?.conversation_summary?.message_count,
+    detail?.session?.message_count,
+  ]) {
+    if (candidate === null || candidate === undefined || candidate === "") continue;
+    const count = Number(candidate);
+    if (Number.isInteger(count) && count >= 0) return count;
+  }
+  return Array.isArray(visibleMessages) ? visibleMessages.length : 0;
 }
 
 function renderAgentActivityMessage(message) {
@@ -19577,8 +20786,12 @@ function renderAgentActivityMessage(message) {
     ? effectiveAgentDelegationForInspection(rawDelegation, state.workspaceDetail)
     : null;
   const effectiveDelegationStatus = String(delegation?.status || "");
-  const displayStatus = ["waiting_human", "blocked", "failed", "cancelled"].includes(effectiveDelegationStatus)
-    ? effectiveDelegationStatus
+  // A card represents one logical node's lifecycle; show the historical event
+  // status rather than repainting it with the node's current status, so a
+  // completed/incomplete/blocked attempt keeps its own label.
+  const terminalHistorical = ["completed", "waiting_human", "blocked", "failed", "cancelled", "incomplete"].includes(status);
+  const displayStatus = terminalHistorical
+    ? status
     : agentActivityDisplayStatus(status, effectiveDelegationStatus);
   const tone = delegationStatusTone(displayStatus);
   const running = Boolean(delegation && isAgentDelegationRunning(delegation.status));
@@ -19593,15 +20806,13 @@ function renderAgentActivityMessage(message) {
   const inspection = agentStepInspectionPresentation(content, delegation);
   const activityKey = String(message.message_id || `${content.node_id || "agent"}:${content.event || "activity"}`);
   const needsAttention = ["waiting_human", "blocked", "failed", "cancelled"].includes(displayStatus);
-  // Codex-style progressive disclosure: one line "name · status" by default;
-  // the narrative summary expands on click. Anything that needs the user's
-  // decision starts expanded.
+  // Keep the progress visible while disclosing model and inspection details.
   const activityOpen = state.ui.agentActivityExpanded[activityKey] ?? needsAttention;
   return `<article class="conversation-agent-activity ${tone} ${running ? "is-running" : ""}" data-conversation-search-item ${running ? 'aria-busy="true"' : ""}>
     <span class="status-dot ${tone} ${running ? "agent-running-indicator" : ""}" aria-hidden="true"></span>
     <details class="conversation-agent-activity-detail" data-agent-activity-key="${escapeHtml(activityKey)}" ${activityOpen ? "open" : ""}>
-      <summary><header><strong>My Mate</strong><span class="badge ${tone}">${escapeHtml(delegationStatusLabel(displayStatus))}</span></header><small>${escapeHtml(`Workflow update / ${content.agent_name || delegation?.agent_name || "Agent"} / ${content.model || delegation?.model || "model unavailable"}`)}</small></summary>
-      <div><p data-conversation-search-text>${escapeHtml(activitySummary)}</p><button class="secondary" type="button" data-action="open-agent-delegation-conversation" data-dag-id="${escapeHtml(content.agent_dag_id || delegation?.dag_id || state.workspaceDetail?.agent_dag?.dag_id || "")}" data-node-id="${escapeHtml(content.node_id || delegation?.node_id || "")}" title="${escapeHtml(inspection.detail)}" ${inspection.available ? "" : "disabled"}>${escapeHtml(inspection.label)}</button></div>
+      <summary><header><strong>${escapeHtml(content.agent_name || delegation?.agent_name || "Agent")}</strong><span class="badge ${tone}">${escapeHtml(delegationStatusLabel(displayStatus))}</span></header><span class="conversation-activity-summary" data-conversation-search-text>${escapeHtml(activitySummary)}</span></summary>
+      <div><small>${escapeHtml(content.model || delegation?.model || "Model unavailable")}</small><button class="secondary" type="button" data-action="open-agent-delegation-conversation" data-dag-id="${escapeHtml(content.agent_dag_id || delegation?.dag_id || state.workspaceDetail?.agent_dag?.dag_id || "")}" data-node-id="${escapeHtml(content.node_id || delegation?.node_id || "")}" title="${escapeHtml(inspection.detail)}" ${inspection.available ? "" : "disabled"}>${escapeHtml(inspection.label)}</button></div>
     </details>
   </article>`;
 }
@@ -19739,6 +20950,12 @@ function renderConversationCompletionNotice(source) {
   </aside>`;
 }
 
+function renderConversationReasoningProgress(progress) {
+  const text = String(progress || "").trim();
+  if (!text) return "";
+  return `<details class="conversation-reasoning-progress"><summary><span class="status-dot info agent-running-indicator" aria-hidden="true"></span><span>Thinking progress</span><span class="conversation-action-receipt-chevron" aria-hidden="true">&#8250;</span></summary><p>${escapeHtml(text)}</p></details>`;
+}
+
 function renderOrchestratorConversation(messages) {
   if (state.workspaceDetail?.session?.metadata?.subagent === true) {
     return renderSubAgentTaskConversation(messages);
@@ -19767,18 +20984,19 @@ function renderOrchestratorConversation(messages) {
           if (message.kind === "agent_activity") return renderAgentActivityMessage(message);
           const role = message.role === "user" ? "user" : "orchestrator";
           const text = getMessageText(message) || message.kind;
-          const source = message.content?.response_source || (role === "orchestrator" ? "legacy_local" : "");
+          const messageContent = conversationMessageContent(message);
+          const source = messageContent.response_source || "";
           const sourceLabel = source === "provider"
-            ? `${message.content?.model || "Model"} / ${message.content?.provider_connection_id || "Provider"}`
+            ? `${messageContent.model || "Model"} / ${messageContent.provider_connection_id || "Provider"}`
             : source === "deterministic_fallback"
               ? "Local fallback"
               : source === "legacy_local"
                 ? "Local response"
                 : "";
           const sourceDetail = source === "deterministic_fallback"
-            ? message.content?.fallback_reason || "The selected model did not return a valid reply."
+            ? messageContent.fallback_reason || "The selected model did not return a valid reply."
             : source === "provider"
-              ? `${message.content?.protocol || "provider"} / requested ${message.content?.requested_model || message.content?.model || "model"} / returned ${message.content?.response_model || "unknown"}`
+              ? `${messageContent.protocol || "provider"} / requested ${messageContent.requested_model || messageContent.model || "model"} / returned ${messageContent.response_model || "unknown"}`
               : source === "legacy_local"
                 ? "This reply was generated locally and has no external model evidence."
                 : "";
@@ -19799,7 +21017,7 @@ function renderOrchestratorConversation(messages) {
         .join("") : '<p class="muted conversation-empty">Start by describing the outcome. My Mate will respond here.</p>'}
       ${renderConversationExecutionCards(state.workspaceDetail, stream)}
       ${showOptimisticUser ? `<article class="orchestrator-message user pending" data-conversation-search-item><header><span>You</span></header><p data-conversation-search-text>${escapeHtml(stream.userText)}</p></article>` : ""}
-      ${stream ? `<article class="orchestrator-message orchestrator streaming ${stream.terminalStatus ? "is-terminal" : ""}" data-conversation-search-item data-conversation-stream-id="${escapeHtml(stream.requestId)}"><header><span>My Mate</span><small class="conversation-source provider">${escapeHtml(stream.model || "Connecting...")}</small></header><div class="conversation-phase" role="status" aria-live="polite" data-conversation-phase data-phase="${escapeHtml(stream.phase?.phase || "accepted")}">${escapeHtml(stream.phase?.summary || "Working on the request")}</div><div class="conversation-tool-progress-list" data-conversation-tool-progress>${renderConversationTurnTimelineBlock(turnTimeline.liveTurn, { live: true, waterfall: true })}</div><div class="conversation-stream-body"><div class="conversation-markdown" data-conversation-search-text data-conversation-stream-text>${renderMarkdown(stream.text)}</div><span class="conversation-stream-caret" aria-hidden="true"></span></div>${renderConversationCompletionNotice(stream)}</article>` : ""}
+      ${stream ? `<article class="orchestrator-message orchestrator streaming ${stream.terminalStatus ? "is-terminal" : ""}" data-conversation-search-item data-conversation-stream-id="${escapeHtml(stream.requestId)}"><header><span>My Mate</span><small class="conversation-source provider">${escapeHtml(stream.model || "Connecting...")}</small></header><div class="conversation-phase" role="status" aria-live="polite" data-conversation-phase data-phase="${escapeHtml(stream.phase?.phase || "accepted")}">${escapeHtml(stream.phase?.summary || "Working on the request")}</div><div data-conversation-reasoning>${renderConversationReasoningProgress(stream.reasoningProgress)}</div><div class="conversation-tool-progress-list" data-conversation-tool-progress>${renderConversationTurnTimelineBlock(turnTimeline.liveTurn, { live: true, waterfall: true })}</div><div class="conversation-stream-body"><div class="conversation-markdown" data-conversation-search-text data-conversation-stream-text>${renderMarkdown(stream.text)}</div><span class="conversation-stream-caret" aria-hidden="true"></span></div>${renderConversationCompletionNotice(stream)}</article>` : ""}
       ${turnTimeline.orphanTurns.map((turn) => renderConversationTurnTimelineBlock(turn)).join("")}
     </div>
   `;
@@ -19880,6 +21098,17 @@ function renderDagProposalSummary() {
   const proposalWarningsMarkup = warnings.length
     ? `<div class="alert warn inline-alert proposal-integrity-warning" role="alert"><strong>Plan needs attention</strong><ul>${warnings.slice(0, 6).map((warning) => `<li>${escapeHtml(warning)}</li>`).join("")}</ul></div>`
     : "";
+  const decisionMode = String(activeProposal?.orchestration_decision?.mode || "").toLowerCase();
+  const publicPlanLabel = decisionMode === "direct"
+    ? "Direct task"
+    : activeProposal?.dag_definition?.source?.template_id
+      ? "Workflow template"
+      : "Workflow";
+  const publicDecisionLabel = decisionMode === "direct"
+    ? "Direct"
+    : decisionMode
+      ? "Workflow"
+      : "Not resolved";
   const durableActions = sessionId
     ? `
       <div class="orchestrator-actions">
@@ -19895,9 +21124,9 @@ function renderDagProposalSummary() {
       <div class="proposal-business-summary">
         <div><span class="badge ${statusTone(proposalStatus)}">${escapeHtml(proposalStatusLabel(proposalStatus))}</span><strong>${escapeHtml(activeProposal.title || "Execution plan")}</strong></div>
         <p>${escapeHtml(activeProposal.summary || "Review the proposed steps and Agent responsibilities before execution starts.")}</p>
-        <div class="proposal-summary-facts"><span>${escapeHtml(`${executableNodeCount} executable step${executableNodeCount === 1 ? "" : "s"}`)}</span><span>${escapeHtml(activeProposal.orchestration_decision?.mode ? `${activeProposal.orchestration_decision.mode} plan` : "Orchestrated plan")}</span><span>${escapeHtml(capabilityGapCount ? `${capabilityGapCount} capability gap${capabilityGapCount === 1 ? "" : "s"}` : "Agents ready")}</span></div>
+        <div class="proposal-summary-facts"><span>${escapeHtml(`${executableNodeCount} executable step${executableNodeCount === 1 ? "" : "s"}`)}</span><span>${escapeHtml(publicPlanLabel)}</span><span>${escapeHtml(capabilityGapCount ? `${capabilityGapCount} capability gap${capabilityGapCount === 1 ? "" : "s"}` : "Agents ready")}</span></div>
       </div>
-      <details class="proposal-protocol-details"><summary>Plan details</summary><div class="rail-kv-list compact-kv-list proposal-protocol-meta"><div><strong>Decision</strong><span>${escapeHtml(activeProposal.orchestration_decision?.mode || "not resolved")}${activeProposal.orchestration_decision?.risk_level ? ` / ${escapeHtml(activeProposal.orchestration_decision.risk_level)} risk` : ""}</span></div><div><strong>Source</strong><span>${escapeHtml(activeProposal.dag_definition?.source?.kind || "legacy")}</span></div><div><strong>Agent readiness</strong><span>${escapeHtml(capabilityPlanStatus || "not checked")}${capabilityGapCount ? ` / ${escapeHtml(String(capabilityGapCount))} blocking gap(s)` : ""}</span></div><div><strong>Proposal ID</strong><span>${escapeHtml(activeProposal.proposal_id)}</span></div><div><strong>Compiled DAG</strong><span>${escapeHtml(activeProposal.compiled_agent_dag_id || "not compiled")}</span></div></div>${renderProposalTracePanel()}</details>
+      <details class="proposal-protocol-details"><summary>Plan details</summary><div class="rail-kv-list compact-kv-list proposal-protocol-meta"><div><strong>Execution</strong><span>${escapeHtml(publicDecisionLabel)}${activeProposal.orchestration_decision?.risk_level ? ` / ${escapeHtml(activeProposal.orchestration_decision.risk_level)} risk` : ""}</span></div><div><strong>Source</strong><span>${escapeHtml(activeProposal.dag_definition?.source?.kind || "legacy")}</span></div><div><strong>Agent readiness</strong><span>${escapeHtml(capabilityPlanStatus || "not checked")}${capabilityGapCount ? ` / ${escapeHtml(String(capabilityGapCount))} blocking gap(s)` : ""}</span></div><div><strong>Proposal ID</strong><span>${escapeHtml(activeProposal.proposal_id)}</span></div><div><strong>Compiled workflow</strong><span>${escapeHtml(activeProposal.compiled_agent_dag_id || "not compiled")}</span></div></div>${renderProposalTracePanel()}</details>
     `
     : state.planner.proposalLoading
       ? '<p class="muted">Loading durable proposals...</p>'
@@ -19996,7 +21225,7 @@ function renderMissionSpecCompact(detail) {
       </section>
     `;
   }
-  const contract = detail?.mission_spec_contract?.executionContract || detail?.session?.mission_spec_contract?.executionContract || null;
+  const contract = readMissionSpecContract(detail)?.executionContract || null;
   const decision = state.planner.activeProposal?.orchestration_decision || detail?.orchestration_state?.current_decision || null;
   const routeModel = currentTaskExecutionRouteModel(detail);
   return `
@@ -20125,7 +21354,12 @@ function buildTaskExperience(detail = state.workspaceDetail) {
 
 function renderTaskGuidance(detail, experience = buildTaskExperience(detail)) {
   const guidance = experience.guidance;
-  const signals = guidance.signals || [];
+  if (guidance.hidden) return "";
+  const completedGuidance = guidance.phase === "result";
+  const signals = (guidance.signals || []).filter((signal) =>
+    String(signal?.label || "").toLowerCase() !== "progress" &&
+    !["none", "pending"].includes(String(signal?.value || "").toLowerCase()),
+  );
   const guidanceBusy = state.planning ||
     isActionLoading("task-quality", getWorkspaceSelectedRunId(detail) || "") ||
     isActionLoading("task-agent-dag-retry", detail?.agent_dag?.dag_id || "");
@@ -20145,20 +21379,45 @@ function renderTaskGuidance(detail, experience = buildTaskExperience(detail)) {
       ? "Allow one sandbox command to use the public network."
       : `Allow ${liveDesktopApproval.capability_id || "this capability"} for this task.`,
   } : null);
+  // Keep the primary path to four user-facing phases. Internal lifecycle
+  // stages (confirm/review/recovery) remain available in the detail panels.
+  const visualLifecycle = [
+    { id: "understand", label: "Understand request" },
+    { id: "plan", label: "Review plan" },
+    { id: "run", label: "Run task" },
+    { id: "done", label: "Deliver result" },
+  ];
+  const hasWorkflow = Boolean(detail?.agent_dag || detail?.latest_run ||
+    detail?.workspace_state?.latest_proposal_id || guidance.decisionKind === "plan_review");
+  const visualPhase = ["intake", "clarify"].includes(guidance.phase)
+    ? 0
+    : ["prepare", "ready"].includes(guidance.phase)
+      ? 1
+      : guidance.phase === "decision"
+        ? guidance.decisionKind === "delivery_review"
+          ? 3
+          : guidance.decisionKind === "plan_review"
+            ? 1
+            : 2
+        : ["running", "paused", "recovery"].includes(guidance.phase)
+          ? 2
+          : ["verification", "result"].includes(guidance.phase)
+            ? 3
+            : Math.min(1, Number(guidance.stage?.index || 0));
   return `
-    <section class="task-guidance-panel task-guidance-${escapeHtml(guidance.phase)}" data-task-phase="${escapeHtml(guidance.phase)}">
-      <div class="task-guidance-heading">
+    <${completedGuidance ? "details" : "section"} class="task-guidance-panel task-guidance-${escapeHtml(guidance.phase)}" data-task-status-card data-task-phase="${escapeHtml(guidance.phase)}">
+      <${completedGuidance ? "summary" : "div"} class="task-guidance-heading">
         <div>
           <span class="task-start-kicker">Next step</span>
           <h3>${escapeHtml(guidance.title)}</h3>
-          <p>${escapeHtml(guidance.reason || guidance.detail)}</p>
+          ${completedGuidance ? "" : `<p>${escapeHtml(guidance.reason || guidance.detail)}</p>`}
         </div>
-        <span class="badge ${escapeHtml(guidance.tone)}">${escapeHtml(guidance.statusLabel)}</span>
-      </div>
-      ${guidance.stage ? `<div class="task-lifecycle" aria-label="Task lifecycle">
-        ${guidance.stage.steps.map((step, index) => `<div class="task-lifecycle-step ${index < guidance.stage.index ? "complete" : index === guidance.stage.index ? "current" : "pending"}" ${index === guidance.stage.index ? 'aria-current="step"' : ""}><span>${index < guidance.stage.index ? "&#10003;" : index + 1}</span><small>${escapeHtml(step.label)}</small></div>`).join("")}
+        <span class="task-guidance-heading-meta"><span class="badge ${escapeHtml(guidance.tone)}">${escapeHtml(guidance.statusLabel)}</span>${completedGuidance ? '<span class="task-guidance-disclosure" aria-hidden="true"><span class="task-guidance-disclosure-closed">Show details</span><span class="task-guidance-disclosure-open">Hide details</span><i></i></span>' : ""}</span>
+      </${completedGuidance ? "summary" : "div"}>
+      ${completedGuidance ? `<p class="task-guidance-detail">${escapeHtml(guidance.reason || guidance.detail)}</p>` : ""}
+      ${guidance.stage && hasWorkflow ? `<div class="task-lifecycle" aria-label="Task lifecycle">
+        ${visualLifecycle.map((step, index) => `<div class="task-lifecycle-step ${index < visualPhase ? "complete" : index === visualPhase ? "current" : "pending"}" ${index === visualPhase ? 'aria-current="step"' : ""}><span>${index < visualPhase ? "&#10003;" : index + 1}</span><small>${escapeHtml(step.label)}</small></div>`).join("")}
       </div>` : ""}
-      ${guidance.progressLabel || guidance.activeWorkLabel ? `<div class="task-guidance-context"><span><small>Progress</small><strong>${escapeHtml(guidance.progressLabel || "Ready")}</strong></span>${guidance.activeWorkLabel ? `<span><small>Active work</small><strong>${escapeHtml(guidance.activeWorkLabel)}</strong></span>` : ""}</div>` : ""}
       ${signals.length ? `<div class="task-guidance-signals">
         ${signals
           .slice(0, 3)
@@ -20203,7 +21462,7 @@ function renderTaskGuidance(detail, experience = buildTaskExperience(detail)) {
       ${guidance.primaryAction ? `<div class="task-guidance-actions">
         <button class="${guidance.actionTone === "secondary" ? "secondary" : "primary"}" data-action="${escapeHtml(guidance.primaryAction)}" ${guidanceBusy ? "disabled" : ""}>${guidanceBusy ? "Working..." : escapeHtml(guidance.primaryLabel)}</button>
       </div>` : ""}
-    </section>
+    </${completedGuidance ? "details" : "section"}>
   `;
 }
 
@@ -20261,17 +21520,20 @@ function renderGeneratedDecisionQueue(detail, experience = buildTaskExperience(d
     ? `<section class="task-generated-band task-decision-band ${confirmationError ? "has-error" : ""}"><div><span class="task-start-kicker">Execution plan</span><h3>${escapeHtml(confirmationError?.title || proposalReview.title)}</h3><p>${escapeHtml(confirmationError?.detail || proposalReview.detail)}</p>${confirmationError ? `<small>${escapeHtml(`${confirmationError.code} / ${confirmationError.stage}`)}</small>` : ""}</div>${proposalOwnsPrimaryAction ? primaryActionButton : ""}</section>`
     : "";
   if (!decisions) return proposalDecision;
+  // File review is already the page's Next step; avoid a second blocking banner.
+  if (!approvals && !inputs && workspaceChanges && options.showPrimaryAction === false &&
+    guidance.decisionKind === "delivery_review") return proposalDecision;
   const summary = [
     approvals ? `${approvals} approval${approvals === 1 ? "" : "s"}` : "",
     inputs ? `${inputs} input request${inputs === 1 ? "" : "s"}` : "",
-    workspaceChanges ? "1 workspace Change Set" : "",
+    workspaceChanges ? "Workspace files awaiting review" : "",
   ].filter(Boolean).join(" / ");
-  const generatedFiles = workspaceChanges && detail?.workspace_change_set?.origin === "artifact";
+  const generatedFiles = workspaceChanges && !approvals && !inputs && isGeneratedFileChangeSet(detail.workspace_change_set);
   const title = generatedFiles
     ? `${detail.workspace_change_set.changes?.length || 0} generated file${detail.workspace_change_set.changes?.length === 1 ? " is" : "s are"} ready`
     : decisions === 1 ? "1 item needs your review" : `${decisions} items need your review`;
   const detailText = generatedFiles
-    ? "The verified files are downloadable now. Save them to this Task Workspace without leaving the task."
+    ? "Preview the generated files, then save them to your workspace when ready."
     : summary;
   // The decision surface projects the canonical guidance action once. Human
   // Gate cards keep their local Approve / Reject / Input controls.
@@ -20286,33 +21548,45 @@ function renderGeneratedProgress(detail) {
 
 function renderTaskExecutionCenterTrigger(detail) {
   const proposal = dagProposalReviewPresentation(state.planner.activeProposal);
+  if (!hasTaskActivity(detail) && !proposal.visible) return "";
   const result = taskResultPresentation(detail);
   const runbook = buildTaskRunbook(detail || {});
+  const guidance = buildTaskExperience(detail).guidance;
+  const receiptGate = guidance?.decisionKind === "dispatch_receipt";
   const progress = taskProgressPresentation({
     dagStatus: detail?.agent_dag?.status || "",
     steps: runbook.steps,
-    guidance: buildTaskExperience(detail).guidance,
+    guidance,
+    progress: runbook.progress,
   });
-  const total = runbook.steps.length;
-  const active = runbook.activeCount > 0 || ["running", "queued", "dispatching"].includes(runbook.dagStatus);
+  const total = runbook.progressTotal ?? runbook.steps.length;
+  const active = !receiptGate && (runbook.activeCount > 0 || ["running", "queued", "dispatching"].includes(runbook.dagStatus));
   const label = proposal.visible
     ? proposal.blocked ? "Plan blocked" : "Review plan"
-    : ["succeeded", "blocked", "failed", "awaiting_change_review"].includes(result.status)
+    : receiptGate
+      ? guidance.statusLabel
+      : ["succeeded", "blocked", "failed", "awaiting_change_review"].includes(result.status)
       ? result.label
     : total
       ? active ? "Execution progress" : progress.label
       : "Task details";
-  const count = total ? `${runbook.completedCount}/${total}` : "";
-  const tone = proposal.blocked ? "warn" : active ? "info" : result.tone || progress.tone;
+  const count = total ? `${runbook.progressCompleted ?? runbook.completedCount}/${total}` : "";
+  const tone = proposal.blocked ? "warn" : receiptGate ? "warn" : active ? "info" : result.tone || progress.tone;
   const open = !taskRailIsCollapsed();
   const action = proposal.visible ? "review-task-plan" : "open-task-rail-tab";
   return `<button class="task-execution-center-trigger ${escapeHtml(tone)} ${open ? "selected" : ""}" type="button" data-action="${action}" data-tab="task" aria-expanded="${open}" title="Open task breakdown, live Agent work, decisions, and outputs"><span class="task-progress-status-dot ${escapeHtml(tone)} ${active ? "is-running" : ""}" aria-hidden="true"></span><span>${escapeHtml(label)}</span>${count ? `<b>${escapeHtml(count)}</b>` : ""}</button>`;
 }
 
+function renderTaskFilesHeaderEntry(detail) {
+  const { resultItems } = buildTaskResultItems(detail);
+  return renderTaskFilesEntry(resultItems.length, !taskRailIsCollapsed(detail) && state.ui.taskRailTab === "outputs");
+}
+
 function renderTaskActivityHeaderEntry(detail) {
+  if (!hasTaskActivity(detail)) return "";
   const runbook = buildTaskRunbook(detail || {});
-  const total = runbook.steps.length;
-  const count = total ? `${runbook.completedCount}/${total}` : "";
+  const total = runbook.progressTotal ?? runbook.steps.length;
+  const count = total ? `${runbook.progressCompleted ?? runbook.completedCount}/${total}` : "";
   const active = runbook.activeCount > 0 || ["running", "queued", "dispatching"].includes(runbook.dagStatus);
   const open = !taskRailIsCollapsed(detail);
   const tone = active
@@ -20377,7 +21651,7 @@ function delegationStatusTone(status) {
   if (["completed", "accepted"].includes(value)) return "success";
   if (["failed", "cancelled"].includes(value)) return "danger";
   if (["running", "working"].includes(value)) return "info";
-  if (["waiting_human", "blocked"].includes(value)) return "warn";
+  if (["waiting_human", "blocked", "incomplete"].includes(value)) return "warn";
   return "neutral";
 }
 
@@ -20390,22 +21664,13 @@ function delegationStatusLabel(status) {
     working: "Working",
     waiting_human: "Waiting for approval",
     blocked: "Blocked",
+    incomplete: "Incomplete",
     completed: "Completed",
     failed: "Failed",
     cancelled: "Cancelled",
     skipped: "Skipped",
   };
   return labels[String(status || "")] || String(status || "Queued");
-}
-
-function renderAgentDelegationRunState(status) {
-  const tone = delegationStatusTone(status);
-  const running = isAgentDelegationRunning(status);
-  const label = delegationStatusLabel(status);
-  return `<span class="badge agent-delegation-run-state ${tone} ${running ? "is-running" : ""}" data-agent-delegation-status title="${escapeHtml(running ? "Agent is actively processing this task" : label)}">
-    <span class="status-dot ${tone} ${running ? "agent-running-indicator" : ""}" aria-hidden="true"></span>
-    <span>${escapeHtml(label)}</span>
-  </span>`;
 }
 
 function renderAgentReadableValue(value, depth = 0) {
@@ -20450,6 +21715,7 @@ function subAgentResultPreview(presentation) {
   const result = presentation.result;
   if (!result) return "Waiting for this Agent to start.";
   if (!result.structured) return result.text;
+  if (typeof result.structured.summary === "string" && result.structured.summary.trim()) return result.structured.summary.trim();
   const labels = visibleAgentResultEntries(result.structured).map(([key]) => agentFieldLabel(key));
   return labels.length ? `Returned ${labels.slice(0, 3).join(", ")}${labels.length > 3 ? ` and ${labels.length - 3} more` : ""}.` : "Returned a structured result.";
 }
@@ -20471,7 +21737,7 @@ function renderSubAgentTaskConversation(messages) {
     ${renderSubAgentConversationPresentation(presentation, { agentName: binding.agent_name || "Agent" })}
     ${renderSubAgentResult(presentation.result)}
     ${historicalTurns.map((turn) => renderConversationTurnTimelineBlock(turn)).join("")}
-    ${stream ? `<article class="orchestrator-message orchestrator streaming ${stream.terminalStatus ? "is-terminal" : ""}" data-conversation-search-item data-conversation-stream-id="${escapeHtml(stream.requestId)}"><header><span>${escapeHtml(binding.agent_name || "Agent")}</span><small class="conversation-source provider">${escapeHtml(stream.model || "Connecting...")}</small></header><div class="conversation-phase" data-conversation-phase data-phase="${escapeHtml(stream.phase?.phase || "accepted")}">${escapeHtml(stream.phase?.summary || "Working on the request")}</div><div class="conversation-tool-progress-list" data-conversation-tool-progress>${renderConversationTurnTimelineBlock(turnTimeline.liveTurn, { live: true, waterfall: true })}</div><div class="conversation-stream-body"><div class="conversation-markdown" data-conversation-search-text data-conversation-stream-text>${renderMarkdown(stream.text)}</div><span class="conversation-stream-caret" aria-hidden="true"></span></div>${renderConversationCompletionNotice(stream)}</article>` : ""}
+    ${stream ? `<article class="orchestrator-message orchestrator streaming ${stream.terminalStatus ? "is-terminal" : ""}" data-conversation-search-item data-conversation-stream-id="${escapeHtml(stream.requestId)}"><header><span>${escapeHtml(binding.agent_name || "Agent")}</span><small class="conversation-source provider">${escapeHtml(stream.model || "Connecting...")}</small></header><div class="conversation-phase" data-conversation-phase data-phase="${escapeHtml(stream.phase?.phase || "accepted")}">${escapeHtml(stream.phase?.summary || "Working on the request")}</div><div data-conversation-reasoning>${renderConversationReasoningProgress(stream.reasoningProgress)}</div><div class="conversation-tool-progress-list" data-conversation-tool-progress>${renderConversationTurnTimelineBlock(turnTimeline.liveTurn, { live: true, waterfall: true })}</div><div class="conversation-stream-body"><div class="conversation-markdown" data-conversation-search-text data-conversation-stream-text>${renderMarkdown(stream.text)}</div><span class="conversation-stream-caret" aria-hidden="true"></span></div>${renderConversationCompletionNotice(stream)}</article>` : ""}
     ${resultMessage ? renderConversationChangeReceipt(resultMessage) : ""}
     ${!presentation.assignment && !presentation.conversation.length && !presentation.result ? '<p class="muted conversation-empty">This Agent has not started working yet.</p>' : ""}
   </div>`;
@@ -20502,8 +21768,10 @@ function renderAgentDelegationPanel(detail = state.workspaceDetail) {
     dagStatus: dag?.status,
     steps,
     guidance: deriveTaskGuidance(detail),
+    progress: runbook.progress,
   });
-  const { completed, running, waiting, failed } = progress;
+  const { completed, running, waiting, failed, cancelled = 0 } = progress;
+  const progressTotal = runbook.progressTotal ?? steps.length;
   const progressLabel = progress.label;
   const changes = Array.isArray(detail?.workspace_change_set?.changes) ? detail.workspace_change_set.changes : [];
   const fileCount = changes.length || (Array.isArray(detail?.workspace_files) ? detail.workspace_files.length : 0);
@@ -20535,6 +21803,7 @@ function renderAgentDelegationPanel(detail = state.workspaceDetail) {
     running ? `${running} running` : "",
     completed ? `${completed} completed` : "",
     attentionCount ? `${attentionCount} blocked / waiting` : "",
+    cancelled ? `${cancelled} cancelled` : "",
   ].filter(Boolean).join(" · ") || `${steps.length} step${steps.length === 1 ? "" : "s"}`;
   // The run book is a diagnostic surface, not the primary conversation. Keep
   // it collapsed until the user explicitly opens it, including while a Human
@@ -20545,11 +21814,11 @@ function renderAgentDelegationPanel(detail = state.workspaceDetail) {
     <summary>
       <span class="task-progress-status-dot ${summaryTone} ${running ? "is-running" : ""}" aria-hidden="true"></span>
       <span class="task-progress-summary-copy"><strong>${escapeHtml(currentStepRecord?.title || dag?.title || progressLabel)}</strong><small>${escapeHtml(`${agentStatusAggregate} / Orchestrator run book / ${agentCount || steps.filter((step) => isExecutableAgentNode(step.node, step)).length} Agent${(agentCount || steps.filter((step) => isExecutableAgentNode(step.node, step)).length) === 1 ? "" : "s"}`)}${runtimeSummary ? ` / ${escapeHtml(runtimeSummary.models.join(", ") || "model unavailable")}${runtimeSummary.totalTokens ? ` / ${escapeHtml(formatTokenCount(runtimeSummary.totalTokens))} tokens` : ""}` : ""}</small></span>
-      <span class="task-progress-summary-meta"><span>${escapeHtml(`Step ${currentStep} of ${steps.length}`)}</span>${fileCount ? `<span>${escapeHtml(`${fileCount} file${fileCount === 1 ? "" : "s"} changed`)}</span>` : ""}${addedLines ? `<b class="is-added">+${escapeHtml(String(addedLines))}</b>` : ""}${deletedLines ? `<b class="is-deleted">-${escapeHtml(String(deletedLines))}</b>` : ""}<i aria-hidden="true">&#8250;</i></span>
+      <span class="task-progress-summary-meta"><span>${escapeHtml(`Step ${currentStep} of ${progressTotal}`)}</span>${fileCount ? `<span>${escapeHtml(`${fileCount} file${fileCount === 1 ? "" : "s"} changed`)}</span>` : ""}${addedLines ? `<b class="is-added">+${escapeHtml(String(addedLines))}</b>` : ""}${deletedLines ? `<b class="is-deleted">-${escapeHtml(String(deletedLines))}</b>` : ""}<i aria-hidden="true">&#8250;</i></span>
     </summary>
     <div class="task-progress-expanded">
-      <header><span><strong>Orchestrator run book</strong><small>${escapeHtml(`${runbook.controlLabel}. ${completed} of ${steps.length} task steps complete.`)}</small></span><div><button class="secondary" type="button" data-action="open-task-rail-tab" data-tab="outputs">Outputs</button>${hasPreview ? '<button class="secondary" type="button" data-action="open-task-rail-tab" data-tab="preview">Preview</button>' : ""}</div></header>
-      <div class="task-progress-segments" role="progressbar" aria-label="Task progress" aria-valuemin="0" aria-valuemax="${escapeHtml(String(steps.length))}" aria-valuenow="${escapeHtml(String(completed))}">
+      <header><span><strong>Orchestrator run book</strong><small>${escapeHtml(`${runbook.controlLabel}. ${completed} of ${progressTotal} task steps complete.`)}</small></span><div><button class="secondary" type="button" data-action="open-task-rail-tab" data-tab="outputs">Outputs</button>${hasPreview ? '<button class="secondary" type="button" data-action="open-task-rail-tab" data-tab="preview">Preview</button>' : ""}</div></header>
+      <div class="task-progress-segments" role="progressbar" aria-label="Task progress" aria-valuemin="0" aria-valuemax="${escapeHtml(String(progressTotal))}" aria-valuenow="${escapeHtml(String(completed))}">
         ${steps.map((item) => `<span class="${escapeHtml(guideStepTone(item.status))} ${item.status === "working" ? "is-running" : ""}" title="${escapeHtml(`${item.title}: ${guideStepLabel(item.status)}`)}"></span>`).join("")}
       </div>
       <div class="task-runbook" aria-live="polite" aria-label="Live Orchestrator run book">
@@ -20569,7 +21838,7 @@ function renderAgentDelegationPanel(detail = state.workspaceDetail) {
             ${step.activities.map((activity) => `<div class="task-runbook-event ${escapeHtml(activity.tone)}"><span class="task-runbook-event-icon" aria-hidden="true">&gt;</span><span><strong>${escapeHtml(activity.title)}</strong>${activity.summary && activity.summary !== activity.title ? `<small>${escapeHtml(activity.summary)}</small>` : ""}</span>${activity.timestamp ? `<time>${escapeHtml(formatWorkspaceTimestamp(activity.timestamp))}</time>` : ""}</div>`).join("")}
           </div>
           ${step.changedFiles.length || step.deliverables.length ? `<div class="task-runbook-receipt"><span class="badge ${step.acceptanceStatus === "verified" ? "success" : step.acceptanceStatus === "rejected" ? "danger" : "warn"}">${escapeHtml(step.acceptanceStatus)}</span><span>${escapeHtml(step.deliverables.slice(0, 2).join(" / ") || `${step.changedFiles.length} changed file${step.changedFiles.length === 1 ? "" : "s"}`)}</span>${step.changedFiles.slice(0, 3).map((file) => file.change_set_id ? `<button type="button" data-action="open-workspace-diff-preview" data-change-set-id="${escapeHtml(file.change_set_id)}" data-path="${escapeHtml(file.relative_path || "")}" title="Preview this step's change"><code>${escapeHtml(file.relative_path || "Changed file")}</code></button>` : `<code>${escapeHtml(file.relative_path || "Changed file")}</code>`).join("")}${step.changedFiles.length > 3 ? `<small>+${escapeHtml(String(step.changedFiles.length - 3))} more</small>` : ""}</div>` : ""}
-          ${renderPendingTaskAgentDagGate(detail, step.step_id)}
+          ${agentInspectionView.renderPendingTaskAgentDagGate(detail, step.step_id)}
           ${inspection.available ? `<button class="task-runbook-inspect" type="button" data-action="open-agent-delegation-conversation" data-dag-id="${escapeHtml(dag?.dag_id || "")}" data-node-id="${escapeHtml(step.step_id)}" title="${escapeHtml(inspection.detail)}">${escapeHtml(inspection.label)}</button>` : ""}
         </article>`;
       }).join("")}
@@ -20578,382 +21847,33 @@ function renderAgentDelegationPanel(detail = state.workspaceDetail) {
   </details>`;
 }
 
-function taskTimelineItemAction(item) {
-  if (item.nodeId) {
-    return `data-action="open-agent-delegation-conversation" data-dag-id="${escapeHtml(item.dagId || state.workspaceDetail?.agent_dag?.dag_id || "")}" data-node-id="${escapeHtml(item.nodeId)}"`;
-  }
-  if (item.changeSetId) {
-    return `data-action="open-workspace-diff-preview" data-change-set-id="${escapeHtml(item.changeSetId)}" data-path="${escapeHtml(item.relativePath || "")}"`;
-  }
-  if (item.artifactId) {
-    return `data-action="open-artifact-preview" data-artifact-id="${escapeHtml(item.artifactId)}"`;
-  }
-  if (item.group === "decisions") return 'data-action="open-task-inbox"';
-  return "";
-}
-
-function renderTaskActivityTimeline(detail = state.workspaceDetail) {
-  const items = buildTaskTimeline(detail || {}, { limit: 120, summaryOnly: true });
-  if (!items.length) return "";
-  const filter = ["all", "conversation", "agents", "tools", "files", "decisions"].includes(state.ui.taskTimelineFilter)
-    ? state.ui.taskTimelineFilter
-    : "all";
-  const counts = taskTimelineFilters(items);
-  const filtered = filterTaskTimeline(items, filter);
-  const visible = state.ui.taskTimelineExpanded ? filtered : filtered.slice(0, 8);
-  const labels = {
-    all: "All",
-    conversation: "Conversation",
-    agents: "Agents",
-    tools: "Tools",
-    files: "Files",
-    decisions: "Decisions",
-  };
-  return `<details class="task-activity-panel" data-workspace-focus="task-activity" aria-label="Task activity" ${state.ui.taskTimelineExpanded ? "open" : ""}>
-    <summary class="task-activity-heading"><div><span class="task-start-kicker">Activity</span><h3>Recent activity</h3><p>Agent work, decisions, and outputs. Open for the full timeline.</p></div><span class="badge neutral">${escapeHtml(String(items.length))}</span></summary>
-    <div class="task-activity-filters" role="tablist" aria-label="Filter task activity">
-      ${Object.entries(labels).map(([id, label]) => `<button id="task-activity-tab-${id}" type="button" role="tab" aria-controls="task-activity-panel" tabindex="${filter === id ? "0" : "-1"}" aria-selected="${filter === id}" class="${filter === id ? "selected" : ""}" data-action="set-task-timeline-filter" data-filter="${id}">${escapeHtml(label)}<span>${escapeHtml(String(counts[id] || 0))}</span></button>`).join("")}
-    </div>
-    <div id="task-activity-panel" class="task-activity-list" role="tabpanel" aria-labelledby="task-activity-tab-${filter}">
-      ${visible.map((item) => {
-        const action = taskTimelineItemAction(item);
-        const tag = action ? "button" : "article";
-        return `<${tag} class="task-activity-item ${escapeHtml(item.tone)}" ${action} ${action ? 'type="button"' : ""}>
-          <span class="task-activity-marker"><span class="status-dot ${escapeHtml(item.tone)} ${item.status === "running" ? "agent-running-indicator" : ""}"></span></span>
-          <span class="task-activity-copy"><strong>${escapeHtml(item.title)}</strong><small>${escapeHtml(item.summary)}</small></span>
-          <span class="task-activity-meta"><span>${escapeHtml(labels[item.group] || item.group)}</span><time>${escapeHtml(formatWorkspaceTimestamp(item.timestamp))}</time></span>
-        </${tag}>`;
-      }).join("") || '<div class="task-activity-empty">No activity matches this filter.</div>'}
-    </div>
-    ${filtered.length > 8 ? `<button class="task-activity-toggle" type="button" data-action="toggle-task-timeline">${state.ui.taskTimelineExpanded ? "Show recent activity" : `Show all ${filtered.length}`}</button>` : ""}
-  </details>`;
-}
-
-function agentRunEventLabel(type) {
-  return ({
-    "task.assigned": "Task assigned",
-    "agent.started": "Agent started",
-    "agent.progress": "Working",
-    "agent.message.completed": "Result returned",
-    "agent.reasoning.delta": "Thinking",
-    "tool.started": "Tool started",
-    "tool.waiting_approval": "Waiting for approval",
-    "tool.completed": "Tool completed",
-    "tool.failed": "Tool failed",
-    "checkpoint.saved": "Checkpoint saved",
-    "artifact.created": "Artifact created",
-    "handoff.returned": "Returned to Orchestrator",
-    "agent.completed": "Completed",
-    "agent.failed": "Failed",
-    "agent.cancelled": "Cancelled",
-  })[String(type || "")] || "Agent activity";
-}
-
-function agentRunEventTone(event) {
-  if (event?.status === "succeeded") return "success";
-  if (event?.status === "failed" || event?.status === "cancelled") return "danger";
-  if (event?.status === "running") return "info";
-  if (event?.status === "waiting") return "warn";
-  return "neutral";
-}
-
-function isTerminalAgentRunEvent(event) {
-  return ["agent.completed", "agent.failed", "agent.cancelled"].includes(String(event?.type || ""));
-}
-
-function renderAgentActivityTimeline(item) {
-  const rawEvents = Array.isArray(item.events) ? item.events : [];
-  const events = rawEvents.filter((event) => event.type !== "agent.message.delta" && event.type !== "agent.reasoning.delta");
-  // Raw reasoning (chain-of-thought) deltas are aggregated into a single
-  // collapsible "Thinking" block rather than interleaved with narrative/tool
-  // activity, so the process timeline stays scannable.
-  const reasoningText = rawEvents
-    .filter((event) => event.type === "agent.reasoning.delta")
-    .sort((left, right) => Number(left.sequence || 0) - Number(right.sequence || 0))
-    .map((event) => (typeof event.payload?.text === "string" ? event.payload.text : ""))
-    .join("");
-  const thinkingBlock = reasoningText
-    ? `<details class="agent-activity-event is-thinking" ${isAgentDelegationRunning(item.status) ? "open" : ""}>
-        <summary><span class="status-dot info" aria-hidden="true"></span><span>Thinking</span><small>chain-of-thought</small></summary>
-        <p>${escapeHtml(reasoningText)}</p>
-      </details>`
-    : "";
-  // Provider-visible narrative deltas are useful process updates, but a
-  // Reviewer response is a protocol JSON envelope and must stay in Outputs.
-  const reviewer = String(item.role || item.agent_role || "").toLowerCase() === "reviewer";
-  const narrativeEvents = reviewer
-    ? []
-    : buildAgentEventConversation(rawEvents)
-      .filter((entry) => entry.source === "event")
-      .map((entry, index) => ({
-        event_id: `narrative:${entry.sequence || index}`,
-        sequence: Number(entry.sequence || 0),
-        type: "agent.narrative",
-        status: isAgentDelegationRunning(item.status) ? "running" : "succeeded",
-        summary: entry.text,
-        created_at: entry.created_at || "",
-      }));
-  const processEvents = [...events, ...narrativeEvents].sort((left, right) => Number(left.sequence || 0) - Number(right.sequence || 0));
-  const activeSequence = isAgentDelegationRunning(item.status) ? Number(processEvents.at(-1)?.sequence || 0) : 0;
-  const historical = !processEvents.length
-    ? `<div class="agent-live-empty"><strong>${escapeHtml(delegationStatusLabel(item.status))}</strong><p>No live events were recorded for this historical Agent run.</p></div>`
-    : "";
-  return `<div class="agent-activity-timeline" data-agent-activity-timeline>
-    ${thinkingBlock}
-    ${processEvents.map((event) => {
-      const tone = agentRunEventTone(event);
-      const toolName = typeof event.payload?.tool_name === "string" ? event.payload.tool_name : "";
-      const running = activeSequence > 0 && Number(event.sequence || 0) === activeSequence;
-      const label = event.type === "agent.narrative" ? "Agent update" : agentRunEventLabel(event.type);
-      return `<article class="agent-activity-event ${tone} ${event.type === "agent.narrative" ? "is-narrative" : ""} ${running ? "is-running" : ""}">
-        <span class="status-dot ${tone} ${running ? "agent-running-indicator" : ""}" aria-hidden="true"></span>
-        <div><header><strong>${escapeHtml(label)}</strong><time>${escapeHtml(formatWorkspaceTimestamp(event.created_at))}</time></header><p>${escapeHtml(event.summary || label)}</p>${toolName ? `<small>${escapeHtml(toolName)}</small>` : ""}</div>
-      </article>`;
-    }).join("")}
-    ${historical}
-  </div>`;
-}
-
-function renderAgentActivityPanel(item) {
-  const actions = Array.isArray(item.actions) ? item.actions : [];
-  return `${renderAgentActivityTimeline(item)}
-    ${actions.length ? `<section class="agent-delegation-actions"><strong>Commands and tools</strong>${actions.map((action) => `<details><summary><span class="status-dot ${action.status === "succeeded" ? "success" : action.status === "failed" ? "danger" : "warn"}"></span><span>${escapeHtml(action.tool_name || "Agent action")}</span><small>${escapeHtml(action.status || "running")}</small></summary><div class="agent-action-readable"><div><strong>Input</strong>${renderAgentReadableValue(action.arguments || {})}</div>${action.result ? `<div><strong>Output</strong>${renderAgentReadableValue(action.result)}</div>` : ""}${action.error_code ? `<div><strong>Error</strong><p>${escapeHtml(action.error_code)}</p></div>` : ""}</div></details>`).join("")}</section>` : ""}`;
-}
-
-function renderAgentConversationPanel(item, presentation) {
-  const inspection = agentStepInspectionPresentation(item, item);
-  const turnTimeline = cachedConversationHistoryTimeline(item.messages, item.actions);
-  // Narrative deltas and progress updates belong to Process. Keep the
-  // Conversation tab focused on user-visible exchanges and durable replies.
-  const conversationPresentation = {
-    ...presentation,
-    conversation: (presentation.conversation || []).filter((entry) => !["event", "progress"].includes(entry.source)),
-  };
-  return `${renderSubAgentConversationPresentation(conversationPresentation, {
-    agentName: item.agent_name,
-    live: !["completed", "failed", "cancelled", "blocked"].includes(String(item.status || "")),
-  })}
-    <section class="agent-conversation-process"><header><strong>Process</strong><small>Progress updates, commands, tools, and lifecycle events</small></header>${renderAgentActivityTimeline(item)}</section>
-    ${turnTimeline.turns.map((turn) => renderConversationTurnTimelineBlock(turn)).join("")}
-    ${!presentation.assignment && !presentation.conversation.length && !presentation.result ? `<div class="agent-live-empty"><strong>${escapeHtml(inspection.label)}</strong><p>${escapeHtml(inspection.detail)}</p></div>` : ""}`;
-}
-
-function renderAgentStepReceipt(item) {
-  const resultOutput = item?.result_output && typeof item.result_output === "object" ? item.result_output : {};
-  const deliverables = Array.isArray(resultOutput.deliverables)
-    ? resultOutput.deliverables.filter((entry) => typeof entry === "string" && entry.trim())
-    : [];
-  const changedFiles = Array.isArray(item?.changed_files) ? item.changed_files : [];
-  const acceptanceCriteria = Array.isArray(item?.acceptance_criteria) ? item.acceptance_criteria : [];
-  const verificationSteps = Array.isArray(item?.verification_steps) ? item.verification_steps : [];
-  const acceptance = item?.acceptance_result || {};
-  const acceptanceStatus = String(acceptance.status || "pending");
-  const evidence = acceptance.evidence && typeof acceptance.evidence === "object" ? acceptance.evidence : {};
-  const hasEvidence = Object.keys(evidence).length > 0;
-  if (!item?.latest_result_id && !deliverables.length && !changedFiles.length && !acceptanceCriteria.length) return "";
-  return `<section class="agent-step-receipt">
-    <header><span><small>Step receipt</small><strong>${escapeHtml(item.latest_result_id ? "Result registered" : "Expected result")}</strong></span><span class="badge ${acceptanceStatus === "verified" ? "success" : acceptanceStatus === "rejected" ? "danger" : "warn"}">${escapeHtml(acceptanceStatus)}</span></header>
-    ${deliverables.length ? `<div class="agent-step-receipt-group"><small>Deliverables</small><ul>${deliverables.map((entry) => `<li>${escapeHtml(entry)}</li>`).join("")}</ul></div>` : ""}
-    ${changedFiles.length ? `<div class="agent-step-receipt-group"><small>Changed files</small><div class="agent-step-file-list">${changedFiles.map((file) => file.change_set_id ? `<button type="button" data-action="open-workspace-diff-preview" data-change-set-id="${escapeHtml(file.change_set_id)}" data-path="${escapeHtml(file.relative_path || "")}"><code>${escapeHtml(file.relative_path || "Changed file")}</code><span>${escapeHtml(`${file.kind || "modified"} / +${Number(file.added_lines || 0)} -${Number(file.deleted_lines || 0)}`)}</span></button>` : `<span><code>${escapeHtml(file.relative_path || "Changed file")}</code><small>${escapeHtml(file.kind || "modified")}</small></span>`).join("")}</div></div>` : ""}
-    ${acceptanceCriteria.length ? `<details class="agent-step-acceptance"><summary>Acceptance and verification</summary><div><small>Acceptance criteria</small><ul>${acceptanceCriteria.map((criterion) => `<li>${escapeHtml(criterion)}</li>`).join("")}</ul>${verificationSteps.length ? `<small>Verification steps</small><ul>${verificationSteps.map((step) => `<li>${escapeHtml(step)}</li>`).join("")}</ul>` : ""}${hasEvidence ? `<small>Recorded evidence</small>${renderAgentReadableValue(evidence)}` : ""}</div></details>` : ""}
-  </section>`;
-}
-
-function renderAgentOutputsPanel(item, presentation) {
-  return `${renderSubAgentResult(presentation.result, { title: "Latest result" })}
-    ${renderAgentStepReceipt(item)}
-    ${item.artifacts?.length ? `<section class="agent-delegation-artifacts"><strong>Artifacts</strong>${item.artifacts.map((artifact) => artifact.uri ? `<a href="${escapeHtml(artifact.uri)}" download>${escapeHtml(artifact.name || "Artifact")}</a>` : `<span>${escapeHtml(artifact.name || "Artifact")}</span>`).join("")}</section>` : ""}
-    ${!presentation.result && !item.latest_result_id && !item.artifacts?.length ? '<div class="agent-live-empty"><strong>No outputs yet.</strong></div>' : ""}`;
-}
-
-function renderPendingTaskAgentDagGate(detail, nodeId) {
-  const gate = pendingAgentDagGateForStep(detail, nodeId);
-  if (!gate) return "";
-  const continueLabel = gate.category === "workspace_runtime" ? "Retry after runtime is ready" : "Continue";
-  return `<details class="agent-step-acceptance task-agent-gate-control" data-task-agent-gate-id="${escapeHtml(gate.gate_id)}">
-    <summary><span>Waiting for you</span><span class="badge warn">Action required</span></summary>
-    <div><p>${escapeHtml(gate.prompt || "This Agent needs a decision before it can continue.")}</p><small>${escapeHtml(`${gate.gate_type || "approval"}${gate.category ? ` / ${gate.category}` : ""}`)}</small>${gate.gate_type === "input" ? `<label class="agent-gate-input"><span>Response</span><textarea rows="2" data-task-gate-response="${escapeHtml(gate.gate_id)}" placeholder="Add a response (optional)"></textarea></label>` : ""}<div class="agent-gate-actions"><button class="secondary danger-action" type="button" data-action="resolve-task-agent-dag-gate" data-dag-id="${escapeHtml(gate.dag_id || detail?.agent_dag?.dag_id || "")}" data-gate-id="${escapeHtml(gate.gate_id)}" data-decision="stop" ${state.planning ? "disabled" : ""}>Reject</button><button class="primary" type="button" data-action="resolve-task-agent-dag-gate" data-dag-id="${escapeHtml(gate.dag_id || detail?.agent_dag?.dag_id || "")}" data-gate-id="${escapeHtml(gate.gate_id)}" data-decision="continue" ${state.planning ? "disabled" : ""}>${escapeHtml(state.planning ? "Submitting..." : gate.gate_type === "input" ? "Submit" : continueLabel === "Continue" ? "Approve" : continueLabel)}</button></div></div>
-  </details>`;
-}
-
-function renderAgentSummaryPanel(item, presentation, detail = state.workspaceDetail) {
-  const blocker = ["waiting_human", "blocked", "failed"].includes(String(item.status || "").toLowerCase())
-    ? item.latest_summary || "This Agent needs attention before it can continue."
-    : "";
-  return `<div class="agent-summary-panel">
-    <section><small>Objective</small><p>${escapeHtml(item.objective || item.node_name || "No objective provided.")}</p></section>
-    <section><small>${["completed", "succeeded"].includes(String(item.status || "").toLowerCase()) ? "Final summary" : "Current summary"}</small><div class="conversation-markdown">${renderMarkdown(item.latest_summary || subAgentResultPreview(presentation))}</div></section>
-    ${blocker ? `<section class="agent-summary-blocker"><small>Blocker</small><p>${escapeHtml(blocker)}</p></section>` : ""}
-    ${renderPendingTaskAgentDagGate(detail, item.node_id)}
-    <div class="agent-summary-facts"><span><small>Status</small>${renderAgentDelegationRunState(item.status)}</span><span><small>Outputs</small><strong>${escapeHtml(String((item.artifacts || []).length))}</strong></span><span><small>Conversation</small><strong>${escapeHtml(String((item.messages || []).length))}</strong></span></div>
-    ${!(item.artifacts || []).length ? renderAgentStepReceipt(item) : ""}
-    ${(item.artifacts || []).length ? renderAgentOutputsPanel(item, presentation) : ""}
-  </div>`;
-}
-
-function agentEventStreamLabel() {
-  if (agentEventStreamStatus === "open") return "Live";
-  if (agentEventStreamStatus === "error") return "Reconnecting";
-  if (agentEventStreamStatus === "connecting") return "Connecting";
-  return "Recorded";
-}
-
-function renderAgentDelegationLiveSurface() {
-  const dagId = state.ui.agentDelegationDagId;
-  const nodeId = state.ui.agentDelegationNodeId;
-  const rawItem = resolveAgentDelegationForNode(state.workspaceDetail, { dagId, nodeId });
-  if (!rawItem) return;
-  const item = effectiveAgentDelegationForInspection(rawItem, state.workspaceDetail);
-  const presentation = buildSubAgentConversationPresentation({
-    messages: Array.isArray(item.messages) ? item.messages : [],
-    objective: item.objective,
-    latestSummary: item.latest_summary,
-    latestResult: item.latest_result,
-    events: item.events,
-  });
-  const activity = document.querySelector("[data-agent-activity-panel]");
-  const summary = document.querySelector("[data-agent-summary-panel]");
-  const conversation = document.querySelector("[data-agent-conversation-panel]");
-  const outputs = document.querySelector("[data-agent-outputs-panel]");
-  const streamState = document.querySelector("[data-agent-event-stream-state]");
-  const runState = document.querySelector("[data-agent-delegation-status]");
-  const footerState = document.querySelector("[data-agent-delegation-footer-state]");
-  const footerActions = document.querySelector("[data-agent-delegation-footer-actions]");
-  const drawer = document.querySelector("[data-agent-delegation-drawer]");
-  if (activity) activity.innerHTML = renderAgentActivityPanel(item, presentation);
-  if (summary) summary.innerHTML = renderAgentSummaryPanel(item, presentation, state.workspaceDetail);
-  if (conversation) conversation.innerHTML = renderAgentConversationPanel(item, presentation);
-  if (outputs) outputs.innerHTML = renderAgentOutputsPanel(item, presentation);
-  if (runState) runState.outerHTML = renderAgentDelegationRunState(item.status);
-  const inspection = agentStepInspectionPresentation(item, item);
-  if (footerState) footerState.textContent = item.child_session_id ? "Full Agent task available" : inspection.detail;
-  if (footerActions) {
-    footerActions.innerHTML = `${item.child_session_id ? `<button class="primary" type="button" data-action="open-agent-delegation-task" data-session-id="${escapeHtml(item.child_session_id)}">Open full task</button>` : ""}<button class="secondary" type="button" data-action="close-agent-delegation-conversation">Close</button>`;
-  }
-  if (drawer) {
-    if (isAgentDelegationRunning(item.status)) drawer.setAttribute("aria-busy", "true");
-    else drawer.removeAttribute("aria-busy");
-  }
-  if (streamState) {
-    streamState.textContent = agentEventStreamLabel();
-    streamState.className = `agent-event-stream-state ${agentEventStreamStatus}`;
-    streamState.title = agentEventStreamError || "Agent activity stream";
-  }
-}
-
-function appendLiveAgentRunEvent(event) {
-  const delegations = state.workspaceDetail?.agent_delegations || [];
-  const item = delegations.find((delegation) => delegation.agent_run_id === event.agent_run_id);
-  if (!item) return;
-  const events = [...(item.events || []), event];
-  item.events = [...new Map(events.map((candidate) => [candidate.event_id, candidate])).values()]
-    .sort((left, right) => Number(left.sequence || 0) - Number(right.sequence || 0))
-    .slice(-500);
-  item.latest_event_sequence = Math.max(Number(item.latest_event_sequence || 0), Number(event.sequence || 0));
-  item.status = agentDelegationStatusFromEvent(item.status, event);
-  if (["running", "waiting_human", "blocked", "completed", "failed", "cancelled"].includes(item.status)) {
-    item.child_session_status = item.status === "blocked" ? "waiting_human" : item.status;
-  }
-  if (event.type === "agent.message.completed") {
-    if (typeof event.payload?.text === "string" && event.payload.text.trim()) item.latest_summary = event.payload.text.trim();
-    if (event.payload?.result && typeof event.payload.result === "object") item.latest_result = event.payload.result;
-  }
-  renderAgentDelegationLiveSurface();
-}
-
-function openAgentEventStream(item) {
-  closeAgentEventStream();
-  const effectiveItem = item ? effectiveAgentDelegationForInspection(item, state.workspaceDetail) : null;
-  if (!effectiveItem?.agent_run_id) return;
-  if (["completed", "failed", "cancelled", "blocked", "waiting_human"].includes(String(effectiveItem.status || ""))) return;
-  agentEventStreamRunId = effectiveItem.agent_run_id;
-  agentEventStreamStatus = "connecting";
-  const afterSequence = Number(item.latest_event_sequence || item.events?.at(-1)?.sequence || 0);
-  const source = new EventSource(`/api/agent-runs/${encodeURIComponent(item.agent_run_id)}/events/stream?after_sequence=${encodeURIComponent(String(afterSequence))}`);
-  agentEventStreamSource = source;
-  source.addEventListener("open", () => {
-    if (agentEventStreamSource !== source) return;
-    agentEventStreamStatus = "open";
-    agentEventStreamError = "";
-    renderAgentDelegationLiveSurface();
-  });
-  source.addEventListener("agent.event", (streamEvent) => {
-    if (agentEventStreamSource !== source) return;
-    try {
-      const event = JSON.parse(streamEvent.data);
-      if (event?.agent_run_id !== agentEventStreamRunId) return;
-      appendLiveAgentRunEvent(event);
-      if (isTerminalAgentRunEvent(event)) {
-        source.close();
-        agentEventStreamSource = null;
-        agentEventStreamRunId = "";
-        agentEventStreamStatus = "idle";
-        agentEventStreamError = "";
-        renderAgentDelegationLiveSurface();
-      }
-    } catch (error) {
-      agentEventStreamError = error.message || "Agent event could not be parsed.";
-    }
-  });
-  source.addEventListener("error", () => {
-    if (agentEventStreamSource !== source) return;
-    agentEventStreamStatus = "error";
-    agentEventStreamError = "Agent activity stream is reconnecting.";
-    renderAgentDelegationLiveSurface();
-  });
-}
-
-function renderAgentDelegationConversationModal(detail = state.workspaceDetail) {
-  const dagId = state.ui.agentDelegationDagId;
-  const nodeId = state.ui.agentDelegationNodeId;
-  if (!nodeId) return "";
-  const rawItem = resolveAgentDelegationForNode(detail, { dagId, nodeId });
-  if (!rawItem) return "";
-  const item = effectiveAgentDelegationForInspection(rawItem, detail);
-  const messages = Array.isArray(item.messages) ? item.messages : [];
-  const presentation = buildSubAgentConversationPresentation({
-    messages,
-    objective: item.objective,
-    latestSummary: item.latest_summary,
-    latestResult: item.latest_result,
-    events: item.events,
-  });
-  const selectedTab = ["conversation", "outputs"].includes(state.ui.agentDelegationTab)
-    ? state.ui.agentDelegationTab
-    : "conversation";
-  const inspection = agentStepInspectionPresentation(item, item);
-  return `<div class="agent-delegation-backdrop">
-    <section class="agent-delegation-drawer" role="dialog" aria-modal="true" aria-label="${escapeHtml(item.role_label || item.node_name)} conversation" data-agent-delegation-drawer data-dag-id="${escapeHtml(dagId)}" data-node-id="${escapeHtml(nodeId)}">
-      <header class="agent-delegation-drawer-header"><div><span class="task-start-kicker">Agent work</span><h3>${escapeHtml(item.role_label || item.node_name)}</h3><p>${escapeHtml(item.agent_name)} / ${escapeHtml(item.model || "model unavailable")}</p></div><button class="icon-button" type="button" data-action="close-agent-delegation-conversation" title="Close" aria-label="Close Agent work">&#10005;</button></header>
-      <div class="agent-delegation-drawer-meta">${renderAgentDelegationRunState(item.status)}<span>${escapeHtml(item.objective || item.node_name)}</span><span class="agent-event-stream-state ${agentEventStreamStatus}" data-agent-event-stream-state>${escapeHtml(agentEventStreamLabel())}</span></div>
-      <nav class="agent-delegation-tabs" role="tablist" aria-label="Agent task views">
-        ${[["conversation", "Conversation"], ["outputs", "Outputs"]].map(([tab, label]) => `<button id="agent-delegation-tab-${tab}" type="button" role="tab" aria-controls="agent-delegation-panel-${tab}" tabindex="${selectedTab === tab ? "0" : "-1"}" aria-selected="${selectedTab === tab}" class="${selectedTab === tab ? "active" : ""}" data-action="select-agent-delegation-tab" data-tab="${tab}">${label}</button>`).join("")}
-      </nav>
-      <div class="agent-delegation-drawer-body">
-        <section id="agent-delegation-panel-conversation" role="tabpanel" aria-labelledby="agent-delegation-tab-conversation" class="agent-delegation-tab-panel ${selectedTab === "conversation" ? "active" : ""}" data-agent-conversation-panel>${renderAgentConversationPanel(item, presentation)}</section>
-        <section id="agent-delegation-panel-outputs" role="tabpanel" aria-labelledby="agent-delegation-tab-outputs" class="agent-delegation-tab-panel ${selectedTab === "outputs" ? "active" : ""}" data-agent-outputs-panel>${renderAgentOutputsPanel(item, presentation)}</section>
-      </div>
-      <footer class="agent-delegation-drawer-footer"><span data-agent-delegation-footer-state>${escapeHtml(item.child_session_id ? "Full Agent task available" : inspection.detail)}</span><div data-agent-delegation-footer-actions>${item.child_session_id ? `<button class="primary" type="button" data-action="open-agent-delegation-task" data-session-id="${escapeHtml(item.child_session_id)}">Open full task</button>` : ""}<button class="secondary" type="button" data-action="close-agent-delegation-conversation">Close</button></div></footer>
-    </section>
-  </div>`;
-}
-
 function renderTaskConversationRail(messages, options = {}) {
   const visibleMessages = getVisibleOrchestratorMessages(messages);
+  const conversationMessageCount = getConversationMessageCount(state.workspaceDetail, visibleMessages);
+  const waitState = state.workspaceDetail?.wait_state || null;
   const conversationTargets = getConversationTargets();
-  const unavailableConversationTargets = getUnavailableConversationTargets();
   const conversationTarget = getTaskConversationTarget(state.workspaceDetail);
   const sendingTarget = getSelectedConversationTarget(conversationTargets) || conversationTarget;
+  const disabledVerifiedConnection = providerConnectionSetupState(state.providerConnections).disabledVerifiedConnections[0] || null;
+  const modelLoading = state.registryLoading;
+  const modelSetupAction = modelLoading
+    ? '<span class="task-model-loading" role="status">Loading models...</span>'
+    : disabledVerifiedConnection
+      ? `<button class="secondary" type="button" data-action="enable-provider-connection" data-connection-id="${escapeHtml(disabledVerifiedConnection.connection_id)}" ${state.providerConnectionEnablingId ? "disabled" : ""}>${state.providerConnectionEnablingId ? "Enabling..." : "Enable connection"}</button>`
+      : '<button class="secondary" type="button" data-action="open-studio-setup">Set up model</button>';
   const attachments = filterConversationInputAttachments(state.workspaceDetail?.attachments);
+  const pendingConversationFiles = Array.isArray(state.pendingConversationFiles) ? state.pendingConversationFiles : [];
+  const mentionFiles = workspaceMentionFiles();
   const currentSessionId = state.workspaceDetail?.session?.session_id || "";
   const conversationSearch = conversationSearchState(currentSessionId);
   const ownerSessionId = state.workspaceDetail?.session?.metadata?.coding_workspace_owner_session_id || "";
   const parentTaskId = ownerSessionId && ownerSessionId !== currentSessionId ? ownerSessionId : "";
   const latestProviderMessage = [...messages].reverse().find(
-    (message) => message.content?.response_source === "provider",
+    (message) => conversationMessageContent(message).response_source === "provider",
   );
+  const latestProviderContent = latestProviderMessage ? conversationMessageContent(latestProviderMessage) : null;
   const conversationTargetDetail = latestProviderMessage
-    ? `${latestProviderMessage.content?.protocol || "provider"} / requested ${latestProviderMessage.content?.requested_model || latestProviderMessage.content?.model || "model"} / returned ${latestProviderMessage.content?.response_model || "unknown"}`
+    ? `${latestProviderContent?.protocol || "provider"} / requested ${latestProviderContent?.requested_model || latestProviderContent?.model || "model"} / returned ${latestProviderContent?.response_model || "unknown"}`
     : conversationTarget
       ? "This Session is pinned to this Provider Connection and model."
       : "No verified Provider Connection is available for this Session.";
@@ -20970,27 +21890,36 @@ function renderTaskConversationRail(messages, options = {}) {
   const activeConversation = state.conversationStream?.sessionId === currentSessionId
     ? state.conversationStream.completed ? null : state.conversationStream
     : null;
+  const queuedConversationMessages = state.conversationQueueSessionId === currentSessionId && Array.isArray(state.conversationQueue)
+    ? state.conversationQueue
+    : [];
+  const queuedConversationNeedsRecovery = queuedConversationMessages.some((item) => item?.last_error || item?.delivery_state === "awaiting_receipt");
+  const queuedConversationNeedsReview = queuedConversationMessages.some((item) => item?.delivery_state === "recovery_required");
+  const sendDisabled = planningBlocksTaskComposerSend() || state.attachmentSaving || !state.planner.intent.trim() || !sendingTarget;
   const interruptLoading = activeConversation
     ? isActionLoading("conversation-interrupt", activeConversation.requestId)
     : false;
   const interruptRequested = activeConversation?.stopRequested === true;
   const checkpointNotice = !terminalAgentDag && !activeAgentDag && checkpoint?.status === "resumable"
-    ? `<div class="task-checkpoint-notice resumable ${providerResponseTimedOut ? "provider-timeout" : providerContinuationRejected ? "provider-rejected" : ""}"><span class="status-dot warn"></span><span><strong>${providerResponseTimedOut ? "Model response timed out" : providerContinuationRejected ? "Model continuation rejected" : manuallyInterrupted ? "Task paused and saved" : "Response paused"}</strong><small>${escapeHtml(providerResponseTimedOut ? "The model did not respond before the wait limit. Task state is saved; retry now or choose another model." : providerContinuationRejected ? "The Provider rejected the request after completed tools were returned. Those results are saved; retry from the checkpoint or choose another model." : manuallyInterrupted ? "You stopped this response. Conversation history, completed work, and generated files are saved; continue whenever you are ready." : checkpoint.next_action || "Continue from the saved task state.")}</small></span><div class="task-checkpoint-actions">${providerResponseTimedOut || providerContinuationRejected ? '<button class="secondary" type="button" data-action="open-conversation-model-picker">Switch model</button>' : ""}<button class="primary" type="button" data-action="resume-task-checkpoint" ${state.planning ? "disabled" : ""}>${providerResponseTimedOut ? "Retry now" : providerContinuationRejected ? "Retry from saved state" : "Continue"}</button></div></div>`
+    ? `<div class="task-checkpoint-notice resumable ${providerResponseTimedOut ? "provider-timeout" : providerContinuationRejected ? "provider-rejected" : ""}"><span class="status-dot warn"></span><span><strong>${providerResponseTimedOut ? "Model response timed out" : providerContinuationRejected ? "Model continuation rejected" : manuallyInterrupted ? "Task paused and saved" : "Response paused"}</strong><small>${escapeHtml(providerResponseTimedOut ? "The model did not respond before the wait limit. Task state is saved; retry now or choose another model." : providerContinuationRejected ? "The Provider rejected the request after completed tools were returned. Those results are saved; retry from the checkpoint or choose another model." : manuallyInterrupted ? "You stopped this response. Conversation history, completed work, and generated files are saved; continue whenever you are ready." : checkpoint.next_action || "Continue from the saved task state.")}</small></span><div class="task-checkpoint-actions">${providerResponseTimedOut || providerContinuationRejected ? '<button class="secondary" type="button" data-action="open-conversation-model-picker">Switch model</button>' : ""}${options.center ? "" : `<button class="primary" type="button" data-action="resume-task-checkpoint" ${state.planning ? "disabled" : ""}>${providerResponseTimedOut ? "Retry now" : providerContinuationRejected ? "Retry from saved state" : "Continue"}</button>`}</div></div>`
     : !terminalAgentDag && !activeAgentDag && checkpoint?.status === "waiting_human" && !hasWorkspaceReview
-      ? `<div class="task-checkpoint-notice waiting"><span class="status-dot info"></span><span><strong>${proposalReview.regenerationRequired ? "Plan needs regeneration" : proposalReview.visible ? "Plan ready for review" : "Waiting for you"}</strong><small>${escapeHtml(checkpoint.next_action || proposalReview.detail || "Provide the requested decision or input.")}</small></span>${proposalReview.visible ? `<button class="primary" type="button" data-action="review-task-plan">${proposalReview.regenerationRequired ? "Open plan" : "Review plan"}</button>` : ""}</div>`
+      ? `<div class="task-checkpoint-notice waiting"><span class="status-dot info"></span><span><strong>${proposalReview.regenerationRequired ? "Plan needs regeneration" : proposalReview.visible ? "Plan ready for review" : taskAttentionPresentation(waitState, checkpoint.status).label}</strong><small>${escapeHtml(waitState?.next_action || checkpoint.next_action || proposalReview.detail || "Review the saved task state.")}</small></span>${proposalReview.visible && !options.center ? `<button class="primary" type="button" data-action="review-task-plan">${proposalReview.regenerationRequired ? "Open plan" : "Review plan"}</button>` : ""}</div>`
       : "";
   const executionRoute = currentTaskExecutionRouteModel(state.workspaceDetail);
+  const conversationGuidance = buildTaskExperience(state.workspaceDetail).guidance;
   const workflowSuggestion = executionRoute.workflowSuggested && !state.planner.activeProposal && !state.workspaceDetail?.dag_proposal
     ? `<div class="task-checkpoint-notice workflow-suggestion"><span class="status-dot info"></span><span><strong>Workflow suggested</strong><small>${escapeHtml(executionRoute.reason)} Nothing has been created.</small></span><button class="secondary" type="button" data-action="create-dag-proposal" ${state.planner.proposalSaving ? "disabled" : ""}>${state.planner.proposalSaving ? "Preparing..." : "Review workflow plan"}</button></div>`
     : "";
   return `<section class="task-conversation-rail ${options.center ? "task-conversation-center" : ""} ${parentTaskId ? "has-parent-task" : ""}" data-workspace-focus="task-conversation">
     <header class="task-conversation-rail-header">
-      <div class="task-conversation-title-row"><div><span class="task-start-kicker">Conversation</span><h3>Task conversation</h3></div><div class="task-conversation-header-actions">${renderTaskActivityHeaderEntry(state.workspaceDetail)}<button class="icon-button task-conversation-search-toggle" type="button" data-action="open-conversation-search" title="Search conversation" aria-label="Search conversation" aria-expanded="${conversationSearch.open}">&#128269;</button>${currentSessionId ? `<button class="task-session-id-copy" type="button" data-action="copy-session-id" data-session-id="${escapeHtml(currentSessionId)}" title="Copy Session ID: ${escapeHtml(currentSessionId)}" aria-label="Copy Session ID ${escapeHtml(currentSessionId)}"><span class="task-session-copy-icon" aria-hidden="true"></span><code>${escapeHtml(compactSessionId(currentSessionId))}</code></button>` : ""}<span class="task-conversation-message-count">${escapeHtml(`${visibleMessages.length} message${visibleMessages.length === 1 ? "" : "s"}`)}</span>${options.center ? "" : '<button class="icon-button task-conversation-toggle" data-action="hide-task-conversation" title="Hide conversation" aria-label="Hide conversation">&#10005;</button>'}</div></div>
+      <div class="task-conversation-title-row"><div><span class="task-start-kicker">Conversation</span><h3>Task conversation</h3></div><div class="task-conversation-header-actions">${renderTaskActivityHeaderEntry(state.workspaceDetail)}${renderTaskFilesHeaderEntry(state.workspaceDetail)}<button class="icon-button task-conversation-search-toggle" type="button" data-action="open-conversation-search" title="Search conversation" aria-label="Search conversation" aria-expanded="${conversationSearch.open}">&#128269;</button>${currentSessionId ? `<button class="task-session-id-copy" type="button" data-action="copy-session-id" data-session-id="${escapeHtml(currentSessionId)}" title="Copy Session ID: ${escapeHtml(currentSessionId)}" aria-label="Copy Session ID ${escapeHtml(currentSessionId)}"><span class="task-session-copy-icon" aria-hidden="true"></span><code>${escapeHtml(compactSessionId(currentSessionId))}</code></button>` : ""}<span class="task-conversation-message-count">${escapeHtml(`${conversationMessageCount} message${conversationMessageCount === 1 ? "" : "s"}`)}</span>${options.center ? "" : '<button class="icon-button task-conversation-toggle" data-action="hide-task-conversation" title="Hide conversation" aria-label="Hide conversation">&#10005;</button>'}</div></div>
       ${conversationSearch.open ? `<div class="task-conversation-search" role="search"><label><span aria-hidden="true">&#128269;</span><input type="search" data-field="conversation.query" value="${escapeHtml(conversationSearch.query)}" placeholder="Search this conversation" aria-label="Search this conversation" autocomplete="off" /></label><span class="task-conversation-search-status" data-conversation-search-status aria-live="polite">${conversationSearch.query ? "Searching..." : "Type to search"}</span><button class="icon-button" type="button" data-action="previous-conversation-search-match" title="Previous match (Shift + Enter)" aria-label="Previous search match" disabled>&#8593;</button><button class="icon-button" type="button" data-action="next-conversation-search-match" title="Next match (Enter)" aria-label="Next search match" disabled>&#8595;</button><button class="icon-button" type="button" data-action="close-conversation-search" title="Close search" aria-label="Close conversation search">&#10005;</button></div>` : ""}
     </header>
     ${parentTaskId ? `<div class="subagent-parent-banner"><span><strong>Sub Agent task</strong><small>This conversation belongs to a delegated DAG node.</small></span><button class="secondary" type="button" data-action="open-parent-agent-task" data-session-id="${escapeHtml(parentTaskId)}">Back to main task</button></div>` : ""}
     <section class="orchestrator-chat-panel task-conversation-panel">
       <div class="task-conversation-scroll" data-task-conversation-scroll>
+        ${state.workspaceDetail?.conversation_summary?.has_more ? `<button class="secondary task-conversation-load-earlier" type="button" data-action="load-earlier-conversation-messages" ${state.workspaceDetail.conversation_summary.loading_older ? "disabled" : ""}>${state.workspaceDetail.conversation_summary.loading_older ? "Loading earlier messages..." : "Load earlier messages"}</button>` : ""}
+        ${state.workspaceDetail?.conversation_summary?.error ? `<div class="alert danger inline-alert" role="alert">${escapeHtml(state.workspaceDetail.conversation_summary.error)}</div>` : ""}
         ${renderOrchestratorConversation(messages)}
         ${workflowSuggestion}
         ${checkpointNotice}
@@ -20998,9 +21927,14 @@ function renderTaskConversationRail(messages, options = {}) {
         <div class="task-memory-recommendations" data-task-memory-recommendations>${renderTaskMemoryRecommendationContent()}</div>
       </div>
       <div class="orchestrator-composer task-chat-composer" data-conversation-file-drop="true">
+        <div class="task-composer-context" aria-live="polite"><span class="status-dot ${escapeHtml(conversationGuidance?.tone || "neutral")} ${activeConversation ? "is-running" : ""}" aria-hidden="true"></span><span class="task-composer-context-status">${escapeHtml(activeConversation ? activeConversation.phase?.summary || "Working on the previous message" : conversationGuidance?.statusLabel || "Ready for your next instruction")}</span></div>
         ${attachments.length ? `<div class="task-chat-attachments">${attachments.slice(-6).map((attachment) => `<span class="task-chat-attachment" title="${escapeHtml(attachment.summary || attachment.storage_uri || attachment.name)}"><span>${escapeHtml(attachment.name || "Attached file")}</span><button class="icon-button" type="button" data-action="remove-conversation-attachment" data-attachment-id="${escapeHtml(attachment.attachment_id)}" title="Remove attachment" aria-label="Remove ${escapeHtml(attachment.name || "attachment")}" ${state.attachmentSaving ? "disabled" : ""}>&#10005;</button></span>`).join("")}</div>` : ""}
-        <textarea rows="2" aria-label="Message My Mate" data-field="planner.intent" placeholder="Message My Mate" ${state.planning ? "disabled" : ""}>${escapeHtml(state.planner.intent)}</textarea>
-        <div class="task-chat-composer-toolbar"><div class="task-chat-toolbar-start"><button class="icon-button task-chat-attach" type="button" data-action="pick-conversation-file" title="Attach files" aria-label="Attach files" ${state.attachmentSaving || state.planning ? "disabled" : ""}>&#128206;</button><input class="hidden-file-input" type="file" multiple data-field="conversation.filePicker" data-key="${escapeHtml(String(state.attachmentFilePickerKey))}" accept=".md,.txt,.json,.csv,.yaml,.yml,.xml,.html,.css,.js,.mjs,.jsx,.ts,.tsx,.py,.java,.go,.rs,.sql,.log,.ini,.toml,.sh,.svg,.pdf,.docx,.pptx,.xlsx,text/*" /><div class="task-chat-context-controls">${renderConversationModelPicker({ conversationTargets, unavailableConversationTargets, selectedTarget: sendingTarget, targetDetail: conversationTargetDetail })}${sendingTarget ? "" : '<button class="secondary" type="button" data-action="open-conversation-model-settings">Set up model</button>'}${renderTaskExecutionOptions(state.workspaceDetail)}</div></div>${activeConversation ? `<button class="secondary danger-action task-chat-stop" type="button" data-action="interrupt-conversation" title="Stop this response and save progress" aria-label="Stop and save progress" ${interruptLoading || interruptRequested ? "disabled" : ""}>${interruptLoading || interruptRequested ? "Stopping…" : "Stop"}</button>` : `<button class="icon-button primary task-chat-send" data-action="orchestrator-send-message" title="Send message (Ctrl + Enter)" aria-label="Send message" ${state.planning || !state.planner.intent.trim() || !sendingTarget ? "disabled" : ""}>&#8593;</button>`}</div>
+        ${pendingConversationFiles.length ? `<div class="task-chat-attachments" aria-label="Files waiting to attach">${pendingConversationFiles.map((file, index) => `<span class="task-chat-attachment" title="Will attach when the Task starts"><span>${escapeHtml(file?.name || `pasted-file-${index + 1}`)}</span><button class="icon-button" type="button" data-action="remove-pending-conversation-file" data-file-index="${index}" title="Remove pending file" aria-label="Remove pending file">&#10005;</button></span>`).join("")}</div>` : ""}
+        ${queuedConversationMessages.length ? `<div class="task-chat-queue" aria-live="polite"><div class="task-chat-queue-heading"><span>Waiting queue</span><small>${queuedConversationMessages.length} message${queuedConversationMessages.length === 1 ? "" : "s"}</small>${queuedConversationNeedsRecovery ? '<button class="mini-button" type="button" data-action="retry-queued-conversation-messages">Retry queued messages</button>' : ""}${queuedConversationNeedsReview ? '<button class="mini-button" type="button" data-action="review-queued-conversation-recovery">Review saved state</button>' : ""}</div>${queuedConversationMessages.map((item, index) => `<div class="task-chat-queue-item"><span class="task-chat-queue-index">${index + 1}</span><span class="task-chat-queue-text">${escapeHtml(item.content)}${item.delivery_state === "pending_acceptance" ? '<small>Not yet confirmed by server</small>' : item.delivery_state === "queued" && item.server_accepted ? '<small>Saved in server queue</small>' : item.delivery_state === "dispatching" ? '<small>Execution claimed</small>' : item.delivery_state === "recovery_required" ? '<small>Needs review of saved task state</small>' : item.delivery_state === "awaiting_receipt" ? '<small>Checking saved delivery</small>' : item.delivery_state === "awaiting_completion" ? '<small>Response still in progress</small>' : item.last_error ? '<small>Delivery needs recovery</small>' : ""}${item.last_error ? `<small>${escapeHtml(item.last_error)}</small>` : ""}</span><button class="icon-button" type="button" data-action="remove-queued-conversation-message" data-queue-id="${escapeHtml(item.queue_id)}" title="Remove from waiting queue" aria-label="Remove queued message">&#10005;</button></div>`).join("")}</div>` : ""}
+        ${mentionFiles.length ? `<div class="workspace-mention-chips" aria-label="Referenced Workspace files">${mentionFiles.map((relativePath) => `<span class="workspace-mention-chip" title="${escapeHtml(relativePath)}"><span aria-hidden="true">@</span><span>${escapeHtml(relativePath)}</span><button class="icon-button" type="button" data-action="remove-workspace-mention" data-path="${escapeHtml(relativePath)}" aria-label="Remove ${escapeHtml(relativePath)}">&#10005;</button></span>`).join("")}</div>` : ""}
+        <textarea rows="2" aria-label="Message My Mate" data-field="planner.intent" placeholder="Add context or adjust direction...">${escapeHtml(state.planner.intent)}</textarea>
+        <div class="workspace-mention-picker" data-workspace-mention-picker>${renderWorkspaceMentionPickerContent()}</div>
+        <div class="task-chat-composer-toolbar"><div class="task-chat-toolbar-start"><button class="icon-button task-chat-attach" type="button" data-action="pick-conversation-file" title="Attach files" aria-label="Attach files" ${state.attachmentSaving || (state.planning && !activeConversation) ? "disabled" : ""}>&#128206;</button><input class="hidden-file-input" type="file" multiple data-field="conversation.filePicker" data-key="${escapeHtml(String(state.attachmentFilePickerKey))}" accept=".md,.txt,.json,.csv,.yaml,.yml,.xml,.html,.css,.js,.mjs,.jsx,.ts,.tsx,.py,.java,.go,.rs,.sql,.log,.ini,.toml,.sh,.svg,.pdf,.docx,.pptx,.xlsx,image/png,image/jpeg,image/webp,image/gif,text/*" /><div class="task-chat-context-controls">${renderConversationModelPicker({ conversationTargets, selectedTarget: sendingTarget, targetDetail: conversationTargetDetail })}${sendingTarget ? "" : modelSetupAction}${renderTaskExecutionOptions(state.workspaceDetail)}</div></div>${activeConversation ? `<button class="secondary danger-action task-chat-stop" type="button" data-action="interrupt-conversation" title="Stop this response and save progress" aria-label="Stop and save progress" ${interruptLoading || interruptRequested ? "disabled" : ""}>${interruptLoading || interruptRequested ? "Stopping…" : "Stop"}</button>` : ""}<button class="icon-button primary task-chat-send" data-action="orchestrator-send-message" title="Send message (Ctrl + Enter)" aria-label="Send message" ${sendDisabled ? "disabled" : ""}>&#8593;</button></div>
       </div>
     </section>
   </section>`;
@@ -21021,12 +21955,13 @@ function renderTaskTechnicalSection(detail, missionSpec, hasProposal, hasExecuti
 
 function renderGeneratedMissionWorkspace(input) {
   const { detail, experience, messages, missionSpec, hasProposal, hasExecutionData, workspace } = input;
+  const hasActivity = hasTaskActivity(detail);
   const registry = {
     task_guidance: () => renderTaskGuidance(detail, experience),
     decision_queue: () => renderGeneratedDecisionQueue(detail, experience, { showPrimaryAction: false }),
     progress_summary: () => renderGeneratedProgress(detail),
     execution_overview: () => renderAgentDelegationPanel(detail),
-    activity_timeline: () => renderTaskActivityTimeline(detail),
+    activity_timeline: () => taskActivityView.renderTaskActivityTimeline(detail, state.ui),
     result_gallery: () => renderTaskResults(detail),
     quality_summary: () => renderTaskQuality(detail, experience),
     repair_recommendation: () => renderGeneratedRepair(experience),
@@ -21039,7 +21974,7 @@ function renderGeneratedMissionWorkspace(input) {
         { block_id: "guidance", component: "task_guidance" },
         { block_id: "decisions", component: "decision_queue" },
         { block_id: "execution", component: "execution_overview" },
-        { block_id: "activity", component: "activity_timeline" },
+        ...(hasActivity ? [{ block_id: "activity", component: "activity_timeline" }] : []),
         { block_id: "results", component: "result_gallery" },
         { block_id: "quality", component: "quality_summary" },
         { block_id: "technical", component: "technical_details" },
@@ -21056,8 +21991,8 @@ function renderGeneratedMissionWorkspace(input) {
   if (!rendered.has("execution_overview") && Array.isArray(detail?.agent_delegations) && detail.agent_delegations.length) {
     output.splice(Math.min(1, output.length), 0, `<div class="generated-mission-block" data-generated-component="execution_overview">${renderAgentDelegationPanel(detail)}</div>`);
   }
-  if (!rendered.has("activity_timeline")) {
-    output.splice(Math.min(2, output.length), 0, `<div class="generated-mission-block" data-generated-component="activity_timeline">${renderTaskActivityTimeline(detail)}</div>`);
+  if (hasActivity && !rendered.has("activity_timeline")) {
+    output.splice(Math.min(2, output.length), 0, `<div class="generated-mission-block" data-generated-component="activity_timeline">${taskActivityView.renderTaskActivityTimeline(detail, state.ui)}</div>`);
   }
   if (!rendered.has("result_gallery")) {
     output.splice(Math.min(1, output.length), 0, `<div class="generated-mission-block" data-generated-component="result_gallery">${renderTaskResults(detail)}</div>`);
@@ -21087,21 +22022,13 @@ function getConversationTargets() {
     .filter(
       (connection) =>
         connection.status === "active" &&
-        connection.verification?.status === "verified",
+        connection.verification?.status === "verified" &&
+        connection.credential_configured === true,
     )
     .flatMap((connection) => {
       const models = connection.models?.length
         ? connection.models
         : [connection.default_model].filter(Boolean);
-      return models.map((model) => ({ connection, model }));
-    });
-}
-
-function getUnavailableConversationTargets() {
-  return state.providerConnections
-    .filter((connection) => connection.status === "active" && connection.verification?.status !== "verified")
-    .flatMap((connection) => {
-      const models = connection.models?.length ? connection.models : [connection.default_model].filter(Boolean);
       return models.map((model) => ({ connection, model }));
     });
 }
@@ -21299,147 +22226,16 @@ function renderArtifactPreviewModal() {
     <div class="artifact-preview-backdrop">
       <section class="artifact-preview-modal" role="dialog" aria-modal="true" aria-label="Artifact preview">
         <header class="artifact-preview-header">
-          <div><span class="task-start-kicker">Generated output</span><h3>${escapeHtml(artifact?.name || "Artifact preview")}</h3><p>${artifact ? `${escapeHtml(formatFileSize(artifact.size_bytes) || artifact.mime_type || "Text file")} / v${escapeHtml(String(artifact.version || 1))} / ${escapeHtml(formatWorkspaceTimestamp(artifact.created_at))}` : "Loading file details..."}</p></div>
+          <div><span class="task-start-kicker">Generated output</span><h3>${escapeHtml(artifact?.name || "Artifact preview")}</h3><p>${artifact ? `${escapeHtml(formatFileSize(artifact.size_bytes) || artifact.mime_type || "Text file")} / ${detail.workspace_snapshot ? "Generated snapshot" : `v${escapeHtml(String(artifact.version || 1))}`} / ${escapeHtml(formatWorkspaceTimestamp(artifact.created_at))}` : "Loading file details..."}</p></div>
           <button class="icon-button" data-action="close-artifact-preview" title="Close" aria-label="Close artifact preview">&#10005;</button>
         </header>
-        ${artifact ? `<div class="artifact-preview-tabs" role="tablist" aria-label="Artifact views"><button class="artifact-preview-tab ${preview.tab === "preview" ? "selected" : ""}" role="tab" aria-selected="${preview.tab === "preview"}" data-action="select-artifact-preview-tab" data-tab="preview">Preview</button><button class="artifact-preview-tab ${preview.tab === "changes" ? "selected" : ""}" role="tab" aria-selected="${preview.tab === "changes"}" data-action="select-artifact-preview-tab" data-tab="changes" ${canCompare ? "" : "disabled"}>Changes${canCompare ? "" : " (first version)"}</button></div>` : ""}
+        ${artifact && !detail.workspace_snapshot ? `<div class="artifact-preview-tabs" role="tablist" aria-label="Artifact views"><button class="artifact-preview-tab ${preview.tab === "preview" ? "selected" : ""}" role="tab" aria-selected="${preview.tab === "preview"}" data-action="select-artifact-preview-tab" data-tab="preview">Preview</button><button class="artifact-preview-tab ${preview.tab === "changes" ? "selected" : ""}" role="tab" aria-selected="${preview.tab === "changes"}" data-action="select-artifact-preview-tab" data-tab="changes" ${canCompare ? "" : "disabled"}>Changes${canCompare ? "" : " (first version)"}</button></div>` : ""}
         <div class="artifact-preview-body">
           ${preview.loading ? '<div class="artifact-preview-status"><strong>Loading preview...</strong></div>' : ""}
           ${preview.error ? `<div class="alert danger">${escapeHtml(preview.error)}</div>` : ""}
           ${!preview.loading && !preview.error ? (preview.tab === "changes" ? changesContent : previewContent) : ""}
         </div>
-        <footer class="artifact-preview-footer"><span>${artifact ? escapeHtml(`${detail.versions?.length || 1} version${detail.versions?.length === 1 ? "" : "s"}`) : ""}</span><div><button class="secondary" data-action="close-artifact-preview">Close</button>${downloadUri ? `<a class="primary artifact-download-button" href="${escapeHtml(downloadUri)}" download>Download</a>` : ""}</div></footer>
-      </section>
-    </div>
-  `;
-}
-
-function closeWorkspaceDiffPreview() {
-  state.workspaceDiffPreview = {
-    open: false,
-    loading: false,
-    error: null,
-    changeSetId: "",
-    relativePath: "",
-    detail: null,
-    artifactDetails: {},
-  };
-  render();
-}
-
-function workspaceChangeArtifactResult(changeSetId, relativePath) {
-  return buildTaskResultItems(state.workspaceDetail).resultItems.find((item) =>
-    item.changeSetId === changeSetId &&
-    item.relativePath === relativePath &&
-    item.artifactId
-  ) || null;
-}
-
-function workspaceChangeArtifactPreviewKey(changeSetId, relativePath) {
-  return `${changeSetId}:${relativePath}`;
-}
-
-async function loadWorkspaceChangeArtifactPreview(changeSetId, relativePath) {
-  if (!changeSetId || !relativePath) return null;
-  const key = workspaceChangeArtifactPreviewKey(changeSetId, relativePath);
-  const cached = state.inbox.workspaceChangeArtifactDetails?.[key];
-  if (cached) return cached;
-  const artifact = workspaceChangeArtifactResult(changeSetId, relativePath);
-  const changeSet = state.inbox.workspaceChanges.find((item) => item.change_set_id === changeSetId) ||
-    (state.workspaceDetail?.workspace_change_set?.change_set_id === changeSetId
-      ? state.workspaceDetail.workspace_change_set
-      : null);
-  const sessionId = changeSet?.session_id || state.selectedSessionId || "";
-  if (!artifact?.artifactId || !sessionId) return null;
-  try {
-    const detail = await request(
-      `/api/sessions/${encodeURIComponent(sessionId)}/artifacts/${encodeURIComponent(artifact.artifactId)}`,
-    );
-    state.inbox.workspaceChangeArtifactDetails = {
-      ...(state.inbox.workspaceChangeArtifactDetails || {}),
-      [key]: detail,
-    };
-    return detail;
-  } catch {
-    // Binary metadata remains available if the richer Artifact preview fails.
-    return null;
-  }
-}
-
-async function loadWorkspaceDiffArtifactPreview(changeSetId, relativePath) {
-  const detail = await loadWorkspaceChangeArtifactPreview(changeSetId, relativePath);
-  if (detail && state.workspaceDiffPreview.open && state.workspaceDiffPreview.changeSetId === changeSetId) {
-    state.workspaceDiffPreview.artifactDetails = {
-      ...state.workspaceDiffPreview.artifactDetails,
-      [relativePath]: detail,
-    };
-  }
-}
-
-async function openWorkspaceDiffPreview(changeSetId, relativePath) {
-  if (!changeSetId) return;
-  state.workspaceDiffPreview = {
-    open: true,
-    loading: true,
-    error: null,
-    changeSetId,
-    relativePath,
-    detail: null,
-    artifactDetails: {},
-  };
-  render();
-  try {
-    const detail = await request(`/api/runtime/workspace-change-sets/${encodeURIComponent(changeSetId)}`);
-    if (!state.workspaceDiffPreview.open || state.workspaceDiffPreview.changeSetId !== changeSetId) return;
-    const changes = Array.isArray(detail.changes) ? detail.changes : [];
-    const selectedPath = changes.some((change) => change.relative_path === relativePath)
-      ? relativePath
-      : changes[0]?.relative_path || "";
-    state.workspaceDiffPreview.detail = detail;
-    state.workspaceDiffPreview.relativePath = selectedPath;
-    state.workspaceDiffPreview.loading = false;
-    if (!selectedPath) {
-      state.workspaceDiffPreview.error = "This Change Set does not contain any files.";
-    } else if (relativePath && selectedPath !== relativePath) {
-      state.workspaceDiffPreview.error = "The selected file is no longer part of this Change Set.";
-    }
-    if (selectedPath) await loadWorkspaceDiffArtifactPreview(changeSetId, selectedPath);
-  } catch (error) {
-    if (state.workspaceDiffPreview.changeSetId === changeSetId) {
-      state.workspaceDiffPreview.loading = false;
-      state.workspaceDiffPreview.error = error.message || "Workspace Diff could not be loaded.";
-    }
-  }
-  render();
-}
-
-function renderWorkspaceDiffPreviewModal() {
-  const preview = state.workspaceDiffPreview;
-  if (!preview.open) return "";
-  const changeSet = preview.detail;
-  const change = changeSet?.changes?.find((item) => item.relative_path === preview.relativePath) || null;
-  const status = changeSet?.status || "loading";
-  return `
-    <div class="artifact-preview-backdrop workspace-diff-preview-backdrop">
-      <section class="artifact-preview-modal workspace-diff-preview-modal" role="dialog" aria-modal="true" aria-label="Workspace Diff preview">
-        <header class="artifact-preview-header">
-          <div><span class="task-start-kicker">Review changes</span><h3>${escapeHtml(changeSet?.changes?.length ? `${changeSet.changes.length} changed file${changeSet.changes.length === 1 ? "" : "s"}` : "Workspace changes")}</h3><p>${change ? escapeHtml(`${preview.relativePath} / ${change.kind}`) : "Loading reviewed changes..."}</p></div>
-          <button class="icon-button" data-action="close-workspace-diff-preview" title="Close" aria-label="Close Workspace Diff preview">&#10005;</button>
-        </header>
-        <div class="artifact-preview-body workspace-diff-preview-body">
-          ${preview.loading ? '<div class="artifact-preview-status"><strong>Loading Diff...</strong></div>' : ""}
-          ${preview.error ? `<div class="alert danger">${escapeHtml(preview.error)}</div>` : ""}
-          ${!preview.loading && !preview.error && change ? `<div class="workspace-diff-review-layout">
-            <nav class="workspace-diff-review-files" aria-label="Changed files">
-              ${changeSet.changes.map((item) => `<button type="button" class="workspace-diff-review-file ${item.relative_path === preview.relativePath ? "selected" : ""}" data-action="select-workspace-diff-preview-file" data-path="${escapeHtml(item.relative_path)}" title="${escapeHtml(item.relative_path)}"><span><i class="task-workboard-file-icon" aria-hidden="true"></i><strong>${escapeHtml(item.relative_path)}</strong></span><small>${escapeHtml(item.kind)}</small></button>`).join("")}
-            </nav>
-            <section class="workspace-diff-review-content">
-              <div class="workspace-diff-review-title"><strong>${escapeHtml(preview.relativePath)}</strong><span><b class="is-added">+${escapeHtml(String(change.diff?.lines?.filter((line) => line.kind === "added").length || 0))}</b><b class="is-deleted">-${escapeHtml(String(change.diff?.lines?.filter((line) => line.kind === "deleted").length || 0))}</b></span></div>
-              ${renderWorkspaceDiff(change, preview.artifactDetails?.[preview.relativePath] || null)}
-            </section>
-          </div>` : ""}
-        </div>
-        <footer class="artifact-preview-footer"><span class="badge ${workspaceChangeTone(status)}">${escapeHtml(status)}</span><div><button class="secondary" data-action="close-workspace-diff-preview">Close</button>${status === "pending" ? `<button class="primary" data-action="review-task-workspace-change" data-change-set-id="${escapeHtml(preview.changeSetId)}">Review & apply</button>` : ""}</div></footer>
+        <footer class="artifact-preview-footer"><span>${detail?.workspace_snapshot ? "Generated snapshot; current workspace contents may differ." : artifact ? escapeHtml(`${detail.versions?.length || 1} version${detail.versions?.length === 1 ? "" : "s"}`) : ""}</span><div><button class="secondary" data-action="close-artifact-preview">Close</button>${downloadUri ? `<a class="primary artifact-download-button" href="${escapeHtml(downloadUri)}" download>Download</a>` : ""}</div></footer>
       </section>
     </div>
   `;
@@ -21496,6 +22292,7 @@ function buildTaskResultItems(detail) {
           title: change.relative_path || "Changed file",
           detail: `${String(change.kind || "modified").replace(/^./, (value) => value.toUpperCase())} / ${formatWorkspaceBytes(sizeBytes)}`,
           changeKind: change.kind || "modified",
+          canPreviewWorkspaceText: canPreviewWorkspaceText(change),
           changeSetId: changeSet.change_set_id || "",
           changeSetStatus: changeSet.status || "pending",
           origin: changeSet.origin || "runtime",
@@ -21517,7 +22314,7 @@ function buildTaskResultItems(detail) {
           deletedLines,
         };
       });
-  const primaryResultItems = mergeArtifactWorkspaceItems(artifactItems, workspaceChangeItems);
+  const primaryResultItems = mergeArtifactWorkspaceItems(artifactItems, workspaceChangeItems, detail);
   const primaryOutputKeys = new Set(primaryResultItems.flatMap(taskOutputKeys));
   const agentDagItems = agentOutputs.finalArtifacts
     .filter((artifact) => !taskOutputKeys(artifact).some((key) => primaryOutputKeys.has(key)))
@@ -21561,9 +22358,10 @@ function renderTaskResults(detail) {
                     ${item.addedLines || item.deletedLines ? `<span class="task-result-delta" aria-label="${escapeHtml(`${item.addedLines || 0} additions and ${item.deletedLines || 0} deletions`)}"><span class="is-added">+${escapeHtml(String(item.addedLines || 0))}</span><span class="is-deleted">-${escapeHtml(String(item.deletedLines || 0))}</span></span>` : `<span class="task-result-meta" title="${escapeHtml(item.detail)}">${escapeHtml(item.mimeType || item.detail || item.changeKind || "file")}</span>`}
                     <div class="task-result-actions">
                       ${item.changeSetId && item.changeSetStatus === "pending" ? `<button class="task-result-icon-action" type="button" data-action="open-workspace-diff-preview" data-change-set-id="${escapeHtml(item.changeSetId)}" data-path="${escapeHtml(item.relativePath)}" title="Preview diff for ${escapeHtml(item.title)}" aria-label="Preview diff for ${escapeHtml(item.title)}">&#177;</button>` : ""}
-                      ${item.changeSetId && item.canPreviewWorkspaceHtml && state.desktop.available && item.canOpenWorkspaceChange ? `<button class="task-result-preview-action" type="button" data-action="preview-applied-workspace-site" data-path="${escapeHtml(item.relativePath)}" data-project-id="${escapeHtml(item.projectId || "")}" title="Preview ${escapeHtml(item.title)} on localhost">Preview</button>` : ""}
+                      ${item.changeSetId && item.canPreviewWorkspaceHtml && state.desktop.available && item.canOpenWorkspaceChange ? `<button class="task-result-preview-action" type="button" data-action="preview-applied-workspace-site" data-path="${escapeHtml(item.relativePath)}" data-project-id="${escapeHtml(item.projectId || "")}" title="Preview ${escapeHtml(item.title)} on localhost">Preview site</button>` : ""}
                       ${item.changeSetId && item.changeSetStatus !== "pending" && state.desktop.available && item.canOpenWorkspaceChange ? `<button class="task-result-icon-action" type="button" data-action="open-applied-workspace-file" data-target="${item.changeKind === "deleted" ? "explorer" : "open-with"}" data-path="${escapeHtml(item.changeKind === "deleted" ? "" : item.relativePath)}" data-project-id="${escapeHtml(item.projectId || "")}" title="${item.changeKind === "deleted" ? "Open containing folder" : "Open with Windows app"}" aria-label="${item.changeKind === "deleted" ? "Open containing folder" : `Open ${escapeHtml(item.title)} with Windows app`}">${item.changeKind === "deleted" ? "&#128193;" : "&#8599;"}</button>` : ""}
-                      ${item.artifactId ? `<button class="task-result-icon-action" type="button" data-action="open-artifact-preview" data-artifact-id="${escapeHtml(item.artifactId)}" title="Preview ${escapeHtml(item.title)}" aria-label="Preview ${escapeHtml(item.title)}">&#9635;</button>` : ""}
+                      ${renderWorkspaceSnapshotAction(item, escapeHtml)}
+                      ${item.artifactId ? `<button class="task-result-preview-action" type="button" data-action="open-artifact-preview" data-artifact-id="${escapeHtml(item.artifactId)}" title="Preview ${escapeHtml(item.title)}" aria-label="Preview ${escapeHtml(item.title)}">Preview</button>` : ""}
                       ${item.artifactId && item.hasPreviousVersion ? `<button class="task-result-icon-action" type="button" data-action="open-artifact-changes" data-artifact-id="${escapeHtml(item.artifactId)}" title="Show changes for ${escapeHtml(item.title)}" aria-label="Show changes for ${escapeHtml(item.title)}">&#8644;</button>` : ""}
                       ${String(item.uri || "").startsWith("/api/") ? `<a class="task-result-download task-result-icon-action" href="${escapeHtml(item.uri)}" download title="Download ${escapeHtml(item.title)}" aria-label="Download ${escapeHtml(item.title)}">&#8595;</a>` : ""}
                     </div>
@@ -21594,12 +22392,59 @@ function renderTaskResults(detail) {
   `;
 }
 
+function taskHeaderWorkspaceName(detail = state.workspaceDetail) {
+  const session = detail?.session || {};
+  const registeredProjectId = String(
+    detail?.task_workspace?.project?.project_id || session?.metadata?.local_project_id || "",
+  );
+  const project = state.desktop.projects.find((item) => item.registeredProjectId === registeredProjectId && !item.archived);
+  return project?.name || session?.metadata?.workspace_name || "Workspace";
+}
+
+function renderTaskHeaderBreadcrumb(detail = state.workspaceDetail) {
+  return `<nav class="task-header-breadcrumb" data-task-header-breadcrumb aria-label="Task location">
+    <span>Workspace</span><i aria-hidden="true">/</i><strong>${escapeHtml(taskHeaderWorkspaceName(detail))}</strong><i aria-hidden="true">/</i><strong>Task</strong>
+  </nav>`;
+}
+
+function renderTaskHeaderContext(detail = state.workspaceDetail) {
+  const conversationTarget = getTaskConversationTarget(detail);
+  const contextItems = [
+    "Main Agent",
+    conversationTarget?.model ? `Model: ${conversationTarget.model}` : "Model not selected",
+  ];
+  return `<div class="task-header-context" data-task-header-context aria-label="Task context">
+    ${contextItems.map((item) => `<span class="task-header-context-item">${escapeHtml(item)}</span>`).join("")}
+  </div>`;
+}
+
+function renderTaskWorkspaceHeader(detail = state.workspaceDetail) {
+  const session = detail?.session || {};
+  const guidance = buildTaskExperience(detail).guidance;
+  const title = session.title || "Tasks";
+  const badgeLabel = guidance?.statusLabel || "Ready";
+  const badgeTone = guidance?.tone || statusTone(badgeLabel);
+  const status = ["decision", "recovery"].includes(guidance?.phase) ? { running: false, tone: badgeTone } : inventoryStatusPresentation(
+    currentReceiptGatePresentationStatus(session.session_id || "", session.status || badgeLabel),
+    session.session_id || "",
+    badgeTone,
+  );
+  return `${renderTaskHeaderBreadcrumb(detail)}
+    <div class="title-row task-header-title-row">
+      <span class="status-dot ${escapeHtml(status.tone)} ${status.running ? "is-running" : ""} task-title-status" data-task-title-status aria-hidden="true"></span>
+      <h2>${escapeHtml(title)}</h2>
+      <span class="badge ${escapeHtml(badgeTone)}">${escapeHtml(badgeLabel)}</span>
+    </div>
+    ${renderTaskHeaderContext(detail)}`;
+}
+
 function renderOrchestratorWorkbench() {
   const detail = state.workspaceDetail;
   const session = detail?.session || null;
   const messages = detail?.messages || [];
   const workspace = detail?.workspace_state || {};
   const title = session?.title || "What should My Mate work on?";
+  const pendingConversationFiles = Array.isArray(state.pendingConversationFiles) ? state.pendingConversationFiles : [];
   const hasExecutionData =
     !!detail?.runtime_graph ||
     !!detail?.latest_run ||
@@ -21611,9 +22456,10 @@ function renderOrchestratorWorkbench() {
   const missionSpec = getWorkspaceMissionSpec(detail);
   const hasProposal = !!state.planner?.dagDraft || !!state.planner?.candidatePlan || !!state.planner?.activeProposal;
   const conversationTargets = getConversationTargets();
-  const unavailableConversationTargets = getUnavailableConversationTargets();
   const selectedConversationTarget = getSelectedConversationTarget(conversationTargets);
   const verifiedConnection = selectedConversationTarget?.connection || null;
+  const disabledVerifiedConnection = providerConnectionSetupState(state.providerConnections).disabledVerifiedConnections[0] || null;
+  const modelLoading = state.registryLoading;
   const activeWorkspace = state.desktop.workspace;
   const taskWorkspaceReady = !state.desktop.available || !!activeWorkspace;
   if (!session) {
@@ -21631,14 +22477,15 @@ function renderOrchestratorWorkbench() {
         <section class="task-start-surface">
           <div class="task-start-inner">
             <div class="task-start-copy"><span class="task-start-kicker">New task</span><h3>${escapeHtml(title)}</h3></div>
-            <div class="task-start-suggestions" aria-label="Task starters">
-              ${taskStarters.map((starter) => `<button class="task-start-suggestion ${escapeHtml(starter.tone)}" type="button" data-action="use-task-starter" data-prompt="${escapeHtml(starter.prompt)}"><span class="task-start-suggestion-icon" aria-hidden="true">${starter.icon}</span><span><strong>${escapeHtml(starter.label)}</strong><small>${escapeHtml(starter.detail)}</small></span></button>`).join("")}
-            </div>
             ${!taskWorkspaceReady ? `<div class="task-workspace-required"><span><strong>Choose a workspace</strong><small>Tasks need a folder for context and output files.</small></span><button class="secondary" data-action="open-workspace-creator">Add Workspace</button></div>` : ""}
             <div class="task-start-composer">
+              ${pendingConversationFiles.length ? `<div class="task-chat-attachments" aria-label="Files waiting to attach">${pendingConversationFiles.map((file, index) => `<span class="task-chat-attachment" title="Will attach when the Task starts"><span>${escapeHtml(file?.name || `pasted-file-${index + 1}`)}</span><button class="icon-button" type="button" data-action="remove-pending-conversation-file" data-file-index="${index}" title="Remove pending file" aria-label="Remove pending file">&#10005;</button></span>`).join("")}</div>` : ""}
+              ${workspaceMentionFiles().length ? `<div class="workspace-mention-chips" aria-label="Referenced Workspace files">${workspaceMentionFiles().map((relativePath) => `<span class="workspace-mention-chip" title="${escapeHtml(relativePath)}"><span aria-hidden="true">@</span><span>${escapeHtml(relativePath)}</span><button class="icon-button" type="button" data-action="remove-workspace-mention" data-path="${escapeHtml(relativePath)}" aria-label="Remove ${escapeHtml(relativePath)}">&#10005;</button></span>`).join("")}</div>` : ""}
               <textarea rows="4" aria-label="Task description" data-field="planner.intent" placeholder="Describe a task, outcome, or problem...">${escapeHtml(state.planner.intent)}</textarea>
+              <div class="workspace-mention-picker" data-workspace-mention-picker>${renderWorkspaceMentionPickerContent()}</div>
               <div class="task-start-actions">
                 <div class="task-start-context">
+                  <button class="icon-button task-chat-attach" type="button" data-action="pick-conversation-file" title="Attach files" aria-label="Attach files" ${state.attachmentSaving || state.planning ? "disabled" : ""}>&#128206;</button><input class="hidden-file-input" type="file" multiple data-field="conversation.filePicker" data-key="${escapeHtml(String(state.attachmentFilePickerKey))}" accept=".md,.txt,.json,.csv,.yaml,.yml,.xml,.html,.css,.js,.mjs,.jsx,.ts,.tsx,.py,.java,.go,.rs,.sql,.log,.ini,.toml,.sh,.svg,.pdf,.docx,.pptx,.xlsx,image/png,image/jpeg,image/webp,image/gif,text/*" />
                   ${workspaceName ? `<details class="task-start-workspace-picker">
                     <summary class="task-start-workspace-chip" title="Choose a Workspace" aria-label="Task Workspace: ${escapeHtml(workspaceName)}"><span class="task-start-workspace-icon" aria-hidden="true"></span><strong>${escapeHtml(workspaceName)}</strong><span class="task-start-workspace-chevron" aria-hidden="true">&#8964;</span></summary>
                     <div class="task-start-workspace-menu">
@@ -21651,14 +22498,19 @@ function renderOrchestratorWorkbench() {
                       </div>
                     </div>
                   </details>` : ""}
-                  ${renderConversationModelPicker({ conversationTargets, unavailableConversationTargets, selectedTarget: selectedConversationTarget, targetDetail: "Model used by the Main Agent for this conversation." })}
-                  ${selectedConversationTarget ? "" : '<button class="secondary task-start-model-setup" type="button" data-action="open-conversation-model-settings">Set up model</button>'}
+                  ${renderConversationModelPicker({ conversationTargets, selectedTarget: selectedConversationTarget, targetDetail: "Model used by the Main Agent for this conversation." })}
                   ${renderTaskExecutionOptions(null)}
                 </div>
-                <button class="primary task-start-button" data-action="orchestrator-send-message" title="Start task" aria-label="${state.desktop.loading ? "Switching Workspace" : state.planning ? "Preparing task" : taskWorkspaceReady ? "Start task" : "Add Workspace first"}" ${state.desktop.loading || state.planning || !state.planner.intent.trim() || !selectedConversationTarget || !taskWorkspaceReady ? "disabled" : ""}><span aria-hidden="true">&#8593;</span><span class="visually-hidden">${state.desktop.loading ? "Switching Workspace" : state.planning ? "Preparing task" : taskWorkspaceReady ? "Start task" : "Add Workspace first"}</span></button>
+                <button class="primary task-start-button" data-action="orchestrator-send-message" title="Start task" aria-label="${state.desktop.loading ? "Switching Workspace" : planningBlocksTaskComposerSend() ? "Preparing task" : taskWorkspaceReady ? "Start task" : "Add Workspace first"}" ${state.desktop.loading || planningBlocksTaskComposerSend() || state.attachmentSaving || !state.planner.intent.trim() || !selectedConversationTarget || !taskWorkspaceReady ? "disabled" : ""}><span aria-hidden="true">&#8593;</span><span class="visually-hidden">${state.desktop.loading ? "Switching Workspace" : planningBlocksTaskComposerSend() ? "Preparing task" : taskWorkspaceReady ? "Start task" : "Add Workspace first"}</span></button>
               </div>
             </div>
-            ${verifiedConnection ? "" : `<div class="task-readiness-strip"><span class="status-dot warn"></span><span><strong>Connect a model to start</strong><small>Select a verified connection in Settings.</small></span><button class="secondary" data-action="open-studio-setup">Open Settings</button></div>`}
+            <details class="task-start-starters" ${state.missions.length ? "" : "open"}>
+              <summary>Need a starting point?</summary>
+              <div class="task-start-suggestions" aria-label="Task starters">
+                ${taskStarters.map((starter) => `<button class="task-start-suggestion ${escapeHtml(starter.tone)}" type="button" data-action="use-task-starter" data-prompt="${escapeHtml(starter.prompt)}"><span class="task-start-suggestion-icon" aria-hidden="true">${starter.icon}</span><span><strong>${escapeHtml(starter.label)}</strong><small>${escapeHtml(starter.detail)}</small></span></button>`).join("")}
+              </div>
+            </details>
+            ${verifiedConnection ? "" : modelLoading ? '<div class="task-readiness-strip"><span class="status-dot info"></span><span><strong>Loading model connections</strong><small>Model choices will appear when the registry is ready.</small></span></div>' : disabledVerifiedConnection ? `<div class="task-readiness-strip"><span class="status-dot warn"></span><span><strong>Enable the verified model to start</strong><small>Connection test passed, but this Provider is disabled for task execution.</small></span><button class="secondary" data-action="enable-provider-connection" data-connection-id="${escapeHtml(disabledVerifiedConnection.connection_id)}" ${state.providerConnectionEnablingId ? "disabled" : ""}>${state.providerConnectionEnablingId ? "Enabling..." : "Enable connection"}</button></div>` : `<div class="task-readiness-strip"><span class="status-dot warn"></span><span><strong>Connect a model to start</strong><small>Select a verified connection to start this Task.</small></span><button class="secondary" data-action="open-studio-setup">Set up model</button></div>`}
             ${state.planner.error ? `<div class="alert danger inline-alert">${escapeHtml(state.planner.error)}</div>` : ""}
           </div>
         </section>
@@ -21667,24 +22519,28 @@ function renderOrchestratorWorkbench() {
   }
   const taskExperience = buildTaskExperience(detail);
   const previewExpanded = state.browserPreview.expanded && activeTaskPreview(detail);
-  const decision = renderGeneratedDecisionQueue(detail, taskExperience);
+  const guidance = renderTaskGuidance(detail, taskExperience);
+  // Guidance owns the page-level next action. The decision queue keeps its
+  // supporting counts and local approval controls without duplicating it.
+  const decision = renderGeneratedDecisionQueue(detail, taskExperience, { showPrimaryAction: false });
   return `
     <div class="orchestrator-workbench task-active-workbench conversation-first-workbench" data-task-center-mode="${previewExpanded ? "preview" : decision && taskExperience.guidance?.phase === "decision" ? "decision" : "conversation"}">
-      ${previewExpanded ? renderTaskPreviewSurface("center") : `${decision}<div class="task-center-conversation">${renderTaskConversationRail(messages, { center: true })}</div>`}
+      ${previewExpanded ? renderTaskPreviewSurface("center") : `${guidance}${decision}<div class="task-center-conversation">${renderTaskConversationRail(messages, { center: true })}</div>`}
     </div>
   `;
 }
 
 function getTaskConversationTarget(detail = state.workspaceDetail) {
   const providerMessage = [...(detail?.messages || [])].reverse().find(
-    (message) => message.content?.response_source === "provider",
+    (message) => conversationMessageContent(message).response_source === "provider",
   );
+  const providerContent = providerMessage ? conversationMessageContent(providerMessage) : null;
   const connectionId =
-    providerMessage?.content?.provider_connection_id ||
+    providerContent?.provider_connection_id ||
     detail?.session?.metadata?.conversation_provider_connection_id ||
     "";
   const model =
-    providerMessage?.content?.model ||
+    providerContent?.model ||
     detail?.session?.metadata?.conversation_model ||
     "";
   const connection = state.providerConnections.find(
@@ -21753,12 +22609,17 @@ function renderTaskGuideRail(detail) {
   });
   const activeStep = visibleSteps.find((step) => step.status === "working" || step.status === "waiting_human");
   const canStartWorkflow = guidance.primaryAction === "launch-proposal-run";
+  const receiptGate = guidance.decisionKind === "dispatch_receipt";
   const recoveryAction = guidance.phase === "recovery" && guidance.primaryAction
-    ? `<div class="task-guide-actions"><span class="badge danger">${escapeHtml(guidance.statusLabel)}</span><button class="primary compact-button" type="button" data-action="${escapeHtml(guidance.primaryAction)}">${escapeHtml(guidance.primaryLabel)}</button></div>`
+    ? `<span class="badge danger">${escapeHtml(guidance.statusLabel)}</span>`
     : "";
   const headerAction = recoveryAction
-    || (canStartWorkflow
-    ? `<div class="task-guide-actions"><span class="badge success">Ready</span><button class="primary compact-button" type="button" data-action="${escapeHtml(guidance.primaryAction)}" ${state.proposalDispatching ? "disabled" : ""}>${state.proposalDispatching ? "Starting..." : escapeHtml(guidance.primaryLabel)}</button></div>`
+    || (receiptGate
+    ? '<span class="badge warn">Waiting for you</span>'
+    : guidance.phase === "verification"
+    ? '<span class="badge warn">Verification required</span>'
+    : canStartWorkflow
+    ? '<span class="badge success">Ready</span>'
     : blocker
       ? `<span class="badge ${blocker.status === "failed" ? "danger" : "warn"}">${escapeHtml(blocker.status === "failed" ? "Failed" : "Waiting for your decision")}</span>`
       : activeStep
@@ -21783,8 +22644,9 @@ function renderTaskGuideRail(detail) {
     const dependencyNames = step.dependencies
       .map((dependencyId) => steps.find((candidate) => candidate.graph_id === dependencyId)?.title || dependencyId)
       .join(", ");
+    const isDispatchReceipt = step.gate_category === "dispatch_receipt";
     const pendingGate = step.status === "waiting_human" && step.gate_id
-      ? `<div class="task-guide-gate-actions" data-task-gate="${escapeHtml(step.gate_id)}"><small>${escapeHtml(step.gate_prompt || "This step needs your decision.")}</small>${step.gate_type === "input" ? `<label><span class="visually-hidden">Response</span><textarea rows="2" data-task-gate-response="${escapeHtml(step.gate_id)}" placeholder="Add a response (optional)"></textarea></label>` : ""}<div><button type="button" class="primary compact-button" data-action="resolve-task-agent-dag-gate" data-dag-id="${escapeHtml(step.dag_id || detail?.agent_dag?.dag_id || "")}" data-gate-id="${escapeHtml(step.gate_id)}" data-decision="continue">${step.gate_type === "input" ? "Submit & continue" : "Approve"}</button><button type="button" class="secondary danger-action compact-button" data-action="resolve-task-agent-dag-gate" data-dag-id="${escapeHtml(step.dag_id || detail?.agent_dag?.dag_id || "")}" data-gate-id="${escapeHtml(step.gate_id)}" data-decision="stop">Reject</button></div></div>`
+      ? `<div class="task-guide-gate-actions" data-task-gate="${escapeHtml(step.gate_id)}"><small>${escapeHtml(isDispatchReceipt ? "The previous attempt has no verifiable result. Abandon it to let My Mate try to resume the workflow." : step.gate_prompt || "This step needs your decision.")}</small>${step.gate_type === "input" && !isDispatchReceipt ? `<label><span class="visually-hidden">Response</span><textarea rows="2" data-task-gate-response="${escapeHtml(step.gate_id)}" placeholder="Add a response (optional)"></textarea></label>` : ""}<div>${isDispatchReceipt ? `<button type="button" class="secondary danger-action compact-button" data-action="resolve-task-agent-dag-gate" data-dag-id="${escapeHtml(step.dag_id || detail?.agent_dag?.dag_id || "")}" data-gate-id="${escapeHtml(step.gate_id)}" data-decision="abandon">Abandon previous attempt</button>` : `<button type="button" class="primary compact-button" data-action="resolve-task-agent-dag-gate" data-dag-id="${escapeHtml(step.dag_id || detail?.agent_dag?.dag_id || "")}" data-gate-id="${escapeHtml(step.gate_id)}" data-decision="continue">${step.gate_type === "input" ? "Submit & continue" : "Approve"}</button><button type="button" class="secondary danger-action compact-button" data-action="resolve-task-agent-dag-gate" data-dag-id="${escapeHtml(step.dag_id || detail?.agent_dag?.dag_id || "")}" data-gate-id="${escapeHtml(step.gate_id)}" data-decision="stop">Reject</button>`}</div></div>`
       : "";
     return `<div class="task-workflow-node-wrap"><button type="button" class="task-workflow-node ${tone} ${step.status === "working" ? "is-running" : ""}" ${inspection.available ? `data-action="open-agent-delegation-conversation" data-dag-id="${escapeHtml(step.dag_id || detail?.agent_dag?.dag_id || "")}" data-node-id="${escapeHtml(step.step_id)}" title="${escapeHtml(inspection.detail)}"` : "disabled"}>
       <span class="task-workflow-node-marker ${tone}" aria-hidden="true">${step.status === "completed" ? "&#10003;" : escapeHtml(String(step.index + 1))}</span>
@@ -21797,10 +22659,16 @@ function renderTaskGuideRail(detail) {
     : visibleLevels.length
       ? `<div class="task-workflow-map" role="list" aria-label="Workflow graph">${visibleLevels.map((level, levelIndex) => `${levelIndex ? `<div class="task-workflow-connector" aria-hidden="true"><span></span>${level.length > 1 ? `<small>${escapeHtml(`${level.length} parallel`)}</small>` : ""}</div>` : ""}<div class="task-workflow-level ${level.length > 1 ? "is-parallel" : ""}" role="group" aria-label="${escapeHtml(`Workflow level ${levelIndex + 1}`)}">${level.map(renderWorkflowNode).join("")}</div>`).join("")}</div>`
       : '<div class="task-workflow-empty"><strong>No workflow steps yet</strong></div>';
-  return `<section class="task-guide-rail task-workflow-rail" aria-label="Workflow progress">
-    <header><div><h3>Workflow</h3><small>${escapeHtml(`${proposalAwaitingReview ? "Plan ready for your review" : `${completed} of ${visibleSteps.length} succeeded`} / ${taskExecutionRouteLabel(route)}`)}</small></div>${headerAction}</header>
-    ${statusCounts.length ? `<div class="task-workflow-statuses">${statusCounts.map(([label, count, tone]) => `<span class="${tone}"><i aria-hidden="true"></i>${escapeHtml(label)} <b>${escapeHtml(String(count))}</b></span>`).join("")}</div>` : ""}
-    ${workflowMap}
+  const workflowNeedsAttention = proposalAwaitingReview || canStartWorkflow || Boolean(blocker) || guidance.phase === "verification";
+  const workflowDisclosureKey = `workflow:${detail?.session?.session_id || ""}`;
+  const workflowExpanded = state.ui.taskGuideGroupsExpanded[workflowDisclosureKey] ?? workflowNeedsAttention;
+  return `<section class="task-guide-rail task-workflow-rail" aria-label="Task activity">
+    <header><div><h3>Task activity</h3><small>${escapeHtml(`${proposalAwaitingReview ? "Plan ready for your review" : `${completed} of ${visibleSteps.length} succeeded`} / ${taskExecutionRouteLabel(route)}`)}</small></div>${headerAction}</header>
+    <details class="task-workflow-details" data-task-guide-group="${escapeHtml(workflowDisclosureKey)}" ${workflowExpanded ? "open" : ""}>
+      <summary>Workflow details <span>${escapeHtml(`${completed}/${visibleSteps.length}`)}</span></summary>
+      ${statusCounts.length ? `<div class="task-workflow-statuses">${statusCounts.map(([label, count, tone]) => `<span class="${tone}"><i aria-hidden="true"></i>${escapeHtml(label)} <b>${escapeHtml(String(count))}</b></span>`).join("")}</div>` : ""}
+      ${workflowMap}
+    </details>
   </section>`;
 }
 
@@ -21816,7 +22684,7 @@ function renderTaskOutputsRail(detail) {
   return `<section class="task-output-rail" aria-label="Task outputs">
     <div class="task-rail-section-title"><span class="task-start-kicker">Outputs</span><strong>Files and deliverables</strong></div>
     <div class="task-output-status ${escapeHtml(result.tone)}" role="status"><span class="status-dot ${escapeHtml(result.tone)}"></span><span><strong>${escapeHtml(result.label)}</strong>${result.detail ? `<small>${escapeHtml(result.detail)}</small>` : ""}</span></div>
-    ${pendingChangeSet && result.canApplyChangeSet ? `<div class="task-output-review-bar" role="status"><span><strong>Review required</strong><small>${escapeHtml(`${pendingChangeSet.changes?.length || 0} file${pendingChangeSet.changes?.length === 1 ? "" : "s"} will change`)}</small></span><div><button class="secondary" type="button" data-action="open-workspace-diff-preview" data-change-set-id="${escapeHtml(pendingChangeSet.change_set_id)}" data-path="">View diff</button></div></div>` : pendingChangeSet ? `<div class="alert danger inline-alert" role="alert"><strong>Change Set cannot be applied</strong><span>${escapeHtml(result.detail || (detail?.agent_dag ? "Required DAG acceptance checks have not all passed." : "Required task acceptance evidence has not passed."))}</span></div>` : ""}
+    ${pendingChangeSet && result.canApplyChangeSet ? `<div class="task-output-review-bar" role="status"><span><strong>Review required</strong><small>${escapeHtml(`${pendingChangeSet.changes?.length || 0} file${pendingChangeSet.changes?.length === 1 ? "" : "s"} will change`)}</small></span><div><button class="secondary" type="button" data-action="open-workspace-diff-preview" data-change-set-id="${escapeHtml(pendingChangeSet.change_set_id)}" data-path="">View diff</button>${isGeneratedFileChangeSet(pendingChangeSet) ? `<button class="primary" type="button" data-action="review-task-workspace-change" data-change-set-id="${escapeHtml(pendingChangeSet.change_set_id)}">Review &amp; save</button>` : ""}</div></div>` : pendingChangeSet ? `<div class="alert danger inline-alert" role="alert"><strong>Change Set cannot be applied</strong><span>${escapeHtml(result.detail || (detail?.agent_dag ? "Required DAG acceptance checks have not all passed." : "Required task acceptance evidence has not passed."))}</span></div>` : ""}
     ${renderTaskResults(detail)}
     ${supporting.length ? `<details class="task-supporting-outputs"><summary>Supporting outputs <span>${escapeHtml(String(supporting.length))}</span></summary><div>${supporting.map((item) => `<button type="button" data-action="open-agent-delegation-conversation" data-dag-id="${escapeHtml(item.dag_id || detail?.agent_dag?.dag_id || "")}" data-node-id="${escapeHtml(item.node_id)}"><span><strong>${escapeHtml(item.role_label || item.node_name)}</strong><small>${escapeHtml(item.latest_summary || "Agent evidence")}</small></span><span>${item.artifacts?.length ? escapeHtml(String(item.artifacts.length)) : "Summary"}</span></button>`).join("")}</div></details>` : ""}
   </section>`;
@@ -21889,16 +22757,51 @@ function renderTaskPreviewSurface(location = "rail") {
   </section>`;
 }
 
-const TASK_RAIL_TAB_LABELS = { task: "Workflow", outputs: "Outputs", preview: "Preview" };
+const TASK_RAIL_TAB_LABELS = { task: "Workflow", outputs: "Outputs", workspace: "Workspace", preview: "Preview" };
+const TASK_WORKBENCH_WORKSPACE_LABELS = { explorer: "Explorer", changes: "Changes" };
+
+function taskWorkbenchRouteForRailTab(tab) {
+  return tab === "task" ? "workflow" : tab;
+}
+
+function taskRailTabForWorkbenchRoute(viewId) {
+  return viewId === "workflow" ? "task" : viewId;
+}
+
+function selectTaskWorkbenchRailTab(tab) {
+  const sessionId = state.workspaceDetail?.session?.session_id || state.selectedSessionId || "";
+  if (sessionId) {
+    taskWorkbenchModel.setActiveSession(sessionId);
+    taskWorkbenchModel.selectView(sessionId, taskWorkbenchRouteForRailTab(tab));
+    void taskWorkbenchModel.openView(sessionId, taskWorkbenchRouteForRailTab(tab)).catch(() => undefined);
+  }
+  state.ui.taskRailTab = tab;
+  state.ui.taskRailUserSelected = true;
+}
+
+function openTaskActivityRail(tab = "task") {
+  selectTaskWorkbenchRailTab(tab);
+  state.ui.taskRailCollapsed = false;
+  state.ui.taskRailVisibilityTouched = true;
+  if (state.ui.taskRailTab === "outputs") state.ui.taskContextExpanded = true;
+  renderTaskWorkspaceSurface();
+  if (state.ui.taskRailTab === "task") void taskActivityController.loadTimelineDetails();
+}
 
 // Only expose surfaces backed by durable task state. A direct task must not
 // look like a Workflow, and Preview is only meaningful after registration.
 function taskWorkspaceRailTabList(detail) {
   const modelTabs = taskWorkspaceRailTabs(detail);
   const proposalVisible = Boolean(state.planner.activeProposal?.proposal_id);
-  const tabs = proposalVisible && !modelTabs.includes("task")
+  const taskTabs = proposalVisible && !modelTabs.includes("task")
     ? ["task", ...modelTabs]
     : modelTabs;
+  const previewIndex = taskTabs.indexOf("preview");
+  const tabs = taskTabs.includes("workspace")
+    ? taskTabs
+    : previewIndex >= 0
+      ? [...taskTabs.slice(0, previewIndex), "workspace", ...taskTabs.slice(previewIndex)]
+      : [...taskTabs, "workspace"];
   return tabs.length ? tabs : ["outputs"];
 }
 
@@ -21906,12 +22809,65 @@ function activeTaskRailTabId(detail) {
   const tabs = taskWorkspaceRailTabList(detail);
   const preferred = taskWorkspaceDefaultRailTab(detail);
   const fallback = tabs.includes(preferred) ? preferred : tabs[0] || "outputs";
-  const selected = state.ui.taskRailUserSelected ? state.ui.taskRailTab : fallback;
+  const sessionId = detail?.session?.session_id || state.selectedSessionId || "";
+  if (!sessionId) {
+    const selectedWithoutSession = state.ui.taskRailUserSelected ? state.ui.taskRailTab : fallback;
+    return tabs.includes(selectedWithoutSession) ? selectedWithoutSession : fallback;
+  }
+  const workbench = typeof taskWorkbenchModel === "undefined" ? null : taskWorkbenchModel;
+  if (!workbench) {
+    const legacySelected = state.ui.taskRailUserSelected ? state.ui.taskRailTab : fallback;
+    return tabs.includes(legacySelected) ? legacySelected : fallback;
+  }
+  workbench.setActiveSession(sessionId);
+  if (state.ui.taskRailUserSelected && tabs.includes(state.ui.taskRailTab)) {
+    const requestedRoute = taskWorkbenchRouteForRailTab(state.ui.taskRailTab);
+    const currentRoute = workbench.getSession(sessionId);
+    // Preserve the selected Workspace child route (Explorer / Changes /
+    // Processes) across rail re-renders. Re-selecting the Workspace root
+    // resolves to its default Explorer child and would otherwise erase the
+    // user's per-session selection on every render.
+    if (currentRoute?.activeViewId !== requestedRoute) {
+      workbench.selectView(sessionId, requestedRoute);
+    }
+  }
+  const session = workbench.getSession(sessionId);
+  const selected = taskRailTabForWorkbenchRoute(session?.activeViewId || "");
   return tabs.includes(selected) ? selected : fallback;
 }
 
+function renderTaskWorkbenchWorkspaceChanges(detail) {
+  const sets = [detail?.workspace_change_set, ...(Array.isArray(detail?.workspace_change_sets) ? detail.workspace_change_sets : [])]
+    .filter(Boolean);
+  const seen = new Set();
+  const changes = sets.flatMap((set) => Array.isArray(set?.changes) ? set.changes : Array.isArray(set?.files) ? set.files : [])
+    .filter((change) => {
+      const key = String(change?.relative_path || change?.path || change?.name || "");
+      if (!key || seen.has(key)) return false;
+      seen.add(key);
+      return true;
+    });
+  return `<section class="task-workbench-view task-workbench-changes"><header><strong>Workspace changes</strong><span class="badge ${changes.length ? "warn" : "neutral"}">${escapeHtml(String(changes.length))}</span></header>${changes.length ? `<div class="task-workbench-list">${changes.slice(0, 80).map((change) => `<div><span class="badge neutral">${escapeHtml(change.kind || change.change_type || change.status || "changed")}</span><strong>${escapeHtml(change.relative_path || change.path || change.name)}</strong></div>`).join("")}</div>` : '<p class="muted">No Workspace changes are currently projected for this Task.</p>'}</section>`;
+}
+
+function renderTaskWorkbenchWorkspace(detail) {
+  const sessionId = detail?.session?.session_id || state.selectedSessionId || "";
+  if (sessionId) taskWorkbenchModel.setActiveSession(sessionId);
+  const storedWorkspaceViewId = taskWorkbenchModel.getSession(sessionId)?.workspaceViewId || "explorer";
+  // Older sessions may still remember the retired Processes view. Keep their
+  // Workspace destination useful by returning them to the supported Explorer.
+  const workspaceViewId = storedWorkspaceViewId === "changes" ? "changes" : "explorer";
+  if (sessionId && storedWorkspaceViewId !== workspaceViewId) {
+    taskWorkbenchModel.selectWorkspaceView(sessionId, workspaceViewId);
+  }
+  const content = workspaceViewId === "changes"
+    ? renderTaskWorkbenchWorkspaceChanges(detail)
+    : `<section class="task-workbench-view task-workbench-explorer">${renderDesktopWorkspaceBrowser() || '<p class="muted">Workspace Explorer is available in the Desktop app.</p>'}</section>`;
+  return `<div class="task-workbench-workspace"><div class="task-workbench-subtabs" role="tablist" aria-label="Workspace views">${Object.entries(TASK_WORKBENCH_WORKSPACE_LABELS).map(([id, label]) => `<button type="button" role="tab" aria-selected="${id === workspaceViewId}" class="${id === workspaceViewId ? "selected" : ""}" data-action="select-task-workspace-view" data-workspace-view="${id}">${label}</button>`).join("")}</div>${content}</div>`;
+}
+
 function renderTaskWorkspaceRail(detail) {
-  if (taskRailIsCollapsed(detail)) return "";
+  if (!taskRailIsVisible(detail)) return "";
   const railWidth = clampTaskRailWidth(state.ui.taskRailWidth);
   const tabs = taskWorkspaceRailTabList(detail);
   const activeTab = activeTaskRailTabId(detail);
@@ -21919,6 +22875,8 @@ function renderTaskWorkspaceRail(detail) {
   let railBody;
   if (activeTab === "outputs") {
     railBody = renderTaskOutputsRail(detail);
+  } else if (activeTab === "workspace") {
+    railBody = renderTaskWorkbenchWorkspace(detail);
   } else if (activeTab === "preview") {
     // The expanded Preview owns the center surface; only one mount slot may
     // exist at a time so the embed can move between rail and center bounds.
@@ -21926,7 +22884,7 @@ function renderTaskWorkspaceRail(detail) {
       ? '<div class="task-preview-empty"><strong>Preview is expanded</strong><small>Collapse the center Preview to dock it back here.</small></div>'
       : renderTaskPreviewSurface("rail");
   } else {
-    railBody = renderTaskGuideRail(detail);
+    railBody = `${renderTaskGuideRail(detail)}${taskActivityView.renderTaskActivityTimeline(detail, state.ui)}`;
   }
   return `<aside class="desktop-rail task-workspace-rail is-drawer" aria-label="Task activity">
     <div class="task-workspace-rail-resize-handle" role="separator" aria-label="Resize task details" aria-orientation="vertical" aria-valuemin="${TASK_RAIL_MIN_WIDTH}" aria-valuemax="${TASK_RAIL_MAX_WIDTH}" aria-valuenow="${escapeHtml(String(railWidth))}" tabindex="0" data-task-rail-resize-handle></div>
@@ -21945,6 +22903,11 @@ function taskRailNeedsImmediateAttention(detail = state.workspaceDetail) {
 function taskRailIsCollapsed(detail = state.workspaceDetail) {
   if (state.ui.taskRailVisibilityTouched) return state.ui.taskRailCollapsed;
   return !taskRailNeedsImmediateAttention(detail);
+}
+
+function taskRailIsVisible(detail = state.workspaceDetail) {
+  const hasPendingProposal = Boolean(state.planner.activeProposal?.proposal_id);
+  return (hasTaskActivity(detail) || hasPendingProposal || buildTaskResultItems(detail).resultItems.length > 0) && !taskRailIsCollapsed(detail);
 }
 
 function openTaskPlanRail() {
@@ -21968,7 +22931,7 @@ function renderDesktopSidebarContent() {
     return `
       <div class="sidebar-section-header">
         <strong>Mission workspace</strong>
-        <button class="mini-button" data-action="refresh-missions">${state.missionsLoading ? "..." : "Ref"}</button>
+        <button class="mini-button" data-action="refresh-missions" aria-label="Refresh missions">${state.missionsLoading ? "..." : "Refresh"}</button>
       </div>
       <div class="workspace-inventory-tabs" role="tablist" aria-label="Mission workspace inventory">
         <button class="selected" type="button" role="tab" aria-selected="true" data-action="switch-nav" data-nav="missions">Missions</button>
@@ -21983,7 +22946,7 @@ function renderDesktopSidebarContent() {
     return `
       <div class="sidebar-section-header">
         <strong>Needs attention</strong>
-        <button class="mini-button" data-action="refresh-inbox">${state.inbox.loading ? "..." : "Ref"}</button>
+        <button class="mini-button" data-action="refresh-inbox" aria-label="Refresh inbox">${state.inbox.loading ? "..." : "Refresh"}</button>
       </div>
       <div class="sidebar-panel">
         <div class="registry-item"><strong>${count ? `${count} open item${count === 1 ? "" : "s"}` : "All clear"}</strong><small>${count ? "Decisions and missing input are collected here." : "No task is waiting for you."}</small></div>
@@ -21998,7 +22961,7 @@ function renderDesktopSidebarContent() {
     return `
       <div class="sidebar-section-header">
         <strong>Scheduled</strong>
-        <button class="mini-button" data-action="refresh-schedules">${state.schedules.loading ? "..." : "Ref"}</button>
+        <button class="mini-button" data-action="refresh-schedules" aria-label="Refresh scheduled tasks">${state.schedules.loading ? "..." : "Refresh"}</button>
       </div>
       <div class="sidebar-panel">
         <div class="registry-item"><strong>${enabled} enabled</strong><small>${next ? `Next ${formatWorkspaceTimestamp(next.next_run_at)}` : "No upcoming run"}</small></div>
@@ -22015,11 +22978,11 @@ function renderDesktopSidebarContent() {
     `;
   }
   if (state.activeNav === "settings") {
-    const verified = state.providerConnections.filter((connection) => connection.verification?.status === "verified").length;
+    const setupState = providerConnectionSetupState(state.providerConnections);
     return `
       <div class="sidebar-section-header"><strong>Readiness</strong></div>
       <div class="sidebar-panel">
-        <div class="registry-item"><strong>${verified ? `${verified} verified model${verified === 1 ? "" : "s"}` : "Model needs verification"}</strong><small>Model and machine checks are managed from one setup flow.</small></div>
+        <div class="registry-item"><strong>${setupState.verifiedConnections.length ? `${setupState.verifiedConnections.length} verified model${setupState.verifiedConnections.length === 1 ? "" : "s"}` : setupState.disabledVerifiedConnections.length ? `${setupState.disabledVerifiedConnections.length} verified but disabled` : "Model needs verification"}</strong><small>Model and machine checks are managed from one setup flow.</small></div>
       </div>
     `;
   }
@@ -22027,7 +22990,7 @@ function renderDesktopSidebarContent() {
     return `
       <div class="sidebar-section-header">
         <strong>Mission workspace</strong>
-        <button class="mini-button" data-action="refresh-sessions">${state.sessionsLoading ? "..." : "Ref"}</button>
+        <button class="mini-button" data-action="refresh-sessions" aria-label="Refresh sessions">${state.sessionsLoading ? "..." : "Refresh"}</button>
       </div>
       <div class="workspace-inventory-tabs" role="tablist" aria-label="Mission workspace inventory">
         <button type="button" role="tab" aria-selected="false" data-action="switch-nav" data-nav="missions">Missions</button>
@@ -22041,7 +23004,7 @@ function renderDesktopSidebarContent() {
     return `
       <div class="sidebar-section-header">
         <strong>Dashboard</strong>
-        <button class="mini-button" data-action="refresh-dashboard">${state.dashboardLoading ? "..." : "Ref"}</button>
+        <button class="mini-button" data-action="refresh-dashboard" aria-label="Refresh dashboard">${state.dashboardLoading ? "..." : "Refresh"}</button>
       </div>
       <div class="sidebar-panel">
         <div class="sidebar-panel-header"><strong>Attention</strong></div>
@@ -22065,7 +23028,7 @@ function renderDesktopSidebarContent() {
     return `
       <div class="sidebar-section-header">
         <strong>Memory</strong>
-        <button class="mini-button" data-action="refresh-memory">${state.memoryLoading ? "..." : "Ref"}</button>
+        <button class="mini-button" data-action="refresh-memory" aria-label="Refresh memory">${state.memoryLoading ? "..." : "Refresh"}</button>
       </div>
       <div class="sidebar-panel">
         <div class="registry-item">
@@ -22126,39 +23089,13 @@ function findMissionForRun(runId) {
   ) || null;
 }
 
-function syncTaskWorkspaceChangeSet(changeSet) {
-  if (!changeSet?.change_set_id) return;
-  const index = state.inbox.workspaceChanges.findIndex(
-    (item) => item.change_set_id === changeSet.change_set_id,
-  );
-  if (index >= 0) {
-    state.inbox.workspaceChanges[index] = mergeWorkspaceChangeSet(
-      state.inbox.workspaceChanges[index],
-      changeSet,
-    );
-  } else {
-    state.inbox.workspaceChanges.unshift(changeSet);
-  }
-}
-
-function getOpenWorkspaceChanges() {
-  return openWorkspaceChangeSets(state.inbox.workspaceChanges);
-}
-
-function getWorkspaceChangesForReview() {
-  const open = getOpenWorkspaceChanges();
-  const selected = state.inbox.workspaceChanges.find((item) => item.change_set_id === state.inbox.selectedWorkspaceChangeId);
-  if (selected && !open.some((item) => item.change_set_id === selected.change_set_id)) return [selected, ...open];
-  return open;
-}
-
 function getInboxOpenCount() {
   return state.inbox.approvals.length +
     state.inbox.humanInputs.length +
     state.inbox.alerts.length +
     state.inbox.memoryCandidates.length +
     getVisibleInboxNotifications().filter((notification) => !notification.read_at).length +
-    getOpenWorkspaceChanges().length;
+    workspaceReviewController.getOpenCount();
 }
 
 function getVisibleInboxNotifications() {
@@ -22170,170 +23107,23 @@ function getVisibleInboxNotifications() {
   );
 }
 
-function workspaceRootLabel(root) {
-  const parts = String(root || "").replaceAll("\\", "/").split("/").filter(Boolean);
-  return parts.at(-1) || "Workspace";
+function workspaceReviewViewContext() {
+  return {
+    workspaceChanges: state.inbox.workspaceChanges,
+    review: state.workspaceReview,
+    workspaceDetail: state.workspaceDetail,
+    desktop: state.desktop,
+    activeNav: state.activeNav,
+    taskReviewOpen: state.ui.taskWorkspaceChangeOpen,
+  };
 }
 
-function renderWorkspaceDiff(change, artifactDetail = null) {
-  const diff = change?.diff;
-  if (!diff || diff.status !== "available") {
-    if (artifactDetail?.preview_kind === "table" && artifactDetail?.table_preview) {
-      return renderArtifactTablePreview(artifactDetail.table_preview);
-    }
-    const reason = diff?.status === "binary"
-      ? "Binary file preview is unavailable. Review its size and hashes before applying."
-      : diff?.status === "too_large"
-        ? "This text file is too large for the bounded inline preview."
-        : "This older Change Set does not include an inline preview.";
-    return `
-      <div class="workspace-diff-unavailable">
-        <strong>Preview unavailable</strong>
-        <span>${escapeHtml(reason)}</span>
-        <dl>
-          <div><dt>Before size</dt><dd>${escapeHtml(change?.before_size_bytes == null ? "not present" : formatWorkspaceBytes(change?.before_size_bytes))}</dd></div>
-          <div><dt>After size</dt><dd>${escapeHtml(change?.after_size_bytes == null ? "deleted" : formatWorkspaceBytes(change?.after_size_bytes))}</dd></div>
-          <div><dt>Before SHA-256</dt><dd>${escapeHtml(change?.before_sha256 || "not present")}</dd></div>
-          <div><dt>After SHA-256</dt><dd>${escapeHtml(change?.after_sha256 || "deleted")}</dd></div>
-        </dl>
-      </div>
-    `;
-  }
-  return `
-    <div class="workspace-diff-lines" role="table" aria-label="Line changes">
-      ${(diff.lines || []).map((line) => {
-        if (line.kind === "skip") {
-          return `<div class="workspace-diff-line is-skip" role="row"><span></span><span></span><span>...</span><code>${escapeHtml(line.text)}</code></div>`;
-        }
-        const marker = line.kind === "added" ? "+" : line.kind === "deleted" ? "-" : " ";
-        return `
-          <div class="workspace-diff-line is-${escapeHtml(line.kind)}" role="row">
-            <span>${escapeHtml(line.old_line ?? "")}</span>
-            <span>${escapeHtml(line.new_line ?? "")}</span>
-            <span>${marker}</span>
-            <code>${escapeHtml(line.text || " ")}</code>
-          </div>
-        `;
-      }).join("") || '<div class="workspace-diff-unavailable"><span>No textual line changes.</span></div>'}
-    </div>
-  `;
+function renderWorkspaceReviewSurface() {
+  return workspaceReviewView.renderWorkspaceChangeReview(workspaceReviewViewContext());
 }
 
-function renderWorkspaceChangeReview() {
-  const changeSets = getWorkspaceChangesForReview();
-  const selected = selectWorkspaceChangeSet(changeSets, state.inbox.selectedWorkspaceChangeId);
-  if (!selected) return "";
-  const selectedFile = selectWorkspaceFile(selected, state.inbox.selectedWorkspaceFile);
-  const counts = countWorkspaceChangeKinds(selected);
-  const confirmAction = state.inbox.confirmWorkspaceChangeAction;
-  const acceptance = selected.session_id && state.workspaceDetail?.session?.session_id === selected.session_id
-    ? taskResultPresentation(state.workspaceDetail)
-    : null;
-  const actionable = selected.status === "pending" && (!acceptance || acceptance.canApplyChangeSet);
-  const rejectable = ["pending", "blocked", "apply_failed"].includes(selected.status);
-  const sourceProject = state.desktop.projects.find(
-    (project) => String(project.rootPath || "").toLocaleLowerCase() === String(selected.source_root || "").toLocaleLowerCase(),
-  );
-  const appliedFilePath = selectedFile?.kind === "deleted" ? "" : selectedFile?.relative_path || "";
-  const activeSourceWorkspace = String(state.desktop.workspace?.rootPath || "").toLocaleLowerCase() === String(selected.source_root || "").toLocaleLowerCase();
-  const canOpenAppliedFile = Boolean(sourceProject || activeSourceWorkspace);
-  const generatedOutputReview = selected.origin === "artifact";
-  const artifactDetail = selectedFile
-    ? state.inbox.workspaceChangeArtifactDetails?.[
-        workspaceChangeArtifactPreviewKey(selected.change_set_id, selectedFile.relative_path)
-      ] || null
-    : null;
-  return `
-    <section class="workspace-change-review" aria-label="Workspace change review">
-      <header class="workspace-change-review-header">
-        <div>
-          <div class="workspace-change-title-row">
-            <span class="badge ${workspaceChangeTone(selected.status)}">${escapeHtml(selected.status)}</span>
-            <h3>${escapeHtml(generatedOutputReview ? "Generated files ready" : workspaceRootLabel(selected.source_root))}</h3>
-          </div>
-          <p>${escapeHtml(generatedOutputReview
-            ? `Save to ${workspaceRootLabel(selected.source_root)}`
-            : [selected.run_id, selected.node_run_id].filter(Boolean).join(" / ") || "Workspace change review")}</p>
-        </div>
-        <div class="workspace-change-actions">
-          ${selected.status === "applied" && state.desktop.available ? `<button class="primary" data-action="open-applied-workspace-file" data-target="${selectedFile?.kind === "deleted" ? "explorer" : "open-with"}" data-path="${escapeHtml(appliedFilePath)}" data-project-id="${escapeHtml(sourceProject?.projectId || "")}" ${canOpenAppliedFile ? "" : "disabled"}>${selectedFile?.kind === "deleted" ? "Open folder" : "Open with..."}</button>` : `<button class="secondary danger-action" data-action="stage-workspace-change-action" data-mode="reject" ${!rejectable || isActionLoading("workspace-change", selected.change_set_id) ? "disabled" : ""}>${generatedOutputReview ? "Keep in task only" : "Reject"}</button><button class="primary" data-action="apply-workspace-change" ${!actionable || isActionLoading("workspace-change", selected.change_set_id) ? "disabled" : ""}>${generatedOutputReview ? "Save to workspace" : "Apply changes"}</button>`}
-        </div>
-      </header>
-      ${selected.blocked_reason ? `<div class="workspace-change-blocked"><strong>Application blocked</strong><span>${escapeHtml(selected.blocked_reason)}</span></div>` : ""}
-      ${selected.status === "pending" && acceptance && !acceptance.canApplyChangeSet ? `<div class="workspace-change-blocked"><strong>Application blocked</strong><span>${escapeHtml(acceptance.detail || (state.workspaceDetail?.agent_dag ? `Required DAG acceptance checks have not all passed (${acceptance.label}).` : `Required task acceptance evidence has not passed (${acceptance.label}).`))}</span></div>` : ""}
-      ${confirmAction ? `
-        <div class="workspace-change-confirm ${confirmAction === "apply" ? "is-apply" : "is-reject"}">
-          <span>${confirmAction === "apply" ? generatedOutputReview ? `Save ${selected.changes.length} generated file${selected.changes.length === 1 ? "" : "s"} to the Task Workspace?` : `Apply ${selected.changes.length} reviewed file change${selected.changes.length === 1 ? "" : "s"} to the source workspace?` : generatedOutputReview ? "Keep these files downloadable in the Task without saving them to the Workspace?" : "Reject this Change Set without modifying the source workspace?"}</span>
-          <div>
-            <button class="secondary" data-action="cancel-workspace-change-action">Cancel</button>
-            <button class="${confirmAction === "apply" ? "primary" : "secondary danger-action"}" data-action="confirm-workspace-change-action" data-mode="${confirmAction}">${confirmAction === "apply" && generatedOutputReview ? "Save files" : "Confirm"}</button>
-          </div>
-        </div>
-      ` : ""}
-      <div class="workspace-change-summary" aria-label="Change summary">
-        <span><strong>${selected.changes.length}</strong> files</span>
-        <span class="is-added"><strong>${counts.added}</strong> added</span>
-        <span class="is-modified"><strong>${counts.modified}</strong> modified</span>
-        <span class="is-deleted"><strong>${counts.deleted}</strong> deleted</span>
-      </div>
-      <div class="workspace-change-layout">
-        <aside class="workspace-change-set-list" aria-label="Workspace change sets requiring review">
-          <div class="workspace-change-pane-title"><strong>Pending reviews</strong><span>${changeSets.length}</span></div>
-          ${changeSets.map((item) => `
-            <button class="workspace-change-set-item ${item.change_set_id === selected.change_set_id ? "selected" : ""}" data-action="select-workspace-change-set" data-change-set-id="${escapeHtml(item.change_set_id)}">
-              <span class="status-dot ${workspaceChangeTone(item.status)}"></span>
-              <span><strong>${escapeHtml(item.origin === "artifact" ? "Generated files" : workspaceRootLabel(item.source_root))}</strong><small>${escapeHtml(`${item.changes?.length || 0} files / ${formatWorkspaceTimestamp(item.created_at)}`)}</small></span>
-            </button>
-          `).join("")}
-        </aside>
-        <aside class="workspace-change-file-list" aria-label="Changed files">
-          <div class="workspace-change-pane-title"><strong>Files</strong><span>${selected.changes.length}</span></div>
-          ${selected.changes.map((change) => `
-            <button class="workspace-change-file ${change.relative_path === selectedFile?.relative_path ? "selected" : ""}" data-action="select-workspace-change-file" data-path="${escapeHtml(change.relative_path)}">
-              <span class="workspace-change-kind is-${escapeHtml(change.kind)}">${workspaceChangeKindSymbol(change.kind)}</span>
-              <span><strong>${escapeHtml(change.relative_path)}</strong><small>${escapeHtml(formatWorkspaceBytes(change.after_size_bytes ?? change.before_size_bytes))}</small></span>
-            </button>
-          `).join("")}
-        </aside>
-        <section class="workspace-diff-pane">
-          <div class="workspace-diff-header">
-            <div><strong>${escapeHtml(selectedFile?.relative_path || "Select a file")}</strong><small>${selectedFile ? escapeHtml(`${selectedFile.kind} / ${formatWorkspaceBytes(selectedFile.after_size_bytes ?? selectedFile.before_size_bytes)}`) : ""}</small></div>
-            ${selectedFile?.diff?.truncated ? '<span class="badge neutral">Context trimmed</span>' : ""}
-          </div>
-          ${selectedFile ? renderWorkspaceDiff(selectedFile, artifactDetail) : '<div class="workspace-diff-unavailable"><span>Select a changed file to inspect it.</span></div>'}
-        </section>
-      </div>
-    </section>
-  `;
-}
-
-function renderTaskWorkspaceChangeModal() {
-  if (!state.ui.taskWorkspaceChangeOpen || state.activeNav !== "orchestrator") return "";
-  const changeSet = state.workspaceDetail?.workspace_change_set || null;
-  if (!changeSet || changeSet.status !== "pending") return "";
-  const busy = isActionLoading("workspace-change", changeSet.change_set_id);
-  const workspaceName = workspaceRootLabel(changeSet.source_root);
-  const generatedOutputReview = changeSet.origin === "artifact";
-  return `
-    <div class="studio-dialog-backdrop task-artifact-review-backdrop">
-      <section class="studio-dialog task-artifact-review-dialog" role="dialog" aria-modal="true" aria-labelledby="task-artifact-review-title" aria-describedby="task-artifact-review-description">
-        <header class="studio-dialog-header">
-          <div>
-            <span class="badge warn">Review required</span>
-            <h3 id="task-artifact-review-title">${generatedOutputReview ? "Save generated files?" : "Review workspace changes"}</h3>
-          </div>
-          <button class="icon-button" data-action="close-task-generated-files" title="Close" aria-label="Close generated file review">&times;</button>
-        </header>
-        <div class="studio-dialog-body">
-          <p id="task-artifact-review-description">${generatedOutputReview ? `These verified files remain downloadable from the Task. Save them to the ${escapeHtml(workspaceName)} Workspace when you want them available in the project folder.` : `Review the verified Diff, then apply these changes to ${escapeHtml(workspaceName)} without leaving this Task.`}</p>
-          ${renderWorkspaceChangeReview()}
-        </div>
-        <footer class="studio-dialog-footer task-artifact-review-footer">
-          <button class="secondary" data-action="close-task-generated-files" ${busy ? "disabled" : ""}>Close</button>
-        </footer>
-      </section>
-    </div>
-  `;
+function renderTaskWorkspaceReviewSurface() {
+  return workspaceReviewView.renderTaskWorkspaceChangeModal(workspaceReviewViewContext());
 }
 
 function renderInboxWorkspace() {
@@ -22345,13 +23135,13 @@ function renderInboxWorkspace() {
   const resourcePresentation = asyncResourcePresentation(state.resources.inbox, count);
   const loadingWithoutData = resourcePresentation === "loading" && count === 0;
   return `
-    <section class="product-surface inbox-surface">
-      <div class="product-surface-heading">
+    <section class="product-surface inbox-surface inbox-page-surface">
+      <div class="product-surface-heading product-page-heading inbox-page-header">
         <div><h3>${loadingWithoutData ? "Checking for updates" : count ? "Your attention is needed" : "Nothing needs your attention"}</h3><p>${loadingWithoutData ? "Approvals, questions, and blocked Tasks will appear shortly." : count ? "Only decisions that can change or unblock a Task appear here." : "My Mate will bring approvals, questions, and blocked Tasks here."}</p></div>
         <span class="badge ${loadingWithoutData ? "neutral" : count ? "warn" : "success"}">${loadingWithoutData ? "Loading" : count ? `${count} open` : "All clear"}</span>
       </div>
       ${resourcePresentation === "stale" || resourcePresentation === "error" ? renderResourceStatus(state.resources.inbox, count, { errorTitle: "Inbox unavailable", staleTitle: "Showing saved Inbox items" }) : ""}
-      ${renderWorkspaceChangeReview()}
+      ${renderWorkspaceReviewSurface()}
       <div class="inbox-list">
         ${loadingWithoutData ? renderResourceSkeleton("Loading Inbox", 4) : ""}
         ${notifications.map((notification) => `
@@ -22387,13 +23177,14 @@ function renderInboxWorkspace() {
           </article>`;
         }).join("")}
         ${approvals.map((approval) => {
-          const mission = findMissionForRun(approval.run_id);
+          const mission = (approval.session_id && state.missions.find((item) => item.session_id === approval.session_id)) || findMissionForRun(approval.run_id);
+          const sessionId = String(approval.session_id || mission?.session_id || "").trim();
           return `
             <article class="inbox-item">
               <span class="inbox-item-kind">Approval</span>
               <div><strong>${escapeHtml(approval.summary || "Task approval")}</strong><p>${escapeHtml(mission ? getMissionInventoryLabels(mission).title : "A running task is waiting for a decision.")}</p><small>${escapeHtml(formatWorkspaceTimestamp(approval.requested_at))}</small></div>
               <div class="inbox-item-actions">
-                ${mission ? `<button class="secondary" data-action="open-inbox-task" data-session-id="${escapeHtml(mission.session_id)}">Open task</button>` : ""}
+                ${sessionId ? `<button class="secondary" data-action="open-inbox-task" data-session-id="${escapeHtml(sessionId)}">Open task</button>` : ""}
                 <button class="secondary" data-action="reject-approval" data-approval-id="${escapeHtml(approval.approval_id)}">Reject</button>
                 <button class="primary" data-action="approve-approval" data-approval-id="${escapeHtml(approval.approval_id)}">Approve</button>
               </div>
@@ -22401,13 +23192,14 @@ function renderInboxWorkspace() {
           `;
         }).join("")}
         ${humanInputs.map((input) => {
-          const mission = findMissionForRun(input.run_id);
+          const mission = (input.session_id && state.missions.find((item) => item.session_id === input.session_id)) || findMissionForRun(input.run_id);
+          const sessionId = String(input.session_id || mission?.session_id || "").trim();
           return `
             <article class="inbox-item">
               <span class="inbox-item-kind">Input</span>
               <div><strong>${escapeHtml(input.summary || "Task needs more information")}</strong><p>${escapeHtml(mission ? getMissionInventoryLabels(mission).title : "Open the task to provide the requested information.")}</p><small>${escapeHtml(formatWorkspaceTimestamp(input.requested_at))}</small></div>
               <div class="inbox-item-actions">
-                ${mission ? `<button class="primary" data-action="open-inbox-task" data-session-id="${escapeHtml(mission.session_id)}">Open task</button>` : '<span class="badge warn">Task unavailable</span>'}
+                ${sessionId ? `<button class="primary" data-action="open-inbox-task" data-session-id="${escapeHtml(sessionId)}">Open task</button>` : '<span class="badge warn">Task unavailable</span>'}
               </div>
             </article>
           `;
@@ -22421,8 +23213,8 @@ function renderInboxWorkspace() {
 function renderLibraryWorkspace() {
   const reusable = currentPublishedWorkflowTemplates(state.templates);
   return `
-    <section class="product-surface library-surface">
-      <div class="product-surface-heading">
+    <section class="product-surface library-surface library-page-surface">
+      <div class="product-surface-heading product-page-heading library-page-header">
         <div><h3>Reusable workflows</h3><p>Choose a starting point only when you want one. New tasks can select a workflow automatically.</p></div>
         <span class="badge neutral">${reusable.length} available</span>
       </div>
@@ -22517,21 +23309,41 @@ function renderScheduledWorkspace() {
 }
 
 function renderProductSettingsPanel() {
-  const activeConnections = state.providerConnections.filter((connection) => connection.status === "active");
-  const verifiedConnections = activeConnections.filter((connection) => connection.verification?.status === "verified");
+  const setupState = providerConnectionSetupState(state.providerConnections);
+  const { activeConnections, verifiedConnections, disabledVerifiedConnections } = setupState;
   const runtime = state.runtimeSummary?.execution_runtime || null;
   const runtimeReady = runtime?.runtime_health?.status === "ok";
   const autonomy = autonomyModeCopy(state.product.autonomyMode);
+  const disabledVerifiedConnection = disabledVerifiedConnections[0] || null;
+  const modelSummary = state.registryLoading
+    ? "Loading model settings"
+    : verifiedConnections.length
+    ? `${verifiedConnections.length} verified connection${verifiedConnections.length === 1 ? "" : "s"}`
+    : disabledVerifiedConnection
+      ? "Verified, but disabled"
+      : activeConnections.length
+        ? "Configured, not verified"
+        : "No model configured";
+  const modelDetail = state.registryLoading
+    ? ""
+    : disabledVerifiedConnection
+    ? "Connection test passed, but this Provider is disabled for task execution."
+    : "";
+  const modelAction = state.registryLoading
+    ? '<span class="settings-home-loading" role="status">Loading...</span>'
+    : disabledVerifiedConnection
+    ? `<button class="primary" data-action="enable-provider-connection" data-connection-id="${escapeHtml(disabledVerifiedConnection.connection_id)}" ${state.providerConnectionEnablingId ? "disabled" : ""}>${state.providerConnectionEnablingId ? "Enabling..." : "Enable connection"}</button>`
+    : `<button class="primary" data-action="open-studio-setup">${activeConnections.length ? "Manage model" : "Set up model"}</button>`;
   return `
-    <section class="product-surface settings-home">
-      <div class="product-surface-heading">
+    <section class="product-surface settings-home settings-page-surface">
+      <div class="product-surface-heading product-page-heading settings-page-header">
         <div><h3>Ready to work</h3><p>Model access and machine readiness are managed here. Advanced runtime details stay optional.</p></div>
-        <span class="badge ${verifiedConnections.length && runtimeReady ? "success" : "warn"}">${verifiedConnections.length && runtimeReady ? "Ready" : "Needs attention"}</span>
+        <span class="badge ${state.registryLoading ? "info" : verifiedConnections.length && runtimeReady ? "success" : "warn"}">${state.registryLoading ? "Loading" : verifiedConnections.length && runtimeReady ? "Ready" : disabledVerifiedConnection ? "Verified, but disabled" : "Needs attention"}</span>
       </div>
       <div class="settings-home-list">
         <article class="settings-home-row">
-          <div><span class="settings-home-index">1</span><span><strong>Model</strong><small>${verifiedConnections.length ? `${verifiedConnections.length} verified connection${verifiedConnections.length === 1 ? "" : "s"}` : activeConnections.length ? "Configured, not verified" : "No model configured"}</small></span></div>
-          <button class="primary" data-action="open-studio-setup">${activeConnections.length ? "Manage model" : "Set up model"}</button>
+          <div><span class="settings-home-index">1</span><span><strong>Model</strong><small>${modelSummary}</small>${modelDetail ? `<small>${modelDetail}</small>` : ""}</span></div>
+          ${modelAction}
         </article>
         <article class="settings-home-row">
           <div><span class="settings-home-index">2</span><span><strong>Machine</strong><small>${escapeHtml(runtimeReady ? "Local runtime is available" : runtime?.runtime_health?.detail || "Run the machine check")}</small></span></div>
@@ -22587,6 +23399,7 @@ function renderMemoryWorkspace() {
   const maintenance = state.memory.maintenance;
   const maintenanceSweep = state.memory.maintenanceSweep;
   const effectiveness = state.memory.effectiveness;
+  const funnels = Array.isArray(state.memory.funnel?.items) ? state.memory.funnel.items : [];
   const operations = state.memory.operations;
   const integrity = operations?.last_integrity || null;
   const contexts = Array.isArray(state.memory.contexts?.items) ? state.memory.contexts.items : [];
@@ -22595,6 +23408,7 @@ function renderMemoryWorkspace() {
     ? state.memory.recommendations.recommendations
     : [];
   const records = state.memory.records || [];
+  const coreUnavailable = state.memory.coreUnavailable === true;
   const candidates = state.memory.candidates || [];
   const collections = state.memory.collections || [];
   const sharedViews = state.memory.sharedViews || [];
@@ -22603,11 +23417,12 @@ function renderMemoryWorkspace() {
   const currentMemoryWorkspaceId = retrieval?.workspace_id || state.security.workspaceId || "default";
   const ownedCollections = collections.filter((item) => item.owner_workspace_id === currentMemoryWorkspaceId && item.status === "active");
   return `
-    <section class="product-surface memory-workspace">
-      <div class="product-surface-heading">
-        <div><h3>Memory Center</h3><p>${escapeHtml(retrieval?.workspace_id || state.security.workspaceId || "default")}</p></div>
-        <span class="badge ${embedding?.state === "degraded" ? "warn" : "success"}">${escapeHtml(retrieval?.retrieval || "Loading")}</span>
+    <section class="product-surface memory-workspace memory-page-surface">
+      <div class="product-surface-heading product-page-heading memory-page-header">
+        <div><h3>Memory Center</h3><p>${escapeHtml(`Durable preferences and project knowledge for ${retrieval?.workspace_id || state.security.workspaceId || "this Workspace"}.`)}</p></div>
+        <span class="badge ${coreUnavailable || embedding?.state === "degraded" ? "warn" : "success"}">${escapeHtml(coreUnavailable ? "Unavailable" : retrieval?.retrieval || "Loading")}</span>
       </div>
+      ${state.memory.partialError ? `<div class="alert warn" role="status">${escapeHtml(state.memory.partialError)}</div>` : ""}
       <div class="memory-toolbar">
         <div class="memory-search-row">
           <input data-field="memory.query" value="${escapeHtml(state.memory.query)}" placeholder="Search canonical memory" autocomplete="off" />
@@ -22628,7 +23443,7 @@ function renderMemoryWorkspace() {
         </div>
       </div>
       ${renderMemoryOnboarding()}
-      ${!records.length ? `<section class="memory-empty-activation"><div><strong>Memory is not influencing replies yet</strong><small>No active canonical Memory exists in this Workspace. Complete guided setup or approve a Memory Candidate from Inbox.</small></div><button class="primary" data-action="start-memory-onboarding">Initialize Memory</button></section>` : ""}
+      ${!records.length && !coreUnavailable ? `<section class="memory-empty-activation"><div><strong>Memory is not influencing replies yet</strong><small>No active canonical Memory exists in this Workspace. Complete guided setup or approve a Memory Candidate from Inbox.</small></div><button class="primary" data-action="start-memory-onboarding">Initialize Memory</button></section>` : ""}
       <div class="memory-status-table" aria-label="Memory activation effectiveness">
         <div><span>Turn contexts</span><strong>${escapeHtml(String(effectiveness?.turn_contexts || 0))}</strong></div>
         <div><span>Accepted recommendations</span><strong>${escapeHtml(String(effectiveness?.accepted_recommendations || 0))}</strong></div>
@@ -22636,9 +23451,13 @@ function renderMemoryWorkspace() {
         <div><span>Stale Task overlays</span><strong>${escapeHtml(String(effectiveness?.stale_overlays || 0))}</strong></div>
       </div>
       <p class="memory-correlation-note">${escapeHtml(effectiveness?.correlation_note || "Memory usage metrics report correlation only, not causation.")} ${escapeHtml(`${effectiveness?.evaluated_tasks_with_memory || 0}/${effectiveness?.evaluated_tasks || 0} evaluated Tasks have Memory context evidence.`)}</p>
+      <section class="memory-review-section" data-testid="memory-funnel">
+        <div class="memory-results-heading"><strong>Memory funnel</strong><small>${funnels.length} reviewed turn${funnels.length === 1 ? "" : "s"}</small></div>
+        ${funnels.map((funnel) => `<article class="memory-context-row" data-testid="memory-funnel-review"><div><span><strong>${escapeHtml(funnel.review?.trigger || "conversation_turn")}</strong><small>${escapeHtml(funnel.review?.reviewed_at || "")}</small></span></div><p>Eligible: ${escapeHtml(funnel.eligible)} | Extraction: ${escapeHtml(funnel.extraction)} | Candidate: ${escapeHtml(String(funnel.candidate?.proposed || 0))} | Review: ${escapeHtml(funnel.review_stage)} | Commit: ${escapeHtml(funnel.commit?.status)} | Recall: ${escapeHtml(funnel.recall?.status)} | <span data-testid="memory-funnel-usage">User selection: ${escapeHtml(funnel.user_selection)}</span></p>${funnel.terminal_reason ? `<small>${escapeHtml(funnel.terminal_reason)}</small>` : ""}</article>`).join("") || '<p class="muted">No Memory review has run for this Task.</p>'}
+      </section>
       <div class="memory-record-list" aria-live="polite">
         <div class="memory-results-heading"><strong>${records.length} canonical memories</strong><small>Canonical records are soft-deleted and remain auditable.</small></div>
-        ${records.map((memory) => {
+        ${coreUnavailable && !records.length ? '<div class="product-empty"><strong>Memory data is unavailable</strong><span>Retry the refresh before changing filters or starting Memory setup.</span></div>' : records.map((memory) => {
           const editing = state.memory.editingId === memory.memory_id;
           return `<article class="memory-record-row ${memory.status !== "active" ? "is-muted" : ""}">
             <div class="memory-record-main">
@@ -22987,6 +23806,7 @@ function captureTaskWorkspaceScroll() {
     sessionId,
     centerTop: center?.scrollTop || 0,
     taskListTop: taskList?.scrollTop || 0,
+    activityTop: document.querySelector('.task-workspace-rail-body')?.scrollTop || 0,
     chatTop: conversationScroll?.scrollTop || 0,
     chatPinnedToBottom: distanceFromChatBottom <= TASK_CONVERSATION_PIN_THRESHOLD_PX,
     windowX: window.scrollX,
@@ -23008,6 +23828,8 @@ function restoreTaskWorkspaceScroll(snapshot) {
     const conversationScroll = document.querySelector(".task-conversation-rail .task-conversation-scroll");
     if (center) center.scrollTop = snapshot.centerTop;
     if (taskList) taskList.scrollTop = snapshot.taskListTop;
+    const activity = document.querySelector('.task-workspace-rail-body');
+    if (activity) activity.scrollTop = snapshot.activityTop || 0;
     if (conversationScroll) {
       conversationScroll.scrollTop = snapshot.chatPinnedToBottom
         ? conversationScroll.scrollHeight
@@ -23041,11 +23863,7 @@ function renderTaskWorkspaceSurface() {
   }
 
   const preservedTaskScroll = captureTaskWorkspaceScroll();
-  const guidance = buildTaskExperience(state.workspaceDetail).guidance;
-  const title = workspaceSession.title || "Tasks";
-  const subtitle = guidance?.detail || "Continue the task or review its current result.";
-  const badgeLabel = guidance?.statusLabel || "ready";
-  const badgeTone = guidance?.tone || statusTone(badgeLabel);
+  const preservedWorkflowFocus = captureTaskWorkflowInspectionFocus();
   const readOnly = ["published", "archived"].includes(state.editor.status);
   const warnings = validateGraph();
   const selectedTemplate = state.templates.find((item) => item.template_id === state.selectedId) || null;
@@ -23056,16 +23874,10 @@ function renderTaskWorkspaceSurface() {
   workspace.classList.remove("task-switch-pending");
   workspace.removeAttribute("aria-busy");
   updateTaskInventorySelection(workspaceSession.session_id);
+  renderDesktopWorkspaceTreeSurface();
 
-  const heading = workspace.querySelector(".topbar h2");
-  if (heading) heading.textContent = title;
-  const topbarDescription = workspace.querySelector(".topbar > div > p");
-  if (topbarDescription) topbarDescription.textContent = subtitle;
-  const badge = workspace.querySelector(".topbar .badge");
-  if (badge) {
-    badge.className = `badge ${badgeTone}`;
-    badge.textContent = badgeLabel;
-  }
+  const topbarContent = workspace.querySelector(".topbar > div:first-child");
+  if (topbarContent) topbarContent.innerHTML = renderTaskWorkspaceHeader(state.workspaceDetail);
   const actions = workspace.querySelector(".topbar .actions");
   if (actions) {
     // Local task refreshes must preserve the task activity entry point. The
@@ -23086,7 +23898,7 @@ function renderTaskWorkspaceSurface() {
   const statusBanner = controlPlaneBanner();
   if (statusBanner || alerts) desktopGrid.insertAdjacentHTML("beforebegin", `${statusBanner}${alerts}`);
 
-  desktopGrid.className = `desktop-grid task-workspace-grid ${state.ui.taskConversationVisible ? "" : "task-conversation-hidden"} ${taskRailIsCollapsed() ? "task-rail-collapsed" : ""}`.trim();
+  desktopGrid.className = `desktop-grid task-workspace-grid ${state.ui.taskConversationVisible ? "" : "task-conversation-hidden"} ${taskRailIsVisible(state.workspaceDetail) ? "" : "task-rail-collapsed"}`.trim();
   desktopGrid.style.setProperty("--task-rail-width", `${clampTaskRailWidth(state.ui.taskRailWidth)}px`);
   center.innerHTML = renderDesktopCenter(readOnly, warnings, preview);
   center.querySelectorAll('.task-progress-disclosure').forEach((element) => element.remove());
@@ -23100,23 +23912,10 @@ function renderTaskWorkspaceSurface() {
     desktopGrid.insertAdjacentHTML("beforeend", railHtml);
   }
 
+  taskActivityView.mountTaskWorkflowInspectionSurface(document, state.workspaceDetail, state.taskWorkflowInspection);
   afterRender();
-  if (state.ui.agentDelegationNodeId) {
-    const selectedDelegation = resolveAgentDelegationForNode(state.workspaceDetail, {
-      dagId: state.ui.agentDelegationDagId,
-      nodeId: state.ui.agentDelegationNodeId,
-    });
-    if (selectedDelegation) {
-      if (
-        selectedDelegation.agent_run_id &&
-        selectedDelegation.agent_run_id !== agentEventStreamRunId &&
-        !["completed", "failed", "cancelled", "blocked"].includes(String(selectedDelegation.status || ""))
-      ) {
-        openAgentEventStream(selectedDelegation);
-      }
-      renderAgentDelegationLiveSurface();
-    }
-  }
+  restoreTaskWorkflowInspectionFocus(preservedWorkflowFocus);
+  agentInspectionController.refreshSelected();
   restoreTaskWorkspaceScroll(preservedTaskScroll);
 }
 
@@ -23190,7 +23989,7 @@ function render() {
   const workspaceSubtitle =
     state.activeNav === "orchestrator"
       ? workspaceSession
-        ? taskGuidance?.detail || "Continue the task or review its current result."
+        ? ""
         : "Describe an outcome. My Mate handles planning and execution details."
       : state.activeNav === "inbox"
         ? "Approvals, questions, and blocked tasks that specifically need you."
@@ -23224,22 +24023,27 @@ function render() {
         ? `${state.schedules.items.filter((schedule) => schedule.enabled).length} enabled`
       : state.activeNav === "library"
         ? `${currentPublishedWorkflowTemplates(state.templates).length} workflows`
-      : state.activeNav === "settings"
-        ? state.providerConnections.some((connection) => connection.verification?.status === "verified") ? "ready" : "check"
-      : state.activeNav === "memory"
-        ? state.memory.retrievalStatus?.retrieval || "memory"
       : state.activeNav === "templates"
         ? workflowStatusLabel
         : state.activeNav === "missions" || state.activeNav === "sessions"
         ? workspaceSession?.status || "idle"
-        : state.activeNav;
+        : "";
   const titleBadgeTone = state.activeNav === "orchestrator" && taskGuidance
     ? taskGuidance.tone
     : statusTone(titleBadge);
+  const titleHasStatusDot = (state.activeNav === "missions" || state.activeNav === "sessions") && !!workspaceSession;
+  const titleStatus = titleHasStatusDot
+    ? inventoryStatusPresentation(
+      currentReceiptGatePresentationStatus(workspaceSession.session_id, workspaceSession.status || taskGuidance?.statusLabel || "ready"),
+      workspaceSession.session_id,
+      taskGuidance?.tone || statusTone(workspaceSession.status || titleBadge),
+    )
+    : null;
   const taskWorkspaceActive = state.activeNav === "orchestrator" && !!workspaceSession;
   const taskHomeActive = state.activeNav === "orchestrator" && !workspaceSession;
   const preservedAgentEditorView = captureAgentEditorView();
   const preservedTaskScroll = captureTaskWorkspaceScroll();
+  const preservedWorkflowFocus = captureTaskWorkflowInspectionFocus();
   const preservedWorkspaceTreeTop = document.querySelector(".orchestrator-sidebar .workspace-tree-list")?.scrollTop ?? null;
 
   document.getElementById("root").innerHTML = `
@@ -23257,24 +24061,19 @@ function render() {
             <h1>Tasks</h1>
           </div>
           <div class="sidebar-header-actions">
-            <button class="icon-button" data-action="open-command-palette" title="Command palette (Ctrl/Cmd+K)">Cmd</button>
-            <button class="icon-button" data-action="refresh" title="Refresh">${state.loading ? "..." : "Ref"}</button>
+            <button class="icon-button" data-action="open-command-palette" title="Command palette (Ctrl/Cmd+K)" aria-label="Command palette (Ctrl/Cmd+K)"><span aria-hidden="true">&#8984;</span></button>
+            <button class="icon-button" data-action="refresh" title="Refresh" aria-label="Refresh"><span aria-hidden="true">${state.loading ? "..." : "&#8635;"}</span></button>
           </div>
         </div>
         ${renderDesktopNav()}
         ${renderDesktopSidebarContent()}
+        ${renderDesktopSidebarFooter()}
         <div class="studio-sidebar-resize-handle" role="separator" aria-label="Resize navigation sidebar" aria-orientation="vertical" aria-valuemin="${STUDIO_SIDEBAR_MIN_WIDTH}" aria-valuemax="${STUDIO_SIDEBAR_MAX_WIDTH}" aria-valuenow="${escapeHtml(String(clampStudioSidebarWidth(state.ui.studioSidebarWidth, globalThis.innerWidth)))}" tabindex="0" data-studio-sidebar-resize-handle></div>
       </aside>
 
       <section class="workspace">
         <header class="topbar">
-          <div>
-            <div class="title-row">
-              <h2>${escapeHtml(workspaceTitle)}</h2>
-              <span class="badge ${escapeHtml(titleBadgeTone)}">${escapeHtml(titleBadge)}</span>
-            </div>
-            <p>${escapeHtml(workspaceSubtitle || "")}</p>
-          </div>
+          <div>${taskWorkspaceActive ? renderTaskWorkspaceHeader(state.workspaceDetail) : `<div class="title-row">${titleStatus ? `<span class="status-dot ${escapeHtml(titleStatus.tone)} ${titleStatus.running ? "is-running" : ""} task-title-status" data-task-title-status aria-hidden="true"></span>` : ""}<h2>${escapeHtml(workspaceTitle)}</h2>${titleBadge ? `<span class="badge ${escapeHtml(titleBadgeTone)}">${escapeHtml(titleBadge)}</span>` : ""}</div>${workspaceSubtitle ? `<p>${escapeHtml(workspaceSubtitle)}</p>` : ""}`}</div>
           <div class="actions">
             ${state.activeNav === "orchestrator"
               ? `${workspaceSession && !state.ui.taskConversationVisible ? '<button class="icon-button" data-action="show-task-conversation" title="Show conversation" aria-label="Show conversation">&#9776;</button>' : ""}${workspaceSession ? renderTaskExecutionCenterTrigger(state.workspaceDetail) : ""}`
@@ -23312,7 +24111,7 @@ function render() {
         ${state.activeNav === "templates" && state.editor.status === "published" ? '<div class="alert info"><strong>Published workflow</strong><span>Edit creates protected unpublished changes. Running tasks keep the workflow they started with.</span></div>' : ""}
         ${state.activeNav === "templates" && state.editor.status === "draft" && selectedWorkflowFamily?.published ? '<div class="alert info"><strong>Unpublished changes</strong><span>The published workflow remains active until these changes are published.</span></div>' : ""}
 
-        <div class="desktop-grid ${taskWorkspaceActive ? "task-workspace-grid" : ""} ${taskWorkspaceActive && !state.ui.taskConversationVisible ? "task-conversation-hidden" : ""} ${taskWorkspaceActive && taskRailIsCollapsed() ? "task-rail-collapsed" : ""} ${["inbox", "scheduled", "agents", "library", "templates", "settings", "operations", "memory"].includes(state.activeNav) || (state.activeNav === "orchestrator" && !workspaceSession) ? "product-single-column" : ""}" ${taskWorkspaceActive ? `style="--task-rail-width:${escapeHtml(String(clampTaskRailWidth(state.ui.taskRailWidth)))}px"` : ""}>
+        <div class="desktop-grid ${taskWorkspaceActive ? "task-workspace-grid" : ""} ${taskWorkspaceActive && !state.ui.taskConversationVisible ? "task-conversation-hidden" : ""} ${taskWorkspaceActive && taskRailIsVisible(state.workspaceDetail) ? "" : "task-rail-collapsed"} ${["inbox", "scheduled", "agents", "library", "templates", "settings", "operations", "memory"].includes(state.activeNav) || (state.activeNav === "orchestrator" && !workspaceSession) ? "product-single-column" : ""}" ${taskWorkspaceActive ? `style="--task-rail-width:${escapeHtml(String(clampTaskRailWidth(state.ui.taskRailWidth)))}px"` : ""}>
           <div class="desktop-center">
             ${renderDesktopCenter(readOnly, warnings, preview)}
           </div>
@@ -23325,18 +24124,20 @@ function render() {
     ${renderStudioSetupModal()}
     ${renderWorkspaceCreator()}
     ${renderArtifactPreviewModal()}
-    ${renderWorkspaceDiffPreviewModal()}
-    ${renderAgentDelegationConversationModal(state.workspaceDetail)}
+    ${workspaceReviewView.renderWorkspaceDiffPreviewModal(state.workspaceReview.preview)}
+    ${taskActivityView.renderTaskWorkflowInspectionModal(state.workspaceDetail, state.taskWorkflowInspection)}
+    ${agentInspectionView.renderAgentDelegationConversationModal(state.workspaceDetail, state.agentInspection)}
     ${renderCommandPalette()}
     ${renderWorkspaceExternalMenu()}
     ${renderTaskContextMenu()}
-    ${renderTaskWorkspaceChangeModal()}
+    ${renderTaskWorkspaceReviewSurface()}
     ${renderStudioDialog()}
     ${renderWorkflowVersionHistoryModal()}
     ${renderFeedbackCenter()}
   `;
   afterRender();
   restoreAgentEditorView(preservedAgentEditorView);
+  restoreTaskWorkflowInspectionFocus(preservedWorkflowFocus);
   restoreTaskWorkspaceScroll(preservedTaskScroll);
   if (preservedWorkspaceTreeTop !== null) {
     const restoreWorkspaceTree = () => {
@@ -23808,7 +24609,8 @@ function handleChange(target) {
     state.planner.proposalOverrides = {};
     state.planner.error = null;
     const taskAction = document.querySelector('[data-action="orchestrator-send-message"]');
-    if (taskAction) taskAction.disabled = state.planning || !value.trim();
+    if (taskAction) taskAction.disabled = planningBlocksTaskComposerSend() || !value.trim();
+    updateWorkspaceMentionQuery(target);
     return;
   }
   if (field === "planner.conversationTarget") {
@@ -23973,7 +24775,12 @@ function handleChange(target) {
   if (field === "connection.maxContinuationRounds") updateProviderConnectionEditor({ maxContinuationRounds: Number(value) });
   if (field === "connection.maxToolRounds") updateProviderConnectionEditor({ maxToolRounds: Number(value) });
   if (field === "connection.metadataText") updateProviderConnectionEditor({ metadataText: value });
-  if (field === "skillHost.sourcePath") state.skillHost.sourcePath = value;
+  if (field === "skillHost.sourcePath") {
+    state.skillHost.sourcePath = value;
+    state.skillHost.scan = null;
+    const scan = target.closest(".skill-host-install")?.nextElementSibling;
+    if (scan?.classList.contains("skill-scan-result")) scan.hidden = true;
+  }
   if (field === "skill.skillId") updateSkillEditor({ skillId: slugify(value) });
   if (field === "skill.status") updateSkillEditor({ status: value });
   if (field === "skill.name") updateSkillEditor({ name: value });
@@ -24136,7 +24943,8 @@ function syncTextareaState(target) {
     state.planner.proposalOverrides = {};
     state.planner.error = null;
     const taskAction = document.querySelector('[data-action="orchestrator-send-message"]');
-    if (taskAction) taskAction.disabled = state.planning || !value.trim();
+    if (taskAction) taskAction.disabled = planningBlocksTaskComposerSend() || !value.trim();
+    updateWorkspaceMentionQuery(target);
     return;
   }
   if (field === "planner.inputsText") {
@@ -24209,14 +25017,11 @@ function fitRuntimeGraphToView(source) {
 
 document.addEventListener("click", (event) => {
   if (event.target.matches?.(".agent-delegation-backdrop")) {
-    state.ui.agentDelegationNodeId = "";
-    state.ui.agentDelegationDagId = "";
-    closeAgentEventStream();
-    render();
+    agentInspectionController.closeInspection();
     return;
   }
   if (event.target.matches?.(".workspace-diff-preview-backdrop")) {
-    closeWorkspaceDiffPreview();
+    workspaceReviewController.closeDiffPreview();
     return;
   }
   if (state.ui.workspaceExternalMenu && !event.target.closest(".workspace-external-menu, .desktop-local-entry, .workspace-project-row")) {
@@ -24373,7 +25178,7 @@ document.addEventListener("click", (event) => {
   if (action === "repair-agent-readiness") { repairAgentReadiness(button.dataset.agentId || ""); return; }
   if (action === "repair-provider-bindings") { void repairProviderConnectionBindings(button.dataset.connectionId || ""); return; }
   if (action === "open-agent-model-settings") { closeAgentDefinitionEditor(); switchDesktopNav("settings"); return; }
-  if (action === "open-conversation-model-settings") { switchDesktopNav("settings"); return; }
+  if (action === "open-conversation-model-settings") { openStudioSetup("model"); return; }
   if (action === "design-agent-dag") { openAgentDagDesigner(button.dataset.templateId || ""); return; }
   if (action === "open-agent-team-creator") { state.agentOrchestration.teamCreateOpen = true; state.agentOrchestration.agentCreateOpen = false; render(); return; }
   if (action === "prepare-recommended-agent-policy") { prepareRecommendedExecutionPolicy(); return; }
@@ -24407,7 +25212,7 @@ document.addEventListener("click", (event) => {
   if (action === "resume-agent-dag") { void applyAgentDagAction(button.dataset.dagId || "", "resume"); return; }
   if (action === "aggregate-agent-dag") { void applyAgentDagAction(button.dataset.dagId || "", "aggregate"); return; }
   if (action === "cancel-agent-dag") { void applyAgentDagAction(button.dataset.dagId || "", "cancel"); return; }
-  if (action === "resolve-agent-dag-gate") { void resolveAgentDagGateFromStudio(button.dataset.dagId || "", button.dataset.gateId || "", button.dataset.approved === "true"); return; }
+  if (action === "resolve-agent-dag-gate") { void resolveAgentDagGateFromStudio(button.dataset.dagId || "", button.dataset.gateId || "", button.dataset.approved === "true", button.dataset.decision || ""); return; }
   if (action === "resolve-task-agent-dag-gate") { void resolveTaskAgentDagGate(button.dataset.dagId || "", button.dataset.gateId || "", button.dataset.decision || "continue"); return; }
   if (action === "propose-agent-dag-state-edit") { void proposeAgentDagStateEditFromStudio(button.dataset.dagId || "", button.dataset.nodeId || ""); return; }
   if (action === "apply-agent-dag-state-edit") { void reviewAgentDagStateEditFromStudio(button.dataset.dagId || "", button.dataset.editId || "", "apply"); return; }
@@ -24415,30 +25220,42 @@ document.addEventListener("click", (event) => {
   if (action === "fork-agent-dag") { void forkAgentDagFromStudio(button.dataset.dagId || ""); return; }
   if (action === "open-agent-delegation-conversation") {
     if (button.dataset.nodeId) {
-      state.ui.agentDelegationDagId = button.dataset.dagId || state.workspaceDetail?.agent_dag?.dag_id || "";
-      state.ui.agentDelegationNodeId = button.dataset.nodeId;
-      state.ui.agentDelegationTab = "conversation";
-      render();
-      const item = resolveAgentDelegationForNode(state.workspaceDetail, {
-        dagId: state.ui.agentDelegationDagId,
-        nodeId: state.ui.agentDelegationNodeId,
-      });
-      openAgentEventStream(item);
+      agentInspectionController.openInspection(
+        button.dataset.dagId || state.workspaceDetail?.agent_dag?.dag_id || "",
+        button.dataset.nodeId,
+      );
     }
     return;
   }
+  if (action === "retry-agent-delegation-inspection") {
+    agentInspectionController.retryInspection();
+    return;
+  }
+  if (action === "open-task-workflow-detail") {
+    taskWorkflowInspectionTrigger = button;
+    void taskActivityController.openWorkflowInspection(button.dataset.dagId || "");
+    return;
+  }
+  if (action === "retry-task-workflow-detail") {
+    void taskActivityController.openWorkflowInspection(button.dataset.dagId || state.taskWorkflowInspection?.dagId || "", { force: true });
+    return;
+  }
+  if (action === "close-task-workflow-detail") {
+    if (event.target.closest?.("[data-task-workflow-inspection-drawer]") && !button.matches?.("[data-action='close-task-workflow-detail']")) return;
+    taskActivityController.closeWorkflowInspection();
+    return;
+  }
+  if (action === "load-earlier-conversation-messages") {
+    void loadEarlierConversationMessages();
+    return;
+  }
   if (action === "select-agent-delegation-tab") {
-    state.ui.agentDelegationTab = button.dataset.tab || "conversation";
-    render();
+    agentInspectionController.selectTab(button.dataset.tab || "conversation");
     return;
   }
   if (action === "open-agent-delegation-task") {
     const childSessionId = button.dataset.sessionId || "";
-    if (childSessionId) {
-      state.ui.agentDelegationNodeId = "";
-      state.ui.agentDelegationDagId = "";
-      void openSessionFromCommand("orchestrator", childSessionId);
-    }
+    if (childSessionId) void agentInspectionController.openFullTask(childSessionId);
     return;
   }
   if (action === "open-parent-agent-task") {
@@ -24448,25 +25265,43 @@ document.addEventListener("click", (event) => {
   }
   if (action === "close-agent-delegation-conversation") {
     if (event.target.closest?.("[data-agent-delegation-drawer]") && !button.matches?.("[data-action='close-agent-delegation-conversation']")) return;
-    state.ui.agentDelegationNodeId = "";
-    state.ui.agentDelegationDagId = "";
-    closeAgentEventStream();
-    render();
+    agentInspectionController.closeInspection();
+    return;
+  }
+  if (action === "select-workspace-mention") {
+    selectWorkspaceMention(button.dataset.path || "");
+    return;
+  }
+  if (action === "remove-workspace-mention") {
+    removeSelectedWorkspaceMention(button.dataset.path || "");
     return;
   }
   if (action === "select-task-rail-tab") {
-    state.ui.taskRailTab = button.dataset.tab || "task";
-    state.ui.taskRailUserSelected = true;
+    selectTaskWorkbenchRailTab(button.dataset.tab || "task");
     if (state.ui.taskRailTab === "outputs") state.ui.taskContextExpanded = true;
     renderTaskWorkspaceSurface();
+    if (state.ui.taskRailTab === "task") void taskActivityController.loadTimelineDetails();
     return;
   }
   if (action === "open-task-rail-tab") {
-    state.ui.taskRailTab = button.dataset.tab || "task";
-    state.ui.taskRailUserSelected = true;
-    state.ui.taskRailCollapsed = false;
-    state.ui.taskRailVisibilityTouched = true;
-    if (state.ui.taskRailTab === "outputs") state.ui.taskContextExpanded = true;
+    openTaskActivityRail(button.dataset.tab || "task");
+    return;
+  }
+  if (action === "review-task-receipt") {
+    openTaskActivityRail();
+    return;
+  }
+  if (action === "load-more-task-timeline") {
+    void taskActivityController.loadTimelineDetails({ loadMore: true });
+    return;
+  }
+  if (action === "select-task-workspace-view") {
+    const sessionId = state.workspaceDetail?.session?.session_id || state.selectedSessionId || "";
+    if (sessionId) {
+      taskWorkbenchModel.setActiveSession(sessionId);
+      taskWorkbenchModel.selectWorkspaceView(sessionId, button.dataset.workspaceView || "explorer");
+      void taskWorkbenchModel.openView(sessionId, `workspace/${button.dataset.workspaceView || "explorer"}`).catch(() => undefined);
+    }
     renderTaskWorkspaceSurface();
     return;
   }
@@ -24555,15 +25390,13 @@ document.addEventListener("click", (event) => {
   }
   if (action === "toggle-task-execution-options") {
     event.preventDefault();
-    state.ui.taskRouteMenuOpen = !state.ui.taskRouteMenuOpen;
-    render();
+    // state.ui.taskRouteMenuOpen = !state.ui.taskRouteMenuOpen (owned by composer controller)
+    taskComposerController.toggleRouteMenu();
     return;
   }
   if (action === "select-conversation-model") {
-    state.planner.conversationProviderConnectionId = button.dataset.connectionId || "";
-    state.planner.conversationModel = button.dataset.model || "";
-    state.planner.error = null;
-    render();
+    // state.planner.conversationProviderConnectionId = button.dataset.connectionId; state.planner.conversationModel = button.dataset.model
+    taskComposerController.selectConversationModel(button.dataset.connectionId || "", button.dataset.model || "");
     return;
   }
   if (action === "select-task-route") {
@@ -24598,6 +25431,12 @@ document.addEventListener("click", (event) => {
   }
   if (action === "toggle-workspace-project-group") {
     toggleWorkspaceProjectGroup(button.dataset.projectId || "");
+    return;
+  }
+  if (action === "toggle-workspace-navigation") {
+    state.ui.workspaceNavigationExpanded = !state.ui.workspaceNavigationExpanded;
+    renderDesktopWorkspaceTreeSurface();
+    document.querySelector('[data-action="toggle-workspace-navigation"]')?.focus();
     return;
   }
   if (action === "select-sidebar-project") {
@@ -24684,31 +25523,29 @@ document.addEventListener("click", (event) => {
     if (sessionId) void openSessionFromCommand("orchestrator", sessionId);
   }
   if (action === "select-workspace-change-set") {
-    void selectWorkspaceChangeSetForReview(button.dataset.changeSetId || "");
+    void workspaceReviewController.selectChangeSet(button.dataset.changeSetId || "");
   }
   if (action === "select-workspace-change-file") {
-    void selectWorkspaceChangeFileForReview(button.dataset.path || "");
+    void workspaceReviewController.selectFile(button.dataset.path || "");
   }
   if (action === "review-workspace-change-file") {
-    openWorkspaceChangeFileReview(button.dataset.changeSetId || "", button.dataset.path || "");
+    workspaceReviewController.openFileReview(button.dataset.changeSetId || "", button.dataset.path || "");
   }
   if (action === "review-task-workspace-change") {
-    closeWorkspaceDiffPreview();
-    void openTaskWorkspaceChangeReview();
+    workspaceReviewController.closeDiffPreview({ shouldRender: false });
+    void workspaceReviewController.openTaskReview();
   }
   if (action === "stage-workspace-change-action") {
-    state.inbox.confirmWorkspaceChangeAction = button.dataset.mode || "";
-    render();
+    workspaceReviewController.stageAction(button.dataset.mode || "");
   }
   if (action === "apply-workspace-change") {
-    void resolveWorkspaceChangeSet("apply");
+    void workspaceReviewController.resolve("apply");
   }
   if (action === "cancel-workspace-change-action") {
-    state.inbox.confirmWorkspaceChangeAction = "";
-    render();
+    workspaceReviewController.stageAction("");
   }
   if (action === "confirm-workspace-change-action") {
-    void resolveWorkspaceChangeSet(button.dataset.mode || "");
+    void workspaceReviewController.resolve(button.dataset.mode || "");
   }
   if (action === "open-applied-workspace-file") {
     void openDesktopWorkspaceExternal(
@@ -24824,22 +25661,32 @@ document.addEventListener("click", (event) => {
   if (action === "remove-conversation-attachment") {
     void removeWorkspaceAttachment(button.dataset.attachmentId || "");
   }
+  if (action === "remove-queued-conversation-message") {
+    removeQueuedConversationMessage(button.dataset.queueId || "");
+  }
+  if (action === "retry-queued-conversation-messages") {
+    retryQueuedConversationMessages();
+  }
+  if (action === "review-queued-conversation-recovery") {
+    reviewQueuedConversationRecovery();
+  }
+  if (action === "remove-pending-conversation-file") {
+    removePendingConversationFile(button.dataset.fileIndex || "");
+  }
+  if (action === "open-workspace-file-preview") {
+    void openWorkspaceFilePreview(button.dataset.changeSetId || "", button.dataset.path || "");
+  }
   if (action === "open-artifact-preview") {
     void openArtifactPreview(button.dataset.artifactId || "");
   }
   if (action === "open-workspace-diff-preview") {
-    void openWorkspaceDiffPreview(button.dataset.changeSetId || "", button.dataset.path || "");
+    void workspaceReviewController.openDiffPreview(button.dataset.changeSetId || "", button.dataset.path || "");
   }
   if (action === "close-workspace-diff-preview") {
-    closeWorkspaceDiffPreview();
+    workspaceReviewController.closeDiffPreview();
   }
   if (action === "select-workspace-diff-preview-file") {
-    state.workspaceDiffPreview.relativePath = button.dataset.path || "";
-    state.workspaceDiffPreview.error = null;
-    void loadWorkspaceDiffArtifactPreview(
-      state.workspaceDiffPreview.changeSetId,
-      state.workspaceDiffPreview.relativePath,
-    ).finally(render);
+    void workspaceReviewController.selectDiffFile(button.dataset.path || "");
   }
   if (action === "open-artifact-changes") {
     void openArtifactPreview(button.dataset.artifactId || "", "changes");
@@ -24857,7 +25704,20 @@ document.addEventListener("click", (event) => {
     }
   }
   if (action === "toggle-artifact-mermaid-source") {
+    // Source fallback action: "toggle-artifact-mermaid-source" is handled by
+    // the shared renderer and kept here as an application contract marker.
     toggleArtifactMermaidSource(button);
+  }
+  if (action === "zoom-mermaid-in" || action === "zoom-mermaid-out" || action === "reset-mermaid-viewport") {
+    const diagram = button.closest(".artifact-mermaid");
+    if (action === "reset-mermaid-viewport") {
+      resetMermaidViewport(diagram);
+    } else {
+      const current = mermaidViewportState(diagram);
+      const direction = action === "zoom-mermaid-in" ? 1 : -1;
+      updateMermaidViewport(diagram, { scale: current.scale + direction * MERMAID_ZOOM_STEP });
+    }
+    return;
   }
   if (action === "attach-workspace-context-reference") {
     void attachWorkspaceContextReference(button.dataset.key || "");
@@ -24879,26 +25739,22 @@ document.addEventListener("click", (event) => {
     switchDesktopNav("inbox");
   }
   if (action === "review-task-generated-files") {
-    void openTaskWorkspaceChangeReview();
+    void workspaceReviewController.openTaskReview();
   }
   if (action === "retry-task-agent-dag") {
     void retryTaskAgentDag();
   }
   if (action === "set-task-timeline-filter") {
-    state.ui.taskTimelineFilter = button.dataset.filter || "all";
-    state.ui.taskTimelineExpanded = false;
-    render();
+    taskActivityController.selectTimelineFilter(button.dataset.filter || "all");
   }
   if (action === "toggle-task-timeline") {
-    state.ui.taskTimelineExpanded = !state.ui.taskTimelineExpanded;
-    render();
+    taskActivityController.toggleTimelineExpanded();
   }
   if (action === "close-task-generated-files") {
-    state.ui.taskWorkspaceChangeOpen = false;
-    render();
+    workspaceReviewController.closeTaskReview();
   }
   if (action === "resolve-task-generated-files") {
-    void resolveWorkspaceChangeSet(button.dataset.mode || "");
+    void workspaceReviewController.resolve(button.dataset.mode || "");
   }
   if (action === "open-task-settings") {
     switchDesktopNav("settings");
@@ -24922,8 +25778,7 @@ document.addEventListener("click", (event) => {
   if (action === "task-autopilot-resume") void controlTaskAutopilot("resume");
   if (action === "task-autopilot-tick") void controlTaskAutopilot("tick");
   if (action === "review-task-results") {
-    pendingWorkspaceFocus = "task-results";
-    render();
+    openTaskActivityRail("outputs");
   }
   if (action === "workboard-page") {
     state.ui.workboardPage = Math.max(1, Number(button.dataset.page) || 1);
@@ -25323,6 +26178,7 @@ document.addEventListener("click", (event) => {
   }
   if (action === "save-provider-connection") void saveProviderConnection();
   if (action === "test-provider-connection") void testProviderConnection();
+  if (action === "enable-provider-connection") void enableProviderConnection(button.dataset.connectionId || "");
   if (action === "disable-provider-connection") void disableProviderConnection();
   if (action === "open-provider-connection-removal") openProviderConnectionRemoval();
   if (action === "inspect-provider-connection-references") void loadProviderConnectionReferences();
@@ -25457,7 +26313,7 @@ document.addEventListener("change", (event) => handleChange(event.target));
 document.addEventListener("toggle", (event) => {
   const taskActivity = event.target.closest?.("details.task-activity-panel");
   if (taskActivity === event.target) {
-    state.ui.taskTimelineExpanded = taskActivity.open;
+    taskActivityController.setTimelineExpanded(taskActivity.open);
     return;
   }
   const progress = event.target.closest?.("details[data-task-progress-disclosure]");
@@ -25556,6 +26412,21 @@ document.addEventListener("input", (event) => {
   }
 });
 
+document.addEventListener("paste", (event) => {
+  const target = event.target;
+  if (!target?.matches?.('textarea[data-field="planner.intent"]')) return;
+  const clipboard = event.clipboardData;
+  const files = clipboard?.files?.length
+    ? clipboard.files
+    : Array.from(clipboard?.items || [])
+      .filter((item) => item.kind === "file")
+      .map((item) => item.getAsFile?.())
+      .filter(Boolean);
+  if (!files?.length) return;
+  event.preventDefault();
+  void createWorkspaceAttachmentsFromFiles(files);
+});
+
 document.addEventListener("change", (event) => {
   if (event.target.matches("input[data-field='attachment.filePicker']")) {
     void createWorkspaceAttachmentsFromFiles(event.target.files);
@@ -25571,6 +26442,23 @@ document.addEventListener("change", (event) => {
 });
 
 document.addEventListener("pointerdown", (event) => {
+  const mermaidCanvas = event.target.closest?.(".artifact-mermaid-canvas");
+  if (mermaidCanvas && event.button === 0) {
+    const diagram = mermaidCanvas.closest(".artifact-mermaid");
+    const viewport = mermaidViewportState(diagram);
+    mermaidPanGesture = {
+      diagram,
+      canvas: mermaidCanvas,
+      pointerId: event.pointerId,
+      startX: event.clientX,
+      startY: event.clientY,
+      originX: viewport.panX,
+      originY: viewport.panY,
+      moved: false,
+    };
+    mermaidCanvas.setPointerCapture?.(event.pointerId);
+    return;
+  }
   const studioSidebarHandle = event.target.closest?.("[data-studio-sidebar-resize-handle]");
   if (studioSidebarHandle && event.button === 0 && window.matchMedia("(min-width: 701px)").matches) {
     const shell = studioSidebarHandle.closest(".app-shell.studio-navigation-shell");
@@ -25668,6 +26556,20 @@ document.addEventListener("pointerdown", (event) => {
 });
 
 document.addEventListener("pointermove", (event) => {
+  if (mermaidPanGesture && event.pointerId === mermaidPanGesture.pointerId) {
+    const dx = event.clientX - mermaidPanGesture.startX;
+    const dy = event.clientY - mermaidPanGesture.startY;
+    if (Math.abs(dx) + Math.abs(dy) > 3) {
+      mermaidPanGesture.moved = true;
+      mermaidPanGesture.diagram.dataset.mermaidDragging = "true";
+    }
+    updateMermaidViewport(mermaidPanGesture.diagram, {
+      panX: mermaidPanGesture.originX + dx,
+      panY: mermaidPanGesture.originY + dy,
+    });
+    event.preventDefault();
+    return;
+  }
   if (studioSidebarResize) {
     applyStudioSidebarWidth(
       studioSidebarResize.startWidth + event.clientX - studioSidebarResize.startX,
@@ -25744,6 +26646,14 @@ document.addEventListener("pointermove", (event) => {
 });
 
 document.addEventListener("pointerup", (event) => {
+  if (mermaidPanGesture && event.pointerId === mermaidPanGesture.pointerId) {
+    const gesture = mermaidPanGesture;
+    mermaidPanGesture = null;
+    gesture.canvas.releasePointerCapture?.(gesture.pointerId);
+    gesture.diagram.dataset.mermaidDragging = "false";
+    if (gesture.moved) event.preventDefault();
+    return;
+  }
   if (studioSidebarResize) {
     const resize = studioSidebarResize;
     studioSidebarResize = null;
@@ -25803,6 +26713,11 @@ document.addEventListener("pointerup", (event) => {
 });
 
 document.addEventListener("pointercancel", () => {
+  if (mermaidPanGesture) {
+    mermaidPanGesture.canvas.releasePointerCapture?.(mermaidPanGesture.pointerId);
+    mermaidPanGesture.diagram.dataset.mermaidDragging = "false";
+    mermaidPanGesture = null;
+  }
   if (studioSidebarResize) {
     studioSidebarResize = null;
     document.body.classList.remove("studio-sidebar-resizing");
@@ -25840,6 +26755,17 @@ document.addEventListener("dblclick", (event) => {
 });
 
 document.addEventListener("wheel", (event) => {
+  const mermaidCanvas = event.target.closest?.(".artifact-mermaid-canvas");
+  if (mermaidCanvas) {
+    if (!event.deltaY) return;
+    const diagram = mermaidCanvas.closest(".artifact-mermaid");
+    const current = mermaidViewportState(diagram);
+    updateMermaidViewport(diagram, {
+      scale: current.scale + (event.deltaY < 0 ? MERMAID_ZOOM_STEP : -MERMAID_ZOOM_STEP),
+    });
+    event.preventDefault();
+    return;
+  }
   const canvas = event.target.closest?.(".authoring-graph-canvas");
   if (
     !canvas ||
@@ -25970,6 +26896,14 @@ document.addEventListener("keydown", (event) => {
     void unmountPromise.finally(schedulePreviewLayoutSync);
     return;
   }
+  // The command palette is rendered above every other Studio surface. Close
+  // it before allowing Escape to reach a dialog, drawer, preview, or Task rail
+  // underneath it.
+  if (key === "Escape" && state.commandPaletteOpen) {
+    event.preventDefault();
+    closeCommandPalette();
+    return;
+  }
   if (keepFocusInsideStudioModal(event)) return;
   if (state.ui.dialog && key === "Escape") {
     event.preventDefault();
@@ -25986,16 +26920,19 @@ document.addEventListener("keydown", (event) => {
     closeArtifactPreview();
     return;
   }
-  if (key === "Escape" && state.workspaceDiffPreview.open) {
+  if (key === "Escape" && state.workspaceReview.preview.open) {
     event.preventDefault();
-    closeWorkspaceDiffPreview();
+    workspaceReviewController.closeDiffPreview();
     return;
   }
-  if (key === "Escape" && state.ui.agentDelegationNodeId) {
+  if (key === "Escape" && state.agentInspection.nodeId) {
     event.preventDefault();
-    state.ui.agentDelegationNodeId = "";
-    state.ui.agentDelegationDagId = "";
-    render();
+    agentInspectionController.closeInspection();
+    return;
+  }
+  if (key === "Escape" && state.taskWorkflowInspection?.dagId) {
+    event.preventDefault();
+    taskActivityController.closeWorkflowInspection();
     return;
   }
   if (key === "Escape" && state.activeNav === "orchestrator" && !taskRailIsCollapsed()) {
@@ -26082,6 +27019,33 @@ document.addEventListener("keydown", (event) => {
   }
 
   if (
+    state.workspaceMentions.open &&
+    event.target?.matches?.('textarea[data-field="planner.intent"]') &&
+    key === "Escape"
+  ) {
+    event.preventDefault();
+    resetWorkspaceMentionComposerSelection();
+    renderWorkspaceMentionPickerDom();
+    return;
+  }
+
+  if (
+    state.workspaceMentions.open &&
+    event.target?.matches?.('textarea[data-field="planner.intent"]') &&
+    key === "Enter" &&
+    !event.shiftKey &&
+    !event.ctrlKey &&
+    !event.metaKey
+  ) {
+    const [first] = filterWorkspaceMentionIndex(state.workspaceMentions.entries, state.workspaceMentions.query, { limit: 1 });
+    if (first) {
+      event.preventDefault();
+      selectWorkspaceMention(first.relativePath);
+      return;
+    }
+  }
+
+  if (
     key === "Enter" &&
     !event.shiftKey &&
     !event.ctrlKey &&
@@ -26090,7 +27054,9 @@ document.addEventListener("keydown", (event) => {
     state.activeNav === "orchestrator"
   ) {
     event.preventDefault();
-    if (!state.planning && state.planner.intent.trim()) void sendOrchestratorMessage();
+    if (!planningBlocksTaskComposerSend() && !state.attachmentSaving && state.planner.intent.trim()) {
+      void sendOrchestratorMessage();
+    }
     return;
   }
 
@@ -26108,11 +27074,6 @@ document.addEventListener("keydown", (event) => {
   }
 
   if (state.commandPaletteOpen) {
-    if (key === "Escape") {
-      event.preventDefault();
-      closeCommandPalette();
-      return;
-    }
     if (key === "ArrowDown") {
       event.preventDefault();
       moveCommandPaletteSelection(1);
@@ -26217,6 +27178,16 @@ function schedulePreviewLayoutSync() {
 window.addEventListener("resize", () => {
   applyStudioSidebarWidth(state.ui.studioSidebarWidth);
   schedulePreviewLayoutSync();
+});
+window.addEventListener("online", () => {
+  conversationQueueRecoveryAttempts.clear();
+  for (const [scopeKey, snapshot] of taskComposerContinuityByScope.entries()) {
+    if (!scopeKey.startsWith("session:") || !snapshot?.queue?.length) continue;
+    void drainConversationQueue(scopeKey.slice("session:".length));
+  }
+});
+window.addEventListener("pagehide", () => {
+  void taskWorkbenchModel.dispose();
 });
 document.addEventListener("scroll", schedulePreviewLayoutSync, true);
 

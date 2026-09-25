@@ -8,9 +8,13 @@ import {
   buildWorkerProvisionRequest,
   type DockerCommandResult,
 } from "../src/node-provisioner.js";
-import { ExecutionAdapterRuntimeDispatcher } from "../src/runtime-dispatcher.js";
+import {
+  ExecutionAdapterRuntimeDispatcher,
+  type RuntimeDispatchResult,
+} from "../src/runtime-dispatcher.js";
 import type { RuntimeWorkerHub } from "../src/runtime-worker-hub.js";
 import { WorkerRuntimeDispatcher } from "../src/worker-runtime-dispatcher.js";
+import { LocalExecutionAdapter } from "../src/local-execution-engine.js";
 import { buildRuntimeWorkerJob } from "../src/runtime-protocol.js";
 import type { NodeProvisioner } from "../src/node-provisioner.js";
 import { saveRuntimeWorkerRecord } from "../src/runtime/runtime-worker-store.js";
@@ -18,6 +22,7 @@ import {
   getWorkerLeaseRecord,
   listWorkerLeaseRecords,
   saveWorkerLeaseRecord,
+  type WorkerLeaseRecord,
 } from "../src/runtime/worker-lease-store.js";
 import {
   getRuntimeHumanGate,
@@ -25,6 +30,7 @@ import {
 } from "../src/runtime/human-gate-store.js";
 import {
   createRuntimeJobRecord,
+  applyRuntimeDispatchResultToJobRecord,
   saveRuntimeJobRecord,
 } from "../src/runtime/runtime-job-store.js";
 import type { DispatchEnvelope, NormalizedExecutionReport } from "../src/types.js";
@@ -154,6 +160,220 @@ test("WorkerRuntimeDispatcher maps pause to a labelled recoverable cancellation"
   }]);
 });
 
+test("WorkerRuntimeDispatcher cleans up an accepted job when cancellation control is unavailable", async () => {
+  resetTestRoot();
+  const released: string[] = [];
+  const workerHub = {
+    setEventHandler() {},
+    setStaleHandler() {},
+    sendControl() { return false; },
+  } as unknown as RuntimeWorkerHub;
+  const provisioner: NodeProvisioner = {
+    kind: "test-provisioner",
+    async provisionWorker() { throw new Error("not used"); },
+    async releaseWorker(_lease, reason) {
+      released.push(reason || "released");
+      return {
+        status: "succeeded",
+        lease_id: "lease-control-unavailable",
+        run_id: "run-dispatcher-001",
+        node_run_id: "node-run-dispatcher-001",
+        worker_id: "worker-control-unavailable",
+        attempt_id: "cleanup-test",
+        attempt: 1,
+        reason: reason || "released",
+        container_ref: null,
+        resource_found: true,
+        capacity_released: true,
+        started_at: "2026-07-10T00:00:00.000Z",
+        completed_at: "2026-07-10T00:00:01.000Z",
+        error: null,
+      };
+    },
+  };
+  const dispatcher = new WorkerRuntimeDispatcher(workerHub, provisioner, createStubExecutionAdapter());
+  const job = buildRuntimeWorkerJob(buildEnvelope(), { createdAt: "2026-07-10T00:00:00.000Z" });
+  saveWorkerLeaseRecord({
+    lease_id: "lease-control-unavailable",
+    worker_id: "worker-control-unavailable",
+    job_id: job.job_id,
+    target_kind: "docker-worker",
+    run_id: job.run_id,
+    node_run_id: job.node_run_id,
+    container_id: "container-control-unavailable",
+    execution_ref: null,
+    acquired_at: "2026-07-10T00:00:00.000Z",
+    last_heartbeat_at: null,
+    expires_at: null,
+    released_at: null,
+    release_reason: null,
+    status: "active",
+    last_error: null,
+    metadata: {},
+  });
+
+  assert.equal(dispatcher.cancelJob(job.job_id, "conversation_turn_timeout"), false);
+  while (released.length === 0) await new Promise((resolve) => setImmediate(resolve));
+  assert.deepEqual(released, ["conversation_turn_timeout:control_unavailable"]);
+  while (getWorkerLeaseRecord(job.run_id, "lease-control-unavailable")?.status === "active") {
+    await new Promise((resolve) => setImmediate(resolve));
+  }
+  assert.equal(getWorkerLeaseRecord(job.run_id, "lease-control-unavailable")?.status, "released");
+});
+
+test("WorkerRuntimeDispatcher replays a delivered cancellation after a late dispatch acknowledgement", async () => {
+  resetTestRoot();
+  const controls: Array<Record<string, unknown>> = [];
+  let dispatchStarted!: () => void;
+  let resolveAck!: () => void;
+  const started = new Promise<void>((resolve) => { dispatchStarted = resolve; });
+  const acknowledged = new Promise<void>((resolve) => { resolveAck = resolve; });
+  const job = buildRuntimeWorkerJob(buildEnvelope(), { jobId: "job-late-cancellation-ack" });
+  const workerHub = {
+    setEventHandler() {},
+    setStaleHandler() {},
+    sendControl(input: Record<string, unknown>) { controls.push(input); return true; },
+    async dispatchJob() {
+      dispatchStarted();
+      await acknowledged;
+      return {
+        sent_at: "2026-07-10T00:00:01.000Z",
+        status: "accepted",
+      };
+    },
+  } as unknown as RuntimeWorkerHub;
+  const provisioner: NodeProvisioner = {
+    kind: "test-provisioner",
+    async provisionWorker(request) {
+      saveRuntimeWorkerRecord({
+        worker_id: "worker-late-cancellation-ack",
+        status: "connected",
+        version: "0.1.0",
+        capabilities: [],
+        supported_harnesses: ["codex"],
+        harness_capabilities: {},
+        active_job_id: null,
+        expected_at: null,
+        registered_at: request.requested_at,
+        last_heartbeat_at: request.requested_at,
+        disconnected_at: null,
+        released_at: null,
+        metadata: {},
+      });
+      return {
+        status: "ready",
+        lease: {
+          lease_id: "lease-late-cancellation-ack",
+          worker_id: "worker-late-cancellation-ack",
+          job_id: request.job.job_id,
+          target_kind: "docker-worker",
+          run_id: request.job.run_id,
+          node_run_id: request.job.node_run_id,
+          container_id: "container-late-cancellation-ack",
+          execution_ref: null,
+          acquired_at: request.requested_at,
+          expires_at: null,
+          metadata: {},
+        },
+      };
+    },
+  };
+  const dispatcher = new WorkerRuntimeDispatcher(workerHub, provisioner, createStubExecutionAdapter());
+
+  const dispatch = dispatcher.dispatchJob(job);
+  await started;
+  assert.equal(dispatcher.cancelJob(job.job_id, "conversation_turn_timeout"), true);
+  resolveAck();
+  await dispatch;
+
+  assert.deepEqual(controls, [
+    { workerId: "worker-late-cancellation-ack", jobId: job.job_id, action: "cancel", reason: "conversation_turn_timeout" },
+    { workerId: "worker-late-cancellation-ack", jobId: job.job_id, action: "cancel", reason: "conversation_turn_timeout" },
+  ]);
+});
+
+test("WorkerRuntimeDispatcher keeps a terminal release when an older cancellation cleanup finishes late", async () => {
+  resetTestRoot();
+  let terminalHandler: ((event: unknown) => Promise<void>) | null = null;
+  let releaseCalls = 0;
+  let firstCleanupStarted!: () => void;
+  let finishFirstCleanup!: () => void;
+  const firstStarted = new Promise<void>((resolve) => { firstCleanupStarted = resolve; });
+  const workerHub = {
+    setEventHandler() {},
+    setStaleHandler() {},
+    setTerminalEventHandler(handler: (event: unknown) => Promise<void>) { terminalHandler = handler; },
+    sendControl() { return false; },
+  } as unknown as RuntimeWorkerHub;
+  const job = buildRuntimeWorkerJob(buildEnvelope(), { jobId: "job-cancellation-cleanup-race" });
+  const cleanupResult = (status: "succeeded" | "failed", reason: string) => ({
+    status,
+    lease_id: "lease-cancellation-cleanup-race",
+    run_id: job.run_id,
+    node_run_id: job.node_run_id,
+    worker_id: "worker-cancellation-cleanup-race",
+    attempt_id: `cleanup-race-${releaseCalls}`,
+    attempt: releaseCalls,
+    reason,
+    container_ref: "container-cancellation-cleanup-race",
+    resource_found: true,
+    capacity_released: status === "succeeded",
+    started_at: "2026-07-10T00:00:00.000Z",
+    completed_at: "2026-07-10T00:00:01.000Z",
+    error: status === "failed" ? "late cleanup failure" : null,
+  });
+  const provisioner: NodeProvisioner = {
+    kind: "test-provisioner",
+    async provisionWorker() { throw new Error("not used"); },
+    async releaseWorker(_lease, reason) {
+      releaseCalls += 1;
+      if (releaseCalls === 1) {
+        firstCleanupStarted();
+        await new Promise<void>((resolve) => { finishFirstCleanup = resolve; });
+        return cleanupResult("failed", reason || "released");
+      }
+      return cleanupResult("succeeded", reason || "released");
+    },
+  };
+  const dispatcher = new WorkerRuntimeDispatcher(workerHub, provisioner, createStubExecutionAdapter());
+  saveWorkerLeaseRecord({
+    lease_id: "lease-cancellation-cleanup-race",
+    worker_id: "worker-cancellation-cleanup-race",
+    job_id: job.job_id,
+    target_kind: "docker-worker",
+    run_id: job.run_id,
+    node_run_id: job.node_run_id,
+    container_id: "container-cancellation-cleanup-race",
+    execution_ref: null,
+    acquired_at: "2026-07-10T00:00:00.000Z",
+    last_heartbeat_at: null,
+    expires_at: null,
+    released_at: null,
+    release_reason: null,
+    status: "active",
+    last_error: null,
+    metadata: {},
+  });
+
+  assert.equal(dispatcher.cancelJob(job.job_id, "conversation_turn_timeout"), false);
+  await firstStarted;
+  await terminalHandler!({
+    event_id: `${job.job_id}:completed`,
+    kind: "worker.completed",
+    job_id: job.job_id,
+    run_id: job.run_id,
+    node_run_id: job.node_run_id,
+  });
+  assert.equal(getWorkerLeaseRecord(job.run_id, "lease-cancellation-cleanup-race")?.status, "released");
+
+  finishFirstCleanup();
+  while (releaseCalls < 2) await new Promise((resolve) => setImmediate(resolve));
+  await new Promise((resolve) => setImmediate(resolve));
+  const lease = getWorkerLeaseRecord(job.run_id, "lease-cancellation-cleanup-race");
+  assert.equal(lease?.status, "released");
+  assert.equal(lease?.release_reason, "worker.completed");
+});
+
 test("ExecutionAdapterRuntimeDispatcher forwards worker report events to legacy adapter", async () => {
   const reports: NormalizedExecutionReport[] = [];
   const adapter = {
@@ -224,6 +444,104 @@ test("WorkerRuntimeDispatcher executes low-risk local jobs without provisioning 
   assert.equal(provisionCalls, 0);
 });
 
+test("WorkerRuntimeDispatcher rejects finite-budget opaque harnesses before leasing or using the production compatibility adapter", async () => {
+  resetTestRoot();
+  let provisionCalls = 0;
+  const workerHub = {
+    setEventHandler() {},
+    setStaleHandler() {},
+  } as unknown as RuntimeWorkerHub;
+  const provisioner: NodeProvisioner = {
+    kind: "test-provisioner",
+    async provisionWorker() {
+      provisionCalls += 1;
+      throw new Error("Opaque finite-budget jobs must not provision a Worker.");
+    },
+  };
+  // This is the actual default adapter wired by server.ts. Its dispatchNode()
+  // only acknowledges legacy work, so a bounded opaque Worker must not reach it.
+  const dispatcher = new WorkerRuntimeDispatcher(workerHub, provisioner, new LocalExecutionAdapter());
+  const job = buildRuntimeWorkerJob(buildEnvelope({
+    agent_runtime: "kimi",
+    runtime_agent_ref: "kimi-flash",
+    input_payload: { max_tool_rounds: 2, accumulated_tool_rounds: 0, node_config: {} },
+  }));
+
+  await assert.rejects(
+    dispatcher.dispatchJob(job),
+    (error: unknown) => (error as { code?: string }).code === "runtime_worker_tool_budget_capability_unavailable",
+  );
+  assert.equal(provisionCalls, 0);
+});
+
+test("WorkerRuntimeDispatcher keeps finite-budget Claude SDK jobs on a Worker only with pre-tool admission", async () => {
+  resetTestRoot();
+  let dispatchCalls = 0;
+  let provisionCalls = 0;
+  const workerHub = {
+    setEventHandler() {},
+    setStaleHandler() {},
+  } as unknown as RuntimeWorkerHub;
+  const provisioner: NodeProvisioner = {
+    kind: "test-provisioner",
+    async provisionWorker(request) {
+      provisionCalls += 1;
+      saveRuntimeWorkerRecord({
+        worker_id: "worker-claude-budget",
+        status: "connected",
+        version: "0.1.0",
+        capabilities: [],
+        supported_harnesses: ["claude-sdk"],
+        harness_capabilities: {
+          "claude-sdk": { controls: ["cancel"], native_human_gate: false, tool_budget_admission: "pre_tool" },
+        },
+        active_job_id: null,
+        expected_at: null,
+        registered_at: request.requested_at,
+        last_heartbeat_at: request.requested_at,
+        disconnected_at: null,
+        released_at: null,
+        metadata: {},
+      });
+      return {
+        status: "ready",
+        lease: {
+          lease_id: "lease-claude-budget",
+          worker_id: "worker-claude-budget",
+          job_id: request.job.job_id,
+          target_kind: "docker-worker",
+          run_id: request.job.run_id,
+          node_run_id: request.job.node_run_id,
+          container_id: "container-claude-budget",
+          execution_ref: null,
+          acquired_at: request.requested_at,
+          expires_at: null,
+          metadata: {},
+        },
+      };
+    },
+  };
+  const workerHubWithDispatch = {
+    ...workerHub,
+    async dispatchJob() {
+      dispatchCalls += 1;
+      return { status: "accepted" as const, sent_at: "2026-07-10T00:00:01.000Z" };
+    },
+  } as unknown as RuntimeWorkerHub;
+  const dispatcher = new WorkerRuntimeDispatcher(workerHubWithDispatch, provisioner, createStubExecutionAdapter());
+  const job = buildRuntimeWorkerJob(buildEnvelope({
+    agent_runtime: "claude-sdk",
+    runtime_agent_ref: "sonnet",
+    input_payload: { max_tool_rounds: 2, accumulated_tool_rounds: 0, node_config: {} },
+  }));
+
+  const result = await dispatcher.dispatchJob(job);
+
+  assert.equal(result.status, "accepted");
+  assert.equal(provisionCalls, 1);
+  assert.equal(dispatchCalls, 1);
+});
+
 test("DockerWorkerProvisioner builds an isolated worker container and filters secret env", async () => {
   resetTestRoot();
   const sourceWorkspace = fs.mkdtempSync(path.join(os.tmpdir(), "my-mate-runtime-source-"));
@@ -231,8 +549,10 @@ test("DockerWorkerProvisioner builds an isolated worker container and filters se
   fs.writeFileSync(path.join(sourceWorkspace, ".env"), "SECRET=blocked\n", "utf8");
   const previousPassthrough = process.env.MY_MATE_RUNTIME_WORKER_PASSTHROUGH_ENV;
   const previousOpenAiKey = process.env.OPENAI_API_KEY;
-  process.env.MY_MATE_RUNTIME_WORKER_PASSTHROUGH_ENV = "OPENAI_API_KEY";
+  const previousSafeRuntimeFlag = process.env.SAFE_RUNTIME_FLAG;
+  process.env.MY_MATE_RUNTIME_WORKER_PASSTHROUGH_ENV = "SAFE_RUNTIME_FLAG";
   process.env.OPENAI_API_KEY = "host-secret-value";
+  process.env.SAFE_RUNTIME_FLAG = "safe-value";
   setManagedProviderCredential({
     connectionId: "glm-docker-test",
     workspaceId: "default",
@@ -330,7 +650,7 @@ test("DockerWorkerProvisioner builds an isolated worker container and filters se
   assert.ok(dockerRun.args.includes("my-mate-runtime-worker:test"));
   assert.ok(dockerRun.args.includes("PUBLIC_FLAG=enabled"));
   assert.ok(!dockerRun.args.some((arg) => arg.includes("must-not-be-forwarded")));
-  assert.ok(dockerRun.args.includes("OPENAI_API_KEY"));
+  assert.ok(dockerRun.args.includes("SAFE_RUNTIME_FLAG"));
   assert.ok(dockerRun.args.includes("--env-file"));
   assert.equal(managedEnvFileContents, "GLM_API_KEY=connection-secret-value\n");
   assert.ok(!dockerRun.args.some((arg) => arg.includes("host-secret-value")));
@@ -339,11 +659,31 @@ test("DockerWorkerProvisioner builds an isolated worker container and filters se
   assert.ok(dockerRun.args.some((arg) => arg.includes("host.docker.internal")));
   const mount = dockerRun.args[dockerRun.args.indexOf("--mount") + 1] || "";
   assert.ok(mount.includes("target=/workspace"));
+  const mountValues = dockerRun.args
+    .map((arg, index) => arg === "--mount" ? dockerRun.args[index + 1] || "" : null)
+    .filter((value): value is string => !!value);
+  const spoolMount = mountValues.find((value) => value.includes("target=/var/lib/my-mate/runtime-worker-spool"));
+  assert.ok(spoolMount);
+  const spoolPath = spoolMount?.match(/source=([^,]+),target=\/var\/lib\/my-mate\/runtime-worker-spool/u)?.[1] || "";
+  assert.ok(spoolPath);
+  assert.equal(fs.existsSync(spoolPath), true);
+  assert.ok(dockerRun.args.includes("MY_MATE_WORKER_SPOOL_DIR=/var/lib/my-mate/runtime-worker-spool"));
   assert.ok(!mount.includes(`source=${sourceWorkspace},`));
   const sandboxPath = mount.match(/source=([^,]+),target=\/workspace/u)?.[1] || "";
   assert.equal(fs.readFileSync(path.join(sandboxPath, "README.md"), "utf8"), "sandbox source\n");
   assert.equal(fs.existsSync(path.join(sandboxPath, ".env")), false);
   assert.ok(dockerRun.args.includes("--init"));
+  assert.ok(dockerRun.args.includes("--read-only"));
+  assert.ok(dockerRun.args.includes("--tmpfs"));
+  assert.ok(dockerRun.args.some((arg) => arg.startsWith("/tmp:rw,noexec,nosuid,size=")));
+  assert.ok(dockerRun.args.includes("--network"));
+  assert.equal(dockerRun.args[dockerRun.args.indexOf("--network") + 1], "bridge");
+  assert.ok(dockerRun.args.some((arg) => arg === "my-mate.network-policy=unrestricted"));
+  assert.equal(dockerRun.args.some((arg) => arg.startsWith("my-mate.egress-allowlist=")), false);
+  assert.ok(dockerRun.args.some((arg) => arg === "MY_MATE_RUNTIME_WORKER_EGRESS_MODE=unrestricted"));
+  assert.ok(dockerRun.args.some((arg) => arg === "MY_MATE_RUNTIME_WORKER_EGRESS_ALLOWLIST="));
+  assert.ok(dockerRun.args.some((arg) => arg === "MY_MATE_RUNTIME_WORKER_ALLOW_UNRESTRICTED_EGRESS=1"));
+  assert.equal(dockerRun.args[dockerRun.args.indexOf("MY_MATE_RUNTIME_WORKER_MANAGER_PORT=4010")], "MY_MATE_RUNTIME_WORKER_MANAGER_PORT=4010");
   assert.ok(dockerRun.args.some((arg) => arg.startsWith("my-mate.manager-id=manager-")));
   assert.deepEqual(
     dockerRun.args.slice(dockerRun.args.indexOf("--cap-drop"), dockerRun.args.indexOf("--cap-drop") + 2),
@@ -366,6 +706,22 @@ test("DockerWorkerProvisioner builds an isolated worker container and filters se
     const persisted = getWorkerLeaseRecord(result.lease.run_id, result.lease.lease_id);
     assert.equal(persisted?.metadata.health_status, "healthy");
     assert.equal(persisted?.metadata.capacity_state, "allocated");
+    assert.deepEqual(persisted?.metadata.execution_contract, {
+      network: {
+        effective: "public_unrestricted",
+        dockerNetwork: "bridge",
+        enforcement: "docker_network_unrestricted",
+        egressAllowlist: [],
+      },
+      filesystem: {
+        rootReadOnly: true,
+        workspaceAccess: "scoped_write",
+        temporaryFilesystem: "/tmp:rw,noexec,nosuid,size=512m",
+        cacheWritable: true,
+      },
+      capabilities: { dropAll: true, noNewPrivileges: true },
+      resources: { memory: "768m", cpus: "1.5", pids: "128" },
+    });
   }
 
   if (result.status === "ready") {
@@ -392,12 +748,147 @@ test("DockerWorkerProvisioner builds an isolated worker container and filters se
   } else {
     process.env.MY_MATE_RUNTIME_WORKER_PASSTHROUGH_ENV = previousPassthrough;
   }
-  if (previousOpenAiKey === undefined) {
-    delete process.env.OPENAI_API_KEY;
+    if (previousOpenAiKey === undefined) {
+      delete process.env.OPENAI_API_KEY;
   } else {
-    process.env.OPENAI_API_KEY = previousOpenAiKey;
-  }
+      process.env.OPENAI_API_KEY = previousOpenAiKey;
+    }
+    if (previousSafeRuntimeFlag === undefined) delete process.env.SAFE_RUNTIME_FLAG;
+    else process.env.SAFE_RUNTIME_FLAG = previousSafeRuntimeFlag;
   fs.rmSync(sourceWorkspace, { recursive: true, force: true });
+});
+
+test("DockerWorkerProvisioner starts a verified firewall keeper before a pinned-network worker and cleans both", async () => {
+  resetTestRoot();
+  const commands: string[][] = [];
+  let firewallCheckCalls = 0;
+  const provisioner = new DockerWorkerProvisioner(createReadyWorkerHub(), {
+    commandRunner: async (_command, args) => {
+      commands.push(args);
+      if (args[0] === "run") {
+        return { exitCode: 0, stdout: args.some((arg) => arg.includes("runtime-worker-egress-enforcer")) ? "keeper-001" : "worker-001", stderr: "" };
+      }
+      if (args[0] === "exec" && args.some((arg) => arg.includes("runtime-worker-egress-enforcer-check"))) {
+        firewallCheckCalls += 1;
+        return firewallCheckCalls === 1 ? { exitCode: 1, stdout: "", stderr: "rules not ready" } : { exitCode: 0, stdout: "", stderr: "" };
+      }
+      return { exitCode: 0, stdout: "", stderr: "" };
+    },
+    egressMode: "firewall_allowlist",
+    egressAllowlist: ["api.example.test:443"],
+    firewallKeeperImage: "trusted-firewall-keeper:test",
+    resolveFirewallHost: async (host) => host === "manager.example.test"
+      ? [{ address: "192.0.2.10", family: 4 }]
+      : [{ address: "2001:db8::10", family: 6 }],
+  });
+  const job = buildDockerTestJob("job-firewall-keeper");
+  job.provision.image = "untrusted-job-image:test";
+  const result = await provisioner.provisionWorker(buildWorkerProvisionRequest({
+    requestId: "firewall-keeper",
+    job,
+    managerBaseUrl: "http://manager.example.test:4010",
+  }));
+
+  assert.equal(result.status, "ready");
+  const keeperRun = commands.find((args) => args[0] === "run" && args.some((arg) => arg.includes("runtime-worker-egress-enforcer")));
+  const workerRun = commands.find((args) => args[0] === "run" && !args.some((arg) => arg.includes("runtime-worker-egress-enforcer")));
+  assert.ok(keeperRun);
+  assert.ok(workerRun);
+  assert.ok(keeperRun.includes("trusted-firewall-keeper:test"));
+  assert.equal(keeperRun.includes("untrusted-job-image:test"), false);
+  assert.ok(workerRun.includes("untrusted-job-image:test"));
+  assert.ok(commands.indexOf(keeperRun) < commands.indexOf(workerRun));
+  assert.deepEqual(keeperRun.slice(keeperRun.indexOf("--cap-drop"), keeperRun.indexOf("--cap-drop") + 4), ["--cap-drop", "ALL", "--cap-add", "NET_ADMIN"]);
+  assert.ok(commands.some((args) => args[0] === "exec" && args.some((arg) => arg.includes("runtime-worker-egress-enforcer-check"))));
+  assert.equal(firewallCheckCalls, 2);
+  assert.equal(workerRun[workerRun.indexOf("--network") + 1], `container:${keeperRun[keeperRun.indexOf("--name") + 1]}`);
+  assert.equal(workerRun.includes("--add-host"), false);
+  const hostsMount = workerRun.find((arg) => arg.includes("target=/etc/hosts"));
+  assert.match(hostsMount || "", /readonly/);
+  if (result.status !== "ready") return;
+  const hostsPath = result.lease.metadata.firewall_hosts_file;
+  assert.equal((result.lease.metadata.execution_contract as { network: { effective: string; enforcement: string } }).network.effective, "firewall_allowlist");
+  assert.equal((result.lease.metadata.execution_contract as { network: { enforcement: string } }).network.enforcement, "network_namespace_firewall");
+  assert.equal(typeof hostsPath, "string");
+  assert.equal(fs.existsSync(hostsPath as string), true);
+  await provisioner.releaseWorker(result.lease, "firewall_complete");
+  assert.equal(fs.existsSync(hostsPath as string), false);
+  assert.ok(commands.some((args) => args[0] === "rm" && args.includes(keeperRun[keeperRun.indexOf("--name") + 1] || "")));
+});
+
+test("DockerWorkerProvisioner keeps a firewall lease pending when keeper removal fails", async () => {
+  resetTestRoot();
+  let failKeeperRemoval = true;
+  const provisioner = new DockerWorkerProvisioner(createReadyWorkerHub(), {
+    commandRunner: async (_command, args) => {
+      if (args[0] === "run") return { exitCode: 0, stdout: args.some((arg) => arg.includes("runtime-worker-egress-enforcer")) ? "keeper-id" : "worker-id", stderr: "" };
+      if (args[0] === "rm" && failKeeperRemoval && args[2]?.includes("egress")) return { exitCode: 1, stdout: "", stderr: "keeper removal failed" };
+      return { exitCode: 0, stdout: "", stderr: "" };
+    },
+    egressMode: "firewall_allowlist",
+    egressAllowlist: ["api.example.test:443"],
+    resolveFirewallHost: async () => [{ address: "192.0.2.10", family: 4 }],
+  });
+  const provisioned = await provisioner.provisionWorker(buildWorkerProvisionRequest({
+    requestId: "firewall-cleanup",
+    job: buildDockerTestJob("job-firewall-cleanup"),
+    managerBaseUrl: "http://manager.example.test:4010",
+  }));
+  assert.equal(provisioned.status, "ready");
+  if (provisioned.status !== "ready") return;
+  assert.equal((await provisioner.releaseWorker(provisioned.lease, "test_cleanup")).status, "failed");
+  assert.equal(getWorkerLeaseRecord(provisioned.lease.run_id, provisioned.lease.lease_id)?.status, "cleanup_failed");
+  failKeeperRemoval = false;
+  assert.equal((await provisioner.releaseWorker(provisioned.lease, "test_cleanup_retry")).status, "succeeded");
+});
+
+test("DockerWorkerProvisioner reconciliation removes both resources when a firewall keeper is discovered first", async () => {
+  resetTestRoot();
+  saveWorkerLeaseRecord({
+    lease_id: "lease:firewall-reconcile",
+    worker_id: "worker:firewall-reconcile",
+    job_id: "job:firewall-reconcile",
+    target_kind: "docker-worker",
+    run_id: "run:firewall-reconcile",
+    node_run_id: "node:firewall-reconcile",
+    container_id: "worker-resource-id",
+    execution_ref: null,
+    acquired_at: "2026-09-18T00:00:00.000Z",
+    last_heartbeat_at: null,
+    expires_at: null,
+    released_at: null,
+    release_reason: null,
+    status: "ready",
+    last_error: null,
+    metadata: {
+      container_name: "worker-resource-name",
+      firewall_keeper_name: "keeper-resource-name",
+      firewall_keeper_id: "keeper-resource-id",
+    },
+  });
+  const commands: string[][] = [];
+  const provisioner = new DockerWorkerProvisioner(createReadyWorkerHub(), {
+    commandRunner: async (_command, args) => {
+      commands.push(args);
+      if (args[0] === "ps") return { exitCode: 0, stdout: "keeper-resource-id\nworker-resource-id", stderr: "" };
+      if (args[0] === "inspect") {
+        return {
+          exitCode: 0,
+          stdout: JSON.stringify([
+            { Id: "keeper-resource-id", Name: "/keeper-resource-name", Config: { Labels: { "my-mate.runtime-worker-firewall-keeper": "true", "my-mate.job-id": "job:firewall-reconcile", "my-mate.run-id": "run:firewall-reconcile" } }, State: { Status: "running" } },
+            { Id: "worker-resource-id", Name: "/worker-resource-name", Config: { Labels: { "my-mate.runtime-worker": "true", "my-mate.job-id": "job:firewall-reconcile", "my-mate.run-id": "run:firewall-reconcile" } }, State: { Status: "running" } },
+          ]),
+          stderr: "",
+        };
+      }
+      return { exitCode: 0, stdout: "", stderr: "" };
+    },
+  });
+  const result = await provisioner.reconcileWorkers({ reason: "restart_test" });
+  assert.equal(result.status, "healthy");
+  assert.equal(getWorkerLeaseRecord("run:firewall-reconcile", "lease:firewall-reconcile")?.status, "released");
+  assert.ok(commands.some((args) => args[0] === "rm" && args[2] === "worker-resource-name"));
+  assert.ok(commands.some((args) => args[0] === "rm" && args[2] === "keeper-resource-name"));
 });
 
 function createReadyWorkerHub(releasedWorkers: Array<{ workerId: string; reason: string }> = []) {
@@ -839,6 +1330,125 @@ test("DockerWorkerProvisioner reconciliation removes labeled orphan containers",
   assert.equal(provisioner.getRecoveryStatus().orphan_containers, 1);
 });
 
+test("DockerWorkerProvisioner retains a reconnected active Worker during reconciliation", async () => {
+  resetTestRoot();
+  const job = buildDockerTestJob("job-reconnected-reconcile");
+  const leaseId = "lease:reconnected-reconcile";
+  saveRuntimeJobRecord({
+    ...createRuntimeJobRecord({ job, status: "running" }),
+    worker_id: "worker-reconnected-reconcile",
+    lease_id: leaseId,
+  });
+  saveRuntimeWorkerRecord({
+    worker_id: "worker-reconnected-reconcile",
+    status: "busy",
+    version: "0.1.0",
+    capabilities: ["workspace"],
+    supported_harnesses: ["local"],
+    harness_capabilities: {},
+    active_job_id: job.job_id,
+    expected_at: null,
+    registered_at: job.created_at,
+    last_heartbeat_at: job.created_at,
+    disconnected_at: null,
+    released_at: null,
+    metadata: { job_id: job.job_id, run_id: job.run_id, node_run_id: job.node_run_id },
+  });
+  saveWorkerLeaseRecord({
+    lease_id: leaseId,
+    worker_id: "worker-reconnected-reconcile",
+    job_id: job.job_id,
+    target_kind: "docker-worker",
+    run_id: job.run_id,
+    node_run_id: job.node_run_id,
+    container_id: "reconnected-container",
+    execution_ref: null,
+    acquired_at: job.created_at,
+    last_heartbeat_at: job.created_at,
+    expires_at: null,
+    released_at: null,
+    release_reason: null,
+    status: "active",
+    last_error: null,
+    metadata: { container_name: "reconnected-container" },
+  });
+  const commands: string[][] = [];
+  const provisioner = new DockerWorkerProvisioner(createReadyWorkerHub(), {
+    commandRunner: async (_command, args) => {
+      commands.push(args);
+      if (args[0] === "ps") return { exitCode: 0, stdout: "reconnected-container", stderr: "" };
+      if (args[0] === "inspect") {
+        return {
+          exitCode: 0,
+          stdout: JSON.stringify([{
+            Id: "reconnected-container",
+            Name: "/reconnected-container",
+            Config: { Labels: {
+              "my-mate.runtime-worker": "true",
+              "my-mate.run-id": job.run_id,
+              "my-mate.job-id": job.job_id,
+            } },
+            State: { Status: "running" },
+          }]),
+          stderr: "",
+        };
+      }
+      return { exitCode: 0, stdout: "", stderr: "" };
+    },
+  });
+
+  const reconciliation = await provisioner.reconcileWorkers({
+    reason: "control_plane_recovery",
+    reconciledAt: "2026-08-25T00:00:00.000Z",
+  });
+
+  assert.equal(reconciliation.status, "healthy");
+  assert.deepEqual(reconciliation.removed_container_ids, []);
+  assert.deepEqual(reconciliation.retained_container_ids, ["reconnected-container"]);
+  assert.equal(commands.some((args) => args[0] === "rm"), false);
+  assert.equal(getWorkerLeaseRecord(job.run_id, leaseId)?.status, "active");
+});
+
+test("DockerWorkerProvisioner skips unmatched historical placeholder leases", async () => {
+  resetTestRoot();
+  saveWorkerLeaseRecord({
+    lease_id: "lease:historical-placeholder",
+    worker_id: "worker:historical-placeholder",
+    job_id: "job:historical-placeholder",
+    target_kind: "docker-worker",
+    run_id: "run:historical-placeholder",
+    node_run_id: "node:historical-placeholder",
+    container_id: "container:historical-placeholder",
+    execution_ref: null,
+    acquired_at: "2026-07-12T00:00:00.000Z",
+    last_heartbeat_at: null,
+    expires_at: null,
+    released_at: null,
+    release_reason: null,
+    status: "cleanup_failed",
+    last_error: "historical placeholder",
+    metadata: { legacy_placeholder: true },
+  } satisfies WorkerLeaseRecord);
+
+  const commands: string[][] = [];
+  const provisioner = new DockerWorkerProvisioner(createReadyWorkerHub(), {
+    commandRunner: async (_command, args) => {
+      commands.push(args);
+      throw new Error("docker unavailable");
+    },
+  });
+
+  const reconciliation = await provisioner.reconcileWorkers({
+    reason: "startup_test",
+    reconciledAt: "2026-08-20T00:00:00.000Z",
+  });
+
+  assert.equal(reconciliation.cleanup_results.length, 0);
+  assert.equal(reconciliation.inventory_error, "docker unavailable");
+  assert.equal(getWorkerLeaseRecord("run:historical-placeholder", "lease:historical-placeholder")?.status, "cleanup_failed");
+  assert.deepEqual(commands.map((args) => args[0]), ["ps"]);
+});
+
 test("WorkerRuntimeDispatcher releases provisioned workers when capability or ACK checks fail", async () => {
   resetTestRoot();
   const released: string[] = [];
@@ -931,9 +1541,161 @@ test("WorkerRuntimeDispatcher releases provisioned workers when capability or AC
     buildEnvelope({ agent_runtime: "codex" }),
     { jobId: "job-dispatch-check" },
   );
-  await assert.rejects(dispatcher.dispatchJob(ackJob), /worker rejected test job/);
-  assert.deepEqual(released, ["capability_mismatch", "dispatch_failed"]);
+  const rejected = await dispatcher.dispatchJob(ackJob);
+  assert.equal(rejected.status, "rejected");
+  assert.deepEqual(released, ["capability_mismatch", "dispatch_rejected"]);
+
+  (workerHub as unknown as { dispatchJob: () => Promise<unknown> }).dispatchJob = async () => ({
+    protocol: "my_mate_runtime_v1",
+    message_id: "ack-worker-busy",
+    sent_at: "2026-07-10T00:00:02.000Z",
+    kind: "job.ack",
+    worker_id: "worker-dispatch-check",
+    job_id: "job-dispatch-deferred",
+    status: "worker_busy",
+    reason: "worker is busy",
+  });
+  const deferred = await dispatcher.dispatchJob(buildRuntimeWorkerJob(buildEnvelope({ agent_runtime: "codex" }), { jobId: "job-dispatch-deferred" }));
+  assert.equal(deferred.status, "deferred");
+  assert.deepEqual(released, ["capability_mismatch", "dispatch_rejected", "dispatch_worker_busy"]);
   assert.equal(dispatchCalls, 1);
+});
+
+test("WorkerRuntimeDispatcher commits the lease before a fast terminal worker event", async () => {
+  resetTestRoot();
+  let terminalHandler: ((event: unknown) => Promise<void>) | null = null;
+  const workerHub = {
+    setEventHandler() {},
+    setStaleHandler() {},
+    setTerminalEventHandler(handler: (event: unknown) => Promise<void>) {
+      terminalHandler = handler;
+    },
+    async dispatchJob(_workerId: string, job: ReturnType<typeof buildRuntimeWorkerJob>) {
+      await terminalHandler?.({
+        event_id: `${job.job_id}:completed`,
+        idempotency_key: `${job.job_id}:completed`,
+        sequence: 1,
+        kind: "worker.completed",
+        job_id: job.job_id,
+        run_id: job.run_id,
+        node_run_id: job.node_run_id,
+        worker_id: "worker-fast-terminal",
+        created_at: "2026-07-10T00:00:02.000Z",
+        report: {
+          run_id: job.run_id,
+          node_run_id: job.node_run_id,
+          status: "completed",
+          progress: { percent: 100, message: "done" },
+          artifacts: [],
+          error: null,
+          raw_ref: { dispatch_id: `worker:${job.job_id}`, provider_refs: {} },
+          created_at: "2026-07-10T00:00:02.000Z",
+        },
+      });
+      return {
+        protocol: "my_mate_runtime_v1",
+        message_id: `${job.job_id}:ack`,
+        sent_at: "2026-07-10T00:00:01.000Z",
+        kind: "job.ack",
+        worker_id: "worker-fast-terminal",
+        job_id: job.job_id,
+        status: "accepted",
+        reason: null,
+      };
+    },
+  } as unknown as RuntimeWorkerHub;
+  const provisioner: NodeProvisioner = {
+    kind: "test-provisioner",
+    async provisionWorker(request) {
+      saveRuntimeWorkerRecord({
+        worker_id: "worker-fast-terminal",
+        status: "connected",
+        version: "0.1.0",
+        capabilities: [],
+        supported_harnesses: ["codex"],
+        harness_capabilities: {},
+        active_job_id: null,
+        expected_at: null,
+        registered_at: request.requested_at,
+        last_heartbeat_at: request.requested_at,
+        disconnected_at: null,
+        released_at: null,
+        metadata: {
+          run_id: request.job.run_id,
+          node_run_id: request.job.node_run_id,
+        },
+      });
+      return {
+        status: "ready",
+        lease: {
+          lease_id: `lease:${request.job.job_id}`,
+          worker_id: "worker-fast-terminal",
+          job_id: request.job.job_id,
+          target_kind: "docker-worker",
+          run_id: request.job.run_id,
+          node_run_id: request.job.node_run_id,
+          container_id: "container-fast-terminal",
+          execution_ref: null,
+          acquired_at: request.requested_at,
+          last_heartbeat_at: request.requested_at,
+          expires_at: null,
+          released_at: null,
+          release_reason: null,
+          metadata: {},
+        },
+      };
+    },
+  };
+  const dispatcher = new WorkerRuntimeDispatcher(
+    workerHub,
+    provisioner,
+    createStubExecutionAdapter(),
+  );
+  const job = buildRuntimeWorkerJob(buildEnvelope(), {
+    jobId: "job-fast-terminal",
+    createdAt: "2026-07-10T00:00:00.000Z",
+  });
+  saveRuntimeJobRecord(createRuntimeJobRecord({ job, status: "dispatching" }));
+
+  const result = await dispatcher.dispatchJob(job);
+
+  assert.equal(result.status, "accepted");
+  const lease = getWorkerLeaseRecord(job.run_id, `lease:${job.job_id}`);
+  assert.equal(lease?.status, "released");
+  assert.equal(lease?.release_reason, "worker.completed");
+  assert.equal(getWorkerLeaseRecord(job.run_id, `lease:${job.job_id}`)?.released_at !== null, true);
+});
+
+test("Runtime dispatch results do not downgrade a terminal job", () => {
+  resetTestRoot();
+  const job = buildRuntimeWorkerJob(buildEnvelope(), {
+    jobId: "job-terminal-result",
+    createdAt: "2026-07-10T00:00:00.000Z",
+  });
+  const record = createRuntimeJobRecord({ job, status: "completed" });
+  const result: RuntimeDispatchResult = {
+    status: "accepted",
+    dispatch_id: `worker:${job.job_id}`,
+    job,
+    target_kind: "docker-worker",
+    worker_id: "worker-terminal-result",
+    lease_id: `lease:${job.job_id}`,
+    accepted_at: "2026-07-10T00:00:01.000Z",
+    worker_events: [],
+    compatibility: {
+      adapter_kind: "docker-runtime-worker",
+      raw_ref: {
+        dispatch_id: `worker:${job.job_id}`,
+        provider_refs: {},
+      },
+    },
+  };
+
+  applyRuntimeDispatchResultToJobRecord(record, result);
+
+  assert.equal(record.status, "completed");
+  assert.equal(record.worker_id, "worker-terminal-result");
+  assert.equal(record.lease_id, `lease:${job.job_id}`);
 });
 
 test("WorkerRuntimeDispatcher resumes a persisted native human gate on its active lease", () => {

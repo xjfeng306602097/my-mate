@@ -63,7 +63,8 @@ async function proxyApi(req, res) {
     });
     const contentType = upstream.headers.get("content-type") || "application/json; charset=utf-8";
     const isSse = /^\/api\/sessions\/[^/]+\/stream$/u.test(pathname) ||
-      /^\/api\/agent-runs\/[^/]+\/events\/stream$/u.test(pathname);
+      /^\/api\/agent-runs\/[^/]+\/events\/stream$/u.test(pathname) ||
+      /^\/api\/agent-dags\/[^/]+\/events\/stream$/u.test(pathname);
 
     const contentDisposition = upstream.headers.get("content-disposition");
     const cacheControl = upstream.headers.get("cache-control");

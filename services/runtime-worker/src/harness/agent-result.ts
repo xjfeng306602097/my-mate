@@ -6,23 +6,30 @@ import type {
   NodeHandoff,
   NormalizedExecutionReport,
   RuntimeWorkerJob,
+  TerminalOutcome,
 } from "../types.js";
 
 function nowIso(): string {
   return new Date().toISOString();
 }
 
+function safePathSegment(value: string): string {
+  return encodeURIComponent(value).replaceAll("%", "_");
+}
+
 export function buildAgentHarnessResult(input: {
   job: RuntimeWorkerJob;
   output: string;
   backend: string;
+  terminalOutcome?: TerminalOutcome;
+  terminalMessage?: string;
 }): HarnessResult {
   const workspace = process.env.MY_MATE_WORKSPACE || "/workspace";
   const artifactDir = path.join(
     workspace,
     "artifacts",
-    input.job.run_id,
-    input.job.node_run_id,
+    safePathSegment(input.job.run_id),
+    safePathSegment(input.job.node_run_id),
   );
   fs.mkdirSync(artifactDir, { recursive: true });
   const artifactPath = path.join(artifactDir, "agent-output.txt");
@@ -31,11 +38,16 @@ export function buildAgentHarnessResult(input: {
     artifact_id: `artifact_${input.job.node_run_id}_${input.job.dispatch_sequence}`,
     type: "agent_output",
     name: `${input.job.node_name}.agent-output.txt`,
-    storage_uri: `workspace://artifacts/${input.job.run_id}/${input.job.node_run_id}/agent-output.txt`,
+    storage_uri: `workspace://artifacts/${safePathSegment(input.job.run_id)}/${safePathSegment(input.job.node_run_id)}/agent-output.txt`,
     mime_type: "text/plain",
     size_bytes: Buffer.byteLength(`${input.output}\n`, "utf-8"),
   };
   const timestamp = nowIso();
+  const terminalOutcome = input.terminalOutcome || "completed";
+  // The legacy report status has no `incomplete` state. Preserve that richer
+  // outcome while projecting it to failed so Worker event routing remains
+  // terminal and conservative.
+  const reportStatus = terminalOutcome === "incomplete" ? "failed" : terminalOutcome;
   const rawRef = {
     job_id: input.job.job_id,
     worker_id: process.env.MY_MATE_WORKER_ID || null,
@@ -45,6 +57,8 @@ export function buildAgentHarnessResult(input: {
     provider_refs: {
       runtime: input.job.harness.agent_runtime,
       harness: input.backend,
+      terminal_outcome: terminalOutcome,
+      completion_contract: terminalOutcome === "completed" ? "satisfied" : "unsatisfied",
     },
   };
   const reports: NormalizedExecutionReport[] = [
@@ -71,14 +85,21 @@ export function buildAgentHarnessResult(input: {
     {
       run_id: input.job.run_id,
       node_run_id: input.job.node_run_id,
-      status: "completed",
+      status: reportStatus,
       progress: { percent: 100, message: input.output.slice(0, 500) },
       artifacts: [artifact],
-      error: null,
+      error: terminalOutcome === "completed"
+        ? null
+        : {
+            code: `agent_terminal_${terminalOutcome}`,
+            message: input.terminalMessage || `Agent harness terminal outcome: ${terminalOutcome}.`,
+          },
       raw_ref: rawRef,
+      terminal_outcome: terminalOutcome,
       created_at: timestamp,
     },
   ];
+  if (terminalOutcome !== "completed") return { reports };
   const handoff: NodeHandoff = {
     type: "node_handoff",
     handoff_id: `handoff:${input.job.job_id}:success`,
@@ -87,7 +108,7 @@ export function buildAgentHarnessResult(input: {
     node_run_id: input.job.node_run_id,
     node_id: input.job.node_id,
     port: "success",
-    content: { summary: input.output.slice(0, 2000), artifacts: [artifact] },
+    content: { output: input.output, summary: input.output.slice(0, 2000), artifacts: [artifact] },
     content_ref: artifact.storage_uri,
     summary: `${input.job.node_name} completed through ${input.backend}.`,
     created_at: timestamp,

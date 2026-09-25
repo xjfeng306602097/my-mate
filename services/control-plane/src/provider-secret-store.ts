@@ -3,8 +3,9 @@ import path from "node:path";
 import { PROVIDER_SECRETS_DIR } from "./config.js";
 import { getJsonStorageBackend } from "./storage-backend.js";
 import { nowIso } from "./utils.js";
+import { deletePrimaryProviderSecretEnvelope, readPrimaryProviderSecretEnvelope, writePrimaryProviderSecretEnvelope } from "./relational/registry/primary-store.js";
 
-interface EncryptedProviderSecretRecord {
+export interface EncryptedProviderSecretRecord {
   schema_version: 1;
   connection_id: string;
   workspace_id: string;
@@ -14,6 +15,14 @@ interface EncryptedProviderSecretRecord {
   ciphertext: string;
   updated_at: string;
 }
+
+type StoredProviderSecretRecord = Omit<EncryptedProviderSecretRecord, "schema_version"> & {
+  // The relational envelope stores the schema in the registry migration, so
+  // older relational rows do not carry the JSON-only schema_version field.
+  schema_version?: 1;
+};
+
+export type ManagedProviderCredentialStatus = "configured" | "missing" | "unavailable";
 
 const MINIMUM_MASTER_KEY_LENGTH = 32;
 
@@ -54,11 +63,29 @@ function additionalData(connectionId: string, workspaceId: string): Buffer {
   return Buffer.from(`my-mate:provider:${workspaceId}:${connectionId}`, "utf8");
 }
 
-export function setManagedProviderCredential(input: {
+function readStoredProviderSecret(
+  connectionId: string,
+): StoredProviderSecretRecord | null {
+  // Once the registry has cut over, a null relational result is authoritative:
+  // do not silently fall back to a legacy JSON envelope that may have been
+  // written with a different master key.
+  const relational = readPrimaryProviderSecretEnvelope(connectionId);
+  if (relational !== undefined) return relational;
+  const file = secretPath(connectionId);
+  const storage = getJsonStorageBackend();
+  if (!storage.exists(file)) return null;
+  try {
+    return storage.readJson<StoredProviderSecretRecord>(file);
+  } catch {
+    return null;
+  }
+}
+
+export function createManagedProviderCredentialEnvelope(input: {
   connectionId: string;
   workspaceId: string;
   apiKey: string;
-}): void {
+}): EncryptedProviderSecretRecord {
   const apiKey = input.apiKey.trim();
   if (apiKey.length < 8 || apiKey.length > 32768 || /[\r\n\0]/.test(apiKey)) {
     throw new Error("API key must be 8-32768 characters and cannot contain line breaks.");
@@ -77,18 +104,48 @@ export function setManagedProviderCredential(input: {
     ciphertext: ciphertext.toString("base64"),
     updated_at: nowIso(),
   };
-  getJsonStorageBackend().writeJson(secretPath(input.connectionId), record);
+  return record;
+}
+
+export function writeManagedProviderCredentialCompatibilityEnvelope(record: EncryptedProviderSecretRecord): void {
+  getJsonStorageBackend().writeJson(secretPath(record.connection_id), record);
+}
+
+export function setManagedProviderCredential(input: {
+  connectionId: string;
+  workspaceId: string;
+  apiKey: string;
+}): void {
+  const record = createManagedProviderCredentialEnvelope(input);
+  // In relational-primary mode the encrypted envelope is authoritative. The
+  // compatibility mirror remains encrypted and is deliberately never read as
+  // a fallback once the primary adapter is active.
+  writePrimaryProviderSecretEnvelope(record);
+  writeManagedProviderCredentialCompatibilityEnvelope(record);
 }
 
 export function getManagedProviderCredential(connectionId: string): string | null {
-  const file = secretPath(connectionId);
-  if (!getJsonStorageBackend().exists(file)) return null;
-  const record = getJsonStorageBackend().readJson<EncryptedProviderSecretRecord>(file);
-  if (
-    record.schema_version !== 1 ||
-    record.connection_id !== connectionId ||
-    record.algorithm !== "aes-256-gcm"
-  ) return null;
+  const record = readStoredProviderSecret(connectionId);
+  if (!record || (record.schema_version !== undefined && record.schema_version !== 1) || record.connection_id !== connectionId || record.algorithm !== "aes-256-gcm") return null;
+  return decrypt(record);
+}
+
+/**
+ * Distinguishes an absent credential from a persisted envelope that cannot be
+ * decrypted with the current Desktop/server master key. The latter is common
+ * after a Desktop safeStorage migration and must prompt re-entry rather than
+ * being reported as if the user never configured a key.
+ */
+export function managedProviderCredentialStatus(connectionId: string): ManagedProviderCredentialStatus {
+  const record = readStoredProviderSecret(connectionId);
+  if (!record) return "missing";
+  if ((record.schema_version !== undefined && record.schema_version !== 1) || record.connection_id !== connectionId || record.algorithm !== "aes-256-gcm") {
+    return "unavailable";
+  }
+  return decrypt(record) ? "configured" : "unavailable";
+}
+
+function decrypt(record: Omit<EncryptedProviderSecretRecord, "schema_version">): string | null {
   try {
     const decipher = crypto.createDecipheriv(
       "aes-256-gcm",
@@ -111,6 +168,12 @@ export function hasManagedProviderCredential(connectionId: string): boolean {
 }
 
 export function deleteManagedProviderCredential(connectionId: string): boolean {
+  const relational = deletePrimaryProviderSecretEnvelope(connectionId);
+  if (relational !== undefined) {
+    const file = secretPath(connectionId);
+    if (getJsonStorageBackend().exists(file)) getJsonStorageBackend().removeJson(file);
+    return relational;
+  }
   const file = secretPath(connectionId);
   const storage = getJsonStorageBackend();
   if (!storage.exists(file)) return false;

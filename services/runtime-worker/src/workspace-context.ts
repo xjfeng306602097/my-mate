@@ -154,3 +154,17 @@ export function workspaceContextPrompt(job: RuntimeWorkerJob): string | null {
     paths ? `Attached paths:\n${paths}` : "",
   ].filter(Boolean).join("\n");
 }
+
+export function completedToolResultsPrompt(job: RuntimeWorkerJob): string | null {
+  const envelope = job.envelope as Record<string, unknown>;
+  const payload = envelope.input_payload && typeof envelope.input_payload === "object" && !Array.isArray(envelope.input_payload)
+    ? envelope.input_payload as Record<string, unknown>
+    : null;
+  const results = Array.isArray(payload?.completed_tool_results) ? payload.completed_tool_results : [];
+  if (!results.length) return null;
+  return [
+    "TASK_CHECKPOINT_TOOL_HISTORY:",
+    "These tool calls already completed before this recovery. Use their results as history and do not repeat their effects unless the user explicitly authorizes a new action.",
+    JSON.stringify(results),
+  ].join("\n");
+}

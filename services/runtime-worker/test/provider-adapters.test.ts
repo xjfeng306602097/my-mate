@@ -5,6 +5,7 @@ import test from "node:test";
 import { fileURLToPath } from "node:url";
 import { createProviderAdapterSession } from "../src/provider-adapters/registry.js";
 import type { HarnessEvidenceEvent, RuntimeAgentRuntime } from "../src/types.js";
+import { normalizeTerminalOutcome } from "@my-mate/shared-types/runtime-protocol";
 
 const testDir = path.dirname(fileURLToPath(import.meta.url));
 
@@ -56,6 +57,50 @@ test("native provider stream without usage does not invent usage", () => {
   assert.equal(events.some((event) => event.kind === "usage"), false);
 });
 
+test("provider adapters expose one normalized terminal outcome vocabulary", () => {
+  for (const [runtime, record, expected] of [
+    ["kimi", { type: "done", status: "success" }, "completed"],
+    ["claude-sdk", { type: "result", subtype: "error", is_error: true, result: "nope" }, "failed"],
+    ["codex", { method: "turn/completed", params: { status: "interrupted" } }, "cancelled"],
+  ] as const) {
+    const adapter = createProviderAdapterSession(runtime);
+    assert.ok(adapter);
+    adapter.ingest(record);
+    assert.equal(adapter.getTerminalOutcome(), expected);
+  }
+  assert.equal(normalizeTerminalOutcome("succeeded"), "completed");
+  assert.equal(normalizeTerminalOutcome("timed-out"), "incomplete");
+  assert.equal(normalizeTerminalOutcome("needs_approval"), "waiting_human");
+  assert.equal(normalizeTerminalOutcome("provider-unknown"), null);
+});
+
+test("Kimi ACP accepts known terminal aliases once and ignores nonterminal tool updates", () => {
+  const adapter = createProviderAdapterSession("kimi");
+  assert.ok(adapter);
+  const update = (id: string, status: string) => adapter.ingest({
+    type: "session/update",
+    id: `kimi-${id}-${status}`,
+    params: { update: { sessionUpdate: "tool_call_update", toolCallId: id, status, content: status } },
+  });
+
+  assert.deepEqual(update("tool-live", "running"), []);
+  const [succeeded] = update("tool-live", "succeeded");
+  assert.equal(succeeded?.kind, "tool_result");
+  assert.equal((succeeded?.inline_payload as { is_error?: unknown }).is_error, false);
+  assert.deepEqual(update("tool-live", "done"), []);
+
+  const [cancelled] = update("tool-cancelled", "cancelled");
+  assert.equal(cancelled?.kind, "tool_result");
+  assert.equal((cancelled?.inline_payload as { is_error?: unknown }).is_error, true);
+  assert.deepEqual(update("tool-cancelled", "canceled"), []);
+
+  for (const status of ["success", "completed", "done", "failed", "error"]) {
+    const [event] = update(`tool-${status}`, status);
+    assert.equal(event?.kind, "tool_result");
+    assert.equal((event?.inline_payload as { is_error?: unknown }).is_error, ["failed", "error"].includes(status));
+  }
+});
+
 test("Codex app-server direct tool call retains provider arguments", () => {
   const adapter = createProviderAdapterSession("codex");
   assert.ok(adapter);
@@ -95,6 +140,94 @@ test("Codex app-server token usage notification maps current protocol totals", (
   assert.equal(event?.usage?.availability, "available");
   assert.equal(event?.usage?.total_tokens, 135);
   assert.equal(event?.usage?.reasoning_tokens, 5);
+});
+
+test("Codex app-server emits text and reasoning deltas immediately without completed-item duplication", () => {
+  const adapter = createProviderAdapterSession("codex");
+  assert.ok(adapter);
+
+  const [textDelta] = adapter.ingest({
+    method: "item/agentMessage/delta",
+    params: { item_id: "message-live", delta: "Live answer." },
+  });
+  const [thinkingDelta] = adapter.ingest({
+    method: "item/reasoning/textDelta",
+    params: { item_id: "reasoning-live", delta: "Checking files." },
+  });
+  const completedText = adapter.ingest({
+    method: "item/completed",
+    params: { item: { id: "message-live", type: "agentMessage", text: "Live answer." } },
+  });
+  const completedThinking = adapter.ingest({
+    method: "item/completed",
+    params: { item: { id: "reasoning-live", type: "reasoning", summary: "Checking files." } },
+  });
+
+  assert.equal(textDelta?.kind, "model_text");
+  assert.equal(textDelta?.summary, "Live answer.");
+  assert.equal(thinkingDelta?.kind, "thinking");
+  assert.equal(thinkingDelta?.summary, "Checking files.");
+  assert.deepEqual(completedText, []);
+  assert.deepEqual(completedThinking, []);
+  assert.equal(adapter.getOutputText(), "Live answer.");
+  assert.deepEqual(adapter.finish(), []);
+});
+
+test("Codex app-server preserves a terminal suffix missing from streamed deltas", () => {
+  const adapter = createProviderAdapterSession("codex");
+  assert.ok(adapter);
+  const [delta] = adapter.ingest({
+    method: "item/agentMessage/delta",
+    params: { item_id: "message-suffix", delta: "Partial" },
+  });
+  const [completed] = adapter.ingest({
+    method: "item/completed",
+    params: { item: { id: "message-suffix", type: "agentMessage", text: "Partial answer." } },
+  });
+
+  assert.equal(delta?.summary, "Partial");
+  assert.equal(completed?.summary, " answer.");
+  assert.equal(adapter.getOutputText(), "Partial answer.");
+});
+
+test("Codex app-server completed items remain a fallback when no delta was received", () => {
+  const adapter = createProviderAdapterSession("codex");
+  assert.ok(adapter);
+  const [event] = adapter.ingest({
+    method: "item/completed",
+    params: { item: { id: "message-final", type: "agentMessage", text: "Final-only answer." } },
+  });
+
+  assert.equal(event?.kind, "model_text");
+  assert.equal(event?.summary, "Final-only answer.");
+  assert.equal(adapter.getOutputText(), "Final-only answer.");
+});
+
+test("Codex app-server persists file changes and unknown executions for recovery review", () => {
+  const adapter = createProviderAdapterSession("codex");
+  assert.ok(adapter);
+  const fileStarted = adapter.ingest({
+    method: "item/started",
+    params: { item: { id: "file-1", type: "fileChange", changes: [{ path: "src/app.ts", diff: "@@" }] } },
+  });
+  const fileCompleted = adapter.ingest({
+    method: "item/completed",
+    params: { item: { id: "file-1", type: "fileChange", status: "completed", changes: [{ path: "src/app.ts", diff: "@@" }] } },
+  });
+  const unknownCompleted = adapter.ingest({
+    method: "item/completed",
+    params: { item: { id: "unknown-1", type: "remoteExecution", status: "completed", detail: "provider-specific" } },
+  });
+
+  assert.deepEqual(fileStarted.map((event) => event.kind), ["tool_call"]);
+  assert.equal(fileStarted[0]?.trace?.tool_call_id, "file-1");
+  assert.deepEqual((fileStarted[0]?.inline_payload as { input?: unknown }).input, {
+    changes: [{ path: "src/app.ts", diff: "@@" }],
+  });
+  assert.deepEqual(fileCompleted.map((event) => event.kind), ["tool_result"]);
+  assert.equal((fileCompleted[0]?.inline_payload as { requires_review?: unknown }).requires_review, true);
+  assert.deepEqual(unknownCompleted.map((event) => event.kind), ["tool_call", "tool_result"]);
+  assert.equal((unknownCompleted[1]?.inline_payload as { requires_review?: unknown }).requires_review, true);
 });
 
 test("Claude streaming tool input is emitted only after complete JSON arrives", () => {

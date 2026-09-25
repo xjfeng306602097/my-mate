@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { createRequire } from "node:module";
+import { digestPluginPackage } from "./plugin-package-files.js";
 import {
   CAPABILITY_EXECUTORS,
   CAPABILITY_KINDS,
@@ -74,6 +75,9 @@ interface DiscoveredPlugin {
   enabled: boolean;
   loaded: boolean;
   error: string | null;
+  generation: number;
+  contextActive: boolean;
+  disposer: (() => void) | null;
 }
 
 interface PluginState {
@@ -88,7 +92,7 @@ export interface CapabilityPluginContext {
 }
 
 export interface CapabilityPluginModule {
-  register(context: CapabilityPluginContext): void;
+  register(context: CapabilityPluginContext): void | (() => void);
 }
 
 function isPlainObject(value: unknown): value is Record<string, unknown> {
@@ -140,7 +144,7 @@ function executionPolicy(value: unknown, label: string): ToolExecutionPolicyInpu
   };
 }
 
-function assertManifest(value: unknown, manifestPath: string): CapabilityPluginManifest {
+export function validateCapabilityPluginManifest(value: unknown, manifestPath: string): CapabilityPluginManifest {
   if (!isPlainObject(value) || value.schema_version !== 1) {
     throw new Error(`${manifestPath} must declare schema_version 1.`);
   }
@@ -227,7 +231,7 @@ function assertManifest(value: unknown, manifestPath: string): CapabilityPluginM
 }
 
 function readManifest(manifestPath: string): CapabilityPluginManifest {
-  return assertManifest(JSON.parse(fs.readFileSync(manifestPath, "utf-8")), manifestPath);
+  return validateCapabilityPluginManifest(JSON.parse(fs.readFileSync(manifestPath, "utf-8")), manifestPath);
 }
 
 function statePath(): string {
@@ -256,6 +260,20 @@ function writeState(state: PluginState): void {
   fs.renameSync(temporary, filePath);
 }
 
+/** Installation must not revive an old enabled flag before the new code is reviewed. */
+export function disableCapabilityPluginBeforeInstall(pluginId: string): () => void {
+  if (!PLUGIN_ID_PATTERN.test(pluginId)) throw new Error("Invalid plugin id.");
+  const state = readState();
+  writeState({ ...state, enabled: state.enabled.filter((id) => id !== pluginId), disabled: [...new Set([...state.disabled, pluginId])] });
+  return () => {
+    const current = readState();
+    writeState({ ...current,
+      enabled: [...current.enabled.filter((id) => id !== pluginId), ...state.enabled.filter((id) => id === pluginId)],
+      disabled: [...current.disabled.filter((id) => id !== pluginId), ...state.disabled.filter((id) => id === pluginId)],
+    });
+  };
+}
+
 function pluginRoots(): Array<{ path: string; source: CapabilityPluginStatus["source"] }> {
   const roots = [
     { path: path.join(REPO_ROOT, "plugins"), source: "bundled" as const },
@@ -267,6 +285,21 @@ function pluginRoots(): Array<{ path: string; source: CapabilityPluginStatus["so
     .filter(Boolean)
     .map((item) => ({ path: path.resolve(item), source: "custom" as const }));
   return [...roots, ...custom];
+}
+
+function trustedControlPlanePluginIds(): Set<string> {
+  return new Set(
+    (process.env.MY_MATE_TRUSTED_CONTROL_PLANE_PLUGIN_IDS || "")
+      .split(",")
+      .map((item) => item.trim())
+      .filter(Boolean),
+  );
+}
+
+function controlPlaneTrustError(plugin: Pick<DiscoveredPlugin, "manifest" | "source">): string | null {
+  if (plugin.manifest.runtime !== "control-plane" || plugin.source === "bundled") return null;
+  if (trustedControlPlanePluginIds().has(plugin.manifest.id)) return null;
+  return `Plugin ${plugin.manifest.id} is not trusted for in-process Control Plane execution. Only bundled plugins may use runtime control-plane unless MY_MATE_TRUSTED_CONTROL_PLANE_PLUGIN_IDS explicitly includes this plugin id.`;
 }
 
 function publicStatus(plugin: DiscoveredPlugin): CapabilityPluginStatus {
@@ -288,6 +321,31 @@ function publicStatus(plugin: DiscoveredPlugin): CapabilityPluginStatus {
   };
 }
 
+function descriptorMetadata(
+  plugin: Pick<DiscoveredPlugin, "manifest" | "source" | "rootPath">,
+  capabilityMetadata: Record<string, unknown> | undefined,
+): Record<string, unknown> {
+  return {
+    ...(plugin.manifest.metadata || {}),
+    ...(capabilityMetadata || {}),
+    plugin_source: plugin.source,
+    permission_enforcement: plugin.source === "bundled" ? "optional" : "required",
+    authorization_subject_kind: "plugin",
+    authorization_subject_id: plugin.manifest.id,
+    authorization_digest: capabilityPluginContentDigest(plugin.rootPath, plugin.manifest),
+  };
+}
+
+export function capabilityPluginContentDigest(rootPath: string, manifest: CapabilityPluginManifest): string {
+  const packageDigest = digestPluginPackage(rootPath);
+  const entrypoint = manifest.entrypoint || "";
+  if (entrypoint && !entrypoint.startsWith("builtin:")) {
+    const target = path.resolve(rootPath, entrypoint);
+    if (!fs.existsSync(target)) throw new Error(`Plugin entrypoint ${entrypoint} is unavailable.`);
+  }
+  return packageDigest;
+}
+
 export class CapabilityPluginHost {
   private readonly plugins = new Map<string, DiscoveredPlugin>();
   private discovered = false;
@@ -296,7 +354,7 @@ export class CapabilityPluginHost {
     const state = readState();
     const enabled = new Set(state.enabled);
     const disabled = new Set(state.disabled);
-    for (const pluginId of this.plugins.keys()) getCapabilityRegistry().unregisterPlugin(pluginId);
+    for (const plugin of this.plugins.values()) this.unload(plugin);
     this.plugins.clear();
     for (const root of pluginRoots()) {
       if (!fs.existsSync(root.path)) continue;
@@ -315,7 +373,7 @@ export class CapabilityPluginHost {
           const isEnabled = disabled.has(manifest.id)
             ? false
             : enabled.has(manifest.id) || (root.source === "bundled" && manifest.enabled_by_default === true);
-          this.plugins.set(manifest.id, {
+          const plugin: DiscoveredPlugin = {
             manifest,
             source: root.source,
             rootPath: directory,
@@ -323,7 +381,12 @@ export class CapabilityPluginHost {
             enabled: isEnabled,
             loaded: false,
             error: null,
-          });
+            generation: 0,
+            contextActive: false,
+            disposer: null,
+          };
+          plugin.error = plugin.enabled ? controlPlaneTrustError(plugin) : null;
+          this.plugins.set(manifest.id, plugin);
         } catch (error) {
           const fallbackId = `invalid.${path.basename(directory).toLowerCase().replace(/[^a-z0-9]+/gu, "-")}`;
           this.plugins.set(fallbackId, {
@@ -342,6 +405,9 @@ export class CapabilityPluginHost {
             enabled: false,
             loaded: false,
             error: error instanceof Error ? error.message : "Plugin manifest could not be read.",
+            generation: 0,
+            contextActive: false,
+            disposer: null,
           });
         }
       }
@@ -351,6 +417,21 @@ export class CapabilityPluginHost {
       if (plugin.enabled && !plugin.loaded && !plugin.error) this.load(plugin.manifest.id);
     }
     return this.listPlugins();
+  }
+
+  private unload(plugin: DiscoveredPlugin): string | null {
+    plugin.contextActive = false;
+    plugin.loaded = false;
+    getCapabilityRegistry().unregisterPlugin(plugin.manifest.id);
+    const disposer = plugin.disposer;
+    plugin.disposer = null;
+    if (!disposer) return null;
+    try {
+      disposer();
+      return null;
+    } catch (error) {
+      return error instanceof Error ? error.message : `Plugin ${plugin.manifest.id} disposal failed.`;
+    }
   }
 
   ensureDiscovered(): void {
@@ -371,6 +452,10 @@ export class CapabilityPluginHost {
     if (enabled && !["control-plane", "desktop", "worker", "browser"].includes(plugin.manifest.runtime)) {
       throw new Error(`Capability plugin ${pluginId} requires the ${plugin.manifest.runtime} host.`);
     }
+    if (enabled) {
+      const trustError = controlPlaneTrustError(plugin);
+      if (trustError) throw new Error(trustError);
+    }
     const state = readState();
     const enabledSet = new Set(state.enabled);
     const disabledSet = new Set(state.disabled);
@@ -386,8 +471,7 @@ export class CapabilityPluginHost {
     plugin.error = null;
     if (enabled) this.load(pluginId);
     else {
-      getCapabilityRegistry().unregisterPlugin(pluginId);
-      plugin.loaded = false;
+      plugin.error = this.unload(plugin);
     }
     return publicStatus(plugin);
   }
@@ -396,6 +480,11 @@ export class CapabilityPluginHost {
     const plugin = this.plugins.get(pluginId);
     if (!plugin || !plugin.enabled || plugin.loaded) return;
     if (!["control-plane", "desktop", "worker", "browser"].includes(plugin.manifest.runtime)) return;
+    const trustError = controlPlaneTrustError(plugin);
+    if (trustError) {
+      plugin.error = trustError;
+      return;
+    }
     if (plugin.manifest.runtime !== "control-plane") {
       try {
         for (const capability of plugin.manifest.capabilities) {
@@ -408,7 +497,7 @@ export class CapabilityPluginHost {
             risk_level: capability.risk_level,
             permission_scopes: capability.permission_scopes,
             executor: capability.executor,
-            metadata: { ...(plugin.manifest.metadata || {}), ...(capability.metadata || {}) },
+            metadata: descriptorMetadata(plugin, capability.metadata),
           };
           if (capability.kind === "tool" && capability.input_schema) {
             if (capability.executor !== plugin.manifest.runtime) {
@@ -467,6 +556,14 @@ export class CapabilityPluginHost {
       }
       const declared = new Map(plugin.manifest.capabilities.map((capability) => [capability.id, capability]));
       const registered = new Set<string>();
+      const generation = ++plugin.generation;
+      let registrationOpen = true;
+      plugin.contextActive = true;
+      const assertActive = () => {
+        if (!plugin.contextActive || plugin.generation !== generation || (!registrationOpen && !plugin.loaded)) {
+          throw new Error("PLUGIN_CONTEXT_INACTIVE");
+        }
+      };
       const descriptor = (capability: CapabilityPluginManifestCapability): Omit<CapabilityDescriptor, "kind" | "enabled" | "execution_policy"> => ({
         capability_id: capability.id,
         plugin_id: pluginId,
@@ -476,10 +573,11 @@ export class CapabilityPluginHost {
         risk_level: capability.risk_level,
         permission_scopes: capability.permission_scopes,
         executor: capability.executor,
-        metadata: { ...(plugin.manifest.metadata || {}), ...(capability.metadata || {}) },
+        metadata: descriptorMetadata(plugin, capability.metadata),
       });
       const context: CapabilityPluginContext = Object.freeze({
         registerTool: (capabilityId: string, handler: CapabilityToolHandler) => {
+          assertActive();
           const capability = declared.get(capabilityId);
           if (!capability || capability.kind !== "tool" || !capability.input_schema) {
             throw new Error(`Plugin ${pluginId} tried to register undeclared tool ${capabilityId}.`);
@@ -496,6 +594,7 @@ export class CapabilityPluginHost {
           return result;
         },
         registerCapability: (capabilityId: string) => {
+          assertActive();
           const capability = declared.get(capabilityId);
           if (!capability || capability.kind === "tool") {
             throw new Error(`Plugin ${pluginId} tried to register undeclared capability ${capabilityId}.`);
@@ -509,7 +608,9 @@ export class CapabilityPluginHost {
           return result;
         },
       });
-      moduleValue.register(context);
+      const disposer = moduleValue.register(context);
+      registrationOpen = false;
+      if (typeof disposer === "function") plugin.disposer = disposer;
       const missing = plugin.manifest.capabilities
         .map((capability) => capability.id)
         .filter((capabilityId) => !registered.has(capabilityId));
@@ -517,14 +618,14 @@ export class CapabilityPluginHost {
       plugin.loaded = true;
       plugin.error = null;
     } catch (error) {
-      getCapabilityRegistry().unregisterPlugin(pluginId);
-      plugin.loaded = false;
+      const disposalError = this.unload(plugin);
       plugin.error = error instanceof Error ? error.message : `Plugin ${pluginId} could not be loaded.`;
+      if (disposalError) plugin.error = `${plugin.error}; ${disposalError}`;
     }
   }
 
   resetForTests(): void {
-    for (const pluginId of this.plugins.keys()) getCapabilityRegistry().unregisterPlugin(pluginId);
+    for (const plugin of this.plugins.values()) this.unload(plugin);
     this.plugins.clear();
     this.discovered = false;
   }

@@ -131,3 +131,7 @@ npm test
 The allowlist includes OC-02 run recovery reads/scans and failed-node execution
 Replay routes. `Idempotency-Key`, bearer identity, workspace selection, and
 request correlation headers are forwarded unchanged.
+
+## Known Limitations and Deferred Work
+
+The gateway remains an allowlisted BFF; broader client protocol coverage is deferred.

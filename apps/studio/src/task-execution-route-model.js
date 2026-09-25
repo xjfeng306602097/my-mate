@@ -1,4 +1,7 @@
+import { missionSpecOf } from "./mission-projection-model.js";
+
 export const TASK_EXECUTION_ROUTE_MODES = ["auto", "direct", "template"];
+const INTERNAL_ROUTE_TEMPLATE_IDS = new Set(["conversation-direct"]);
 
 const NON_EXECUTABLE_NODE_KINDS = new Set([
   "end", "condition", "join", "combine", "wait", "human_gate", "approval", "human_input", "fanout",
@@ -16,11 +19,15 @@ function countExecutableDelegations(detail) {
   }).length;
 }
 
+function executableTemplateId(value) {
+  if (typeof value !== "string") return "";
+  const templateId = value.trim();
+  return templateId && !INTERNAL_ROUTE_TEMPLATE_IDS.has(templateId.toLocaleLowerCase()) ? templateId : "";
+}
+
 export function normalizeTaskExecutionRoutePreference(value = {}) {
   const mode = TASK_EXECUTION_ROUTE_MODES.includes(value?.mode) ? value.mode : "auto";
-  const templateId = mode === "template" && typeof value?.template_id === "string"
-    ? value.template_id.trim()
-    : "";
+  const templateId = mode === "template" ? executableTemplateId(value?.template_id) : "";
   return {
     schema_version: 1,
     mode: mode === "template" && !templateId ? "auto" : mode,
@@ -69,10 +76,10 @@ export function buildTaskExecutionRouteModel({ detail = null, planner = {}, temp
     detail?.orchestration_state?.current_decision ||
     persistedExecutionShape;
   const proposalDecision = detail?.dag_proposal?.orchestration_decision || null;
-  const selectedTemplateId = proposalDecision?.selected_template_id ||
-    detail?.mission_spec?.route?.selectedTemplateId ||
-    detail?.mission_spec_contract?.route?.selectedTemplateId ||
-    preference.template_id ||
+  const missionSpec = missionSpecOf(detail);
+  const selectedTemplateId = executableTemplateId(proposalDecision?.selected_template_id) ||
+    executableTemplateId(missionSpec?.route?.selectedTemplateId) ||
+    executableTemplateId(preference.template_id) ||
     null;
   const template = templates.find((item) => item.template_id === selectedTemplateId) || null;
   const actualMode = proposalDecision?.mode ||
@@ -80,6 +87,9 @@ export function buildTaskExecutionRouteModel({ detail = null, planner = {}, temp
     (decision?.selected_shape === "durable_dag" ? "dynamic" : null) ||
     (decision?.selected_shape === "delegated" ? "delegated" : null) ||
     decision?.selected_shape ||
+    (!selectedTemplateId && !detail?.session?.confirmed_proposal_id &&
+      ["completed", "cancelled"].includes(String(detail?.session?.status || "")) &&
+      persistedOrchestrationDecision?.turn_execution_shape === "direct" ? "direct" : null) ||
     (preference.mode === "template" ? "template" : preference.mode === "direct" ? "direct" : "pending");
   const locked = Boolean(
     detail?.session?.confirmed_proposal_id ||
@@ -92,7 +102,8 @@ export function buildTaskExecutionRouteModel({ detail = null, planner = {}, temp
     decision?.recommended_shape === "durable_dag" &&
     decision?.selection_status === "recommended" &&
     !decision?.proposal_source &&
-    !proposalDecision,
+    !proposalDecision &&
+    !["completed", "cancelled"].includes(String(detail?.session?.status || "")),
   );
   const reason = proposalDecision?.reason || decision?.reason || preference.reason || (
     preference.mode === "template"
@@ -148,21 +159,22 @@ export function taskExecutionRouteHasOverride(model) {
   return model?.preference?.mode === "direct" || model?.preference?.mode === "template";
 }
 
-function firstNonEmptyString(values) {
+function firstExecutableTemplateId(values) {
   for (const value of values) {
-    if (typeof value === "string" && value.trim()) return value.trim();
+    const templateId = executableTemplateId(value);
+    if (templateId) return templateId;
   }
   return "";
 }
 
 export function currentPlannerTemplateId({ planner = {}, detail = null } = {}) {
   const proposal = planner.activeProposal || null;
-  return firstNonEmptyString([
+  const missionSpec = missionSpecOf(detail);
+  return firstExecutableTemplateId([
     planner.templateId,
     planner.dagDraft?.template_recommendation?.selected_template?.template_id,
     planner.dagDraft?.planner_context?.source_template_id,
-    detail?.mission_spec?.route?.selectedTemplateId,
-    detail?.mission_spec_contract?.route?.selectedTemplateId,
+    missionSpec?.route?.selectedTemplateId,
     detail?.session?.metadata?.task_execution_route?.template_id,
     proposal?.metadata?.execution_template_id,
     proposal?.dag_definition?.source?.template_id,
@@ -176,7 +188,7 @@ export function buildDurableProposalCreateRequest({
   planRevision = null,
   conformanceStatus = "",
 } = {}) {
-  const normalizedTemplateId = typeof templateId === "string" ? templateId.trim() : "";
+  const normalizedTemplateId = executableTemplateId(templateId);
   const useDynamicDraft = conformanceStatus === "failed" && !normalizedTemplateId;
   const body = { inputs };
   if (normalizedTemplateId) body.template_id = normalizedTemplateId;

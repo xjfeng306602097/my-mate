@@ -20,9 +20,13 @@ for (const value of rawArgs) {
 
 const scriptPath = path.join(root, "services", "control-plane", "scripts", scriptName);
 const tsxCli = path.join(root, "services", "control-plane", "node_modules", "tsx", "dist", "cli.mjs");
-const result = spawnSync(process.execPath, [tsxCli, scriptPath, ...args], {
+const childEnv = {
+  ...env,
+  NODE_OPTIONS: [env.NODE_OPTIONS, "--experimental-sqlite"].filter(Boolean).join(" "),
+};
+const result = spawnSync(process.execPath, ["--experimental-sqlite", tsxCli, scriptPath, ...args], {
   cwd: root,
-  env,
+  env: childEnv,
   stdio: "inherit",
 });
 

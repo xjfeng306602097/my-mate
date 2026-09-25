@@ -9,25 +9,31 @@ async function loadControlPlaneTestHelpers(): Promise<{
   resetTestRoot: () => void;
   buildPublishedTemplate: (overrides?: Record<string, unknown>) => Record<string, unknown>;
   seedTemplate: (template: Record<string, unknown>) => void;
+  createSession: (input: { title: string; created_by: string }) => { session_id: string };
   cleanupTestArtifacts: (input: { templateId?: string; runId?: string }) => void;
   createStubExecutionAdapter: () => unknown;
-  startTestServer: (input?: { executionAdapter?: unknown }) => Promise<{
+  startTestServer: (input?: { executionAdapter?: unknown; security?: { internalAuthSecret?: string; allowDevelopmentIdentity?: boolean } }) => Promise<{
     baseUrl: string;
     close: () => Promise<void>;
   }>;
 }> {
   const moduleUrl = new URL("../../control-plane/test/helpers.ts", import.meta.url);
-  return (await import(moduleUrl.href)) as {
+  const helpers = (await import(moduleUrl.href)) as {
     resetTestRoot: () => void;
     buildPublishedTemplate: (overrides?: Record<string, unknown>) => Record<string, unknown>;
     seedTemplate: (template: Record<string, unknown>) => void;
     cleanupTestArtifacts: (input: { templateId?: string; runId?: string }) => void;
     createStubExecutionAdapter: () => unknown;
-    startTestServer: (input?: { executionAdapter?: unknown }) => Promise<{
+    startTestServer: (input?: { executionAdapter?: unknown; security?: { internalAuthSecret?: string; allowDevelopmentIdentity?: boolean } }) => Promise<{
       baseUrl: string;
       close: () => Promise<void>;
     }>;
   };
+  const sessionStoreUrl = new URL("../../control-plane/src/session-store.ts", import.meta.url);
+  const { createSession } = await import(sessionStoreUrl.href) as {
+    createSession: (input: { title: string; created_by: string }) => { session_id: string };
+  };
+  return { ...helpers, createSession };
 }
 
 function buildGatewayMissionSpec() {
@@ -91,12 +97,15 @@ async function startUpstreamServer() {
     lastEventId?: string | undefined;
   }> = [];
 
-  app.all(/^\/api\/(?:memory-settings|memory-observability|memory-effectiveness|memory-onboarding(?:\/.*)?|memory-maintenance|memory-operations|memory-keys(?:\/.*)?|memory-integrity(?:\/.*)?|memory-retention(?:\/.*)?|memory-backups(?:\/.*)?|memory-collections(?:\/.*)?|memory-shares(?:\/.*)?|memory-conflicts(?:\/.*)?|memory-external-sources(?:\/.*)?|memory-intelligence\/evaluation|memories(?:\/.*)?|memory-candidates(?:\/.*)?|sessions\/[^/]+\/memory-(?:review|recommendations(?:\/.*)?|overlay(?:\/.*)?|contexts(?:\/.*)?))$/u, (req, res) => {
+  app.all(/^\/api\/(?:memory-settings|memory-observability|memory-effectiveness|memory-onboarding(?:\/.*)?|memory-maintenance|memory-operations|memory-keys(?:\/.*)?|memory-integrity(?:\/.*)?|memory-retention(?:\/.*)?|memory-backups(?:\/.*)?|memory-collections(?:\/.*)?|memory-shares(?:\/.*)?|memory-conflicts(?:\/.*)?|memory-external-sources(?:\/.*)?|memory-intelligence\/evaluation|memories(?:\/.*)?|memory-candidates(?:\/.*)?|sessions\/[^/]+\/memory-(?:review|reviews|recommendations(?:\/.*)?|overlay(?:\/.*)?|contexts(?:\/.*)?))$/u, (req, res) => {
     requests.push({
       method: req.method,
       path: req.path,
       body: req.body,
       gatewayHeader: req.header("x-my-mate-gateway"),
+      authContext: req.header("x-my-mate-auth-context"),
+      authSignature: req.header("x-my-mate-auth-signature"),
+      workspaceId: req.header("x-my-mate-workspace-id"),
     });
     res.json({ ok: true, method: req.method, path: req.path, items: [] });
   });
@@ -114,6 +123,32 @@ async function startUpstreamServer() {
       path: req.path,
       items: [],
     });
+  });
+
+  app.get("/api/agent-dags/:dagId/events/stream", (req, res) => {
+    requests.push({
+      method: req.method,
+      path: req.originalUrl,
+      body: null,
+      gatewayHeader: req.header("x-my-mate-gateway"),
+      lastEventId: req.header("last-event-id"),
+    });
+    const sequence = Number(req.query.after_sequence || req.header("last-event-id") || 0) + 1;
+    res.writeHead(200, {
+      "content-type": "text/event-stream; charset=utf-8",
+      "cache-control": "no-cache, no-transform",
+      connection: "keep-alive",
+      "x-accel-buffering": "no",
+    });
+    res.write(`id: ${sequence}\n`);
+    res.write("event: orchestration.event\n");
+    res.write(`data: ${JSON.stringify({
+      event_id: `evt_dag_gateway_${sequence}`,
+      dag_id: req.params.dagId,
+      sequence,
+      type: "node.completed",
+    })}\n\n`);
+    res.end();
   });
 
   app.all(/^\/api\/(?:agent-catalog|agents(?!\/hosting$)(?:\/[^/]+(?:\/(?:bind|disable))?)?|agent-runs|agent-teams|agent-dags(?:\/.*)?)$/u, (req, res) => {
@@ -191,6 +226,26 @@ async function startUpstreamServer() {
       workspaceId: req.header("x-my-mate-workspace-id"),
     });
     res.json({ overview: { total_runs: 0 }, recent_runs: [] });
+  });
+
+  app.get("/api/mobile/workflows", (req, res) => {
+    requests.push({
+      method: req.method,
+      path: req.path,
+      body: null,
+      gatewayHeader: req.header("x-my-mate-gateway"),
+    });
+    res.json({ items: [] });
+  });
+
+  app.get("/api/mobile/workflows/:workflowRunId", (req, res) => {
+    requests.push({
+      method: req.method,
+      path: req.path,
+      body: null,
+      gatewayHeader: req.header("x-my-mate-gateway"),
+    });
+    res.json({ workflow: { workflow_run_id: req.params.workflowRunId } });
   });
 
   app.post("/api/runs", (req, res) => {
@@ -764,6 +819,16 @@ async function startUpstreamServer() {
       interventions: [],
       dag_patches: [],
     });
+  });
+
+  app.get(/^\/api\/sessions\/sess_gateway_test\/workflow-runs(?:\/[^/]+(?:\/(?:events|attempts|outputs))?)?$/u, (req, res) => {
+    requests.push({
+      method: req.method,
+      path: req.path,
+      body: null,
+      gatewayHeader: req.header("x-my-mate-gateway"),
+    });
+    res.json({ ok: true, path: req.path, items: [] });
   });
 
   app.get("/api/projects", (req, res) => {
@@ -2051,6 +2116,11 @@ async function startUpstreamServer() {
     res.json({ connection_id: "glm-primary", agent_runtime: "glm", status: "disabled", credential_configured: true });
   });
 
+  app.post("/api/registry/provider-connections/glm-primary/enable", (req, res) => {
+    requests.push({ method: req.method, path: req.path, body: req.body, gatewayHeader: req.header("x-my-mate-gateway") });
+    res.json({ connection_id: "glm-primary", agent_runtime: "glm", status: "active", credential_configured: true });
+  });
+
   app.get("/api/registry/provider-connections/glm-primary/references", (req, res) => {
     requests.push({ method: req.method, path: req.path, body: null, gatewayHeader: req.header("x-my-mate-gateway") });
     res.json({ connection_id: "glm-primary", references: [], blocking_count: 0, migratable_count: 0, historical_count: 0, can_delete: true });
@@ -2212,6 +2282,26 @@ test("proxies allowed mobile GET requests to control-plane", async () => {
     assert.equal(upstream.requests.length, 1);
     assert.equal(upstream.requests[0].path, "/api/mobile/home");
     assert.equal(upstream.requests[0].gatewayHeader, "api-gateway");
+  } finally {
+    await server.close();
+    await upstream.close();
+  }
+});
+
+test("proxies canonical mobile Workflow list and detail requests", async () => {
+  const upstream = await startUpstreamServer();
+  const server = await startTestServer({ controlPlaneBaseUrl: upstream.baseUrl });
+
+  try {
+    const list = await getJson(`${server.baseUrl}/api/mobile/workflows`);
+    const detail = await getJson(`${server.baseUrl}/api/mobile/workflows/workflow_gateway_test`);
+    assert.equal(list.status, 200);
+    assert.equal(detail.status, 200);
+    assert.deepEqual(upstream.requests.map((request) => request.path), [
+      "/api/mobile/workflows",
+      "/api/mobile/workflows/workflow_gateway_test",
+    ]);
+    assert.ok(upstream.requests.every((request) => request.gatewayHeader === "api-gateway"));
   } finally {
     await server.close();
     await upstream.close();
@@ -2911,6 +3001,8 @@ test("proxies versioned Agent, Team, DAG protocol, and recovery routes", async (
   try {
     const dagId = "agent_dag_gateway";
     const gateId = "agent_gate_gateway";
+    const nodeId = "agent_node_gateway";
+    const editId = "state_edit_gateway";
     const responses = [
       await getJson(`${server.baseUrl}/api/agents`),
       await postJson(`${server.baseUrl}/api/agents`, { name: "Worker" }),
@@ -2921,16 +3013,25 @@ test("proxies versioned Agent, Team, DAG protocol, and recovery routes", async (
       await postJson(`${server.baseUrl}/api/agent-dags`, { title: "DAG" }),
       await getJson(`${server.baseUrl}/api/agent-dags/${dagId}`),
       await getJson(`${server.baseUrl}/api/agent-dags/${dagId}/grid?max_runs=12`),
+      await getJson(`${server.baseUrl}/api/agent-dags/${dagId}/events?after_sequence=0&limit=25`),
+      await getJson(`${server.baseUrl}/api/agent-dags/${dagId}/nodes/${nodeId}/evidence`),
+      await getJson(`${server.baseUrl}/api/agent-dags/${dagId}/state-edits`),
+      await postJson(`${server.baseUrl}/api/agent-dags/${dagId}/state-edits`, { changes: { priority: "high" } }),
+      await postJson(`${server.baseUrl}/api/agent-dags/${dagId}/state-edits/${editId}/apply`, {}),
+      await postJson(`${server.baseUrl}/api/agent-dags/${dagId}/state-edits/${editId}/reject`, {}),
       await postJson(`${server.baseUrl}/api/agent-dags/${dagId}/tasks`, { name: "Node" }),
+      await postJson(`${server.baseUrl}/api/agent-dags/${dagId}/fork`, { checkpoint_id: "checkpoint-1" }),
       await postJson(`${server.baseUrl}/api/agent-dags/${dagId}/run`, {}),
       await postJson(`${server.baseUrl}/api/agent-dags/${dagId}/cancel`, {}),
+      await postJson(`${server.baseUrl}/api/agent-dags/${dagId}/pause`, {}),
+      await postJson(`${server.baseUrl}/api/agent-dags/${dagId}/resume`, {}),
       await postJson(`${server.baseUrl}/api/agent-dags/${dagId}/retry`, {}),
       await postJson(`${server.baseUrl}/api/agent-dags/${dagId}/aggregate`, {}),
       await getJson(`${server.baseUrl}/api/agent-dags/${dagId}/gates`),
       await postJson(`${server.baseUrl}/api/agent-dags/${dagId}/gates/${gateId}/resolve`, { approved: true }),
     ];
     assert.equal(responses.every((response) => response.status >= 200 && response.status < 300), true);
-    assert.deepEqual(upstream.requests.slice(-16).map((request) => `${request.method} ${request.path}`), [
+    assert.deepEqual(upstream.requests.slice(-25).map((request) => `${request.method} ${request.path}`), [
       "GET /api/agents",
       "POST /api/agents",
       "GET /api/agent-runs",
@@ -2940,9 +3041,18 @@ test("proxies versioned Agent, Team, DAG protocol, and recovery routes", async (
       "POST /api/agent-dags",
       `GET /api/agent-dags/${dagId}`,
       `GET /api/agent-dags/${dagId}/grid`,
+      `GET /api/agent-dags/${dagId}/events`,
+      `GET /api/agent-dags/${dagId}/nodes/${nodeId}/evidence`,
+      `GET /api/agent-dags/${dagId}/state-edits`,
+      `POST /api/agent-dags/${dagId}/state-edits`,
+      `POST /api/agent-dags/${dagId}/state-edits/${editId}/apply`,
+      `POST /api/agent-dags/${dagId}/state-edits/${editId}/reject`,
       `POST /api/agent-dags/${dagId}/tasks`,
+      `POST /api/agent-dags/${dagId}/fork`,
       `POST /api/agent-dags/${dagId}/run`,
       `POST /api/agent-dags/${dagId}/cancel`,
+      `POST /api/agent-dags/${dagId}/pause`,
+      `POST /api/agent-dags/${dagId}/resume`,
       `POST /api/agent-dags/${dagId}/retry`,
       `POST /api/agent-dags/${dagId}/aggregate`,
       `GET /api/agent-dags/${dagId}/gates`,
@@ -2954,7 +3064,34 @@ test("proxies versioned Agent, Team, DAG protocol, and recovery routes", async (
   }
 });
 
-test("proxies Agent run events and resumable SSE activity", async () => {
+test("proxies paged Session Workflow Run read routes", async () => {
+  const upstream = await startUpstreamServer();
+  const server = await startTestServer({ controlPlaneBaseUrl: upstream.baseUrl });
+  try {
+    const sessionId = "sess_gateway_test";
+    const workflowRunId = "agent_dag_gateway";
+    const responses = [
+      await getJson(`${server.baseUrl}/api/sessions/${sessionId}/workflow-runs?limit=20`),
+      await getJson(`${server.baseUrl}/api/sessions/${sessionId}/workflow-runs/${workflowRunId}`),
+      await getJson(`${server.baseUrl}/api/sessions/${sessionId}/workflow-runs/${workflowRunId}/events?after=0&limit=100`),
+      await getJson(`${server.baseUrl}/api/sessions/${sessionId}/workflow-runs/${workflowRunId}/attempts?limit=50`),
+      await getJson(`${server.baseUrl}/api/sessions/${sessionId}/workflow-runs/${workflowRunId}/outputs?limit=50`),
+    ];
+    assert.equal(responses.every((response) => response.status === 200), true);
+    assert.deepEqual(upstream.requests.slice(-5).map((request) => `${request.method} ${request.path}`), [
+      `GET /api/sessions/${sessionId}/workflow-runs`,
+      `GET /api/sessions/${sessionId}/workflow-runs/${workflowRunId}`,
+      `GET /api/sessions/${sessionId}/workflow-runs/${workflowRunId}/events`,
+      `GET /api/sessions/${sessionId}/workflow-runs/${workflowRunId}/attempts`,
+      `GET /api/sessions/${sessionId}/workflow-runs/${workflowRunId}/outputs`,
+    ]);
+  } finally {
+    await server.close();
+    await upstream.close();
+  }
+});
+
+test("proxies AgentRun and AgentDag resumable SSE activity", async () => {
   const upstream = await startUpstreamServer();
   const server = await startTestServer({ controlPlaneBaseUrl: upstream.baseUrl });
   try {
@@ -2983,6 +3120,20 @@ test("proxies Agent run events and resumable SSE activity", async () => {
       `/api/agent-runs/${agentRunId}/events/stream`,
     );
     assert.equal(upstream.requests.at(-1)?.lastEventId, "7");
+
+    const dagId = "agent_dag_gateway";
+    const dagStream = await fetch(
+      `${server.baseUrl}/api/agent-dags/${dagId}/events/stream`,
+      { headers: { "Last-Event-ID": "11" } },
+    );
+    assert.equal(dagStream.status, 200);
+    assert.match(dagStream.headers.get("content-type") || "", /^text\/event-stream/);
+    assert.equal(dagStream.headers.get("x-accel-buffering"), "no");
+    const dagStreamText = await dagStream.text();
+    assert.match(dagStreamText, /id: 12/);
+    assert.match(dagStreamText, /event: orchestration\.event/);
+    assert.equal(upstream.requests.at(-1)?.path, `/api/agent-dags/${dagId}/events/stream`);
+    assert.equal(upstream.requests.at(-1)?.lastEventId, "11");
   } finally {
     await server.close();
     await upstream.close();
@@ -3398,6 +3549,7 @@ test("proxies session DAG proposal routes", async () => {
 
 test("gateway smoke covers planner preview strict block and explicit warn override", async () => {
   const controlPlaneHelpers = await loadControlPlaneTestHelpers();
+  const internalAuthSecret = "gateway-control-plane-smoke-secret";
   controlPlaneHelpers.resetTestRoot();
   process.env.MY_MATE_ENABLE_LOCAL_EXECUTION = "true";
   process.env.MY_MATE_EXECUTION_ADAPTER = "local";
@@ -3411,9 +3563,11 @@ test("gateway smoke covers planner preview strict block and explicit warn overri
 
   const controlPlane = await controlPlaneHelpers.startTestServer({
     executionAdapter: controlPlaneHelpers.createStubExecutionAdapter(),
+    security: { internalAuthSecret, allowDevelopmentIdentity: false },
   });
   const gateway = await startTestServer({
     controlPlaneBaseUrl: controlPlane.baseUrl,
+    internalAuthSecret,
   });
   let runId = "";
 
@@ -3491,6 +3645,31 @@ test("gateway smoke covers planner preview strict block and explicit warn overri
       templateId: "gateway-p0-smoke-template",
       runId,
     });
+  }
+});
+
+test("proxies session Memory review funnels through the real Control Plane", async () => {
+  const controlPlaneHelpers = await loadControlPlaneTestHelpers();
+  const internalAuthSecret = "gateway-control-plane-memory-secret";
+  controlPlaneHelpers.resetTestRoot();
+  const session = controlPlaneHelpers.createSession({
+    title: "Gateway memory funnel smoke",
+    created_by: "dev-user",
+  });
+  const controlPlane = await controlPlaneHelpers.startTestServer({
+    security: { internalAuthSecret, allowDevelopmentIdentity: false },
+  });
+  const gateway = await startTestServer({ controlPlaneBaseUrl: controlPlane.baseUrl, internalAuthSecret });
+
+  try {
+    const response = await getJson(
+      `${gateway.baseUrl}/api/sessions/${encodeURIComponent(session.session_id)}/memory-reviews`,
+    );
+    assert.equal(response.status, 200);
+    assert.deepEqual(response.body.items, []);
+  } finally {
+    await gateway.close();
+    await controlPlane.close();
   }
 });
 
@@ -3599,6 +3778,10 @@ test("proxies Provider Connection lifecycle routes", async () => {
       `${server.baseUrl}/api/registry/provider-connections/glm-primary/disable`,
       {},
     );
+    const enabled = await postJson(
+      `${server.baseUrl}/api/registry/provider-connections/glm-primary/enable`,
+      {},
+    );
     const references = await getJson(
       `${server.baseUrl}/api/registry/provider-connections/glm-primary/references`,
     );
@@ -3617,24 +3800,26 @@ test("proxies Provider Connection lifecycle routes", async () => {
     assert.equal(loaded.body.connection_id, "glm-primary");
     assert.equal(tested.body.verification.status, "verified");
     assert.equal(disabled.body.status, "disabled");
+    assert.equal(enabled.body.status, "active");
     assert.equal(references.body.can_delete, true);
     assert.equal(migrated.body.target_connection_id, "glm-secondary");
     assert.equal(deletedResponse.status, 200);
     assert.equal(deleted.deleted, true);
     assert.deepEqual(
-      upstream.requests.slice(-8).map((request) => `${request.method} ${request.path}`),
+      upstream.requests.slice(-9).map((request) => `${request.method} ${request.path}`),
       [
         "GET /api/registry/provider-connections",
         "POST /api/registry/provider-connections",
         "GET /api/registry/provider-connections/glm-primary",
         "POST /api/registry/provider-connections/glm-primary/test",
         "POST /api/registry/provider-connections/glm-primary/disable",
+        "POST /api/registry/provider-connections/glm-primary/enable",
         "GET /api/registry/provider-connections/glm-primary/references",
         "POST /api/registry/provider-connections/glm-primary/migrate",
         "DELETE /api/registry/provider-connections/glm-primary",
       ],
     );
-    assert.deepEqual(upstream.requests.at(-7)?.body, payload);
+    assert.deepEqual(upstream.requests.at(-8)?.body, payload);
     assert.deepEqual(upstream.requests.at(-2)?.body, {
       target_connection_id: "glm-secondary",
       target_model: "glm-5.2-air",
@@ -3850,6 +4035,7 @@ test("proxies the complete M6 and M7 memory management surface", async () => {
     const settings = await getJson(`${server.baseUrl}/api/memory-settings`);
     const saved = await putJson(`${server.baseUrl}/api/memory-settings`, { background_review: { enabled: true } });
     const memories = await getJson(`${server.baseUrl}/api/memories?status=all`);
+    const reviews = await getJson(`${server.baseUrl}/api/sessions/session-m6/memory-reviews`);
     const review = await postJson(`${server.baseUrl}/api/sessions/session-m6/memory-review`, {});
     const approved = await postJson(`${server.baseUrl}/api/memory-candidates/candidate-m6/approve`, {});
     const maintenance = await postJson(`${server.baseUrl}/api/memory-maintenance`, {});
@@ -3857,11 +4043,52 @@ test("proxies the complete M6 and M7 memory management surface", async () => {
     assert.equal(settings.status, 200);
     assert.equal(saved.body.method, "PUT");
     assert.equal(memories.status, 200);
+    assert.equal(reviews.status, 200);
+    assert.equal(reviews.body.path, "/api/sessions/session-m6/memory-reviews");
     assert.equal(review.body.path, "/api/sessions/session-m6/memory-review");
     assert.equal(approved.body.path, "/api/memory-candidates/candidate-m6/approve");
     assert.equal(maintenance.body.path, "/api/memory-maintenance");
     assert.equal(intelligence.body.path, "/api/memory-intelligence/evaluation");
-    assert.ok(upstream.requests.slice(-7).every((request) => request.gatewayHeader === "api-gateway"));
+    assert.ok(upstream.requests.slice(-8).every((request) => request.gatewayHeader === "api-gateway"));
+  } finally {
+    await server.close();
+    await upstream.close();
+  }
+});
+
+test("proxies session Memory review funnels with the selected workspace identity", async () => {
+  const upstream = await startUpstreamServer();
+  const internalAuthSecret = "gateway-memory-funnel-secret";
+  const server = await startTestServer({
+    controlPlaneBaseUrl: upstream.baseUrl,
+    internalAuthSecret,
+    identities: [{
+      token: "memory-reader-token",
+      principal: {
+        principal_id: "memory-reader",
+        display_name: "Memory Reader",
+        principal_type: "user",
+      },
+      memberships: [{ workspace_id: "memory-workspace", workspace_name: "Memory Workspace", role: "operator" }],
+    }],
+  });
+  try {
+    const response = await getJson(`${server.baseUrl}/api/sessions/session-memory/memory-reviews`, {
+      authorization: "Bearer memory-reader-token",
+      "x-my-mate-workspace-id": "memory-workspace",
+    });
+    assert.equal(response.status, 200);
+    const observed = upstream.requests.at(-1);
+    assert.equal(observed?.path, "/api/sessions/session-memory/memory-reviews");
+    assert.equal(observed?.workspaceId, "memory-workspace");
+    assert.ok(observed?.authContext);
+    assert.equal(
+      observed?.authSignature,
+      createHmac("sha256", internalAuthSecret).update(observed!.authContext!).digest("base64url"),
+    );
+    const context = JSON.parse(Buffer.from(observed!.authContext!, "base64url").toString("utf-8"));
+    assert.equal(context.principal.principal_id, "memory-reader");
+    assert.equal(context.selected_workspace.workspace_id, "memory-workspace");
   } finally {
     await server.close();
     await upstream.close();

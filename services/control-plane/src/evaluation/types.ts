@@ -121,6 +121,7 @@ export interface EvaluationResult {
     provider: string | null;
     model: string | null;
     prompt_version: string | null;
+    binding_fingerprint?: string | null;
   };
   pipeline_verdict: "pass" | "fail" | "incomplete";
   contract_verdict: "pass" | "fail" | "not_applicable" | "incomplete";

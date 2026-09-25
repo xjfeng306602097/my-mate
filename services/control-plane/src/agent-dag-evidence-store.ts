@@ -4,6 +4,7 @@ import { AGENT_DAG_EVIDENCE_DIR } from "./config.js";
 import { getJsonStorageBackend } from "./storage-backend.js";
 import type { AgentDagEvidenceValue } from "./types.js";
 import { nowIso } from "./utils.js";
+import { withWorkflowRuntimeRelationalPrimary } from "./relational/workflow/primary-store.js";
 
 const MAX_INLINE_BYTES = 32 * 1024;
 const SECRET_KEY = /(^|_)(api_?key|token|secret|password|authorization|cookie|credential)(_|$)/iu;
@@ -78,6 +79,10 @@ function digest(serialized: string): string {
   return `sha256:${createHash("sha256").update(serialized, "utf8").digest("hex")}`;
 }
 
+function relationalEvidenceId(dagId: string, contentDigest: string): string {
+  return `evidence_${createHash("sha256").update(`${dagId}\u0000${contentDigest}`, "utf8").digest("hex")}`;
+}
+
 export function notCapturedAgentDagEvidence(): AgentDagEvidenceValue {
   return {
     capture_status: "not_captured",
@@ -116,7 +121,7 @@ export function captureAgentDagEvidence(input: {
   const contentDigest = digest(serialized);
   const sizeBytes = Buffer.byteLength(serialized, "utf8");
   if (sizeBytes <= MAX_INLINE_BYTES) {
-    return {
+    const value: AgentDagEvidenceValue = {
       capture_status: "captured",
       inline_value: redacted.value,
       content_ref: null,
@@ -125,6 +130,15 @@ export function captureAgentDagEvidence(input: {
       redaction_status: redacted.changed ? "redacted" : "not_required",
       captured_at: capturedAt,
     };
+    withWorkflowRuntimeRelationalPrimary((database) => {
+      database.prepare(`INSERT INTO relational_agent_dag_evidence(evidence_id,workspace_id,dag_id,node_id,kind,capture_status,content_digest,content_ref,serialized_value,inline_value_json,size_bytes,redaction_status,captured_at,created_at)
+        VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(dag_id,content_digest) DO NOTHING`).run(
+        relationalEvidenceId(input.dagId, contentDigest), input.workspaceId, input.dagId, input.nodeId, input.kind, value.capture_status, value.content_digest,
+        value.content_ref, null, JSON.stringify(value.inline_value), value.size_bytes, value.redaction_status, value.captured_at, capturedAt,
+      );
+      return true;
+    });
+    return value;
   }
   const stored: StoredAgentDagEvidence = {
     workspace_id: input.workspaceId,
@@ -135,8 +149,7 @@ export function captureAgentDagEvidence(input: {
     serialized_value: serialized,
     created_at: capturedAt,
   };
-  getJsonStorageBackend().writeJson(evidencePath(input.dagId, contentDigest), stored);
-  return {
+  const value: AgentDagEvidenceValue = {
     capture_status: "externalized",
     inline_value: null,
     content_ref: `agent-dag-evidence:${contentDigest}`,
@@ -145,6 +158,16 @@ export function captureAgentDagEvidence(input: {
     redaction_status: redacted.changed ? "redacted" : "not_required",
     captured_at: capturedAt,
   };
+  withWorkflowRuntimeRelationalPrimary((database) => {
+    database.prepare(`INSERT INTO relational_agent_dag_evidence(evidence_id,workspace_id,dag_id,node_id,kind,capture_status,content_digest,content_ref,serialized_value,inline_value_json,size_bytes,redaction_status,captured_at,created_at)
+      VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(dag_id,content_digest) DO NOTHING`).run(
+      relationalEvidenceId(input.dagId, contentDigest), input.workspaceId, input.dagId, input.nodeId, input.kind, value.capture_status, value.content_digest,
+      value.content_ref, stored.serialized_value, null, value.size_bytes, value.redaction_status, value.captured_at, capturedAt,
+    );
+    return true;
+  });
+  getJsonStorageBackend().writeJson(evidencePath(input.dagId, contentDigest), stored);
+  return value;
 }
 
 function corrupt(value: AgentDagEvidenceValue): AgentDagEvidenceValue {
@@ -166,6 +189,12 @@ export function materializeAgentDagEvidence(input: {
     }
   }
   if (!value.content_digest || value.content_ref !== `agent-dag-evidence:${value.content_digest}`) return corrupt(value);
+  const relational = withWorkflowRuntimeRelationalPrimary((database) => database.prepare(`SELECT workspace_id, dag_id, content_digest, serialized_value, size_bytes FROM relational_agent_dag_evidence WHERE workspace_id=? AND dag_id=? AND content_digest=? AND capture_status='externalized'`).get(input.workspaceId, input.dagId, value.content_digest));
+  if (relational !== undefined) {
+    const row = relational && typeof relational === "object" ? relational as Record<string, unknown> : null;
+    if (!row || typeof row.serialized_value !== "string" || digest(row.serialized_value) !== value.content_digest || Number(row.size_bytes) !== value.size_bytes) return corrupt(value);
+    try { return { ...value, inline_value: JSON.parse(row.serialized_value) as unknown }; } catch { return corrupt(value); }
+  }
   const storage = getJsonStorageBackend();
   const target = evidencePath(input.dagId, value.content_digest);
   if (!storage.exists(target)) return corrupt(value);

@@ -161,6 +161,7 @@ async function readWorkspaceText(rootPath, relativePath, options = {}) {
 module.exports = {
   MAX_DIRECTORY_ENTRIES,
   MAX_TEXT_BYTES,
+  TEXT_EXTENSIONS,
   canonicalDirectory,
   isWithinRoot,
   listWorkspaceDirectory,

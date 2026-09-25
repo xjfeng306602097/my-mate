@@ -7,10 +7,9 @@ import type { SessionMessageRecord, SessionRecord } from "./types.js";
 import { maintainMemoryTiers } from "./memory-tier-store.js";
 import { listAllMemories } from "./memory-store.js";
 
-export interface ContextWorkingSetMessage {
-  role: "user" | "assistant";
-  content: string;
-}
+export type ContextWorkingSetMessage =
+  | { role: "user"; content: string }
+  | { role: "assistant"; content: string; reasoningContent?: string };
 
 export interface ContextSegment {
   id: string;

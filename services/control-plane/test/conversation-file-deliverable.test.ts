@@ -4,6 +4,7 @@ import { strFromU8, strToU8, unzipSync, zipSync } from "fflate";
 
 import { ArtifactWorkerError } from "../src/artifact-worker-runner.js";
 import { guardConversationArtifactClaims } from "../src/app.js";
+import { detectConversationFileDeliverableIntent } from "../src/conversation-file-deliverable-intent.js";
 import { listConversationActions } from "../src/conversation-action-store.js";
 import { createSessionAttachment } from "../src/session-attachment-store.js";
 import { createSession, getSession, saveSession } from "../src/session-store.js";
@@ -30,6 +31,110 @@ test("artifact claim guard accepts a real generated artifact owned by another Ag
   const guarded = guardConversationArtifactClaims(target.session_id, `Verified artifact: [result.md](${uri})`);
   assert.equal(guarded.rejected, false);
   assert.equal(guarded.text.includes(uri), true);
+});
+
+test("a follow-up document request uses the Session topic instead of a connective phrase as its filename", async () => {
+  resetTestRoot();
+  const providerFetch: typeof fetch = async (_url, init) => {
+    const body = JSON.parse(String(init?.body || "{}")) as Record<string, unknown>;
+    if (Number(body.max_tokens) === 1) {
+      return new Response(JSON.stringify({ model: "glm-5.2", content: [{ type: "text", text: "OK" }], usage: {} }), { status: 200, headers: { "content-type": "application/json" } });
+    }
+    const outputName = /Output file name:\s*([^\n]+)/u.exec(String(body.system || ""))?.[1]?.trim() || "sales-analysis.docx";
+    return new Response(JSON.stringify({ model: "glm-5.2", content: [{ type: "text", text: `<my-mate-file name="${outputName}"># Sales analysis</my-mate-file>` }], usage: {} }), { status: 200, headers: { "content-type": "application/json" } });
+  };
+  const server = await startTestServer({
+    desktopBridgeToken: "topic-name-approval",
+    doctor: { fetchImpl: providerFetch },
+    conversation: { fetchImpl: providerFetch },
+  });
+  try {
+    const connection = await postJson(`${server.baseUrl}/api/registry/provider-connections`, { connection_id: "topic-name-fixture", name: "Topic name fixture", agent_runtime: "glm", provider: "anthropic-compatible", protocol: "anthropic-messages", base_url: "https://provider.example", models: ["glm-5.2"], default_model: "glm-5.2", credential_source: "managed", credential_env: "GLM_API_KEY", api_key: "topic-name-secret", status: "active", metadata: {} });
+    assert.equal(connection.status, 201);
+    const connectionTest = await postJson(`${server.baseUrl}/api/registry/provider-connections/topic-name-fixture/test`, {});
+    assert.equal(connectionTest.status, 200, JSON.stringify(connectionTest.body));
+    const created = await postJson(`${server.baseUrl}/api/sessions`, { initial_message: "2026年销售数据分析", provider_connection_id: "topic-name-fixture", model: "glm-5.2", defer_conversation_reply: true });
+    assert.equal(created.status, 201, JSON.stringify(created.body));
+    const result = await server.app.locals.streamConversationTurn({
+      sessionId: String(created.body.session.session_id),
+      content: "或者晚点帮我生成一个word文档也可以",
+      providerConnectionId: "topic-name-fixture",
+      model: "glm-5.2",
+      onDelta: () => {},
+      onDesktopCapability: async (request: { session_id: string; action_id: string; capability_id?: string }) => {
+        const response = await postJson(
+          `${server.baseUrl}/api/internal/desktop/sessions/${request.session_id}/conversation-actions/${request.action_id}/result`,
+          { status: "approved", capability_id: request.capability_id },
+          { authorization: "Bearer topic-name-approval" },
+        );
+        assert.equal(response.status, 200);
+      },
+    });
+    assert.match(String(result.assistantMessage.content.text), /2026年销售数据分析\.docx/u);
+    const distinctTopic = await server.app.locals.streamConversationTurn({
+      sessionId: String(created.body.session.session_id),
+      content: "另外帮我生成一份Word文档，内容是预算汇总",
+      providerConnectionId: "topic-name-fixture",
+      model: "glm-5.2",
+      onDelta: () => {},
+      onDesktopCapability: async (request: { session_id: string; action_id: string; capability_id?: string }) => {
+        const response = await postJson(
+          `${server.baseUrl}/api/internal/desktop/sessions/${request.session_id}/conversation-actions/${request.action_id}/result`,
+          { status: "approved", capability_id: request.capability_id },
+          { authorization: "Bearer topic-name-approval" },
+        );
+        assert.equal(response.status, 200);
+      },
+    });
+    assert.match(String(distinctTopic.assistantMessage.content.text), /预算汇总\.docx/u);
+  } finally {
+    await server.close();
+  }
+});
+
+test("a polite request tail does not become the generated filename", async () => {
+  resetTestRoot();
+  const workerNames: string[] = [];
+  const docx = Buffer.from(zipSync({ "[Content_Types].xml": strToU8("<Types/>"), "word/document.xml": strToU8("<document/>") }));
+  const providerFetch: typeof fetch = async (_url, init) => {
+    const body = JSON.parse(String(init?.body || "{}")) as Record<string, unknown>;
+    const outputName = /Output file name:\s*([^\n]+)/u.exec(String(body.system || ""))?.[1]?.trim() || "topic.docx";
+    return new Response(JSON.stringify({ model: "glm-5.2", content: [{ type: "text", text: `<my-mate-file name="${outputName}"># Solar terms</my-mate-file>` }], usage: {} }), { status: 200, headers: { "content-type": "application/json" } });
+  };
+  const server = await startTestServer({
+    desktopBridgeToken: "polite-name-approval",
+    doctor: { fetchImpl: providerFetch }, conversation: { fetchImpl: providerFetch },
+    artifactWorker: { run: async (input) => { workerNames.push(input.outputName); return { outputName: input.outputName, mimeType: "application/vnd.openxmlformats-officedocument.wordprocessingml.document", content: docx, extractedText: "Solar terms", previewPdf: Buffer.from("%PDF-1.4\n%%EOF\n"), sha256: "polite-name", workerVersion: "test", validation: { paragraph_count: 1 } }; } },
+  });
+  try {
+    const connection = await postJson(`${server.baseUrl}/api/registry/provider-connections`, { connection_id: "polite-name-fixture", name: "Polite name fixture", agent_runtime: "glm", provider: "anthropic-compatible", protocol: "anthropic-messages", base_url: "https://provider.example", models: ["glm-5.2"], default_model: "glm-5.2", credential_source: "managed", credential_env: "GLM_API_KEY", api_key: "polite-name-secret", status: "active", metadata: {} });
+    assert.equal(connection.status, 201);
+    await postJson(`${server.baseUrl}/api/registry/provider-connections/polite-name-fixture/test`, {});
+    const created = await postJson(`${server.baseUrl}/api/sessions`, { initial_message: "中国二十四节气蔬菜指南", provider_connection_id: "polite-name-fixture", model: "glm-5.2", defer_conversation_reply: true });
+    const result = await server.app.locals.streamConversationTurn({ sessionId: String(created.body.session.session_id), content: "能帮我生成一个word吗？我可以保留下来", providerConnectionId: "polite-name-fixture", model: "glm-5.2", onDelta: () => {}, onDesktopCapability: async (request: { session_id: string; action_id: string; capability_id?: string }) => {
+      const response = await postJson(`${server.baseUrl}/api/internal/desktop/sessions/${request.session_id}/conversation-actions/${request.action_id}/result`, { status: "approved", capability_id: request.capability_id }, { authorization: "Bearer polite-name-approval" });
+      assert.equal(response.status, 200);
+    } });
+    assert.match(String(result.assistantMessage.content.text), /中国二十四节气蔬菜指南\.docx/u);
+  } finally { await server.close(); }
+});
+
+test("long pasted report content is not misclassified as a file generation request", () => {
+  const report = `${"研报正文。".repeat(500)} 生成 word 文件并导出报告`;
+  assert.equal(detectConversationFileDeliverableIntent(report), null);
+  const explicit = `帮我生成一份 Word 文档\n${"研报正文。".repeat(500)}`;
+  assert.equal(detectConversationFileDeliverableIntent(explicit)?.outputFormat, "worker");
+});
+
+test("long pasted report content with incidental conversion language stays on analysis path", () => {
+  const report = `${"这是研报正文，包含图片、文档和历史数据。".repeat(500)}后续转换结果仅指文中数据口径。`;
+  assert.equal(detectConversationFileDeliverableIntent(report), null);
+});
+
+test("unknown artifact extensions are not treated as supported Worker output", () => {
+  const request = "请生成研报.bin";
+  const intent = detectConversationFileDeliverableIntent(request);
+  assert.equal(intent, null);
 });
 
 test("attachment translation repairs acknowledgement-only replies and returns a downloadable file", async () => {
@@ -2073,6 +2178,105 @@ test("Artifact Worker preflight failure stops before model generation", async ()
     const detail = await getJson(`${server.baseUrl}/api/sessions/${sessionId}`);
     assert.equal(detail.body.session.status, "waiting_human");
     assert.equal(detail.body.session.metadata.latest_artifact_worker_error_code, "artifact_worker_image_unavailable");
+    assert.equal(detail.body.wait_state.category, "workspace_runtime");
+    assert.equal(detail.body.wait_state.reason, "artifact_worker_image_unavailable");
+    assert.match(detail.body.wait_state.next_action, /Build or install/u);
+    assert.doesNotMatch(detail.body.wait_state.next_action, /verify/iu);
+  } finally {
+    await server.close();
+  }
+});
+
+test("Artifact Worker execution failure clears the delivery contract and fails the Task", async () => {
+  resetTestRoot();
+  let generationCalls = 0;
+  let preflightCalls = 0;
+  let workerCalls = 0;
+  const providerFetch: typeof fetch = async (_url, init) => {
+    const body = JSON.parse(String(init?.body || "{}")) as Record<string, unknown>;
+    if (Number(body.max_tokens) === 1) {
+      return new Response(JSON.stringify({
+        model: "glm-5.2",
+        stop_reason: "end_turn",
+        content: [{ type: "text", text: "OK" }],
+        usage: { input_tokens: 1, output_tokens: 1 },
+      }), { status: 200, headers: { "content-type": "application/json" } });
+    }
+    generationCalls += 1;
+    const text = '<my-mate-file name="report.docx"># Quarterly report\n\nVerified source content.\n</my-mate-file>';
+    return new Response([
+      'event: message_start\ndata: {"type":"message_start","message":{"model":"glm-5.2","usage":{"input_tokens":20}}}\n\n',
+      `event: content_block_delta\ndata: ${JSON.stringify({ type: "content_block_delta", delta: { type: "text_delta", text } })}\n\n`,
+      'event: message_delta\ndata: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":40}}\n\n',
+    ].join(""), { status: 200, headers: { "content-type": "text/event-stream" } });
+  };
+  const server = await startTestServer({
+    desktopBridgeToken: "artifact-worker-run-failure",
+    doctor: { fetchImpl: providerFetch },
+    conversation: { fetchImpl: providerFetch },
+    artifactWorker: {
+      preflight: async () => {
+        preflightCalls += 1;
+      },
+      run: async () => {
+        workerCalls += 1;
+        throw new ArtifactWorkerError(
+          "artifact_worker_execution_failed",
+          "Artifact Worker failed while rendering the document.",
+        );
+      },
+    },
+  });
+  try {
+    await postJson(`${server.baseUrl}/api/registry/provider-connections`, {
+      connection_id: "artifact-worker-run-failure-glm",
+      name: "Artifact Worker Run Failure GLM",
+      agent_runtime: "glm",
+      provider: "anthropic-compatible",
+      protocol: "anthropic-messages",
+      base_url: "https://provider.example",
+      models: ["glm-5.2"],
+      default_model: "glm-5.2",
+      credential_source: "managed",
+      credential_env: "GLM_API_KEY",
+      api_key: "artifact-worker-run-failure-secret",
+      status: "active",
+      metadata: {},
+    });
+    await postJson(`${server.baseUrl}/api/registry/provider-connections/artifact-worker-run-failure-glm/test`, {});
+    const created = await postJson(`${server.baseUrl}/api/sessions`, {
+      initial_message: "Create a report",
+      provider_connection_id: "artifact-worker-run-failure-glm",
+      model: "glm-5.2",
+      defer_conversation_reply: true,
+    });
+    const sessionId = String(created.body.session.session_id);
+    const result = await server.app.locals.streamConversationTurn({
+      sessionId,
+      content: "Generate report.docx and export the complete Word file",
+      providerConnectionId: "artifact-worker-run-failure-glm",
+      model: "glm-5.2",
+      onDelta: () => {},
+      onDesktopCapability: async (request: { session_id: string; action_id: string; capability_id?: string }) => {
+        const response = await postJson(
+          `${server.baseUrl}/api/internal/desktop/sessions/${request.session_id}/conversation-actions/${request.action_id}/result`,
+          { status: "approved", capability_id: request.capability_id },
+          { authorization: "Bearer artifact-worker-run-failure" },
+        );
+        assert.equal(response.status, 200);
+      },
+    });
+    assert.match(String(result.assistantMessage.content.text), /failed while rendering/u);
+    assert.equal(preflightCalls, 1);
+    assert.equal(generationCalls, 1);
+    assert.equal(workerCalls, 1);
+
+    const detail = await getJson(`${server.baseUrl}/api/sessions/${sessionId}`);
+    assert.equal(detail.body.session.status, "failed");
+    assert.equal(detail.body.task_checkpoint.status, "failed");
+    assert.equal(detail.body.task_checkpoint.reason, "unrecoverable_error");
+    assert.deepEqual(detail.body.session.metadata.missing_artifact_names, []);
+    assert.doesNotMatch(detail.body.wait_state.next_action, /Generate and verify the remaining files/iu);
   } finally {
     await server.close();
   }

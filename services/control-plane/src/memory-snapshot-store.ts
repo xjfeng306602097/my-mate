@@ -2,7 +2,7 @@ import { createHash, randomUUID } from "node:crypto";
 import path from "node:path";
 import { MEMORY_SNAPSHOTS_DIR } from "./config.js";
 import { listMemories } from "./memory-store.js";
-import { getActivePrincipalId, getActiveWorkspaceId } from "./request-security.js";
+import { getActivePrincipalId, getActiveWorkspaceId, getRequestAuthContext, runWithSystemWorkspaceContext } from "./request-security.js";
 import { getJsonStorageBackend } from "./storage-backend.js";
 import type {
   CoreMemorySnapshot,
@@ -14,7 +14,8 @@ import { nowIso } from "./utils.js";
 import { getMemorySettings } from "./memory-settings-store.js";
 import { deserializeCoreMemorySnapshot, serializeCoreMemorySnapshot } from "./memory-encryption.js";
 import { listSharedMemoryViews } from "./memory-sharing-store.js";
-import { resolveSessionAgentId } from "./session-agent-id.js";
+import { resolveBoundSessionAgentId } from "./session-agent-id.js";
+import { readPrimaryCoreMemorySnapshot, writePrimaryCoreMemorySnapshot } from "./relational/memory/primary-store.js";
 
 const DEFAULT_CHARACTER_BUDGET = 12_000;
 const DEFAULT_TOKEN_BUDGET = 3_000;
@@ -40,7 +41,7 @@ function visibleToSession(
   if (record.workspace_id !== (session.workspace_id || "default")) return false;
   if (record.sensitivity === "restricted") return false;
   if (record.scope_kind === "workspace") return record.scope_id === (session.workspace_id || "default");
-  if (record.scope_kind === "agent") return agentMemoryEnabled && record.scope_id === resolveSessionAgentId(session);
+  if (record.scope_kind === "agent") return agentMemoryEnabled && record.scope_id === resolveBoundSessionAgentId(session);
   if (record.scope_kind !== "user" || record.scope_id !== principalId) return false;
   return record.sensitivity === "normal" || record.sensitivity === "private";
 }
@@ -67,11 +68,20 @@ function toEntry(record: MemoryRecord): CoreMemorySnapshotEntry {
   };
 }
 
+function listWorkspaceMemories(workspaceId: string, filters: Parameters<typeof listMemories>[0]): MemoryRecord[] {
+  const activeWorkspaceId = getActiveWorkspaceId();
+  if (activeWorkspaceId && activeWorkspaceId !== workspaceId) throw new Error("WORKSPACE_SCOPE_MISMATCH");
+  return activeWorkspaceId
+    ? listMemories(filters)
+    : runWithSystemWorkspaceContext(workspaceId, () => listMemories(filters));
+}
+
 function selectEntries(session: SessionRecord, principalId: string, createdAt: string): CoreMemorySnapshotEntry[] {
-  const agentMemoryEnabled = getMemorySettings(session.workspace_id || "default").scope_policy.agent_memory_enabled;
+  const targetWorkspaceId = session.workspace_id || "default";
+  const agentMemoryEnabled = getMemorySettings(targetWorkspaceId).scope_policy.agent_memory_enabled;
   const records = [
-    ...listMemories({ status: "active", limit: 500 }),
-    ...listSharedMemoryViews(session.workspace_id || "default").map((item) => item.projected_memory),
+    ...listWorkspaceMemories(targetWorkspaceId, { status: "active", limit: 500 }),
+    ...listSharedMemoryViews(targetWorkspaceId).map((item) => item.projected_memory),
   ]
     .filter((record) => isCurrentlyValid(record, createdAt))
     .filter((record) => visibleToSession(record, session, principalId, agentMemoryEnabled))
@@ -108,8 +118,31 @@ function normalizeSnapshot(snapshot: CoreMemorySnapshot): CoreMemorySnapshot {
   };
 }
 
+function pruneUnboundAgentEntries(snapshot: CoreMemorySnapshot, session: SessionRecord): CoreMemorySnapshot {
+  const agentId = resolveBoundSessionAgentId(session);
+  const agentMemoryEnabled = getMemorySettings(session.workspace_id || "default").scope_policy.agent_memory_enabled;
+  const entries = snapshot.entries.filter((entry) =>
+    entry.scope_kind !== "agent" || agentMemoryEnabled && !!agentId && entry.scope_id === agentId,
+  );
+  if (entries.length === snapshot.entries.length) return snapshot;
+  return {
+    ...snapshot,
+    entries,
+    memory_versions: Object.fromEntries([...entries, ...snapshot.project_entries].map((entry) => [entry.memory_id, entry.memory_version])),
+    digest: digestEntries([...entries, ...snapshot.project_entries]),
+  };
+}
+
+function saveCoreMemorySnapshot(snapshot: CoreMemorySnapshot): CoreMemorySnapshot {
+  writePrimaryCoreMemorySnapshot(snapshot);
+  getJsonStorageBackend().writeJson(snapshotPath(snapshot.workspace_id, snapshot.session_id), serializeCoreMemorySnapshot(snapshot));
+  return snapshot;
+}
+
 export function getCoreMemorySnapshot(sessionId: string, workspaceId?: string): CoreMemorySnapshot | null {
   const targetWorkspaceId = workspaceId || getActiveWorkspaceId() || "default";
+  const relational = readPrimaryCoreMemorySnapshot(targetWorkspaceId, sessionId);
+  if (relational !== undefined) return relational;
   const storage = getJsonStorageBackend();
   const file = snapshotPath(targetWorkspaceId, sessionId);
   if (!storage.exists(file)) return null;
@@ -123,7 +156,10 @@ export function ensureCoreMemorySnapshot(session: SessionRecord): CoreMemorySnap
   const activeWorkspaceId = getActiveWorkspaceId();
   if (activeWorkspaceId && activeWorkspaceId !== workspaceId) throw new Error("WORKSPACE_SCOPE_MISMATCH");
   const existing = getCoreMemorySnapshot(session.session_id, workspaceId);
-  if (existing) return existing;
+  if (existing) {
+    const pruned = pruneUnboundAgentEntries(existing, session);
+    return pruned === existing ? existing : saveCoreMemorySnapshot(pruned);
+  }
   const createdAt = nowIso();
   const principalId = getActivePrincipalId() || session.created_by;
   const entries = selectEntries(session, principalId, createdAt);
@@ -142,11 +178,7 @@ export function ensureCoreMemorySnapshot(session: SessionRecord): CoreMemorySnap
     project_binding: null,
     project_entries: [],
   };
-  getJsonStorageBackend().writeJson(
-    snapshotPath(workspaceId, session.session_id),
-    serializeCoreMemorySnapshot(snapshot),
-  );
-  return snapshot;
+  return saveCoreMemorySnapshot(snapshot);
 }
 
 export function extendCoreMemorySnapshotForProject(
@@ -158,7 +190,7 @@ export function extendCoreMemorySnapshotForProject(
   if (!existing) return null;
   if (existing.project_binding?.project_id === projectId) return existing;
   const boundAt = nowIso();
-  const projectEntries = listMemories({
+  const projectEntries = listWorkspaceMemories(workspaceId, {
     status: "active",
     scopeKind: "project",
     scopeId: projectId,
@@ -182,12 +214,17 @@ export function extendCoreMemorySnapshotForProject(
     },
     digest: digestEntries([...existing.entries, ...projectEntries]),
   };
-  getJsonStorageBackend().writeJson(snapshotPath(workspaceId, sessionId), serializeCoreMemorySnapshot(next));
-  return next;
+  return saveCoreMemorySnapshot(next);
 }
 
 export function renderCoreMemorySnapshot(snapshot: CoreMemorySnapshot): string | null {
-  const entries = [...snapshot.entries, ...snapshot.project_entries];
+  // A stored snapshot is evidence, not caller authorization. Rendering it into
+  // a Provider request must not expose its original owner's private memory to
+  // a different caller, or to a caller with no trusted workspace context.
+  if (!getRequestAuthContext() || getActiveWorkspaceId() !== snapshot.workspace_id) return null;
+  const principalId = getActivePrincipalId() || snapshot.owner_principal_id;
+  const entries = [...snapshot.entries, ...snapshot.project_entries]
+    .filter((entry) => entry.scope_kind !== "user" || entry.scope_id === principalId);
   if (!entries.length) return null;
   const lines = entries.map((entry, index) =>
     `${index + 1}. [${entry.scope_kind}/${entry.kind}; memory_id=${entry.memory_id}; version=${entry.memory_version}] ${entry.content}`,

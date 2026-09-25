@@ -1,16 +1,26 @@
 import {
   getProviderConnection,
+  hasVerifiedProviderModel,
   listProviderConnections,
+  providerModelVerification,
   resolveProviderModelLimits,
 } from "./provider-connection-store.js";
+import { canonicalizeForEvidence } from "./evaluation/canonical-json.js";
 import { getProviderDescriptor, type OpenAiToolSchemaDialect } from "@my-mate/shared-types/provider-descriptor";
 import { getManagedProviderCredential } from "./provider-secret-store.js";
 import { providerFetchWithRetry } from "./provider-fetch.js";
 import { listSessionAttachments } from "./session-attachment-store.js";
 import { saveSession } from "./session-store.js";
-import { getConversationAction } from "./conversation-action-store.js";
+import {
+  completeConversationAction,
+  createConversationAction,
+  getConversationAction,
+  listConversationActions,
+} from "./conversation-action-store.js";
+import { dependencyResultFieldDigest } from "./dependency-result-content.js";
 import { ensureCoreMemorySnapshot, renderCoreMemorySnapshot } from "./memory-snapshot-store.js";
 import { getMemorySettings } from "./memory-settings-store.js";
+import { getRequestAuthContext } from "./request-security.js";
 import { buildAutomaticMemoryRecallContext } from "./memory-auto-recall.js";
 import { sessionAgentMemoryPolicy } from "./agent-memory-policy.js";
 import {
@@ -31,16 +41,17 @@ import {
 import { getSkillHost, renderSkillCatalog, skillControlToolNames } from "./skill-host.js";
 import { getPublishedAgentVersion, resolveSessionAgentBinding } from "./agent-runtime-store.js";
 import { createAgentRun, saveAgentRun } from "./agent-runtime-store.js";
-import { getContextEngine, type ContextAssemblyResult } from "./context-engine.js";
+import { getContextEngine, type ContextAssemblyResult, type ContextWorkingSetMessage } from "./context-engine.js";
 import { buildConversationWorldState } from "./context-world-state.js";
 import type { ProviderConnectionRecord, SessionMessageRecord, SessionRecord } from "./types.js";
 import { getTaskExecutionRoutePreference } from "./task-execution-route.js";
-import type { ConversationCapabilityProjection } from "./conversation-capability-projection.js";
+import type { ConversationCapabilityProjection, ConversationCompletionContext } from "./conversation-capability-projection.js";
 import {
   acquireProviderCircuit,
   recordProviderCircuitFailure,
   recordProviderCircuitSuccess,
 } from "./provider-circuit-breaker.js";
+import { recordProviderFailure, recordProviderRetry } from "./control-plane-metrics.js";
 
 export type ConversationFinishReason = "stop" | "length" | "tool_calls" | "content_filter" | "unknown";
 
@@ -86,6 +97,7 @@ export interface ConversationProviderEvidence {
   semantic_repair_rounds: number;
   provider_compatibility_retries?: number;
   reasoning_output_characters?: number;
+  reasoning_content?: string;
   continuation_limit_reached: boolean;
   context_compacted: boolean;
   compaction_count: number;
@@ -107,6 +119,10 @@ export interface ConversationProviderEvidence {
   budget_limit_reason?: "wall_time" | "total_tokens" | null;
   action_ids: string[];
   memory_context_id: string | null;
+  memory_recall?: {
+    status: "not_requested" | "empty" | "available" | "unavailable";
+    error_code: string | null;
+  };
   active_skills: Array<{ skill_id: string; version: string; invocation_id: string; activation_source: string }>;
   agent_id?: string;
   agent_version?: number;
@@ -146,7 +162,7 @@ export function recordInvalidToolArgumentFailures(
     if (!result.is_error || result.content?.code !== "invalid_arguments") continue;
     const call = calls.find((item) => item.id === result.tool_call_id);
     if (!call) continue;
-    const signature = `${call.name}:${JSON.stringify(call.arguments)}`;
+    const signature = toolCallSignature(call);
     const count = (counts.get(signature) || 0) + 1;
     counts.set(signature, count);
     if (count >= limit) exhausted = true;
@@ -164,6 +180,8 @@ export interface StreamConversationProviderInput {
   session: SessionRecord;
   messages: SessionMessageRecord[];
   fetchImpl?: typeof fetch;
+  /** Optional app/test override; production defaults remain environment-driven. */
+  firstResponseTimeoutMs?: number;
   signal?: AbortSignal;
   responseContract?: string;
   orchestrationContext?: string;
@@ -171,8 +189,12 @@ export interface StreamConversationProviderInput {
   memoryRecall?: boolean;
   toolsEnabled?: boolean;
   allowedToolNames?: Iterable<string>;
+  /** Require this already-authorized tool until it returns a successful result. */
+  requiredToolName?: string;
   discoverableToolNames?: Iterable<string>;
   capabilityProjection?: ConversationCapabilityProjection;
+  /** Immutable request facts used for completion after retries or compaction. */
+  completionContext?: ConversationCompletionContext;
   latencyClass?: ConversationLatencyClass;
   skillActivation?: boolean;
   /** Optional caller ceiling. It may only tighten the Connection policy. */
@@ -220,24 +242,24 @@ function resolveConnection(session: SessionRecord): ProviderConnectionRecord | n
   const selectedConnectionId = sessionMetadataString(session, "conversation_provider_connection_id");
   if (selectedConnectionId) {
     const selected = getProviderConnection(selectedConnectionId);
-    return selected?.status === "active" && selected.verification?.status === "verified"
+    return selected?.status === "active" && hasVerifiedProviderModel(selected)
       ? selected
       : null;
   }
   const binding = session.metadata?.agent_binding_snapshot;
   if (binding && typeof binding === "object" && typeof (binding as { provider_connection_id?: unknown }).provider_connection_id === "string") {
     const selected = getProviderConnection((binding as { provider_connection_id: string }).provider_connection_id);
-    return selected?.status === "active" && selected.verification?.status === "verified" ? selected : null;
+    return selected?.status === "active" && hasVerifiedProviderModel(selected) ? selected : null;
   }
   const defaultAgent = getPublishedAgentVersion("default-agent", session.workspace_id || "default");
   const preferred = defaultAgent?.model_policy.provider_connection_id
     ? getProviderConnection(defaultAgent.model_policy.provider_connection_id)
     : null;
   if (defaultAgent?.model_policy.provider_connection_id) {
-    return preferred?.status === "active" && preferred.verification?.status === "verified" ? preferred : null;
+    return preferred?.status === "active" && hasVerifiedProviderModel(preferred) ? preferred : null;
   }
   return listProviderConnections("active").find(
-    (connection) => connection.verification?.status === "verified",
+    (connection) => hasVerifiedProviderModel(connection),
   ) || null;
 }
 
@@ -269,14 +291,17 @@ function providerRouteCandidates(
   const add = (connection: ProviderConnectionRecord, model: string) => {
     const key = `${connection.connection_id}\u0000${model}`;
     const apiKey = resolveCredential(connection);
-    if (seen.has(key) || !apiKey || !connection.base_url || !connection.models.includes(model)) return;
+    if (
+      seen.has(key) || !apiKey || !connection.base_url || !connection.models.includes(model) ||
+      providerModelVerification(connection, model)?.status !== "verified"
+    ) return;
     seen.add(key);
     routes.push({ connection, apiKey, model });
   };
   add(primaryConnection, primaryModel);
   if (policy?.routing_mode === "pinned") return routes;
   const compatible = listProviderConnections("active").filter((connection) =>
-    connection.verification?.status === "verified" &&
+    hasVerifiedProviderModel(connection) &&
     connection.workspace_id === primaryConnection.workspace_id &&
     connection.provider === primaryConnection.provider &&
     connection.protocol === primaryConnection.protocol &&
@@ -395,6 +420,15 @@ async function executeProviderRoundWithFallback(input: {
       };
     } catch (error) {
       const reason = transientProviderFailureReason(error, input.signal);
+      if (reason) {
+        const metricReason = reason === "provider_timeout"
+          ? "provider_timeout"
+          : reason.startsWith("transient_http_")
+            ? "provider_server"
+            : "provider_network";
+        recordProviderFailure(metricReason);
+        if (input.canFallback()) recordProviderRetry(metricReason);
+      }
       if (!reason || !input.canFallback()) {
         if (circuit.state === "half_open") {
           recordProviderCircuitSuccess(route.connection.connection_id, route.model);
@@ -431,6 +465,31 @@ function providerUrl(baseUrl: string, path: string): string {
   return `${base}${path}`;
 }
 
+function requiresOpenCodeSessionHeader(connection: ProviderConnectionRecord): boolean {
+  if (connection.provider.trim().toLowerCase() === "opencode-go") return true;
+  try {
+    const url = new URL(connection.base_url || "");
+    return url.hostname.toLowerCase() === "opencode.ai" && /(?:^|\/)zen\/go(?:\/|$)/u.test(url.pathname);
+  } catch {
+    return false;
+  }
+}
+
+function openAiCompatibleHeaders(input: {
+  connection: ProviderConnectionRecord;
+  apiKey: string;
+  sessionId: string;
+}): Record<string, string> {
+  const headers = {
+    "content-type": "application/json",
+    authorization: `Bearer ${input.apiKey}`,
+  };
+  if (requiresOpenCodeSessionHeader(input.connection) && input.sessionId.trim()) {
+    return { ...headers, "x-opencode-session": input.sessionId };
+  }
+  return headers;
+}
+
 function providerHttpFailure(input: {
   connection: ProviderConnectionRecord;
   model: string;
@@ -459,6 +518,13 @@ function messageText(message: SessionMessageRecord): string {
     if (typeof value === "string" && value.trim()) return value.trim();
   }
   return "";
+}
+
+function messageReasoningContent(message: SessionMessageRecord): string {
+  const content = message.content;
+  if (!content || typeof content !== "object" || Array.isArray(content)) return "";
+  const value = (content as Record<string, unknown>).reasoning_content;
+  return typeof value === "string" ? value : "";
 }
 
 export function resolveConversationTimeoutMs(value = process.env.MY_MATE_CONVERSATION_TIMEOUT_MS): number {
@@ -559,7 +625,7 @@ function conversationHistory(
   session: SessionRecord,
   messages: SessionMessageRecord[],
   maxTokens: number,
-): Array<{ role: "user" | "assistant"; content: string }> {
+): ContextWorkingSetMessage[] {
   const summaryThroughMessageId = sessionMetadataString(
     session,
     "conversation_context_summary_through_message_id",
@@ -569,11 +635,20 @@ function conversationHistory(
     : -1;
   const candidates = messages
     .slice(summaryIndex >= 0 ? summaryIndex + 1 : 0)
-    .filter((message) => message.role === "user" || message.role === "orchestrator")
-    .map((message) => ({
-      role: message.role === "user" ? "user" as const : "assistant" as const,
-      content: messageText(message),
-    }))
+    // `orchestrator_turn` and other projection cards are durable UI/workspace
+    // projections of a Provider reply, not additional assistant turns. Sending
+    // them back as separate assistant messages duplicates the model response
+    // and breaks strict thinking-mode gateways (DeepSeek/OpenCode Go require
+    // the exact reasoning_content for every assistant message in the replayed
+    // chain). Keep only canonical user messages and persisted Provider text.
+    .filter((message) => message.role === "user" || (message.role === "orchestrator" && message.kind === "text"))
+    .map((message) => (message.role === "user"
+      ? { role: "user" as const, content: messageText(message) }
+      : {
+          role: "assistant" as const,
+          content: messageText(message),
+          reasoningContent: messageReasoningContent(message) || undefined,
+        }))
     .filter((message) => !!message.content);
   const selected: typeof candidates = [];
   let remaining = Math.max(0, maxTokens);
@@ -675,6 +750,7 @@ function baseSystemPrompt(session: SessionRecord, toolsEnabled = true, allowedTo
     "Understand the desired outcome, constraints, and missing context before execution.",
     "Keep technical routing details out of the way unless they materially affect the user's task.",
     "Task complexity alone is not a durable Workflow signal. In Automatic routing, checkpoints, recovery, scheduling, human approval, or coordinated parallel dependencies may authorize a review-ready Proposal; execution still requires the user's explicit confirmation.",
+    "Re-evaluate the execution shape on every new user turn. A follow-up that introduces counted Agents with separate assignments is a new orchestration signal and must not inherit an older direct-only route or goal.",
     executionRoute.mode === "direct"
       ? "The user explicitly selected Direct execution for this Task. Do not call workflow_recommend or dag_propose. Keep the work in the Main Agent; if this becomes unsafe or materially unsuitable, explain why and ask the user to change the execution route."
       : null,
@@ -694,6 +770,9 @@ function baseSystemPrompt(session: SessionRecord, toolsEnabled = true, allowedTo
       : null,
     dagProposalAvailable
       ? "You are the Main Agent. Call dag_propose when the user explicitly requests a DAG or Workflow, selects a published Workflow, asks to revise an existing Proposal, or Automatic routing finds durable Workflow signals. Use the preloaded durable orchestration context when it is present; otherwise inspect the registry with agent_list and optionally agent_team_list before assigning nodes. A proposal does not execute work. Report the editable review-ready Proposal and wait for the user's explicit confirmation and compiled AgentDag evidence before using dag_run. Explicit Direct execution or a request to avoid DAGs always prohibits dag_propose."
+      : null,
+    dagProposalAvailable
+      ? "When the user names models, treat those as model preferences rather than Agent IDs. Use agent_list to select the published Agent whose model matches; pass model only as an exact preference when needed, and never invent an Agent ID from a model name."
       : null,
     dagProposalAvailable && workflowRecommendationAvailable
       ? "When no preloaded Workflow recommendation is present, call workflow_recommend once with the complete Task objective. When it returns confident_match=true, reuse that published Workflow by passing template_id to dag_propose and omit nodes. Generate dynamic nodes only when no confident Workflow match exists. Reusing a Workflow creates a Task execution instance, not a new Workflow definition or version."
@@ -751,7 +830,9 @@ function contextSummaryPrompt(session: SessionRecord): string | null {
     typeof (loopSnapshot as Record<string, unknown>).summary === "string"
     ? String((loopSnapshot as Record<string, unknown>).summary).trim()
     : "";
-  const summary = [rollingSummary, loopSummary && loopSummary !== rollingSummary ? loopSummary : null]
+  const locator = rememberedContextSnapshotLocator(session);
+  const recovery = locator ? `Durable context: action=${locator.action_id} digest=${locator.digest} read_tool=${locator.read_tool}. Read the saved user requirements and earlier result locators when details are missing.` : null;
+  const summary = [recovery, rollingSummary, loopSummary && loopSummary !== rollingSummary ? loopSummary : null]
     .filter(Boolean)
     .join("\n\n");
   return summary
@@ -865,6 +946,7 @@ function readOpenAiText(body: unknown): {
   cacheReadTokens: number | null;
   cacheWriteTokens: number | null;
   reasoningTokens: number | null;
+  reasoningContent?: string;
 } {
   const value = body && typeof body === "object" && !Array.isArray(body)
     ? body as Record<string, unknown>
@@ -879,6 +961,7 @@ function readOpenAiText(body: unknown): {
   const usage = value.usage && typeof value.usage === "object" && !Array.isArray(value.usage)
     ? value.usage as Record<string, unknown>
     : {};
+  const text = typeof message.content === "string" ? message.content : "";
   const rawToolCalls = Array.isArray(message.tool_calls) ? message.tool_calls : [];
   const promptDetails = usage.prompt_tokens_details && typeof usage.prompt_tokens_details === "object" && !Array.isArray(usage.prompt_tokens_details)
     ? usage.prompt_tokens_details as Record<string, unknown>
@@ -900,13 +983,14 @@ function readOpenAiText(body: unknown): {
     }];
   });
   return {
-    text: typeof message.content === "string" ? message.content : "",
+    text,
     responseModel: typeof value.model === "string" && value.model.trim() ? value.model.trim() : null,
     inputTokens: typeof usage.prompt_tokens === "number" ? usage.prompt_tokens : null,
     outputTokens: typeof usage.completion_tokens === "number" ? usage.completion_tokens : null,
     cacheReadTokens: typeof promptDetails.cached_tokens === "number" ? promptDetails.cached_tokens : null,
     cacheWriteTokens: null,
     reasoningTokens: typeof completionDetails.reasoning_tokens === "number" ? completionDetails.reasoning_tokens : null,
+    reasoningContent: typeof message.reasoning_content === "string" ? message.reasoning_content : "",
     finishReason: normalizeOpenAiFinishReason(first.finish_reason),
     toolCalls,
   };
@@ -961,15 +1045,13 @@ function readOpenAiResponse(body: unknown): ProviderRoundResult {
   const outputDetails = usage.output_tokens_details && typeof usage.output_tokens_details === "object" && !Array.isArray(usage.output_tokens_details)
     ? usage.output_tokens_details as Record<string, unknown>
     : {};
-  const finishReason: ConversationFinishReason = toolCalls.length
-    ? "tool_calls"
-    : refusal
-      ? "content_filter"
-      : incomplete.reason === "max_output_tokens"
-        ? "length"
-        : value.status === "completed"
-          ? "stop"
-          : "unknown";
+  const finishReason: ConversationFinishReason = refusal || incomplete.reason === "content_filter"
+    ? "content_filter"
+    : incomplete.reason === "max_output_tokens"
+      ? "length"
+      : value.status === "completed"
+        ? toolCalls.length ? "tool_calls" : "stop"
+        : "unknown";
   return {
     text: textParts.join(""),
     responseModel: typeof value.model === "string" && value.model.trim() ? value.model.trim() : null,
@@ -1087,6 +1169,9 @@ async function requestContextSummary(input: {
   const system = [
     "Compress a long-running task conversation into a durable working summary.",
     "Preserve the current objective, user constraints, decisions, completed work, current state, remaining work, important file paths, identifiers, errors, and unresolved questions.",
+    "Use explicit sections: Goal, Constraints & Preferences, Progress, Decisions, Next Steps, and Critical Context.",
+    "Copy exact constraints, file paths, identifiers, error messages, and result locator digests when they matter. Never replace a constraint with a vague paraphrase.",
+    "If the output budget is tight, preserve Goal and Constraints before optional progress prose.",
     "Do not continue the task or invent progress. Return only the structured summary.",
     input.session.current_goal ? `Current task goal: ${input.session.current_goal}` : null,
   ].filter(Boolean).join("\n");
@@ -1149,10 +1234,11 @@ async function requestContextSummary(input: {
   } else if (input.connection.protocol === "openai-compatible" || input.connection.protocol === "codex-appserver") {
     response = await fetchProviderResponse(input.fetchImpl, providerUrl(input.connection.base_url!, "/v1/chat/completions"), {
       method: "POST",
-      headers: {
-        "content-type": "application/json",
-        authorization: `Bearer ${input.apiKey}`,
-      },
+      headers: openAiCompatibleHeaders({
+        connection: input.connection,
+        apiKey: input.apiKey,
+        sessionId: input.session.session_id,
+      }),
       body: JSON.stringify({
         model: input.model,
         max_tokens: maxTokens,
@@ -1263,6 +1349,10 @@ async function maybeCompactConversationContext(input: {
     if (!guarded.acquired || !guarded.value) {
       return { contextCompacted: false, compactionCount: currentCount };
     }
+    input.signal?.throwIfAborted();
+    // Store canonical user input before advancing the summary cursor. The
+    // existing snapshot chain preserves complete text and verified locators.
+    persistProviderRecoverySnapshot(input.session, [], "conversation_history_compaction", input.messages);
     const summary = guarded.value;
     const nextCount = currentCount + 1;
     const estimatedAfter = fixedTokens + keptTokens + estimateTokens(summary);
@@ -1289,6 +1379,7 @@ async function maybeCompactConversationContext(input: {
     saveSession(input.session);
     return { contextCompacted: true, compactionCount: nextCount };
   } catch (error) {
+    if (input.signal?.aborted) throw error;
     input.session.metadata = {
       ...(input.session.metadata || {}),
       conversation_context_compaction_last_error: error instanceof Error
@@ -1312,6 +1403,7 @@ async function conversationRequestContext(input: {
   memoryRecall?: boolean;
   toolsEnabled?: boolean;
   allowedToolNames?: Iterable<string>;
+  requiredToolName?: string;
   skillActivation?: boolean;
   onBeforeContextCompaction?: (event: ConversationContextCompactionEvent) => void | Promise<void>;
 }): Promise<{
@@ -1319,10 +1411,11 @@ async function conversationRequestContext(input: {
   apiKey: string;
   model: string;
   system: string;
-  history: Array<{ role: "user" | "assistant"; content: string }>;
+  history: ContextWorkingSetMessage[];
   contextCompacted: boolean;
   compactionCount: number;
   memoryContextId: string | null;
+  automaticRecall: Awaited<ReturnType<typeof buildAutomaticMemoryRecallContext>>;
   activeSkill: {
     skillId: string;
     version: string;
@@ -1356,6 +1449,18 @@ async function conversationRequestContext(input: {
       requested_model: selectedModel,
     });
   }
+  if (providerModelVerification(connection, model)?.status !== "verified") {
+    throw Object.assign(
+      new Error(`Provider Connection ${connection.connection_id} has not verified model ${model}.`),
+      { code: "conversation_provider_model_unverified", provider_connection_id: connection.connection_id, requested_model: model },
+    );
+  }
+  if (input.requiredToolName && providerModelVerification(connection, model)?.capabilities.tool_continuation !== true) {
+    throw Object.assign(
+      new Error(`Provider model ${model} does not support required tool execution (${input.requiredToolName}).`),
+      { code: "conversation_required_tool_unsupported", provider_connection_id: connection.connection_id, requested_model: model, required_tool_name: input.requiredToolName },
+    );
+  }
   let binding = resolveSessionAgentBinding(input.session);
   if (input.session.metadata?.agent_binding_snapshot !== binding) {
     input.session.metadata = { ...(input.session.metadata || {}), agent_binding_snapshot: binding };
@@ -1376,11 +1481,11 @@ async function conversationRequestContext(input: {
   const memoryPolicy = sessionAgentMemoryPolicy(input.session);
   const memoryEnabled = input.memoryRecall !== false && memoryPolicy.enabled;
   const automaticRecall = !memoryEnabled || !memoryPolicy.automatic_recall
-    ? { text: null, entries: [] }
+    ? { text: null, entries: [], status: "not_requested" as const, error_code: null }
     : await buildAutomaticMemoryRecallContext(input.session, input.messages);
   let memoryContextId: string | null = null;
   let activatedMemory: string | null = automaticRecall.text;
-  if (memoryEnabled) {
+  if (memoryEnabled && getRequestAuthContext()) {
     const latestUser = [...input.messages].reverse().find((message) => message.role === "user");
     if (latestUser) {
       const core = memoryPolicy.automatic_recall
@@ -1410,7 +1515,13 @@ async function conversationRequestContext(input: {
   let intentRecommendation = input.skillActivation !== false && binding.skill_policy.dynamic_activation !== false && latestUserText
     ? getSkillHost().recommend(input.session.workspace_id || "default", messageText(latestUserText))
     : null;
-  if (intentRecommendation && deniedSkillIds.has(intentRecommendation.status.skill_id)) intentRecommendation = null;
+  if (intentRecommendation && (
+    deniedSkillIds.has(intentRecommendation.status.skill_id) ||
+    (intentRecommendation.source === "intent" && !automaticallyActivatedSkillHasCompatibleTools(
+      intentRecommendation.status.allowed_tools,
+      input.allowedToolNames,
+    ))
+  )) intentRecommendation = null;
   const lockedSkills = binding.skill_policy.locked_skills;
   const singleLockedSkill = input.skillActivation !== false && lockedSkills.length === 1
     ? lockedSkills[0]
@@ -1477,6 +1588,7 @@ async function conversationRequestContext(input: {
     contextCompacted: compaction.contextCompacted,
     compactionCount: compaction.compactionCount,
     memoryContextId,
+    automaticRecall,
     activeSkill: activated ? {
       skillId: activated.status.skill_id,
       version: activated.status.version,
@@ -1488,9 +1600,7 @@ async function conversationRequestContext(input: {
         ...(preserveScheduleTools
           ? ["schedule_create", "schedule_list", "schedule_update", "schedule_delete", "system_clock_read"]
           : []),
-        ...(binding.agent_role === "orchestrator"
-          ? ["agent_list", "agent_team_list", "workflow_recommend", "dag_propose", "dag_status", "dag_run", "dag_cancel", "delegate_task"]
-          : ["dag_status"]),
+        ...skillRoleToolNames(input.session),
       ],
   } : null,
     agentBinding: binding,
@@ -1539,9 +1649,13 @@ export async function fetchProviderResponse(
   let timedOut = false;
   let timeoutError: Error | null = null;
   let rejectTimeout: ((reason: Error) => void) | null = null;
+  let rejectAbort: ((reason: unknown) => void) | null = null;
   let reader: ReadableStreamDefaultReader<Uint8Array> | null = null;
   const timeoutPromise = new Promise<never>((_resolve, reject) => {
     rejectTimeout = reject;
+  });
+  const abortPromise = new Promise<never>((_resolve, reject) => {
+    rejectAbort = reject;
   });
   const timeout = setTimeout(() => {
     timedOut = true;
@@ -1551,6 +1665,12 @@ export async function fetchProviderResponse(
     void reader?.cancel(timeoutError).catch(() => undefined);
   }, timeoutMs);
   const parentSignal = init?.signal;
+  const onParentAbort = () => {
+    rejectAbort?.(parentSignal?.reason || new DOMException("The Provider request was aborted.", "AbortError"));
+    void reader?.cancel(parentSignal?.reason).catch(() => undefined);
+  };
+  if (parentSignal?.aborted) onParentAbort();
+  else parentSignal?.addEventListener("abort", onParentAbort, { once: true });
   const signal = parentSignal && typeof AbortSignal.any === "function"
     ? AbortSignal.any([parentSignal, timeoutController.signal])
     : timeoutController.signal;
@@ -1558,6 +1678,7 @@ export async function fetchProviderResponse(
     const response = await Promise.race([
       fetchImpl(input, { ...init, signal }),
       timeoutPromise,
+      abortPromise,
     ]);
     if (!response.body) return response;
 
@@ -1565,7 +1686,7 @@ export async function fetchProviderResponse(
     // response deadline active until the Provider sends an actual body chunk,
     // otherwise an empty SSE stream can leave Studio waiting for 30 minutes.
     reader = response.body.getReader();
-    const firstChunk = await Promise.race([reader.read(), timeoutPromise]);
+    const firstChunk = await Promise.race([reader.read(), timeoutPromise, abortPromise]);
     if (firstChunk.done) {
       return new Response(null, {
         status: response.status,
@@ -1615,7 +1736,28 @@ export async function fetchProviderResponse(
     throw error;
   } finally {
     clearTimeout(timeout);
+    parentSignal?.removeEventListener("abort", onParentAbort);
   }
+}
+
+/**
+ * DeepSeek's thinking mode accepts tool definitions but rejects a forced
+ * `tool_choice` with a 400. Keep this narrowly scoped to the provider's
+ * documented error so other 400s still fail normally.
+ */
+async function rejectsThinkingToolChoice(response: Response): Promise<boolean> {
+  if (response.status !== 400) return false;
+  try {
+    const detail = (await response.clone().text()).toLowerCase();
+    return /thinking\s+mode\s+does\s+not\s+support\s+(?:this\s+)?tool[_ -]?choice/u.test(detail);
+  } catch {
+    return false;
+  }
+}
+
+function isDeepSeekThinkingModel(model: string, provider?: string): boolean {
+  const identity = `${provider || ""} ${model}`.toLowerCase();
+  return /\bdeepseek\b/u.test(identity) && /(?:flash|reasoner)/u.test(identity);
 }
 
 async function readSseEvents(
@@ -1698,10 +1840,90 @@ interface ProviderRoundResult {
   cacheWriteTokens?: number | null;
   reasoningTokens?: number | null;
   reasoningContent?: string;
+  /** DeepSeek thinking mode rejects forced tool_choice; remember this for later rounds. */
+  requiredToolChoiceOmitted?: boolean;
+}
+
+interface ProviderRoundAccountingState {
+  responseModel: string | null;
+  inputTokens: number | null;
+  reportedInputTokens: number;
+  estimatedInputTokens: number;
+  outputTokens: number | null;
+  cacheReadTokens: number | null;
+  cacheWriteTokens: number | null;
+  reasoningTokens: number | null;
+  finishReason: ConversationFinishReason;
+  providerCompatibilityRetries: number;
+  reasoningOutputCharacters: number;
+  finalReasoningContent: string;
+  malformedSseFrames: number;
+  budgetConsumedTokens: number;
+  lastReportedInputTokens: number | null;
+  activeContextTokens: number | null;
+}
+
+/** Apply provider-round accounting identically for streaming and non-streaming turns. */
+function applyProviderRoundAccounting(
+  state: ProviderRoundAccountingState,
+  round: ProviderRoundResult,
+  estimatedPressure: number,
+): void {
+  const estimatedOutput = estimateTokens(round.text + (round.reasoningContent || "") +
+    (round.toolCalls.length ? JSON.stringify(round.toolCalls) : ""));
+  state.budgetConsumedTokens += (round.inputTokens ?? estimatedPressure) + (round.outputTokens ?? estimatedOutput);
+  state.responseModel = round.responseModel || state.responseModel;
+  state.providerCompatibilityRetries += round.compatibilityRetries || 0;
+  state.reasoningOutputCharacters += round.reasoningOutputCharacters || 0;
+  if (round.reasoningContent) state.finalReasoningContent = round.reasoningContent;
+  state.malformedSseFrames += round.malformedSseFrames || 0;
+  state.inputTokens = sumUsage(state.inputTokens, round.inputTokens);
+  if (typeof round.inputTokens === "number" && round.inputTokens > 0) {
+    state.reportedInputTokens += round.inputTokens;
+    state.estimatedInputTokens = Math.max(0, state.estimatedInputTokens - estimatedPressure);
+    state.activeContextTokens = round.inputTokens;
+  }
+  state.outputTokens = sumUsage(state.outputTokens, round.outputTokens);
+  state.cacheReadTokens = sumUsage(state.cacheReadTokens, round.cacheReadTokens ?? null);
+  state.cacheWriteTokens = sumUsage(state.cacheWriteTokens, round.cacheWriteTokens ?? null);
+  state.reasoningTokens = sumUsage(state.reasoningTokens, round.reasoningTokens ?? null);
+  state.lastReportedInputTokens = round.inputTokens;
+  state.finishReason = round.finishReason;
+}
+
+function providerRoundAccounting(
+  state: ProviderRoundAccountingState,
+  round: ProviderRoundResult,
+  estimatedPressure: number,
+): ProviderRoundAccountingState {
+  applyProviderRoundAccounting(state, round, estimatedPressure);
+  return state;
+}
+
+export function observeProviderToolCalls(
+  calls: ConversationToolCall[],
+  counts: Map<string, number>,
+): { repeatedToolCallLimitReached: boolean; desktopCalls: number } {
+  let repeatedToolCallLimitReached = false;
+  for (const call of calls) {
+    const signature = toolCallSignature(call);
+    const count = (counts.get(signature) || 0) + 1;
+    counts.set(signature, count);
+    if (count >= 3) repeatedToolCallLimitReached = true;
+  }
+  return {
+    repeatedToolCallLimitReached,
+    desktopCalls: calls.filter((call) => call.name === "desktop_application_open").length,
+  };
+}
+
+function toolCallSignature(call: Pick<ConversationToolCall, "name" | "arguments">): string {
+  return `${call.name}:${JSON.stringify(canonicalizeForEvidence(call.arguments))}`;
 }
 
 export type ProviderConversationMessage =
-  | { role: "user" | "assistant"; content: string }
+  | { role: "user"; content: string; origin?: "user" | "control_plane" | "context_snapshot"; contextSnapshot?: true }
+  | { role: "assistant"; content: string; reasoningContent?: string }
   | { role: "assistant"; content: string; toolCalls: ConversationToolCall[]; reasoningContent?: string }
   | { role: "tool_results"; results: ConversationToolResult[] };
 
@@ -1743,17 +1965,125 @@ function providerHistoryTokenEstimate(
   );
 }
 
-export function compactToolResultContent(content: Record<string, unknown>): Record<string, unknown> {
+function compactAgentListContent(content: Record<string, unknown>): Record<string, unknown> | null {
+  if (!Array.isArray(content.agents)) return null;
+  return {
+    ok: content.ok,
+    compacted: true,
+    original_agent_count: content.agents.length,
+    agents: content.agents.flatMap((value) => {
+      if (!value || typeof value !== "object" || Array.isArray(value)) return [];
+      const agent = value as Record<string, unknown>;
+      return [{
+        agent_id: agent.agent_id,
+        version: agent.version,
+        role: agent.role,
+        provider_connection_id: agent.provider_connection_id,
+        model: agent.model,
+        readiness: agent.readiness,
+        allowed_tools: agent.allowed_tools,
+      }];
+    }),
+  };
+}
+
+// Reserve room for the provider's action/call envelope around this content.
+const MAX_COMPACTED_TOOL_RESULT_BYTES = 5 * 1024;
+const MAX_COMPACTED_STRING_BYTES = 1_200;
+
+interface ToolResultLocator {
+  actionId?: string;
+  sessionId?: string;
+}
+
+interface ContextSnapshotLocator {
+  action_id: string;
+  digest: string;
+  read_tool: "tool_result_read";
+}
+
+const CONTEXT_SNAPSHOT_USER_TOKEN_BUDGET = 4_000;
+const CONTEXT_SNAPSHOT_LOCATOR_TOKEN_BUDGET = 2_500;
+
+function boundedUtf8(value: string, maxBytes: number): string {
+  if (Buffer.byteLength(value, "utf8") <= maxBytes) return value;
+  let result = "";
+  let used = 0;
+  for (const character of value) {
+    const bytes = Buffer.byteLength(character, "utf8");
+    if (used + bytes > maxBytes - 16) break;
+    result += character;
+    used += bytes;
+  }
+  return `${result}...[truncated]`;
+}
+
+function toolResultLocator(content: Record<string, unknown>, locator?: ToolResultLocator): Record<string, unknown> | undefined {
+  const actionId = locator?.actionId?.trim();
+  const action = actionId && locator?.sessionId ? getConversationAction(locator.sessionId, actionId) : null;
+  if (!action?.result) return undefined;
+  return { action_id: actionId, digest: dependencyResultFieldDigest(action.result), read_tool: "tool_result_read" };
+}
+
+function enforceCompactedToolResultLimit(
+  compacted: Record<string, unknown>,
+  content: Record<string, unknown>,
+  serialized: string,
+  locator?: ToolResultLocator,
+): Record<string, unknown> {
+  if (Buffer.byteLength(JSON.stringify(compacted), "utf8") <= MAX_COMPACTED_TOOL_RESULT_BYTES) return compacted;
+  const resultLocator = toolResultLocator(content, locator);
+  return {
+    compacted: true,
+    original_size_bytes: Buffer.byteLength(serialized, "utf8"),
+    ...(resultLocator ? { result_locator: resultLocator } : {}),
+  };
+}
+
+function compactAgentListWithinLimit(
+  content: Record<string, unknown>,
+  serialized: string,
+  locator?: ToolResultLocator,
+): Record<string, unknown> {
+  const compacted = compactAgentListContent(content) || content;
+  const resultLocator = toolResultLocator(content, locator);
+  const withLocator = resultLocator ? { ...compacted, result_locator: resultLocator } : compacted;
+  if (Buffer.byteLength(JSON.stringify(withLocator), "utf8") <= MAX_COMPACTED_TOOL_RESULT_BYTES) return withLocator;
+  const agents = Array.isArray(compacted.agents) ? compacted.agents : [];
+  const sample = [agents[0], agents[Math.floor(agents.length / 2)], agents.at(-1)]
+    .filter((agent, index, values) => agent && values.indexOf(agent) === index);
+  return enforceCompactedToolResultLimit({
+    compacted: true,
+    original_size_bytes: Buffer.byteLength(serialized, "utf8"),
+    original_agent_count: Array.isArray(content.agents) ? content.agents.length : 0,
+    agents: sample,
+    agent_sampled: true,
+    ...(toolResultLocator(content, locator) ? { result_locator: toolResultLocator(content, locator) } : {}),
+  }, content, serialized, locator);
+}
+
+export function compactToolResultContent(
+  content: Record<string, unknown>,
+  toolName?: string,
+  locator?: ToolResultLocator,
+): Record<string, unknown> {
   const serialized = JSON.stringify(content);
-  if (estimateTokens(serialized) <= 1_024) return content;
+  if (toolName === "tool_result_read") return content;
+  if (estimateTokens(serialized) <= 1_024 && Buffer.byteLength(serialized, "utf8") <= MAX_COMPACTED_TOOL_RESULT_BYTES) return content;
+  if (toolName === "agent_list") {
+    return compactAgentListWithinLimit(content, serialized, locator);
+  }
+  const resultLocator = toolResultLocator(content, locator);
   const compacted: Record<string, unknown> = {
     compacted: true,
     original_size_bytes: Buffer.byteLength(serialized, "utf8"),
-    keys: Object.keys(content).slice(0, 40),
+    keys: Object.keys(content).slice(0, 40).map((key) => boundedUtf8(key, 128)),
+    ...(resultLocator ? { result_locator: resultLocator } : {}),
   };
   for (const key of ["ok", "code", "message", "path", "url", "title", "status", "transaction_id", "change_set_id", "idempotent_replay"]) {
     const value = content[key];
-    if (["string", "number", "boolean"].includes(typeof value)) compacted[key] = value;
+    if (typeof value === "string") compacted[key] = boundedUtf8(value, MAX_COMPACTED_STRING_BYTES);
+    else if (["number", "boolean"].includes(typeof value)) compacted[key] = value;
   }
   for (const key of ["entries", "matches", "operations", "changes", "items", "results"]) {
     const value = content[key];
@@ -1766,7 +2096,7 @@ export function compactToolResultContent(content: Record<string, unknown>): Reco
       ? text
       : `${text.slice(0, 1_400)}\n...[compacted]...\n${text.slice(-400)}`;
   }
-  return compacted;
+  return enforceCompactedToolResultLimit(compacted, content, serialized, locator);
 }
 
 function boundedText(value: unknown, limit: number): string | undefined {
@@ -1876,8 +2206,29 @@ export function renderClockToolResult(
     : `It is ${time} on ${date} in ${timezone} (UTC${offset}).`;
 }
 
-function latestUserRequest(messages: SessionMessageRecord[]): string {
-  return messageText([...messages].reverse().find((message) => message.role === "user") || messages.at(-1)!);
+function latestUserRequest(messages: SessionMessageRecord[], fallback = ""): string {
+  const message = [...messages].reverse().find((item) => item.role === "user") || messages.at(-1);
+  return message ? messageText(message) : fallback.trim();
+}
+
+function completionContextForProvider(input: {
+  messages: SessionMessageRecord[];
+  capabilityProjection?: ConversationCapabilityProjection;
+  completionContext?: ConversationCompletionContext;
+}): { userRequest: string; requiresWebEvidence: boolean } {
+  const context = input.completionContext;
+  const sourceUserRequest = context?.source_user_request.trim() || latestUserRequest(input.messages);
+  // The route projection remains an independent ceiling. A stale or malformed
+  // caller context must never relax an existing Web-evidence requirement.
+  return {
+    userRequest: sourceUserRequest,
+    requiresWebEvidence: context?.requires_web_evidence === true || context?.capability_projection.profile === "web_lookup" ||
+      input.capabilityProjection?.profile === "web_lookup",
+  };
+}
+
+function requiresCurrentWebEvidence(userRequest: string): boolean {
+  return /(?:\b(?:weather|forecast|temperature|price|stock|exchange\s+rate|score|flight|traffic|availability)\b|天气|预报|气温|价格|股价|汇率|比分|航班|路况|库存|余票)/iu.test(userRequest);
 }
 
 export function webEvidenceIsSufficient(
@@ -1888,7 +2239,7 @@ export function webEvidenceIsSufficient(
     !result.is_error && result.tool_name === "web_fetch" && result.content.ok === true &&
     typeof result.content.content === "string" && result.content.content.trim().length > 0
   )) return true;
-  const currentValueRequest = /(?:\b(?:weather|forecast|temperature|price|stock|exchange\s+rate|score|flight|traffic|availability)\b|天气|预报|气温|价格|股价|汇率|比分|航班|路况|库存|余票)/iu.test(userRequest);
+  const currentValueRequest = requiresCurrentWebEvidence(userRequest);
   if (currentValueRequest) {
     return results.some((result) => {
       if (result.is_error || result.tool_name !== "web_search" || result.content.ok !== true || !Array.isArray(result.content.results)) return false;
@@ -1921,25 +2272,26 @@ function lightweightWebFinalizationHistory(
   toolResults: ConversationToolResult[],
 ): ProviderConversationMessage[] {
   return [
-    { role: "user", content: latestUserRequest(messages) },
+    { role: "user", content: latestUserRequest(messages), origin: "user" },
     {
       role: "user",
       content: `Bounded read-only Web evidence:\n${JSON.stringify(reduceWebToolResultsForFinalization(toolResults))}`,
+      origin: "control_plane",
     },
   ];
 }
 
-function compactToolResultsForProviderHistory(results: ConversationToolResult[]): ConversationToolResult[] {
+function compactToolResultsForProviderHistory(session: SessionRecord, results: ConversationToolResult[]): ConversationToolResult[] {
   // The active tool round is the first chance to bound provider context. Do
   // not wait for a later pressure-triggered compaction after a batch of large
   // workspace reads has already been appended and is about to be resent.
   return results.map((result) => ({
     ...result,
-    content: compactToolResultContent(result.content),
+    content: compactToolResultContent(result.content, result.tool_name, { actionId: result.action_id, sessionId: session.session_id }),
   }));
 }
 
-function compactProviderToolResults(history: ProviderConversationMessage[]): {
+function compactProviderToolResults(session: SessionRecord, history: ProviderConversationMessage[]): {
   history: ProviderConversationMessage[];
   prunedToolResults: number;
 } {
@@ -1967,7 +2319,7 @@ function compactProviderToolResults(history: ProviderConversationMessage[]): {
               },
             };
           }
-          const content = compactToolResultContent(result.content);
+          const content = compactToolResultContent(result.content, result.tool_name, { actionId: result.action_id, sessionId: session.session_id });
           if (content !== result.content) prunedToolResults += 1;
           return { ...result, content };
         }),
@@ -1977,45 +2329,145 @@ function compactProviderToolResults(history: ProviderConversationMessage[]): {
   };
 }
 
+function trustedContextSnapshotLocator(session: SessionRecord, actionId: unknown): ContextSnapshotLocator | null {
+  if (typeof actionId !== "string" || !actionId.trim()) return null;
+  const action = getConversationAction(session.session_id, actionId.trim());
+  if (!action || action.workspace_id !== (session.workspace_id || "default") || !action.result ||
+    !["succeeded", "failed"].includes(action.status)) return null;
+  return {
+    action_id: action.action_id,
+    digest: dependencyResultFieldDigest(action.result),
+    read_tool: "tool_result_read",
+  };
+}
+
+function rememberedContextSnapshotLocator(session: SessionRecord): ContextSnapshotLocator | null {
+  const snapshot = session.metadata?.conversation_loop_context_snapshot;
+  if (!snapshot || typeof snapshot !== "object" || Array.isArray(snapshot)) return null;
+  return trustedContextSnapshotLocator(session, (snapshot as Record<string, unknown>).action_id);
+}
+
+function persistLoopContextSnapshot(
+  session: SessionRecord,
+  messages: ProviderConversationMessage[],
+  snapshotId: string,
+  sourceMessages: SessionMessageRecord[],
+): ContextSnapshotLocator {
+  const locators = new Map<string, ContextSnapshotLocator>();
+  const addLocator = (locator: ContextSnapshotLocator | null) => {
+    if (locator) locators.set(locator.action_id, locator);
+  };
+  const previous = rememberedContextSnapshotLocator(session);
+  addLocator(previous);
+  const previousResult = previous ? getConversationAction(session.session_id, previous.action_id)?.result : null;
+  const source = sourceMessages.filter((message) => message.session_id === session.session_id && message.role === "user");
+  const through = previousResult?.source_through_message_id;
+  const throughIndex = typeof through === "string" ? source.findIndex((message) => message.message_id === through) : -1;
+  // The initial context assembly may already have clipped long user text.
+  // Persist canonical input once, then retain a chain instead of copying it at every compaction.
+  const completeUserText = source.slice(throughIndex + 1).map(messageText);
+
+  for (const message of messages) {
+    if (message.role !== "tool_results") continue;
+    for (const result of message.results) addLocator(trustedContextSnapshotLocator(session, result.action_id));
+  }
+  const action = createConversationAction({
+    workspaceId: session.workspace_id || "default",
+    sessionId: session.session_id,
+    toolCallId: snapshotId,
+    toolName: "context_compaction",
+    arguments: { snapshot_id: snapshotId },
+    riskLevel: "T0",
+  });
+  const completed = completeConversationAction({
+    action,
+    result: {
+      schema_version: 1,
+      kind: "conversation_loop_context_snapshot",
+      snapshot_id: snapshotId,
+      current_goal: session.current_goal || null,
+      source_through_message_id: source.at(-1)?.message_id || through || null,
+      // Only durable user-authored Session messages belong in this field.
+      // Provider instructions and Control Plane continuations also travel as
+      // role=user for transport compatibility, but must not be attributed to
+      // the user in future compressed context.
+      user_messages: [...new Set(completeUserText)],
+      result_locators: [...locators.values()],
+    },
+  });
+  return {
+    action_id: completed.action_id,
+    digest: dependencyResultFieldDigest(completed.result),
+    read_tool: "tool_result_read",
+  };
+}
+
+function completeLinesWithinTokenBudget(lines: string[], maxTokens: number): { lines: string[]; omitted: number } {
+  const selected: string[] = [];
+  let remaining = Math.max(0, maxTokens);
+  for (const line of lines) {
+    const cost = estimateTokens(line) + 1;
+    if (cost > remaining) continue;
+    selected.push(line);
+    remaining -= cost;
+  }
+  return { lines: selected, omitted: lines.length - selected.length };
+}
+
 function contextSnapshotSummary(
   session: SessionRecord,
   messages: ProviderConversationMessage[],
+  snapshotLocator: ContextSnapshotLocator,
 ): string {
+  const goal = typeof session.current_goal === "string" ? session.current_goal.trim() : "";
+  const boundedGoal = goal && estimateTokens(goal) <= 256 ? `Goal: ${goal}` : null;
   const lines = [
     "LONG_TASK_CONTEXT_SNAPSHOT: Earlier context was compacted. Continue from the remaining recent history.",
-    session.current_goal ? `Goal: ${session.current_goal}` : null,
+    boundedGoal,
+    `Durable context snapshot: action=${snapshotLocator.action_id} digest=${snapshotLocator.digest} read_tool=${snapshotLocator.read_tool}. Read its digest-verified pages before proceeding when needed details are outside this prompt.`,
   ].filter((value): value is string => Boolean(value));
-  const actions: string[] = [];
-  const dialogue: string[] = [];
+  if (goal && !boundedGoal) lines.push("The complete current goal exceeds this prompt budget; retrieve it from the durable context snapshot locator above.");
+  const actions = new Map<string, string>();
+  const userMessages: string[] = [];
   for (const message of messages) {
     if (message.role === "tool_results") {
       for (const result of message.results) {
-        const code = typeof result.content.code === "string" ? ` code=${result.content.code}` : "";
-        const path = typeof result.content.path === "string" ? ` path=${result.content.path}` : "";
-        const evidence = [result.content.content_excerpt, result.content.content, result.content.text]
-          .find((value) => typeof value === "string" && value.trim()) as string | undefined;
-        actions.push(
-          `- ${result.tool_name} action=${result.action_id} status=${result.is_error ? "failed" : "succeeded"}${code}${path}` +
-          (evidence ? ` evidence=${evidence.replace(/\s+/gu, " ").slice(0, 500)}` : ""),
-        );
+        const locator = trustedContextSnapshotLocator(session, result.action_id);
+        const code = typeof result.content.code === "string" ? ` code=${boundedText(result.content.code, 128)}` : "";
+        const path = typeof result.content.path === "string" ? ` path=${boundedText(result.content.path, 256)}` : "";
+        actions.set(result.action_id, (
+          `- ${boundedText(result.tool_name, 128) || "tool"} action=${result.action_id} status=${result.is_error ? "failed" : "succeeded"}${code}${path}` +
+          (locator ? ` digest=${locator.digest} read_tool=${locator.read_tool}` : "")
+        ));
       }
       continue;
     }
-    const content = message.content.replace(/\s+/gu, " ").trim();
-    if (content) dialogue.push(`- ${message.role}: ${content.slice(0, 500)}`);
+    if (message.role === "user" && message.origin !== "control_plane" && message.origin !== "context_snapshot" && message.content.trim()) {
+      userMessages.push(`- user: ${message.content.trim()}`);
+    }
   }
-  if (actions.length) lines.push("Completed operation ledger:", ...actions.slice(-80));
-  if (dialogue.length) lines.push("Earlier dialogue:", ...dialogue.slice(-20));
-  return takeTextWithinTokenBudget(lines.join("\n"), 8_000);
+  const retainedUsers = completeLinesWithinTokenBudget(userMessages, CONTEXT_SNAPSHOT_USER_TOKEN_BUDGET);
+  if (retainedUsers.lines.length) lines.push("Retained user requirements and unfinished work (verbatim):", ...retainedUsers.lines);
+  if (retainedUsers.omitted) lines.push(
+    `${retainedUsers.omitted} complete user message(s) exceed this prompt budget; retrieve them from the durable context snapshot locator above.`,
+  );
+  const retainedActions = completeLinesWithinTokenBudget([...actions.values()], CONTEXT_SNAPSHOT_LOCATOR_TOKEN_BUDGET);
+  if (retainedActions.lines.length) lines.push("Completed operation ledger and digest-verified result locators:", ...retainedActions.lines);
+  if (retainedActions.omitted) lines.push(
+    `${retainedActions.omitted} result locator(s) exceed this prompt budget; retrieve the complete locator list from the durable context snapshot locator above.`,
+  );
+  return lines.join("\n");
 }
 
 function persistProviderRecoverySnapshot(
   session: SessionRecord,
   history: ProviderConversationMessage[],
   reason: string,
+  sourceMessages: SessionMessageRecord[],
 ): string {
-  const summary = contextSnapshotSummary(session, history);
   const snapshotId = `ctxsnap_${Date.now()}_recovery`;
+  const locator = persistLoopContextSnapshot(session, history, snapshotId, sourceMessages);
+  const summary = contextSnapshotSummary(session, history, locator);
   session.metadata = {
     ...(session.metadata || {}),
     conversation_loop_context_snapshot: {
@@ -2023,6 +2475,8 @@ function persistProviderRecoverySnapshot(
       snapshot_id: snapshotId,
       created_at: new Date().toISOString(),
       reason,
+      action_id: locator.action_id,
+      digest: locator.digest,
       summary,
     },
   };
@@ -2032,6 +2486,7 @@ function persistProviderRecoverySnapshot(
 
 function compactProviderRequestHistory(input: {
   session: SessionRecord;
+  sourceMessages: SessionMessageRecord[];
   history: ProviderConversationMessage[];
   system: string;
   connection: ProviderConnectionRecord;
@@ -2057,7 +2512,7 @@ function compactProviderRequestHistory(input: {
   const hasToolResults = input.history.some((message) => message.role === "tool_results");
   if (pressure < threshold || (!hasToolResults && input.history.length < 3)) return null;
 
-  const compactedTools = compactProviderToolResults(input.history);
+  const compactedTools = compactProviderToolResults(input.session, input.history);
   let history = compactedTools.history;
   let estimatedAfter = providerHistoryTokenEstimate(
     input.system,
@@ -2067,7 +2522,7 @@ function compactProviderRequestHistory(input: {
     input.session.workspace_id || "default",
     input.allowedToolNames,
   );
-  let summary = contextSnapshotSummary(input.session, compactedTools.history);
+  let summaryHistory = compactedTools.history;
   if (estimatedAfter >= threshold && history.length > 4) {
     const tailBudget = Math.max(1_024, Math.floor(input.maxInputTokens * 0.25));
     let keepStart = history.length;
@@ -2081,22 +2536,27 @@ function compactProviderRequestHistory(input: {
     if (history[keepStart]?.role === "tool_results" && keepStart > 0) keepStart -= 1;
     const prefix = history.slice(0, keepStart);
     if (prefix.length) {
-      summary = contextSnapshotSummary(input.session, prefix);
-      history = [{ role: "user", content: summary }, ...history.slice(keepStart)];
-      estimatedAfter = providerHistoryTokenEstimate(
-        input.system,
-        history,
-        input.maxInputTokens,
-        input.toolsEnabled,
-        input.session.workspace_id || "default",
-        input.allowedToolNames,
-      );
+      summaryHistory = prefix;
+      history = history.slice(keepStart);
     }
+  }
+  const snapshotId = `ctxsnap_${Date.now()}_${input.compactionCount + 1}`;
+  const locator = persistLoopContextSnapshot(input.session, summaryHistory, snapshotId, input.sourceMessages);
+  const summary = contextSnapshotSummary(input.session, summaryHistory, locator);
+  if (summaryHistory !== compactedTools.history) {
+    history = [{ role: "user", content: summary, origin: "context_snapshot", contextSnapshot: true }, ...history];
+    estimatedAfter = providerHistoryTokenEstimate(
+      input.system,
+      history,
+      input.maxInputTokens,
+      input.toolsEnabled,
+      input.session.workspace_id || "default",
+      input.allowedToolNames,
+    );
   }
   if (estimatedAfter >= estimatedBefore && compactedTools.prunedToolResults === 0) return null;
   const savingsRatio = estimatedBefore > 0 ? (estimatedBefore - estimatedAfter) / estimatedBefore : 0;
   if (savingsRatio < 0.1 && pressure < input.maxInputTokens * 0.95) return null;
-  const snapshotId = `ctxsnap_${Date.now()}_${input.compactionCount + 1}`;
   input.session.metadata = {
     ...(input.session.metadata || {}),
     conversation_context_compaction_count: input.compactionCount + 1,
@@ -2109,6 +2569,8 @@ function compactProviderRequestHistory(input: {
       estimated_tokens_after: estimatedAfter,
       reported_input_tokens: input.reportedInputTokens,
       pruned_tool_result_count: compactedTools.prunedToolResults,
+      action_id: locator.action_id,
+      digest: locator.digest,
       summary,
     },
   };
@@ -2150,7 +2612,7 @@ function anthropicMessages(messages: ProviderConversationMessage[]): Array<Recor
         ],
       };
     }
-    return message;
+    return { role: message.role, content: message.content };
   });
 }
 
@@ -2181,7 +2643,21 @@ function openAiMessages(
       });
       continue;
     }
-    result.push(message);
+    if (message.role === "assistant" && message.reasoningContent) {
+      // Reasoning models in thinking mode require the assistant's
+      // reasoning_content to be passed back verbatim on the next request,
+      // including for plain (non-tool-call) assistant turns. The camelCase
+      // field must be mapped to the wire-level snake_case here, otherwise the
+      // gateway rejects the continuation with "reasoning_content must be
+      // passed back to the API".
+      result.push({
+        role: "assistant",
+        content: message.content,
+        reasoning_content: message.reasoningContent,
+      });
+      continue;
+    }
+    result.push({ role: message.role, content: message.content });
   }
   return result;
 }
@@ -2294,6 +2770,52 @@ function continuationPrompt(): string {
   return "Continue exactly from where the previous response was truncated. Do not repeat completed text, restart the answer, or add a preface. Finish the pending response.";
 }
 
+function appendProviderContinuation(
+  history: ProviderConversationMessage[],
+  round: Pick<ProviderRoundResult, "text" | "reasoningContent">,
+  prompt: string,
+): void {
+  if (round.text || round.reasoningContent) {
+    history.push({
+      role: "assistant",
+      content: round.text,
+      ...(round.reasoningContent ? { reasoningContent: round.reasoningContent } : {}),
+    });
+  }
+  history.push({ role: "user", content: prompt, origin: "control_plane" });
+}
+
+type ProviderContinuationAction =
+  | { kind: "continue"; prompt: string }
+  | { kind: "semantic_repair"; prompt: string }
+  | { kind: "limit" }
+  | { kind: "empty" }
+  | { kind: "done" };
+
+export function providerContinuationAction(input: {
+  round: Pick<ProviderRoundResult, "text" | "reasoningContent">;
+  finishReason: ConversationFinishReason;
+  toolRounds: number;
+  continuationRounds: number;
+  maxContinuationRounds: number;
+}): ProviderContinuationAction {
+  const canContinue = input.continuationRounds < input.maxContinuationRounds;
+  // A length finish is truncation even when the model emitted only hidden
+  // reasoning tokens. Keep the bounded continuation path ahead of the empty
+  // response guard so thinking providers can still deliver their answer.
+  if (input.finishReason === "length") {
+    return canContinue ? { kind: "continue", prompt: continuationPrompt() } : { kind: "limit" };
+  }
+  if (!input.round.text && input.round.reasoningContent) {
+    return canContinue ? { kind: "continue", prompt: continuationPrompt() } : { kind: "limit" };
+  }
+  if (!input.round.text) return { kind: "empty" };
+  if (looksLikeUnfinishedProgressResponse(input.round.text, input.toolRounds)) {
+    return canContinue ? { kind: "semantic_repair", prompt: semanticFinalizationPrompt() } : { kind: "limit" };
+  }
+  return { kind: "done" };
+}
+
 function semanticFinalizationPrompt(): string {
   return "Your previous response only narrated planned or in-progress work and did not deliver the requested outcome. Do not use any more tools. Using the evidence already collected, provide a complete, self-contained final answer now. Do not say that you will search, fetch, analyze, process, generate, or continue later. Clearly state any material uncertainty instead.";
 }
@@ -2328,35 +2850,47 @@ function looksLikeUnsupportedOrchestrationClaim(
   return hasClaimedId || claimsMutation;
 }
 
-function looksLikeClarificationRequest(value: string): boolean {
+export function looksLikeClarificationRequest(value: string): boolean {
   const text = value.replace(/\s+/gu, " ").trim();
   if (!text) return false;
   const tail = text.slice(-600);
-  const englishMissingInput = /(?:\b(?:what|which|where|when|who)\b[^?]{0,180}\?|\b(?:could|can|would|will) you\b[^?]{0,180}\b(?:provide|share|clarify|confirm|specify|choose|upload|tell me)\b[^?]{0,120}\?|\b(?:please|to continue|before (?:i|we) can (?:continue|proceed))\b[^.?!]{0,180}\b(?:provide|share|clarify|confirm|specify|choose|upload)\b)/iu;
-  const chineseMissingInput = /(?:\u8bf7(?:\u63d0\u4f9b|\u8865\u5145|\u786e\u8ba4|\u6307\u5b9a|\u9009\u62e9|\u4e0a\u4f20)|\u9700\u8981\u4f60(?:\u63d0\u4f9b|\u8865\u5145|\u786e\u8ba4)|(?:\u4ec0\u4e48|\u54ea\u4e2a|\u54ea\u4e9b|\u54ea\u91cc)[^\u3002\uff01]{0,120}[?\uff1f])/u;
-  return englishMissingInput.test(tail) || chineseMissingInput.test(tail);
+  const englishMissingInput = /(?:\b(?:what|which|where|when|who)\b[^?]{0,180}\?|\b(?:could|can|would|will) you\b[^?]{0,180}\b(?:provide|share|clarify|confirm|specify|choose|upload|tell me)\b[^?]{0,120}\?|\b(?:do|would) you (?:prefer|want|like)\b[^?]{0,180}\?|\bshould I\b[^?]{0,180}\?|\b(?:please|to continue|before (?:i|we) can (?:continue|proceed))\b[^.?!]{0,180}\b(?:provide|share|clarify|confirm|specify|choose|upload)\b)/iu;
+  // Chinese clarification requests frequently omit a question mark (for
+  // example: "请告诉我您的城市，我马上查询天气"). Treat an explicit
+  // request for missing input as a clarification even without punctuation.
+  const chineseDirective = /(?:\u8bf7|\u9700\u8981\u4f60)(?:\u63d0\u4f9b|\u8865\u5145|\u786e\u8ba4|\u6307\u5b9a|\u9009\u62e9|\u4e0a\u4f20|\u544a\u8bc9(?:\u6211)?|\u544a\u77e5(?:\u6211)?)[^\u3002\uff01\n]{0,180}/u;
+  const chineseQuestion = /(?:\u4ec0\u4e48|\u54ea\u4e2a|\u54ea\u4e9b|\u54ea\u91cc)[^\u3002\uff01\n]{0,120}[?\uff1f]/u;
+  return englishMissingInput.test(tail) || chineseDirective.test(tail) || chineseQuestion.test(tail);
 }
 
 export function completionContractForReply(input: {
+  session?: SessionRecord;
   text: string;
+  userRequest?: string;
+  requiresWebEvidence?: boolean;
   finishReason: ConversationFinishReason;
   continuationLimitReached: boolean;
   toolRoundLimitReached: boolean;
   budgetLimitReason?: "wall_time" | "total_tokens" | null;
   toolResults: ConversationToolResult[];
+  priorUnresolvedDelegationFailureActionIds?: string[];
   durableOrchestrationContext?: boolean;
+  orchestrationBoundaryReached?: boolean;
 }): ConversationProviderEvidence["completion_contract"] {
   const successfulActionIds = input.toolResults
     .filter((result) => !result.is_error && Boolean(result.action_id))
     .map((result) => result.action_id);
   const failed = input.toolResults.filter((result) => result.is_error);
-  const failedActionIds = failed
+  const failedActionIds = [...new Set([
+    ...(input.priorUnresolvedDelegationFailureActionIds || []),
+    ...failed
     .map((result) => result.action_id)
-    .filter(Boolean);
+    .filter(Boolean),
+  ])];
   const nonBlockingObservationTools = new Set([
     "agent_list", "agent_team_list", "browser_console", "browser_network_failures", "browser_snapshot",
     "memory_search", "schedule_list", "session_recall", "skill_load", "skill_resource_read", "skill_search",
-    "system_clock_read", "system_hardware_info", "system_host_info", "system_recycle_bin_inspect", "system_storage_info", "tool_search",
+    "system_clock_read", "system_hardware_info", "system_host_info", "system_recycle_bin_inspect", "system_storage_info", "tool_result_read", "tool_search",
     "web_fetch", "web_search", "workflow_recommend", "workspace_list", "workspace_read_text", "workspace_search", "workspace_status",
   ]);
   const unresolvedFailures = failed.filter((result) => {
@@ -2368,6 +2902,7 @@ export function completionContractForReply(input: {
     return true;
   });
   const blockingCodes = new Set([
+    "agent_capability_gap",
     "workspace_not_bound",
     "workspace_write_not_authorized",
     "desktop_workspace_authorization_unavailable",
@@ -2376,7 +2911,7 @@ export function completionContractForReply(input: {
     "desktop_capability_timeout",
     "workspace_review_pending",
   ]);
-  const resolvedAuthorizationFailureActionIds = resolvedWorkspaceAuthorizationFailureActionIds(input.toolResults);
+  const resolvedAuthorizationFailureActionIds = resolvedWorkspaceAuthorizationFailureActionIds(input.session, input.toolResults);
   const unresolvedExecutionFailures = unresolvedFailures.filter((result) =>
     !resolvedAuthorizationFailureActionIds.has(result.action_id),
   );
@@ -2389,10 +2924,47 @@ export function completionContractForReply(input: {
       failed_action_ids: failedActionIds,
     };
   }
+  if ((input.priorUnresolvedDelegationFailureActionIds || []).length) {
+    return {
+      status: "incomplete",
+      reason: "A prior delegated assignment failed and has not been successfully retried; the task is not complete until delegation is restored or the user changes the request.",
+      successful_action_ids: successfulActionIds,
+      failed_action_ids: failedActionIds,
+    };
+  }
   if (unresolvedExecutionFailures.length) {
     return {
       status: "incomplete",
       reason: `The Provider returned ${unresolvedExecutionFailures.length} unresolved tool action failure(s); the task is not complete until they are resolved.`,
+      successful_action_ids: successfulActionIds,
+      failed_action_ids: failedActionIds,
+    };
+  }
+  // A successful durable dispatch is the end of this Main Agent turn. The
+  // DAG supervisor owns the remaining work; do not classify the short handoff
+  // reply as an unfinished Provider answer and auto-replay it into more tools.
+  if (input.orchestrationBoundaryReached === true && input.finishReason === "stop") {
+    return {
+      status: "satisfied",
+      reason: "Durable Agent work was dispatched; the DAG supervisor owns the remaining execution.",
+      successful_action_ids: successfulActionIds,
+      failed_action_ids: failedActionIds,
+    };
+  }
+  // A Provider asking a normal follow-up question is a completed chat turn,
+  // not a durable control-plane gate. Users can answer in the next message;
+  // only structured actions (for example a workspace authorization or a DAG
+  // Human Gate) may put a Session into waiting_human.
+  const clarificationReply = looksLikeClarificationRequest(input.text);
+  if (
+    input.requiresWebEvidence === true &&
+    requiresCurrentWebEvidence(input.userRequest || "") &&
+    !clarificationReply &&
+    !webEvidenceIsSufficient(input.toolResults, input.userRequest || "")
+  ) {
+    return {
+      status: "incomplete",
+      reason: "The current-value lookup has no sufficient Web evidence; the response must not be treated as a completed answer.",
       successful_action_ids: successfulActionIds,
       failed_action_ids: failedActionIds,
     };
@@ -2407,20 +2979,14 @@ export function completionContractForReply(input: {
       failed_action_ids: failedActionIds,
     };
   }
-  if (input.continuationLimitReached || input.toolRoundLimitReached || input.finishReason === "length") {
+  if (input.continuationLimitReached || input.finishReason !== "stop") {
     return {
       status: "incomplete",
-      reason: input.toolRoundLimitReached
-        ? "The bounded tool budget ended before the task completion contract was satisfied."
-        : "The bounded response continuation budget ended before the task completion contract was satisfied.",
-      successful_action_ids: successfulActionIds,
-      failed_action_ids: failedActionIds,
-    };
-  }
-  if (input.finishReason === "unknown") {
-    return {
-      status: "incomplete",
-      reason: "The Provider stream ended without a recognized terminal finish reason.",
+      reason: input.finishReason === "length" || input.continuationLimitReached
+        ? "The bounded response continuation budget ended before the task completion contract was satisfied."
+        : input.finishReason === "unknown"
+          ? "The Provider stream ended without a recognized terminal finish reason."
+          : "The Provider did not return a terminal final answer.",
       successful_action_ids: successfulActionIds,
       failed_action_ids: failedActionIds,
     };
@@ -2437,7 +3003,7 @@ export function completionContractForReply(input: {
       failed_action_ids: failedActionIds,
     };
   }
-  if (looksLikeUnfinishedProgressResponse(input.text, input.toolResults.length ? 1 : 0)) {
+  if (!clarificationReply && looksLikeUnfinishedProgressResponse(input.text, input.toolResults.length ? 1 : 0)) {
     return {
       status: "incomplete",
       reason: "The response still describes pending work instead of a delivered outcome.",
@@ -2445,14 +3011,10 @@ export function completionContractForReply(input: {
       failed_action_ids: failedActionIds,
     };
   }
-  if (looksLikeClarificationRequest(input.text)) {
-    return {
-      status: "blocked",
-      reason: "The Provider needs additional user input before it can deliver the requested outcome.",
-      successful_action_ids: successfulActionIds,
-      failed_action_ids: failedActionIds,
-    };
-  }
+  // At the tool ceiling, the Provider receives one final turn with tools
+  // disabled. Its terminal answer is valid when the normal evidence,
+  // orchestration, and unfinished-work checks above all pass. This does not
+  // permit another tool call or make a progress update look complete.
   return {
     status: "satisfied",
     reason: "The Provider returned a terminal response and no unresolved execution boundary remains.",
@@ -2461,13 +3023,92 @@ export function completionContractForReply(input: {
   };
 }
 
+function delegationActionIdentity(action: { tool_name: string; arguments: Record<string, unknown> }): string | null {
+  const idempotencyKey = action.arguments.idempotency_key;
+  return typeof idempotencyKey === "string" && idempotencyKey.trim()
+    ? `${action.tool_name}:${idempotencyKey.trim()}`
+    : null;
+}
+
+function carriedDelegationFailures(session: SessionRecord, messages: SessionMessageRecord[]): Array<{ actionId: string; identity: string | null }> {
+  let latestUserIndex = -1;
+  for (let index = messages.length - 1; index >= 0; index -= 1) {
+    if (messages[index]?.role === "user") {
+      latestUserIndex = index;
+      break;
+    }
+  }
+  const actionIds = [...new Set(messages.slice(latestUserIndex + 1).flatMap((message) => {
+    const contract = message.content && typeof message.content === "object" && !Array.isArray(message.content)
+      ? (message.content as Record<string, unknown>).completion_contract
+      : null;
+    if (!contract || typeof contract !== "object" || Array.isArray(contract)) return [];
+    const failedActionIds = (contract as Record<string, unknown>).failed_action_ids;
+    return Array.isArray(failedActionIds) ? failedActionIds.filter((actionId): actionId is string => typeof actionId === "string") : [];
+  }))];
+  return actionIds.flatMap((actionId) => {
+    const action = getConversationAction(session.session_id, actionId);
+    return action?.status === "failed" && (action.tool_name === "delegate_task" || action.tool_name === "delegate_batch")
+      ? [{ actionId, identity: delegationActionIdentity(action) }]
+      : [];
+  });
+}
+
+export function unresolvedCarriedDelegationFailureActionIds(session: SessionRecord, messages: SessionMessageRecord[], results: ConversationToolResult[]): string[] {
+  const latestUserAt = [...messages].reverse().find((message) => message.role === "user")?.created_at || "";
+  const successfulIdentities = new Set(listConversationActions(session.session_id).flatMap((action) => {
+    if (latestUserAt && action.created_at < latestUserAt) return [];
+    if (action.status !== "succeeded" || (action.tool_name !== "delegate_task" && action.tool_name !== "delegate_batch")) return [];
+    const identity = delegationActionIdentity(action);
+    return identity ? [identity] : [];
+  }));
+  for (const result of results) {
+    if (result.is_error || (result.tool_name !== "delegate_task" && result.tool_name !== "delegate_batch")) continue;
+    const action = getConversationAction(session.session_id, result.action_id);
+    const identity = action ? delegationActionIdentity(action) : null;
+    if (identity) successfulIdentities.add(identity);
+  }
+  return carriedDelegationFailures(session, messages)
+    .filter((failure) => !failure.identity || !successfulIdentities.has(failure.identity))
+    .map((failure) => failure.actionId);
+}
+
+export function completionContractToolResults(session: SessionRecord, results: ConversationToolResult[], priorFailureActionIds: string[]): ConversationToolResult[] {
+  const successfulIdentities = new Set(results.flatMap((result) => {
+    if (result.is_error || (result.tool_name !== "delegate_task" && result.tool_name !== "delegate_batch")) return [];
+    const action = getConversationAction(session.session_id, result.action_id);
+    const identity = action ? delegationActionIdentity(action) : null;
+    return identity ? [identity] : [];
+  }));
+  // Restore the structured boundary from durable failed Actions. IDs alone
+  // cannot distinguish a capability gap from an ordinary retryable failure.
+  const carriedResults = priorFailureActionIds.flatMap((actionId): ConversationToolResult[] => {
+    if (results.some((result) => result.action_id === actionId)) return [];
+    const action = getConversationAction(session.session_id, actionId);
+    if (action?.status !== "failed") return [];
+    return [{
+      tool_call_id: action.tool_call_id,
+      tool_name: action.tool_name,
+      action_id: action.action_id,
+      is_error: true,
+      content: { ...action.result, code: action.error_code || action.result?.code },
+    }];
+  });
+  return [...carriedResults, ...results].filter((result) => {
+    if (!result.is_error || (result.tool_name !== "delegate_task" && result.tool_name !== "delegate_batch")) return true;
+    const action = getConversationAction(session.session_id, result.action_id);
+    const identity = action ? delegationActionIdentity(action) : null;
+    return !identity || !successfulIdentities.has(identity);
+  });
+}
+
 /**
  * A Workspace write can legitimately ask Desktop for authorization before the
  * Provider retries the write in the same Turn. Preserve the failed action as
  * audit evidence, but do not leave the Turn blocked once a later successful
  * Workspace write proves that the authorization boundary was resolved.
  */
-function resolvedWorkspaceAuthorizationFailureActionIds(results: ConversationToolResult[]): Set<string> {
+function resolvedWorkspaceAuthorizationFailureActionIds(session: SessionRecord | undefined, results: ConversationToolResult[]): Set<string> {
   const authorizationFailureCodes = new Set([
     "workspace_write_not_authorized",
     "desktop_workspace_authorization_unavailable",
@@ -2476,6 +3117,22 @@ function resolvedWorkspaceAuthorizationFailureActionIds(results: ConversationToo
     "desktop_capability_timeout",
   ]);
   const resolved = new Set<string>();
+  const targetFingerprint = (actionId: string | undefined): string | null => {
+    if (!actionId || !session) return null;
+    const action = getConversationAction(session.session_id, actionId);
+    const args = action?.arguments;
+    const operations = args && Array.isArray(args.operations) ? args.operations : null;
+    if (!operations) return null;
+    const targets = operations.flatMap((operation) => {
+      if (!operation || typeof operation !== "object") return [];
+      const value = operation as Record<string, unknown>;
+      return [
+        `${String(value.kind || "")}:${String(value.path || "")}`,
+        ...(value.kind === "move" ? [`move-destination:${String(value.destination || "")}`] : []),
+      ];
+    }).sort();
+    return targets.length ? JSON.stringify(targets) : null;
+  };
   for (let index = 0; index < results.length; index += 1) {
     const result = results[index]!;
     if (
@@ -2484,10 +3141,12 @@ function resolvedWorkspaceAuthorizationFailureActionIds(results: ConversationToo
       !result.action_id ||
       !authorizationFailureCodes.has(String(result.content.code || ""))
     ) continue;
+    const failedTarget = targetFingerprint(result.action_id);
     const laterSuccessfulWorkspaceWrite = results.slice(index + 1).some((candidate) =>
       !candidate.is_error &&
       candidate.tool_name === "workspace_apply_operations" &&
-      candidate.content.ok !== false,
+      candidate.content.ok !== false &&
+      failedTarget !== null && targetFingerprint(candidate.action_id) === failedTarget,
     );
     if (laterSuccessfulWorkspaceWrite) resolved.add(result.action_id);
   }
@@ -2562,6 +3221,59 @@ function toolsAllowedForRound(
   return allowed;
 }
 
+function requiredToolIsProjected(
+  workspaceId: string,
+  allowedToolNames: Set<string> | null,
+  toolName: string,
+): boolean {
+  return getConversationToolDefinitions(workspaceId, allowedToolNames || undefined)
+    .some((tool) => tool.name === toolName);
+}
+
+function toolsForRequiredToolRound(
+  workspaceId: string,
+  allowedToolNames: Set<string> | null,
+  requiredToolName: string | undefined,
+): Set<string> | null {
+  if (!requiredToolName) return allowedToolNames;
+  if (!requiredToolIsProjected(workspaceId, allowedToolNames, requiredToolName)) {
+    throw Object.assign(new Error(`Required tool ${requiredToolName} is not available in the current capability projection.`), {
+      code: "conversation_required_tool_not_allowed",
+    });
+  }
+  return new Set([requiredToolName]);
+}
+
+function trustedRequiredToolResultsInResumeHistory(
+  sessionId: string,
+  history: ProviderConversationMessage[] | undefined,
+  toolName: string | undefined,
+): ConversationToolResult[] {
+  if (!toolName) return [];
+  // Resume history is provider-facing and therefore untrusted. Only an action
+  // persisted for this session can establish that the required tool succeeded
+  // or be carried into the next checkpoint evidence.
+  const results: ConversationToolResult[] = [];
+  const seen = new Set<string>();
+  for (const message of history || []) {
+    if (message.role !== "tool_results") continue;
+    for (const result of message.results) {
+      if (result.tool_name !== toolName || !result.action_id) continue;
+      const action = getConversationAction(sessionId, result.action_id);
+      if (!action || action.tool_name !== toolName || action.status !== "succeeded" || !action.result || seen.has(action.action_id)) continue;
+      seen.add(action.action_id);
+      results.push({
+        tool_call_id: action.tool_call_id,
+        tool_name: action.tool_name,
+        action_id: action.action_id,
+        is_error: false,
+        content: action.result,
+      });
+    }
+  }
+  return results;
+}
+
 function appendUniqueActionIds(target: string[], results: ConversationToolResult[]): void {
   const seen = new Set(target);
   for (const actionId of resultActionIds(results)) {
@@ -2586,6 +3298,7 @@ function resultActionIds(results: ConversationToolResult[]): string[] {
 }
 
 function allowedToolsAfterSkillLoad(
+  session: SessionRecord,
   current: Set<string> | null,
   results: ConversationToolResult[],
   ceiling?: Iterable<string>,
@@ -2595,10 +3308,13 @@ function allowedToolsAfterSkillLoad(
   const declared = Array.isArray(loaded.content?.allowed_tools)
     ? loaded.content.allowed_tools.filter((item): item is string => typeof item === "string")
     : [];
-  const loadedTools = new Set([...skillControlToolNames(), ...declared]);
+  const loadedTools = new Set([...skillControlToolNames(), ...declared, ...skillRoleToolNames(session)]);
   if (!ceiling) return loadedTools;
   const allowed = new Set(ceiling);
-  return new Set([...loadedTools].filter((toolName) => allowed.has(toolName)));
+  const projected = new Set([...loadedTools].filter((toolName) => allowed.has(toolName)));
+  if (allowed.has("agent_dependency_result_read")) projected.add("agent_dependency_result_read");
+  projected.add("tool_result_read");
+  return projected;
 }
 
 function allowedToolsAfterToolSearch(
@@ -2639,15 +3355,36 @@ function taskRouteUsesOrchestration(session: SessionRecord): boolean {
   return value.mode !== "direct" || value.requires_dag !== false;
 }
 
+function directProviderRequiresSingleRound(
+  session: SessionRecord,
+  connection: ProviderConnectionRecord,
+  model: string,
+): boolean {
+  // Only an explicit failed continuation probe constrains Direct execution.
+  // Missing/legacy probe data remains unknown and is handled by verification.
+  return !(session.metadata?.subagent === true && typeof session.metadata?.agent_dag_id === "string") &&
+    providerModelVerification(connection, model)?.capabilities.tool_continuation === false;
+}
+
+function agentRunStatusForCompletion(
+  completionContract: ConversationProviderEvidence["completion_contract"],
+): "completed" | "failed" | "waiting_human" {
+  if (completionContract.status === "satisfied") return "completed";
+  return completionContract.status === "blocked" ? "waiting_human" : "failed";
+}
+
 function filterToolsForTaskRoute(
   session: SessionRecord,
   tools: Iterable<string> | undefined,
 ): Set<string> | undefined {
-  if (taskRouteUsesOrchestration(session)) return tools ? new Set(tools) : undefined;
+  if (taskRouteUsesOrchestration(session)) {
+    if (!tools) return undefined;
+    return new Set([...tools, "tool_result_read"]);
+  }
   const available = tools
     ? new Set(tools)
     : new Set(getConversationToolDefinitions(session.workspace_id || "default").map((tool) => tool.name));
-  return new Set([...available].filter((toolName) => !ORCHESTRATION_PLANNING_TOOLS.has(toolName)));
+  return new Set([...available, "tool_result_read"].filter((toolName) => !ORCHESTRATION_PLANNING_TOOLS.has(toolName)));
 }
 
 function initialAllowedTools(
@@ -2660,7 +3397,25 @@ function initialAllowedTools(
   if (!skillTools) return ceilingSet;
   const activeSkillTools = new Set([...skillControlToolNames(), ...skillTools]);
   if (!ceilingSet) return activeSkillTools;
-  return new Set([...activeSkillTools].filter((toolName) => ceilingSet.has(toolName)));
+  const projected = new Set([...activeSkillTools].filter((toolName) => ceilingSet.has(toolName)));
+  if (ceilingSet.has("agent_dependency_result_read")) projected.add("agent_dependency_result_read");
+  projected.add("tool_result_read");
+  return projected;
+}
+
+function skillRoleToolNames(session: SessionRecord): string[] {
+  return resolveSessionAgentBinding(session).agent_role === "orchestrator"
+    ? ["agent_list", "agent_team_list", "workflow_recommend", "dag_propose", "dag_status", "dag_run", "dag_cancel", "delegate_task", "delegate_batch"]
+    : ["dag_status"];
+}
+
+function automaticallyActivatedSkillHasCompatibleTools(
+  skillTools: Iterable<string>,
+  callerCeiling: Iterable<string> | undefined,
+): boolean {
+  if (!callerCeiling) return true;
+  const allowed = new Set(callerCeiling);
+  return [...skillTools].some((toolName) => allowed.has(toolName));
 }
 
 const MEMORY_TOOL_NAMES = new Set(["memory_search", "memory_remember", "memory_forget"]);
@@ -2755,6 +3510,23 @@ async function runConversationToolCalls(input: {
     : MAX_CONVERSATION_TOOL_CALLS_PER_ROUND;
   const executableCalls = input.calls.slice(0, executableLimit);
   for (const call of executableCalls) {
+    // A cancellation can arrive between two calls in the same provider batch.
+    // Preserve the batch shape for the model, but never admit another
+    // side-effect after the turn's signal has been cancelled.
+    if (input.signal?.aborted) {
+      results.push({
+        tool_call_id: call.id,
+        tool_name: call.name,
+        action_id: "",
+        is_error: true,
+        content: {
+          ok: false,
+          code: "operation_aborted",
+          message: "This tool call was not executed because the conversation turn was cancelled.",
+        },
+      });
+      continue;
+    }
     if (allowed && !allowed.has(call.name)) {
       results.push({
         tool_call_id: call.id,
@@ -2804,9 +3576,31 @@ async function runConversationToolCalls(input: {
   return results;
 }
 
+/**
+ * A length-truncated assistant message may contain syntactically salvageable
+ * tool arguments that are semantically incomplete. Never execute those calls;
+ * return an in-band result so the next provider round can re-issue them.
+ * This mirrors Pi's tool durability boundary and keeps truncated output from
+ * becoming an irreversible workspace side effect.
+ */
+function truncatedProviderToolCallResults(calls: ConversationToolCall[]): ConversationToolResult[] {
+  return calls.map((call) => ({
+    tool_call_id: call.id,
+    tool_name: call.name,
+    action_id: "",
+    is_error: true,
+    content: {
+      ok: false,
+      code: "provider_output_truncated",
+      message: `Tool call "${call.name}" was not executed because the Provider response hit the output token limit. Re-issue the complete call.`,
+    },
+  }));
+}
+
 async function streamProviderRound(input: {
   connection: ProviderConnectionRecord;
   apiKey: string;
+  sessionId: string;
   model: string;
   system: string;
   history: ProviderConversationMessage[];
@@ -2818,7 +3612,10 @@ async function streamProviderRound(input: {
   workspaceId: string;
   toolsEnabled: boolean;
   allowedToolNames?: Iterable<string>;
+  requiredToolName?: string;
+  omitRequiredToolChoice?: boolean;
   firstResponseTimeoutMs: number;
+  maxOutputTokens?: number;
 }): Promise<ProviderRoundResult> {
   let responseModel: string | null = null;
   let inputTokens: number | null = null;
@@ -2830,6 +3627,7 @@ async function streamProviderRound(input: {
   let text = "";
   let toolCalls: ConversationToolCall[] = [];
   let compatibilityRetries = 0;
+  let requiredToolChoiceOmitted = input.omitRequiredToolChoice === true;
   let reasoningOutputCharacters = 0;
   let malformedSseFrames = 0;
   let reasoningActivityReported = false;
@@ -2853,24 +3651,37 @@ async function streamProviderRound(input: {
   const descriptor = getProviderDescriptor(input.connection.agent_runtime);
   const toolSchemaDialect = resolveOpenAiToolSchemaDialect(input.connection, input.model);
   const modelLimits = resolveProviderModelLimits(input.connection, input.model);
+  if (input.maxOutputTokens !== undefined) modelLimits.max_output_tokens = Math.min(modelLimits.max_output_tokens, input.maxOutputTokens);
   if (input.connection.protocol === "anthropic-messages") {
-    response = await fetchProviderResponse(input.fetchImpl, providerUrl(input.connection.base_url!, "/v1/messages"), {
-      method: "POST",
-      headers: {
-        "content-type": "application/json",
-        "x-api-key": input.apiKey,
-        "anthropic-version": "2023-06-01",
-      },
-      body: JSON.stringify({
+    const requestUrl = providerUrl(input.connection.base_url!, "/v1/messages");
+    const requestBody = (omitRequiredToolChoice = input.omitRequiredToolChoice === true) => ({
         model: input.model,
         max_tokens: modelLimits.max_output_tokens,
         stream: true,
         system: input.system,
         messages: anthropicMessages(input.history),
         tools: input.toolsEnabled ? getConversationToolDefinitions(input.workspaceId, input.allowedToolNames) : undefined,
-      }),
+        tool_choice: input.requiredToolName && !omitRequiredToolChoice
+          ? { type: "tool", name: input.requiredToolName }
+          : undefined,
+      });
+    requiredToolChoiceOmitted ||= isDeepSeekThinkingModel(input.model, input.connection.provider);
+    const sendRequest = (omitRequiredToolChoice = requiredToolChoiceOmitted) => fetchProviderResponse(input.fetchImpl, requestUrl, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        "x-api-key": input.apiKey,
+        "anthropic-version": "2023-06-01",
+      },
+      body: JSON.stringify(requestBody(omitRequiredToolChoice)),
       signal: conversationSignal(input.signal),
     }, input.firstResponseTimeoutMs);
+    response = await sendRequest();
+    if (!response.ok && input.requiredToolName && !requiredToolChoiceOmitted && await rejectsThinkingToolChoice(response)) {
+      compatibilityRetries += 1;
+      requiredToolChoiceOmitted = true;
+      response = await sendRequest(true);
+    }
     if (!response.ok) {
       const detail = (await response.text()).replace(/\s+/gu, " ").trim().slice(0, 500);
       const failure = providerHttpFailure({ connection: input.connection, model: input.model, response, detail });
@@ -2961,6 +3772,7 @@ async function streamProviderRound(input: {
           input.allowedToolNames,
           toolSchemaDialect,
         ) : undefined,
+        tool_choice: input.requiredToolName ? { type: "function", name: input.requiredToolName } : undefined,
       }),
       signal: conversationSignal(input.signal),
     }, input.firstResponseTimeoutMs);
@@ -3039,10 +3851,18 @@ async function streamProviderRound(input: {
           arguments: parseToolArguments(part.argumentsJson),
         }));
     }
-    if (toolCalls.length && finishReason === "unknown") finishReason = "tool_calls";
   } else if (input.connection.protocol === "openai-compatible" || input.connection.protocol === "codex-appserver") {
     const requestUrl = providerUrl(input.connection.base_url!, "/v1/chat/completions");
-    const requestBody = (compatibilityMode = false) => ({
+    // OpenCode Go currently accepts the OpenAI-compatible request shape but
+    // ignores a named function choice for some models (the response is prose
+    // with finish_reason=stop). Its gateway does honor the generic required
+    // choice when the required function is the only projected tool. Keep the
+    // server-side required-tool contract strict while using that wire form.
+    const openCodeGoRequiredTool = input.requiredToolName &&
+      input.connection.provider.trim().toLowerCase() === "opencode-go"
+      ? input.requiredToolName
+      : null;
+    const requestBody = (compatibilityMode = false, omitRequiredToolChoice = input.omitRequiredToolChoice === true) => ({
         model: input.model,
         max_tokens: descriptor?.max_output_tokens
           ? Math.min(modelLimits.max_output_tokens, descriptor.max_output_tokens)
@@ -3059,20 +3879,31 @@ async function streamProviderRound(input: {
         ] as ProviderConversationMessage[], { emptyAssistantToolContent: compatibilityMode }),
         tools: input.toolsEnabled ? openAiToolDefinitions(
           input.workspaceId,
-          input.allowedToolNames,
+          openCodeGoRequiredTool ? [openCodeGoRequiredTool] : input.allowedToolNames,
           toolSchemaDialect,
         ) : undefined,
+        tool_choice: input.requiredToolName && !omitRequiredToolChoice
+          ? openCodeGoRequiredTool
+            ? "required"
+            : { type: "function", function: { name: input.requiredToolName } }
+          : undefined,
       });
-    const sendRequest = (compatibilityMode = false) => fetchProviderResponse(input.fetchImpl, requestUrl, {
+    const sendRequest = (compatibilityMode = false, omitRequiredToolChoice = input.omitRequiredToolChoice === true) => fetchProviderResponse(input.fetchImpl, requestUrl, {
         method: "POST",
-        headers: {
-          "content-type": "application/json",
-          authorization: `Bearer ${input.apiKey}`,
-        },
-        body: JSON.stringify(requestBody(compatibilityMode)),
+        headers: openAiCompatibleHeaders({
+          connection: input.connection,
+          apiKey: input.apiKey,
+          sessionId: input.sessionId,
+        }),
+        body: JSON.stringify(requestBody(compatibilityMode, omitRequiredToolChoice)),
         signal: conversationSignal(input.signal),
       }, input.firstResponseTimeoutMs);
-    response = await sendRequest();
+    response = await sendRequest(false, requiredToolChoiceOmitted);
+    if (!response.ok && input.requiredToolName && !requiredToolChoiceOmitted && await rejectsThinkingToolChoice(response)) {
+      compatibilityRetries += 1;
+      requiredToolChoiceOmitted = true;
+      response = await sendRequest(false, true);
+    }
     const hasToolContinuation = input.history.some((message) => message.role === "tool_results");
     if (!response.ok && response.status === 400 && hasToolContinuation) {
       // A number of OpenAI-compatible gateways accept tool calls but reject
@@ -3080,7 +3911,7 @@ async function streamProviderRound(input: {
       // the continuation request. Retry the model-only continuation once with
       // the conservative wire form; completed tools are never re-executed.
       compatibilityRetries += 1;
-      response = await sendRequest(true);
+      response = await sendRequest(true, requiredToolChoiceOmitted);
     }
     if (!response.ok) {
       const detail = (await response.text()).replace(/\s+/gu, " ").trim().slice(0, 500);
@@ -3161,6 +3992,7 @@ async function streamProviderRound(input: {
     cacheReadTokens,
     cacheWriteTokens,
     reasoningTokens,
+    requiredToolChoiceOmitted,
     reasoningContent,
   };
 }
@@ -3168,6 +4000,7 @@ async function streamProviderRound(input: {
 async function generateProviderRound(input: {
   connection: ProviderConnectionRecord;
   apiKey: string;
+  sessionId: string;
   model: string;
   system: string;
   history: ProviderConversationMessage[];
@@ -3176,22 +4009,21 @@ async function generateProviderRound(input: {
   workspaceId: string;
   toolsEnabled: boolean;
   allowedToolNames?: Iterable<string>;
+  requiredToolName?: string;
+  omitRequiredToolChoice?: boolean;
   firstResponseTimeoutMs: number;
+  maxOutputTokens?: number;
 }): Promise<ProviderRoundResult> {
   let response: Response;
   let parsed: ProviderRoundResult;
+  let compatibilityRetries = 0;
   const descriptor = getProviderDescriptor(input.connection.agent_runtime);
   const toolSchemaDialect = resolveOpenAiToolSchemaDialect(input.connection, input.model);
   const modelLimits = resolveProviderModelLimits(input.connection, input.model);
+  if (input.maxOutputTokens !== undefined) modelLimits.max_output_tokens = Math.min(modelLimits.max_output_tokens, input.maxOutputTokens);
   if (input.connection.protocol === "anthropic-messages") {
-    response = await fetchProviderResponse(input.fetchImpl, providerUrl(input.connection.base_url!, "/v1/messages"), {
-      method: "POST",
-      headers: {
-        "content-type": "application/json",
-        "x-api-key": input.apiKey,
-        "anthropic-version": "2023-06-01",
-      },
-      body: JSON.stringify({
+    const requestUrl = providerUrl(input.connection.base_url!, "/v1/messages");
+    const requestBody = (omitRequiredToolChoice = input.omitRequiredToolChoice === true) => ({
         model: input.model,
         max_tokens: descriptor?.max_output_tokens
           ? Math.min(modelLimits.max_output_tokens, descriptor.max_output_tokens)
@@ -3199,12 +4031,31 @@ async function generateProviderRound(input: {
         system: input.system,
         messages: anthropicMessages(input.history),
         tools: input.toolsEnabled ? getConversationToolDefinitions(input.workspaceId, input.allowedToolNames) : undefined,
-      }),
+        tool_choice: input.requiredToolName && !omitRequiredToolChoice
+          ? { type: "tool", name: input.requiredToolName }
+          : undefined,
+      });
+    let requiredToolChoiceOmitted = input.omitRequiredToolChoice === true || isDeepSeekThinkingModel(input.model, input.connection.provider);
+    const sendRequest = (omitRequiredToolChoice = requiredToolChoiceOmitted) => fetchProviderResponse(input.fetchImpl, requestUrl, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        "x-api-key": input.apiKey,
+        "anthropic-version": "2023-06-01",
+      },
+      body: JSON.stringify(requestBody(omitRequiredToolChoice)),
       signal: conversationSignal(input.signal),
     }, input.firstResponseTimeoutMs);
+    response = await sendRequest();
+    if (!response.ok && input.requiredToolName && !requiredToolChoiceOmitted && await rejectsThinkingToolChoice(response)) {
+      compatibilityRetries += 1;
+      requiredToolChoiceOmitted = true;
+      response = await sendRequest(true);
+    }
     const body = await response.json().catch(() => null);
     if (!response.ok) throw providerHttpFailure({ connection: input.connection, model: input.model, response });
     parsed = readAnthropicText(body);
+    parsed.requiredToolChoiceOmitted = requiredToolChoiceOmitted;
   } else if (input.connection.protocol === "openai-responses") {
     response = await fetchProviderResponse(input.fetchImpl, providerUrl(input.connection.base_url!, "/v1/responses"), {
       method: "POST",
@@ -3223,6 +4074,7 @@ async function generateProviderRound(input: {
           input.allowedToolNames,
           toolSchemaDialect,
         ) : undefined,
+        tool_choice: input.requiredToolName ? { type: "function", name: input.requiredToolName } : undefined,
       }),
       signal: conversationSignal(input.signal),
     }, input.firstResponseTimeoutMs);
@@ -3230,13 +4082,12 @@ async function generateProviderRound(input: {
     if (!response.ok) throw providerHttpFailure({ connection: input.connection, model: input.model, response });
     parsed = readOpenAiResponse(body);
   } else if (input.connection.protocol === "openai-compatible" || input.connection.protocol === "codex-appserver") {
-    response = await fetchProviderResponse(input.fetchImpl, providerUrl(input.connection.base_url!, "/v1/chat/completions"), {
-      method: "POST",
-      headers: {
-        "content-type": "application/json",
-        authorization: `Bearer ${input.apiKey}`,
-      },
-      body: JSON.stringify({
+    const openCodeGoRequiredTool = input.requiredToolName &&
+      input.connection.provider.trim().toLowerCase() === "opencode-go"
+      ? input.requiredToolName
+      : null;
+    const requestUrl = providerUrl(input.connection.base_url!, "/v1/chat/completions");
+    const requestBody = (omitRequiredToolChoice = input.omitRequiredToolChoice === true) => ({
         model: input.model,
         max_tokens: modelLimits.max_output_tokens,
         messages: openAiMessages([
@@ -3245,27 +4096,70 @@ async function generateProviderRound(input: {
         ] as ProviderConversationMessage[]),
         tools: input.toolsEnabled ? openAiToolDefinitions(
           input.workspaceId,
-          input.allowedToolNames,
+          openCodeGoRequiredTool ? [openCodeGoRequiredTool] : input.allowedToolNames,
           toolSchemaDialect,
         ) : undefined,
+        tool_choice: input.requiredToolName && !omitRequiredToolChoice
+          ? openCodeGoRequiredTool
+            ? "required"
+            : { type: "function", function: { name: input.requiredToolName } }
+          : undefined,
+      });
+    const sendRequest = (omitRequiredToolChoice = input.omitRequiredToolChoice === true) => fetchProviderResponse(input.fetchImpl, requestUrl, {
+      method: "POST",
+      headers: openAiCompatibleHeaders({
+        connection: input.connection,
+        apiKey: input.apiKey,
+        sessionId: input.sessionId,
       }),
+      body: JSON.stringify(requestBody(omitRequiredToolChoice)),
       signal: conversationSignal(input.signal),
     }, input.firstResponseTimeoutMs);
+    let requiredToolChoiceOmitted = input.omitRequiredToolChoice === true;
+    response = await sendRequest(requiredToolChoiceOmitted);
+    let compatibilityRetries = 0;
+    if (!response.ok && input.requiredToolName && !requiredToolChoiceOmitted && await rejectsThinkingToolChoice(response)) {
+      compatibilityRetries += 1;
+      requiredToolChoiceOmitted = true;
+      response = await sendRequest(true);
+    }
     const body = await response.json().catch(() => null);
     if (!response.ok) throw providerHttpFailure({ connection: input.connection, model: input.model, response });
     parsed = readOpenAiText(body);
+    parsed.compatibilityRetries = (parsed.compatibilityRetries || 0) + compatibilityRetries;
+    parsed.requiredToolChoiceOmitted = requiredToolChoiceOmitted;
   } else {
     throw new Error(`Protocol ${input.connection.protocol} does not support conversational HTTP turns.`);
   }
   return {
     ...parsed,
+    compatibilityRetries: (parsed.compatibilityRetries || 0) + compatibilityRetries,
     finishReason: parsed.finishReason,
   };
 }
 
-export async function streamProviderConversationReply(
-  input: StreamConversationProviderInput,
+/** Both public entry points use the same turn policy; only one-request transport differs. */
+export function streamProviderConversationReply(input: StreamConversationProviderInput): Promise<ConversationProviderReply> {
+  return runProviderConversation(input, streamProviderRound);
+}
+
+export function generateProviderConversationReply(
+  input: Omit<StreamConversationProviderInput, "onDelta">,
 ): Promise<ConversationProviderReply> {
+  return runProviderConversation({ ...input, onDelta: () => {} }, async (roundInput) => {
+    const round = await generateProviderRound(roundInput);
+    assertSelectedModelUsed(roundInput.model, round.responseModel);
+    if (round.text) await roundInput.onDelta(round.text);
+    return round;
+  });
+}
+
+async function runProviderConversation(
+  input: StreamConversationProviderInput,
+  requestRound: typeof streamProviderRound,
+): Promise<ConversationProviderReply> {
+  input.signal?.throwIfAborted();
+  const completionContext = completionContextForProvider(input);
   const providerStartedMs = Date.now();
   const planningStartedAt = new Date(providerStartedMs).toISOString();
   let firstVisibleOutputMs: number | null = null;
@@ -3282,16 +4176,19 @@ export async function streamProviderConversationReply(
     contextCompacted,
     compactionCount,
     memoryContextId,
+    automaticRecall,
     activeSkill,
     agentBinding,
     contextAssembly,
   } = await conversationRequestContext(input);
+  input.signal?.throwIfAborted();
   const fetchImpl = input.fetchImpl || providerFetchWithRetry;
   const routes = providerRouteCandidates(connection, model, agentBinding);
+  if (!routes.length) throw Object.assign(new Error(`No verified Provider route is available for model ${model}.`), { code: "conversation_provider_model_unverified" });
   const firstResponseTimeoutMs = resolveConversationFirstResponseTimeoutMs({
     latencyClass: input.latencyClass || conversationLatencyClass(input.capabilityProjection),
     hasFallback: routes.length > 1,
-    configuredTimeoutMs: PROVIDER_FIRST_RESPONSE_TIMEOUT_MS,
+    configuredTimeoutMs: input.firstResponseTimeoutMs ?? PROVIDER_FIRST_RESPONSE_TIMEOUT_MS,
   });
   let activeRouteIndex = 0;
   let activeRoute = routes[0]!;
@@ -3313,16 +4210,18 @@ export async function streamProviderConversationReply(
   let reasoningTokens: number | null = null;
   let text = "";
   let finishReason: ConversationFinishReason = "unknown";
-  let continuationRounds = 0;
-  let semanticRepairRounds = 0;
   let providerCompatibilityRetries = 0;
   let reasoningOutputCharacters = 0;
+  let finalReasoningContent = "";
   let malformedSseFrames = 0;
+  let continuationRounds = 0;
+  let semanticRepairRounds = 0;
   let continuationLimitReached = false;
   let toolRounds = 0;
   let executedToolCalls = 0;
   let toolRoundLimitReached = false;
   let toolFinalizationRequested = false;
+  let orchestrationBoundaryReached = false;
   let semanticFinalizationRequested = false;
   let lightweightFinalizationRequested = false;
   let desktopActionAttempts = 0;
@@ -3337,25 +4236,36 @@ export async function streamProviderConversationReply(
   let repeatedToolCallLimitReached = false;
   let budgetLimitReason: "wall_time" | "total_tokens" | null = null;
   let budgetConsumedTokens = 0;
+  let requiredToolRetryCount = 0;
+  let requiredToolChoiceOmitted = false;
   const toolCallCounts = new Map<string, number>();
   const invalidToolCallCounts = new Map<string, number>();
+  const trustedRequiredToolResults = trustedRequiredToolResultsInResumeHistory(
+    input.session.session_id,
+    input.resumeToolHistory,
+    input.requiredToolName,
+  );
   const actionIds: string[] = [];
-  const toolResults: ConversationToolResult[] = [];
+  const toolResults: ConversationToolResult[] = [...trustedRequiredToolResults];
+  const truncatedCalls = new Map<ConversationToolResult, string>();
+  appendUniqueActionIds(actionIds, trustedRequiredToolResults);
+  let requiredToolSatisfied = trustedRequiredToolResults.length > 0;
   const webTurnState = createConversationWebTurnState();
   let allowedToolNames = enforceAgentMemoryToolPolicy(
     input.session,
     initialAllowedTools(input.session, input.allowedToolNames, activeSkill?.allowedTools),
   );
-  const initialProjectedToolNames = input.toolsEnabled === false
+  const initialToolsEnabled = input.toolsEnabled !== false && !directProviderRequiresSingleRound(input.session, activeRoute.connection, activeRoute.model);
+  const initialProjectedToolNames = !initialToolsEnabled
     ? []
     : getConversationToolDefinitions(
         input.session.workspace_id || "default",
         allowedToolNames || undefined,
       ).map((tool) => tool.name).sort();
   const projectedToolSchemaTokens = estimateConversationToolSchemaTokens({
-    enabled: input.toolsEnabled !== false,
+    enabled: initialToolsEnabled,
     workspaceId: input.session.workspace_id || "default",
-    allowedToolNames: input.toolsEnabled === false ? [] : initialProjectedToolNames,
+    allowedToolNames: initialToolsEnabled ? initialProjectedToolNames : [],
   });
   const activeSkills: ConversationProviderEvidence["active_skills"] = activeSkill ? [{
     skill_id: activeSkill.skillId, version: activeSkill.version, invocation_id: activeSkill.invocationId, activation_source: activeSkill.activationSource,
@@ -3364,6 +4274,7 @@ export async function streamProviderConversationReply(
 
   try {
     while (true) {
+    input.signal?.throwIfAborted();
     if (input.executionBudget && process.hrtime.bigint() >= input.executionBudget.monotonicDeadlineNs) {
       budgetLimitReason = "wall_time";
       const notice = "The task reached its wall-time budget before another Provider round could start.";
@@ -3374,7 +4285,8 @@ export async function streamProviderConversationReply(
       }
       break;
     }
-    const toolsEnabled = input.toolsEnabled !== false && !toolFinalizationRequested &&
+    const directSingleRound = directProviderRequiresSingleRound(input.session, activeRoute.connection, activeRoute.model);
+    const toolsEnabled = input.toolsEnabled !== false && !directSingleRound && !toolFinalizationRequested &&
       !semanticFinalizationRequested && !lightweightFinalizationRequested;
     const remainingToolRounds = maxToolRounds - toolRounds;
     const remainingToolCalls = maxToolCalls === null ? Number.POSITIVE_INFINITY : maxToolCalls - executedToolCalls;
@@ -3390,12 +4302,23 @@ export async function streamProviderConversationReply(
     const roundSystem = lightweightFinalizationRequested
       ? lightweightWebFinalizationSystemPrompt()
       : systemAdditions.length ? `${system}\n\n${systemAdditions.join("\n\n")}` : system;
-    const roundAllowedToolNames = toolsAllowedForRound(
+    const availableRoundToolNames = toolsAllowedForRound(
       input.session.workspace_id || "default",
       allowedToolNames,
       webTurnState,
     );
-    const estimatedPressure = providerHistoryTokenEstimate(
+    const requiredToolName = !requiredToolSatisfied ? input.requiredToolName : undefined;
+    if (requiredToolName && !toolsEnabled) {
+      throw Object.assign(new Error(`Required tool ${requiredToolName} is not available in the current capability projection.`), {
+        code: "conversation_required_tool_not_allowed",
+      });
+    }
+    const roundAllowedToolNames = toolsForRequiredToolRound(
+      input.session.workspace_id || "default",
+      availableRoundToolNames,
+      requiredToolName,
+    );
+    let estimatedPressure = providerHistoryTokenEstimate(
       roundSystem,
       requestHistory,
       modelLimits.context_window,
@@ -3403,26 +4326,13 @@ export async function streamProviderConversationReply(
       input.session.workspace_id || "default",
       roundAllowedToolNames || undefined,
     );
-    if (
-      input.executionBudget &&
-      estimatedPressure > Math.max(0, input.executionBudget.remainingTotalTokens - budgetConsumedTokens)
-    ) {
-      budgetLimitReason = "total_tokens";
-      const notice = "The task reached its token budget before another Provider round could start.";
-      text = text.trim() ? text : notice;
-      if (!text.trim() || text === notice) {
-        markVisibleOutput();
-        await input.onDelta(notice);
-      }
-      break;
-    }
-    estimatedInputTokens += estimatedPressure;
     contextPressurePeakTokens = Math.max(contextPressurePeakTokens, estimatedPressure, lastReportedInputTokens || 0);
     const loopSnapshot = compactProviderRequestHistory({
       session: input.session,
+      sourceMessages: input.messages,
       history: requestHistory,
       system: roundSystem,
-      connection,
+      connection: activeRoute.connection,
       maxInputTokens: modelLimits.context_window,
       toolsEnabled,
       allowedToolNames: roundAllowedToolNames || undefined,
@@ -3454,6 +4364,21 @@ export async function streamProviderConversationReply(
       input.session.workspace_id || "default",
       roundAllowedToolNames || undefined,
     );
+    estimatedPressure = activeContextTokens;
+    if (
+      input.executionBudget &&
+      estimatedPressure >= Math.floor(Math.max(0, input.executionBudget.remainingTotalTokens - budgetConsumedTokens))
+    ) {
+      budgetLimitReason = "total_tokens";
+      const notice = "The task reached its token budget before another Provider round could start.";
+      text = text.trim() ? text : notice;
+      if (!text.trim() || text === notice) {
+        markVisibleOutput();
+        await input.onDelta(notice);
+      }
+      break;
+    }
+    estimatedInputTokens += estimatedPressure;
     const roundStartedMs = Date.now();
     const roundStartedAt = new Date(roundStartedMs).toISOString();
     let roundFirstOutputMs: number | null = null;
@@ -3471,18 +4396,24 @@ export async function streamProviderConversationReply(
           ),
         }),
         onFallback: input.onFallback,
-        execute: (route) => streamProviderRound({
+        execute: (route) => requestRound({
           connection: route.connection,
           apiKey: route.apiKey,
+          sessionId: input.session.session_id,
           model: route.model,
           system: roundSystem,
           history: requestHistory,
           fetchImpl,
           signal: input.signal,
           workspaceId: input.session.workspace_id || "default",
-          toolsEnabled,
+          toolsEnabled: toolsEnabled && !directProviderRequiresSingleRound(input.session, route.connection, route.model),
           allowedToolNames: roundAllowedToolNames || undefined,
+          requiredToolName: directProviderRequiresSingleRound(input.session, route.connection, route.model) ? undefined : requiredToolName,
+          omitRequiredToolChoice: requiredToolChoiceOmitted,
           firstResponseTimeoutMs,
+          maxOutputTokens: input.executionBudget
+            ? Math.max(1, Math.floor(input.executionBudget.remainingTotalTokens - budgetConsumedTokens - estimatedPressure))
+            : undefined,
           onDelta: async (delta) => {
             roundFirstOutputMs ??= Math.max(0, Date.now() - roundStartedMs);
             markVisibleOutput();
@@ -3512,6 +4443,7 @@ export async function streamProviderConversationReply(
       throw error;
     }
     const round = routed.round;
+    requiredToolChoiceOmitted ||= round.requiredToolChoiceOmitted === true;
     roundFirstOutputMs ??= Math.max(0, Date.now() - roundStartedMs);
     roundTimings.push({
       round: roundTimings.length + 1,
@@ -3526,38 +4458,36 @@ export async function streamProviderConversationReply(
     activeRoute = routes[activeRouteIndex]!;
     modelLimits = resolveProviderModelLimits(activeRoute.connection, activeRoute.model);
     fallbackAudit ||= routed.fallback;
-    providerCompatibilityRetries += round.compatibilityRetries || 0;
-    reasoningOutputCharacters += round.reasoningOutputCharacters || 0;
-    malformedSseFrames += round.malformedSseFrames || 0;
-    budgetConsumedTokens += (round.inputTokens ?? estimatedPressure) + (round.outputTokens ?? 0);
-    responseModel = round.responseModel || responseModel;
-    if (typeof round.inputTokens === "number" && round.inputTokens > 0) {
-      reportedInputTokens += round.inputTokens;
-      estimatedInputTokens = Math.max(0, estimatedInputTokens - estimatedPressure);
-      activeContextTokens = round.inputTokens;
+    const activeDirectSingleRound = directProviderRequiresSingleRound(input.session, activeRoute.connection, activeRoute.model);
+    const accounting = providerRoundAccounting({ responseModel, inputTokens, reportedInputTokens, estimatedInputTokens, outputTokens, cacheReadTokens, cacheWriteTokens, reasoningTokens, finishReason, providerCompatibilityRetries, reasoningOutputCharacters, finalReasoningContent, malformedSseFrames, budgetConsumedTokens, lastReportedInputTokens, activeContextTokens }, round, estimatedPressure);
+    ({ responseModel, inputTokens, reportedInputTokens, estimatedInputTokens, outputTokens, cacheReadTokens, cacheWriteTokens, reasoningTokens, finishReason, providerCompatibilityRetries, reasoningOutputCharacters, finalReasoningContent, malformedSseFrames, budgetConsumedTokens, lastReportedInputTokens, activeContextTokens } = accounting);
+    input.signal?.throwIfAborted();
+    if (input.executionBudget && (budgetConsumedTokens > input.executionBudget.remainingTotalTokens ||
+      (round.toolCalls.length > 0 && budgetConsumedTokens >= input.executionBudget.remainingTotalTokens))) {
+      budgetLimitReason = "total_tokens";
+      text = text.trim() || "The task reached its total-token budget before the pending work could finish.";
+      break;
     }
-    inputTokens = sumUsage(inputTokens, round.inputTokens);
-    outputTokens = sumUsage(outputTokens, round.outputTokens);
-    cacheReadTokens = sumUsage(cacheReadTokens, round.cacheReadTokens ?? null);
-    cacheWriteTokens = sumUsage(cacheWriteTokens, round.cacheWriteTokens ?? null);
-    reasoningTokens = sumUsage(reasoningTokens, round.reasoningTokens ?? null);
-    lastReportedInputTokens = round.inputTokens;
-    finishReason = round.finishReason;
     if (round.toolCalls.length) {
-      if (input.toolsEnabled === false) throw new Error("Conversation Provider returned a tool call while tools were disabled.");
+      if (!["length", "tool_calls", "stop"].includes(round.finishReason)) {
+        throw Object.assign(new Error("Provider tool calls have no successful terminal response; no tools were executed."), {
+          code: "conversation_provider_tool_call_incomplete",
+        });
+      }
+      if (!toolsEnabled || activeDirectSingleRound) {
+        throw Object.assign(new Error("Conversation Provider returned a tool call while tools were disabled."), {
+          code: directSingleRound || activeDirectSingleRound ? "conversation_tool_continuation_unsupported" : "conversation_tools_disabled",
+        });
+      }
       if (toolFinalizationRequested) {
         throw Object.assign(new Error("Conversation Agent reached the tool round limit."), {
           code: "conversation_tool_round_limit",
         });
       }
       toolRounds += 1;
-      for (const call of round.toolCalls) {
-        const signature = `${call.name}:${JSON.stringify(call.arguments)}`;
-        const count = (toolCallCounts.get(signature) || 0) + 1;
-        toolCallCounts.set(signature, count);
-        if (count >= 3) repeatedToolCallLimitReached = true;
-      }
-      const desktopCalls = round.toolCalls.filter((call) => call.name === "desktop_application_open").length;
+      const toolObservation = observeProviderToolCalls(round.toolCalls, toolCallCounts);
+      repeatedToolCallLimitReached ||= toolObservation.repeatedToolCallLimitReached;
+      const desktopCalls = round.finishReason === "length" ? 0 : toolObservation.desktopCalls;
       if (desktopActionAttempts + desktopCalls > 1) {
         throw Object.assign(
           new Error("Conversation Agent can request only one Desktop application launch per user turn."),
@@ -3571,41 +4501,71 @@ export async function streamProviderConversationReply(
         toolCalls: round.toolCalls,
         ...(round.reasoningContent ? { reasoningContent: round.reasoningContent } : {}),
       });
-      const results = await runConversationToolCalls({
-        session: input.session,
-        calls: round.toolCalls,
-        allowedToolNames: roundAllowedToolNames || undefined,
-        onProgress: input.onToolProgress,
-        onDesktopCapability: input.onDesktopCapability,
-        webTurnState,
-        maxExecutableCalls: maxToolCalls === null ? undefined : maxToolCalls - executedToolCalls,
-        turnRequestId: input.turnRequestId,
-        reusableActionIds: input.reusableActionIds,
-        discoverableToolNames: input.discoverableToolNames,
-        signal: input.signal,
-        toolExecutor: input.toolExecutor,
-      });
+      const results = round.finishReason === "length"
+        ? truncatedProviderToolCallResults(round.toolCalls)
+        : await runConversationToolCalls({
+          session: input.session,
+          calls: round.toolCalls,
+          allowedToolNames: roundAllowedToolNames || undefined,
+          onProgress: input.onToolProgress,
+          onDesktopCapability: input.onDesktopCapability,
+          webTurnState,
+          maxExecutableCalls: maxToolCalls === null ? undefined : maxToolCalls - executedToolCalls,
+          turnRequestId: input.turnRequestId,
+          reusableActionIds: input.reusableActionIds,
+          discoverableToolNames: input.discoverableToolNames,
+          signal: input.signal,
+          toolExecutor: input.toolExecutor,
+        });
       if (recordInvalidToolArgumentFailures(round.toolCalls, results, invalidToolCallCounts)) repeatedToolCallLimitReached = true;
       executedToolCalls += results.filter((result) =>
         Boolean(result.action_id) && result.content.checkpoint_cached_replay !== true
       ).length;
+      // Only a successful reissue of the same arguments resolves a synthetic
+      // truncation. A different write using the same tool is not a retry.
+      for (const result of results) {
+        const call = round.toolCalls.find((candidate) => candidate.id === result.tool_call_id);
+        if (!call) continue;
+        const signature = toolCallSignature(call);
+        if (round.finishReason === "length") truncatedCalls.set(result, signature);
+        else if (!result.is_error) {
+          for (const [failed, previousSignature] of truncatedCalls) {
+            if (previousSignature !== signature) continue;
+            const index = toolResults.indexOf(failed);
+            if (index !== -1) toolResults.splice(index, 1);
+            truncatedCalls.delete(failed);
+          }
+        }
+      }
       toolResults.push(...results);
+      if (results.some((result) =>
+        !result.is_error && ["dag_run", "delegate_batch"].includes(result.tool_name),
+      )) {
+        orchestrationBoundaryReached = true;
+        toolFinalizationRequested = true;
+        // The DAG supervisor, not this Provider turn, performs the remaining
+        // research. Force the next round to be prose-only handoff text.
+        allowedToolNames = new Set();
+      }
+      requiredToolSatisfied ||= results.some((result) => result.tool_name === requiredToolName && !result.is_error);
       appendUniqueActionIds(actionIds, results);
       allowedToolNames = enforceAgentMemoryToolPolicy(
         input.session,
         allowedToolsAfterToolSearch(
-          allowedToolsAfterSkillLoad(allowedToolNames, results, input.discoverableToolNames || input.allowedToolNames),
+          allowedToolsAfterSkillLoad(input.session, allowedToolNames, results, input.discoverableToolNames || input.allowedToolNames),
           results,
           input.discoverableToolNames || input.allowedToolNames,
         ),
       );
+      if (orchestrationBoundaryReached) allowedToolNames = new Set();
       recordLoadedSkills(activeSkills, results);
-      requestHistory.push({ role: "tool_results", results: compactToolResultsForProviderHistory(results) });
+      requestHistory.push({ role: "tool_results", results: compactToolResultsForProviderHistory(input.session, results) });
+      input.signal?.throwIfAborted();
       const workspaceInterruption = terminalWorkspaceInterruption(results);
       if (workspaceInterruption) throw workspaceInterruptionError(workspaceInterruption);
       if (input.capabilityProjection?.profile === "clock_lookup") {
         const clockResult = results.find((result) => result.tool_name === "system_clock_read");
-        const rendered = clockResult ? renderClockToolResult(latestUserRequest(input.messages), clockResult) : null;
+        const rendered = clockResult ? renderClockToolResult(completionContext.userRequest, clockResult) : null;
         if (rendered) {
           text = rendered;
           finishReason = "stop";
@@ -3618,7 +4578,7 @@ export async function streamProviderConversationReply(
       if (
         input.capabilityProjection?.profile === "web_lookup" &&
         input.capabilityProjection.finalization_mode === "lightweight" &&
-        webEvidenceIsSufficient(toolResults, latestUserRequest(input.messages))
+        webEvidenceIsSufficient(toolResults, completionContext.userRequest)
       ) {
         lightweightFinalizationRequested = true;
         requestHistory = lightweightWebFinalizationHistory(input.messages, toolResults);
@@ -3635,34 +4595,71 @@ export async function streamProviderConversationReply(
       if (repeatedToolCallLimitReached) toolFinalizationRequested = true;
       continue;
     }
-    if (finishReason !== "length" && looksLikeUnfinishedProgressResponse(round.text, toolRounds)) {
-      if (continuationRounds >= connection.max_continuation_rounds) {
-        continuationLimitReached = true;
-        break;
+    if (requiredToolName) {
+      if (requiredToolRetryCount < 1) {
+        requiredToolRetryCount += 1;
+        requestHistory.push({
+          role: "user",
+          content: `Control Plane requirement: call the required ${requiredToolName} function now. Do not answer with prose or perform another tool call.`,
+          origin: "control_plane",
+        });
+        continue;
       }
-      continuationRounds += 1;
-      semanticRepairRounds += 1;
-      semanticFinalizationRequested = true;
-      if (round.text) requestHistory.push({ role: "assistant", content: round.text });
-      requestHistory.push({ role: "user", content: semanticFinalizationPrompt() });
-      continue;
+      throw Object.assign(new Error(`Provider did not call required tool ${requiredToolName}.`), {
+        code: "conversation_required_tool_unsatisfied",
+      });
     }
-    if (finishReason !== "length") break;
-    if (continuationRounds >= connection.max_continuation_rounds) {
+    const continuation = providerContinuationAction({
+      round: { ...round, text: round.text || text },
+      finishReason,
+      toolRounds,
+      continuationRounds,
+      maxContinuationRounds: activeRoute.connection.max_continuation_rounds,
+    });
+    if (continuation.kind === "done") break;
+    if (continuation.kind === "empty") throw new Error("Conversation Provider returned an empty response.");
+    if (activeDirectSingleRound) {
+      continuationLimitReached = true;
+      break;
+    }
+    if (continuation.kind === "limit") {
       continuationLimitReached = true;
       break;
     }
     continuationRounds += 1;
-    if (round.text) requestHistory.push({ role: "assistant", content: round.text });
-    requestHistory.push({ role: "user", content: continuationPrompt() });
+    if (continuation.kind === "semantic_repair") {
+      semanticRepairRounds += 1;
+      semanticFinalizationRequested = true;
+    }
+    appendProviderContinuation(requestHistory, round, continuation.prompt);
   }
 
   const normalizedText = text.trim();
   if (!normalizedText) throw new Error("Conversation Provider returned an empty response.");
   assertSelectedModelUsed(activeRoute.model, responseModel);
   rejectUnsupportedApprovalClaim(normalizedText);
-  getSkillHost().completeInvocations(input.session, actionIds, activeSkills.map((item) => item.invocation_id));
-  agentRun.status = "completed";
+  const priorDelegationFailures = unresolvedCarriedDelegationFailureActionIds(input.session, input.messages, toolResults);
+  const completionContract = completionContractForReply({
+    session: input.session,
+    text: normalizedText,
+    userRequest: completionContext.userRequest,
+    requiresWebEvidence: completionContext.requiresWebEvidence,
+    finishReason,
+    continuationLimitReached,
+    toolRoundLimitReached,
+    budgetLimitReason,
+    toolResults: completionContractToolResults(input.session, toolResults, priorDelegationFailures),
+    priorUnresolvedDelegationFailureActionIds: priorDelegationFailures,
+    orchestrationBoundaryReached,
+    durableOrchestrationContext: input.session.metadata?.subagent === true &&
+      typeof input.session.metadata?.agent_dag_id === "string",
+  });
+  if (completionContract.status === "satisfied") {
+    getSkillHost().completeInvocations(input.session, actionIds, activeSkills.map((item) => item.invocation_id));
+  } else {
+    getSkillHost().failInvocations(input.session, `conversation_completion_${completionContract.status}`);
+  }
+  agentRun.status = agentRunStatusForCompletion(completionContract);
   agentRun.metadata = {
     ...agentRun.metadata,
     provider_route: {
@@ -3672,20 +4669,17 @@ export async function streamProviderConversationReply(
       actual_model: activeRoute.model,
       fallback: fallbackAudit,
     },
+    completion_contract: completionContract,
   };
+  if (completionContract.status !== "satisfied") {
+    agentRun.error_code = completionContract.status === "blocked"
+      ? "conversation_completion_blocked"
+      : "conversation_completion_incomplete";
+    agentRun.error_message = completionContract.reason.slice(0, 2_000);
+  }
   agentRun.finished_at = new Date().toISOString();
   saveAgentRun(agentRun);
-  finalizeContextEngineTurn(input.session, contextAssembly, "completed");
-  const completionContract = completionContractForReply({
-    text: normalizedText,
-    finishReason,
-    continuationLimitReached,
-    toolRoundLimitReached,
-    budgetLimitReason,
-    toolResults,
-    durableOrchestrationContext: input.session.metadata?.subagent === true &&
-      typeof input.session.metadata?.agent_dag_id === "string",
-  });
+  finalizeContextEngineTurn(input.session, contextAssembly, completionContract.status === "satisfied" ? "completed" : "failed");
   return {
     text: normalizedText,
     evidence: {
@@ -3719,6 +4713,7 @@ export async function streamProviderConversationReply(
       semantic_repair_rounds: semanticRepairRounds,
       provider_compatibility_retries: providerCompatibilityRetries,
       reasoning_output_characters: reasoningOutputCharacters,
+      reasoning_content: finalReasoningContent,
       continuation_limit_reached: continuationLimitReached,
       context_compacted: contextCompacted || inLoopCompactionCount > 0,
       compaction_count: effectiveCompactionCount,
@@ -3749,6 +4744,7 @@ export async function streamProviderConversationReply(
       budget_limit_reason: budgetLimitReason,
       action_ids: actionIds,
       memory_context_id: memoryContextId,
+      memory_recall: { status: automaticRecall.status, error_code: automaticRecall.error_code },
       active_skills: activeSkills,
       agent_id: agentBinding.agent_id,
       agent_version: agentBinding.agent_version,
@@ -3766,6 +4762,7 @@ export async function streamProviderConversationReply(
         input.session,
         requestHistory,
         "provider_interrupted_with_tool_evidence",
+        input.messages,
       );
     }
     const successfulActionIds = toolResults
@@ -3806,6 +4803,7 @@ export async function streamProviderConversationReply(
         semantic_repair_rounds: semanticRepairRounds,
         provider_compatibility_retries: providerCompatibilityRetries,
         reasoning_output_characters: reasoningOutputCharacters,
+        reasoning_content: finalReasoningContent,
         continuation_limit_reached: false,
         context_compacted: contextCompacted || inLoopCompactionCount > 0,
         compaction_count: effectiveCompactionCount,
@@ -3826,6 +4824,7 @@ export async function streamProviderConversationReply(
         tool_round_limit_reached: false,
         action_ids: [...actionIds],
         memory_context_id: memoryContextId,
+        memory_recall: { status: automaticRecall.status, error_code: automaticRecall.error_code },
         active_skills: activeSkills,
         agent_id: agentBinding.agent_id,
         agent_version: agentBinding.agent_version,
@@ -3842,596 +4841,29 @@ export async function streamProviderConversationReply(
       ? String((error as { code?: unknown }).code || "conversation_provider_failed").slice(0, 80)
       : "conversation_provider_failed";
     getSkillHost().failInvocations(input.session, errorCode);
-    agentRun.status = "failed";
-    agentRun.metadata = {
-      ...agentRun.metadata,
-      provider_route: {
-        requested_connection_id: connection.connection_id,
-        requested_model: model,
-        actual_connection_id: activeRoute.connection.connection_id,
-        actual_model: activeRoute.model,
-        fallback: fallbackAudit,
-      },
-    };
-    agentRun.error_code = errorCode;
-    agentRun.error_message = error instanceof Error ? error.message.slice(0, 2_000) : "Conversation Provider failed.";
-    agentRun.finished_at = new Date().toISOString();
-    saveAgentRun(agentRun);
-    finalizeContextEngineTurn(input.session, contextAssembly, "failed");
-    throw error;
-  }
-}
-
-export async function generateProviderConversationReply(input: {
-  session: SessionRecord;
-  messages: SessionMessageRecord[];
-  fetchImpl?: typeof fetch;
-  responseContract?: string;
-  orchestrationContext?: string;
-  attachmentIds?: string[];
-  memoryRecall?: boolean;
-  toolsEnabled?: boolean;
-  allowedToolNames?: Iterable<string>;
-  discoverableToolNames?: Iterable<string>;
-  capabilityProjection?: ConversationCapabilityProjection;
-  latencyClass?: ConversationLatencyClass;
-  /** Optional caller ceiling. It may only tighten the Connection policy. */
-  maxToolRounds?: number;
-  /** Maximum persisted tool actions for this Provider invocation. */
-  maxToolCalls?: number;
-  /** Conversation Turn identity propagated onto persisted tool actions. */
-  turnRequestId?: string | null;
-  executionBudget?: ConversationProviderExecutionBudget;
-  onBeforeContextCompaction?: (event: ConversationContextCompactionEvent) => void | Promise<void>;
-  signal?: AbortSignal;
-  onToolProgress?: (progress: ConversationToolProgress) => void | Promise<void>;
-  onDesktopCapability?: (request: ConversationDesktopCapabilityRequest) => void | Promise<void>;
-  toolExecutor?: typeof executeConversationTool;
-}): Promise<ConversationProviderReply> {
-  const providerStartedMs = Date.now();
-  const planningStartedAt = new Date(providerStartedMs).toISOString();
-  let firstVisibleOutputMs: number | null = null;
-  const roundTimings: ConversationProviderEvidence["round_timings"] = [];
-  const {
-    connection,
-    apiKey,
-    model,
-    system,
-    history,
-    contextCompacted,
-    compactionCount,
-    memoryContextId,
-    activeSkill,
-    agentBinding,
-    contextAssembly,
-  } = await conversationRequestContext(input);
-  const fetchImpl = input.fetchImpl || providerFetchWithRetry;
-  const routes = providerRouteCandidates(connection, model, agentBinding);
-  const firstResponseTimeoutMs = resolveConversationFirstResponseTimeoutMs({
-    latencyClass: input.latencyClass || conversationLatencyClass(input.capabilityProjection),
-    hasFallback: routes.length > 1,
-    configuredTimeoutMs: PROVIDER_FIRST_RESPONSE_TIMEOUT_MS,
-  });
-  let activeRouteIndex = 0;
-  let activeRoute = routes[0]!;
-  let fallbackAudit: ProviderFallbackAudit | null = null;
-  let modelLimits = resolveProviderModelLimits(activeRoute.connection, activeRoute.model);
-  const maxToolRounds = typeof input.maxToolRounds === "number" && Number.isFinite(input.maxToolRounds)
-    ? Math.max(1, Math.min(connection.max_tool_rounds, Math.floor(input.maxToolRounds)))
-    : connection.max_tool_rounds;
-  const maxToolCalls = typeof input.maxToolCalls === "number" && Number.isFinite(input.maxToolCalls)
-    ? Math.max(1, Math.floor(input.maxToolCalls))
-    : null;
-  let responseModel: string | null = null;
-  let inputTokens: number | null = null;
-  let reportedInputTokens = 0;
-  let estimatedInputTokens = 0;
-  let outputTokens: number | null = null;
-  let cacheReadTokens: number | null = null;
-  let cacheWriteTokens: number | null = null;
-  let reasoningTokens: number | null = null;
-  let finishReason: ConversationFinishReason = "unknown";
-  let continuationRounds = 0;
-  let semanticRepairRounds = 0;
-  let continuationLimitReached = false;
-  let toolRounds = 0;
-  let executedToolCalls = 0;
-  let toolRoundLimitReached = false;
-  let toolFinalizationRequested = false;
-  let semanticFinalizationRequested = false;
-  let lightweightFinalizationRequested = false;
-  let desktopActionAttempts = 0;
-  let requestHistory: ProviderConversationMessage[] = [...history];
-  let lastReportedInputTokens: number | null = null;
-  let effectiveCompactionCount = compactionCount;
-  let inLoopCompactionCount = 0;
-  let contextSnapshotId: string | null = null;
-  let contextPressurePeakTokens = 0;
-  let prunedToolResultCount = 0;
-  let repeatedToolCallLimitReached = false;
-  let budgetLimitReason: "wall_time" | "total_tokens" | null = null;
-  let budgetConsumedTokens = 0;
-  const toolCallCounts = new Map<string, number>();
-  const invalidToolCallCounts = new Map<string, number>();
-  const actionIds: string[] = [];
-  const toolResults: ConversationToolResult[] = [];
-  const webTurnState = createConversationWebTurnState();
-  let text = "";
-  let allowedToolNames = enforceAgentMemoryToolPolicy(
-    input.session,
-    initialAllowedTools(input.session, input.allowedToolNames, activeSkill?.allowedTools),
-  );
-  const initialProjectedToolNames = input.toolsEnabled === false
-    ? []
-    : getConversationToolDefinitions(
-        input.session.workspace_id || "default",
-        allowedToolNames || undefined,
-      ).map((tool) => tool.name).sort();
-  const projectedToolSchemaTokens = estimateConversationToolSchemaTokens({
-    enabled: input.toolsEnabled !== false,
-    workspaceId: input.session.workspace_id || "default",
-    allowedToolNames: input.toolsEnabled === false ? [] : initialProjectedToolNames,
-  });
-  const activeSkills: ConversationProviderEvidence["active_skills"] = activeSkill ? [{
-    skill_id: activeSkill.skillId, version: activeSkill.version, invocation_id: activeSkill.invocationId, activation_source: activeSkill.activationSource,
-  }] : [];
-  const agentRun = createAgentRun({ workspaceId: input.session.workspace_id || "default", kind: "conversation", bindingSnapshot: agentBinding, sessionId: input.session.session_id, parentAgentRunId: sessionMetadataString(input.session, "parent_agent_run_id") });
-
-  try {
-    while (true) {
-    if (input.executionBudget && process.hrtime.bigint() >= input.executionBudget.monotonicDeadlineNs) {
-      budgetLimitReason = "wall_time";
-      text = text.trim() || "The task reached its wall-time budget before another Provider round could start.";
-      break;
-    }
-    const toolsEnabled = input.toolsEnabled !== false && !toolFinalizationRequested &&
-      !semanticFinalizationRequested && !lightweightFinalizationRequested;
-    const remainingToolRounds = maxToolRounds - toolRounds;
-    const remainingToolCalls = maxToolCalls === null ? Number.POSITIVE_INFINITY : maxToolCalls - executedToolCalls;
-    const remainingToolBudget = Math.min(remainingToolRounds, remainingToolCalls);
-    const systemAdditions = [
-      ...(toolFinalizationRequested ? [toolBudgetFinalizationPrompt()] : []),
-      ...(semanticFinalizationRequested ? [semanticFinalizationPrompt()] : []),
-      ...(!toolFinalizationRequested && !semanticFinalizationRequested && toolsEnabled && remainingToolBudget <= 3
-        ? [toolBudgetWarningPrompt(remainingToolBudget)]
-        : []),
-      ...(webTurnState.budget_exhausted ? [webResearchFinalizationPrompt()] : []),
-    ];
-    const roundSystem = lightweightFinalizationRequested
-      ? lightweightWebFinalizationSystemPrompt()
-      : systemAdditions.length ? `${system}\n\n${systemAdditions.join("\n\n")}` : system;
-    const roundAllowedToolNames = toolsAllowedForRound(
-      input.session.workspace_id || "default",
-      allowedToolNames,
-      webTurnState,
-    );
-    const estimatedPressure = providerHistoryTokenEstimate(
-      roundSystem,
-      requestHistory,
-      modelLimits.context_window,
-      toolsEnabled,
-      input.session.workspace_id || "default",
-      roundAllowedToolNames || undefined,
-    );
-    if (
-      input.executionBudget &&
-      estimatedPressure > Math.max(0, input.executionBudget.remainingTotalTokens - budgetConsumedTokens)
-    ) {
-      budgetLimitReason = "total_tokens";
-      text = text.trim() || "The task reached its token budget before another Provider round could start.";
-      break;
-    }
-    estimatedInputTokens += estimatedPressure;
-    contextPressurePeakTokens = Math.max(contextPressurePeakTokens, estimatedPressure, lastReportedInputTokens || 0);
-    const loopSnapshot = compactProviderRequestHistory({
-      session: input.session,
-      history: requestHistory,
-      system: roundSystem,
-      connection: activeRoute.connection,
-      maxInputTokens: modelLimits.context_window,
-      toolsEnabled,
-      allowedToolNames: roundAllowedToolNames || undefined,
-      reportedInputTokens: lastReportedInputTokens,
-      compactionCount: effectiveCompactionCount,
-    });
-    if (loopSnapshot) {
-      requestHistory = loopSnapshot.history;
-      effectiveCompactionCount += 1;
-      inLoopCompactionCount += 1;
-      contextSnapshotId = loopSnapshot.snapshotId;
-      prunedToolResultCount += loopSnapshot.prunedToolResults;
-      lastReportedInputTokens = null;
-      const progressId = `context_compaction_${effectiveCompactionCount}`;
-      await input.onToolProgress?.({
-        action_id: progressId,
-        tool_call_id: progressId,
-        tool_name: "context_compaction",
-        risk_level: "T0",
-        status: "succeeded",
-        summary: `Compacted long-task context (${loopSnapshot.estimatedTokensBefore} -> ${loopSnapshot.estimatedTokensAfter} estimated tokens)`,
-      });
-    }
-    const roundStartedMs = Date.now();
-    const roundStartedAt = new Date(roundStartedMs).toISOString();
-    let routed: Awaited<ReturnType<typeof executeProviderRoundWithFallback>>;
-    try {
-      routed = await executeProviderRoundWithFallback({
-        routes,
-        activeRouteIndex,
-        signal: input.signal,
-        canFallback: () => canFallbackAfterConversationEvidence({
-          visibleText: text,
-          toolResults,
-          persistedActionIds: toolResults.flatMap((result) =>
-            getConversationAction(input.session.session_id, result.action_id) ? [result.action_id] : []
-          ),
-        }),
-        execute: (route) => generateProviderRound({
-          connection: route.connection,
-          apiKey: route.apiKey,
-          model: route.model,
-          system: roundSystem,
-          history: requestHistory,
-          fetchImpl,
-          signal: input.signal,
-          workspaceId: input.session.workspace_id || "default",
-          toolsEnabled,
-          allowedToolNames: roundAllowedToolNames || undefined,
-          firstResponseTimeoutMs,
-        }),
-      });
-    } catch (error) {
-      roundTimings.push({
-        round: roundTimings.length + 1,
-        started_at: roundStartedAt,
-        first_output_ms: null,
-        completed_ms: Math.max(0, Date.now() - roundStartedMs),
-        tool_calls: 0,
-        input_tokens: null,
-        output_tokens: null,
-      });
-      throw error;
-    }
-    const round = routed.round;
-    const roundCompletedMs = Math.max(0, Date.now() - roundStartedMs);
-    roundTimings.push({
-      round: roundTimings.length + 1,
-      started_at: roundStartedAt,
-      first_output_ms: roundCompletedMs,
-      completed_ms: roundCompletedMs,
-      tool_calls: round.toolCalls.length,
-      input_tokens: round.inputTokens,
-      output_tokens: round.outputTokens,
-    });
-    activeRouteIndex = routed.routeIndex;
-    activeRoute = routes[activeRouteIndex]!;
-    modelLimits = resolveProviderModelLimits(activeRoute.connection, activeRoute.model);
-    fallbackAudit ||= routed.fallback;
-    budgetConsumedTokens += (round.inputTokens ?? estimatedPressure) + (round.outputTokens ?? 0);
-    text += round.text;
-    if (round.text && firstVisibleOutputMs === null) {
-      firstVisibleOutputMs = Math.max(0, Date.now() - providerStartedMs);
-    }
-    responseModel = round.responseModel || responseModel;
-    inputTokens = sumUsage(inputTokens, round.inputTokens);
-    if (typeof round.inputTokens === "number" && round.inputTokens > 0) {
-      reportedInputTokens += round.inputTokens;
-      estimatedInputTokens = Math.max(0, estimatedInputTokens - estimatedPressure);
-    }
-    outputTokens = sumUsage(outputTokens, round.outputTokens);
-    cacheReadTokens = sumUsage(cacheReadTokens, round.cacheReadTokens ?? null);
-    cacheWriteTokens = sumUsage(cacheWriteTokens, round.cacheWriteTokens ?? null);
-    reasoningTokens = sumUsage(reasoningTokens, round.reasoningTokens ?? null);
-    lastReportedInputTokens = round.inputTokens;
-    finishReason = round.finishReason;
-    if (round.toolCalls.length) {
-      if (input.toolsEnabled === false) throw new Error("Conversation Provider returned a tool call while tools were disabled.");
-      if (toolFinalizationRequested) {
-        throw Object.assign(new Error("Conversation Agent reached the tool round limit."), {
-          code: "conversation_tool_round_limit",
-        });
-      }
-      toolRounds += 1;
-      for (const call of round.toolCalls) {
-        const signature = `${call.name}:${JSON.stringify(call.arguments)}`;
-        const count = (toolCallCounts.get(signature) || 0) + 1;
-        toolCallCounts.set(signature, count);
-        if (count >= 3) repeatedToolCallLimitReached = true;
-      }
-      const desktopCalls = round.toolCalls.filter((call) => call.name === "desktop_application_open").length;
-      if (desktopActionAttempts + desktopCalls > 1) {
-        throw Object.assign(
-          new Error("Conversation Agent can request only one Desktop application launch per user turn."),
-          { code: "conversation_desktop_action_limit" },
-        );
-      }
-      desktopActionAttempts += desktopCalls;
-      requestHistory.push({
-        role: "assistant",
-        content: round.text,
-        toolCalls: round.toolCalls,
-        ...(round.reasoningContent ? { reasoningContent: round.reasoningContent } : {}),
-      });
-      const results = await runConversationToolCalls({
-        session: input.session,
-        calls: round.toolCalls,
-        allowedToolNames: roundAllowedToolNames || undefined,
-        onProgress: input.onToolProgress,
-        onDesktopCapability: input.onDesktopCapability,
-        webTurnState,
-        maxExecutableCalls: maxToolCalls === null ? undefined : maxToolCalls - executedToolCalls,
-        turnRequestId: input.turnRequestId,
-        discoverableToolNames: input.discoverableToolNames,
-        signal: input.signal,
-        toolExecutor: input.toolExecutor,
-      });
-      if (recordInvalidToolArgumentFailures(round.toolCalls, results, invalidToolCallCounts)) repeatedToolCallLimitReached = true;
-      executedToolCalls += results.filter((result) => Boolean(result.action_id)).length;
-      toolResults.push(...results);
-      appendUniqueActionIds(actionIds, results);
-      allowedToolNames = enforceAgentMemoryToolPolicy(
-        input.session,
-        allowedToolsAfterToolSearch(
-          allowedToolsAfterSkillLoad(allowedToolNames, results, input.discoverableToolNames || input.allowedToolNames),
-          results,
-          input.discoverableToolNames || input.allowedToolNames,
-        ),
-      );
-      recordLoadedSkills(activeSkills, results);
-      requestHistory.push({ role: "tool_results", results: compactToolResultsForProviderHistory(results) });
-      const workspaceInterruption = terminalWorkspaceInterruption(results);
-      if (workspaceInterruption) throw workspaceInterruptionError(workspaceInterruption);
-      if (input.capabilityProjection?.profile === "clock_lookup") {
-        const clockResult = results.find((result) => result.tool_name === "system_clock_read");
-        const rendered = clockResult ? renderClockToolResult(latestUserRequest(input.messages), clockResult) : null;
-        if (rendered) {
-          text = rendered;
-          finishReason = "stop";
-          toolRoundLimitReached = false;
-          break;
-        }
-      }
-      if (
-        input.capabilityProjection?.profile === "web_lookup" &&
-        input.capabilityProjection.finalization_mode === "lightweight" &&
-        webEvidenceIsSufficient(toolResults, latestUserRequest(input.messages))
-      ) {
-        lightweightFinalizationRequested = true;
-        requestHistory = lightweightWebFinalizationHistory(input.messages, toolResults);
-        continue;
-      }
-      if (toolRounds >= maxToolRounds) {
-        toolRoundLimitReached = true;
-        toolFinalizationRequested = true;
-      }
-      if (maxToolCalls !== null && executedToolCalls >= maxToolCalls) {
-        toolRoundLimitReached = true;
-        toolFinalizationRequested = true;
-      }
-      if (repeatedToolCallLimitReached) toolFinalizationRequested = true;
-      continue;
-    }
-    if (!round.text) throw new Error("Conversation Provider returned an empty response.");
-    if (finishReason !== "length" && looksLikeUnfinishedProgressResponse(round.text, toolRounds)) {
-      if (continuationRounds >= activeRoute.connection.max_continuation_rounds) {
-        continuationLimitReached = true;
-        break;
-      }
-      continuationRounds += 1;
-      semanticRepairRounds += 1;
-      semanticFinalizationRequested = true;
-      requestHistory.push({ role: "assistant", content: round.text });
-      requestHistory.push({ role: "user", content: semanticFinalizationPrompt() });
-      continue;
-    }
-    if (finishReason !== "length") break;
-    if (continuationRounds >= activeRoute.connection.max_continuation_rounds) {
-      continuationLimitReached = true;
-      break;
-    }
-    continuationRounds += 1;
-    requestHistory.push({ role: "assistant", content: round.text });
-    requestHistory.push({ role: "user", content: continuationPrompt() });
-  }
-
-  const normalizedText = text.trim();
-  assertSelectedModelUsed(activeRoute.model, responseModel);
-  rejectUnsupportedApprovalClaim(normalizedText);
-  getSkillHost().completeInvocations(input.session, actionIds, activeSkills.map((item) => item.invocation_id));
-  agentRun.status = "completed";
-  agentRun.metadata = {
-    ...agentRun.metadata,
-    provider_route: {
-      requested_connection_id: connection.connection_id,
-      requested_model: model,
-      actual_connection_id: activeRoute.connection.connection_id,
-      actual_model: activeRoute.model,
-      fallback: fallbackAudit,
-    },
-  };
-  agentRun.finished_at = new Date().toISOString();
-  saveAgentRun(agentRun);
-  finalizeContextEngineTurn(input.session, contextAssembly, "completed");
-  const completionContract = completionContractForReply({
-    text: normalizedText,
-    finishReason,
-    continuationLimitReached,
-    toolRoundLimitReached,
-    budgetLimitReason,
-    toolResults,
-    durableOrchestrationContext: input.session.metadata?.subagent === true &&
-      typeof input.session.metadata?.agent_dag_id === "string",
-  });
-  return {
-    text: normalizedText,
-    evidence: {
-      response_source: "provider",
-      provider_connection_id: activeRoute.connection.connection_id,
-      provider: activeRoute.connection.provider,
-      protocol: activeRoute.connection.protocol,
-      model: activeRoute.model,
-      requested_model: model,
-      response_model: responseModel,
-      usage: {
-        input_tokens: reportedInputTokens > 0 ? reportedInputTokens : estimatedInputTokens > 0 ? estimatedInputTokens : inputTokens,
-        output_tokens: outputTokens,
-        input_tokens_reported: reportedInputTokens,
-        input_tokens_estimated: estimatedInputTokens,
-        input_token_accounting: estimatedInputTokens > 0
-          ? reportedInputTokens > 0 ? "mixed" : "estimated"
-          : reportedInputTokens > 0 ? "reported" : "unavailable",
-        cache_read_tokens: cacheReadTokens,
-        cache_write_tokens: cacheWriteTokens,
-        reasoning_tokens: reasoningTokens,
-      },
-      planning_started_at: planningStartedAt,
-      first_visible_output_ms: firstVisibleOutputMs,
-      provider_elapsed_ms: Math.max(0, Date.now() - providerStartedMs),
-      round_timings: roundTimings,
-      ...(fallbackAudit ? { fallback: fallbackAudit } : {}),
-      finish_reason: finishReason,
-      continuation_rounds: continuationRounds,
-      semantic_repair_rounds: semanticRepairRounds,
-      continuation_limit_reached: continuationLimitReached,
-      context_compacted: contextCompacted || inLoopCompactionCount > 0,
-      compaction_count: effectiveCompactionCount,
-      in_loop_compaction_count: inLoopCompactionCount,
-      context_snapshot_id: contextSnapshotId,
-      context_pressure_peak_tokens: contextPressurePeakTokens,
-      active_context_tokens: inputTokens,
-      projected_tool_count: allowedToolNames === null
-        ? getConversationToolDefinitions(input.session.workspace_id || "default").length
-        : allowedToolNames.size,
-      projected_tool_names: allowedToolNames === null
-        ? getConversationToolDefinitions(input.session.workspace_id || "default").map((tool) => tool.name).sort()
-        : [...allowedToolNames].sort(),
-      tool_schema_tokens_estimated: projectedToolSchemaTokens,
-      ...(input.capabilityProjection ? {
-        capability_projection: {
-          profile: input.capabilityProjection.profile,
-          confidence: input.capabilityProjection.confidence,
-          finalization_mode: input.capabilityProjection.finalization_mode,
-          reason: input.capabilityProjection.reason,
-        },
-      } : {}),
-      pruned_tool_result_count: prunedToolResultCount,
-      repeated_tool_call_limit_reached: repeatedToolCallLimitReached,
-      tool_rounds: toolRounds,
-      tool_round_limit_reached: toolRoundLimitReached,
-      budget_limit_reached: budgetLimitReason !== null,
-      budget_limit_reason: budgetLimitReason,
-      action_ids: actionIds,
-      memory_context_id: memoryContextId,
-      active_skills: activeSkills,
-      agent_id: agentBinding.agent_id,
-      agent_version: agentBinding.agent_version,
-      agent_binding_snapshot_digest: agentBinding.snapshot_digest,
-      completion_contract: completionContract,
-    },
-    };
-  } catch (error) {
-    if (toolResults.length) {
-      contextSnapshotId = persistProviderRecoverySnapshot(
-        input.session,
-        requestHistory,
-        "provider_interrupted_with_tool_evidence",
-      );
-    }
-    const successfulActionIds = toolResults
-      .filter((result) => !result.is_error && result.action_id)
-      .map((result) => result.action_id);
-    const failedActionIds = toolResults
-      .filter((result) => result.is_error && result.action_id)
-      .map((result) => result.action_id);
-    if (error && typeof error === "object") {
-      (error as { partial_evidence?: ConversationProviderEvidence }).partial_evidence = {
-        response_source: "provider",
-        provider_connection_id: activeRoute.connection.connection_id,
-        provider: activeRoute.connection.provider,
-        protocol: activeRoute.connection.protocol,
-        model: activeRoute.model,
-        requested_model: model,
-        response_model: responseModel,
-        usage: {
-          input_tokens: reportedInputTokens > 0 ? reportedInputTokens : estimatedInputTokens > 0 ? estimatedInputTokens : inputTokens,
-          output_tokens: outputTokens,
-          input_tokens_reported: reportedInputTokens,
-          input_tokens_estimated: estimatedInputTokens,
-          input_token_accounting: estimatedInputTokens > 0
-            ? reportedInputTokens > 0 ? "mixed" : "estimated"
-            : reportedInputTokens > 0 ? "reported" : "unavailable",
-          cache_read_tokens: cacheReadTokens,
-          cache_write_tokens: cacheWriteTokens,
-          reasoning_tokens: reasoningTokens,
-        },
-        planning_started_at: planningStartedAt,
-        first_visible_output_ms: firstVisibleOutputMs,
-        provider_elapsed_ms: Math.max(0, Date.now() - providerStartedMs),
-        round_timings: roundTimings,
-        ...(fallbackAudit ? { fallback: fallbackAudit } : {}),
-        finish_reason: finishReason,
-        continuation_rounds: continuationRounds,
-        semantic_repair_rounds: semanticRepairRounds,
-        continuation_limit_reached: false,
-        context_compacted: contextCompacted || inLoopCompactionCount > 0,
-        compaction_count: effectiveCompactionCount,
-        in_loop_compaction_count: inLoopCompactionCount,
-        context_snapshot_id: contextSnapshotId,
-        context_pressure_peak_tokens: contextPressurePeakTokens,
-        active_context_tokens: inputTokens,
-        projected_tool_count: allowedToolNames === null
-          ? getConversationToolDefinitions(input.session.workspace_id || "default").length
-          : allowedToolNames.size,
-        projected_tool_names: allowedToolNames === null
-          ? getConversationToolDefinitions(input.session.workspace_id || "default").map((tool) => tool.name).sort()
-          : [...allowedToolNames].sort(),
-        tool_schema_tokens_estimated: projectedToolSchemaTokens,
-        ...(input.capabilityProjection ? {
-          capability_projection: {
-            profile: input.capabilityProjection.profile,
-            confidence: input.capabilityProjection.confidence,
-            finalization_mode: input.capabilityProjection.finalization_mode,
-            reason: input.capabilityProjection.reason,
-          },
-        } : {}),
-        pruned_tool_result_count: prunedToolResultCount,
-        repeated_tool_call_limit_reached: repeatedToolCallLimitReached,
-        tool_rounds: toolRounds,
-        tool_round_limit_reached: false,
-        action_ids: [...actionIds],
-        memory_context_id: memoryContextId,
-        active_skills: activeSkills,
-        agent_id: agentBinding.agent_id,
-        agent_version: agentBinding.agent_version,
-        agent_binding_snapshot_digest: agentBinding.snapshot_digest,
-        completion_contract: {
-          status: "incomplete",
-          reason: `Provider interrupted after ${toolRounds} completed tool rounds; resume from persisted action evidence.`,
-          successful_action_ids: successfulActionIds,
-          failed_action_ids: failedActionIds,
+    // The completion bookkeeping below the main loop persists the AgentRun
+    // before final context assembly.  If that finalization path throws, the
+    // catch handler must not attempt the illegal terminal transition
+    // completed -> failed and mask the original error.
+    const agentRunWasCompleted = agentRun.status === "completed";
+    if (agentRun.status === "running") {
+      agentRun.status = "failed";
+      agentRun.metadata = {
+        ...agentRun.metadata,
+        provider_route: {
+          requested_connection_id: connection.connection_id,
+          requested_model: model,
+          actual_connection_id: activeRoute.connection.connection_id,
+          actual_model: activeRoute.model,
+          fallback: fallbackAudit,
         },
       };
+      agentRun.error_code = errorCode;
+      agentRun.error_message = error instanceof Error ? error.message.slice(0, 2_000) : "Conversation Provider failed.";
+      agentRun.finished_at = new Date().toISOString();
+      saveAgentRun(agentRun);
     }
-    const errorCode = error && typeof error === "object" && "code" in error
-      ? String((error as { code?: unknown }).code || "conversation_provider_failed").slice(0, 80)
-      : "conversation_provider_failed";
-    getSkillHost().failInvocations(input.session, errorCode);
-    agentRun.status = "failed";
-    agentRun.metadata = {
-      ...agentRun.metadata,
-      provider_route: {
-        requested_connection_id: connection.connection_id,
-        requested_model: model,
-        actual_connection_id: activeRoute.connection.connection_id,
-        actual_model: activeRoute.model,
-        fallback: fallbackAudit,
-      },
-    };
-    agentRun.error_code = errorCode;
-    agentRun.error_message = error instanceof Error ? error.message.slice(0, 2_000) : "Conversation Provider failed.";
-    agentRun.finished_at = new Date().toISOString();
-    saveAgentRun(agentRun);
-    finalizeContextEngineTurn(input.session, contextAssembly, "failed");
+    if (!agentRunWasCompleted) finalizeContextEngineTurn(input.session, contextAssembly, "failed");
     throw error;
   }
 }

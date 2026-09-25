@@ -6,7 +6,7 @@ phases.
 
 It is the implementation companion to:
 
-- [`docs/19-progress-tracking-checklist.md`](/C:/project/my-mate/docs/19-progress-tracking-checklist.md)
+- [`docs/19-progress-tracking-checklist.md`](19-progress-tracking-checklist.md)
 
 ## Scope
 

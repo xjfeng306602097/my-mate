@@ -58,7 +58,8 @@ test("opt-in live provider completes the workspace tool and usage scenario", { s
     const modelText = native
       .filter((item) => item.kind === "model_text")
       .map((item) => item.summary)
-      .join("\n");
+      // Native events may split a token across streaming deltas.
+      .join("");
     assert.ok(
       modelText.includes(`${verificationToken}|42`),
       `${provider} did not return the value derived from the isolated workspace fixture.`,

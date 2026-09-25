@@ -154,6 +154,22 @@ test("OpenAI-compatible embeddings rerank hybrid results and invalidate cache by
   }
 });
 
+test("retrieval index fingerprint rebuilds after an in-place journal rewrite", () => {
+  clearM5Environment();
+  resetTestRoot();
+  createMemory({ content: "Fingerprint rewrite probe.", kind: "fact" });
+  const first = getMemoryRetrievalIndexStatus();
+  const paths = memoryRetrievalPathsForTests();
+  const lines = fs.readFileSync(paths.journal, "utf-8").trim().split("\n");
+  const record = JSON.parse(lines[0]!) as { digest: string };
+  record.digest = "f".repeat(64);
+  lines[0] = JSON.stringify(record);
+  fs.writeFileSync(paths.journal, `${lines.join("\n")}\n`, "utf-8");
+  const rebuilt = getMemoryRetrievalIndexStatus();
+  assert.notEqual(rebuilt.index_fingerprint, first.index_fingerprint);
+  assert.notEqual(rebuilt.journal_fingerprint, first.journal_fingerprint);
+});
+
 test("MemPalace provider fails open when its optional Python dependency is missing", () => {
   clearM5Environment();
   resetTestRoot();

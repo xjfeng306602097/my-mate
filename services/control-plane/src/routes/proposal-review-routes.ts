@@ -7,7 +7,7 @@ import {
   updateDagProposal,
 } from "../dag-proposal-store.js";
 import { normalizeDagDefinition, upgradeLegacyDagProposal } from "../orchestration-protocol.js";
-import { getSession } from "../session-store.js";
+import { getSession, saveSession } from "../session-store.js";
 import { assertTaskExecutionRouteAllowsOrchestration } from "../task-execution-route.js";
 import type {
   CreateDagProposalRequest,
@@ -72,7 +72,8 @@ export function registerProposalReviewRoutes(
       });
     }
     try {
-      assertTaskExecutionRouteAllowsOrchestration(session, "creating a DAG proposal");
+      const routeCheck = assertTaskExecutionRouteAllowsOrchestration(session, "creating a DAG proposal");
+      if (routeCheck.upgraded_from_direct) saveSession(session);
     } catch (error) {
       return res.status(403).json({
         code: "single_agent_route_enforced",
@@ -218,7 +219,8 @@ export function registerProposalReviewRoutes(
       });
     }
     try {
-      assertTaskExecutionRouteAllowsOrchestration(session, "editing DAG proposal assignments");
+      const routeCheck = assertTaskExecutionRouteAllowsOrchestration(session, "editing DAG proposal assignments");
+      if (routeCheck.upgraded_from_direct) saveSession(session);
     } catch (error) {
       return res.status(403).json({
         code: "single_agent_route_enforced",

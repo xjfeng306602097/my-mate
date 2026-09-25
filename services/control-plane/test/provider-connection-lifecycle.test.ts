@@ -14,8 +14,10 @@ import {
 } from "../src/provider-connection-lifecycle.js";
 import {
   disableProviderConnection,
+  enableProviderConnection,
   getProviderConnection,
   recordProviderConnectionVerification,
+  resolveProviderModelLimits,
   upsertProviderConnection,
 } from "../src/provider-connection-store.js";
 import { getManagedProviderCredential } from "../src/provider-secret-store.js";
@@ -53,6 +55,105 @@ function createConnection(input: {
   }
   return connection;
 }
+
+test("Provider Connection model descriptors keep context windows per model and honor the connection override", () => {
+  resetTestRoot();
+  const connection = upsertProviderConnection({
+    connection_id: "per-model-context",
+    name: "Per Model Context",
+    agent_runtime: "glm",
+    provider: "test-provider",
+    protocol: "openai-compatible",
+    base_url: "https://provider.example/v1",
+    models: ["small-model", "large-model"],
+    default_model: "small-model",
+    model_descriptors: [
+      { model: "small-model", context_window: 128_000, max_output_tokens: 8_192 },
+      { model: "large-model", context_window: 200_000, max_output_tokens: 16_384 },
+    ],
+    max_input_tokens: 180_000,
+    max_output_tokens: 12_000,
+  });
+
+  assert.deepEqual(resolveProviderModelLimits(connection, "small-model"), {
+    model: "small-model",
+    context_window: 128_000,
+    max_output_tokens: 8_192,
+  });
+  assert.deepEqual(resolveProviderModelLimits(connection, "large-model"), {
+    model: "large-model",
+    context_window: 180_000,
+    max_output_tokens: 12_000,
+  });
+});
+
+test("Provider Connection rejects explicit invalid token limits instead of defaulting", () => {
+  resetTestRoot();
+  const base = {
+    connection_id: "invalid-token-limit",
+    name: "Invalid Token Limit",
+    agent_runtime: "glm",
+    provider: "test-provider",
+    protocol: "openai-compatible" as const,
+    base_url: "https://provider.example/v1",
+    models: ["test-model"],
+    default_model: "test-model",
+  };
+
+  assert.throws(
+    () => upsertProviderConnection({ ...base, context_compression_threshold_percent: 49 }),
+    /context_compression_threshold_percent must be an integer/u,
+  );
+  assert.throws(
+    () => upsertProviderConnection({ ...base, max_continuation_rounds: 1.5 }),
+    /max_continuation_rounds must be an integer/u,
+  );
+  assert.throws(
+    () => upsertProviderConnection({ ...base, max_tool_rounds: 0 }),
+    /max_tool_rounds must be an integer/u,
+  );
+});
+
+test("migration validates the selected target model instead of the latest probe", () => {
+  resetTestRoot();
+  const source = createConnection({ id: "migration-model-source", model: "source-model", status: "disabled" });
+  const target = upsertProviderConnection({
+    connection_id: "migration-model-target",
+    name: "Migration Model Target",
+    agent_runtime: "glm",
+    provider: "test-provider",
+    protocol: "openai-compatible",
+    base_url: "https://provider.example/v1",
+    models: ["verified-model", "failed-model"],
+    default_model: "verified-model",
+    api_key: "migration-model-target-secret",
+    status: "active",
+  });
+  const verify = (model: string, status: "verified" | "failed") => recordProviderConnectionVerification(target.connection_id, {
+    status,
+    tested_at: new Date().toISOString(),
+    detail: "Migration model verification.",
+    duration_ms: 1,
+    model,
+  });
+  verify("verified-model", "verified");
+  verify("failed-model", "failed");
+
+  assert.throws(
+    () => migrateProviderConnectionReferences({
+      sourceConnectionId: source.connection_id,
+      targetConnectionId: target.connection_id,
+      targetModel: "failed-model",
+    }),
+    (error: unknown) => error instanceof ProviderConnectionLifecycleError
+      && error.code === "provider_connection_target_unverified",
+  );
+  assert.doesNotThrow(() => migrateProviderConnectionReferences({
+    sourceConnectionId: source.connection_id,
+    targetConnectionId: target.connection_id,
+    targetModel: "verified-model",
+  }));
+});
 
 test("disabled Provider Connection migrates live bindings before deleting its credential and record", () => {
   resetTestRoot();
@@ -247,6 +348,33 @@ test("migration rejects an unverified replacement and an unused disabled Connect
   assert.equal(inspectProviderConnectionReferences(unused.connection_id).can_delete, true);
   assert.equal(deleteProviderConnection(unused.connection_id).deleted, true);
   assert.equal(getProviderConnection(unused.connection_id), null);
+});
+
+test("verified disabled Provider Connection can be explicitly enabled", async () => {
+  resetTestRoot();
+  const source = createConnection({ id: "enable-provider", model: "enable-model", status: "disabled" });
+  assert.equal(source.status, "disabled");
+  assert.equal(source.verification?.status, "verified");
+
+  const enabled = enableProviderConnection(source.connection_id);
+  assert.equal(enabled.status, "active");
+  assert.equal(enabled.verification?.status, "verified");
+  assert.equal(getProviderConnection(source.connection_id)?.status, "active");
+
+  const server = await startTestServer();
+  try {
+    const response = await fetch(
+      `${server.baseUrl}/api/registry/provider-connections/${source.connection_id}/enable`,
+      { method: "POST", body: "{}", headers: { "content-type": "application/json" } },
+    );
+    assert.equal(response.status, 200);
+    const body = await response.json() as { status: string; verification?: { status: string }; credential_configured?: boolean };
+    assert.equal(body.status, "active");
+    assert.equal(body.verification?.status, "verified");
+    assert.equal(body.credential_configured, true);
+  } finally {
+    await server.close();
+  }
 });
 
 test("Provider Connection lifecycle routes expose reference inspection and permanent deletion", async () => {

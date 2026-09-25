@@ -5,6 +5,7 @@ import { getJsonStorageBackend } from "./storage-backend.js";
 import { nowIso, slugify } from "./utils.js";
 import { listMcpServerSecretNames, setMcpServerSecrets } from "./mcp-secret-store.js";
 import { getActiveWorkspaceId } from "./request-security.js";
+import { listPrimaryMcpServers, readPrimaryMcpServer, writePrimaryMcpServer } from "./relational/registry/primary-store.js";
 
 export type McpServerTransport = "stdio" | "streamable-http";
 export type McpServerStatus = "disabled" | "disconnected" | "connecting" | "ready" | "error";
@@ -161,6 +162,10 @@ export function getMcpServer(serverId: string, workspaceId?: string): McpServerR
   const storage = getJsonStorageBackend();
   const selectedWorkspaceId = workspaceId || getActiveWorkspaceId() || null;
   if (selectedWorkspaceId) {
+    const primary = readPrimaryMcpServer(serverId, selectedWorkspaceId);
+    if (primary !== undefined) return primary as McpServerRecord | null;
+  }
+  if (selectedWorkspaceId) {
     const file = serverPath(selectedWorkspaceId, serverId);
     if (storage.exists(file)) return storage.readJson<McpServerRecord>(file);
     const legacyFile = path.join(MCP_SERVERS_DIR, `${serverId}.json`);
@@ -174,6 +179,8 @@ export function getMcpServer(serverId: string, workspaceId?: string): McpServerR
 
 export function listMcpServers(workspaceId?: string): McpServerRecord[] {
   const selectedWorkspaceId = workspaceId || getActiveWorkspaceId() || undefined;
+  const primary = listPrimaryMcpServers(selectedWorkspaceId);
+  if (primary) return primary as unknown as McpServerRecord[];
   const records = new Map<string, McpServerRecord>();
   for (const file of getJsonStorageBackend().listJsonFiles(MCP_SERVERS_DIR)) {
     const record = getJsonStorageBackend().readJson<McpServerRecord>(file);
@@ -187,6 +194,7 @@ export function listMcpServers(workspaceId?: string): McpServerRecord[] {
 
 export function saveMcpServer(record: McpServerRecord): McpServerRecord {
   const storage = getJsonStorageBackend();
+  writePrimaryMcpServer(record as unknown as Record<string, unknown>);
   storage.writeJson(serverPath(record.workspace_id, record.server_id), record);
   const legacyFile = path.join(MCP_SERVERS_DIR, `${record.server_id}.json`);
   if (storage.exists(legacyFile)) {

@@ -3,6 +3,7 @@ import { DAG_PATCHES_DIR } from "./config.js";
 import { getJsonStorageBackend } from "./storage-backend.js";
 import type { DagPatchRecord } from "./types.js";
 import { ensureDir, generateDagPatchId, nowIso, writeJsonAtomic } from "./utils.js";
+import { listPrimaryDagPatches, readPrimaryDagPatch, writePrimaryDagPatch } from "./relational/workflow/legacy-primary-store.js";
 
 function sessionDagPatchDir(sessionId: string): string {
   return path.join(DAG_PATCHES_DIR, sessionId);
@@ -15,6 +16,7 @@ function dagPatchPath(sessionId: string, patchId: string): string {
 export function saveDagPatch(patch: DagPatchRecord): DagPatchRecord {
   ensureDir(sessionDagPatchDir(patch.session_id));
   const normalized = normalizeDagPatchRecord(patch);
+  writePrimaryDagPatch(normalized as unknown as Record<string, unknown>);
   writeJsonAtomic(dagPatchPath(normalized.session_id, normalized.patch_id), normalized);
   return normalized;
 }
@@ -79,6 +81,8 @@ export function createDagPatch(input: {
 }
 
 export function getDagPatch(sessionId: string, patchId: string): DagPatchRecord | null {
+  const primary = readPrimaryDagPatch<DagPatchRecord>(sessionId, patchId);
+  if (primary !== undefined) return primary ? normalizeDagPatchRecord(primary) : null;
   const storage = getJsonStorageBackend();
   const filePath = dagPatchPath(sessionId, patchId);
   if (!storage.exists(filePath)) {
@@ -102,6 +106,8 @@ export function updateDagPatch(
 }
 
 export function listSessionDagPatches(sessionId: string): DagPatchRecord[] {
+  const primary = listPrimaryDagPatches<DagPatchRecord>(sessionId);
+  if (primary !== undefined) return primary.map(normalizeDagPatchRecord);
   const dirPath = sessionDagPatchDir(sessionId);
   const storage = getJsonStorageBackend();
   const files = storage.listJsonFiles(dirPath);

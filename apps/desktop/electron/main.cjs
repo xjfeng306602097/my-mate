@@ -1,10 +1,14 @@
 const { app, BrowserWindow, dialog, ipcMain, Notification, safeStorage, session, shell, WebContentsView } = require("electron");
 const fs = require("node:fs");
 const path = require("node:path");
-const { randomBytes, randomUUID } = require("node:crypto");
+const { createHash, randomBytes, randomUUID } = require("node:crypto");
 const { execFile, spawn } = require("node:child_process");
 const { promisify } = require("node:util");
-const { ServiceSupervisor } = require("../src/service-supervisor.cjs");
+const {
+  ServiceSupervisor,
+  desktopLoopbackEndpoints,
+  desktopStudioUrl,
+} = require("../src/service-supervisor.cjs");
 const { RuntimeProvisioner } = require("../src/runtime-provisioner.cjs");
 const { DesktopNotificationHost } = require("../src/notification-host.cjs");
 const { StudioCredentialVault } = require("../src/studio-credential-vault.cjs");
@@ -25,8 +29,11 @@ const {
   readWorkspaceText,
   resolveWithinRoot,
 } = require("../src/workspace-capability.cjs");
+const { createWorkspaceReferenceIndex } = require("../src/workspace-reference-index.cjs");
+const { showStartupRecovery } = require("../src/startup-recovery.cjs");
 
-const STUDIO_URL = process.env.MY_MATE_DESKTOP_STUDIO_URL || "http://127.0.0.1:6374/";
+const DESKTOP_ENDPOINTS = desktopLoopbackEndpoints(process.env);
+const STUDIO_URL = desktopStudioUrl(process.env, DESKTOP_ENDPOINTS);
 const STUDIO_ORIGIN = new URL(STUDIO_URL).origin;
 const repoRoot = app.isPackaged
   ? path.join(process.resourcesPath, "runtime")
@@ -52,6 +59,7 @@ const previewPersistence = new Map();
 const previewStateWriteQueues = new Map();
 let workspaceGrant = null;
 let workspaceProjects = [];
+let workspaceReferenceIndexState = null;
 let quitting = false;
 let shutdownComplete = false;
 let shutdownPromise = null;
@@ -60,6 +68,24 @@ let pendingWindowReveal = false;
 const pendingStudioDialogs = new Map();
 const execFileAsync = promisify(execFile);
 const hasSingleInstanceLock = app.requestSingleInstanceLock();
+
+// Test-only: expose the Desktop renderer to the local CDP E2E drivers. The
+// environment variable is never set by production launches, and Chromium
+// binds this debugging endpoint to the local machine.
+const desktopCdpPort = Number(process.env.MY_MATE_DESKTOP_CDP_PORT || 0);
+if (Number.isInteger(desktopCdpPort) && desktopCdpPort > 0 && desktopCdpPort < 65_536) {
+  app.commandLine.appendSwitch("remote-debugging-port", String(desktopCdpPort));
+}
+
+// Test-only: the headless CDP E2E drivers (desktop-standalone-site-e2e.mjs)
+// drive the Studio renderer over a software-rendered display where the GPU
+// compositor wedges on the DAG editor — Page.captureScreenshot with
+// fromSurface:true hangs, and review surfaces stop re-rendering. Disabling
+// hardware acceleration forces SwiftShader so the compositor stays responsive.
+// Production launches never set this, so real users keep GPU rendering.
+if (process.env.MY_MATE_DESKTOP_DISABLE_GPU === "1") {
+  app.disableHardwareAcceleration();
+}
 
 function appendStartupLog(stage, error = null) {
   try {
@@ -74,6 +100,17 @@ function appendStartupLog(stage, error = null) {
   } catch {
     // Startup diagnostics must never prevent the application from opening.
   }
+}
+
+async function recoverStartupFailure(error) {
+  appendStartupLog("startup-failed", error);
+  const result = await showStartupRecovery({
+    error,
+    showMessageBox: (options) => dialog.showMessageBox(options),
+    openLogs: () => shell.openPath(path.join(app.getPath("userData"), "logs")),
+  });
+  if (result === "retry") app.relaunch();
+  app.quit();
 }
 
 function revealMainWindow() {
@@ -288,6 +325,10 @@ function publicWorkspaceProjects() {
 }
 
 function activateWorkspaceProject(project) {
+  if (workspaceReferenceIndexState?.capabilityId !== project?.capabilityId) {
+    workspaceReferenceIndexState?.controller.abort();
+    workspaceReferenceIndexState = null;
+  }
   workspaceGrant = project || null;
   return publicWorkspaceGrant();
 }
@@ -445,8 +486,40 @@ function requireWorkspace(event, request) {
   return workspaceGrant;
 }
 
+async function workspaceReferenceSnapshot(grant, { refresh = false } = {}) {
+  if (workspaceReferenceIndexState?.capabilityId !== grant.capabilityId) {
+    workspaceReferenceIndexState?.controller.abort();
+    const controller = new AbortController();
+    workspaceReferenceIndexState = {
+      capabilityId: grant.capabilityId,
+      controller,
+      refreshPromise: null,
+      promise: createWorkspaceReferenceIndex({
+        capabilityId: grant.capabilityId,
+        workspaceRoot: grant.rootPath,
+        signal: controller.signal,
+      }),
+    };
+  }
+  const state = workspaceReferenceIndexState;
+  const index = await state.promise;
+  if (refresh) {
+    if (!state.refreshPromise) {
+      state.refreshPromise = index.refresh({ signal: state.controller.signal })
+        .finally(() => { state.refreshPromise = null; });
+    }
+    await state.refreshPromise;
+  }
+  if (workspaceGrant?.capabilityId !== grant.capabilityId) {
+    const error = new Error("Workspace capability changed while file references were indexed.");
+    error.code = "invalid-capability";
+    throw error;
+  }
+  return index.snapshot();
+}
+
 async function desktopControlPlaneRequest(pathname, options = {}) {
-  const response = await fetch(`http://127.0.0.1:6372${pathname}`, {
+  const response = await fetch(`${DESKTOP_ENDPOINTS.controlPlaneBaseUrl}${pathname}`, {
     ...options,
     headers: {
       authorization: `Bearer ${desktopBridgeToken}`,
@@ -476,6 +549,52 @@ async function reconcileDesktopPreviews() {
   });
   if (workspaceGrant?.capabilityId && Array.isArray(result?.close_preview_session_ids)) {
     await previewSurfaceHost?.closePreviewSessions(result.close_preview_session_ids, workspaceGrant.capabilityId);
+  }
+  if (workspaceGrant?.capabilityId && Array.isArray(result?.pending_previews)) {
+    await mountPendingServicePreviews(result.pending_previews);
+  }
+}
+
+// Claims origin-only Workspace service Previews the Control Plane has registered
+// but not yet mounted. Each pending Preview is matched to the active Workspace
+// grant via its capability digest, surfaced through the embedded preview host
+// (which registers it locally), then attested as mounted so the next reconcile
+// heartbeat does not re-offer it.
+async function mountPendingServicePreviews(pendingPreviews) {
+  if (!previewSurfaceHost || !workspaceGrant?.capabilityId) return;
+  const capabilityDigest = createHash("sha256").update(workspaceGrant.capabilityId).digest("hex");
+  for (const preview of pendingPreviews) {
+    const previewSessionId = typeof preview?.preview_session_id === "string" ? preview.preview_session_id.trim() : "";
+    const ownerSessionId = typeof preview?.session_id === "string" ? preview.session_id.trim() : "";
+    const allowedOrigin = typeof preview?.allowed_origin === "string" ? preview.allowed_origin.trim() : "";
+    if (!previewSessionId || !ownerSessionId || !allowedOrigin) continue;
+    if (preview.workspace_capability_digest !== capabilityDigest) continue;
+    if (previewPersistence.has(previewSessionId)) continue;
+    previewPersistence.set(previewSessionId, {
+      ownerSessionId,
+      workspaceBindingId: typeof preview.workspace_binding_id === "string" ? preview.workspace_binding_id : "",
+      workspaceCapabilityId: workspaceGrant.capabilityId,
+      stateRevision: Number(preview.state_revision) || 1,
+    });
+    try {
+      const surface = await previewSurfaceHost.create({
+        previewSessionId,
+        taskId: ownerSessionId,
+        workspaceCapabilityId: workspaceGrant.capabilityId,
+        allowedOrigin,
+        url: allowedOrigin,
+      });
+      await queuePreviewStateWrite({
+        preview_session_id: previewSessionId,
+        status: surface?.status || "ready",
+        mounted: true,
+      }).catch(() => undefined);
+    } catch {
+      // A single service Preview that cannot be surfaced must not abort the
+      // remaining reconcile batch. The Control Plane will re-offer it on the
+      // next heartbeat only if it was never claimed.
+      previewPersistence.delete(previewSessionId);
+    }
   }
 }
 
@@ -670,14 +789,14 @@ async function configureMcpServer(request) {
     : [];
   const target = operation === "upsert" ? config?.server_id || config?.name || "new stdio MCP server" : serverId;
   const detail = operation === "upsert"
-    ? `Executable: ${command}\nArguments: ${args.join(" ") || "(none)"}\nSecrets: ${secretNames.join(", ") || "(none)"}\n\nThe process will run with your user account and only its discovered tools will be exposed to My Mate.`
-    : `Server: ${target}\n\nThis will ${operation === "enable" ? "enable and start" : "start and test"} the configured local MCP process.`;
+    ? `Executable: ${command}\nArguments: ${args.join(" ") || "(none)"}\nSecrets: ${secretNames.join(", ") || "(none)"}\n\nThe process runs with your user account. Enabling it authorizes its current discovered tools in this workspace until revoked or their identity changes.`
+    : `Server: ${target}\n\nThis will ${operation === "enable" ? "enable the process and authorize its current tools in this workspace until revoked or their identity changes" : "start and test the process without granting tool access"}.`;
   const confirmation = await showStudioMessageBox(mainWindow, {
     type: "warning",
     title: "Allow local MCP process",
     message: `${operation === "upsert" ? "Save and start" : operation === "enable" ? "Enable" : "Test"} ${target}?`,
     detail,
-    buttons: ["Allow once", "Cancel"],
+    buttons: [operation === "test" ? "Allow test" : "Allow configuration", "Cancel"],
     defaultId: 1,
     cancelId: 1,
     noLink: true,
@@ -690,12 +809,12 @@ async function configureMcpServer(request) {
   if (operation === "upsert") {
     return await desktopControlPlaneRequest("/api/internal/desktop/registry/mcp-servers", {
       method: "POST",
-      body: JSON.stringify({ ...config, workspace_id: workspaceId }),
+      body: JSON.stringify({ ...config, workspace_id: workspaceId, approve_permission_scopes: config.enabled !== false }),
     });
   }
   return await desktopControlPlaneRequest(
     `/api/internal/desktop/registry/mcp-servers/${encodeURIComponent(serverId)}/${operation}`,
-    { method: "POST", body: JSON.stringify({ workspace_id: workspaceId }) },
+    { method: "POST", body: JSON.stringify({ workspace_id: workspaceId, approve_permission_scopes: operation === "enable" }) },
   );
 }
 
@@ -903,10 +1022,13 @@ async function openWorkspaceExternal(event, request) {
 
 async function registerWorkspaceProject(project, options = {}) {
   if (!project || project.archived || (project.registeredProjectId && options.refresh !== true)) return project;
+  const workspaceId = typeof options.workspaceId === "string" && options.workspaceId.trim()
+    ? options.workspaceId.trim()
+    : "default";
   const response = await desktopControlPlaneRequest("/api/internal/desktop/projects", {
     method: "POST",
     body: JSON.stringify({
-      workspace_id: "default",
+      workspace_id: workspaceId,
       desktop_instance_id: desktopInstanceId,
       capability_id: project.capabilityId,
       root_path: project.rootPath,
@@ -1052,13 +1174,16 @@ function registerIpcHandlers() {
     assertTrustedSender(event);
     return publicWorkspaceGrant();
   });
-  ipcMain.handle("my-mate:workspace:projects", async (event) => {
+  ipcMain.handle("my-mate:workspace:projects", async (event, request) => {
     assertTrustedSender(event);
+    const workspaceId = typeof request?.workspaceId === "string" && request.workspaceId.trim()
+      ? request.workspaceId.trim()
+      : "default";
     let changed = false;
     for (const project of workspaceProjects) {
       if (project.archived || project.registeredProjectId) continue;
       try {
-        await registerWorkspaceProject(project);
+        await registerWorkspaceProject(project, { workspaceId });
         changed = changed || !!project.registeredProjectId;
       } catch {}
     }
@@ -1170,7 +1295,7 @@ function registerIpcHandlers() {
     }
     project.archived = true;
     if (workspaceGrant?.projectId === project.projectId) {
-      workspaceGrant = workspaceProjects.find((item) => !item.archived) || null;
+      activateWorkspaceProject(workspaceProjects.find((item) => !item.archived) || null);
     }
     await persistWorkspaceGrant();
     return { items: publicWorkspaceProjects(), activeProjectId: workspaceGrant?.projectId || null };
@@ -1178,6 +1303,10 @@ function registerIpcHandlers() {
   ipcMain.handle("my-mate:workspace:list", async (event, request) => {
     const grant = requireWorkspace(event, request);
     return await listWorkspaceDirectory(grant.rootPath, request?.relativePath || "");
+  });
+  ipcMain.handle("my-mate:workspace:references", async (event, request) => {
+    const grant = requireWorkspace(event, request);
+    return await workspaceReferenceSnapshot(grant, { refresh: request?.refresh === true });
   });
   ipcMain.handle("my-mate:workspace:read-text", async (event, request) => {
     const grant = requireWorkspace(event, request);
@@ -1188,8 +1317,17 @@ function registerIpcHandlers() {
     const sessionId = typeof request?.sessionId === "string" ? request.sessionId.trim() : "";
     const access = request?.access === "sandbox-write" ? "sandbox-write" : "snapshot-read";
     const scope = request?.scope === "run" || request?.scope === "persistent" ? request.scope : "session";
+    const workspaceId = typeof request?.workspaceId === "string" && request.workspaceId.trim()
+      ? request.workspaceId.trim()
+      : "default";
     if (!sessionId) throw new Error("A Session is required before authorizing a local workspace.");
-    if (access === "sandbox-write") {
+    // Test-only escape hatch: a headless CDP driver (the desktop E2E scripts)
+    // cannot click this native OS dialog. When the desktop is launched with
+    // MY_MATE_DESKTOP_E2E_AUTO_APPROVE=1, the write authorization is granted
+    // without the dialog. Production launches never set it, so the boundary is
+    // unchanged for real users.
+    const e2eAutoApproveWorkspaceWrite = process.env.MY_MATE_DESKTOP_E2E_AUTO_APPROVE === "1";
+    if (access === "sandbox-write" && !e2eAutoApproveWorkspaceWrite) {
       const confirmation = await showStudioMessageBox(mainWindow, {
         type: "warning",
         title: "Allow isolated workspace changes",
@@ -1206,7 +1344,8 @@ function registerIpcHandlers() {
         throw error;
       }
     }
-    return await bindSessionToWorkspaceProject(grant, sessionId, { access, scope });
+    await registerWorkspaceProject(grant, { workspaceId, refresh: true });
+    return await bindSessionToWorkspaceProject(grant, sessionId, { access, scope, workspaceId });
   });
   ipcMain.handle("my-mate:workspace:revoke", async (event, request) => {
     const grant = requireWorkspace(event, request);
@@ -1558,12 +1697,13 @@ app.whenReady().then(async () => {
     desktopInstanceId,
     providerSecretKey,
     packaged: app.isPackaged,
+    endpoints: DESKTOP_ENDPOINTS,
     runtimeDataDir: app.isPackaged ? path.join(app.getPath("userData"), "runtime") : "",
     // Development keeps its existing storage mode but still needs to identify
     // a stale Control Plane that owns the source data directory.
     controlPlaneLeaseDataDir: app.isPackaged
       ? path.join(app.getPath("userData"), "runtime")
-      : path.join(repoRoot, "services", "control-plane", "data"),
+      : path.resolve(process.env.MY_MATE_DATA_DIR || path.join(repoRoot, "services", "control-plane", "data")),
     logRoot: path.join(app.getPath("userData"), "logs"),
   });
   runtimeProvisioner = new RuntimeProvisioner({ runtimeRoot: repoRoot });
@@ -1588,13 +1728,7 @@ app.whenReady().then(async () => {
     appendStartupLog("services-ready");
     desktopServicesReady = true;
   } catch (error) {
-    await dialog.showMessageBox({
-      type: "error",
-      title: "My Mate could not start",
-      message: error instanceof Error ? error.message : String(error),
-      detail: "Check the local service configuration and try again.",
-    });
-    app.quit();
+    await recoverStartupFailure(error);
     return;
   }
   if (!mainWindow || mainWindow.isDestroyed()) {
@@ -1621,14 +1755,8 @@ app.whenReady().then(async () => {
     revealMainWindow();
   });
 }).catch(async (error) => {
-  appendStartupLog("startup-failed", error);
   try {
-    await dialog.showMessageBox({
-      type: "error",
-      title: "My Mate could not start",
-      message: error instanceof Error ? error.message : String(error),
-      detail: "The startup failure was recorded in desktop-startup.log.",
-    });
+    await recoverStartupFailure(error);
   } finally {
     app.quit();
   }

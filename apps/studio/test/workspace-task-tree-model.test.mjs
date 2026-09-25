@@ -4,6 +4,7 @@ import {
   groupWorkspaceTasks,
   reassignSessionProjectMetadata,
 } from "../src/workspace-task-tree-model.js";
+import { createAppRenderHarness, createStudioState, indexAppFunctions } from "./helpers/app-render-harness.mjs";
 
 const projects = [
   { projectId: "local-a", registeredProjectId: "project-a", name: "Alpha", rootPath: "C:/alpha" },
@@ -74,4 +75,93 @@ test("patches only Project metadata after a durable task reassignment", () => {
     },
   });
   assert.notEqual(updated, session);
+});
+
+test("task creation refresh waits for the workspace binding before inventory load", async () => {
+  const source = await (await import("node:fs/promises")).readFile(new URL("../src/app.js", import.meta.url), "utf8");
+  assert.match(
+    source,
+    /workspaceRefreshPromise = workspaceBindingPromise\s*\.then\(refreshWorkspaceInventory, refreshWorkspaceInventory\)/u,
+  );
+});
+
+test("new task entry does not start its turn before Desktop binding completes", async () => {
+  const events = [];
+  let resolveBinding;
+  const binding = new Promise((resolve) => { resolveBinding = resolve; });
+  const state = createStudioState({
+    selectedSessionId: "",
+    planner: {
+      intent: "Create the assigned task",
+      templateLocked: false,
+      executionRouteMode: "auto",
+      templateId: "",
+      conversationProviderConnectionId: "connection",
+      conversationModel: "model",
+    },
+    product: { autonomyMode: "assisted" },
+    desktop: {
+      available: true,
+      loading: false,
+      workspace: { capabilityId: "capability", name: "hichenai" },
+    },
+    pendingConversationFiles: [],
+    attachmentSaving: false,
+  });
+  const extracted = [
+    "sendOrchestratorMessage",
+    "taskComposerScopeKey",
+    "ownsTaskConversationRequest",
+    "moveNewTaskComposerContinuityToSession",
+    "readPersistedConversationQueue",
+    "conversationQueueStorageKey",
+  ];
+  const excluded = [...indexAppFunctions().keys()].filter((name) => !extracted.includes(name));
+  const harness = createAppRenderHarness({
+    functions: ["sendOrchestratorMessage"],
+    exclude: excluded,
+    globals: {
+      workspaceSelectionGeneration: 0,
+      taskComposerContinuityByScope: new Map(),
+      ownsTaskWorkspaceSelection: (sessionId, generation) =>
+        state.selectedSessionId === sessionId && generation === 0,
+      desktopHost: { workspace: {} },
+      activeConversationForSelectedSession: () => false,
+      conversationQueueForSession: () => [],
+      planningBlocksTaskComposerSend: () => false,
+      parseWorkflowCommand: () => null,
+      getSelectedConversationTarget: () => ({ connection: { connection_id: "connection" }, model: "model" }),
+      workspaceMentionFiles: () => [],
+      taskExecutionRouteRequest: () => ({ mode: "auto" }),
+      request: async (path) => path === "/api/sessions"
+        ? { session: { session_id: "new-task" }, conversation_deferred: true }
+        : { items: [] },
+      ensureDesktopWorkspaceBinding: () => binding,
+      sendConversationSocketTurn: async (sessionId) => {
+        events.push(["turn", sessionId]);
+      },
+      loadMissions: async () => {},
+      loadSessions: async () => {},
+      loadWorkspaceTaskInventory: async () => {},
+      loadSessionWorkspace: async () => {},
+      loadInbox: async () => {},
+      render: () => {},
+      renderTaskWorkspaceSurface: () => {},
+      conversationSocketAuth: () => ({}),
+      crypto: { randomUUID: () => "request-id" },
+    },
+    state,
+  });
+
+  const send = harness.fns.sendOrchestratorMessage();
+  for (let attempt = 0; attempt < 8 && harness.state.selectedSessionId !== "new-task"; attempt += 1) {
+    await Promise.resolve();
+  }
+  assert.equal(harness.state.selectedSessionId, "new-task");
+  assert.deepEqual(events, []);
+  harness.state.selectedSessionId = "existing-task";
+  resolveBinding();
+  await send;
+  assert.deepEqual(events, [["turn", "new-task"]]);
+  assert.equal(harness.state.selectedSessionId, "existing-task");
 });

@@ -1,6 +1,8 @@
 import type { HarnessEvidenceEvent } from "../types.js";
 import { BaseProviderSession } from "./base-session.js";
 import { asRecord, asString, normalizeUsage, textFromContent } from "./utils.js";
+import { normalizeTerminalOutcome } from "@my-mate/shared-types/runtime-protocol";
+import { effectReceipt } from "./effect-receipt.js";
 
 export class ClaudeSdkProviderSession extends BaseProviderSession {
   private readonly blockKinds = new Map<number, string>();
@@ -38,6 +40,9 @@ export class ClaudeSdkProviderSession extends BaseProviderSession {
 
     if (type === "result") {
       this.begin(value);
+      this.terminalOutcome = record.is_error === true || asString(record.subtype) === "error"
+        ? "failed"
+        : normalizeTerminalOutcome(asString(record.subtype) || "completed") || "completed";
       const events = [...this.flushTextBuffers(), ...this.flushThinkingBuffers()];
       const usageValue = record.usage ?? asRecord(record.message)?.usage;
       const usage = normalizeUsage(usageValue, {
@@ -52,7 +57,7 @@ export class ClaudeSdkProviderSession extends BaseProviderSession {
         events.push(this.emit("error", asString(record.result) || "Claude provider error.", { payload: record }));
       }
       events.push(this.emit("model_turn", "Claude model turn completed.", {
-        payload: { phase: "completed", subtype: record.subtype ?? null },
+        payload: { phase: "completed", subtype: record.subtype ?? null, terminal_outcome: this.terminalOutcome },
       }));
       return events;
     }
@@ -86,6 +91,7 @@ export class ClaudeSdkProviderSession extends BaseProviderSession {
           id,
           output: block.content ?? "",
           is_error: block.is_error === true,
+          ...effectReceipt(id, block.content ?? "", block.is_error === true ? "failed" : "completed"),
         },
       })];
     }

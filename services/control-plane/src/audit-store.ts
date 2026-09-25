@@ -8,6 +8,7 @@ import type {
 import { AUDIT_EVENTS_DIR } from "./config.js";
 import { getActiveWorkspaceId } from "./request-security.js";
 import { getJsonStorageBackend } from "./storage-backend.js";
+import { appendPrimaryAuditEvent, listPrimaryAuditEvents } from "./relational/artifact-governance/primary-store.js";
 import { nowIso } from "./utils.js";
 
 function workspaceAuditDir(workspaceId: string): string {
@@ -23,6 +24,8 @@ function digest(event: Omit<SecurityAuditEvent, "hash">): string {
 }
 
 function readWorkspaceAuditEvents(workspaceId: string): SecurityAuditEvent[] {
+  const relational = listPrimaryAuditEvents({ workspaceId, limit: 500_000 });
+  if (relational !== undefined) return relational;
   const storage = getJsonStorageBackend();
   return storage
     .listJsonFiles(workspaceAuditDir(workspaceId))
@@ -48,6 +51,16 @@ export function listAuditEvents(input: {
   const workspaceId = input.workspaceId || getActiveWorkspaceId();
   if (!workspaceId) return [];
   const limit = Math.min(500, Math.max(1, Math.floor(input.limit || 100)));
+  const relational = listPrimaryAuditEvents({
+    workspaceId,
+    principalId: input.principalId,
+    action: input.action,
+    resourceType: input.resourceType,
+    outcome: input.outcome,
+    since: input.since,
+    limit,
+  });
+  if (relational !== undefined) return relational;
   return readWorkspaceAuditEvents(workspaceId)
     .filter((event) => !input.principalId || event.principal_id === input.principalId)
     .filter((event) => !input.action || event.action === input.action)
@@ -96,6 +109,7 @@ export function appendAuditEvent(input: {
     created_at: nowIso(),
   };
   const event: SecurityAuditEvent = { ...withoutHash, hash: digest(withoutHash) };
+  appendPrimaryAuditEvent(event);
   getJsonStorageBackend().writeJson(auditPath(workspaceId, event.created_at, event.audit_id), event);
   return event;
 }

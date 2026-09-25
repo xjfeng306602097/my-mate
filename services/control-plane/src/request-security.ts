@@ -75,12 +75,19 @@ export function resolveTrustedRequestContext(
   const signature = req.header("x-my-mate-auth-signature");
   const secret = options.internalAuthSecret || "";
   if (!payload || !signature) {
-    if (options.allowDevelopmentIdentity !== false && !secret) {
+    // Development identity is an explicit local-only opt-in. Omitting the
+    // option must never turn an unauthenticated request into an owner context.
+    if (options.allowDevelopmentIdentity === true && !secret) {
       const context = developmentContext(req.header("x-my-mate-workspace-id") || "default");
       reconcileMembership(context.selected_workspace, context.principal);
       return { ok: true, context };
     }
     return { ok: false, status: 401, code: "trusted_identity_required", message: "A trusted Gateway identity is required." };
+  }
+  // A signed identity is a trust boundary. An empty secret must never become
+  // an implicit shared key (HMAC permits signing with the empty string).
+  if (!secret) {
+    return { ok: false, status: 401, code: "trusted_identity_secret_missing", message: "Trusted identity verification is not configured." };
   }
   const expected = createHmac("sha256", secret).update(payload).digest("base64url");
   const actualBuffer = Buffer.from(signature);
@@ -173,7 +180,7 @@ export function requiredPermission(req: Request): WorkspacePermission {
   if (path === "/memory-effectiveness" || path.startsWith("/memory-onboarding")) {
     return method === "GET" ? "memory.read" : "memory.write";
   }
-  if (/^\/sessions\/[^/]+\/memory-(?:recommendations|overlay|contexts)/u.test(path)) {
+  if (/^\/sessions\/[^/]+\/memory-(?:recommendations|overlay|contexts|reviews)/u.test(path)) {
     return method === "GET" ? "memory.read" : "memory.write";
   }
   if (/^\/sessions\/[^/]+\/memory-review$/u.test(path)) return "memory.review";

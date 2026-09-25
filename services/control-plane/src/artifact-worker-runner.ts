@@ -6,17 +6,14 @@ import path from "node:path";
 import { promisify } from "node:util";
 import { unzipSync } from "fflate";
 import { ARTIFACT_WORKER_IMAGE, RUNTIME_DOCKER_BIN } from "./config.js";
+import { runDockerContainer, type DockerExec } from "./docker-container-lifecycle.js";
+import { buildExecutionPermissionContract, dockerExecutionSecurityArgs } from "./execution-permission-contract.js";
+import { resolveForRead } from "./workspace-path-guard.js";
 
 const execFileAsync = promisify(execFile);
 const MAX_ARTIFACT_BYTES = 128 * 1024 * 1024;
 const MAX_PREVIEW_BYTES = 64 * 1024 * 1024;
-const SUPPORTED_EXTENSIONS = new Set(["pdf", "docx", "pptx", "xlsx"]);
-
-type DockerExec = (
-  executable: string,
-  args: string[],
-  options: Record<string, unknown>,
-) => Promise<{ stdout: string; stderr: string }>;
+export const ARTIFACT_WORKER_SUPPORTED_EXTENSIONS = new Set(["pdf", "docx", "pptx", "xlsx"]);
 
 export interface ArtifactWorkerRequest {
   outputName: string;
@@ -25,6 +22,7 @@ export interface ArtifactWorkerRequest {
   sourceContent?: Buffer | null;
   preferSourceConversion?: boolean;
   title?: string | null;
+  signal?: AbortSignal;
 }
 
 export interface ArtifactWorkerResult {
@@ -44,14 +42,32 @@ export class ArtifactWorkerError extends Error {
   }
 }
 
-function safeLeaf(value: string, fallback: string): string {
+function safeLeaf(value: string): string {
   const leaf = path.basename(value.trim().replaceAll("\\", "/"));
-  if (!leaf || leaf === "." || leaf === ".." || leaf.includes("\0")) return fallback;
+  if (!leaf || leaf === "." || leaf === ".." || leaf.includes("\0")) {
+    throw new ArtifactWorkerError("artifact_output_name_invalid", "Artifact Worker requires a non-empty output file name.");
+  }
   return leaf.slice(0, 180);
 }
 
 function extensionOf(fileName: string): string {
   return path.extname(fileName).slice(1).toLowerCase();
+}
+
+/** Normalize and validate the public Worker filename before approval or execution. */
+export function normalizeArtifactWorkerOutputName(value: unknown): string {
+  if (typeof value !== "string" || !value.trim()) {
+    throw new ArtifactWorkerError("artifact_output_name_invalid", "Artifact Worker requires an output file name.");
+  }
+  const outputName = safeLeaf(value);
+  const extension = extensionOf(outputName);
+  if (!extension || !ARTIFACT_WORKER_SUPPORTED_EXTENSIONS.has(extension)) {
+    throw new ArtifactWorkerError(
+      "artifact_format_unsupported",
+      `Artifact Worker supports PDF, DOCX, PPTX, and XLSX; ${extension ? `.${extension}` : "a missing extension"} is not enabled.`,
+    );
+  }
+  return outputName;
 }
 
 function sha256(value: Buffer): string {
@@ -92,11 +108,11 @@ function validateMagic(content: Buffer, extension: string): void {
 function readBoundedFile(filePath: string, maxBytes: number, code: string): Buffer {
   let stats: fs.Stats;
   try {
-    stats = fs.statSync(filePath);
+    stats = fs.lstatSync(filePath);
   } catch {
     throw new ArtifactWorkerError(code, "Artifact Worker output is missing or cannot be read.");
   }
-  if (!stats.isFile() || stats.size <= 0 || stats.size > maxBytes) {
+  if (stats.isSymbolicLink() || !stats.isFile() || stats.size <= 0 || stats.size > maxBytes) {
     throw new ArtifactWorkerError(code, "Artifact Worker output is missing or exceeds the configured size limit.");
   }
   try {
@@ -114,7 +130,19 @@ function resolveOutputFile(root: string, value: unknown, expectedName?: string):
   if (leaf !== value || (expectedName && leaf !== expectedName)) {
     throw new ArtifactWorkerError("artifact_manifest_invalid", "Artifact Worker manifest contains an invalid output path.");
   }
-  const resolved = path.resolve(root, leaf);
+  const candidate = path.resolve(root, leaf);
+  let resolved: string;
+  if (fs.existsSync(candidate)) {
+    try {
+      resolved = resolveForRead(root, leaf);
+    } catch {
+      throw new ArtifactWorkerError("artifact_manifest_invalid", "Artifact Worker output path is not a regular file inside its output directory.");
+    }
+  } else {
+    // Keep a missing declared output classified as artifact_output_invalid by
+    // readBoundedFile; the path itself is still constrained to the output root.
+    resolved = candidate;
+  }
   if (path.dirname(resolved) !== path.resolve(root)) {
     throw new ArtifactWorkerError("artifact_manifest_invalid", "Artifact Worker output escaped its output directory.");
   }
@@ -162,6 +190,12 @@ function dockerFailure(error: unknown): ArtifactWorkerError {
       // Docker may mix progress output with the Worker's final JSON error.
     }
   }
+  if (code === "docker_container_cleanup_failed") {
+    return new ArtifactWorkerError(
+      "artifact_worker_cleanup_failed",
+      "The Artifact Worker stopped, but Docker could not confirm container cleanup. Check the local Docker runtime before retrying.",
+    );
+  }
   if (code === "ENOENT") {
     return new ArtifactWorkerError("artifact_worker_docker_unavailable", "Docker is unavailable, so the Artifact Worker could not start.");
   }
@@ -208,21 +242,15 @@ export async function runArtifactWorker(
   input: ArtifactWorkerRequest,
   dependencies: { execDocker?: DockerExec } = {},
 ): Promise<ArtifactWorkerResult> {
-  const outputName = safeLeaf(input.outputName, "generated-output.bin");
+  const outputName = normalizeArtifactWorkerOutputName(input.outputName);
   const extension = extensionOf(outputName);
-  if (!SUPPORTED_EXTENSIONS.has(extension)) {
-    throw new ArtifactWorkerError(
-      "artifact_format_unsupported",
-      `Artifact Worker supports PDF, DOCX, PPTX, and XLSX; .${extension || "bin"} is not enabled.`,
-    );
-  }
   const inputRoot = fs.mkdtempSync(path.join(os.tmpdir(), "my-mate-artifact-input-"));
   const outputRoot = fs.mkdtempSync(path.join(os.tmpdir(), "my-mate-artifact-output-"));
   try {
     fs.chmodSync(inputRoot, 0o755);
     fs.chmodSync(outputRoot, 0o777);
     const sourceName = input.sourceContent?.length
-      ? safeLeaf(input.sourceName || `source.${extension}`, `source.${extension}`)
+      ? safeLeaf(input.sourceName || `source.${extension}`)
       : null;
     if (sourceName && input.sourceContent) {
       fs.writeFileSync(path.join(inputRoot, sourceName), input.sourceContent, { mode: 0o644 });
@@ -236,21 +264,30 @@ export async function runArtifactWorker(
       prefer_source_conversion: input.preferSourceConversion === true,
     };
     fs.writeFileSync(path.join(inputRoot, "request.json"), JSON.stringify(request), { encoding: "utf8", mode: 0o644 });
+    const contract = buildExecutionPermissionContract({
+      network: "none", workspaceAccess: "scoped_write", temporaryFilesystem: "/tmp:rw,noexec,nosuid,size=512m",
+      resources: { memory: "2g", cpus: "2", pids: "256" },
+    });
     const args = [
-      "run", "--pull", "never", "--rm", "--read-only", "--network", "none", "--cap-drop", "ALL",
-      "--security-opt", "no-new-privileges", "--memory", "2g", "--cpus", "2", "--pids-limit", "256",
-      "--tmpfs", "/tmp:rw,noexec,nosuid,size=512m",
+      "run", "--pull", "never", "--rm", ...dockerExecutionSecurityArgs(contract),
       "--mount", `type=bind,source=${inputRoot},target=/input,readonly`,
       "--mount", `type=bind,source=${outputRoot},target=/output`,
       ARTIFACT_WORKER_IMAGE,
     ];
     try {
       const executeDocker = dependencies.execDocker || execFileAsync as DockerExec;
-      await executeDocker(RUNTIME_DOCKER_BIN, args, {
-        timeout: 180_000,
-        windowsHide: true,
-        maxBuffer: 2 * 1024 * 1024,
-        env: { ...process.env },
+      await runDockerContainer({
+        executable: RUNTIME_DOCKER_BIN,
+        args,
+        timeoutMs: 180_000,
+        namePrefix: "my-mate-artifact",
+        execute: executeDocker,
+        signal: input.signal,
+        options: {
+          windowsHide: true,
+          maxBuffer: 2 * 1024 * 1024,
+          env: { ...process.env },
+        },
       });
     } catch (error) {
       throw dockerFailure(error);

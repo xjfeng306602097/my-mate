@@ -1,5 +1,11 @@
 import type { RuntimeDispatchResult } from "./runtime-dispatcher.js";
 import type { ExecutionRef, RuntimeReportCallbackRequest } from "./types.js";
+import { recordLegacyCompatibilityReads } from "./legacy-compatibility-telemetry.js";
+
+export interface ExecutionRefNormalizationContext {
+  workspaceId?: string | null;
+  resourceId?: string | null;
+}
 
 function normalizeProviderRefs(
   value: Record<string, unknown> | null | undefined,
@@ -37,7 +43,7 @@ export function createExecutionRef(input?: {
   };
 }
 
-export function normalizeExecutionRef(value: unknown): ExecutionRef {
+export function normalizeExecutionRef(value: unknown, context?: ExecutionRefNormalizationContext): ExecutionRef {
   if (typeof value !== "object" || value === null || Array.isArray(value)) {
     return createEmptyExecutionRef();
   }
@@ -46,6 +52,10 @@ export function normalizeExecutionRef(value: unknown): ExecutionRef {
   const rawProviderRefs = typeof record.provider_refs === "object" && record.provider_refs !== null
     ? (record.provider_refs as Record<string, unknown>)
     : null;
+  const hasLegacyTaskId = Object.prototype.hasOwnProperty.call(record, "openclaw_task_id")
+    || Object.prototype.hasOwnProperty.call(rawProviderRefs || {}, "openclaw_task_id");
+  const hasLegacySessionId = Object.prototype.hasOwnProperty.call(record, "openclaw_session_id")
+    || Object.prototype.hasOwnProperty.call(rawProviderRefs || {}, "openclaw_session_id");
   const providerRefs = normalizeProviderRefs(rawProviderRefs);
 
   const legacyTaskId =
@@ -60,6 +70,23 @@ export function normalizeExecutionRef(value: unknown): ExecutionRef {
       : record.openclaw_session_id === null
         ? null
         : typeof rawProviderRefs?.openclaw_session_id === "string" ? rawProviderRefs.openclaw_session_id : null;
+
+  if (context?.workspaceId && (hasLegacyTaskId || hasLegacySessionId)) {
+    recordLegacyCompatibilityReads([
+      ...(hasLegacyTaskId ? [{
+        workspaceId: context.workspaceId,
+        kind: "execution_ref_openclaw_id" as const,
+        resourceId: context.resourceId,
+        field: "execution_ref.openclaw_task_id",
+      }] : []),
+      ...(hasLegacySessionId ? [{
+        workspaceId: context.workspaceId,
+        kind: "execution_ref_openclaw_id" as const,
+        resourceId: context.resourceId,
+        field: "execution_ref.openclaw_session_id",
+      }] : []),
+    ]);
+  }
 
   return {
     job_id: typeof record.job_id === "string" ? record.job_id : null,

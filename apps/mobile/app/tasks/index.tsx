@@ -14,6 +14,7 @@ import {
 import { archiveSession, createSession, getMissions, unarchiveSession, type SessionListVisibility } from "@/lib/api";
 import { formatStatus, formatTime } from "@/lib/format";
 import type { MissionListItem, MissionRouteSummary } from "@/lib/types";
+import { missionSpecOf, missionViewOf } from "@/lib/mission-projection";
 import { EmptyState } from "@/components/empty-state";
 import { Badge, Panel, PrimaryButton, Screen, Section } from "@/components/ui";
 
@@ -210,8 +211,8 @@ export default function TasksScreen() {
             />
           ) : (
             items.map((mission) => {
-              const spec = mission.mission_spec || mission.mission_snapshot?.spec || null;
-              const view = mission.mission_view;
+              const spec = missionSpecOf(mission);
+              const view = missionViewOf(mission);
               const routeLabel = view?.routeLabel || getMissionListRouteLabel(spec?.route);
               const pipelineSummary = spec?.pipelineSummary;
               const checkpointSummary = spec?.checkpointSummary;

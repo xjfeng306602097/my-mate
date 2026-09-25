@@ -31,6 +31,11 @@ import type {
   MemorySyncRun,
 } from "./types.js";
 import { nowIso } from "./utils.js";
+import {
+  listPrimaryMemoryExternalSources, listPrimaryMemorySyncRuns, readPrimaryExternalBinding,
+  readPrimaryMemoryExternalSource, writePrimaryExternalBinding, writePrimaryMemoryExternalSource,
+  writePrimaryMemorySyncRun, writePrimaryMemorySyncItems,
+} from "./relational/memory/primary-store.js";
 
 interface ExternalBinding {
   schema_version: 1;
@@ -152,28 +157,36 @@ export function createMemoryExternalSource(input: {
     created_at: timestamp,
     updated_at: timestamp,
   };
+  writePrimaryMemoryExternalSource(source);
   getJsonStorageBackend().writeJson(sourcePath(targetWorkspaceId, source.source_id), source);
   return source;
 }
 
 export function listMemoryExternalSources(targetWorkspaceId = workspaceId()): MemoryExternalSource[] {
+  const relational = listPrimaryMemoryExternalSources(targetWorkspaceId);
+  if (relational !== undefined) return relational;
   return getJsonStorageBackend().listJsonFiles(sourceDir(targetWorkspaceId))
     .map((file) => getJsonStorageBackend().readJson<MemoryExternalSource>(file))
     .sort((left, right) => left.name.localeCompare(right.name));
 }
 
 export function getMemoryExternalSource(sourceId: string): MemoryExternalSource | null {
+  const relational = readPrimaryMemoryExternalSource(sourceId, workspaceId());
+  if (relational !== undefined) return relational;
   const storage = getJsonStorageBackend();
   const file = sourcePath(workspaceId(), sourceId);
   return storage.exists(file) ? storage.readJson<MemoryExternalSource>(file) : null;
 }
 
 function saveSource(source: MemoryExternalSource): MemoryExternalSource {
+  writePrimaryMemoryExternalSource(source);
   getJsonStorageBackend().writeJson(sourcePath(source.workspace_id, source.source_id), source);
   return source;
 }
 
 function getBinding(source: MemoryExternalSource, externalId: string): ExternalBinding | null {
+  const relational = readPrimaryExternalBinding(source.source_id, externalId);
+  if (relational !== undefined) return relational as ExternalBinding | null;
   const storage = getJsonStorageBackend();
   const file = bindingPath(source.workspace_id, source.source_id, externalId);
   return storage.exists(file) ? storage.readJson<ExternalBinding>(file) : null;
@@ -191,6 +204,7 @@ function saveBinding(source: MemoryExternalSource, item: MemoryExternalItem, mem
     last_synced_digest: digest(memory.content),
     updated_at: nowIso(),
   };
+  writePrimaryExternalBinding(binding as unknown as Record<string, unknown>);
   getJsonStorageBackend().writeJson(bindingPath(source.workspace_id, source.source_id, item.external_id), binding);
   return binding;
 }
@@ -341,6 +355,17 @@ export function ingestExternalMemoryBatch(input: {
     error: null,
     completed_at: timestamp,
   };
+  writePrimaryMemorySyncRun(run);
+  // A durable per-item receipt supports reconciliation without retaining the
+  // external content itself.  Full content stays in the canonical Memory row.
+  writePrimaryMemorySyncItems(run.sync_id, items.map((item) => ({
+    external_id: item.external_id,
+    external_version: item.external_version,
+    kind: item.kind,
+    content_digest: digest(item.content),
+    deleted: item.deleted === true,
+    outcome: "received",
+  })));
   getJsonStorageBackend().writeJson(syncPath(source.workspace_id, run.sync_id), run);
   return run;
 }
@@ -393,6 +418,8 @@ export function acknowledgeExternalConflict(conflict: MemoryConflictRecord, memo
 }
 
 export function listMemorySyncRuns(sourceId?: string): MemorySyncRun[] {
+  const relational = listPrimaryMemorySyncRuns(workspaceId(), sourceId);
+  if (relational !== undefined) return relational;
   return getJsonStorageBackend().listJsonFiles(path.join(MEMORY_SYNC_RUNS_DIR, encodeURIComponent(workspaceId())))
     .map((file) => getJsonStorageBackend().readJson<MemorySyncRun>(file))
     .filter((item) => !sourceId || item.source_id === sourceId)

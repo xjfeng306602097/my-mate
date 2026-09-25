@@ -4,7 +4,8 @@ import { getActivePrincipalId, getActiveWorkspaceId } from "./request-security.j
 import { getJsonStorageBackend } from "./storage-backend.js";
 import type { MemorySettings } from "./types.js";
 import { nowIso } from "./utils.js";
-import { getProviderConnection } from "./provider-connection-store.js";
+import { getProviderConnection, hasVerifiedProviderModel } from "./provider-connection-store.js";
+import { readPrimaryMemorySettings, writePrimaryMemorySettings } from "./relational/memory/primary-store.js";
 
 export class MemorySettingsError extends Error {
   constructor(readonly code: string, message: string) {
@@ -276,7 +277,7 @@ function normalizeSettings(input: unknown, current: MemorySettings): MemorySetti
   }
   if (next.intelligence.provider_connection_id) {
     const connection = getProviderConnection(next.intelligence.provider_connection_id);
-    if (!connection || connection.status !== "active" || connection.verification?.status !== "verified" || !connection.base_url) {
+    if (!connection || connection.status !== "active" || !hasVerifiedProviderModel(connection) || !connection.base_url) {
       throw new MemorySettingsError(
         "memory_settings_invalid",
         "Memory Intelligence requires a verified Provider Connection with an HTTP endpoint.",
@@ -299,6 +300,12 @@ function normalizeSettings(input: unknown, current: MemorySettings): MemorySetti
 }
 
 export function getMemorySettings(workspaceId = getActiveWorkspaceId() || "default"): MemorySettings {
+  const relational = readPrimaryMemorySettings(workspaceId);
+  if (relational !== undefined) {
+    if (!relational || relational.workspace_id !== workspaceId) return defaultMemorySettings(workspaceId);
+    const defaults = defaultMemorySettings(workspaceId);
+    return { ...defaults, ...relational, background_review: { ...defaults.background_review, ...(relational.background_review || {}) }, automatic_recall: { ...defaults.automatic_recall, ...(relational.automatic_recall || {}) }, intelligence: { ...defaults.intelligence, ...(relational.intelligence || {}) }, scope_policy: { ...defaults.scope_policy, ...(relational.scope_policy || {}) }, retention: { ...defaults.retention, ...(relational.retention || {}) }, embedding: { ...defaults.embedding, ...(relational.embedding || {}) }, knowledge_graph: { ...defaults.knowledge_graph, ...(relational.knowledge_graph || {}) } };
+  }
   const storage = getJsonStorageBackend();
   const file = settingsPath(workspaceId);
   if (!storage.exists(file)) return defaultMemorySettings(workspaceId);
@@ -321,6 +328,7 @@ export function getMemorySettings(workspaceId = getActiveWorkspaceId() || "defau
 export function updateMemorySettings(input: unknown): MemorySettings {
   const workspaceId = getActiveWorkspaceId() || "default";
   const next = normalizeSettings(input, getMemorySettings(workspaceId));
+  writePrimaryMemorySettings(next);
   getJsonStorageBackend().writeJson(settingsPath(workspaceId), next);
   return next;
 }

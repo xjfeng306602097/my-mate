@@ -5,6 +5,18 @@ runtime. It connects to the Manager over WebSocket, registers capabilities,
 acknowledges jobs, executes a harness, emits ordered worker events and evidence,
 and exits when its lease is released.
 
+## Egress policy
+
+Set `MY_MATE_RUNTIME_WORKER_EGRESS_MODE=allowlist` together with a comma-separated
+`MY_MATE_RUNTIME_WORKER_EGRESS_ALLOWLIST` containing exact hosts or `host:port`
+entries to restrict Node/SDK `fetch` calls. The Control Plane passes these
+values to provisioned workers. `unrestricted` is the development default and
+requires an explicit `MY_MATE_RUNTIME_WORKER_ALLOW_UNRESTRICTED_EGRESS=1` in
+production; a production Worker otherwise refuses to start. Docker networking
+and arbitrary child-process traffic, including compatibility command harnesses,
+still need a host firewall, egress proxy, or CNI policy; the application guard
+does not claim to replace those controls.
+
 The stock image is built with a semantic-version tag rather than `latest` and
 publishes version, image reference, Git revision, build time, and source through
 `GET /health` and Worker registration metadata. The same values are stored as
@@ -123,3 +135,7 @@ MY_MATE_DOCKER_LIVE_PROVIDERS=auto npm run runtime-worker:agent-harness-smoke
 The Agent Harness smoke runs inside the built Worker image. It passes credentials
 to Docker by environment variable name, keeps them out of `RuntimeWorkerJob`, and
 requires workspace-derived output, correlated native tool evidence, and usage.
+
+## Known Limitations and Deferred Work
+
+OS-level sandbox enforcement and provider-specific live certification remain deployment concerns.

@@ -12,9 +12,9 @@ It is intended to answer four practical questions:
 
 This document builds on:
 
-- [`docs/08-current-status-and-next-steps.md`](/C:/project/my-mate/docs/08-current-status-and-next-steps.md)
-- [`docs/12-phased-implementation-plan.md`](/C:/project/my-mate/docs/12-phased-implementation-plan.md)
-- [`docs/13-dual-video-product-alignment.md`](/C:/project/my-mate/docs/13-dual-video-product-alignment.md)
+- [`docs/08-current-status-and-next-steps.md`](08-current-status-and-next-steps.md)
+- [`docs/12-phased-implementation-plan.md`](12-phased-implementation-plan.md)
+- [`docs/13-dual-video-product-alignment.md`](13-dual-video-product-alignment.md)
 
 ## Reference Baseline
 
@@ -81,24 +81,24 @@ like a fully mature desktop orchestration surface:
 
 | Area | Capability | Hermes Desktop baseline | My Mate current state | Status | Primary evidence | Main remaining gap |
 |---|---|---|---|---|---|---|
-| Workspace shell | Desktop workspace shell with left-nav and management panes | Hermes is a native chat-first desktop app with navigation and management surfaces | Studio already exposes `Missions`, `Sessions`, `Agents`, `Templates`, `Registry`, and `Settings` inside a `Desktop Workspace` shell | Completed | [apps/studio/src/app.js](/C:/project/my-mate/apps/studio/src/app.js), [apps/studio/README.md](/C:/project/my-mate/apps/studio/README.md) | Shell exists, but not yet as broad or polished as Hermes Desktop |
-| Workspace shell | Mission workspace center + evidence/right rail | Hermes uses a main work area plus a preview/management side rail | My Mate already has a Mission Workspace center plus a right rail for run state and evidence | Completed | [apps/studio/src/app.js](/C:/project/my-mate/apps/studio/src/app.js), [docs/08-current-status-and-next-steps.md](/C:/project/my-mate/docs/08-current-status-and-next-steps.md) | Right rail is evidence-oriented, but not yet a full desktop preview / file / tool-output rail |
-| Conversation and orchestration | Planning and execution in the same thread/workspace | Hermes keeps work continuous across sessions and surfaces | Session thread already projects plan, run, approvals, human input, artifacts, and runtime summaries back into the same flow | Completed | [docs/08-current-status-and-next-steps.md](/C:/project/my-mate/docs/08-current-status-and-next-steps.md) | Needs stronger Mission-above-Session framing |
-| Conversation and orchestration | Route comparison before confirmation | Hermes supports iterative conversation-driven work before commit | My Mate supports route comparison, plan revisions, plan options, compare-before-confirm guidance, and now a structured route diff read model | Completed | [services/control-plane/src/route-compare.ts](/C:/project/my-mate/services/control-plane/src/route-compare.ts), [apps/mobile/test/task-thread.test.ts](/C:/project/my-mate/apps/mobile/test/task-thread.test.ts) | Next step is richer compare selectors/history ergonomics |
-| Runtime steering | Intervention capture and patch proposal trail | Hermes product grammar assumes continuous task steering | My Mate already records interventions, produces `DagPatchRecord` proposals, exposes confirm/reject patch review, and persists operation-level patch outcomes | Completed | [services/control-plane/src/app.ts](/C:/project/my-mate/services/control-plane/src/app.ts), [services/api-gateway/test/app.test.ts](/C:/project/my-mate/services/api-gateway/test/app.test.ts) | Next gap is richer visual runtime graph editing, not patch capture |
-| Agent and registry | Agent, provider, skill, and runtime management | Hermes has settings panes, provider management, and management surfaces | Studio already has agent profiles, skills, registry, planner/runtime summaries, and execution runtime panels | Completed | [apps/studio/src/app.js](/C:/project/my-mate/apps/studio/src/app.js), [docs/07-visual-acceptance-guide.md](/C:/project/my-mate/docs/07-visual-acceptance-guide.md) | Still narrower than Hermes management breadth |
-| Mission model | Durable MissionSpec / orchestration contract | Hermes Desktop is backed by stable session/config/runtime contracts | My Mate now exposes a first-class `MissionSpecSummary`, persists route/output/revision contract metadata on sessions, and rebuilds mission projections through a shared Control Plane builder | Completed | [services/control-plane/src/mission-workspace.ts](/C:/project/my-mate/services/control-plane/src/mission-workspace.ts), [services/control-plane/src/app.ts](/C:/project/my-mate/services/control-plane/src/app.ts), [services/control-plane/test/mission-workspace.test.ts](/C:/project/my-mate/services/control-plane/test/mission-workspace.test.ts) | Next maturity step is runtime graph visibility, not MissionSpec existence |
-| Mission model | Work packages, checkpoints, outputs as first-class workspace surfaces | Hermes desktop and dashboard experiences read as work surfaces, not card piles | My Mate already shows stages, checkpoints, and work packages, but outputs/checkpoints are still not first-class enough | Partial | [apps/studio/src/app.js](/C:/project/my-mate/apps/studio/src/app.js), [docs/08-current-status-and-next-steps.md](/C:/project/my-mate/docs/08-current-status-and-next-steps.md) | Needs stronger top-level workspace ownership and output surfaces |
-| Authoring | Desktop workflow authoring workbench | Hermes offers rich management/control UI | Studio MVP can create/edit templates, nodes, edges, planner drafts, lineage, registry, and validation | Partial | [apps/studio/README.md](/C:/project/my-mate/apps/studio/README.md) | Still MVP and still heavily form-driven |
-| Authoring | Graph editing as a visual desktop canvas | Hermes desktop quality implies richer desktop-native controls | My Mate can edit DAGs, but graph editing is explicitly form-based and not drag-and-drop | Partial | [apps/studio/README.md](/C:/project/my-mate/apps/studio/README.md), [docs/08-current-status-and-next-steps.md](/C:/project/my-mate/docs/08-current-status-and-next-steps.md) | No visual graph canvas yet |
-| Comparison and audit | Workflow diff and version compare | Hermes has better mature session/task management ergonomics | My Mate now exposes `RouteCompareSummary` for option/revision/confirmed-vs-latest compare and renders the result in Mobile and Studio | Completed | [services/control-plane/src/route-compare.ts](/C:/project/my-mate/services/control-plane/src/route-compare.ts), [services/control-plane/test/app.test.ts](/C:/project/my-mate/services/control-plane/test/app.test.ts), [apps/mobile/app/tasks/[sessionId].tsx](/C:/project/my-mate/apps/mobile/app/tasks/[sessionId].tsx), [apps/studio/src/app.js](/C:/project/my-mate/apps/studio/src/app.js) | Needs richer interactive compare selector and history browser after P0 |
-| Runtime steering | Full live DAG patch application | Hermes product direction supports continuous steering and orchestration changes | `pause_for_replan`, `skip_node`, `add_node`, `change_parallelism`, and `resume_with_patch` now apply live, persist operation outcomes, and project resumed topology back into Mobile/Studio | Completed | [services/control-plane/src/app.ts](/C:/project/my-mate/services/control-plane/src/app.ts), [services/control-plane/test/app.test.ts](/C:/project/my-mate/services/control-plane/test/app.test.ts), [apps/mobile/app/tasks/[sessionId].tsx](/C:/project/my-mate/apps/mobile/app/tasks/[sessionId].tsx), [apps/studio/src/app.js](/C:/project/my-mate/apps/studio/src/app.js) | Next maturity step is visual graph patch preview/history ergonomics |
+| Workspace shell | Desktop workspace shell with left-nav and management panes | Hermes is a native chat-first desktop app with navigation and management surfaces | Studio already exposes `Missions`, `Sessions`, `Agents`, `Templates`, `Registry`, and `Settings` inside a `Desktop Workspace` shell | Completed | [apps/studio/src/app.js](../apps/studio/src/app.js), [apps/studio/README.md](../apps/studio/README.md) | Shell exists, but not yet as broad or polished as Hermes Desktop |
+| Workspace shell | Mission workspace center + evidence/right rail | Hermes uses a main work area plus a preview/management side rail | My Mate already has a Mission Workspace center plus a right rail for run state and evidence | Completed | [apps/studio/src/app.js](../apps/studio/src/app.js), [docs/08-current-status-and-next-steps.md](08-current-status-and-next-steps.md) | Right rail is evidence-oriented, but not yet a full desktop preview / file / tool-output rail |
+| Conversation and orchestration | Planning and execution in the same thread/workspace | Hermes keeps work continuous across sessions and surfaces | Session thread already projects plan, run, approvals, human input, artifacts, and runtime summaries back into the same flow | Completed | [docs/08-current-status-and-next-steps.md](08-current-status-and-next-steps.md) | Needs stronger Mission-above-Session framing |
+| Conversation and orchestration | Route comparison before confirmation | Hermes supports iterative conversation-driven work before commit | My Mate supports route comparison, plan revisions, plan options, compare-before-confirm guidance, and now a structured route diff read model | Completed | [services/control-plane/src/route-compare.ts](../services/control-plane/src/route-compare.ts), [apps/mobile/test/task-thread.test.ts](../apps/mobile/test/task-thread.test.ts) | Next step is richer compare selectors/history ergonomics |
+| Runtime steering | Intervention capture and patch proposal trail | Hermes product grammar assumes continuous task steering | My Mate already records interventions, produces `DagPatchRecord` proposals, exposes confirm/reject patch review, and persists operation-level patch outcomes | Completed | [services/control-plane/src/app.ts](../services/control-plane/src/app.ts), [services/api-gateway/test/app.test.ts](../services/api-gateway/test/app.test.ts) | Next gap is richer visual runtime graph editing, not patch capture |
+| Agent and registry | Agent, provider, skill, and runtime management | Hermes has settings panes, provider management, and management surfaces | Studio already has agent profiles, skills, registry, planner/runtime summaries, and execution runtime panels | Completed | [apps/studio/src/app.js](../apps/studio/src/app.js), [docs/07-visual-acceptance-guide.md](07-visual-acceptance-guide.md) | Still narrower than Hermes management breadth |
+| Mission model | Durable MissionSpec / orchestration contract | Hermes Desktop is backed by stable session/config/runtime contracts | My Mate now exposes a first-class `MissionSpecSummary`, persists route/output/revision contract metadata on sessions, and rebuilds mission projections through a shared Control Plane builder | Completed | [services/control-plane/src/mission-workspace.ts](../services/control-plane/src/mission-workspace.ts), [services/control-plane/src/app.ts](../services/control-plane/src/app.ts), [services/control-plane/test/mission-workspace.test.ts](../services/control-plane/test/mission-workspace.test.ts) | Next maturity step is runtime graph visibility, not MissionSpec existence |
+| Mission model | Work packages, checkpoints, outputs as first-class workspace surfaces | Hermes desktop and dashboard experiences read as work surfaces, not card piles | My Mate already shows stages, checkpoints, and work packages, but outputs/checkpoints are still not first-class enough | Partial | [apps/studio/src/app.js](../apps/studio/src/app.js), [docs/08-current-status-and-next-steps.md](08-current-status-and-next-steps.md) | Needs stronger top-level workspace ownership and output surfaces |
+| Authoring | Desktop workflow authoring workbench | Hermes offers rich management/control UI | Studio MVP can create/edit templates, nodes, edges, planner drafts, lineage, registry, and validation | Partial | [apps/studio/README.md](../apps/studio/README.md) | Still MVP and still heavily form-driven |
+| Authoring | Graph editing as a visual desktop canvas | Hermes desktop quality implies richer desktop-native controls | My Mate can edit DAGs, but graph editing is explicitly form-based and not drag-and-drop | Partial | [apps/studio/README.md](../apps/studio/README.md), [docs/08-current-status-and-next-steps.md](08-current-status-and-next-steps.md) | No visual graph canvas yet |
+| Comparison and audit | Workflow diff and version compare | Hermes has better mature session/task management ergonomics | My Mate now exposes `RouteCompareSummary` for option/revision/confirmed-vs-latest compare and renders the result in Mobile and Studio | Completed | [services/control-plane/src/route-compare.ts](../services/control-plane/src/route-compare.ts), [services/control-plane/test/app.test.ts](../services/control-plane/test/app.test.ts), [apps/mobile/app/tasks/[sessionId].tsx](../apps/mobile/app/tasks/[sessionId].tsx), [apps/studio/src/app.js](../apps/studio/src/app.js) | Needs richer interactive compare selector and history browser after P0 |
+| Runtime steering | Full live DAG patch application | Hermes product direction supports continuous steering and orchestration changes | `pause_for_replan`, `skip_node`, `add_node`, `change_parallelism`, and `resume_with_patch` now apply live, persist operation outcomes, and project resumed topology back into Mobile/Studio | Completed | [services/control-plane/src/app.ts](../services/control-plane/src/app.ts), [services/control-plane/test/app.test.ts](../services/control-plane/test/app.test.ts), [apps/mobile/app/tasks/[sessionId].tsx](../apps/mobile/app/tasks/[sessionId].tsx), [apps/studio/src/app.js](../apps/studio/src/app.js) | Next maturity step is visual graph patch preview/history ergonomics |
 | Desktop ergonomics | Voice mode | Hermes Desktop has voice input/output support | No desktop voice mode was found in My Mate | Not Started | [Hermes Desktop App](https://hermes-agent.nousresearch.com/docs/user-guide/desktop) | Requires audio capture, STT/TTS routing, session integration |
 | Desktop ergonomics | File browser for project workspace | Hermes Desktop can browse working directories and follow file activity | No desktop file browser surface was found in My Mate | Not Started | [Hermes Desktop App](https://hermes-agent.nousresearch.com/docs/user-guide/desktop) | Needs working-directory view, file preview, and selection model |
-| Desktop ergonomics | Drag-and-drop file attach in chat | Hermes supports dropping files into chat for the next message | My Mate now has a reference-first session attachment model, Studio context-file intake, Gateway routes, workspace projection, and Mobile/Studio preview surfaces | Partial | [services/control-plane/src/session-attachment-store.ts](/C:/project/my-mate/services/control-plane/src/session-attachment-store.ts), [services/control-plane/src/app.ts](/C:/project/my-mate/services/control-plane/src/app.ts), [services/api-gateway/src/app.ts](/C:/project/my-mate/services/api-gateway/src/app.ts), [apps/studio/src/app.js](/C:/project/my-mate/apps/studio/src/app.js), [apps/mobile/app/tasks/[sessionId].tsx](/C:/project/my-mate/apps/mobile/app/tasks/[sessionId].tsx) | Still missing native drag-and-drop upload and workspace file picker/browser |
-| Desktop ergonomics | Command palette, keyboard remap, zoom, UI language switch | Hermes exposes command palette, rebindable shortcuts, zoom, and in-app language switching | Studio now has a command palette, `Ctrl/Cmd+K`, command execution for workspace navigation and refresh, and keyboard navigation for mission/session inventories | Partial | [apps/studio/src/app.js](/C:/project/my-mate/apps/studio/src/app.js), [apps/studio/src/styles.css](/C:/project/my-mate/apps/studio/src/styles.css), [apps/studio/scripts/check.mjs](/C:/project/my-mate/apps/studio/scripts/check.mjs), [Hermes Desktop App](https://hermes-agent.nousresearch.com/docs/user-guide/desktop) | Still missing keyboard remapping, zoom controls, and in-app language switching |
-| Session management | Session search, archive, and session hygiene | Hermes supports session archive and direct session search by id | My Mate now supports session/mission search, archive/unarchive, hidden-state plumbing, filtered active/archived lists, and direct open by stable session id in Mobile and Studio | Completed | [services/control-plane/src/session-store.ts](/C:/project/my-mate/services/control-plane/src/session-store.ts), [services/control-plane/src/app.ts](/C:/project/my-mate/services/control-plane/src/app.ts), [apps/mobile/app/tasks/index.tsx](/C:/project/my-mate/apps/mobile/app/tasks/index.tsx), [apps/studio/src/app.js](/C:/project/my-mate/apps/studio/src/app.js) | Next maturity step is command-palette navigation across large inventories |
-| Management breadth | Cron, messaging channels, profiles breadth, agents/command-center breadth | Hermes Desktop and Dashboard surface cron, messaging, profiles, and broader multi-agent management | My Mate has registry/runtime foundations but not these broader management surfaces; docs also note unified dashboard is not implemented | Not Started | [Hermes Desktop App](https://hermes-agent.nousresearch.com/docs/user-guide/desktop), [Hermes Web Dashboard](https://hermes-agent.nousresearch.com/docs/user-guide/features/web-dashboard), [docs/08-current-status-and-next-steps.md](/C:/project/my-mate/docs/08-current-status-and-next-steps.md) | Needs broader product-management layer after core mission workspace closes |
+| Desktop ergonomics | Drag-and-drop file attach in chat | Hermes supports dropping files into chat for the next message | My Mate now has a reference-first session attachment model, Studio context-file intake, Gateway routes, workspace projection, and Mobile/Studio preview surfaces | Partial | [services/control-plane/src/session-attachment-store.ts](../services/control-plane/src/session-attachment-store.ts), [services/control-plane/src/app.ts](../services/control-plane/src/app.ts), [services/api-gateway/src/app.ts](../services/api-gateway/src/app.ts), [apps/studio/src/app.js](../apps/studio/src/app.js), [apps/mobile/app/tasks/[sessionId].tsx](../apps/mobile/app/tasks/[sessionId].tsx) | Still missing native drag-and-drop upload and workspace file picker/browser |
+| Desktop ergonomics | Command palette, keyboard remap, zoom, UI language switch | Hermes exposes command palette, rebindable shortcuts, zoom, and in-app language switching | Studio now has a command palette, `Ctrl/Cmd+K`, command execution for workspace navigation and refresh, and keyboard navigation for mission/session inventories | Partial | [apps/studio/src/app.js](../apps/studio/src/app.js), [apps/studio/src/styles.css](../apps/studio/src/styles.css), [apps/studio/scripts/check.mjs](../apps/studio/scripts/check.mjs), [Hermes Desktop App](https://hermes-agent.nousresearch.com/docs/user-guide/desktop) | Still missing keyboard remapping, zoom controls, and in-app language switching |
+| Session management | Session search, archive, and session hygiene | Hermes supports session archive and direct session search by id | My Mate now supports session/mission search, archive/unarchive, hidden-state plumbing, filtered active/archived lists, and direct open by stable session id in Mobile and Studio | Completed | [services/control-plane/src/session-store.ts](../services/control-plane/src/session-store.ts), [services/control-plane/src/app.ts](../services/control-plane/src/app.ts), [apps/mobile/app/tasks/index.tsx](../apps/mobile/app/tasks/index.tsx), [apps/studio/src/app.js](../apps/studio/src/app.js) | Next maturity step is command-palette navigation across large inventories |
+| Management breadth | Cron, messaging channels, profiles breadth, agents/command-center breadth | Hermes Desktop and Dashboard surface cron, messaging, profiles, and broader multi-agent management | My Mate has registry/runtime foundations but not these broader management surfaces; docs also note unified dashboard is not implemented | Not Started | [Hermes Desktop App](https://hermes-agent.nousresearch.com/docs/user-guide/desktop), [Hermes Web Dashboard](https://hermes-agent.nousresearch.com/docs/user-guide/features/web-dashboard), [docs/08-current-status-and-next-steps.md](08-current-status-and-next-steps.md) | Needs broader product-management layer after core mission workspace closes |
 
 ## Main Product Reading
 
@@ -659,9 +659,9 @@ Status:
 Current foundations:
 
 - `MissionSpecSummary` already exists in
-  [`services/control-plane/src/types.ts`](/C:/project/my-mate/services/control-plane/src/types.ts)
+  [`services/control-plane/src/types.ts`](../services/control-plane/src/types.ts)
 - session workspace and mission snapshot builders already exist in
-  [`services/control-plane/src/app.ts`](/C:/project/my-mate/services/control-plane/src/app.ts)
+  [`services/control-plane/src/app.ts`](../services/control-plane/src/app.ts)
 
 Implementation status:
 
@@ -676,10 +676,10 @@ Implementation status:
   data kept as compatibility fallback.
 - 2026-06-27: Control Plane MissionSpec/MissionSnapshot assembly now has a
   dedicated builder module in
-  [`services/control-plane/src/mission-workspace.ts`](/C:/project/my-mate/services/control-plane/src/mission-workspace.ts),
+  [`services/control-plane/src/mission-workspace.ts`](../services/control-plane/src/mission-workspace.ts),
   and session summary plus mission detail now read from the same canonical
   projection path instead of duplicating helper sprawl inside
-  [`services/control-plane/src/app.ts`](/C:/project/my-mate/services/control-plane/src/app.ts).
+  [`services/control-plane/src/app.ts`](../services/control-plane/src/app.ts).
 - Remaining work: extract the builder into a cleaner module, stabilize
   persistence metadata across older sessions, and broaden stale/running mission
   contract coverage.
@@ -688,7 +688,7 @@ Engineering tasks:
 
 - [x] CP: formalize MissionSpec read model shape
   - extend `MissionSpecSummary` or add a richer `MissionSpecDetail` type in
-    [`services/control-plane/src/types.ts`](/C:/project/my-mate/services/control-plane/src/types.ts)
+    [`services/control-plane/src/types.ts`](../services/control-plane/src/types.ts)
   - include:
     - objective
     - source brief
@@ -703,12 +703,12 @@ Engineering tasks:
 
 - [x] CP: centralize MissionSpec assembly
   - refactor MissionSpec assembly out of
-    [`services/control-plane/src/app.ts`](/C:/project/my-mate/services/control-plane/src/app.ts)
+    [`services/control-plane/src/app.ts`](../services/control-plane/src/app.ts)
     helper sprawl into a dedicated builder block or helper module
   - make both mission list/detail and session workspace read from the same
     canonical assembly path
   - status: canonical assembly now lives in
-    [`services/control-plane/src/mission-workspace.ts`](/C:/project/my-mate/services/control-plane/src/mission-workspace.ts)
+    [`services/control-plane/src/mission-workspace.ts`](../services/control-plane/src/mission-workspace.ts)
     and is shared by session summary and mission detail projections
 
 - [x] CP: persist enough metadata to stabilize MissionSpec across revisions
@@ -733,30 +733,30 @@ Engineering tasks:
   - ensure `/api/missions`, `/api/missions/:id`, and `/api/sessions/:id`
     responses return the same MissionSpec contract fields
   - extend gateway tests in
-    [`services/api-gateway/test/app.test.ts`](/C:/project/my-mate/services/api-gateway/test/app.test.ts)
+    [`services/api-gateway/test/app.test.ts`](../services/api-gateway/test/app.test.ts)
   - status: missions list, mission detail, and session detail now have
     Gateway passthrough assertions for the stable MissionSpec contract and
     persisted metadata fields
 
 - [x] Mobile: render MissionSpec as the primary mission brief surface
   - update
-    [`apps/mobile/lib/types.ts`](/C:/project/my-mate/apps/mobile/lib/types.ts)
+    [`apps/mobile/lib/types.ts`](../apps/mobile/lib/types.ts)
     and
-    [`apps/mobile/lib/task-thread.ts`](/C:/project/my-mate/apps/mobile/lib/task-thread.ts)
+    [`apps/mobile/lib/task-thread.ts`](../apps/mobile/lib/task-thread.ts)
   - status: type and local projection builder sync is complete; mission list
     and mission detail now prefer `mission_spec` / `missionSnapshot.spec` for
     objective, active route, pipeline summary, checkpoint summary, requested
     outputs, and revision lineage
   - update
-    [`apps/mobile/app/tasks/index.tsx`](/C:/project/my-mate/apps/mobile/app/tasks/index.tsx)
+    [`apps/mobile/app/tasks/index.tsx`](../apps/mobile/app/tasks/index.tsx)
     and
-    [`apps/mobile/app/tasks/[sessionId].tsx`](/C:/project/my-mate/apps/mobile/app/tasks/[sessionId].tsx)
+    [`apps/mobile/app/tasks/[sessionId].tsx`](../apps/mobile/app/tasks/[sessionId].tsx)
     so mission header and workspace cards read from MissionSpec first, not
     inferred card fragments
 
 - [x] Studio: render MissionSpec explicitly in the desktop workspace
   - update
-    [`apps/studio/src/app.js`](/C:/project/my-mate/apps/studio/src/app.js)
+    [`apps/studio/src/app.js`](../apps/studio/src/app.js)
     to add a dedicated MissionSpec panel or summary band
   - stop overloading generic summary cards as the main route explanation
   - status: desktop mission list now uses MissionSpec route signals, and the
@@ -776,9 +776,9 @@ Engineering tasks:
     Plane now also has dedicated builder coverage for draft, compare,
     confirmed, running, stale, and persisted-metadata fallback mission
     projections in
-    [`services/control-plane/test/mission-workspace.test.ts`](/C:/project/my-mate/services/control-plane/test/mission-workspace.test.ts);
+    [`services/control-plane/test/mission-workspace.test.ts`](../services/control-plane/test/mission-workspace.test.ts);
     Gateway coverage includes `/api/sessions/:id` MissionSpec passthrough in
-    [`services/api-gateway/test/app.test.ts`](/C:/project/my-mate/services/api-gateway/test/app.test.ts)
+    [`services/api-gateway/test/app.test.ts`](../services/api-gateway/test/app.test.ts)
 
 Definition of done:
 
@@ -800,7 +800,7 @@ Engineering tasks:
 
 - [x] CP: define a `RouteCompareSummary` response model
   - add compare types in
-    [`services/control-plane/src/types.ts`](/C:/project/my-mate/services/control-plane/src/types.ts)
+    [`services/control-plane/src/types.ts`](../services/control-plane/src/types.ts)
   - include:
     - left revision / option
     - right revision / option
@@ -827,21 +827,21 @@ Engineering tasks:
 
 - [x] GW: expose compare endpoint(s)
   - add route rules in
-    [`services/api-gateway/src/app.ts`](/C:/project/my-mate/services/api-gateway/src/app.ts)
+    [`services/api-gateway/src/app.ts`](../services/api-gateway/src/app.ts)
   - add passthrough tests
 
 - [x] Mobile: add route compare surface
   - add compare fetch helpers in
-    [`apps/mobile/lib/api.ts`](/C:/project/my-mate/apps/mobile/lib/api.ts)
+    [`apps/mobile/lib/api.ts`](../apps/mobile/lib/api.ts)
   - add compare view or compare panel in
-    [`apps/mobile/app/tasks/[sessionId].tsx`](/C:/project/my-mate/apps/mobile/app/tasks/[sessionId].tsx)
+    [`apps/mobile/app/tasks/[sessionId].tsx`](../apps/mobile/app/tasks/[sessionId].tsx)
   - update
-    [`apps/mobile/lib/task-thread.ts`](/C:/project/my-mate/apps/mobile/lib/task-thread.ts)
+    [`apps/mobile/lib/task-thread.ts`](../apps/mobile/lib/task-thread.ts)
     to summarize compare results as mission workspace sections
 
 - [x] Studio: add compare panel in desktop workspace
   - add explicit compare section in
-    [`apps/studio/src/app.js`](/C:/project/my-mate/apps/studio/src/app.js)
+    [`apps/studio/src/app.js`](../apps/studio/src/app.js)
   - support side-by-side revision/option inspection
 
 - [x] Tests: add compare-focused coverage
@@ -860,7 +860,7 @@ Definition of done:
 P0.2 completion notes:
 
 - Added shared `RouteCompareSummary` types and the Control Plane builder in
-  [`services/control-plane/src/route-compare.ts`](/C:/project/my-mate/services/control-plane/src/route-compare.ts).
+  [`services/control-plane/src/route-compare.ts`](../services/control-plane/src/route-compare.ts).
 - Added `GET /api/sessions/:sessionId/compare` with selectors:
   `left_revision`, `left_option`, `right_revision`, `right_option`.
 - Default compare behavior now covers primary vs alternative, explicit
@@ -882,7 +882,7 @@ Engineering tasks:
 
 - [x] CP: define graph view response shape
   - add graph types in
-    [`services/control-plane/src/types.ts`](/C:/project/my-mate/services/control-plane/src/types.ts)
+    [`services/control-plane/src/types.ts`](../services/control-plane/src/types.ts)
   - include:
     - nodes
     - edges
@@ -902,19 +902,19 @@ Engineering tasks:
 
 - [x] GW: expose graph endpoint
   - update route allowlist in
-    [`services/api-gateway/src/app.ts`](/C:/project/my-mate/services/api-gateway/src/app.ts)
+    [`services/api-gateway/src/app.ts`](../services/api-gateway/src/app.ts)
   - add gateway test coverage
 
 - [x] Mobile: add runtime topology panel
   - add graph fetch helper in
-    [`apps/mobile/lib/api.ts`](/C:/project/my-mate/apps/mobile/lib/api.ts)
+    [`apps/mobile/lib/api.ts`](../apps/mobile/lib/api.ts)
   - render a compact read-only topology view in
-    [`apps/mobile/app/tasks/[sessionId].tsx`](/C:/project/my-mate/apps/mobile/app/tasks/[sessionId].tsx)
+    [`apps/mobile/app/tasks/[sessionId].tsx`](../apps/mobile/app/tasks/[sessionId].tsx)
   - deep-link from work package cards into graph context
 
 - [x] Studio: add desktop graph view
   - add a run-time graph panel in
-    [`apps/studio/src/app.js`](/C:/project/my-mate/apps/studio/src/app.js)
+    [`apps/studio/src/app.js`](../apps/studio/src/app.js)
   - use an initial simple node/edge visualization before full canvas work
 
 - [x] Tests: graph projection coverage
@@ -931,7 +931,7 @@ Definition of done:
 Completion notes:
 
 - Added shared runtime graph response types and projection builder in
-  [`services/control-plane/src/runtime-graph.ts`](/C:/project/my-mate/services/control-plane/src/runtime-graph.ts).
+  [`services/control-plane/src/runtime-graph.ts`](../services/control-plane/src/runtime-graph.ts).
 - Added `GET /api/runs/:runId/graph` in Control Plane and Gateway allowlist
   passthrough.
 - Mobile mission workspace now fetches the latest run graph, renders a compact
@@ -958,7 +958,7 @@ Engineering tasks:
 
 - [x] CP: strengthen `mission_snapshot` projection
   - expand current snapshot builders in
-    [`services/control-plane/src/app.ts`](/C:/project/my-mate/services/control-plane/src/app.ts)
+    [`services/control-plane/src/app.ts`](../services/control-plane/src/app.ts)
   - ensure outputs, checkpoints, and pipelines are not merely counts but
     structured first-class sections
 
@@ -968,7 +968,7 @@ Engineering tasks:
 
 - [x] Mobile: reorder task workspace layout
   - update
-    [`apps/mobile/app/tasks/[sessionId].tsx`](/C:/project/my-mate/apps/mobile/app/tasks/[sessionId].tsx)
+    [`apps/mobile/app/tasks/[sessionId].tsx`](../apps/mobile/app/tasks/[sessionId].tsx)
     to foreground:
     - mission brief
     - work packages
@@ -979,7 +979,7 @@ Engineering tasks:
 
 - [x] Studio: rebalance desktop workspace layout
   - update
-    [`apps/studio/src/app.js`](/C:/project/my-mate/apps/studio/src/app.js)
+    [`apps/studio/src/app.js`](../apps/studio/src/app.js)
     so outputs/checkpoints/pipelines own more of the center surface
   - keep raw evidence in the right rail
 
@@ -1032,10 +1032,10 @@ Engineering tasks:
     - `change_parallelism`
     - `resume_with_patch`
   - implement through Control Plane apply flow while reusing:
-    - [`services/control-plane/src/control-actions.ts`](/C:/project/my-mate/services/control-plane/src/control-actions.ts)
-    - [`services/control-plane/src/node-scheduler.ts`](/C:/project/my-mate/services/control-plane/src/node-scheduler.ts)
-    - [`services/control-plane/src/local-execution-engine.ts`](/C:/project/my-mate/services/control-plane/src/local-execution-engine.ts)
-    - [`services/control-plane/src/app.ts`](/C:/project/my-mate/services/control-plane/src/app.ts)
+    - [`services/control-plane/src/control-actions.ts`](../services/control-plane/src/control-actions.ts)
+    - [`services/control-plane/src/node-scheduler.ts`](../services/control-plane/src/node-scheduler.ts)
+    - [`services/control-plane/src/local-execution-engine.ts`](../services/control-plane/src/local-execution-engine.ts)
+    - [`services/control-plane/src/app.ts`](../services/control-plane/src/app.ts)
 
 - [x] CP: extend patch proposal/application metadata
   - update `dag-patch-store` and related types so operation outcomes,
@@ -1049,12 +1049,12 @@ Engineering tasks:
 
 - [x] Mobile: improve patch review UX
   - update
-    [`apps/mobile/app/tasks/[sessionId].tsx`](/C:/project/my-mate/apps/mobile/app/tasks/[sessionId].tsx)
+    [`apps/mobile/app/tasks/[sessionId].tsx`](../apps/mobile/app/tasks/[sessionId].tsx)
     to show operation-level outcomes, support warnings, and post-apply state
 
 - [x] Studio: add patch outcome visibility
   - expose applied vs failed operations and resumed topology in
-    [`apps/studio/src/app.js`](/C:/project/my-mate/apps/studio/src/app.js)
+    [`apps/studio/src/app.js`](../apps/studio/src/app.js)
 
 - [x] Tests: full runtime patch matrix
   - CP tests for each operation kind
@@ -1113,18 +1113,18 @@ Engineering tasks:
 
 - [x] GW: expose new session management routes
   - update
-    [`services/api-gateway/src/app.ts`](/C:/project/my-mate/services/api-gateway/src/app.ts)
+    [`services/api-gateway/src/app.ts`](../services/api-gateway/src/app.ts)
     route rules
 
 - [x] Mobile: add mission/session search and archive controls
   - update
-    [`apps/mobile/app/tasks/index.tsx`](/C:/project/my-mate/apps/mobile/app/tasks/index.tsx)
+    [`apps/mobile/app/tasks/index.tsx`](../apps/mobile/app/tasks/index.tsx)
   - add query state and filters via
-    [`apps/mobile/lib/api.ts`](/C:/project/my-mate/apps/mobile/lib/api.ts)
+    [`apps/mobile/lib/api.ts`](../apps/mobile/lib/api.ts)
 
 - [x] Studio: add desktop search and archive controls
   - update mission/session sidebars in
-    [`apps/studio/src/app.js`](/C:/project/my-mate/apps/studio/src/app.js)
+    [`apps/studio/src/app.js`](../apps/studio/src/app.js)
 
 - [x] Tests: session management coverage
   - list filtering
@@ -1167,9 +1167,9 @@ Engineering tasks:
 
 - [x] Studio: add command palette component
   - implement in
-    [`apps/studio/src/app.js`](/C:/project/my-mate/apps/studio/src/app.js)
+    [`apps/studio/src/app.js`](../apps/studio/src/app.js)
     and
-    [`apps/studio/src/styles.css`](/C:/project/my-mate/apps/studio/src/styles.css)
+    [`apps/studio/src/styles.css`](../apps/studio/src/styles.css)
   - first commands:
     - switch mission/session
     - open compare
@@ -1292,7 +1292,7 @@ Engineering tasks:
 - [ ] evaluate whether profile management belongs in registry vs dedicated
   operations view
 - [ ] prototype one management pane at a time in
-  [`apps/studio/src/app.js`](/C:/project/my-mate/apps/studio/src/app.js)
+  [`apps/studio/src/app.js`](../apps/studio/src/app.js)
 
 Definition of done:
 
@@ -1355,11 +1355,11 @@ To keep tracking practical, the next iteration can be staffed by workstream.
 
 Primary modules:
 
-- [`services/control-plane/src/app.ts`](/C:/project/my-mate/services/control-plane/src/app.ts)
-- [`services/control-plane/src/types.ts`](/C:/project/my-mate/services/control-plane/src/types.ts)
-- [`services/control-plane/src/control-actions.ts`](/C:/project/my-mate/services/control-plane/src/control-actions.ts)
-- [`services/control-plane/src/node-scheduler.ts`](/C:/project/my-mate/services/control-plane/src/node-scheduler.ts)
-- store modules under [`services/control-plane/src`](/C:/project/my-mate/services/control-plane/src)
+- [`services/control-plane/src/app.ts`](../services/control-plane/src/app.ts)
+- [`services/control-plane/src/types.ts`](../services/control-plane/src/types.ts)
+- [`services/control-plane/src/control-actions.ts`](../services/control-plane/src/control-actions.ts)
+- [`services/control-plane/src/node-scheduler.ts`](../services/control-plane/src/node-scheduler.ts)
+- store modules under [`services/control-plane/src`](../services/control-plane/src)
 
 ### Gateway workstream
 
@@ -1367,8 +1367,8 @@ Primary modules:
 
 Primary modules:
 
-- [`services/api-gateway/src/app.ts`](/C:/project/my-mate/services/api-gateway/src/app.ts)
-- [`services/api-gateway/test/app.test.ts`](/C:/project/my-mate/services/api-gateway/test/app.test.ts)
+- [`services/api-gateway/src/app.ts`](../services/api-gateway/src/app.ts)
+- [`services/api-gateway/test/app.test.ts`](../services/api-gateway/test/app.test.ts)
 
 ### Mobile workstream
 
@@ -1382,11 +1382,11 @@ Primary modules:
 
 Primary modules:
 
-- [`apps/mobile/app/tasks/index.tsx`](/C:/project/my-mate/apps/mobile/app/tasks/index.tsx)
-- [`apps/mobile/app/tasks/[sessionId].tsx`](/C:/project/my-mate/apps/mobile/app/tasks/[sessionId].tsx)
-- [`apps/mobile/lib/api.ts`](/C:/project/my-mate/apps/mobile/lib/api.ts)
-- [`apps/mobile/lib/task-thread.ts`](/C:/project/my-mate/apps/mobile/lib/task-thread.ts)
-- [`apps/mobile/lib/types.ts`](/C:/project/my-mate/apps/mobile/lib/types.ts)
+- [`apps/mobile/app/tasks/index.tsx`](../apps/mobile/app/tasks/index.tsx)
+- [`apps/mobile/app/tasks/[sessionId].tsx`](../apps/mobile/app/tasks/[sessionId].tsx)
+- [`apps/mobile/lib/api.ts`](../apps/mobile/lib/api.ts)
+- [`apps/mobile/lib/task-thread.ts`](../apps/mobile/lib/task-thread.ts)
+- [`apps/mobile/lib/types.ts`](../apps/mobile/lib/types.ts)
 
 ### Studio workstream
 
@@ -1401,8 +1401,8 @@ Primary modules:
 
 Primary modules:
 
-- [`apps/studio/src/app.js`](/C:/project/my-mate/apps/studio/src/app.js)
-- [`apps/studio/src/styles.css`](/C:/project/my-mate/apps/studio/src/styles.css)
+- [`apps/studio/src/app.js`](../apps/studio/src/app.js)
+- [`apps/studio/src/styles.css`](../apps/studio/src/styles.css)
 
 ### Test and acceptance workstream
 
@@ -1414,10 +1414,10 @@ Primary modules:
 
 Primary modules:
 
-- [`services/control-plane/test/app.test.ts`](/C:/project/my-mate/services/control-plane/test/app.test.ts)
-- [`services/api-gateway/test/app.test.ts`](/C:/project/my-mate/services/api-gateway/test/app.test.ts)
-- [`apps/mobile/test/task-thread.test.ts`](/C:/project/my-mate/apps/mobile/test/task-thread.test.ts)
-- acceptance artifacts under [`tmp`](/C:/project/my-mate/tmp)
+- [`services/control-plane/test/app.test.ts`](../services/control-plane/test/app.test.ts)
+- [`services/api-gateway/test/app.test.ts`](../services/api-gateway/test/app.test.ts)
+- [`apps/mobile/test/task-thread.test.ts`](../apps/mobile/test/task-thread.test.ts)
+- acceptance artifacts under [`tmp`](../tmp)
 
 ## Exit Criteria For The Next Iteration
 

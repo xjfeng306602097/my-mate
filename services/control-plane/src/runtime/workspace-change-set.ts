@@ -8,6 +8,7 @@ import {
   RUNTIME_WORKSPACE_FILE_PROJECTIONS_DIR,
 } from "../config.js";
 import { getJsonStorageBackend } from "../storage-backend.js";
+import { listPrimaryChangeSets, readPrimaryChangeSet, writePrimaryChangeSet } from "../relational/artifact-governance/primary-store.js";
 import { ensureDir, nowIso, writeJsonAtomic } from "../utils.js";
 
 const MAX_FILES = 50_000;
@@ -34,6 +35,7 @@ const EXCLUDED_NAMES = new Set([
   "node_modules",
   "output",
   "release",
+  "test-control-plane",
   "tmp",
 ]);
 const BLOCKED_FILE_NAMES = new Set([".npmrc", ".netrc", ".pypirc"]);
@@ -516,6 +518,83 @@ function changeSetPath(changeSetId: string): string {
   return path.join(RUNTIME_WORKSPACE_CHANGE_SETS_DIR, `${encodeURIComponent(changeSetId)}.json`);
 }
 
+interface RuntimeWorkspaceChangeSetIndex {
+  backend: ReturnType<typeof getJsonStorageBackend>;
+  directory: string;
+  allPaths: string[];
+  bySession: Map<string, string[]>;
+}
+
+let runtimeWorkspaceChangeSetIndex: RuntimeWorkspaceChangeSetIndex | null = null;
+
+function currentChangeSetIndex(): RuntimeWorkspaceChangeSetIndex | null {
+  const backend = getJsonStorageBackend();
+  const directory = path.resolve(RUNTIME_WORKSPACE_CHANGE_SETS_DIR);
+  if (
+    runtimeWorkspaceChangeSetIndex?.backend === backend &&
+    runtimeWorkspaceChangeSetIndex.directory === directory
+  ) return runtimeWorkspaceChangeSetIndex;
+  runtimeWorkspaceChangeSetIndex = null;
+  return null;
+}
+
+function indexChangeSetRecords(
+  files: string[],
+  records: RuntimeWorkspaceChangeSet[],
+): RuntimeWorkspaceChangeSetIndex {
+  const bySession = new Map<string, string[]>();
+  records.forEach((record, index) => {
+    if (!record.session_id || !files[index]) return;
+    const bucket = bySession.get(record.session_id) || [];
+    bucket.push(files[index]);
+    bySession.set(record.session_id, bucket);
+  });
+  runtimeWorkspaceChangeSetIndex = {
+    backend: getJsonStorageBackend(),
+    directory: path.resolve(RUNTIME_WORKSPACE_CHANGE_SETS_DIR),
+    allPaths: [...files],
+    bySession,
+  };
+  return runtimeWorkspaceChangeSetIndex;
+}
+
+function buildChangeSetIndex(): {
+  index: RuntimeWorkspaceChangeSetIndex;
+  records: RuntimeWorkspaceChangeSet[];
+} {
+  const files = getJsonStorageBackend().listJsonFiles(RUNTIME_WORKSPACE_CHANGE_SETS_DIR);
+  const records = files.map((filePath) => readJson<RuntimeWorkspaceChangeSet>(filePath));
+  return { index: indexChangeSetRecords(files, records), records };
+}
+
+/** Rebuild only the process-local Session lookup from canonical Change Sets. */
+export function rebuildRuntimeWorkspaceChangeSetSessionIndex(): {
+  records: number;
+  sessions: number;
+} {
+  runtimeWorkspaceChangeSetIndex = null;
+  const { index, records } = buildChangeSetIndex();
+  return { records: records.length, sessions: index.bySession.size };
+}
+
+function recordChangeSetWrite(changeSet: RuntimeWorkspaceChangeSet): void {
+  const index = currentChangeSetIndex();
+  if (!index) return;
+  const filePath = changeSetPath(changeSet.change_set_id);
+  if (!index.allPaths.includes(filePath)) index.allPaths.push(filePath);
+  for (const [sessionId, paths] of index.bySession) {
+    if (sessionId !== changeSet.session_id) {
+      const existing = paths.indexOf(filePath);
+      if (existing >= 0) paths.splice(existing, 1);
+    }
+  }
+  if (changeSet.session_id) {
+    const bucket = index.bySession.get(changeSet.session_id) || [];
+    if (!bucket.includes(filePath)) bucket.push(filePath);
+    index.bySession.set(changeSet.session_id, bucket);
+  }
+}
+
 function workspaceFileProjectionPath(sessionId: string): string {
   return path.join(RUNTIME_WORKSPACE_FILE_PROJECTIONS_DIR, `${encodeURIComponent(sessionId)}.json`);
 }
@@ -525,8 +604,10 @@ function readJson<T>(filePath: string): T {
 }
 
 function saveChangeSet(changeSet: RuntimeWorkspaceChangeSet): RuntimeWorkspaceChangeSet {
+  writePrimaryChangeSet(changeSet);
   ensureDir(RUNTIME_WORKSPACE_CHANGE_SETS_DIR);
   writeJsonAtomic(changeSetPath(changeSet.change_set_id), changeSet);
+  recordChangeSetWrite(changeSet);
   if (changeSet.session_id) rebuildRuntimeWorkspaceFileProjection(changeSet.session_id);
   return changeSet;
 }
@@ -756,12 +837,37 @@ export function stageWorkspaceArtifactChange(input: {
 }
 
 export function getRuntimeWorkspaceChangeSet(changeSetId: string): RuntimeWorkspaceChangeSet | null {
+  const relational = readPrimaryChangeSet(changeSetId);
+  if (relational !== undefined) return relational;
   const filePath = changeSetPath(changeSetId);
   return getJsonStorageBackend().exists(filePath) ? readJson<RuntimeWorkspaceChangeSet>(filePath) : null;
 }
 
 export function listRuntimeWorkspaceChangeSets(status?: RuntimeWorkspaceChangeSet["status"]): RuntimeWorkspaceChangeSet[] {
-  return getJsonStorageBackend().listJsonFiles(RUNTIME_WORKSPACE_CHANGE_SETS_DIR)
+  const relational = listPrimaryChangeSets({ status });
+  if (relational !== undefined) return relational;
+  const existing = currentChangeSetIndex();
+  const records = existing
+    ? existing.allPaths.map((filePath) => readJson<RuntimeWorkspaceChangeSet>(filePath))
+    : buildChangeSetIndex().records;
+  return records
+    .filter((item) => !status || item.status === status)
+    .sort((left, right) => right.created_at.localeCompare(left.created_at));
+}
+
+export function listRuntimeWorkspaceChangeSetsForSession(
+  sessionId: string,
+  status?: RuntimeWorkspaceChangeSet["status"],
+): RuntimeWorkspaceChangeSet[] {
+  const relational = listPrimaryChangeSets({ status, sessionId });
+  if (relational !== undefined) return relational;
+  const existing = currentChangeSetIndex();
+  if (!existing) {
+    return buildChangeSetIndex().records
+      .filter((item) => item.session_id === sessionId && (!status || item.status === status))
+      .sort((left, right) => right.created_at.localeCompare(left.created_at));
+  }
+  return (existing.bySession.get(sessionId) || [])
     .map((filePath) => readJson<RuntimeWorkspaceChangeSet>(filePath))
     .filter((item) => !status || item.status === status)
     .sort((left, right) => right.created_at.localeCompare(left.created_at));
@@ -788,8 +894,7 @@ function projectChangeSetSummary(changeSet: RuntimeWorkspaceChangeSet): RuntimeW
 }
 
 export function rebuildRuntimeWorkspaceFileProjection(sessionId: string): RuntimeWorkspaceFileProjection {
-  const history = listRuntimeWorkspaceChangeSets()
-    .filter((changeSet) => changeSet.session_id === sessionId)
+  const history = listRuntimeWorkspaceChangeSetsForSession(sessionId)
     .sort((left, right) => left.created_at.localeCompare(right.created_at));
   const effective = new Map<string, RuntimeWorkspaceFileProjectionRecord>();
   for (const changeSet of history) {
@@ -835,7 +940,7 @@ export function getRuntimeWorkspaceFileProjection(sessionId: string): RuntimeWor
     const requiresOriginMigration = projection.files.some((file) => !file.origin);
     return requiresOriginMigration ? rebuildRuntimeWorkspaceFileProjection(sessionId) : projection;
   }
-  const hasChangeSet = listRuntimeWorkspaceChangeSets().some((changeSet) => changeSet.session_id === sessionId);
+  const hasChangeSet = listRuntimeWorkspaceChangeSetsForSession(sessionId).length > 0;
   return hasChangeSet ? rebuildRuntimeWorkspaceFileProjection(sessionId) : null;
 }
 
@@ -872,6 +977,57 @@ function workspaceChangeSetApplyErrorCode(error: unknown): string {
   if (message.startsWith("WORKSPACE_CONFLICT:")) return "workspace_conflict";
   if (message.startsWith("SANDBOX_CHANGED:")) return "sandbox_changed";
   return "workspace_apply_failed";
+}
+
+function failRuntimeWorkspaceChangeSetApply(
+  changeSet: RuntimeWorkspaceChangeSet,
+  error: unknown,
+  errorCode = workspaceChangeSetApplyErrorCode(error),
+): RuntimeWorkspaceChangeSet {
+  const message = error instanceof Error ? error.message : "Workspace change set application failed.";
+  changeSet.status = "apply_failed";
+  changeSet.blocked_reason = message;
+  if (changeSet.apply_idempotency) {
+    changeSet.apply_idempotency = {
+      ...changeSet.apply_idempotency,
+      status: "failed",
+      terminal_response: {
+        ok: false,
+        change_set_status: changeSet.status,
+        resolved_at: null,
+        resolved_by: null,
+        resolution_comment: null,
+        error_code: errorCode,
+        error_message: message,
+      },
+      updated_at: nowIso(),
+    };
+  }
+  return saveChangeSet(changeSet);
+}
+
+/**
+ * An apply operation is synchronous inside one Control Plane process. Any
+ * persisted in_progress marker observed during a later app startup therefore
+ * belongs to an interrupted process (or an older preflight path that escaped
+ * before recording its terminal failure). Fail it closed: never retry writes
+ * automatically because the previous process may have applied only part of
+ * the reviewed change set.
+ */
+export function recoverInterruptedRuntimeWorkspaceChangeSetApplies(): RuntimeWorkspaceChangeSet[] {
+  const recovered: RuntimeWorkspaceChangeSet[] = [];
+  for (const changeSet of listRuntimeWorkspaceChangeSets("pending")) {
+    if (changeSet.apply_idempotency?.status !== "in_progress") continue;
+    const interrupted = new Error(
+      "WORKSPACE_APPLY_INTERRUPTED: A previous Workspace Change Set apply ended before its result was recorded. Review the current source and generate a fresh Change Set before applying again.",
+    );
+    recovered.push(failRuntimeWorkspaceChangeSetApply(
+      changeSet,
+      interrupted,
+      "workspace_apply_interrupted",
+    ));
+  }
+  return recovered;
 }
 
 export function applyRuntimeWorkspaceChangeSet(input: {
@@ -920,26 +1076,32 @@ export function applyRuntimeWorkspaceChangeSet(input: {
     saveChangeSet(changeSet);
   }
 
-  const prepared = changeSet.changes.map((change) => {
-    const source = targetPath(changeSet.source_root, change.relative_path);
-    const sandbox = targetPath(changeSet.sandbox_root, change.relative_path);
-    assertNoSymlinkTraversal(changeSet.source_root, source);
-    assertNoSymlinkTraversal(changeSet.sandbox_root, sandbox);
-    const current = currentSnapshot(source);
-    if (change.kind === "added" && current) {
-      throw new Error(`WORKSPACE_CONFLICT: ${change.relative_path} was created after sandbox dispatch.`);
-    }
-    if (change.kind !== "added" && current?.sha256 !== change.before_sha256) {
-      throw new Error(`WORKSPACE_CONFLICT: ${change.relative_path} changed after sandbox dispatch.`);
-    }
-    if (change.kind !== "deleted") {
-      const result = currentSnapshot(sandbox);
-      if (result?.sha256 !== change.after_sha256) {
-        throw new Error(`SANDBOX_CHANGED: ${change.relative_path} no longer matches the reviewed change set.`);
+  let prepared: Array<{ change: WorkspaceChange; source: string; sandbox: string }>;
+  try {
+    prepared = changeSet.changes.map((change) => {
+      const source = targetPath(changeSet.source_root, change.relative_path);
+      const sandbox = targetPath(changeSet.sandbox_root, change.relative_path);
+      assertNoSymlinkTraversal(changeSet.source_root, source);
+      assertNoSymlinkTraversal(changeSet.sandbox_root, sandbox);
+      const current = currentSnapshot(source);
+      if (change.kind === "added" && current) {
+        throw new Error(`WORKSPACE_CONFLICT: ${change.relative_path} was created after sandbox dispatch.`);
       }
-    }
-    return { change, source, sandbox };
-  });
+      if (change.kind !== "added" && current?.sha256 !== change.before_sha256) {
+        throw new Error(`WORKSPACE_CONFLICT: ${change.relative_path} changed after sandbox dispatch.`);
+      }
+      if (change.kind !== "deleted") {
+        const result = currentSnapshot(sandbox);
+        if (result?.sha256 !== change.after_sha256) {
+          throw new Error(`SANDBOX_CHANGED: ${change.relative_path} no longer matches the reviewed change set.`);
+        }
+      }
+      return { change, source, sandbox };
+    });
+  } catch (error) {
+    failRuntimeWorkspaceChangeSetApply(changeSet, error);
+    throw error;
+  }
 
   const journal: Array<(typeof prepared)[number] & {
     existed: boolean;

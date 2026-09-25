@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import path from "node:path";
 import { DATA_DIR } from "./config.js";
 import { getJsonStorageBackend } from "./storage-backend.js";
+import { listPrimaryOrchestrationFacts, writePrimaryOrchestrationFact } from "./relational/artifact-governance/extended-primary-store.js";
 import type {
   AgentCapabilityPlanRecord,
   ExecutionShapeDecisionRecord,
@@ -38,11 +39,14 @@ function recordPath(folder: string, sessionId: string, id: string): string {
 }
 
 function write<T extends OrchestrationFact>(folder: string, id: string, record: T): T {
+  writePrimaryOrchestrationFact(record as unknown as Record<string, unknown>, folder, id);
   getJsonStorageBackend().writeJson(recordPath(folder, record.session_id, id), record);
   return record;
 }
 
 function list<T extends OrchestrationFact>(folder: string, sessionId: string): T[] {
+  const relational = listPrimaryOrchestrationFacts<T>(sessionId, folder);
+  if (relational !== undefined) return relational;
   const storage = getJsonStorageBackend();
   return storage
     .listJsonFiles(sessionDir(folder, sessionId))

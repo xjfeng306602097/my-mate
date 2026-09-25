@@ -1,0 +1,82 @@
+{
+  "captured_at": "2026-09-15T15:19:47.9508460Z",
+  "head": "363a6c6c594deb71c8d04a3ef3e9a838d76560fa",
+  "scope": "Current uncommitted worktree after implementation agents stopped; review only",
+  "files": [
+    {
+      "path": "services/control-plane/src/app.ts",
+      "sha256": "20978041F81ECA4398F6F49601BFD3CA872CE36372B8DC09D7BC33FC7851FC1E",
+      "bytes": 1110058
+    },
+    {
+      "path": "services/control-plane/src/conversation-provider.ts",
+      "sha256": "4828B55918DC3374A56656618FA1E345300D02C02AFBF38D5CA4A6DAC0D30EEB",
+      "bytes": 241776
+    },
+    {
+      "path": "services/control-plane/src/runtime-worker-conversation-turn.ts",
+      "sha256": "D538BEFAD82F4D8FFD244ABD3DD68E9F57C3200BA843409B1C0496CF881C69D9",
+      "bytes": 42616
+    },
+    {
+      "path": "services/control-plane/src/agent-dag-runner.ts",
+      "sha256": "A046177180F213A30186201516F4608DEEB5D77AEEFC61C9EB64777AFE80538E",
+      "bytes": 258636
+    },
+    {
+      "path": "services/control-plane/src/agent-dag-budget-store.ts",
+      "sha256": "FCF09931E0258158CE17C0F5614021ECFD22D9225FB1D3F43989CCDF517C841D",
+      "bytes": 14560
+    },
+    {
+      "path": "services/control-plane/src/agent-dependency-result-reader.ts",
+      "sha256": "E1EC12711C74EDA20875BE022801A1937653FE5CDA441EC2909CE0CF0846B747",
+      "bytes": 4202
+    },
+    {
+      "path": "services/control-plane/src/dependency-result-content.ts",
+      "sha256": "C193C9650AC99012966B94B3EC7C2AC2D44F8375E6D2C9E9A00284725C203225",
+      "bytes": 2211
+    },
+    {
+      "path": "services/control-plane/src/conversation-tools.ts",
+      "sha256": "31598AAD205D9F5B890400AA9395C78042D15A717F43878263086FD2F2E9F1B5",
+      "bytes": 178240
+    },
+    {
+      "path": "services/control-plane/src/memory-store.ts",
+      "sha256": "7DC5053017A5F5B9510459B59EA6C66AEB2B9B498EC06278B647D629D2D98289",
+      "bytes": 36983
+    },
+    {
+      "path": "services/control-plane/src/memory-funnel-evaluator.ts",
+      "sha256": "A277A6934B8C54CEEFEDD12F37277DF734FC8EF33A8D61015CA37A51582132CD",
+      "bytes": 2933
+    },
+    {
+      "path": "services/control-plane/src/relational/memory/primary-store.ts",
+      "sha256": "0E8096BE08C2C4B1B3CAF86BA3D35ECBAC5B8458CBF39275A16080EC6623F308",
+      "bytes": 60318
+    },
+    {
+      "path": "services/control-plane/src/skill-host.ts",
+      "sha256": "EFD6620505E6DFFC5F28219599D8FD36F3C6230ECD03C77505D195DA4A6583F7",
+      "bytes": 46498
+    },
+    {
+      "path": "services/control-plane/src/plugin-host.ts",
+      "sha256": "5E50AFC7F4DDF2DC71B6492331B658800F930B6D1E3888636A74DE04F635952B",
+      "bytes": 23909
+    },
+    {
+      "path": "services/runtime-worker/src/harness/agent-result.ts",
+      "sha256": "E73DC4E5E9D0C2D80AB3E397F84D16530207D3A5098321DA51E847FB88B0AD63",
+      "bytes": 3915
+    },
+    {
+      "path": "apps/studio/src/app.js",
+      "sha256": "21DF7646BEEE1426D59388ED9EDDF30634EC171838EB813E9BCD321185D686C4",
+      "bytes": 1343570
+    }
+  ]
+}

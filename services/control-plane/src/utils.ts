@@ -43,6 +43,18 @@ export function generateEventId(): string {
   return `evt_${stamp}_${sequence}_${suffix}`;
 }
 
+export function generateMemoryLifecycleEventId(): string {
+  const { stamp, sequence } = nextSortableIdSeed();
+  const suffix = Math.random().toString(36).slice(2, 8);
+  return `memevt_${stamp}_${sequence}_${suffix}`;
+}
+
+export function generateWorkspaceServiceId(): string {
+  const { stamp, sequence } = nextSortableIdSeed();
+  const suffix = Math.random().toString(36).slice(2, 8);
+  return `svc_${stamp}_${sequence}_${suffix}`;
+}
+
 export function generateArtifactId(): string {
   const { stamp, sequence } = nextSortableIdSeed();
   const suffix = Math.random().toString(36).slice(2, 8);

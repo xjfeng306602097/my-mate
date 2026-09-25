@@ -1,6 +1,8 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import {
+  canPreviewWorkspaceText,
+  workspaceChangeTextSnapshot,
   countWorkspaceChangeKinds,
   formatWorkspaceBytes,
   mergeWorkspaceChangeSet,
@@ -12,6 +14,21 @@ import {
   workspaceChangeKindSymbol,
   workspaceChangeTone,
 } from "../src/workspace-change-diff-model.js";
+
+test("generated text snapshots reject incomplete diffs instead of showing partial results as complete", () => {
+  const change = { kind: "added", relative_path: "report.md", diff: { status: "available", truncated: false, lines: [{ kind: "added", new_line: 1, text: "# Report" }] } };
+  assert.equal(canPreviewWorkspaceText(change), true);
+  assert.equal(workspaceChangeTextSnapshot(change), "# Report");
+  assert.equal(workspaceChangeTextSnapshot({ ...change, kind: "modified" }), null);
+  assert.equal(workspaceChangeTextSnapshot({ ...change, relative_path: "report.pdf" }), null);
+  for (const diff of [
+    { ...change.diff, truncated: true },
+    { ...change.diff, status: "binary" },
+    { ...change.diff, status: "too_large" },
+    { ...change.diff, lines: [{ kind: "added", new_line: 2, text: "Missing first line" }] },
+    { ...change.diff, lines: [{ kind: "skip", text: "omitted" }] },
+  ]) assert.equal(workspaceChangeTextSnapshot({ ...change, diff }), null);
+});
 
 const pending = {
   change_set_id: "pending-1",

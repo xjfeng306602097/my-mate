@@ -7,6 +7,7 @@ import { extendCoreMemorySnapshotForProject } from "./memory-snapshot-store.js";
 import { getJsonStorageBackend } from "./storage-backend.js";
 import type { PublicTaskWorkspace, TaskWorkspaceRecord } from "./types.js";
 import { ensureDir, nowIso, writeJsonAtomic } from "./utils.js";
+import { readPrimaryTaskWorkspace, writePrimaryTaskWorkspace } from "./relational/conversation/primary-store.js";
 
 function recordPath(sessionId: string): string {
   return path.join(TASK_WORKSPACES_DIR, `${encodeURIComponent(sessionId)}.json`);
@@ -22,12 +23,19 @@ function normalizeOutputRelativePath(value: string): string {
 }
 
 export function saveTaskWorkspace(record: TaskWorkspaceRecord): TaskWorkspaceRecord {
+  const primary = readPrimaryTaskWorkspace(record.session_id);
+  if (primary !== undefined && !writePrimaryTaskWorkspace(record)) throw new Error("CONVERSATION_RELATIONAL_PRIMARY_WRITE_FAILED");
   ensureDir(TASK_WORKSPACES_DIR);
   writeJsonAtomic(recordPath(record.session_id), record);
   return record;
 }
 
 export function getTaskWorkspace(sessionId: string): TaskWorkspaceRecord | null {
+  const primary = readPrimaryTaskWorkspace(sessionId);
+  if (primary !== undefined) {
+    const activeWorkspaceId = getActiveWorkspaceId();
+    return primary && (!activeWorkspaceId || primary.workspace_id === activeWorkspaceId) ? primary : null;
+  }
   const storage = getJsonStorageBackend();
   const file = recordPath(sessionId);
   if (!storage.exists(file)) return null;

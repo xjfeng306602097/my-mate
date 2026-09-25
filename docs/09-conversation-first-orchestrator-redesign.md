@@ -4,7 +4,7 @@ This document captures the first major correction away from the old run-first
 shell.
 
 The newer dual-video alignment in
-[`docs/13-dual-video-product-alignment.md`](/C:/project/my-mate/docs/13-dual-video-product-alignment.md)
+[`docs/13-dual-video-product-alignment.md`](13-dual-video-product-alignment.md)
 refines the target further:
 
 - `Mission` is the top-level product object

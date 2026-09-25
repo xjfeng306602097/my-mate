@@ -4,7 +4,8 @@ import { getAgentDag, getAgentTask, listAgentResults } from "./agent-orchestrati
 import { listAgentRunEvents } from "./agent-run-event-store.js";
 import { listAgentRuns } from "./agent-runtime-store.js";
 import { listConversationActions } from "./conversation-action-store.js";
-import { listSessionMessages } from "./session-message-store.js";
+import { stripMessageReasoningContent, listSessionMessages } from "./session-message-store.js";
+import { publicAgentRunEvent } from "./routes/agent-run-query-routes.js";
 import type {
   AgentArtifactReference,
   AgentDagEvidenceValue,
@@ -49,13 +50,15 @@ export function getNodeExecutionEvidenceView(input: {
     .filter((run) => run.workflow_run_id === input.dagId && run.node_run_id === input.nodeId)
     .sort((left, right) => left.attempt - right.attempt);
   const currentAttempt = attempts.at(-1) || null;
-  const agentEvents = attempts.flatMap((attempt) => listAgentRunEvents({ workspaceId: input.workspaceId, agentRunId: attempt.agent_run_id, limit: 1_000 }));
+  const agentEvents = attempts
+    .flatMap((attempt) => listAgentRunEvents({ workspaceId: input.workspaceId, agentRunId: attempt.agent_run_id, limit: 1_000 }))
+    .map(publicAgentRunEvent);
   const results = listAgentResults(task.task_id);
   const artifacts = new Map<string, AgentArtifactReference>();
   for (const result of results) for (const artifact of result.artifact_refs) artifacts.set(artifact.artifact_id, artifact);
   const childSessionId = currentAttempt?.session_id || null;
   const actions = childSessionId ? listConversationActions(childSessionId) : [];
-  const messages = childSessionId ? listSessionMessages(childSessionId) : [];
+  const messages = childSessionId ? listSessionMessages(childSessionId).map(stripMessageReasoningContent) : [];
   const evidenceEvents = orchestrationEvents.filter((event) => event.type === "node.input.captured" || event.type === "node.output.captured");
   const generations = [...new Set(evidenceEvents.map(eventGeneration).filter((generation) => generation > 0))].sort((left, right) => left - right);
   const attemptEvidence = generations.map((executionGeneration, index) => {

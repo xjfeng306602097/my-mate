@@ -67,20 +67,26 @@ export function taskWorkspaceDefaultRailTab(detail = {}) {
 }
 
 export function taskContextPreviewTarget(item = {}, desktopAvailable = false) {
-  if (item.changeSetId && item.changeSetStatus === "pending") {
-    return {
-      action: "open-workspace-diff-preview",
-      changeSetId: item.changeSetId,
-      path: item.relativePath || "",
-      label: "Preview changes",
-    };
-  }
   if (item.canPreviewWorkspaceHtml && desktopAvailable && item.canOpenWorkspaceChange) {
     return {
       action: "preview-applied-workspace-site",
       path: item.relativePath || "",
       projectId: item.projectId || "",
       label: "Preview site",
+    };
+  }
+  if ((item.origin === "artifact" || item.kind === "artifact-workspace") && item.artifactId) {
+    return { action: "open-artifact-preview", artifactId: item.artifactId, label: "Preview file" };
+  }
+  if (item.changeSetId && item.canPreviewWorkspaceText && !item.artifactId) {
+    return { action: "open-workspace-file-preview", changeSetId: item.changeSetId, path: item.relativePath || "", label: "Preview generated file" };
+  }
+  if (item.changeSetId && item.changeSetStatus === "pending") {
+    return {
+      action: "open-workspace-diff-preview",
+      changeSetId: item.changeSetId,
+      path: item.relativePath || "",
+      label: "Preview changes",
     };
   }
   if (item.artifactId) {
@@ -220,6 +226,19 @@ export function pendingAgentDagGateForStep(detail = {}, nodeId = "", dagId = "")
 }
 
 export function agentDagGateResolutionPayload(gate = {}, decision = "continue") {
+  if (gate?.category === "dispatch_receipt") {
+    if (decision !== "abandon") {
+      throw new Error("A dispatch receipt must be explicitly abandoned before retrying.");
+    }
+    return {
+      approved: true,
+      response: {
+        source: "task_agent_drawer",
+        approval: true,
+        decision: "abandon",
+      },
+    };
+  }
   const normalizedDecision = decision === "stop" ? "stop" : "continue";
   const approved = normalizedDecision === "continue";
   return {
@@ -232,13 +251,36 @@ export function agentDagGateResolutionPayload(gate = {}, decision = "continue") 
   };
 }
 
+function currentAgentDagTree(detail = {}) {
+  const current = detail.agent_dag || null;
+  const all = [...new Map([
+    ...(Array.isArray(detail.agent_dags) ? detail.agent_dags : []),
+    ...(current ? [current] : []),
+  ].filter((dag) => dag?.dag_id).map((dag) => [dag.dag_id, dag])).values()];
+  const currentId = String(current?.dag_id || "");
+  // Older persisted snapshots and lightweight fixtures can contain the
+  // singular current DAG without an id. It is still authoritative; discarding
+  // it would erase canonical node state, topology, model, and usage facts.
+  if (current && !currentId && (current.nodes?.length || !all.length)) return [current];
+  if (!currentId) return all;
+  const selected = [];
+  const pendingIds = [currentId];
+  const seen = new Set();
+  while (pendingIds.length) {
+    const dagId = pendingIds.shift();
+    if (!dagId || seen.has(dagId)) continue;
+    seen.add(dagId);
+    const dag = all.find((item) => item.dag_id === dagId);
+    if (!dag) continue;
+    selected.push(dag);
+    pendingIds.push(...all.filter((item) => item.parent_dag_id === dagId).map((item) => item.dag_id));
+  }
+  return selected.length ? selected : all;
+}
+
 export function normalizeGuideSteps(detail = {}) {
   const projected = Array.isArray(detail.task_guide) ? detail.task_guide : [];
-  const dags = Array.isArray(detail.agent_dags) && detail.agent_dags.length
-    ? detail.agent_dags
-    : detail.agent_dag
-      ? [detail.agent_dag]
-      : [];
+  const dags = currentAgentDagTree(detail);
   const dag = detail.agent_dag || dags[0] || null;
   const delegationItems = Array.isArray(detail.agent_delegations) ? detail.agent_delegations : [];
   const delegationKey = (dagId, nodeId) => `${String(dagId || "")}:${String(nodeId || "")}`;
@@ -254,7 +296,9 @@ export function normalizeGuideSteps(detail = {}) {
     { ...node, dag_id: item.dag_id },
   ])));
   if (projected.length) {
-    return projected.slice(0, 64).map((step) => {
+    const currentDagIds = new Set(dags.map((item) => String(item.dag_id || "")).filter(Boolean));
+    const currentProjected = projected.filter((step) => !step?.dag_id || currentDagIds.has(String(step.dag_id)));
+    return currentProjected.slice(0, 64).map((step) => {
       const stepDagId = String(step.dag_id || dag?.dag_id || "");
       const node = nodes.get(delegationKey(stepDagId, step.step_id));
       const delegation = delegationFor(stepDagId, step.step_id);
@@ -268,6 +312,7 @@ export function normalizeGuideSteps(detail = {}) {
         ...(gate ? {
           gate_id: gate.gate_id || "",
           gate_type: gate.gate_type || gate.category || "approval",
+          gate_category: gate.category || "",
           gate_prompt: gate.prompt || gate.title || "Approval is required before this step can continue.",
         } : {}),
         ...(canonicalAcceptance ? { acceptance_status: canonicalAcceptance } : {}),
@@ -296,6 +341,7 @@ export function normalizeGuideSteps(detail = {}) {
         ...(gate ? {
           gate_id: gate.gate_id || "",
           gate_type: gate.gate_type || gate.category || "approval",
+          gate_category: gate.category || "",
           gate_prompt: gate.prompt || gate.title || "Approval is required before this step can continue.",
         } : {}),
         blocked_reason: status === "waiting_human" || status === "failed" ? delegation?.latest_summary || "" : "",
@@ -307,11 +353,7 @@ export function normalizeGuideSteps(detail = {}) {
 
 export function buildTaskWorkflowGraph(detail = {}) {
   const steps = normalizeGuideSteps(detail);
-  const dags = Array.isArray(detail?.agent_dags) && detail.agent_dags.length
-    ? detail.agent_dags
-    : detail?.agent_dag
-      ? [detail.agent_dag]
-      : [];
+  const dags = currentAgentDagTree(detail);
   const key = (dagId, nodeId) => {
     const normalizedDagId = String(dagId || "");
     const normalizedNodeId = String(nodeId || "");
@@ -364,12 +406,8 @@ export function buildTaskWorkflowGraph(detail = {}) {
  * The projection is deliberately independent from persisted activity messages:
  * a just-created DAG node can be visible before its first event is appended.
  */
-export function buildConversationExecutionCards(detail = {}, stream = null) {
-  const dags = Array.isArray(detail?.agent_dags) && detail.agent_dags.length
-    ? detail.agent_dags
-    : detail?.agent_dag
-      ? [detail.agent_dag]
-      : [];
+export function buildConversationExecutionCards(detail = {}) {
+  const dags = currentAgentDagTree(detail);
   const defaultDagId = dags.length === 1 ? String(dags[0]?.dag_id || "") : "";
   const delegations = Array.isArray(detail?.agent_delegations) ? detail.agent_delegations : [];
   const delegationByNode = new Map(delegations.map((item) => [
@@ -416,41 +454,86 @@ export function buildConversationExecutionCards(detail = {}, stream = null) {
         clickable: Boolean(delegation?.agent_run_id || delegation?.child_session_id || delegation?.messages?.length || delegation?.events?.length),
       };
     }));
-  if (!cards.length && stream?.requestId) {
-    cards.push({
-      key: `direct:${String(stream.sessionId || detail?.session?.session_id || "")}:${stream.requestId}`,
-      dagId: "",
-      nodeId: "",
-      title: "Main Agent",
-      objective: String(stream.userText || ""),
-      agentName: "Main Agent",
-      model: String(stream.model || ""),
-      role: "orchestrator",
-      status: stream.completed ? "completed" : "working",
-      summary: String(stream.phase?.summary || "Working on the request"),
-      childSessionId: "",
-      clickable: false,
-    });
-  }
   return cards;
 }
 
-export function taskProgressPresentation({ dagStatus = "", steps = [], guidance = null } = {}) {
+function normalizeWorkflowProgress(progress, fallbackTotal = 0) {
+  if (!progress || typeof progress !== "object" || Array.isArray(progress)) return null;
+  const keys = ["queued", "running", "waiting", "completed", "failed", "cancelled", "skipped", "total"];
+  if (!keys.some((key) => Object.prototype.hasOwnProperty.call(progress, key))) return null;
+  const count = (key) => {
+    const value = Number(progress[key]);
+    return Number.isFinite(value) ? Math.max(0, Math.floor(value)) : 0;
+  };
+  const hasTotal = Number.isFinite(Number(progress.total));
+  const total = hasTotal
+    ? Math.max(0, Math.floor(Number(progress.total)))
+    : Math.max(Number(fallbackTotal) || 0, ...["queued", "running", "waiting", "completed", "failed", "cancelled", "skipped"].map(count));
+  return {
+    queued: count("queued"),
+    running: count("running"),
+    waiting: count("waiting"),
+    completed: count("completed"),
+    failed: count("failed"),
+    cancelled: count("cancelled"),
+    skipped: count("skipped"),
+    total: Math.max(total, count("queued") + count("running") + count("waiting") + count("completed") + count("failed") + count("cancelled") + count("skipped")),
+  };
+}
+
+function workflowRunSummaryForDetail(detail = {}) {
+  if (detail?.workflow_run && typeof detail.workflow_run === "object") return detail.workflow_run;
+  const runs = Array.isArray(detail?.workflow_runs) ? detail.workflow_runs : [];
+  if (!runs.length) return null;
+  const targetIds = [detail?.agent_dag?.dag_id, detail?.selected_run_id, detail?.workflow_run_id]
+    .map((value) => String(value || "").trim())
+    .filter(Boolean);
+  for (const targetId of targetIds) {
+    const match = runs.find((run) => String(run?.workflow_run_id || "") === targetId);
+    if (match) return match;
+  }
+  return runs.length === 1 ? runs[0] : null;
+}
+
+/**
+ * Returns the server-owned Workflow Run progress projection when one is
+ * available. Session details normally expose it in workflow_runs, while the
+ * dedicated Workflow Run endpoint exposes the singular workflow_run field.
+ */
+export function workflowRunProgress(detail = {}, fallbackTotal = 0) {
+  return normalizeWorkflowProgress(workflowRunSummaryForDetail(detail)?.progress, fallbackTotal);
+}
+
+function withCanonicalProgress(presentation, progress) {
+  return progress
+    ? {
+        ...presentation,
+        total: progress.total,
+        cancelled: progress.cancelled,
+        queued: progress.queued,
+        progressSource: "workflow_run",
+      }
+    : presentation;
+}
+
+export function taskProgressPresentation({ dagStatus = "", steps = [], guidance = null, progress = null } = {}) {
   const normalizedSteps = Array.isArray(steps) ? steps : [];
-  const completed = normalizedSteps.filter((item) => String(item?.status || "").toLowerCase() === "completed").length;
-  const skipped = normalizedSteps.filter((item) => String(item?.status || "").toLowerCase() === "skipped").length;
+  const canonicalProgress = normalizeWorkflowProgress(progress, normalizedSteps.length);
+  const completed = canonicalProgress?.completed ?? normalizedSteps.filter((item) => String(item?.status || "").toLowerCase() === "completed").length;
+  const skipped = canonicalProgress?.skipped ?? normalizedSteps.filter((item) => String(item?.status || "").toLowerCase() === "skipped").length;
   const settled = completed + skipped;
-  const running = normalizedSteps.filter((item) => String(item?.status || "").toLowerCase() === "working").length;
-  const waiting = normalizedSteps.filter((item) => String(item?.status || "").toLowerCase() === "waiting_human").length;
-  const failed = normalizedSteps.filter((item) => String(item?.status || "").toLowerCase() === "failed").length;
+  const running = canonicalProgress?.running ?? normalizedSteps.filter((item) => String(item?.status || "").toLowerCase() === "working").length;
+  const waiting = canonicalProgress?.waiting ?? normalizedSteps.filter((item) => String(item?.status || "").toLowerCase() === "waiting_human").length;
+  const failed = canonicalProgress?.failed ?? normalizedSteps.filter((item) => String(item?.status || "").toLowerCase() === "failed").length;
   const normalizedDagStatus = String(dagStatus || "").toLowerCase();
   const guidancePhase = String(guidance?.phase || "").toLowerCase();
+  const total = canonicalProgress?.total ?? normalizedSteps.length;
 
   if (guidancePhase === "recovery") {
-    return { label: guidance?.statusLabel || "Revision requested", tone: "danger", completed, skipped, running, waiting, failed };
+    return withCanonicalProgress({ label: guidance?.statusLabel || "Revision requested", tone: "danger", completed, skipped, running, waiting, failed }, canonicalProgress);
   }
   if (waiting || normalizedDagStatus === "waiting_human" || guidancePhase === "decision") {
-    return {
+    return withCanonicalProgress({
       label: guidance?.statusLabel || `${Math.max(1, waiting)} step${waiting === 1 ? "" : "s"} waiting for input`,
       tone: "warn",
       completed,
@@ -458,20 +541,20 @@ export function taskProgressPresentation({ dagStatus = "", steps = [], guidance 
       running,
       waiting,
       failed,
-    };
+    }, canonicalProgress);
   }
   if (failed || ["failed", "cancelled"].includes(normalizedDagStatus)) {
-    return { label: failed ? `${failed} step${failed === 1 ? "" : "s"} need attention` : "Execution stopped", tone: "danger", completed, skipped, running, waiting, failed };
+    return withCanonicalProgress({ label: failed ? `${failed} step${failed === 1 ? "" : "s"} need attention` : "Execution stopped", tone: "danger", completed, skipped, running, waiting, failed }, canonicalProgress);
   }
   if (running) {
-    return { label: `${running} working now`, tone: "info", completed, skipped, running, waiting, failed };
+    return withCanonicalProgress({ label: `${running} working now`, tone: "info", completed, skipped, running, waiting, failed }, canonicalProgress);
   }
   if (
-    settled === normalizedSteps.length &&
-    normalizedSteps.length > 0 &&
+    settled === total &&
+    total > 0 &&
     (normalizedDagStatus === "completed" || guidancePhase === "result")
   ) {
-    return {
+    return withCanonicalProgress({
       label: skipped
         ? `${completed} succeeded, ${skipped} skipped`
         : "All steps completed",
@@ -481,12 +564,12 @@ export function taskProgressPresentation({ dagStatus = "", steps = [], guidance 
       running,
       waiting,
       failed,
-    };
+    }, canonicalProgress);
   }
   if (normalizedDagStatus === "running") {
-    return { label: "Scheduling next step", tone: "info", completed, skipped, running, waiting, failed };
+    return withCanonicalProgress({ label: "Scheduling next step", tone: "info", completed, skipped, running, waiting, failed }, canonicalProgress);
   }
-  return { label: "Preparing task steps", tone: "neutral", completed, skipped, running, waiting, failed };
+  return withCanonicalProgress({ label: "Preparing task steps", tone: "neutral", completed, skipped, running, waiting, failed }, canonicalProgress);
 }
 
 export function taskResultPresentation(detail = {}) {
@@ -494,6 +577,25 @@ export function taskResultPresentation(detail = {}) {
   const pendingChangeSet = detail?.workspace_change_set?.status === "pending"
     ? detail.workspace_change_set
     : null;
+  // Session detail owns the apply decision. Keep the local derivation below
+  // only for older snapshots and lightweight fixtures that predate this
+  // projection; a live response must never disagree with the server gate.
+  const canonicalApplyDecision = pendingChangeSet &&
+    Object.prototype.hasOwnProperty.call(pendingChangeSet, "can_apply")
+    ? Boolean(pendingChangeSet.can_apply)
+    : null;
+  if (pendingChangeSet && canonicalApplyDecision !== null) {
+    return {
+      status: "awaiting_change_review",
+      label: "Awaiting change review",
+      tone: "warn",
+      acceptancePassed: canonicalApplyDecision,
+      canApplyChangeSet: canonicalApplyDecision,
+      detail: canonicalApplyDecision
+        ? undefined
+        : pendingChangeSet.acceptance_reason || "The Workspace Change Set is not ready to apply.",
+    };
+  }
   if (!dag) {
     // Generated files are staged behind their own explicit Desktop review
     // boundary. The checkpoint remains waiting_human until that review is
@@ -510,7 +612,8 @@ export function taskResultPresentation(detail = {}) {
     }
     const checkpoint = detail?.task_checkpoint || null;
     const checkpointStatus = String(checkpoint?.status || "").toLowerCase();
-    const completionContractStatus = String(checkpoint?.provider_state?.completion_contract?.status || "").toLowerCase();
+    const completionContract = checkpoint?.provider_state?.completion_contract || null;
+    const completionContractStatus = String(completionContract?.status || "").toLowerCase();
     if (["failed", "error"].includes(checkpointStatus)) {
       return {
         status: "failed",
@@ -521,6 +624,9 @@ export function taskResultPresentation(detail = {}) {
         detail: checkpoint?.detail || checkpoint?.next_action || "The provider did not complete the task.",
       };
     }
+    if (!pendingChangeSet && checkpointStatus === "completed" && completionContractStatus === "satisfied") {
+      return { status: "succeeded", label: "Completed", tone: "success", acceptancePassed: true, canApplyChangeSet: false };
+    }
     return {
       status: pendingChangeSet ? "awaiting_change_review" : "in_progress",
       label: pendingChangeSet ? "Awaiting change review" : "In progress",
@@ -528,7 +634,8 @@ export function taskResultPresentation(detail = {}) {
       acceptancePassed: completionContractStatus === "satisfied",
       canApplyChangeSet: Boolean(pendingChangeSet && checkpointStatus === "completed" && completionContractStatus === "satisfied"),
       detail: pendingChangeSet && !(checkpointStatus === "completed" && completionContractStatus === "satisfied")
-        ? "Execution has not produced a satisfied completion contract yet."
+        ? checkpoint?.detail || checkpoint?.next_action || completionContract?.reason ||
+          "Execution has not produced a satisfied completion contract yet."
         : undefined,
     };
   }
@@ -545,6 +652,18 @@ export function taskResultPresentation(detail = {}) {
   }
   if (dagStatus !== "completed") {
     return { status: "in_progress", label: "In progress", tone: "info", acceptancePassed: false, canApplyChangeSet: false };
+  }
+
+  const executionContract = detail?.mission_projection?.spec?.executionContract || detail?.mission_spec_contract?.executionContract || null;
+  if (String(executionContract?.status || "").toLowerCase() === "awaiting_acceptance") {
+    return {
+      status: "awaiting_acceptance",
+      label: "Verification required",
+      tone: "warn",
+      acceptancePassed: false,
+      canApplyChangeSet: false,
+      detail: "The completed workflow has Agent results that still need verification.",
+    };
   }
 
   const requiredSteps = steps.filter((step) => step.status !== "skipped");
@@ -753,10 +872,25 @@ export function buildTaskRunbook(detail = {}) {
   });
 
   const dagStatus = String(detail?.agent_dag?.status || "").toLowerCase();
-  const activeCount = projectedSteps.filter((step) => step.status === "working").length;
-  const waitingCount = projectedSteps.filter((step) => step.status === "waiting_human").length;
-  const completedCount = projectedSteps.filter((step) => step.status === "completed").length;
-  const skippedCount = projectedSteps.filter((step) => step.status === "skipped").length;
+  const stepProgress = {
+    running: projectedSteps.filter((step) => step.status === "working").length,
+    waiting: projectedSteps.filter((step) => step.status === "waiting_human").length,
+    completed: projectedSteps.filter((step) => step.status === "completed").length,
+    skipped: projectedSteps.filter((step) => step.status === "skipped").length,
+    failed: projectedSteps.filter((step) => step.status === "failed").length,
+    cancelled: projectedSteps.filter((step) => step.status === "cancelled").length,
+    queued: projectedSteps.filter((step) => step.status === "queued").length,
+    total: projectedSteps.length,
+  };
+  const canonicalProgress = workflowRunProgress(detail, projectedSteps.length);
+  const summaryProgress = canonicalProgress || stepProgress;
+  const activeCount = summaryProgress.running;
+  const waitingCount = summaryProgress.waiting;
+  const completedCount = summaryProgress.completed;
+  const skippedCount = summaryProgress.skipped;
+  const failedCount = summaryProgress.failed;
+  const cancelledCount = summaryProgress.cancelled;
+  const progressTotal = summaryProgress.total;
   const controlLabel = waitingCount || dagStatus === "waiting_human"
     ? "Orchestrator is holding the workflow for a decision"
     : dagStatus === "completed"
@@ -774,6 +908,17 @@ export function buildTaskRunbook(detail = {}) {
     skippedCount,
     activeCount,
     waitingCount,
+    failedCount,
+    cancelledCount,
+    progressSource: canonicalProgress ? "workflow_run" : "steps",
+    progressTotal,
+    progressCompleted: completedCount,
+    progressRunning: activeCount,
+    progressWaiting: waitingCount,
+    progressFailed: failedCount,
+    progressCancelled: cancelledCount,
+    progressSkipped: skippedCount,
+    progress: canonicalProgress,
     steps: projectedSteps,
     activityCount: projectedSteps.reduce((total, step) => total + step.activities.length, 0),
     runtimeFacts,
@@ -792,6 +937,28 @@ export function conversationTurnStatusPresentation(status = "") {
   if (["running", "in_progress", "active"].includes(normalized)) return { label: "Model working", tone: "neutral" };
   if (["draft", "ready", "idle"].includes(normalized)) return { label: "Ready", tone: "neutral" };
   return { label: "Status unavailable", tone: "neutral" };
+}
+
+export function taskAttentionPresentation(waitState, fallbackStatus = "") {
+  if (!waitState || typeof waitState !== "object") {
+    return conversationTurnStatusPresentation(fallbackStatus);
+  }
+  const category = String(waitState.category || "").toLowerCase();
+  const labels = {
+    provider_configuration: "Provider setup required",
+    workspace_runtime: "Workspace runtime unavailable",
+    workspace_authorization: "Desktop authorization required",
+    completion_contract: "Verification required",
+    loop_limit: "Execution limit reached",
+    approval: "Approval required",
+    user_input: "Input required",
+    task_failure: "Recovery required",
+    recovery: "Task paused",
+  };
+  if (waitState.actionable === true) {
+    return { label: labels[category] || "Action required", tone: category === "task_failure" ? "danger" : "warn" };
+  }
+  return conversationTurnStatusPresentation(waitState.state || fallbackStatus);
 }
 
 export function preferredDagProposalId(items = [], {
@@ -829,19 +996,85 @@ export function isCurrentConversationRequestEvent({
 
 export function conversationMessageIdentity(message = {}, renderedText = "", turnSequence = 0) {
   if (message?.kind === "agent_activity") {
-    return `activity:${String(message?.content?.event_key || `${message?.role || "unknown"}:${renderedText}`)}`;
+    // Prefer the stable lifecycle key so retries of one logical node collapse
+    // to a single Timeline card; fall back to the audit-unique event_key for
+    // legacy activities produced before lifecycle_key was emitted.
+    const lifecycleKey = String(message?.content?.lifecycle_key || "");
+    const fallback = String(message?.content?.event_key || `${message?.role || "unknown"}:${renderedText}`);
+    return `activity:${lifecycleKey || fallback}`;
   }
   if (message?.role === "user") {
     const messageId = String(message?.message_id || "").trim();
     return messageId ? `message:${messageId}` : `user:${turnSequence}:${String(renderedText || "")}`;
   }
+  const content = message?.content && typeof message.content === "object" ? message.content : {};
+  const logicalTurnId = message?.turn_id || message?.request_id ||
+    content.turn_id || content.request_id || content.source_message_id;
+  if (logicalTurnId) return `turn:${String(logicalTurnId)}`;
   return `turn:${turnSequence}:${String(message?.role || "unknown")}:${String(renderedText || "")}`;
+}
+
+const RESPONSE_SOURCE_RANK = new Map([
+  ["provider", 3],
+  ["deterministic_fallback", 2],
+  ["legacy_local", 1],
+]);
+
+export function conversationMessageContent(message = {}) {
+  const content = message?.content && typeof message.content === "object" ? { ...message.content } : {};
+  // Gateway summaries may flatten provenance while full conversation records
+  // keep it under content. Normalize both shapes before deduplication.
+  for (const key of ["response_source", "provider_connection_id", "protocol", "requested_model", "response_model", "model", "evidence", "response_evidence", "usage"]) {
+    if (content[key] === undefined && message?.[key] !== undefined) content[key] = message[key];
+  }
+  return content;
+}
+
+export function mergeConversationMessages(existing = {}, incoming = {}) {
+  const existingContent = conversationMessageContent(existing);
+  const incomingContent = conversationMessageContent(incoming);
+  const candidates = [incomingContent, existingContent];
+  const trustedSource = candidates
+    .filter((content) => RESPONSE_SOURCE_RANK.has(String(content.response_source || "")))
+    .sort((left, right) => (RESPONSE_SOURCE_RANK.get(String(right.response_source)) || 0) - (RESPONSE_SOURCE_RANK.get(String(left.response_source)) || 0))[0];
+  const content = { ...existingContent, ...incomingContent };
+  if (trustedSource) {
+    for (const key of ["response_source", "provider_connection_id", "protocol", "requested_model", "response_model", "model", "evidence", "response_evidence", "usage"]) {
+      if (trustedSource[key] !== undefined && trustedSource[key] !== null && trustedSource[key] !== "") content[key] = trustedSource[key];
+    }
+  }
+  return { ...existing, ...incoming, content };
 }
 
 export function hasTaskBreakdown(detail = {}) {
   const delegations = Array.isArray(detail?.agent_delegations) ? detail.agent_delegations : [];
   const dagNodes = Array.isArray(detail?.agent_dag?.nodes) ? detail.agent_dag.nodes : [];
   return delegations.length > 0 || dagNodes.length > 0 || normalizeGuideSteps(detail).length > 1;
+}
+
+// A plain conversation must not mount the Task activity affordance. Keep the
+// rail reserved for durable execution, review, or tool activity that a user
+// can inspect or act on.
+export function hasTaskActivity(detail = {}) {
+  const collections = [
+    detail?.agent_delegations,
+    detail?.workflow_runs,
+    detail?.agent_dag_gates,
+    detail?.pending_approvals,
+    detail?.pending_human_inputs,
+    detail?.conversation_actions,
+    detail?.interventions,
+    detail?.dag_patches,
+    detail?.workspace_change_sets,
+  ];
+  return hasTaskBreakdown(detail) || Boolean(
+    detail?.has_proposal ||
+    detail?.agent_dag ||
+    detail?.latest_run ||
+    detail?.runtime_graph ||
+    detail?.workspace_change_set ||
+    collections.some((items) => Array.isArray(items) && items.length > 0),
+  );
 }
 
 export function latestRuntimeFacts(detail = {}) {
@@ -922,6 +1155,9 @@ export function mergeAgentDelegationSnapshots(nextDelegations = [], currentDeleg
       child_session_title: item?.child_session_title ?? previous?.child_session_title ?? null,
       latest_summary: item?.latest_summary ?? previous?.latest_summary ?? null,
       latest_result_id: item?.latest_result_id ?? previous?.latest_result_id ?? null,
+      inspection_loaded: Boolean(item?.inspection_loaded || previous?.inspection_loaded),
+      inspection_loading: Boolean(previous?.inspection_loading),
+      inspection_error: previous?.inspection_error || "",
       messages: mergeDelegationCollection(previous?.messages, item?.messages, (message) =>
         message?.message_id || `${message?.created_at || ""}:${message?.role || ""}:${message?.kind || ""}`,
       ),
@@ -1027,7 +1263,7 @@ export function taskOutputKeys(item = {}) {
   };
   add("artifact", item.artifact_id || item.artifactId);
   add("uri", item.storage_uri || item.uri || metadata.storage_uri);
-  add("path", item.path || item.relativePath || metadata.path);
+  add("path", item.path || item.relativePath || metadata.path || (item.kind === "workspace_file" ? metadata.workspace_relative_path : ""));
   if (keys.length) return [...new Set(keys)];
   const name = String(item.name || item.title || "").trim().toLowerCase();
   const kind = String(item.mime_type || item.mimeType || item.kind || "").trim().toLowerCase();

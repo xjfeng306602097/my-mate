@@ -1,0 +1,5 @@
+# Historical DAG Repair And Compatibility Exit
+
+`repair-historical-dag-batch` defaults to dry-run and limits scans to 100 DAGs (maximum 500). It records a revision-bound plan key per finding. Only an unverified completed result with an eligible existing Reviewer repair plan can be applied. Apply re-scans each item, checks the plan key, and delegates to the existing lease, fence, revision, result-pin, and budget-checked Reviewer repair. Missing terminal events, awaiting acceptance, empty output contracts, missing artifacts, and checkpoint conflicts stay in review or missing-delivery categories.
+
+Compatibility deletion remains blocked until the existing 30-day zero-read window is satisfied, legacy writes are frozen, and the release record binds production observation to the current telemetry digest. Backup/restore readiness now also needs an evidence reference; a timestamp alone is insufficient. The relational backup/restore gate remains the executable isolated-copy rehearsal. No compatibility code is deleted by these tools.

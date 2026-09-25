@@ -1,14 +1,21 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { AgentDagSupervisor } from "../src/agent-dag-supervisor.js";
+import { AgentDagRunner } from "../src/agent-dag-runner.js";
+import { listAgentDagEvents } from "../src/agent-dag-event-store.js";
+import { getAgentDagLease } from "../src/agent-dag-lease-store.js";
 import {
+  addAgentDagTask,
   createAgentDag,
+  getAgentDag,
   listAllAgentDags,
   recoverInterruptedAgentDags,
   saveAgentDag,
+  saveAgentResult,
 } from "../src/agent-orchestration-store.js";
-import { createAgentBindingSnapshot, upsertAgentDefinition } from "../src/agent-runtime-store.js";
+import { createAgentBindingSnapshot, listAgentRuns, upsertAgentDefinition } from "../src/agent-runtime-store.js";
 import { recordProviderConnectionVerification, upsertProviderConnection } from "../src/provider-connection-store.js";
+import { createSession } from "../src/session-store.js";
 import type { AgentDagRecord } from "../src/types.js";
 import { resetTestRoot } from "./helpers.js";
 
@@ -63,6 +70,140 @@ function configureSupervisorBinding() {
   });
   return createAgentBindingSnapshot({ agentId: "dag-supervisor-agent" });
 }
+
+test("an empty DAG fails once during execution and is not redispatched by the supervisor", async () => {
+  resetTestRoot();
+  const empty = createAgentDag({
+    workspaceId: "default",
+    sessionId: "empty-dag-session",
+    idempotencyKey: "empty-dag",
+    title: "Empty draft",
+    objective: "An author may save a draft before adding tasks.",
+    orchestratorBinding: configureSupervisorBinding(),
+    createdBy: "test",
+  });
+  assert.equal(empty.status, "draft");
+  let turns = 0;
+  const runner = new AgentDagRunner({ turnHandler: async () => {
+    turns += 1;
+    throw new Error("An empty DAG must never invoke a Provider.");
+  } });
+  empty.status = "ready";
+  saveAgentDag(empty);
+  const supervisor = new AgentDagSupervisor({
+    listDags: listAllAgentDags,
+    recoverInterrupted: () => [],
+    run: (input) => runner.run(input),
+  });
+  assert.deepEqual(supervisor.superviseOnce().started, [empty.dag_id]);
+  await supervisor.waitForIdle();
+  const failed = getAgentDag("default", empty.dag_id)!;
+  assert.equal(failed.status, "failed");
+  assert.equal((failed.state._control as { execution_failure: { code: string } }).execution_failure.code, "agent_dag_empty");
+  assert.equal(turns, 0);
+  assert.equal(listAgentRuns("default").find((run) => run.workflow_run_id === empty.dag_id)?.status, "failed");
+  assert.equal(getAgentDagLease("default", empty.dag_id)?.status, "released");
+  assert.deepEqual(supervisor.superviseOnce().started, []);
+  const repeated = await runner.run({ workspaceId: "default", dagId: empty.dag_id });
+  assert.equal(repeated.status, "failed");
+  assert.equal(repeated.terminal, true);
+  assert.equal(listAgentDagEvents({ workspaceId: "default", dagId: empty.dag_id }).filter((event) => event.type === "run.failed").length, 1);
+});
+
+test("a Worker dispatcher completes dependency-only control nodes without a Provider call", async () => {
+  resetTestRoot();
+  const binding = configureSupervisorBinding();
+  const session = createSession({
+    title: "Worker control graph",
+    provider_connection_id: binding.provider_connection_id,
+    model: binding.model,
+  });
+  const workflow = createAgentDag({
+    workspaceId: "default",
+    sessionId: session.session_id,
+    idempotencyKey: "worker-control-graph",
+    title: "Worker control graph",
+    objective: "Complete control nodes without a model call.",
+    orchestratorBinding: binding,
+    createdBy: "test",
+  });
+  const source = addAgentDagTask({
+    dag: workflow,
+    name: "source",
+    objective: "finish",
+    binding,
+    kind: "end",
+    idempotencyKey: "worker-control-source",
+  });
+  addAgentDagTask({
+    dag: workflow,
+    name: "join",
+    objective: "finish",
+    binding,
+    kind: "end",
+    dependsOn: [source.node.node_id],
+    idempotencyKey: "worker-control-join",
+  });
+  let providerDispatches = 0;
+  const runner = new AgentDagRunner({
+    turnHandler: async () => {
+      providerDispatches += 1;
+      throw new Error("Control nodes must not dispatch a Provider turn.");
+    },
+    turnDispatcher: {
+      kind: "test-runtime-worker",
+      executionBoundary: "runtime-worker",
+      contractVersion: 1,
+      capabilities: {
+        stream_delta: true,
+        reasoning_delta: true,
+        tool_progress: true,
+        checkpoint: true,
+        completion_contract: true,
+        desktop_capability: false,
+        dependency_result_reader: false,
+      },
+      dispatch: async () => {
+        providerDispatches += 1;
+        throw new Error("Control nodes must not dispatch a Provider turn.");
+      },
+    },
+    requiredExecutionBoundary: "runtime-worker",
+  });
+  const result = await runner.run({ workspaceId: "default", dagId: workflow.dag_id });
+  assert.equal(result.status, "completed");
+  assert.equal(providerDispatches, 0);
+  assert.deepEqual(getAgentDag("default", workflow.dag_id)?.nodes.map((node) => node.status), ["completed", "completed"]);
+});
+
+test("a Worker dispatcher rejects every dependent Agent node before dispatching any branch", async () => {
+  resetTestRoot();
+  const binding = configureSupervisorBinding();
+  const session = createSession({ title: "Worker reader admission", provider_connection_id: binding.provider_connection_id, model: binding.model });
+  const workflow = createAgentDag({
+    workspaceId: "default", sessionId: session.session_id, idempotencyKey: "worker-reader-admission",
+    title: "Worker reader admission", objective: "Reject unsupported Worker dependency input before work starts.",
+    orchestratorBinding: binding, createdBy: "test",
+  });
+  const source = addAgentDagTask({ dag: workflow, name: "source", objective: "finish", binding, kind: "end", idempotencyKey: "worker-reader-source" });
+  const dependent = addAgentDagTask({ dag: workflow, name: "synthesis", objective: "synthesize", binding, kind: "agent_task", dependsOn: [source.node.node_id], idempotencyKey: "worker-reader-dependent" });
+  let providerDispatches = 0;
+  const runner = new AgentDagRunner({
+    turnHandler: async () => { providerDispatches += 1; throw new Error("must not dispatch"); },
+    turnDispatcher: {
+      kind: "test-runtime-worker", executionBoundary: "runtime-worker", contractVersion: 1,
+      capabilities: { stream_delta: true, reasoning_delta: true, tool_progress: true, checkpoint: true, completion_contract: true, desktop_capability: false, dependency_result_reader: false },
+      dispatch: async () => { providerDispatches += 1; throw new Error("must not dispatch"); },
+    },
+    requiredExecutionBoundary: "runtime-worker",
+  });
+  await assert.rejects(
+    () => runner.run({ workspaceId: "default", dagId: workflow.dag_id }),
+    (error: unknown) => (error as { code?: string; node_ids?: string[] }).code === "agent_dependency_result_reader_capability_unavailable"
+      && (error as { node_ids?: string[] }).node_ids?.join(",") === dependent.node.node_id,
+  );
+  assert.equal(providerDispatches, 0);
+});
 
 test("supervisor starts ready DAGs in multiple workspaces concurrently without blocking the tick", async () => {
   const first = deferred();

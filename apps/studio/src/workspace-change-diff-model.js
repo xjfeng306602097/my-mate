@@ -1,5 +1,16 @@
 const OPEN_STATUSES = new Set(["pending", "blocked", "apply_failed"]);
 
+export function canPreviewWorkspaceText(change) {
+  return change?.kind === "added" && /\.(?:md|markdown|txt|csv|json|ya?ml|xml|log|html?|css|[cm]?js|tsx?|jsx|py|sh|sql)$/i.test(change.relative_path || "");
+}
+
+export function workspaceChangeTextSnapshot(change) {
+  const diff = change?.diff;
+  if (!canPreviewWorkspaceText(change) || diff?.status !== "available" || diff.truncated !== false || !Array.isArray(diff.lines)) return null;
+  if (diff.lines.some((line, index) => line.kind !== "added" || line.new_line !== index + 1 || typeof line.text !== "string")) return null;
+  return diff.lines.map((line) => line.text).join("\n");
+}
+
 export function openWorkspaceChangeSets(items) {
   return (Array.isArray(items) ? items : []).filter((item) => OPEN_STATUSES.has(item?.status));
 }

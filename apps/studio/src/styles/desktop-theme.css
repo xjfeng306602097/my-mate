@@ -1,0 +1,296 @@
+/* Desktop presentation, shared by every real Studio surface.
+   Reference: docs/reviews/2026-09-15/show-me-uiux-direction.html.
+   Loaded after feature styles; state, actions and execution remain in their controllers. */
+body {
+  background: var(--color-canvas);
+  color: var(--color-text);
+  font-size: 14px;
+  line-height: 1.5;
+}
+
+button, input, textarea, select { font-family: var(--font-sans); }
+.primary, .secondary, .icon-button {
+  min-height: 38px;
+  border-radius: var(--radius-control);
+  font-size: 13px;
+  font-weight: 600;
+  transition: background var(--motion-fast), border-color var(--motion-fast);
+}
+.primary { background: var(--color-primary); }
+.primary:hover:not(:disabled) { background: #1d4ed8; }
+.secondary, .icon-button { border-color: var(--color-border); color: var(--color-text); }
+.secondary:hover:not(:disabled), .icon-button:hover:not(:disabled) { background: var(--color-canvas); }
+.secondary.danger-action, .danger-action { color: var(--color-danger); border-color: #f1c8ce; }
+.badge { padding: 4px 9px; font-size: 12px; font-weight: 600; background: var(--color-canvas); color: var(--color-text-muted); }
+.badge.info { color: var(--color-primary); background: var(--color-primary-soft); }
+.badge.success { color: var(--color-success); background: var(--color-success-soft); }
+.badge.warn { color: var(--color-warning); background: var(--color-warning-soft); }
+.badge.danger { color: var(--color-danger); background: var(--color-danger-soft); }
+.muted, .topbar p, .panel-header p { color: var(--color-text-muted); font-size: 13px; }
+:where(input:not([type="checkbox"]):not([type="radio"]), select, textarea) {
+  border-color: var(--color-border);
+  border-radius: var(--radius-control);
+}
+
+/* Navigation is stable while the task or a settings page scrolls. */
+.app-shell.studio-navigation-shell { grid-template-columns: var(--studio-sidebar-width, 240px) minmax(0, 1fr); }
+.studio-navigation-shell > .sidebar {
+  position: sticky;
+  top: 0;
+  height: 100vh;
+  min-height: 0;
+  max-height: 100vh;
+  overflow: auto;
+  overflow-x: clip;
+  gap: 18px;
+  padding: 22px 14px 14px;
+  border-color: var(--color-border);
+  background: #f8f9fc;
+}
+.sidebar-header { gap: 8px; padding: 0 4px; }
+.sidebar-header .eyebrow { color: var(--color-text); font-size: 16px; text-transform: none; font-weight: 700; }
+.sidebar-header h1 { margin-top: 2px; color: var(--color-text-muted); font-size: 12px; font-weight: 400; }
+.sidebar-header-actions { gap: 2px; }
+.sidebar-header-actions .icon-button { min-width: 30px; min-height: 30px; padding: 0 6px; border-color: transparent; background: transparent; }
+.desktop-nav { flex: 0 0 auto; gap: 14px; }
+.desktop-nav-new-task {
+  width: 100%; min-height: 38px; display: flex; align-items: center;
+  justify-content: flex-start; gap: 8px; padding: 8px 12px;
+  border: 1px solid var(--color-border); border-radius: var(--radius-control);
+  color: var(--color-text); background: var(--color-surface); font-size: 13px; font-weight: 500;
+}
+.desktop-nav-new-task:hover { border-color: #b9ccef; background: var(--color-primary-soft); }
+.workspace-navigation-toggle { display: none; }
+.workspace-navigation-content { display: flex; flex-direction: column; gap: 12px; min-height: 0; }
+.conversation-activity-summary { color: var(--color-text); font-size: 13px; line-height: 1.6; overflow-wrap: anywhere; }
+.conversation-agent-activity-detail:not([open]) .conversation-activity-summary { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; }
+.desktop-nav-primary { min-width: 0; }
+.desktop-nav-new-task, .desktop-nav-primary { flex-shrink: 0; }
+.desktop-nav:has(.desktop-nav-bookmark-panel.advanced) { display: flex; flex-direction: column; flex: 1 1 auto; min-height: 0; }
+.desktop-nav-bookmark-panel.advanced { min-height: 0; overflow-y: auto; }
+.desktop-nav-tabs {
+  position: static;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 4px;
+  border: 0;
+  padding: 0;
+  border-radius: 0;
+  background: transparent;
+  box-shadow: none;
+}
+.desktop-nav-tab, .desktop-nav-settings {
+  height: auto;
+  min-height: 38px;
+  justify-content: flex-start;
+  gap: 8px;
+  padding: 8px 12px;
+  border-radius: var(--radius-control);
+  color: var(--color-text-muted);
+  font-size: 13px;
+  font-weight: 500;
+}
+.desktop-nav-tab.selected, .desktop-nav-settings.selected {
+  color: var(--color-primary);
+  background: var(--color-primary-soft);
+  box-shadow: none;
+}
+.desktop-nav-tab:hover, .desktop-nav-settings:hover { background: var(--color-primary-soft); }
+.desktop-nav-tab-count { width: auto; min-width: 20px; height: 20px; margin-left: auto; padding: 0 5px; font-size: 11px; }
+.desktop-nav-footer { flex: 0 0 auto; margin-top: auto; padding-top: 12px; border-top: 1px solid var(--color-border); }
+.desktop-nav-footer > button { width: 100%; }
+.desktop-nav-advanced-group { gap: 4px; }
+.desktop-nav-advanced-group > small { font-size: 11px; letter-spacing: .04em; }
+.desktop-nav-bookmark-panel .desktop-nav-item { min-height: 36px; border: 0; background: transparent; font-size: 12px; padding: 8px 12px; }
+.desktop-nav-bookmark-panel .desktop-nav-item strong { font-weight: 500; }
+.desktop-nav-bookmark-panel .desktop-nav-item.selected { background: var(--color-primary-soft); color: var(--color-primary); box-shadow: none; }
+.sidebar .orchestrator-sidebar { min-height: 120px; flex: 1 1 auto; }
+.sidebar .sidebar-panel { background: transparent; border: 0; border-radius: 0; padding: 0; }
+.workspace-tree-header { padding: 0 6px 8px; }
+.workspace-tree-header > strong { color: var(--color-text-muted); font-size: 12px; font-weight: 600; }
+.workspace-tree-search input { min-height: 34px; border-color: var(--color-border); border-radius: var(--radius-control); background: var(--color-surface); font-size: 12px; }
+.workspace-project-select strong { font-size: 13px; font-weight: 600; }
+.workspace-project-select small, .workspace-task-item small { color: var(--color-text-muted); font-size: 11px; }
+.workspace-task-item { min-height: 40px; padding-block: 8px; border-radius: var(--radius-control); }
+.workspace-task-item strong { font-size: 12px; font-weight: 500; }
+.workspace-task-item.selected { color: var(--color-primary); background: var(--color-primary-soft); }
+
+/* Shared page framing. */
+.studio-navigation-shell > .workspace { padding: 0; background: var(--color-surface); }
+.studio-navigation-shell .topbar {
+  flex: 0 0 auto;
+  gap: 16px;
+  margin: 0;
+  padding: 22px 28px;
+  border: 0;
+  border-bottom: 1px solid var(--color-border);
+  border-radius: 0;
+  box-shadow: none;
+}
+.topbar > div:first-child { min-width: 0; }
+.topbar h2 { color: var(--color-text); font-size: 23px; font-weight: 650; line-height: 1.3; overflow-wrap: anywhere; }
+.topbar .title-row { flex-wrap: wrap; gap: 10px; margin-bottom: 5px; }
+.task-header-title-row { position: relative; padding-left: 17px; }
+.topbar .actions { flex-wrap: wrap; flex-shrink: 0; }
+.studio-navigation-shell .desktop-grid:not(.task-workspace-grid) { padding: 24px 28px; gap: 20px; }
+.studio-navigation-shell .control-plane-status { margin: 12px 24px; }
+.task-header-breadcrumb { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-bottom: 10px; color: var(--color-text-muted); font-size: 12px; }
+.task-header-breadcrumb i { font-style: normal; color: #a1aabd; }
+.task-header-breadcrumb strong { font-weight: 500; }
+.task-header-context { display: flex; flex-wrap: wrap; gap: 4px 14px; color: var(--color-text-muted); font-size: 12px; }
+.task-header-context-item { min-width: 0; overflow-wrap: anywhere; }
+.task-header-title-row .task-title-status { position: absolute; top: .65rem; left: 0; width: 9px; height: 9px; }
+.task-execution-center-trigger { min-height: 38px; border-color: var(--color-border); border-radius: var(--radius-control); font-weight: 500; }
+
+/* The conversation stays central; the inspector is a quiet, separate column. */
+.task-workspace-grid { gap: 0; }
+.task-workspace-grid > .desktop-center { scrollbar-gutter: auto; }
+.conversation-first-workbench { height: 100%; min-height: 0; background: var(--color-surface); }
+.task-guidance-panel {
+  margin: 20px 28px 8px;
+  padding: 18px 20px;
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-panel);
+  background: var(--color-surface);
+}
+.task-guidance-running { border-color: #d6e3ff; background: #f8faff; }
+.task-guidance-decision, .task-guidance-paused, .task-guidance-prepare { border-color: #eadbb8; background: #fffcf4; }
+.task-guidance-recovery { border-color: #efcfd4; background: #fff9fa; }
+.task-guidance-result, .task-guidance-ready { border-color: #cee4d7; background: #f8fcf9; }
+.task-guidance-heading h3 { font-size: 16px; font-weight: 600; }
+.task-guidance-heading p { color: var(--color-text-muted); font-size: 14px; line-height: 1.6; }
+.task-guidance-heading .eyebrow { font-size: 11px; font-weight: 600; }
+.task-guidance-signals { border-color: var(--color-border); }
+.task-guidance-signal small { color: var(--color-text-muted); font-size: 12px; }
+.task-guidance-signal strong { font-size: 13px; font-weight: 500; }
+.task-guidance-disclosure { color: var(--color-text-muted); font-size: 12px; }
+.task-conversation-rail-header { padding: 12px 28px; border-color: var(--color-border-subtle); }
+.task-conversation-rail-header h3 { font-size: 13px; font-weight: 500; color: var(--color-text-muted); }
+.task-conversation-center .task-conversation-scroll { padding: 18px 28px; }
+.task-conversation-center .orchestrator-chat-feed, .task-conversation-center .task-chat-composer { width: min(820px, 100%); }
+/* Let the scrollable feed yield space to the fixed composer at high zoom. */
+.task-conversation-center .orchestrator-chat-panel.task-conversation-panel { grid-template-rows: minmax(0, 1fr) auto; }
+.task-conversation-panel .orchestrator-message { padding: 14px 16px; border-radius: var(--radius-panel); }
+.task-conversation-panel .orchestrator-message.user { border-color: var(--color-border-subtle); background: #f2f5fa; }
+.task-conversation-panel .orchestrator-message.orchestrator { padding-inline: 0; }
+.orchestrator-message > header { margin-bottom: 8px; gap: 8px; flex-wrap: wrap; }
+.orchestrator-message > header span { color: var(--color-text-muted); font-size: 12px; font-weight: 500; text-transform: none; }
+.orchestrator-message p, .orchestrator-message .markdown-body { font-size: 14px; line-height: 1.75; }
+.orchestrator-message .conversation-source { font-size: 11px; font-weight: 500; }
+.task-conversation-panel .orchestrator-composer {
+  padding: 12px 14px;
+  border-color: var(--color-border);
+  border-radius: var(--radius-panel);
+  background: var(--color-surface);
+  box-shadow: 0 3px 14px rgb(23 32 51 / 4%);
+}
+.task-conversation-panel .orchestrator-composer textarea { font-size: 14px; min-height: 64px; color: var(--color-text); }
+.task-composer-context { display: flex; flex-wrap: wrap; gap: 4px 10px; padding: 0 6px 6px; color: var(--color-text-muted); font-size: 12px; }
+.task-composer-context-status { color: var(--color-text-muted); }
+.task-chat-composer-toolbar { border-color: var(--color-border-subtle); }
+.task-workspace-rail {
+  inset: 0 0 0 auto;
+  width: min(var(--task-rail-width, 318px), calc(100% - 24px));
+  border: 0;
+  border-left: 1px solid var(--color-border);
+  border-radius: 0;
+  background: #fbfcfe;
+  box-shadow: none;
+}
+.task-workspace-rail-header { min-height: 60px; padding: 14px 16px; border-color: var(--color-border); background: transparent; }
+.task-workspace-rail-header strong { font-size: 14px; font-weight: 600; }
+.task-workspace-rail-header small { color: var(--color-text-muted); font-size: 12px; }
+.task-workspace-rail-tabs { padding: 0 12px; gap: 8px; background: transparent; border-color: var(--color-border); }
+.task-workspace-rail-tabs > button:not(.icon-button) { min-height: 42px; border-radius: 0; border-bottom: 2px solid transparent; font-size: 12px; font-weight: 500; }
+.task-workspace-rail-tabs > button.selected { color: var(--color-primary); background: transparent; border-bottom-color: var(--color-primary); box-shadow: none; }
+.task-workspace-rail-body { padding: 16px; scrollbar-gutter: auto; }
+.task-guide-rail, .task-context-panel { border-color: var(--color-border); border-radius: var(--radius-panel); box-shadow: none; }
+.task-guide-group, .task-context-item { border-color: var(--color-border-subtle); }
+.task-guide-group > summary { padding: 10px 12px; }
+.task-guide-group > summary strong, .task-context-item strong { font-size: 13px; font-weight: 500; }
+.task-guide-group > summary small, .task-context-item small, .task-guide-rail > header small { color: var(--color-text-muted); font-size: 12px; }
+
+/* New task shares the same canvas and composer as an existing task. */
+.task-shell-home .desktop-grid:not(.task-workspace-grid) { padding: 0; }
+.task-start-surface { min-height: 100vh; padding: 64px clamp(24px, 6vw, 96px); border: 0; border-radius: 0; background: var(--color-surface); }
+.task-start-inner { width: min(760px, 100%); gap: 22px; }
+.task-start-copy { justify-self: start; text-align: left; }
+.task-start-kicker { color: var(--color-text-muted); font-size: 12px; font-weight: 500; letter-spacing: .06em; }
+.task-start-copy h3 { color: var(--color-text); font-size: clamp(26px, 2.5vw, 32px); font-weight: 600; line-height: 1.35; }
+.task-start-composer { border-color: var(--color-border); border-radius: var(--radius-panel); background: var(--color-surface); box-shadow: 0 3px 14px rgb(23 32 51 / 4%); }
+.task-start-composer textarea { font-size: 15px; line-height: 1.7; }
+.task-start-suggestion { display: grid; grid-template-columns: 24px minmax(0, 1fr); align-items: start; min-height: 80px; border-color: var(--color-border); border-radius: var(--radius-control); }
+.task-start-suggestion-icon { position: static; }
+.task-start-suggestion strong { font-weight: 600; }
+.task-start-suggestion small { color: var(--color-text-muted); font-size: 12px; }
+
+/* Consistent focus and modal treatment, including configuration and file review. */
+.setup-modal, .workspace-modal, .studio-dialog, .command-palette,
+.provider-connection-modal, .mcp-server-modal, .artifact-preview-modal {
+  border-color: var(--color-border);
+  border-radius: var(--radius-panel);
+  box-shadow: var(--shadow-dialog);
+}
+.command-palette-layer { z-index: var(--z-modal); }
+.setup-modal-header, .workspace-modal-header, .setup-modal-footer, .workspace-modal-footer { border-color: var(--color-border); }
+.setup-mark, .setup-tab.active .setup-step { background: var(--color-primary); }
+.setup-tab.active { border-color: #c8d9fa; color: var(--color-primary); background: var(--color-primary-soft); }
+@media (min-width: 1151px) {
+  .task-workspace-grid:not(.task-rail-collapsed) > .desktop-center {
+    padding-right: min(var(--task-rail-width, 318px), calc(100% - 24px));
+  }
+}
+@media (max-width: 1150px) {
+  .task-workspace-grid:not(.task-rail-collapsed) > .desktop-center { padding-right: 0; }
+  .task-workspace-rail { width: min(var(--task-rail-width, 318px), calc(100% - 24px)); box-shadow: -12px 0 36px rgb(23 32 51 / 12%); }
+  .studio-navigation-shell .topbar { padding: 18px 20px; }
+  .topbar h2 { font-size: 21px; }
+  .task-guidance-panel { margin-inline: 20px; }
+  .task-conversation-center .task-conversation-scroll { padding-inline: 20px; }
+}
+@media (max-width: 700px) {
+  .app-shell.studio-navigation-shell { grid-template-columns: minmax(0, 1fr); height: auto; min-height: 100vh; overflow: visible; }
+  .studio-navigation-shell > .sidebar { position: relative; height: auto; max-height: none; padding: 12px; gap: 12px; overflow: visible; }
+  .sidebar-header { align-items: center; }
+  .sidebar-header > div:first-child { display: flex; align-items: baseline; gap: 10px; }
+  .sidebar-header h1 { margin: 0; }
+  .desktop-nav { gap: 8px; }
+  .desktop-nav-new-task { min-height: 38px; }
+  .desktop-nav-tabs { grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 2px; }
+  .desktop-nav-tab { justify-content: center; padding: 8px 3px; gap: 3px; font-size: 12px; white-space: normal; }
+  .desktop-nav-tab-count { margin-left: 0; min-width: 18px; padding-inline: 3px; font-size: 10px; }
+  .desktop-nav-footer { margin-top: 0; padding-top: 0; border-top: 0; }
+  .desktop-nav-settings { min-height: 34px; padding: 6px 10px; }
+  .desktop-nav-bookmark-panel { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .desktop-nav-bookmark-panel.advanced { max-height: 220px; }
+  .sidebar .orchestrator-sidebar { flex: none; min-height: 0; }
+  .sidebar .workspace-tree-list { max-height: 150px; overflow: auto; }
+  .workspace-navigation-toggle { display: flex; align-items: center; justify-content: space-between; width: 100%; min-height: 38px; }
+  .workspace-tree-panel.navigation-collapsed .workspace-navigation-content { display: none; }
+  .sidebar .sidebar-conversation-usage { display: none; }
+  .studio-navigation-shell > .workspace, .task-shell-active .workspace { height: auto; min-height: 0; padding: 0; overflow: visible; }
+  .studio-navigation-shell .topbar { padding: 18px 16px; gap: 12px; }
+  .topbar .actions { width: auto; max-width: 100%; overflow: visible; }
+  .topbar h2 { font-size: 21px; }
+  .studio-navigation-shell .desktop-grid:not(.task-workspace-grid) { padding: 18px 16px; }
+  .task-workspace-grid { min-height: 640px; }
+  .conversation-first-workbench { height: auto; min-height: 640px; }
+  .task-workspace-grid > .desktop-center { overflow: visible; }
+  .task-workspace-rail { position: fixed; z-index: 60; inset: 0 0 0 auto; width: min(360px, calc(100vw - 24px)); }
+  .task-guidance-panel { margin: 16px 16px 8px; padding: 16px; }
+  .task-guidance-heading { gap: 10px; }
+  .task-guidance-heading p { font-size: 13px; }
+  .task-conversation-center .task-conversation-scroll { padding: 16px; }
+  .task-conversation-rail-header { padding-inline: 16px; }
+  .task-start-surface { min-height: 0; padding: 20px 16px; }
+  .task-start-inner { gap: 14px; }
+  .task-start-copy h3 { font-size: 24px; }
+  .task-start-composer textarea { min-height: 100px; }
+  .task-start-actions { align-items: flex-end; }
+  .task-start-context { flex: 1; }
+  .task-shell-home .desktop-grid:not(.task-workspace-grid) { padding: 0; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .primary, .secondary, .icon-button { transition: none; }
+  .task-workspace-rail { animation: none; }
+}

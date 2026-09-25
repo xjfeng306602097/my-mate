@@ -1,22 +1,29 @@
-FROM node:22-alpine AS build
+ARG MY_MATE_NODE_IMAGE=node:22-alpine
+ARG MY_MATE_NPM_REGISTRY=https://registry.npmjs.org
+ARG MY_MATE_NPM_LOGLEVEL=warn
+FROM ${MY_MATE_NODE_IMAGE} AS build
+ARG MY_MATE_NPM_REGISTRY
+ARG MY_MATE_NPM_LOGLEVEL
 
 WORKDIR /app
 
 COPY openapi/control-plane.openapi.yaml ./openapi/control-plane.openapi.yaml
 COPY packages/shared-types ./packages/shared-types
-RUN npm --prefix packages/shared-types install --no-audit --no-fund \
+RUN --mount=type=cache,id=my-mate-runtime-worker-npm,target=/root/.npm \
+    npm --prefix packages/shared-types ci --no-audit --no-fund --loglevel="${MY_MATE_NPM_LOGLEVEL}" --registry="${MY_MATE_NPM_REGISTRY}" \
     && npm --prefix packages/shared-types run build
 
 COPY services/runtime-worker/package.json services/runtime-worker/package-lock.json ./services/runtime-worker/
-RUN npm --prefix services/runtime-worker install --no-audit --no-fund
+RUN --mount=type=cache,id=my-mate-runtime-worker-npm,target=/root/.npm \
+    npm --prefix services/runtime-worker ci --no-audit --no-fund --loglevel="${MY_MATE_NPM_LOGLEVEL}" --registry="${MY_MATE_NPM_REGISTRY}"
 
 COPY services/runtime-worker/tsconfig.json ./services/runtime-worker/tsconfig.json
 COPY services/runtime-worker/src ./services/runtime-worker/src
 RUN npm --prefix services/runtime-worker run build \
-    && npm --prefix services/runtime-worker prune --omit=dev \
-    && npm --prefix packages/shared-types prune --omit=dev
+    && npm --prefix services/runtime-worker prune --omit=dev --no-audit --no-fund --registry="${MY_MATE_NPM_REGISTRY}" \
+    && npm --prefix packages/shared-types prune --omit=dev --no-audit --no-fund --registry="${MY_MATE_NPM_REGISTRY}"
 
-FROM node:22-alpine AS runtime
+FROM ${MY_MATE_NODE_IMAGE} AS runtime
 
 ARG MY_MATE_RUNTIME_WORKER_VERSION=0.1.0
 ARG MY_MATE_RUNTIME_WORKER_IMAGE=my-mate-runtime-worker:0.1.0
@@ -44,6 +51,14 @@ ENV MY_MATE_BUILD_SOURCE=${MY_MATE_BUILD_SOURCE}
 ENV PATH="/app/services/runtime-worker/node_modules/.bin:${PATH}"
 
 WORKDIR /app/services/runtime-worker
+
+# Used only by the privileged, short-lived network-namespace enforcer. The
+# Worker itself continues to run as `node` with all capabilities dropped.
+USER root
+RUN apk add --no-cache iptables
+COPY services/runtime-worker/egress-enforcer.sh /usr/local/bin/runtime-worker-egress-enforcer
+COPY services/runtime-worker/egress-enforcer-check.sh /usr/local/bin/runtime-worker-egress-enforcer-check
+RUN chmod 0755 /usr/local/bin/runtime-worker-egress-enforcer /usr/local/bin/runtime-worker-egress-enforcer-check
 
 COPY --from=build /app/services/runtime-worker/package.json ./package.json
 COPY --from=build /app/services/runtime-worker/node_modules ./node_modules

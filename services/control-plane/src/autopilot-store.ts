@@ -4,18 +4,25 @@ import { getJsonStorageBackend } from "./storage-backend.js";
 import type { AutopilotControllerRecord } from "./types.js";
 import { ensureDir, nowIso, writeJsonAtomic } from "./utils.js";
 import { getActiveWorkspaceId } from "./request-security.js";
+import { listPrimaryAutopilotControllers, readPrimaryAutopilotController, writePrimaryAutopilotController } from "./relational/artifact-governance/extended-primary-store.js";
 
 function controllerPath(sessionId: string): string {
   return path.join(AUTOPILOT_CONTROLLERS_DIR, `${encodeURIComponent(sessionId)}.json`);
 }
 
 export function saveAutopilotController(controller: AutopilotControllerRecord): AutopilotControllerRecord {
+  writePrimaryAutopilotController(controller);
   ensureDir(AUTOPILOT_CONTROLLERS_DIR);
   writeJsonAtomic(controllerPath(controller.session_id), controller);
   return controller;
 }
 
 export function getAutopilotController(sessionId: string): AutopilotControllerRecord | null {
+  const relational = readPrimaryAutopilotController(sessionId);
+  if (relational !== undefined) {
+    const workspaceId = getActiveWorkspaceId();
+    return relational && (!workspaceId || relational.workspace_id === workspaceId) ? relational : null;
+  }
   const storage = getJsonStorageBackend();
   const filePath = controllerPath(sessionId);
   if (!storage.exists(filePath)) return null;
@@ -28,6 +35,8 @@ export function getAutopilotController(sessionId: string): AutopilotControllerRe
 export function listAutopilotControllers(): AutopilotControllerRecord[] {
   const storage = getJsonStorageBackend();
   const workspaceId = getActiveWorkspaceId();
+  const relational = listPrimaryAutopilotControllers(workspaceId || undefined);
+  if (relational !== undefined) return relational;
   return storage
     .listJsonFiles(AUTOPILOT_CONTROLLERS_DIR)
     .map((file) => {

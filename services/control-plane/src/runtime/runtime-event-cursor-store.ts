@@ -3,6 +3,7 @@ import { RUNTIME_EVENT_CURSORS_DIR } from "../config.js";
 import { getJsonStorageBackend } from "../storage-backend.js";
 import type { WorkerEvent } from "../runtime-protocol.js";
 import { isTerminalWorkerEventKind } from "../runtime-protocol.js";
+import { listPrimaryRuntimeEventCursors, readPrimaryRuntimeEventCursor, writePrimaryRuntimeEventCursor } from "../relational/workflow/primary-store.js";
 import { ensureDir, writeJsonAtomic } from "../utils.js";
 
 export interface RuntimeEventCursorRecord {
@@ -25,6 +26,8 @@ function cursorPath(jobId: string): string {
 }
 
 export function getRuntimeEventCursor(jobId: string): RuntimeEventCursorRecord | null {
+  const relational = readPrimaryRuntimeEventCursor(jobId);
+  if (relational !== undefined) return relational;
   const storage = getJsonStorageBackend();
   const filePath = cursorPath(jobId);
   return storage.exists(filePath) ? storage.readJson<RuntimeEventCursorRecord>(filePath) : null;
@@ -71,12 +74,15 @@ export function recordRuntimeEventDecision(
       (current?.ignored_event_count || 0) + (decision.apply ? 0 : 1),
     updated_at: event.created_at,
   };
+  writePrimaryRuntimeEventCursor(next);
   ensureDir(RUNTIME_EVENT_CURSORS_DIR);
   writeJsonAtomic(cursorPath(event.job_id), next);
   return next;
 }
 
 export function listRuntimeEventCursors(runId?: string): RuntimeEventCursorRecord[] {
+  const relational = listPrimaryRuntimeEventCursors(runId);
+  if (relational !== undefined) return relational;
   const storage = getJsonStorageBackend();
   return storage
     .listJsonFiles(RUNTIME_EVENT_CURSORS_DIR)

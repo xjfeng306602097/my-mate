@@ -17,7 +17,7 @@ import {
 import { nowIso } from "./utils.js";
 import { scheduledConversationToolNames } from "./conversation-tools.js";
 import { createAgentRun, saveAgentRun } from "./agent-runtime-store.js";
-import { getProviderConnection } from "./provider-connection-store.js";
+import { getProviderConnection, hasVerifiedProviderModel, providerModelVerification } from "./provider-connection-store.js";
 
 type TurnHandler = (input: ConversationStreamTurnInput) => Promise<ConversationStreamTurnResult>;
 
@@ -93,7 +93,7 @@ export class UserScheduleRunner {
       }, async () => {
         if (schedule.agent_binding_snapshot) {
           const pinnedConnection = getProviderConnection(schedule.agent_binding_snapshot.provider_connection_id);
-          if (!pinnedConnection || pinnedConnection.status !== "active" || pinnedConnection.verification?.status !== "verified") {
+          if (!pinnedConnection || pinnedConnection.status !== "active" || !hasVerifiedProviderModel(pinnedConnection) || providerModelVerification(pinnedConnection, schedule.agent_binding_snapshot.model)?.status !== "verified") {
             throw Object.assign(new Error("The pinned Agent Provider Connection is no longer verified."), { code: "agent_binding_drift" });
           }
         }
@@ -103,6 +103,7 @@ export class UserScheduleRunner {
         if (schedule.task_mode === "resume_task" && !session) throw new Error("SCHEDULE_SESSION_NOT_FOUND");
         if (!session) {
           session = createSession({
+            workspace_id: schedule.workspace_id,
             title: schedule.task_title || schedule.name,
             created_by: schedule.created_by || "user-scheduler",
             autonomy_mode: executionAutonomy,

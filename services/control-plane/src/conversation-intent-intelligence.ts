@@ -1,5 +1,6 @@
 import { generateProviderConversationReply } from "./conversation-provider.js";
 import { parseModelIntentRoute } from "./conversation-intent-router.js";
+import { hasCountedAgentAssignmentRequest } from "./orchestration-signals.js";
 import { recordIntentModel } from "./memory-observability.js";
 import { getMemorySettings } from "./memory-settings-store.js";
 import { listSessionMessages } from "./session-message-store.js";
@@ -17,6 +18,16 @@ export async function refineConversationIntent(
   deterministic: ConversationIntentRoute,
   options: { fetchImpl?: typeof fetch; signal?: AbortSignal } = {},
 ): Promise<ConversationIntentRoute> {
+  // A counted, separately assigned Agent request is a durable orchestration
+  // signal. Preserve the deterministic goal route so an intent model cannot
+  // downgrade the latest mission turn to a follow-up clarification and leave
+  // the DAG planner anchored to an older session goal.
+  if (
+    deterministic.intent === "capture_goal" &&
+    hasCountedAgentAssignmentRequest(deterministic.directive_text)
+  ) {
+    return deterministic;
+  }
   const settings = getMemorySettings(session.workspace_id || "default");
   if (!settings.intelligence.intent_model_enabled || HARD_STATE_INTENTS.has(deterministic.intent)) {
     return deterministic;
@@ -53,6 +64,13 @@ export async function refineConversationIntent(
     if (!routed) throw new Error("Intent model returned an invalid contract.");
     if (HARD_STATE_INTENTS.has(routed.intent)) {
       throw new Error("Intent model attempted to select a protected state transition.");
+    }
+    // The semantic model may clarify an ambiguous short message, but it must
+    // not downgrade a high-confidence actionable brief into a read-only
+    // status response. That downgrade causes the Control Plane to emit the
+    // "no DAG/Run exists" status banner before the requested work starts.
+    if (routed.intent === "ask_status" && deterministic.intent === "capture_goal" && deterministic.confidence >= 0.9) {
+      return deterministic;
     }
     recordIntentModel("success");
     return routed;

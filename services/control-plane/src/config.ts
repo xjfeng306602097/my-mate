@@ -64,6 +64,10 @@ export let AGENT_MESSAGES_DIR = path.join(DATA_DIR, "agent-messages");
 export let AGENT_DAGS_DIR = path.join(DATA_DIR, "agent-dags");
 export let AGENT_DAG_GATES_DIR = path.join(DATA_DIR, "agent-dag-gates");
 export let AGENT_DAG_LEASES_DIR = path.join(DATA_DIR, "agent-dag-leases");
+/** Durable cross-scheduler workflow authority claims.  This is deliberately
+ * separate from DAG/node execution leases: a claim fences business
+ * orchestration against the legacy RuntimeEngine for the same workflow. */
+export let WORKFLOW_AUTHORITY_CLAIMS_DIR = path.join(DATA_DIR, "workflow-authority-claims");
 export let AGENT_DAG_EVENTS_DIR = path.join(DATA_DIR, "agent-dag-events");
 export let AGENT_DAG_EVIDENCE_DIR = path.join(DATA_DIR, "agent-dag-evidence");
 export let AGENT_DAG_STATE_EDITS_DIR = path.join(DATA_DIR, "agent-dag-state-edits");
@@ -81,6 +85,7 @@ export let DAG_PATCHES_DIR = path.join(DATA_DIR, "dag-patches");
 export let DAG_PROPOSALS_DIR = path.join(DATA_DIR, "dag-proposals");
 export let RUNTIME_JOBS_DIR = path.join(DATA_DIR, "runtime-jobs");
 export let RUNTIME_WORKERS_DIR = path.join(DATA_DIR, "runtime-workers");
+export let RUNTIME_WORKER_SPOOL_DIR = path.join(DATA_DIR, "runtime-worker-spool");
 export let WORKER_LEASES_DIR = path.join(DATA_DIR, "worker-leases");
 export let WORKER_EVIDENCE_DIR = path.join(DATA_DIR, "worker-evidence");
 export let NODE_HANDOFFS_DIR = path.join(DATA_DIR, "node-handoffs");
@@ -117,6 +122,7 @@ export let LOCAL_PROJECTS_DIR = path.join(DATA_DIR, "local-projects");
 export let TASK_WORKSPACES_DIR = path.join(DATA_DIR, "task-workspaces");
 export let CONVERSATION_ACTIONS_DIR = path.join(DATA_DIR, "conversation-actions");
 export let BROWSER_PREVIEWS_DIR = path.join(DATA_DIR, "browser-previews");
+export let WORKSPACE_SERVICES_DIR = path.join(DATA_DIR, "workspace-services");
 export let CONVERSATION_EVENTS_DIR = path.join(DATA_DIR, "conversation-events");
 export let CONVERSATION_TURN_LEASES_DIR = path.join(DATA_DIR, "conversation-turn-leases");
 export let MCP_SERVERS_DIR = path.join(DATA_DIR, "mcp-servers");
@@ -146,6 +152,7 @@ export let MEMORY_SYNC_RUNS_DIR = path.join(DATA_DIR, "memory-sync-runs");
 export let SESSION_RECALL_INDEX_DIR = path.join(DATA_DIR, "_indexes", "session-recall");
 export let MEMORY_RETRIEVAL_INDEX_DIR = path.join(DATA_DIR, "_indexes", "memory-retrieval");
 export let MEMORY_KNOWLEDGE_INDEX_DIR = path.join(DATA_DIR, "_indexes", "memory-knowledge");
+export let MEMORY_LIFECYCLE_EVENTS_DIR = path.join(DATA_DIR, "_indexes", "memory-lifecycle");
 export let TASK_CHECKPOINTS_DIR = path.join(DATA_DIR, "task-checkpoints");
 export let USER_SCHEDULES_DIR = path.join(DATA_DIR, "user-schedules");
 export let USER_SCHEDULE_RUNS_DIR = path.join(DATA_DIR, "user-schedule-runs");
@@ -180,6 +187,7 @@ export function overrideDataDir(dataDir: string): void {
   AGENT_DAGS_DIR = path.join(DATA_DIR, "agent-dags");
   AGENT_DAG_GATES_DIR = path.join(DATA_DIR, "agent-dag-gates");
   AGENT_DAG_LEASES_DIR = path.join(DATA_DIR, "agent-dag-leases");
+  WORKFLOW_AUTHORITY_CLAIMS_DIR = path.join(DATA_DIR, "workflow-authority-claims");
   AGENT_DAG_EVENTS_DIR = path.join(DATA_DIR, "agent-dag-events");
   AGENT_DAG_EVIDENCE_DIR = path.join(DATA_DIR, "agent-dag-evidence");
   AGENT_DAG_STATE_EDITS_DIR = path.join(DATA_DIR, "agent-dag-state-edits");
@@ -197,6 +205,7 @@ export function overrideDataDir(dataDir: string): void {
   DAG_PROPOSALS_DIR = path.join(DATA_DIR, "dag-proposals");
   RUNTIME_JOBS_DIR = path.join(DATA_DIR, "runtime-jobs");
   RUNTIME_WORKERS_DIR = path.join(DATA_DIR, "runtime-workers");
+  RUNTIME_WORKER_SPOOL_DIR = path.join(DATA_DIR, "runtime-worker-spool");
   WORKER_LEASES_DIR = path.join(DATA_DIR, "worker-leases");
   WORKER_EVIDENCE_DIR = path.join(DATA_DIR, "worker-evidence");
   NODE_HANDOFFS_DIR = path.join(DATA_DIR, "node-handoffs");
@@ -233,6 +242,7 @@ export function overrideDataDir(dataDir: string): void {
   TASK_WORKSPACES_DIR = path.join(DATA_DIR, "task-workspaces");
   CONVERSATION_ACTIONS_DIR = path.join(DATA_DIR, "conversation-actions");
   BROWSER_PREVIEWS_DIR = path.join(DATA_DIR, "browser-previews");
+  WORKSPACE_SERVICES_DIR = path.join(DATA_DIR, "workspace-services");
   CONVERSATION_EVENTS_DIR = path.join(DATA_DIR, "conversation-events");
   CONVERSATION_TURN_LEASES_DIR = path.join(DATA_DIR, "conversation-turn-leases");
   MCP_SERVERS_DIR = path.join(DATA_DIR, "mcp-servers");
@@ -262,6 +272,7 @@ export function overrideDataDir(dataDir: string): void {
   SESSION_RECALL_INDEX_DIR = path.join(DATA_DIR, "_indexes", "session-recall");
   MEMORY_RETRIEVAL_INDEX_DIR = path.join(DATA_DIR, "_indexes", "memory-retrieval");
   MEMORY_KNOWLEDGE_INDEX_DIR = path.join(DATA_DIR, "_indexes", "memory-knowledge");
+  MEMORY_LIFECYCLE_EVENTS_DIR = path.join(DATA_DIR, "_indexes", "memory-lifecycle");
   TASK_CHECKPOINTS_DIR = path.join(DATA_DIR, "task-checkpoints");
   USER_SCHEDULES_DIR = path.join(DATA_DIR, "user-schedules");
   USER_SCHEDULE_RUNS_DIR = path.join(DATA_DIR, "user-schedule-runs");
@@ -296,11 +307,41 @@ export const ALLOW_DEVELOPMENT_IDENTITY = process.env.MY_MATE_ALLOW_DEV_IDENTITY
 export const RUNTIME_DISPATCHER_KIND = (
   process.env.MY_MATE_RUNTIME_DISPATCHER || "docker-worker"
 ).toLowerCase();
+
+export type AgentDagExecutionBoundary = "control-plane-in-process" | "runtime-worker";
+
+/**
+ * Keep the historical in-process default until the ConversationTurn Worker
+ * bridge is available. Deployments that set runtime-worker fail closed rather
+ * than silently returning to this compatibility path.
+ */
+export function resolveAgentDagExecutionBoundary(
+  value = process.env.MY_MATE_AGENT_DAG_EXECUTION_BOUNDARY,
+  _nodeEnv = process.env.NODE_ENV,
+): AgentDagExecutionBoundary {
+  const normalized = value?.trim().toLowerCase();
+  if (!normalized) {
+    return "control-plane-in-process";
+  }
+  if (normalized === "runtime-worker" || normalized === "worker") return "runtime-worker";
+  if (normalized === "control-plane-in-process" || normalized === "in-process") {
+    return "control-plane-in-process";
+  }
+  throw Object.assign(
+    new Error(`Unsupported Agent DAG execution boundary: ${value}.`),
+    { code: "agent_dag_execution_boundary_invalid" },
+  );
+}
+
+export const AGENT_DAG_EXECUTION_BOUNDARY = resolveAgentDagExecutionBoundary();
 export const RUNTIME_WORKER_RELEASE_VERSION =
   process.env.MY_MATE_RUNTIME_WORKER_RELEASE_VERSION || readRuntimeWorkerReleaseVersion();
 export const RUNTIME_WORKER_IMAGE =
   process.env.MY_MATE_RUNTIME_WORKER_IMAGE ||
   `${process.env.MY_MATE_RUNTIME_WORKER_IMAGE_REPOSITORY || "my-mate-runtime-worker"}:${RUNTIME_WORKER_RELEASE_VERSION}`;
+/** Trusted image used for the privileged firewall keeper, never a job-supplied worker image. */
+export const RUNTIME_WORKER_FIREWALL_KEEPER_IMAGE =
+  (process.env.MY_MATE_RUNTIME_WORKER_FIREWALL_KEEPER_IMAGE || RUNTIME_WORKER_IMAGE).trim() || RUNTIME_WORKER_IMAGE;
 export const ARTIFACT_WORKER_RELEASE_VERSION =
   process.env.MY_MATE_ARTIFACT_WORKER_RELEASE_VERSION || "0.2.0";
 export const ARTIFACT_WORKER_IMAGE =
@@ -325,6 +366,42 @@ export const RUNTIME_WORKER_STALE_AFTER_MS = Number(
 );
 export const RUNTIME_WORKER_AUTO_REMOVE =
   (process.env.MY_MATE_RUNTIME_WORKER_AUTO_REMOVE || "true").toLowerCase() !== "false";
+// Workers must reach the Manager WebSocket, but the network is explicit and
+// operator-configurable so deployments can bind a dedicated egress policy.
+export const RUNTIME_WORKER_NETWORK =
+  (process.env.MY_MATE_RUNTIME_WORKER_NETWORK || "bridge").trim() || "bridge";
+// Docker network selection alone does not enforce host/port ACLs. Production
+// therefore requires an explicit acknowledgement that the deployment's
+// host-level firewall, proxy, or CNI owns egress enforcement.
+export const RUNTIME_WORKER_ALLOW_UNRESTRICTED_EGRESS =
+  process.env.MY_MATE_RUNTIME_WORKER_ALLOW_UNRESTRICTED_EGRESS === "1";
+export const RUNTIME_WORKER_EGRESS_ALLOWLIST =
+  (process.env.MY_MATE_RUNTIME_WORKER_EGRESS_ALLOWLIST || "").trim();
+/**
+ * Egress policy is deliberately explicit.  A host list on its own only
+ * protects Node's fetch implementation and must never be confused with a
+ * network boundary for command harnesses.
+ */
+export const RUNTIME_WORKER_EGRESS_MODE =
+  (process.env.MY_MATE_RUNTIME_WORKER_EGRESS_MODE || "").trim().toLowerCase();
+export const RUNTIME_WORKER_EGRESS_PROXY_URL =
+  (process.env.MY_MATE_RUNTIME_WORKER_EGRESS_PROXY_URL || "").trim();
+export const RUNTIME_WORKER_EGRESS_PROXY_POLICY_ID =
+  (process.env.MY_MATE_RUNTIME_WORKER_EGRESS_PROXY_POLICY_ID || "").trim();
+/** Name of an already-injected secret, never a credential value. */
+export const RUNTIME_WORKER_EGRESS_PROXY_AUTH_SECRET_REF =
+  (process.env.MY_MATE_RUNTIME_WORKER_EGRESS_PROXY_AUTH_SECRET_REF || "").trim();
+export const RUNTIME_WORKER_UNRESTRICTED_EGRESS_REASON =
+  (process.env.MY_MATE_RUNTIME_WORKER_UNRESTRICTED_EGRESS_REASON || "").trim();
+/** Applies to Command, Skill, and Workspace Service containers outside the Runtime Worker provisioner. */
+export const EXECUTION_ALLOW_UNRESTRICTED_EGRESS =
+  process.env.MY_MATE_EXECUTION_ALLOW_UNRESTRICTED_EGRESS === "1";
+export const EXECUTION_UNRESTRICTED_EGRESS_REASON =
+  (process.env.MY_MATE_EXECUTION_UNRESTRICTED_EGRESS_REASON || "").trim();
+export const RUNTIME_WORKER_USER =
+  (process.env.MY_MATE_RUNTIME_WORKER_USER || "node").trim() || "node";
+export const RUNTIME_WORKER_TMPFS_SIZE =
+  (process.env.MY_MATE_RUNTIME_WORKER_TMPFS_SIZE || "512m").trim() || "512m";
 function positiveRuntimeNumber(name: string, fallback: number): number {
   const parsed = Number(process.env[name]);
   return Number.isFinite(parsed) && parsed > 0 ? parsed : fallback;
@@ -336,6 +413,18 @@ export const RUNTIME_WORKER_MAX_CONCURRENT = Math.max(
 export const RUNTIME_WORKER_QUEUE_LIMIT = Math.max(
   1,
   Math.floor(positiveRuntimeNumber("MY_MATE_RUNTIME_WORKER_QUEUE_LIMIT", 100)),
+);
+export const RUNTIME_WORKER_SPOOL_MAX_RECORDS = Math.max(
+  1,
+  Math.floor(positiveRuntimeNumber("MY_MATE_RUNTIME_WORKER_SPOOL_MAX_RECORDS", 4096)),
+);
+export const RUNTIME_WORKER_SPOOL_ACK_RETENTION_MS = Math.max(
+  60_000,
+  Math.floor(positiveRuntimeNumber("MY_MATE_RUNTIME_WORKER_SPOOL_ACK_RETENTION_MS", 24 * 60 * 60 * 1000)),
+);
+export const RUNTIME_WORKER_SPOOL_MAX_ATTEMPTS = Math.max(
+  1,
+  Math.floor(positiveRuntimeNumber("MY_MATE_RUNTIME_WORKER_SPOOL_MAX_ATTEMPTS", 5)),
 );
 export const RUNTIME_WORKER_QUEUE_TIMEOUT_MS = Math.max(
   1000,

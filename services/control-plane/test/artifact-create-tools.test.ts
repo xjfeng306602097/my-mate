@@ -8,9 +8,11 @@ import { strToU8, zipSync } from "fflate";
 import {
   createConversationAction,
   getConversationAction,
+  markConversationActionApproved,
   markConversationActionPendingApproval,
 } from "../src/conversation-action-store.js";
 import { executeConversationTool, getConversationToolDefinitions } from "../src/conversation-tools.js";
+import { ArtifactWorkerError } from "../src/artifact-worker-runner.js";
 import { getCapabilityPluginHost } from "../src/plugin-host.js";
 import { createSession, getSession } from "../src/session-store.js";
 import { getSkillHost } from "../src/skill-host.js";
@@ -161,10 +163,69 @@ test("Artifact create tools reject invalid arguments before any Desktop approval
   }
 });
 
+test("Artifact create failures preserve worker diagnostics and redact unknown errors", async (t) => {
+  resetTestRoot();
+  const session = createSession({ initial_message: "Create artifacts", created_by: "test" });
+  const workspaceRoot = fs.mkdtempSync(path.join(os.tmpdir(), "my-mate-artifact-errors-"));
+  t.after(() => fs.rmSync(workspaceRoot, { recursive: true, force: true }));
+  registerWorkspaceBinding({
+    workspaceId: session.workspace_id || "default",
+    sessionId: session.session_id,
+    desktopInstanceId: "desktop-artifact-errors",
+    capabilityId: "artifact-errors-approval",
+    rootPath: workspaceRoot,
+    access: "sandbox-write",
+    scope: "session",
+  });
+  const workerMessage = "Artifact Worker image my-mate-artifact-worker:0.2.0 is not available locally.";
+  for (const tool of ARTIFACT_CREATE_TOOLS) {
+    for (const known of [true, false]) {
+      const fail = async () => {
+        if (known) throw new ArtifactWorkerError("artifact_worker_image_unavailable", workerMessage);
+        throw new Error("private backend detail");
+      };
+      const extension = tool.tool === "spreadsheet_create" ? "xlsx" : tool.tool === "pdf_create" ? "pdf" : "docx";
+      const result = await executeConversationTool({
+        session,
+        call: {
+          id: `${tool.tool}-${known}`,
+          name: tool.tool,
+          arguments: {
+            idempotency_key: `${tool.tool}-${known}`,
+            output_name: `report.${extension}`,
+            title: "Report",
+            ...(tool.tool === "spreadsheet_create"
+              ? { sheet: { columns: ["Name"], rows: [["Report"]] } }
+              : { content_markdown: "# Report" }),
+          },
+        },
+        createSpreadsheetArtifact: fail,
+        createDocumentArtifact: fail,
+        createPdfArtifact: fail,
+        onDesktopCapability: async (request) => {
+          const action = getConversationAction(session.session_id, request.action_id);
+          assert.ok(action);
+          markConversationActionApproved(action);
+        },
+      });
+      const expectedCode = known ? "artifact_worker_image_unavailable" : "tool_execution_failed";
+      assert.equal(result.is_error, true);
+      assert.equal(result.content.code, expectedCode);
+      assert.equal(result.content.message, known ? workerMessage : "The Conversation tool could not complete safely.");
+      const action = getConversationAction(session.session_id, result.action_id!);
+      assert.equal(action?.status, "failed");
+      assert.equal(action?.error_code, expectedCode);
+      assert.deepEqual(action?.result, result.content);
+    }
+  }
+});
+
 test("Artifact create tools run end-to-end through the governed Artifact Worker", async () => {
   resetTestRoot();
   const workspaceRoot = fs.mkdtempSync(path.join(os.tmpdir(), "my-mate-artifact-create-"));
   const workerInputs: Array<Record<string, unknown>> = [];
+  let cancelWorker: AbortController | null = null;
+  let workerObservedCancellation = false;
   const approvalRequests: Array<Record<string, unknown>> = [];
   let pendingToolUse: {
     callId: string;
@@ -248,6 +309,17 @@ test("Artifact create tools run end-to-end through the governed Artifact Worker"
     conversation: { fetchImpl: providerFetch },
     artifactWorker: {
       run: async (input) => {
+        assert.ok(input.signal, "Artifact Worker must receive the live turn cancellation signal");
+        if (cancelWorker) {
+          const cancelled = new Promise<never>((_resolve, reject) => {
+            input.signal!.addEventListener("abort", () => {
+              workerObservedCancellation = true;
+              reject(input.signal!.reason);
+            }, { once: true });
+          });
+          cancelWorker.abort(new Error("test artifact turn cancelled"));
+          return cancelled;
+        }
         workerInputs.push({ outputName: input.outputName, title: input.title, content: input.content });
         const extension = input.outputName.toLocaleLowerCase().split(".").pop() || "";
         return {
@@ -283,7 +355,7 @@ test("Artifact create tools run end-to-end through the governed Artifact Worker"
 
     const markdown = "# Quarterly Review\n\nExecutive summary.\n\n## Details\n\n- one\n- two";
     const sheet = { columns: ["Metric", "Value"], rows: [["Revenue", 120], ["Cost", 80]] };
-    const turns: Array<{ toolName: string; outputName: string; toolInput: Record<string, unknown> }> = [
+    const turns: Array<{ toolName: string; outputName: string; toolInput: Record<string, unknown>; cancel?: boolean }> = [
       {
         toolName: "document_create",
         outputName: "quarterly-review.docx",
@@ -315,7 +387,9 @@ test("Artifact create tools run end-to-end through the governed Artifact Worker"
         },
       },
     ];
+    turns.push({ ...turns[0]!, cancel: true });
     for (const turn of turns) {
+      cancelWorker = turn.cancel ? new AbortController() : null;
       const created = await postJson(`${server.baseUrl}/api/sessions`, {
         initial_message: "Prepare the quarterly review material.",
         provider_connection_id: "artifact-create-glm",
@@ -340,6 +414,7 @@ test("Artifact create tools run end-to-end through the governed Artifact Worker"
         round: 0,
       };
       await server.app.locals.streamConversationTurn({
+        signal: cancelWorker?.signal,
         sessionId,
         content: "Prepare the quarterly review material.",
         providerConnectionId: "artifact-create-glm",
@@ -364,6 +439,11 @@ test("Artifact create tools run end-to-end through the governed Artifact Worker"
       const detail = await getJson(`${server.baseUrl}/api/sessions/${sessionId}`);
       const artifacts = (detail.body.messages as Array<Record<string, any>>)
         .filter((message) => message.kind === "artifact_card");
+      if (turn.cancel) {
+        assert.equal(workerObservedCancellation, true, "turn cancellation must reach the running Artifact Worker");
+        assert.equal(artifacts.length, 0, "a cancelled render must not publish an artifact");
+        continue;
+      }
       assert.deepEqual(artifacts.map((message) => message.content?.name), [turn.outputName]);
       const download = await fetch(`${server.baseUrl}${artifacts[0]?.content?.storage_uri}`);
       assert.equal(download.status, 200);
@@ -371,7 +451,7 @@ test("Artifact create tools run end-to-end through the governed Artifact Worker"
 
     assert.deepEqual(
       approvalRequests.map((request) => request.capability_id),
-      ["document_create", "spreadsheet_create", "pdf_create"],
+      ["document_create", "spreadsheet_create", "pdf_create", "document_create"],
     );
     assert.equal(workerInputs.length, 3);
     assert.equal(workerInputs[0]?.outputName, "quarterly-review.docx");

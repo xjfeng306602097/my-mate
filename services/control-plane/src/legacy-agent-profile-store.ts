@@ -3,6 +3,7 @@ import { AGENT_PROFILES_DIR } from "./config.js";
 import { getActiveWorkspaceId } from "./request-security.js";
 import { getJsonStorageBackend } from "./storage-backend.js";
 import type { LegacyAgentProfileRecord, RegistryStatus } from "./types.js";
+import { listPrimaryLegacyAgentProfiles, readPrimaryLegacyAgentProfile } from "./relational/registry/primary-store.js";
 
 function normalizeStrings(value: unknown): string[] {
   return Array.isArray(value)
@@ -29,8 +30,9 @@ function normalizeLegacyProfile(value: LegacyAgentProfileRecord): LegacyAgentPro
 export function listLegacyAgentProfiles(status?: RegistryStatus): LegacyAgentProfileRecord[] {
   const storage = getJsonStorageBackend();
   const activeWorkspaceId = getActiveWorkspaceId();
-  const profiles = storage.listJsonFiles(AGENT_PROFILES_DIR)
-    .map((file) => normalizeLegacyProfile(storage.readJson<LegacyAgentProfileRecord>(file)))
+  const primary = listPrimaryLegacyAgentProfiles(activeWorkspaceId || undefined);
+  const profiles = (primary || storage.listJsonFiles(AGENT_PROFILES_DIR).map((file) => storage.readJson<LegacyAgentProfileRecord>(file)))
+    .map((profile) => normalizeLegacyProfile(profile as LegacyAgentProfileRecord))
     .filter((profile) => !activeWorkspaceId || profile.workspace_id === activeWorkspaceId)
     .sort((left, right) => left.profile_id.localeCompare(right.profile_id));
   return status ? profiles.filter((profile) => profile.status === status) : profiles;
@@ -38,6 +40,8 @@ export function listLegacyAgentProfiles(status?: RegistryStatus): LegacyAgentPro
 
 export function getLegacyAgentProfile(profileId: string): LegacyAgentProfileRecord | null {
   const storage = getJsonStorageBackend();
+  const primary = readPrimaryLegacyAgentProfile(profileId);
+  if (primary !== undefined) return primary ? normalizeLegacyProfile(primary as unknown as LegacyAgentProfileRecord) : null;
   const target = path.join(AGENT_PROFILES_DIR, `${profileId}.json`);
   if (!storage.exists(target)) return null;
   const profile = normalizeLegacyProfile(storage.readJson<LegacyAgentProfileRecord>(target));

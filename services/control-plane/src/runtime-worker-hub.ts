@@ -8,6 +8,7 @@ import {
 import {
   RUNTIME_PROTOCOL_VERSION,
   createRuntimeMessageBase,
+  isTerminalWorkerEventKind,
   isRuntimeProtocolMessage,
   type JobAckMessage,
   type JobControlAckMessage,
@@ -15,10 +16,17 @@ import {
   type JobDispatchMessage,
   type RuntimeControlAction,
   type RuntimeWorkerJob,
+  type ConversationTurnDispatchMessage,
+  type ConversationTurnJob,
+  type ConversationTurnMessage,
+  type WorkerDurableMessageKind,
   type WorkerEvent,
   type WorkerEvidence,
   type WorkerRegisterMessage,
   type WorkerToManagerMessage,
+  conversationTurnJobValidationError,
+  conversationTurnMessageValidationError,
+  isConversationTurnMessage,
 } from "./runtime-protocol.js";
 import {
   getRuntimeWorkerRecord,
@@ -26,9 +34,28 @@ import {
   saveRuntimeWorkerRecord,
   type RuntimeWorkerRecord,
 } from "./runtime/runtime-worker-store.js";
-import { saveWorkerEvidence } from "./runtime/worker-evidence-store.js";
+import {
+  getRuntimeJobRecord,
+  type RuntimeJobRecord,
+} from "./runtime/runtime-job-store.js";
+import {
+  findActiveWorkerLeaseForWorker,
+  type WorkerLeaseRecord,
+} from "./runtime/worker-lease-store.js";
+import { getRuntimeEventCursor } from "./runtime/runtime-event-cursor-store.js";
+import { listWorkerEvidence, saveWorkerEvidence } from "./runtime/worker-evidence-store.js";
+import {
+  acknowledgeRuntimeWorkerSpoolRecord,
+  getRuntimeWorkerSpoolRecord,
+  listPendingRuntimeWorkerSpool,
+  listQuarantinedRuntimeWorkerSpool,
+  saveRuntimeWorkerSpoolRecord,
+  recordRuntimeWorkerSpoolAttempt,
+  recordRuntimeWorkerSpoolFailure,
+} from "./runtime/worker-message-spool-store.js";
 import { deriveRuntimeWorkerToken } from "./runtime-worker-auth.js";
 import { nowIso } from "./utils.js";
+import { projectRuntimeWorkerJobEvidenceToConversation } from "./runtime-worker-conversation-projector.js";
 import { appendRunEvent } from "./event-store.js";
 import {
   getRuntimeHumanGate,
@@ -40,6 +67,13 @@ interface WorkerConnection {
   socket: WebSocket;
   activeJobId: string | null;
   activeJob: RuntimeWorkerJob | null;
+  activeTurnJob: ConversationTurnJob | null;
+  dispatchOnRegister: boolean;
+  replayOnly: boolean;
+  lastEventSequence: number;
+  lastEvidenceSequence: number;
+  lastTurnSequence: number;
+  capabilities: string[];
   messageChain: Promise<void>;
 }
 
@@ -59,6 +93,20 @@ interface AckWaiter {
   resolve: (ack: JobAckMessage) => void;
   reject: (error: Error) => void;
   timer: NodeJS.Timeout;
+}
+
+const RESUMABLE_RUNTIME_JOB_STATUSES = new Set<RuntimeJobRecord["status"]>([
+  "dispatching",
+  "accepted",
+  "running",
+  "waiting_human",
+]);
+
+interface RecoveredWorkerDispatch {
+  job: RuntimeWorkerJob | null;
+  dispatchOnRegister: boolean;
+  lastEventSequence: number;
+  lease: WorkerLeaseRecord | null;
 }
 
 export interface RuntimeWorkerHubSummary {
@@ -107,6 +155,29 @@ export function matchesEvidenceDispatchIdentity(input: {
   );
 }
 
+export function matchesEventDispatchIdentity(input: {
+  connectionWorkerId: string;
+  messageWorkerId: string;
+  activeJob: RuntimeWorkerJob | null;
+  event: WorkerEvent;
+}): boolean {
+  return Boolean(
+    input.activeJob &&
+    input.messageWorkerId === input.connectionWorkerId &&
+    input.event.worker_id === input.connectionWorkerId &&
+    input.event.job_id === input.activeJob.job_id &&
+    input.event.run_id === input.activeJob.run_id &&
+    input.event.node_run_id === input.activeJob.node_run_id,
+  );
+}
+
+function latestEvidenceSequence(job: RuntimeWorkerJob | null): number {
+  if (!job) return 0;
+  return listWorkerEvidence(job.run_id, job.node_run_id)
+    .filter((evidence) => evidence.job_id === job.job_id)
+    .reduce((latest, evidence) => Math.max(latest, evidence.sequence || 0), 0);
+}
+
 function journalWorkerStatusChange(input: {
   record: RuntimeWorkerRecord;
   previousStatus: RuntimeWorkerRecord["status"];
@@ -140,10 +211,15 @@ export class RuntimeWorkerHub {
 
   private readonly server = new WebSocketServer({ noServer: true });
   private readonly connections = new Map<string, WorkerConnection>();
+  private readonly disconnectedJobs = new Map<string, RuntimeWorkerJob>();
+  private readonly disconnectedDispatchModes = new Map<string, boolean>();
+  private readonly disconnectedEventSequences = new Map<string, number>();
   private readonly expectations = new Map<string, WorkerExpectation>();
   private readonly workerWaiters = new Map<string, Set<WorkerWaiter>>();
   private readonly ackWaiters = new Map<string, AckWaiter>();
   private eventHandler: (event: WorkerEvent) => Promise<void> = async () => {};
+  private terminalEventHandler: (event: WorkerEvent) => Promise<void> = async () => {};
+  private readonly evidenceListeners = new Set<(evidence: WorkerEvidence) => Promise<void> | void>();
   private evidenceHandler: (evidence: WorkerEvidence) => Promise<void> = async (evidence) => {
     const saved = saveWorkerEvidence(evidence);
     appendRunEvent({
@@ -191,8 +267,26 @@ export class RuntimeWorkerHub {
     this.eventHandler = handler;
   }
 
+  /**
+   * Runs after a terminal event has been applied and acknowledged to the
+   * worker. Runtime dispatchers use this hook for lease cleanup so a
+   * worker.release cannot close the socket before the terminal spool record
+   * is acknowledged.
+   */
+  setTerminalEventHandler(handler: (event: WorkerEvent) => Promise<void>): void {
+    this.terminalEventHandler = handler;
+  }
+
   setEvidenceHandler(handler: (evidence: WorkerEvidence) => Promise<void>): void {
     this.evidenceHandler = handler;
+  }
+
+  /** Subscribe to already-validated Worker evidence without replacing the
+   * canonical persistence handler. Used by the ConversationTurn bridge to
+   * project live model/tool output into the waiting Agent turn. */
+  addEvidenceListener(listener: (evidence: WorkerEvidence) => Promise<void> | void): () => void {
+    this.evidenceListeners.add(listener);
+    return () => this.evidenceListeners.delete(listener);
   }
 
   setStaleHandler(handler: (worker: RuntimeWorkerRecord) => Promise<void>): void {
@@ -205,6 +299,9 @@ export class RuntimeWorkerHub {
     metadata?: Record<string, unknown>;
     expectedAt?: string;
   }): RuntimeWorkerRecord {
+    this.disconnectedJobs.delete(input.workerId);
+    this.disconnectedDispatchModes.delete(input.workerId);
+    this.disconnectedEventSequences.delete(input.workerId);
     const expectedAt = input.expectedAt || nowIso();
     this.expectations.set(input.workerId, {
       token: input.token,
@@ -274,6 +371,13 @@ export class RuntimeWorkerHub {
     if (!connection || connection.socket.readyState !== WebSocket.OPEN) {
       throw new Error(`Runtime worker ${workerId} is not connected.`);
     }
+    if (
+      connection.replayOnly ||
+      listPendingRuntimeWorkerSpool(workerId).length > 0 ||
+      listQuarantinedRuntimeWorkerSpool(workerId).length > 0
+    ) {
+      throw new Error(`Runtime worker ${workerId} has pending durable messages that must be replayed before dispatch.`);
+    }
     if (this.ackWaiters.has(job.job_id)) {
       throw new Error(`Runtime job ${job.job_id} is already awaiting acknowledgement.`);
     }
@@ -296,6 +400,13 @@ export class RuntimeWorkerHub {
       job,
     };
     connection.activeJob = job;
+    connection.dispatchOnRegister = true;
+    connection.replayOnly = false;
+    connection.lastEventSequence = 0;
+    connection.lastEvidenceSequence = 0;
+    this.disconnectedJobs.delete(workerId);
+    this.disconnectedDispatchModes.delete(workerId);
+    this.disconnectedEventSequences.delete(workerId);
     connection.socket.send(JSON.stringify(message));
     return await ackPromise;
   }
@@ -330,6 +441,16 @@ export class RuntimeWorkerHub {
   releaseWorker(workerId: string, reason: string): void {
     this.expectations.delete(workerId);
     const connection = this.connections.get(workerId);
+    this.disconnectedJobs.delete(workerId);
+    this.disconnectedDispatchModes.delete(workerId);
+    this.disconnectedEventSequences.delete(workerId);
+    if (connection) {
+      // Do not let the close handler re-persist a released job identity.
+      connection.activeJob = null;
+      connection.activeJobId = null;
+      connection.replayOnly = false;
+      connection.dispatchOnRegister = false;
+    }
     if (connection?.socket.readyState === WebSocket.OPEN) {
       connection.socket.send(
         JSON.stringify({
@@ -408,6 +529,9 @@ export class RuntimeWorkerHub {
       connection.socket.close();
     }
     this.connections.clear();
+    this.disconnectedJobs.clear();
+    this.disconnectedDispatchModes.clear();
+    this.disconnectedEventSequences.clear();
     this.server.close();
   }
 
@@ -456,6 +580,11 @@ export class RuntimeWorkerHub {
       const current = this.connections.get(pathWorkerIdValue);
       if (current?.socket === socket) {
         this.connections.delete(pathWorkerIdValue);
+        if (current.activeJob) {
+          this.disconnectedJobs.set(pathWorkerIdValue, current.activeJob);
+          this.disconnectedDispatchModes.set(pathWorkerIdValue, current.dispatchOnRegister);
+          this.disconnectedEventSequences.set(pathWorkerIdValue, current.lastEventSequence || 0);
+        }
       }
       const record = getRuntimeWorkerRecord(pathWorkerIdValue);
       if (record && !record.released_at && record.status !== "released") {
@@ -500,11 +629,43 @@ export class RuntimeWorkerHub {
     if (previous && previous.socket !== socket) {
       previous.socket.close(1012, "worker reconnected");
     }
+    const recovered = this.recoverPersistedWorkerDispatch(persisted);
+    const disconnectedJob = this.disconnectedJobs.get(message.worker_id) || null;
+    const activeJob = disconnectedJob || recovered.job;
+    const hasDisconnectedJob = Boolean(disconnectedJob);
+    // A close caused by an event-handler failure records the in-memory job in
+    // `disconnectedJobs` with its original dispatch mode. If an event for that
+    // job is still pending in the durable spool, replay must win over the stale
+    // disconnected dispatch flag or the job could execute twice. This check is
+    // intentionally independent of persisted job metadata: the in-memory
+    // recovery path must remain safe even when the job record was not flushed
+    // before the socket failed.
+    const hasPendingSpoolForActiveJob = activeJob
+      ? listPendingRuntimeWorkerSpool(message.worker_id)
+        .some((record) => record.job_id === activeJob.job_id)
+      : false;
+    const dispatchOnRegister = hasPendingSpoolForActiveJob
+      ? false
+      : recovered.job && !recovered.dispatchOnRegister
+      ? false
+      : hasDisconnectedJob
+        ? this.disconnectedDispatchModes.get(message.worker_id) !== false
+        : recovered.dispatchOnRegister;
     const connection: WorkerConnection = {
       workerId: message.worker_id,
       socket,
-      activeJobId: null,
-      activeJob: null,
+      activeJob,
+      // ConversationTurn jobs use a distinct identity and sequence cursor. A
+      // normal RuntimeWorkerJob reconnect must never inherit either value.
+      activeTurnJob: null,
+      dispatchOnRegister,
+      replayOnly: Boolean(activeJob) && !dispatchOnRegister,
+      activeJobId: activeJob?.job_id || null,
+      lastEventSequence: this.disconnectedEventSequences.get(message.worker_id)
+        ?? recovered.lastEventSequence,
+      lastEvidenceSequence: latestEvidenceSequence(activeJob),
+      lastTurnSequence: 0,
+      capabilities: [...message.capabilities],
       messageChain: Promise.resolve(),
     };
     this.connections.set(message.worker_id, connection);
@@ -518,15 +679,22 @@ export class RuntimeWorkerHub {
       capabilities: [...message.capabilities],
       supported_harnesses: [...message.supported_harnesses],
       harness_capabilities: { ...message.harness_capabilities },
-      active_job_id: null,
+      active_job_id: connection.activeJobId,
       expected_at: expectation?.expectedAt || null,
       registered_at: timestamp,
       last_heartbeat_at: timestamp,
       disconnected_at: null,
       released_at: null,
       metadata: {
-        ...(expectation?.metadata || {}),
+        ...(persisted?.metadata || {}),
         ...message.metadata,
+        ...(expectation?.metadata || {}),
+        ...(activeJob ? {
+          job_id: activeJob.job_id,
+          run_id: activeJob.run_id,
+          node_run_id: activeJob.node_run_id,
+        } : {}),
+        ...(recovered.lease ? { lease_id: recovered.lease.lease_id } : {}),
       },
     });
     const runId = typeof record.metadata.run_id === "string" ? record.metadata.run_id : null;
@@ -558,8 +726,149 @@ export class RuntimeWorkerHub {
         stale_after_ms: RUNTIME_WORKER_STALE_AFTER_MS,
       }),
     );
+    if (connection.activeJob && connection.dispatchOnRegister) {
+      socket.send(JSON.stringify({
+        ...createRuntimeMessageBase(),
+        kind: "job.dispatch",
+        job: connection.activeJob,
+      } satisfies JobDispatchMessage<RuntimeWorkerJob["envelope"]>));
+    }
     this.resolveWorkerWaiters(message.worker_id, record);
     return connection;
+  }
+
+  private recoverPersistedWorkerDispatch(
+    record: RuntimeWorkerRecord | null,
+  ): RecoveredWorkerDispatch {
+    if (!record) {
+      return { job: null, dispatchOnRegister: false, lastEventSequence: 0, lease: null };
+    }
+
+    const lease = findActiveWorkerLeaseForWorker(record.worker_id);
+    for (const quarantined of listQuarantinedRuntimeWorkerSpool(record.worker_id)) {
+      if (!quarantined.run_id || !quarantined.node_run_id) continue;
+      const jobRecord = getRuntimeJobRecord(quarantined.run_id, quarantined.job_id);
+      const job = jobRecord?.job;
+      if (!jobRecord || !job || jobRecord.job_id !== quarantined.job_id || jobRecord.run_id !== quarantined.run_id || jobRecord.node_run_id !== quarantined.node_run_id) continue;
+      return {
+        job,
+        dispatchOnRegister: false,
+        lastEventSequence: getRuntimeEventCursor(jobRecord.job_id)?.last_sequence || 0,
+        lease,
+      };
+    }
+    // A worker can finish while the WebSocket is down. Its terminal event is
+    // then durable in the worker spool even though the RuntimeJob/lease still
+    // looks resumable to the Control Plane. Re-dispatching that job would
+    // execute the same workspace change twice; replay the terminal envelope
+    // first and keep the recovered identity receive-only until the spool is
+    // acknowledged.
+    for (const pending of listPendingRuntimeWorkerSpool(record.worker_id)) {
+      if (!pending.run_id || !pending.node_run_id) continue;
+      // Any pending event/evidence for this identity must be replayed before
+      // a resumable lease is dispatched. Terminal messages are the most
+      // dangerous case, but a handler failure can leave a non-terminal event
+      // pending as well; dispatching first would let the job overtake it.
+      const jobRecord = getRuntimeJobRecord(pending.run_id, pending.job_id);
+      const job = jobRecord?.job;
+      const hasPersistedIdentity =
+        jobRecord?.worker_id === record.worker_id ||
+        record.active_job_id === pending.job_id ||
+        record.metadata.job_id === pending.job_id;
+      if (
+        !jobRecord ||
+        !job ||
+        !hasPersistedIdentity ||
+        (lease && (
+          lease.job_id !== pending.job_id ||
+          lease.run_id !== pending.run_id ||
+          lease.worker_id !== record.worker_id
+        )) ||
+        jobRecord.job_id !== pending.job_id ||
+        jobRecord.run_id !== pending.run_id ||
+        jobRecord.node_run_id !== pending.node_run_id ||
+        job.job_id !== jobRecord.job_id ||
+        job.run_id !== jobRecord.run_id ||
+        job.node_run_id !== jobRecord.node_run_id
+      ) {
+        continue;
+      }
+      const cursor = getRuntimeEventCursor(jobRecord.job_id);
+      return {
+        job,
+        dispatchOnRegister: false,
+        lastEventSequence: cursor?.last_sequence || 0,
+        lease,
+      };
+    }
+
+    // A freshly provisioned Worker is registered before the dispatcher has
+    // committed its lease as active. Do not treat a `ready` lease as a
+    // process-restart recovery candidate: doing so would auto-dispatch the
+    // job during registration and race the explicit dispatch call that
+    // follows provisioning. Only an active/stale lease represents a dispatch
+    // that was already committed before a disconnect/restart.
+    if (lease && ["active", "stale"].includes(lease.status)) {
+      const jobRecord = getRuntimeJobRecord(lease.run_id, lease.job_id);
+      const job = jobRecord?.job;
+      if (
+        jobRecord &&
+        job &&
+        RESUMABLE_RUNTIME_JOB_STATUSES.has(jobRecord.status) &&
+        (!jobRecord.worker_id || jobRecord.worker_id === record.worker_id) &&
+        (!jobRecord.lease_id || jobRecord.lease_id === lease.lease_id) &&
+        lease.worker_id === record.worker_id &&
+        lease.node_run_id === jobRecord.node_run_id &&
+        job.job_id === jobRecord.job_id &&
+        job.run_id === jobRecord.run_id &&
+        job.node_run_id === jobRecord.node_run_id
+      ) {
+        const cursor = getRuntimeEventCursor(jobRecord.job_id);
+        return {
+          job,
+          dispatchOnRegister: true,
+          lastEventSequence: cursor?.last_sequence || 0,
+          lease,
+        };
+      }
+    }
+
+    for (const pending of listPendingRuntimeWorkerSpool(record.worker_id)) {
+      if (!pending.run_id || !pending.node_run_id) continue;
+      const jobRecord = getRuntimeJobRecord(pending.run_id, pending.job_id);
+      const job = jobRecord?.job;
+      const hasPersistedIdentity =
+        jobRecord?.worker_id === record.worker_id ||
+        record.active_job_id === pending.job_id ||
+        record.metadata.job_id === pending.job_id;
+      if (
+        !jobRecord ||
+        !job ||
+        !hasPersistedIdentity ||
+        (lease && (
+          lease.job_id !== pending.job_id ||
+          lease.run_id !== pending.run_id ||
+          lease.worker_id !== record.worker_id
+        )) ||
+        jobRecord.job_id !== pending.job_id ||
+        jobRecord.run_id !== pending.run_id ||
+        jobRecord.node_run_id !== pending.node_run_id ||
+        job.job_id !== jobRecord.job_id ||
+        job.run_id !== jobRecord.run_id ||
+        job.node_run_id !== jobRecord.node_run_id
+      ) {
+        continue;
+      }
+      const cursor = getRuntimeEventCursor(jobRecord.job_id);
+      return {
+        job,
+        dispatchOnRegister: false,
+        lastEventSequence: cursor?.last_sequence || 0,
+        lease,
+      };
+    }
+
+    return { job: null, dispatchOnRegister: false, lastEventSequence: 0, lease };
   }
 
   private async handleWorkerMessage(
@@ -582,7 +891,32 @@ export class RuntimeWorkerHub {
         });
       }
       connection.activeJobId = message.active_job_id;
-      if (!message.active_job_id && previousActiveJobId) connection.activeJob = null;
+      if (!message.active_job_id && previousActiveJobId) {
+        // A recovered dispatch is sent immediately after worker.registered.
+        // The worker's first heartbeat is emitted while its message loop has
+        // not consumed that dispatch yet, so it legitimately reports no
+        // active job. Preserve the restored identity until the dispatch is
+        // acknowledged (or the lease is explicitly released) instead of
+        // clearing it and rejecting the first replayed evidence as a spoof.
+        if (connection.dispatchOnRegister && connection.activeJob) {
+          connection.activeJobId = previousActiveJobId;
+          return;
+        }
+        const hasPendingForJob = connection.activeJob
+          ? listPendingRuntimeWorkerSpool(connection.workerId)
+            .some((record) => record.job_id === connection.activeJob?.job_id)
+          : false;
+        if (connection.replayOnly || hasPendingForJob) {
+          connection.replayOnly = true;
+          connection.activeJobId = null;
+          return;
+        }
+        connection.activeJob = null;
+        connection.replayOnly = false;
+        this.disconnectedJobs.delete(connection.workerId);
+        this.disconnectedDispatchModes.delete(connection.workerId);
+        this.disconnectedEventSequences.delete(connection.workerId);
+      }
       return;
     }
     if (message.kind === "job.ack") {
@@ -621,7 +955,100 @@ export class RuntimeWorkerHub {
       return;
     }
     if (message.kind === "worker.event") {
-      await this.eventHandler(message.event);
+      const event = message.event;
+      if (!matchesEventDispatchIdentity({
+        connectionWorkerId: connection.workerId,
+        messageWorkerId: message.worker_id,
+        activeJob: connection.activeJob,
+        event,
+      })) {
+        this.sendProtocolError(
+          connection.socket,
+          "event_identity_mismatch",
+          "Worker event does not match the active dispatch identity.",
+        );
+        return;
+      }
+      const existing = getRuntimeWorkerSpoolRecord(message.message_id);
+      if (existing?.status === "quarantined") {
+        this.sendWorkerMessageAck(connection, message.message_id, message.kind, "rejected", "spool_quarantined");
+        this.sendProtocolError(connection.socket, "spool_quarantined", "Worker message was quarantined after repeated handler failures.");
+        connection.socket.close(1012, "spool quarantined");
+        return;
+      }
+      if (existing?.acknowledged_at) {
+        this.sendWorkerMessageAck(connection, message.message_id, message.kind, "duplicate", null);
+        this.finishReplayOnlyIfDrained(connection);
+        return;
+      }
+      const previousSequence = connection.lastEventSequence;
+      if (event.sequence > previousSequence + 1) {
+        saveRuntimeWorkerSpoolRecord({
+          schema_version: 1,
+          message_id: message.message_id,
+          worker_id: connection.workerId,
+          kind: message.kind,
+          job_id: event.job_id,
+          run_id: event.run_id,
+          node_run_id: event.node_run_id,
+          sequence: event.sequence,
+          payload: event,
+          created_at: message.sent_at,
+          attempts: existing?.attempts || 0,
+          acknowledged_at: null,
+          replayed_at: existing?.replayed_at || null,
+        });
+        recordRuntimeWorkerSpoolAttempt(message.message_id, {
+          replayed: (existing?.attempts || 0) > 0,
+        });
+        this.sendProtocolError(
+          connection.socket,
+          "event_sequence_gap",
+          `Worker event sequence jumped from ${previousSequence} to ${event.sequence}.`,
+        );
+        // The worker persists every event before attempting to send it. Force
+        // a reconnect so its local spool is replayed in sequence and fills
+        // the missing event before this one is accepted.
+        connection.socket.close(1012, "event sequence gap");
+        return;
+      }
+      saveRuntimeWorkerSpoolRecord({
+        schema_version: 1,
+        message_id: message.message_id,
+        worker_id: connection.workerId,
+        kind: message.kind,
+        job_id: event.job_id,
+        run_id: event.run_id,
+        node_run_id: event.node_run_id,
+        sequence: event.sequence,
+        payload: event,
+        created_at: message.sent_at,
+        attempts: existing?.attempts || 0,
+        acknowledged_at: null,
+        replayed_at: existing?.replayed_at || null,
+      });
+      recordRuntimeWorkerSpoolAttempt(message.message_id, {
+        replayed: (existing?.attempts || 0) > 0,
+      });
+      try {
+        await this.eventHandler(message.event);
+        connection.lastEventSequence = Math.max(previousSequence, event.sequence);
+        acknowledgeRuntimeWorkerSpoolRecord(message.message_id);
+        this.sendWorkerMessageAck(connection, message.message_id, message.kind, "durable", null);
+        if (isTerminalWorkerEventKind(event.kind)) {
+          await new Promise<void>((resolve) => setImmediate(resolve));
+          await this.terminalEventHandler(event);
+        }
+      } catch (error) {
+        const failedRecord = recordRuntimeWorkerSpoolFailure(message.message_id, error);
+        this.sendProtocolError(
+          connection.socket,
+          failedRecord?.status === "quarantined" ? "spool_quarantined" : "event_handler_failed",
+          error instanceof Error ? error.message : "Worker event handling failed.",
+        );
+        connection.socket.close(1012, failedRecord?.status === "quarantined" ? "spool quarantined" : "event handler failed");
+      }
+      this.finishReplayOnlyIfDrained(connection);
       return;
     }
     if (message.kind === "worker.evidence") {
@@ -640,20 +1067,126 @@ export class RuntimeWorkerHub {
         );
         return;
       }
-      try {
-        await this.evidenceHandler(evidence);
-      } catch (error) {
+      const existing = getRuntimeWorkerSpoolRecord(message.message_id);
+      if (existing?.status === "quarantined") {
+        this.sendWorkerMessageAck(connection, message.message_id, message.kind, "rejected", "spool_quarantined");
+        this.sendProtocolError(connection.socket, "spool_quarantined", "Worker message was quarantined after repeated handler failures.");
+        connection.socket.close(1012, "spool quarantined");
+        return;
+      }
+      if (existing?.acknowledged_at) {
+        this.sendWorkerMessageAck(connection, message.message_id, message.kind, "duplicate", null);
+        this.finishReplayOnlyIfDrained(connection);
+        return;
+      }
+      const previousSequence = connection.lastEvidenceSequence;
+      if (typeof evidence.sequence === "number" && evidence.sequence > previousSequence + 1) {
+        saveRuntimeWorkerSpoolRecord({
+          schema_version: 1,
+          message_id: message.message_id,
+          worker_id: connection.workerId,
+          kind: message.kind,
+          job_id: evidence.job_id,
+          run_id: evidence.run_id,
+          node_run_id: evidence.node_run_id,
+          sequence: evidence.sequence,
+          payload: evidence,
+          created_at: message.sent_at,
+          attempts: existing?.attempts || 0,
+          acknowledged_at: null,
+          replayed_at: existing?.replayed_at || null,
+        });
+        recordRuntimeWorkerSpoolAttempt(message.message_id, {
+          replayed: (existing?.attempts || 0) > 0,
+        });
         this.sendProtocolError(
           connection.socket,
-          "invalid_evidence",
+          "evidence_sequence_gap",
+          `Worker evidence sequence jumped from ${previousSequence} to ${evidence.sequence}.`,
+        );
+        connection.socket.close(1012, "evidence sequence gap");
+        return;
+      }
+      saveRuntimeWorkerSpoolRecord({
+        schema_version: 1,
+        message_id: message.message_id,
+        worker_id: connection.workerId,
+        kind: message.kind,
+        job_id: evidence.job_id,
+        run_id: evidence.run_id,
+        node_run_id: evidence.node_run_id,
+        sequence: evidence.sequence || null,
+        payload: evidence,
+        created_at: message.sent_at,
+        attempts: existing?.attempts || 0,
+        acknowledged_at: null,
+        replayed_at: existing?.replayed_at || null,
+      });
+      recordRuntimeWorkerSpoolAttempt(message.message_id, {
+        replayed: (existing?.attempts || 0) > 0,
+      });
+      try {
+        await this.evidenceHandler(evidence);
+        // This projection must survive a disconnected turn listener and a
+        // manager restart. Never ACK the spool until both durable logs exist.
+        const assignedJob = getRuntimeJobRecord(evidence.run_id, evidence.job_id)?.job || connection.activeJob;
+        if (assignedJob) projectRuntimeWorkerJobEvidenceToConversation(assignedJob, evidence);
+        for (const listener of this.evidenceListeners) {
+          await listener(evidence);
+        }
+        if (typeof evidence.sequence === "number") {
+          connection.lastEvidenceSequence = Math.max(previousSequence, evidence.sequence);
+        }
+        acknowledgeRuntimeWorkerSpoolRecord(message.message_id);
+        this.sendWorkerMessageAck(connection, message.message_id, message.kind, "durable", null);
+        this.finishReplayOnlyIfDrained(connection);
+      } catch (error) {
+        const failedRecord = recordRuntimeWorkerSpoolFailure(message.message_id, error);
+        this.sendProtocolError(
+          connection.socket,
+          failedRecord?.status === "quarantined" ? "spool_quarantined" : "invalid_evidence",
           error instanceof Error ? error.message : "Worker evidence validation failed.",
         );
+        connection.socket.close(1012, failedRecord?.status === "quarantined" ? "spool quarantined" : "evidence handler failed");
       }
       return;
     }
     if (message.kind === "worker.register") {
       this.sendProtocolError(connection.socket, "already_registered", "Worker is already registered.");
     }
+  }
+
+  private sendWorkerMessageAck(
+    connection: WorkerConnection,
+    messageId: string,
+    originalKind: "worker.event" | "worker.evidence",
+    status: "durable" | "duplicate" | "rejected",
+    reason: string | null,
+  ): void {
+    if (connection.socket.readyState !== WebSocket.OPEN) return;
+    connection.socket.send(JSON.stringify({
+      ...createRuntimeMessageBase(),
+      kind: "worker.message_ack",
+      worker_id: connection.workerId,
+      acknowledged_message_id: messageId,
+      original_kind: originalKind,
+      status,
+      reason,
+    }));
+  }
+
+  private finishReplayOnlyIfDrained(connection: WorkerConnection): void {
+    if (!connection.replayOnly || !connection.activeJob || connection.activeJobId) {
+      return;
+    }
+    const hasPendingForJob = listPendingRuntimeWorkerSpool(connection.workerId)
+      .some((record) => record.job_id === connection.activeJob?.job_id);
+    if (hasPendingForJob) return;
+    connection.activeJob = null;
+    connection.replayOnly = false;
+    this.disconnectedJobs.delete(connection.workerId);
+    this.disconnectedDispatchModes.delete(connection.workerId);
+    this.disconnectedEventSequences.delete(connection.workerId);
   }
 
   private recordControlAck(connection: WorkerConnection, message: JobControlAckMessage): void {
@@ -742,8 +1275,9 @@ export class RuntimeWorkerHub {
         continue;
       }
       const previousStatus = record.status;
+      const recovered = this.recoverPersistedWorkerDispatch(record);
       record.status = "disconnected";
-      record.active_job_id = null;
+      record.active_job_id = recovered.job?.job_id || null;
       record.disconnected_at = disconnectedAt;
       saveRuntimeWorkerRecord(record);
       journalWorkerStatusChange({ record, previousStatus, createdAt: disconnectedAt });

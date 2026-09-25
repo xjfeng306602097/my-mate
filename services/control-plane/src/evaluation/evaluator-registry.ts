@@ -9,10 +9,12 @@ export interface EvaluatorDescriptor {
   provider: string | null;
   model: string | null;
   prompt_version: string | null;
+  /** Optional provider/binding probe fingerprint. Changes invalidate reuse. */
+  binding_fingerprint?: string | null;
 }
 
 export interface EvaluatorOutput {
-  quality_verdict: "pass" | "fail" | "not_evaluated";
+  quality_verdict: "pass" | "fail" | "not_evaluated" | "error";
   findings: EvaluationFinding[];
   usage: UsageSummary | null;
 }

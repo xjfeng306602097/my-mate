@@ -9,6 +9,8 @@ import { listAgentDags, listAgentTasks } from "./agent-orchestration-store.js";
 import {
   deleteProviderConnectionRecord,
   getProviderConnection,
+  hasVerifiedProviderModel,
+  providerModelVerification,
   providerConnectionStatus,
 } from "./provider-connection-store.js";
 import { deleteManagedProviderCredential } from "./provider-secret-store.js";
@@ -251,7 +253,7 @@ export function migrateProviderConnectionReferences(input: {
       409,
     );
   }
-  if (target.verification?.status !== "verified" || !providerConnectionStatus(target).credential_configured) {
+  if (!hasVerifiedProviderModel(target) || !providerConnectionStatus(target).credential_configured) {
     throw new ProviderConnectionLifecycleError(
       "provider_connection_target_unverified",
       "Verify the replacement Provider Connection and configure its credential before migration.",
@@ -264,6 +266,13 @@ export function migrateProviderConnectionReferences(input: {
       "provider_connection_target_model_unavailable",
       "Choose a model exposed by the replacement Provider Connection.",
       400,
+    );
+  }
+  if (providerModelVerification(target, targetModel)?.status !== "verified") {
+    throw new ProviderConnectionLifecycleError(
+      "provider_connection_target_unverified",
+      "Verify the replacement Provider Connection model before migration.",
+      409,
     );
   }
   const before = inspectProviderConnectionReferences(source.connection_id);

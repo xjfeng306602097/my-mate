@@ -42,9 +42,10 @@ import {
   listWorkerLeaseRecords,
   type WorkerLeaseRecord,
 } from "./worker-lease-store.js";
+import { RUN_LIFECYCLE } from "@my-mate/shared-types/domain-lifecycle";
 
 const activeJobStatuses = new Set(["dispatching", "accepted", "running", "waiting_human"]);
-const terminalReplayStatuses = new Set(["completed", "failed", "cancelled"]);
+const terminalReplayStatuses = new Set<string>(RUN_LIFECYCLE.terminal);
 const activeCompensations = new Map<string, Promise<RuntimeCompensationRecord>>();
 
 function digest(value: unknown): string {

@@ -13,6 +13,16 @@ import {
   nowIso,
   writeJsonAtomic,
 } from "./utils.js";
+import {
+  listPrimaryConversationActions,
+  readPrimaryConversationAction,
+  writePrimaryConversationAction,
+} from "./relational/conversation/primary-store.js";
+
+// A running action is only retryable while this process still owns it. If a
+// process restarts, the side effect may have happened before its receipt was
+// persisted, so the durable record must be treated as unknown.
+const activeConversationActionIds = new Set<string>();
 
 function sessionDir(sessionId: string): string {
   return path.join(CONVERSATION_ACTIONS_DIR, encodeURIComponent(sessionId));
@@ -38,13 +48,21 @@ export function conversationActionArgumentsDigest(args: Record<string, unknown>)
 
 export function saveConversationAction(action: ConversationActionRecord): ConversationActionRecord {
   ensureDir(sessionDir(action.session_id));
+  if (!writePrimaryConversationAction(action)) {
+    const relational = readPrimaryConversationAction(action.session_id, action.action_id);
+    if (relational !== undefined) throw new Error("CONVERSATION_RELATIONAL_PRIMARY_ACTION_WRITE_FAILED");
+  }
   writeJsonAtomic(actionPath(action.session_id, action.action_id), action);
   return action;
 }
 
 function normalizeConversationAction(action: ConversationActionRecord): ConversationActionRecord {
+  const normalizedStatus = action.status === "running" && !activeConversationActionIds.has(action.action_id)
+    ? "unknown"
+    : action.status;
   return {
     ...action,
+    status: normalizedStatus,
     turn_request_id: typeof action.turn_request_id === "string" && action.turn_request_id.trim()
       ? action.turn_request_id.trim()
       : null,
@@ -58,6 +76,8 @@ function normalizeConversationAction(action: ConversationActionRecord): Conversa
 }
 
 export function getConversationAction(sessionId: string, actionId: string): ConversationActionRecord | null {
+  const relational = readPrimaryConversationAction(sessionId, actionId);
+  if (relational !== undefined) return relational ? normalizeConversationAction(relational) : null;
   const storage = getJsonStorageBackend();
   const file = actionPath(sessionId, actionId);
   return storage.exists(file) ? normalizeConversationAction(storage.readJson<ConversationActionRecord>(file)) : null;
@@ -108,7 +128,7 @@ export function createConversationAction(input: {
   executor?: Exclude<CapabilityExecutor, "worker"> | "runtime-worker";
 }): ConversationActionRecord {
   const timestamp = nowIso();
-  return saveConversationAction({
+  const action = saveConversationAction({
     action_id: generateConversationActionId(),
     workspace_id: input.workspaceId,
     session_id: input.sessionId,
@@ -129,6 +149,8 @@ export function createConversationAction(input: {
     completed_at: null,
     updated_at: timestamp,
   });
+  activeConversationActionIds.add(action.action_id);
+  return action;
 }
 
 export function completeConversationAction(input: {
@@ -137,7 +159,7 @@ export function completeConversationAction(input: {
   errorCode?: string | null;
 }): ConversationActionRecord {
   const timestamp = nowIso();
-  return saveConversationAction({
+  const completed = saveConversationAction({
     ...input.action,
     status: input.errorCode ? "failed" : "succeeded",
     result: input.result,
@@ -145,6 +167,8 @@ export function completeConversationAction(input: {
     completed_at: timestamp,
     updated_at: timestamp,
   });
+  activeConversationActionIds.delete(input.action.action_id);
+  return completed;
 }
 
 export function markConversationActionPendingApproval(
@@ -171,9 +195,65 @@ export function markConversationActionApproved(
   });
 }
 
+/** Resolve a recovered side-effect whose external outcome was unknown. */
+export function reconcileConversationAction(input: {
+  action: ConversationActionRecord;
+  outcome: "succeeded" | "failed" | "retry";
+  response?: Record<string, unknown>;
+}): ConversationActionRecord {
+  if (input.action.status !== "unknown") {
+    throw Object.assign(new Error("Conversation Action is not awaiting reconciliation."), {
+      code: "conversation_action_not_unknown",
+    });
+  }
+  const response = input.response || {};
+  return saveConversationAction({
+    ...input.action,
+    status: input.outcome === "succeeded" ? "succeeded" : "failed",
+    result: {
+      ...(input.action.result || {}),
+      reconciliation: {
+        outcome: input.outcome,
+        response,
+        reconciled_at: nowIso(),
+      },
+    },
+    error_code: input.outcome === "succeeded" ? null : "conversation_action_reconciled_failed",
+    retryable: input.outcome === "retry" || input.outcome === "failed",
+    completed_at: nowIso(),
+    updated_at: nowIso(),
+  });
+}
+
+// Context snapshots use the Action store for authorized paging but are not tool executions.
+// Keep them out of tool budgets, completion evidence, and public action timelines.
+function isToolExecution(action: ConversationActionRecord): boolean {
+  return action.tool_name !== "context_compaction" || action.result?.kind !== "conversation_loop_context_snapshot";
+}
+
 export function listConversationActions(sessionId: string): ConversationActionRecord[] {
+  const relational = listPrimaryConversationActions(sessionId);
+  if (relational !== undefined) return relational.map(normalizeConversationAction).filter(isToolExecution);
   const storage = getJsonStorageBackend();
   return storage.listJsonFiles(sessionDir(sessionId))
-    .map((file) => normalizeConversationAction(storage.readJson<ConversationActionRecord>(file)))
+    .map((file) => normalizeConversationAction(storage.readJson<ConversationActionRecord>(file))).filter(isToolExecution)
     .sort((left, right) => left.created_at.localeCompare(right.created_at));
+}
+
+export function listRecentConversationActions(
+  sessionId: string,
+  limit = 100,
+): ConversationActionRecord[] {
+  const boundedLimit = Math.max(1, Math.min(500, Math.floor(limit)));
+  const relational = listPrimaryConversationActions(sessionId, boundedLimit);
+  const storage = getJsonStorageBackend();
+  const actions = (relational !== undefined ? relational : storage
+    .listJsonFilesPage(sessionDir(sessionId), { descending: true, limit: boundedLimit })
+    .map((file) => storage.readJson<ConversationActionRecord>(file)))
+    .map(normalizeConversationAction);
+  // A limited page containing internal snapshots is incomplete as a tool page.
+  // Reuse the canonical filtered listing only for that case.
+  if (actions.some((action) => !isToolExecution(action))) return listConversationActions(sessionId).slice(-boundedLimit);
+  actions.sort((left, right) => left.created_at.localeCompare(right.created_at));
+  return actions;
 }

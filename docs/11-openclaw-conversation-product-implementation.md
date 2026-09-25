@@ -4,7 +4,7 @@ This document remains useful for the OpenClaw responsibility split and the
 Session/OpenClaw boundary.
 
 The newer alignment in
-[`docs/13-dual-video-product-alignment.md`](/C:/project/my-mate/docs/13-dual-video-product-alignment.md)
+[`docs/13-dual-video-product-alignment.md`](13-dual-video-product-alignment.md)
 updates one important product point:
 
 - `Session` should no longer be treated as the final top-level product object
@@ -14,8 +14,8 @@ This document explains how to turn the current My Mate + OpenClaw integration in
 
 It builds on:
 
-- [`docs/09-conversation-first-orchestrator-redesign.md`](/C:/project/my-mate/docs/09-conversation-first-orchestrator-redesign.md)
-- [`docs/10-bilibili-reference-video-review.md`](/C:/project/my-mate/docs/10-bilibili-reference-video-review.md)
+- [`docs/09-conversation-first-orchestrator-redesign.md`](09-conversation-first-orchestrator-redesign.md)
+- [`docs/10-bilibili-reference-video-review.md`](10-bilibili-reference-video-review.md)
 
 ## Short Answer
 

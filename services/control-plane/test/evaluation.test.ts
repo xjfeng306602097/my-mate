@@ -219,6 +219,41 @@ test("none and deterministic evaluators preserve explicit quality semantics", as
   }
 });
 
+test("evaluator binding fingerprint invalidates a reused deterministic result", async () => {
+  resetTestRoot();
+  let fingerprint = "binding-v1";
+  let evaluations = 0;
+  registerEvaluatorProvider({
+    descriptor: () => ({
+      id: "deterministic-binding-gate",
+      kind: "deterministic",
+      version: "fixture-v1",
+      provider: "fixture",
+      model: "fixture-model",
+      prompt_version: "fixture-prompt",
+      binding_fingerprint: fingerprint,
+    }),
+    async evaluate() {
+      evaluations += 1;
+      return { quality_verdict: "pass", findings: [], usage: null };
+    },
+  });
+  const server = await startTestServer({ executionAdapter: createStubExecutionAdapter() });
+  try {
+    const runId = await createTerminalRun(server.baseUrl);
+    const first = await postJson(`${server.baseUrl}/api/runs/${runId}/evaluations`, { evaluator: "deterministic-binding-gate" });
+    assert.equal(first.status, 201);
+    fingerprint = "binding-v2";
+    const changed = await postJson(`${server.baseUrl}/api/runs/${runId}/evaluations`, { evaluator: "deterministic-binding-gate" });
+    assert.equal(changed.status, 201);
+    assert.notEqual(changed.body.evaluation_id, first.body.evaluation_id);
+    assert.equal(evaluations, 2);
+  } finally {
+    unregisterEvaluatorProvider("deterministic-binding-gate");
+    await server.close();
+  }
+});
+
 test("model evaluator runs asynchronously and persists structured output", async () => {
   resetTestRoot();
   const fake: EvaluatorProvider = {

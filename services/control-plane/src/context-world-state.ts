@@ -27,10 +27,20 @@ export function buildConversationWorldState(session: SessionRecord): Conversatio
   const workspaceId = session.workspace_id || "default";
   const requestedDagId = metadataString(session, "agent_dag_id")
     || metadataString(session, "latest_agent_dag_id");
-  const dags = requestedDagId
-    ? listAgentDags(workspaceId)
-    : listAgentDags(workspaceId, session.session_id);
-  const dag = (requestedDagId ? dags.find((item) => item.dag_id === requestedDagId) : null)
+  const allDags = listAgentDags(workspaceId);
+  const related = allDags.filter((item) => item.session_id === session.session_id);
+  const requested = requestedDagId ? allDags.find((item) => item.dag_id === requestedDagId) || null : null;
+  // A persisted pointer can lag after a retry creates a newer DAG. Prefer it
+  // only when it belongs to this Session and is at least as recent as every
+  // related DAG; otherwise use the newest related DAG by durable timestamp.
+  const latestRelated = [...related].sort((left, right) =>
+    right.created_at.localeCompare(left.created_at) || right.updated_at.localeCompare(left.updated_at)
+  )[0] || null;
+  const requestedIsCurrent = requested && requested.session_id === session.session_id &&
+    (!latestRelated || requested.created_at >= latestRelated.created_at);
+  const dags = related.length ? related : (requested ? [requested] : []);
+  const dag = (requestedIsCurrent ? requested : null)
+    || latestRelated
     || dags.find((item) => item.status === "running" || item.status === "waiting_human")
     || dags[0]
     || null;

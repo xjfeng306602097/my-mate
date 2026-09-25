@@ -5,8 +5,9 @@ import path from "node:path";
 import test from "node:test";
 import { buildWorkerEvidenceV2 } from "../src/evidence-normalizer.js";
 import { createRuntimeWorkerServer } from "../src/server.js";
-import { runRuntimeWorkerJob } from "../src/worker-runtime.js";
-import type { RuntimeWorkerJob, WorkerEvent } from "../src/types.js";
+import { buildRuntimeWorkerEvents, runRuntimeWorkerJob } from "../src/worker-runtime.js";
+import { buildHarnessEnvironment } from "../src/harness/command.js";
+import type { HarnessResult, RuntimeWorkerJob, WorkerEvent } from "../src/types.js";
 
 export function buildJob(): RuntimeWorkerJob {
   return {
@@ -98,6 +99,135 @@ export function buildJob(): RuntimeWorkerJob {
     created_at: "2026-07-10T00:00:00.000Z",
   };
 }
+
+test("command harness builds a minimal environment and rejects injected credentials", () => {
+  const environment = buildHarnessEnvironment(
+    { PATH: "C:/bin", OPENAI_API_KEY: "host-secret", LANG: "en_US.UTF-8" },
+    { MY_MATE_WORKSPACE: "C:/workspace", SAFE_FLAG: "1" },
+    { MY_MATE_JOB_ID: "job-1" },
+  );
+  assert.equal(environment.PATH, "C:/bin");
+  assert.equal(environment.LANG, "en_US.UTF-8");
+  assert.equal(environment.MY_MATE_JOB_ID, "job-1");
+  assert.equal(environment.OPENAI_API_KEY, undefined);
+  assert.equal(environment.SAFE_FLAG, "1");
+  assert.throws(
+    () => buildHarnessEnvironment({}, { DEEPSEEK_API_KEY: "secret" }),
+    (error: unknown) => (error as { code?: string }).code === "runtime_worker_sensitive_env_rejected",
+  );
+});
+
+test("runtime worker withholds handoffs when a harness has not completed", () => {
+  const job = buildJob();
+  const createdAt = "2026-07-10T00:00:00.000Z";
+  const result: HarnessResult = {
+    reports: ["accepted", "running", "waiting_human"].map((status) => ({
+      run_id: job.run_id,
+      node_run_id: job.node_run_id,
+      status: status as "accepted" | "running" | "waiting_human",
+      progress: { percent: 50, message: status },
+      artifacts: [],
+      error: null,
+      raw_ref: { dispatch_id: job.job_id },
+      created_at: createdAt,
+    })),
+    handoffs: [{
+      type: "node_handoff",
+      handoff_id: `handoff:${job.job_id}:success`,
+      job_id: job.job_id,
+      run_id: job.run_id,
+      node_run_id: job.node_run_id,
+      node_id: job.node_id,
+      port: "success",
+      content: { summary: "must not route before completion" },
+      content_ref: null,
+      summary: "Premature success handoff",
+      created_at: createdAt,
+    }],
+  };
+
+  assert.deepEqual(
+    buildRuntimeWorkerEvents(job, "worker-incomplete", result).map((event) => event.kind),
+    ["worker.accepted", "worker.progress", "worker.waiting_human"],
+  );
+});
+
+test("runtime worker emits an explicit failure handoff before a failed report", () => {
+  const job = buildJob();
+  const createdAt = "2026-07-10T00:00:00.000Z";
+  const result: HarnessResult = {
+    reports: ["accepted", "running", "failed"].map((status) => ({
+      run_id: job.run_id,
+      node_run_id: job.node_run_id,
+      status: status as "accepted" | "running" | "failed",
+      progress: { percent: 50, message: status },
+      artifacts: [],
+      error: status === "failed" ? { code: "test_failure", message: "Test failure" } : null,
+      raw_ref: { dispatch_id: job.job_id },
+      created_at: createdAt,
+    })),
+    handoffs: [{
+      type: "node_handoff",
+      handoff_id: `handoff:${job.job_id}:error`,
+      job_id: job.job_id,
+      run_id: job.run_id,
+      node_run_id: job.node_run_id,
+      node_id: job.node_id,
+      port: "error",
+      content: { summary: "failure context" },
+      content_ref: null,
+      summary: "Failure handoff",
+      created_at: createdAt,
+    }],
+  };
+
+  assert.deepEqual(
+    buildRuntimeWorkerEvents(job, "worker-failure", result).map((event) => event.kind),
+    ["worker.accepted", "worker.progress", "worker.handoff", "worker.failed"],
+  );
+});
+
+test("runtime worker preserves custom result ports before a completed report", () => {
+  const job = buildJob();
+  const createdAt = "2026-07-10T00:00:00.000Z";
+  const result: HarnessResult = {
+    reports: ["accepted", "completed"].map((status) => ({
+      run_id: job.run_id,
+      node_run_id: job.node_run_id,
+      status: status as "accepted" | "completed",
+      progress: { percent: 100, message: status },
+      artifacts: [],
+      error: null,
+      raw_ref: { dispatch_id: job.job_id },
+      created_at: createdAt,
+    })),
+    handoffs: ["result", "needs_review"].map((port) => ({
+      type: "node_handoff" as const,
+      handoff_id: `handoff:${job.job_id}:${port}`,
+      job_id: job.job_id,
+      run_id: job.run_id,
+      node_run_id: job.node_run_id,
+      node_id: job.node_id,
+      port,
+      content: { summary: `${port} context` },
+      content_ref: null,
+      summary: `${port} handoff`,
+      created_at: createdAt,
+    })),
+  };
+
+  const events = buildRuntimeWorkerEvents(job, "worker-custom-route", result);
+  assert.deepEqual(events.map((event) => event.kind), [
+    "worker.accepted",
+    "worker.handoff",
+    "worker.handoff",
+    "worker.completed",
+  ]);
+  assert.deepEqual(
+    events.filter((event) => event.kind === "worker.handoff").map((event) => event.handoff.port),
+    ["result", "needs_review"],
+  );
+});
 
 test("runtime worker local harness emits accepted progress handoff completed events", async () => {
   const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), "my-mate-local-harness-"));

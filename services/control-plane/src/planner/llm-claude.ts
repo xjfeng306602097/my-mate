@@ -22,7 +22,7 @@ import type { PlannerInvocationOptions } from "./provider.js";
 import { localSemanticPlannerProvider } from "./local-semantic.js";
 import { registerPlannerProvider } from "./registry.js";
 import { validateRunRequestForTemplate } from "./rule-based.js";
-import { getProviderConnection } from "../provider-connection-store.js";
+import { getProviderConnection, hasVerifiedProviderModel } from "../provider-connection-store.js";
 import { getManagedProviderCredential } from "../provider-secret-store.js";
 
 export const LLM_CLAUDE_PROVIDER_ID = "llm_claude_v1";
@@ -48,7 +48,7 @@ function plannerClientConfig(options?: PlannerInvocationOptions): AnthropicPlann
   const connectionId = options?.providerConnectionId?.trim();
   if (!connectionId) throw new Error("Planner requires a verified Provider Connection.");
   const connection = getProviderConnection(connectionId);
-  if (!connection || connection.status !== "active" || connection.verification?.status !== "verified") {
+  if (!connection || connection.status !== "active" || !hasVerifiedProviderModel(connection)) {
     throw new Error(`Planner Provider Connection ${connectionId} is unavailable or unverified.`);
   }
   if (connection.protocol !== "anthropic-messages") {

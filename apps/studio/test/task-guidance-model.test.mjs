@@ -17,14 +17,103 @@ function detail(input = {}) {
     workspace_state: input.workspace_state || {},
     mission_snapshot: input.mission_snapshot || null,
     mission_spec: input.mission_spec || null,
+    mission_spec_contract: input.mission_spec_contract || null,
+    mission_projection: input.mission_projection || null,
     runtime_graph: input.runtime_graph || null,
     agent_delegations: input.agent_delegations || [],
     agent_dag: input.agent_dag || null,
+    agent_dag_gates: input.agent_dag_gates || [],
     agent_dag_retry: input.agent_dag_retry || null,
     task_checkpoint: input.task_checkpoint || null,
     task_guide: input.task_guide || [],
   };
 }
+
+test("a saved conversation resumes through guidance without inventing an Inbox decision", () => {
+  const paused = detail({
+    session: { session_id: "paused", status: "waiting_human" },
+    task_checkpoint: { status: "resumable", reason: "manual_interrupt" },
+  });
+  assert.equal(deriveTaskGuidance(paused).primaryAction, "resume-task-checkpoint");
+  assert.equal(deriveTaskGuidance(paused).statusLabel, "Paused");
+  assert.equal(deriveTaskGuidance({ ...paused, pending_approvals: [{}] }).primaryAction, "open-task-inbox");
+  const completed = { ...paused, agent_dag: { dag_id: "completed", status: "completed", nodes: [] } };
+  assert.notEqual(deriveTaskGuidance(completed).primaryAction, "resume-task-checkpoint");
+  assert.notEqual(deriveTaskGuidance({ ...paused, session: { ...paused.session, status: "cancelled" } }).primaryAction, "resume-task-checkpoint");
+});
+
+test("checkpoint status takes precedence over stale task-state projections", () => {
+  const cases = [
+    {
+      name: "failed checkpoint",
+      input: detail({
+        session: { status: "waiting_human" },
+        workspace_state: { stage: "understand", needs_confirmation: true },
+        pending_approvals: [{ approval_id: "stale-approval" }],
+        task_checkpoint: { status: "failed", detail: "Provider rejected the request." },
+      }),
+      expected: { phase: "recovery", statusLabel: "Failed", tone: "danger" },
+    },
+    {
+      name: "resumable checkpoint",
+      input: detail({
+        session: { status: "waiting_human" },
+        workspace_state: { stage: "understand" },
+        task_checkpoint: { status: "resumable", reason: "manual_interrupt" },
+      }),
+      expected: { phase: "paused", statusLabel: "Paused", tone: "warn" },
+    },
+    {
+      name: "blocked checkpoint",
+      input: detail({
+        session: { status: "waiting_human" },
+        task_checkpoint: { status: "waiting_human", provider_state: { completion_contract: { status: "blocked" } } },
+      }),
+      expected: { phase: "decision", statusLabel: "Waiting for you", tone: "warn" },
+    },
+    {
+      name: "plan confirmation",
+      input: detail({
+        session: { status: "waiting_human" },
+        workspace_state: { stage: "confirm", needs_confirmation: true },
+      }),
+      expected: { phase: "decision", statusLabel: "Waiting for your decision", tone: "warn" },
+    },
+    {
+      name: "new active turn after a failed checkpoint",
+      input: detail({
+        session: { status: "running" },
+        task_checkpoint: { status: "failed" },
+      }),
+      expected: { phase: "running", statusLabel: "In progress", tone: "info" },
+    },
+    {
+      name: "new active turn after a completed checkpoint",
+      input: detail({
+        session: { status: "running" },
+        latest_run: { status: "completed" },
+        task_checkpoint: { status: "completed", provider_state: { completion_contract: { status: "satisfied" } } },
+      }),
+      expected: { phase: "running", statusLabel: "In progress", tone: "info" },
+    },
+    {
+      name: "current completed DAG awaiting acceptance",
+      input: detail({
+        session: { status: "completed" },
+        task_checkpoint: { status: "failed" },
+        mission_spec_contract: { executionContract: { status: "awaiting_acceptance" } },
+        agent_dag: { dag_id: "current", status: "completed", nodes: [{ node_id: "worker", status: "completed" }] },
+        agent_delegations: [{ dag_id: "current", node_id: "worker", status: "completed", acceptance_result: { status: "pending" } }],
+      }),
+      expected: { phase: "verification", statusLabel: "Verification required", tone: "warn" },
+    },
+  ];
+
+  for (const { name, input, expected } of cases) {
+    const guidance = deriveTaskGuidance(input);
+    for (const [key, value] of Object.entries(expected)) assert.equal(guidance[key], value, name);
+  }
+});
 
 test("task guidance prioritizes blocking human decisions", () => {
   const guidance = deriveTaskGuidance(
@@ -36,6 +125,27 @@ test("task guidance prioritizes blocking human decisions", () => {
   assert.equal(guidance.phase, "decision");
   assert.equal(guidance.primaryAction, "open-task-inbox");
   assert.equal(guidance.signals[1].value, "1");
+});
+
+test("a blocked completion contract without an approval shows the actual blocker instead of Start work or an empty Inbox", () => {
+  const reason = "The selected Agent cannot write salary_report_2025.md. Choose an authorized writer Agent.";
+  for (const status of ["waiting_human", "ready"]) {
+    const blocked = detail({
+      session: { status },
+      task_checkpoint: { status: "waiting_human", provider_state: { completion_contract: { status: "blocked", reason } } },
+    });
+    const guidance = deriveTaskGuidance(blocked);
+    assert.equal(guidance.statusLabel, "Waiting for you");
+    assert.equal(guidance.tone, "warn");
+    assert.equal(guidance.detail, reason);
+    assert.equal(guidance.primaryAction, "review-task-conversation");
+    assert.equal(guidance.primaryLabel, "Review blocker");
+    assert.equal(guidance.signals[0].value, "Blocked");
+    assert.equal(guidance.signals[1].value, "None");
+    blocked.pending_approvals = [{ approval_id: "real-approval" }];
+    assert.equal(deriveTaskGuidance(blocked).primaryAction, "open-task-inbox", "a real approval retains its own resolution entry");
+  }
+  assert.equal(deriveTaskGuidance(detail({ session: { status: "ready" }, messages: [{ content: { text: "The Agent cannot write a file." } }] })).primaryAction, "start-task-work", "prose alone is not a control signal");
 });
 
 test("task guidance projects a persisted DAG Proposal confirmation into the page status", () => {
@@ -141,6 +251,7 @@ test("task guidance treats a pending Conversation Change Set as a review decisio
     }),
   );
   assert.equal(guidance.phase, "decision");
+  assert.equal(guidance.decisionKind, "delivery_review");
   assert.equal(guidance.statusLabel, "Waiting for your decision");
   assert.equal(guidance.primaryAction, "review-task-workspace-change");
   assert.equal(guidance.primaryLabel, "Review changes");
@@ -165,6 +276,101 @@ test("provider retry exhaustion is reported as Failed instead of Awaiting confir
   assert.equal(guidance.statusLabel, "Failed");
   assert.equal(guidance.primaryAction, "review-task-recovery");
   assert.match(guidance.detail, /resume budget/);
+});
+
+test("a failed checkpoint uses the current DAG's retryable recovery plan", () => {
+  const guidance = deriveTaskGuidance(
+    detail({
+      session: { status: "failed" },
+      task_checkpoint: {
+        status: "failed",
+        detail: "The previous attempt stopped before completion.",
+      },
+      agent_dag: {
+        dag_id: "dag-retry",
+        status: "failed",
+        nodes: [{ status: "failed" }, { status: "skipped" }],
+      },
+      agent_delegations: [{ status: "failed" }, { status: "skipped" }],
+      agent_dag_retry: {
+        retryable: true,
+        reason: "Retry will recover failed or blocked nodes.",
+        recovery_node_ids: ["failed", "blocked"],
+      },
+    }),
+  );
+  assert.equal(guidance.phase, "recovery");
+  assert.equal(guidance.statusLabel, "Failed");
+  assert.equal(guidance.primaryAction, "retry-task-agent-dag");
+  assert.equal(guidance.primaryLabel, "Retry workflow");
+  assert.match(guidance.detail, /previous attempt/);
+});
+
+test("a failed checkpoint does not offer retry when its DAG plan is not retryable", () => {
+  const guidance = deriveTaskGuidance(
+    detail({
+      session: { status: "failed" },
+      task_checkpoint: { status: "failed" },
+      agent_dag: { dag_id: "dag-no-retry", status: "failed", nodes: [{ status: "failed" }] },
+      agent_dag_retry: { retryable: false, recovery_node_ids: [] },
+    }),
+  );
+  assert.equal(guidance.statusLabel, "Failed");
+  assert.equal(guidance.primaryAction, "review-task-recovery");
+  assert.equal(guidance.primaryLabel, "Review failure");
+});
+
+test("a stale retryable plan without a current DAG does not expose retry", () => {
+  const guidance = deriveTaskGuidance(
+    detail({
+      session: { status: "failed" },
+      task_checkpoint: { status: "failed" },
+      agent_dag_retry: { retryable: true, recovery_node_ids: ["old-node"] },
+    }),
+  );
+  assert.equal(guidance.primaryAction, "review-task-recovery");
+  assert.equal(guidance.primaryLabel, "Review failure");
+});
+
+test("a pending current-DAG dispatch receipt outranks old failure evidence", () => {
+  const guidance = deriveTaskGuidance(
+    detail({
+      session: { status: "waiting_human" },
+      task_checkpoint: {
+        status: "failed",
+        detail: "An older attempt stopped before producing a verifiable result.",
+      },
+      agent_dag: {
+        dag_id: "dag-receipt",
+        status: "waiting_human",
+        nodes: [{ status: "failed" }, { status: "waiting_human" }],
+      },
+      agent_delegations: [{ status: "failed" }, { status: "blocked" }],
+      agent_dag_gates: [{ dag_id: "dag-receipt", status: "pending", category: "dispatch_receipt" }],
+    }),
+  );
+  assert.equal(guidance.phase, "decision");
+  assert.equal(guidance.tone, "warn");
+  assert.equal(guidance.statusLabel, "Waiting for you");
+  assert.equal(guidance.stage.id, "run");
+  assert.equal(guidance.primaryAction, "review-task-receipt");
+  assert.equal(guidance.primaryLabel, "Review recovery");
+  assert.equal(guidance.signals[0].value, "Waiting for you");
+  assert.equal(guidance.signals[1].value, "1");
+  assert.match(guidance.detail, /no verifiable result/);
+});
+
+test("an unrelated dispatch receipt does not override current-DAG failure recovery", () => {
+  const guidance = deriveTaskGuidance(
+    detail({
+      session: { status: "waiting_human" },
+      task_checkpoint: { status: "failed" },
+      agent_dag: { dag_id: "dag-current", status: "waiting_human", nodes: [{ status: "failed" }] },
+      agent_dag_gates: [{ dag_id: "dag-old", status: "pending", category: "dispatch_receipt" }],
+    }),
+  );
+  assert.equal(guidance.phase, "recovery");
+  assert.equal(guidance.statusLabel, "Failed");
 });
 
 test("terminal DAG failure outranks stale pending decisions and offers retry", () => {
@@ -203,9 +409,28 @@ test("task guidance keeps generated file review inside the Task", () => {
     }),
   );
   assert.equal(guidance.phase, "decision");
-  assert.equal(guidance.primaryAction, "review-task-workspace-change");
-  assert.equal(guidance.primaryLabel, "Review & save");
+  assert.equal(guidance.primaryAction, "review-task-results");
+  assert.equal(guidance.primaryLabel, "Preview files");
+  assert.equal(guidance.statusLabel, "Files ready");
   assert.equal(guidance.signals[2].value, "2");
+});
+
+test("new conversational documents invite content preview while source edits keep review", () => {
+  const changeSet = { change_set_id: "report", origin: "conversation", status: "pending",
+    changes: [{ relative_path: "四城市调研.md", kind: "added" }] };
+  const generated = deriveTaskGuidance(detail({ workspace_change_set: changeSet }));
+  assert.equal(generated.primaryAction, "review-task-results");
+  assert.match(generated.detail, /Preview the generated files/u);
+  assert.doesNotMatch(generated.detail, /Diff|Change Set/u);
+  for (const changes of [
+    [{ relative_path: "四城市调研.md", kind: "modified" }],
+    [{ relative_path: "src/app.js", kind: "added" }],
+    [{ relative_path: "report.md", kind: "deleted" }],
+  ]) {
+    const edited = deriveTaskGuidance(detail({ workspace_change_set: { ...changeSet, changes } }));
+    assert.equal(edited.primaryAction, "review-task-workspace-change");
+    assert.match(edited.detail, /apply or reject/u);
+  }
 });
 
 test("task guidance presents active execution as supervised progress", () => {

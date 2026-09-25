@@ -1,6 +1,6 @@
 import { execFileSync } from "node:child_process";
 
-const output = execFileSync("git", ["status", "--porcelain=v1"], { encoding: "utf8" }).trim();
+const output = execFileSync("git", ["status", "--porcelain=v1", "--untracked-files=all"], { encoding: "utf8" }).trimEnd();
 const entries = output ? output.split(/\r?\n/u) : [];
 const modified = entries.filter((line) => !line.startsWith("??")).length;
 const untracked = entries.length - modified;

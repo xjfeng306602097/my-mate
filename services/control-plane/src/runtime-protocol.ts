@@ -7,6 +7,7 @@ import type {
   RuntimeAgentRuntime as SharedRuntimeAgentRuntime,
   RuntimeExecutionPolicy as SharedRuntimeExecutionPolicy,
   RuntimeHarnessSpec as SharedRuntimeHarnessSpec,
+  RuntimeTurnContract as SharedRuntimeTurnContract,
   RuntimeWorkerJob as SharedRuntimeWorkerJob,
   WorkerEvent as SharedWorkerEvent,
   WorkerEventKind as SharedWorkerEventKind,
@@ -26,6 +27,12 @@ export {
   isRuntimeProtocolMessage,
   isTerminalWorkerEventKind,
   runtimeEventIdempotencyKey,
+  CONVERSATION_TURN_PROTOCOL_VERSION,
+  conversationTurnJobValidationError,
+  conversationTurnMessageValidationError,
+  isConversationTurnJob,
+  isConversationTurnMessage,
+  normalizeTerminalOutcome,
 } from "@my-mate/shared-types/runtime-protocol";
 export type {
   JobAckMessage,
@@ -41,11 +48,34 @@ export type {
   WorkerEvidence,
   WorkerEvidenceKind,
   WorkerEvidenceMessage,
+  WorkerDurableMessageKind,
   WorkerHeartbeatMessage,
+  WorkerMessageAckMessage,
   WorkerRegisterMessage,
   WorkerRegisteredMessage,
   WorkerReleaseMessage,
   WorkerToManagerMessage,
+  ConversationTurnBindingSnapshot,
+  ConversationTurnChannel,
+  ConversationTurnCompletedMessage,
+  ConversationTurnContentKind,
+  ConversationTurnDispatchMessage,
+  ConversationTurnDurableMessageKind,
+  ConversationTurnExecutionFence,
+  ConversationTurnFailedMessage,
+  ConversationTurnJob,
+  ConversationTurnMessage,
+  ConversationTurnMessageBase,
+  ConversationTurnProtocolVersion,
+  ConversationTurnStartedMessage,
+  ConversationTurnToolCallMessage,
+  ConversationTurnToolManifest,
+  ConversationTurnToolResultNeededMessage,
+  ConversationTurnCheckpointMessage,
+  ConversationTurnDeltaMessage,
+  RedactedProviderRequest,
+  TerminalOutcome,
+  WaitingHumanReason,
 } from "@my-mate/shared-types/runtime-protocol";
 
 export type RuntimeAgentRuntime = SharedRuntimeAgentRuntime;
@@ -58,6 +88,7 @@ export type WorkerWorkspaceContext = SharedWorkerWorkspaceContext;
 export type WorkerWorkspaceContextFile = SharedWorkerWorkspaceContextFile;
 export type WorkerProvisionSpec = SharedWorkerProvisionSpec;
 export type RuntimeWorkerJob = SharedRuntimeWorkerJob<DispatchEnvelope>;
+export type RuntimeTurnContract = SharedRuntimeTurnContract;
 export type WorkerLease = SharedWorkerLease;
 export type NodeHandoff = SharedNodeHandoff;
 export type WorkerEvent = SharedWorkerEvent<NormalizedExecutionReport>;
@@ -331,6 +362,16 @@ export function buildRuntimeWorkerJob(
       env: buildProvisionEnv(envelope),
       workspace: buildWorkspaceSpec(envelope, options?.workspaceContext),
       resource_limits: buildResourceLimits(nodeConfig),
+    },
+    execution_boundary: "runtime-worker",
+    turn_contract: {
+      version: 1,
+      stream_delta: true,
+      reasoning_delta: true,
+      tool_progress: true,
+      checkpoint: true,
+      completion_contract: true,
+      desktop_capability: true,
     },
     trace_context: envelope.trace_context,
     created_at: options?.createdAt || new Date().toISOString(),

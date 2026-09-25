@@ -15,7 +15,7 @@ import {
   resolveConversationTurnLeaseTtlMs,
 } from "../src/conversation-turn-lease-store.js";
 import { listTaskCheckpoints } from "../src/task-checkpoint-store.js";
-import { postJson, resetTestRoot, withSyntheticProviderToolProbe } from "./helpers.js";
+import { postJson, resetTestRoot, startTestServer, withSyntheticProviderToolProbe } from "./helpers.js";
 
 function seededLeasePath(workspaceId: string, sessionId: string): string {
   return path.join(CONVERSATION_TURN_LEASES_DIR, encodeURIComponent(workspaceId), `${encodeURIComponent(sessionId)}.json`);
@@ -311,5 +311,51 @@ test("HTTP conversation interrupt durably marks the active owner lease", async (
     assert.equal(inactive.status, 409);
   } finally {
     await new Promise<void>((resolve, reject) => server.close((error) => error ? reject(error) : resolve()));
+  }
+});
+
+test("HTTP conversation messages abort when another process requests durable cancellation", async () => {
+  resetTestRoot();
+  const previousTtl = process.env.MY_MATE_CONVERSATION_TURN_LEASE_TTL_MS;
+  process.env.MY_MATE_CONVERSATION_TURN_LEASE_TTL_MS = "3000";
+  let providerStarted!: () => void;
+  const started = new Promise<void>((resolve) => { providerStarted = resolve; });
+  let providerAborted = false;
+  const providerFetch: typeof fetch = async (_url, init) => {
+    const body = JSON.parse(String(init?.body || "{}")) as Record<string, unknown>;
+    if (Number(body.max_tokens) === 1) {
+      return new Response(JSON.stringify({ model: "glm-5.2", content: [{ type: "text", text: "OK" }], usage: { input_tokens: 1, output_tokens: 1 } }), { status: 200, headers: { "content-type": "application/json" } });
+    }
+    providerStarted();
+    await new Promise<Response>((_resolve, reject) => {
+      const signal = init?.signal;
+      const abort = () => {
+        providerAborted = true;
+        reject(Object.assign(new Error("Task stopped by the user."), { name: "AbortError" }));
+      };
+      if (signal?.aborted) abort();
+      else signal?.addEventListener("abort", abort, { once: true });
+    });
+    throw new Error("unreachable");
+  };
+  const server = await startTestServer({ conversation: { fetchImpl: providerFetch }, doctor: { fetchImpl: withSyntheticProviderToolProbe(providerFetch) } });
+  try {
+    await postJson(`${server.baseUrl}/api/registry/provider-connections`, {
+      connection_id: "http-cancel-provider", name: "HTTP Cancel Provider", agent_runtime: "glm", provider: "anthropic-compatible", protocol: "anthropic-messages", base_url: "https://provider.example", models: ["glm-5.2"], default_model: "glm-5.2", credential_source: "managed", credential_env: "GLM_API_KEY", api_key: "http-cancel-secret", status: "active", metadata: {},
+    });
+    await postJson(`${server.baseUrl}/api/registry/provider-connections/http-cancel-provider/test`, {});
+    const created = await postJson(`${server.baseUrl}/api/sessions`, { initial_message: "Start a cancellable turn", provider_connection_id: "http-cancel-provider", model: "glm-5.2", defer_conversation_reply: true });
+    const sessionId = String(created.body.session.session_id);
+    const request = postJson(`${server.baseUrl}/api/sessions/${sessionId}/messages`, { content: "Continue the long task", provider_connection_id: "http-cancel-provider", model: "glm-5.2" });
+    await started;
+    const interrupted = await postJson(`${server.baseUrl}/api/sessions/${sessionId}/conversation/interrupt`, { reason: "Cancel from another process." });
+    assert.equal(interrupted.status, 202, JSON.stringify(interrupted.body));
+    const response = await Promise.race([request, new Promise<never>((_resolve, reject) => setTimeout(() => reject(new Error("HTTP conversation did not abort")), 8_000))]);
+    assert.equal(response.status, 201);
+    assert.equal(providerAborted, true);
+  } finally {
+    await server.close();
+    if (previousTtl === undefined) delete process.env.MY_MATE_CONVERSATION_TURN_LEASE_TTL_MS;
+    else process.env.MY_MATE_CONVERSATION_TURN_LEASE_TTL_MS = previousTtl;
   }
 });

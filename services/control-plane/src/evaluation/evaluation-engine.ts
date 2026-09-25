@@ -54,6 +54,7 @@ function evaluationId(input: {
     input.evaluator.provider || "",
     input.evaluator.model || "",
     input.evaluator.prompt_version || "",
+    input.evaluator.binding_fingerprint || "",
   ].join("\n"), "utf-8").digest("hex").slice(0, 20);
   return `evaluation:${input.runId}:${digest}`;
 }
@@ -249,6 +250,7 @@ export async function createOrGetEvaluation(
     promptVersion: descriptor.prompt_version,
     provider: descriptor.provider,
     model: descriptor.model,
+    bindingFingerprint: descriptor.binding_fingerprint,
   });
   if (existing) {
     if (existing.status === "queued") scheduleModelEvaluation(runId, existing.evaluation_id);

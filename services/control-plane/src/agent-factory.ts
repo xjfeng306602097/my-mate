@@ -1,4 +1,4 @@
-import { getProviderConnection } from "./provider-connection-store.js";
+import { getProviderConnection, hasVerifiedProviderModel, providerModelVerification } from "./provider-connection-store.js";
 import { createAgentBindingSnapshot, resolveSessionAgentBinding } from "./agent-runtime-store.js";
 import type { AgentBindingSnapshot, AgentRunKind, AgentRunRecord, ProviderConnectionRecord, SessionRecord } from "./types.js";
 import { createAgentRun } from "./agent-runtime-store.js";
@@ -21,11 +21,14 @@ export class AgentFactory {
 
   fromBinding(binding: AgentBindingSnapshot): AgentRuntimeContext {
     const connection = getProviderConnection(binding.provider_connection_id);
-    if (!connection || connection.status !== "active" || connection.verification?.status !== "verified") {
+    if (!connection || connection.status !== "active" || !hasVerifiedProviderModel(connection)) {
       throw Object.assign(new Error("The Agent Provider Connection is unavailable or unverified."), { code: "agent_provider_unavailable" });
     }
     if (!connection.models.includes(binding.model)) {
       throw Object.assign(new Error(`Pinned Agent model ${binding.model} is no longer available.`), { code: "agent_binding_drift" });
+    }
+    if (providerModelVerification(connection, binding.model)?.status !== "verified") {
+      throw Object.assign(new Error(`Pinned Agent model ${binding.model} is no longer verified.`), { code: "agent_model_unverified" });
     }
     return { binding, connection, model: binding.model };
   }
@@ -40,4 +43,3 @@ export function getAgentFactory(): AgentFactory {
   singleton ||= new AgentFactory();
   return singleton;
 }
-

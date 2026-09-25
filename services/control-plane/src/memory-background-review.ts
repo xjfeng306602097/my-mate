@@ -19,7 +19,8 @@ import {
   listMemoryCandidates,
   type MemoryProposalInput,
 } from "./memory-store.js";
-import { getActivePrincipalId } from "./request-security.js";
+import { getActivePrincipalId, runWithSystemWorkspaceContext } from "./request-security.js";
+import { listRecommendationFeedback, listTurnMemoryContexts } from "./memory-activation-store.js";
 import { listSessionMessages } from "./session-message-store.js";
 import { getSession } from "./session-store.js";
 import { getJsonStorageBackend } from "./storage-backend.js";
@@ -28,6 +29,7 @@ import type { MemoryIntelligenceProposal, MemoryKind, MemoryReviewRecord, Memory
 import { nowIso } from "./utils.js";
 import { sessionAgentMemoryPolicy } from "./agent-memory-policy.js";
 import { resolveSessionAgentId } from "./session-agent-id.js";
+import { listPrimaryMemoryReviews, readPrimaryMemoryReview, writePrimaryMemoryReview } from "./relational/memory/primary-store.js";
 
 interface ExtractedMemory {
   operation: "create";
@@ -111,6 +113,7 @@ function extract(message: SessionMessageRecord, max: number): ExtractedMemory[] 
 }
 
 function saveReview(record: MemoryReviewRecord): MemoryReviewRecord {
+  writePrimaryMemoryReview(record);
   getJsonStorageBackend().writeJson(
     reviewPath(record.workspace_id, record.session_id, record.message_digest),
     record,
@@ -127,6 +130,83 @@ function normalizeReviewRecord(record: MemoryReviewRecord): MemoryReviewRecord {
     trigger: record.trigger || "conversation_turn",
     trigger_id: record.trigger_id || record.message_digest,
   };
+}
+
+export interface MemoryReviewFunnel {
+  review: MemoryReviewRecord;
+  eligible: "eligible" | "skipped";
+  extraction: "extracted" | "no_durable_memory" | "filtered" | "policy_denied" | "extraction_failed";
+  candidate: { proposed: number; pending: number; approved: number; rejected: number };
+  review_stage: "not_required" | "pending" | "approved" | "rejected" | "mixed";
+  commit: { committed: number; status: "committed" | "not_committed" };
+  recall: { recalled: number; status: "recalled" | "not_recalled" };
+  user_selection: "selected" | "rejected" | "unknown";
+  terminal_reason: string | null;
+}
+
+function funnelExtraction(review: MemoryReviewRecord): MemoryReviewFunnel["extraction"] {
+  if (review.reason === "extraction_failed" || review.status === "failed") return "extraction_failed";
+  if (review.reason === "filtered" || review.reason === "insufficient_event_content") return "filtered";
+  if (["policy_denied", "agent_memory_disabled", "agent_memory_write_disabled", "background_review_disabled"].includes(review.reason || "")) return "policy_denied";
+  if (review.proposed_operations.create || review.proposed_operations.update || review.proposed_operations.supersede || review.proposed_operations.delete) return "extracted";
+  return "no_durable_memory";
+}
+
+/**
+ * Session-local attribution: reviews, recalled contexts, and feedback must
+ * all originate from `sessionId`. Workspace-wide recall is intentionally not
+ * aggregated here because it needs a separate cross-session metric contract.
+ */
+export function listSessionMemoryReviewFunnels(sessionId: string, targetWorkspaceId: string): MemoryReviewFunnel[] {
+  const storage = getJsonStorageBackend();
+  const relational = listPrimaryMemoryReviews(targetWorkspaceId, sessionId);
+  const reviews = (relational !== undefined
+    ? relational
+    : storage.listJsonFiles(path.dirname(reviewPath(targetWorkspaceId, sessionId, "placeholder")))
+      .map((file) => storage.readJson<MemoryReviewRecord>(file))
+  ).map(normalizeReviewRecord)
+    .filter((item) => item.workspace_id === targetWorkspaceId && item.session_id === sessionId)
+    .sort((left, right) => right.reviewed_at.localeCompare(left.reviewed_at));
+  const candidates = runWithSystemWorkspaceContext(targetWorkspaceId, () => listMemoryCandidates("all"));
+  const contexts = listTurnMemoryContexts(sessionId, targetWorkspaceId);
+  const feedback = listRecommendationFeedback(sessionId, targetWorkspaceId);
+  return reviews.map((review) => {
+    const reviewCandidates = candidates.filter((candidate) => review.candidate_ids.includes(candidate.candidate_id));
+    const approvedMemoryIds = reviewCandidates
+      .filter((candidate) => candidate.status === "approved" && candidate.committed_memory_id)
+      .map((candidate) => candidate.committed_memory_id!);
+    const committedIds = new Set([...review.committed_memory_ids, ...approvedMemoryIds]);
+    const recalled = contexts.reduce((count, context) => count + context.entries.filter((entry) => committedIds.has(entry.memory_id)).length, 0);
+    const relevantFeedback = feedback.filter((item) => committedIds.has(item.memory_id));
+    const userSelection = relevantFeedback.some((item) => item.action === "use_next_turn" || item.action === "keep_for_session")
+      ? "selected"
+      : relevantFeedback.some((item) => item.action === "not_relevant" || item.action === "dismiss_for_session")
+        ? "rejected"
+        : "unknown";
+    const pending = reviewCandidates.filter((candidate) => candidate.status === "pending").length;
+    const approved = reviewCandidates.filter((candidate) => candidate.status === "approved").length;
+    const rejected = reviewCandidates.filter((candidate) => candidate.status === "rejected").length;
+    const reviewStage = !reviewCandidates.length
+      ? "not_required"
+      : pending
+        ? "pending"
+        : approved && rejected
+          ? "mixed"
+          : approved
+            ? "approved"
+            : "rejected";
+    return {
+      review,
+      eligible: review.status === "skipped" ? "skipped" : "eligible",
+      extraction: funnelExtraction(review),
+      candidate: { proposed: review.candidate_ids.length, pending, approved, rejected },
+      review_stage: reviewStage,
+      commit: { committed: committedIds.size, status: committedIds.size ? "committed" : "not_committed" },
+      recall: { recalled, status: recalled ? "recalled" : "not_recalled" },
+      user_selection: userSelection,
+      terminal_reason: review.reason,
+    };
+  });
 }
 
 export async function runBackgroundMemoryReview(
@@ -151,6 +231,8 @@ export async function runBackgroundMemoryReview(
   const triggerId = options.triggerId || latestUser?.message_id || "latest";
   const digest = createHash("sha256").update(JSON.stringify([latestUser?.message_id || null, options.sourceMessageId || null, text, trigger, triggerId])).digest("hex");
   const file = reviewPath(workspaceId, sessionId, digest);
+  const relational = readPrimaryMemoryReview(workspaceId, sessionId, digest);
+  if (relational) return normalizeReviewRecord(relational);
   const storage = getJsonStorageBackend();
   if (storage.exists(file)) return normalizeReviewRecord(storage.readJson<MemoryReviewRecord>(file));
   const base: MemoryReviewRecord = {
@@ -204,12 +286,19 @@ export async function runBackgroundMemoryReview(
       base.extractor = "model";
       base.provider_connection_id = modeled.providerConnectionId;
     }
+    let canonicalDuplicates = 0;
+    let pendingDuplicates = 0;
+    let policyDenied = 0;
+    const filtered = modeled ? modeled.proposals.length - items.length : 0;
     for (const item of items) {
       if (item.operation === "ignore") continue;
       const scopeKind = "scopeKind" in item ? item.scopeKind : item.scope_kind;
       const scopeId = "scopeId" in item ? item.scopeId : item.scope_id;
       base.proposed_operations[item.operation] += 1;
-      if (item.operation === "create" && findExactMemory({ content: item.content, scopeKind, scopeId, kind: item.kind })) continue;
+      if (item.operation === "create" && findExactMemory({ content: item.content, scopeKind, scopeId, kind: item.kind })) {
+        canonicalDuplicates += 1;
+        continue;
+      }
       const pendingDuplicate = listMemoryCandidates("pending").some((candidate) =>
         candidate.operation === (item.operation === "supersede" ? "create" : item.operation) &&
         candidate.target_memory_id === item.target_memory_id &&
@@ -218,7 +307,10 @@ export async function runBackgroundMemoryReview(
         candidate.proposed_memory.kind === item.kind &&
         candidate.proposed_memory.content.toLowerCase() === item.content.toLowerCase(),
       );
-      if (pendingDuplicate) continue;
+      if (pendingDuplicate) {
+        pendingDuplicates += 1;
+        continue;
+      }
       const target = item.target_memory_id ? getMemory(item.target_memory_id) : null;
       const proposal: MemoryProposalInput = {
         scope_kind: scopeKind,
@@ -252,6 +344,10 @@ export async function runBackgroundMemoryReview(
         if (memory) base.committed_memory_ids.push(memory.memory_id);
       } else {
         const decision = decideMemoryMutation({ session, operation: policyOperation, origin, risk, sensitivity });
+        if (decision.outcome === "reject") {
+          policyDenied += 1;
+          continue;
+        }
         const candidate = createMemoryCandidate({
           operation: policyOperation,
           target_memory_id: item.target_memory_id,
@@ -265,12 +361,22 @@ export async function runBackgroundMemoryReview(
         base.candidate_ids.push(candidate.candidate_id);
       }
     }
-    base.reason = base.candidate_ids.length || base.committed_memory_ids.length ? null : "no_durable_memory_detected";
+    base.reason = base.candidate_ids.length || base.committed_memory_ids.length
+      ? null
+      : canonicalDuplicates
+        ? "duplicate_canonical"
+        : pendingDuplicates
+          ? "duplicate_pending"
+          : policyDenied
+            ? "policy_denied"
+            : filtered
+              ? "filtered"
+              : "no_durable_memory";
     recordMemoryBackgroundReview(base.candidate_ids.length, base.committed_memory_ids.length);
     return saveReview(base);
-  } catch (error) {
+  } catch {
     base.status = "failed";
-    base.reason = error instanceof Error ? error.message : "background_review_failed";
+    base.reason = "extraction_failed";
     recordMemoryBackgroundReview(0, 0);
     return saveReview(base);
   }

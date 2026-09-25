@@ -15,6 +15,52 @@ export type RuntimeAgentRuntime =
 
 export type RuntimeRiskLevel = "low" | "elevated" | "high";
 
+/** Provider-neutral terminal outcome for a turn or worker execution.
+ *
+ * Providers use different vocabularies (for example `done`, `success`,
+ * `interrupted`, or `cancelled`).  Keep the wire status backward compatible
+ * while preserving the distinction between an incomplete turn and a failed
+ * one for recovery and diagnostics.
+ */
+export type TerminalOutcome =
+  | "completed"
+  | "failed"
+  | "cancelled"
+  | "waiting_human"
+  | "incomplete";
+
+export function normalizeTerminalOutcome(value: unknown): TerminalOutcome | null {
+  if (typeof value !== "string") return null;
+  const normalized = value.trim().toLowerCase().replaceAll("-", "_");
+  if (["completed", "complete", "success", "succeeded", "done", "finished", "ok"].includes(normalized)) return "completed";
+  if (["failed", "failure", "error", "errored", "fault"].includes(normalized)) return "failed";
+  if (["cancelled", "canceled", "interrupted", "aborted", "stopped"].includes(normalized)) return "cancelled";
+  if (["waiting_human", "waiting", "blocked", "needs_approval", "needs_input"].includes(normalized)) return "waiting_human";
+  if (["incomplete", "partial", "truncated", "timeout", "timed_out"].includes(normalized)) return "incomplete";
+  return null;
+}
+
+export type BlockingReasonCode =
+  | "approval_required"
+  | "input_required"
+  | "provider_configuration"
+  | "workspace_authorization"
+  | "budget_exhausted"
+  | "completion_contract"
+  | "retry_exhausted"
+  | "runtime_unavailable"
+  | "unknown";
+
+/** Structured, actionable explanation for a non-terminal waiting state. */
+export interface WaitingHumanReason {
+  code: BlockingReasonCode;
+  message: string;
+  required_action: string;
+  retryable: boolean;
+  resume_token?: string | null;
+  details?: Record<string, unknown>;
+}
+
 export interface RuntimeExecutionPolicy {
   risk_level: RuntimeRiskLevel;
   workspace_access: "none" | "snapshot-read" | "sandbox-write";
@@ -47,7 +93,8 @@ export type WorkerEvidenceKind =
   | "artifact_ref"
   | "error"
   | "usage"
-  | "log";
+  | "log"
+  | "degraded";
 
 export interface MoneyAmount {
   currency: string;
@@ -171,6 +218,146 @@ export interface WorkerProvisionSpec {
   };
 }
 
+export interface RuntimeTurnContract {
+  version: 1;
+  stream_delta: boolean;
+  reasoning_delta: boolean;
+  tool_progress: boolean;
+  checkpoint: boolean;
+  completion_contract: boolean;
+  desktop_capability: boolean;
+}
+
+/** Versioned payload exchanged for a conversation turn at the Worker boundary. */
+export const CONVERSATION_TURN_PROTOCOL_VERSION = 1 as const;
+export type ConversationTurnProtocolVersion = typeof CONVERSATION_TURN_PROTOCOL_VERSION;
+
+export interface ConversationTurnBindingSnapshot {
+  agent_id: string;
+  agent_version?: string | null;
+  model?: string | null;
+  provider_connection_id?: string | null;
+  provider_id?: string | null;
+  /** Additional immutable binding fields are preserved without interpreting them in Worker. */
+  [key: string]: unknown;
+}
+
+export interface RedactedProviderRequest {
+  protocol: "codex-appserver" | "anthropic-messages" | "openai-compatible" | "openai-responses" | (string & {});
+  provider: string;
+  model: string | null;
+  endpoint_fingerprint: string;
+  input: unknown;
+  tools: unknown[];
+  /** No credential or authority fields are allowed in this payload. */
+  credential_ref?: null;
+}
+
+export interface ConversationTurnToolManifest {
+  tool_id: string;
+  name: string;
+  description?: string | null;
+  input_schema: Record<string, unknown>;
+  risk_level: RuntimeRiskLevel;
+  permission_scope: string;
+  idempotency_required: boolean;
+}
+
+export interface ConversationTurnExecutionFence {
+  authority_token: number;
+  turn_lease_id: string;
+}
+
+export interface ConversationTurnJob {
+  protocol_version: ConversationTurnProtocolVersion;
+  job_id: string;
+  turn_id: string;
+  workflow_run_id: string;
+  dag_id: string;
+  node_id: string;
+  attempt_id: string;
+  session_id: string;
+  binding_snapshot: ConversationTurnBindingSnapshot;
+  provider_request: RedactedProviderRequest;
+  tool_manifest: ConversationTurnToolManifest[];
+  checkpoint_id: string | null;
+  execution_fence: ConversationTurnExecutionFence;
+  deadline_at: string;
+}
+
+export type ConversationTurnChannel = "conversation";
+export type ConversationTurnContentKind = "text" | "thinking";
+
+export interface ConversationTurnMessageBase extends RuntimeSocketMessageBase {
+  worker_id: string;
+  turn_protocol_version: ConversationTurnProtocolVersion;
+  turn_id: string;
+  job_id: string;
+  channel: ConversationTurnChannel;
+  sequence: number;
+}
+
+export interface ConversationTurnStartedMessage extends ConversationTurnMessageBase {
+  kind: "turn.started";
+  phase: "starting" | "responding";
+}
+
+export interface ConversationTurnDeltaMessage extends ConversationTurnMessageBase {
+  kind: "turn.delta";
+  content_kind: ConversationTurnContentKind;
+  provider_item_id: string;
+  delta: string;
+}
+
+export interface ConversationTurnToolCallMessage extends ConversationTurnMessageBase {
+  kind: "turn.tool_call";
+  tool_call_id: string;
+  tool_name: string;
+  input: unknown;
+}
+
+export interface ConversationTurnToolResultNeededMessage extends ConversationTurnMessageBase {
+  kind: "turn.tool_result_needed";
+  tool_call_id: string;
+  tool_name: string;
+  input: unknown;
+  action_id: string;
+}
+
+export interface ConversationTurnCheckpointMessage extends ConversationTurnMessageBase {
+  kind: "turn.checkpoint";
+  checkpoint_id: string;
+  content_digest: string | null;
+}
+
+export interface ConversationTurnCompletedMessage extends ConversationTurnMessageBase {
+  kind: "turn.completed";
+  content_digest: string;
+  usage?: UsageSummary | null;
+}
+
+export interface ConversationTurnFailedMessage extends ConversationTurnMessageBase {
+  kind: "turn.failed";
+  code: string;
+  message: string;
+  retryable: boolean;
+}
+
+export type ConversationTurnMessage =
+  | ConversationTurnStartedMessage
+  | ConversationTurnDeltaMessage
+  | ConversationTurnToolCallMessage
+  | ConversationTurnToolResultNeededMessage
+  | ConversationTurnCheckpointMessage
+  | ConversationTurnCompletedMessage
+  | ConversationTurnFailedMessage;
+
+export interface ConversationTurnDispatchMessage<TJob extends ConversationTurnJob = ConversationTurnJob>
+  extends RuntimeSocketMessageBase {
+  kind: "turn.dispatch";
+  job: TJob;
+}
+
 export interface RuntimeWorkerJob<TEnvelope = Record<string, unknown>> {
   job_id: string;
   run_id: string;
@@ -183,6 +370,9 @@ export interface RuntimeWorkerJob<TEnvelope = Record<string, unknown>> {
   envelope: TEnvelope;
   harness: RuntimeHarnessSpec;
   provision: WorkerProvisionSpec;
+  /** The worker is an explicit execution boundary, never an inferred one. */
+  execution_boundary?: "runtime-worker";
+  turn_contract?: RuntimeTurnContract;
   trace_context: {
     run_id: string;
     node_run_id: string;
@@ -228,6 +418,9 @@ export interface NormalizedExecutionReport {
     code: string;
     message: string;
   } | null;
+  /** Provider-neutral outcome; status remains the legacy lifecycle field. */
+  terminal_outcome?: TerminalOutcome | null;
+  blocking_reason?: WaitingHumanReason | null;
   raw_ref: ProviderNeutralExecutionRef;
   human_gate?: RuntimeHumanGate | null;
   created_at: string;
@@ -375,6 +568,8 @@ export interface WorkerRegisterMessage extends RuntimeSocketMessageBase {
   harness_capabilities: Record<string, {
     controls: RuntimeControlAction[];
     native_human_gate: boolean;
+    /** Whether this harness admits each tool before execution for bounded turns. */
+    tool_budget_admission?: "pre_tool" | "unsupported";
   }>;
   metadata: Record<string, unknown>;
 }
@@ -406,13 +601,29 @@ export interface WorkerEvidenceMessage extends RuntimeSocketMessageBase {
   evidence: WorkerEvidence;
 }
 
+export type ConversationTurnDurableMessageKind = ConversationTurnMessage["kind"];
+export type WorkerDurableMessageKind =
+  | "worker.event"
+  | "worker.evidence"
+  | ConversationTurnDurableMessageKind;
+
+export interface WorkerMessageAckMessage extends RuntimeSocketMessageBase {
+  kind: "worker.message_ack";
+  worker_id: string;
+  acknowledged_message_id: string;
+  original_kind: WorkerDurableMessageKind;
+  status: "durable" | "duplicate" | "rejected";
+  reason: string | null;
+}
+
 export type WorkerToManagerMessage =
   | WorkerRegisterMessage
   | WorkerHeartbeatMessage
   | JobAckMessage
   | JobControlAckMessage
   | WorkerEventMessage
-  | WorkerEvidenceMessage;
+  | WorkerEvidenceMessage
+  | ConversationTurnMessage;
 
 export interface WorkerRegisteredMessage extends RuntimeSocketMessageBase {
   kind: "worker.registered";
@@ -466,7 +677,9 @@ export type ManagerToWorkerMessage<TEnvelope = Record<string, unknown>> =
   | JobDispatchMessage<TEnvelope>
   | JobControlMessage
   | WorkerReleaseMessage
-  | ProtocolErrorMessage;
+  | WorkerMessageAckMessage
+  | ProtocolErrorMessage
+  | ConversationTurnDispatchMessage;
 
 export function createRuntimeMessageBase(input?: {
   messageId?: string;
@@ -489,6 +702,111 @@ export function runtimeEventIdempotencyKey(input: {
   kind: WorkerEventKind;
 }): string {
   return `${input.runId}:${input.nodeRunId}:${input.jobId}:${input.sequence}:${input.kind}`;
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function nonEmptyString(value: unknown): boolean {
+  return typeof value === "string" && value.trim().length > 0;
+}
+
+function isIsoDate(value: unknown): boolean {
+  return typeof value === "string" && Number.isFinite(Date.parse(value));
+}
+
+/**
+ * Validate the Worker turn envelope at the trust boundary. This deliberately
+ * rejects credential-shaped provider fields instead of attempting to redact a
+ * secret after it has crossed the process boundary.
+ */
+export function conversationTurnJobValidationError(value: unknown): string | null {
+  if (!isRecord(value)) return "ConversationTurnJob must be an object.";
+  if (value.protocol_version !== CONVERSATION_TURN_PROTOCOL_VERSION) return "Unsupported conversation turn protocol version.";
+  for (const key of ["job_id", "turn_id", "workflow_run_id", "dag_id", "node_id", "attempt_id", "session_id"]) {
+    if (!nonEmptyString(value[key])) return `ConversationTurnJob.${key} is required.`;
+  }
+  if (!isRecord(value.binding_snapshot) || !nonEmptyString(value.binding_snapshot.agent_id)) {
+    return "ConversationTurnJob.binding_snapshot.agent_id is required.";
+  }
+  const provider = value.provider_request;
+  if (!isRecord(provider)) return "ConversationTurnJob.provider_request is required.";
+  if (!nonEmptyString(provider.protocol) || !nonEmptyString(provider.provider) ||
+      (provider.model !== null && !nonEmptyString(provider.model)) ||
+      !nonEmptyString(provider.endpoint_fingerprint) || !Array.isArray(provider.tools) ||
+      !("input" in provider)) {
+    return "ConversationTurnJob.provider_request is malformed.";
+  }
+  if (provider.credential_ref !== undefined && provider.credential_ref !== null) {
+    return "ConversationTurnJob.provider_request must not carry credentials.";
+  }
+  for (const key of Object.keys(provider)) {
+    if (/credential|secret|token|authorization|api[_-]?key|password/i.test(key)) {
+      if (key !== "credential_ref") return "ConversationTurnJob.provider_request contains a credential-shaped field.";
+    }
+  }
+  if (!Array.isArray(value.tool_manifest)) return "ConversationTurnJob.tool_manifest must be an array.";
+  for (const [index, tool] of value.tool_manifest.entries()) {
+    if (!isRecord(tool) || !nonEmptyString(tool.tool_id) || !nonEmptyString(tool.name) ||
+        !isRecord(tool.input_schema) || !nonEmptyString(tool.permission_scope) ||
+        typeof tool.idempotency_required !== "boolean" ||
+        !["low", "elevated", "high"].includes(String(tool.risk_level))) {
+      return `ConversationTurnJob.tool_manifest[${index}] is malformed.`;
+    }
+  }
+  if (value.checkpoint_id !== null && !nonEmptyString(value.checkpoint_id)) return "ConversationTurnJob.checkpoint_id is invalid.";
+  const executionFence = isRecord(value.execution_fence) ? value.execution_fence : null;
+  if (!executionFence || !Number.isSafeInteger(executionFence.authority_token) ||
+      Number(executionFence.authority_token) < 0 || !nonEmptyString(executionFence.turn_lease_id)) {
+    return "ConversationTurnJob.execution_fence is malformed.";
+  }
+  if (!isIsoDate(value.deadline_at)) return "ConversationTurnJob.deadline_at must be an ISO timestamp.";
+  return null;
+}
+
+export function isConversationTurnJob(value: unknown): value is ConversationTurnJob {
+  return conversationTurnJobValidationError(value) === null;
+}
+
+export function conversationTurnMessageValidationError(value: unknown): string | null {
+  if (!isRecord(value)) return "Conversation turn message must be an object.";
+  if (!nonEmptyString(value.message_id) || !isIsoDate(value.sent_at)) return "Conversation turn message envelope is malformed.";
+  if (!nonEmptyString(value.worker_id) || value.turn_protocol_version !== CONVERSATION_TURN_PROTOCOL_VERSION ||
+      !nonEmptyString(value.turn_id) || !nonEmptyString(value.job_id) ||
+      value.channel !== "conversation" || !Number.isSafeInteger(value.sequence) || Number(value.sequence) < 1) {
+    return "Conversation turn message identity or sequence is malformed.";
+  }
+  switch (value.kind) {
+    case "turn.started":
+      return value.phase === "starting" || value.phase === "responding" ? null : "turn.started.phase is invalid.";
+    case "turn.delta":
+      return (value.content_kind === "text" || value.content_kind === "thinking") &&
+        nonEmptyString(value.provider_item_id) && typeof value.delta === "string"
+        ? null : "turn.delta is malformed.";
+    case "turn.tool_call":
+      return nonEmptyString(value.tool_call_id) && nonEmptyString(value.tool_name) && "input" in value
+        ? null : "turn.tool_call is malformed.";
+    case "turn.tool_result_needed":
+      return nonEmptyString(value.tool_call_id) && nonEmptyString(value.tool_name) &&
+        nonEmptyString(value.action_id) && "input" in value
+        ? null : "turn.tool_result_needed is malformed.";
+    case "turn.checkpoint":
+      return nonEmptyString(value.checkpoint_id) &&
+        (value.content_digest === null || nonEmptyString(value.content_digest))
+        ? null : "turn.checkpoint is malformed.";
+    case "turn.completed":
+      return nonEmptyString(value.content_digest) ? null : "turn.completed is malformed.";
+    case "turn.failed":
+      return nonEmptyString(value.code) && nonEmptyString(value.message) && typeof value.retryable === "boolean"
+        ? null : "turn.failed is malformed.";
+    default:
+      return "Unknown conversation turn message kind.";
+  }
+}
+
+export function isConversationTurnMessage(value: unknown): value is ConversationTurnMessage {
+  return conversationTurnMessageValidationError(value) === null;
 }
 
 export function isTerminalWorkerEventKind(kind: WorkerEventKind): boolean {

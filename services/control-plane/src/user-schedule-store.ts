@@ -3,6 +3,7 @@ import path from "node:path";
 import cronParser from "cron-parser";
 import { USER_SCHEDULES_DIR, USER_SCHEDULE_RUNS_DIR } from "./config.js";
 import { getJsonStorageBackend } from "./storage-backend.js";
+import { deletePrimarySchedule, listPrimaryScheduleRuns, listPrimarySchedules, readPrimarySchedule, writePrimarySchedule, writePrimaryScheduleRun } from "./relational/artifact-governance/primary-store.js";
 import { nowIso } from "./utils.js";
 import { createAgentBindingSnapshot, normalizeAgentBindingSnapshot, rebindAgentBindingSnapshot } from "./agent-runtime-store.js";
 import type { AgentBindingSnapshot } from "./types.js";
@@ -244,17 +245,22 @@ export function createUserSchedule(input: {
 }
 
 export function saveUserSchedule(schedule: UserScheduleRecord): UserScheduleRecord {
+  writePrimarySchedule(schedule);
   getJsonStorageBackend().writeJson(schedulePath(schedule.workspace_id, schedule.schedule_id), schedule);
   return schedule;
 }
 
 export function getUserSchedule(workspaceId: string, scheduleId: string): UserScheduleRecord | null {
+  const relational = readPrimarySchedule(workspaceId, scheduleId);
+  if (relational !== undefined) return relational;
   const storage = getJsonStorageBackend();
   const file = schedulePath(workspaceId, scheduleId);
   return storage.exists(file) ? normalizeSchedule(storage.readJson<UserScheduleRecord>(file)) : null;
 }
 
 export function listUserSchedules(workspaceId: string): UserScheduleRecord[] {
+  const relational = listPrimarySchedules(workspaceId);
+  if (relational !== undefined) return relational.sort((left, right) => left.created_at.localeCompare(right.created_at));
   const storage = getJsonStorageBackend();
   return storage.listJsonFiles(scheduleDir(workspaceId))
     .map((file) => normalizeSchedule(storage.readJson<UserScheduleRecord>(file)))
@@ -318,6 +324,13 @@ export function rebindUserScheduleProviderConnection(
 }
 
 export function deleteUserSchedule(workspaceId: string, scheduleId: string): boolean {
+  const relational = deletePrimarySchedule(workspaceId, scheduleId);
+  if (relational !== undefined) {
+    const storage = getJsonStorageBackend();
+    const file = schedulePath(workspaceId, scheduleId);
+    if (storage.exists(file)) storage.removeJson(file);
+    return relational;
+  }
   const storage = getJsonStorageBackend();
   const file = schedulePath(workspaceId, scheduleId);
   if (!storage.exists(file)) return false;
@@ -326,6 +339,8 @@ export function deleteUserSchedule(workspaceId: string, scheduleId: string): boo
 }
 
 export function dueUserSchedules(now = new Date(), limit = 10): UserScheduleRecord[] {
+  const relational = listPrimarySchedules(undefined, now.toISOString(), Math.max(1, Math.min(50, limit)));
+  if (relational !== undefined) return relational;
   const storage = getJsonStorageBackend();
   return storage.listDirs(USER_SCHEDULES_DIR)
     .flatMap((workspaceDir) => storage.listJsonFiles(workspaceDir))
@@ -353,14 +368,18 @@ export function createUserScheduleRun(schedule: UserScheduleRecord, scheduledFor
 }
 
 export function saveUserScheduleRun(record: UserScheduleRunRecord): UserScheduleRunRecord {
+  writePrimaryScheduleRun(record);
   getJsonStorageBackend().writeJson(scheduleRunPath(record.workspace_id, record.schedule_id, record.run_id), record);
   return record;
 }
 
 export function listUserScheduleRuns(workspaceId: string, scheduleId: string, limit = 100): UserScheduleRunRecord[] {
+  const boundedLimit = Math.max(1, Math.min(500, limit));
+  const relational = listPrimaryScheduleRuns(workspaceId, scheduleId, boundedLimit);
+  if (relational !== undefined) return relational;
   const storage = getJsonStorageBackend();
   return storage.listJsonFiles(scheduleRunDir(workspaceId, scheduleId))
     .map((file) => storage.readJson<UserScheduleRunRecord>(file))
     .sort((left, right) => right.started_at.localeCompare(left.started_at))
-    .slice(0, Math.max(1, Math.min(500, limit)));
+    .slice(0, boundedLimit);
 }

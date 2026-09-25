@@ -5,9 +5,10 @@ import type {
   TraceSpan,
   TraceSpanKind,
 } from "./types.js";
+import { NODE_LIFECYCLE, RUN_LIFECYCLE } from "@my-mate/shared-types/domain-lifecycle";
 
-const TERMINAL_RUNS = new Set(["completed", "failed", "cancelled"]);
-const TERMINAL_NODES = new Set(["completed", "failed", "skipped", "cancelled"]);
+const TERMINAL_RUNS = new Set(RUN_LIFECYCLE.terminal);
+const TERMINAL_NODES = new Set(NODE_LIFECYCLE.terminal);
 const TERMINAL_JOBS = new Set(["completed", "failed", "cancelled", "rejected"]);
 
 function runStatus(run: RunRecord): TraceSpan["status"] {

@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import { createEmptyExecutionRef } from "../execution-ref.js";
 import { materializeInitialNodeRuns } from "../node-scheduler.js";
 import { getRunPlan } from "../run-plan-store.js";
@@ -12,8 +13,15 @@ import type {
 } from "../types.js";
 import { generateNodeRunId } from "../utils.js";
 import { buildRunWorkPackages } from "../work-package.js";
+import { RUN_LIFECYCLE, isTerminalStatus } from "@my-mate/shared-types/domain-lifecycle";
+import {
+  acquireWorkflowAuthorityClaim,
+  releaseWorkflowAuthorityClaim,
+} from "../workflow-authority-store.js";
+import { workflowAuthorityKeyForRun } from "../workflow-authority-key.js";
 
-const TERMINAL_STATUSES = new Set(["completed", "failed", "cancelled"]);
+const isTerminalRunStatus = (status: RunRecord["status"]): boolean =>
+  isTerminalStatus(RUN_LIFECYCLE, status);
 
 function stableJson(value: unknown): string {
   const normalize = (item: unknown): unknown => {
@@ -93,6 +101,7 @@ export function createOrGetRerun(input: {
   reason: string;
   inputOverrides?: Record<string, unknown>;
   idempotencyKey?: string | null;
+  workflowAuthorityKey?: string | null;
 }): {
   run: RunRecord;
   route: RunRouteSnapshot;
@@ -104,7 +113,7 @@ export function createOrGetRerun(input: {
   const sourcePlan = getRunPlan(input.sourceRunId);
   const sourceRoute = getRunRouteOrLegacy(input.sourceRunId);
   if (!sourceRun || !sourcePlan || !sourceRoute) throw new Error("SOURCE_RUN_NOT_FOUND");
-  if (!TERMINAL_STATUSES.has(sourceRun.status)) throw new Error("SOURCE_RUN_NOT_TERMINAL");
+  if (!isTerminalRunStatus(sourceRun.status)) throw new Error("SOURCE_RUN_NOT_TERMINAL");
   const mergedInputs = {
     ...structuredClone(sourceRun.inputs),
     ...(input.inputOverrides ? structuredClone(input.inputOverrides) : {}),
@@ -124,6 +133,19 @@ export function createOrGetRerun(input: {
       return { run: existing, route, readyNodeRunIds: [], created: false };
     }
   }
+  const workflowAuthorityKey = workflowAuthorityKeyForRun(
+    sourceRun.run_id,
+    input.workflowAuthorityKey || sourceRun.workflow_authority_key,
+  );
+  const creationClaim = acquireWorkflowAuthorityClaim({
+    workspaceId: sourceRun.workspace_id,
+    workflowKey: workflowAuthorityKey,
+    authority: "runtime-worker-dispatch",
+    targetId: `rerun-create:${sourceRun.run_id}`,
+    ownerId: `rerun-create:${process.pid}:${randomUUID()}`,
+  });
+  if (!creationClaim) throw new Error("RERUN_WORKFLOW_BUSY");
+  try {
   const run = buildRunRecord(
     {
       intent: sourceRun.intent,
@@ -141,6 +163,7 @@ export function createOrGetRerun(input: {
   run.source_run_id = sourceRun.run_id;
   run.rerun_reason = input.reason.trim();
   run.rerun_idempotency_key = idempotencyKey;
+  run.workflow_authority_key = workflowAuthorityKey;
   const plan = cloneFrozenPlan({ source: sourcePlan, run });
   const route = buildRerunRoute({ source: sourceRoute, run, plan });
   const nodeRuns = materializeInitialNodeRuns(plan, run.created_at);
@@ -159,4 +182,7 @@ export function createOrGetRerun(input: {
     readyNodeRunIds: persisted.readyNodeRunIds,
     created: true,
   };
+  } finally {
+    releaseWorkflowAuthorityClaim(creationClaim, "rerun_created");
+  }
 }

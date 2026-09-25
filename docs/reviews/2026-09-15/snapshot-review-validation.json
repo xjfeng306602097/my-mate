@@ -1,0 +1,102 @@
+{
+  "checked_at": "2026-09-15T15:27:32.3197172Z",
+  "head": "363a6c6c594deb71c8d04a3ef3e9a838d76560fa",
+  "source_stability": [
+    {
+      "path": "services/control-plane/src/app.ts",
+      "unchanged": true
+    },
+    {
+      "path": "services/control-plane/src/conversation-provider.ts",
+      "unchanged": true
+    },
+    {
+      "path": "services/control-plane/src/runtime-worker-conversation-turn.ts",
+      "unchanged": true
+    },
+    {
+      "path": "services/control-plane/src/agent-dag-runner.ts",
+      "unchanged": true
+    },
+    {
+      "path": "services/control-plane/src/agent-dag-budget-store.ts",
+      "unchanged": true
+    },
+    {
+      "path": "services/control-plane/src/agent-dependency-result-reader.ts",
+      "unchanged": true
+    },
+    {
+      "path": "services/control-plane/src/dependency-result-content.ts",
+      "unchanged": true
+    },
+    {
+      "path": "services/control-plane/src/conversation-tools.ts",
+      "unchanged": true
+    },
+    {
+      "path": "services/control-plane/src/memory-store.ts",
+      "unchanged": true
+    },
+    {
+      "path": "services/control-plane/src/memory-funnel-evaluator.ts",
+      "unchanged": true
+    },
+    {
+      "path": "services/control-plane/src/relational/memory/primary-store.ts",
+      "unchanged": true
+    },
+    {
+      "path": "services/control-plane/src/skill-host.ts",
+      "unchanged": true
+    },
+    {
+      "path": "services/control-plane/src/plugin-host.ts",
+      "unchanged": true
+    },
+    {
+      "path": "services/runtime-worker/src/harness/agent-result.ts",
+      "unchanged": true
+    },
+    {
+      "path": "apps/studio/src/app.js",
+      "unchanged": true
+    }
+  ],
+  "control_plane_check": "passed",
+  "worker_check": "passed",
+  "worker_original_fixture": {
+    "failed": 1,
+    "passed": 22,
+    "limitation": "Windows path fixture, before full-output assertion"
+  },
+  "worker_safe_id_fixture": {
+    "failed": 0,
+    "passed": 23,
+    "limitation": "Test builder IDs only; not original suite acceptance"
+  },
+  "loop_directed": {
+    "recovery_checks": 1,
+    "bug_reproductions": 2,
+    "assertions": 3
+  },
+  "dag_pin": {
+    "passed": 1
+  },
+  "dag_reader": {
+    "includes_bug_assertions": true,
+    "assertions": 2
+  },
+  "dag_budget": {
+    "expected_behavior_failures": 2
+  },
+  "memory_atomic": {
+    "passed": 9,
+    "failed": 0
+  },
+  "memory_probe": "Create/update/delete rollback; CAS interleavings; raw SQLite conflict reproduced",
+  "full_ci": "not_run",
+  "production_e2e_this_review": "not_run",
+  "real_provider_this_review": "not_run",
+  "competitor_benchmark": "not_run"
+}

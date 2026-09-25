@@ -55,6 +55,14 @@ test("Desktop shows a local progress surface while services start", () => {
   assert.doesNotMatch(startupSource, /<script(?![^>]*src=)/u);
 });
 
+test("Desktop main process shares the Supervisor loopback endpoint contract", () => {
+  assert.match(mainSource, /desktopLoopbackEndpoints/u);
+  assert.match(mainSource, /desktopStudioUrl/u);
+  assert.match(mainSource, /const DESKTOP_ENDPOINTS = desktopLoopbackEndpoints\(process\.env\)/u);
+  const controlPlaneRequest = mainSource.match(/async function desktopControlPlaneRequest\(pathname, options = \{\}\) \{([\s\S]*?)\n\}/u)?.[1] || "";
+  assert.match(controlPlaneRequest, /DESKTOP_ENDPOINTS\.controlPlaneBaseUrl/u);
+});
+
 test("preload exposes named operations without arbitrary IPC or shell access", () => {
   assert.match(preloadSource, /contextBridge\.exposeInMainWorld\("myMateDesktop"/u);
   assert.match(preloadSource, /workspace: Object\.freeze/u);
@@ -132,7 +140,7 @@ test("localhost Workspace previews stay capability-scoped and use the dedicated 
 });
 
 test("workspace authorization repairs stale Desktop Project registrations", () => {
-  assert.match(mainSource, /bindSessionToWorkspaceProject\(grant, sessionId, \{ access, scope \}\)/u);
+  assert.match(mainSource, /bindSessionToWorkspaceProject\(grant, sessionId, \{ access, scope, workspaceId \}\)/u);
   assert.match(mainSource, /async function reconcileWorkspaceProjects/u);
   assert.match(mainSource, /registerWorkspaceProject\(project, \{ refresh: true \}\)/u);
   assert.match(mainSource, /await reconcileWorkspaceProjects\(\)/u);

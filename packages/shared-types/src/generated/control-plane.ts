@@ -1,6 +1,23 @@
 // This file is generated from openapi/control-plane.openapi.yaml.
 // Run `npm --prefix packages/shared-types run generate:control-plane` to update it.
 export type paths = {
+    readonly "/api/agent-catalog": {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path?: never;
+            readonly cookie?: never;
+        };
+        /** Get Api Agent Catalog */
+        readonly get: operations["getAgentCatalog"];
+        readonly put?: never;
+        readonly post?: never;
+        readonly delete?: never;
+        readonly options?: never;
+        readonly head?: never;
+        readonly patch?: never;
+        readonly trace?: never;
+    };
     readonly "/api/agent-dags": {
         readonly parameters: {
             readonly query?: never;
@@ -9,56 +26,10 @@ export type paths = {
             readonly cookie?: never;
         };
         /** List durable Agent DAGs */
-        readonly get: {
-            readonly parameters: {
-                readonly query?: never;
-                readonly header?: never;
-                readonly path?: never;
-                readonly cookie?: never;
-            };
-            readonly requestBody?: never;
-            readonly responses: {
-                /** @description Agent DAGs */
-                readonly 200: {
-                    headers: {
-                        readonly [name: string]: unknown;
-                    };
-                    content: {
-                        readonly "application/json": {
-                            readonly items: readonly components["schemas"]["AgentDag"][];
-                        };
-                    };
-                };
-            };
-        };
+        readonly get: operations["getAgentDags"];
         readonly put?: never;
         /** Create a durable Agent DAG */
-        readonly post: {
-            readonly parameters: {
-                readonly query?: never;
-                readonly header?: never;
-                readonly path?: never;
-                readonly cookie?: never;
-            };
-            readonly requestBody: {
-                readonly content: {
-                    readonly "application/json": {
-                        readonly [key: string]: unknown;
-                    };
-                };
-            };
-            readonly responses: {
-                /** @description Agent DAG */
-                readonly 201: {
-                    headers: {
-                        readonly [name: string]: unknown;
-                    };
-                    content: {
-                        readonly "application/json": components["schemas"]["AgentDag"];
-                    };
-                };
-            };
-        };
+        readonly post: operations["postAgentDags"];
         readonly delete?: never;
         readonly options?: never;
         readonly head?: never;
@@ -73,35 +44,28 @@ export type paths = {
             readonly cookie?: never;
         };
         /** Get DAG nodes, Agent Tasks, and Agent Protocol messages */
-        readonly get: {
-            readonly parameters: {
-                readonly query?: never;
-                readonly header?: never;
-                readonly path: {
-                    readonly dagId: string;
-                };
-                readonly cookie?: never;
-            };
-            readonly requestBody?: never;
-            readonly responses: {
-                /** @description Agent DAG detail */
-                readonly 200: {
-                    headers: {
-                        readonly [name: string]: unknown;
-                    };
-                    content: {
-                        readonly "application/json": {
-                            readonly dag: components["schemas"]["AgentDag"];
-                            readonly gates: readonly components["schemas"]["AgentDagGate"][];
-                            readonly messages: readonly components["schemas"]["AgentMessage"][];
-                            readonly tasks: readonly components["schemas"]["AgentTask"][];
-                        };
-                    };
-                };
-            };
-        };
+        readonly get: operations["getAgentDagsByDagId"];
         readonly put?: never;
         readonly post?: never;
+        readonly delete?: never;
+        readonly options?: never;
+        readonly head?: never;
+        readonly patch?: never;
+        readonly trace?: never;
+    };
+    readonly "/api/agent-dags/{dagId}/aggregate": {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path: {
+                readonly dagId: string;
+            };
+            readonly cookie?: never;
+        };
+        readonly get?: never;
+        readonly put?: never;
+        /** Post Api Agent Dags DagId Aggregate */
+        readonly post: operations["postAgentDagsByDagIdAggregate"];
         readonly delete?: never;
         readonly options?: never;
         readonly head?: never;
@@ -118,26 +82,7 @@ export type paths = {
         readonly get?: never;
         readonly put?: never;
         /** Cancel an Agent DAG and cascade to active children */
-        readonly post: {
-            readonly parameters: {
-                readonly query?: never;
-                readonly header?: never;
-                readonly path: {
-                    readonly dagId: string;
-                };
-                readonly cookie?: never;
-            };
-            readonly requestBody?: never;
-            readonly responses: {
-                /** @description Agent DAG cancelled */
-                readonly 200: {
-                    headers: {
-                        readonly [name: string]: unknown;
-                    };
-                    content?: never;
-                };
-            };
-        };
+        readonly post: operations["postAgentDagsByDagIdCancel"];
         readonly delete?: never;
         readonly options?: never;
         readonly head?: never;
@@ -152,43 +97,7 @@ export type paths = {
             readonly cookie?: never;
         };
         /** List the durable DAG-level orchestration timeline */
-        readonly get: {
-            readonly parameters: {
-                readonly query?: {
-                    readonly after_sequence?: number;
-                    readonly limit?: number;
-                };
-                readonly header?: never;
-                readonly path: {
-                    readonly dagId: string;
-                };
-                readonly cookie?: never;
-            };
-            readonly requestBody?: never;
-            readonly responses: {
-                /** @description Ordered orchestration events */
-                readonly 200: {
-                    headers: {
-                        readonly [name: string]: unknown;
-                    };
-                    content: {
-                        readonly "application/json": {
-                            readonly after_sequence: number;
-                            readonly has_more: boolean;
-                            readonly items: readonly components["schemas"]["AgentDagEvent"][];
-                            readonly next_after_sequence: number;
-                        };
-                    };
-                };
-                /** @description Agent DAG not found */
-                readonly 404: {
-                    headers: {
-                        readonly [name: string]: unknown;
-                    };
-                    content?: never;
-                };
-            };
-        };
+        readonly get: operations["getAgentDagsByDagIdEvents"];
         readonly put?: never;
         readonly post?: never;
         readonly delete?: never;
@@ -205,39 +114,7 @@ export type paths = {
             readonly cookie?: never;
         };
         /** Stream the resumable DAG-level orchestration timeline */
-        readonly get: {
-            readonly parameters: {
-                readonly query?: {
-                    readonly after_sequence?: number;
-                };
-                readonly header?: {
-                    readonly "Last-Event-ID"?: number;
-                };
-                readonly path: {
-                    readonly dagId: string;
-                };
-                readonly cookie?: never;
-            };
-            readonly requestBody?: never;
-            readonly responses: {
-                /** @description SSE stream using durable orchestration sequence ids */
-                readonly 200: {
-                    headers: {
-                        readonly [name: string]: unknown;
-                    };
-                    content: {
-                        readonly "text/event-stream": string;
-                    };
-                };
-                /** @description Agent DAG not found */
-                readonly 404: {
-                    headers: {
-                        readonly [name: string]: unknown;
-                    };
-                    content?: never;
-                };
-            };
-        };
+        readonly get: operations["getAgentDagsByDagIdEventsStream"];
         readonly put?: never;
         readonly post?: never;
         readonly delete?: never;
@@ -256,40 +133,7 @@ export type paths = {
         readonly get?: never;
         readonly put?: never;
         /** Fork a new Agent DAG timeline from a durable checkpoint */
-        readonly post: {
-            readonly parameters: {
-                readonly query?: never;
-                readonly header?: never;
-                readonly path: {
-                    readonly dagId: string;
-                };
-                readonly cookie?: never;
-            };
-            readonly requestBody?: {
-                readonly content: {
-                    readonly "application/json": {
-                        readonly checkpoint_id?: string | null;
-                        readonly idempotency_key?: string;
-                        readonly state?: {
-                            readonly [key: string]: unknown;
-                        };
-                    };
-                };
-            };
-            readonly responses: {
-                /** @description Forked Agent DAG */
-                readonly 201: {
-                    headers: {
-                        readonly [name: string]: unknown;
-                    };
-                    content: {
-                        readonly "application/json": {
-                            readonly fork: components["schemas"]["AgentDag"];
-                        };
-                    };
-                };
-            };
-        };
+        readonly post: operations["postAgentDagsByDagIdFork"];
         readonly delete?: never;
         readonly options?: never;
         readonly head?: never;
@@ -304,30 +148,7 @@ export type paths = {
             readonly cookie?: never;
         };
         /** List durable Human Gates for an Agent DAG */
-        readonly get: {
-            readonly parameters: {
-                readonly query?: never;
-                readonly header?: never;
-                readonly path: {
-                    readonly dagId: string;
-                };
-                readonly cookie?: never;
-            };
-            readonly requestBody?: never;
-            readonly responses: {
-                /** @description Agent DAG Gates */
-                readonly 200: {
-                    headers: {
-                        readonly [name: string]: unknown;
-                    };
-                    content: {
-                        readonly "application/json": {
-                            readonly items: readonly components["schemas"]["AgentDagGate"][];
-                        };
-                    };
-                };
-            };
-        };
+        readonly get: operations["getAgentDagsByDagIdGates"];
         readonly put?: never;
         readonly post?: never;
         readonly delete?: never;
@@ -346,36 +167,7 @@ export type paths = {
         readonly get?: never;
         readonly put?: never;
         /** Resolve an Agent DAG Human Gate and optionally resume execution */
-        readonly post: {
-            readonly parameters: {
-                readonly query?: never;
-                readonly header?: never;
-                readonly path: {
-                    readonly dagId: string;
-                    readonly gateId: string;
-                };
-                readonly cookie?: never;
-            };
-            readonly requestBody: {
-                readonly content: {
-                    readonly "application/json": {
-                        readonly approved: boolean;
-                        readonly response?: {
-                            readonly [key: string]: unknown;
-                        };
-                    };
-                };
-            };
-            readonly responses: {
-                /** @description Agent DAG Gate resolved */
-                readonly 200: {
-                    headers: {
-                        readonly [name: string]: unknown;
-                    };
-                    content?: never;
-                };
-            };
-        };
+        readonly post: operations["postAgentDagsByDagIdGatesByGateIdResolve"];
         readonly delete?: never;
         readonly options?: never;
         readonly head?: never;
@@ -390,39 +182,7 @@ export type paths = {
             readonly cookie?: never;
         };
         /** Compare stable workflow nodes across durable Agent DAG runs */
-        readonly get: {
-            readonly parameters: {
-                readonly query?: {
-                    readonly max_runs?: number;
-                };
-                readonly header?: never;
-                readonly path: {
-                    readonly dagId: string;
-                };
-                readonly cookie?: never;
-            };
-            readonly requestBody?: never;
-            readonly responses: {
-                /** @description Agent DAG run comparison grid */
-                readonly 200: {
-                    headers: {
-                        readonly [name: string]: unknown;
-                    };
-                    content: {
-                        readonly "application/json": {
-                            readonly [key: string]: unknown;
-                        };
-                    };
-                };
-                /** @description Agent DAG not found */
-                readonly 404: {
-                    headers: {
-                        readonly [name: string]: unknown;
-                    };
-                    content?: never;
-                };
-            };
-        };
+        readonly get: operations["getAgentDagsByDagIdGrid"];
         readonly put?: never;
         readonly post?: never;
         readonly delete?: never;
@@ -439,36 +199,7 @@ export type paths = {
             readonly cookie?: never;
         };
         /** Get the verified input, output, execution, and routing evidence for one DAG node */
-        readonly get: {
-            readonly parameters: {
-                readonly query?: never;
-                readonly header?: never;
-                readonly path: {
-                    readonly dagId: string;
-                    readonly nodeId: string;
-                };
-                readonly cookie?: never;
-            };
-            readonly requestBody?: never;
-            readonly responses: {
-                /** @description Node execution evidence */
-                readonly 200: {
-                    headers: {
-                        readonly [name: string]: unknown;
-                    };
-                    content: {
-                        readonly "application/json": components["schemas"]["NodeExecutionEvidence"];
-                    };
-                };
-                /** @description Agent DAG node not found */
-                readonly 404: {
-                    headers: {
-                        readonly [name: string]: unknown;
-                    };
-                    content?: never;
-                };
-            };
-        };
+        readonly get: operations["getAgentDagsByDagIdNodesByNodeIdEvidence"];
         readonly put?: never;
         readonly post?: never;
         readonly delete?: never;
@@ -487,32 +218,7 @@ export type paths = {
         readonly get?: never;
         readonly put?: never;
         /** Pause an Agent DAG and preserve its unfinished frontier for resume */
-        readonly post: {
-            readonly parameters: {
-                readonly query?: never;
-                readonly header?: never;
-                readonly path: {
-                    readonly dagId: string;
-                };
-                readonly cookie?: never;
-            };
-            readonly requestBody?: {
-                readonly content: {
-                    readonly "application/json": {
-                        readonly reason?: string;
-                    };
-                };
-            };
-            readonly responses: {
-                /** @description Agent DAG paused and resumable */
-                readonly 200: {
-                    headers: {
-                        readonly [name: string]: unknown;
-                    };
-                    content?: never;
-                };
-            };
-        };
+        readonly post: operations["postAgentDagsByDagIdPause"];
         readonly delete?: never;
         readonly options?: never;
         readonly head?: never;
@@ -529,32 +235,7 @@ export type paths = {
         readonly get?: never;
         readonly put?: never;
         /** Resume a paused Agent DAG from its durable frontier */
-        readonly post: {
-            readonly parameters: {
-                readonly query?: never;
-                readonly header?: never;
-                readonly path: {
-                    readonly dagId: string;
-                };
-                readonly cookie?: never;
-            };
-            readonly requestBody?: {
-                readonly content: {
-                    readonly "application/json": {
-                        readonly reason?: string;
-                    };
-                };
-            };
-            readonly responses: {
-                /** @description Agent DAG resume accepted */
-                readonly 202: {
-                    headers: {
-                        readonly [name: string]: unknown;
-                    };
-                    content?: never;
-                };
-            };
-        };
+        readonly post: operations["postAgentDagsByDagIdResume"];
         readonly delete?: never;
         readonly options?: never;
         readonly head?: never;
@@ -571,26 +252,7 @@ export type paths = {
         readonly get?: never;
         readonly put?: never;
         /** Reset failed or blocked nodes for recovery */
-        readonly post: {
-            readonly parameters: {
-                readonly query?: never;
-                readonly header?: never;
-                readonly path: {
-                    readonly dagId: string;
-                };
-                readonly cookie?: never;
-            };
-            readonly requestBody?: never;
-            readonly responses: {
-                /** @description Agent DAG ready for retry */
-                readonly 200: {
-                    headers: {
-                        readonly [name: string]: unknown;
-                    };
-                    content?: never;
-                };
-            };
-        };
+        readonly post: operations["postAgentDagsByDagIdRetry"];
         readonly delete?: never;
         readonly options?: never;
         readonly head?: never;
@@ -607,26 +269,7 @@ export type paths = {
         readonly get?: never;
         readonly put?: never;
         /** Run ready Agent DAG nodes within policy budgets */
-        readonly post: {
-            readonly parameters: {
-                readonly query?: never;
-                readonly header?: never;
-                readonly path: {
-                    readonly dagId: string;
-                };
-                readonly cookie?: never;
-            };
-            readonly requestBody?: never;
-            readonly responses: {
-                /** @description Agent DAG run result */
-                readonly 200: {
-                    headers: {
-                        readonly [name: string]: unknown;
-                    };
-                    content?: never;
-                };
-            };
-        };
+        readonly post: operations["postAgentDagsByDagIdRun"];
         readonly delete?: never;
         readonly options?: never;
         readonly head?: never;
@@ -641,71 +284,10 @@ export type paths = {
             readonly cookie?: never;
         };
         /** List durable state edit proposals for an Agent DAG */
-        readonly get: {
-            readonly parameters: {
-                readonly query?: never;
-                readonly header?: never;
-                readonly path: {
-                    readonly dagId: string;
-                };
-                readonly cookie?: never;
-            };
-            readonly requestBody?: never;
-            readonly responses: {
-                /** @description State edit proposals */
-                readonly 200: {
-                    headers: {
-                        readonly [name: string]: unknown;
-                    };
-                    content: {
-                        readonly "application/json": {
-                            readonly items: readonly components["schemas"]["AgentDagStateEdit"][];
-                        };
-                    };
-                };
-            };
-        };
+        readonly get: operations["getAgentDagsByDagIdStateEdits"];
         readonly put?: never;
         /** Propose a reviewed edit to explicitly editable checkpoint state */
-        readonly post: {
-            readonly parameters: {
-                readonly query?: never;
-                readonly header?: never;
-                readonly path: {
-                    readonly dagId: string;
-                };
-                readonly cookie?: never;
-            };
-            readonly requestBody: {
-                readonly content: {
-                    readonly "application/json": {
-                        /** @description Map of dot paths to proposed values. */
-                        readonly changes: {
-                            readonly [key: string]: unknown;
-                        };
-                        readonly checkpoint_id?: string | null;
-                        readonly expected_state_revision?: number;
-                        readonly node_id?: string | null;
-                        readonly reason: string;
-                        /** @enum {string} */
-                        readonly resume_strategy?: "resume" | "fork" | "none";
-                    };
-                };
-            };
-            readonly responses: {
-                /** @description Pending state edit proposal with before/after digests */
-                readonly 201: {
-                    headers: {
-                        readonly [name: string]: unknown;
-                    };
-                    content: {
-                        readonly "application/json": {
-                            readonly edit: components["schemas"]["AgentDagStateEdit"];
-                        };
-                    };
-                };
-            };
-        };
+        readonly post: operations["postAgentDagsByDagIdStateEdits"];
         readonly delete?: never;
         readonly options?: never;
         readonly head?: never;
@@ -722,32 +304,7 @@ export type paths = {
         readonly get?: never;
         readonly put?: never;
         /** Apply a reviewed state edit and resume or fork the DAG */
-        readonly post: {
-            readonly parameters: {
-                readonly query?: never;
-                readonly header?: never;
-                readonly path: {
-                    readonly dagId: string;
-                    readonly editId: string;
-                };
-                readonly cookie?: never;
-            };
-            readonly requestBody?: never;
-            readonly responses: {
-                /** @description Applied state edit */
-                readonly 200: {
-                    headers: {
-                        readonly [name: string]: unknown;
-                    };
-                    content: {
-                        readonly "application/json": {
-                            readonly edit: components["schemas"]["AgentDagStateEdit"];
-                            readonly resume_started: boolean;
-                        };
-                    };
-                };
-            };
-        };
+        readonly post: operations["postAgentDagsByDagIdStateEditsByEditIdApply"];
         readonly delete?: never;
         readonly options?: never;
         readonly head?: never;
@@ -764,33 +321,7 @@ export type paths = {
         readonly get?: never;
         readonly put?: never;
         /** Reject a pending state edit without changing the source DAG */
-        readonly post: {
-            readonly parameters: {
-                readonly query?: never;
-                readonly header?: never;
-                readonly path: {
-                    readonly dagId: string;
-                    readonly editId: string;
-                };
-                readonly cookie?: never;
-            };
-            readonly requestBody?: {
-                readonly content: {
-                    readonly "application/json": {
-                        readonly reason?: string;
-                    };
-                };
-            };
-            readonly responses: {
-                /** @description Rejected state edit */
-                readonly 200: {
-                    headers: {
-                        readonly [name: string]: unknown;
-                    };
-                    content?: never;
-                };
-            };
-        };
+        readonly post: operations["postAgentDagsByDagIdStateEditsByEditIdReject"];
         readonly delete?: never;
         readonly options?: never;
         readonly head?: never;
@@ -807,32 +338,7 @@ export type paths = {
         readonly get?: never;
         readonly put?: never;
         /** Add a version-pinned Agent Task node */
-        readonly post: {
-            readonly parameters: {
-                readonly query?: never;
-                readonly header?: never;
-                readonly path: {
-                    readonly dagId: string;
-                };
-                readonly cookie?: never;
-            };
-            readonly requestBody: {
-                readonly content: {
-                    readonly "application/json": {
-                        readonly [key: string]: unknown;
-                    };
-                };
-            };
-            readonly responses: {
-                /** @description Agent DAG Task added */
-                readonly 201: {
-                    headers: {
-                        readonly [name: string]: unknown;
-                    };
-                    content?: never;
-                };
-            };
-        };
+        readonly post: operations["postAgentDagsByDagIdTasks"];
         readonly delete?: never;
         readonly options?: never;
         readonly head?: never;
@@ -847,28 +353,7 @@ export type paths = {
             readonly cookie?: never;
         };
         /** List AgentRun lifecycle evidence */
-        readonly get: {
-            readonly parameters: {
-                readonly query?: never;
-                readonly header?: never;
-                readonly path?: never;
-                readonly cookie?: never;
-            };
-            readonly requestBody?: never;
-            readonly responses: {
-                /** @description Agent runs */
-                readonly 200: {
-                    headers: {
-                        readonly [name: string]: unknown;
-                    };
-                    content: {
-                        readonly "application/json": {
-                            readonly items: readonly components["schemas"]["AgentRun"][];
-                        };
-                    };
-                };
-            };
-        };
+        readonly get: operations["getAgentRuns"];
         readonly put?: never;
         readonly post?: never;
         readonly delete?: never;
@@ -885,45 +370,7 @@ export type paths = {
             readonly cookie?: never;
         };
         /** List ordered user-facing activity for one AgentRun */
-        readonly get: {
-            readonly parameters: {
-                readonly query?: {
-                    readonly after_sequence?: number;
-                    readonly limit?: number;
-                };
-                readonly header?: never;
-                readonly path: {
-                    readonly agentRunId: string;
-                };
-                readonly cookie?: never;
-            };
-            readonly requestBody?: never;
-            readonly responses: {
-                /** @description Ordered AgentRun activity page */
-                readonly 200: {
-                    headers: {
-                        readonly [name: string]: unknown;
-                    };
-                    content: {
-                        readonly "application/json": {
-                            readonly after_sequence: number;
-                            readonly has_more: boolean;
-                            readonly items: readonly components["schemas"]["AgentRunEvent"][];
-                            readonly next_after_sequence: number;
-                        };
-                    };
-                };
-                /** @description AgentRun not found */
-                readonly 404: {
-                    headers: {
-                        readonly [name: string]: unknown;
-                    };
-                    content: {
-                        readonly "application/json": components["schemas"]["Error"];
-                    };
-                };
-            };
-        };
+        readonly get: operations["getAgentRunsByAgentRunIdEvents"];
         readonly put?: never;
         readonly post?: never;
         readonly delete?: never;
@@ -940,41 +387,26 @@ export type paths = {
             readonly cookie?: never;
         };
         /** Stream ordered AgentRun activity with resumable SSE ids */
-        readonly get: {
-            readonly parameters: {
-                readonly query?: {
-                    readonly after_sequence?: number;
-                };
-                readonly header?: {
-                    readonly "Last-Event-ID"?: number;
-                };
-                readonly path: {
-                    readonly agentRunId: string;
-                };
-                readonly cookie?: never;
+        readonly get: operations["getAgentRunsByAgentRunIdEventsStream"];
+        readonly put?: never;
+        readonly post?: never;
+        readonly delete?: never;
+        readonly options?: never;
+        readonly head?: never;
+        readonly patch?: never;
+        readonly trace?: never;
+    };
+    readonly "/api/agent-runs/{agentRunId}/inspection": {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path: {
+                readonly agentRunId: string;
             };
-            readonly requestBody?: never;
-            readonly responses: {
-                /** @description SSE stream. Each agent.event uses the durable sequence as its event id. */
-                readonly 200: {
-                    headers: {
-                        readonly [name: string]: unknown;
-                    };
-                    content: {
-                        readonly "text/event-stream": string;
-                    };
-                };
-                /** @description AgentRun not found */
-                readonly 404: {
-                    headers: {
-                        readonly [name: string]: unknown;
-                    };
-                    content: {
-                        readonly "application/json": components["schemas"]["Error"];
-                    };
-                };
-            };
+            readonly cookie?: never;
         };
+        /** Get Api Agent Runs AgentRunId Inspection */
+        readonly get: operations["getAgentRunsByAgentRunIdInspection"];
         readonly put?: never;
         readonly post?: never;
         readonly delete?: never;
@@ -991,56 +423,10 @@ export type paths = {
             readonly cookie?: never;
         };
         /** List version-pinned Agent Teams */
-        readonly get: {
-            readonly parameters: {
-                readonly query?: never;
-                readonly header?: never;
-                readonly path?: never;
-                readonly cookie?: never;
-            };
-            readonly requestBody?: never;
-            readonly responses: {
-                /** @description Agent Teams */
-                readonly 200: {
-                    headers: {
-                        readonly [name: string]: unknown;
-                    };
-                    content: {
-                        readonly "application/json": {
-                            readonly items: readonly components["schemas"]["AgentTeam"][];
-                        };
-                    };
-                };
-            };
-        };
+        readonly get: operations["getAgentTeams"];
         readonly put?: never;
         /** Create or update an Agent Team */
-        readonly post: {
-            readonly parameters: {
-                readonly query?: never;
-                readonly header?: never;
-                readonly path?: never;
-                readonly cookie?: never;
-            };
-            readonly requestBody: {
-                readonly content: {
-                    readonly "application/json": {
-                        readonly [key: string]: unknown;
-                    };
-                };
-            };
-            readonly responses: {
-                /** @description Agent Team */
-                readonly 201: {
-                    headers: {
-                        readonly [name: string]: unknown;
-                    };
-                    content: {
-                        readonly "application/json": components["schemas"]["AgentTeam"];
-                    };
-                };
-            };
-        };
+        readonly post: operations["postAgentTeams"];
         readonly delete?: never;
         readonly options?: never;
         readonly head?: never;
@@ -1055,66 +441,10 @@ export type paths = {
             readonly cookie?: never;
         };
         /** List versioned Agents, published versions, deployments, and Workflow migration diagnostics */
-        readonly get: {
-            readonly parameters: {
-                readonly query?: never;
-                readonly header?: never;
-                readonly path?: never;
-                readonly cookie?: never;
-            };
-            readonly requestBody?: never;
-            readonly responses: {
-                /** @description Agent registry */
-                readonly 200: {
-                    headers: {
-                        readonly [name: string]: unknown;
-                    };
-                    content: {
-                        readonly "application/json": {
-                            readonly deployments: readonly {
-                                readonly [key: string]: unknown;
-                            }[];
-                            readonly items: readonly components["schemas"]["AgentDefinition"][];
-                            readonly versions: readonly components["schemas"]["AgentVersion"][];
-                            readonly workflow_migration: {
-                                readonly [key: string]: unknown;
-                            };
-                        };
-                    };
-                };
-            };
-        };
+        readonly get: operations["getAgents"];
         readonly put?: never;
         /** Publish a new Agent definition or immutable version */
-        readonly post: {
-            readonly parameters: {
-                readonly query?: never;
-                readonly header?: never;
-                readonly path?: never;
-                readonly cookie?: never;
-            };
-            readonly requestBody: {
-                readonly content: {
-                    readonly "application/json": {
-                        readonly agent_id?: string;
-                        readonly description?: string;
-                        readonly name: string;
-                        readonly version?: {
-                            readonly [key: string]: unknown;
-                        };
-                    };
-                };
-            };
-            readonly responses: {
-                /** @description Agent version published */
-                readonly 201: {
-                    headers: {
-                        readonly [name: string]: unknown;
-                    };
-                    content?: never;
-                };
-            };
-        };
+        readonly post: operations["postAgents"];
         readonly delete?: never;
         readonly options?: never;
         readonly head?: never;
@@ -1129,28 +459,7 @@ export type paths = {
             readonly cookie?: never;
         };
         /** Get an Agent definition and selected version */
-        readonly get: {
-            readonly parameters: {
-                readonly query?: {
-                    readonly version?: number;
-                };
-                readonly header?: never;
-                readonly path: {
-                    readonly agentId: string;
-                };
-                readonly cookie?: never;
-            };
-            readonly requestBody?: never;
-            readonly responses: {
-                /** @description Agent definition and version */
-                readonly 200: {
-                    headers: {
-                        readonly [name: string]: unknown;
-                    };
-                    content?: never;
-                };
-            };
-        };
+        readonly get: operations["getAgentsByAgentId"];
         readonly put?: never;
         readonly post?: never;
         readonly delete?: never;
@@ -1169,34 +478,7 @@ export type paths = {
         readonly get?: never;
         readonly put?: never;
         /** Resolve an immutable Agent binding snapshot */
-        readonly post: {
-            readonly parameters: {
-                readonly query?: never;
-                readonly header?: never;
-                readonly path: {
-                    readonly agentId: string;
-                };
-                readonly cookie?: never;
-            };
-            readonly requestBody?: {
-                readonly content: {
-                    readonly "application/json": {
-                        readonly [key: string]: unknown;
-                    };
-                };
-            };
-            readonly responses: {
-                /** @description Agent binding snapshot */
-                readonly 201: {
-                    headers: {
-                        readonly [name: string]: unknown;
-                    };
-                    content: {
-                        readonly "application/json": components["schemas"]["AgentBindingSnapshot"];
-                    };
-                };
-            };
-        };
+        readonly post: operations["postAgentsByAgentIdBind"];
         readonly delete?: never;
         readonly options?: never;
         readonly head?: never;
@@ -1213,28 +495,58 @@ export type paths = {
         readonly get?: never;
         readonly put?: never;
         /** Disable an Agent definition */
-        readonly post: {
-            readonly parameters: {
-                readonly query?: never;
-                readonly header?: never;
-                readonly path: {
-                    readonly agentId: string;
-                };
-                readonly cookie?: never;
-            };
-            readonly requestBody?: never;
-            readonly responses: {
-                /** @description Agent disabled */
-                readonly 200: {
-                    headers: {
-                        readonly [name: string]: unknown;
-                    };
-                    content: {
-                        readonly "application/json": components["schemas"]["AgentDefinition"];
-                    };
-                };
-            };
+        readonly post: operations["postAgentsByAgentIdDisable"];
+        readonly delete?: never;
+        readonly options?: never;
+        readonly head?: never;
+        readonly patch?: never;
+        readonly trace?: never;
+    };
+    readonly "/api/agents/repair-model-bindings": {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path?: never;
+            readonly cookie?: never;
         };
+        readonly get?: never;
+        readonly put?: never;
+        /** Post Api Agents Repair Model Bindings */
+        readonly post: operations["postAgentsRepairModelBindings"];
+        readonly delete?: never;
+        readonly options?: never;
+        readonly head?: never;
+        readonly patch?: never;
+        readonly trace?: never;
+    };
+    readonly "/api/agents/workflow-migration/backup-restore-rehearsal": {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path?: never;
+            readonly cookie?: never;
+        };
+        readonly get?: never;
+        readonly put?: never;
+        /** Post Api Agents Workflow Migration Backup Restore Rehearsal */
+        readonly post: operations["postAgentsWorkflowMigrationBackupRestoreRehearsal"];
+        readonly delete?: never;
+        readonly options?: never;
+        readonly head?: never;
+        readonly patch?: never;
+        readonly trace?: never;
+    };
+    readonly "/api/agents/workflow-migration/compatibility-observation/start": {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path?: never;
+            readonly cookie?: never;
+        };
+        readonly get?: never;
+        readonly put?: never;
+        /** Post Api Agents Workflow Migration Compatibility Observation Start */
+        readonly post: operations["postAgentsWorkflowMigrationCompatibilityObservationStart"];
         readonly delete?: never;
         readonly options?: never;
         readonly head?: never;
@@ -1249,28 +561,7 @@ export type paths = {
             readonly cookie?: never;
         };
         /** List pending approvals */
-        readonly get: {
-            readonly parameters: {
-                readonly query?: never;
-                readonly header?: never;
-                readonly path?: never;
-                readonly cookie?: never;
-            };
-            readonly requestBody?: never;
-            readonly responses: {
-                /** @description Approval list */
-                readonly 200: {
-                    headers: {
-                        readonly [name: string]: unknown;
-                    };
-                    content: {
-                        readonly "application/json": {
-                            readonly items: readonly Record<string, never>[];
-                        };
-                    };
-                };
-            };
-        };
+        readonly get: operations["getApprovals"];
         readonly put?: never;
         readonly post?: never;
         readonly delete?: never;
@@ -1289,30 +580,24 @@ export type paths = {
         readonly get?: never;
         readonly put?: never;
         /** Approve request */
-        readonly post: {
-            readonly parameters: {
-                readonly query?: never;
-                readonly header?: never;
-                readonly path: {
-                    readonly approvalId: string;
-                };
-                readonly cookie?: never;
-            };
-            readonly requestBody: {
-                readonly content: {
-                    readonly "application/json": components["schemas"]["CommentRequest"];
-                };
-            };
-            readonly responses: {
-                /** @description Approved */
-                readonly 200: {
-                    headers: {
-                        readonly [name: string]: unknown;
-                    };
-                    content?: never;
-                };
-            };
+        readonly post: operations["postApprovalsByApprovalIdApprove"];
+        readonly delete?: never;
+        readonly options?: never;
+        readonly head?: never;
+        readonly patch?: never;
+        readonly trace?: never;
+    };
+    readonly "/api/approvals/{approvalId}/reconcile": {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path?: never;
+            readonly cookie?: never;
         };
+        readonly get?: never;
+        readonly put?: never;
+        /** Reconcile an externally completed approval action */
+        readonly post: operations["postApprovalsByApprovalIdReconcile"];
         readonly delete?: never;
         readonly options?: never;
         readonly head?: never;
@@ -1329,30 +614,7 @@ export type paths = {
         readonly get?: never;
         readonly put?: never;
         /** Reject request */
-        readonly post: {
-            readonly parameters: {
-                readonly query?: never;
-                readonly header?: never;
-                readonly path: {
-                    readonly approvalId: string;
-                };
-                readonly cookie?: never;
-            };
-            readonly requestBody: {
-                readonly content: {
-                    readonly "application/json": components["schemas"]["CommentRequest"];
-                };
-            };
-            readonly responses: {
-                /** @description Rejected */
-                readonly 200: {
-                    headers: {
-                        readonly [name: string]: unknown;
-                    };
-                    content?: never;
-                };
-            };
-        };
+        readonly post: operations["postApprovalsByApprovalIdReject"];
         readonly delete?: never;
         readonly options?: never;
         readonly head?: never;
@@ -1401,42 +663,7 @@ export type paths = {
             readonly cookie?: never;
         };
         /** Query the indexed runtime dashboard summary */
-        readonly get: {
-            readonly parameters: {
-                readonly query?: {
-                    /** @description Compare the selected window with the immediately preceding equal-length period. Requires window_hours when set to previous. */
-                    readonly compare?: "none" | "previous";
-                    readonly correlation_limit?: number;
-                    readonly status?: "all" | "active" | "terminal" | "completed" | "failed" | "cancelled";
-                    /** @description Optional 1-720 hour runtime overlap window. Omit to preserve legacy all-run reliability aggregation. */
-                    readonly window_hours?: number;
-                };
-                readonly header?: never;
-                readonly path?: never;
-                readonly cookie?: never;
-            };
-            readonly requestBody?: never;
-            readonly responses: {
-                /** @description Indexed dashboard summary */
-                readonly 200: {
-                    headers: {
-                        readonly [name: string]: unknown;
-                    };
-                    content: {
-                        readonly "application/json": components["schemas"]["DashboardSummaryResponse"];
-                    };
-                };
-                /** @description Invalid observability filter */
-                readonly 400: {
-                    headers: {
-                        readonly [name: string]: unknown;
-                    };
-                    content: {
-                        readonly "application/json": components["schemas"]["Error"];
-                    };
-                };
-            };
-        };
+        readonly get: operations["getDashboardSummary"];
         readonly put?: never;
         readonly post?: never;
         readonly delete?: never;
@@ -1456,6 +683,40 @@ export type paths = {
         readonly put?: never;
         /** Probe Control Plane, runtime, Docker Worker, and model readiness */
         readonly post: operations["createDoctorReport"];
+        readonly delete?: never;
+        readonly options?: never;
+        readonly head?: never;
+        readonly patch?: never;
+        readonly trace?: never;
+    };
+    readonly "/api/diagnostics/runtime-memory": {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path?: never;
+            readonly cookie?: never;
+        };
+        /** Get Api Diagnostics Runtime Memory */
+        readonly get: operations["getDiagnosticsRuntimeMemory"];
+        readonly put?: never;
+        readonly post?: never;
+        readonly delete?: never;
+        readonly options?: never;
+        readonly head?: never;
+        readonly patch?: never;
+        readonly trace?: never;
+    };
+    readonly "/api/execution-effectiveness": {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path?: never;
+            readonly cookie?: never;
+        };
+        /** Get Api Execution Effectiveness */
+        readonly get: operations["getExecutionEffectiveness"];
+        readonly put?: never;
+        readonly post?: never;
         readonly delete?: never;
         readonly options?: never;
         readonly head?: never;
@@ -1574,28 +835,7 @@ export type paths = {
             readonly cookie?: never;
         };
         /** List pending human input requests */
-        readonly get: {
-            readonly parameters: {
-                readonly query?: never;
-                readonly header?: never;
-                readonly path?: never;
-                readonly cookie?: never;
-            };
-            readonly requestBody?: never;
-            readonly responses: {
-                /** @description Human input list */
-                readonly 200: {
-                    headers: {
-                        readonly [name: string]: unknown;
-                    };
-                    content: {
-                        readonly "application/json": {
-                            readonly items: readonly Record<string, never>[];
-                        };
-                    };
-                };
-            };
-        };
+        readonly get: operations["getHumanInputs"];
         readonly put?: never;
         readonly post?: never;
         readonly delete?: never;
@@ -1614,30 +854,267 @@ export type paths = {
         readonly get?: never;
         readonly put?: never;
         /** Submit human input payload */
-        readonly post: {
-            readonly parameters: {
-                readonly query?: never;
-                readonly header?: never;
-                readonly path: {
-                    readonly inputRequestId: string;
-                };
-                readonly cookie?: never;
-            };
-            readonly requestBody: {
-                readonly content: {
-                    readonly "application/json": components["schemas"]["HumanInputSubmitRequest"];
-                };
-            };
-            readonly responses: {
-                /** @description Submitted */
-                readonly 200: {
-                    headers: {
-                        readonly [name: string]: unknown;
-                    };
-                    content?: never;
-                };
-            };
+        readonly post: operations["postHumanInputsByInputRequestIdSubmit"];
+        readonly delete?: never;
+        readonly options?: never;
+        readonly head?: never;
+        readonly patch?: never;
+        readonly trace?: never;
+    };
+    readonly "/api/internal/desktop/browser-previews/reconcile": {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path?: never;
+            readonly cookie?: never;
         };
+        readonly get?: never;
+        readonly put?: never;
+        /** Post Api Internal Desktop Browser Previews Reconcile */
+        readonly post: operations["postInternalDesktopBrowserPreviewsReconcile"];
+        readonly delete?: never;
+        readonly options?: never;
+        readonly head?: never;
+        readonly patch?: never;
+        readonly trace?: never;
+    };
+    readonly "/api/internal/desktop/health": {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path?: never;
+            readonly cookie?: never;
+        };
+        /** Get Api Internal Desktop Health */
+        readonly get: operations["getInternalDesktopHealth"];
+        readonly put?: never;
+        readonly post?: never;
+        readonly delete?: never;
+        readonly options?: never;
+        readonly head?: never;
+        readonly patch?: never;
+        readonly trace?: never;
+    };
+    readonly "/api/internal/desktop/projects": {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path?: never;
+            readonly cookie?: never;
+        };
+        readonly get?: never;
+        readonly put?: never;
+        /** Post Api Internal Desktop Projects */
+        readonly post: operations["postInternalDesktopProjects"];
+        readonly delete?: never;
+        readonly options?: never;
+        readonly head?: never;
+        readonly patch?: never;
+        readonly trace?: never;
+    };
+    readonly "/api/internal/desktop/projects/{projectId}/archive": {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path: {
+                readonly projectId: string;
+            };
+            readonly cookie?: never;
+        };
+        readonly get?: never;
+        readonly put?: never;
+        /** Post Api Internal Desktop Projects ProjectId Archive */
+        readonly post: operations["postInternalDesktopProjectsByProjectIdArchive"];
+        readonly delete?: never;
+        readonly options?: never;
+        readonly head?: never;
+        readonly patch?: never;
+        readonly trace?: never;
+    };
+    readonly "/api/internal/desktop/registry/mcp-servers": {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path?: never;
+            readonly cookie?: never;
+        };
+        readonly get?: never;
+        readonly put?: never;
+        /** Post Api Internal Desktop Registry Mcp Servers */
+        readonly post: operations["postInternalDesktopRegistryMcpServers"];
+        readonly delete?: never;
+        readonly options?: never;
+        readonly head?: never;
+        readonly patch?: never;
+        readonly trace?: never;
+    };
+    readonly "/api/internal/desktop/registry/mcp-servers/{serverId}/{operation}": {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path: {
+                readonly operation: string;
+                readonly serverId: string;
+            };
+            readonly cookie?: never;
+        };
+        readonly get?: never;
+        readonly put?: never;
+        /** Post Api Internal Desktop Registry Mcp Servers ServerId Operation */
+        readonly post: operations["postInternalDesktopRegistryMcpServersByServerIdByOperation"];
+        readonly delete?: never;
+        readonly options?: never;
+        readonly head?: never;
+        readonly patch?: never;
+        readonly trace?: never;
+    };
+    readonly "/api/internal/desktop/sessions/{sessionId}/browser-preview-owner": {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path: {
+                readonly sessionId: string;
+            };
+            readonly cookie?: never;
+        };
+        /** Get Api Internal Desktop Sessions SessionId Browser Preview Owner */
+        readonly get: operations["getInternalDesktopSessionsBySessionIdBrowserPreviewOwner"];
+        readonly put?: never;
+        readonly post?: never;
+        readonly delete?: never;
+        readonly options?: never;
+        readonly head?: never;
+        readonly patch?: never;
+        readonly trace?: never;
+    };
+    readonly "/api/internal/desktop/sessions/{sessionId}/browser-previews": {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path: {
+                readonly sessionId: string;
+            };
+            readonly cookie?: never;
+        };
+        readonly get?: never;
+        readonly put?: never;
+        /** Post Api Internal Desktop Sessions SessionId Browser Previews */
+        readonly post: operations["postInternalDesktopSessionsBySessionIdBrowserPreviews"];
+        readonly delete?: never;
+        readonly options?: never;
+        readonly head?: never;
+        readonly patch?: never;
+        readonly trace?: never;
+    };
+    readonly "/api/internal/desktop/sessions/{sessionId}/browser-previews/{previewId}": {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path: {
+                readonly previewId: string;
+                readonly sessionId: string;
+            };
+            readonly cookie?: never;
+        };
+        readonly get?: never;
+        readonly put?: never;
+        readonly post?: never;
+        readonly delete?: never;
+        readonly options?: never;
+        readonly head?: never;
+        /** Patch Api Internal Desktop Sessions SessionId Browser Previews PreviewId */
+        readonly patch: operations["patchInternalDesktopSessionsBySessionIdBrowserPreviewsByPreviewId"];
+        readonly trace?: never;
+    };
+    readonly "/api/internal/desktop/sessions/{sessionId}/browser-previews/{previewId}/close": {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path: {
+                readonly previewId: string;
+                readonly sessionId: string;
+            };
+            readonly cookie?: never;
+        };
+        readonly get?: never;
+        readonly put?: never;
+        /** Post Api Internal Desktop Sessions SessionId Browser Previews PreviewId Close */
+        readonly post: operations["postInternalDesktopSessionsBySessionIdBrowserPreviewsByPreviewIdClose"];
+        readonly delete?: never;
+        readonly options?: never;
+        readonly head?: never;
+        readonly patch?: never;
+        readonly trace?: never;
+    };
+    readonly "/api/internal/desktop/sessions/{sessionId}/conversation-actions/{actionId}/result": {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path: {
+                readonly actionId: string;
+                readonly sessionId: string;
+            };
+            readonly cookie?: never;
+        };
+        readonly get?: never;
+        readonly put?: never;
+        /** Post Api Internal Desktop Sessions SessionId Conversation Actions ActionId Result */
+        readonly post: operations["postInternalDesktopSessionsBySessionIdConversationActionsByActionIdResult"];
+        readonly delete?: never;
+        readonly options?: never;
+        readonly head?: never;
+        readonly patch?: never;
+        readonly trace?: never;
+    };
+    readonly "/api/internal/desktop/workspace-bindings": {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path?: never;
+            readonly cookie?: never;
+        };
+        readonly get?: never;
+        readonly put?: never;
+        /** Post Api Internal Desktop Workspace Bindings */
+        readonly post: operations["postInternalDesktopWorkspaceBindings"];
+        readonly delete?: never;
+        readonly options?: never;
+        readonly head?: never;
+        readonly patch?: never;
+        readonly trace?: never;
+    };
+    readonly "/api/internal/desktop/workspace-bindings/{bindingId}/revoke": {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path: {
+                readonly bindingId: string;
+            };
+            readonly cookie?: never;
+        };
+        readonly get?: never;
+        readonly put?: never;
+        /** Post Api Internal Desktop Workspace Bindings BindingId Revoke */
+        readonly post: operations["postInternalDesktopWorkspaceBindingsByBindingIdRevoke"];
+        readonly delete?: never;
+        readonly options?: never;
+        readonly head?: never;
+        readonly patch?: never;
+        readonly trace?: never;
+    };
+    readonly "/api/internal/desktop/workspace-change-sets/{changeSetId}/apply": {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path: {
+                readonly changeSetId: string;
+            };
+            readonly cookie?: never;
+        };
+        readonly get?: never;
+        readonly put?: never;
+        /** Post Api Internal Desktop Workspace Change Sets ChangeSetId Apply */
+        readonly post: operations["postInternalDesktopWorkspaceChangeSetsByChangeSetIdApply"];
         readonly delete?: never;
         readonly options?: never;
         readonly head?: never;
@@ -1654,35 +1131,24 @@ export type paths = {
         readonly get?: never;
         readonly put?: never;
         /** Trigger execution adapter dispatch maintenance sweep */
-        readonly post: {
-            readonly parameters: {
-                readonly query?: never;
-                readonly header?: never;
-                readonly path?: never;
-                readonly cookie?: never;
-            };
-            readonly requestBody?: never;
-            readonly responses: {
-                /** @description Maintenance triggered */
-                readonly 202: {
-                    headers: {
-                        readonly [name: string]: unknown;
-                    };
-                    content: {
-                        readonly "application/json": components["schemas"]["ExecutionMaintenanceResult"];
-                    };
-                };
-                /** @description Maintenance unsupported for current adapter */
-                readonly 409: {
-                    headers: {
-                        readonly [name: string]: unknown;
-                    };
-                    content: {
-                        readonly "application/json": components["schemas"]["Error"];
-                    };
-                };
-            };
+        readonly post: operations["postInternalOpsExecutionDispatchSweep"];
+        readonly delete?: never;
+        readonly options?: never;
+        readonly head?: never;
+        readonly patch?: never;
+        readonly trace?: never;
+    };
+    readonly "/api/internal/runtime/reports": {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path?: never;
+            readonly cookie?: never;
         };
+        readonly get?: never;
+        readonly put?: never;
+        /** Post Api Internal Runtime Reports */
+        readonly post: operations["postInternalRuntimeReports"];
         readonly delete?: never;
         readonly options?: never;
         readonly head?: never;
@@ -2414,6 +1880,42 @@ export type paths = {
         readonly patch?: never;
         readonly trace?: never;
     };
+    readonly "/api/missions": {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path?: never;
+            readonly cookie?: never;
+        };
+        /** Get Api Missions */
+        readonly get: operations["getMissions"];
+        readonly put?: never;
+        readonly post?: never;
+        readonly delete?: never;
+        readonly options?: never;
+        readonly head?: never;
+        readonly patch?: never;
+        readonly trace?: never;
+    };
+    readonly "/api/missions/{sessionId}": {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path: {
+                readonly sessionId: string;
+            };
+            readonly cookie?: never;
+        };
+        /** Get Api Missions SessionId */
+        readonly get: operations["getMissionsBySessionId"];
+        readonly put?: never;
+        readonly post?: never;
+        readonly delete?: never;
+        readonly options?: never;
+        readonly head?: never;
+        readonly patch?: never;
+        readonly trace?: never;
+    };
     readonly "/api/missions/{sessionId}/materializer": {
         readonly parameters: {
             readonly query?: never;
@@ -2465,6 +1967,25 @@ export type paths = {
         readonly patch?: never;
         readonly trace?: never;
     };
+    readonly "/api/missions/{sessionId}/orchestration-state": {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path: {
+                readonly sessionId: string;
+            };
+            readonly cookie?: never;
+        };
+        /** Get Api Missions SessionId Orchestration State */
+        readonly get: operations["getMissionsBySessionIdOrchestrationState"];
+        readonly put?: never;
+        readonly post?: never;
+        readonly delete?: never;
+        readonly options?: never;
+        readonly head?: never;
+        readonly patch?: never;
+        readonly trace?: never;
+    };
     readonly "/api/mobile/home": {
         readonly parameters: {
             readonly query?: never;
@@ -2473,26 +1994,7 @@ export type paths = {
             readonly cookie?: never;
         };
         /** Get mobile home overview */
-        readonly get: {
-            readonly parameters: {
-                readonly query?: never;
-                readonly header?: never;
-                readonly path?: never;
-                readonly cookie?: never;
-            };
-            readonly requestBody?: never;
-            readonly responses: {
-                /** @description Mobile home payload */
-                readonly 200: {
-                    headers: {
-                        readonly [name: string]: unknown;
-                    };
-                    content: {
-                        readonly "application/json": components["schemas"]["MobileHomeResponse"];
-                    };
-                };
-            };
-        };
+        readonly get: operations["getMobileHomeOverview"];
         readonly put?: never;
         readonly post?: never;
         readonly delete?: never;
@@ -2509,28 +2011,7 @@ export type paths = {
             readonly cookie?: never;
         };
         /** Get mobile inbox items */
-        readonly get: {
-            readonly parameters: {
-                readonly query?: never;
-                readonly header?: never;
-                readonly path?: never;
-                readonly cookie?: never;
-            };
-            readonly requestBody?: never;
-            readonly responses: {
-                /** @description Mobile inbox payload */
-                readonly 200: {
-                    headers: {
-                        readonly [name: string]: unknown;
-                    };
-                    content: {
-                        readonly "application/json": {
-                            readonly items: readonly components["schemas"]["MobileInboxItem"][];
-                        };
-                    };
-                };
-            };
-        };
+        readonly get: operations["getMobileInboxItems"];
         readonly put?: never;
         readonly post?: never;
         readonly delete?: never;
@@ -2547,28 +2028,7 @@ export type paths = {
             readonly cookie?: never;
         };
         /** List mobile run summaries */
-        readonly get: {
-            readonly parameters: {
-                readonly query?: never;
-                readonly header?: never;
-                readonly path?: never;
-                readonly cookie?: never;
-            };
-            readonly requestBody?: never;
-            readonly responses: {
-                /** @description Mobile run summaries */
-                readonly 200: {
-                    headers: {
-                        readonly [name: string]: unknown;
-                    };
-                    content: {
-                        readonly "application/json": {
-                            readonly items: readonly components["schemas"]["MobileRunSummary"][];
-                        };
-                    };
-                };
-            };
-        };
+        readonly get: operations["listMobileRunSummaries"];
         readonly put?: never;
         readonly post?: never;
         readonly delete?: never;
@@ -2585,28 +2045,7 @@ export type paths = {
             readonly cookie?: never;
         };
         /** Get mobile run detail */
-        readonly get: {
-            readonly parameters: {
-                readonly query?: never;
-                readonly header?: never;
-                readonly path: {
-                    readonly runId: string;
-                };
-                readonly cookie?: never;
-            };
-            readonly requestBody?: never;
-            readonly responses: {
-                /** @description Mobile run detail */
-                readonly 200: {
-                    headers: {
-                        readonly [name: string]: unknown;
-                    };
-                    content: {
-                        readonly "application/json": components["schemas"]["MobileRunDetail"];
-                    };
-                };
-            };
-        };
+        readonly get: operations["getMobileRunDetail"];
         readonly put?: never;
         readonly post?: never;
         readonly delete?: never;
@@ -2623,28 +2062,41 @@ export type paths = {
             readonly cookie?: never;
         };
         /** Get mobile run follow-up payload */
-        readonly get: {
-            readonly parameters: {
-                readonly query?: never;
-                readonly header?: never;
-                readonly path: {
-                    readonly runId: string;
-                };
-                readonly cookie?: never;
-            };
-            readonly requestBody?: never;
-            readonly responses: {
-                /** @description Mobile run follow-up */
-                readonly 200: {
-                    headers: {
-                        readonly [name: string]: unknown;
-                    };
-                    content: {
-                        readonly "application/json": components["schemas"]["MobileRunFollowUp"];
-                    };
-                };
-            };
+        readonly get: operations["getMobileRunFollowUp"];
+        readonly put?: never;
+        readonly post?: never;
+        readonly delete?: never;
+        readonly options?: never;
+        readonly head?: never;
+        readonly patch?: never;
+        readonly trace?: never;
+    };
+    readonly "/api/mobile/workflows": {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path?: never;
+            readonly cookie?: never;
         };
+        /** List canonical mobile Workflow summaries */
+        readonly get: operations["listMobileWorkflowSummaries"];
+        readonly put?: never;
+        readonly post?: never;
+        readonly delete?: never;
+        readonly options?: never;
+        readonly head?: never;
+        readonly patch?: never;
+        readonly trace?: never;
+    };
+    readonly "/api/mobile/workflows/{workflowRunId}": {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path?: never;
+            readonly cookie?: never;
+        };
+        /** Get canonical mobile Workflow detail */
+        readonly get: operations["getMobileWorkflowDetail"];
         readonly put?: never;
         readonly post?: never;
         readonly delete?: never;
@@ -2661,30 +2113,7 @@ export type paths = {
             readonly cookie?: never;
         };
         /** List Workspace in-app notifications */
-        readonly get: {
-            readonly parameters: {
-                readonly query?: {
-                    readonly status?: "active" | "unread" | "all";
-                };
-                readonly header?: never;
-                readonly path?: never;
-                readonly cookie?: never;
-            };
-            readonly requestBody?: never;
-            readonly responses: {
-                /** @description Notification list */
-                readonly 200: {
-                    headers: {
-                        readonly [name: string]: unknown;
-                    };
-                    content: {
-                        readonly "application/json": {
-                            readonly items: readonly components["schemas"]["Notification"][];
-                        };
-                    };
-                };
-            };
-        };
+        readonly get: operations["getNotifications"];
         readonly put?: never;
         readonly post?: never;
         readonly delete?: never;
@@ -2703,36 +2132,7 @@ export type paths = {
         readonly get?: never;
         readonly put?: never;
         /** Mark a notification read or dismiss it */
-        readonly post: {
-            readonly parameters: {
-                readonly query?: never;
-                readonly header?: never;
-                readonly path: {
-                    readonly action: "read" | "dismiss";
-                    readonly notificationId: string;
-                };
-                readonly cookie?: never;
-            };
-            readonly requestBody?: never;
-            readonly responses: {
-                /** @description Updated notification */
-                readonly 200: {
-                    headers: {
-                        readonly [name: string]: unknown;
-                    };
-                    content: {
-                        readonly "application/json": components["schemas"]["Notification"];
-                    };
-                };
-                /** @description Notification not found */
-                readonly 404: {
-                    headers: {
-                        readonly [name: string]: unknown;
-                    };
-                    content?: never;
-                };
-            };
-        };
+        readonly post: operations["postNotificationsByNotificationIdByAction"];
         readonly delete?: never;
         readonly options?: never;
         readonly head?: never;
@@ -2749,57 +2149,7 @@ export type paths = {
         readonly get?: never;
         readonly put?: never;
         /** Generate candidate plan under template constraints */
-        readonly post: {
-            readonly parameters: {
-                readonly query?: never;
-                readonly header?: never;
-                readonly path?: never;
-                readonly cookie?: never;
-            };
-            readonly requestBody: {
-                readonly content: {
-                    readonly "application/json": components["schemas"]["PlannerCandidatePlanRequest"];
-                };
-            };
-            readonly responses: {
-                /** @description Candidate plan */
-                readonly 200: {
-                    headers: {
-                        readonly [name: string]: unknown;
-                    };
-                    content: {
-                        readonly "application/json": components["schemas"]["PlannerCandidatePlanResponse"];
-                    };
-                };
-                /** @description Invalid request or planning failed */
-                readonly 400: {
-                    headers: {
-                        readonly [name: string]: unknown;
-                    };
-                    content: {
-                        readonly "application/json": components["schemas"]["Error"];
-                    };
-                };
-                /** @description Template not found */
-                readonly 404: {
-                    headers: {
-                        readonly [name: string]: unknown;
-                    };
-                    content: {
-                        readonly "application/json": components["schemas"]["Error"];
-                    };
-                };
-                /** @description Template not published */
-                readonly 409: {
-                    headers: {
-                        readonly [name: string]: unknown;
-                    };
-                    content: {
-                        readonly "application/json": components["schemas"]["Error"];
-                    };
-                };
-            };
-        };
+        readonly post: operations["postPlannerCandidatePlan"];
         readonly delete?: never;
         readonly options?: never;
         readonly head?: never;
@@ -2816,57 +2166,7 @@ export type paths = {
         readonly get?: never;
         readonly put?: never;
         /** Generate an editable DAG draft from intent */
-        readonly post: {
-            readonly parameters: {
-                readonly query?: never;
-                readonly header?: never;
-                readonly path?: never;
-                readonly cookie?: never;
-            };
-            readonly requestBody: {
-                readonly content: {
-                    readonly "application/json": components["schemas"]["PlannerDagDraftRequest"];
-                };
-            };
-            readonly responses: {
-                /** @description DAG draft */
-                readonly 200: {
-                    headers: {
-                        readonly [name: string]: unknown;
-                    };
-                    content: {
-                        readonly "application/json": components["schemas"]["PlannerDagDraftResponse"];
-                    };
-                };
-                /** @description Invalid request or draft generation failed */
-                readonly 400: {
-                    headers: {
-                        readonly [name: string]: unknown;
-                    };
-                    content: {
-                        readonly "application/json": components["schemas"]["Error"];
-                    };
-                };
-                /** @description Template not found */
-                readonly 404: {
-                    headers: {
-                        readonly [name: string]: unknown;
-                    };
-                    content: {
-                        readonly "application/json": components["schemas"]["Error"];
-                    };
-                };
-                /** @description Template not published */
-                readonly 409: {
-                    headers: {
-                        readonly [name: string]: unknown;
-                    };
-                    content: {
-                        readonly "application/json": components["schemas"]["Error"];
-                    };
-                };
-            };
-        };
+        readonly post: operations["postPlannerDagDraft"];
         readonly delete?: never;
         readonly options?: never;
         readonly head?: never;
@@ -2883,48 +2183,7 @@ export type paths = {
         readonly get?: never;
         readonly put?: never;
         /** Recommend template for intent */
-        readonly post: {
-            readonly parameters: {
-                readonly query?: never;
-                readonly header?: never;
-                readonly path?: never;
-                readonly cookie?: never;
-            };
-            readonly requestBody: {
-                readonly content: {
-                    readonly "application/json": components["schemas"]["PlannerTemplateSelectionRequest"];
-                };
-            };
-            readonly responses: {
-                /** @description Recommendation */
-                readonly 200: {
-                    headers: {
-                        readonly [name: string]: unknown;
-                    };
-                    content: {
-                        readonly "application/json": components["schemas"]["PlannerTemplateSelectionResponse"];
-                    };
-                };
-                /** @description Invalid request */
-                readonly 400: {
-                    headers: {
-                        readonly [name: string]: unknown;
-                    };
-                    content: {
-                        readonly "application/json": components["schemas"]["Error"];
-                    };
-                };
-                /** @description No published templates */
-                readonly 404: {
-                    headers: {
-                        readonly [name: string]: unknown;
-                    };
-                    content: {
-                        readonly "application/json": components["schemas"]["Error"];
-                    };
-                };
-            };
-        };
+        readonly post: operations["postPlannerTemplateSelection"];
         readonly delete?: never;
         readonly options?: never;
         readonly head?: never;
@@ -2947,6 +2206,60 @@ export type paths = {
         readonly patch?: never;
         readonly trace?: never;
     };
+    readonly "/api/registry/capabilities": {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path?: never;
+            readonly cookie?: never;
+        };
+        /** Get Api Registry Capabilities */
+        readonly get: operations["getRegistryCapabilities"];
+        readonly put?: never;
+        readonly post?: never;
+        readonly delete?: never;
+        readonly options?: never;
+        readonly head?: never;
+        readonly patch?: never;
+        readonly trace?: never;
+    };
+    readonly "/api/registry/capability-grants": {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path?: never;
+            readonly cookie?: never;
+        };
+        /** List reviewed capability permission grants */
+        readonly get: operations["getRegistryCapabilityGrants"];
+        readonly put?: never;
+        /** Grant reviewed scopes to the current external capability version */
+        readonly post: operations["postRegistryCapabilityGrants"];
+        readonly delete?: never;
+        readonly options?: never;
+        readonly head?: never;
+        readonly patch?: never;
+        readonly trace?: never;
+    };
+    readonly "/api/registry/capability-grants/{grantId}/revoke": {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path: {
+                readonly grantId: string;
+            };
+            readonly cookie?: never;
+        };
+        readonly get?: never;
+        readonly put?: never;
+        /** Revoke a capability permission grant */
+        readonly post: operations["postRegistryCapabilityGrantsByGrantIdRevoke"];
+        readonly delete?: never;
+        readonly options?: never;
+        readonly head?: never;
+        readonly patch?: never;
+        readonly trace?: never;
+    };
     readonly "/api/registry/mcp-connector-presets": {
         readonly parameters: {
             readonly query?: never;
@@ -2955,28 +2268,7 @@ export type paths = {
             readonly cookie?: never;
         };
         /** List built-in MCP connector presets without secret values */
-        readonly get: {
-            readonly parameters: {
-                readonly query?: never;
-                readonly header?: never;
-                readonly path?: never;
-                readonly cookie?: never;
-            };
-            readonly requestBody?: never;
-            readonly responses: {
-                /** @description MCP connector presets */
-                readonly 200: {
-                    headers: {
-                        readonly [name: string]: unknown;
-                    };
-                    content: {
-                        readonly "application/json": {
-                            readonly items: readonly components["schemas"]["McpConnectorPreset"][];
-                        };
-                    };
-                };
-            };
-        };
+        readonly get: operations["getRegistryMcpConnectorPresets"];
         readonly put?: never;
         readonly post?: never;
         readonly delete?: never;
@@ -2993,64 +2285,13 @@ export type paths = {
             readonly cookie?: never;
         };
         /** List Workspace-scoped MCP servers without secret values */
-        readonly get: {
-            readonly parameters: {
-                readonly query?: never;
-                readonly header?: never;
-                readonly path?: never;
-                readonly cookie?: never;
-            };
-            readonly requestBody?: never;
-            readonly responses: {
-                /** @description MCP servers */
-                readonly 200: {
-                    headers: {
-                        readonly [name: string]: unknown;
-                    };
-                    content: {
-                        readonly "application/json": {
-                            readonly items: readonly components["schemas"]["McpServer"][];
-                        };
-                    };
-                };
-            };
-        };
+        readonly get: operations["getRegistryMcpServers"];
         readonly put?: never;
         /**
          * Upsert a public Streamable HTTP MCP server
          * @description Stdio servers require the Desktop-only authenticated configuration route.
          */
-        readonly post: {
-            readonly parameters: {
-                readonly query?: never;
-                readonly header?: never;
-                readonly path?: never;
-                readonly cookie?: never;
-            };
-            readonly requestBody: {
-                readonly content: {
-                    readonly "application/json": components["schemas"]["UpsertMcpServerRequest"];
-                };
-            };
-            readonly responses: {
-                /** @description MCP server saved */
-                readonly 201: {
-                    headers: {
-                        readonly [name: string]: unknown;
-                    };
-                    content: {
-                        readonly "application/json": components["schemas"]["McpServer"];
-                    };
-                };
-                /** @description Desktop authorization is required for stdio */
-                readonly 403: {
-                    headers: {
-                        readonly [name: string]: unknown;
-                    };
-                    content?: never;
-                };
-            };
-        };
+        readonly post: operations["postRegistryMcpServers"];
         readonly delete?: never;
         readonly options?: never;
         readonly head?: never;
@@ -3067,28 +2308,7 @@ export type paths = {
         readonly get?: never;
         readonly put?: never;
         /** Disable an MCP server and unregister its tools */
-        readonly post: {
-            readonly parameters: {
-                readonly query?: never;
-                readonly header?: never;
-                readonly path: {
-                    readonly serverId: string;
-                };
-                readonly cookie?: never;
-            };
-            readonly requestBody?: never;
-            readonly responses: {
-                /** @description MCP server disabled */
-                readonly 200: {
-                    headers: {
-                        readonly [name: string]: unknown;
-                    };
-                    content: {
-                        readonly "application/json": components["schemas"]["McpServer"];
-                    };
-                };
-            };
-        };
+        readonly post: operations["postRegistryMcpServersByServerIdDisable"];
         readonly delete?: never;
         readonly options?: never;
         readonly head?: never;
@@ -3105,28 +2325,7 @@ export type paths = {
         readonly get?: never;
         readonly put?: never;
         /** Enable a Streamable HTTP MCP server */
-        readonly post: {
-            readonly parameters: {
-                readonly query?: never;
-                readonly header?: never;
-                readonly path: {
-                    readonly serverId: string;
-                };
-                readonly cookie?: never;
-            };
-            readonly requestBody?: never;
-            readonly responses: {
-                /** @description MCP server enabled */
-                readonly 200: {
-                    headers: {
-                        readonly [name: string]: unknown;
-                    };
-                    content: {
-                        readonly "application/json": components["schemas"]["McpServer"];
-                    };
-                };
-            };
-        };
+        readonly post: operations["postRegistryMcpServersByServerIdEnable"];
         readonly delete?: never;
         readonly options?: never;
         readonly head?: never;
@@ -3143,28 +2342,7 @@ export type paths = {
         readonly get?: never;
         readonly put?: never;
         /** Connect and rediscover a Streamable HTTP MCP server */
-        readonly post: {
-            readonly parameters: {
-                readonly query?: never;
-                readonly header?: never;
-                readonly path: {
-                    readonly serverId: string;
-                };
-                readonly cookie?: never;
-            };
-            readonly requestBody?: never;
-            readonly responses: {
-                /** @description MCP connection tested */
-                readonly 200: {
-                    headers: {
-                        readonly [name: string]: unknown;
-                    };
-                    content: {
-                        readonly "application/json": components["schemas"]["McpServer"];
-                    };
-                };
-            };
-        };
+        readonly post: operations["postRegistryMcpServersByServerIdTest"];
         readonly delete?: never;
         readonly options?: never;
         readonly head?: never;
@@ -3181,28 +2359,130 @@ export type paths = {
         readonly get?: never;
         readonly put?: never;
         /** Reload MCP servers in the selected Workspace */
-        readonly post: {
-            readonly parameters: {
-                readonly query?: never;
-                readonly header?: never;
-                readonly path?: never;
-                readonly cookie?: never;
-            };
-            readonly requestBody?: never;
-            readonly responses: {
-                /** @description Reloaded MCP servers */
-                readonly 200: {
-                    headers: {
-                        readonly [name: string]: unknown;
-                    };
-                    content: {
-                        readonly "application/json": {
-                            readonly items: readonly components["schemas"]["McpServer"][];
-                        };
-                    };
-                };
-            };
+        readonly post: operations["postRegistryMcpServersReload"];
+        readonly delete?: never;
+        readonly options?: never;
+        readonly head?: never;
+        readonly patch?: never;
+        readonly trace?: never;
+    };
+    readonly "/api/registry/plugins": {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path?: never;
+            readonly cookie?: never;
         };
+        /** Get Api Registry Plugins */
+        readonly get: operations["getRegistryPlugins"];
+        readonly put?: never;
+        readonly post?: never;
+        readonly delete?: never;
+        readonly options?: never;
+        readonly head?: never;
+        readonly patch?: never;
+        readonly trace?: never;
+    };
+    readonly "/api/registry/plugins/{pluginId}/disable": {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path: {
+                readonly pluginId: string;
+            };
+            readonly cookie?: never;
+        };
+        readonly get?: never;
+        readonly put?: never;
+        /** Post Api Registry Plugins PluginId Disable */
+        readonly post: operations["postRegistryPluginsByPluginIdDisable"];
+        readonly delete?: never;
+        readonly options?: never;
+        readonly head?: never;
+        readonly patch?: never;
+        readonly trace?: never;
+    };
+    readonly "/api/registry/plugins/{pluginId}/enable": {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path: {
+                readonly pluginId: string;
+            };
+            readonly cookie?: never;
+        };
+        readonly get?: never;
+        readonly put?: never;
+        /** Post Api Registry Plugins PluginId Enable */
+        readonly post: operations["postRegistryPluginsByPluginIdEnable"];
+        readonly delete?: never;
+        readonly options?: never;
+        readonly head?: never;
+        readonly patch?: never;
+        readonly trace?: never;
+    };
+    readonly "/api/registry/plugins/{pluginId}/rollback": {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path?: never;
+            readonly cookie?: never;
+        };
+        readonly get?: never;
+        readonly put?: never;
+        /** Restore a verified local version and leave it disabled for review */
+        readonly post: operations["rollbackRegistryPluginPackage"];
+        readonly delete?: never;
+        readonly options?: never;
+        readonly head?: never;
+        readonly patch?: never;
+        readonly trace?: never;
+    };
+    readonly "/api/registry/plugins/{pluginId}/versions": {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path?: never;
+            readonly cookie?: never;
+        };
+        /** List local immutable plugin versions and the current content digest */
+        readonly get: operations["listRegistryPluginPackageVersions"];
+        readonly put?: never;
+        readonly post?: never;
+        readonly delete?: never;
+        readonly options?: never;
+        readonly head?: never;
+        readonly patch?: never;
+        readonly trace?: never;
+    };
+    readonly "/api/registry/plugins/install": {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path?: never;
+            readonly cookie?: never;
+        };
+        readonly get?: never;
+        readonly put?: never;
+        /** Import a bounded local plugin directory and leave it disabled for review */
+        readonly post: operations["installRegistryPluginPackage"];
+        readonly delete?: never;
+        readonly options?: never;
+        readonly head?: never;
+        readonly patch?: never;
+        readonly trace?: never;
+    };
+    readonly "/api/registry/plugins/reload": {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path?: never;
+            readonly cookie?: never;
+        };
+        readonly get?: never;
+        readonly put?: never;
+        /** Post Api Registry Plugins Reload */
+        readonly post: operations["postRegistryPluginsReload"];
         readonly delete?: never;
         readonly options?: never;
         readonly head?: never;
@@ -3217,54 +2497,10 @@ export type paths = {
             readonly cookie?: never;
         };
         /** List Provider Connections without secret values */
-        readonly get: {
-            readonly parameters: {
-                readonly query?: never;
-                readonly header?: never;
-                readonly path?: never;
-                readonly cookie?: never;
-            };
-            readonly requestBody?: never;
-            readonly responses: {
-                /** @description Provider Connections */
-                readonly 200: {
-                    headers: {
-                        readonly [name: string]: unknown;
-                    };
-                    content: {
-                        readonly "application/json": {
-                            readonly items: readonly components["schemas"]["ProviderConnection"][];
-                        };
-                    };
-                };
-            };
-        };
+        readonly get: operations["getRegistryProviderConnections"];
         readonly put?: never;
         /** Upsert a multi-model Provider Connection with a managed or environment credential */
-        readonly post: {
-            readonly parameters: {
-                readonly query?: never;
-                readonly header?: never;
-                readonly path?: never;
-                readonly cookie?: never;
-            };
-            readonly requestBody: {
-                readonly content: {
-                    readonly "application/json": components["schemas"]["UpsertProviderConnectionRequest"];
-                };
-            };
-            readonly responses: {
-                /** @description Provider Connection saved */
-                readonly 201: {
-                    headers: {
-                        readonly [name: string]: unknown;
-                    };
-                    content: {
-                        readonly "application/json": components["schemas"]["ProviderConnection"];
-                    };
-                };
-            };
-        };
+        readonly post: operations["postRegistryProviderConnections"];
         readonly delete?: never;
         readonly options?: never;
         readonly head?: never;
@@ -3279,69 +2515,11 @@ export type paths = {
             readonly cookie?: never;
         };
         /** Get a Provider Connection */
-        readonly get: {
-            readonly parameters: {
-                readonly query?: never;
-                readonly header?: never;
-                readonly path: {
-                    readonly connectionId: string;
-                };
-                readonly cookie?: never;
-            };
-            readonly requestBody?: {
-                readonly content: {
-                    readonly "application/json": {
-                        /** @description Declared model to verify instead of the Connection default. */
-                        readonly model?: string;
-                    };
-                };
-            };
-            readonly responses: {
-                /** @description Provider Connection */
-                readonly 200: {
-                    headers: {
-                        readonly [name: string]: unknown;
-                    };
-                    content: {
-                        readonly "application/json": components["schemas"]["ProviderConnection"];
-                    };
-                };
-            };
-        };
+        readonly get: operations["getRegistryProviderConnectionsByConnectionId"];
         readonly put?: never;
         readonly post?: never;
         /** Permanently delete a disabled Provider Connection without active references */
-        readonly delete: {
-            readonly parameters: {
-                readonly query?: never;
-                readonly header?: never;
-                readonly path: {
-                    readonly connectionId: string;
-                };
-                readonly cookie?: never;
-            };
-            readonly requestBody?: never;
-            readonly responses: {
-                /** @description Provider Connection and its managed credential were deleted */
-                readonly 200: {
-                    headers: {
-                        readonly [name: string]: unknown;
-                    };
-                    content: {
-                        readonly "application/json": components["schemas"]["DeleteProviderConnectionResult"];
-                    };
-                };
-                /** @description Connection is active or still has references */
-                readonly 409: {
-                    headers: {
-                        readonly [name: string]: unknown;
-                    };
-                    content: {
-                        readonly "application/json": components["schemas"]["Error"];
-                    };
-                };
-            };
-        };
+        readonly delete: operations["deleteRegistryProviderConnectionsByConnectionId"];
         readonly options?: never;
         readonly head?: never;
         readonly patch?: never;
@@ -3357,28 +2535,24 @@ export type paths = {
         readonly get?: never;
         readonly put?: never;
         /** Disable a Provider Connection */
-        readonly post: {
-            readonly parameters: {
-                readonly query?: never;
-                readonly header?: never;
-                readonly path: {
-                    readonly connectionId: string;
-                };
-                readonly cookie?: never;
-            };
-            readonly requestBody?: never;
-            readonly responses: {
-                /** @description Disabled Provider Connection */
-                readonly 200: {
-                    headers: {
-                        readonly [name: string]: unknown;
-                    };
-                    content: {
-                        readonly "application/json": components["schemas"]["ProviderConnection"];
-                    };
-                };
-            };
+        readonly post: operations["postRegistryProviderConnectionsByConnectionIdDisable"];
+        readonly delete?: never;
+        readonly options?: never;
+        readonly head?: never;
+        readonly patch?: never;
+        readonly trace?: never;
+    };
+    readonly "/api/registry/provider-connections/{connectionId}/enable": {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path?: never;
+            readonly cookie?: never;
         };
+        readonly get?: never;
+        readonly put?: never;
+        /** Enable a verified or configured Provider Connection for task execution */
+        readonly post: operations["postRegistryProviderConnectionsByConnectionIdEnable"];
         readonly delete?: never;
         readonly options?: never;
         readonly head?: never;
@@ -3395,41 +2569,7 @@ export type paths = {
         readonly get?: never;
         readonly put?: never;
         /** Atomically migrate active bindings from a disabled Provider Connection */
-        readonly post: {
-            readonly parameters: {
-                readonly query?: never;
-                readonly header?: never;
-                readonly path: {
-                    readonly connectionId: string;
-                };
-                readonly cookie?: never;
-            };
-            readonly requestBody: {
-                readonly content: {
-                    readonly "application/json": components["schemas"]["MigrateProviderConnectionRequest"];
-                };
-            };
-            readonly responses: {
-                /** @description Active Provider Connection references migrated */
-                readonly 200: {
-                    headers: {
-                        readonly [name: string]: unknown;
-                    };
-                    content: {
-                        readonly "application/json": components["schemas"]["ProviderConnectionMigrationResult"];
-                    };
-                };
-                /** @description Running work blocks migration or the replacement is unavailable */
-                readonly 409: {
-                    headers: {
-                        readonly [name: string]: unknown;
-                    };
-                    content: {
-                        readonly "application/json": components["schemas"]["Error"];
-                    };
-                };
-            };
-        };
+        readonly post: operations["postRegistryProviderConnectionsByConnectionIdMigrate"];
         readonly delete?: never;
         readonly options?: never;
         readonly head?: never;
@@ -3444,28 +2584,7 @@ export type paths = {
             readonly cookie?: never;
         };
         /** Inspect active, blocking, and historical references before removing a Provider Connection */
-        readonly get: {
-            readonly parameters: {
-                readonly query?: never;
-                readonly header?: never;
-                readonly path: {
-                    readonly connectionId: string;
-                };
-                readonly cookie?: never;
-            };
-            readonly requestBody?: never;
-            readonly responses: {
-                /** @description Provider Connection reference report */
-                readonly 200: {
-                    headers: {
-                        readonly [name: string]: unknown;
-                    };
-                    content: {
-                        readonly "application/json": components["schemas"]["ProviderConnectionReferenceReport"];
-                    };
-                };
-            };
-        };
+        readonly get: operations["getRegistryProviderConnectionsByConnectionIdReferences"];
         readonly put?: never;
         readonly post?: never;
         readonly delete?: never;
@@ -3484,42 +2603,7 @@ export type paths = {
         readonly get?: never;
         readonly put?: never;
         /** Verify Provider generation and the complete tool-result continuation loop */
-        readonly post: {
-            readonly parameters: {
-                readonly query?: never;
-                readonly header?: never;
-                readonly path: {
-                    readonly connectionId: string;
-                };
-                readonly cookie?: never;
-            };
-            readonly requestBody?: never;
-            readonly responses: {
-                /** @description Provider Connection test completed */
-                readonly 200: {
-                    headers: {
-                        readonly [name: string]: unknown;
-                    };
-                    content: {
-                        readonly "application/json": {
-                            readonly connection: components["schemas"]["ProviderConnection"];
-                            readonly report: components["schemas"]["DoctorReport"];
-                            readonly verification: {
-                                readonly capabilities: components["schemas"]["ProviderCapabilities"];
-                                readonly detail: string;
-                                readonly duration_ms: number;
-                                readonly model: string | null;
-                                /** @enum {string} */
-                                readonly status: "verified" | "failed";
-                                /** Format: date-time */
-                                readonly tested_at: string;
-                                readonly timings: components["schemas"]["ProviderProbeTimings"];
-                            };
-                        };
-                    };
-                };
-            };
-        };
+        readonly post: operations["postRegistryProviderConnectionsByConnectionIdTest"];
         readonly delete?: never;
         readonly options?: never;
         readonly head?: never;
@@ -3534,52 +2618,10 @@ export type paths = {
             readonly cookie?: never;
         };
         /** List skills */
-        readonly get: {
-            readonly parameters: {
-                readonly query?: never;
-                readonly header?: never;
-                readonly path?: never;
-                readonly cookie?: never;
-            };
-            readonly requestBody?: never;
-            readonly responses: {
-                /** @description Skills */
-                readonly 200: {
-                    headers: {
-                        readonly [name: string]: unknown;
-                    };
-                    content: {
-                        readonly "application/json": {
-                            readonly items: readonly components["schemas"]["Skill"][];
-                        };
-                    };
-                };
-            };
-        };
+        readonly get: operations["getRegistrySkills"];
         readonly put?: never;
         /** Upsert skill */
-        readonly post: {
-            readonly parameters: {
-                readonly query?: never;
-                readonly header?: never;
-                readonly path?: never;
-                readonly cookie?: never;
-            };
-            readonly requestBody: {
-                readonly content: {
-                    readonly "application/json": components["schemas"]["Skill"];
-                };
-            };
-            readonly responses: {
-                /** @description Skill upserted */
-                readonly 201: {
-                    headers: {
-                        readonly [name: string]: unknown;
-                    };
-                    content?: never;
-                };
-            };
-        };
+        readonly post: operations["postRegistrySkills"];
         readonly delete?: never;
         readonly options?: never;
         readonly head?: never;
@@ -3594,28 +2636,7 @@ export type paths = {
             readonly cookie?: never;
         };
         /** Get skill */
-        readonly get: {
-            readonly parameters: {
-                readonly query?: never;
-                readonly header?: never;
-                readonly path: {
-                    readonly skillId: string;
-                };
-                readonly cookie?: never;
-            };
-            readonly requestBody?: never;
-            readonly responses: {
-                /** @description Skill */
-                readonly 200: {
-                    headers: {
-                        readonly [name: string]: unknown;
-                    };
-                    content: {
-                        readonly "application/json": components["schemas"]["Skill"];
-                    };
-                };
-            };
-        };
+        readonly get: operations["getRegistrySkillsBySkillId"];
         readonly put?: never;
         readonly post?: never;
         readonly delete?: never;
@@ -3634,26 +2655,7 @@ export type paths = {
         readonly get?: never;
         readonly put?: never;
         /** Disable skill */
-        readonly post: {
-            readonly parameters: {
-                readonly query?: never;
-                readonly header?: never;
-                readonly path: {
-                    readonly skillId: string;
-                };
-                readonly cookie?: never;
-            };
-            readonly requestBody?: never;
-            readonly responses: {
-                /** @description Disabled */
-                readonly 200: {
-                    headers: {
-                        readonly [name: string]: unknown;
-                    };
-                    content?: never;
-                };
-            };
-        };
+        readonly post: operations["postRegistrySkillsBySkillIdDisable"];
         readonly delete?: never;
         readonly options?: never;
         readonly head?: never;
@@ -3668,78 +2670,13 @@ export type paths = {
             readonly cookie?: never;
         };
         /** List runs */
-        readonly get: {
-            readonly parameters: {
-                readonly query?: {
-                    readonly status?: string;
-                    readonly template_id?: string;
-                };
-                readonly header?: never;
-                readonly path?: never;
-                readonly cookie?: never;
-            };
-            readonly requestBody?: never;
-            readonly responses: {
-                /** @description Run list */
-                readonly 200: {
-                    headers: {
-                        readonly [name: string]: unknown;
-                    };
-                    content: {
-                        readonly "application/json": {
-                            readonly items: readonly components["schemas"]["RunSummary"][];
-                        };
-                    };
-                };
-            };
-        };
+        readonly get: operations["getRuns"];
         readonly put?: never;
         /**
          * Retired direct legacy Run creation endpoint
          * @description New production executions are AgentDag-only and this endpoint returns 410. It remains enabled solely in the isolated legacy fixture harness when MY_MATE_ENABLE_LEGACY_RUN_CREATION=1.
          */
-        readonly post: {
-            readonly parameters: {
-                readonly query?: never;
-                readonly header?: never;
-                readonly path?: never;
-                readonly cookie?: never;
-            };
-            readonly requestBody: {
-                readonly content: {
-                    readonly "application/json": components["schemas"]["CreateRunRequest"];
-                };
-            };
-            readonly responses: {
-                /** @description Created only by the legacy test fixture harness */
-                readonly 201: {
-                    headers: {
-                        readonly [name: string]: unknown;
-                    };
-                    content: {
-                        readonly "application/json": components["schemas"]["CreateRunResponse"];
-                    };
-                };
-                /** @description Template is not published or strict run validation failed */
-                readonly 409: {
-                    headers: {
-                        readonly [name: string]: unknown;
-                    };
-                    content: {
-                        readonly "application/json": components["schemas"]["Error"] | components["schemas"]["RunValidationFailure"];
-                    };
-                };
-                /** @description Direct legacy Run creation has been retired for production callers */
-                readonly 410: {
-                    headers: {
-                        readonly [name: string]: unknown;
-                    };
-                    content: {
-                        readonly "application/json": components["schemas"]["Error"];
-                    };
-                };
-            };
-        };
+        readonly post: operations["postRuns"];
         readonly delete?: never;
         readonly options?: never;
         readonly head?: never;
@@ -3754,28 +2691,7 @@ export type paths = {
             readonly cookie?: never;
         };
         /** Get run detail */
-        readonly get: {
-            readonly parameters: {
-                readonly query?: never;
-                readonly header?: never;
-                readonly path: {
-                    readonly runId: string;
-                };
-                readonly cookie?: never;
-            };
-            readonly requestBody?: never;
-            readonly responses: {
-                /** @description Run detail */
-                readonly 200: {
-                    headers: {
-                        readonly [name: string]: unknown;
-                    };
-                    content: {
-                        readonly "application/json": components["schemas"]["RunDetail"];
-                    };
-                };
-            };
-        };
+        readonly get: operations["getRunsByRunId"];
         readonly put?: never;
         readonly post?: never;
         readonly delete?: never;
@@ -3794,26 +2710,7 @@ export type paths = {
         readonly get?: never;
         readonly put?: never;
         /** Cancel run */
-        readonly post: {
-            readonly parameters: {
-                readonly query?: never;
-                readonly header?: never;
-                readonly path: {
-                    readonly runId: string;
-                };
-                readonly cookie?: never;
-            };
-            readonly requestBody?: never;
-            readonly responses: {
-                /** @description Cancelled */
-                readonly 200: {
-                    headers: {
-                        readonly [name: string]: unknown;
-                    };
-                    content?: never;
-                };
-            };
-        };
+        readonly post: operations["postRunsByRunIdActionsCancel"];
         readonly delete?: never;
         readonly options?: never;
         readonly head?: never;
@@ -3830,26 +2727,7 @@ export type paths = {
         readonly get?: never;
         readonly put?: never;
         /** Pause run */
-        readonly post: {
-            readonly parameters: {
-                readonly query?: never;
-                readonly header?: never;
-                readonly path: {
-                    readonly runId: string;
-                };
-                readonly cookie?: never;
-            };
-            readonly requestBody?: never;
-            readonly responses: {
-                /** @description Paused */
-                readonly 200: {
-                    headers: {
-                        readonly [name: string]: unknown;
-                    };
-                    content?: never;
-                };
-            };
-        };
+        readonly post: operations["postRunsByRunIdActionsPause"];
         readonly delete?: never;
         readonly options?: never;
         readonly head?: never;
@@ -3866,26 +2744,7 @@ export type paths = {
         readonly get?: never;
         readonly put?: never;
         /** Resume run */
-        readonly post: {
-            readonly parameters: {
-                readonly query?: never;
-                readonly header?: never;
-                readonly path: {
-                    readonly runId: string;
-                };
-                readonly cookie?: never;
-            };
-            readonly requestBody?: never;
-            readonly responses: {
-                /** @description Resumed */
-                readonly 200: {
-                    headers: {
-                        readonly [name: string]: unknown;
-                    };
-                    content?: never;
-                };
-            };
-        };
+        readonly post: operations["postRunsByRunIdActionsResume"];
         readonly delete?: never;
         readonly options?: never;
         readonly head?: never;
@@ -3900,30 +2759,47 @@ export type paths = {
             readonly cookie?: never;
         };
         /** Get run artifacts */
-        readonly get: {
-            readonly parameters: {
-                readonly query?: never;
-                readonly header?: never;
-                readonly path: {
-                    readonly runId: string;
-                };
-                readonly cookie?: never;
+        readonly get: operations["getRunsByRunIdArtifacts"];
+        readonly put?: never;
+        readonly post?: never;
+        readonly delete?: never;
+        readonly options?: never;
+        readonly head?: never;
+        readonly patch?: never;
+        readonly trace?: never;
+    };
+    readonly "/api/runs/{runId}/artifacts/{artifactId}": {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path: {
+                readonly artifactId: string;
+                readonly runId: string;
             };
-            readonly requestBody?: never;
-            readonly responses: {
-                /** @description Artifact list */
-                readonly 200: {
-                    headers: {
-                        readonly [name: string]: unknown;
-                    };
-                    content: {
-                        readonly "application/json": {
-                            readonly items: readonly components["schemas"]["Artifact"][];
-                        };
-                    };
-                };
-            };
+            readonly cookie?: never;
         };
+        /** Get Api Runs RunId Artifacts ArtifactId */
+        readonly get: operations["getRunsByRunIdArtifactsByArtifactId"];
+        readonly put?: never;
+        readonly post?: never;
+        readonly delete?: never;
+        readonly options?: never;
+        readonly head?: never;
+        readonly patch?: never;
+        readonly trace?: never;
+    };
+    readonly "/api/runs/{runId}/artifacts/{artifactId}/download": {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path: {
+                readonly artifactId: string;
+                readonly runId: string;
+            };
+            readonly cookie?: never;
+        };
+        /** Get Api Runs RunId Artifacts ArtifactId Download */
+        readonly get: operations["getRunsByRunIdArtifactsByArtifactIdDownload"];
         readonly put?: never;
         readonly post?: never;
         readonly delete?: never;
@@ -3975,30 +2851,45 @@ export type paths = {
             readonly cookie?: never;
         };
         /** Get run events */
-        readonly get: {
-            readonly parameters: {
-                readonly query?: never;
-                readonly header?: never;
-                readonly path: {
-                    readonly runId: string;
-                };
-                readonly cookie?: never;
+        readonly get: operations["getRunsByRunIdEvents"];
+        readonly put?: never;
+        readonly post?: never;
+        readonly delete?: never;
+        readonly options?: never;
+        readonly head?: never;
+        readonly patch?: never;
+        readonly trace?: never;
+    };
+    readonly "/api/runs/{runId}/graph": {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path: {
+                readonly runId: string;
             };
-            readonly requestBody?: never;
-            readonly responses: {
-                /** @description Event list */
-                readonly 200: {
-                    headers: {
-                        readonly [name: string]: unknown;
-                    };
-                    content: {
-                        readonly "application/json": {
-                            readonly items: readonly components["schemas"]["Event"][];
-                        };
-                    };
-                };
-            };
+            readonly cookie?: never;
         };
+        /** Get Api Runs RunId Graph */
+        readonly get: operations["getRunsByRunIdGraph"];
+        readonly put?: never;
+        readonly post?: never;
+        readonly delete?: never;
+        readonly options?: never;
+        readonly head?: never;
+        readonly patch?: never;
+        readonly trace?: never;
+    };
+    readonly "/api/runs/{runId}/nodes": {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path: {
+                readonly runId: string;
+            };
+            readonly cookie?: never;
+        };
+        /** Get Api Runs RunId Nodes */
+        readonly get: operations["getRunsByRunIdNodes"];
         readonly put?: never;
         readonly post?: never;
         readonly delete?: never;
@@ -4017,27 +2908,7 @@ export type paths = {
         readonly get?: never;
         readonly put?: never;
         /** Retry node */
-        readonly post: {
-            readonly parameters: {
-                readonly query?: never;
-                readonly header?: never;
-                readonly path: {
-                    readonly nodeRunId: string;
-                    readonly runId: string;
-                };
-                readonly cookie?: never;
-            };
-            readonly requestBody?: never;
-            readonly responses: {
-                /** @description Retried */
-                readonly 200: {
-                    headers: {
-                        readonly [name: string]: unknown;
-                    };
-                    content?: never;
-                };
-            };
-        };
+        readonly post: operations["postRunsByRunIdNodesByNodeRunIdActionsRetry"];
         readonly delete?: never;
         readonly options?: never;
         readonly head?: never;
@@ -4054,27 +2925,7 @@ export type paths = {
         readonly get?: never;
         readonly put?: never;
         /** Skip node */
-        readonly post: {
-            readonly parameters: {
-                readonly query?: never;
-                readonly header?: never;
-                readonly path: {
-                    readonly nodeRunId: string;
-                    readonly runId: string;
-                };
-                readonly cookie?: never;
-            };
-            readonly requestBody?: never;
-            readonly responses: {
-                /** @description Skipped */
-                readonly 200: {
-                    headers: {
-                        readonly [name: string]: unknown;
-                    };
-                    content?: never;
-                };
-            };
-        };
+        readonly post: operations["postRunsByRunIdNodesByNodeRunIdActionsSkip"];
         readonly delete?: never;
         readonly options?: never;
         readonly head?: never;
@@ -4092,6 +2943,25 @@ export type paths = {
         readonly put?: never;
         /** Replay a failed node from its frozen Job identity */
         readonly post: operations["createNodeFailureReplay"];
+        readonly delete?: never;
+        readonly options?: never;
+        readonly head?: never;
+        readonly patch?: never;
+        readonly trace?: never;
+    };
+    readonly "/api/runs/{runId}/plan": {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path: {
+                readonly runId: string;
+            };
+            readonly cookie?: never;
+        };
+        /** Get Api Runs RunId Plan */
+        readonly get: operations["getRunsByRunIdPlan"];
+        readonly put?: never;
+        readonly post?: never;
         readonly delete?: never;
         readonly options?: never;
         readonly head?: never;
@@ -4227,52 +3097,7 @@ export type paths = {
         readonly get?: never;
         readonly put?: never;
         /** Create a linked run from the frozen effective plan */
-        readonly post: {
-            readonly parameters: {
-                readonly query?: never;
-                readonly header?: {
-                    readonly "Idempotency-Key"?: string;
-                };
-                readonly path: {
-                    readonly runId: string;
-                };
-                readonly cookie?: never;
-            };
-            readonly requestBody: {
-                readonly content: {
-                    readonly "application/json": components["schemas"]["CreateRerunRequest"];
-                };
-            };
-            readonly responses: {
-                /** @description Existing linked rerun returned for the Idempotency-Key */
-                readonly 200: {
-                    headers: {
-                        readonly [name: string]: unknown;
-                    };
-                    content: {
-                        readonly "application/json": components["schemas"]["CreateRerunResponse"];
-                    };
-                };
-                /** @description Linked rerun created */
-                readonly 201: {
-                    headers: {
-                        readonly [name: string]: unknown;
-                    };
-                    content: {
-                        readonly "application/json": components["schemas"]["CreateRerunResponse"];
-                    };
-                };
-                /** @description Source run is not terminal or the Idempotency-Key conflicts */
-                readonly 409: {
-                    headers: {
-                        readonly [name: string]: unknown;
-                    };
-                    content: {
-                        readonly "application/json": components["schemas"]["Error"];
-                    };
-                };
-            };
-        };
+        readonly post: operations["postRunsByRunIdReruns"];
         readonly delete?: never;
         readonly options?: never;
         readonly head?: never;
@@ -4287,37 +3112,26 @@ export type paths = {
             readonly cookie?: never;
         };
         /** Get the immutable canonical route snapshot for a run */
-        readonly get: {
-            readonly parameters: {
-                readonly query?: never;
-                readonly header?: never;
-                readonly path: {
-                    readonly runId: string;
-                };
-                readonly cookie?: never;
+        readonly get: operations["getRunsByRunIdRoute"];
+        readonly put?: never;
+        readonly post?: never;
+        readonly delete?: never;
+        readonly options?: never;
+        readonly head?: never;
+        readonly patch?: never;
+        readonly trace?: never;
+    };
+    readonly "/api/runs/{runId}/runtime": {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path: {
+                readonly runId: string;
             };
-            readonly requestBody?: never;
-            readonly responses: {
-                /** @description Canonical route snapshot */
-                readonly 200: {
-                    headers: {
-                        readonly [name: string]: unknown;
-                    };
-                    content: {
-                        readonly "application/json": components["schemas"]["RunRoute"];
-                    };
-                };
-                /** @description Run route not found */
-                readonly 404: {
-                    headers: {
-                        readonly [name: string]: unknown;
-                    };
-                    content: {
-                        readonly "application/json": components["schemas"]["Error"];
-                    };
-                };
-            };
+            readonly cookie?: never;
         };
+        /** Get Api Runs RunId Runtime */
+        readonly get: operations["getRunsByRunIdRuntime"];
         readonly put?: never;
         readonly post?: never;
         readonly delete?: never;
@@ -4395,6 +3209,23 @@ export type paths = {
         readonly patch?: never;
         readonly trace?: never;
     };
+    readonly "/api/runtime/summary": {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path?: never;
+            readonly cookie?: never;
+        };
+        /** Get Api Runtime Summary */
+        readonly get: operations["getRuntimeSummary"];
+        readonly put?: never;
+        readonly post?: never;
+        readonly delete?: never;
+        readonly options?: never;
+        readonly head?: never;
+        readonly patch?: never;
+        readonly trace?: never;
+    };
     readonly "/api/runtime/workspace-change-sets": {
         readonly parameters: {
             readonly query?: never;
@@ -4403,30 +3234,7 @@ export type paths = {
             readonly cookie?: never;
         };
         /** List Runtime Worker workspace change sets */
-        readonly get: {
-            readonly parameters: {
-                readonly query?: {
-                    readonly status?: "pending" | "applied" | "rejected" | "blocked" | "apply_failed";
-                };
-                readonly header?: never;
-                readonly path?: never;
-                readonly cookie?: never;
-            };
-            readonly requestBody?: never;
-            readonly responses: {
-                /** @description Workspace change set list */
-                readonly 200: {
-                    headers: {
-                        readonly [name: string]: unknown;
-                    };
-                    content: {
-                        readonly "application/json": {
-                            readonly items: readonly components["schemas"]["RuntimeWorkspaceChangeSet"][];
-                        };
-                    };
-                };
-            };
-        };
+        readonly get: operations["getRuntimeWorkspaceChangeSets"];
         readonly put?: never;
         readonly post?: never;
         readonly delete?: never;
@@ -4443,35 +3251,7 @@ export type paths = {
             readonly cookie?: never;
         };
         /** Get a Runtime Worker workspace change set */
-        readonly get: {
-            readonly parameters: {
-                readonly query?: never;
-                readonly header?: never;
-                readonly path: {
-                    readonly changeSetId: string;
-                };
-                readonly cookie?: never;
-            };
-            readonly requestBody?: never;
-            readonly responses: {
-                /** @description Workspace change set */
-                readonly 200: {
-                    headers: {
-                        readonly [name: string]: unknown;
-                    };
-                    content: {
-                        readonly "application/json": components["schemas"]["RuntimeWorkspaceChangeSet"];
-                    };
-                };
-                /** @description Not found */
-                readonly 404: {
-                    headers: {
-                        readonly [name: string]: unknown;
-                    };
-                    content?: never;
-                };
-            };
-        };
+        readonly get: operations["getRuntimeWorkspaceChangeSetsByChangeSetId"];
         readonly put?: never;
         readonly post?: never;
         readonly delete?: never;
@@ -4490,39 +3270,7 @@ export type paths = {
         readonly get?: never;
         readonly put?: never;
         /** Apply a reviewed workspace change set to its source workspace */
-        readonly post: {
-            readonly parameters: {
-                readonly query?: never;
-                readonly header?: never;
-                readonly path: {
-                    readonly changeSetId: string;
-                };
-                readonly cookie?: never;
-            };
-            readonly requestBody?: {
-                readonly content: {
-                    readonly "application/json": components["schemas"]["ApplyWorkspaceChangeSetRequest"];
-                };
-            };
-            readonly responses: {
-                /** @description Applied change set */
-                readonly 200: {
-                    headers: {
-                        readonly [name: string]: unknown;
-                    };
-                    content: {
-                        readonly "application/json": components["schemas"]["RuntimeWorkspaceChangeSet"];
-                    };
-                };
-                /** @description Source workspace changed or change set is not pending */
-                readonly 409: {
-                    headers: {
-                        readonly [name: string]: unknown;
-                    };
-                    content?: never;
-                };
-            };
-        };
+        readonly post: operations["postRuntimeWorkspaceChangeSetsByChangeSetIdApply"];
         readonly delete?: never;
         readonly options?: never;
         readonly head?: never;
@@ -4539,39 +3287,7 @@ export type paths = {
         readonly get?: never;
         readonly put?: never;
         /** Reject a pending workspace change set */
-        readonly post: {
-            readonly parameters: {
-                readonly query?: never;
-                readonly header?: never;
-                readonly path: {
-                    readonly changeSetId: string;
-                };
-                readonly cookie?: never;
-            };
-            readonly requestBody?: {
-                readonly content: {
-                    readonly "application/json": components["schemas"]["CommentRequest"];
-                };
-            };
-            readonly responses: {
-                /** @description Rejected change set */
-                readonly 200: {
-                    headers: {
-                        readonly [name: string]: unknown;
-                    };
-                    content: {
-                        readonly "application/json": components["schemas"]["RuntimeWorkspaceChangeSet"];
-                    };
-                };
-                /** @description Change set is not pending */
-                readonly 409: {
-                    headers: {
-                        readonly [name: string]: unknown;
-                    };
-                    content?: never;
-                };
-            };
-        };
+        readonly post: operations["postRuntimeWorkspaceChangeSetsByChangeSetIdReject"];
         readonly delete?: never;
         readonly options?: never;
         readonly head?: never;
@@ -4586,63 +3302,10 @@ export type paths = {
             readonly cookie?: never;
         };
         /** List Workspace schedules */
-        readonly get: {
-            readonly parameters: {
-                readonly query?: never;
-                readonly header?: never;
-                readonly path?: never;
-                readonly cookie?: never;
-            };
-            readonly requestBody?: never;
-            readonly responses: {
-                /** @description Schedule list */
-                readonly 200: {
-                    headers: {
-                        readonly [name: string]: unknown;
-                    };
-                    content: {
-                        readonly "application/json": {
-                            readonly items: readonly components["schemas"]["UserSchedule"][];
-                        };
-                    };
-                };
-            };
-        };
+        readonly get: operations["getSchedules"];
         readonly put?: never;
         /** Create a Workspace schedule */
-        readonly post: {
-            readonly parameters: {
-                readonly query?: never;
-                readonly header?: never;
-                readonly path?: never;
-                readonly cookie?: never;
-            };
-            readonly requestBody: {
-                readonly content: {
-                    readonly "application/json": components["schemas"]["UserScheduleRequest"];
-                };
-            };
-            readonly responses: {
-                /** @description Created schedule */
-                readonly 201: {
-                    headers: {
-                        readonly [name: string]: unknown;
-                    };
-                    content: {
-                        readonly "application/json": components["schemas"]["UserSchedule"];
-                    };
-                };
-                /** @description Invalid schedule */
-                readonly 400: {
-                    headers: {
-                        readonly [name: string]: unknown;
-                    };
-                    content: {
-                        readonly "application/json": components["schemas"]["Error"];
-                    };
-                };
-            };
-        };
+        readonly post: operations["postSchedules"];
         readonly delete?: never;
         readonly options?: never;
         readonly head?: never;
@@ -4660,71 +3323,11 @@ export type paths = {
         readonly put?: never;
         readonly post?: never;
         /** Delete a Workspace schedule while retaining run history */
-        readonly delete: {
-            readonly parameters: {
-                readonly query?: never;
-                readonly header?: never;
-                readonly path: {
-                    readonly scheduleId: string;
-                };
-                readonly cookie?: never;
-            };
-            readonly requestBody?: never;
-            readonly responses: {
-                /** @description Schedule deleted */
-                readonly 204: {
-                    headers: {
-                        readonly [name: string]: unknown;
-                    };
-                    content?: never;
-                };
-                /** @description Schedule not found */
-                readonly 404: {
-                    headers: {
-                        readonly [name: string]: unknown;
-                    };
-                    content?: never;
-                };
-            };
-        };
+        readonly delete: operations["deleteSchedulesByScheduleId"];
         readonly options?: never;
         readonly head?: never;
         /** Update or enable a Workspace schedule */
-        readonly patch: {
-            readonly parameters: {
-                readonly query?: never;
-                readonly header?: never;
-                readonly path: {
-                    readonly scheduleId: string;
-                };
-                readonly cookie?: never;
-            };
-            readonly requestBody: {
-                readonly content: {
-                    readonly "application/json": {
-                        readonly [key: string]: unknown;
-                    };
-                };
-            };
-            readonly responses: {
-                /** @description Updated schedule */
-                readonly 200: {
-                    headers: {
-                        readonly [name: string]: unknown;
-                    };
-                    content: {
-                        readonly "application/json": components["schemas"]["UserSchedule"];
-                    };
-                };
-                /** @description Schedule not found */
-                readonly 404: {
-                    headers: {
-                        readonly [name: string]: unknown;
-                    };
-                    content?: never;
-                };
-            };
-        };
+        readonly patch: operations["patchSchedulesByScheduleId"];
         readonly trace?: never;
     };
     readonly "/api/schedules/{scheduleId}/run": {
@@ -4737,35 +3340,7 @@ export type paths = {
         readonly get?: never;
         readonly put?: never;
         /** Run a schedule immediately through the normal Conversation boundary */
-        readonly post: {
-            readonly parameters: {
-                readonly query?: never;
-                readonly header?: never;
-                readonly path: {
-                    readonly scheduleId: string;
-                };
-                readonly cookie?: never;
-            };
-            readonly requestBody?: never;
-            readonly responses: {
-                /** @description Completed or paused schedule run */
-                readonly 202: {
-                    headers: {
-                        readonly [name: string]: unknown;
-                    };
-                    content: {
-                        readonly "application/json": components["schemas"]["UserScheduleRun"];
-                    };
-                };
-                /** @description Schedule is already running */
-                readonly 409: {
-                    headers: {
-                        readonly [name: string]: unknown;
-                    };
-                    content?: never;
-                };
-            };
-        };
+        readonly post: operations["postSchedulesByScheduleIdRun"];
         readonly delete?: never;
         readonly options?: never;
         readonly head?: never;
@@ -4780,32 +3355,7 @@ export type paths = {
             readonly cookie?: never;
         };
         /** List durable schedule execution history */
-        readonly get: {
-            readonly parameters: {
-                readonly query?: {
-                    readonly limit?: number;
-                };
-                readonly header?: never;
-                readonly path: {
-                    readonly scheduleId: string;
-                };
-                readonly cookie?: never;
-            };
-            readonly requestBody?: never;
-            readonly responses: {
-                /** @description Schedule run list */
-                readonly 200: {
-                    headers: {
-                        readonly [name: string]: unknown;
-                    };
-                    content: {
-                        readonly "application/json": {
-                            readonly items: readonly components["schemas"]["UserScheduleRun"][];
-                        };
-                    };
-                };
-            };
-        };
+        readonly get: operations["getSchedulesByScheduleIdRuns"];
         readonly put?: never;
         readonly post?: never;
         readonly delete?: never;
@@ -4825,6 +3375,63 @@ export type paths = {
         readonly put?: never;
         /** Search exact evidence in earlier Sessions from the selected Workspace */
         readonly post: operations["searchHistoricalSessions"];
+        readonly delete?: never;
+        readonly options?: never;
+        readonly head?: never;
+        readonly patch?: never;
+        readonly trace?: never;
+    };
+    readonly "/api/sessions": {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path?: never;
+            readonly cookie?: never;
+        };
+        /** Get Api Sessions */
+        readonly get: operations["getSessions"];
+        readonly put?: never;
+        /** Post Api Sessions */
+        readonly post: operations["postSessions"];
+        readonly delete?: never;
+        readonly options?: never;
+        readonly head?: never;
+        readonly patch?: never;
+        readonly trace?: never;
+    };
+    readonly "/api/sessions/{sessionId}": {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path: {
+                readonly sessionId: string;
+            };
+            readonly cookie?: never;
+        };
+        /** Get Api Sessions SessionId */
+        readonly get: operations["getSessionsBySessionId"];
+        readonly put?: never;
+        readonly post?: never;
+        /** Delete Api Sessions SessionId */
+        readonly delete: operations["deleteSessionsBySessionId"];
+        readonly options?: never;
+        readonly head?: never;
+        readonly patch?: never;
+        readonly trace?: never;
+    };
+    readonly "/api/sessions/{sessionId}/archive": {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path: {
+                readonly sessionId: string;
+            };
+            readonly cookie?: never;
+        };
+        readonly get?: never;
+        readonly put?: never;
+        /** Post Api Sessions SessionId Archive */
+        readonly post: operations["postSessionsBySessionIdArchive"];
         readonly delete?: never;
         readonly options?: never;
         readonly head?: never;
@@ -4874,6 +3481,66 @@ export type paths = {
         readonly put?: never;
         readonly post?: never;
         readonly delete?: never;
+        readonly options?: never;
+        readonly head?: never;
+        readonly patch?: never;
+        readonly trace?: never;
+    };
+    readonly "/api/sessions/{sessionId}/artifacts/{artifactId}/preview": {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path: {
+                readonly artifactId: string;
+                readonly sessionId: string;
+            };
+            readonly cookie?: never;
+        };
+        /** Get Api Sessions SessionId Artifacts ArtifactId Preview */
+        readonly get: operations["getSessionsBySessionIdArtifactsByArtifactIdPreview"];
+        readonly put?: never;
+        readonly post?: never;
+        readonly delete?: never;
+        readonly options?: never;
+        readonly head?: never;
+        readonly patch?: never;
+        readonly trace?: never;
+    };
+    readonly "/api/sessions/{sessionId}/attachments": {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path: {
+                readonly sessionId: string;
+            };
+            readonly cookie?: never;
+        };
+        /** Get Api Sessions SessionId Attachments */
+        readonly get: operations["getSessionsBySessionIdAttachments"];
+        readonly put?: never;
+        /** Post Api Sessions SessionId Attachments */
+        readonly post: operations["postSessionsBySessionIdAttachments"];
+        readonly delete?: never;
+        readonly options?: never;
+        readonly head?: never;
+        readonly patch?: never;
+        readonly trace?: never;
+    };
+    readonly "/api/sessions/{sessionId}/attachments/{attachmentId}": {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path: {
+                readonly attachmentId: string;
+                readonly sessionId: string;
+            };
+            readonly cookie?: never;
+        };
+        readonly get?: never;
+        readonly put?: never;
+        readonly post?: never;
+        /** Delete Api Sessions SessionId Attachments AttachmentId */
+        readonly delete: operations["deleteSessionsBySessionIdAttachmentsByAttachmentId"];
         readonly options?: never;
         readonly head?: never;
         readonly patch?: never;
@@ -4994,6 +3661,82 @@ export type paths = {
         readonly patch?: never;
         readonly trace?: never;
     };
+    readonly "/api/sessions/{sessionId}/compare": {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path: {
+                readonly sessionId: string;
+            };
+            readonly cookie?: never;
+        };
+        /** Get Api Sessions SessionId Compare */
+        readonly get: operations["getSessionsBySessionIdCompare"];
+        readonly put?: never;
+        readonly post?: never;
+        readonly delete?: never;
+        readonly options?: never;
+        readonly head?: never;
+        readonly patch?: never;
+        readonly trace?: never;
+    };
+    readonly "/api/sessions/{sessionId}/conversation-events/retention": {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path: {
+                readonly sessionId: string;
+            };
+            readonly cookie?: never;
+        };
+        /** Get Api Sessions SessionId Conversation Events Retention */
+        readonly get: operations["getSessionsBySessionIdConversationEventsRetention"];
+        readonly put?: never;
+        readonly post?: never;
+        readonly delete?: never;
+        readonly options?: never;
+        readonly head?: never;
+        readonly patch?: never;
+        readonly trace?: never;
+    };
+    readonly "/api/sessions/{sessionId}/conversation/interrupt": {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path: {
+                readonly sessionId: string;
+            };
+            readonly cookie?: never;
+        };
+        readonly get?: never;
+        readonly put?: never;
+        /** Post Api Sessions SessionId Conversation Interrupt */
+        readonly post: operations["postSessionsBySessionIdConversationInterrupt"];
+        readonly delete?: never;
+        readonly options?: never;
+        readonly head?: never;
+        readonly patch?: never;
+        readonly trace?: never;
+    };
+    readonly "/api/sessions/{sessionId}/dag-draft": {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path: {
+                readonly sessionId: string;
+            };
+            readonly cookie?: never;
+        };
+        readonly get?: never;
+        readonly put?: never;
+        /** Post Api Sessions SessionId Dag Draft */
+        readonly post: operations["postSessionsBySessionIdDagDraft"];
+        readonly delete?: never;
+        readonly options?: never;
+        readonly head?: never;
+        readonly patch?: never;
+        readonly trace?: never;
+    };
     readonly "/api/sessions/{sessionId}/dag-proposals": {
         readonly parameters: {
             readonly query?: never;
@@ -5002,71 +3745,10 @@ export type paths = {
             readonly cookie?: never;
         };
         /** List session DAG proposals */
-        readonly get: {
-            readonly parameters: {
-                readonly query?: never;
-                readonly header?: never;
-                readonly path: {
-                    readonly sessionId: string;
-                };
-                readonly cookie?: never;
-            };
-            readonly requestBody?: never;
-            readonly responses: {
-                /** @description DAG proposal summaries */
-                readonly 200: {
-                    headers: {
-                        readonly [name: string]: unknown;
-                    };
-                    content: {
-                        readonly "application/json": {
-                            readonly confirmed_proposal_id: string | null;
-                            readonly items: readonly components["schemas"]["DagProposalSummary"][];
-                        };
-                    };
-                };
-            };
-        };
+        readonly get: operations["getSessionsBySessionIdDagProposals"];
         readonly put?: never;
         /** Create durable DAG proposal for a session */
-        readonly post: {
-            readonly parameters: {
-                readonly query?: never;
-                readonly header?: never;
-                readonly path: {
-                    readonly sessionId: string;
-                };
-                readonly cookie?: never;
-            };
-            readonly requestBody?: {
-                readonly content: {
-                    readonly "application/json": components["schemas"]["CreateDagProposalRequest"];
-                };
-            };
-            readonly responses: {
-                /** @description DAG proposal created */
-                readonly 201: {
-                    headers: {
-                        readonly [name: string]: unknown;
-                    };
-                    content: {
-                        readonly "application/json": {
-                            readonly proposal: components["schemas"]["DagProposalRecord"];
-                            readonly session: Record<string, never>;
-                        };
-                    };
-                };
-                /** @description Proposal generation failed */
-                readonly 400: {
-                    headers: {
-                        readonly [name: string]: unknown;
-                    };
-                    content: {
-                        readonly "application/json": components["schemas"]["Error"];
-                    };
-                };
-            };
-        };
+        readonly post: operations["postSessionsBySessionIdDagProposals"];
         readonly delete?: never;
         readonly options?: never;
         readonly head?: never;
@@ -5081,31 +3763,7 @@ export type paths = {
             readonly cookie?: never;
         };
         /** Get session DAG proposal */
-        readonly get: {
-            readonly parameters: {
-                readonly query?: never;
-                readonly header?: never;
-                readonly path: {
-                    readonly proposalId: string;
-                    readonly sessionId: string;
-                };
-                readonly cookie?: never;
-            };
-            readonly requestBody?: never;
-            readonly responses: {
-                /** @description DAG proposal detail */
-                readonly 200: {
-                    headers: {
-                        readonly [name: string]: unknown;
-                    };
-                    content: {
-                        readonly "application/json": {
-                            readonly proposal: components["schemas"]["DagProposalRecord"];
-                        };
-                    };
-                };
-            };
-        };
+        readonly get: operations["getSessionsBySessionIdDagProposalsByProposalId"];
         readonly put?: never;
         readonly post?: never;
         readonly delete?: never;
@@ -5128,35 +3786,7 @@ export type paths = {
         readonly options?: never;
         readonly head?: never;
         /** Replace editable DAG proposal assignments */
-        readonly patch: {
-            readonly parameters: {
-                readonly query?: never;
-                readonly header?: never;
-                readonly path: {
-                    readonly proposalId: string;
-                    readonly sessionId: string;
-                };
-                readonly cookie?: never;
-            };
-            readonly requestBody: {
-                readonly content: {
-                    readonly "application/json": components["schemas"]["UpdateDagProposalAssignmentsRequest"];
-                };
-            };
-            readonly responses: {
-                /** @description Assignments updated */
-                readonly 200: {
-                    headers: {
-                        readonly [name: string]: unknown;
-                    };
-                    content: {
-                        readonly "application/json": {
-                            readonly proposal: components["schemas"]["DagProposalRecord"];
-                        };
-                    };
-                };
-            };
-        };
+        readonly patch: operations["patchSessionsBySessionIdDagProposalsByProposalIdAssignments"];
         readonly trace?: never;
     };
     readonly "/api/sessions/{sessionId}/dag-proposals/{proposalId}/confirm": {
@@ -5169,38 +3799,7 @@ export type paths = {
         readonly get?: never;
         readonly put?: never;
         /** Confirm a DAG proposal as the session execution source */
-        readonly post: {
-            readonly parameters: {
-                readonly query?: never;
-                readonly header?: never;
-                readonly path: {
-                    readonly proposalId: string;
-                    readonly sessionId: string;
-                };
-                readonly cookie?: never;
-            };
-            readonly requestBody?: {
-                readonly content: {
-                    readonly "application/json": components["schemas"]["ConfirmDagProposalRequest"];
-                };
-            };
-            readonly responses: {
-                /** @description Proposal confirmed */
-                readonly 200: {
-                    headers: {
-                        readonly [name: string]: unknown;
-                    };
-                    content: {
-                        readonly "application/json": {
-                            readonly agent_dag: components["schemas"]["AgentDag"];
-                            readonly message: Record<string, never>;
-                            readonly proposal: components["schemas"]["DagProposalRecord"];
-                            readonly session: Record<string, never>;
-                        };
-                    };
-                };
-            };
-        };
+        readonly post: operations["postSessionsBySessionIdDagProposalsByProposalIdConfirm"];
         readonly delete?: never;
         readonly options?: never;
         readonly head?: never;
@@ -5217,35 +3816,7 @@ export type paths = {
         readonly get?: never;
         readonly put?: never;
         /** Reject a DAG proposal */
-        readonly post: {
-            readonly parameters: {
-                readonly query?: never;
-                readonly header?: never;
-                readonly path: {
-                    readonly proposalId: string;
-                    readonly sessionId: string;
-                };
-                readonly cookie?: never;
-            };
-            readonly requestBody?: {
-                readonly content: {
-                    readonly "application/json": components["schemas"]["RejectDagProposalRequest"];
-                };
-            };
-            readonly responses: {
-                /** @description Proposal rejected */
-                readonly 200: {
-                    headers: {
-                        readonly [name: string]: unknown;
-                    };
-                    content: {
-                        readonly "application/json": {
-                            readonly proposal: components["schemas"]["DagProposalRecord"];
-                        };
-                    };
-                };
-            };
-        };
+        readonly post: operations["postSessionsBySessionIdDagProposalsByProposalIdReject"];
         readonly delete?: never;
         readonly options?: never;
         readonly head?: never;
@@ -5262,37 +3833,7 @@ export type paths = {
         readonly get?: never;
         readonly put?: never;
         /** Supersede a DAG proposal with a newer proposal */
-        readonly post: {
-            readonly parameters: {
-                readonly query?: never;
-                readonly header?: never;
-                readonly path: {
-                    readonly proposalId: string;
-                    readonly sessionId: string;
-                };
-                readonly cookie?: never;
-            };
-            readonly requestBody?: {
-                readonly content: {
-                    readonly "application/json": components["schemas"]["SupersedeDagProposalRequest"];
-                };
-            };
-            readonly responses: {
-                /** @description Replacement proposal created */
-                readonly 201: {
-                    headers: {
-                        readonly [name: string]: unknown;
-                    };
-                    content: {
-                        readonly "application/json": {
-                            readonly proposal: components["schemas"]["DagProposalRecord"];
-                            readonly session?: Record<string, never>;
-                            readonly superseded_proposal: components["schemas"]["DagProposalRecord"];
-                        };
-                    };
-                };
-            };
-        };
+        readonly post: operations["postSessionsBySessionIdDagProposalsByProposalIdSupersede"];
         readonly delete?: never;
         readonly options?: never;
         readonly head?: never;
@@ -5310,6 +3851,44 @@ export type paths = {
         /** Select the Task execution path before its Proposal or Run is fixed */
         readonly put: operations["updateTaskExecutionRoute"];
         readonly post?: never;
+        readonly delete?: never;
+        readonly options?: never;
+        readonly head?: never;
+        readonly patch?: never;
+        readonly trace?: never;
+    };
+    readonly "/api/sessions/{sessionId}/hide": {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path: {
+                readonly sessionId: string;
+            };
+            readonly cookie?: never;
+        };
+        readonly get?: never;
+        readonly put?: never;
+        /** Post Api Sessions SessionId Hide */
+        readonly post: operations["postSessionsBySessionIdHide"];
+        readonly delete?: never;
+        readonly options?: never;
+        readonly head?: never;
+        readonly patch?: never;
+        readonly trace?: never;
+    };
+    readonly "/api/sessions/{sessionId}/interventions": {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path: {
+                readonly sessionId: string;
+            };
+            readonly cookie?: never;
+        };
+        readonly get?: never;
+        readonly put?: never;
+        /** Post Api Sessions SessionId Interventions */
+        readonly post: operations["postSessionsBySessionIdInterventions"];
         readonly delete?: never;
         readonly options?: never;
         readonly head?: never;
@@ -5431,6 +4010,23 @@ export type paths = {
         readonly patch?: never;
         readonly trace?: never;
     };
+    readonly "/api/sessions/{sessionId}/memory-reviews": {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path?: never;
+            readonly cookie?: never;
+        };
+        /** Inspect durable Memory review stages and observed activation feedback for a Session */
+        readonly get: operations["listSessionMemoryReviewFunnels"];
+        readonly put?: never;
+        readonly post?: never;
+        readonly delete?: never;
+        readonly options?: never;
+        readonly head?: never;
+        readonly patch?: never;
+        readonly trace?: never;
+    };
     readonly "/api/sessions/{sessionId}/memory-snapshot": {
         readonly parameters: {
             readonly query?: never;
@@ -5440,6 +4036,161 @@ export type paths = {
         };
         /** Get or lazily create the frozen Core Memory snapshot for a Session */
         readonly get: operations["getSessionCoreMemorySnapshot"];
+        readonly put?: never;
+        readonly post?: never;
+        readonly delete?: never;
+        readonly options?: never;
+        readonly head?: never;
+        readonly patch?: never;
+        readonly trace?: never;
+    };
+    readonly "/api/sessions/{sessionId}/messages": {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path: {
+                readonly sessionId: string;
+            };
+            readonly cookie?: never;
+        };
+        /** Get Api Sessions SessionId Messages */
+        readonly get: operations["getSessionsBySessionIdMessages"];
+        readonly put?: never;
+        /** Post Api Sessions SessionId Messages */
+        readonly post: operations["postSessionsBySessionIdMessages"];
+        readonly delete?: never;
+        readonly options?: never;
+        readonly head?: never;
+        readonly patch?: never;
+        readonly trace?: never;
+    };
+    readonly "/api/sessions/{sessionId}/patches/{patchId}/confirm": {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path: {
+                readonly patchId: string;
+                readonly sessionId: string;
+            };
+            readonly cookie?: never;
+        };
+        readonly get?: never;
+        readonly put?: never;
+        /** Post Api Sessions SessionId Patches PatchId Confirm */
+        readonly post: operations["postSessionsBySessionIdPatchesByPatchIdConfirm"];
+        readonly delete?: never;
+        readonly options?: never;
+        readonly head?: never;
+        readonly patch?: never;
+        readonly trace?: never;
+    };
+    readonly "/api/sessions/{sessionId}/patches/{patchId}/reject": {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path: {
+                readonly patchId: string;
+                readonly sessionId: string;
+            };
+            readonly cookie?: never;
+        };
+        readonly get?: never;
+        readonly put?: never;
+        /** Post Api Sessions SessionId Patches PatchId Reject */
+        readonly post: operations["postSessionsBySessionIdPatchesByPatchIdReject"];
+        readonly delete?: never;
+        readonly options?: never;
+        readonly head?: never;
+        readonly patch?: never;
+        readonly trace?: never;
+    };
+    readonly "/api/sessions/{sessionId}/plan": {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path: {
+                readonly sessionId: string;
+            };
+            readonly cookie?: never;
+        };
+        readonly get?: never;
+        readonly put?: never;
+        /** Post Api Sessions SessionId Plan */
+        readonly post: operations["postSessionsBySessionIdPlan"];
+        readonly delete?: never;
+        readonly options?: never;
+        readonly head?: never;
+        readonly patch?: never;
+        readonly trace?: never;
+    };
+    readonly "/api/sessions/{sessionId}/plan/confirm": {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path: {
+                readonly sessionId: string;
+            };
+            readonly cookie?: never;
+        };
+        readonly get?: never;
+        readonly put?: never;
+        /** Post Api Sessions SessionId Plan Confirm */
+        readonly post: operations["postSessionsBySessionIdPlanConfirm"];
+        readonly delete?: never;
+        readonly options?: never;
+        readonly head?: never;
+        readonly patch?: never;
+        readonly trace?: never;
+    };
+    readonly "/api/sessions/{sessionId}/plan/revise": {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path: {
+                readonly sessionId: string;
+            };
+            readonly cookie?: never;
+        };
+        readonly get?: never;
+        readonly put?: never;
+        /** Post Api Sessions SessionId Plan Revise */
+        readonly post: operations["postSessionsBySessionIdPlanRevise"];
+        readonly delete?: never;
+        readonly options?: never;
+        readonly head?: never;
+        readonly patch?: never;
+        readonly trace?: never;
+    };
+    readonly "/api/sessions/{sessionId}/runs": {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path: {
+                readonly sessionId: string;
+            };
+            readonly cookie?: never;
+        };
+        readonly get?: never;
+        readonly put?: never;
+        /** Post Api Sessions SessionId Runs */
+        readonly post: operations["postSessionsBySessionIdRuns"];
+        readonly delete?: never;
+        readonly options?: never;
+        readonly head?: never;
+        readonly patch?: never;
+        readonly trace?: never;
+    };
+    readonly "/api/sessions/{sessionId}/stream": {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path: {
+                readonly sessionId: string;
+            };
+            readonly cookie?: never;
+        };
+        /** Get Api Sessions SessionId Stream */
+        readonly get: operations["getSessionsBySessionIdStream"];
         readonly put?: never;
         readonly post?: never;
         readonly delete?: never;
@@ -5464,6 +4215,143 @@ export type paths = {
         readonly patch?: never;
         readonly trace?: never;
     };
+    readonly "/api/sessions/{sessionId}/unarchive": {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path: {
+                readonly sessionId: string;
+            };
+            readonly cookie?: never;
+        };
+        readonly get?: never;
+        readonly put?: never;
+        /** Post Api Sessions SessionId Unarchive */
+        readonly post: operations["postSessionsBySessionIdUnarchive"];
+        readonly delete?: never;
+        readonly options?: never;
+        readonly head?: never;
+        readonly patch?: never;
+        readonly trace?: never;
+    };
+    readonly "/api/sessions/{sessionId}/unhide": {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path: {
+                readonly sessionId: string;
+            };
+            readonly cookie?: never;
+        };
+        readonly get?: never;
+        readonly put?: never;
+        /** Post Api Sessions SessionId Unhide */
+        readonly post: operations["postSessionsBySessionIdUnhide"];
+        readonly delete?: never;
+        readonly options?: never;
+        readonly head?: never;
+        readonly patch?: never;
+        readonly trace?: never;
+    };
+    readonly "/api/sessions/{sessionId}/workflow-runs": {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path: {
+                readonly sessionId: string;
+            };
+            readonly cookie?: never;
+        };
+        /** Get Api Sessions SessionId Workflow Runs */
+        readonly get: operations["getSessionsBySessionIdWorkflowRuns"];
+        readonly put?: never;
+        readonly post?: never;
+        readonly delete?: never;
+        readonly options?: never;
+        readonly head?: never;
+        readonly patch?: never;
+        readonly trace?: never;
+    };
+    readonly "/api/sessions/{sessionId}/workflow-runs/{workflowRunId}": {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path: {
+                readonly sessionId: string;
+                readonly workflowRunId: string;
+            };
+            readonly cookie?: never;
+        };
+        /** Get Api Sessions SessionId Workflow Runs WorkflowRunId */
+        readonly get: operations["getSessionsBySessionIdWorkflowRunsByWorkflowRunId"];
+        readonly put?: never;
+        readonly post?: never;
+        readonly delete?: never;
+        readonly options?: never;
+        readonly head?: never;
+        readonly patch?: never;
+        readonly trace?: never;
+    };
+    readonly "/api/sessions/{sessionId}/workflow-runs/{workflowRunId}/attempts": {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path: {
+                readonly sessionId: string;
+                readonly workflowRunId: string;
+            };
+            readonly cookie?: never;
+        };
+        /** Get Api Sessions SessionId Workflow Runs WorkflowRunId Attempts */
+        readonly get: operations["getSessionsBySessionIdWorkflowRunsByWorkflowRunIdAttempts"];
+        readonly put?: never;
+        readonly post?: never;
+        readonly delete?: never;
+        readonly options?: never;
+        readonly head?: never;
+        readonly patch?: never;
+        readonly trace?: never;
+    };
+    readonly "/api/sessions/{sessionId}/workflow-runs/{workflowRunId}/events": {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path: {
+                readonly sessionId: string;
+                readonly workflowRunId: string;
+            };
+            readonly cookie?: never;
+        };
+        /** Get Api Sessions SessionId Workflow Runs WorkflowRunId Events */
+        readonly get: operations["getSessionsBySessionIdWorkflowRunsByWorkflowRunIdEvents"];
+        readonly put?: never;
+        readonly post?: never;
+        readonly delete?: never;
+        readonly options?: never;
+        readonly head?: never;
+        readonly patch?: never;
+        readonly trace?: never;
+    };
+    readonly "/api/sessions/{sessionId}/workflow-runs/{workflowRunId}/outputs": {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path: {
+                readonly sessionId: string;
+                readonly workflowRunId: string;
+            };
+            readonly cookie?: never;
+        };
+        /** Get Api Sessions SessionId Workflow Runs WorkflowRunId Outputs */
+        readonly get: operations["getSessionsBySessionIdWorkflowRunsByWorkflowRunIdOutputs"];
+        readonly put?: never;
+        readonly post?: never;
+        readonly delete?: never;
+        readonly options?: never;
+        readonly head?: never;
+        readonly patch?: never;
+        readonly trace?: never;
+    };
     readonly "/api/sessions/{sessionId}/workspace-binding": {
         readonly parameters: {
             readonly query?: never;
@@ -5480,6 +4368,23 @@ export type paths = {
         readonly patch?: never;
         readonly trace?: never;
     };
+    readonly "/api/sessions/bulk-archive": {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path?: never;
+            readonly cookie?: never;
+        };
+        readonly get?: never;
+        readonly put?: never;
+        /** Post Api Sessions Bulk Archive */
+        readonly post: operations["postSessionsBulkArchive"];
+        readonly delete?: never;
+        readonly options?: never;
+        readonly head?: never;
+        readonly patch?: never;
+        readonly trace?: never;
+    };
     readonly "/api/skill-host/evaluations": {
         readonly parameters: {
             readonly query?: never;
@@ -5488,44 +4393,10 @@ export type paths = {
             readonly cookie?: never;
         };
         /** List Skill quality evaluations */
-        readonly get: {
-            readonly parameters: {
-                readonly query?: never;
-                readonly header?: never;
-                readonly path?: never;
-                readonly cookie?: never;
-            };
-            readonly requestBody?: never;
-            readonly responses: {
-                /** @description Skill quality evaluations */
-                readonly 200: {
-                    headers: {
-                        readonly [name: string]: unknown;
-                    };
-                    content?: never;
-                };
-            };
-        };
+        readonly get: operations["getSkillHostEvaluations"];
         readonly put?: never;
         /** Record a Skill acceptance evaluation */
-        readonly post: {
-            readonly parameters: {
-                readonly query?: never;
-                readonly header?: never;
-                readonly path?: never;
-                readonly cookie?: never;
-            };
-            readonly requestBody?: never;
-            readonly responses: {
-                /** @description Recorded Skill evaluation */
-                readonly 201: {
-                    headers: {
-                        readonly [name: string]: unknown;
-                    };
-                    content?: never;
-                };
-            };
-        };
+        readonly post: operations["postSkillHostEvaluations"];
         readonly delete?: never;
         readonly options?: never;
         readonly head?: never;
@@ -5542,24 +4413,7 @@ export type paths = {
         readonly get?: never;
         readonly put?: never;
         /** Inspect Hermes Skill compatibility without installation */
-        readonly post: {
-            readonly parameters: {
-                readonly query?: never;
-                readonly header?: never;
-                readonly path?: never;
-                readonly cookie?: never;
-            };
-            readonly requestBody?: never;
-            readonly responses: {
-                /** @description Hermes compatibility report */
-                readonly 200: {
-                    headers: {
-                        readonly [name: string]: unknown;
-                    };
-                    content?: never;
-                };
-            };
-        };
+        readonly post: operations["postSkillHostHermesInspect"];
         readonly delete?: never;
         readonly options?: never;
         readonly head?: never;
@@ -5576,33 +4430,7 @@ export type paths = {
         readonly get?: never;
         readonly put?: never;
         /** Install a local Skill package into the selected Workspace */
-        readonly post: {
-            readonly parameters: {
-                readonly query?: never;
-                readonly header?: never;
-                readonly path?: never;
-                readonly cookie?: never;
-            };
-            readonly requestBody: {
-                readonly content: {
-                    readonly "application/json": {
-                        /** @default false */
-                        readonly approve_permission_delta?: boolean;
-                        readonly source_path: string;
-                        readonly workspace_id?: string;
-                    };
-                };
-            };
-            readonly responses: {
-                /** @description Installed Skill package */
-                readonly 201: {
-                    headers: {
-                        readonly [name: string]: unknown;
-                    };
-                    content?: never;
-                };
-            };
-        };
+        readonly post: operations["postSkillHostInstall"];
         readonly delete?: never;
         readonly options?: never;
         readonly head?: never;
@@ -5617,28 +4445,7 @@ export type paths = {
             readonly cookie?: never;
         };
         /** List Skill invocation history */
-        readonly get: {
-            readonly parameters: {
-                readonly query?: never;
-                readonly header?: never;
-                readonly path?: never;
-                readonly cookie?: never;
-            };
-            readonly requestBody?: never;
-            readonly responses: {
-                /** @description Skill invocation history */
-                readonly 200: {
-                    headers: {
-                        readonly [name: string]: unknown;
-                    };
-                    content: {
-                        readonly "application/json": {
-                            readonly items: readonly components["schemas"]["SkillInvocationRecord"][];
-                        };
-                    };
-                };
-            };
-        };
+        readonly get: operations["getSkillHostInvocations"];
         readonly put?: never;
         readonly post?: never;
         readonly delete?: never;
@@ -5655,24 +4462,7 @@ export type paths = {
             readonly cookie?: never;
         };
         /** Read locked Skill versions and digests */
-        readonly get: {
-            readonly parameters: {
-                readonly query?: never;
-                readonly header?: never;
-                readonly path?: never;
-                readonly cookie?: never;
-            };
-            readonly requestBody?: never;
-            readonly responses: {
-                /** @description Skill lockfile */
-                readonly 200: {
-                    headers: {
-                        readonly [name: string]: unknown;
-                    };
-                    content?: never;
-                };
-            };
-        };
+        readonly get: operations["getSkillHostLockfile"];
         readonly put?: never;
         readonly post?: never;
         readonly delete?: never;
@@ -5691,24 +4481,7 @@ export type paths = {
         readonly get?: never;
         readonly put?: never;
         /** Synchronize the Workspace Skill lockfile */
-        readonly post: {
-            readonly parameters: {
-                readonly query?: never;
-                readonly header?: never;
-                readonly path?: never;
-                readonly cookie?: never;
-            };
-            readonly requestBody?: never;
-            readonly responses: {
-                /** @description Synchronized Skill lockfile */
-                readonly 200: {
-                    headers: {
-                        readonly [name: string]: unknown;
-                    };
-                    content?: never;
-                };
-            };
-        };
+        readonly post: operations["postSkillHostLockfileSync"];
         readonly delete?: never;
         readonly options?: never;
         readonly head?: never;
@@ -5725,40 +4498,7 @@ export type paths = {
         readonly get?: never;
         readonly put?: never;
         /** Scan and install a package from a governed Skill source */
-        readonly post: {
-            readonly parameters: {
-                readonly query?: never;
-                readonly header?: never;
-                readonly path?: never;
-                readonly cookie?: never;
-            };
-            readonly requestBody: {
-                readonly content: {
-                    readonly "application/json": {
-                        /** @default false */
-                        readonly approve_permission_delta?: boolean;
-                        readonly source_id: string;
-                        readonly source_path: string;
-                    };
-                };
-            };
-            readonly responses: {
-                /** @description Installed Skill package */
-                readonly 201: {
-                    headers: {
-                        readonly [name: string]: unknown;
-                    };
-                    content?: never;
-                };
-                /** @description Permission delta requires explicit review */
-                readonly 409: {
-                    headers: {
-                        readonly [name: string]: unknown;
-                    };
-                    content?: never;
-                };
-            };
-        };
+        readonly post: operations["postSkillHostMarketplaceInstall"];
         readonly delete?: never;
         readonly options?: never;
         readonly head?: never;
@@ -5775,31 +4515,7 @@ export type paths = {
         readonly get?: never;
         readonly put?: never;
         /** Quarantine-scan a Skill package */
-        readonly post: {
-            readonly parameters: {
-                readonly query?: never;
-                readonly header?: never;
-                readonly path?: never;
-                readonly cookie?: never;
-            };
-            readonly requestBody: {
-                readonly content: {
-                    readonly "application/json": {
-                        readonly source_id?: string;
-                        readonly source_path: string;
-                    };
-                };
-            };
-            readonly responses: {
-                /** @description Skill package scan result */
-                readonly 200: {
-                    headers: {
-                        readonly [name: string]: unknown;
-                    };
-                    content?: never;
-                };
-            };
-        };
+        readonly post: operations["postSkillHostMarketplaceScan"];
         readonly delete?: never;
         readonly options?: never;
         readonly head?: never;
@@ -5814,24 +4530,7 @@ export type paths = {
             readonly cookie?: never;
         };
         /** Read Skill success, latency, compatibility, and Curator recommendations */
-        readonly get: {
-            readonly parameters: {
-                readonly query?: never;
-                readonly header?: never;
-                readonly path?: never;
-                readonly cookie?: never;
-            };
-            readonly requestBody?: never;
-            readonly responses: {
-                /** @description Skill observability summary */
-                readonly 200: {
-                    headers: {
-                        readonly [name: string]: unknown;
-                    };
-                    content?: never;
-                };
-            };
-        };
+        readonly get: operations["getSkillHostObservability"];
         readonly put?: never;
         readonly post?: never;
         readonly delete?: never;
@@ -5848,28 +4547,7 @@ export type paths = {
             readonly cookie?: never;
         };
         /** List executable Skill packages for the selected Workspace */
-        readonly get: {
-            readonly parameters: {
-                readonly query?: never;
-                readonly header?: never;
-                readonly path?: never;
-                readonly cookie?: never;
-            };
-            readonly requestBody?: never;
-            readonly responses: {
-                /** @description Skill package catalog */
-                readonly 200: {
-                    headers: {
-                        readonly [name: string]: unknown;
-                    };
-                    content: {
-                        readonly "application/json": {
-                            readonly items: readonly components["schemas"]["SkillPackageStatus"][];
-                        };
-                    };
-                };
-            };
-        };
+        readonly get: operations["getSkillHostPackages"];
         readonly put?: never;
         readonly post?: never;
         readonly delete?: never;
@@ -5886,26 +4564,7 @@ export type paths = {
             readonly cookie?: never;
         };
         /** Read one Skill package and its exact instructions */
-        readonly get: {
-            readonly parameters: {
-                readonly query?: never;
-                readonly header?: never;
-                readonly path: {
-                    readonly skillId: string;
-                };
-                readonly cookie?: never;
-            };
-            readonly requestBody?: never;
-            readonly responses: {
-                /** @description Skill package detail */
-                readonly 200: {
-                    headers: {
-                        readonly [name: string]: unknown;
-                    };
-                    content?: never;
-                };
-            };
-        };
+        readonly get: operations["getSkillHostPackagesBySkillId"];
         readonly put?: never;
         readonly post?: never;
         readonly delete?: never;
@@ -5924,26 +4583,7 @@ export type paths = {
         readonly get?: never;
         readonly put?: never;
         /** Disable a Skill package */
-        readonly post: {
-            readonly parameters: {
-                readonly query?: never;
-                readonly header?: never;
-                readonly path: {
-                    readonly skillId: string;
-                };
-                readonly cookie?: never;
-            };
-            readonly requestBody?: never;
-            readonly responses: {
-                /** @description Disabled Skill package */
-                readonly 200: {
-                    headers: {
-                        readonly [name: string]: unknown;
-                    };
-                    content?: never;
-                };
-            };
-        };
+        readonly post: operations["postSkillHostPackagesBySkillIdDisable"];
         readonly delete?: never;
         readonly options?: never;
         readonly head?: never;
@@ -5960,26 +4600,7 @@ export type paths = {
         readonly get?: never;
         readonly put?: never;
         /** Enable a Skill package */
-        readonly post: {
-            readonly parameters: {
-                readonly query?: never;
-                readonly header?: never;
-                readonly path: {
-                    readonly skillId: string;
-                };
-                readonly cookie?: never;
-            };
-            readonly requestBody?: never;
-            readonly responses: {
-                /** @description Enabled Skill package */
-                readonly 200: {
-                    headers: {
-                        readonly [name: string]: unknown;
-                    };
-                    content?: never;
-                };
-            };
-        };
+        readonly post: operations["postSkillHostPackagesBySkillIdEnable"];
         readonly delete?: never;
         readonly options?: never;
         readonly head?: never;
@@ -5996,26 +4617,7 @@ export type paths = {
         readonly get?: never;
         readonly put?: never;
         /** Roll back to a retained Skill package version */
-        readonly post: {
-            readonly parameters: {
-                readonly query?: never;
-                readonly header?: never;
-                readonly path: {
-                    readonly skillId: string;
-                };
-                readonly cookie?: never;
-            };
-            readonly requestBody?: never;
-            readonly responses: {
-                /** @description Restored Skill package */
-                readonly 200: {
-                    headers: {
-                        readonly [name: string]: unknown;
-                    };
-                    content?: never;
-                };
-            };
-        };
+        readonly post: operations["postSkillHostPackagesBySkillIdRollback"];
         readonly delete?: never;
         readonly options?: never;
         readonly head?: never;
@@ -6030,26 +4632,7 @@ export type paths = {
             readonly cookie?: never;
         };
         /** List retained Skill package versions */
-        readonly get: {
-            readonly parameters: {
-                readonly query?: never;
-                readonly header?: never;
-                readonly path: {
-                    readonly skillId: string;
-                };
-                readonly cookie?: never;
-            };
-            readonly requestBody?: never;
-            readonly responses: {
-                /** @description Retained Skill versions */
-                readonly 200: {
-                    headers: {
-                        readonly [name: string]: unknown;
-                    };
-                    content?: never;
-                };
-            };
-        };
+        readonly get: operations["getSkillHostPackagesBySkillIdVersions"];
         readonly put?: never;
         readonly post?: never;
         readonly delete?: never;
@@ -6083,45 +4666,9 @@ export type paths = {
             readonly cookie?: never;
         };
         /** Read the Workspace Skill activation and trust policy */
-        readonly get: {
-            readonly parameters: {
-                readonly query?: never;
-                readonly header?: never;
-                readonly path?: never;
-                readonly cookie?: never;
-            };
-            readonly requestBody?: never;
-            readonly responses: {
-                /** @description Workspace Skill profile */
-                readonly 200: {
-                    headers: {
-                        readonly [name: string]: unknown;
-                    };
-                    content: {
-                        readonly "application/json": components["schemas"]["SkillWorkspaceProfile"];
-                    };
-                };
-            };
-        };
+        readonly get: operations["getSkillHostProfile"];
         /** Update the Workspace Skill activation and trust policy */
-        readonly put: {
-            readonly parameters: {
-                readonly query?: never;
-                readonly header?: never;
-                readonly path?: never;
-                readonly cookie?: never;
-            };
-            readonly requestBody?: never;
-            readonly responses: {
-                /** @description Updated Workspace Skill profile */
-                readonly 200: {
-                    headers: {
-                        readonly [name: string]: unknown;
-                    };
-                    content?: never;
-                };
-            };
-        };
+        readonly put: operations["updateSkillHostProfile"];
         readonly post?: never;
         readonly delete?: never;
         readonly options?: never;
@@ -6139,24 +4686,7 @@ export type paths = {
         readonly get?: never;
         readonly put?: never;
         /** Reload Skill package discovery */
-        readonly post: {
-            readonly parameters: {
-                readonly query?: never;
-                readonly header?: never;
-                readonly path?: never;
-                readonly cookie?: never;
-            };
-            readonly requestBody?: never;
-            readonly responses: {
-                /** @description Reloaded package catalog */
-                readonly 200: {
-                    headers: {
-                        readonly [name: string]: unknown;
-                    };
-                    content?: never;
-                };
-            };
-        };
+        readonly post: operations["postSkillHostReload"];
         readonly delete?: never;
         readonly options?: never;
         readonly head?: never;
@@ -6171,44 +4701,10 @@ export type paths = {
             readonly cookie?: never;
         };
         /** List Skill catalog sources */
-        readonly get: {
-            readonly parameters: {
-                readonly query?: never;
-                readonly header?: never;
-                readonly path?: never;
-                readonly cookie?: never;
-            };
-            readonly requestBody?: never;
-            readonly responses: {
-                /** @description Skill catalog sources */
-                readonly 200: {
-                    headers: {
-                        readonly [name: string]: unknown;
-                    };
-                    content?: never;
-                };
-            };
-        };
+        readonly get: operations["getSkillHostSources"];
         readonly put?: never;
         /** Register a governed Skill catalog source */
-        readonly post: {
-            readonly parameters: {
-                readonly query?: never;
-                readonly header?: never;
-                readonly path?: never;
-                readonly cookie?: never;
-            };
-            readonly requestBody?: never;
-            readonly responses: {
-                /** @description Registered Skill catalog source */
-                readonly 201: {
-                    headers: {
-                        readonly [name: string]: unknown;
-                    };
-                    content?: never;
-                };
-            };
-        };
+        readonly post: operations["postSkillHostSources"];
         readonly delete?: never;
         readonly options?: never;
         readonly head?: never;
@@ -6271,63 +4767,10 @@ export type paths = {
             readonly cookie?: never;
         };
         /** List templates */
-        readonly get: {
-            readonly parameters: {
-                readonly query?: never;
-                readonly header?: never;
-                readonly path?: never;
-                readonly cookie?: never;
-            };
-            readonly requestBody?: never;
-            readonly responses: {
-                /** @description Template list */
-                readonly 200: {
-                    headers: {
-                        readonly [name: string]: unknown;
-                    };
-                    content: {
-                        readonly "application/json": {
-                            readonly items: readonly components["schemas"]["TemplateSummary"][];
-                        };
-                    };
-                };
-            };
-        };
+        readonly get: operations["getTemplates"];
         readonly put?: never;
         /** Create template */
-        readonly post: {
-            readonly parameters: {
-                readonly query?: never;
-                readonly header?: never;
-                readonly path?: never;
-                readonly cookie?: never;
-            };
-            readonly requestBody: {
-                readonly content: {
-                    readonly "application/json": components["schemas"]["CreateTemplateRequest"];
-                };
-            };
-            readonly responses: {
-                /** @description Created */
-                readonly 201: {
-                    headers: {
-                        readonly [name: string]: unknown;
-                    };
-                    content: {
-                        readonly "application/json": components["schemas"]["TemplateSummary"];
-                    };
-                };
-                /** @description Error */
-                readonly 400: {
-                    headers: {
-                        readonly [name: string]: unknown;
-                    };
-                    content: {
-                        readonly "application/json": components["schemas"]["Error"];
-                    };
-                };
-            };
-        };
+        readonly post: operations["postTemplates"];
         readonly delete?: never;
         readonly options?: never;
         readonly head?: never;
@@ -6342,55 +4785,9 @@ export type paths = {
             readonly cookie?: never;
         };
         /** Get template detail */
-        readonly get: {
-            readonly parameters: {
-                readonly query?: never;
-                readonly header?: never;
-                readonly path: {
-                    readonly templateId: string;
-                };
-                readonly cookie?: never;
-            };
-            readonly requestBody?: never;
-            readonly responses: {
-                /** @description Template detail */
-                readonly 200: {
-                    headers: {
-                        readonly [name: string]: unknown;
-                    };
-                    content: {
-                        readonly "application/json": Record<string, never>;
-                    };
-                };
-            };
-        };
+        readonly get: operations["getTemplatesByTemplateId"];
         /** Update template draft */
-        readonly put: {
-            readonly parameters: {
-                readonly query?: never;
-                readonly header?: never;
-                readonly path: {
-                    readonly templateId: string;
-                };
-                readonly cookie?: never;
-            };
-            readonly requestBody: {
-                readonly content: {
-                    readonly "application/json": Record<string, never>;
-                };
-            };
-            readonly responses: {
-                /** @description Updated */
-                readonly 200: {
-                    headers: {
-                        readonly [name: string]: unknown;
-                    };
-                    content: {
-                        readonly "application/json": Record<string, never>;
-                    };
-                };
-            };
-        };
+        readonly put: operations["updateTemplatesByTemplateId"];
         readonly post?: never;
         readonly delete?: never;
         readonly options?: never;
@@ -6408,28 +4805,7 @@ export type paths = {
         readonly get?: never;
         readonly put?: never;
         /** Archive template */
-        readonly post: {
-            readonly parameters: {
-                readonly query?: never;
-                readonly header?: never;
-                readonly path: {
-                    readonly templateId: string;
-                };
-                readonly cookie?: never;
-            };
-            readonly requestBody?: never;
-            readonly responses: {
-                /** @description Archived */
-                readonly 200: {
-                    headers: {
-                        readonly [name: string]: unknown;
-                    };
-                    content: {
-                        readonly "application/json": components["schemas"]["PublishTemplateResponse"];
-                    };
-                };
-            };
-        };
+        readonly post: operations["postTemplatesByTemplateIdArchive"];
         readonly delete?: never;
         readonly options?: never;
         readonly head?: never;
@@ -6446,30 +4822,24 @@ export type paths = {
         readonly get?: never;
         readonly put?: never;
         /** Derive a new draft template from source */
-        readonly post: {
-            readonly parameters: {
-                readonly query?: never;
-                readonly header?: never;
-                readonly path: {
-                    readonly templateId: string;
-                };
-                readonly cookie?: never;
-            };
-            readonly requestBody?: {
-                readonly content: {
-                    readonly "application/json": components["schemas"]["DeriveTemplateRequest"];
-                };
-            };
-            readonly responses: {
-                /** @description Draft derived */
-                readonly 201: {
-                    headers: {
-                        readonly [name: string]: unknown;
-                    };
-                    content?: never;
-                };
-            };
+        readonly post: operations["postTemplatesByTemplateIdDerive"];
+        readonly delete?: never;
+        readonly options?: never;
+        readonly head?: never;
+        readonly patch?: never;
+        readonly trace?: never;
+    };
+    readonly "/api/templates/{templateId}/export": {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path?: never;
+            readonly cookie?: never;
         };
+        /** Export a portable Workflow Template payload */
+        readonly get: operations["getTemplatesByTemplateIdExport"];
+        readonly put?: never;
+        readonly post?: never;
         readonly delete?: never;
         readonly options?: never;
         readonly head?: never;
@@ -6484,28 +4854,7 @@ export type paths = {
             readonly cookie?: never;
         };
         /** Get template lineage */
-        readonly get: {
-            readonly parameters: {
-                readonly query?: never;
-                readonly header?: never;
-                readonly path: {
-                    readonly templateId: string;
-                };
-                readonly cookie?: never;
-            };
-            readonly requestBody?: never;
-            readonly responses: {
-                /** @description Lineage */
-                readonly 200: {
-                    headers: {
-                        readonly [name: string]: unknown;
-                    };
-                    content: {
-                        readonly "application/json": components["schemas"]["TemplateLineageResponse"];
-                    };
-                };
-            };
-        };
+        readonly get: operations["getTemplatesByTemplateIdLineage"];
         readonly put?: never;
         readonly post?: never;
         readonly delete?: never;
@@ -6524,30 +4873,7 @@ export type paths = {
         readonly get?: never;
         readonly put?: never;
         /** Create next-version draft from a published template */
-        readonly post: {
-            readonly parameters: {
-                readonly query?: never;
-                readonly header?: never;
-                readonly path: {
-                    readonly templateId: string;
-                };
-                readonly cookie?: never;
-            };
-            readonly requestBody?: {
-                readonly content: {
-                    readonly "application/json": components["schemas"]["DeriveTemplateRequest"];
-                };
-            };
-            readonly responses: {
-                /** @description Version draft created */
-                readonly 201: {
-                    headers: {
-                        readonly [name: string]: unknown;
-                    };
-                    content?: never;
-                };
-            };
-        };
+        readonly post: operations["postTemplatesByTemplateIdNewVersion"];
         readonly delete?: never;
         readonly options?: never;
         readonly head?: never;
@@ -6564,28 +4890,7 @@ export type paths = {
         readonly get?: never;
         readonly put?: never;
         /** Publish template version */
-        readonly post: {
-            readonly parameters: {
-                readonly query?: never;
-                readonly header?: never;
-                readonly path: {
-                    readonly templateId: string;
-                };
-                readonly cookie?: never;
-            };
-            readonly requestBody?: never;
-            readonly responses: {
-                /** @description Published */
-                readonly 200: {
-                    headers: {
-                        readonly [name: string]: unknown;
-                    };
-                    content: {
-                        readonly "application/json": components["schemas"]["PublishTemplateResponse"];
-                    };
-                };
-            };
-        };
+        readonly post: operations["postTemplatesByTemplateIdPublish"];
         readonly delete?: never;
         readonly options?: never;
         readonly head?: never;
@@ -6602,49 +4907,41 @@ export type paths = {
         readonly get?: never;
         readonly put?: never;
         /** Validate and canonically compile workflow mock input without executing it */
-        readonly post: {
-            readonly parameters: {
-                readonly query?: never;
-                readonly header?: never;
-                readonly path: {
-                    readonly templateId: string;
-                };
-                readonly cookie?: never;
-            };
-            readonly requestBody?: {
-                readonly content: {
-                    readonly "application/json": {
-                        readonly intent?: string;
-                        readonly mock_input?: Record<string, never>;
-                    };
-                };
-            };
-            readonly responses: {
-                /** @description Dry-run validation and compilation result. No agent, tool, or workspace execution is started. */
-                readonly 200: {
-                    headers: {
-                        readonly [name: string]: unknown;
-                    };
-                    content: {
-                        readonly "application/json": {
-                            readonly compilation: {
-                                readonly definition_id?: string;
-                                readonly edge_count?: number;
-                                /** @constant */
-                                readonly execution_started: false;
-                                readonly node_count?: number;
-                                readonly root_nodes?: readonly string[];
-                            };
-                            readonly mock_input: Record<string, never>;
-                            /** @constant */
-                            readonly mode: "dry_run";
-                            readonly passed: boolean;
-                            readonly validation: Record<string, never>;
-                        };
-                    };
-                };
-            };
+        readonly post: operations["postTemplatesByTemplateIdTest"];
+        readonly delete?: never;
+        readonly options?: never;
+        readonly head?: never;
+        readonly patch?: never;
+        readonly trace?: never;
+    };
+    readonly "/api/templates/derive-from-shared": {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path?: never;
+            readonly cookie?: never;
         };
+        readonly get?: never;
+        readonly put?: never;
+        /** Derive a draft from an authorized shared template payload */
+        readonly post: operations["postTemplatesDeriveFromShared"];
+        readonly delete?: never;
+        readonly options?: never;
+        readonly head?: never;
+        readonly patch?: never;
+        readonly trace?: never;
+    };
+    readonly "/api/templates/import": {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path?: never;
+            readonly cookie?: never;
+        };
+        readonly get?: never;
+        readonly put?: never;
+        /** Import a portable Workflow Template as a draft */
+        readonly post: operations["postTemplatesImport"];
         readonly delete?: never;
         readonly options?: never;
         readonly head?: never;
@@ -6694,6 +4991,23 @@ export type paths = {
         };
         readonly get?: never;
         readonly put: operations["updateWorkspaceMember"];
+        readonly post?: never;
+        readonly delete?: never;
+        readonly options?: never;
+        readonly head?: never;
+        readonly patch?: never;
+        readonly trace?: never;
+    };
+    readonly "/health": {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path?: never;
+            readonly cookie?: never;
+        };
+        /** Get Health */
+        readonly get: operations["get"];
+        readonly put?: never;
         readonly post?: never;
         readonly delete?: never;
         readonly options?: never;
@@ -7750,6 +6064,9 @@ export type components = {
             readonly credential_deleted: boolean;
             readonly deleted: boolean;
         };
+        readonly DeriveFromSharedTemplateRequest: components["schemas"]["DeriveTemplateRequest"] & {
+            readonly share_id: string;
+        };
         readonly DeriveTemplateRequest: {
             readonly description?: string;
             readonly metadata?: Record<string, never>;
@@ -8015,6 +6332,16 @@ export type components = {
         };
         readonly HumanInputSubmitRequest: {
             readonly payload: Record<string, never>;
+        };
+        readonly ImportTemplateRequest: {
+            readonly description?: string;
+            readonly metadata?: Record<string, never>;
+            readonly name?: string;
+            /** @description WorkflowTemplateExport envelope or its portable template payload */
+            readonly template?: components["schemas"]["WorkflowTemplateExport"] | {
+                readonly [key: string]: unknown;
+            };
+            readonly template_id?: string;
         };
         readonly LegacyConfirmDagProposalRequest: {
             readonly confirmed_by?: string;
@@ -8998,11 +7325,30 @@ export type components = {
         };
         readonly MobileHomeResponse: {
             readonly focus_run: components["schemas"]["MobileRunSummary"] | null;
+            readonly focus_session: {
+                readonly [key: string]: unknown;
+            } | null;
+            readonly focus_workflow: components["schemas"]["MobileWorkflowSummary"] | null;
             readonly inbox: Record<string, never>;
+            readonly missions: {
+                readonly [key: string]: unknown;
+            };
             readonly overview: Record<string, never>;
             readonly recent_runs: readonly components["schemas"]["MobileRunSummary"][];
+            readonly recent_sessions: readonly {
+                readonly [key: string]: unknown;
+            }[];
+            readonly recent_workflows: readonly components["schemas"]["MobileWorkflowSummary"][];
         };
         readonly MobileInboxItem: {
+            readonly action_id: string | null;
+            readonly actionable: boolean;
+            readonly blocked_reason: string | null;
+            readonly desktop_required: boolean;
+            readonly gate_id: string | null;
+            readonly input_schema: {
+                readonly [key: string]: unknown;
+            } | null;
             readonly intent: string;
             /** @enum {string} */
             readonly kind: "approval" | "human_input";
@@ -9011,10 +7357,14 @@ export type components = {
             readonly request_id: string;
             /** Format: date-time */
             readonly requested_at: string;
-            readonly run_id: string;
+            readonly run_id: string | null;
             readonly run_status: string;
+            readonly session_id: string | null;
+            /** @enum {string} */
+            readonly source: "workflow_gate" | "legacy_run" | "conversation_action";
             readonly summary: string;
-            readonly task: components["schemas"]["MobileTask"] | null;
+            readonly task: components["schemas"]["MobileTask"] | components["schemas"]["MobileWorkflowTask"] | null;
+            readonly workflow_run_id: string | null;
         };
         readonly MobileRunDetail: {
             readonly artifacts: readonly components["schemas"]["Artifact"][];
@@ -9065,6 +7415,57 @@ export type components = {
             readonly started_at: string | null;
             readonly status: string;
             readonly type: string;
+        };
+        readonly MobileWorkflowArtifact: {
+            readonly [key: string]: unknown;
+        };
+        readonly MobileWorkflowDetail: {
+            readonly artifacts: readonly components["schemas"]["MobileWorkflowArtifact"][];
+            readonly gates: readonly components["schemas"]["MobileWorkflowGate"][];
+            readonly next_actions: readonly string[];
+            readonly tasks: readonly components["schemas"]["MobileWorkflowTask"][];
+            readonly timeline: readonly components["schemas"]["MobileWorkflowTimeline"][];
+            readonly workflow: components["schemas"]["MobileWorkflowSummary"];
+        };
+        readonly MobileWorkflowGate: {
+            readonly [key: string]: unknown;
+        };
+        readonly MobileWorkflowSummary: {
+            readonly active: boolean;
+            readonly artifact_count: number;
+            readonly available_actions: readonly ("run" | "pause" | "resume" | "cancel" | "retry")[];
+            readonly current_blocker: string | null;
+            readonly next_action: string | null;
+            readonly objective: string;
+            readonly progress: {
+                readonly [key: string]: unknown;
+            };
+            readonly session_id: string;
+            readonly status: string;
+            readonly title: string;
+            /** Format: date-time */
+            readonly updated_at: string;
+            readonly workflow_run_id: string;
+        };
+        readonly MobileWorkflowTask: {
+            readonly agent_name: string;
+            readonly attempt: number;
+            readonly current_blocker: string | null;
+            readonly dag_id: string;
+            readonly kind: string;
+            readonly name: string;
+            readonly node_id: string;
+            readonly progress: {
+                readonly [key: string]: unknown;
+            };
+            readonly status: string;
+            readonly task_id: string;
+            /** Format: date-time */
+            readonly updated_at: string;
+            readonly workflow_run_id: string;
+        };
+        readonly MobileWorkflowTimeline: {
+            readonly [key: string]: unknown;
         };
         readonly NodeExecutionEvidence: {
             readonly agent_events: readonly components["schemas"]["AgentRunEvent"][];
@@ -9187,6 +7588,11 @@ export type components = {
             /** @constant */
             readonly schema_version: 1;
             readonly selected_template_id: string | null;
+            /**
+             * @description Canonical execution shape used by the runtime. This is the preferred field for new consumers.
+             * @enum {string}
+             */
+            readonly turn_execution_shape?: "direct" | "delegated" | "durable_dag";
         };
         readonly PlannerCandidatePlanRequest: {
             readonly inputs: Record<string, never>;
@@ -9285,6 +7691,19 @@ export type components = {
             /** @description Validation warnings. Includes required-input/DAG checks plus registry readiness checks for unknown or disabled Agents, unknown or disabled Skills, and Agent-denied Skills. */
             readonly warnings: readonly string[];
         };
+        readonly PluginPackageActivation: {
+            /** @constant */
+            readonly enabled: false;
+            readonly item: components["schemas"]["PluginPackageVersion"];
+        };
+        readonly PluginPackageVersion: {
+            readonly digest: string;
+            /** Format: date-time */
+            readonly installed_at: string;
+            readonly installed_by: string;
+            readonly plugin_id: string;
+            readonly version: string;
+        };
         readonly ProviderCapabilities: {
             readonly generation: boolean;
             readonly tool_continuation: boolean;
@@ -9305,6 +7724,8 @@ export type components = {
             readonly credential_env: string;
             /** @enum {string} */
             readonly credential_source: "managed" | "environment";
+            /** @enum {string} */
+            readonly credential_status: "configured" | "missing" | "unavailable";
             readonly default_model: string | null;
             /** @default 8 */
             readonly max_continuation_rounds: number;
@@ -9320,6 +7741,8 @@ export type components = {
                 readonly max_output_tokens: number;
                 readonly model: string;
             }[];
+            /** @description Latest server-recorded probe for each configured model. */
+            readonly model_verifications?: readonly components["schemas"]["ProviderConnection"]["verification"][];
             readonly models: readonly string[];
             readonly name: string;
             /** @enum {string} */
@@ -9999,7 +8422,7 @@ export type components = {
             readonly input_ref: string | null;
             readonly job_id: string;
             /** @enum {string} */
-            readonly kind: "prompt" | "model_turn" | "model_text" | "thinking" | "tool_call" | "tool_result" | "handoff" | "artifact_ref" | "error" | "usage" | "log";
+            readonly kind: "prompt" | "model_turn" | "model_text" | "thinking" | "tool_call" | "tool_result" | "handoff" | "artifact_ref" | "error" | "usage" | "log" | "degraded";
             readonly node_run_id: string;
             readonly output_ref: string | null;
             /** @enum {string} */
@@ -10460,6 +8883,28 @@ export type components = {
             readonly tool_call_id: string | null;
             readonly trace_id: string;
         };
+        readonly WorkflowTemplateExport: {
+            /** Format: date-time */
+            readonly exported_at: string;
+            /** @constant */
+            readonly kind: "workflow_template";
+            /** @constant */
+            readonly schema_version: 1;
+            readonly source: {
+                readonly name: string;
+                readonly template_id: string;
+                readonly version: number;
+            };
+            readonly template: {
+                readonly description: string;
+                readonly edges: readonly Record<string, never>[];
+                readonly input_schema: Record<string, never>;
+                readonly metadata: Record<string, never>;
+                readonly name: string;
+                readonly nodes: readonly Record<string, never>[];
+                readonly policy: Record<string, never>;
+            };
+        };
         readonly WorkspaceBindingResponse: {
             readonly binding: components["schemas"]["PublicWorkspaceBinding"] | null;
         };
@@ -10572,6 +9017,7 @@ export type SchemaDashboardObservabilityQuery = components['schemas']['Dashboard
 export type SchemaDashboardObservabilityRetention = components['schemas']['DashboardObservabilityRetention'];
 export type SchemaDashboardSummaryResponse = components['schemas']['DashboardSummaryResponse'];
 export type SchemaDeleteProviderConnectionResult = components['schemas']['DeleteProviderConnectionResult'];
+export type SchemaDeriveFromSharedTemplateRequest = components['schemas']['DeriveFromSharedTemplateRequest'];
 export type SchemaDeriveTemplateRequest = components['schemas']['DeriveTemplateRequest'];
 export type SchemaDoctorCheck = components['schemas']['DoctorCheck'];
 export type SchemaDoctorReport = components['schemas']['DoctorReport'];
@@ -10593,6 +9039,7 @@ export type SchemaGovernancePolicyRecord = components['schemas']['GovernancePoli
 export type SchemaGovernanceProtectedAction = components['schemas']['GovernanceProtectedAction'];
 export type SchemaHumanInputRecord = components['schemas']['HumanInputRecord'];
 export type SchemaHumanInputSubmitRequest = components['schemas']['HumanInputSubmitRequest'];
+export type SchemaImportTemplateRequest = components['schemas']['ImportTemplateRequest'];
 export type SchemaLegacyConfirmDagProposalRequest = components['schemas']['LegacyConfirmDagProposalRequest'];
 export type SchemaLegacyCreateDagProposalRequest = components['schemas']['LegacyCreateDagProposalRequest'];
 export type SchemaLegacyDagProposalAssignment = components['schemas']['LegacyDagProposalAssignment'];
@@ -10671,6 +9118,12 @@ export type SchemaMobileRunDetail = components['schemas']['MobileRunDetail'];
 export type SchemaMobileRunFollowUp = components['schemas']['MobileRunFollowUp'];
 export type SchemaMobileRunSummary = components['schemas']['MobileRunSummary'];
 export type SchemaMobileTask = components['schemas']['MobileTask'];
+export type SchemaMobileWorkflowArtifact = components['schemas']['MobileWorkflowArtifact'];
+export type SchemaMobileWorkflowDetail = components['schemas']['MobileWorkflowDetail'];
+export type SchemaMobileWorkflowGate = components['schemas']['MobileWorkflowGate'];
+export type SchemaMobileWorkflowSummary = components['schemas']['MobileWorkflowSummary'];
+export type SchemaMobileWorkflowTask = components['schemas']['MobileWorkflowTask'];
+export type SchemaMobileWorkflowTimeline = components['schemas']['MobileWorkflowTimeline'];
 export type SchemaNodeExecutionEvidence = components['schemas']['NodeExecutionEvidence'];
 export type SchemaNodeHandoffRecord = components['schemas']['NodeHandoffRecord'];
 export type SchemaNodeStatus = components['schemas']['NodeStatus'];
@@ -10686,6 +9139,8 @@ export type SchemaPlannerTemplateCandidate = components['schemas']['PlannerTempl
 export type SchemaPlannerTemplateSelectionRequest = components['schemas']['PlannerTemplateSelectionRequest'];
 export type SchemaPlannerTemplateSelectionResponse = components['schemas']['PlannerTemplateSelectionResponse'];
 export type SchemaPlannerValidationResult = components['schemas']['PlannerValidationResult'];
+export type SchemaPluginPackageActivation = components['schemas']['PluginPackageActivation'];
+export type SchemaPluginPackageVersion = components['schemas']['PluginPackageVersion'];
 export type SchemaProviderCapabilities = components['schemas']['ProviderCapabilities'];
 export type SchemaProviderConnection = components['schemas']['ProviderConnection'];
 export type SchemaProviderConnectionMigrationResult = components['schemas']['ProviderConnectionMigrationResult'];
@@ -10771,6 +9226,7 @@ export type SchemaUserScheduleRequest = components['schemas']['UserScheduleReque
 export type SchemaUserScheduleRun = components['schemas']['UserScheduleRun'];
 export type SchemaWorkerEvidenceSource = components['schemas']['WorkerEvidenceSource'];
 export type SchemaWorkerEvidenceTrace = components['schemas']['WorkerEvidenceTrace'];
+export type SchemaWorkflowTemplateExport = components['schemas']['WorkflowTemplateExport'];
 export type SchemaWorkspaceBindingResponse = components['schemas']['WorkspaceBindingResponse'];
 export type SchemaWorkspaceMemberRecord = components['schemas']['WorkspaceMemberRecord'];
 export type SchemaWorkspaceMembership = components['schemas']['WorkspaceMembership'];
@@ -10779,6 +9235,1152 @@ export type SchemaWorkspaceRecord = components['schemas']['WorkspaceRecord'];
 export type SchemaWorkspaceRole = components['schemas']['WorkspaceRole'];
 export type $defs = Record<string, never>;
 export interface operations {
+    readonly getAgentCatalog: {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path?: never;
+            readonly cookie?: never;
+        };
+        readonly requestBody?: never;
+        readonly responses: {
+            /** @description Request rejected */
+            readonly "4XX": {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": components["schemas"]["Error"];
+                };
+            };
+            /** @description Successful response */
+            readonly 200: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": {
+                        readonly [key: string]: unknown;
+                    };
+                };
+            };
+        };
+    };
+    readonly getAgentDags: {
+        readonly parameters: {
+            readonly query?: {
+                readonly before?: string;
+                readonly limit?: number;
+                readonly session_id?: string;
+            };
+            readonly header?: never;
+            readonly path?: never;
+            readonly cookie?: never;
+        };
+        readonly requestBody?: never;
+        readonly responses: {
+            /** @description Agent DAGs */
+            readonly 200: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": {
+                        readonly has_more: boolean;
+                        readonly items: readonly components["schemas"]["AgentDag"][];
+                        readonly next_before: string | null;
+                    };
+                };
+            };
+        };
+    };
+    readonly postAgentDags: {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path?: never;
+            readonly cookie?: never;
+        };
+        readonly requestBody: {
+            readonly content: {
+                readonly "application/json": {
+                    readonly [key: string]: unknown;
+                };
+            };
+        };
+        readonly responses: {
+            /** @description Agent DAG */
+            readonly 201: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": components["schemas"]["AgentDag"];
+                };
+            };
+        };
+    };
+    readonly getAgentDagsByDagId: {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path: {
+                readonly dagId: string;
+            };
+            readonly cookie?: never;
+        };
+        readonly requestBody?: never;
+        readonly responses: {
+            /** @description Agent DAG detail */
+            readonly 200: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": {
+                        readonly dag: components["schemas"]["AgentDag"];
+                        readonly gates: readonly components["schemas"]["AgentDagGate"][];
+                        readonly messages: readonly components["schemas"]["AgentMessage"][];
+                        readonly tasks: readonly components["schemas"]["AgentTask"][];
+                    };
+                };
+            };
+        };
+    };
+    readonly postAgentDagsByDagIdAggregate: {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path: {
+                readonly dagId: string;
+            };
+            readonly cookie?: never;
+        };
+        readonly requestBody?: never;
+        readonly responses: {
+            /** @description Request rejected */
+            readonly "4XX": {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": components["schemas"]["Error"];
+                };
+            };
+            /** @description Successful response */
+            readonly 200: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": {
+                        readonly [key: string]: unknown;
+                    };
+                };
+            };
+        };
+    };
+    readonly postAgentDagsByDagIdCancel: {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path: {
+                readonly dagId: string;
+            };
+            readonly cookie?: never;
+        };
+        readonly requestBody?: never;
+        readonly responses: {
+            /** @description Agent DAG cancelled */
+            readonly 200: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    readonly getAgentDagsByDagIdEvents: {
+        readonly parameters: {
+            readonly query?: {
+                readonly after_sequence?: number;
+                readonly limit?: number;
+            };
+            readonly header?: never;
+            readonly path: {
+                readonly dagId: string;
+            };
+            readonly cookie?: never;
+        };
+        readonly requestBody?: never;
+        readonly responses: {
+            /** @description Ordered orchestration events */
+            readonly 200: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": {
+                        readonly after_sequence: number;
+                        readonly has_more: boolean;
+                        readonly items: readonly components["schemas"]["AgentDagEvent"][];
+                        readonly next_after_sequence: number;
+                    };
+                };
+            };
+            /** @description Agent DAG not found */
+            readonly 404: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    readonly getAgentDagsByDagIdEventsStream: {
+        readonly parameters: {
+            readonly query?: {
+                readonly after_sequence?: number;
+            };
+            readonly header?: {
+                readonly "Last-Event-ID"?: number;
+            };
+            readonly path: {
+                readonly dagId: string;
+            };
+            readonly cookie?: never;
+        };
+        readonly requestBody?: never;
+        readonly responses: {
+            /** @description SSE stream using durable orchestration sequence ids */
+            readonly 200: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "text/event-stream": string;
+                };
+            };
+            /** @description Agent DAG not found */
+            readonly 404: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    readonly postAgentDagsByDagIdFork: {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path: {
+                readonly dagId: string;
+            };
+            readonly cookie?: never;
+        };
+        readonly requestBody?: {
+            readonly content: {
+                readonly "application/json": {
+                    readonly checkpoint_id?: string | null;
+                    readonly idempotency_key?: string;
+                    readonly state?: {
+                        readonly [key: string]: unknown;
+                    };
+                };
+            };
+        };
+        readonly responses: {
+            /** @description Forked Agent DAG */
+            readonly 201: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": {
+                        readonly fork: components["schemas"]["AgentDag"];
+                    };
+                };
+            };
+        };
+    };
+    readonly getAgentDagsByDagIdGates: {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path: {
+                readonly dagId: string;
+            };
+            readonly cookie?: never;
+        };
+        readonly requestBody?: never;
+        readonly responses: {
+            /** @description Agent DAG Gates */
+            readonly 200: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": {
+                        readonly items: readonly components["schemas"]["AgentDagGate"][];
+                    };
+                };
+            };
+        };
+    };
+    readonly postAgentDagsByDagIdGatesByGateIdResolve: {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path: {
+                readonly dagId: string;
+                readonly gateId: string;
+            };
+            readonly cookie?: never;
+        };
+        readonly requestBody: {
+            readonly content: {
+                readonly "application/json": {
+                    readonly approved: boolean;
+                    readonly response?: {
+                        readonly [key: string]: unknown;
+                    };
+                };
+            };
+        };
+        readonly responses: {
+            /** @description Agent DAG Gate resolved */
+            readonly 200: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    readonly getAgentDagsByDagIdGrid: {
+        readonly parameters: {
+            readonly query?: {
+                readonly max_runs?: number;
+            };
+            readonly header?: never;
+            readonly path: {
+                readonly dagId: string;
+            };
+            readonly cookie?: never;
+        };
+        readonly requestBody?: never;
+        readonly responses: {
+            /** @description Agent DAG run comparison grid */
+            readonly 200: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": {
+                        readonly [key: string]: unknown;
+                    };
+                };
+            };
+            /** @description Agent DAG not found */
+            readonly 404: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    readonly getAgentDagsByDagIdNodesByNodeIdEvidence: {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path: {
+                readonly dagId: string;
+                readonly nodeId: string;
+            };
+            readonly cookie?: never;
+        };
+        readonly requestBody?: never;
+        readonly responses: {
+            /** @description Node execution evidence */
+            readonly 200: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": components["schemas"]["NodeExecutionEvidence"];
+                };
+            };
+            /** @description Agent DAG node not found */
+            readonly 404: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    readonly postAgentDagsByDagIdPause: {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path: {
+                readonly dagId: string;
+            };
+            readonly cookie?: never;
+        };
+        readonly requestBody?: {
+            readonly content: {
+                readonly "application/json": {
+                    readonly reason?: string;
+                };
+            };
+        };
+        readonly responses: {
+            /** @description Agent DAG paused and resumable */
+            readonly 200: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    readonly postAgentDagsByDagIdResume: {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path: {
+                readonly dagId: string;
+            };
+            readonly cookie?: never;
+        };
+        readonly requestBody?: {
+            readonly content: {
+                readonly "application/json": {
+                    readonly reason?: string;
+                };
+            };
+        };
+        readonly responses: {
+            /** @description Agent DAG resume accepted */
+            readonly 202: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    readonly postAgentDagsByDagIdRetry: {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path: {
+                readonly dagId: string;
+            };
+            readonly cookie?: never;
+        };
+        readonly requestBody?: never;
+        readonly responses: {
+            /** @description Agent DAG ready for retry */
+            readonly 200: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    readonly postAgentDagsByDagIdRun: {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path: {
+                readonly dagId: string;
+            };
+            readonly cookie?: never;
+        };
+        readonly requestBody?: never;
+        readonly responses: {
+            /** @description Agent DAG run result */
+            readonly 200: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    readonly getAgentDagsByDagIdStateEdits: {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path: {
+                readonly dagId: string;
+            };
+            readonly cookie?: never;
+        };
+        readonly requestBody?: never;
+        readonly responses: {
+            /** @description State edit proposals */
+            readonly 200: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": {
+                        readonly items: readonly components["schemas"]["AgentDagStateEdit"][];
+                    };
+                };
+            };
+        };
+    };
+    readonly postAgentDagsByDagIdStateEdits: {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path: {
+                readonly dagId: string;
+            };
+            readonly cookie?: never;
+        };
+        readonly requestBody: {
+            readonly content: {
+                readonly "application/json": {
+                    /** @description Map of dot paths to proposed values. */
+                    readonly changes: {
+                        readonly [key: string]: unknown;
+                    };
+                    readonly checkpoint_id?: string | null;
+                    readonly expected_state_revision?: number;
+                    readonly node_id?: string | null;
+                    readonly reason: string;
+                    /** @enum {string} */
+                    readonly resume_strategy?: "resume" | "fork" | "none";
+                };
+            };
+        };
+        readonly responses: {
+            /** @description Pending state edit proposal with before/after digests */
+            readonly 201: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": {
+                        readonly edit: components["schemas"]["AgentDagStateEdit"];
+                    };
+                };
+            };
+        };
+    };
+    readonly postAgentDagsByDagIdStateEditsByEditIdApply: {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path: {
+                readonly dagId: string;
+                readonly editId: string;
+            };
+            readonly cookie?: never;
+        };
+        readonly requestBody?: never;
+        readonly responses: {
+            /** @description Applied state edit */
+            readonly 200: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": {
+                        readonly edit: components["schemas"]["AgentDagStateEdit"];
+                        readonly resume_started: boolean;
+                    };
+                };
+            };
+        };
+    };
+    readonly postAgentDagsByDagIdStateEditsByEditIdReject: {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path: {
+                readonly dagId: string;
+                readonly editId: string;
+            };
+            readonly cookie?: never;
+        };
+        readonly requestBody?: {
+            readonly content: {
+                readonly "application/json": {
+                    readonly reason?: string;
+                };
+            };
+        };
+        readonly responses: {
+            /** @description Rejected state edit */
+            readonly 200: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    readonly postAgentDagsByDagIdTasks: {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path: {
+                readonly dagId: string;
+            };
+            readonly cookie?: never;
+        };
+        readonly requestBody: {
+            readonly content: {
+                readonly "application/json": {
+                    readonly [key: string]: unknown;
+                };
+            };
+        };
+        readonly responses: {
+            /** @description Agent DAG Task added */
+            readonly 201: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    readonly getAgentRuns: {
+        readonly parameters: {
+            readonly query?: {
+                readonly before?: string;
+                readonly limit?: number;
+                readonly status?: string;
+            };
+            readonly header?: never;
+            readonly path?: never;
+            readonly cookie?: never;
+        };
+        readonly requestBody?: never;
+        readonly responses: {
+            /** @description Agent runs */
+            readonly 200: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": {
+                        readonly has_more: boolean;
+                        readonly items: readonly components["schemas"]["AgentRun"][];
+                        readonly next_before: string | null;
+                    };
+                };
+            };
+        };
+    };
+    readonly getAgentRunsByAgentRunIdEvents: {
+        readonly parameters: {
+            readonly query?: {
+                readonly after_sequence?: number;
+                readonly limit?: number;
+            };
+            readonly header?: never;
+            readonly path: {
+                readonly agentRunId: string;
+            };
+            readonly cookie?: never;
+        };
+        readonly requestBody?: never;
+        readonly responses: {
+            /** @description Ordered AgentRun activity page */
+            readonly 200: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": {
+                        readonly after_sequence: number;
+                        readonly has_more: boolean;
+                        readonly items: readonly components["schemas"]["AgentRunEvent"][];
+                        readonly next_after_sequence: number;
+                    };
+                };
+            };
+            /** @description AgentRun not found */
+            readonly 404: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": components["schemas"]["Error"];
+                };
+            };
+        };
+    };
+    readonly getAgentRunsByAgentRunIdEventsStream: {
+        readonly parameters: {
+            readonly query?: {
+                readonly after_sequence?: number;
+            };
+            readonly header?: {
+                readonly "Last-Event-ID"?: number;
+            };
+            readonly path: {
+                readonly agentRunId: string;
+            };
+            readonly cookie?: never;
+        };
+        readonly requestBody?: never;
+        readonly responses: {
+            /** @description SSE stream. Each agent.event uses the durable sequence as its event id. */
+            readonly 200: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "text/event-stream": string;
+                };
+            };
+            /** @description AgentRun not found */
+            readonly 404: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": components["schemas"]["Error"];
+                };
+            };
+        };
+    };
+    readonly getAgentRunsByAgentRunIdInspection: {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path: {
+                readonly agentRunId: string;
+            };
+            readonly cookie?: never;
+        };
+        readonly requestBody?: never;
+        readonly responses: {
+            /** @description Request rejected */
+            readonly "4XX": {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": components["schemas"]["Error"];
+                };
+            };
+            /** @description Successful response */
+            readonly 200: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": {
+                        readonly [key: string]: unknown;
+                    };
+                };
+            };
+        };
+    };
+    readonly getAgentTeams: {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path?: never;
+            readonly cookie?: never;
+        };
+        readonly requestBody?: never;
+        readonly responses: {
+            /** @description Agent Teams */
+            readonly 200: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": {
+                        readonly items: readonly components["schemas"]["AgentTeam"][];
+                    };
+                };
+            };
+        };
+    };
+    readonly postAgentTeams: {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path?: never;
+            readonly cookie?: never;
+        };
+        readonly requestBody: {
+            readonly content: {
+                readonly "application/json": {
+                    readonly [key: string]: unknown;
+                };
+            };
+        };
+        readonly responses: {
+            /** @description Agent Team */
+            readonly 201: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": components["schemas"]["AgentTeam"];
+                };
+            };
+        };
+    };
+    readonly getAgents: {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path?: never;
+            readonly cookie?: never;
+        };
+        readonly requestBody?: never;
+        readonly responses: {
+            /** @description Agent registry */
+            readonly 200: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": {
+                        readonly deployments: readonly {
+                            readonly [key: string]: unknown;
+                        }[];
+                        readonly items: readonly components["schemas"]["AgentDefinition"][];
+                        readonly versions: readonly components["schemas"]["AgentVersion"][];
+                        readonly workflow_migration: {
+                            readonly [key: string]: unknown;
+                        };
+                    };
+                };
+            };
+        };
+    };
+    readonly postAgents: {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path?: never;
+            readonly cookie?: never;
+        };
+        readonly requestBody: {
+            readonly content: {
+                readonly "application/json": {
+                    readonly agent_id?: string;
+                    readonly description?: string;
+                    readonly name: string;
+                    readonly version?: {
+                        readonly [key: string]: unknown;
+                    };
+                };
+            };
+        };
+        readonly responses: {
+            /** @description Agent version published */
+            readonly 201: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    readonly getAgentsByAgentId: {
+        readonly parameters: {
+            readonly query?: {
+                readonly version?: number;
+            };
+            readonly header?: never;
+            readonly path: {
+                readonly agentId: string;
+            };
+            readonly cookie?: never;
+        };
+        readonly requestBody?: never;
+        readonly responses: {
+            /** @description Agent definition and version */
+            readonly 200: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    readonly postAgentsByAgentIdBind: {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path: {
+                readonly agentId: string;
+            };
+            readonly cookie?: never;
+        };
+        readonly requestBody?: {
+            readonly content: {
+                readonly "application/json": {
+                    readonly [key: string]: unknown;
+                };
+            };
+        };
+        readonly responses: {
+            /** @description Agent binding snapshot */
+            readonly 201: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": components["schemas"]["AgentBindingSnapshot"];
+                };
+            };
+        };
+    };
+    readonly postAgentsByAgentIdDisable: {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path: {
+                readonly agentId: string;
+            };
+            readonly cookie?: never;
+        };
+        readonly requestBody?: never;
+        readonly responses: {
+            /** @description Agent disabled */
+            readonly 200: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": components["schemas"]["AgentDefinition"];
+                };
+            };
+        };
+    };
+    readonly postAgentsRepairModelBindings: {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path?: never;
+            readonly cookie?: never;
+        };
+        readonly requestBody?: never;
+        readonly responses: {
+            /** @description Request rejected */
+            readonly "4XX": {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": components["schemas"]["Error"];
+                };
+            };
+            /** @description Successful response */
+            readonly 200: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": {
+                        readonly [key: string]: unknown;
+                    };
+                };
+            };
+        };
+    };
+    readonly postAgentsWorkflowMigrationBackupRestoreRehearsal: {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path?: never;
+            readonly cookie?: never;
+        };
+        readonly requestBody: {
+            readonly content: {
+                readonly "application/json": {
+                    readonly evidence_ref: string;
+                };
+            };
+        };
+        readonly responses: {
+            /** @description Request rejected */
+            readonly "4XX": {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": components["schemas"]["Error"];
+                };
+            };
+            /** @description Successful response */
+            readonly 201: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": {
+                        readonly [key: string]: unknown;
+                    };
+                };
+            };
+        };
+    };
+    readonly postAgentsWorkflowMigrationCompatibilityObservationStart: {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path?: never;
+            readonly cookie?: never;
+        };
+        readonly requestBody?: never;
+        readonly responses: {
+            /** @description Request rejected */
+            readonly "4XX": {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": components["schemas"]["Error"];
+                };
+            };
+            /** @description Successful response */
+            readonly 200: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": {
+                        readonly [key: string]: unknown;
+                    };
+                };
+            };
+        };
+    };
+    readonly getApprovals: {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path?: never;
+            readonly cookie?: never;
+        };
+        readonly requestBody?: never;
+        readonly responses: {
+            /** @description Approval list */
+            readonly 200: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": {
+                        readonly items: readonly Record<string, never>[];
+                    };
+                };
+            };
+        };
+    };
+    readonly postApprovalsByApprovalIdApprove: {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path: {
+                readonly approvalId: string;
+            };
+            readonly cookie?: never;
+        };
+        readonly requestBody: {
+            readonly content: {
+                readonly "application/json": components["schemas"]["CommentRequest"];
+            };
+        };
+        readonly responses: {
+            /** @description Approved */
+            readonly 200: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    readonly postApprovalsByApprovalIdReconcile: {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path: {
+                readonly approvalId: string;
+            };
+            readonly cookie?: never;
+        };
+        readonly requestBody: {
+            readonly content: {
+                readonly "application/json": {
+                    /** @enum {string} */
+                    readonly outcome: "succeeded" | "failed" | "retry";
+                    readonly response?: {
+                        readonly [key: string]: unknown;
+                    };
+                };
+            };
+        };
+        readonly responses: {
+            /** @description Reconciled approval */
+            readonly 200: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Invalid reconciliation request */
+            readonly 400: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Reconciliation gate not found */
+            readonly 404: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    readonly postApprovalsByApprovalIdReject: {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path: {
+                readonly approvalId: string;
+            };
+            readonly cookie?: never;
+        };
+        readonly requestBody: {
+            readonly content: {
+                readonly "application/json": components["schemas"]["CommentRequest"];
+            };
+        };
+        readonly responses: {
+            /** @description Rejected */
+            readonly 200: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
     readonly listSecurityAuditEvents: {
         readonly parameters: {
             readonly query?: {
@@ -10839,6 +10441,42 @@ export interface operations {
             };
         };
     };
+    readonly getDashboardSummary: {
+        readonly parameters: {
+            readonly query?: {
+                /** @description Compare the selected window with the immediately preceding equal-length period. Requires window_hours when set to previous. */
+                readonly compare?: "none" | "previous";
+                readonly correlation_limit?: number;
+                readonly status?: "all" | "active" | "terminal" | "completed" | "failed" | "cancelled";
+                /** @description Optional 1-720 hour runtime overlap window. Omit to preserve legacy all-run reliability aggregation. */
+                readonly window_hours?: number;
+            };
+            readonly header?: never;
+            readonly path?: never;
+            readonly cookie?: never;
+        };
+        readonly requestBody?: never;
+        readonly responses: {
+            /** @description Indexed dashboard summary */
+            readonly 200: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": components["schemas"]["DashboardSummaryResponse"];
+                };
+            };
+            /** @description Invalid observability filter */
+            readonly 400: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": components["schemas"]["Error"];
+                };
+            };
+        };
+    };
     readonly createDoctorReport: {
         readonly parameters: {
             readonly query?: never;
@@ -10868,6 +10506,68 @@ export interface operations {
                 };
                 content: {
                     readonly "application/json": components["schemas"]["Error"];
+                };
+            };
+        };
+    };
+    readonly getDiagnosticsRuntimeMemory: {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path?: never;
+            readonly cookie?: never;
+        };
+        readonly requestBody?: never;
+        readonly responses: {
+            /** @description Request rejected */
+            readonly "4XX": {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": components["schemas"]["Error"];
+                };
+            };
+            /** @description Successful response */
+            readonly 200: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": {
+                        readonly [key: string]: unknown;
+                    };
+                };
+            };
+        };
+    };
+    readonly getExecutionEffectiveness: {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path?: never;
+            readonly cookie?: never;
+        };
+        readonly requestBody?: never;
+        readonly responses: {
+            /** @description Request rejected */
+            readonly "4XX": {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": components["schemas"]["Error"];
+                };
+            };
+            /** @description Successful response */
+            readonly 200: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": {
+                        readonly [key: string]: unknown;
+                    };
                 };
             };
         };
@@ -11119,6 +10819,568 @@ export interface operations {
                 };
                 content: {
                     readonly "application/json": components["schemas"]["Error"];
+                };
+            };
+        };
+    };
+    readonly getHumanInputs: {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path?: never;
+            readonly cookie?: never;
+        };
+        readonly requestBody?: never;
+        readonly responses: {
+            /** @description Human input list */
+            readonly 200: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": {
+                        readonly items: readonly Record<string, never>[];
+                    };
+                };
+            };
+        };
+    };
+    readonly postHumanInputsByInputRequestIdSubmit: {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path: {
+                readonly inputRequestId: string;
+            };
+            readonly cookie?: never;
+        };
+        readonly requestBody: {
+            readonly content: {
+                readonly "application/json": components["schemas"]["HumanInputSubmitRequest"];
+            };
+        };
+        readonly responses: {
+            /** @description Submitted */
+            readonly 200: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    readonly postInternalDesktopBrowserPreviewsReconcile: {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path?: never;
+            readonly cookie?: never;
+        };
+        readonly requestBody?: never;
+        readonly responses: {
+            /** @description Request rejected */
+            readonly "4XX": {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": components["schemas"]["Error"];
+                };
+            };
+            /** @description Successful response */
+            readonly 200: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": {
+                        readonly [key: string]: unknown;
+                    };
+                };
+            };
+        };
+    };
+    readonly getInternalDesktopHealth: {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path?: never;
+            readonly cookie?: never;
+        };
+        readonly requestBody?: never;
+        readonly responses: {
+            /** @description Request rejected */
+            readonly "4XX": {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": components["schemas"]["Error"];
+                };
+            };
+            /** @description Successful response */
+            readonly 200: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": {
+                        readonly [key: string]: unknown;
+                    };
+                };
+            };
+        };
+    };
+    readonly postInternalDesktopProjects: {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path?: never;
+            readonly cookie?: never;
+        };
+        readonly requestBody?: never;
+        readonly responses: {
+            /** @description Request rejected */
+            readonly "4XX": {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": components["schemas"]["Error"];
+                };
+            };
+            /** @description Successful response */
+            readonly 200: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": {
+                        readonly [key: string]: unknown;
+                    };
+                };
+            };
+        };
+    };
+    readonly postInternalDesktopProjectsByProjectIdArchive: {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path: {
+                readonly projectId: string;
+            };
+            readonly cookie?: never;
+        };
+        readonly requestBody?: never;
+        readonly responses: {
+            /** @description Request rejected */
+            readonly "4XX": {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": components["schemas"]["Error"];
+                };
+            };
+            /** @description Successful response */
+            readonly 200: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": {
+                        readonly [key: string]: unknown;
+                    };
+                };
+            };
+        };
+    };
+    readonly postInternalDesktopRegistryMcpServers: {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path?: never;
+            readonly cookie?: never;
+        };
+        readonly requestBody?: never;
+        readonly responses: {
+            /** @description Request rejected */
+            readonly "4XX": {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": components["schemas"]["Error"];
+                };
+            };
+            /** @description Successful response */
+            readonly 200: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": {
+                        readonly [key: string]: unknown;
+                    };
+                };
+            };
+        };
+    };
+    readonly postInternalDesktopRegistryMcpServersByServerIdByOperation: {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path: {
+                readonly operation: string;
+                readonly serverId: string;
+            };
+            readonly cookie?: never;
+        };
+        readonly requestBody?: never;
+        readonly responses: {
+            /** @description Request rejected */
+            readonly "4XX": {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": components["schemas"]["Error"];
+                };
+            };
+            /** @description Successful response */
+            readonly 200: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": {
+                        readonly [key: string]: unknown;
+                    };
+                };
+            };
+        };
+    };
+    readonly getInternalDesktopSessionsBySessionIdBrowserPreviewOwner: {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path: {
+                readonly sessionId: string;
+            };
+            readonly cookie?: never;
+        };
+        readonly requestBody?: never;
+        readonly responses: {
+            /** @description Request rejected */
+            readonly "4XX": {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": components["schemas"]["Error"];
+                };
+            };
+            /** @description Successful response */
+            readonly 200: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": {
+                        readonly [key: string]: unknown;
+                    };
+                };
+            };
+        };
+    };
+    readonly postInternalDesktopSessionsBySessionIdBrowserPreviews: {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path: {
+                readonly sessionId: string;
+            };
+            readonly cookie?: never;
+        };
+        readonly requestBody?: never;
+        readonly responses: {
+            /** @description Request rejected */
+            readonly "4XX": {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": components["schemas"]["Error"];
+                };
+            };
+            /** @description Successful response */
+            readonly 200: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": {
+                        readonly [key: string]: unknown;
+                    };
+                };
+            };
+        };
+    };
+    readonly patchInternalDesktopSessionsBySessionIdBrowserPreviewsByPreviewId: {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path: {
+                readonly previewId: string;
+                readonly sessionId: string;
+            };
+            readonly cookie?: never;
+        };
+        readonly requestBody?: never;
+        readonly responses: {
+            /** @description Request rejected */
+            readonly "4XX": {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": components["schemas"]["Error"];
+                };
+            };
+            /** @description Successful response */
+            readonly 200: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": {
+                        readonly [key: string]: unknown;
+                    };
+                };
+            };
+        };
+    };
+    readonly postInternalDesktopSessionsBySessionIdBrowserPreviewsByPreviewIdClose: {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path: {
+                readonly previewId: string;
+                readonly sessionId: string;
+            };
+            readonly cookie?: never;
+        };
+        readonly requestBody?: never;
+        readonly responses: {
+            /** @description Request rejected */
+            readonly "4XX": {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": components["schemas"]["Error"];
+                };
+            };
+            /** @description Successful response */
+            readonly 200: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": {
+                        readonly [key: string]: unknown;
+                    };
+                };
+            };
+        };
+    };
+    readonly postInternalDesktopSessionsBySessionIdConversationActionsByActionIdResult: {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path: {
+                readonly actionId: string;
+                readonly sessionId: string;
+            };
+            readonly cookie?: never;
+        };
+        readonly requestBody?: never;
+        readonly responses: {
+            /** @description Request rejected */
+            readonly "4XX": {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": components["schemas"]["Error"];
+                };
+            };
+            /** @description Successful response */
+            readonly 200: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": {
+                        readonly [key: string]: unknown;
+                    };
+                };
+            };
+        };
+    };
+    readonly postInternalDesktopWorkspaceBindings: {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path?: never;
+            readonly cookie?: never;
+        };
+        readonly requestBody?: never;
+        readonly responses: {
+            /** @description Request rejected */
+            readonly "4XX": {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": components["schemas"]["Error"];
+                };
+            };
+            /** @description Successful response */
+            readonly 200: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": {
+                        readonly [key: string]: unknown;
+                    };
+                };
+            };
+        };
+    };
+    readonly postInternalDesktopWorkspaceBindingsByBindingIdRevoke: {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path: {
+                readonly bindingId: string;
+            };
+            readonly cookie?: never;
+        };
+        readonly requestBody?: never;
+        readonly responses: {
+            /** @description Request rejected */
+            readonly "4XX": {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": components["schemas"]["Error"];
+                };
+            };
+            /** @description Successful response */
+            readonly 200: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": {
+                        readonly [key: string]: unknown;
+                    };
+                };
+            };
+        };
+    };
+    readonly postInternalDesktopWorkspaceChangeSetsByChangeSetIdApply: {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path: {
+                readonly changeSetId: string;
+            };
+            readonly cookie?: never;
+        };
+        readonly requestBody?: never;
+        readonly responses: {
+            /** @description Request rejected */
+            readonly "4XX": {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": components["schemas"]["Error"];
+                };
+            };
+            /** @description Successful response */
+            readonly 200: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": {
+                        readonly [key: string]: unknown;
+                    };
+                };
+            };
+        };
+    };
+    readonly postInternalOpsExecutionDispatchSweep: {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path?: never;
+            readonly cookie?: never;
+        };
+        readonly requestBody?: never;
+        readonly responses: {
+            /** @description Maintenance triggered */
+            readonly 202: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": components["schemas"]["ExecutionMaintenanceResult"];
+                };
+            };
+            /** @description Maintenance unsupported for current adapter */
+            readonly 409: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": components["schemas"]["Error"];
+                };
+            };
+        };
+    };
+    readonly postInternalRuntimeReports: {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path?: never;
+            readonly cookie?: never;
+        };
+        readonly requestBody?: never;
+        readonly responses: {
+            /** @description Request rejected */
+            readonly "4XX": {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": components["schemas"]["Error"];
+                };
+            };
+            /** @description Successful response */
+            readonly 200: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": {
+                        readonly [key: string]: unknown;
+                    };
                 };
             };
         };
@@ -12425,6 +12687,70 @@ export interface operations {
             };
         };
     };
+    readonly getMissions: {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path?: never;
+            readonly cookie?: never;
+        };
+        readonly requestBody?: never;
+        readonly responses: {
+            /** @description Request rejected */
+            readonly "4XX": {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": components["schemas"]["Error"];
+                };
+            };
+            /** @description Successful response */
+            readonly 200: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": {
+                        readonly [key: string]: unknown;
+                    };
+                };
+            };
+        };
+    };
+    readonly getMissionsBySessionId: {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path: {
+                readonly sessionId: string;
+            };
+            readonly cookie?: never;
+        };
+        readonly requestBody?: never;
+        readonly responses: {
+            /** @description Request rejected */
+            readonly "4XX": {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": components["schemas"]["Error"];
+                };
+            };
+            /** @description Successful response */
+            readonly 200: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": {
+                        readonly [key: string]: unknown;
+                    };
+                };
+            };
+        };
+    };
     readonly getMissionMaterializerStatus: {
         readonly parameters: {
             readonly query?: never;
@@ -12518,6 +12844,396 @@ export interface operations {
             };
         };
     };
+    readonly getMissionsBySessionIdOrchestrationState: {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path: {
+                readonly sessionId: string;
+            };
+            readonly cookie?: never;
+        };
+        readonly requestBody?: never;
+        readonly responses: {
+            /** @description Request rejected */
+            readonly "4XX": {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": components["schemas"]["Error"];
+                };
+            };
+            /** @description Successful response */
+            readonly 200: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": {
+                        readonly [key: string]: unknown;
+                    };
+                };
+            };
+        };
+    };
+    readonly getMobileHomeOverview: {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path?: never;
+            readonly cookie?: never;
+        };
+        readonly requestBody?: never;
+        readonly responses: {
+            /** @description Mobile home payload */
+            readonly 200: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": components["schemas"]["MobileHomeResponse"];
+                };
+            };
+        };
+    };
+    readonly getMobileInboxItems: {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path?: never;
+            readonly cookie?: never;
+        };
+        readonly requestBody?: never;
+        readonly responses: {
+            /** @description Mobile inbox payload */
+            readonly 200: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": {
+                        readonly items: readonly components["schemas"]["MobileInboxItem"][];
+                    };
+                };
+            };
+        };
+    };
+    readonly listMobileRunSummaries: {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path?: never;
+            readonly cookie?: never;
+        };
+        readonly requestBody?: never;
+        readonly responses: {
+            /** @description Mobile run summaries */
+            readonly 200: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": {
+                        readonly items: readonly components["schemas"]["MobileRunSummary"][];
+                    };
+                };
+            };
+        };
+    };
+    readonly getMobileRunDetail: {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path: {
+                readonly runId: string;
+            };
+            readonly cookie?: never;
+        };
+        readonly requestBody?: never;
+        readonly responses: {
+            /** @description Mobile run detail */
+            readonly 200: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": components["schemas"]["MobileRunDetail"];
+                };
+            };
+        };
+    };
+    readonly getMobileRunFollowUp: {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path: {
+                readonly runId: string;
+            };
+            readonly cookie?: never;
+        };
+        readonly requestBody?: never;
+        readonly responses: {
+            /** @description Mobile run follow-up */
+            readonly 200: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": components["schemas"]["MobileRunFollowUp"];
+                };
+            };
+        };
+    };
+    readonly listMobileWorkflowSummaries: {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path?: never;
+            readonly cookie?: never;
+        };
+        readonly requestBody?: never;
+        readonly responses: {
+            /** @description Canonical Workflow summaries */
+            readonly 200: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": {
+                        readonly items: readonly components["schemas"]["MobileWorkflowSummary"][];
+                    };
+                };
+            };
+        };
+    };
+    readonly getMobileWorkflowDetail: {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path: {
+                readonly workflowRunId: string;
+            };
+            readonly cookie?: never;
+        };
+        readonly requestBody?: never;
+        readonly responses: {
+            /** @description Canonical Workflow detail */
+            readonly 200: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": components["schemas"]["MobileWorkflowDetail"];
+                };
+            };
+            /** @description Workflow not found in the selected workspace */
+            readonly 404: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    readonly getNotifications: {
+        readonly parameters: {
+            readonly query?: {
+                readonly status?: "active" | "unread" | "all";
+            };
+            readonly header?: never;
+            readonly path?: never;
+            readonly cookie?: never;
+        };
+        readonly requestBody?: never;
+        readonly responses: {
+            /** @description Notification list */
+            readonly 200: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": {
+                        readonly items: readonly components["schemas"]["Notification"][];
+                    };
+                };
+            };
+        };
+    };
+    readonly postNotificationsByNotificationIdByAction: {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path: {
+                readonly action: "read" | "dismiss";
+                readonly notificationId: string;
+            };
+            readonly cookie?: never;
+        };
+        readonly requestBody?: never;
+        readonly responses: {
+            /** @description Updated notification */
+            readonly 200: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": components["schemas"]["Notification"];
+                };
+            };
+            /** @description Notification not found */
+            readonly 404: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    readonly postPlannerCandidatePlan: {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path?: never;
+            readonly cookie?: never;
+        };
+        readonly requestBody: {
+            readonly content: {
+                readonly "application/json": components["schemas"]["PlannerCandidatePlanRequest"];
+            };
+        };
+        readonly responses: {
+            /** @description Candidate plan */
+            readonly 200: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": components["schemas"]["PlannerCandidatePlanResponse"];
+                };
+            };
+            /** @description Invalid request or planning failed */
+            readonly 400: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": components["schemas"]["Error"];
+                };
+            };
+            /** @description Template not found */
+            readonly 404: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": components["schemas"]["Error"];
+                };
+            };
+            /** @description Template not published */
+            readonly 409: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": components["schemas"]["Error"];
+                };
+            };
+        };
+    };
+    readonly postPlannerDagDraft: {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path?: never;
+            readonly cookie?: never;
+        };
+        readonly requestBody: {
+            readonly content: {
+                readonly "application/json": components["schemas"]["PlannerDagDraftRequest"];
+            };
+        };
+        readonly responses: {
+            /** @description DAG draft */
+            readonly 200: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": components["schemas"]["PlannerDagDraftResponse"];
+                };
+            };
+            /** @description Invalid request or draft generation failed */
+            readonly 400: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": components["schemas"]["Error"];
+                };
+            };
+            /** @description Template not found */
+            readonly 404: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": components["schemas"]["Error"];
+                };
+            };
+            /** @description Template not published */
+            readonly 409: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": components["schemas"]["Error"];
+                };
+            };
+        };
+    };
+    readonly postPlannerTemplateSelection: {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path?: never;
+            readonly cookie?: never;
+        };
+        readonly requestBody: {
+            readonly content: {
+                readonly "application/json": components["schemas"]["PlannerTemplateSelectionRequest"];
+            };
+        };
+        readonly responses: {
+            /** @description Recommendation */
+            readonly 200: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": components["schemas"]["PlannerTemplateSelectionResponse"];
+                };
+            };
+            /** @description Invalid request */
+            readonly 400: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": components["schemas"]["Error"];
+                };
+            };
+            /** @description No published templates */
+            readonly 404: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": components["schemas"]["Error"];
+                };
+            };
+        };
+    };
     readonly listLocalProjects: {
         readonly parameters: {
             readonly query?: {
@@ -12536,6 +13252,1098 @@ export interface operations {
                 };
                 content: {
                     readonly "application/json": components["schemas"]["LocalProjectListResponse"];
+                };
+            };
+        };
+    };
+    readonly getRegistryCapabilities: {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path?: never;
+            readonly cookie?: never;
+        };
+        readonly requestBody?: never;
+        readonly responses: {
+            /** @description Request rejected */
+            readonly "4XX": {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": components["schemas"]["Error"];
+                };
+            };
+            /** @description Successful response */
+            readonly 200: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": {
+                        readonly [key: string]: unknown;
+                    };
+                };
+            };
+        };
+    };
+    readonly getRegistryCapabilityGrants: {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path?: never;
+            readonly cookie?: never;
+        };
+        readonly requestBody?: never;
+        readonly responses: {
+            /** @description Capability grants */
+            readonly 200: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    readonly postRegistryCapabilityGrants: {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path?: never;
+            readonly cookie?: never;
+        };
+        readonly requestBody: {
+            readonly content: {
+                readonly "application/json": {
+                    readonly capability_id: string;
+                    readonly scopes: readonly string[];
+                };
+            };
+        };
+        readonly responses: {
+            /** @description Capability grant created */
+            readonly 201: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Invalid grant */
+            readonly 400: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    readonly postRegistryCapabilityGrantsByGrantIdRevoke: {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path: {
+                readonly grantId: string;
+            };
+            readonly cookie?: never;
+        };
+        readonly requestBody?: never;
+        readonly responses: {
+            /** @description Capability grant revoked */
+            readonly 200: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Capability grant not found */
+            readonly 404: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    readonly getRegistryMcpConnectorPresets: {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path?: never;
+            readonly cookie?: never;
+        };
+        readonly requestBody?: never;
+        readonly responses: {
+            /** @description MCP connector presets */
+            readonly 200: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": {
+                        readonly items: readonly components["schemas"]["McpConnectorPreset"][];
+                    };
+                };
+            };
+        };
+    };
+    readonly getRegistryMcpServers: {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path?: never;
+            readonly cookie?: never;
+        };
+        readonly requestBody?: never;
+        readonly responses: {
+            /** @description MCP servers */
+            readonly 200: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": {
+                        readonly items: readonly components["schemas"]["McpServer"][];
+                    };
+                };
+            };
+        };
+    };
+    readonly postRegistryMcpServers: {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path?: never;
+            readonly cookie?: never;
+        };
+        readonly requestBody: {
+            readonly content: {
+                readonly "application/json": components["schemas"]["UpsertMcpServerRequest"];
+            };
+        };
+        readonly responses: {
+            /** @description MCP server saved */
+            readonly 201: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": components["schemas"]["McpServer"];
+                };
+            };
+            /** @description Desktop authorization is required for stdio */
+            readonly 403: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    readonly postRegistryMcpServersByServerIdDisable: {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path: {
+                readonly serverId: string;
+            };
+            readonly cookie?: never;
+        };
+        readonly requestBody?: never;
+        readonly responses: {
+            /** @description MCP server disabled */
+            readonly 200: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": components["schemas"]["McpServer"];
+                };
+            };
+        };
+    };
+    readonly postRegistryMcpServersByServerIdEnable: {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path: {
+                readonly serverId: string;
+            };
+            readonly cookie?: never;
+        };
+        readonly requestBody?: never;
+        readonly responses: {
+            /** @description MCP server enabled */
+            readonly 200: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": components["schemas"]["McpServer"];
+                };
+            };
+        };
+    };
+    readonly postRegistryMcpServersByServerIdTest: {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path: {
+                readonly serverId: string;
+            };
+            readonly cookie?: never;
+        };
+        readonly requestBody?: never;
+        readonly responses: {
+            /** @description MCP connection tested */
+            readonly 200: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": components["schemas"]["McpServer"];
+                };
+            };
+        };
+    };
+    readonly postRegistryMcpServersReload: {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path?: never;
+            readonly cookie?: never;
+        };
+        readonly requestBody?: never;
+        readonly responses: {
+            /** @description Reloaded MCP servers */
+            readonly 200: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": {
+                        readonly items: readonly components["schemas"]["McpServer"][];
+                    };
+                };
+            };
+        };
+    };
+    readonly getRegistryPlugins: {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path?: never;
+            readonly cookie?: never;
+        };
+        readonly requestBody?: never;
+        readonly responses: {
+            /** @description Request rejected */
+            readonly "4XX": {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": components["schemas"]["Error"];
+                };
+            };
+            /** @description Successful response */
+            readonly 200: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": {
+                        readonly [key: string]: unknown;
+                    };
+                };
+            };
+        };
+    };
+    readonly postRegistryPluginsByPluginIdDisable: {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path: {
+                readonly pluginId: string;
+            };
+            readonly cookie?: never;
+        };
+        readonly requestBody?: never;
+        readonly responses: {
+            /** @description Request rejected */
+            readonly "4XX": {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": components["schemas"]["Error"];
+                };
+            };
+            /** @description Successful response */
+            readonly 200: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": {
+                        readonly [key: string]: unknown;
+                    };
+                };
+            };
+        };
+    };
+    readonly postRegistryPluginsByPluginIdEnable: {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path: {
+                readonly pluginId: string;
+            };
+            readonly cookie?: never;
+        };
+        readonly requestBody?: never;
+        readonly responses: {
+            /** @description Request rejected */
+            readonly "4XX": {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": components["schemas"]["Error"];
+                };
+            };
+            /** @description Successful response */
+            readonly 200: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": {
+                        readonly [key: string]: unknown;
+                    };
+                };
+            };
+        };
+    };
+    readonly rollbackRegistryPluginPackage: {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path: {
+                readonly pluginId: string;
+            };
+            readonly cookie?: never;
+        };
+        readonly requestBody: {
+            readonly content: {
+                readonly "application/json": {
+                    readonly digest: string;
+                    readonly expected_current_digest: string | null;
+                };
+            };
+        };
+        readonly responses: {
+            /** @description Verified package restored and disabled */
+            readonly 200: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": components["schemas"]["PluginPackageActivation"];
+                };
+            };
+            /** @description Invalid version or content digest mismatch */
+            readonly 400: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Registry management permission required */
+            readonly 403: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Current digest changed; refresh before replacing */
+            readonly 409: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    readonly listRegistryPluginPackageVersions: {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path: {
+                readonly pluginId: string;
+            };
+            readonly cookie?: never;
+        };
+        readonly requestBody?: never;
+        readonly responses: {
+            /** @description Locally retained versions */
+            readonly 200: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": {
+                        readonly current_digest: string | null;
+                        readonly items: readonly components["schemas"]["PluginPackageVersion"][];
+                    };
+                };
+            };
+        };
+    };
+    readonly installRegistryPluginPackage: {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path?: never;
+            readonly cookie?: never;
+        };
+        readonly requestBody: {
+            readonly content: {
+                readonly "application/json": {
+                    readonly expected_current_digest?: string | null;
+                    readonly source_path: string;
+                };
+            };
+        };
+        readonly responses: {
+            /** @description Installed locally; enable with explicit scope approval separately */
+            readonly 201: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": components["schemas"]["PluginPackageActivation"];
+                };
+            };
+            /** @description Invalid package or reserved plugin identity */
+            readonly 400: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Registry management permission required */
+            readonly 403: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Current digest changed; refresh before replacing */
+            readonly 409: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    readonly postRegistryPluginsReload: {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path?: never;
+            readonly cookie?: never;
+        };
+        readonly requestBody?: never;
+        readonly responses: {
+            /** @description Request rejected */
+            readonly "4XX": {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": components["schemas"]["Error"];
+                };
+            };
+            /** @description Successful response */
+            readonly 200: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": {
+                        readonly [key: string]: unknown;
+                    };
+                };
+            };
+        };
+    };
+    readonly getRegistryProviderConnections: {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path?: never;
+            readonly cookie?: never;
+        };
+        readonly requestBody?: never;
+        readonly responses: {
+            /** @description Provider Connections */
+            readonly 200: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": {
+                        readonly items: readonly components["schemas"]["ProviderConnection"][];
+                    };
+                };
+            };
+        };
+    };
+    readonly postRegistryProviderConnections: {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path?: never;
+            readonly cookie?: never;
+        };
+        readonly requestBody: {
+            readonly content: {
+                readonly "application/json": components["schemas"]["UpsertProviderConnectionRequest"];
+            };
+        };
+        readonly responses: {
+            /** @description Provider Connection saved */
+            readonly 201: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": components["schemas"]["ProviderConnection"];
+                };
+            };
+        };
+    };
+    readonly getRegistryProviderConnectionsByConnectionId: {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path: {
+                readonly connectionId: string;
+            };
+            readonly cookie?: never;
+        };
+        readonly requestBody?: {
+            readonly content: {
+                readonly "application/json": {
+                    /** @description Declared model to verify instead of the Connection default. */
+                    readonly model?: string;
+                };
+            };
+        };
+        readonly responses: {
+            /** @description Provider Connection */
+            readonly 200: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": components["schemas"]["ProviderConnection"];
+                };
+            };
+        };
+    };
+    readonly deleteRegistryProviderConnectionsByConnectionId: {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path: {
+                readonly connectionId: string;
+            };
+            readonly cookie?: never;
+        };
+        readonly requestBody?: never;
+        readonly responses: {
+            /** @description Provider Connection and its managed credential were deleted */
+            readonly 200: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": components["schemas"]["DeleteProviderConnectionResult"];
+                };
+            };
+            /** @description Connection is active or still has references */
+            readonly 409: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": components["schemas"]["Error"];
+                };
+            };
+        };
+    };
+    readonly postRegistryProviderConnectionsByConnectionIdDisable: {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path: {
+                readonly connectionId: string;
+            };
+            readonly cookie?: never;
+        };
+        readonly requestBody?: never;
+        readonly responses: {
+            /** @description Disabled Provider Connection */
+            readonly 200: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": components["schemas"]["ProviderConnection"];
+                };
+            };
+        };
+    };
+    readonly postRegistryProviderConnectionsByConnectionIdEnable: {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path: {
+                readonly connectionId: string;
+            };
+            readonly cookie?: never;
+        };
+        readonly requestBody?: never;
+        readonly responses: {
+            /** @description Enabled Provider Connection */
+            readonly 200: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": components["schemas"]["ProviderConnection"];
+                };
+            };
+        };
+    };
+    readonly postRegistryProviderConnectionsByConnectionIdMigrate: {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path: {
+                readonly connectionId: string;
+            };
+            readonly cookie?: never;
+        };
+        readonly requestBody: {
+            readonly content: {
+                readonly "application/json": components["schemas"]["MigrateProviderConnectionRequest"];
+            };
+        };
+        readonly responses: {
+            /** @description Active Provider Connection references migrated */
+            readonly 200: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": components["schemas"]["ProviderConnectionMigrationResult"];
+                };
+            };
+            /** @description Running work blocks migration or the replacement is unavailable */
+            readonly 409: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": components["schemas"]["Error"];
+                };
+            };
+        };
+    };
+    readonly getRegistryProviderConnectionsByConnectionIdReferences: {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path: {
+                readonly connectionId: string;
+            };
+            readonly cookie?: never;
+        };
+        readonly requestBody?: never;
+        readonly responses: {
+            /** @description Provider Connection reference report */
+            readonly 200: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": components["schemas"]["ProviderConnectionReferenceReport"];
+                };
+            };
+        };
+    };
+    readonly postRegistryProviderConnectionsByConnectionIdTest: {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path: {
+                readonly connectionId: string;
+            };
+            readonly cookie?: never;
+        };
+        readonly requestBody?: never;
+        readonly responses: {
+            /** @description Provider Connection test completed */
+            readonly 200: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": {
+                        readonly connection: components["schemas"]["ProviderConnection"];
+                        readonly report: components["schemas"]["DoctorReport"];
+                        readonly verification: {
+                            readonly capabilities: components["schemas"]["ProviderCapabilities"];
+                            readonly detail: string;
+                            readonly duration_ms: number;
+                            readonly model: string | null;
+                            /** @enum {string} */
+                            readonly status: "verified" | "failed";
+                            /** Format: date-time */
+                            readonly tested_at: string;
+                            readonly timings: components["schemas"]["ProviderProbeTimings"];
+                        };
+                    };
+                };
+            };
+        };
+    };
+    readonly getRegistrySkills: {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path?: never;
+            readonly cookie?: never;
+        };
+        readonly requestBody?: never;
+        readonly responses: {
+            /** @description Skills */
+            readonly 200: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": {
+                        readonly items: readonly components["schemas"]["Skill"][];
+                    };
+                };
+            };
+        };
+    };
+    readonly postRegistrySkills: {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path?: never;
+            readonly cookie?: never;
+        };
+        readonly requestBody: {
+            readonly content: {
+                readonly "application/json": components["schemas"]["Skill"];
+            };
+        };
+        readonly responses: {
+            /** @description Skill upserted */
+            readonly 201: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    readonly getRegistrySkillsBySkillId: {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path: {
+                readonly skillId: string;
+            };
+            readonly cookie?: never;
+        };
+        readonly requestBody?: never;
+        readonly responses: {
+            /** @description Skill */
+            readonly 200: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": components["schemas"]["Skill"];
+                };
+            };
+        };
+    };
+    readonly postRegistrySkillsBySkillIdDisable: {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path: {
+                readonly skillId: string;
+            };
+            readonly cookie?: never;
+        };
+        readonly requestBody?: never;
+        readonly responses: {
+            /** @description Disabled */
+            readonly 200: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    readonly getRuns: {
+        readonly parameters: {
+            readonly query?: {
+                readonly status?: string;
+                readonly template_id?: string;
+            };
+            readonly header?: never;
+            readonly path?: never;
+            readonly cookie?: never;
+        };
+        readonly requestBody?: never;
+        readonly responses: {
+            /** @description Run list */
+            readonly 200: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": {
+                        readonly items: readonly components["schemas"]["RunSummary"][];
+                    };
+                };
+            };
+        };
+    };
+    readonly postRuns: {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path?: never;
+            readonly cookie?: never;
+        };
+        readonly requestBody: {
+            readonly content: {
+                readonly "application/json": components["schemas"]["CreateRunRequest"];
+            };
+        };
+        readonly responses: {
+            /** @description Created only by the legacy test fixture harness */
+            readonly 201: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": components["schemas"]["CreateRunResponse"];
+                };
+            };
+            /** @description Template is not published or strict run validation failed */
+            readonly 409: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": components["schemas"]["Error"] | components["schemas"]["RunValidationFailure"];
+                };
+            };
+            /** @description Direct legacy Run creation has been retired for production callers */
+            readonly 410: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": components["schemas"]["Error"];
+                };
+            };
+        };
+    };
+    readonly getRunsByRunId: {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path: {
+                readonly runId: string;
+            };
+            readonly cookie?: never;
+        };
+        readonly requestBody?: never;
+        readonly responses: {
+            /** @description Run detail */
+            readonly 200: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": components["schemas"]["RunDetail"];
+                };
+            };
+        };
+    };
+    readonly postRunsByRunIdActionsCancel: {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path: {
+                readonly runId: string;
+            };
+            readonly cookie?: never;
+        };
+        readonly requestBody?: never;
+        readonly responses: {
+            /** @description Cancelled */
+            readonly 200: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    readonly postRunsByRunIdActionsPause: {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path: {
+                readonly runId: string;
+            };
+            readonly cookie?: never;
+        };
+        readonly requestBody?: never;
+        readonly responses: {
+            /** @description Paused */
+            readonly 200: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    readonly postRunsByRunIdActionsResume: {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path: {
+                readonly runId: string;
+            };
+            readonly cookie?: never;
+        };
+        readonly requestBody?: never;
+        readonly responses: {
+            /** @description Resumed */
+            readonly 200: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    readonly getRunsByRunIdArtifacts: {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path: {
+                readonly runId: string;
+            };
+            readonly cookie?: never;
+        };
+        readonly requestBody?: never;
+        readonly responses: {
+            /** @description Artifact list */
+            readonly 200: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": {
+                        readonly items: readonly components["schemas"]["Artifact"][];
+                    };
+                };
+            };
+        };
+    };
+    readonly getRunsByRunIdArtifactsByArtifactId: {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path: {
+                readonly artifactId: string;
+                readonly runId: string;
+            };
+            readonly cookie?: never;
+        };
+        readonly requestBody?: never;
+        readonly responses: {
+            /** @description Request rejected */
+            readonly "4XX": {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": components["schemas"]["Error"];
+                };
+            };
+            /** @description Successful response */
+            readonly 200: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": {
+                        readonly [key: string]: unknown;
+                    };
+                };
+            };
+        };
+    };
+    readonly getRunsByRunIdArtifactsByArtifactIdDownload: {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path: {
+                readonly artifactId: string;
+                readonly runId: string;
+            };
+            readonly cookie?: never;
+        };
+        readonly requestBody?: never;
+        readonly responses: {
+            /** @description Request rejected */
+            readonly "4XX": {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": components["schemas"]["Error"];
+                };
+            };
+            /** @description Successful response */
+            readonly 200: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": {
+                        readonly [key: string]: unknown;
+                    };
                 };
             };
         };
@@ -12649,6 +14457,138 @@ export interface operations {
             };
         };
     };
+    readonly getRunsByRunIdEvents: {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path: {
+                readonly runId: string;
+            };
+            readonly cookie?: never;
+        };
+        readonly requestBody?: never;
+        readonly responses: {
+            /** @description Event list */
+            readonly 200: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": {
+                        readonly items: readonly components["schemas"]["Event"][];
+                    };
+                };
+            };
+        };
+    };
+    readonly getRunsByRunIdGraph: {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path: {
+                readonly runId: string;
+            };
+            readonly cookie?: never;
+        };
+        readonly requestBody?: never;
+        readonly responses: {
+            /** @description Request rejected */
+            readonly "4XX": {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": components["schemas"]["Error"];
+                };
+            };
+            /** @description Successful response */
+            readonly 200: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": {
+                        readonly [key: string]: unknown;
+                    };
+                };
+            };
+        };
+    };
+    readonly getRunsByRunIdNodes: {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path: {
+                readonly runId: string;
+            };
+            readonly cookie?: never;
+        };
+        readonly requestBody?: never;
+        readonly responses: {
+            /** @description Request rejected */
+            readonly "4XX": {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": components["schemas"]["Error"];
+                };
+            };
+            /** @description Successful response */
+            readonly 200: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": {
+                        readonly [key: string]: unknown;
+                    };
+                };
+            };
+        };
+    };
+    readonly postRunsByRunIdNodesByNodeRunIdActionsRetry: {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path: {
+                readonly nodeRunId: string;
+                readonly runId: string;
+            };
+            readonly cookie?: never;
+        };
+        readonly requestBody?: never;
+        readonly responses: {
+            /** @description Retried */
+            readonly 200: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    readonly postRunsByRunIdNodesByNodeRunIdActionsSkip: {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path: {
+                readonly nodeRunId: string;
+                readonly runId: string;
+            };
+            readonly cookie?: never;
+        };
+        readonly requestBody?: never;
+        readonly responses: {
+            /** @description Skipped */
+            readonly 200: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
     readonly createNodeFailureReplay: {
         readonly parameters: {
             readonly query?: never;
@@ -12688,6 +14628,39 @@ export interface operations {
                 };
                 content: {
                     readonly "application/json": components["schemas"]["Error"];
+                };
+            };
+        };
+    };
+    readonly getRunsByRunIdPlan: {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path: {
+                readonly runId: string;
+            };
+            readonly cookie?: never;
+        };
+        readonly requestBody?: never;
+        readonly responses: {
+            /** @description Request rejected */
+            readonly "4XX": {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": components["schemas"]["Error"];
+                };
+            };
+            /** @description Successful response */
+            readonly 200: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": {
+                        readonly [key: string]: unknown;
+                    };
                 };
             };
         };
@@ -12907,6 +14880,116 @@ export interface operations {
             };
         };
     };
+    readonly postRunsByRunIdReruns: {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: {
+                readonly "Idempotency-Key"?: string;
+            };
+            readonly path: {
+                readonly runId: string;
+            };
+            readonly cookie?: never;
+        };
+        readonly requestBody: {
+            readonly content: {
+                readonly "application/json": components["schemas"]["CreateRerunRequest"];
+            };
+        };
+        readonly responses: {
+            /** @description Existing linked rerun returned for the Idempotency-Key */
+            readonly 200: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": components["schemas"]["CreateRerunResponse"];
+                };
+            };
+            /** @description Linked rerun created */
+            readonly 201: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": components["schemas"]["CreateRerunResponse"];
+                };
+            };
+            /** @description Source run is not terminal or the Idempotency-Key conflicts */
+            readonly 409: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": components["schemas"]["Error"];
+                };
+            };
+        };
+    };
+    readonly getRunsByRunIdRoute: {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path: {
+                readonly runId: string;
+            };
+            readonly cookie?: never;
+        };
+        readonly requestBody?: never;
+        readonly responses: {
+            /** @description Canonical route snapshot */
+            readonly 200: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": components["schemas"]["RunRoute"];
+                };
+            };
+            /** @description Run route not found */
+            readonly 404: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": components["schemas"]["Error"];
+                };
+            };
+        };
+    };
+    readonly getRunsByRunIdRuntime: {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path: {
+                readonly runId: string;
+            };
+            readonly cookie?: never;
+        };
+        readonly requestBody?: never;
+        readonly responses: {
+            /** @description Request rejected */
+            readonly "4XX": {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": components["schemas"]["Error"];
+                };
+            };
+            /** @description Successful response */
+            readonly 200: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": {
+                        readonly [key: string]: unknown;
+                    };
+                };
+            };
+        };
+    };
     readonly listRunScorecards: {
         readonly parameters: {
             readonly query?: never;
@@ -13095,6 +15178,332 @@ export interface operations {
             };
         };
     };
+    readonly getRuntimeSummary: {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path?: never;
+            readonly cookie?: never;
+        };
+        readonly requestBody?: never;
+        readonly responses: {
+            /** @description Request rejected */
+            readonly "4XX": {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": components["schemas"]["Error"];
+                };
+            };
+            /** @description Successful response */
+            readonly 200: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": {
+                        readonly [key: string]: unknown;
+                    };
+                };
+            };
+        };
+    };
+    readonly getRuntimeWorkspaceChangeSets: {
+        readonly parameters: {
+            readonly query?: {
+                readonly before?: string;
+                readonly limit?: number;
+                readonly status?: "pending" | "applied" | "rejected" | "blocked" | "apply_failed";
+            };
+            readonly header?: never;
+            readonly path?: never;
+            readonly cookie?: never;
+        };
+        readonly requestBody?: never;
+        readonly responses: {
+            /** @description Workspace change set list */
+            readonly 200: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": {
+                        readonly has_more: boolean;
+                        readonly items: readonly components["schemas"]["RuntimeWorkspaceChangeSet"][];
+                        readonly next_before: string | null;
+                    };
+                };
+            };
+        };
+    };
+    readonly getRuntimeWorkspaceChangeSetsByChangeSetId: {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path: {
+                readonly changeSetId: string;
+            };
+            readonly cookie?: never;
+        };
+        readonly requestBody?: never;
+        readonly responses: {
+            /** @description Workspace change set */
+            readonly 200: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": components["schemas"]["RuntimeWorkspaceChangeSet"];
+                };
+            };
+            /** @description Not found */
+            readonly 404: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    readonly postRuntimeWorkspaceChangeSetsByChangeSetIdApply: {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path: {
+                readonly changeSetId: string;
+            };
+            readonly cookie?: never;
+        };
+        readonly requestBody?: {
+            readonly content: {
+                readonly "application/json": components["schemas"]["ApplyWorkspaceChangeSetRequest"];
+            };
+        };
+        readonly responses: {
+            /** @description Applied change set */
+            readonly 200: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": components["schemas"]["RuntimeWorkspaceChangeSet"];
+                };
+            };
+            /** @description Source workspace changed or change set is not pending */
+            readonly 409: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    readonly postRuntimeWorkspaceChangeSetsByChangeSetIdReject: {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path: {
+                readonly changeSetId: string;
+            };
+            readonly cookie?: never;
+        };
+        readonly requestBody?: {
+            readonly content: {
+                readonly "application/json": components["schemas"]["CommentRequest"];
+            };
+        };
+        readonly responses: {
+            /** @description Rejected change set */
+            readonly 200: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": components["schemas"]["RuntimeWorkspaceChangeSet"];
+                };
+            };
+            /** @description Change set is not pending */
+            readonly 409: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    readonly getSchedules: {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path?: never;
+            readonly cookie?: never;
+        };
+        readonly requestBody?: never;
+        readonly responses: {
+            /** @description Schedule list */
+            readonly 200: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": {
+                        readonly items: readonly components["schemas"]["UserSchedule"][];
+                    };
+                };
+            };
+        };
+    };
+    readonly postSchedules: {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path?: never;
+            readonly cookie?: never;
+        };
+        readonly requestBody: {
+            readonly content: {
+                readonly "application/json": components["schemas"]["UserScheduleRequest"];
+            };
+        };
+        readonly responses: {
+            /** @description Created schedule */
+            readonly 201: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": components["schemas"]["UserSchedule"];
+                };
+            };
+            /** @description Invalid schedule */
+            readonly 400: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": components["schemas"]["Error"];
+                };
+            };
+        };
+    };
+    readonly deleteSchedulesByScheduleId: {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path: {
+                readonly scheduleId: string;
+            };
+            readonly cookie?: never;
+        };
+        readonly requestBody?: never;
+        readonly responses: {
+            /** @description Schedule deleted */
+            readonly 204: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Schedule not found */
+            readonly 404: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    readonly patchSchedulesByScheduleId: {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path: {
+                readonly scheduleId: string;
+            };
+            readonly cookie?: never;
+        };
+        readonly requestBody: {
+            readonly content: {
+                readonly "application/json": {
+                    readonly [key: string]: unknown;
+                };
+            };
+        };
+        readonly responses: {
+            /** @description Updated schedule */
+            readonly 200: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": components["schemas"]["UserSchedule"];
+                };
+            };
+            /** @description Schedule not found */
+            readonly 404: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    readonly postSchedulesByScheduleIdRun: {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path: {
+                readonly scheduleId: string;
+            };
+            readonly cookie?: never;
+        };
+        readonly requestBody?: never;
+        readonly responses: {
+            /** @description Completed or paused schedule run */
+            readonly 202: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": components["schemas"]["UserScheduleRun"];
+                };
+            };
+            /** @description Schedule is already running */
+            readonly 409: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    readonly getSchedulesByScheduleIdRuns: {
+        readonly parameters: {
+            readonly query?: {
+                readonly limit?: number;
+            };
+            readonly header?: never;
+            readonly path: {
+                readonly scheduleId: string;
+            };
+            readonly cookie?: never;
+        };
+        readonly requestBody?: never;
+        readonly responses: {
+            /** @description Schedule run list */
+            readonly 200: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": {
+                        readonly items: readonly components["schemas"]["UserScheduleRun"][];
+                    };
+                };
+            };
+        };
+    };
     readonly searchHistoricalSessions: {
         readonly parameters: {
             readonly query?: never;
@@ -13124,6 +15533,167 @@ export interface operations {
                 };
                 content: {
                     readonly "application/json": components["schemas"]["Error"];
+                };
+            };
+        };
+    };
+    readonly getSessions: {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path?: never;
+            readonly cookie?: never;
+        };
+        readonly requestBody?: never;
+        readonly responses: {
+            /** @description Request rejected */
+            readonly "4XX": {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": components["schemas"]["Error"];
+                };
+            };
+            /** @description Successful response */
+            readonly 200: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": {
+                        readonly [key: string]: unknown;
+                    };
+                };
+            };
+        };
+    };
+    readonly postSessions: {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path?: never;
+            readonly cookie?: never;
+        };
+        readonly requestBody?: never;
+        readonly responses: {
+            /** @description Request rejected */
+            readonly "4XX": {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": components["schemas"]["Error"];
+                };
+            };
+            /** @description Successful response */
+            readonly 200: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": {
+                        readonly [key: string]: unknown;
+                    };
+                };
+            };
+        };
+    };
+    readonly getSessionsBySessionId: {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path: {
+                readonly sessionId: string;
+            };
+            readonly cookie?: never;
+        };
+        readonly requestBody?: never;
+        readonly responses: {
+            /** @description Request rejected */
+            readonly "4XX": {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": components["schemas"]["Error"];
+                };
+            };
+            /** @description Successful response */
+            readonly 200: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": {
+                        readonly [key: string]: unknown;
+                    };
+                };
+            };
+        };
+    };
+    readonly deleteSessionsBySessionId: {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path: {
+                readonly sessionId: string;
+            };
+            readonly cookie?: never;
+        };
+        readonly requestBody?: never;
+        readonly responses: {
+            /** @description Request rejected */
+            readonly "4XX": {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": components["schemas"]["Error"];
+                };
+            };
+            /** @description Successful response */
+            readonly 200: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": {
+                        readonly [key: string]: unknown;
+                    };
+                };
+            };
+        };
+    };
+    readonly postSessionsBySessionIdArchive: {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path: {
+                readonly sessionId: string;
+            };
+            readonly cookie?: never;
+        };
+        readonly requestBody?: never;
+        readonly responses: {
+            /** @description Request rejected */
+            readonly "4XX": {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": components["schemas"]["Error"];
+                };
+            };
+            /** @description Successful response */
+            readonly 200: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": {
+                        readonly [key: string]: unknown;
+                    };
                 };
             };
         };
@@ -13231,6 +15801,140 @@ export interface operations {
                 };
                 content: {
                     readonly "application/json": components["schemas"]["Error"];
+                };
+            };
+        };
+    };
+    readonly getSessionsBySessionIdArtifactsByArtifactIdPreview: {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path: {
+                readonly artifactId: string;
+                readonly sessionId: string;
+            };
+            readonly cookie?: never;
+        };
+        readonly requestBody?: never;
+        readonly responses: {
+            /** @description Request rejected */
+            readonly "4XX": {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": components["schemas"]["Error"];
+                };
+            };
+            /** @description Successful response */
+            readonly 200: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": {
+                        readonly [key: string]: unknown;
+                    };
+                };
+            };
+        };
+    };
+    readonly getSessionsBySessionIdAttachments: {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path: {
+                readonly sessionId: string;
+            };
+            readonly cookie?: never;
+        };
+        readonly requestBody?: never;
+        readonly responses: {
+            /** @description Request rejected */
+            readonly "4XX": {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": components["schemas"]["Error"];
+                };
+            };
+            /** @description Successful response */
+            readonly 200: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": {
+                        readonly [key: string]: unknown;
+                    };
+                };
+            };
+        };
+    };
+    readonly postSessionsBySessionIdAttachments: {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path: {
+                readonly sessionId: string;
+            };
+            readonly cookie?: never;
+        };
+        readonly requestBody?: never;
+        readonly responses: {
+            /** @description Request rejected */
+            readonly "4XX": {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": components["schemas"]["Error"];
+                };
+            };
+            /** @description Successful response */
+            readonly 200: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": {
+                        readonly [key: string]: unknown;
+                    };
+                };
+            };
+        };
+    };
+    readonly deleteSessionsBySessionIdAttachmentsByAttachmentId: {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path: {
+                readonly attachmentId: string;
+                readonly sessionId: string;
+            };
+            readonly cookie?: never;
+        };
+        readonly requestBody?: never;
+        readonly responses: {
+            /** @description Request rejected */
+            readonly "4XX": {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": components["schemas"]["Error"];
+                };
+            };
+            /** @description Successful response */
+            readonly 200: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": {
+                        readonly [key: string]: unknown;
+                    };
                 };
             };
         };
@@ -13438,6 +16142,347 @@ export interface operations {
             };
         };
     };
+    readonly getSessionsBySessionIdCompare: {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path: {
+                readonly sessionId: string;
+            };
+            readonly cookie?: never;
+        };
+        readonly requestBody?: never;
+        readonly responses: {
+            /** @description Request rejected */
+            readonly "4XX": {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": components["schemas"]["Error"];
+                };
+            };
+            /** @description Successful response */
+            readonly 200: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": {
+                        readonly [key: string]: unknown;
+                    };
+                };
+            };
+        };
+    };
+    readonly getSessionsBySessionIdConversationEventsRetention: {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path: {
+                readonly sessionId: string;
+            };
+            readonly cookie?: never;
+        };
+        readonly requestBody?: never;
+        readonly responses: {
+            /** @description Request rejected */
+            readonly "4XX": {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": components["schemas"]["Error"];
+                };
+            };
+            /** @description Successful response */
+            readonly 200: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": {
+                        readonly [key: string]: unknown;
+                    };
+                };
+            };
+        };
+    };
+    readonly postSessionsBySessionIdConversationInterrupt: {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path: {
+                readonly sessionId: string;
+            };
+            readonly cookie?: never;
+        };
+        readonly requestBody?: never;
+        readonly responses: {
+            /** @description Request rejected */
+            readonly "4XX": {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": components["schemas"]["Error"];
+                };
+            };
+            /** @description Successful response */
+            readonly 200: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": {
+                        readonly [key: string]: unknown;
+                    };
+                };
+            };
+        };
+    };
+    readonly postSessionsBySessionIdDagDraft: {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path: {
+                readonly sessionId: string;
+            };
+            readonly cookie?: never;
+        };
+        readonly requestBody?: never;
+        readonly responses: {
+            /** @description Request rejected */
+            readonly "4XX": {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": components["schemas"]["Error"];
+                };
+            };
+            /** @description Successful response */
+            readonly 200: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": {
+                        readonly [key: string]: unknown;
+                    };
+                };
+            };
+        };
+    };
+    readonly getSessionsBySessionIdDagProposals: {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path: {
+                readonly sessionId: string;
+            };
+            readonly cookie?: never;
+        };
+        readonly requestBody?: never;
+        readonly responses: {
+            /** @description DAG proposal summaries */
+            readonly 200: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": {
+                        readonly confirmed_proposal_id: string | null;
+                        readonly items: readonly components["schemas"]["DagProposalSummary"][];
+                    };
+                };
+            };
+        };
+    };
+    readonly postSessionsBySessionIdDagProposals: {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path: {
+                readonly sessionId: string;
+            };
+            readonly cookie?: never;
+        };
+        readonly requestBody?: {
+            readonly content: {
+                readonly "application/json": components["schemas"]["CreateDagProposalRequest"];
+            };
+        };
+        readonly responses: {
+            /** @description DAG proposal created */
+            readonly 201: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": {
+                        readonly proposal: components["schemas"]["DagProposalRecord"];
+                        readonly session: Record<string, never>;
+                    };
+                };
+            };
+            /** @description Proposal generation failed */
+            readonly 400: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": components["schemas"]["Error"];
+                };
+            };
+        };
+    };
+    readonly getSessionsBySessionIdDagProposalsByProposalId: {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path: {
+                readonly proposalId: string;
+                readonly sessionId: string;
+            };
+            readonly cookie?: never;
+        };
+        readonly requestBody?: never;
+        readonly responses: {
+            /** @description DAG proposal detail */
+            readonly 200: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": {
+                        readonly proposal: components["schemas"]["DagProposalRecord"];
+                    };
+                };
+            };
+        };
+    };
+    readonly patchSessionsBySessionIdDagProposalsByProposalIdAssignments: {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path: {
+                readonly proposalId: string;
+                readonly sessionId: string;
+            };
+            readonly cookie?: never;
+        };
+        readonly requestBody: {
+            readonly content: {
+                readonly "application/json": components["schemas"]["UpdateDagProposalAssignmentsRequest"];
+            };
+        };
+        readonly responses: {
+            /** @description Assignments updated */
+            readonly 200: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": {
+                        readonly proposal: components["schemas"]["DagProposalRecord"];
+                    };
+                };
+            };
+        };
+    };
+    readonly postSessionsBySessionIdDagProposalsByProposalIdConfirm: {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path: {
+                readonly proposalId: string;
+                readonly sessionId: string;
+            };
+            readonly cookie?: never;
+        };
+        readonly requestBody?: {
+            readonly content: {
+                readonly "application/json": components["schemas"]["ConfirmDagProposalRequest"];
+            };
+        };
+        readonly responses: {
+            /** @description Proposal confirmed */
+            readonly 200: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": {
+                        readonly agent_dag: components["schemas"]["AgentDag"];
+                        readonly message: Record<string, never>;
+                        readonly proposal: components["schemas"]["DagProposalRecord"];
+                        readonly session: Record<string, never>;
+                    };
+                };
+            };
+        };
+    };
+    readonly postSessionsBySessionIdDagProposalsByProposalIdReject: {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path: {
+                readonly proposalId: string;
+                readonly sessionId: string;
+            };
+            readonly cookie?: never;
+        };
+        readonly requestBody?: {
+            readonly content: {
+                readonly "application/json": components["schemas"]["RejectDagProposalRequest"];
+            };
+        };
+        readonly responses: {
+            /** @description Proposal rejected */
+            readonly 200: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": {
+                        readonly proposal: components["schemas"]["DagProposalRecord"];
+                    };
+                };
+            };
+        };
+    };
+    readonly postSessionsBySessionIdDagProposalsByProposalIdSupersede: {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path: {
+                readonly proposalId: string;
+                readonly sessionId: string;
+            };
+            readonly cookie?: never;
+        };
+        readonly requestBody?: {
+            readonly content: {
+                readonly "application/json": components["schemas"]["SupersedeDagProposalRequest"];
+            };
+        };
+        readonly responses: {
+            /** @description Replacement proposal created */
+            readonly 201: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": {
+                        readonly proposal: components["schemas"]["DagProposalRecord"];
+                        readonly session?: Record<string, never>;
+                        readonly superseded_proposal: components["schemas"]["DagProposalRecord"];
+                    };
+                };
+            };
+        };
+    };
     readonly updateTaskExecutionRoute: {
         readonly parameters: {
             readonly query?: never;
@@ -13492,6 +16537,72 @@ export interface operations {
                 };
                 content: {
                     readonly "application/json": components["schemas"]["Error"];
+                };
+            };
+        };
+    };
+    readonly postSessionsBySessionIdHide: {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path: {
+                readonly sessionId: string;
+            };
+            readonly cookie?: never;
+        };
+        readonly requestBody?: never;
+        readonly responses: {
+            /** @description Request rejected */
+            readonly "4XX": {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": components["schemas"]["Error"];
+                };
+            };
+            /** @description Successful response */
+            readonly 200: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": {
+                        readonly [key: string]: unknown;
+                    };
+                };
+            };
+        };
+    };
+    readonly postSessionsBySessionIdInterventions: {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path: {
+                readonly sessionId: string;
+            };
+            readonly cookie?: never;
+        };
+        readonly requestBody?: never;
+        readonly responses: {
+            /** @description Request rejected */
+            readonly "4XX": {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": components["schemas"]["Error"];
+                };
+            };
+            /** @description Successful response */
+            readonly 200: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": {
+                        readonly [key: string]: unknown;
+                    };
                 };
             };
         };
@@ -13718,6 +16829,39 @@ export interface operations {
             };
         };
     };
+    readonly listSessionMemoryReviewFunnels: {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path: {
+                readonly sessionId: string;
+            };
+            readonly cookie?: never;
+        };
+        readonly requestBody?: never;
+        readonly responses: {
+            /** @description Per-turn Memory reviews with explicit stage outcomes and observed usage */
+            readonly 200: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": {
+                        readonly items: readonly {
+                            readonly [key: string]: unknown;
+                        }[];
+                    };
+                };
+            };
+            /** @description Session not found in the current Workspace */
+            readonly 404: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
     readonly getSessionCoreMemorySnapshot: {
         readonly parameters: {
             readonly query?: never;
@@ -13749,6 +16893,305 @@ export interface operations {
             };
         };
     };
+    readonly getSessionsBySessionIdMessages: {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path: {
+                readonly sessionId: string;
+            };
+            readonly cookie?: never;
+        };
+        readonly requestBody?: never;
+        readonly responses: {
+            /** @description Request rejected */
+            readonly "4XX": {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": components["schemas"]["Error"];
+                };
+            };
+            /** @description Successful response */
+            readonly 200: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": {
+                        readonly [key: string]: unknown;
+                    };
+                };
+            };
+        };
+    };
+    readonly postSessionsBySessionIdMessages: {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path: {
+                readonly sessionId: string;
+            };
+            readonly cookie?: never;
+        };
+        readonly requestBody?: never;
+        readonly responses: {
+            /** @description Request rejected */
+            readonly "4XX": {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": components["schemas"]["Error"];
+                };
+            };
+            /** @description Successful response */
+            readonly 200: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": {
+                        readonly [key: string]: unknown;
+                    };
+                };
+            };
+        };
+    };
+    readonly postSessionsBySessionIdPatchesByPatchIdConfirm: {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path: {
+                readonly patchId: string;
+                readonly sessionId: string;
+            };
+            readonly cookie?: never;
+        };
+        readonly requestBody?: never;
+        readonly responses: {
+            /** @description Request rejected */
+            readonly "4XX": {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": components["schemas"]["Error"];
+                };
+            };
+            /** @description Successful response */
+            readonly 200: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": {
+                        readonly [key: string]: unknown;
+                    };
+                };
+            };
+        };
+    };
+    readonly postSessionsBySessionIdPatchesByPatchIdReject: {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path: {
+                readonly patchId: string;
+                readonly sessionId: string;
+            };
+            readonly cookie?: never;
+        };
+        readonly requestBody?: never;
+        readonly responses: {
+            /** @description Request rejected */
+            readonly "4XX": {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": components["schemas"]["Error"];
+                };
+            };
+            /** @description Successful response */
+            readonly 200: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": {
+                        readonly [key: string]: unknown;
+                    };
+                };
+            };
+        };
+    };
+    readonly postSessionsBySessionIdPlan: {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path: {
+                readonly sessionId: string;
+            };
+            readonly cookie?: never;
+        };
+        readonly requestBody?: never;
+        readonly responses: {
+            /** @description Request rejected */
+            readonly "4XX": {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": components["schemas"]["Error"];
+                };
+            };
+            /** @description Successful response */
+            readonly 200: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": {
+                        readonly [key: string]: unknown;
+                    };
+                };
+            };
+        };
+    };
+    readonly postSessionsBySessionIdPlanConfirm: {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path: {
+                readonly sessionId: string;
+            };
+            readonly cookie?: never;
+        };
+        readonly requestBody?: never;
+        readonly responses: {
+            /** @description Request rejected */
+            readonly "4XX": {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": components["schemas"]["Error"];
+                };
+            };
+            /** @description Successful response */
+            readonly 200: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": {
+                        readonly [key: string]: unknown;
+                    };
+                };
+            };
+        };
+    };
+    readonly postSessionsBySessionIdPlanRevise: {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path: {
+                readonly sessionId: string;
+            };
+            readonly cookie?: never;
+        };
+        readonly requestBody?: never;
+        readonly responses: {
+            /** @description Request rejected */
+            readonly "4XX": {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": components["schemas"]["Error"];
+                };
+            };
+            /** @description Successful response */
+            readonly 200: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": {
+                        readonly [key: string]: unknown;
+                    };
+                };
+            };
+        };
+    };
+    readonly postSessionsBySessionIdRuns: {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path: {
+                readonly sessionId: string;
+            };
+            readonly cookie?: never;
+        };
+        readonly requestBody?: never;
+        readonly responses: {
+            /** @description Request rejected */
+            readonly "4XX": {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": components["schemas"]["Error"];
+                };
+            };
+            /** @description Successful response */
+            readonly 200: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": {
+                        readonly [key: string]: unknown;
+                    };
+                };
+            };
+        };
+    };
+    readonly getSessionsBySessionIdStream: {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path: {
+                readonly sessionId: string;
+            };
+            readonly cookie?: never;
+        };
+        readonly requestBody?: never;
+        readonly responses: {
+            /** @description Request rejected */
+            readonly "4XX": {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": components["schemas"]["Error"];
+                };
+            };
+            /** @description Successful response */
+            readonly 200: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": {
+                        readonly [key: string]: unknown;
+                    };
+                };
+            };
+        };
+    };
     readonly getSessionTaskWorkspace: {
         readonly parameters: {
             readonly query?: never;
@@ -13767,6 +17210,241 @@ export interface operations {
                 };
                 content: {
                     readonly "application/json": components["schemas"]["TaskWorkspaceResponse"];
+                };
+            };
+        };
+    };
+    readonly postSessionsBySessionIdUnarchive: {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path: {
+                readonly sessionId: string;
+            };
+            readonly cookie?: never;
+        };
+        readonly requestBody?: never;
+        readonly responses: {
+            /** @description Request rejected */
+            readonly "4XX": {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": components["schemas"]["Error"];
+                };
+            };
+            /** @description Successful response */
+            readonly 200: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": {
+                        readonly [key: string]: unknown;
+                    };
+                };
+            };
+        };
+    };
+    readonly postSessionsBySessionIdUnhide: {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path: {
+                readonly sessionId: string;
+            };
+            readonly cookie?: never;
+        };
+        readonly requestBody?: never;
+        readonly responses: {
+            /** @description Request rejected */
+            readonly "4XX": {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": components["schemas"]["Error"];
+                };
+            };
+            /** @description Successful response */
+            readonly 200: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": {
+                        readonly [key: string]: unknown;
+                    };
+                };
+            };
+        };
+    };
+    readonly getSessionsBySessionIdWorkflowRuns: {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path: {
+                readonly sessionId: string;
+            };
+            readonly cookie?: never;
+        };
+        readonly requestBody?: never;
+        readonly responses: {
+            /** @description Request rejected */
+            readonly "4XX": {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": components["schemas"]["Error"];
+                };
+            };
+            /** @description Successful response */
+            readonly 200: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": {
+                        readonly [key: string]: unknown;
+                    };
+                };
+            };
+        };
+    };
+    readonly getSessionsBySessionIdWorkflowRunsByWorkflowRunId: {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path: {
+                readonly sessionId: string;
+                readonly workflowRunId: string;
+            };
+            readonly cookie?: never;
+        };
+        readonly requestBody?: never;
+        readonly responses: {
+            /** @description Request rejected */
+            readonly "4XX": {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": components["schemas"]["Error"];
+                };
+            };
+            /** @description Successful response */
+            readonly 200: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": {
+                        readonly [key: string]: unknown;
+                    };
+                };
+            };
+        };
+    };
+    readonly getSessionsBySessionIdWorkflowRunsByWorkflowRunIdAttempts: {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path: {
+                readonly sessionId: string;
+                readonly workflowRunId: string;
+            };
+            readonly cookie?: never;
+        };
+        readonly requestBody?: never;
+        readonly responses: {
+            /** @description Request rejected */
+            readonly "4XX": {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": components["schemas"]["Error"];
+                };
+            };
+            /** @description Successful response */
+            readonly 200: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": {
+                        readonly [key: string]: unknown;
+                    };
+                };
+            };
+        };
+    };
+    readonly getSessionsBySessionIdWorkflowRunsByWorkflowRunIdEvents: {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path: {
+                readonly sessionId: string;
+                readonly workflowRunId: string;
+            };
+            readonly cookie?: never;
+        };
+        readonly requestBody?: never;
+        readonly responses: {
+            /** @description Request rejected */
+            readonly "4XX": {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": components["schemas"]["Error"];
+                };
+            };
+            /** @description Successful response */
+            readonly 200: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": {
+                        readonly [key: string]: unknown;
+                    };
+                };
+            };
+        };
+    };
+    readonly getSessionsBySessionIdWorkflowRunsByWorkflowRunIdOutputs: {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path: {
+                readonly sessionId: string;
+                readonly workflowRunId: string;
+            };
+            readonly cookie?: never;
+        };
+        readonly requestBody?: never;
+        readonly responses: {
+            /** @description Request rejected */
+            readonly "4XX": {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": components["schemas"]["Error"];
+                };
+            };
+            /** @description Successful response */
+            readonly 200: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": {
+                        readonly [key: string]: unknown;
+                    };
                 };
             };
         };
@@ -13790,6 +17468,375 @@ export interface operations {
                 content: {
                     readonly "application/json": components["schemas"]["WorkspaceBindingResponse"];
                 };
+            };
+        };
+    };
+    readonly postSessionsBulkArchive: {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path?: never;
+            readonly cookie?: never;
+        };
+        readonly requestBody?: never;
+        readonly responses: {
+            /** @description Request rejected */
+            readonly "4XX": {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": components["schemas"]["Error"];
+                };
+            };
+            /** @description Successful response */
+            readonly 200: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": {
+                        readonly [key: string]: unknown;
+                    };
+                };
+            };
+        };
+    };
+    readonly getSkillHostEvaluations: {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path?: never;
+            readonly cookie?: never;
+        };
+        readonly requestBody?: never;
+        readonly responses: {
+            /** @description Skill quality evaluations */
+            readonly 200: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    readonly postSkillHostEvaluations: {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path?: never;
+            readonly cookie?: never;
+        };
+        readonly requestBody?: never;
+        readonly responses: {
+            /** @description Recorded Skill evaluation */
+            readonly 201: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    readonly postSkillHostHermesInspect: {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path?: never;
+            readonly cookie?: never;
+        };
+        readonly requestBody?: never;
+        readonly responses: {
+            /** @description Hermes compatibility report */
+            readonly 200: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    readonly postSkillHostInstall: {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path?: never;
+            readonly cookie?: never;
+        };
+        readonly requestBody: {
+            readonly content: {
+                readonly "application/json": {
+                    /** @default false */
+                    readonly approve_permission_delta?: boolean;
+                    readonly source_path: string;
+                    readonly workspace_id?: string;
+                };
+            };
+        };
+        readonly responses: {
+            /** @description Installed Skill package */
+            readonly 201: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    readonly getSkillHostInvocations: {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path?: never;
+            readonly cookie?: never;
+        };
+        readonly requestBody?: never;
+        readonly responses: {
+            /** @description Skill invocation history */
+            readonly 200: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": {
+                        readonly items: readonly components["schemas"]["SkillInvocationRecord"][];
+                    };
+                };
+            };
+        };
+    };
+    readonly getSkillHostLockfile: {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path?: never;
+            readonly cookie?: never;
+        };
+        readonly requestBody?: never;
+        readonly responses: {
+            /** @description Skill lockfile */
+            readonly 200: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    readonly postSkillHostLockfileSync: {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path?: never;
+            readonly cookie?: never;
+        };
+        readonly requestBody?: never;
+        readonly responses: {
+            /** @description Synchronized Skill lockfile */
+            readonly 200: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    readonly postSkillHostMarketplaceInstall: {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path?: never;
+            readonly cookie?: never;
+        };
+        readonly requestBody: {
+            readonly content: {
+                readonly "application/json": {
+                    /** @default false */
+                    readonly approve_permission_delta?: boolean;
+                    readonly source_id: string;
+                    readonly source_path: string;
+                };
+            };
+        };
+        readonly responses: {
+            /** @description Installed Skill package */
+            readonly 201: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Permission delta requires explicit review */
+            readonly 409: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    readonly postSkillHostMarketplaceScan: {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path?: never;
+            readonly cookie?: never;
+        };
+        readonly requestBody: {
+            readonly content: {
+                readonly "application/json": {
+                    readonly source_id?: string;
+                    readonly source_path: string;
+                };
+            };
+        };
+        readonly responses: {
+            /** @description Skill package scan result */
+            readonly 200: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    readonly getSkillHostObservability: {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path?: never;
+            readonly cookie?: never;
+        };
+        readonly requestBody?: never;
+        readonly responses: {
+            /** @description Skill observability summary */
+            readonly 200: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    readonly getSkillHostPackages: {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path?: never;
+            readonly cookie?: never;
+        };
+        readonly requestBody?: never;
+        readonly responses: {
+            /** @description Skill package catalog */
+            readonly 200: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": {
+                        readonly items: readonly components["schemas"]["SkillPackageStatus"][];
+                    };
+                };
+            };
+        };
+    };
+    readonly getSkillHostPackagesBySkillId: {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path: {
+                readonly skillId: string;
+            };
+            readonly cookie?: never;
+        };
+        readonly requestBody?: never;
+        readonly responses: {
+            /** @description Skill package detail */
+            readonly 200: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    readonly postSkillHostPackagesBySkillIdDisable: {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path: {
+                readonly skillId: string;
+            };
+            readonly cookie?: never;
+        };
+        readonly requestBody?: never;
+        readonly responses: {
+            /** @description Disabled Skill package */
+            readonly 200: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    readonly postSkillHostPackagesBySkillIdEnable: {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path: {
+                readonly skillId: string;
+            };
+            readonly cookie?: never;
+        };
+        readonly requestBody?: never;
+        readonly responses: {
+            /** @description Enabled Skill package */
+            readonly 200: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    readonly postSkillHostPackagesBySkillIdRollback: {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path: {
+                readonly skillId: string;
+            };
+            readonly cookie?: never;
+        };
+        readonly requestBody?: never;
+        readonly responses: {
+            /** @description Restored Skill package */
+            readonly 200: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    readonly getSkillHostPackagesBySkillIdVersions: {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path: {
+                readonly skillId: string;
+            };
+            readonly cookie?: never;
+        };
+        readonly requestBody?: never;
+        readonly responses: {
+            /** @description Retained Skill versions */
+            readonly 200: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content?: never;
             };
         };
     };
@@ -13832,6 +17879,98 @@ export interface operations {
                 content: {
                     readonly "application/json": components["schemas"]["Error"];
                 };
+            };
+        };
+    };
+    readonly getSkillHostProfile: {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path?: never;
+            readonly cookie?: never;
+        };
+        readonly requestBody?: never;
+        readonly responses: {
+            /** @description Workspace Skill profile */
+            readonly 200: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": components["schemas"]["SkillWorkspaceProfile"];
+                };
+            };
+        };
+    };
+    readonly updateSkillHostProfile: {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path?: never;
+            readonly cookie?: never;
+        };
+        readonly requestBody?: never;
+        readonly responses: {
+            /** @description Updated Workspace Skill profile */
+            readonly 200: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    readonly postSkillHostReload: {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path?: never;
+            readonly cookie?: never;
+        };
+        readonly requestBody?: never;
+        readonly responses: {
+            /** @description Reloaded package catalog */
+            readonly 200: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    readonly getSkillHostSources: {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path?: never;
+            readonly cookie?: never;
+        };
+        readonly requestBody?: never;
+        readonly responses: {
+            /** @description Skill catalog sources */
+            readonly 200: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    readonly postSkillHostSources: {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path?: never;
+            readonly cookie?: never;
+        };
+        readonly requestBody?: never;
+        readonly responses: {
+            /** @description Registered Skill catalog source */
+            readonly 201: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content?: never;
             };
         };
     };
@@ -13908,6 +18047,378 @@ export interface operations {
                 content: {
                     readonly "application/json": components["schemas"]["SupervisionScanResult"];
                 };
+            };
+        };
+    };
+    readonly getTemplates: {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path?: never;
+            readonly cookie?: never;
+        };
+        readonly requestBody?: never;
+        readonly responses: {
+            /** @description Template list */
+            readonly 200: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": {
+                        readonly items: readonly components["schemas"]["TemplateSummary"][];
+                    };
+                };
+            };
+        };
+    };
+    readonly postTemplates: {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path?: never;
+            readonly cookie?: never;
+        };
+        readonly requestBody: {
+            readonly content: {
+                readonly "application/json": components["schemas"]["CreateTemplateRequest"];
+            };
+        };
+        readonly responses: {
+            /** @description Created */
+            readonly 201: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": components["schemas"]["TemplateSummary"];
+                };
+            };
+            /** @description Error */
+            readonly 400: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": components["schemas"]["Error"];
+                };
+            };
+        };
+    };
+    readonly getTemplatesByTemplateId: {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path: {
+                readonly templateId: string;
+            };
+            readonly cookie?: never;
+        };
+        readonly requestBody?: never;
+        readonly responses: {
+            /** @description Template detail */
+            readonly 200: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": Record<string, never>;
+                };
+            };
+        };
+    };
+    readonly updateTemplatesByTemplateId: {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path: {
+                readonly templateId: string;
+            };
+            readonly cookie?: never;
+        };
+        readonly requestBody: {
+            readonly content: {
+                readonly "application/json": Record<string, never>;
+            };
+        };
+        readonly responses: {
+            /** @description Updated */
+            readonly 200: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": Record<string, never>;
+                };
+            };
+        };
+    };
+    readonly postTemplatesByTemplateIdArchive: {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path: {
+                readonly templateId: string;
+            };
+            readonly cookie?: never;
+        };
+        readonly requestBody?: never;
+        readonly responses: {
+            /** @description Archived */
+            readonly 200: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": components["schemas"]["PublishTemplateResponse"];
+                };
+            };
+        };
+    };
+    readonly postTemplatesByTemplateIdDerive: {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path: {
+                readonly templateId: string;
+            };
+            readonly cookie?: never;
+        };
+        readonly requestBody?: {
+            readonly content: {
+                readonly "application/json": components["schemas"]["DeriveTemplateRequest"];
+            };
+        };
+        readonly responses: {
+            /** @description Draft derived */
+            readonly 201: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    readonly getTemplatesByTemplateIdExport: {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path: {
+                readonly templateId: string;
+            };
+            readonly cookie?: never;
+        };
+        readonly requestBody?: never;
+        readonly responses: {
+            /** @description Portable template export */
+            readonly 200: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": components["schemas"]["WorkflowTemplateExport"];
+                };
+            };
+            /** @description Template not found */
+            readonly 404: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    readonly getTemplatesByTemplateIdLineage: {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path: {
+                readonly templateId: string;
+            };
+            readonly cookie?: never;
+        };
+        readonly requestBody?: never;
+        readonly responses: {
+            /** @description Lineage */
+            readonly 200: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": components["schemas"]["TemplateLineageResponse"];
+                };
+            };
+        };
+    };
+    readonly postTemplatesByTemplateIdNewVersion: {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path: {
+                readonly templateId: string;
+            };
+            readonly cookie?: never;
+        };
+        readonly requestBody?: {
+            readonly content: {
+                readonly "application/json": components["schemas"]["DeriveTemplateRequest"];
+            };
+        };
+        readonly responses: {
+            /** @description Version draft created */
+            readonly 201: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    readonly postTemplatesByTemplateIdPublish: {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path: {
+                readonly templateId: string;
+            };
+            readonly cookie?: never;
+        };
+        readonly requestBody?: never;
+        readonly responses: {
+            /** @description Published */
+            readonly 200: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": components["schemas"]["PublishTemplateResponse"];
+                };
+            };
+        };
+    };
+    readonly postTemplatesByTemplateIdTest: {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path: {
+                readonly templateId: string;
+            };
+            readonly cookie?: never;
+        };
+        readonly requestBody?: {
+            readonly content: {
+                readonly "application/json": {
+                    readonly intent?: string;
+                    readonly mock_input?: Record<string, never>;
+                };
+            };
+        };
+        readonly responses: {
+            /** @description Dry-run validation and compilation result. No agent, tool, or workspace execution is started. */
+            readonly 200: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": {
+                        readonly compilation: {
+                            readonly definition_id?: string;
+                            readonly edge_count?: number;
+                            /** @constant */
+                            readonly execution_started: false;
+                            readonly node_count?: number;
+                            readonly root_nodes?: readonly string[];
+                        };
+                        readonly mock_input: Record<string, never>;
+                        /** @constant */
+                        readonly mode: "dry_run";
+                        readonly passed: boolean;
+                        readonly validation: Record<string, never>;
+                    };
+                };
+            };
+        };
+    };
+    readonly postTemplatesDeriveFromShared: {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path?: never;
+            readonly cookie?: never;
+        };
+        readonly requestBody: {
+            readonly content: {
+                readonly "application/json": components["schemas"]["DeriveFromSharedTemplateRequest"];
+            };
+        };
+        readonly responses: {
+            /** @description Derived draft */
+            readonly 201: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": Record<string, never>;
+                };
+            };
+            /** @description Workspace is not an authorized share recipient */
+            readonly 403: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Share is missing or revoked */
+            readonly 404: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Shared payload is invalid */
+            readonly 422: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    readonly postTemplatesImport: {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path?: never;
+            readonly cookie?: never;
+        };
+        readonly requestBody: {
+            readonly content: {
+                readonly "application/json": components["schemas"]["ImportTemplateRequest"];
+            };
+        };
+        readonly responses: {
+            /** @description Imported draft */
+            readonly 201: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": Record<string, never>;
+                };
+            };
+            /** @description Explicit template id already exists */
+            readonly 409: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Invalid template export */
+            readonly 422: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content?: never;
             };
         };
     };
@@ -14007,6 +18518,37 @@ export interface operations {
                 };
                 content: {
                     readonly "application/json": components["schemas"]["WorkspaceMemberRecord"];
+                };
+            };
+        };
+    };
+    readonly get: {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path?: never;
+            readonly cookie?: never;
+        };
+        readonly requestBody?: never;
+        readonly responses: {
+            /** @description Request rejected */
+            readonly "4XX": {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": components["schemas"]["Error"];
+                };
+            };
+            /** @description Successful response */
+            readonly 200: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": {
+                        readonly [key: string]: unknown;
+                    };
                 };
             };
         };

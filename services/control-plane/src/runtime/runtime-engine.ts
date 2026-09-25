@@ -95,6 +95,16 @@ import {
   findWorkflowAgentRun,
 } from "../agent-runtime-store.js";
 import { saveRuntimeAggregate } from "./runtime-aggregate-store.js";
+import { EXECUTION_AUTHORITIES } from "../execution-authority.js";
+import {
+  acquireWorkflowAuthorityClaim,
+  assertWorkflowAuthorityClaimFence,
+  DEFAULT_WORKFLOW_AUTHORITY_CLAIM_TTL_MS,
+  releaseWorkflowAuthorityClaim,
+  renewWorkflowAuthorityClaim,
+  type WorkflowAuthorityClaim,
+} from "../workflow-authority-store.js";
+import { workflowAuthorityKeyForRun } from "../workflow-authority-key.js";
 
 export type RuntimeQueueReason =
   | "run_created"
@@ -118,6 +128,10 @@ export interface RuntimeEngineOptions {
   now?: () => string;
   retryDelayMs?: number;
   refreshSessionsLinkedToRun?: (runId: string, runStatus: string) => void;
+  /** Resolves the logical workflow shared with AgentDagRunner. */
+  resolveWorkflowAuthorityKey?: (runId: string, run: RunRecord) => string | null;
+  authorityOwnerId?: string;
+  authorityTtlMs?: number;
 }
 
 export type RuntimeExecutionReport =
@@ -241,10 +255,19 @@ export class RuntimeEngine {
   private readonly usesLegacyExecutionAdapterBridge: boolean;
   private readonly getNow: () => string;
   private readonly retryDelayMs: number;
+  // Recovery, completion callbacks, and automatic retries can all request the
+  // same run at once. Serialize dispatch planning per run so they cannot
+  // allocate the same per-node dispatch sequence concurrently.
+  private readonly queueInFlight = new Map<string, Promise<RuntimeQueueResult>>();
   private readonly refreshSessionsLinkedToRun?: (
     runId: string,
     runStatus: string,
   ) => void;
+  private readonly resolveWorkflowAuthorityKey?: RuntimeEngineOptions["resolveWorkflowAuthorityKey"];
+  private readonly authorityOwnerId: string;
+  private readonly authorityTtlMs: number;
+  private readonly authorityClaims = new Map<string, WorkflowAuthorityClaim>();
+  private readonly authorityHeartbeats = new Map<string, ReturnType<typeof setInterval>>();
 
   constructor(options: RuntimeEngineOptions) {
     if (!options.dispatcher && !options.executionAdapter) {
@@ -258,9 +281,70 @@ export class RuntimeEngine {
     this.retryDelayMs =
       options.retryDelayMs ?? Number(process.env.MY_MATE_RUNTIME_RETRY_DELAY_MS || 250);
     this.refreshSessionsLinkedToRun = options.refreshSessionsLinkedToRun;
+    this.resolveWorkflowAuthorityKey = options.resolveWorkflowAuthorityKey;
+    this.authorityOwnerId = options.authorityOwnerId || `runtime-engine:${process.pid}:${Math.random().toString(36).slice(2, 10)}`;
+    this.authorityTtlMs = Math.max(100, options.authorityTtlMs || Number(process.env.MY_MATE_WORKFLOW_AUTHORITY_CLAIM_TTL_MS || DEFAULT_WORKFLOW_AUTHORITY_CLAIM_TTL_MS));
+  }
+
+  private workflowAuthorityKey(run: RunRecord): string {
+    return workflowAuthorityKeyForRun(
+      run.run_id,
+      run.workflow_authority_key || this.resolveWorkflowAuthorityKey?.(run.run_id, run),
+    );
+  }
+
+  private releaseRunAuthority(runId: string, reason: string): void {
+    const claim = this.authorityClaims.get(runId);
+    if (!claim) return;
+    const heartbeat = this.authorityHeartbeats.get(runId);
+    if (heartbeat) clearInterval(heartbeat);
+    this.authorityHeartbeats.delete(runId);
+    this.authorityClaims.delete(runId);
+    releaseWorkflowAuthorityClaim(claim, reason);
+  }
+
+  private ensureRunAuthority(run: RunRecord): boolean {
+    const existing = this.authorityClaims.get(run.run_id);
+    if (existing) {
+      if (!assertWorkflowAuthorityClaimFence(existing)) return false;
+      return true;
+    }
+    const claim = acquireWorkflowAuthorityClaim({
+      workspaceId: run.workspace_id,
+      workflowKey: this.workflowAuthorityKey(run),
+      authority: EXECUTION_AUTHORITIES.runtime,
+      targetId: run.run_id,
+      ownerId: this.authorityOwnerId,
+      ttlMs: this.authorityTtlMs,
+    });
+    if (!claim) return false;
+    this.authorityClaims.set(run.run_id, claim);
+    const heartbeat = setInterval(() => {
+      const current = this.authorityClaims.get(run.run_id);
+      if (!current) return;
+      const renewed = renewWorkflowAuthorityClaim(current, this.authorityTtlMs);
+      if (renewed.ok) this.authorityClaims.set(run.run_id, renewed.claim);
+      else if (renewed.reason === "mismatch") this.authorityClaims.delete(run.run_id);
+    }, Math.max(50, Math.floor(this.authorityTtlMs / 3)));
+    heartbeat.unref?.();
+    this.authorityHeartbeats.set(run.run_id, heartbeat);
+    return true;
+  }
+
+  private assertRunAuthority(run: RunRecord): void {
+    const claim = this.authorityClaims.get(run.run_id);
+    if (!claim || !assertWorkflowAuthorityClaimFence(claim)) {
+      throw Object.assign(new Error("Runtime workflow authority claim was lost."), {
+        code: "runtime_workflow_authority_lost",
+        recoverable: true,
+      });
+    }
   }
 
   getRuntimeStatus(): {
+    execution_authority: typeof EXECUTION_AUTHORITIES.runtime;
+    business_orchestration_authority: typeof EXECUTION_AUTHORITIES.agentDag;
+    parallel_business_scheduler: false;
     dispatcher_kind: string;
     dispatch_mainline: "runtime-worker-job";
     legacy_execution_adapter_bridge: boolean;
@@ -286,6 +370,9 @@ export class RuntimeEngine {
   } {
     const dispatcherStatus = this.runtimeDispatcher.getRuntimeStatus?.();
     return {
+      execution_authority: EXECUTION_AUTHORITIES.runtime,
+      business_orchestration_authority: EXECUTION_AUTHORITIES.agentDag,
+      parallel_business_scheduler: false,
       dispatcher_kind: this.runtimeDispatcher.kind,
       dispatch_mainline: "runtime-worker-job",
       legacy_execution_adapter_bridge: this.usesLegacyExecutionAdapterBridge,
@@ -393,6 +480,13 @@ export class RuntimeEngine {
     if (!run || !plan) {
       throw new Error("RUN_NOT_FOUND");
     }
+    if (!this.ensureRunAuthority(run)) {
+      throw Object.assign(new Error("Runtime workflow authority claim is held by another scheduler."), {
+        code: "runtime_workflow_authority_claim_held",
+        recoverable: true,
+      });
+    }
+    this.assertRunAuthority(run);
     const source = getCompiledNode(plan, event.node_run_id);
     if (!source) {
       throw new Error("NODE_NOT_FOUND");
@@ -883,6 +977,26 @@ export class RuntimeEngine {
       throw new Error("NODE_NOT_FOUND");
     }
 
+    // Reports arriving from a Worker callback are fenced writes: they may
+    // only be accepted while this RuntimeEngine still owns the exact durable
+    // workflow claim acquired before dispatch.  Never reacquire a claim for a
+    // late callback after a process restart or scheduler hand-off, otherwise
+    // an old Worker could overwrite the winning scheduler's state. Internal
+    // compatibility-adapter reports (without callback identity) may establish
+    // the claim as part of the local dispatch path.
+    const workerCallback = Boolean(context?.workerEventId || context?.jobId || context?.workerId);
+    const callbackJobRecord = context?.jobId ? getRuntimeJobRecord(run.run_id, context.jobId) : null;
+    if (workerCallback && callbackJobRecord) {
+      this.assertRunAuthority(run);
+    } else if (!this.ensureRunAuthority(run)) {
+      throw Object.assign(new Error("Runtime workflow authority claim is held by another scheduler."), {
+        code: "runtime_workflow_authority_claim_held",
+        recoverable: true,
+      });
+    } else {
+      this.assertRunAuthority(run);
+    }
+
     const timestamp = report.created_at || this.getNow();
     const actorId = context?.actorId || "execution-runtime";
     const progress = report.progress || null;
@@ -1164,6 +1278,7 @@ export class RuntimeEngine {
           errorMessage: "Interrupted by recoverable run pause.",
         });
         this.refreshSessionsLinkedToRun?.(run.run_id, run.status);
+        this.releaseRunAuthority(run.run_id, "run_paused");
         return;
       }
       applyNodeStatus(
@@ -1363,6 +1478,7 @@ export class RuntimeEngine {
         saveRun(run);
       }
       this.refreshSessionsLinkedToRun?.(run.run_id, run.status);
+      this.releaseRunAuthority(run.run_id, report.status === "cancelled" ? "run_cancelled" : "run_failed");
       return;
     }
 
@@ -1572,6 +1688,7 @@ export class RuntimeEngine {
         plan.status = "blocked";
         saveRuntimeAggregate(run, plan, nodeRuns);
         this.refreshSessionsLinkedToRun?.(run.run_id, run.status);
+        this.releaseRunAuthority(run.run_id, "workspace_finalization_failed");
         return;
       }
       const completedEvent = appendRunEvent({
@@ -1602,6 +1719,7 @@ export class RuntimeEngine {
         lastEventId: jobCompletedEvent.event_id,
       });
       this.refreshSessionsLinkedToRun?.(run.run_id, run.status);
+      this.releaseRunAuthority(run.run_id, "run_completed");
       return;
     }
 
@@ -1631,6 +1749,21 @@ export class RuntimeEngine {
     runId: string,
     _reason: RuntimeQueueReason = "manual",
   ): Promise<RuntimeQueueResult> {
+    const inFlight = this.queueInFlight.get(runId);
+    if (inFlight) return inFlight;
+    const queued = this.queueReadyNodesUnlocked(runId, _reason);
+    this.queueInFlight.set(runId, queued);
+    try {
+      return await queued;
+    } finally {
+      if (this.queueInFlight.get(runId) === queued) this.queueInFlight.delete(runId);
+    }
+  }
+
+  private async queueReadyNodesUnlocked(
+    runId: string,
+    _reason: RuntimeQueueReason = "manual",
+  ): Promise<RuntimeQueueResult> {
     const skipped = (skippedReason: string | null): RuntimeQueueResult => ({
       run_id: runId,
       scanned_ready_nodes: 0,
@@ -1644,9 +1777,18 @@ export class RuntimeEngine {
     if (!run || !plan) {
       return skipped("missing_run_or_plan");
     }
-    if (["paused", "completed", "failed", "cancelled"].includes(run.status)) {
+    if (["paused", "completed", "failed", "cancelled", "blocked"].includes(run.status)) {
+      this.releaseRunAuthority(run.run_id, `run_${run.status}`);
       return skipped(`run_${run.status}`);
     }
+
+    // The runtime scheduler may only mutate a logical workflow while it owns
+    // the durable authority claim.  This closes the race where a legacy Run
+    // queue and the canonical AgentDagRunner both observe ready work.
+    if (!this.ensureRunAuthority(run)) {
+      return skipped("workflow_authority_claim_held");
+    }
+    this.assertRunAuthority(run);
 
     const readyNodes = getReadyNodeRuns(plan);
     if (readyNodes.length === 0) {
@@ -1698,6 +1840,7 @@ export class RuntimeEngine {
     let completedEndNodes = 0;
 
     for (const node of readyNodesToDispatch) {
+      this.assertRunAuthority(run);
       const nodeRun = getMutableNodeRun(nodeRuns, node.node_run_id);
       if (!nodeRun || nodeRun.status !== "ready") {
         continue;
@@ -1756,6 +1899,7 @@ export class RuntimeEngine {
             plan.status = "blocked";
             saveRuntimeAggregate(run, plan, nodeRuns);
             this.refreshSessionsLinkedToRun?.(run.run_id, run.status);
+            this.releaseRunAuthority(run.run_id, "workspace_finalization_failed");
             return {
               run_id: runId,
               scanned_ready_nodes: readyNodes.length,
@@ -1785,6 +1929,7 @@ export class RuntimeEngine {
           run.last_event_id = runCompletedEvent.event_id;
           plan.status = "completed";
           saveRuntimeAggregate(run, plan, nodeRuns);
+          this.releaseRunAuthority(run.run_id, "run_completed");
           return {
             run_id: runId,
             scanned_ready_nodes: readyNodes.length,
@@ -2073,6 +2218,14 @@ export class RuntimeEngine {
           const latestNode = getCompiledNode(latestPlan, node.node_run_id);
           const latestNodeRun = getMutableNodeRun(latestNodeRuns, node.node_run_id);
           if (!latestNode || !latestNodeRun) {
+            return;
+          }
+          try {
+            this.assertRunAuthority(latestRun);
+          } catch {
+            // A newer scheduler fenced this compatibility run. Do not write a
+            // stale failure over the winning owner; the next sweep will
+            // reconcile the durable job state.
             return;
           }
           this.markRuntimeJobDispatchFailed({

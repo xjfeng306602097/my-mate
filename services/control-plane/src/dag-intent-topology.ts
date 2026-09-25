@@ -22,12 +22,21 @@ export interface DagIntentTopologyResult {
 export interface ParallelJoinIntent {
   required: boolean;
   parallel_agent_count: number | null;
+  fan_out_kind: "counted_agents" | "independent_branches" | null;
 }
 
-const TOPOLOGY_SYNTAX = /(?:\bdepends?\s+on\b|\bin\s+parallel\b|\bparallel\s+with\b|\bconcurrently\b|(?:->|→)|依赖|并行|同时执行)/iu;
+const TOPOLOGY_SYNTAX = /(?:\bdepends?\s+on\b|\bin\s+parallel\b|\bparallel\s+with\b|\bconcurrently\b|(?:->|→)|依赖(?!关系)|并行|同时执行)/iu;
 const PARALLEL_JOIN_SEMANTICS = /(?:\bwait\s+for\s+all\b|\bafter\s+all\s+(?:agents?\s+)?(?:complete|finish|return|report)\b|\bsynthesi[sz]e\b|\b(?:comparison|final|combined|summary)\s+report\b|全部(?:完成|结束|返回)(?:之后|以后|后)?|全部结果|汇总|合并|综合|对比|最终报告)/iu;
 const ENGLISH_PARALLEL_COUNT = /(?:\b(?:parallel|concurrent|fan.?out)\b.{0,48}?\b(one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|\d{1,2})\s+(?:agents?|workers?)\b|\b(one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|\d{1,2})\s+(?:agents?|workers?)\b.{0,48}?\b(?:parallel|concurrent|fan.?out)\b)/iu;
 const CHINESE_PARALLEL_COUNT = /(?:并行|并发|同时|多路).{0,24}?(?:开|启|运行|调用|委派)?\s*([一二两三四五六七八九十\d]{1,3})\s*(?:个|路)?\s*(?:agent|子\s*agent|工作者)/iu;
+// Chinese requests commonly put the count before the scheduling verb, for
+// example "安排4个Agent并行调研...". Keep this separate from the existing
+// pattern so a later "另安排一个汇总Agent" is not mistaken for the fan-out.
+const CHINESE_COUNT_BEFORE_PARALLEL = /(?:安排|开|启|启动|开启|委派)?\s*([一二两三四五六七八九十\d]{1,3})\s*(?:个|路)?\s*(?:agent|子\s*agent|工作者).{0,24}?(?:并行|并发|同时)/iu;
+const ENGLISH_INDEPENDENT_BRANCH_COUNT = /\b(?:([a-z0-9]+)\s+(?:independent|separate|distinct)\s+|(?:independent|separate|distinct)\s+([a-z0-9]+)\s+)(?:branches|workstreams|tracks|research\s+streams|lines\s+of\s+(?:inquiry|work))\b/iu;
+const ENGLISH_INDEPENDENT_BRANCH_UNCOUNTED = /\b(?:multiple|several)\s+(?:independent|separate|distinct)\s+(?:branches|workstreams|tracks|research\s+streams|lines\s+of\s+(?:inquiry|work))\b/iu;
+const CHINESE_INDEPENDENT_BRANCH_COUNT = /([一二两三四五六七八九十\d]{1,3})\s*(?:个|条|路)?\s*(?:独立|不同|分开)\s*(?:调研|研究|工作)?(?:分支|路径|方向|工作流)/iu;
+const CHINESE_INDEPENDENT_BRANCH_UNCOUNTED = /(?:多个|若干)\s*(?:独立|不同|分开)\s*(?:调研|研究|工作)?(?:分支|路径|方向|工作流)/iu;
 const PARALLEL_COUNT_WORDS: Record<string, number> = {
   one: 1, two: 2, three: 3, four: 4, five: 5, six: 6,
   seven: 7, eight: 8, nine: 9, ten: 10, eleven: 11, twelve: 12,
@@ -67,10 +76,21 @@ export function parseParallelJoinIntent(value: string): ParallelJoinIntent {
   const objective = String(value || "");
   const english = objective.match(ENGLISH_PARALLEL_COUNT);
   const chinese = objective.match(CHINESE_PARALLEL_COUNT);
-  const count = parallelCount(english?.[1] || english?.[2] || chinese?.[1]);
+  const chineseCountBeforeParallel = objective.match(CHINESE_COUNT_BEFORE_PARALLEL);
+  const agentCount = parallelCount(
+    english?.[1] || english?.[2] || chinese?.[1] || chineseCountBeforeParallel?.[1],
+  );
+  const englishBranches = objective.match(ENGLISH_INDEPENDENT_BRANCH_COUNT);
+  const chineseBranches = objective.match(CHINESE_INDEPENDENT_BRANCH_COUNT);
+  const branchCount = parallelCount(englishBranches?.[1] || englishBranches?.[2] || chineseBranches?.[1]);
+  const countedAgents = agentCount !== null && agentCount > 1;
+  const independentBranches = (branchCount !== null && branchCount > 1) ||
+    ENGLISH_INDEPENDENT_BRANCH_UNCOUNTED.test(objective) ||
+    CHINESE_INDEPENDENT_BRANCH_UNCOUNTED.test(objective);
   return {
-    required: count !== null && count > 1 && PARALLEL_JOIN_SEMANTICS.test(objective),
-    parallel_agent_count: count,
+    required: (countedAgents || independentBranches) && PARALLEL_JOIN_SEMANTICS.test(objective),
+    parallel_agent_count: countedAgents ? agentCount : independentBranches ? branchCount : null,
+    fan_out_kind: countedAgents ? "counted_agents" : independentBranches ? "independent_branches" : null,
   };
 }
 

@@ -12,6 +12,7 @@ import type {
   RouteCompareSummary,
 } from "./types.js";
 import { ensureDir, generateDagProposalId, nowIso, writeJsonAtomic } from "./utils.js";
+import { listPrimaryDagProposals, readPrimaryDagProposal, writePrimaryDagProposal } from "./relational/workflow/legacy-primary-store.js";
 
 function sessionDagProposalDir(sessionId: string): string {
   return path.join(DAG_PROPOSALS_DIR, sessionId);
@@ -128,6 +129,7 @@ export function buildProposalAgentRequirements(input: {
 
 export function saveDagProposal(proposal: DagProposalRecord): DagProposalRecord {
   const normalized = normalizeDagProposalRecord(proposal);
+  writePrimaryDagProposal(normalized as unknown as Record<string, unknown>);
   ensureDir(sessionDagProposalDir(normalized.session_id));
   writeJsonAtomic(dagProposalPath(normalized.session_id, normalized.proposal_id), normalized);
   return normalized;
@@ -277,6 +279,8 @@ export function refreshDagProposalCapabilityPlan(input: {
 }
 
 export function getDagProposal(sessionId: string, proposalId: string): DagProposalRecord | null {
+  const primary = readPrimaryDagProposal<DagProposalRecord>(sessionId, proposalId);
+  if (primary !== undefined) return primary ? normalizeDagProposalRecord(primary) : null;
   const storage = getJsonStorageBackend();
   const filePath = dagProposalPath(sessionId, proposalId);
   if (!storage.exists(filePath)) {
@@ -300,6 +304,8 @@ export function updateDagProposal(
 }
 
 export function listSessionDagProposals(sessionId: string): DagProposalRecord[] {
+  const primary = listPrimaryDagProposals<DagProposalRecord>(sessionId);
+  if (primary !== undefined) return primary.map(normalizeDagProposalRecord);
   const dirPath = sessionDagProposalDir(sessionId);
   const storage = getJsonStorageBackend();
   const files = storage.listJsonFiles(dirPath);

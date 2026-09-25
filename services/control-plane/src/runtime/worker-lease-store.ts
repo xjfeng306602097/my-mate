@@ -2,6 +2,7 @@ import path from "node:path";
 import { WORKER_LEASES_DIR } from "../config.js";
 import { getJsonStorageBackend } from "../storage-backend.js";
 import type { WorkerLease } from "../runtime-protocol.js";
+import { listPrimaryWorkerLeases, readPrimaryWorkerLease, writePrimaryWorkerLease } from "../relational/workflow/primary-store.js";
 import { ensureDir, writeJsonAtomic } from "../utils.js";
 
 export type WorkerLeaseStatus =
@@ -44,18 +45,23 @@ function leasePath(runId: string, leaseId: string): string {
 }
 
 export function saveWorkerLeaseRecord(record: WorkerLeaseRecord): WorkerLeaseRecord {
+  writePrimaryWorkerLease(record);
   ensureDir(runLeasesDir(record.run_id));
   writeJsonAtomic(leasePath(record.run_id, record.lease_id), record);
   return record;
 }
 
 export function getWorkerLeaseRecord(runId: string, leaseId: string): WorkerLeaseRecord | null {
+  const relational = readPrimaryWorkerLease(runId, leaseId);
+  if (relational !== undefined) return relational;
   const storage = getJsonStorageBackend();
   const filePath = leasePath(runId, leaseId);
   return storage.exists(filePath) ? storage.readJson<WorkerLeaseRecord>(filePath) : null;
 }
 
 export function listWorkerLeaseRecords(runId?: string): WorkerLeaseRecord[] {
+  const relational = listPrimaryWorkerLeases(runId);
+  if (relational !== undefined) return relational;
   const storage = getJsonStorageBackend();
   const files = runId
     ? storage.listJsonFiles(runLeasesDir(runId))

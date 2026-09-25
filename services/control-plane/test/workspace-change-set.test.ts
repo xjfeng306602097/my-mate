@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -6,11 +7,14 @@ import test from "node:test";
 import {
   applyRuntimeWorkspaceChangeSet,
   finalizeSandboxWorkspace,
+  getRuntimeWorkspaceChangeSet,
   inspectSandboxWorkspace,
   prepareSandboxWorkspace,
   prepareSandboxWorkspaceAsync,
   rejectRuntimeWorkspaceChangeSet,
 } from "../src/runtime/workspace-change-set.js";
+import { RUNTIME_WORKSPACE_CHANGE_SETS_DIR } from "../src/config.js";
+import { getJsonStorageBackend } from "../src/storage-backend.js";
 import {
   addAgentDagTask,
   createAgentDag,
@@ -208,7 +212,25 @@ test("workspace change application rejects concurrent source edits", () => {
   fs.writeFileSync(path.join(root, "src", "edit.txt"), "user edit\n", "utf8");
 
   assert.throws(
-    () => applyRuntimeWorkspaceChangeSet({ changeSetId: changeSet?.change_set_id || "", actor: "operator-test" }),
+    () => applyRuntimeWorkspaceChangeSet({
+      changeSetId: changeSet?.change_set_id || "",
+      actor: "operator-test",
+      idempotencyKey: "conflicting-source-apply",
+    }),
+    /WORKSPACE_CONFLICT/u,
+  );
+  const failed = getRuntimeWorkspaceChangeSet(changeSet?.change_set_id || "");
+  assert.equal(failed?.status, "apply_failed");
+  assert.equal(failed?.apply_idempotency?.status, "failed");
+  assert.equal(failed?.apply_idempotency?.terminal_response?.error_code, "workspace_conflict");
+  // Replaying the same reviewed request must return the original terminal
+  // conflict instead of leaving a permanent in_progress lock.
+  assert.throws(
+    () => applyRuntimeWorkspaceChangeSet({
+      changeSetId: changeSet?.change_set_id || "",
+      actor: "operator-test",
+      idempotencyKey: "conflicting-source-apply",
+    }),
     /WORKSPACE_CONFLICT/u,
   );
   const rejected = rejectRuntimeWorkspaceChangeSet({
@@ -221,6 +243,70 @@ test("workspace change application rejects concurrent source edits", () => {
 
   fs.rmSync(root, { recursive: true, force: true });
   fs.rmSync(path.dirname(sandbox), { recursive: true, force: true });
+});
+
+test("Control Plane startup fails an interrupted Workspace apply closed", async () => {
+  resetTestRoot();
+  const { root, sandbox } = makeWorkspace();
+  prepareSandboxWorkspace({ sourceRoot: root, sandboxRoot: sandbox });
+  fs.writeFileSync(path.join(sandbox, "src", "edit.txt"), "interrupted edit\n", "utf8");
+  const changeSet = finalizeSandboxWorkspace({
+    runId: "run-interrupted-apply",
+    nodeRunId: "node-interrupted-apply",
+    jobId: "job-interrupted-apply",
+    sandboxRoot: sandbox,
+  });
+  assert.ok(changeSet);
+  const actor = "operator-test";
+  const comment = "Interrupted review";
+  const idempotencyKey = "interrupted-workspace-apply";
+  const requestDigest = createHash("sha256").update(JSON.stringify({
+    change_set_id: changeSet.change_set_id,
+    actor,
+    comment,
+  })).digest("hex");
+  getJsonStorageBackend().writeJson(
+    path.join(RUNTIME_WORKSPACE_CHANGE_SETS_DIR, `${encodeURIComponent(changeSet.change_set_id)}.json`),
+    {
+      ...changeSet,
+      apply_idempotency: {
+        idempotency_key: idempotencyKey,
+        request_digest: requestDigest,
+        status: "in_progress",
+        terminal_response: null,
+        updated_at: "2026-08-15T00:00:00.000Z",
+      },
+    },
+  );
+
+  const server = await startTestServer();
+  try {
+    const recovered = await getJson(
+      `${server.baseUrl}/api/runtime/workspace-change-sets/${changeSet.change_set_id}`,
+    );
+    assert.equal(recovered.status, 200);
+    assert.equal(recovered.body.status, "apply_failed");
+    assert.equal(recovered.body.apply_idempotency.status, "failed");
+    assert.equal(
+      recovered.body.apply_idempotency.terminal_response.error_code,
+      "workspace_apply_interrupted",
+    );
+    const replay = await postJson(
+      `${server.baseUrl}/api/runtime/workspace-change-sets/${changeSet.change_set_id}/apply`,
+      {
+        requested_by: actor,
+        comment,
+        idempotency_key: idempotencyKey,
+      },
+    );
+    assert.equal(replay.status, 409);
+    assert.equal(replay.body.code, "workspace_apply_interrupted");
+    assert.equal(fs.readFileSync(path.join(root, "src", "edit.txt"), "utf8"), "before\n");
+  } finally {
+    await server.close();
+    fs.rmSync(root, { recursive: true, force: true });
+    fs.rmSync(path.dirname(sandbox), { recursive: true, force: true });
+  }
 });
 
 test("workspace change application rolls back earlier files when a later commit fails", () => {

@@ -90,7 +90,8 @@ function executeTestLaneOnce(lane) {
   return new Promise((resolve, reject) => {
     const child = spawn(
       process.execPath,
-      ["--import", "tsx", "--test", `--test-name-pattern=${pattern}`, "test/all.test.ts"],
+      ["--experimental-sqlite", "--import", "tsx", "--test", `--test-name-pattern=${pattern}`,
+        isProvider ? "test/provider-live.test.ts" : "test/evaluation-live.test.ts"],
       { cwd, env, windowsHide: true, stdio: ["ignore", "pipe", "pipe"] },
     );
     const stdout = [];

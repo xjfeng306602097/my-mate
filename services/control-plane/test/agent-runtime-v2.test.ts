@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { recordProviderConnectionVerification, upsertProviderConnection } from "../src/provider-connection-store.js";
+import { getProviderConnection, providerModelVerification, recordProviderConnectionVerification, upsertProviderConnection } from "../src/provider-connection-store.js";
 import { createSession } from "../src/session-store.js";
 import { createAgentBindingSnapshot, evaluateAgentVersionReadiness, getPublishedAgentVersion, listAgentDefinitions, listAgentRuns, migrateLegacyAgentRegistry, repairAgentProviderBindings, resolveSessionAgentBinding, upsertAgentDefinition } from "../src/agent-runtime-store.js";
 import { createUserSchedule, saveUserSchedule } from "../src/user-schedule-store.js";
@@ -107,6 +107,111 @@ test("Agent publishing rejects unverified Connections and models outside the sel
     createdBy: "test",
     version: { model_policy: { deployment_id: null, provider_connection_id: "v2-connection", model: "another-provider-model", allow_runtime_override: false } },
   }), (error: unknown) => (error as { code?: string }).code === "agent_model_unavailable");
+});
+
+test("Agent publishing requires verification for the bound model", () => {
+  resetTestRoot();
+  const connection = upsertProviderConnection({
+    connection_id: "multi-model-verification-connection",
+    name: "Multi Model Provider",
+    agent_runtime: "glm",
+    provider: "glm",
+    protocol: "openai-compatible",
+    base_url: "https://multi-model.example",
+    models: ["verified-model", "untested-model"],
+    default_model: "verified-model",
+    api_key: "multi-model-secret",
+    credential_source: "managed",
+    credential_env: "GLM_API_KEY",
+    status: "active",
+    metadata: {},
+  });
+  recordProviderConnectionVerification(connection.connection_id, {
+    status: "verified",
+    tested_at: new Date().toISOString(),
+    detail: "verified-model passed the tool continuation probe",
+    duration_ms: 1,
+    model: "verified-model",
+  });
+
+  assert.doesNotThrow(() => upsertAgentDefinition({
+    name: "Verified Model Agent",
+    createdBy: "test",
+    version: { model_policy: { deployment_id: null, provider_connection_id: connection.connection_id, model: "verified-model", allow_runtime_override: false } },
+  }));
+  assert.throws(() => upsertAgentDefinition({
+    name: "Untested Model Agent",
+    createdBy: "test",
+    version: { model_policy: { deployment_id: null, provider_connection_id: connection.connection_id, model: "untested-model", allow_runtime_override: false } },
+  }), (error: unknown) => (error as { code?: string }).code === "agent_model_unverified");
+});
+
+test("parallel Agent models retain independent verification and readiness matches binding", () => {
+  resetTestRoot();
+  const connection = configure();
+  upsertProviderConnection({ ...connection, models: ["glm-5.2", "deepseek-v4-flash"] });
+  const agent = upsertAgentDefinition({
+    agentId: "parallel-researcher", name: "Parallel Researcher", createdBy: "test",
+    version: { model_policy: { routing_mode: "preferred", deployment_id: null, provider_connection_id: connection.connection_id, model: "glm-5.2", allow_runtime_override: true } },
+  });
+  const verify = (model: string, status: "verified" | "failed") => recordProviderConnectionVerification(connection.connection_id, {
+    model, status, tested_at: new Date().toISOString(), detail: "model probe", duration_ms: 1,
+  });
+  assert.throws(() => verify("unknown-model", "verified"), /PROVIDER_VERIFICATION_MODEL_NOT_DECLARED/);
+  verify("deepseek-v4-flash", "verified");
+  assert.equal(evaluateAgentVersionReadiness(agent.version).state, "ready");
+  assert.equal(createAgentBindingSnapshot({ agentId: agent.definition.agent_id }).model, "glm-5.2");
+  assert.equal(createAgentBindingSnapshot({ agentId: agent.definition.agent_id, model: "deepseek-v4-flash" }).model, "deepseek-v4-flash");
+
+  verify("glm-5.2", "failed");
+  assert.deepEqual(evaluateAgentVersionReadiness(agent.version).issues, ["Configured model is not verified: glm-5.2"]);
+  assert.throws(() => createAgentBindingSnapshot({ agentId: agent.definition.agent_id }),
+    (error: unknown) => (error as { code?: string }).code === "agent_model_unverified");
+  assert.equal(createAgentBindingSnapshot({ agentId: agent.definition.agent_id, model: "deepseek-v4-flash" }).model, "deepseek-v4-flash");
+
+  verify("glm-5.2", "verified");
+  const switchedDefault = upsertProviderConnection({ ...getProviderConnection(connection.connection_id)!, default_model: "deepseek-v4-flash" });
+  assert.equal(providerModelVerification(switchedDefault, "glm-5.2")?.status, "verified");
+  assert.equal(providerModelVerification(switchedDefault, "deepseek-v4-flash")?.status, "verified");
+  const removed = upsertProviderConnection({ ...switchedDefault, models: ["glm-5.2"], model_descriptors: switchedDefault.model_descriptors.filter((item) => item.model === "glm-5.2"), default_model: "glm-5.2" });
+  assert.equal(providerModelVerification(removed, "deepseek-v4-flash"), null);
+  const restored = upsertProviderConnection({ ...removed, models: ["glm-5.2", "deepseek-v4-flash"] });
+  assert.equal(providerModelVerification(restored, "deepseek-v4-flash"), null);
+  const changedCredential = upsertProviderConnection({ ...restored, api_key: "rotated-key" });
+  assert.equal(changedCredential.verification, null);
+  assert.deepEqual(changedCredential.model_verifications, []);
+});
+
+test("Agent publishing rejects a legacy verification without a bound model", () => {
+  resetTestRoot();
+  const connection = upsertProviderConnection({
+    connection_id: "legacy-model-less-verification",
+    name: "Legacy Model-less Provider",
+    agent_runtime: "glm",
+    provider: "glm",
+    protocol: "openai-compatible",
+    base_url: "https://legacy-model-less.example",
+    models: ["legacy-model"],
+    default_model: "legacy-model",
+    api_key: "legacy-model-less-secret",
+    credential_source: "managed",
+    credential_env: "GLM_API_KEY",
+    status: "active",
+    metadata: {},
+  });
+  recordProviderConnectionVerification(connection.connection_id, {
+    status: "verified",
+    tested_at: new Date().toISOString(),
+    detail: "legacy verification without a model",
+    duration_ms: 1,
+    model: null,
+  });
+
+  assert.throws(() => upsertAgentDefinition({
+    name: "Legacy Model-less Agent",
+    createdBy: "test",
+    version: { model_policy: { deployment_id: null, provider_connection_id: connection.connection_id, model: "legacy-model", allow_runtime_override: false } },
+  }), (error: unknown) => (error as { code?: string }).code === "agent_provider_unverified");
 });
 
 test("saving unchanged Provider routing settings preserves verification for Agent readiness", () => {

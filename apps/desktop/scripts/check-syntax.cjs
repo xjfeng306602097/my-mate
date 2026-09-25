@@ -7,7 +7,7 @@ const sourceFiles = ["electron", "src"]
       .filter((entry) => entry.isFile() && /\.(?:cjs|js)$/.test(entry.name))
       .map((entry) => `${directory}/${entry.name}`),
   )
-  .concat("scripts/build-windows.cjs")
+  .concat("scripts/build-windows.cjs", "scripts/dev.cjs")
   .sort();
 
 for (const file of sourceFiles) {

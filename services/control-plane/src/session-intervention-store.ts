@@ -12,6 +12,7 @@ import {
   nowIso,
   writeJsonAtomic,
 } from "./utils.js";
+import { listPrimaryRunInterventions, listPrimarySessionInterventions, writePrimarySessionIntervention } from "./relational/conversation/primary-store.js";
 
 function sessionInterventionDir(sessionId: string): string {
   return path.join(SESSION_INTERVENTIONS_DIR, sessionId);
@@ -24,6 +25,8 @@ function sessionInterventionPath(sessionId: string, interventionId: string): str
 export function saveSessionIntervention(
   intervention: SessionInterventionRecord,
 ): SessionInterventionRecord {
+  const primary = listPrimarySessionInterventions(intervention.session_id);
+  if (primary !== undefined && !writePrimarySessionIntervention(intervention)) throw new Error("CONVERSATION_RELATIONAL_PRIMARY_WRITE_FAILED");
   ensureDir(sessionInterventionDir(intervention.session_id));
   writeJsonAtomic(
     sessionInterventionPath(intervention.session_id, intervention.intervention_id),
@@ -66,6 +69,8 @@ export function createSessionIntervention(input: {
 }
 
 export function listSessionInterventions(sessionId: string): SessionInterventionRecord[] {
+  const primary = listPrimarySessionInterventions(sessionId);
+  if (primary !== undefined) return primary;
   const dirPath = sessionInterventionDir(sessionId);
   const storage = getJsonStorageBackend();
   const files = storage.listJsonFiles(dirPath);
@@ -84,6 +89,8 @@ export function listSessionInterventions(sessionId: string): SessionIntervention
 }
 
 export function listRunInterventions(runId: string): SessionInterventionRecord[] {
+  const primary = listPrimaryRunInterventions(runId);
+  if (primary !== undefined) return primary;
   const storage = getJsonStorageBackend();
   return storage
     .listDirs(SESSION_INTERVENTIONS_DIR)

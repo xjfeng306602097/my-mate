@@ -93,6 +93,17 @@ function executionFailure(execution) {
   return tapErrors.at(-1)?.[2] || raw;
 }
 
+function validEvidence(lane, evidence) {
+  if (evidence?.output_verified !== true || !(evidence.native_evidence_count > 0) ||
+      !["available", "partial"].includes(evidence.usage_availability)) return false;
+  if (lane.kind === "model_judge") {
+    return evidence.scenario === "model_judge_quality_verdict" &&
+      ["pass", "fail"].includes(evidence.quality_verdict);
+  }
+  return evidence.scenario === "workspace_tool_usage" && (!lane.require_tools ||
+    (evidence.tool_call_count > 0 && evidence.tool_result_count > 0 && evidence.tool_correlation_verified === true));
+}
+
 export async function runLiveAcceptance(input) {
   const startedAt = input.startedAt || new Date().toISOString();
   const plan = buildLiveAcceptancePlan(input.manifest, input.env);
@@ -137,22 +148,25 @@ export async function runLiveAcceptance(input) {
     const started = Date.now();
     try {
       const execution = await input.execute(lane);
+      const passed = execution.exitCode === 0 && validEvidence(lane, execution.evidence);
       results.push({
         id: lane.id,
         kind: lane.kind,
         provider: lane.provider,
         evaluator_id: lane.evaluator_id || null,
         model: lane.model,
-        status: execution.exitCode === 0 ? "passed" : "failed",
+        status: passed ? "passed" : "failed",
         credential_source: lane.credential_source,
         harness_source: lane.harness_source,
         duration_ms: Math.max(0, Date.now() - started),
         attempt_count: execution.attemptCount || 1,
         evidence: execution.evidence || null,
         output_digest: outputDigest(`${execution.stdout || ""}\n${execution.stderr || ""}`),
-        error: execution.exitCode === 0
+        error: passed
           ? null
-          : redact(executionFailure(execution), input.env),
+          : execution.exitCode === 0
+            ? "Lane exited successfully without complete live acceptance evidence."
+            : redact(executionFailure(execution), input.env),
       });
     } catch (error) {
       results.push({

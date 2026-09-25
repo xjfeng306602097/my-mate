@@ -1,6 +1,21 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { evaluateOrchestrationPolicy } from "../src/orchestration-policy.js";
+import { parseParallelJoinIntent } from "../src/dag-intent-topology.js";
+import { projectConversationCapabilities } from "../src/conversation-capability-projection.js";
+
+test("unrelated negative clauses do not suppress a requested workflow", () => {
+  for (const userText of [
+    "不需要脚本。请通过 dag_propose 创建可审批提案，暂不执行。",
+    "不要联网，请自主创建工作流并等待审批。",
+    "Do not browse the web. Create a reviewable workflow and wait for confirmation.",
+    "Avoid scripts; create a DAG proposal for approval.",
+  ]) {
+    const decision = evaluateOrchestrationPolicy({ missionSpec: null, userText });
+    assert.equal(decision.requires_dag, true, userText);
+    assert.ok(!decision.evidence?.signals.includes("orchestration_declined"), userText);
+  }
+});
 
 test("Orchestration Policy keeps a focused request on the direct Conversation path", () => {
   const decision = evaluateOrchestrationPolicy({ missionSpec: null, userText: "What is the current system date?" });
@@ -67,6 +82,70 @@ test("Orchestration Policy records a parallel join contract for counted Agents f
   assert.equal(decision.requires_dag, true);
   assert.ok(decision.evidence?.signals.includes("explicit_parallel_agent_count"));
   assert.ok(decision.evidence?.signals.includes("parallel_join_or_synthesis"));
+});
+
+test("Orchestration Policy turns independent branch synthesis into a reviewable DAG Proposal", () => {
+  const userText = "Research this workspace with two independent branches and synthesize the results. Create a reviewable execution proposal and wait for my confirmation before running it.";
+  const topology = parseParallelJoinIntent(userText);
+  const decision = evaluateOrchestrationPolicy({ missionSpec: null, userText });
+  assert.deepEqual(topology, { required: true, parallel_agent_count: 2, fan_out_kind: "independent_branches" });
+  assert.equal(decision.mode, "dynamic");
+  assert.equal(decision.requires_dag, true);
+  assert.equal(decision.approval_required, true);
+  assert.ok(decision.evidence?.signals.includes("independent_branch_join"));
+  assert.ok(decision.evidence?.signals.includes("proposal_confirmation_gate"));
+  const projection = projectConversationCapabilities({
+    message: userText,
+    mode: decision.turn_execution_shape || "direct",
+    requiresDag: decision.requires_dag,
+  });
+  assert.equal(projection.profile, "orchestration");
+  assert.equal(projection.allowed_tool_names, null);
+});
+
+test("Orchestration Policy recognizes the Chinese independent branch and confirmation form", () => {
+  const decision = evaluateOrchestrationPolicy({
+    missionSpec: null,
+    userText: "请将调研拆成两个独立分支，汇总结果后生成可审阅方案，等待我确认后再执行。",
+  });
+  assert.equal(decision.mode, "dynamic");
+  assert.equal(decision.requires_dag, true);
+  assert.ok(decision.evidence?.signals.includes("independent_branch_join"));
+  assert.ok(decision.evidence?.signals.includes("proposal_confirmation_gate"));
+});
+
+test("Orchestration Policy keeps comparison, a single branch, and discussion-only requests direct", () => {
+  for (const userText of [
+    "Compare two approaches and summarize the tradeoffs.",
+    "Research one independent branch and synthesize its findings.",
+    "Do not create or run anything; just discuss how two independent branches could be synthesized.",
+    "只讨论两个独立分支如何汇总，不执行也不创建方案。",
+  ]) {
+    const decision = evaluateOrchestrationPolicy({ missionSpec: null, userText });
+    assert.equal(decision.mode, "direct", userText);
+    assert.equal(decision.requires_dag, false, userText);
+  }
+});
+
+test("Orchestration Policy recognizes counted Agents assigned separately without the word parallel", () => {
+  const decision = evaluateOrchestrationPolicy({
+    missionSpec: null,
+    userText: "帮我开启3个agent，分别是deepseek v4 flash、gpt、glm-5.3-flash，拉起来3个agent分别调研儿童类书本app的优劣点。",
+  });
+  assert.equal(decision.mode, "dynamic");
+  assert.equal(decision.requires_dag, true);
+  assert.ok(decision.evidence?.signals.includes("counted_agent_assignment"));
+  assert.ok((decision.evidence?.scores.dynamic || 0) >= 50);
+});
+
+test("Orchestration Policy does not infer fan-out from a negated counted-Agent request", () => {
+  const decision = evaluateOrchestrationPolicy({
+    missionSpec: null,
+    userText: "请直接回答问题，不要开启3个agent分别调研，也不要创建DAG。",
+  });
+  assert.equal(decision.mode, "direct");
+  assert.equal(decision.requires_dag, false);
+  assert.equal(decision.evidence?.signals.includes("counted_agent_assignment"), false);
 });
 
 test("Orchestration Policy keeps an explicitly declined complex workflow on the direct path", () => {

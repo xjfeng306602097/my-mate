@@ -74,6 +74,25 @@ test("coding changes retain read, write, and command capabilities", () => {
   }
 });
 
+test("workspace service lifecycle tools are projectable for coding changes", () => {
+  const projection = projectConversationCapabilities({
+    message: "运行项目服务并给我预览",
+    ...direct,
+  });
+  assert.equal(projection.profile, "workspace_change");
+  for (const tool of [
+    "workspace_start_service",
+    "workspace_service_status",
+    "workspace_stop_service",
+  ]) {
+    assert.equal(projection.allowed_tool_names?.includes(tool), true);
+  }
+  const general = projectConversationCapabilities({ message: "帮我看看这个", ...direct });
+  assert.equal(general.allowed_tool_names?.includes("workspace_start_service"), true);
+  assert.equal(general.allowed_tool_names?.includes("workspace_service_status"), true);
+  assert.equal(general.allowed_tool_names?.includes("workspace_stop_service"), true);
+});
+
 test("explicit parallel fan-out with reviewers remains orchestration", () => {
   const projection = projectConversationCapabilities({
     message: "让三个 Agent 并行调研并由三个 Reviewer 评审，最后汇总报告",

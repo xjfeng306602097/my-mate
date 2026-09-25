@@ -4,8 +4,10 @@ import { createInterface, type Interface as ReadlineInterface } from "node:readl
 import { buildAgentHarnessResult } from "./agent-result.js";
 import { CodexProviderSession } from "../provider-adapters/codex.js";
 import type { HarnessClient, RuntimeWorkerJob } from "../types.js";
-import { workspaceContextPrompt } from "../workspace-context.js";
+import { completedToolResultsPrompt, workspaceContextPrompt } from "../workspace-context.js";
 import { artifactOutputPrompt } from "../artifact-collector.js";
+import { assertBudgetAvailable, readToolRoundBudget } from "./tool-budget.js";
+import { checkpointEvidence } from "./checkpoint-evidence.js";
 
 const MUTABLE_TOOL_PATTERN = /(?:^|[-_.])(write|edit|patch|apply_patch|save|delete|remove|rename|move|shell|terminal|exec|command|bash|powershell|cmd|git)(?:$|[-_.])/i;
 
@@ -21,7 +23,11 @@ class CodexAppServerSession {
   private requestId = 0;
   private pending = new Map<number, PendingRequest>();
   private notifications: Record<string, unknown>[] = [];
-  private waiters: Array<() => void> = [];
+  private waiters: Array<{
+    resolve: (notification: Record<string, unknown>) => void;
+    reject: (error: Error) => void;
+    timer: NodeJS.Timeout;
+  }> = [];
   private stderr = "";
   private readonly env: NodeJS.ProcessEnv;
 
@@ -33,6 +39,18 @@ class CodexAppServerSession {
   }
 
   async run(emit: Parameters<HarnessClient["execute"]>[1], signal: AbortSignal) {
+    const budget = readToolRoundBudget(this.job);
+    assertBudgetAvailable(budget);
+    if (budget.remaining !== null) {
+      // app-server item/started notifications are post-admission. Keep the
+      // direct Worker API fail-closed; the Control Plane routes bounded Codex
+      // jobs through its Direct boundary before a Worker lease is acquired.
+      throw Object.assign(new Error("Bounded Codex execution requires the Direct dispatcher boundary."), {
+        code: "runtime_worker_tool_budget_requires_direct_boundary",
+        max_tool_rounds: budget.limit,
+        accumulated_tool_rounds: budget.accumulated,
+      });
+    }
     const adapter = new CodexProviderSession(this.job.harness.runtime_agent_ref);
     this.start();
     const abort = () => { void this.stop(); };
@@ -63,6 +81,7 @@ class CodexAppServerSession {
       const intent = typeof envelope.intent === "string" ? envelope.intent : `Execute ${this.job.node_name}`;
       const prompt = [
         intent,
+        completedToolResultsPrompt(this.job),
         workspaceContextPrompt(this.job),
         artifactOutputPrompt(this.job),
       ].filter(Boolean).join("\n\n");
@@ -80,6 +99,8 @@ class CodexAppServerSession {
         for (const event of adapter.ingest(notification)) {
           if (event.kind === "error") providerError = event.summary;
           await emit(event);
+          const checkpoint = checkpointEvidence(event);
+          if (checkpoint) await emit(checkpoint);
         }
         completed = method.replaceAll("/", ".") === "turn.completed";
       }
@@ -87,11 +108,21 @@ class CodexAppServerSession {
       if (signal.aborted) throw new Error("Codex app-server execution was aborted.");
       if (providerError) throw new Error(providerError);
       const output = adapter.getOutputText();
-      if (!output) throw new Error("Codex app-server completed without model text.");
-      return buildAgentHarnessResult({ job: this.job, output, backend: "codex-appserver" });
+      const terminalOutcome = adapter.getTerminalOutcome();
+      if (!terminalOutcome) throw new Error("Codex app-server ended before a turn terminal event.");
+      if (!output && terminalOutcome === "completed") throw new Error("Codex app-server completed without model text.");
+      return buildAgentHarnessResult({
+        job: this.job,
+        output: output || "",
+        backend: "codex-appserver",
+        terminalOutcome,
+        terminalMessage: `Codex app-server turn ${terminalOutcome}.`,
+      });
     } catch (error) {
       const detail = this.stderr.trim();
-      const message = error instanceof Error ? error.message : String(error);
+      const message = signal.aborted
+        ? "Codex app-server execution was aborted."
+        : error instanceof Error ? error.message : String(error);
       throw new Error(detail ? `${message}: ${detail.slice(-1500)}` : message);
     } finally {
       signal.removeEventListener("abort", abort);
@@ -136,8 +167,13 @@ class CodexAppServerSession {
       return;
     }
     if (typeof message.method === "string") {
-      this.notifications.push(message);
-      for (const waiter of this.waiters.splice(0)) waiter();
+      const waiter = this.waiters.shift();
+      if (waiter) {
+        clearTimeout(waiter.timer);
+        waiter.resolve(message);
+      } else {
+        this.notifications.push(message);
+      }
       return;
     }
     if (typeof message.id !== "number") return;
@@ -166,12 +202,13 @@ class CodexAppServerSession {
   private nextNotification(): Promise<Record<string, unknown>> {
     if (this.notifications.length > 0) return Promise.resolve(this.notifications.shift()!);
     return new Promise((resolve, reject) => {
-      const timer = setTimeout(() => reject(new Error("Codex app-server notification timed out.")),
-        Math.max(5_000, Number(this.env.MY_MATE_AGENT_TURN_TIMEOUT_MS) || 120_000));
-      const waiter = () => {
-        clearTimeout(timer);
-        const next = this.notifications.shift();
-        if (next) resolve(next);
+      const waiter = {
+        resolve,
+        reject,
+        timer: setTimeout(() => {
+          this.waiters = this.waiters.filter((candidate) => candidate !== waiter);
+          reject(new Error("Codex app-server notification timed out."));
+        }, Math.max(5_000, Number(this.env.MY_MATE_AGENT_TURN_TIMEOUT_MS) || 120_000)),
       };
       this.waiters.push(waiter);
     });
@@ -187,6 +224,10 @@ class CodexAppServerSession {
 
   private async stop(): Promise<void> {
     this.rejectAll(new Error("Codex app-server stopped."));
+    for (const waiter of this.waiters.splice(0)) {
+      clearTimeout(waiter.timer);
+      waiter.reject(new Error("Codex app-server stopped."));
+    }
     this.readline?.close();
     this.readline = null;
     const child = this.process;

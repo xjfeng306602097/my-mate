@@ -24,3 +24,10 @@ test("Task guidance exposes a durable Desktop approval handoff and Desktop actio
   assert.match(appSource, /data-action="approve-approval"/u);
   assert.match(appSource, /data-action="reject-approval"/u);
 });
+
+test("Desktop actions preserve their child action session while replying through the parent task session", () => {
+  const handler = appSource.match(/async function handleConversationDesktopAction\(payload\) \{([\s\S]*?)\n\}\n\nasync function handleConversationSocketEvent/u)?.[1] || "";
+  assert.match(handler, /const actionSessionId = payload\.action_session_id \|\| payload\.session_id \|\| ""/u);
+  assert.match(handler, /desktopHost\.capability\.execute\(\{[\s\S]*?sessionId: actionSessionId/u);
+  assert.match(handler, /openConversationSocket\(payload\.session_id \|\| conversationSocketSessionId\)/u);
+});

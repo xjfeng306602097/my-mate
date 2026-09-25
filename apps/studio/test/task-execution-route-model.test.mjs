@@ -62,6 +62,39 @@ test("Task route projects a durable Workflow suggestion from persisted Session s
   assert.equal(taskExecutionRouteLabel(model), "Workflow suggested");
 });
 
+test("completed direct Tasks do not retain a stale Workflow suggestion", () => {
+  const detail = {
+    session: {
+      status: "completed",
+      confirmed_proposal_id: null,
+      latest_run_id: null,
+      metadata: {
+        mission_route_state: { selected_template_id: "conversation-direct" },
+        execution_shape_recommended: "durable_dag",
+        execution_shape_selected: null,
+        execution_shape_status: "recommended",
+        orchestration_decision: {
+          mode: "direct",
+          turn_execution_shape: "direct",
+          requires_dag: false,
+          reason: "A specialist completed this Task directly.",
+        },
+      },
+    },
+    mission_spec: { route: { selectedTemplateId: "conversation-direct" } },
+  };
+  const model = buildTaskExecutionRouteModel({ detail, templates: workflows });
+  assert.equal(model.selectedTemplateId, null);
+  assert.equal(model.workflowSuggested, false);
+  assert.equal(model.actualMode, "direct");
+  assert.equal(taskExecutionRouteLabel(model), "Main Agent");
+  assert.equal(currentPlannerTemplateId({ detail }), "");
+  assert.deepEqual(buildDurableProposalCreateRequest({ sessionId: "completed-session", templateId: currentPlannerTemplateId({ detail }) }), {
+    path: "/api/sessions/completed-session/dag-proposals",
+    body: { inputs: {} },
+  });
+});
+
 test("Task route does not label an explicitly authorized Proposal as a suggestion", () => {
   const model = buildTaskExecutionRouteModel({
     detail: {
@@ -204,6 +237,58 @@ test("planner template selection is restored from durable Task state", () => {
       mission_spec: { route: { selectedTemplateId: "terra-parallel-delivery-e2e-v4" } },
     },
   }), "terra-parallel-delivery-e2e-v4");
+});
+
+test("internal direct-route marker never becomes a Workflow selection", () => {
+  const detail = {
+    mission_spec: { route: { selectedTemplateId: "conversation-direct" } },
+    session: { metadata: { task_execution_route: { mode: "template", template_id: "conversation-direct" } } },
+  };
+  const model = buildTaskExecutionRouteModel({ detail, templates: workflows });
+  assert.equal(model.selectedTemplateId, null);
+  assert.equal(model.actualMode, "pending");
+  assert.equal(currentPlannerTemplateId({ planner: { templateId: "conversation-direct" }, detail }), "");
+  assert.deepEqual(buildDurableProposalCreateRequest({ sessionId: "session-1", templateId: "conversation-direct" }), {
+    path: "/api/sessions/session-1/dag-proposals",
+    body: { inputs: {} },
+  });
+});
+
+test("a published Workflow wins after legacy direct-route markers", () => {
+  assert.equal(currentPlannerTemplateId({
+    planner: { templateId: "conversation-direct", dagDraft: { planner_context: { source_template_id: "software-delivery" } } },
+    detail: { mission_spec: { route: { selectedTemplateId: "conversation-direct" } } },
+  }), "software-delivery");
+});
+
+test("unknown external template IDs remain visible and are submitted for backend validation", () => {
+  const model = buildTaskExecutionRouteModel({
+    detail: { mission_spec: { route: { selectedTemplateId: "deleted-workflow" } } },
+    templates: workflows,
+  });
+  assert.equal(model.selectedTemplateId, "deleted-workflow");
+  assert.equal(model.actualMode, "pending");
+  assert.deepEqual(buildDurableProposalCreateRequest({ sessionId: "session-1", templateId: "deleted-workflow" }), {
+    path: "/api/sessions/session-1/dag-proposals",
+    body: { inputs: {}, template_id: "deleted-workflow" },
+  });
+});
+
+test("an earlier direct turn does not override a newly selected Workflow", () => {
+  const model = buildTaskExecutionRouteModel({
+    detail: {
+      session: {
+        status: "planning",
+        metadata: {
+          task_execution_route: { mode: "template", template_id: "software-delivery" },
+          orchestration_decision: { turn_execution_shape: "direct" },
+        },
+      },
+    },
+    templates: workflows,
+  });
+  assert.equal(model.actualMode, "template");
+  assert.equal(model.selectedTemplateId, "software-delivery");
 });
 
 test("failed conformance keeps a selected Workflow on the template proposal route", () => {

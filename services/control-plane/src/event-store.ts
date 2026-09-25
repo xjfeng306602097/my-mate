@@ -5,6 +5,7 @@ import { markObservabilityRunDirty } from "./observability-index-dirty.js";
 import type { ActorType, EventRecord, EventType } from "./types.js";
 import { ensureDir, generateEventId, nowIso, writeJsonAtomic } from "./utils.js";
 import { validateEvent } from "./validators.js";
+import { listPrimaryRunEvents, writePrimaryRunEvent } from "./relational/workflow/legacy-run-primary-store.js";
 
 function runEventsDir(runId: string): string {
   return path.join(EVENTS_DIR, runId);
@@ -37,7 +38,8 @@ export function appendRunEvent(input: {
   idempotency_key?: string | null;
 }): EventRecord {
   const storage = getJsonStorageBackend();
-  const existingEvents = storage
+  const relationalEvents = listPrimaryRunEvents(input.run_id);
+  const existingEvents = relationalEvents ?? storage
     .listJsonFiles(runEventsDir(input.run_id))
     .map((file) => storage.readJson<EventRecord>(file));
   if (input.idempotency_key) {
@@ -69,6 +71,14 @@ export function appendRunEvent(input: {
   };
 
   assertValidEventRecord(event);
+  const relational = writePrimaryRunEvent(event);
+  if (relational) {
+    // Keep the JSON mirror during compatibility; relational is the source of truth.
+    ensureDir(runEventsDir(event.run_id));
+    writeJsonAtomic(eventPath(event.run_id, event.event_id), relational);
+    markObservabilityRunDirty(event.run_id);
+    return relational;
+  }
   ensureDir(runEventsDir(event.run_id));
   writeJsonAtomic(eventPath(event.run_id, event.event_id), event);
   markObservabilityRunDirty(event.run_id);
@@ -76,6 +86,8 @@ export function appendRunEvent(input: {
 }
 
 export function listRunEvents(runId: string): EventRecord[] {
+  const relational = listPrimaryRunEvents(runId);
+  if (relational !== undefined) return relational;
   const storage = getJsonStorageBackend();
   const files = storage.listJsonFiles(runEventsDir(runId));
   const events = files.map((file) => storage.readJson<EventRecord>(file));

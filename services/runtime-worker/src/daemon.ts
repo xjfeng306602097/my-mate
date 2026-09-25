@@ -1,10 +1,13 @@
 import { createRuntimeWorkerServer } from "./server.js";
 import { RuntimeWorkerManagerClient } from "./manager-client.js";
+import { installRuntimeWorkerEgressPolicy } from "./egress-policy.js";
 
 const port = Number(process.env.PORT || 4040);
 const managerUrl = process.env.MY_MATE_MANAGER_WS_URL || "";
 const workerId = process.env.MY_MATE_WORKER_ID || `runtime-worker-${process.pid}`;
 const token = process.env.MY_MATE_WORKER_TOKEN || "";
+
+installRuntimeWorkerEgressPolicy();
 
 const server = createRuntimeWorkerServer();
 const managerClient =
@@ -13,6 +16,9 @@ const managerClient =
         managerUrl,
         workerId,
         token,
+        reconnectDelayMs: Number(
+          process.env.MY_MATE_RUNTIME_WORKER_RECONNECT_DELAY_MS || 1500,
+        ),
         exitOnRelease: true,
       })
     : null;

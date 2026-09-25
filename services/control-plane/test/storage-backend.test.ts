@@ -31,6 +31,7 @@ import {
   createJsonStorageBackend,
   getJsonStorageBackend,
   getJsonStorageBackendKind,
+  getStorageRevision,
   migratePhysicalFileJsonToSqlite,
   setJsonStorageBackend,
   type JsonStorageBackend,
@@ -320,6 +321,16 @@ test("json storage backend factory is explicit about unsupported database backen
   assert.throws(() => createJsonStorageBackend("postgres"), /Supported backends are file-json and sqlite/);
 });
 
+test("storage revision counter advances on writeJson and removeJson", () => {
+  resetTestRoot();
+  const backend = createJsonStorageBackend("file-json");
+  const before = getStorageRevision();
+  backend.writeJson(path.join(DATA_DIR, "revision-test.json"), { value: 1 });
+  assert.equal(getStorageRevision(), before + 1);
+  backend.removeJson(path.join(DATA_DIR, "revision-test.json"));
+  assert.equal(getStorageRevision(), before + 2);
+});
+
 test("json storage snapshots export and import nested store records", () => {
   const previousBackend = getJsonStorageBackend();
   const sourceBackend = new MemoryJsonStorageBackend();
@@ -592,6 +603,37 @@ test("file-json migration creates a verified backup and is idempotent", () => {
     else process.env.MY_MATE_SQLITE_PATH = previousSqlitePathEnv;
     overrideDataDir(previousDataDir);
     setJsonStorageBackend(previousBackend);
+  }
+});
+
+test("file-json migration keeps opaque Workspace payload JSON outside SQLite", () => {
+  const previousSqlitePathEnv = process.env.MY_MATE_SQLITE_PATH;
+  const previousDataDir = DATA_DIR;
+  resetTestRoot();
+  const testDataDir = DATA_DIR;
+  const sessionId = "session-workspace-boundary";
+  const currentPath = path.join(testDataDir, "conversation-coding-workspaces", sessionId, "current.json");
+  const baselinePath = path.join(testDataDir, "conversation-coding-workspaces", sessionId, "codingtx-1", "baseline.json");
+  const projectManifestPath = path.join(testDataDir, "runtime-workspaces", sessionId, "package.json");
+  try {
+    const source = createJsonStorageBackend("file-json");
+    source.writeJson(currentPath, { transaction_id: "codingtx-1", session_id: sessionId });
+    source.writeJson(baselinePath, { files: ["index.ts"] });
+    source.writeJson(projectManifestPath, { name: "generated-project" });
+    process.env.MY_MATE_SQLITE_PATH = path.join(testDataDir, "_storage", "workspace-boundary.sqlite3");
+    const target = createJsonStorageBackend("sqlite");
+    const manifest = migratePhysicalFileJsonToSqlite({ storage: target, dataDir: testDataDir });
+
+    assert.equal(manifest.record_count, 1);
+    assert.deepEqual(target.readJson(currentPath), { transaction_id: "codingtx-1", session_id: sessionId });
+    assert.equal(target.exists(baselinePath), false);
+    assert.equal(target.exists(projectManifestPath), false);
+    assert.equal(fs.existsSync(baselinePath), true);
+    assert.equal(fs.existsSync(projectManifestPath), true);
+  } finally {
+    if (previousSqlitePathEnv === undefined) delete process.env.MY_MATE_SQLITE_PATH;
+    else process.env.MY_MATE_SQLITE_PATH = previousSqlitePathEnv;
+    overrideDataDir(previousDataDir);
   }
 });
 

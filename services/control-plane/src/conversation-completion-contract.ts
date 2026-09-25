@@ -22,21 +22,37 @@ function persistedActionIds(values: unknown): string[] {
  * incomplete or blocked.
  */
 export function normalizePersistedCompletionContract(
-  contract: PersistedConversationCompletionContract,
+  contract: PersistedConversationCompletionContract | unknown,
   finishReason?: unknown,
 ): PersistedConversationCompletionContract {
-  const successfulActionIds = persistedActionIds(contract.successful_action_ids);
-  const failedActionIds = persistedActionIds(contract.failed_action_ids);
+  if (!contract || typeof contract !== "object" || Array.isArray(contract)) {
+    return {
+      status: "incomplete",
+      reason: "This legacy checkpoint does not contain a persisted completion contract.",
+      successful_action_ids: [],
+      failed_action_ids: [],
+    };
+  }
+  const persisted = contract as Partial<PersistedConversationCompletionContract>;
+  const status = persisted.status === "satisfied" || persisted.status === "blocked" || persisted.status === "incomplete"
+    ? persisted.status
+    : "incomplete";
+  const reason = typeof persisted.reason === "string" && persisted.reason.trim()
+    ? persisted.reason
+    : "This legacy checkpoint has an incomplete persisted completion contract.";
+  const successfulActionIds = persistedActionIds(persisted.successful_action_ids);
+  const failedActionIds = persistedActionIds(persisted.failed_action_ids);
   const legacyProjectionOnlyFailure =
-    contract.status === "incomplete" &&
+    status === "incomplete" &&
     finishReason === "stop" &&
     successfulActionIds.length > 0 &&
-    Array.isArray(contract.failed_action_ids) &&
-    contract.failed_action_ids.length > 0 &&
+    Array.isArray(persisted.failed_action_ids) &&
+    persisted.failed_action_ids.length > 0 &&
     failedActionIds.length === 0 &&
-    LEGACY_UNRESOLVED_ACTION_FAILURE.test(contract.reason);
+    LEGACY_UNRESOLVED_ACTION_FAILURE.test(reason);
   return {
-    ...contract,
+    status,
+    reason,
     ...(legacyProjectionOnlyFailure ? {
       status: "satisfied" as const,
       reason: "The Provider returned a terminal response and no persisted execution failure remains.",

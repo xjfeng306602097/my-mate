@@ -20,6 +20,11 @@ import type {
 } from "./types.js";
 import { nowIso } from "./utils.js";
 import { getWorkspace } from "./workspace-store.js";
+import {
+  listPrimaryMemoryCollections, listPrimaryMemoryConflicts, listPrimaryMemoryShares,
+  readPrimaryMemory, readPrimaryMemoryCollection, readPrimaryMemoryConflict, readPrimaryMemoryShare,
+  writePrimaryMemoryCollection, writePrimaryMemoryConflict, writePrimaryMemoryShare,
+} from "./relational/memory/primary-store.js";
 
 function workspaceId(): string {
   return getActiveWorkspaceId() || "default";
@@ -73,6 +78,8 @@ function contentDigest(value: string): string {
 }
 
 function readMemoryFromWorkspace(sourceWorkspaceId: string, memoryId: string): MemoryRecord | null {
+  const relational = readPrimaryMemory(memoryId, sourceWorkspaceId);
+  if (relational !== undefined) return relational;
   const storage = getJsonStorageBackend();
   const file = path.join(MEMORIES_DIR, encodeURIComponent(sourceWorkspaceId), `${encodeURIComponent(memoryId)}.json`);
   if (!storage.exists(file)) return null;
@@ -107,11 +114,14 @@ export function createMemoryCollection(input: {
     created_at: timestamp,
     updated_at: timestamp,
   };
+  writePrimaryMemoryCollection(collection);
   getJsonStorageBackend().writeJson(collectionPath(collection.collection_id), collection);
   return collection;
 }
 
 export function listMemoryCollections(targetWorkspaceId = workspaceId()): MemoryCollection[] {
+  const relational = listPrimaryMemoryCollections(targetWorkspaceId);
+  if (relational !== undefined) return relational;
   return getJsonStorageBackend().listJsonFiles(MEMORY_COLLECTIONS_DIR)
     .map((file) => getJsonStorageBackend().readJson<MemoryCollection>(file))
     .filter((item) => item.member_workspace_ids.includes(targetWorkspaceId))
@@ -119,6 +129,8 @@ export function listMemoryCollections(targetWorkspaceId = workspaceId()): Memory
 }
 
 export function getMemoryCollection(collectionId: string): MemoryCollection | null {
+  const relational = readPrimaryMemoryCollection(collectionId);
+  if (relational !== undefined) return relational;
   const storage = getJsonStorageBackend();
   const file = collectionPath(collectionId);
   return storage.exists(file) ? storage.readJson<MemoryCollection>(file) : null;
@@ -147,6 +159,7 @@ export function updateMemoryCollection(collectionId: string, input: {
     status: input.status === "archived" ? "archived" : input.status === "active" ? "active" : current.status,
     updated_at: nowIso(),
   };
+  writePrimaryMemoryCollection(next);
   getJsonStorageBackend().writeJson(collectionPath(collectionId), next);
   return next;
 }
@@ -193,11 +206,14 @@ export function createMemoryShare(input: {
     updated_at: timestamp,
     revoked_at: null,
   };
+  writePrimaryMemoryShare(share);
   getJsonStorageBackend().writeJson(sharePath(sourceWorkspaceId, share.share_id), share);
   return share;
 }
 
 export function listMemoryShares(targetWorkspaceId = workspaceId()): MemoryShareGrant[] {
+  const relational = listPrimaryMemoryShares(targetWorkspaceId, targetWorkspaceId === "__all__");
+  if (relational !== undefined) return relational;
   const storage = getJsonStorageBackend();
   return storage.listDirs(MEMORY_SHARES_DIR)
     .flatMap((directory) => storage.listJsonFiles(directory))
@@ -207,6 +223,8 @@ export function listMemoryShares(targetWorkspaceId = workspaceId()): MemoryShare
 }
 
 export function getMemoryShare(shareId: string): MemoryShareGrant | null {
+  const relational = readPrimaryMemoryShare(shareId);
+  if (relational !== undefined) return relational;
   return listMemoryShares("__all__").find((item) => item.share_id === shareId) || (() => {
     const storage = getJsonStorageBackend();
     for (const directory of storage.listDirs(MEMORY_SHARES_DIR)) {
@@ -223,6 +241,7 @@ export function revokeMemoryShare(shareId: string): MemoryShareGrant | null {
   if (share.source_workspace_id !== workspaceId()) throw new MemoryStoreError("memory_sharing_forbidden", "Only the source Workspace can revoke a share.", 403);
   const timestamp = nowIso();
   const next = { ...share, status: "revoked" as const, revoked_at: timestamp, updated_at: timestamp };
+  writePrimaryMemoryShare(next);
   getJsonStorageBackend().writeJson(sharePath(share.source_workspace_id, share.share_id), next);
   return next;
 }
@@ -338,6 +357,7 @@ export function createMemoryConflict(input: {
     resolved_at: null,
     created_at: nowIso(),
   };
+  writePrimaryMemoryConflict(conflict);
   getJsonStorageBackend().writeJson(conflictPath(input.workspaceId, conflict.conflict_id), conflict);
   return conflict;
 }
@@ -366,12 +386,16 @@ export function suggestSharedMemoryChange(shareId: string, proposedContentValue:
 }
 
 export function listMemoryConflicts(targetWorkspaceId = workspaceId()): MemoryConflictRecord[] {
+  const relational = listPrimaryMemoryConflicts(targetWorkspaceId);
+  if (relational !== undefined) return relational;
   return getJsonStorageBackend().listJsonFiles(conflictDir(targetWorkspaceId))
     .map((file) => getJsonStorageBackend().readJson<MemoryConflictRecord>(file))
     .sort((left, right) => right.created_at.localeCompare(left.created_at));
 }
 
 export function getMemoryConflict(conflictId: string): MemoryConflictRecord | null {
+  const relational = readPrimaryMemoryConflict(conflictId);
+  if (relational !== undefined) return relational;
   return listMemoryConflicts().find((item) => item.conflict_id === conflictId) || null;
 }
 
@@ -405,6 +429,7 @@ export function resolveMemoryConflict(conflictId: string, input: {
     resolved_by: actorId(),
     resolved_at: timestamp,
   };
+  writePrimaryMemoryConflict(next);
   getJsonStorageBackend().writeJson(conflictPath(conflict.workspace_id, conflict.conflict_id), next);
   return { conflict: next, memory };
 }

@@ -1,15 +1,18 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { useLocalSearchParams } from "expo-router";
 import { Pressable, RefreshControl, ScrollView, StyleSheet, Text, View } from "react-native";
-import { getMobileRuns } from "@/lib/api";
-import type { MobileRunSummary, RunStatus } from "@/lib/types";
+import { getMobileRuns, getMobileWorkflows } from "@/lib/api";
+import type { MobileRunSummary, MobileWorkflowSummary } from "@/lib/types";
 import { EmptyState } from "@/components/empty-state";
-import { RunCard } from "@/components/run-card";
+import { RunCard, WorkflowCard } from "@/components/run-card";
 import { Panel, PrimaryButton, Screen, Section } from "@/components/ui";
+import {
+  matchesMobileExecutionFilter,
+  mergeMobileExecutions,
+  type MobileExecutionFilter,
+} from "@/lib/mobile-executions";
 
-type RunFilter = "all" | "active" | "waiting" | "done" | "failed";
-
-const FILTERS: Array<{ key: RunFilter; label: string }> = [
+const FILTERS: Array<{ key: MobileExecutionFilter; label: string }> = [
   { key: "all", label: "All" },
   { key: "active", label: "Active" },
   { key: "waiting", label: "Waiting" },
@@ -21,8 +24,9 @@ export default function RunsScreen() {
   const params = useLocalSearchParams<{ createdRunId?: string }>();
   const createdRunId =
     typeof params.createdRunId === "string" ? params.createdRunId : undefined;
-  const [items, setItems] = useState<MobileRunSummary[]>([]);
-  const [filter, setFilter] = useState<RunFilter>("all");
+  const [runs, setRuns] = useState<MobileRunSummary[]>([]);
+  const [workflows, setWorkflows] = useState<MobileWorkflowSummary[]>([]);
+  const [filter, setFilter] = useState<MobileExecutionFilter>("all");
   const [error, setError] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
@@ -30,8 +34,12 @@ export default function RunsScreen() {
   const load = useCallback(async () => {
     try {
       setError(null);
-      const next = await getMobileRuns();
-      setItems(next.items);
+      const [nextRuns, nextWorkflows] = await Promise.all([
+        getMobileRuns(),
+        getMobileWorkflows(),
+      ]);
+      setRuns(nextRuns.items);
+      setWorkflows(nextWorkflows.items);
     } catch (nextError) {
       setError(nextError instanceof Error ? nextError.message : "Load failed");
     } finally {
@@ -44,14 +52,15 @@ export default function RunsScreen() {
     void load();
   }, [load, createdRunId]);
 
+  const items = useMemo(() => mergeMobileExecutions(workflows, runs), [runs, workflows]);
   const filteredItems = useMemo(
-    () => items.filter((run) => matchesFilter(run.status, filter)),
+    () => items.filter((item) => matchesMobileExecutionFilter(item.status, filter)),
     [filter, items],
   );
 
   const createdRun = useMemo(
-    () => items.find((run) => run.run_id === createdRunId),
-    [createdRunId, items],
+    () => runs.find((run) => run.run_id === createdRunId),
+    [createdRunId, runs],
   );
 
   return (
@@ -68,7 +77,7 @@ export default function RunsScreen() {
         }
         contentContainerStyle={styles.content}
       >
-        <Section title="Mission Runs">
+        <Section title="Executions">
           {createdRunId ? (
             <Panel style={styles.createdPanel}>
               <Text style={styles.createdTitle}>Mission run created</Text>
@@ -107,44 +116,29 @@ export default function RunsScreen() {
               <Text style={styles.loadingText}>Loading runs...</Text>
             </Panel>
           ) : filteredItems.length ? (
-            filteredItems.map((run) => (
-              <RunCard
-                key={run.run_id}
-                run={run}
-                highlighted={run.run_id === createdRunId}
-              />
-            ))
+            filteredItems.map((item) =>
+              item.kind === "workflow" ? (
+                <WorkflowCard key={`${item.kind}:${item.id}`} workflow={item.workflow} />
+              ) : (
+                <RunCard
+                  key={`${item.kind}:${item.id}`}
+                  run={item.run}
+                  highlighted={item.run.run_id === createdRunId}
+                />
+              ),
+            )
           ) : items.length ? (
             <EmptyState
-              title="No runs in this filter"
-              description="Switch filters or refresh to see the latest mission executions."
+              title="No executions in this filter"
+              description="Switch filters or refresh to see the latest workflows and mission runs."
             />
           ) : (
-            <EmptyState
-              title="No mission runs"
-              description="Created mission executions will appear here for tracking."
-            />
+            <EmptyState title="No executions" description="New workflows and mission runs will appear here for tracking." />
           )}
         </Section>
       </ScrollView>
     </Screen>
   );
-}
-
-function matchesFilter(status: RunStatus, filter: RunFilter): boolean {
-  if (filter === "all") {
-    return true;
-  }
-  if (filter === "active") {
-    return ["draft", "queued", "running", "blocked"].includes(status);
-  }
-  if (filter === "waiting") {
-    return ["waiting_human", "paused"].includes(status);
-  }
-  if (filter === "done") {
-    return status === "completed";
-  }
-  return ["failed", "cancelled"].includes(status);
 }
 
 const styles = StyleSheet.create({

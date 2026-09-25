@@ -7,6 +7,7 @@ import {
 } from "./agent-orchestration-store.js";
 import { listAgentRuns } from "./agent-runtime-store.js";
 import { listTemplates } from "./template-store.js";
+import { runtimeNodeDefinitionIdentity } from "./dag-definition-runtime-adapter.js";
 import type {
   AgentArtifactReference,
   AgentDagNode,
@@ -99,16 +100,7 @@ const STATUS_PRIORITY = [
 ];
 
 function definitionNodeId(node: AgentDagNode): string {
-  const explicit = typeof node.metadata?.definition_node_id === "string"
-    ? node.metadata.definition_node_id.trim()
-    : "";
-  if (explicit) return explicit;
-  const fanout = node.metadata?.dynamic_fanout;
-  if (fanout && typeof fanout === "object" && !Array.isArray(fanout)) {
-    const templateNodeId = (fanout as Record<string, unknown>).template_node_id;
-    if (typeof templateNodeId === "string" && templateNodeId.trim()) return templateNodeId.trim();
-  }
-  return node.node_id.replace(/__fanout_\d+$/u, "");
+  return runtimeNodeDefinitionIdentity(node).definition_node_id;
 }
 
 function aggregateStatus(values: string[]): string {
@@ -159,7 +151,7 @@ export function projectAgentDagRunGrid(input: GridProjectionInput): AgentDagRunG
       const key = definitionNodeId(node);
       if (!rowMeta.has(key)) {
         rowOrder.push(key);
-        rowMeta.set(key, { name: nodeDisplayName([node], key), kind: node.kind });
+        rowMeta.set(key, { name: nodeDisplayName([node], key), kind: runtimeNodeDefinitionIdentity(node).definition_node_kind });
       }
     }
   }

@@ -19,6 +19,18 @@ export interface ConversationCapabilityProjection {
   reason: string;
 }
 
+/**
+ * The small, durable subset of routing facts that completion needs.  Keep it
+ * independent of a Provider or execution boundary so Direct and Worker turns
+ * can consume the same projection.
+ */
+export interface ConversationCompletionContext {
+  schema_version: 1;
+  source_user_request: string;
+  requires_web_evidence?: boolean;
+  capability_projection: ConversationCapabilityProjection;
+}
+
 export const STABLE_DIRECT_TOOL_NAMES = [
   "tool_search",
   "skill_search",
@@ -36,6 +48,9 @@ export const STABLE_DIRECT_TOOL_NAMES = [
   "workspace_status",
   "workspace_apply_operations",
   "workspace_run_command",
+  "workspace_start_service",
+  "workspace_service_status",
+  "workspace_stop_service",
   "memory_search",
   "memory_remember",
   "memory_forget",
@@ -65,6 +80,9 @@ const WORKSPACE_CHANGE_TOOLS = [
   ...WORKSPACE_READ_TOOLS,
   "workspace_apply_operations",
   "workspace_run_command",
+  "workspace_start_service",
+  "workspace_service_status",
+  "workspace_stop_service",
 ];
 const ARTIFACT_TOOLS = [
   "presentation_create",
@@ -133,6 +151,10 @@ export function projectConversationCapabilities(
   input: ConversationCapabilityProjectionInput,
 ): ConversationCapabilityProjection {
   const message = input.message.replace(/\s+/gu, " ").trim();
+  // Long pasted source material can contain incidental words such as
+  // "document", "export", or "convert". Route capability projection from
+  // the request lead so body text cannot unlock artifact or workspace tools.
+  const intentMessage = message.length > 2_000 ? message.slice(0, 320) : message;
   const orchestration = input.requiresDag || input.mode !== "direct";
   if (orchestration) {
     return generalProjection("orchestration", "The request or resolved route requires orchestration capabilities.", input);
@@ -149,12 +171,12 @@ export function projectConversationCapabilities(
     );
   }
 
-  const explicitWebIntent = EXPLICIT_WEB_PATTERN.test(message);
+  const explicitWebIntent = EXPLICIT_WEB_PATTERN.test(intentMessage);
   const webIntent = explicitWebIntent || (
-    CURRENT_FACT_PATTERN.test(message) && WEB_FACT_DOMAIN_PATTERN.test(message)
+    CURRENT_FACT_PATTERN.test(intentMessage) && WEB_FACT_DOMAIN_PATTERN.test(intentMessage)
   );
-  const workspaceTarget = WORKSPACE_TARGET_PATTERN.test(message);
-  const workspaceChange = WRITE_OR_COMMAND_PATTERN.test(message) && workspaceTarget;
+  const workspaceTarget = WORKSPACE_TARGET_PATTERN.test(intentMessage);
+  const workspaceChange = WRITE_OR_COMMAND_PATTERN.test(intentMessage) && workspaceTarget;
 
   if (workspaceChange) {
     return narrowedProjection(input, {
@@ -168,7 +190,7 @@ export function projectConversationCapabilities(
     });
   }
 
-  if (ARTIFACT_PATTERN.test(message) && WRITE_OR_COMMAND_PATTERN.test(message)) {
+  if (ARTIFACT_PATTERN.test(intentMessage) && WRITE_OR_COMMAND_PATTERN.test(intentMessage)) {
     return narrowedProjection(input, {
       profile: "artifact_generation",
       confidence: "high",
@@ -180,7 +202,7 @@ export function projectConversationCapabilities(
     });
   }
 
-  if (SCHEDULE_PATTERN.test(message)) {
+  if (SCHEDULE_PATTERN.test(intentMessage)) {
     return narrowedProjection(input, {
       profile: "schedule_operation",
       confidence: "high",
@@ -190,7 +212,7 @@ export function projectConversationCapabilities(
     });
   }
 
-  if (MEMORY_PATTERN.test(message)) {
+  if (MEMORY_PATTERN.test(intentMessage)) {
     return narrowedProjection(input, {
       profile: "memory_operation",
       confidence: "high",
@@ -212,7 +234,7 @@ export function projectConversationCapabilities(
     });
   }
 
-  if (workspaceTarget && WORKSPACE_READ_PATTERN.test(message)) {
+  if (workspaceTarget && WORKSPACE_READ_PATTERN.test(intentMessage)) {
     return narrowedProjection(input, {
       profile: "workspace_read",
       confidence: "high",
@@ -222,7 +244,7 @@ export function projectConversationCapabilities(
     });
   }
 
-  if (CLOCK_PATTERN.test(message) && !CLOCK_FALSE_POSITIVE_PATTERN.test(message)) {
+  if (CLOCK_PATTERN.test(intentMessage) && !CLOCK_FALSE_POSITIVE_PATTERN.test(intentMessage)) {
     return narrowedProjection(input, {
       profile: "clock_lookup",
       confidence: "high",
@@ -247,4 +269,15 @@ export function projectConversationCapabilities(
   }
 
   return generalProjection("general_direct", "The request uses the stable direct core; long-tail capabilities remain locally discoverable.", input);
+}
+
+export function projectConversationCompletionContext(
+  input: ConversationCapabilityProjectionInput,
+): ConversationCompletionContext {
+  const sourceUserRequest = input.message.trim();
+  return {
+    schema_version: 1,
+    source_user_request: sourceUserRequest,
+    capability_projection: projectConversationCapabilities({ ...input, message: sourceUserRequest }),
+  };
 }

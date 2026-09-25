@@ -3,6 +3,7 @@ import { MEMORY_TIER_STATE_DIR } from "./config.js";
 import { getJsonStorageBackend } from "./storage-backend.js";
 import type { MemoryRecord, MemoryRetrievalEvidence } from "./types.js";
 import { nowIso } from "./utils.js";
+import { readPrimaryMemoryTierState, writePrimaryMemoryTierState } from "./relational/memory/primary-store.js";
 
 export type MemoryTemperatureTier = "core" | "working" | "peripheral";
 
@@ -63,6 +64,8 @@ function normalizeState(memory: MemoryRecord, value?: Partial<MemoryTierState> |
 }
 
 export function getMemoryTierState(memory: MemoryRecord): MemoryTierState {
+  const relational = readPrimaryMemoryTierState(memory.workspace_id, memory.memory_id);
+  if (relational !== undefined) return normalizeState(memory, relational as Partial<MemoryTierState> | null);
   const storage = getJsonStorageBackend();
   const file = tierPath(memory.workspace_id, memory.memory_id);
   if (!storage.exists(file)) return normalizeState(memory);
@@ -104,6 +107,7 @@ export function recordMemoryAccesses(memories: MemoryRecord[], accessedAt = nowI
       last_promoted_at: promoted ? accessedAt : current.last_promoted_at,
       updated_at: accessedAt,
     };
+    writePrimaryMemoryTierState(state as unknown as Record<string, unknown>);
     storage.writeJson(tierPath(memory.workspace_id, memory.memory_id), state);
     return state;
   });
@@ -131,6 +135,7 @@ export function maintainMemoryTiers(memories: MemoryRecord[], maintainedAt = now
       last_demoted_at: demoted ? maintainedAt : current.last_demoted_at,
       updated_at: maintainedAt,
     };
+    writePrimaryMemoryTierState(state as unknown as Record<string, unknown>);
     storage.writeJson(tierPath(memory.workspace_id, memory.memory_id), state);
     return state;
   });

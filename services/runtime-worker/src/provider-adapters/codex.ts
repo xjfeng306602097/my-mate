@@ -1,6 +1,8 @@
 import type { HarnessEvidenceEvent } from "../types.js";
 import { BaseProviderSession } from "./base-session.js";
 import { asRecord, asString, normalizeUsage, textFromContent } from "./utils.js";
+import { normalizeTerminalOutcome } from "@my-mate/shared-types/runtime-protocol";
+import { effectReceipt } from "./effect-receipt.js";
 
 function eventType(record: Record<string, unknown>): string {
   return asString(record.method) || asString(record.type) || "";
@@ -17,7 +19,8 @@ function payloadFrom(record: Record<string, unknown>): Record<string, unknown> {
 }
 
 function itemKey(item: Record<string, unknown>, payload: Record<string, unknown>): string {
-  return asString(item.id) || asString(payload.item_id) || asString(payload.itemId) || "assistant";
+  return asString(item.id) || asString(item.call_id) || asString(item.callId) ||
+    asString(payload.item_id) || asString(payload.itemId) || "codex:unidentified-item";
 }
 
 function toolName(item: Record<string, unknown>): string {
@@ -35,9 +38,18 @@ function toolInput(item: Record<string, unknown>): unknown {
   return item.arguments ?? item.input ?? item.command ?? {};
 }
 
+function isMessageOrReasoning(itemType: string): boolean {
+  return ["agentMessage", "agent_message", "message", "reasoning"].includes(itemType);
+}
+
+function fileChanges(item: Record<string, unknown>): unknown {
+  return item.changes ?? item.file_changes ?? item.files ?? [];
+}
+
 export class CodexProviderSession extends BaseProviderSession {
   private readonly toolCalls = new Map<string, string>();
-
+  private readonly streamedTextItems = new Map<string, string>();
+  private readonly streamedThinkingItems = new Map<string, string>();
   constructor(model?: string | null) {
     super("codex", model);
   }
@@ -60,8 +72,10 @@ export class CodexProviderSession extends BaseProviderSession {
     if (normalized === "item.agentMessage.delta" || normalized === "item.agent_message.delta") {
       this.begin(value);
       const text = asString(payload.delta) || asString(item.delta) || "";
-      this.appendText(itemKey(item, payload), text);
-      return [];
+      if (!text) return [];
+      const key = itemKey(item, payload);
+      this.streamedTextItems.set(key, `${this.streamedTextItems.get(key) || ""}${text}`);
+      return [this.emit("model_text", text, { payload: { text } })];
     }
 
     if (
@@ -71,8 +85,10 @@ export class CodexProviderSession extends BaseProviderSession {
     ) {
       this.begin(value);
       const text = asString(payload.delta) || asString(item.delta) || "";
-      this.appendThinking(itemKey(item, payload), text);
-      return [];
+      if (!text) return [];
+      const key = itemKey(item, payload);
+      this.streamedThinkingItems.set(key, `${this.streamedThinkingItems.get(key) || ""}${text}`);
+      return [this.emit("thinking", text, { payload: { text } })];
     }
 
     if (normalized === "item.started" || normalized === "item.tool.call") {
@@ -87,6 +103,14 @@ export class CodexProviderSession extends BaseProviderSession {
         })];
       }
       const itemType = asString(item.type);
+      if (itemType === "fileChange" || itemType === "file_change") {
+        const callId = itemKey(item, payload);
+        this.toolCalls.set(callId, "codex/file_change");
+        return [this.emit("tool_call", "Codex file change started.", {
+          toolCallId: callId,
+          payload: { id: callId, name: "codex/file_change", input: { changes: fileChanges(item) } },
+        })];
+      }
       if (
         itemType === "commandExecution" ||
         itemType === "command_execution" ||
@@ -103,6 +127,15 @@ export class CodexProviderSession extends BaseProviderSession {
           payload: { id: callId, name, input: toolInput(item) },
         })];
       }
+      if (itemType && !isMessageOrReasoning(itemType)) {
+        const callId = itemKey(item, payload);
+        const name = `codex/unknown_execution/${itemType}`;
+        this.toolCalls.set(callId, name);
+        return [this.emit("tool_call", "Codex unknown execution item started; review is required.", {
+          toolCallId: callId,
+          payload: { id: callId, name, input: item, requires_review: true, native_item_type: itemType },
+        })];
+      }
       return [];
     }
 
@@ -112,16 +145,50 @@ export class CodexProviderSession extends BaseProviderSession {
       const itemType = asString(item.type) || "";
       if (itemType === "agentMessage" || itemType === "agent_message" || itemType === "message") {
         const text = textFromContent(item.text ?? item.content ?? payload.text);
-        if (text) this.replaceText(key, text);
-        return this.flushText(key);
+        const streamed = this.streamedTextItems.get(key) || "";
+        this.streamedTextItems.delete(key);
+        const remainder = streamed && text.startsWith(streamed) ? text.slice(streamed.length) : "";
+        return text && !streamed
+          ? [this.emit("model_text", text, { payload: { text } })]
+          : remainder
+            ? [this.emit("model_text", remainder, { payload: { text: remainder } })]
+            : [];
       }
       if (itemType === "reasoning") {
         const text = textFromContent(item.text ?? item.summary ?? item.content);
-        if (text) this.replaceThinking(key, text);
-        return this.flushThinking(key);
+        const streamed = this.streamedThinkingItems.get(key) || "";
+        this.streamedThinkingItems.delete(key);
+        const remainder = streamed && text.startsWith(streamed) ? text.slice(streamed.length) : "";
+        return text && !streamed
+          ? [this.emit("thinking", text, { payload: { text } })]
+          : remainder
+            ? [this.emit("thinking", remainder, { payload: { text: remainder } })]
+            : [];
+      }
+      if (itemType === "fileChange" || itemType === "file_change") {
+        const callId = key;
+        const wasKnown = this.toolCalls.has(callId);
+        this.toolCalls.set(callId, "codex/file_change");
+        return [
+          ...(wasKnown ? [] : [this.emit("tool_call", "Codex file change observed; review is required.", {
+            toolCallId: callId,
+            payload: { id: callId, name: "codex/file_change", input: { changes: fileChanges(item) }, requires_review: true },
+          })]),
+          this.emit("tool_result", "Codex file change completed; review is required before replay.", {
+            toolCallId: callId,
+            payload: {
+              id: callId,
+              name: "codex/file_change",
+              output: { changes: fileChanges(item), status: item.status ?? null },
+              is_error: item.status === "failed" || item.status === "cancelled" || item.status === "canceled",
+              requires_review: true,
+              ...effectReceipt(callId, { changes: fileChanges(item), status: item.status ?? null }, item.status === "failed" ? "failed" : "review_required"),
+            },
+          }),
+        ];
       }
       if (
-        this.toolCalls.has(key) || itemType === "commandExecution" || itemType === "command_execution" ||
+        (this.toolCalls.has(key) && !this.toolCalls.get(key)?.startsWith("codex/unknown_execution/")) || itemType === "commandExecution" || itemType === "command_execution" ||
         itemType === "mcpToolCall" || itemType === "mcp_tool_call"
       ) {
         const error = asRecord(item.error);
@@ -132,8 +199,24 @@ export class CodexProviderSession extends BaseProviderSession {
           error !== null || (typeof exitCode === "number" && exitCode !== 0);
         return [this.emit("tool_result", `${this.toolCalls.get(key) || toolName(item)} completed.`, {
           toolCallId: key,
-          payload: { id: key, output: result, is_error: isError },
+          payload: { id: key, output: result, is_error: isError, ...effectReceipt(key, result, isError ? "failed" : "completed") },
         })];
+      }
+      if (itemType && !isMessageOrReasoning(itemType)) {
+        const callId = key;
+        const wasKnown = this.toolCalls.has(callId);
+        const name = this.toolCalls.get(callId) || `codex/unknown_execution/${itemType}`;
+        this.toolCalls.set(callId, name);
+        return [
+          ...(wasKnown ? [] : [this.emit("tool_call", "Codex unknown execution item observed; review is required.", {
+            toolCallId: callId,
+            payload: { id: callId, name, input: item, requires_review: true, native_item_type: itemType },
+          })]),
+          this.emit("tool_result", "Codex unknown execution item completed; review is required before replay.", {
+            toolCallId: callId,
+            payload: { id: callId, name, output: { item, status: item.status ?? null }, is_error: item.status === "failed", requires_review: true, ...effectReceipt(callId, { item, status: item.status ?? null }, item.status === "failed" ? "failed" : "review_required") },
+          }),
+        ];
       }
       return [];
     }
@@ -150,8 +233,10 @@ export class CodexProviderSession extends BaseProviderSession {
         });
         events.push(this.emit("usage", "Codex provider usage reported.", { usage, payload: usage }));
       }
+      const status = asString(turn?.status) || asString(payload.status) || "incomplete";
+      this.terminalOutcome = normalizeTerminalOutcome(status) || "incomplete";
       events.push(this.emit("model_turn", "Codex model turn completed.", {
-        payload: { phase: "completed", status: turn?.status ?? payload.status ?? "completed" },
+        payload: { phase: "completed", status, terminal_outcome: this.terminalOutcome },
       }));
       return events;
     }
@@ -175,4 +260,5 @@ export class CodexProviderSession extends BaseProviderSession {
 
     return [];
   }
+
 }

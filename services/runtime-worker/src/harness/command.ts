@@ -6,12 +6,18 @@ import type {
   NodeHandoff,
   NormalizedExecutionReport,
   RuntimeWorkerJob,
+  TerminalOutcome,
 } from "../types.js";
 import type { LocalHarnessResult } from "./local.js";
-import { workspaceContextPrompt } from "../workspace-context.js";
+import { completedToolResultsPrompt, workspaceContextPrompt } from "../workspace-context.js";
 import { artifactOutputPrompt } from "../artifact-collector.js";
 
 const MAX_CAPTURE_BYTES = 4 * 1024 * 1024;
+const SENSITIVE_ENV_NAME = /(?:KEY|SECRET|TOKEN|PASSWORD|_AUTH|_PAT|DATABASE_URL)/iu;
+const SAFE_BASE_ENV_NAMES = new Set([
+  "PATH", "HOME", "USERPROFILE", "TEMP", "TMP", "TMPDIR", "LANG", "LC_ALL",
+  "SYSTEMROOT", "COMSPEC", "PATHEXT", "WINDIR",
+]);
 
 function nowIso(): string {
   return new Date().toISOString();
@@ -19,6 +25,73 @@ function nowIso(): string {
 
 function safePathSegment(value: string): string {
   return encodeURIComponent(value).replaceAll("%", "_");
+}
+
+function parseCommandLine(command: string): string[] {
+  const tokens: string[] = [];
+  let token = "";
+  let quote: string | null = null;
+  let escaped = false;
+  const characters = [...command.trim()];
+  for (let index = 0; index < characters.length; index += 1) {
+    const character = characters[index];
+    if (escaped) {
+      token += character;
+      escaped = false;
+    } else if (character === "\\" && quote === '"' && characters[index + 1] === '"') {
+      escaped = true;
+    } else if (quote) {
+      if (character === quote) quote = null;
+      else token += character;
+    } else if (character === '"' || character === "'") {
+      quote = character;
+    } else if (/\s/u.test(character)) {
+      if (token) {
+        tokens.push(token);
+        token = "";
+      }
+    } else {
+      token += character;
+    }
+  }
+  if (escaped) token += "\\";
+  if (quote) throw new Error("runtime_worker_command_unterminated_quote");
+  if (token) tokens.push(token);
+  if (!tokens.length) throw new Error("runtime_worker_command_empty");
+  return tokens;
+}
+
+function isSensitiveEnvName(name: string): boolean {
+  return SENSITIVE_ENV_NAME.test(name);
+}
+
+/** Build a minimal child environment and fail closed on injected credentials. */
+export function buildHarnessEnvironment(
+  base: NodeJS.ProcessEnv,
+  provision: NodeJS.ProcessEnv,
+  generated: NodeJS.ProcessEnv = {},
+): NodeJS.ProcessEnv {
+  for (const name of Object.keys(provision)) {
+    if (isSensitiveEnvName(name)) {
+      throw Object.assign(new Error(`Runtime Worker refused sensitive child environment variable: ${name}.`), {
+        code: "runtime_worker_sensitive_env_rejected",
+        variable: name,
+      });
+    }
+  }
+  const output: NodeJS.ProcessEnv = {};
+  for (const name of SAFE_BASE_ENV_NAMES) {
+    if (base[name] !== undefined) output[name] = base[name];
+  }
+  for (const [name, value] of Object.entries(provision)) {
+    if (value !== undefined && (name.startsWith("MY_MATE_") || !isSensitiveEnvName(name))) {
+      output[name] = value;
+    }
+  }
+  for (const [name, value] of Object.entries(generated)) {
+    if (value !== undefined) output[name] = value;
+  }
+  return output;
 }
 
 function buildPrompt(job: RuntimeWorkerJob): string {
@@ -37,6 +110,7 @@ function buildPrompt(job: RuntimeWorkerJob): string {
     `Allowed tools: ${job.harness.allowed_tools.join(", ") || "none declared"}`,
     "Output contract:",
     outputContract,
+    completedToolResultsPrompt(job) || "",
     workspaceContextPrompt(job) || "",
     artifactOutputPrompt(job),
   ].filter(Boolean).join("\n");
@@ -65,10 +139,11 @@ async function executeCommand(input: {
   onStdoutLine?: (line: string) => Promise<void> | void;
 }): Promise<{ stdout: string; stderr: string }> {
   return await new Promise((resolve, reject) => {
-    const child = spawn(input.command, {
+    const [executable, ...args] = parseCommandLine(input.command);
+    const child = spawn(executable, args, {
       cwd: input.cwd,
       env: input.env,
-      shell: true,
+      shell: false,
       windowsHide: true,
       signal: input.signal,
       stdio: ["pipe", "pipe", "pipe"],
@@ -130,6 +205,7 @@ export async function runCommandHarness(
     onStdoutLine?: (line: string) => Promise<void> | void;
     afterStdout?: () => Promise<void> | void;
     selectOutput?: (rawOutput: string) => string | null;
+    selectTerminalOutcome?: () => TerminalOutcome | null;
   },
 ): Promise<LocalHarnessResult> {
   const workspace = process.env.MY_MATE_WORKSPACE || "/workspace";
@@ -148,9 +224,7 @@ export async function runCommandHarness(
     prompt: buildPrompt(job),
     signal: options?.signal,
     onStdoutLine: options?.onStdoutLine,
-    env: {
-      ...process.env,
-      ...job.provision.env,
+    env: buildHarnessEnvironment(process.env, job.provision.env, {
       MY_MATE_RUNTIME_JOB_PATH: jobPath,
       MY_MATE_JOB_ID: job.job_id,
       MY_MATE_RUN_ID: job.run_id,
@@ -158,13 +232,15 @@ export async function runCommandHarness(
       MY_MATE_AGENT_RUNTIME: job.harness.agent_runtime,
       MY_MATE_RUNTIME_AGENT_REF: job.harness.runtime_agent_ref || "",
       MY_MATE_OUTPUT_DIR: job.provision.env.MY_MATE_OUTPUT_DIR || artifactDir,
-    },
+    }),
   });
   await options?.afterStdout?.();
   const completedAt = nowIso();
   const rawOutput = result.stdout || result.stderr;
   const output = options?.selectOutput?.(rawOutput) || rawOutput ||
     `${job.node_name} completed without textual output.`;
+  const terminalOutcome = options?.selectTerminalOutcome?.() || "completed";
+  const reportStatus = terminalOutcome === "incomplete" ? "failed" : terminalOutcome;
   const artifactPath = path.join(artifactDir, "harness-output.txt");
   fs.writeFileSync(artifactPath, `${output}\n`, "utf-8");
   const artifact: ExecutionArtifactRecord = {
@@ -200,10 +276,13 @@ export async function runCommandHarness(
     {
       run_id: job.run_id,
       node_run_id: job.node_run_id,
-      status: "completed",
+      status: reportStatus,
       progress: { percent: 100, message: output.slice(0, 500) },
       artifacts: [artifact],
-      error: null,
+      error: terminalOutcome === "completed"
+        ? null
+        : { code: `agent_terminal_${terminalOutcome}`, message: `Agent harness terminal outcome: ${terminalOutcome}.` },
+      terminal_outcome: terminalOutcome,
       raw_ref: rawRef,
       created_at: completedAt,
     },
@@ -221,5 +300,5 @@ export async function runCommandHarness(
     summary: `${job.node_name} completed through ${job.harness.agent_runtime}.`,
     created_at: completedAt,
   };
-  return { reports, handoffs: [handoff] };
+  return terminalOutcome === "completed" ? { reports, handoffs: [handoff] } : { reports };
 }

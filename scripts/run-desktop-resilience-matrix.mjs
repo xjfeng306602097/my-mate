@@ -48,27 +48,27 @@ if (!skipDesktopUi) {
 
 scenarios.push(await run(
   "workspace_write_and_human_approval",
-  ["--import", "tsx", "--test", "test/workspace-binding.test.ts", "test/conversation-coding-workspace.test.ts"],
+  ["--experimental-sqlite", "--import", "tsx", "--test", "test/workspace-binding.test.ts", "test/conversation-coding-workspace.test.ts"],
   { cwd: controlPlaneRoot, environment: { MY_MATE_ENABLE_LEGACY_RUN_CREATION: "1" } },
 ));
 scenarios.push(await run(
   "retry_and_idempotent_side_effect_recovery",
-  ["--import", "tsx", "--test", "test/agent-dag-routing.test.ts", "test/conversation-coding-workspace.test.ts"],
+  ["--experimental-sqlite", "--import", "tsx", "--test", "test/agent-dag-routing.test.ts", "test/conversation-coding-workspace.test.ts"],
   { cwd: controlPlaneRoot, environment: { MY_MATE_ENABLE_LEGACY_RUN_CREATION: "1" } },
 ));
 scenarios.push(await run(
   "network_interruption_and_sequence_resume",
-  ["--import", "tsx", "--test", "test/conversation-websocket.test.ts", "test/conversation-event-store.test.ts"],
+  ["--experimental-sqlite", "--import", "tsx", "--test", "test/conversation-websocket.test.ts", "test/conversation-event-store.test.ts"],
   { cwd: controlPlaneRoot, environment: { MY_MATE_ENABLE_LEGACY_RUN_CREATION: "1" } },
 ));
 scenarios.push(await run(
   "multi_instance_lease_fencing",
-  ["--import", "tsx", "--test", "test/agent-dag-lease-fencing.test.ts", "test/agent-orchestration.test.ts"],
+  ["--experimental-sqlite", "--import", "tsx", "--test", "test/agent-dag-lease-fencing.test.ts", "test/agent-orchestration.test.ts"],
   { cwd: controlPlaneRoot, environment: { MY_MATE_ENABLE_LEGACY_RUN_CREATION: "1" } },
 ));
 scenarios.push(await run(
   "controlled_loop_budget_exhaustion",
-  ["--import", "tsx", "--test", "test/agent-dag-controlled-loop.test.ts"],
+  ["--experimental-sqlite", "--import", "tsx", "--test", "test/agent-dag-controlled-loop.test.ts"],
   { cwd: controlPlaneRoot, environment: { MY_MATE_ENABLE_LEGACY_RUN_CREATION: "1" } },
 ));
 

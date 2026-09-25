@@ -4,6 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { overrideDataDir } from "../src/config.js";
+import { createJsonStorageBackend, setJsonStorageBackend } from "../src/storage-backend.js";
 import {
   getMissionMaterializerCheckpoint,
   listMissionMaterializerEvents,
@@ -67,6 +68,7 @@ function source(): MissionMaterializerSource {
 test("mission materializer is incremental, idempotent, checkpointed, and rebuildable", () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "my-mate-mission-materializer-"));
   overrideDataDir(root);
+  setJsonStorageBackend(createJsonStorageBackend("file-json"), "legacy_file_json");
   try {
     const input = source();
     const first = synchronizeAndMaterializeMission(input, {
@@ -113,9 +115,30 @@ test("mission materializer is incremental, idempotent, checkpointed, and rebuild
   }
 });
 
+test("mission materializer event identities are scoped to their Session", () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "my-mate-mission-event-scope-"));
+  overrideDataDir(root);
+  setJsonStorageBackend(createJsonStorageBackend("file-json"), "legacy_file_json");
+  try {
+    const first = source();
+    const second = source();
+    second.session.session_id = "session-materializer-2";
+    second.messages = [];
+    first.messages = [];
+    const firstEvents = synchronizeMissionMaterializerEvents(first, timestamp);
+    const secondEvents = synchronizeMissionMaterializerEvents(second, timestamp);
+    for (const kind of ["workspace_state.replaced", "run_route.replaced"] as const) {
+      assert.notEqual(firstEvents.find((event) => event.kind === kind)?.event_id, secondEvents.find((event) => event.kind === kind)?.event_id);
+    }
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
 test("mission materializer consistency verification reports event-log drift", () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "my-mate-mission-drift-"));
   overrideDataDir(root);
+  setJsonStorageBackend(createJsonStorageBackend("file-json"), "legacy_file_json");
   try {
     const input = source();
     synchronizeAndMaterializeMission(input, { timestamp });
@@ -142,6 +165,7 @@ test("mission materializer consistency verification reports event-log drift", ()
 test("mission materializer stores compact session patches instead of repeated derived snapshots", () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "my-mate-mission-patches-"));
   overrideDataDir(root);
+  setJsonStorageBackend(createJsonStorageBackend("file-json"), "legacy_file_json");
   try {
     const input = source();
     const largeGoal = "acceptance constraint ".repeat(30_000);
@@ -198,6 +222,7 @@ test("mission materializer stores compact session patches instead of repeated de
 test("mission materializer hot path reads only the event tail after its checkpoint", () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "my-mate-mission-tail-"));
   overrideDataDir(root);
+  setJsonStorageBackend(createJsonStorageBackend("file-json"), "legacy_file_json");
   try {
     const input = source();
     synchronizeAndMaterializeMission(input, { timestamp });

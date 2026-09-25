@@ -38,20 +38,23 @@ class ServiceSecretVault {
     return safeStorageAvailable(this.safeStorage);
   }
 
+  async readExisting() {
+    if (!this.isAvailable()) throw new Error("Encrypted service credential storage is unavailable on this Desktop host.");
+    const parsed = JSON.parse(await this.fs.promises.readFile(this.filePath(), "utf8"));
+    if (parsed?.version !== VAULT_VERSION || typeof parsed?.encrypted_secret !== "string") {
+      throw new Error("Service secret vault format is invalid.");
+    }
+    const secret = this.safeStorage.decryptString(Buffer.from(parsed.encrypted_secret, "base64"));
+    if (!secret || Buffer.from(secret, "base64").length !== 32) throw new Error("Service secret vault contains an invalid key.");
+    return secret;
+  }
+
   async readOrCreate() {
     if (!this.isAvailable()) {
       throw new Error("Encrypted service credential storage is unavailable on this Desktop host.");
     }
     try {
-      const parsed = JSON.parse(await this.fs.promises.readFile(this.filePath(), "utf8"));
-      if (parsed?.version !== VAULT_VERSION || typeof parsed?.encrypted_secret !== "string") {
-        throw new Error("Service secret vault format is invalid.");
-      }
-      const secret = this.safeStorage.decryptString(Buffer.from(parsed.encrypted_secret, "base64"));
-      if (!secret || Buffer.from(secret, "base64").length !== 32) {
-        throw new Error("Service secret vault contains an invalid key.");
-      }
-      return secret;
+      return await this.readExisting();
     } catch (error) {
       if (error?.code && error.code !== "ENOENT") throw error;
       if (!error?.code && !String(error?.message || "").includes("ENOENT")) throw error;

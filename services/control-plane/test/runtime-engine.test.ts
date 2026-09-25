@@ -15,7 +15,11 @@ import type {
   RuntimeDispatchResult,
   RuntimeDispatcher,
 } from "../src/runtime-dispatcher.js";
-import { listRuntimeJobRecords } from "../src/runtime/runtime-job-store.js";
+import {
+  createRuntimeJobRecord,
+  listRuntimeJobRecords,
+  saveRuntimeJobRecord,
+} from "../src/runtime/runtime-job-store.js";
 import { getRuntimeHumanGate } from "../src/runtime/human-gate-store.js";
 import { getRuntimeEventCursor } from "../src/runtime/runtime-event-cursor-store.js";
 import { RuntimeEngine } from "../src/runtime/runtime-engine.js";
@@ -27,7 +31,9 @@ import {
   getWorkerLeaseRecord,
   saveWorkerLeaseRecord,
 } from "../src/runtime/worker-lease-store.js";
+import { saveRuntimeWorkerRecord } from "../src/runtime/runtime-worker-store.js";
 import { listNodeHandoffRecords } from "../src/runtime/node-handoff-store.js";
+import { getWorkflowAuthorityClaim } from "../src/workflow-authority-store.js";
 import type { NodeProvisioner } from "../src/node-provisioner.js";
 import type { RuntimeWorkerJob, WorkerEvent } from "../src/runtime-protocol.js";
 import type {
@@ -766,6 +772,79 @@ test("RuntimeEngine queueReadyNodes dispatches RuntimeWorkerJob through dispatch
   assert.equal(dispatcher.reports.length, 1);
   assert.equal(dispatcher.reports[0]?.status, "accepted");
   assert.equal(dispatcher.reports[0]?.raw_ref.dispatch_id, "runtime-dispatch-node-run-codex");
+});
+
+test("RuntimeEngine resolves a legacy Run authority key from its Session fallback", async () => {
+  resetTestRoot();
+  const run = persistRuntimeRun({
+    intent: "Resolve legacy authority identity",
+    compiledNodes: [compiledNode({
+      nodeRunId: "node-run-legacy-authority",
+      nodeId: "node_legacy_authority",
+      name: "Legacy authority node",
+    })],
+    nodeRuns: [{
+      node_run_id: "node-run-legacy-authority",
+      run_id: "",
+      status: "ready",
+      progress: { percent: 0, message: "Ready", updated_at: timestamp },
+      attempt: 0,
+      started_at: null,
+      finished_at: null,
+    }],
+    runStatus: "queued",
+    planStatus: "queued",
+  });
+  assert.equal(getRun(run.run_id)?.workflow_authority_key, null);
+  const dispatcher = new CapturingRuntimeDispatcher();
+  const engine = new RuntimeEngine({
+    dispatcher,
+    now: () => timestamp,
+    authorityOwnerId: "legacy-runtime-test",
+    resolveWorkflowAuthorityKey: () => "session:legacy-root",
+  });
+
+  await engine.queueReadyNodes(run.run_id, "run_created");
+
+  assert.equal(getWorkflowAuthorityClaim("default", "session:legacy-root")?.target_id, run.run_id);
+  assert.equal(getWorkflowAuthorityClaim("default", `run:${run.run_id}`), null);
+});
+
+test("RuntimeEngine serializes concurrent queue requests for the same run", async () => {
+  resetTestRoot();
+  const run = persistRuntimeRun({
+    intent: "Serialize concurrent runtime queues",
+    compiledNodes: [compiledNode({
+      nodeRunId: "node-run-concurrent",
+      nodeId: "node_concurrent",
+      name: "Concurrent node",
+      agentRuntime: "codex",
+      runtimeAgentRef: "codex-runtime",
+    })],
+    nodeRuns: [{
+      node_run_id: "node-run-concurrent",
+      run_id: "",
+      status: "ready",
+      progress: { percent: 0, message: "Ready for dispatch", updated_at: timestamp },
+      attempt: 0,
+      started_at: null,
+      finished_at: null,
+    }],
+    runStatus: "queued",
+    planStatus: "queued",
+  });
+  const dispatcher = new CapturingRuntimeDispatcher();
+  const engine = new RuntimeEngine({ dispatcher, now: () => timestamp });
+
+  const [first, second] = await Promise.all([
+    engine.queueReadyNodes(run.run_id, "runtime_recovery"),
+    engine.queueReadyNodes(run.run_id, "automatic_retry"),
+  ]);
+
+  assert.equal(first.dispatched_nodes, 1);
+  assert.equal(second.dispatched_nodes, 1);
+  assert.equal(dispatcher.jobs.length, 1);
+  assert.equal(listRuntimeJobRecords(run.run_id).length, 1);
 });
 
 test("RuntimeEngine queueReadyNodes respects max_parallel_nodes", async () => {
@@ -1622,6 +1701,108 @@ test("runtime recovery releases interrupted leases and redispatches retryable no
   assert.equal(dispatcher.jobs[0]?.attempt, 2);
   assert.equal(listNodeRuns(run.run_id)[0]?.status, "running");
   assert.equal(getRun(run.run_id)?.status, "running");
+});
+
+test("runtime recovery preserves a node whose Worker reconnects during process startup", async () => {
+  resetTestRoot();
+  const nodeRunId = "node-run-reconnected";
+  const workerId = "worker-reconnected";
+  const jobId = "job-reconnected";
+  const leaseId = "lease-reconnected";
+  const run = persistRuntimeRun({
+    intent: "Preserve a surviving Worker after restart",
+    compiledNodes: [compiledNode({
+      nodeRunId,
+      nodeId: "node_reconnected",
+      name: "Reconnected node",
+      status: "running",
+      maxAttempts: 2,
+      agentRuntime: "local",
+    })],
+    nodeRuns: [{
+      node_run_id: nodeRunId,
+      run_id: "placeholder",
+      status: "running",
+      progress: { percent: 55, message: "Worker survived restart", updated_at: timestamp },
+      attempt: 1,
+      started_at: timestamp,
+      finished_at: null,
+    }],
+    frontier: [nodeRunId],
+  });
+  const job = {
+    job_id: jobId,
+    run_id: run.run_id,
+    node_run_id: nodeRunId,
+    node_id: "node_reconnected",
+    node_name: "Reconnected node",
+    node_type: "agent_task",
+    attempt: 1,
+    dispatch_sequence: 1,
+    envelope: {} as never,
+    harness: {
+      agent_runtime: "local",
+      runtime_agent_ref: "local:reconnected",
+      harness_profile: null,
+      provider_connection: undefined,
+      allowed_skills: [],
+      allowed_tools: [],
+    },
+    provision: { target_kind: "docker-worker" },
+    trace_context: { run_id: run.run_id, node_run_id: nodeRunId, requested_by: "test" },
+    created_at: timestamp,
+  } as unknown as RuntimeWorkerJob;
+  const jobRecord = createRuntimeJobRecord({ job, status: "running" });
+  jobRecord.worker_id = workerId;
+  jobRecord.lease_id = leaseId;
+  saveRuntimeJobRecord(jobRecord);
+  saveRuntimeWorkerRecord({
+    worker_id: workerId,
+    status: "busy",
+    version: "0.1.0",
+    capabilities: ["evidence"],
+    supported_harnesses: ["local"],
+    harness_capabilities: {},
+    active_job_id: jobId,
+    expected_at: null,
+    registered_at: timestamp,
+    last_heartbeat_at: timestamp,
+    disconnected_at: null,
+    released_at: null,
+    metadata: { run_id: run.run_id, node_run_id: nodeRunId, job_id: jobId, lease_id: leaseId },
+  });
+  saveWorkerLeaseRecord({
+    lease_id: leaseId,
+    worker_id: workerId,
+    job_id: jobId,
+    target_kind: "docker-worker",
+    run_id: run.run_id,
+    node_run_id: nodeRunId,
+    container_id: "container-reconnected",
+    execution_ref: null,
+    acquired_at: timestamp,
+    last_heartbeat_at: timestamp,
+    expires_at: null,
+    released_at: null,
+    release_reason: null,
+    status: "active",
+    last_error: null,
+    metadata: { container_name: "container-reconnected" },
+  });
+
+  const dispatcher = new CapturingRuntimeDispatcher();
+  const summary = await recoverRuntimeState({
+    engine: new RuntimeEngine({ dispatcher }),
+    now: () => "2026-07-10T00:01:00.000Z",
+  });
+
+  assert.deepEqual(summary.retried_nodes, []);
+  assert.deepEqual(summary.failed_nodes, []);
+  assert.equal(dispatcher.jobs.length, 0);
+  assert.equal(listNodeRuns(run.run_id)[0]?.status, "running");
+  assert.equal(listRuntimeJobRecords(run.run_id)[0]?.status, "running");
+  assert.equal(getRun(run.run_id)?.status, "running");
+  assert.equal(getWorkerLeaseRecord(run.run_id, leaseId)?.status, "active");
 });
 
 test("runtime recovery cleans leases for terminal runs without duplicating audit events", async () => {

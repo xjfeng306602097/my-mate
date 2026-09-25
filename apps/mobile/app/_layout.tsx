@@ -93,6 +93,13 @@ export default function RootLayout() {
           }}
         />
         <Tabs.Screen
+          name="workflows/[workflowRunId]"
+          options={{
+            href: null,
+            title: "Workflow Detail",
+          }}
+        />
+        <Tabs.Screen
           name="runtime-evaluation-fixture"
           options={{
             href: null,

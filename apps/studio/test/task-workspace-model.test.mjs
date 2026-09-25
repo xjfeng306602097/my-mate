@@ -9,12 +9,14 @@ import {
   clampTaskRailWidth,
   canPreviewAppliedWorkspaceHtml,
   conversationMessageIdentity,
+  mergeConversationMessages,
   conversationTurnStatusPresentation,
   dagProposalReviewPresentation,
   effectiveAgentDelegationForInspection,
   effectiveAgentDelegationStatus,
   groupAgentOutputs,
   groupTaskOutputs,
+  hasTaskActivity,
   hasTaskBreakdown,
   isCurrentConversationRequestEvent,
   mergeAgentDelegationSnapshots,
@@ -28,6 +30,7 @@ import {
   shouldStickConversationToLatest,
   taskProgressPresentation,
   taskResultPresentation,
+  workflowRunProgress,
   taskContextPreviewTarget,
   taskWorkspaceCenterMode,
   taskWorkspaceDefaultRailTab,
@@ -53,7 +56,7 @@ test("main Conversation execution cards project DAG nodes and preserve Agent dri
   assert.equal(cards[1].clickable, false);
 });
 
-test("multi-DAG compatibility projection shows every parallel Agent without node-id collisions", () => {
+test("current Conversation projection excludes sibling root DAG history", () => {
   const detail = {
     agent_dag: { dag_id: "dag-a", nodes: [{ node_id: "research", kind: "agent_task", name: "Domestic", status: "running" }] },
     agent_dags: [
@@ -75,11 +78,9 @@ test("multi-DAG compatibility projection shows every parallel Agent without node
 
   const graph = buildTaskWorkflowGraph(detail);
   assert.equal(graph.levels.length, 1);
-  assert.deepEqual(graph.levels[0].map((step) => step.graph_id), ["dag-a:research", "dag-b:research", "dag-c:research"]);
+  assert.deepEqual(graph.levels[0].map((step) => step.graph_id), ["dag-a:research"]);
   assert.deepEqual(buildConversationExecutionCards(detail).map((card) => [card.key, card.status]), [
     ["dag-a:research", "working"],
-    ["dag-b:research", "queued"],
-    ["dag-c:research", "completed"],
   ]);
 });
 
@@ -111,7 +112,7 @@ test("Agent inspection resolves the exact DAG and sibling node without reusing a
   assert.equal(resolveAgentDelegationForNode(detail, { dagId: "dag-child", nodeId: "review-product" })?.child_session_id, "session-child-review");
 });
 
-test("direct single-Agent execution gets a main-Agent card while streaming", () => {
+test("direct streaming uses conversation progress without inventing workflow cards", () => {
   const cards = buildConversationExecutionCards({ session: { session_id: "parent" } }, {
     sessionId: "parent",
     requestId: "turn-1",
@@ -119,21 +120,7 @@ test("direct single-Agent execution gets a main-Agent card while streaming", () 
     userText: "Build the report",
     phase: { summary: "Running tools" },
   });
-  assert.equal(cards.length, 1);
-  assert.deepEqual(cards[0], {
-    key: "direct:parent:turn-1",
-    dagId: "",
-    nodeId: "",
-    title: "Main Agent",
-    objective: "Build the report",
-    agentName: "Main Agent",
-    model: "model-main",
-    role: "orchestrator",
-    status: "working",
-    summary: "Running tools",
-    childSessionId: "",
-    clickable: false,
-  });
+  assert.deepEqual(cards, []);
 });
 
 function resultDetail({ dagStatus = "completed", stepStatus = "completed", acceptanceStatus = "verified", changeSet = null } = {}) {
@@ -157,6 +144,16 @@ test("a completed DAG with pending acceptance is Blocked and cannot apply change
   const result = taskResultPresentation(resultDetail({ acceptanceStatus: "pending", changeSet: { status: "pending" } }));
   assert.equal(result.status, "blocked");
   assert.equal(result.canApplyChangeSet, false);
+});
+
+test("current completed DAG awaiting acceptance is explicit about verification", () => {
+  const detail = resultDetail({ acceptanceStatus: "pending" });
+  detail.mission_spec_contract = { executionContract: { status: "awaiting_acceptance" } };
+  const result = taskResultPresentation(detail);
+  assert.equal(result.status, "awaiting_acceptance");
+  assert.equal(result.label, "Verification required");
+  assert.equal(result.canApplyChangeSet, false);
+  assert.match(result.detail || "", /still need verification/);
 });
 
 test("completed Human Gate and End controls do not require Agent acceptance records", () => {
@@ -186,6 +183,21 @@ test("a direct Change Set requires a satisfied completion contract", () => {
   assert.equal(withoutEvidence.acceptancePassed, false);
   assert.equal(withoutEvidence.canApplyChangeSet, false);
 
+  const interrupted = taskResultPresentation({
+    workspace_change_set: pending,
+    task_checkpoint: {
+      status: "resumable",
+      next_action: "Continue the saved task checkpoint to verify the requested files.",
+      provider_state: {
+        completion_contract: {
+          status: "incomplete",
+          reason: "The provider stopped before verifying the requested files.",
+        },
+      },
+    },
+  });
+  assert.equal(interrupted.detail, "Continue the saved task checkpoint to verify the requested files.");
+
   const completed = taskResultPresentation({
     workspace_change_set: pending,
     task_checkpoint: {
@@ -202,6 +214,51 @@ test("a direct Change Set requires a satisfied completion contract", () => {
   });
   assert.equal(failed.status, "failed");
   assert.equal(failed.canApplyChangeSet, false);
+});
+
+test("a completed direct task shows its terminal result after the Change Set is applied", () => {
+  const detail = {
+    session: { status: "completed" },
+    workspace_change_set: { status: "applied", origin: "conversation" },
+    task_checkpoint: {
+      status: "completed",
+      provider_state: { completion_contract: { status: "satisfied" } },
+    },
+  };
+  assert.deepEqual(taskResultPresentation(detail), {
+    status: "succeeded", label: "Completed", tone: "success", acceptancePassed: true, canApplyChangeSet: false,
+  });
+  detail.task_checkpoint.provider_state.completion_contract.status = "incomplete";
+  assert.equal(taskResultPresentation(detail).status, "in_progress");
+  assert.equal(taskResultPresentation(detail).acceptancePassed, false);
+});
+
+test("a server-owned Change Set acceptance decision is authoritative", () => {
+  const pending = {
+    status: "pending",
+    change_set_id: "conversation-change-1",
+    origin: "conversation",
+    can_apply: true,
+    acceptance_state: "ready",
+  };
+  const ready = taskResultPresentation({
+    session: { status: "waiting_human" },
+    workspace_change_set: pending,
+    task_checkpoint: { status: "waiting_human" },
+  });
+  assert.equal(ready.canApplyChangeSet, true);
+  assert.equal(ready.acceptancePassed, true);
+
+  const blocked = taskResultPresentation({
+    workspace_change_set: {
+      ...pending,
+      can_apply: false,
+      acceptance_state: "blocked",
+      acceptance_reason: "The acceptance record is unavailable.",
+    },
+  });
+  assert.equal(blocked.canApplyChangeSet, false);
+  assert.equal(blocked.detail, "The acceptance record is unavailable.");
 });
 
 test("a generated artifact Change Set can be reviewed before the direct task completion contract settles", () => {
@@ -229,6 +286,25 @@ test("a generated artifact Change Set can be reviewed before the direct task com
 });
 
 test("task context rows choose one predictable preview action", () => {
+  for (const changeSetStatus of ["pending", "applied"]) {
+    assert.deepEqual(taskContextPreviewTarget({
+      origin: "conversation", changeSetId: "report-changes", changeSetStatus,
+      relativePath: "report.md", canPreviewWorkspaceText: true,
+    }, false), {
+      action: "open-workspace-file-preview", changeSetId: "report-changes", path: "report.md", label: "Preview generated file",
+    });
+  }
+  assert.deepEqual(taskContextPreviewTarget({
+    origin: "artifact",
+    changeSetId: "generated-changes",
+    changeSetStatus: "pending",
+    relativePath: "report.docx",
+    artifactId: "artifact-report",
+  }, false), {
+    action: "open-artifact-preview",
+    artifactId: "artifact-report",
+    label: "Preview file",
+  });
   assert.deepEqual(taskContextPreviewTarget({
     changeSetId: "changes-1",
     changeSetStatus: "pending",
@@ -247,6 +323,7 @@ test("task context rows choose one predictable preview action", () => {
     projectId: "project-1",
     canOpenWorkspaceChange: true,
     canPreviewWorkspaceHtml: true,
+    canPreviewWorkspaceText: true,
   }, true), {
     action: "preview-applied-workspace-site",
     path: "index.html",
@@ -789,6 +866,16 @@ test("compact Agent step exposes its pending DAG Gate and submits a continue dec
   });
 });
 
+test("dispatch receipt gates require an explicit abandon decision at the response root", () => {
+  const gate = { category: "dispatch_receipt", gate_type: "input" };
+  assert.deepEqual(agentDagGateResolutionPayload(gate, "abandon"), {
+    approved: true,
+    response: { source: "task_agent_drawer", approval: true, decision: "abandon" },
+  });
+  assert.throws(() => agentDagGateResolutionPayload(gate, "continue"), /explicitly abandoned/);
+  assert.throws(() => agentDagGateResolutionPayload(gate, "stop"), /explicitly abandoned/);
+});
+
 test("same-DAG snapshots preserve a visible Agent assignment and merge its live evidence", () => {
   const current = [{
     dag_id: "dag-1",
@@ -802,6 +889,7 @@ test("same-DAG snapshots preserve a visible Agent assignment and merge its live 
     artifacts: [],
     events: [{ event_id: "event-1", sequence: 1, type: "agent.started" }],
     latest_event_sequence: 1,
+    inspection_loaded: true,
   }];
   assert.deepEqual(
     mergeAgentDelegationSnapshots([], current, { preserveMissing: true }),
@@ -827,6 +915,7 @@ test("same-DAG snapshots preserve a visible Agent assignment and merge its live 
   assert.equal(merged.actions.length, 1);
   assert.equal(merged.events.length, 2);
   assert.equal(merged.latest_event_sequence, 2);
+  assert.equal(merged.inspection_loaded, true, "a lightweight stream snapshot must not discard an already hydrated Agent drawer");
 });
 
 test("task progress follows the durable DAG state instead of stale step projections", () => {
@@ -861,6 +950,62 @@ test("task progress follows the durable DAG state instead of stale step projecti
   }).label, "All steps completed");
 });
 
+test("workflow run progress is preferred over stale task-guide counts", () => {
+  const detail = {
+    selected_run_id: "workflow-1",
+    workflow_runs: [{
+      workflow_run_id: "workflow-1",
+      progress: { queued: 1, running: 0, waiting: 1, completed: 1, failed: 0, cancelled: 0, skipped: 0, total: 3 },
+    }],
+    agent_dag: {
+      dag_id: "workflow-1",
+      status: "waiting_human",
+      nodes: [
+        { node_id: "a", name: "A", status: "completed" },
+        { node_id: "b", name: "B", status: "running" },
+        { node_id: "c", name: "C", status: "queued" },
+      ],
+    },
+  };
+  assert.deepEqual(workflowRunProgress(detail), {
+    queued: 1,
+    running: 0,
+    waiting: 1,
+    completed: 1,
+    failed: 0,
+    cancelled: 0,
+    skipped: 0,
+    total: 3,
+  });
+  const runbook = buildTaskRunbook(detail);
+  assert.equal(runbook.progressSource, "workflow_run");
+  assert.equal(runbook.progressCompleted, 1);
+  assert.equal(runbook.progressWaiting, 1);
+  assert.equal(runbook.progressTotal, 3);
+  assert.equal(runbook.activeCount, 0, "canonical progress wins even when a stale node says it is running");
+  const presentation = taskProgressPresentation({
+    dagStatus: detail.agent_dag.status,
+    steps: runbook.steps,
+    progress: runbook.progress,
+  });
+  assert.equal(presentation.completed, 1);
+  assert.equal(presentation.running, 0);
+  assert.equal(presentation.waiting, 1);
+  assert.equal(presentation.total, 3);
+  assert.equal(presentation.progressSource, "workflow_run");
+});
+
+test("cancelled workflow nodes stay separate from failed progress", () => {
+  const presentation = taskProgressPresentation({
+    dagStatus: "cancelled",
+    steps: [{ status: "failed" }, { status: "completed" }],
+    progress: { queued: 0, running: 0, waiting: 0, completed: 1, failed: 0, cancelled: 1, skipped: 0, total: 2 },
+  });
+  assert.equal(presentation.failed, 0);
+  assert.equal(presentation.cancelled, 1);
+  assert.equal(presentation.label, "Execution stopped");
+});
+
 test("run book reports succeeded and skipped DAG steps separately", () => {
   const runbook = buildTaskRunbook({
     agent_dag: {
@@ -888,6 +1033,29 @@ test("conversation turn status cannot claim the DAG is complete or still working
   assert.deepEqual(conversationTurnStatusPresentation("waiting_human"), { label: "Waiting for you", tone: "warn" });
   assert.deepEqual(conversationTurnStatusPresentation("running"), { label: "Model working", tone: "neutral" });
   assert.deepEqual(conversationTurnStatusPresentation("unexpected"), { label: "Status unavailable", tone: "neutral" });
+});
+
+test("a plain conversation does not expose Task activity without durable execution state", () => {
+  assert.equal(hasTaskActivity({
+    session: { session_id: "conversation-only", status: "completed" },
+    messages: [{ role: "user", content: { text: "What is the weather?" } }],
+  }), false);
+  assert.equal(hasTaskActivity({
+    session: { session_id: "workflow", status: "running" },
+    agent_dag: { dag_id: "dag-1", status: "running", nodes: [] },
+  }), true);
+  assert.equal(hasTaskActivity({
+    session: { session_id: "tool-activity", status: "completed" },
+    conversation_actions: [{ action_id: "web-1", status: "succeeded" }],
+  }), true);
+  assert.equal(hasTaskActivity({
+    session: { session_id: "approval-only", status: "waiting_human" },
+    pending_approvals: [{ approval_id: "approval-1", status: "pending" }],
+  }), true);
+  assert.equal(hasTaskActivity({
+    session: { session_id: "human-input-only", status: "waiting_human" },
+    pending_human_inputs: [{ input_id: "input-1", status: "pending" }],
+  }), true);
 });
 
 test("conversation replay cannot let a stale terminal event close the active Turn", () => {
@@ -935,6 +1103,52 @@ test("identical replies from different Turns remain separately visible", () => {
     conversationMessageIdentity({ message_id: "provider-copy", role: "orchestrator" }, "Legacy reply", 1),
     conversationMessageIdentity({ message_id: "projection-copy", role: "orchestrator" }, "Legacy reply", 1),
   );
+});
+
+test("same-turn duplicate replies retain the highest-confidence provider evidence", () => {
+  const merged = mergeConversationMessages(
+    {
+      message_id: "provider-copy",
+      role: "orchestrator",
+      content: {
+        text: "Ready",
+        response_source: "provider",
+        provider_connection_id: "conn-a",
+        model: "gpt-test",
+        evidence: { trace_id: "trace-1" },
+      },
+    },
+    {
+      message_id: "projection-copy",
+      role: "orchestrator",
+      content: { text: "Ready", response_source: "unknown" },
+    },
+  );
+  assert.equal(merged.content.response_source, "provider");
+  assert.equal(merged.content.provider_connection_id, "conn-a");
+  assert.equal(merged.content.model, "gpt-test");
+  assert.deepEqual(merged.content.evidence, { trace_id: "trace-1" });
+});
+
+test("flattened Provider provenance survives a later narrative projection", () => {
+  const merged = mergeConversationMessages(
+    {
+      message_id: "provider-summary",
+      role: "orchestrator",
+      response_source: "provider",
+      provider_connection_id: "conn-a",
+      model: "deepseek-flash",
+      content: { text: "Ready" },
+    },
+    {
+      message_id: "narrative-summary",
+      role: "orchestrator",
+      content: { text: "Ready", response_source: "unknown" },
+    },
+  );
+  assert.equal(merged.content.response_source, "provider");
+  assert.equal(merged.content.provider_connection_id, "conn-a");
+  assert.equal(merged.content.model, "deepseek-flash");
 });
 
 test("outputs are split into final deliverables and supporting evidence", () => {

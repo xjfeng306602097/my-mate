@@ -210,3 +210,7 @@ terminal settling, persists a pipeline scorecard, runs `eval none`, projects
 the trace, verifies exact audit replay, and creates a replay plan. It verifies
 deterministic runtime/contract evaluation while explicitly retaining
 `quality=not_evaluated`.
+
+## Known Limitations and Deferred Work
+
+Interactive distribution and installer packaging remain outside the CLI runtime.

@@ -41,6 +41,7 @@ import {
 } from "@/lib/api";
 import { formatStatus, formatTime } from "@/lib/format";
 import { groupValidation } from "@/lib/planner";
+import { missionSpecOf, missionViewOf } from "@/lib/mission-projection";
 import type {
   MissionDetailResponse,
   MissionRouteSummary,
@@ -129,13 +130,7 @@ function getMissionSpecFromDetail(
   detail: MissionDetailResponse | null,
   fallbackSpec: MissionSpecSummary | null,
 ): MissionSpecSummary | null {
-  return (
-    detail?.mission_spec ||
-    detail?.mission.mission_spec ||
-    detail?.session.mission_spec ||
-    fallbackSpec ||
-    null
-  );
+  return (missionSpecOf(detail) || missionSpecOf(detail?.session) || fallbackSpec || null) as MissionSpecSummary | null;
 }
 
 function getMissionRouteLabel(route: MissionRouteSummary | null | undefined): string {
@@ -157,7 +152,7 @@ function getMissionRouteLabel(route: MissionRouteSummary | null | undefined): st
 }
 
 function getMissionViewFromDetail(detail: MissionDetailResponse | null): MissionView | null {
-  return detail?.mission_view || detail?.mission.mission_view || null;
+  return missionViewOf(detail);
 }
 
 function formatShortId(id: string): string {

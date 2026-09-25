@@ -16,6 +16,9 @@ import { getSharedProjectedMemory } from "./memory-sharing-store.js";
 import { listEvaluations } from "./evaluation/evaluation-store.js";
 import { listScorecards } from "./evaluation/scorecard-store.js";
 import { getActivePrincipalId, getActiveWorkspaceId } from "./request-security.js";
+import { getMemorySettings } from "./memory-settings-store.js";
+import { getTaskWorkspace } from "./task-workspace-store.js";
+import { resolveBoundSessionAgentId } from "./session-agent-id.js";
 import { listSessions } from "./session-store.js";
 import { getJsonStorageBackend } from "./storage-backend.js";
 import type {
@@ -30,6 +33,10 @@ import type {
   TurnMemoryContextSnapshot,
 } from "./types.js";
 import { nowIso } from "./utils.js";
+import {
+  listAllPrimaryMemoryOverlays, listAllPrimaryTurnMemoryContexts, listPrimaryMemoryFeedback, listPrimaryMemoryOverlays, listPrimaryTurnMemoryContexts,
+  writePrimaryMemoryFeedback, writePrimaryMemoryOverlay, writePrimaryTurnMemoryContext,
+} from "./relational/memory/primary-store.js";
 
 function workspaceId(session?: SessionRecord): string {
   return session?.workspace_id || getActiveWorkspaceId() || "default";
@@ -45,6 +52,25 @@ function sessionDir(root: string, targetWorkspaceId: string, sessionId: string):
 
 function digest(value: string): string {
   return createHash("sha256").update(value, "utf8").digest("hex");
+}
+
+function visibleToSession(memory: NonNullable<ReturnType<typeof getMemory>>, session: SessionRecord): boolean {
+  const targetWorkspaceId = workspaceId(session);
+  if (memory.workspace_id !== targetWorkspaceId || memory.sensitivity === "restricted") return false;
+  if (memory.scope_kind === "workspace") return memory.scope_id === targetWorkspaceId;
+  if (memory.scope_kind === "user") return memory.scope_id === (getActivePrincipalId() || session.created_by);
+  if (memory.scope_kind === "project") return memory.scope_id === getTaskWorkspace(session.session_id)?.project_id;
+  return getMemorySettings(targetWorkspaceId).scope_policy.agent_memory_enabled && memory.scope_id === resolveBoundSessionAgentId(session);
+}
+
+function contextEntryVisibleToSession(entry: Pick<TurnMemoryContextEntry, "scope_kind" | "scope_id">, session: SessionRecord): boolean {
+  if (entry.scope_kind === "workspace") return entry.scope_id === workspaceId(session);
+  if (entry.scope_kind === "user") return entry.scope_id === (getActivePrincipalId() || session.created_by);
+  if (entry.scope_kind === "project") return entry.scope_id === getTaskWorkspace(session.session_id)?.project_id;
+  return entry.scope_kind !== "agent" || (
+    getMemorySettings(workspaceId(session)).scope_policy.agent_memory_enabled &&
+    entry.scope_id === resolveBoundSessionAgentId(session)
+  );
 }
 
 export function contextEntryFromCore(entry: CoreMemorySnapshotEntry): TurnMemoryContextEntry {
@@ -76,6 +102,8 @@ function readContext(file: string): TurnMemoryContextSnapshot {
 }
 
 export function listTurnMemoryContexts(sessionId: string, targetWorkspaceId = workspaceId()): TurnMemoryContextSnapshot[] {
+  const relational = listPrimaryTurnMemoryContexts(targetWorkspaceId, sessionId);
+  if (relational !== undefined) return relational;
   return getJsonStorageBackend()
     .listJsonFiles(sessionDir(MEMORY_TURN_CONTEXTS_DIR, targetWorkspaceId, sessionId))
     .map(readContext)
@@ -107,11 +135,19 @@ function overlayPath(overlay: MemoryOverlayRecord): string {
 }
 
 function saveOverlay(overlay: MemoryOverlayRecord): MemoryOverlayRecord {
+  writePrimaryMemoryOverlay(overlay);
   getJsonStorageBackend().writeJson(overlayPath(overlay), serializeMemoryOverlay(overlay));
   return overlay;
 }
 
 export function listMemoryOverlays(sessionId: string, targetWorkspaceId = workspaceId()): MemoryOverlayRecord[] {
+  const relational = listPrimaryMemoryOverlays(targetWorkspaceId, sessionId);
+  if (relational !== undefined) {
+    return relational.map((item) => {
+      if ((item.status === "queued" || item.status === "active") && getMemory(item.memory_id)?.version !== item.memory_version) return saveOverlay({ ...item, status: "stale" });
+      return item;
+    });
+  }
   return getJsonStorageBackend()
     .listJsonFiles(sessionDir(MEMORY_OVERLAYS_DIR, targetWorkspaceId, sessionId))
     .map(readOverlay)
@@ -132,7 +168,7 @@ export function createMemoryOverlay(input: {
   createdBy?: string;
 }): MemoryOverlayRecord {
   const memory = getMemory(input.memoryId) || getSharedProjectedMemory(input.memoryId, workspaceId(input.session));
-  if (!memory || memory.status !== "active" || memory.sensitivity === "restricted") {
+  if (!memory || memory.status !== "active" || !visibleToSession(memory, input.session)) {
     throw Object.assign(new Error("Memory is not available for this Task."), { code: "memory_not_found", status: 404 });
   }
   const targetWorkspaceId = workspaceId(input.session);
@@ -161,7 +197,7 @@ export function createMemoryOverlay(input: {
       scope_kind: memory.scope_kind,
       scope_id: memory.scope_id,
       kind: memory.kind,
-      sensitivity: memory.sensitivity,
+      sensitivity: memory.sensitivity as TurnMemoryContextEntry["sensitivity"],
       content: memory.content,
       content_digest: digest(memory.content),
     },
@@ -200,13 +236,16 @@ export function freezeTurnMemoryContext(input: {
     item.provider_connection_id === input.providerConnectionId &&
     item.model === input.model,
   );
-  if (previous) return { snapshot: previous, reused: true };
+  if (previous && previous.entries.every((entry) => contextEntryVisibleToSession(entry, input.session))) {
+    return { snapshot: previous, reused: true };
+  }
 
   const overlays = listMemoryOverlays(input.session.session_id, targetWorkspaceId)
-    .filter((item) => item.status === "queued" || item.status === "active");
+    .filter((item) => item.status === "queued" || item.status === "active")
+    .filter((item) => contextEntryVisibleToSession(item.entry, input.session));
   const entries = [
-    ...input.coreEntries,
-    ...input.automaticEntries,
+    ...input.coreEntries.filter((entry) => contextEntryVisibleToSession(entry, input.session)),
+    ...input.automaticEntries.filter((entry) => contextEntryVisibleToSession(entry, input.session)),
     ...overlays.map((overlay): TurnMemoryContextEntry => ({ ...overlay.entry, source: "manual_overlay" })),
   ];
   const snapshot: TurnMemoryContextSnapshot = {
@@ -225,6 +264,7 @@ export function freezeTurnMemoryContext(input: {
   snapshot.prompt_digest = digest(
     [input.prompt, renderActivatedMemoryContext(snapshot)].filter(Boolean).join("\n\n"),
   );
+  writePrimaryTurnMemoryContext(snapshot);
   getJsonStorageBackend().writeJson(contextPath(snapshot), serializeTurnMemoryContext(snapshot));
   const consumedAt = nowIso();
   for (const overlay of overlays.filter((item) => item.mode === "next_turn")) {
@@ -258,6 +298,8 @@ export function listRecommendationFeedback(
   sessionId?: string,
   targetWorkspaceId = workspaceId(),
 ): MemoryRecommendationFeedback[] {
+  const relational = listPrimaryMemoryFeedback(targetWorkspaceId, sessionId);
+  if (relational !== undefined) return relational;
   const storage = getJsonStorageBackend();
   const files = sessionId
     ? storage.listJsonFiles(feedbackDir(targetWorkspaceId, sessionId))
@@ -290,6 +332,7 @@ export function createRecommendationFeedback(input: {
     actor_id: input.actorId || getActivePrincipalId() || input.session.created_by,
     created_at: nowIso(),
   };
+  writePrimaryMemoryFeedback(record);
   getJsonStorageBackend().writeJson(
     path.join(feedbackDir(record.workspace_id, record.session_id), `${encodeURIComponent(record.feedback_id)}.json`),
     record,
@@ -299,11 +342,14 @@ export function createRecommendationFeedback(input: {
 
 export function memoryEffectiveness(targetWorkspaceId = workspaceId()): MemoryEffectiveness {
   const storage = getJsonStorageBackend();
-  const contexts = storage.listDirs(workspaceDir(MEMORY_TURN_CONTEXTS_DIR, targetWorkspaceId))
-    .flatMap((dir) => storage.listJsonFiles(dir).map(readContext));
+  const relationalContexts = listAllPrimaryTurnMemoryContexts(targetWorkspaceId);
+  const contexts = relationalContexts !== undefined
+    ? relationalContexts
+    : storage.listDirs(workspaceDir(MEMORY_TURN_CONTEXTS_DIR, targetWorkspaceId)).flatMap((dir) => storage.listJsonFiles(dir).map(readContext));
   const feedback = listRecommendationFeedback(undefined, targetWorkspaceId);
-  const overlays = storage.listDirs(workspaceDir(MEMORY_OVERLAYS_DIR, targetWorkspaceId))
-    .flatMap((dir) => storage.listJsonFiles(dir).map(readOverlay));
+  const overlays = relationalContexts !== undefined
+    ? listAllPrimaryMemoryOverlays(targetWorkspaceId) || []
+    : storage.listDirs(workspaceDir(MEMORY_OVERLAYS_DIR, targetWorkspaceId)).flatMap((dir) => storage.listJsonFiles(dir).map(readOverlay));
   const accepted = feedback.filter((item) => item.action === "use_next_turn" || item.action === "keep_for_session").length;
   const dismissed = feedback.filter((item) => item.action === "dismiss_for_session").length;
   const notRelevant = feedback.filter((item) => item.action === "not_relevant").length;

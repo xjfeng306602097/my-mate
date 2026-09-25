@@ -2,12 +2,14 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import os
 import re
 import shutil
 import subprocess
 import sys
 import tempfile
+import unicodedata
 import zipfile
 from pathlib import Path
 from typing import Any
@@ -16,6 +18,7 @@ import fitz
 from docx import Document
 from docx.enum.text import WD_BREAK
 from openpyxl import Workbook, load_workbook
+from openpyxl.styles import Alignment, Font
 from pptx import Presentation
 from pptx.util import Pt
 from pypdf import PdfReader
@@ -369,7 +372,29 @@ def create_xlsx(content: str, output_path: Path, title: str) -> None:
     sheet.auto_filter.ref = sheet.dimensions
     for column in sheet.columns:
         letter = column[0].column_letter
-        sheet.column_dimensions[letter].width = min(48, max(12, max(len(str(cell.value or "")) for cell in column) + 2))
+        sheet.column_dimensions[letter].width = min(48, max(12, max(
+            sum(2 if unicodedata.east_asian_width(char) in {"W", "F"} else 1 for char in str(cell.value or ""))
+            for cell in column
+        ) + 2))
+    for row in sheet.iter_rows():
+        line_count = 1
+        for cell in row:
+            cell.alignment = Alignment(vertical="top", wrap_text=True)
+            cell.font = Font(name="Noto Sans CJK SC", size=10, bold=cell.row == 1)
+            width = sheet.column_dimensions[cell.column_letter].width - 2
+            line_count = max(line_count, sum(max(1, math.ceil(sum(
+                2 if unicodedata.east_asian_width(char) in {"W", "F"} else 1 for char in line
+            ) / width)) for line in str(cell.value or "").split("\n")))
+        sheet.row_dimensions[row[0].row].height = 15 * line_count + 5
+    sheet.page_setup.orientation = "landscape"
+    sheet.page_setup.paperSize = sheet.PAPERSIZE_A4
+    sheet.page_setup.fitToWidth = 1
+    sheet.page_setup.fitToHeight = 0
+    sheet.sheet_properties.pageSetUpPr.fitToPage = True
+    sheet.print_title_rows = "1:1"
+    sheet.print_options.horizontalCentered = True
+    sheet.page_margins.top = sheet.page_margins.bottom = 0.4
+    sheet.page_margins.left = sheet.page_margins.right = 0.3
     workbook.save(output_path)
 
 

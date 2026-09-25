@@ -1,9 +1,9 @@
 import crypto from "node:crypto";
-import fs from "node:fs";
 import path from "node:path";
 import { MCP_SECRETS_DIR } from "./config.js";
 import { getJsonStorageBackend } from "./storage-backend.js";
 import { nowIso } from "./utils.js";
+import { deletePrimaryMcpSecretEnvelope, readPrimaryMcpSecretEnvelope, writePrimaryMcpSecretEnvelope } from "./relational/registry/primary-store.js";
 
 interface EncryptedMcpSecretRecord {
   schema_version: 1;
@@ -17,8 +17,8 @@ interface EncryptedMcpSecretRecord {
   updated_at: string;
 }
 
-const MASTER_KEY_FILE = ".mcp-master-key";
 const SECRET_NAME_PATTERN = /^[A-Z_][A-Z0-9_]{0,127}$/u;
+const MINIMUM_MASTER_KEY_LENGTH = 32;
 
 function secretPath(workspaceId: string, serverId: string): string {
   return path.join(MCP_SECRETS_DIR, `${encodeURIComponent(workspaceId)}--${encodeURIComponent(serverId)}.json`);
@@ -26,36 +26,31 @@ function secretPath(workspaceId: string, serverId: string): string {
 
 function decodeConfiguredKey(value: string): Buffer {
   const trimmed = value.trim();
+  if (!trimmed) throw new Error("MY_MATE_MCP_SECRET_KEY must not be empty.");
   if (/^[a-f0-9]{64}$/iu.test(trimmed)) return Buffer.from(trimmed, "hex");
   try {
     const decoded = Buffer.from(trimmed, "base64");
     if (decoded.length === 32) return decoded;
   } catch {
-    // Arbitrary deployment secrets are hashed below.
+    // Fall through to the explicitly length-checked passphrase format.
+  }
+  if (trimmed.length < MINIMUM_MASTER_KEY_LENGTH) {
+    throw new Error(
+      `MY_MATE_MCP_SECRET_KEY must be a 32-byte base64/hex key or at least ${MINIMUM_MASTER_KEY_LENGTH} characters.`,
+    );
   }
   return crypto.createHash("sha256").update(trimmed, "utf8").digest();
 }
 
-function localMasterKey(): Buffer {
-  fs.mkdirSync(MCP_SECRETS_DIR, { recursive: true });
-  const file = path.join(MCP_SECRETS_DIR, MASTER_KEY_FILE);
-  try {
-    fs.writeFileSync(file, crypto.randomBytes(32).toString("base64"), {
-      encoding: "utf8",
-      flag: "wx",
-      mode: 0o600,
-    });
-  } catch (error) {
-    const code = error instanceof Error && "code" in error ? String(error.code) : "";
-    if (code !== "EEXIST") throw error;
-  }
-  try { fs.chmodSync(file, 0o600); } catch {}
-  return decodeConfiguredKey(fs.readFileSync(file, "utf8"));
-}
-
 function masterKey(): Buffer {
   const configured = process.env.MY_MATE_MCP_SECRET_KEY || process.env.MY_MATE_PROVIDER_SECRET_KEY;
-  return configured?.trim() ? decodeConfiguredKey(configured) : localMasterKey();
+  if (!configured?.trim()) {
+    throw new Error(
+      "MY_MATE_MCP_SECRET_KEY or MY_MATE_PROVIDER_SECRET_KEY is required for managed MCP secrets. " +
+      "Configure it explicitly; a key stored beside ciphertext is not a secure fallback.",
+    );
+  }
+  return decodeConfiguredKey(configured);
 }
 
 function additionalData(serverId: string, workspaceId: string): Buffer {
@@ -100,14 +95,17 @@ export function setMcpServerSecrets(input: {
     secret_names: Object.keys(secrets).sort(),
     updated_at: nowIso(),
   };
+  writePrimaryMcpSecretEnvelope(record as unknown as Record<string, unknown>);
   getJsonStorageBackend().writeJson(secretPath(input.workspaceId, input.serverId), record);
 }
 
 export function getMcpServerSecrets(serverId: string, workspaceId: string): Record<string, string> {
   const file = secretPath(workspaceId, serverId);
   const storage = getJsonStorageBackend();
-  if (!storage.exists(file)) return {};
-  const record = storage.readJson<EncryptedMcpSecretRecord>(file);
+  const primary = readPrimaryMcpSecretEnvelope(serverId, workspaceId);
+  if (primary === null) return {};
+  const record = (primary === undefined ? (storage.exists(file) ? storage.readJson<EncryptedMcpSecretRecord>(file) : null) : primary) as EncryptedMcpSecretRecord | null;
+  if (!record) return {};
   if (record.schema_version !== 1 || record.server_id !== serverId || record.algorithm !== "aes-256-gcm") return {};
   try {
     const decipher = crypto.createDecipheriv("aes-256-gcm", masterKey(), Buffer.from(record.iv, "base64"));
@@ -128,11 +126,14 @@ export function getMcpServerSecrets(serverId: string, workspaceId: string): Reco
 export function listMcpServerSecretNames(serverId: string, workspaceId: string): string[] {
   const file = secretPath(workspaceId, serverId);
   const storage = getJsonStorageBackend();
-  if (!storage.exists(file)) return [];
-  const record = storage.readJson<EncryptedMcpSecretRecord>(file);
+  const primary = readPrimaryMcpSecretEnvelope(serverId, workspaceId);
+  if (primary === null) return [];
+  const record = (primary === undefined ? (storage.exists(file) ? storage.readJson<EncryptedMcpSecretRecord>(file) : null) : primary) as EncryptedMcpSecretRecord | null;
+  if (!record) return [];
   return Array.isArray(record.secret_names) ? record.secret_names.filter((item) => typeof item === "string") : [];
 }
 
 export function removeMcpServerSecrets(serverId: string, workspaceId: string): void {
+  deletePrimaryMcpSecretEnvelope(serverId, workspaceId);
   getJsonStorageBackend().removeJson(secretPath(workspaceId, serverId));
 }

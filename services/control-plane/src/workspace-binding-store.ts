@@ -10,6 +10,7 @@ import type {
   WorkspaceBindingScope,
 } from "./types.js";
 import { ensureDir, nowIso, writeJsonAtomic } from "./utils.js";
+import { listPrimaryBindings, readPrimaryBinding, writePrimaryBinding } from "./relational/registry/primary-store.js";
 
 function bindingPath(bindingId: string): string {
   return path.join(WORKSPACE_BINDINGS_DIR, `${encodeURIComponent(bindingId)}.json`);
@@ -27,6 +28,7 @@ function refreshStatus(binding: WorkspaceBindingRecord): WorkspaceBindingRecord 
   if (binding.status === "active" && binding.expires_at && Date.parse(binding.expires_at) <= Date.now()) {
     binding.status = "expired";
     binding.updated_at = nowIso();
+    writePrimaryBinding(binding);
     writeJsonAtomic(bindingPath(binding.binding_id), binding);
   }
   return binding;
@@ -37,6 +39,7 @@ export function publicWorkspaceBinding(binding: WorkspaceBindingRecord | null) {
   return {
     binding_id: binding.binding_id,
     session_id: binding.session_id,
+    workspace_id: binding.workspace_id,
     display_name: binding.display_name,
     access: binding.access,
     scope: binding.scope,
@@ -48,11 +51,14 @@ export function publicWorkspaceBinding(binding: WorkspaceBindingRecord | null) {
 
 export function saveWorkspaceBinding(binding: WorkspaceBindingRecord): WorkspaceBindingRecord {
   ensureDir(WORKSPACE_BINDINGS_DIR);
+  writePrimaryBinding(binding);
   writeJsonAtomic(bindingPath(binding.binding_id), binding);
   return binding;
 }
 
 export function getWorkspaceBinding(bindingId: string): WorkspaceBindingRecord | null {
+  const relational = readPrimaryBinding(bindingId, getActiveWorkspaceId() || undefined);
+  if (relational !== undefined) return relational ? refreshStatus(relational) : null;
   const storage = getJsonStorageBackend();
   const filePath = bindingPath(bindingId);
   if (!storage.exists(filePath)) return null;
@@ -62,6 +68,8 @@ export function getWorkspaceBinding(bindingId: string): WorkspaceBindingRecord |
 }
 
 export function listSessionWorkspaceBindings(sessionId: string): WorkspaceBindingRecord[] {
+  const relational = listPrimaryBindings(sessionId, getActiveWorkspaceId() || undefined);
+  if (relational !== undefined) return relational.map(refreshStatus);
   const storage = getJsonStorageBackend();
   const activeWorkspaceId = getActiveWorkspaceId();
   return storage.listJsonFiles(WORKSPACE_BINDINGS_DIR)

@@ -20,8 +20,12 @@ import {
 import { runMemoryMaintenanceSweep } from "./memory-lifecycle.js";
 import { assertDesktopRuntimeConfiguration } from "./desktop-runtime-guard.js";
 import { RuntimeMemoryMonitor } from "./runtime-memory-monitor.js";
+import { applyRelationalPrimaryStartupMigrations, assertRelationalRuntimeStartupGate } from "./relational-runtime-gate.js";
+import { shouldRunStartupConversationRecovery } from "./startup-recovery-policy.js";
 
 export function createControlPlaneRuntimeServer() {
+  applyRelationalPrimaryStartupMigrations();
+  assertRelationalRuntimeStartupGate();
   initializeCapabilityPluginHost();
   const runtimeMemoryMonitor = new RuntimeMemoryMonitor();
   const executionAdapter = getExecutionAdapter();
@@ -46,7 +50,13 @@ export function createControlPlaneRuntimeServer() {
     onRuntimeEngine: (engine) => {
       runtimeEngine = engine;
     },
-    productIntelligenceWatchdog: true,
+    // The watchdog performs a synchronous all-session/memory projection. A
+    // Desktop profile can contain a very large historical SQLite-KV payload,
+    // so running it every few seconds would starve the local HTTP bridge.
+    // Server deployments keep the existing watchdog; Desktop can opt in when
+    // an operator explicitly wants the background scan.
+    productIntelligenceWatchdog:
+      process.env.MY_MATE_DESKTOP_RUNTIME !== "1" || process.env.MY_MATE_DESKTOP_PRODUCT_INTELLIGENCE === "1",
     runtimeMemoryMonitor,
   });
   const server = http.createServer(app);
@@ -88,6 +98,7 @@ let memoryMaintenanceRunning = false;
 let userScheduleWatchdog: NodeJS.Timeout | null = null;
 let userScheduleScanRunning = false;
 let agentDagSupervisorWatchdog: NodeJS.Timeout | null = null;
+let agentDagSupervisorStartTimer: NodeJS.Timeout | null = null;
 
 async function startControlPlane(): Promise<void> {
   await getMcpHost().initialize();
@@ -96,6 +107,35 @@ async function startControlPlane(): Promise<void> {
     console.log(
       `Evaluation recovery: ${evaluationRecovery.queued} queued, ${evaluationRecovery.recovered} recovered, ${evaluationRecovery.failed} failed.`,
     );
+  }
+  // Bind the WebSocket endpoint before reconciling persisted leases. A worker
+  // that survived a Control Plane restart must get a reconnect window before
+  // recovery decides that its container is orphaned and force-cleans it.
+  await new Promise<void>((resolve, reject) => {
+    const onError = (error: Error) => {
+      runtime.server.off("error", onError);
+      reject(error);
+    };
+    runtime.server.once("error", onError);
+    runtime.server.listen(PORT, BIND_HOST, () => {
+      runtime.server.off("error", onError);
+      resolve();
+    });
+  });
+  console.log(`My Mate control-plane listening on http://${BIND_HOST}:${PORT}`);
+  console.log(
+    `Runtime dispatcher: ${runtime.dispatcher?.kind || "legacy-execution-adapter"}`,
+  );
+  const memory = runtime.runtimeMemoryMonitor.start();
+  console.log(`Runtime memory monitor: ${memory.pressure}, heap ${(memory.sample.heap_used_ratio * 100).toFixed(1)}%.`);
+  const configuredWorkerReconnectGraceMs = Number(
+    process.env.MY_MATE_WORKER_RECONNECT_GRACE_MS || process.env.MY_MATE_STARTUP_RECOVERY_GRACE_MS || 5_000,
+  );
+  const workerReconnectGraceMs = Number.isFinite(configuredWorkerReconnectGraceMs)
+    ? Math.max(0, configuredWorkerReconnectGraceMs)
+    : 5_000;
+  if (runtime.workerHub && workerReconnectGraceMs > 0) {
+    await new Promise<void>((resolve) => setTimeout(resolve, workerReconnectGraceMs));
   }
   if (runtime.runtimeEngine) {
     try {
@@ -128,31 +168,48 @@ async function startControlPlane(): Promise<void> {
       console.error("Runtime recovery failed:", error);
     }
   }
-  runtime.server.listen(PORT, BIND_HOST, () => {
-    console.log(`My Mate control-plane listening on http://${BIND_HOST}:${PORT}`);
-    console.log(
-      `Runtime dispatcher: ${runtime.dispatcher?.kind || "legacy-execution-adapter"}`,
+  const onServerStarted = () => {
+    // Let the health probes complete before the synchronous prefix of the
+    // historical recovery scans runs. Desktop starts Gateway and Studio from
+    // these probes; running recovery inline here can starve both endpoints.
+    const configuredStartupRecoveryGraceMs = Number(
+      process.env.MY_MATE_STARTUP_RECOVERY_GRACE_MS || 5_000,
     );
-    const memory = runtime.runtimeMemoryMonitor.start();
-    console.log(`Runtime memory monitor: ${memory.pressure}, heap ${(memory.sample.heap_used_ratio * 100).toFixed(1)}%.`);
-    void runtime.app.locals.recoverConversationCheckpoints?.().then((summary: {
-      recovered?: number;
-      results?: unknown[];
-    }) => {
-      if (summary?.recovered) {
-        console.log(`Conversation recovery: ${summary.recovered} interrupted checkpoint(s) inspected.`);
+    const startupRecoveryGraceMs = Number.isFinite(configuredStartupRecoveryGraceMs)
+      ? Math.max(1_000, configuredStartupRecoveryGraceMs)
+      : 5_000;
+    const startupConversationRecoveryEnabled = shouldRunStartupConversationRecovery(process.env);
+    const startupRecoveryTimer = setTimeout(() => {
+      if (startupConversationRecoveryEnabled) {
+        void runtime.app.locals.recoverConversationCheckpoints?.().then((summary: {
+          recovered?: number;
+          results?: unknown[];
+        }) => {
+          if (summary?.recovered) {
+            console.log(`Conversation recovery: ${summary.recovered} interrupted checkpoint(s) inspected.`);
+          }
+        }).catch((error: unknown) => console.error("Conversation checkpoint recovery failed:", error));
+      } else {
+        // A Desktop profile can contain a very large backlog of historical
+        // checkpoints.  Replaying them on the Control Plane's event loop
+        // starves the local health/bridge endpoints and leaves the app stuck
+        // on its startup screen. New conversations remain fully supported;
+        // recovery can be explicitly enabled for an operator run when needed.
+        console.log("Conversation recovery: deferred for Desktop startup.");
       }
-    }).catch((error: unknown) => console.error("Conversation checkpoint recovery failed:", error));
-    void runtime.app.locals.recoverAgentDags?.().then((summary: {
-      recovered?: number;
-      resumed?: string[];
-      deferred?: string[];
-    }) => {
-      if (summary?.recovered) {
-        console.log(`Agent DAG recovery: ${summary.resumed?.length || 0} resumed, ${summary.deferred?.length || 0} waiting for human input.`);
-      }
-    }).catch((error: unknown) => console.error("Agent DAG recovery failed:", error));
-  });
+      void runtime.app.locals.recoverAgentDags?.().then((summary: {
+        recovered?: number;
+        resumed?: string[];
+        deferred?: string[];
+      }) => {
+        if (summary?.recovered) {
+          console.log(`Agent DAG recovery: ${summary.resumed?.length || 0} resumed, ${summary.deferred?.length || 0} waiting for human input.`);
+        }
+      }).catch((error: unknown) => console.error("Agent DAG recovery failed:", error));
+    }, startupRecoveryGraceMs);
+    startupRecoveryTimer.unref?.();
+  };
+  onServerStarted();
   const superviseAgentDags = () => {
     try {
       runtime.app.locals.superviseAgentDags?.();
@@ -166,8 +223,18 @@ async function startControlPlane(): Promise<void> {
   const agentDagSupervisorIntervalMs = Number.isFinite(configuredAgentDagSupervisorIntervalMs)
     ? Math.max(250, configuredAgentDagSupervisorIntervalMs)
     : 1_000;
-  agentDagSupervisorWatchdog = setInterval(superviseAgentDags, agentDagSupervisorIntervalMs);
-  agentDagSupervisorWatchdog.unref();
+  const configuredStartupRecoveryGraceMs = Number(
+    process.env.MY_MATE_STARTUP_RECOVERY_GRACE_MS || 5_000,
+  );
+  const startupRecoveryGraceMs = Number.isFinite(configuredStartupRecoveryGraceMs)
+    ? Math.max(1_000, configuredStartupRecoveryGraceMs)
+    : 5_000;
+  agentDagSupervisorStartTimer = setTimeout(() => {
+    agentDagSupervisorStartTimer = null;
+    agentDagSupervisorWatchdog = setInterval(superviseAgentDags, agentDagSupervisorIntervalMs);
+    agentDagSupervisorWatchdog.unref();
+  }, startupRecoveryGraceMs);
+  agentDagSupervisorStartTimer.unref();
   if (runtime.runtimeEngine) {
     const engine = runtime.runtimeEngine;
     const intervalMs = Math.max(250, Number(process.env.MY_MATE_RECOVERY_SCAN_INTERVAL_MS || 1000));
@@ -205,7 +272,13 @@ async function startControlPlane(): Promise<void> {
       .catch((error: unknown) => console.error("User schedule scan failed:", error))
       .finally(() => { userScheduleScanRunning = false; });
   };
-  runUserScheduleScan();
+  // Do not execute a potentially large backlog of historical schedules on
+  // the Desktop process before its bridge becomes responsive. The periodic
+  // watchdog below still handles newly-due schedules; operators can opt back
+  // into the immediate scan with MY_MATE_DESKTOP_STARTUP_SCHEDULE_SCAN=1.
+  if (process.env.MY_MATE_DESKTOP_RUNTIME !== "1" || process.env.MY_MATE_DESKTOP_STARTUP_SCHEDULE_SCAN === "1") {
+    runUserScheduleScan();
+  }
   userScheduleWatchdog = setInterval(runUserScheduleScan, 15_000);
   userScheduleWatchdog.unref();
 }
@@ -224,6 +297,7 @@ async function shutdown(): Promise<void> {
   if (memoryMaintenanceWatchdog) clearInterval(memoryMaintenanceWatchdog);
   if (userScheduleWatchdog) clearInterval(userScheduleWatchdog);
   if (agentDagSupervisorWatchdog) clearInterval(agentDagSupervisorWatchdog);
+  if (agentDagSupervisorStartTimer) clearTimeout(agentDagSupervisorStartTimer);
   runtime.runtimeMemoryMonitor.stop();
   if (runtime.app.locals.productIntelligenceWatchdog) {
     clearInterval(runtime.app.locals.productIntelligenceWatchdog);

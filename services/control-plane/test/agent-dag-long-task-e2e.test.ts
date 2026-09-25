@@ -1,14 +1,15 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { getAgentDag } from "../src/agent-orchestration-store.js";
-import { upsertAgentDefinition } from "../src/agent-runtime-store.js";
+import { getAgentDag, listAgentResults, listAgentTasks } from "../src/agent-orchestration-store.js";
+import { listAgentRuns, upsertAgentDefinition } from "../src/agent-runtime-store.js";
 import { executeConversationTool } from "../src/conversation-tools.js";
 import { getCapabilityPluginHost } from "../src/plugin-host.js";
 import {
   recordProviderConnectionVerification,
   upsertProviderConnection,
 } from "../src/provider-connection-store.js";
-import { getSession } from "../src/session-store.js";
+import { createSessionAttachment } from "../src/session-attachment-store.js";
+import { getSession, listSessions } from "../src/session-store.js";
 import {
   getJson,
   postJson,
@@ -316,6 +317,287 @@ function assertLongTaskEvidence(input: {
   assert.equal(input.callsByPhase.get("review"), 1);
   assert.equal(input.callsByPhase.get("synthesis"), 1);
 }
+
+const FOUR_BRANCH_FACTS = {
+  alpha: { city: "Lisbon", salary: 92_000 },
+  beta: { city: "Oslo", salary: 118_000 },
+  gamma: { city: "Seoul", salary: 84_000 },
+  delta: { city: "Toronto", salary: 105_000 },
+} as const;
+const FOUR_BRANCHES = Object.keys(FOUR_BRANCH_FACTS) as Array<keyof typeof FOUR_BRANCH_FACTS>;
+
+type FourBranchProviderHarness = {
+  fetchImpl: typeof fetch;
+  joinBundles: JoinDependencyBundle[];
+  attachedBranches: Set<string>;
+};
+
+type JoinDependency = {
+  node_id: string;
+  result: {
+    status: string;
+    result_id: string;
+    producer_node_id: string;
+    producer_task_id: string;
+    summary: unknown;
+    typed_output?: unknown;
+    artifact_refs: Array<Record<string, unknown>>;
+  };
+};
+
+type JoinDependencyBundle = {
+  dependencies?: JoinDependency[];
+  [key: string]: unknown;
+};
+
+type MessageWithContent = {
+  content?: Record<string, unknown>;
+};
+
+function immediateSse(text: string): Response {
+  return new Response(
+    `data: ${JSON.stringify({ model: "long-task-e2e-model", choices: [{ delta: { content: text }, finish_reason: null }] })}\n\ndata: ${JSON.stringify({ model: "long-task-e2e-model", choices: [{ delta: {}, finish_reason: "stop" }], usage: { prompt_tokens: 40, completion_tokens: 40 } })}\n\ndata: [DONE]\n\n`,
+    { status: 200, headers: { "content-type": "text/event-stream" } },
+  );
+}
+
+function messageText(body: Record<string, unknown>): string {
+  return (Array.isArray(body.messages) ? body.messages : [])
+    .map((message) => {
+      const content = message && typeof message === "object" ? (message as Record<string, unknown>).content : "";
+      return typeof content === "string" ? content : JSON.stringify(content || "");
+    })
+    .join("\n");
+}
+
+function jsonObjectAt(text: string, start: number): Record<string, unknown> {
+  const objectStart = text.indexOf("{", start);
+  assert.notEqual(objectStart, -1, "dependency bundle JSON was missing");
+  let depth = 0;
+  let quoted = false;
+  let escaped = false;
+  for (let index = objectStart; index < text.length; index += 1) {
+    const character = text[index];
+    if (quoted) {
+      if (escaped) escaped = false;
+      else if (character === "\\") escaped = true;
+      else if (character === "\"") quoted = false;
+      continue;
+    }
+    if (character === "\"") quoted = true;
+    else if (character === "{") depth += 1;
+    else if (character === "}" && --depth === 0) return JSON.parse(text.slice(objectStart, index + 1));
+  }
+  throw new Error("dependency bundle JSON was not balanced");
+}
+
+function compactedText(value: unknown): string {
+  return typeof value === "string"
+    ? value
+    : value && typeof value === "object" && typeof (value as Record<string, unknown>).value === "string"
+      ? String((value as Record<string, unknown>).value)
+      : "";
+}
+
+function isCompacted(value: unknown): value is { truncated: true; original_bytes: number } {
+  return Boolean(value && typeof value === "object" && (value as Record<string, unknown>).truncated === true && typeof (value as Record<string, unknown>).original_bytes === "number");
+}
+
+function attachBranchArtifact(branch: keyof typeof FOUR_BRANCH_FACTS, attachedBranches: Set<string>): void {
+  if (attachedBranches.has(branch)) return;
+  const task = listAgentTasks("default").find((candidate) => candidate.objective.includes(`Research branch ${branch}`));
+  const session = task && listSessions().find((candidate) => candidate.metadata?.agent_task_id === task.task_id);
+  assert.ok(task, `missing durable task for ${branch}`);
+  assert.ok(session, `missing child session for ${branch}`);
+  createSessionAttachment({
+    sessionId: session!.session_id,
+    request: {
+      name: `branch-${branch}.json`,
+      storage_uri: `memory://four-branch/${branch}.json`,
+      mime_type: "application/json",
+      size_bytes: 512,
+      kind: "report",
+      summary: `Durable research artifact for ${branch}.`,
+      created_by: "four-branch-e2e",
+      metadata: { source: "runtime_artifact", sha256: `sha256-${branch}` },
+    },
+  });
+  attachedBranches.add(branch);
+}
+
+function createFourBranchProviderHarness(): FourBranchProviderHarness {
+  const harness: FourBranchProviderHarness = { fetchImpl: undefined as unknown as typeof fetch, joinBundles: [], attachedBranches: new Set() };
+  harness.fetchImpl = async (_url, init) => {
+    const body = JSON.parse(String(init?.body || "{}")) as Record<string, unknown>;
+    const prompt = messageText(body);
+    if (prompt.includes("Act as the Main Agent completing a multi-Agent task")) {
+      return immediateSse("The four-branch research comparison completed.");
+    }
+    const prefix = "Direct dependency results (durable Control Plane records):\n";
+    if (prompt.includes(prefix)) {
+      const bundle = jsonObjectAt(prompt, prompt.indexOf(prefix) + prefix.length);
+      harness.joinBundles.push(bundle);
+      const dependencies = Array.isArray(bundle.dependencies) ? bundle.dependencies as JoinDependency[] : [];
+      assert.equal(dependencies.length, 4);
+      const comparisons = dependencies.map((dependency) => {
+        const text = compactedText(dependency.result?.summary);
+        const fact = FOUR_BRANCHES.find((branch) => text.includes(FOUR_BRANCH_FACTS[branch].city) && text.includes(String(FOUR_BRANCH_FACTS[branch].salary)));
+        assert.ok(fact, `compacted summary lost the branch fact for ${dependency.node_id}`);
+        return { node_id: dependency.node_id, city: FOUR_BRANCH_FACTS[fact].city, salary: FOUR_BRANCH_FACTS[fact].salary };
+      });
+      return immediateSse(JSON.stringify({ summary: comparisons.map((item) => `${item.city}: ${item.salary}`).join(" | "), comparisons }));
+    }
+    const branch = FOUR_BRANCHES.find((candidate) => prompt.includes(`Research branch ${candidate}`));
+    assert.ok(branch, `unexpected provider prompt: ${prompt.slice(0, 500)}`);
+    attachBranchArtifact(branch!, harness.attachedBranches);
+    const fact = FOUR_BRANCH_FACTS[branch!];
+    const padding = "escaped \\ slash \" quote\" newline\n".repeat(1_300);
+    return immediateSse(JSON.stringify({ branch, city: fact.city, salary: fact.salary, findings: `${fact.city} compensation evidence`, padding }));
+  };
+  return harness;
+}
+
+async function createFourBranchProposal(baseUrl: string) {
+  const created = await postJson(`${baseUrl}/api/sessions`, {
+    title: "Four branch dependency compression E2E",
+    initial_message: "Coordinate a durable workflow for a four-branch multi-Agent research comparison, then return one durable summary.",
+    provider_connection_id: "long-task-e2e-provider",
+    model: "long-task-e2e-model",
+    agent_id: "default-agent",
+    defer_conversation_reply: true,
+  });
+  assert.equal(created.status, 201, JSON.stringify(created.body));
+  const sessionId = String(created.body.session?.session_id || "");
+  assert.ok(sessionId);
+  const session = getSession(sessionId)!;
+  const proposed = await executeConversationTool({
+    session,
+    call: {
+      id: `four-branch-proposal-${sessionId}`,
+      name: "dag_propose",
+      arguments: {
+        title: "Four branch research and all-join summary",
+        objective: session.current_goal,
+        idempotency_key: `four-branch-proposal-${sessionId}`,
+        nodes: [
+          ...FOUR_BRANCHES.map((branch) => ({
+            node_id: `research-${branch}`,
+            name: `Research ${branch}`,
+            kind: "agent_task",
+            objective: `Research branch ${branch}: report ${FOUR_BRANCH_FACTS[branch].city} and salary ${FOUR_BRANCH_FACTS[branch].salary}.`,
+            agent_id: "long-task-worker",
+            role: "worker",
+            depends_on: [],
+            allowed_tools: [],
+            evidence_mode: "simulated",
+          })),
+          {
+            node_id: "all-join",
+            name: "All-join summary",
+            kind: "agent_task",
+            objective: "All-join summary: compare every direct research result and return the city and salary mapping.",
+            agent_id: "long-task-worker",
+            role: "worker",
+            depends_on: FOUR_BRANCHES.map((branch) => `research-${branch}`),
+            join_policy: "all",
+            allowed_tools: [],
+            evidence_mode: "simulated",
+          },
+        ],
+      },
+    },
+  });
+  assert.equal(proposed.is_error, false, JSON.stringify(proposed.content));
+  const proposalId = String((proposed.content.proposal as { proposal_id?: string })?.proposal_id || "");
+  assert.ok(proposalId);
+  return { sessionId, proposalId };
+}
+
+test("four branch all-join compacts durable results and completes the main session", async () => {
+  resetTestRoot();
+  configureLongTaskAgents();
+  const provider = createFourBranchProviderHarness();
+  const server = await startTestServer({ conversation: { fetchImpl: provider.fetchImpl } });
+  try {
+    const { sessionId, proposalId } = await createFourBranchProposal(server.baseUrl);
+    const confirmed = await postJson(`${server.baseUrl}/api/sessions/${sessionId}/dag-proposals/${proposalId}/confirm`, {
+      confirmed_by: "four-branch-e2e-user",
+      start: true,
+    });
+    assert.equal(confirmed.status, 200, JSON.stringify(confirmed.body));
+    const dagId = String(confirmed.body.agent_dag?.dag_id || "");
+    assert.ok(dagId.startsWith("agent_dag_"));
+
+    const completed = await waitForLongTask(server.baseUrl, sessionId, dagId);
+    const dag = getAgentDag("default", dagId)!;
+    assert.equal(dag.status, "completed");
+    assert.equal(dag.nodes.length, 5);
+    assert.equal(dag.nodes.every((node) => node.status === "completed"), true);
+    assert.equal(provider.attachedBranches.size, 4);
+    assert.equal(provider.joinBundles.length, 1);
+
+    const bundle = provider.joinBundles[0];
+    assert.ok(Buffer.byteLength(JSON.stringify(bundle), "utf8") <= 32 * 1024);
+    const dependencies = bundle.dependencies as JoinDependency[];
+    assert.equal(dependencies.length, 4);
+    const joinNode = dag.nodes.find((node) => node.name === "All-join summary")!;
+    const bindings = joinNode.metadata.dependency_result_bindings as Record<string, { result_id?: string }>;
+    for (const branch of FOUR_BRANCHES) {
+      const node = dag.nodes.find((candidate) => candidate.name === `Research ${branch}`);
+      assert.ok(node);
+      const dependency = dependencies.find((candidate) => candidate.node_id === node!.node_id);
+      assert.ok(dependency);
+      const persistentResult = listAgentResults(node!.task_id)[0];
+      assert.ok(persistentResult);
+      assert.equal(dependency.result.status, "completed");
+      assert.equal(dependency.result.result_id, persistentResult.result_id);
+      assert.equal(dependency.result.producer_node_id, node!.node_id);
+      assert.equal(dependency.result.producer_task_id, node!.task_id);
+      assert.equal(bindings[node!.node_id]?.result_id, dependency.result.result_id);
+      const persistentArtifact = persistentResult.artifact_refs[0];
+      const bundledArtifact = dependency.result.artifact_refs[0];
+      assert.equal(bundledArtifact.artifact_id, persistentArtifact.artifact_id);
+      assert.equal(bundledArtifact.name, persistentArtifact.name);
+      assert.equal(bundledArtifact.sha256, persistentArtifact.sha256);
+      assert.equal(bundledArtifact.name, `branch-${branch}.json`);
+      assert.equal(bundledArtifact.sha256, `sha256-${branch}`);
+      assert.ok(compactedText(dependency.result.summary).includes(FOUR_BRANCH_FACTS[branch].city));
+      assert.ok(compactedText(dependency.result.summary).includes(String(FOUR_BRANCH_FACTS[branch].salary)));
+    }
+    assert.ok(dependencies.some((dependency) => isCompacted(dependency.result.summary)));
+    assert.ok(dependencies.some((dependency) => isCompacted(dependency.result.typed_output)));
+
+    const tasks = listAgentTasks("default", dagId);
+    assert.equal(tasks.length, 5);
+    assert.equal(tasks.every((task) => task.status === "completed" && listAgentResults(task.task_id).length === 1 && listAgentResults(task.task_id)[0].status === "completed"), true);
+    const runs = listAgentRuns("default").filter((run) => run.workflow_run_id === dagId);
+    assert.equal(runs.length, dag.nodes.length + 2);
+    const rootRuns = runs.filter((run) => run.node_run_id === null && run.metadata.root_orchestrator === true);
+    assert.equal(rootRuns.length, 1);
+    assert.equal(rootRuns[0].status, "completed");
+    const reduceRuns = runs.filter((run) => run.metadata.orchestration_phase === "reduce");
+    assert.equal(reduceRuns.length, 1);
+    assert.equal(reduceRuns[0].status, "completed");
+    for (const node of dag.nodes) {
+      const nodeRuns = runs.filter((run) => run.node_run_id === node.node_id);
+      assert.equal(nodeRuns.length, 1);
+      assert.equal(nodeRuns[0].status, "completed");
+    }
+    const joinResult = listAgentResults(joinNode.task_id)[0];
+    assert.deepEqual(joinResult.typed_output?.comparisons, FOUR_BRANCHES.map((branch) => {
+      const node = dag.nodes.find((candidate) => candidate.name === `Research ${branch}`)!;
+      return { node_id: node.node_id, city: FOUR_BRANCH_FACTS[branch].city, salary: FOUR_BRANCH_FACTS[branch].salary };
+    }));
+    const summaries = completed.messages.filter((message: MessageWithContent) =>
+      message.content?.orchestration_summary === true && message.content?.agent_dag_id === dagId,
+    );
+    assert.equal(summaries.length, 1);
+    assert.equal(getSession(sessionId)?.status, "completed");
+    assert.equal(getSession(sessionId)?.metadata.latest_aggregated_agent_dag_id, dagId);
+  } finally {
+    await server.close();
+  }
+});
 
 test("confirmed long task runs every dependent node and returns a final answer without another user turn", async () => {
   resetTestRoot();

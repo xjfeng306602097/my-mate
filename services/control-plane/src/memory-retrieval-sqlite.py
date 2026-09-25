@@ -1,4 +1,5 @@
 import json
+import hashlib
 import math
 import os
 import re
@@ -63,12 +64,28 @@ def journal_records(journal_path):
     return records
 
 
+def records_fingerprint(records):
+    digest = hashlib.sha256()
+    for record in records:
+        digest.update(str(record.get("digest", "")).encode("utf-8"))
+        digest.update(b"\n")
+    return digest.hexdigest()
+
+
 def sync_journal(connection, records):
     row = connection.execute(
         "SELECT value FROM memory_meta WHERE key = 'journal_line_count'"
     ).fetchone()
     indexed_count = int(row[0]) if row else 0
-    if indexed_count > len(records):
+    fingerprint_row = connection.execute(
+        "SELECT value FROM memory_meta WHERE key = 'journal_fingerprint'"
+    ).fetchone()
+    indexed_fingerprint = fingerprint_row[0] if fingerprint_row else None
+    # A rewrite can keep the same line count. Compare the already indexed
+    # prefix so edits/deletes cannot leave stale rows in the FTS database.
+    if indexed_count > len(records) or indexed_fingerprint is None or (
+        indexed_fingerprint != records_fingerprint(records[:indexed_count])
+    ):
         reset_schema(connection)
         indexed_count = 0
     for record in records[indexed_count:]:
@@ -102,6 +119,10 @@ def sync_journal(connection, records):
     connection.execute(
         "INSERT OR REPLACE INTO memory_meta(key, value) VALUES ('journal_line_count', ?)",
         (str(len(records)),),
+    )
+    connection.execute(
+        "INSERT OR REPLACE INTO memory_meta(key, value) VALUES ('journal_fingerprint', ?)",
+        (records_fingerprint(records),),
     )
 
 
@@ -248,7 +269,16 @@ def status(connection, records, request):
         "SELECT COUNT(*) FROM memory_documents WHERE workspace_id = ? AND status = 'active'", (workspace_id,)
     ).fetchone()[0]
     journal_count = sum(1 for record in records if record.get("workspace_id") == workspace_id)
-    return {"journal_records": journal_count, "indexed_records": indexed, "active_records": active}
+    fingerprint = connection.execute(
+        "SELECT value FROM memory_meta WHERE key = 'journal_fingerprint'"
+    ).fetchone()
+    return {
+        "journal_records": journal_count,
+        "indexed_records": indexed,
+        "active_records": active,
+        "journal_fingerprint": request.get("journal_fingerprint"),
+        "index_fingerprint": fingerprint[0] if fingerprint else None,
+    }
 
 
 def main():

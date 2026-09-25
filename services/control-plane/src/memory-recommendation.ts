@@ -17,7 +17,7 @@ import type {
   SessionMessageRecord,
   SessionRecord,
 } from "./types.js";
-import { resolveSessionAgentId } from "./session-agent-id.js";
+import { resolveBoundSessionAgentId } from "./session-agent-id.js";
 
 const MAX_RECOMMENDATIONS = 8;
 const MIN_RELEVANCE_SCORE = 0.12;
@@ -63,7 +63,7 @@ function visibleToSession(memory: MemoryRecord, session: SessionRecord, principa
   if (memory.scope_kind === "workspace") return memory.scope_id === workspaceId;
   if (memory.scope_kind === "user") return memory.scope_id === principalId;
   if (memory.scope_kind === "project") return memory.scope_id === getTaskWorkspace(session.session_id)?.project_id;
-  return getMemorySettings(workspaceId).scope_policy.agent_memory_enabled && memory.scope_id === resolveSessionAgentId(session);
+  return getMemorySettings(workspaceId).scope_policy.agent_memory_enabled && memory.scope_id === resolveBoundSessionAgentId(session);
 }
 
 function summary(memory: MemoryRecord): string {

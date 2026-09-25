@@ -2,10 +2,11 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
 import test from "node:test";
-import { getCapabilityRegistry } from "../src/capability-registry.js";
+import { capabilityGrantSubject, getCapabilityRegistry } from "../src/capability-registry.js";
 import { MCP_SECRETS_DIR } from "../src/config.js";
 import { executeConversationTool, getConversationToolDefinitions, type ConversationDesktopCapabilityRequest } from "../src/conversation-tools.js";
 import { getMcpHost } from "../src/mcp-host.js";
+import { hasCapabilityGrant, listCapabilityGrants } from "../src/capability-grant-store.js";
 import { publicMcpServer, upsertMcpServer } from "../src/mcp-server-store.js";
 import { createSession } from "../src/session-store.js";
 import { getJson, postJson, resetTestRoot, startTestServer, TEST_ROOT } from "./helpers.js";
@@ -81,6 +82,12 @@ test("MCP Host discovers stdio tools and enforces Desktop approval, secrets, fil
     assert.equal(secretStorage.includes(secret), false);
     assert.equal(secretStorage.includes(pidFile), false);
 
+    const desktopBridgeToken = `desktop-mcp-${Date.now()}`;
+    const server = await startTestServer({ desktopBridgeToken });
+    for (const capabilityId of ["mcp_default_test_echo_echo", "mcp_default_test_echo_secret_status", "mcp_default_test_echo_write_record", "mcp_default_test_echo_default_action"]) {
+      const grant = await postJson(`${server.baseUrl}/api/registry/capability-grants`, { capability_id: capabilityId, scopes: ["mcp.test_echo.invoke"] });
+      assert.equal(grant.status, 201);
+    }
     const session = createSession({ initial_message: "Test MCP", created_by: "test" });
     const echo = await executeConversationTool({
       session,
@@ -97,8 +104,6 @@ test("MCP Host discovers stdio tools and enforces Desktop approval, secrets, fil
     });
     assert.equal(secretStatus.content.content, "configured");
 
-    const desktopBridgeToken = `desktop-mcp-${Date.now()}`;
-    const server = await startTestServer({ desktopBridgeToken });
     const approve = async (request: ConversationDesktopCapabilityRequest) => {
       const response = await postJson(
         `${server.baseUrl}/api/internal/desktop/sessions/${encodeURIComponent(request.session_id)}/conversation-actions/${encodeURIComponent(request.action_id)}/result`,
@@ -215,6 +220,12 @@ test("MCP servers, secrets, capabilities, and execution stay isolated by Workspa
     assert.equal(registry.hasTool(bTool, "workspace-a"), false);
     assert.equal(getConversationToolDefinitions("workspace-a").some((tool) => tool.name === aTool), true);
     assert.equal(getConversationToolDefinitions("workspace-a").some((tool) => tool.name === bTool), false);
+
+    host.grantCurrentToolScopes("shared.echo", "workspace-a", "registry.manage");
+    assert.equal(listCapabilityGrants("workspace-a").length > 0, true);
+    const subject = capabilityGrantSubject(registry.getCapability(aTool)!, "workspace-a")!;
+    assert.deepEqual(registry.getCapability(aTool)?.permission_scopes, ["mcp.shared_echo.invoke"]);
+    assert.equal(hasCapabilityGrant(subject, ["mcp.shared_echo.invoke"]), true);
 
     const baseSession = createSession({ initial_message: "Workspace isolation", created_by: "test" });
     const allowed = await executeConversationTool({

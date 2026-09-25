@@ -1,4 +1,5 @@
-import type { ConversationIntentRoute } from "./types.js";
+import type { ConversationIntentRoute, DagProposalRecord, SessionRecord } from "./types.js";
+import { hasCountedAgentAssignmentRequest } from "./orchestration-signals.js";
 
 const INTENTS = new Set<ConversationIntentRoute["intent"]>([
   "capture_goal", "clarify", "ask_status", "add_constraint", "ask_draft",
@@ -57,6 +58,18 @@ function route(
   };
 }
 
+export function isConversationGreeting(value: string | null | undefined): boolean {
+  return /^(?:hi|hello|hey|how are you|你好|您好|嗨|哈喽|在吗|你好吗|早上好|下午好|晚上好)[?!？！.。\s]*$/iu.test(value?.trim() || "");
+}
+
+/** Update an inferred greeting title without replacing a user's explicit name. */
+export function syncConversationGreetingTitle(session: SessionRecord): void {
+  if (session.metadata?.title_source === "explicit" || !isConversationGreeting(session.title) ||
+    !session.current_goal || isConversationGreeting(session.current_goal)) return;
+  const title = session.current_goal.replace(/\s+/g, " ").trim();
+  session.title = title.length <= 72 ? title : `${title.slice(0, 69).trim()}...`;
+}
+
 export function routeConversationIntent(userText: string): ConversationIntentRoute {
   const text = normalized(userText);
   if (!text) return route("clarify", 1, "The message is empty.", userText);
@@ -68,6 +81,9 @@ export function routeConversationIntent(userText: string): ConversationIntentRou
   ])) {
     return route("ask_draft", 0.97, "Matched an explicit workflow draft request.", userText);
   }
+  if (hasCountedAgentAssignmentRequest(userText)) {
+    return route("capture_goal", 0.98, "Matched a counted multi-Agent assignment that should be evaluated for durable orchestration.", userText, userText);
+  }
   if (includesAny(text, [
     "create plan", "make a plan", "plan this", "plan options", "compare plans",
     "\u751f\u6210\u65b9\u6848", "\u51fa\u65b9\u6848", "\u4e24\u5957\u65b9\u6848", "\u6bd4\u8f83\u65b9\u6848",
@@ -78,13 +94,13 @@ export function routeConversationIntent(userText: string): ConversationIntentRou
   // A substantial creation brief often contains domain nouns such as
   // "progress" (for example, save game unlock progress). Those nouns must not
   // turn the whole first turn into a read-only mission status request.
-  const explicitGoalLead = /^(?:(?:please\s+)?(?:help\s+me\s+)?(?:build|create|develop|implement|make|write|research|design|produce|generate)\b|(?:(?:\u8bf7|\u5e2e\u6211|\u9ebb\u70e6\u4f60|\u6211\u9700\u8981\u4f60)\s*)?(?:\u4ece\u96f6\s*)?(?:\u5f00\u53d1|\u521b\u5efa|\u642d\u5efa|\u6784\u5efa|\u5b9e\u73b0|\u5236\u4f5c|\u7f16\u5199|\u64b0\u5199|\u7814\u7a76|\u8bbe\u8ba1|\u5206\u6790|\u603b\u7ed3|\u6574\u7406|\u5b8c\u6210|\u4fee\u590d))/iu.test(userText.trim());
+  const explicitGoalLead = /^(?:(?:(?:please|i want you to|i would like you to)\s+)?(?:help\s+me\s+)?(?:build|create|develop|implement|make|write|research|design|produce|generate)\b|(?:(?:\u8bf7|\u5e2e\u6211|\u9ebb\u70e6\u4f60|\u6211(?:\u60f3|\u9700\u8981)(?:\u4f60)?(?:\u5e2e\u6211)?)\s*)?(?:\u4ece\u96f6\s*)?(?:\u5f00\u53d1|\u521b\u5efa|\u642d\u5efa|\u6784\u5efa|\u5b9e\u73b0|\u5236\u4f5c|\u7f16\u5199|\u64b0\u5199|\u7814\u7a76|\u8c03\u7814|\u8bbe\u8ba1|\u5206\u6790|\u603b\u7ed3|\u6574\u7406|\u5b8c\u6210|\u4fee\u590d))/iu.test(userText.trim());
   if (explicitGoalLead) {
     return route("capture_goal", 0.96, "Matched an explicit actionable outcome before incidental status vocabulary.", userText);
   }
 
   const statusRequest = /(?:\b(?:what is|what's|show me|check|report|give me)\b.{0,32}\b(?:progress|status|next (?:best )?move)\b|\b(?:current|task|mission|run)\s+(?:progress|status)\b|\bwhere are we\b|\bwhat changed\b|^(?:progress|status|task status)[?!.\s]*$)/iu.test(text) ||
-    /(?:(?:\u8bf7|\u5e2e\u6211|\u9ebb\u70e6\u4f60)?(?:\u67e5\u770b|\u68c0\u67e5|\u6c47\u62a5|\u544a\u8bc9\u6211|\u8bf4\u4e00\u4e0b|\u770b\u4e00\u4e0b|\u770b\u4e0b)?(?:\u5f53\u524d|\u76ee\u524d|\u73b0\u5728|\u8fd9\u4e2a\u4efb\u52a1|\u4efb\u52a1|\u8fd0\u884c|\u6267\u884c).{0,12}(?:\u8fdb\u5ea6|\u72b6\u6001|\u5230\u54ea(?:\u91cc|\u513f)?\u4e86|\u600e\u4e48\u6837|\u5982\u4f55)|(?:\u8fdb\u5ea6|\u72b6\u6001).{0,8}(?:\u5982\u4f55|\u600e\u4e48\u6837|\u662f\u4ec0\u4e48|\u5230\u54ea(?:\u91cc|\u513f)?\u4e86)|\u4e0b\u4e00\u6b65(?:\u8981|\u8be5|\u5e94\u8be5|\u51c6\u5907)?(?:\u505a|\u600e\u4e48|\u662f\u4ec0\u4e48)|\u63a5\u4e0b\u6765\u600e\u4e48\u505a|^(?:\u8fdb\u5ea6|\u72b6\u6001|\u4efb\u52a1\u72b6\u6001|\u5f53\u524d\u8fdb\u5ea6|\u76ee\u524d\u8fdb\u5ea6)[?\uFF1F!\uFF01.\u3002\s]*$)/u.test(userText.trim());
+    /(?:(?:\u8bf7|\u5e2e\u6211|\u9ebb\u70e6\u4f60)?(?:\u67e5\u770b|\u68c0\u67e5|\u6c47\u62a5|\u544a\u8bc9\u6211|\u8bf4\u4e00\u4e0b|\u770b\u4e00\u4e0b|\u770b\u4e0b)?(?:\u5f53\u524d|\u76ee\u524d|\u8fd9\u4e2a\u4efb\u52a1|\u4efb\u52a1|\u8fd0\u884c|\u6267\u884c).{0,12}(?:\u8fdb\u5ea6|\u72b6\u6001|\u5230\u54ea(?:\u91cc|\u513f)?\u4e86|\u600e\u4e48\u6837|\u5982\u4f55)|(?:\u8fdb\u5ea6|\u72b6\u6001).{0,8}(?:\u5982\u4f55|\u600e\u4e48\u6837|\u662f\u4ec0\u4e48|\u5230\u54ea(?:\u91cc|\u513f)?\u4e86)|\u4e0b\u4e00\u6b65(?:\u8981|\u8be5|\u5e94\u8be5|\u51c6\u5907)?(?:\u505a|\u600e\u4e48|\u662f\u4ec0\u4e48)|\u63a5\u4e0b\u6765\u600e\u4e48\u505a|^(?:\u8fdb\u5ea6|\u72b6\u6001|\u4efb\u52a1\u72b6\u6001|\u5f53\u524d\u8fdb\u5ea6|\u76ee\u524d\u8fdb\u5ea6)[?\uFF1F!\uFF01.\u3002\s]*$)/u.test(userText.trim());
   if (statusRequest) {
     return route("ask_status", 0.96, "Matched a task status or next-step request.", userText);
   }
@@ -111,19 +127,21 @@ export function routeConversationIntent(userText: string): ConversationIntentRou
       /(?:\u4e0d\u8981|\u65e0\u9700|\u4e0d\u9700\u8981|\u7981\u6b62|\u52ff).{0,40}?(?:dag|workflow|proposal|\u5de5\u4f5c\u6d41|\u6d41\u7a0b\u65b9\u6848|\u5b50\s*agent|\u59d4\u6d3e)/giu,
       " ",
     );
-    const hasAffirmativeTask = /(?:\u56de\u7b54|\u521b\u5efa|\u751f\u6210|\u64b0\u5199|\u7f16\u5199|\u7814\u7a76|\u8bbe\u8ba1|\u5206\u6790|\u603b\u7ed3|\u6574\u7406|\u5b8c\u6210|\u5b9e\u73b0|\u4fee\u590d|\u68c0\u67e5|\u5ba1\u67e5|\u5236\u4f5c|\u642d\u5efa)/u.test(affirmativeTaskText);
+    const hasAffirmativeTask = /(?:\u56de\u7b54|\u521b\u5efa|\u751f\u6210|\u64b0\u5199|\u7f16\u5199|\u7814\u7a76|\u8c03\u7814|\u8bbe\u8ba1|\u5206\u6790|\u603b\u7ed3|\u6574\u7406|\u5b8c\u6210|\u5b9e\u73b0|\u4fee\u590d|\u68c0\u67e5|\u5ba1\u67e5|\u5236\u4f5c|\u642d\u5efa)/u.test(affirmativeTaskText);
     if (hasAffirmativeTask) {
       return route("capture_goal", 0.94, "Matched an actionable goal whose orchestration exclusions are constraints, not the task intent.", userText);
     }
   }
   const constraint = /(?:\b(?:must|should|need to|without|include|exclude|avoid|deadline|budget|concise|keep|add|also make|make this|surface|suitable|tighter|tone|top\s+\d+)\b|\u5fc5\u987b|\u5e94\u8be5|\u9700\u8981|\u4e0d\u8981|\u5305\u542b|\u6392\u9664|\u9884\u7b97|\u622a\u6b62|\u7b80\u6d01|\u7edf\u4e00|\u7ea6\u5b9a)/iu.test(userText);
   if (constraint) return route("add_constraint", 0.9, "Matched a task constraint or convention.", userText);
-  const goal = /^(?:prepare|build|create|write|research|design|analyze|review|summarize|produce|generate|organize)\b/iu.test(text) || /^(?:\u5e2e\u6211|\u8bf7|\u51c6\u5907|\u521b\u5efa|\u751f\u6210|\u64b0\u5199|\u7814\u7a76|\u8bbe\u8ba1|\u5206\u6790|\u603b\u7ed3|\u6574\u7406)/u.test(userText.trim());
+  const goal = /^(?:prepare|build|create|write|research|design|analyze|review|summarize|produce|generate|organize)\b/iu.test(text) || /^(?:\u5e2e\u6211|\u8bf7|\u51c6\u5907|\u521b\u5efa|\u751f\u6210|\u64b0\u5199|\u7814\u7a76|\u8c03\u7814|\u8bbe\u8ba1|\u5206\u6790|\u603b\u7ed3|\u6574\u7406)/u.test(userText.trim());
   if (goal || userText.trim().length > 160) return route("capture_goal", goal ? 0.9 : 0.72, "Matched an actionable outcome or substantial task brief.", userText);
   return route("clarify", 0.58, "No high-confidence task-state intent matched.", userText);
 }
 
 export interface ConversationIntentContext {
+  current_goal?: string | null;
+  has_active_execution?: boolean;
   has_review_ready_proposal: boolean;
   has_confirmed_proposal: boolean;
   has_unconfirmed_plan: boolean;
@@ -148,6 +166,13 @@ export function resolveContextualConversationIntent(
       "go with your recommendation", "proceed with the recommendation",
       "\u6309\u7167\u4f60\u63a8\u8350", "\u6309\u7167\u8fd9\u4e2a\u4f60\u63a8\u8350", "\u6309\u4f60\u63a8\u8350", "\u6309\u63a8\u8350\u7684\u65b9\u5f0f", "\u5c31\u6309\u8fd9\u4e2a", "\u5c31\u8fd9\u4e48\u505a",
     ]);
+  // A greeting is conversation context, not a durable task brief. Promote
+  // the first actual question/requirement only before a workflow exists.
+  if (!context.has_route && !context.has_active_execution &&
+    isConversationGreeting(context.current_goal) && !isConversationGreeting(userText) && !acceptanceCue &&
+    (routed.intent === "add_constraint" || (routed.intent === "clarify" && routed.confidence >= 0.85))) {
+    return route("capture_goal", 1, "Captured the first substantive request after a greeting.", userText);
+  }
   const startCue = includesAny(text, [
     "start", "run", "execute", "proceed", "continue", "go ahead",
     "\u5f00\u59cb", "\u8fd0\u884c", "\u6267\u884c", "\u542f\u52a8", "\u7ee7\u7eed",
@@ -187,6 +212,26 @@ export function resolveContextualConversationIntent(
     return route("ask_draft", 1, "Resolved the required multi-Agent route into DAG drafting before execution.", userText);
   }
   return routed;
+}
+
+/** Derive greeting promotion and confirmation boundaries from durable Session state. */
+export function resolveSessionConversationIntent(
+  userText: string,
+  routed: ConversationIntentRoute,
+  session: SessionRecord,
+  context: Pick<ConversationIntentContext, "has_unconfirmed_plan" | "has_route" | "requires_dag"> & {
+    proposals: Pick<DagProposalRecord, "status">[];
+  },
+): ConversationIntentRoute {
+  return resolveContextualConversationIntent(userText, routed, {
+    ...context,
+    current_goal: session.current_goal,
+    has_active_execution: session.active_run_ids.length > 0 ||
+      ["running", "waiting_human", "paused"].includes(session.status) ||
+      Boolean(session.metadata?.latest_agent_dag_id || session.metadata?.latest_workspace_change_set_id),
+    has_review_ready_proposal: context.proposals.some((proposal) => proposal.status === "review_ready"),
+    has_confirmed_proposal: context.proposals.some((proposal) => proposal.status === "confirmed"),
+  });
 }
 
 export function parseModelIntentRoute(value: string): ConversationIntentRoute | null {

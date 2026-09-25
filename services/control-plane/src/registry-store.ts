@@ -9,6 +9,7 @@ import type {
 } from "./types.js";
 import { ensureDir, isPlainObject, nowIso, slugify, writeJsonAtomic } from "./utils.js";
 import { validateSkill } from "./validators.js";
+import { listPrimarySkills, readPrimarySkill, writePrimarySkill } from "./relational/registry/primary-store.js";
 
 function skillPath(skillId: string): string {
   return path.join(SKILLS_DIR, `${skillId}.json`);
@@ -59,6 +60,8 @@ function resolveId(input: { explicitId?: string; name: string; fallback: string 
 
 export function listSkills(status?: RegistryStatus): SkillRecord[] {
   const activeWorkspaceId = getActiveWorkspaceId();
+  const relational = listPrimarySkills(activeWorkspaceId || undefined);
+  if (relational !== undefined) return status ? relational.filter((skill) => skill.status === status) : relational;
   const skills = listJsonFiles(SKILLS_DIR)
     .map((file) => readJsonFile<SkillRecord>(file))
     .map((skill) => ({ ...skill, workspace_id: skill.workspace_id || "default" }))
@@ -68,6 +71,8 @@ export function listSkills(status?: RegistryStatus): SkillRecord[] {
 }
 
 export function getSkill(skillId: string): SkillRecord | null {
+  const relational = readPrimarySkill(skillId, getActiveWorkspaceId() || undefined);
+  if (relational !== undefined) return relational;
   const storage = getJsonStorageBackend();
   const filePath = skillPath(skillId);
   if (!storage.exists(filePath)) {
@@ -115,6 +120,7 @@ export function upsertSkill(input: UpsertSkillRequest): SkillRecord {
   };
 
   assertValidSkill(skill);
+  writePrimarySkill(skill);
   writeJsonAtomic(skillPath(skill.skill_id), skill);
   return skill;
 }
@@ -130,6 +136,7 @@ export function disableSkill(skillId: string): SkillRecord {
     updated_at: nowIso(),
   };
   assertValidSkill(next);
+  writePrimarySkill(next);
   writeJsonAtomic(skillPath(next.skill_id), next);
   return next;
 }

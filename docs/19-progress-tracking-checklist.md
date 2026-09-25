@@ -9,10 +9,10 @@ what is already shipped, what is still open, and what should be tracked next?
 
 It builds on:
 
-- [`docs/08-current-status-and-next-steps.md`](/C:/project/my-mate/docs/08-current-status-and-next-steps.md)
-- [`docs/12-phased-implementation-plan.md`](/C:/project/my-mate/docs/12-phased-implementation-plan.md)
-- [`docs/14-hermes-desktop-gap-analysis-and-next-iteration-plan.md`](/C:/project/my-mate/docs/14-hermes-desktop-gap-analysis-and-next-iteration-plan.md)
-- [`docs/72-native-agent-runtime.md`](/C:/project/my-mate/docs/72-native-agent-runtime.md)
+- [`docs/08-current-status-and-next-steps.md`](08-current-status-and-next-steps.md)
+- [`docs/12-phased-implementation-plan.md`](12-phased-implementation-plan.md)
+- [`docs/14-hermes-desktop-gap-analysis-and-next-iteration-plan.md`](14-hermes-desktop-gap-analysis-and-next-iteration-plan.md)
+- [`docs/72-native-agent-runtime.md`](72-native-agent-runtime.md)
 
 ## How To Use This Checklist
 
@@ -174,7 +174,7 @@ Latest implementation update:
     acceptance cover failed retries, text fit, overlap, and page overflow
 
 - `MW-00A` first-pass contract document added at
-  [`docs/20-mission-workspace-contract.md`](/C:/project/my-mate/docs/20-mission-workspace-contract.md)
+  [`docs/20-mission-workspace-contract.md`](20-mission-workspace-contract.md)
 - `MW-00B` first-pass Control Plane versioned contract output landed
 - `MW-00C` Mobile consumer cleanup landed
   - versioned backend `mission_snapshot` now drives stages, `missionSpec`,
@@ -303,7 +303,7 @@ Latest implementation update:
     recovery, Alpha/Beta data isolation, verified audit state, responsive
     layouts, and clean browser console output
   - implementation and operational details are documented in
-    [`docs/28-data-02-tenancy-governance.md`](/C:/project/my-mate/docs/28-data-02-tenancy-governance.md)
+    [`docs/28-data-02-tenancy-governance.md`](28-data-02-tenancy-governance.md)
 - `DATA-03` Registry and policy governance landed
   - workspace policy defaults to advisory mode and can enforce approvals for
     Agent Profile, Skill, and Template publish/archive mutations
@@ -319,7 +319,7 @@ Latest implementation update:
     blocking, approval, apply, Registry refresh, audit-chain verification, and
     responsive desktop/mobile layout
   - implementation and operational details are documented in
-    [`docs/29-data-03-registry-governance.md`](/C:/project/my-mate/docs/29-data-03-registry-governance.md)
+    [`docs/29-data-03-registry-governance.md`](29-data-03-registry-governance.md)
 - `STU-03` desktop context workflow slice landed
   - Studio Context Files now supports drag/drop and file picker intake for
     local desktop file references
@@ -419,7 +419,7 @@ Latest implementation update:
     `USD 0.2` effective cost, source switching, internal narrow-table scroll,
     no document overflow, and no console errors
   - implementation details are documented in
-    [`docs/30-obs-02-cost-attribution.md`](/C:/project/my-mate/docs/30-obs-02-cost-attribution.md)
+    [`docs/30-obs-02-cost-attribution.md`](30-obs-02-cost-attribution.md)
 - `OC-01A` capacity queue and container hardening landed
   - Docker Worker provisioning now enforces a global concurrency limit and a
     bounded FIFO queue with timeout, queue-limit rejection, and run/node

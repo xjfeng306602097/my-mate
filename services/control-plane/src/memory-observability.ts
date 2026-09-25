@@ -4,6 +4,7 @@ import { getActiveWorkspaceId } from "./request-security.js";
 import { getJsonStorageBackend } from "./storage-backend.js";
 import type { MemoryObservability, MemoryRetrievalResult } from "./types.js";
 import { nowIso } from "./utils.js";
+import { readPrimaryMemoryObservability, writePrimaryMemoryObservability } from "./relational/memory/primary-store.js";
 
 function recordPath(workspaceId: string): string {
   return path.join(MEMORY_OBSERVABILITY_DIR, `${encodeURIComponent(workspaceId)}.json`);
@@ -59,6 +60,8 @@ function emptyRecord(workspaceId: string): MemoryObservability {
 }
 
 export function getMemoryObservability(workspaceId = getActiveWorkspaceId() || "default"): MemoryObservability {
+  const relational = readPrimaryMemoryObservability(workspaceId);
+  if (relational !== undefined) return relational ? { ...emptyRecord(workspaceId), ...relational } : emptyRecord(workspaceId);
   const file = recordPath(workspaceId);
   const storage = getJsonStorageBackend();
   return storage.exists(file)
@@ -70,6 +73,7 @@ function update(mutator: (record: MemoryObservability) => void, workspaceId = ge
   const record = getMemoryObservability(workspaceId);
   mutator(record);
   record.updated_at = nowIso();
+  writePrimaryMemoryObservability(record);
   getJsonStorageBackend().writeJson(recordPath(workspaceId), record);
 }
 

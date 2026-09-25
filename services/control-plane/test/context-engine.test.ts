@@ -12,8 +12,11 @@ import {
 } from "../src/memory-tier-store.js";
 import { createMemory } from "../src/memory-store.js";
 import { createSession } from "../src/session-store.js";
+import { createAgentDag, saveAgentDag } from "../src/agent-orchestration-store.js";
+import { createAgentBindingSnapshot } from "../src/agent-runtime-store.js";
+import { recordProviderConnectionVerification, upsertProviderConnection } from "../src/provider-connection-store.js";
 import { registerWorkspaceBinding } from "../src/workspace-binding-store.js";
-import { resetTestRoot, TEST_ROOT } from "./helpers.js";
+import { resetTestRoot, TEST_ROOT, seedAgentProfile } from "./helpers.js";
 
 const estimate = (value: string): number => Math.ceil(value.length / 4);
 const truncate = (value: string, tokens: number): string => value.slice(0, tokens * 4);
@@ -93,6 +96,26 @@ test("World State remains authoritative and valid without a DAG or Checkpoint", 
   assert.match(state.text, /Inspect, implement, test, and review/u);
   assert.equal(state.dag_id, null);
   assert.equal(state.checkpoint_id, null);
+});
+
+test("World State ignores a stale latest DAG pointer when a newer related DAG exists", () => {
+  resetTestRoot();
+  const connection = upsertProviderConnection({ connection_id: "world-provider", name: "World Provider", agent_runtime: "glm", provider: "glm", protocol: "openai-compatible", base_url: "https://world.invalid", models: ["world-model"], default_model: "world-model", credential_source: "managed", credential_env: "GLM_API_KEY", api_key: "world-secret", status: "active", metadata: {} });
+  recordProviderConnectionVerification(connection.connection_id, { status: "verified", tested_at: new Date().toISOString(), detail: "test", duration_ms: 1, model: "world-model" });
+  seedAgentProfile({ profile_id: "default-agent", name: "Default Agent", provider_connection_id: connection.connection_id });
+  const session = createSession({ initial_message: "Retry workflow", created_by: "world-owner" });
+  const binding = createAgentBindingSnapshot({ agentId: "default-agent" });
+  const oldDag = createAgentDag({ workspaceId: "default", sessionId: session.session_id, idempotencyKey: "old", title: "Old", objective: "Old", orchestratorBinding: binding, createdBy: "test" });
+  oldDag.created_at = "2026-01-01T00:00:00.000Z";
+  oldDag.updated_at = "2026-01-03T00:00:00.000Z";
+  const newDag = createAgentDag({ workspaceId: "default", sessionId: session.session_id, idempotencyKey: "new", title: "New", objective: "New", orchestratorBinding: binding, createdBy: "test" });
+  newDag.created_at = "2026-01-02T00:00:00.000Z";
+  newDag.updated_at = "2026-01-02T00:00:00.000Z";
+  saveAgentDag(oldDag);
+  saveAgentDag(newDag);
+  session.metadata = { ...session.metadata, latest_agent_dag_id: oldDag.dag_id };
+  const state = buildConversationWorldState(session);
+  assert.equal(state.dag_id, newDag.dag_id);
 });
 
 test("World State exposes only ready browser Previews with an active Workspace Binding", () => {

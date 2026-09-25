@@ -28,6 +28,10 @@ export function readAppSource() {
   return readFileSync(appJsPath, "utf8");
 }
 
+export function readSource(relativePath) {
+  return readFileSync(path.join(studioRoot, relativePath), "utf8");
+}
+
 // Finds the `{` that opens the function body, skipping the parameter list
 // (default values may themselves contain braces, strings, and templates).
 function findBodyBrace(source, startIndex) {
@@ -353,11 +357,24 @@ export function createStudioState(overrides = {}) {
     },
     templates: [],
     workspaceDetail: null,
+    agentInspection: {
+      sessionId: "",
+      dagId: "",
+      nodeId: "",
+      tab: "conversation",
+      status: "idle",
+      error: "",
+      requestId: 0,
+      streamStatus: "idle",
+      streamRunId: "",
+      streamError: "",
+    },
     selectedSessionId: "",
     conversationStream: null,
     memory: { contexts: { items: [] } },
     desktop: { available: false },
     browserPreview: {},
+    actionLoading: {},
     proposalDispatching: false,
     planning: false,
   };

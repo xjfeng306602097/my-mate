@@ -1,3 +1,5 @@
+import type { SchemaShape } from "./schema";
+
 export type RunStatus =
   | "draft"
   | "queued"
@@ -123,7 +125,7 @@ export interface HumanInputRecord {
   node_run_id: string | null;
   status: "pending" | "submitted" | "expired" | "cancelled";
   summary: string;
-  input_schema: Record<string, unknown>;
+  input_schema: SchemaShape;
   requested_at: string;
   submitted_at: string | null;
 }
@@ -340,6 +342,8 @@ export interface MobileHomeResponse {
   recent_sessions: MissionListItem[];
   focus_run: MobileRunSummary | null;
   recent_runs: MobileRunSummary[];
+  focus_workflow?: MobileWorkflowSummary | null;
+  recent_workflows?: MobileWorkflowSummary[];
   inbox: {
     pending_count: number;
     pending_approval_count: number;
@@ -347,16 +351,127 @@ export interface MobileHomeResponse {
   };
 }
 
+export interface MobileTaskAttention {
+  state: "idle" | "running" | "waiting" | "failed" | "completed";
+  category: string;
+  reason: string | null;
+  actionable: boolean;
+  next_action: string | null;
+  source: string;
+}
+
+export interface MobileWorkflowSummary {
+  available_actions: MobileWorkflowControlAction[];
+  workflow_run_id: string;
+  session_id: string;
+  title: string;
+  objective: string;
+  status: string;
+  active: boolean;
+  updated_at: string;
+  progress: {
+    queued: number;
+    running: number;
+    waiting: number;
+    completed: number;
+    failed: number;
+    cancelled: number;
+    skipped: number;
+    total: number;
+  };
+  next_action: string | null;
+  current_blocker: string | null;
+  wait_state?: MobileTaskAttention;
+  artifact_count: number;
+}
+
+export type MobileWorkflowControlAction = "run" | "pause" | "resume" | "cancel" | "retry";
+
+export interface MobileWorkflowTaskItem {
+  workflow_run_id: string;
+  dag_id: string;
+  node_id: string;
+  task_id: string;
+  name: string;
+  kind: string;
+  status: string;
+  progress: NodeProgress;
+  attempt: number;
+  current_blocker: string | null;
+  agent_name: string;
+  updated_at: string;
+}
+
+export interface MobileWorkflowGate {
+  gate_id: string;
+  workspace_id: string;
+  dag_id: string;
+  node_id: string;
+  task_id: string;
+  gate_type: "approval" | "input";
+  status: "pending" | "approved" | "rejected" | "submitted" | "cancelled";
+  category?: string | null;
+  prompt: string;
+  input_schema: SchemaShape;
+  response: Record<string, unknown> | null;
+  auto_resume: boolean;
+  created_at: string;
+  resolved_at: string | null;
+  resolved_by: string | null;
+}
+
+export interface MobileWorkflowTimelineItem {
+  event_id: string;
+  lifecycle_key: string;
+  session_id: string;
+  workflow_run_id: string;
+  logical_node_id: string | null;
+  attempt_id: string | null;
+  sequence: number;
+  event_type: string;
+  lifecycle_phase: string;
+  terminal: boolean;
+  occurred_at: string;
+  source_kind: string;
+  source_id: string;
+  summary: string;
+  detail_available: boolean;
+}
+
+export interface MobileWorkflowArtifact {
+  artifact_id: string;
+  kind: string;
+  name: string;
+  uri: string | null;
+  mime_type: string | null;
+  sha256: string | null;
+  size_bytes: number | null;
+  producer_agent_run_id: string | null;
+  metadata: Record<string, unknown>;
+}
+
+export interface MobileWorkflowDetail {
+  workflow: MobileWorkflowSummary;
+  tasks: MobileWorkflowTaskItem[];
+  gates: MobileWorkflowGate[];
+  timeline: MobileWorkflowTimelineItem[];
+  artifacts: MobileWorkflowArtifact[];
+  next_actions: string[];
+  wait_state?: MobileTaskAttention;
+}
+
 export interface MobileInboxItem {
   kind: "approval" | "human_input";
   request_id: string;
-  run_id: string;
+  run_id: string | null;
+  workflow_run_id: string | null;
+  gate_id: string | null;
   node_run_id: string | null;
-  run_status: RunStatus;
+  run_status: RunStatus | string;
   intent: string;
   summary: string;
   requested_at: string;
-  task: MobileTask | null;
+  task: MobileTask | MobileWorkflowTaskItem | null;
   input_schema: {
     properties?: Record<
       string,
@@ -365,6 +480,13 @@ export interface MobileInboxItem {
     required?: string[];
   } | null;
   next_actions: string[];
+  category?: string | null;
+  source: "workflow_gate" | "legacy_run" | "conversation_action";
+  session_id: string | null;
+  action_id: string | null;
+  desktop_required: boolean;
+  actionable: boolean;
+  blocked_reason: string | null;
 }
 
 export interface MobileRunFollowUp {
@@ -1251,6 +1373,11 @@ export interface MissionView {
   updatedLabel: string;
 }
 
+export interface MissionProjection {
+  spec: MissionSpecContract | null;
+  view: MissionView;
+}
+
 export interface MissionListItem {
   mission_id: string;
   session_id: string;
@@ -1267,6 +1394,8 @@ export interface MissionListItem {
   latest_run_id: string | null;
   active_run_ids: string[];
   message_count: number;
+  /** Canonical projection; legacy mission_* fields remain read-only. */
+  mission_projection?: MissionProjection;
   mission_spec: MissionSpecSummary | null;
   mission_spec_contract: MissionSpecContract | null;
   mission_snapshot: MissionSnapshot | null;
@@ -1280,6 +1409,7 @@ export interface MissionDetailResponse {
   latest_run: RunRecord | null;
   attachments?: SessionAttachmentRecord[];
   workspace_contract_version?: number | null;
+  mission_projection?: MissionProjection;
   mission_spec?: MissionSpecSummary | null;
   mission_spec_contract?: MissionSpecContract | null;
   mission_snapshot?: MissionSnapshot | null;
@@ -1292,6 +1422,7 @@ export interface SessionDetailResponse {
   latest_run: RunRecord | null;
   attachments?: SessionAttachmentRecord[];
   workspace_contract_version?: number | null;
+  mission_projection?: MissionProjection;
   mission_spec?: MissionSpecSummary | null;
   mission_spec_contract?: MissionSpecContract | null;
   mission_snapshot?: MissionSnapshot | null;

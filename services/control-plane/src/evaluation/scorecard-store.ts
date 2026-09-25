@@ -5,6 +5,7 @@ import { markObservabilityRunDirty } from "../observability-index-dirty.js";
 import { ensureDir, writeJsonAtomic } from "../utils.js";
 import type { ScorecardResult } from "./types.js";
 import { validateScorecardResult } from "../validators.js";
+import { listPrimaryScorecards, readPrimaryScorecard, writePrimaryScorecard } from "../relational/artifact-governance/extended-primary-store.js";
 
 function runScorecardsDir(runId: string): string {
   return path.join(SCORECARDS_DIR, encodeURIComponent(runId));
@@ -28,6 +29,7 @@ export function saveScorecard(result: ScorecardResult): ScorecardResult {
       .join("; ");
     throw new Error(`Scorecard validation failed: ${detail || "unknown schema error"}`);
   }
+  writePrimaryScorecard(result);
   ensureDir(runScorecardsDir(result.run_id));
   writeJsonAtomic(scorecardPath(result.run_id, result.scorecard_id), result);
   markObservabilityRunDirty(result.run_id);
@@ -35,12 +37,16 @@ export function saveScorecard(result: ScorecardResult): ScorecardResult {
 }
 
 export function getScorecard(runId: string, scorecardId: string): ScorecardResult | null {
+  const relational = readPrimaryScorecard(runId, scorecardId);
+  if (relational !== undefined) return relational ? normalizeScorecard(relational) : null;
   const storage = getJsonStorageBackend();
   const filePath = scorecardPath(runId, scorecardId);
   return storage.exists(filePath) ? normalizeScorecard(storage.readJson<ScorecardResult>(filePath)) : null;
 }
 
 export function listScorecards(runId: string): ScorecardResult[] {
+  const relational = listPrimaryScorecards(runId);
+  if (relational !== undefined) return relational.map(normalizeScorecard);
   const storage = getJsonStorageBackend();
   return storage
     .listJsonFiles(runScorecardsDir(runId))

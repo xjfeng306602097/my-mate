@@ -9,6 +9,7 @@ import type {
 import { WORKSPACES_DIR, WORKSPACE_MEMBERS_DIR } from "./config.js";
 import { getJsonStorageBackend } from "./storage-backend.js";
 import { nowIso, slugify } from "./utils.js";
+import { listPrimaryMembers, listPrimaryWorkspaces, readPrimaryMember, readPrimaryWorkspace, writePrimaryMember, writePrimaryWorkspace } from "./relational/registry/primary-store.js";
 
 function workspacePath(workspaceId: string): string {
   return path.join(WORKSPACES_DIR, `${encodeURIComponent(workspaceId)}.json`);
@@ -29,8 +30,16 @@ export function ensureWorkspace(input: {
 }): WorkspaceRecord {
   const storage = getJsonStorageBackend();
   const workspaceId = slugify(input.workspaceId) || "default";
+  const relational = readPrimaryWorkspace(workspaceId);
+  if (relational) return relational;
   const filePath = workspacePath(workspaceId);
-  if (storage.exists(filePath)) return storage.readJson<WorkspaceRecord>(filePath);
+  if (storage.exists(filePath)) {
+    const legacy = storage.readJson<WorkspaceRecord>(filePath);
+    // A relational-primary registry can encounter a pre-cutover JSON
+    // workspace. Backfill its parent row before a child record is written.
+    writePrimaryWorkspace(legacy);
+    return legacy;
+  }
   const timestamp = nowIso();
   const record: WorkspaceRecord = {
     workspace_id: workspaceId,
@@ -40,17 +49,22 @@ export function ensureWorkspace(input: {
     created_at: timestamp,
     updated_at: timestamp,
   };
+  writePrimaryWorkspace(record);
   storage.writeJson(filePath, record);
   return record;
 }
 
 export function getWorkspace(workspaceId: string): WorkspaceRecord | null {
+  const relational = readPrimaryWorkspace(workspaceId);
+  if (relational !== undefined) return relational;
   const storage = getJsonStorageBackend();
   const filePath = workspacePath(workspaceId);
   return storage.exists(filePath) ? storage.readJson<WorkspaceRecord>(filePath) : null;
 }
 
 export function listWorkspaceRecords(workspaceIds?: readonly string[]): WorkspaceRecord[] {
+  const relational = listPrimaryWorkspaces(workspaceIds);
+  if (relational !== undefined) return relational;
   const storage = getJsonStorageBackend();
   const allowed = workspaceIds ? new Set(workspaceIds) : null;
   return storage
@@ -64,6 +78,8 @@ export function getWorkspaceMember(
   workspaceId: string,
   principalId: string,
 ): WorkspaceMemberRecord | null {
+  const relational = readPrimaryMember(workspaceId, principalId);
+  if (relational !== undefined) return relational;
   const storage = getJsonStorageBackend();
   const filePath = memberPath(workspaceId, principalId);
   return storage.exists(filePath) ? storage.readJson<WorkspaceMemberRecord>(filePath) : null;
@@ -88,11 +104,14 @@ export function upsertWorkspaceMember(input: {
     created_at: current?.created_at || timestamp,
     updated_at: timestamp,
   };
+  writePrimaryMember(record);
   storage.writeJson(memberPath(input.workspaceId, record.principal_id), record);
   return record;
 }
 
 export function listWorkspaceMembers(workspaceId: string): WorkspaceMemberRecord[] {
+  const relational = listPrimaryMembers(workspaceId);
+  if (relational !== undefined) return relational;
   const storage = getJsonStorageBackend();
   return storage
     .listJsonFiles(path.join(WORKSPACE_MEMBERS_DIR, encodeURIComponent(workspaceId)))

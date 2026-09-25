@@ -39,6 +39,7 @@ import { rebuildMemoryKnowledgeGraph } from "./memory-knowledge-provider.js";
 import { rebuildMemoryRetrievalIndex } from "./memory-retrieval-index.js";
 import { getMemorySettings } from "./memory-settings-store.js";
 import { getMemory, listAllMemories, MemoryStoreError } from "./memory-store.js";
+import { appendMemoryLifecycleEvent, memoryContentDigest } from "./memory-lifecycle-events.js";
 import { getActivePrincipalId, getActiveWorkspaceId, hasPermission } from "./request-security.js";
 import { getJsonStorageBackend } from "./storage-backend.js";
 import type {
@@ -65,6 +66,7 @@ import type {
 import { nowIso } from "./utils.js";
 import { purgeMemorySharingReferences } from "./memory-sharing-store.js";
 import { purgeExternalMemoryBinding } from "./memory-external-sync.js";
+import { purgePrimaryMemory, readPrimaryMemoryOperationResult, writePrimaryMemoryOperationResult } from "./relational/memory/primary-store.js";
 
 type BackupRecordType = "memory" | "candidate" | "snapshot" | "context" | "overlay" | "feedback" | "onboarding" | "settings" | "collection" | "share" | "conflict" | "external_source" | "external_binding" | "sync_run";
 
@@ -187,6 +189,7 @@ export function rotateMemoryEncryptionKey(targetWorkspaceId = workspaceId()): {
     rewritten_records: rewritten,
     retired_keys_destroyed: destroyed,
   };
+  writePrimaryMemoryOperationResult(targetWorkspaceId, `key-rotation:${nowIso()}`, "key_rotation", { schema_version: 1, workspace_id: targetWorkspaceId, active_key_id: result.key.active_key_id, rewritten_records: rewritten, retired_keys_destroyed: destroyed, completed_at: nowIso() }, nowIso());
   getJsonStorageBackend().writeJson(operationPath(targetWorkspaceId, "last-key-rotation"), {
     schema_version: 1,
     workspace_id: targetWorkspaceId,
@@ -229,8 +232,26 @@ export function hardPurgeMemory(memoryId: string): MemoryPurgeResult {
   const storage = getJsonStorageBackend();
   const removed: Record<string, number> = {};
   const canonical = path.join(workspaceDir(MEMORIES_DIR, targetWorkspaceId), `${encodeURIComponent(memoryId)}.json`);
+  // Capture the durable identity before hard delete so the audit ledger still
+  // records what was removed. Unlike soft delete, purge leaves no canonical
+  // record behind, so this event is the only durable trace of the removal.
+  appendMemoryLifecycleEvent({
+    event_type: "memory_purged",
+    workspace_id: memory.workspace_id,
+    actor: principalId || "system",
+    memory_id: memory.memory_id,
+    version: memory.version,
+    data: {
+      kind: memory.kind,
+      scope_kind: memory.scope_kind,
+      scope_id: memory.scope_id,
+      content_sha256: memoryContentDigest(memory.content),
+    },
+  });
+  const relationalRemoved = purgePrimaryMemory(memoryId, targetWorkspaceId);
+  if (relationalRemoved !== undefined) Object.assign(removed, relationalRemoved);
   storage.removeJson(canonical);
-  removed.memory = 1;
+  removed.memory = Math.max(1, removed.memory || 0);
 
   removeMatching(workspaceFiles(MEMORY_CANDIDATES_DIR, targetWorkspaceId), "candidate", (raw) => {
     const item = deserializeMemoryCandidate(raw).record;
@@ -273,6 +294,7 @@ export function hardPurgeMemory(memoryId: string): MemoryPurgeResult {
     cryptographic_erasure: cryptoErasure,
     completed_at: nowIso(),
   };
+  writePrimaryMemoryOperationResult(targetWorkspaceId, result.purge_id, "purge", result, result.completed_at);
   storage.writeJson(operationPath(targetWorkspaceId, `purge-${result.purge_id}`), result);
   return result;
 }
@@ -387,6 +409,18 @@ function restoreRecord(record: LogicalBackup["records"][number], targetWorkspace
   if (record.type === "memory") {
     const value = record.value as MemoryRecord;
     storage.writeJson(path.join(workspaceDir(MEMORIES_DIR, targetWorkspaceId), `${encodeURIComponent(value.memory_id)}.json`), serializeMemoryRecord(value));
+    appendMemoryLifecycleEvent({
+      event_type: "memory_restored",
+      workspace_id: value.workspace_id,
+      actor: "system:backup-restore",
+      memory_id: value.memory_id,
+      version: value.version,
+      data: {
+        kind: value.kind,
+        content_sha256: memoryContentDigest(value.content),
+        status: value.status,
+      },
+    });
   } else if (record.type === "candidate") {
     const value = record.value as MemoryCandidateRecord;
     storage.writeJson(path.join(workspaceDir(MEMORY_CANDIDATES_DIR, targetWorkspaceId), `${encodeURIComponent(value.candidate_id)}.json`), serializeMemoryCandidate(value));
@@ -545,6 +579,7 @@ export function scanMemoryIntegrity(targetWorkspaceId = workspaceId()): MemoryIn
     issues: issues.slice(0, 100),
     scanned_at: nowIso(),
   };
+  writePrimaryMemoryOperationResult(targetWorkspaceId, report.report_id, "integrity", report, report.scanned_at);
   storage.writeJson(operationPath(targetWorkspaceId, "last-integrity"), report);
   return report;
 }
@@ -601,6 +636,7 @@ export function runMemoryRetention(targetWorkspaceId = workspaceId()): MemoryRet
     pruned_backups: backups,
     completed_at: nowIso(),
   };
+  writePrimaryMemoryOperationResult(targetWorkspaceId, `retention:${result.completed_at}`, "retention", result, result.completed_at);
   storage.writeJson(operationPath(targetWorkspaceId, "last-retention"), result);
   return result;
 }
@@ -608,12 +644,13 @@ export function runMemoryRetention(targetWorkspaceId = workspaceId()): MemoryRet
 export function getMemoryOperationsStatus(targetWorkspaceId = workspaceId()): MemoryOperationsStatus {
   const storage = getJsonStorageBackend();
   const integrityFile = operationPath(targetWorkspaceId, "last-integrity");
+  const relationalIntegrity = readPrimaryMemoryOperationResult<MemoryIntegrityReport>(targetWorkspaceId, "integrity");
   return {
     schema_version: 1,
     workspace_id: targetWorkspaceId,
     key: getMemoryKeyStatus(targetWorkspaceId),
     retention: getMemorySettings(targetWorkspaceId).retention,
     backups: listMemoryBackups(targetWorkspaceId),
-    last_integrity: storage.exists(integrityFile) ? storage.readJson<MemoryIntegrityReport>(integrityFile) : null,
+    last_integrity: relationalIntegrity !== undefined ? relationalIntegrity : storage.exists(integrityFile) ? storage.readJson<MemoryIntegrityReport>(integrityFile) : null,
   };
 }

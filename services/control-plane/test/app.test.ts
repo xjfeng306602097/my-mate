@@ -8,9 +8,10 @@ import { listHumanInputs } from "../src/human-input-store.js";
 import { listNodeRuns } from "../src/node-run-store.js";
 import { getRunPlan } from "../src/run-plan-store.js";
 import { getRun, saveRun } from "../src/run-store.js";
-import { getAgentDag } from "../src/agent-orchestration-store.js";
-import { getSession } from "../src/session-store.js";
-import { upsertAgentDefinition } from "../src/agent-runtime-store.js";
+import { addAgentDagTask, createAgentDag, createAgentDagGate, getAgentDag } from "../src/agent-orchestration-store.js";
+import { createSession, getSession, saveSession } from "../src/session-store.js";
+import { createConversationAction, markConversationActionPendingApproval } from "../src/conversation-action-store.js";
+import { createAgentBindingSnapshot, upsertAgentDefinition } from "../src/agent-runtime-store.js";
 import { recordProviderConnectionVerification, upsertProviderConnection } from "../src/provider-connection-store.js";
 import { createHumanInputRecord, saveHumanInput } from "../src/human-input-store.js";
 import { saveEvaluation } from "../src/evaluation/evaluation-store.js";
@@ -273,7 +274,188 @@ test("health exposes runtime storage and execution adapter kinds", async () => {
     assert.equal(health.status, 200);
     assert.equal(health.body.status, "ok");
     assert.equal(health.body.storage.backend_kind, "file-json");
+    assert.equal(health.body.storage.selection_reason, "legacy_file_json");
+    assert.equal(health.body.storage.auto_migration, "not_requested");
+    assert.equal(health.body.storage.migration, null);
+    assert.equal(health.body.relational.primary_domains.length, 0);
+    assert.equal(health.body.relational.primary_compatible, true);
     assert.equal(health.body.execution.adapter_kind, "stub");
+  } finally {
+    await server.close();
+  }
+});
+
+test("mobile workflow detail and inbox prefer canonical AgentDag gates", async () => {
+  resetTestRoot();
+  configureEnv();
+  const connection = upsertProviderConnection({
+    connection_id: "mobile-workflow-provider",
+    name: "Mobile Workflow Provider",
+    agent_runtime: "codex",
+    provider: "openai",
+    protocol: "codex-appserver",
+    models: ["mobile-test-model"],
+    default_model: "mobile-test-model",
+    credential_source: "managed",
+    api_key: "mobile-workflow-secret",
+    credential_env: "OPENAI_API_KEY",
+    status: "active",
+  });
+  recordProviderConnectionVerification(connection.connection_id, {
+    status: "verified",
+    tested_at: new Date().toISOString(),
+    detail: "test",
+    duration_ms: 1,
+    model: "mobile-test-model",
+  });
+  upsertAgentDefinition({
+    agentId: "mobile-workflow-agent",
+    name: "Mobile Workflow Agent",
+    createdBy: "test",
+    version: {
+      role: "worker",
+      model_policy: {
+        deployment_id: null,
+        provider_connection_id: connection.connection_id,
+        model: "mobile-test-model",
+        allow_runtime_override: false,
+      },
+      tool_policy: { allowed_tools: ["workspace_read_text"], denied_tools: [], max_tool_rounds: 4 },
+      workspace_policy: { read: true, write: false, allowed_project_ids: [] },
+    },
+  });
+  const session = createSession({ initial_message: "Canonical mobile workflow", created_by: "test" });
+  const binding = createAgentBindingSnapshot({ agentId: "mobile-workflow-agent" });
+  const dag = createAgentDag({
+    workspaceId: "default",
+    sessionId: session.session_id,
+    idempotencyKey: "mobile-workflow-canonical",
+    title: "Canonical Mobile Workflow",
+    objective: "Expose the canonical workflow to Mobile",
+    orchestratorBinding: binding,
+    createdBy: "test",
+  });
+  const added = addAgentDagTask({
+    dag,
+    name: "Wait for mobile approval",
+    objective: "Wait for a mobile approval",
+    binding,
+    humanGate: {
+      gate_type: "approval",
+      prompt: "Approve from Mobile",
+      input_schema: { type: "object", properties: {} },
+      auto_resume: false,
+    },
+    idempotencyKey: "mobile-workflow-gate-node",
+  });
+  const gate = createAgentDagGate({ dag: added.dag, node: added.node, task: added.task });
+  const server = await startTestServer({ executionAdapter: createStubExecutionAdapter() });
+
+  try {
+    const detail = await getJson(`${server.baseUrl}/api/mobile/workflows/${dag.dag_id}`);
+    assert.equal(detail.status, 200);
+    assert.equal(detail.body.workflow.workflow_run_id, dag.dag_id);
+    assert.equal(detail.body.workflow.objective, "Expose the canonical workflow to Mobile");
+    assert.deepEqual(detail.body.workflow.available_actions, ["run", "cancel"]);
+    assert.equal(detail.body.gates[0].gate_id, gate.gate_id);
+
+    const home = await getJson(`${server.baseUrl}/api/mobile/home`);
+    assert.equal(home.body.focus_workflow.workflow_run_id, dag.dag_id);
+    assert.equal(home.body.focus_run, null);
+    assert.equal(home.body.overview.total_runs, 1);
+    assert.equal(home.body.overview.active_runs, 0);
+    assert.equal(home.body.overview.waiting_runs, 1);
+    assert.equal(home.body.overview.pending_approval_count, 1);
+    assert.equal(home.body.inbox.pending_count, 1);
+
+    const workflows = await getJson(`${server.baseUrl}/api/mobile/workflows`);
+    assert.equal(workflows.status, 200);
+    assert.equal(workflows.body.items[0].workflow_run_id, dag.dag_id);
+
+    const inbox = await getJson(`${server.baseUrl}/api/mobile/inbox`);
+    const item = inbox.body.items.find((candidate: { gate_id?: string }) => candidate.gate_id === gate.gate_id);
+    assert.ok(item);
+    assert.equal(item.run_id, null);
+    assert.equal(item.workflow_run_id, dag.dag_id);
+    assert.equal(item.request_id, gate.gate_id);
+    assert.equal(item.node_run_id, null);
+    assert.equal(item.source, "workflow_gate");
+    assert.equal(item.actionable, true);
+  } finally {
+    await server.close();
+  }
+});
+
+test("mobile inbox exposes Desktop-attested conversation approvals as read-only items", async () => {
+  resetTestRoot();
+  configureEnv();
+  const session = createSession({ initial_message: "Create a governed document", created_by: "test" });
+  const action = markConversationActionPendingApproval(createConversationAction({
+    workspaceId: "default",
+    sessionId: session.session_id,
+    toolCallId: "mobile-conversation-approval-call",
+    toolName: "document_create",
+    arguments: { output_name: "report.docx" },
+    riskLevel: "T2",
+    executor: "runtime-worker",
+  }), {
+    type: "capability.approve",
+    capability_id: "document_create",
+    executor: "worker",
+    risk_level: "T2",
+    arguments: { output_name: "report.docx" },
+  });
+  const otherWorkspaceSession = createSession({ initial_message: "Other workspace approval", created_by: "test" });
+  otherWorkspaceSession.workspace_id = "other-workspace";
+  saveSession(otherWorkspaceSession);
+  const otherWorkspaceAction = markConversationActionPendingApproval(createConversationAction({
+    workspaceId: "other-workspace",
+    sessionId: otherWorkspaceSession.session_id,
+    toolCallId: "mobile-conversation-approval-other-workspace",
+    toolName: "workspace_run_command",
+    arguments: { command: "echo hidden" },
+    riskLevel: "T2",
+    executor: "runtime-worker",
+  }), {
+    type: "capability.approve",
+    capability_id: "workspace_run_command",
+    executor: "worker",
+    risk_level: "T2",
+    arguments: { command: "echo hidden" },
+  });
+  const server = await startTestServer({ executionAdapter: createStubExecutionAdapter() });
+
+  try {
+    const inbox = await getJson(`${server.baseUrl}/api/mobile/inbox`);
+    assert.equal(inbox.status, 200);
+    const item = inbox.body.items.find((candidate: { request_id?: string }) => candidate.request_id === action.approval_id);
+    assert.ok(item);
+    assert.equal(item.source, "conversation_action");
+    assert.equal(item.desktop_required, true);
+    assert.equal(item.actionable, false);
+    assert.equal(item.run_id, null);
+    assert.equal(item.workflow_run_id, null);
+    assert.equal(item.gate_id, null);
+    assert.equal(item.session_id, session.session_id);
+    assert.equal(item.action_id, action.action_id);
+    assert.deepEqual(item.next_actions, ["open_desktop"]);
+    assert.match(item.blocked_reason, /Desktop/u);
+    assert.equal(
+      inbox.body.items.some((candidate: { request_id?: string }) => candidate.request_id === otherWorkspaceAction.approval_id),
+      false,
+    );
+    const home = await getJson(`${server.baseUrl}/api/mobile/home`);
+    assert.equal(
+      home.body.recent_sessions.some((candidate: { session_id?: string }) => candidate.session_id === otherWorkspaceSession.session_id),
+      false,
+    );
+
+    const bypass = await postJson(
+      `${server.baseUrl}/api/approvals/${encodeURIComponent(action.approval_id!)}/approve`,
+      {},
+    );
+    assert.equal(bypass.status, 409);
+    assert.equal(bypass.body.code, "desktop_attestation_required");
   } finally {
     await server.close();
   }
@@ -1294,6 +1476,8 @@ test("session APIs create thread append messages plan and create linked run", as
     assert.match(detailAfterMessage.body.session.pending_decision, /tightened|ready|constraint/i);
     assert.equal(detailAfterMessage.body.mission_spec.objective, "Prepare today's account follow-up");
     assert.equal(detailAfterMessage.body.mission_spec_contract.objective, "Prepare today's account follow-up");
+    assert.equal(detailAfterMessage.body.mission_projection.view.title, "Prepare today's account follow-up");
+    assert.equal(detailAfterMessage.body.mission_projection.spec.objective, "Prepare today's account follow-up");
     assert.equal(detailAfterMessage.body.mission_spec_contract.schemaVersion, 1);
     assert.equal(detailAfterMessage.body.session.metadata.mission_spec_contract.objective, "Prepare today's account follow-up");
     assert.ok(Array.isArray(detailAfterMessage.body.mission_snapshot.stages));
@@ -4800,6 +4984,7 @@ test("Provider Connections close the Studio-to-RunPlan path without persisting s
     });
     assert.equal(connection.status, 201);
     assert.equal(connection.body.credential_configured, true);
+    assert.equal(connection.body.credential_status, "configured");
     assert.equal(connection.body.credential_env, "GLM_API_KEY");
     assert.equal(connection.body.max_input_tokens, 524_288);
     assert.equal(connection.body.max_output_tokens, 65_536);
@@ -4837,6 +5022,7 @@ test("Provider Connections close the Studio-to-RunPlan path without persisting s
     });
     assert.equal(managed.status, 201);
     assert.equal(managed.body.credential_configured, true);
+    assert.equal(managed.body.credential_status, "configured");
     assert.deepEqual(managed.body.models, ["glm-5.2", "glm-5.2-air"]);
     assert.equal(managed.body.protocol, "anthropic-messages");
     assert.equal(managed.body.max_input_tokens, 262_144);
@@ -5129,6 +5315,52 @@ test("Provider Connection remains unavailable when tool-result continuation fail
     );
     assert.equal(persisted.body.verification.status, "failed");
     assert.equal(persisted.body.verification.capabilities.tool_continuation, false);
+  } finally {
+    await server.close();
+  }
+});
+
+test("DeepSeek thinking Connection test verifies basic chat and records missing continuation", async () => {
+  resetTestRoot();
+  configureEnv();
+  const server = await startTestServer({
+    executionAdapter: createStubExecutionAdapter(),
+    synthesizeProviderToolProbe: false,
+    doctor: {
+      fetchImpl: async (input, init = {}) => {
+        if (String(input).endsWith("/v1/models")) return Response.json({ data: [{ id: "deepseek-flash" }] });
+        const body = JSON.parse(String(init.body || "{}")) as { tools?: unknown[] };
+        return Response.json({
+          model: "deepseek-flash",
+          choices: [{ message: { content: "OK" }, finish_reason: "stop" }],
+          tools_received: Array.isArray(body.tools),
+        });
+      },
+    },
+  });
+  try {
+    const connection = await postJson(`${server.baseUrl}/api/registry/provider-connections`, {
+      connection_id: "deepseek-basic-connection",
+      name: "DeepSeek Basic Connection",
+      agent_runtime: "codex",
+      provider: "deepseek",
+      protocol: "openai-compatible",
+      base_url: "https://api.deepseek.example/v1",
+      models: ["deepseek-flash"],
+      default_model: "deepseek-flash",
+      credential_source: "managed",
+      api_key: "deepseek-test-secret",
+    });
+    assert.equal(connection.status, 201);
+    const tested = await postJson(`${server.baseUrl}/api/registry/provider-connections/deepseek-basic-connection/test`, {});
+    assert.equal(tested.status, 200);
+    assert.equal(tested.body.verification.status, "verified");
+    assert.deepEqual(tested.body.verification.capabilities, {
+      generation: true,
+      tool_definitions: true,
+      tool_continuation: false,
+    });
+    assert.match(tested.body.verification.detail, /Ordinary chat is available/u);
   } finally {
     await server.close();
   }
@@ -6507,6 +6739,8 @@ test("mobile home inbox and follow-up aggregate pending work", async () => {
     assert.equal(inbox.body.items[0].run_id, runId);
     assert.equal(inbox.body.items[0].task.node_run_id, nodeRunId);
     assert.deepEqual(inbox.body.items[0].next_actions, ["approve", "reject"]);
+    assert.equal(inbox.body.items[0].source, "legacy_run");
+    assert.equal(inbox.body.items[0].actionable, true);
 
     const followUp = await getJson(`${server.baseUrl}/api/mobile/runs/${runId}/follow-up`);
     assert.equal(followUp.status, 200);
@@ -6593,6 +6827,8 @@ test("missions list returns mission-first items projected from sessions", async 
     assert.equal(list.body.items[0].session_id, sessionId);
     assert.equal(list.body.items[0].mission_snapshot.missionTitle, "Prepare today's account follow-up");
     assert.equal(list.body.items[0].mission_spec.objective, "Prepare today's account follow-up");
+    assert.equal(list.body.items[0].mission_projection.spec.objective, "Prepare today's account follow-up");
+    assert.equal(list.body.items[0].mission_projection.view.title, "Prepare today's account follow-up");
     assert.equal(list.body.items[0].mission_view.title, "Prepare today's account follow-up");
     assert.equal(typeof list.body.items[0].mission_view.statusLabel, "string");
     assert.equal(typeof list.body.items[0].mission_view.routeLabel, "string");
@@ -7137,6 +7373,111 @@ test("session stream can target a linked run for workspace drilldown", async () 
     cleanupTestArtifacts({
       runId: newerRunId,
     });
+  }
+});
+
+test("Session workspace projection coalesces active bursts and caches legacy terminal Sessions", async () => {
+  resetTestRoot();
+  configureEnv();
+  const activeSession = createSession({
+    title: "Active projection burst",
+    initial_message: "Keep this Session active while concurrent surfaces hydrate.",
+  });
+  const legacyTerminalSession = createSession({
+    title: "Legacy terminal projection",
+    initial_message: "This Session predates DAG aggregation metadata.",
+  });
+  legacyTerminalSession.status = "completed";
+  delete (legacyTerminalSession.metadata as Record<string, unknown>).latest_agent_dag_aggregation_status;
+  saveSession(legacyTerminalSession);
+
+  const server = await startTestServer({ executionAdapter: createStubExecutionAdapter() });
+  try {
+    const firstActive = await fetch(
+      `${server.baseUrl}/api/sessions/${activeSession.session_id}?include=summary`,
+    );
+    assert.equal(firstActive.status, 200);
+    assert.equal(firstActive.headers.get("x-my-mate-session-projection-cache"), "stored");
+    await firstActive.arrayBuffer();
+
+    const coalescedActive = await fetch(
+      `${server.baseUrl}/api/sessions/${activeSession.session_id}?include=summary`,
+    );
+    assert.equal(coalescedActive.status, 200);
+    assert.equal(coalescedActive.headers.get("x-my-mate-session-projection-cache"), "hit");
+    await coalescedActive.arrayBuffer();
+
+    const firstLegacyTerminal = await fetch(
+      `${server.baseUrl}/api/sessions/${legacyTerminalSession.session_id}?include=summary`,
+    );
+    assert.equal(firstLegacyTerminal.status, 200);
+    assert.equal(firstLegacyTerminal.headers.get("x-my-mate-session-projection-cache"), "stored");
+    await firstLegacyTerminal.arrayBuffer();
+
+    const cachedLegacyTerminal = await fetch(
+      `${server.baseUrl}/api/sessions/${legacyTerminalSession.session_id}?include=summary`,
+    );
+    assert.equal(cachedLegacyTerminal.status, 200);
+    assert.equal(cachedLegacyTerminal.headers.get("x-my-mate-session-projection-cache"), "hit");
+    await cachedLegacyTerminal.arrayBuffer();
+  } finally {
+    await server.close();
+  }
+});
+
+test("Session stream backstop refreshes active work but stays idle for terminal Sessions", async () => {
+  resetTestRoot();
+  configureEnv();
+  const activeSession = createSession({ title: "Active stream backstop" });
+  const terminalSession = createSession({ title: "Terminal stream without aggregation metadata" });
+  terminalSession.status = "completed";
+  saveSession(terminalSession);
+  const projectionBuilds = new Map<string, number>();
+
+  const server = await startTestServer({
+    executionAdapter: createStubExecutionAdapter(),
+    sessionWorkspaceProjectionTuning: {
+      activeCacheTtlMs: 1,
+      quiescentCacheTtlMs: 1,
+      streamBackstopIntervalMs: 30,
+      streamPollIntervalMs: 5,
+      streamBackstopJitterMs: 0,
+    },
+    onSessionWorkspaceProjectionBuild: ({ sessionId }) => {
+      projectionBuilds.set(sessionId, (projectionBuilds.get(sessionId) || 0) + 1);
+    },
+  });
+  const readers: Array<ReadableStreamDefaultReader<Uint8Array>> = [];
+  try {
+    for (const sessionId of [activeSession.session_id, terminalSession.session_id]) {
+      const stream = await fetch(`${server.baseUrl}/api/sessions/${sessionId}/stream`);
+      assert.equal(stream.status, 200);
+      assert.ok(stream.body);
+      const reader = stream.body.getReader();
+      readers.push(reader);
+      const initial = await reader.read();
+      assert.match(new TextDecoder().decode(initial.value || new Uint8Array()), /event: snapshot/);
+    }
+
+    const activeBuildsAfterOpen = projectionBuilds.get(activeSession.session_id) || 0;
+    assert.ok(activeBuildsAfterOpen >= 1);
+    assert.equal(projectionBuilds.get(terminalSession.session_id), 1);
+
+    // Wait for the active stream's first periodic safety-net build without a
+    // narrow wall-clock assertion. The terminal stream must remain at its one
+    // initial snapshot throughout the same interval.
+    const deadline = Date.now() + 2_000;
+    while (
+      (projectionBuilds.get(activeSession.session_id) || 0) <= activeBuildsAfterOpen &&
+      Date.now() < deadline
+    ) {
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    }
+    assert.ok((projectionBuilds.get(activeSession.session_id) || 0) > activeBuildsAfterOpen);
+    assert.equal(projectionBuilds.get(terminalSession.session_id), 1);
+  } finally {
+    await Promise.all(readers.map((reader) => reader.cancel().catch(() => undefined)));
+    await server.close();
   }
 });
 

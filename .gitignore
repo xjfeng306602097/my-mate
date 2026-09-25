@@ -37,15 +37,24 @@ yarn-error.log*
 tmp/
 tmp-*
 .tmp-*
+.tmp/
+.my-mate/
 .debug-*.png
 output/
+docs/evidence/
+apps/studio/docs/evidence/
+services/control-plane/full-test-output.txt
+services/control-plane/_debug-*.ts
 
 # JavaScript / TypeScript build output
 dist/
+dist-*/
 build/
 coverage/
 .turbo/
 .cache/
+__pycache__/
+*.py[cod]
 
 # Expo / React Native
 .expo/
@@ -77,6 +86,9 @@ apps/desktop/runtime/
 apps/desktop/release/
 
 # Local runtime persistence
+*.sqlite3
+*.sqlite3-shm
+*.sqlite3-wal
 services/execution-adapter/data/
 services/execution-adapter/dist/
 # Runtime records are always ignored by default. Tracked seed records are

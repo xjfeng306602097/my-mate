@@ -2,7 +2,7 @@ import { spawn, spawnSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { resolveRuntimeWorkerImage } from "./runtime-worker-release.mjs";
 
 const __filename = fileURLToPath(import.meta.url);
@@ -34,18 +34,18 @@ function run(command, args, options = {}) {
 }
 
 function startControlPlane() {
-  const tsx = path.join(
+  const tsxLoader = pathToFileURL(path.join(
     repoRoot,
     "services",
     "control-plane",
     "node_modules",
     "tsx",
     "dist",
-    "cli.mjs",
-  );
+    "loader.mjs",
+  )).href;
   return spawn(
     process.execPath,
-    [tsx, path.join(repoRoot, "services/control-plane/src/server.ts")],
+    ["--experimental-sqlite", "--import", tsxLoader, path.join(repoRoot, "services/control-plane/src/server.ts")],
     {
       cwd: path.join(repoRoot, "services", "control-plane"),
       windowsHide: true,
@@ -55,10 +55,12 @@ function startControlPlane() {
         PORT: String(port),
         MY_MATE_PUBLIC_BASE_URL: baseUrl,
         MY_MATE_DATA_DIR: dataDir,
+        MY_MATE_STORAGE_BACKEND: "file-json",
         MY_MATE_RUNTIME_DISPATCHER: "docker-worker",
         MY_MATE_RUNTIME_DEFAULT_TARGET_KIND: "docker-worker",
         MY_MATE_RUNTIME_WORKER_IMAGE: image,
         MY_MATE_RUNTIME_MANAGER_ID: managerId,
+        MY_MATE_ALLOW_DEV_IDENTITY: "1",
         MY_MATE_EXECUTION_ADAPTER: "local",
       },
     },
@@ -86,6 +88,34 @@ async function waitForHealth() {
     await new Promise((resolve) => setTimeout(resolve, 250));
   }
   throw new Error(`${baseUrl} did not become healthy.`);
+}
+
+async function waitForRecovery(expected) {
+  const deadline = Date.now() + 30000;
+  let latest = null;
+  while (Date.now() < deadline) {
+    try {
+      const response = await fetch(`${baseUrl}/api/runtime/summary`);
+      if (response.ok) {
+        const runtime = await response.json();
+        latest = runtime.execution_runtime?.node_provisioner?.recovery || null;
+        if (
+          latest?.last_reconciliation_status === expected.status &&
+          latest.discovered_containers === expected.discovered &&
+          latest.orphan_containers === expected.orphans &&
+          latest.removed_containers === expected.removed &&
+          latest.cleanup_failed === expected.cleanupFailed
+        ) {
+          return latest;
+        }
+      }
+    } catch {
+      // Startup recovery runs after the HTTP listener is bound. Keep polling
+      // until its durable reconciliation record is visible.
+    }
+    await new Promise((resolve) => setTimeout(resolve, 250));
+  }
+  throw new Error(`Timed out waiting for Runtime Worker recovery: ${JSON.stringify(latest)}`);
 }
 
 async function stopProcess(child, abrupt = false) {
@@ -173,19 +203,13 @@ try {
   secondOutput = captureOutput(second);
   await waitForHealth();
 
-  const runtimeResponse = await fetch(`${baseUrl}/api/runtime/summary`);
-  if (!runtimeResponse.ok) throw new Error(await runtimeResponse.text());
-  const runtime = await runtimeResponse.json();
-  const recovery = runtime.execution_runtime?.node_provisioner?.recovery;
-  if (
-    recovery?.last_reconciliation_status !== "healthy" ||
-    recovery?.discovered_containers !== 2 ||
-    recovery?.orphan_containers !== 1 ||
-    recovery?.removed_containers !== 2 ||
-    recovery?.cleanup_failed !== 0
-  ) {
-    throw new Error(`Unexpected recovery posture: ${JSON.stringify(recovery)}`);
-  }
+  const recovery = await waitForRecovery({
+    status: "healthy",
+    discovered: 2,
+    orphans: 1,
+    removed: 2,
+    cleanupFailed: 0,
+  });
 
   const leasePath = path.join(
     dataDir,

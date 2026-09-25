@@ -3,6 +3,7 @@ import fs from "node:fs";
 import path from "node:path";
 import test from "node:test";
 import {
+  DATA_DIR,
   MEMORIES_DIR,
   MEMORY_CANDIDATES_DIR,
   MEMORY_RETRIEVAL_INDEX_DIR,
@@ -10,7 +11,7 @@ import {
   SUPERVISION_ALERTS_DIR,
 } from "../src/config.js";
 import { searchMemoryRetrieval } from "../src/memory-retrieval-index.js";
-import { buildAutomaticMemoryRecall } from "../src/memory-auto-recall.js";
+import { buildAutomaticMemoryRecall, buildAutomaticMemoryRecallContext } from "../src/memory-auto-recall.js";
 import { getMemoryObservability } from "../src/memory-observability.js";
 import { updateMemorySettings } from "../src/memory-settings-store.js";
 import { runMemoryMaintenanceSweep } from "../src/memory-lifecycle.js";
@@ -119,8 +120,8 @@ test("M8 automatic recall cache records hits and invalidates on canonical writes
     content: { text: "What do we remember about Orion release reports?" },
   });
   const messages = listSessionMessages(session.session_id);
-  const first = await buildAutomaticMemoryRecall(session, messages);
-  const second = await buildAutomaticMemoryRecall(session, messages);
+  const first = await runWithSystemWorkspaceContext("default", () => buildAutomaticMemoryRecall(session, messages));
+  const second = await runWithSystemWorkspaceContext("default", () => buildAutomaticMemoryRecall(session, messages));
   assert.match(first || "", /verification table/);
   assert.equal(second, first);
   let metrics = getMemoryObservability();
@@ -128,12 +129,38 @@ test("M8 automatic recall cache records hits and invalidates on canonical writes
   assert.equal(metrics.automatic_recall_cache_hits, 1);
 
   createMemory({ content: "Orion release reports also include rollback evidence." });
-  const third = await buildAutomaticMemoryRecall(session, messages);
+  const third = await runWithSystemWorkspaceContext("default", () => buildAutomaticMemoryRecall(session, messages));
   assert.match(third || "", /rollback evidence/);
   metrics = getMemoryObservability();
   assert.equal(metrics.automatic_recall_cache_misses, 2);
   assert.equal(metrics.automatic_recall_cache_hits, 1);
   assert.ok(metrics.automatic_recall_total_latency_ms >= metrics.automatic_recall_last_latency_ms!);
+});
+
+test("M8 automatic recall reports an unavailable index instead of an empty result", async () => {
+  resetTestRoot();
+  const previousPython = process.env.MY_MATE_STORAGE_PYTHON;
+  process.env.MY_MATE_STORAGE_PYTHON = path.join(DATA_DIR, "private-secret-token-missing-memory-python.exe");
+  try {
+    const session = createSession({ title: "M8 unavailable recall", created_by: "m8-owner" });
+    createSessionMessage({
+      session_id: session.session_id,
+      role: "user",
+      kind: "text",
+      content: { text: "What do we remember about Orion?" },
+    });
+    const recall = await runWithSystemWorkspaceContext("default", () =>
+      buildAutomaticMemoryRecallContext(session, listSessionMessages(session.session_id)),
+    );
+    assert.equal(recall.text, null);
+    assert.deepEqual(recall.entries, []);
+    assert.equal(recall.status, "unavailable");
+    assert.equal(recall.error_code, "memory_recall_unavailable");
+    assert.doesNotMatch(recall.error_code || "", /private|secret|token|path/i);
+  } finally {
+    if (previousPython === undefined) delete process.env.MY_MATE_STORAGE_PYTHON;
+    else process.env.MY_MATE_STORAGE_PYTHON = previousPython;
+  }
 });
 
 test("M8 migrates legacy private records without changing canonical content", () => {

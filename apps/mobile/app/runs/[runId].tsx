@@ -4,6 +4,7 @@ import { Alert, Pressable, RefreshControl, ScrollView, StyleSheet, Text, View } 
 import { cancelRun, getRunFollowUp, pauseRun, resumeRun } from "@/lib/api";
 import { formatStatus, formatTime } from "@/lib/format";
 import type { MobileRunFollowUp, TimelineItem } from "@/lib/types";
+import { missionViewOf } from "@/lib/mission-projection";
 import { EmptyState } from "@/components/empty-state";
 import { Badge, Panel, PrimaryButton, Screen, Section, uiStyles } from "@/components/ui";
 
@@ -79,12 +80,12 @@ export default function RunFollowUpScreen() {
             <Panel>
               <View style={[uiStyles.row, styles.header]}>
                 <Text style={styles.intent}>
-                  {data.mission?.mission_view?.title || data.run.intent}
+                  {missionViewOf(data.mission)?.title || data.run.intent}
                 </Text>
                 <Badge label={formatStatus(data.run.status)} tone={statusTone(data.run.status)} />
               </View>
-              {data.mission?.mission_view?.summary ? (
-                <Text style={styles.summary}>{data.mission.mission_view.summary}</Text>
+              {missionViewOf(data.mission)?.summary ? (
+                <Text style={styles.summary}>{missionViewOf(data.mission)?.summary}</Text>
               ) : null}
               {data.session_id ? (
                 <View style={styles.overviewActions}>
@@ -96,9 +97,9 @@ export default function RunFollowUpScreen() {
                 </View>
               ) : null}
               <Text style={styles.summary}>{data.run.current_summary}</Text>
-              {data.mission?.mission_view?.nextActionLabel ? (
+              {missionViewOf(data.mission)?.nextActionLabel ? (
                 <Text style={styles.lineageText}>
-                  Next: {data.mission.mission_view.nextActionLabel}
+                  Next: {missionViewOf(data.mission)?.nextActionLabel}
                 </Text>
               ) : null}
               {data.run.proposal_id ? (

@@ -10,6 +10,7 @@ import {
   type MissionWorkspaceProjection,
 } from "./mission-workspace.js";
 import { getJsonStorageBackend } from "./storage-backend.js";
+import { listPrimaryMaterializerEvents, readPrimaryMaterializerCheckpoint, readPrimaryMaterializerProjection, writePrimaryMaterializerCheckpoint, writePrimaryMaterializerEvent, writePrimaryMaterializerProjection } from "./relational/artifact-governance/extended-primary-store.js";
 import type {
   RunRouteSnapshot,
   SessionMessageRecord,
@@ -143,14 +144,41 @@ function listMissionMaterializerEventFiles(sessionId: string): string[] {
 }
 
 export function listMissionMaterializerEvents(sessionId: string): MissionMaterializerEvent[] {
+  const relational = listPrimaryMaterializerEvents(sessionId);
+  if (relational !== undefined) return relational;
   const storage = getJsonStorageBackend();
   return listMissionMaterializerEventFiles(sessionId)
+    .map((file) => storage.readJson<MissionMaterializerEvent>(file));
+}
+
+/**
+ * Load only the event tail when a durable checkpoint exists.  The event log is
+ * append-only and checkpoints contain the complete reducer state, so parsing
+ * cold history on every turn is unnecessary.  Keeping the full-read path for
+ * rebuilds also means a corrupt historical event still fails closed when an
+ * operator explicitly requests a rebuild.
+ */
+function loadMissionMaterializerEvents(
+  sessionId: string,
+  afterSequence: number,
+  fullHistory: boolean,
+): MissionMaterializerEvent[] {
+  const relational = listPrimaryMaterializerEvents(sessionId);
+  if (relational !== undefined) {
+    return fullHistory ? relational : relational.filter((event) => event.sequence > afterSequence);
+  }
+  const storage = getJsonStorageBackend();
+  const files = listMissionMaterializerEventFiles(sessionId);
+  return files
+    .filter((file) => fullHistory || eventSequence(file) > afterSequence)
     .map((file) => storage.readJson<MissionMaterializerEvent>(file));
 }
 
 export function getMissionMaterializerCheckpoint(
   sessionId: string,
 ): MissionMaterializerCheckpoint | null {
+  const relational = readPrimaryMaterializerCheckpoint(sessionId);
+  if (relational !== undefined) return relational;
   const storage = getJsonStorageBackend();
   const file = checkpointPath(sessionId);
   return storage.exists(file) ? storage.readJson<MissionMaterializerCheckpoint>(file) : null;
@@ -159,6 +187,8 @@ export function getMissionMaterializerCheckpoint(
 export function getMissionMaterializerProjection(
   sessionId: string,
 ): MissionMaterializerProjectionRecord | null {
+  const relational = readPrimaryMaterializerProjection(sessionId);
+  if (relational !== undefined) return relational;
   const storage = getJsonStorageBackend();
   const file = projectionPath(sessionId);
   return storage.exists(file)
@@ -365,22 +395,29 @@ export function synchronizeMissionMaterializerEvents(
   source: MissionMaterializerSource,
   appendedAt = nowIso(),
 ): MissionMaterializerEvent[] {
-  const storage = getJsonStorageBackend();
   const eventFiles = listMissionMaterializerEventFiles(source.session.session_id);
   const checkpoint = getMissionMaterializerCheckpoint(source.session.session_id);
+  const existingEvents = loadMissionMaterializerEvents(
+    source.session.session_id,
+    checkpoint?.last_sequence || 0,
+    !checkpoint,
+  );
   let currentState = checkpoint?.reducer_state || emptyState();
   const checkpointSequence = checkpoint?.last_sequence || 0;
-  for (const file of eventFiles) {
-    if (eventSequence(file) <= checkpointSequence) continue;
-    currentState = applyEvent(currentState, storage.readJson<MissionMaterializerEvent>(file));
+  for (const event of existingEvents) {
+    currentState = applyEvent(currentState, event);
   }
-  let sequence = eventSequence(eventFiles.at(-1) || "");
+  let sequence = Math.max(
+    checkpointSequence,
+    eventSequence(eventFiles.at(-1) || ""),
+    existingEvents.at(-1)?.sequence || 0,
+  );
   const appended: MissionMaterializerEvent[] = [];
   ensureDir(sessionEventDir(source.session.session_id));
   for (const candidate of sourceCandidates(source, currentState)) {
     const next: MissionMaterializerEvent = {
       schema_version: 1,
-      event_id: `mission_evt_${digest(candidate.sourceKey).slice(7, 23)}`,
+      event_id: `mission_evt_${digest({ session_id: source.session.session_id, source_key: candidate.sourceKey }).slice(7, 39)}`,
       session_id: source.session.session_id,
       sequence: ++sequence,
       kind: candidate.kind,
@@ -389,6 +426,7 @@ export function synchronizeMissionMaterializerEvents(
       occurred_at: candidate.occurredAt,
       appended_at: appendedAt,
     };
+    writePrimaryMaterializerEvent(next);
     writeJsonAtomic(eventPath(next.session_id, next.sequence), next);
     appended.push(next);
     currentState = applyEvent(currentState, next);
@@ -402,15 +440,18 @@ export function materializeMissionFromEvents(input: {
   checkpointInterval?: number;
   materializedAt?: string;
 }): MissionMaterializerProjectionRecord {
-  const storage = getJsonStorageBackend();
-  const eventFiles = listMissionMaterializerEventFiles(input.sessionId);
-  if (eventFiles.length === 0) throw new Error("MISSION_MATERIALIZER_EVENTS_MISSING");
   const checkpoint = input.forceRebuild ? null : getMissionMaterializerCheckpoint(input.sessionId);
+  const events = loadMissionMaterializerEvents(
+    input.sessionId,
+    checkpoint?.last_sequence || 0,
+    input.forceRebuild === true || !checkpoint,
+  );
+  if (events.length === 0 && !checkpoint) throw new Error("MISSION_MATERIALIZER_EVENTS_MISSING");
   let state = checkpoint?.reducer_state || emptyState();
   const startSequence = checkpoint?.last_sequence || 0;
-  for (const file of eventFiles) {
-    if (eventSequence(file) <= startSequence) continue;
-    state = applyEvent(state, storage.readJson<MissionMaterializerEvent>(file));
+  for (const event of events) {
+    if (event.sequence <= startSequence) continue;
+    state = applyEvent(state, event);
   }
   const projection = projectState(state);
   const materializedAt = input.materializedAt || nowIso();
@@ -421,7 +462,8 @@ export function materializeMissionFromEvents(input: {
     runRoute: state.run_route,
   });
   const projectionDigest = digest(projection);
-  const lastSequence = eventSequence(eventFiles.at(-1) || "");
+  const lastSequence = events.at(-1)?.sequence || checkpoint?.last_sequence || 0;
+  const eventCount = (checkpoint?.event_count || 0) + events.length;
   const interval = Math.max(1, input.checkpointInterval || DEFAULT_CHECKPOINT_INTERVAL);
   const shouldCheckpoint =
     input.forceRebuild ||
@@ -434,7 +476,7 @@ export function materializeMissionFromEvents(input: {
       materializer_version: MISSION_MATERIALIZER_VERSION,
       session_id: input.sessionId,
       last_sequence: lastSequence,
-      event_count: eventFiles.length,
+      event_count: eventCount,
       source_digest: sourceDigest,
       projection_digest: projectionDigest,
       reducer_state: state,
@@ -442,6 +484,7 @@ export function materializeMissionFromEvents(input: {
       created_at: materializedAt,
     };
     ensureDir(MISSION_MATERIALIZER_CHECKPOINTS_DIR);
+    writePrimaryMaterializerCheckpoint(nextCheckpoint);
     writeJsonAtomic(checkpointPath(input.sessionId), nextCheckpoint);
     checkpointSequence = lastSequence;
   }
@@ -450,7 +493,7 @@ export function materializeMissionFromEvents(input: {
     materializer_version: MISSION_MATERIALIZER_VERSION,
     session_id: input.sessionId,
     last_sequence: lastSequence,
-    event_count: eventFiles.length,
+    event_count: eventCount,
     source_digest: sourceDigest,
     projection_digest: projectionDigest,
     projection,
@@ -458,6 +501,7 @@ export function materializeMissionFromEvents(input: {
     materialized_at: materializedAt,
   };
   ensureDir(MISSION_MATERIALIZER_PROJECTIONS_DIR);
+  writePrimaryMaterializerProjection(record);
   writeJsonAtomic(projectionPath(input.sessionId), record);
   return record;
 }

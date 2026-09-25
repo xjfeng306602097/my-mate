@@ -416,6 +416,87 @@ test("mission workspace projection covers draft-only missions", () => {
   );
 });
 
+test("acceptance-blocked DAGs do not project a completed task", () => {
+  const projection = buildMissionWorkspaceProjection({
+    session: buildSession({
+      status: "completed",
+      metadata: {
+        latest_agent_dag_id: "dag-current",
+        latest_aggregated_agent_dag_id: "dag-current",
+        latest_agent_dag_aggregation_dag_status: "completed",
+        latest_agent_dag_acceptance_status: "blocked",
+        latest_agent_dag_acceptance_reason: "Step Worker has not passed acceptance verification.",
+      },
+    }),
+    messages: [buildMessage({ kind: "text", role: "user", content: { text: "Run an acceptance check." } })],
+    workspaceState: {},
+  });
+
+  assert.equal(projection.missionSpecContract.status, "waiting_human");
+  assert.equal(projection.missionSpecContract.executionContract?.status, "awaiting_acceptance");
+
+  const legacyProjection = buildMissionWorkspaceProjection({
+    session: buildSession({
+      status: "completed",
+      metadata: {
+        latest_agent_dag_id: "dag-current",
+        latest_aggregated_agent_dag_id: "dag-current",
+        latest_agent_dag_aggregation_dag_status: "completed",
+      },
+    }),
+    messages: [buildMessage({
+      kind: "text",
+      content: {
+        orchestration_summary: true,
+        agent_dag_id: "dag-current",
+        agent_dag_status: "completed",
+        runtime_facts: {
+          nodes: [{ kind: "agent_task", verification: { status: "unverified" } }],
+        },
+      },
+    })],
+    workspaceState: {},
+  });
+  assert.equal(legacyProjection.missionSpecContract.status, "waiting_human");
+  assert.equal(legacyProjection.missionSpecContract.executionContract?.status, "awaiting_acceptance");
+
+  for (const session of [
+    buildSession({ status: "cancelled" }),
+    buildSession({
+      status: "completed",
+      metadata: {
+        latest_agent_dag_id: "dag-new",
+        latest_aggregated_agent_dag_id: "dag-new",
+        latest_agent_dag_aggregation_dag_status: "completed",
+      },
+    }),
+    buildSession({
+      status: "completed",
+      metadata: {
+        latest_agent_dag_id: "dag-current",
+        latest_aggregated_agent_dag_id: "dag-current",
+        latest_agent_dag_aggregation_dag_status: "completed",
+        latest_agent_dag_acceptance_status: "succeeded",
+      },
+    }),
+  ]) {
+    const unaffected = buildMissionWorkspaceProjection({
+      session,
+      messages: [buildMessage({
+        kind: "text",
+        content: {
+          orchestration_summary: true,
+          agent_dag_id: "dag-current",
+          agent_dag_status: "completed",
+          runtime_facts: { nodes: [{ kind: "agent_task", verification: { status: "unverified" } }] },
+        },
+      })],
+      workspaceState: {},
+    });
+    assert.notEqual(unaffected.missionSpecContract.executionContract?.status, "awaiting_acceptance");
+  }
+});
+
 test("mission workspace projection covers route-compare missions", () => {
   const session = buildSession({
     title: "Compare Mission",
@@ -867,6 +948,34 @@ test("mission workspace projection can rebuild route contract from persisted met
   assert.deepEqual(projection.missionSpec.requestedOutputs, ["brief", "handoff"]);
   assert.equal(projection.missionSpec.revisionLineage.sourceRevision, 6);
   assert.equal(projection.missionSpec.revisionLineage.confirmedOption, "alternative");
+});
+
+test("legacy direct Change Sets do not project a selected Workflow", () => {
+  const session = buildSession({
+    status: "completed",
+    metadata: {
+      latest_workspace_change_set_status: "applied",
+      mission_route_state: {
+        selected_template_id: "conversation-direct",
+        selected_template_name: "Direct conversation execution",
+      },
+    },
+  });
+  const projection = buildMissionWorkspaceProjection({ session, messages: [], workspaceState: {} });
+  assert.equal(projection.missionSpec.route.selectedTemplateId, null);
+  assert.equal(projection.missionSpec.route.selectedTemplateName, null);
+  assert.equal(projection.missionSpecContract.route.selectedTemplateId, null);
+  const planStage = projection.missionSnapshot.stages.find((stage) => stage.key === "plan");
+  assert.equal(planStage?.title, "Direct conversation execution");
+  assert.equal(planStage?.status, "done");
+
+  const selected = buildMissionWorkspaceProjection({
+    session,
+    messages: [],
+    workspaceState: { active_plan_template_id: "published-workflow", active_plan_template_name: "Published Workflow" },
+  });
+  assert.equal(selected.missionSpec.route.selectedTemplateId, "published-workflow");
+  assert.equal(selected.missionSpec.route.selectedTemplateName, "Published Workflow");
 });
 
 test("mission workspace projection marks stale missions explicitly", () => {

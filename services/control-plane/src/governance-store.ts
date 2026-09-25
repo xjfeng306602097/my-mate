@@ -4,6 +4,7 @@ import { appendAuditEvent } from "./audit-store.js";
 import { GOVERNANCE_CHANGES_DIR, GOVERNANCE_POLICIES_DIR } from "./config.js";
 import { getRequestAuthContext } from "./request-security.js";
 import { getJsonStorageBackend } from "./storage-backend.js";
+import { listPrimaryGovernanceChanges, readPrimaryGovernanceChange, readPrimaryGovernancePolicy, writePrimaryGovernanceChange, writePrimaryGovernancePolicy } from "./relational/artifact-governance/extended-primary-store.js";
 import { getTemplate, archiveTemplate, publishTemplate } from "./template-store.js";
 import {
   disableAgentDefinition,
@@ -179,6 +180,7 @@ function validateChangeInput(input: CreateGovernanceChangeRequest): {
 }
 
 function writeChange(change: GovernanceChangeRecord): GovernanceChangeRecord {
+  writePrimaryGovernanceChange(change);
   getJsonStorageBackend().writeJson(changePath(change.workspace_id, change.change_id), change);
   return change;
 }
@@ -210,6 +212,8 @@ function governanceAudit(
 
 export function getGovernancePolicy(): GovernancePolicyRecord {
   const { workspaceId } = requestIdentity();
+  const relational = readPrimaryGovernancePolicy(workspaceId);
+  if (relational !== undefined) return relational || defaultPolicy(workspaceId);
   const storage = getJsonStorageBackend();
   const filePath = policyPath(workspaceId);
   if (!storage.exists(filePath)) return defaultPolicy(workspaceId);
@@ -263,6 +267,7 @@ export function updateGovernancePolicy(input: {
     updated_by: principalId,
     updated_at: timestamp,
   };
+  writePrimaryGovernancePolicy(policy);
   getJsonStorageBackend().writeJson(policyPath(workspaceId), policy);
   appendAuditEvent({
     context: getRequestAuthContext(),
@@ -334,6 +339,8 @@ export function listGovernanceChanges(input: {
 } = {}): GovernanceChangeRecord[] {
   const { workspaceId } = requestIdentity();
   const limit = Math.min(500, Math.max(1, Math.floor(input.limit || 100)));
+  const relational = listPrimaryGovernanceChanges(workspaceId, { ...input, limit });
+  if (relational !== undefined) return relational;
   return getJsonStorageBackend()
     .listJsonFiles(changesDir(workspaceId))
     .map((file) => normalizeGovernanceChange(
@@ -347,6 +354,8 @@ export function listGovernanceChanges(input: {
 
 export function getGovernanceChange(changeId: string): GovernanceChangeRecord | null {
   const { workspaceId } = requestIdentity();
+  const relational = readPrimaryGovernanceChange(workspaceId, changeId);
+  if (relational !== undefined) return relational && normalizeGovernanceChange(relational);
   const filePath = changePath(workspaceId, changeId);
   const storage = getJsonStorageBackend();
   return storage.exists(filePath)

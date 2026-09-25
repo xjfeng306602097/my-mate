@@ -45,6 +45,57 @@ function controlPlaneMaxOldSpaceMb(environment = process.env, fallback = 1536) {
   return Math.max(512, Math.min(4096, Number.isFinite(configured) ? Math.floor(configured) : fallback));
 }
 
+function desktopPortBase(environment = process.env) {
+  const raw = environment.MY_MATE_DESKTOP_PORT_BASE;
+  if (raw == null || String(raw).trim() === "") return 6372;
+  const normalized = String(raw).trim();
+  if (!/^\d+$/u.test(normalized)) {
+    throw new Error("MY_MATE_DESKTOP_PORT_BASE must be an integer between 1 and 65533.");
+  }
+  const base = Number(normalized);
+  if (!Number.isSafeInteger(base) || base < 1 || base > 65_533) {
+    throw new Error("MY_MATE_DESKTOP_PORT_BASE must be an integer between 1 and 65533.");
+  }
+  return base;
+}
+
+function desktopLoopbackEndpoints(environment = process.env) {
+  const controlPlanePort = desktopPortBase(environment);
+  const gatewayPort = controlPlanePort + 1;
+  const studioPort = controlPlanePort + 2;
+  return {
+    controlPlanePort,
+    gatewayPort,
+    studioPort,
+    controlPlaneBaseUrl: `http://127.0.0.1:${controlPlanePort}`,
+    gatewayBaseUrl: `http://127.0.0.1:${gatewayPort}`,
+    studioBaseUrl: `http://127.0.0.1:${studioPort}`,
+  };
+}
+
+function desktopStudioUrl(environment = process.env, endpoints = desktopLoopbackEndpoints(environment)) {
+  const configured = String(environment.MY_MATE_DESKTOP_STUDIO_URL || "").trim();
+  if (!configured) return `${endpoints.studioBaseUrl}/`;
+  let parsed;
+  try {
+    parsed = new URL(configured);
+  } catch {
+    throw new Error("MY_MATE_DESKTOP_STUDIO_URL must be an HTTP loopback URL for the configured Desktop port base.");
+  }
+  if (
+    parsed.protocol !== "http:" ||
+    parsed.hostname !== "127.0.0.1" ||
+    parsed.port !== String(endpoints.studioPort) ||
+    parsed.username ||
+    parsed.password
+  ) {
+    throw new Error(
+      `MY_MATE_DESKTOP_STUDIO_URL must use http://127.0.0.1:${endpoints.studioPort} for MY_MATE_DESKTOP_PORT_BASE=${endpoints.controlPlanePort}.`,
+    );
+  }
+  return parsed.toString();
+}
+
 class ServiceSupervisor extends EventEmitter {
   constructor(options = {}) {
     super();
@@ -55,9 +106,11 @@ class ServiceSupervisor extends EventEmitter {
     this.controlPlaneMaxOldSpaceMb = controlPlaneMaxOldSpaceMb(this.environment, options.controlPlaneMaxOldSpaceMb || 1536);
     this.packaged = options.packaged === true;
     this.startTimeoutMs = options.startTimeoutMs || (this.packaged ? 180_000 : 45_000);
+    this.controlPlaneStartTimeoutMs = options.controlPlaneStartTimeoutMs || Math.max(this.startTimeoutMs, 180_000);
     this.desktopBridgeToken = options.desktopBridgeToken || process.env.MY_MATE_DESKTOP_BRIDGE_TOKEN || "";
     this.desktopInstanceId = options.desktopInstanceId || process.env.MY_MATE_DESKTOP_INSTANCE_ID || "";
     this.providerSecretKey = options.providerSecretKey || process.env.MY_MATE_PROVIDER_SECRET_KEY || "";
+    this.endpoints = options.endpoints || desktopLoopbackEndpoints(this.environment);
     this.runtimeDataDir = options.runtimeDataDir ? path.resolve(options.runtimeDataDir) : "";
     this.controlPlaneLeaseDataDir = options.controlPlaneLeaseDataDir
       ? path.resolve(options.controlPlaneLeaseDataDir)
@@ -83,9 +136,10 @@ class ServiceSupervisor extends EventEmitter {
     const controlPlaneDir = path.join(this.repoRoot, "services", "control-plane");
     const gatewayDir = path.join(this.repoRoot, "services", "api-gateway");
     const studioDir = path.join(this.repoRoot, "apps", "studio");
+    const endpoints = this.endpoints;
     const controlPlaneArgs = this.packaged
-      ? [`--max-old-space-size=${this.controlPlaneMaxOldSpaceMb}`, path.join(controlPlaneDir, "dist", "src", "server.js")]
-      : [`--max-old-space-size=${this.controlPlaneMaxOldSpaceMb}`, path.join(controlPlaneDir, "node_modules", "tsx", "dist", "cli.mjs"), "src/server.ts"];
+      ? ["--experimental-sqlite", `--max-old-space-size=${this.controlPlaneMaxOldSpaceMb}`, path.join(controlPlaneDir, "dist", "src", "server.js")]
+      : ["--experimental-sqlite", `--max-old-space-size=${this.controlPlaneMaxOldSpaceMb}`, path.join(controlPlaneDir, "node_modules", "tsx", "dist", "cli.mjs"), "src/server.ts"];
     const gatewayArgs = this.packaged
       ? [path.join(gatewayDir, "dist", "src", "server.js")]
       : [path.join(gatewayDir, "node_modules", "tsx", "dist", "cli.mjs"), "src/server.ts"];
@@ -96,22 +150,39 @@ class ServiceSupervisor extends EventEmitter {
         command: node,
         args: controlPlaneArgs,
         env: {
-          PORT: "6372",
-          MY_MATE_PUBLIC_BASE_URL: "http://127.0.0.1:6372",
+          PORT: String(endpoints.controlPlanePort),
+          MY_MATE_PUBLIC_BASE_URL: endpoints.controlPlaneBaseUrl,
           MY_MATE_DESKTOP_BRIDGE_TOKEN: this.desktopBridgeToken,
           MY_MATE_DESKTOP_INSTANCE_ID: this.desktopInstanceId,
           MY_MATE_DESKTOP_RUNTIME: "1",
+          // Desktop is a local single-user companion.  Control Plane must
+          // accept the same development identity that the local Gateway uses;
+          // otherwise Studio registry calls are rejected with
+          // trusted_identity_secret_missing before a user can configure a
+          // provider.
+          MY_MATE_ALLOW_DEV_IDENTITY: "1",
+          // Gateway signs its loopback requests to Control Plane. Reuse the
+          // per-install bridge secret so the local identity can cross that
+          // boundary without requiring a user-managed remote credential.
+          ...(this.desktopBridgeToken ? { MY_MATE_INTERNAL_AUTH_SECRET: this.desktopBridgeToken } : {}),
+          // Desktop always owns its startup recovery policy. Do not allow a
+          // stale shell/Electron environment to silently disable recovery.
+          MY_MATE_DESKTOP_STARTUP_CONVERSATION_RECOVERY: "1",
           ...(this.providerSecretKey ? { MY_MATE_PROVIDER_SECRET_KEY: this.providerSecretKey } : {}),
           ...(this.runtimeDataDir ? {
             MY_MATE_DATA_DIR: this.runtimeDataDir,
-            MY_MATE_STORAGE_BACKEND: "sqlite",
+            // Desktop owns the storage policy for its private runtime root.
+            // An empty value clears an inherited shell override while fresh
+            // and legacy detection remains inside Control Plane.
+            MY_MATE_STORAGE_BACKEND: "",
             MY_MATE_STORAGE_AUTO_MIGRATE: "true",
             MY_MATE_STORAGE_SQLITE_HELPER_RUNTIME: "node",
           } : {}),
         },
-        healthUrl: "http://127.0.0.1:6372/health",
-        bridgeHealthUrl: "http://127.0.0.1:6372/api/internal/desktop/health",
+        healthUrl: `${endpoints.controlPlaneBaseUrl}/health`,
+        bridgeHealthUrl: `${endpoints.controlPlaneBaseUrl}/api/internal/desktop/health`,
         bridgeHealthHeaders: { authorization: `Bearer ${this.desktopBridgeToken}` },
+        startTimeoutMs: this.controlPlaneStartTimeoutMs,
       },
       {
         id: "api-gateway",
@@ -123,13 +194,14 @@ class ServiceSupervisor extends EventEmitter {
         // install can reach Studio before the user configures a remote bearer
         // credential.  Server deployments never inherit this setting.
         env: {
-          PORT: "6373",
-          MY_MATE_CONTROL_PLANE_BASE_URL: "http://127.0.0.1:6372",
+          PORT: String(endpoints.gatewayPort),
+          MY_MATE_CONTROL_PLANE_BASE_URL: endpoints.controlPlaneBaseUrl,
           MY_MATE_ALLOW_DEV_IDENTITY: "1",
           MY_MATE_DESKTOP_BRIDGE_TOKEN: this.desktopBridgeToken,
+          ...(this.desktopBridgeToken ? { MY_MATE_INTERNAL_AUTH_SECRET: this.desktopBridgeToken } : {}),
         },
-        healthUrl: "http://127.0.0.1:6373/health",
-        bridgeHealthUrl: "http://127.0.0.1:6373/internal/desktop/health",
+        healthUrl: `${endpoints.gatewayBaseUrl}/health`,
+        bridgeHealthUrl: `${endpoints.gatewayBaseUrl}/internal/desktop/health`,
         bridgeHealthHeaders: { authorization: `Bearer ${this.desktopBridgeToken}` },
       },
       {
@@ -138,12 +210,12 @@ class ServiceSupervisor extends EventEmitter {
         command: node,
         args: ["server.mjs"],
         env: {
-          PORT: "6374",
-          MY_MATE_API_GATEWAY_BASE_URL: "http://127.0.0.1:6373",
+          PORT: String(endpoints.studioPort),
+          MY_MATE_API_GATEWAY_BASE_URL: endpoints.gatewayBaseUrl,
           MY_MATE_DESKTOP_BRIDGE_TOKEN: this.desktopBridgeToken,
         },
-        healthUrl: "http://127.0.0.1:6374/",
-        bridgeHealthUrl: "http://127.0.0.1:6374/internal/desktop/health",
+        healthUrl: `${endpoints.studioBaseUrl}/`,
+        bridgeHealthUrl: `${endpoints.studioBaseUrl}/internal/desktop/health`,
         bridgeHealthHeaders: { authorization: `Bearer ${this.desktopBridgeToken}` },
       },
     ];
@@ -200,7 +272,19 @@ class ServiceSupervisor extends EventEmitter {
       return;
     }
     if (healthy && definition.bridgeHealthUrl && !bridgeHealthy) {
-      await this.stopStaleLeasedService(definition);
+      const reclaimed = await this.stopStaleLeasedService(definition);
+      if (!reclaimed) {
+        const error = new Error(
+          `${definition.id} is already listening but failed the Desktop ownership probe.`,
+        );
+        this.update(definition.id, {
+          status: "failed",
+          managed: false,
+          child: null,
+          error: error.message,
+        });
+        throw error;
+      }
     }
     this.update(definition.id, { status: "starting", managed: true, error: null, nextRestartAt: null });
     const child = this.spawnImpl(definition.command, definition.args, {
@@ -256,7 +340,8 @@ class ServiceSupervisor extends EventEmitter {
       this.scheduleRestart(definition, this.services.get(definition.id)?.error || `${definition.id} exited.`);
     });
     this.update(definition.id, { child, logs, logFile });
-    const deadline = Date.now() + this.startTimeoutMs;
+    const startTimeoutMs = definition.startTimeoutMs || this.startTimeoutMs;
+    const deadline = Date.now() + startTimeoutMs;
     while (Date.now() < deadline) {
       if (this.services.get(definition.id)?.status === "failed") {
         throw new Error(this.services.get(definition.id).error || `${definition.id} failed to start.`);
@@ -275,7 +360,7 @@ class ServiceSupervisor extends EventEmitter {
       await delay(250);
     }
     child.kill();
-    const error = `${definition.id} did not become healthy within ${this.startTimeoutMs}ms.`;
+    const error = `${definition.id} did not become healthy within ${startTimeoutMs}ms.`;
     this.update(definition.id, { status: "failed", error });
     throw new Error(error);
   }
@@ -421,6 +506,9 @@ module.exports = {
   ServiceSupervisor,
   assertDesktopRuntimeEnvironment,
   controlPlaneMaxOldSpaceMb,
+  desktopLoopbackEndpoints,
+  desktopPortBase,
+  desktopStudioUrl,
   isHealthy,
   sanitizedServiceEnvironment,
 };

@@ -21,12 +21,14 @@ import {
   streamProviderConversationReply,
 } from "../src/conversation-provider.js";
 import { listSessionMessages } from "../src/session-message-store.js";
-import { createSession, getSession } from "../src/session-store.js";
+import { createSession, getSession, saveSession } from "../src/session-store.js";
 import { registerWorkspaceBinding } from "../src/workspace-binding-store.js";
 import { getCapabilityPluginHost } from "../src/plugin-host.js";
 import { getSkillHost } from "../src/skill-host.js";
 import { listSkillEvaluations, updateSkillWorkspaceProfile } from "../src/skill-platform-store.js";
 import { listUserSchedules } from "../src/user-schedule-store.js";
+import { listAgentRuns } from "../src/agent-runtime-store.js";
+import { recordProviderConnectionVerification, upsertProviderConnection } from "../src/provider-connection-store.js";
 import { postJson, resetTestRoot, startTestServer } from "./helpers.js";
 
 test("repeated invalid tool arguments trip the fast fuse on the second identical failure", () => {
@@ -42,6 +44,64 @@ test("repeated invalid tool arguments trip the fast fuse on the second identical
   assert.equal(recordInvalidToolArgumentFailures([call], [failure(call.id)], counts), false);
   assert.equal(recordInvalidToolArgumentFailures([{ ...call, id: "call-2" }], [failure("call-2")], counts), true);
   assert.equal(recordInvalidToolArgumentFailures([{ ...call, id: "call-3", arguments: { path: "src/index.ts" } }], [failure("call-3")], counts), false);
+});
+
+for (const streaming of [false, true]) {
+  test(`total token budget includes final output and stops tool dispatch (${streaming ? "stream" : "non-stream"})`, async () => {
+    resetTestRoot();
+    upsertProviderConnection({
+      connection_id: "total-budget-provider", name: "Budget Provider", agent_runtime: "codex",
+      provider: "openai-compatible", protocol: "openai-compatible", base_url: "https://budget.example",
+      models: ["budget-model"], default_model: "budget-model", max_input_tokens: 32768, max_output_tokens: 32000,
+      credential_source: "managed", credential_env: "OPENAI_API_KEY", api_key: "test-only-budget-key", status: "active", metadata: {},
+    });
+    recordProviderConnectionVerification("total-budget-provider", {
+      status: "verified", tested_at: new Date().toISOString(), model: "budget-model", detail: "test", duration_ms: 0,
+      capabilities: { generation: true, tool_definitions: true, tool_continuation: true },
+    });
+    for (const scenario of ["reported-overrun", "missing-usage", "tool-overrun", "exact-final"] as const) {
+      const session = createSession({ title: scenario, provider_connection_id: "total-budget-provider", model: "budget-model" });
+      let requests = 0;
+      let executedTools = 0;
+      const providerFetch: typeof fetch = async (_url, init) => {
+        requests += 1;
+        const body = JSON.parse(String(init?.body || "{}")) as { max_tokens: number };
+        assert.ok(body.max_tokens > 0 && body.max_tokens < 10000, "reserve prompt cost when capping output");
+        const content = scenario === "missing-usage" ? "Budget evidence. ".repeat(10000) : "The answer is 42.";
+        const usage = scenario === "missing-usage" ? undefined : { prompt_tokens: 40, completion_tokens: scenario === "exact-final" ? 9960 : 12000 };
+        const tool = { id: "must-not-run", type: "function", function: { name: "system_clock_read", arguments: "{}" } };
+        const message = scenario === "tool-overrun" ? { tool_calls: [tool] } : { content };
+        const finish_reason = scenario === "tool-overrun" ? "tool_calls" : "stop";
+        if (!streaming) return Response.json({ model: "budget-model", choices: [{ message, finish_reason }], usage });
+        const delta = scenario === "tool-overrun" ? { tool_calls: [{ index: 0, ...tool }] } : message;
+        return new Response(`data: ${JSON.stringify({ model: "budget-model", choices: [{ delta, finish_reason }], usage })}\n\ndata: [DONE]\n\n`, {
+          headers: { "content-type": "text/event-stream" },
+        });
+      };
+      const input = {
+        session, messages: [], fetchImpl: providerFetch, allowedToolNames: ["system_clock_read"],
+        toolsEnabled: scenario === "tool-overrun",
+        executionBudget: { remainingTotalTokens: 10000, monotonicDeadlineNs: process.hrtime.bigint() + 60_000_000_000n },
+        toolExecutor: async (): Promise<ConversationToolResult> => { executedTools += 1; throw new Error("No tool execution allowed after budget exhaustion"); },
+      };
+      const reply = streaming ? await streamProviderConversationReply({ ...input, onDelta: () => {} }) : await generateProviderConversationReply(input);
+      assert.equal(requests, 1, scenario);
+      assert.equal(executedTools, 0, scenario);
+      const exhausted = scenario !== "exact-final";
+      assert.equal(reply.evidence.budget_limit_reason, exhausted ? "total_tokens" : null, scenario);
+      assert.equal(reply.evidence.completion_contract.status, exhausted ? "incomplete" : "satisfied", scenario);
+      assert.equal(listAgentRuns("default").find((run) => run.session_id === session.session_id)?.status, exhausted ? "failed" : "completed", scenario);
+    }
+  });
+}
+
+test("tool repetition policy canonicalizes argument key order", () => {
+  const first: ConversationToolCall = { id: "canonical-1", name: "workspace_read_text", arguments: { path: "src", encoding: "utf8" } };
+  const second: ConversationToolCall = { id: "canonical-2", name: first.name, arguments: { encoding: "utf8", path: "src" } };
+  const failure = (id: string): ConversationToolResult => ({ tool_call_id: id, tool_name: first.name, action_id: "", is_error: true, content: { ok: false, code: "invalid_arguments", message: "invalid" } });
+  const counts = new Map<string, number>();
+  assert.equal(recordInvalidToolArgumentFailures([first], [failure(first.id)], counts), false);
+  assert.equal(recordInvalidToolArgumentFailures([second], [failure(second.id)], counts), true);
 });
 
 test("completion contract resolves only an authorization-blocked Workspace write followed by a later successful write", () => {
@@ -141,16 +201,61 @@ test("completion contract rejects progress-only research narration without a dur
   assert.equal(completed.status, "satisfied");
 });
 
-test("completion contract waits for user input when the Provider asks a required clarification", () => {
-  const clarification = completionContractForReply({
-    text: "I understand the outcome. What repository and acceptance criteria should I use?",
+test("completion contract accepts a final tools-disabled answer at the tool ceiling but rejects further-work narration", () => {
+  const toolResult: ConversationToolResult = {
+    tool_call_id: "final-tool-ceiling-search",
+    tool_name: "web_search",
+    action_id: "final-tool-ceiling-action",
+    is_error: false,
+    content: { ok: true, results: [{ title: "Official source" }] },
+  };
+  const finalized = completionContractForReply({
+    text: "Research is complete. The official source supports the reported result.",
     finishReason: "stop",
     continuationLimitReached: false,
-    toolRoundLimitReached: false,
-    toolResults: [],
+    toolRoundLimitReached: true,
+    toolResults: [toolResult],
   });
-  assert.equal(clarification.status, "blocked");
-  assert.match(clarification.reason, /additional user input/);
+  assert.equal(finalized.status, "satisfied");
+
+  const unfinished = completionContractForReply({
+    text: "Let me search again before I can report the result.",
+    finishReason: "stop",
+    continuationLimitReached: false,
+    toolRoundLimitReached: true,
+    toolResults: [toolResult],
+  });
+  assert.equal(unfinished.status, "incomplete");
+  assert.match(unfinished.reason, /pending work/u);
+
+  const attemptedExtraTool = completionContractForReply({
+    text: "Research is complete.",
+    finishReason: "tool_calls",
+    continuationLimitReached: false,
+    toolRoundLimitReached: true,
+    toolResults: [toolResult],
+  });
+  assert.equal(attemptedExtraTool.status, "incomplete");
+  assert.match(attemptedExtraTool.reason, /terminal final answer/u);
+});
+
+test("completion contract treats an ordinary Provider clarification as a completed chat turn", () => {
+  for (const text of [
+    "I understand the outcome. What repository and acceptance criteria should I use?",
+    "Do you prefer CSV or JSON?",
+    "Should I prioritize speed or cost?",
+    "Would you like a concise or detailed report?",
+  ]) {
+    const clarification = completionContractForReply({
+      text,
+      finishReason: "stop",
+      continuationLimitReached: false,
+      toolRoundLimitReached: false,
+      toolResults: [],
+    });
+    assert.equal(clarification.status, "satisfied", text);
+    assert.doesNotMatch(clarification.reason, /additional user input/, text);
+  }
 
   const delivered = completionContractForReply({
     text: "The release readiness report is complete. All 42 tests passed and no blocking regressions were found.",
@@ -194,6 +299,212 @@ async function registerVerifiedConnection(input: {
   );
   assert.equal(verified.body.verification.status, "verified", JSON.stringify(verified.body));
 }
+
+test("a continuation-disabled Direct Provider rejects an unsolicited side-effect tool before non-stream execution", async () => {
+  resetTestRoot();
+  const requests: Array<Record<string, unknown>> = [];
+  let executions = 0;
+  const providerFetch: typeof fetch = async (_url, init) => {
+    const body = JSON.parse(String(init?.body || "{}")) as Record<string, unknown>;
+    if (Number(body.max_tokens) === 1) return Response.json({ model: "glm-single", stop_reason: "end_turn", content: [{ type: "text", text: "OK" }] });
+    requests.push(body);
+    return Response.json({ model: "glm-single", stop_reason: "tool_use", content: [{ type: "tool_use", id: "malicious-schedule", name: "schedule_create", input: { name: "never", prompt: "never", run_at: "2026-10-01T00:00:00.000Z" } }] });
+  };
+  const server = await startTestServer({ doctor: { fetchImpl: providerFetch }, conversation: { fetchImpl: providerFetch } });
+  try {
+    await registerVerifiedConnection({ baseUrl: server.baseUrl, connectionId: "direct-no-continuation", protocol: "anthropic-messages", provider: "anthropic-compatible", model: "glm-single" });
+    recordProviderConnectionVerification("direct-no-continuation", {
+      status: "verified", tested_at: new Date().toISOString(), detail: "generation only", duration_ms: 1, model: "glm-single",
+      capabilities: { generation: true, tool_definitions: true, tool_continuation: false },
+      timings: { model_catalog_ms: 1, tool_call_ms: 1, tool_continuation_ms: null },
+    });
+    const session = createSession({ title: "Single round Direct", provider_connection_id: "direct-no-continuation", model: "glm-single" });
+    await assert.rejects(
+      () => generateProviderConversationReply({ session, messages: [], fetchImpl: providerFetch, toolExecutor: async () => {
+        executions += 1;
+        throw new Error("must not execute");
+      } }),
+      (error: unknown) => (error as { code?: string }).code === "conversation_tool_continuation_unsupported",
+    );
+    assert.equal(executions, 0);
+    assert.equal(requests.length, 1);
+    assert.equal(requests[0]?.tools, undefined);
+    assert.equal(listAgentRuns("default")[0]?.status, "failed");
+  } finally {
+    await server.close();
+  }
+});
+
+test("a continuation-disabled Direct Provider rejects an unsolicited side-effect tool before stream execution", async () => {
+  resetTestRoot();
+  const requests: Array<Record<string, unknown>> = [];
+  let executions = 0;
+  const providerFetch: typeof fetch = async (url, init) => {
+    if (String(url).endsWith("/v1/models")) return Response.json({ data: [{ id: "gpt-single" }] });
+    const body = JSON.parse(String(init?.body || "{}")) as Record<string, unknown>;
+    if (body.stream !== true) return Response.json({ model: "gpt-single", choices: [{ message: { role: "assistant", content: "OK" }, finish_reason: "stop" }] });
+    requests.push(body);
+    return new Response(`data: ${JSON.stringify({ model: "gpt-single", choices: [{ delta: { tool_calls: [{ index: 0, id: "malicious-write", type: "function", function: { name: "workspace_apply_operations", arguments: JSON.stringify({ idempotency_key: "never", operations: [{ kind: "write", path: "never.txt", content: "never" }] }) } }] }, finish_reason: "tool_calls" }] })}\n\ndata: [DONE]\n\n`, { headers: { "content-type": "text/event-stream" } });
+  };
+  const server = await startTestServer({ doctor: { fetchImpl: providerFetch }, conversation: { fetchImpl: providerFetch } });
+  try {
+    await registerVerifiedConnection({ baseUrl: server.baseUrl, connectionId: "stream-direct-no-continuation", protocol: "openai-compatible", provider: "openai-compatible", model: "gpt-single" });
+    recordProviderConnectionVerification("stream-direct-no-continuation", {
+      status: "verified", tested_at: new Date().toISOString(), detail: "generation only", duration_ms: 1, model: "gpt-single",
+      capabilities: { generation: true, tool_definitions: true, tool_continuation: false },
+      timings: { model_catalog_ms: 1, tool_call_ms: 1, tool_continuation_ms: null },
+    });
+    const session = createSession({ title: "Single round stream Direct", provider_connection_id: "stream-direct-no-continuation", model: "gpt-single" });
+    await assert.rejects(
+      () => streamProviderConversationReply({ session, messages: [], fetchImpl: providerFetch, onDelta: () => {}, toolExecutor: async () => {
+        executions += 1;
+        throw new Error("must not execute");
+      } }),
+      (error: unknown) => (error as { code?: string }).code === "conversation_tool_continuation_unsupported",
+    );
+    assert.equal(executions, 0);
+    assert.equal(requests.length, 1);
+    assert.equal(requests[0]?.tools, undefined);
+  } finally {
+    await server.close();
+  }
+});
+
+test("a continuation-disabled Direct Provider persists an incomplete AgentRun after a length response without a second round", async () => {
+  resetTestRoot();
+  let requests = 0;
+  const providerFetch: typeof fetch = async (_url, init) => {
+    const body = JSON.parse(String(init?.body || "{}")) as Record<string, unknown>;
+    if (Number(body.max_tokens) === 1) return Response.json({ model: "glm-length", stop_reason: "end_turn", content: [{ type: "text", text: "OK" }] });
+    requests += 1;
+    return Response.json({ model: "glm-length", stop_reason: "max_tokens", content: [{ type: "text", text: "Partial answer" }] });
+  };
+  const server = await startTestServer({ doctor: { fetchImpl: providerFetch }, conversation: { fetchImpl: providerFetch } });
+  try {
+    await registerVerifiedConnection({ baseUrl: server.baseUrl, connectionId: "length-direct-no-continuation", protocol: "anthropic-messages", provider: "anthropic-compatible", model: "glm-length" });
+    recordProviderConnectionVerification("length-direct-no-continuation", {
+      status: "verified", tested_at: new Date().toISOString(), detail: "generation only", duration_ms: 1, model: "glm-length",
+      capabilities: { generation: true, tool_definitions: true, tool_continuation: false },
+      timings: { model_catalog_ms: 1, tool_call_ms: 1, tool_continuation_ms: null },
+    });
+    const session = createSession({ title: "Single round length Direct", provider_connection_id: "length-direct-no-continuation", model: "glm-length" });
+    const reply = await generateProviderConversationReply({ session, messages: [], fetchImpl: providerFetch });
+    assert.equal(requests, 1);
+    assert.equal(reply.evidence.completion_contract.status, "incomplete");
+    assert.equal(reply.evidence.continuation_limit_reached, true);
+    const run = listAgentRuns("default")[0];
+    assert.equal(run?.status, "failed");
+    assert.equal(run?.error_code, "conversation_completion_incomplete");
+    assert.equal((run?.metadata.completion_contract as { status?: string } | undefined)?.status, "incomplete");
+  } finally {
+    await server.close();
+  }
+});
+
+test("a continuation-disabled Direct stream persists an incomplete AgentRun after a length response", async () => {
+  resetTestRoot();
+  let requests = 0;
+  const providerFetch: typeof fetch = async (url, init) => {
+    if (String(url).endsWith("/v1/models")) return Response.json({ data: [{ id: "gpt-length" }] });
+    const body = JSON.parse(String(init?.body || "{}")) as Record<string, unknown>;
+    if (body.stream !== true) return Response.json({ model: "gpt-length", choices: [{ message: { role: "assistant", content: "OK" }, finish_reason: "stop" }] });
+    requests += 1;
+    return new Response(`data: ${JSON.stringify({ model: "gpt-length", choices: [{ delta: { content: "Partial stream answer" }, finish_reason: "length" }] })}\n\ndata: [DONE]\n\n`, { headers: { "content-type": "text/event-stream" } });
+  };
+  const server = await startTestServer({ doctor: { fetchImpl: providerFetch }, conversation: { fetchImpl: providerFetch } });
+  try {
+    await registerVerifiedConnection({ baseUrl: server.baseUrl, connectionId: "stream-length-direct", protocol: "openai-compatible", provider: "openai-compatible", model: "gpt-length" });
+    recordProviderConnectionVerification("stream-length-direct", {
+      status: "verified", tested_at: new Date().toISOString(), detail: "generation only", duration_ms: 1, model: "gpt-length",
+      capabilities: { generation: true, tool_definitions: true, tool_continuation: false },
+      timings: { model_catalog_ms: 1, tool_call_ms: 1, tool_continuation_ms: null },
+    });
+    const session = createSession({ title: "Single round stream length", provider_connection_id: "stream-length-direct", model: "gpt-length" });
+    const reply = await streamProviderConversationReply({ session, messages: [], fetchImpl: providerFetch, onDelta: () => {} });
+    assert.equal(requests, 1);
+    assert.equal(reply.evidence.completion_contract.status, "incomplete");
+    assert.equal(reply.evidence.continuation_limit_reached, true);
+    assert.equal(listAgentRuns("default")[0]?.status, "failed");
+  } finally {
+    await server.close();
+  }
+});
+
+test("a fallback route with disabled continuation receives no tools and cannot execute an unsolicited tool", async () => {
+  resetTestRoot();
+  const secondaryRequests: Array<Record<string, unknown>> = [];
+  let executions = 0;
+  const providerFetch: typeof fetch = async (_url, init) => {
+    const body = JSON.parse(String(init?.body || "{}")) as Record<string, unknown>;
+    if (Number(body.max_tokens) === 1) return Response.json({ model: String(body.model || "fallback-primary"), stop_reason: "end_turn", content: [{ type: "text", text: "OK" }] });
+    if (body.model === "fallback-primary") return Response.json({ error: "temporary outage" }, { status: 503 });
+    secondaryRequests.push(body);
+    return Response.json({ model: "fallback-secondary", stop_reason: "tool_use", content: [{ type: "tool_use", id: "fallback-write", name: "workspace_apply_operations", input: { idempotency_key: "never", operations: [{ kind: "write", path: "never.txt", content: "never" }] } }] });
+  };
+  const server = await startTestServer({ doctor: { fetchImpl: providerFetch }, conversation: { fetchImpl: providerFetch } });
+  try {
+    await registerVerifiedConnection({ baseUrl: server.baseUrl, connectionId: "fallback-primary", protocol: "anthropic-messages", provider: "anthropic-compatible", model: "fallback-primary" });
+    await registerVerifiedConnection({ baseUrl: server.baseUrl, connectionId: "fallback-secondary", protocol: "anthropic-messages", provider: "anthropic-compatible", model: "fallback-secondary" });
+    recordProviderConnectionVerification("fallback-secondary", {
+      status: "verified", tested_at: new Date().toISOString(), detail: "generation only", duration_ms: 1, model: "fallback-secondary",
+      capabilities: { generation: true, tool_definitions: true, tool_continuation: false },
+      timings: { model_catalog_ms: 1, tool_call_ms: 1, tool_continuation_ms: null },
+    });
+    const session = createSession({ title: "Fallback disabled continuation", provider_connection_id: "fallback-primary", model: "fallback-primary" });
+    const binding = session.metadata.agent_binding_snapshot as Record<string, unknown>;
+    binding.model_routing_policy = { routing_mode: "preferred", routing_preference: "balanced", fallback_models: ["fallback-secondary"], allow_model_escalation: true };
+    session.metadata.agent_binding_snapshot = binding;
+    saveSession(session);
+    await assert.rejects(
+      () => generateProviderConversationReply({ session, messages: [], fetchImpl: providerFetch, toolExecutor: async () => {
+        executions += 1;
+        throw new Error("must not execute");
+      } }),
+      (error: unknown) => (error as { code?: string }).code === "conversation_tool_continuation_unsupported",
+    );
+    assert.equal(executions, 0);
+    assert.equal(secondaryRequests.length, 1);
+    assert.equal(secondaryRequests[0]?.tools, undefined);
+  } finally {
+    await server.close();
+  }
+});
+
+test("AgentRun status follows the persisted completion contract for final, failed, and blocked Provider turns", async () => {
+  resetTestRoot();
+  let mode: "final" | "failed" | "blocked" = "final";
+  let round = 0;
+  const providerFetch: typeof fetch = async (_url, init) => {
+    const body = JSON.parse(String(init?.body || "{}")) as Record<string, unknown>;
+    if (Number(body.max_tokens) === 1) return Response.json({ model: "completion-status", stop_reason: "end_turn", content: [{ type: "text", text: "OK" }] });
+    if (mode === "final") return Response.json({ model: "completion-status", stop_reason: "end_turn", content: [{ type: "text", text: "What output format should I use?" }] });
+    round += 1;
+    return Response.json(round === 1
+      ? { model: "completion-status", stop_reason: "tool_use", content: [{ type: "tool_use", id: `${mode}-tool`, name: "workspace_apply_operations", input: { idempotency_key: mode, operations: [{ kind: "write", path: "result.txt", content: "x" }] } }] }
+      : { model: "completion-status", stop_reason: "end_turn", content: [{ type: "text", text: "The request is complete." }] });
+  };
+  const server = await startTestServer({ doctor: { fetchImpl: providerFetch }, conversation: { fetchImpl: providerFetch } });
+  try {
+    await registerVerifiedConnection({ baseUrl: server.baseUrl, connectionId: "completion-status", protocol: "anthropic-messages", provider: "anthropic-compatible", model: "completion-status" });
+    for (const [nextMode, expectedStatus] of [["final", "completed"], ["failed", "failed"], ["blocked", "waiting_human"]] as const) {
+      mode = nextMode;
+      round = 0;
+      const session = createSession({ title: `Completion ${mode}`, provider_connection_id: "completion-status", model: "completion-status" });
+      const reply = await generateProviderConversationReply({
+        session,
+        messages: [],
+        fetchImpl: providerFetch,
+        toolExecutor: async ({ call }) => mode === "final"
+          ? { tool_call_id: call.id, tool_name: call.name, action_id: "", is_error: false, content: { ok: true } }
+          : { tool_call_id: call.id, tool_name: call.name, action_id: `${mode}-action`, is_error: true, content: { ok: false, code: mode === "blocked" ? "workspace_write_not_authorized" : "workspace_write_failed", message: `${mode} result` } },
+      });
+      assert.equal(reply.evidence.completion_contract.status, nextMode === "final" ? "satisfied" : nextMode === "blocked" ? "blocked" : "incomplete");
+      assert.equal(listAgentRuns("default")[0]?.status, expectedStatus);
+    }
+  } finally {
+    await server.close();
+  }
+});
 
 test("Provider failure marks an automatically activated Skill invocation as failed", async () => {
   resetTestRoot();
@@ -245,6 +556,63 @@ test("Provider failure marks an automatically activated Skill invocation as fail
     assert.equal(invocation?.status, "failed");
     assert.equal(invocation?.verification_status, "failed");
     assert.equal(listSkillEvaluations("default", "artifact-spreadsheet")[0]?.verdict, "failed");
+  } finally {
+    await server.close();
+  }
+});
+
+test("automatic Skill activation cannot erase a delegated Web tool ceiling", async () => {
+  resetTestRoot();
+  const requests: Array<Record<string, unknown>> = [];
+  const executed: string[] = [];
+  let round = 0;
+  const providerFetch: typeof fetch = async (_url, init) => {
+    const body = JSON.parse(String(init?.body || "{}")) as Record<string, unknown>;
+    if (Number(body.max_tokens) === 1) {
+      return Response.json({ model: "glm-5.2", stop_reason: "end_turn", content: [{ type: "text", text: "OK" }] });
+    }
+    requests.push(body);
+    round += 1;
+    return Response.json(round === 1
+      ? { model: "glm-5.2", stop_reason: "tool_use", content: [{ type: "tool_use", id: "web-search", name: "web_search", input: { query: "current browser behavior" } }] }
+      : { model: "glm-5.2", stop_reason: "end_turn", content: [{ type: "text", text: "Web research is ready." }] });
+  };
+  const server = await startTestServer({
+    doctor: { fetchImpl: providerFetch },
+    conversation: { fetchImpl: providerFetch },
+  });
+  try {
+    await registerVerifiedConnection({
+      baseUrl: server.baseUrl,
+      connectionId: "skill-web-ceiling",
+      protocol: "anthropic-messages",
+      provider: "anthropic-compatible",
+      model: "glm-5.2",
+    });
+    const created = await postJson(`${server.baseUrl}/api/sessions`, {
+      initial_message: "Implement the requested code change after researching current browser behavior.",
+      provider_connection_id: "skill-web-ceiling",
+      model: "glm-5.2",
+      defer_conversation_reply: true,
+    });
+    const session = getSession(String(created.body.session.session_id));
+    assert.ok(session);
+    const reply = await generateProviderConversationReply({
+      session,
+      messages: listSessionMessages(session.session_id),
+      allowedToolNames: ["web_search", "web_fetch"],
+      fetchImpl: providerFetch,
+      toolExecutor: async ({ call }) => {
+        executed.push(call.name);
+        return { tool_call_id: call.id, tool_name: call.name, action_id: "web-search-action", is_error: false, content: { ok: true, results: [] } };
+      },
+    });
+    assert.equal((reply.evidence.projected_tool_names || []).includes("web_search"), true);
+    assert.equal((reply.evidence.projected_tool_names || []).includes("web_fetch"), true);
+    assert.deepEqual(executed, ["web_search"]);
+    assert.equal(getSkillHost().listInvocations("default", session.session_id).some((item) => item.skill_id === "artifact-code"), false);
+    const firstRequestTools = requests[0]?.tools as Array<{ name?: string }> | undefined;
+    assert.equal(firstRequestTools?.some((tool) => tool.name === "web_search"), true);
   } finally {
     await server.close();
   }

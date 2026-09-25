@@ -46,7 +46,7 @@ function pushUnique(items, seen, item) {
 }
 
 export function taskTimelineFilters(items) {
-  const counts = { all: items.length, conversation: 0, agents: 0, tools: 0, files: 0, decisions: 0 };
+  const counts = { all: items.length, conversation: 0, workflows: 0, agents: 0, tools: 0, files: 0, decisions: 0 };
   for (const item of items) {
     if (Object.hasOwn(counts, item.group)) counts[item.group] += 1;
   }
@@ -97,7 +97,130 @@ export function buildTaskTimeline(detail = {}, options = {}) {
     });
   }
 
-  for (const delegation of detail.agent_delegations || []) {
+  const workflowRuns = Array.isArray(detail.workflow_runs)
+    ? detail.workflow_runs.filter((run) => run?.workflow_run_id)
+    : [];
+  // Prefer the bounded product contract when present. Raw AgentDag records
+  // remain a compatibility fallback for old Servers and persisted snapshots.
+  for (const run of workflowRuns) {
+    const progress = run.progress || {};
+    const completedCount = Number(progress.completed || 0);
+    const skippedCount = Number(progress.skipped || 0);
+    const failedCount = Number(progress.failed || 0);
+    const cancelledCount = Number(progress.cancelled || 0);
+    const total = Number(progress.total || run.node_summaries?.length || 0);
+    const runningCount = Number.isFinite(Number(progress.running))
+      ? Number(progress.running)
+      : (run.node_summaries || []).filter((node) => node.status === "running").length;
+    const waitingCount = Number.isFinite(Number(progress.waiting))
+      ? Number(progress.waiting)
+      : (run.node_summaries || []).filter((node) => node.status === "waiting_human").length;
+    const status = String(run.status || "queued");
+    const progressText = `${completedCount + skippedCount}/${total} steps`;
+    const summary = run.current_blocker
+      ? `${progressText} completed · ${run.current_blocker}`
+      : run.result_summary
+        ? run.result_summary
+        : status === "completed"
+          ? `${progressText} completed · Final result ready`
+          : status === "failed"
+            ? `${progressText} completed · Workflow failed`
+            : status === "cancelled"
+              ? `${progressText} completed · Workflow cancelled`
+              : status === "waiting_human"
+                ? `${progressText} completed · Waiting for input`
+                : status === "running"
+                  ? `${progressText} completed · ${Math.max(1, runningCount)} running`
+                  : `${progressText} ready to run`;
+    pushUnique(items, seen, {
+      key: `workflow:${run.workflow_run_id}`,
+      group: "workflows",
+      kind: "workflow",
+      title: run.title || "DAG workflow",
+      summary,
+      status,
+      tone: toneForStatus(status),
+      timestamp: run.updated_at || run.created_at || "",
+      dagId: run.workflow_run_id,
+      workflowRunId: run.workflow_run_id,
+      active: run.active === true,
+      workflowNodeCount: total,
+      workflowCompletedCount: completedCount,
+      workflowRunningCount: runningCount,
+      workflowWaitingCount: waitingCount,
+      workflowFailedCount: failedCount + cancelledCount,
+      workflowDagCount: Number(run.child_dag_count || 0) + 1,
+    });
+  }
+
+  const dagRecords = workflowRuns.length ? [] : [...new Map([
+    ...(Array.isArray(detail.agent_dags) ? detail.agent_dags : []),
+    ...(detail.agent_dag ? [detail.agent_dag] : []),
+  ].filter((dag) => dag?.dag_id).map((dag) => [dag.dag_id, dag])).values()];
+  const dagById = new Map(dagRecords.map((dag) => [dag.dag_id, dag]));
+  const rootDags = dagRecords.filter((dag) => !dag.parent_dag_id || !dagById.has(dag.parent_dag_id));
+  const terminalDagStatuses = new Set(["completed", "failed", "cancelled"]);
+  const descendantDags = (root) => {
+    const scoped = [];
+    const pending = [root];
+    const scopedIds = new Set();
+    while (pending.length) {
+      const dag = pending.shift();
+      if (!dag?.dag_id || scopedIds.has(dag.dag_id)) continue;
+      scopedIds.add(dag.dag_id);
+      scoped.push(dag);
+      pending.push(...dagRecords.filter((candidate) => candidate.parent_dag_id === dag.dag_id));
+    }
+    return scoped;
+  };
+
+  // One Task activity entry represents one proposal-confirmed DAG execution.
+  // Child DAGs and Agent retries stay inside that workflow's drill-down instead
+  // of expanding into sibling activity cards.
+  for (const root of rootDags) {
+    const scopedDags = descendantDags(root);
+    const nodes = scopedDags.flatMap((dag) => Array.isArray(dag.nodes) ? dag.nodes : []);
+    const completedCount = nodes.filter((node) => ["completed", "skipped"].includes(String(node.status || ""))).length;
+    const runningCount = nodes.filter((node) => ["running", "dispatching", "working", "in_progress"].includes(String(node.status || ""))).length;
+    const waitingCount = nodes.filter((node) => ["waiting_human", "blocked", "paused"].includes(String(node.status || ""))).length;
+    const failedCount = nodes.filter((node) => ["failed", "cancelled"].includes(String(node.status || ""))).length;
+    const status = String(root.status || "ready");
+    const active = !terminalDagStatuses.has(status);
+    const progress = `${completedCount}/${nodes.length} steps`;
+    const summary = status === "completed"
+      ? `${progress} completed · Final result ready`
+      : status === "failed"
+        ? `${progress} completed · Workflow failed`
+        : status === "cancelled"
+          ? `${progress} completed · Workflow cancelled`
+          : waitingCount > 0 || ["waiting_human", "paused"].includes(status)
+            ? `${progress} completed · Waiting for input`
+            : runningCount > 0 || ["running", "dispatching"].includes(status)
+              ? `${progress} completed · ${Math.max(1, runningCount)} running`
+              : `${progress} ready to run`;
+    pushUnique(items, seen, {
+      key: `workflow:${root.dag_id}`,
+      group: "workflows",
+      kind: "workflow",
+      title: root.title || "DAG workflow",
+      summary,
+      status,
+      tone: toneForStatus(status),
+      timestamp: root.updated_at || root.created_at || "",
+      dagId: root.dag_id,
+      active,
+      workflowNodeCount: nodes.length,
+      workflowCompletedCount: completedCount,
+      workflowRunningCount: runningCount,
+      workflowWaitingCount: waitingCount,
+      workflowFailedCount: failedCount,
+      workflowDagCount: scopedDags.length,
+    });
+  }
+
+  // Legacy/direct delegations without an owning DAG keep their Agent entries.
+  // Once DAG records exist, every delegation belongs inside its workflow card.
+  for (const delegation of workflowRuns.length || rootDags.length ? [] : detail.agent_delegations || []) {
     const events = (delegation.events || []).filter((event) =>
       IMPORTANT_AGENT_EVENTS.has(String(event.type || "")) &&
       (!summaryOnly || [
@@ -127,20 +250,25 @@ export function buildTaskTimeline(detail = {}, options = {}) {
       });
       continue;
     }
-    for (const event of events) {
-      const status = event.status || delegation.status || "running";
-      pushUnique(items, seen, {
-        key: `agent-event:${event.event_id || `${delegation.node_id}:${event.sequence || event.type}`}`,
-        group: "agents",
-        kind: "agent",
-        title: delegation.role_label || delegation.agent_name || delegation.node_name || "Agent work",
-        summary: event.summary || readableStatus(event.type?.split(".").at(-1), "Agent activity"),
-        status,
-        tone: toneForStatus(status),
-        timestamp: event.created_at || delegation.updated_at || "",
-        nodeId: delegation.node_id || "",
-      });
-    }
+    // Timeline cards represent logical node lifecycles, not individual audit
+    // events. Retries and progress remain available in the Agent drawer while
+    // this overview keeps one stable card for the DAG node.
+    const latestEvent = events.at(-1);
+    const status = latestEvent?.status || delegation.status || "running";
+    const latestSummary = latestEvent?.summary || readableStatus(latestEvent?.type?.split(".").at(-1), "Agent activity");
+    pushUnique(items, seen, {
+      key: `agent-lifecycle:${delegation.dag_id || "dag"}:${delegation.node_id || delegation.agent_run_id || "agent"}`,
+      group: "agents",
+      kind: "agent",
+      title: delegation.role_label || delegation.agent_name || delegation.node_name || "Agent work",
+      summary: events.length > 1 ? `${latestSummary} · ${events.length} lifecycle events` : latestSummary,
+      status,
+      tone: toneForStatus(status),
+      timestamp: latestEvent?.created_at || delegation.updated_at || "",
+      nodeId: delegation.node_id || "",
+      dagId: delegation.dag_id || "",
+      eventCount: events.length,
+    });
   }
 
   const changeSets = [...(detail.workspace_change_sets || [])];
@@ -206,7 +334,11 @@ export function buildTaskTimeline(detail = {}, options = {}) {
 
   const sorted = items
     .map((item, order) => ({ ...item, order }))
-    .sort((left, right) => asTime(right.timestamp) - asTime(left.timestamp) || right.order - left.order)
+    .sort((left, right) => {
+      const leftPriority = left.kind === "workflow" && left.active ? 1 : 0;
+      const rightPriority = right.kind === "workflow" && right.active ? 1 : 0;
+      return rightPriority - leftPriority || asTime(right.timestamp) - asTime(left.timestamp) || right.order - left.order;
+    })
     .map(({ order: _order, ...item }) => item);
   const limit = Number(options.limit || 80);
   return Number.isFinite(limit) && limit > 0 ? sorted.slice(0, limit) : sorted;

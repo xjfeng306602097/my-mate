@@ -26,6 +26,9 @@ const PROXY_RULES: RouteRule[] = [
   { method: "GET", pattern: /^\/api\/templates$/ },
   { method: "POST", pattern: /^\/api\/templates$/ },
   { method: "GET", pattern: /^\/api\/templates\/[^/]+$/ },
+  { method: "GET", pattern: /^\/api\/templates\/[^/]+\/export$/ },
+  { method: "POST", pattern: /^\/api\/templates\/import$/ },
+  { method: "POST", pattern: /^\/api\/templates\/derive-from-shared$/ },
   { method: "GET", pattern: /^\/api\/templates\/[^/]+\/lineage$/ },
   { method: "PUT", pattern: /^\/api\/templates\/[^/]+$/ },
   { method: "POST", pattern: /^\/api\/templates\/[^/]+\/publish$/ },
@@ -40,6 +43,7 @@ const PROXY_RULES: RouteRule[] = [
   { method: "POST", pattern: /^\/api\/registry\/provider-connections\/[^/]+\/migrate$/ },
   { method: "POST", pattern: /^\/api\/registry\/provider-connections\/[^/]+\/test$/ },
   { method: "POST", pattern: /^\/api\/registry\/provider-connections\/[^/]+\/disable$/ },
+  { method: "POST", pattern: /^\/api\/registry\/provider-connections\/[^/]+\/enable$/ },
   { method: "GET", pattern: /^\/api\/registry\/mcp-connector-presets$/ },
   { method: "GET", pattern: /^\/api\/registry\/mcp-servers$/ },
   { method: "POST", pattern: /^\/api\/registry\/mcp-servers$/ },
@@ -81,6 +85,7 @@ const PROXY_RULES: RouteRule[] = [
   { method: "POST", pattern: /^\/api\/agents\/[^/]+\/bind$/ },
   { method: "POST", pattern: /^\/api\/agents\/[^/]+\/disable$/ },
   { method: "GET", pattern: /^\/api\/agent-runs$/ },
+  { method: "GET", pattern: /^\/api\/agent-runs\/[^/]+\/inspection$/ },
   { method: "GET", pattern: /^\/api\/agent-runs\/[^/]+\/events$/ },
   { method: "GET", pattern: /^\/api\/agent-runs\/[^/]+\/events\/stream$/ },
   { method: "GET", pattern: /^\/api\/agent-teams$/ },
@@ -89,8 +94,15 @@ const PROXY_RULES: RouteRule[] = [
   { method: "POST", pattern: /^\/api\/agent-dags$/ },
   { method: "GET", pattern: /^\/api\/agent-dags\/[^/]+$/ },
   { method: "GET", pattern: /^\/api\/agent-dags\/[^/]+\/grid$/ },
+  { method: "GET", pattern: /^\/api\/agent-dags\/[^/]+\/events$/ },
+  { method: "GET", pattern: /^\/api\/agent-dags\/[^/]+\/events\/stream$/ },
+  { method: "GET", pattern: /^\/api\/agent-dags\/[^/]+\/nodes\/[^/]+\/evidence$/ },
+  { method: "GET", pattern: /^\/api\/agent-dags\/[^/]+\/state-edits$/ },
+  { method: "POST", pattern: /^\/api\/agent-dags\/[^/]+\/state-edits$/ },
+  { method: "POST", pattern: /^\/api\/agent-dags\/[^/]+\/state-edits\/[^/]+\/(?:apply|reject)$/ },
   { method: "POST", pattern: /^\/api\/agent-dags\/[^/]+\/tasks$/ },
-  { method: "POST", pattern: /^\/api\/agent-dags\/[^/]+\/(?:run|cancel|retry|aggregate)$/ },
+  { method: "POST", pattern: /^\/api\/agent-dags\/[^/]+\/fork$/ },
+  { method: "POST", pattern: /^\/api\/agent-dags\/[^/]+\/(?:run|cancel|pause|resume|retry|aggregate)$/ },
   { method: "GET", pattern: /^\/api\/agent-dags\/[^/]+\/gates$/ },
   { method: "POST", pattern: /^\/api\/agent-dags\/[^/]+\/gates\/[^/]+\/resolve$/ },
   { method: "GET", pattern: /^\/api\/sessions$/ },
@@ -105,6 +117,7 @@ const PROXY_RULES: RouteRule[] = [
   { method: "POST", pattern: /^\/api\/sessions$/ },
   { method: "POST", pattern: /^\/api\/sessions\/bulk-archive$/ },
   { method: "GET", pattern: /^\/api\/sessions\/[^/]+$/ },
+  { method: "GET", pattern: /^\/api\/sessions\/[^/]+\/workflow-runs(?:\/[^/]+(?:\/(?:events|attempts|outputs))?)?$/ },
   { method: "PUT", pattern: /^\/api\/sessions\/[^/]+\/execution-route$/ },
   { method: "GET", pattern: /^\/api\/sessions\/[^/]+\/autopilot$/ },
   { method: "GET", pattern: /^\/api\/sessions\/[^/]+\/workspace-binding$/ },
@@ -124,6 +137,7 @@ const PROXY_RULES: RouteRule[] = [
   { method: "GET", pattern: /^\/api\/sessions\/[^/]+\/messages$/ },
   { method: "POST", pattern: /^\/api\/sessions\/[^/]+\/messages$/ },
   { method: "GET", pattern: /^\/api\/sessions\/[^/]+\/memory-snapshot$/ },
+  { method: "GET", pattern: /^\/api\/sessions\/[^/]+\/memory-reviews$/ },
   { method: "POST", pattern: /^\/api\/sessions\/[^/]+\/memory-review$/ },
   { method: "GET", pattern: /^\/api\/memory-settings$/ },
   { method: "PUT", pattern: /^\/api\/memory-settings$/ },
@@ -222,6 +236,8 @@ const PROXY_RULES: RouteRule[] = [
   { method: "POST", pattern: /^\/api\/runs\/[^/]+\/nodes\/[^/]+\/actions\/(?:retry|skip)$/ },
   { method: "GET", pattern: /^\/api\/mobile\/home$/ },
   { method: "GET", pattern: /^\/api\/mobile\/inbox$/ },
+  { method: "GET", pattern: /^\/api\/mobile\/workflows$/ },
+  { method: "GET", pattern: /^\/api\/mobile\/workflows\/[^/]+$/ },
   { method: "GET", pattern: /^\/api\/mobile\/runs$/ },
   { method: "GET", pattern: /^\/api\/mobile\/runs\/[^/]+$/ },
   { method: "GET", pattern: /^\/api\/mobile\/runs\/[^/]+\/follow-up$/ },
@@ -304,7 +320,8 @@ function copyHeaders(
 function isSseRequest(req: Request): boolean {
   const path = getOriginalPath(req);
   return /^\/api\/sessions\/[^/]+\/stream$/.test(path) ||
-    /^\/api\/agent-runs\/[^/]+\/events\/stream$/.test(path);
+    /^\/api\/agent-runs\/[^/]+\/events\/stream$/.test(path) ||
+    /^\/api\/agent-dags\/[^/]+\/events\/stream$/.test(path);
 }
 
 function proxyTimeoutMs(req: Request, config: GatewayConfig): number {
@@ -361,6 +378,10 @@ async function proxyToControlPlane(
     if (contentDisposition) res.setHeader("content-disposition", contentDisposition);
     const cacheControl = upstream.headers.get("cache-control");
     if (cacheControl) res.setHeader("cache-control", cacheControl);
+    const serverTiming = upstream.headers.get("server-timing");
+    if (serverTiming) res.setHeader("server-timing", serverTiming);
+    const projectionCache = upstream.headers.get("x-my-mate-session-projection-cache");
+    if (projectionCache) res.setHeader("x-my-mate-session-projection-cache", projectionCache);
 
     if (isSseRequest(req)) {
       res.setHeader("cache-control", upstream.headers.get("cache-control") || "no-cache");

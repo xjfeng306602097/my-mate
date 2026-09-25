@@ -14,8 +14,10 @@ Current scope:
   - number / integer parsing
   - textarea-style multiline inputs
 - inbox for approval / human input
+- Desktop-attested conversation approvals are visible as read-only `Desktop required` items; approval decisions remain on Desktop
+- canonical Workflow detail with node timeline, artifacts, gates, and controls
 - run follow-up view
-- run list with status filters:
+- unified execution list (canonical Workflows plus compatibility Runs) with status filters:
   - all
   - active
   - waiting
@@ -25,7 +27,8 @@ Current scope:
 - mobile control actions:
   - approve / reject
   - submit human input
-  - pause / resume / cancel
+  - canonical Workflow start / pause / resume / cancel / retry
+  - legacy Run pause / resume / cancel compatibility
 - Account tab with identity, workspace switcher, members, role controls, and
   audit chain state
 
@@ -35,6 +38,14 @@ Current scope:
 - `GET /api/mobile/inbox`
 - `GET /api/mobile/runs`
 - `GET /api/mobile/runs/:runId/follow-up`
+- `GET /api/mobile/workflows`
+- `GET /api/mobile/workflows/:workflowRunId`
+- `POST /api/agent-dags/:dagId/gates/:gateId/resolve`
+- `POST /api/agent-dags/:dagId/run`
+- `POST /api/agent-dags/:dagId/pause`
+- `POST /api/agent-dags/:dagId/resume`
+- `POST /api/agent-dags/:dagId/cancel`
+- `POST /api/agent-dags/:dagId/retry`
 - `GET /api/templates`
 - `POST /api/runs`
 - `POST /api/approvals/:approvalId/approve`
@@ -79,3 +90,7 @@ The legacy `EXPO_PUBLIC_CONTROL_PLANE_BASE_URL` env var is still accepted for di
   - `http://10.0.2.2:8081`
 - On this machine, `npm` TLS verification required a project-local fallback:
   - [`.npmrc`](C:/project/my-mate/apps/mobile/.npmrc)
+
+## Known Limitations and Deferred Work
+
+Desktop-only orchestration controls are intentionally deferred from the mobile shell.

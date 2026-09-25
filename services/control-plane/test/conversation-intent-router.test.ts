@@ -22,6 +22,13 @@ test("a first-turn DAG request is not mistaken for confirmation because it descr
   assert.equal(routeConversationIntent(request).intent, "ask_draft");
 });
 
+test("a counted Agent assignment stays a fresh goal for per-turn orchestration", () => {
+  const request = "帮我开启3个agent，分别是deepseek v4 flash、gpt、glm-5.3-flash，拉起来3个agent分别调研儿童类书本app的优劣点。";
+  const routed = routeConversationIntent(request);
+  assert.equal(routed.intent, "capture_goal");
+  assert.equal(routed.directive_text, request);
+});
+
 test("a DAG creation command wins over a trailing next-step status phrase", () => {
   const request = [
     "\u8bf7\u5148\u751f\u6210\u5e76\u63a8\u8350\u4e00\u4e2a\u5305\u542b\u4ea7\u54c1\u62c6\u5206\u3001\u524d\u7aef\u3001\u540e\u7aef\u3001\u6d4b\u8bd5\u548c Reviewer \u7684 DAG Proposal\uff0c",
@@ -49,6 +56,10 @@ test("an implementation brief may describe a progress UI without becoming a stat
 test("explicit status questions still route to read-only status", () => {
   assert.equal(routeConversationIntent("\u76ee\u524d\u8fd9\u4e2a\u4efb\u52a1\u7684\u8fdb\u5ea6\u5982\u4f55\uff1f").intent, "ask_status");
   assert.equal(routeConversationIntent("What is the current task status?").intent, "ask_status");
+});
+
+test("general knowledge questions mentioning 现在 stay on the provider path", () => {
+  assert.equal(routeConversationIntent("\u6211\u60f3\u77e5\u9053\u73b0\u5728\u5e7f\u5dde\u5929\u6c14\u5982\u4f55").intent, "clarify");
 });
 
 test("a task that forbids DAG creation is not routed as a workflow draft", () => {
@@ -172,4 +183,28 @@ test("status requests stay read-only even while a proposal awaits confirmation",
     { ...emptyContext, has_review_ready_proposal: true, has_route: true, requires_dag: true },
   );
   assert.equal(resolved.intent, "ask_status");
+});
+
+
+test("conversational research requests capture the objective instead of retaining a greeting", () => {
+  for (const request of [
+    "我想你帮我调研下广州，深圳，北京，上海这四个城市的程序员收入情况，以及职业类型分布，比如说Java开发，ai agent开发等等",
+    "我需要你帮我调研广州的程序员收入",
+    "I want you to research developer salaries in Guangzhou",
+  ]) assert.equal(routeConversationIntent(request).intent, "capture_goal");
+});
+
+test("the first substantive question replaces a greeting only before execution exists", () => {
+  const question = "现在广州天气如何？";
+  const routed = routeConversationIntent(question);
+  assert.equal(resolveContextualConversationIntent(question, routed, { ...emptyContext, current_goal: "hi" }).intent, "capture_goal");
+  for (const context of [
+    { ...emptyContext, current_goal: "Research salaries" },
+    { ...emptyContext, current_goal: "hi", has_route: true },
+    { ...emptyContext, current_goal: "hi", has_active_execution: true },
+  ]) assert.equal(resolveContextualConversationIntent(question, routed, context).intent, "clarify");
+  for (const social of ["hello!", "How are you?", "在吗？", "thanks", "好的", "继续", "What is the current task status?"]) {
+    const socialRoute = routeConversationIntent(social);
+    assert.equal(resolveContextualConversationIntent(social, socialRoute, { ...emptyContext, current_goal: "hi" }).intent, socialRoute.intent);
+  }
 });

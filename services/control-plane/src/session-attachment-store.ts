@@ -5,6 +5,7 @@ import { getActivePrincipalId } from "./request-security.js";
 import { getSession } from "./session-store.js";
 import type { CreateSessionAttachmentRequest, SessionAttachmentRecord } from "./types.js";
 import { ensureDir, generateSessionAttachmentId, nowIso, writeJsonAtomic } from "./utils.js";
+import { deletePrimarySessionAttachment, listPrimarySessionAttachments, writePrimarySessionAttachment } from "./relational/conversation/primary-store.js";
 
 function sessionAttachmentDir(sessionId: string): string {
   return path.join(SESSION_ATTACHMENTS_DIR, sessionId);
@@ -49,6 +50,8 @@ export function createSessionAttachment(input: {
 
 export function saveSessionAttachment(record: SessionAttachmentRecord): SessionAttachmentRecord {
   if (!getSession(record.session_id)) throw new Error("SESSION_NOT_FOUND");
+  const primary = listPrimarySessionAttachments(record.session_id);
+  if (primary !== undefined && !writePrimarySessionAttachment(record)) throw new Error("CONVERSATION_RELATIONAL_PRIMARY_WRITE_FAILED");
   ensureDir(sessionAttachmentDir(record.session_id));
   writeJsonAtomic(sessionAttachmentPath(record.session_id, record.attachment_id), record);
   return record;
@@ -56,6 +59,8 @@ export function saveSessionAttachment(record: SessionAttachmentRecord): SessionA
 
 export function listSessionAttachments(sessionId: string): SessionAttachmentRecord[] {
   if (!getSession(sessionId)) return [];
+  const primary = listPrimarySessionAttachments(sessionId);
+  if (primary !== undefined) return primary;
   const storage = getJsonStorageBackend();
   const dirPath = sessionAttachmentDir(sessionId);
   const files = storage.listJsonFiles(dirPath);
@@ -73,6 +78,12 @@ export function listSessionAttachments(sessionId: string): SessionAttachmentReco
 }
 
 export function deleteSessionAttachment(sessionId: string, attachmentId: string): SessionAttachmentRecord | null {
+  const primary = deletePrimarySessionAttachment(sessionId, attachmentId);
+  if (primary !== undefined) {
+    if (!primary) return null;
+    getJsonStorageBackend().removeJson(sessionAttachmentPath(sessionId, attachmentId));
+    return primary;
+  }
   const attachment = listSessionAttachments(sessionId).find((item) => item.attachment_id === attachmentId);
   if (!attachment) return null;
   getJsonStorageBackend().removeJson(sessionAttachmentPath(sessionId, attachment.attachment_id));

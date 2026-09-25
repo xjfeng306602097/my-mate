@@ -1,0 +1,41 @@
+{
+  "date": "2026-09-16",
+  "scope": "Standalone UI/UX design prototype, not My Mate production E2E",
+  "artifact": "show-me-uiux-direction.html",
+  "sha256": "61990079972c62724bf94dcaa63c97fba50afc9ee50e19429fa87728ba7adf69",
+  "previous_sha256": "e972e44fc126096e5d1cf8646da04a114f88e49324690d2072965f4755958568",
+  "followUpChecks": {
+    "change": "CSS-only correction keeps the Settings entry available below 700px; product code is unchanged by this prototype correction",
+    "390x844": "Settings entry visible; opened its four groups and closed the dialog",
+    "320x720": "Settings entry and layout visually inspected; no horizontal page overflow observed",
+    "viewport": "Temporary override reset; prototype tab retained",
+    "scope": "Earlier six-state checks below apply to the previous hash; this follow-up verifies the narrow Settings change, not product E2E"
+  },
+  "checks": {
+    "scriptSyntax": "passed",
+    "desktopViewport": "1280x720 visually inspected",
+    "narrowViewport": "390x844 visually inspected; override reset",
+    "statesObserved": [
+      "new",
+      "plan",
+      "running",
+      "decision",
+      "failed",
+      "completed"
+    ],
+    "interactionsObserved": [
+      "new draft retained after switching to the running task and back",
+      "Approve and start changes the plan to running",
+      "runtime approval remains in execution stage",
+      "failed summary exposes preserved results and limited retry scope",
+      "completed task exposes deliverable files"
+    ]
+  },
+  "notVerified": [
+    "production Electron full flow",
+    "real Provider execution",
+    "native folder picker",
+    "service restart recovery",
+    "all prototype controls and keyboard paths"
+  ]
+}

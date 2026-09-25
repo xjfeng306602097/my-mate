@@ -3,7 +3,13 @@ import os from "node:os";
 import path from "node:path";
 import { randomUUID } from "node:crypto";
 import { CONVERSATION_TURN_LEASES_DIR } from "./config.js";
+import { isConversationCompatibilityWriteDisabled } from "./relational/compatibility-write-gate.js";
 import { nowIso } from "./utils.js";
+import {
+  acquirePrimaryConversationTurnLease,
+  readPrimaryConversationTurnLease,
+  updatePrimaryConversationTurnLease,
+} from "./relational/conversation/primary-store.js";
 
 export interface ConversationTurnLease {
   schema_version: 1 | 2;
@@ -18,6 +24,8 @@ export interface ConversationTurnLease {
   /** Process generation prevents a persisted lease from being mistaken for a new runtime instance. */
   instance_epoch?: string | null;
   request_id: string | null;
+  /** Canonical request payload digest binds a retry to the original command. */
+  request_digest?: string | null;
   acquired_at: string;
   heartbeat_at: string;
   heartbeat_sequence?: number;
@@ -189,6 +197,8 @@ export function resolveConversationTurnLeaseTtlMs(value = process.env.MY_MATE_CO
 }
 
 export function getConversationTurnLease(workspaceId: string, sessionId: string): ConversationTurnLease | null {
+  const relational = readPrimaryConversationTurnLease(sessionId);
+  if (relational !== undefined) return relational?.workspace_id === workspaceId ? relational : null;
   return readLease(leasePath(workspaceId, sessionId));
 }
 
@@ -201,11 +211,45 @@ export function acquireConversationTurnLease(input: {
   sessionId: string;
   ownerId?: string;
   requestId?: string | null;
+  requestDigest?: string | null;
   ttlMs?: number;
 }): ConversationTurnLease | null {
-  const filePath = leasePath(input.workspaceId, input.sessionId);
   const ownerId = input.ownerId || `${os.hostname()}:${process.pid}:${randomUUID()}`;
   const ttlMs = leaseTtlMs(input.ttlMs);
+  const relationalCurrent = readPrimaryConversationTurnLease(input.sessionId);
+  if (relationalCurrent !== undefined) {
+    if (active(relationalCurrent) && !reclaimableDeadLocalOwner(relationalCurrent)) return null;
+    const timestamp = nowIso();
+    const acquired = acquirePrimaryConversationTurnLease({
+      lease: {
+        schema_version: 2,
+        workspace_id: input.workspaceId,
+        session_id: input.sessionId,
+        owner_id: ownerId,
+        owner_host: os.hostname(),
+        owner_pid: process.pid,
+        instance_epoch: INSTANCE_EPOCH,
+        request_id: input.requestId?.trim() || null,
+        request_digest: input.requestDigest?.trim() || null,
+        acquired_at: timestamp,
+        heartbeat_at: timestamp,
+        heartbeat_sequence: 1,
+        ttl_ms: ttlMs,
+        expires_at: new Date(Date.now() + ttlMs).toISOString(),
+        status: "active",
+        cancel_requested_at: null,
+        cancel_reason: null,
+      },
+      replace: relationalCurrent ? {
+        lease_id: relationalCurrent.lease_id,
+        fencing_token: relationalCurrent.fencing_token,
+        heartbeat_sequence: relationalCurrent.heartbeat_sequence,
+      } : null,
+    }) || null;
+    if (acquired && !isConversationCompatibilityWriteDisabled()) writeLease(leasePath(input.workspaceId, input.sessionId), acquired);
+    return acquired;
+  }
+  const filePath = leasePath(input.workspaceId, input.sessionId);
   for (let attempt = 0; attempt < 3; attempt += 1) {
     const current = readLease(filePath);
     if (active(current) && !reclaimableDeadLocalOwner(current)) return null;
@@ -227,6 +271,7 @@ export function acquireConversationTurnLease(input: {
       owner_pid: process.pid,
       instance_epoch: INSTANCE_EPOCH,
       request_id: input.requestId?.trim() || null,
+      request_digest: input.requestDigest?.trim() || null,
       acquired_at: timestamp,
       heartbeat_at: timestamp,
       heartbeat_sequence: 1,
@@ -250,6 +295,22 @@ export function acquireConversationTurnLease(input: {
 }
 
 export function renewConversationTurnLease(lease: ConversationTurnLease, ttlMs?: number): ConversationTurnLease | null {
+  const relationalCurrent = readPrimaryConversationTurnLease(lease.session_id);
+  if (relationalCurrent !== undefined) {
+    if (!relationalCurrent || !active(relationalCurrent) || relationalCurrent.lease_id !== lease.lease_id ||
+        relationalCurrent.fencing_token !== lease.fencing_token) return null;
+    const renewedTtlMs = leaseTtlMs(ttlMs);
+    const renewed: ConversationTurnLease = {
+      ...relationalCurrent,
+      heartbeat_at: nowIso(),
+      heartbeat_sequence: (relationalCurrent.heartbeat_sequence || 0) + 1,
+      ttl_ms: renewedTtlMs,
+      expires_at: new Date(Date.now() + renewedTtlMs).toISOString(),
+    };
+    if (!updatePrimaryConversationTurnLease(renewed)) return null;
+    if (!isConversationCompatibilityWriteDisabled()) writeLease(leasePath(renewed.workspace_id, renewed.session_id), renewed);
+    return renewed;
+  }
   const filePath = leasePath(lease.workspace_id, lease.session_id);
   const current = readLease(filePath);
   if (!current || !active(current) || current.lease_id !== lease.lease_id || current.fencing_token !== lease.fencing_token) return null;
@@ -271,6 +332,19 @@ export function requestConversationTurnCancellation(input: {
   reason: string;
   requestId?: string | null;
 }): ConversationTurnLease | null {
+  const relationalCurrent = readPrimaryConversationTurnLease(input.sessionId);
+  if (relationalCurrent !== undefined) {
+    if (!isConversationTurnLeaseActive(relationalCurrent)) return null;
+    if (input.requestId?.trim() && relationalCurrent!.request_id !== input.requestId.trim()) return null;
+    const requested: ConversationTurnLease = {
+      ...relationalCurrent!,
+      cancel_requested_at: relationalCurrent!.cancel_requested_at || nowIso(),
+      cancel_reason: input.reason.trim().slice(0, 2_000) || "Conversation interruption requested.",
+    };
+    if (!updatePrimaryConversationTurnLease(requested)) return null;
+    if (!isConversationCompatibilityWriteDisabled()) writeLease(leasePath(requested.workspace_id, requested.session_id), requested);
+    return requested;
+  }
   const filePath = leasePath(input.workspaceId, input.sessionId);
   const current = readLease(filePath);
   if (!isConversationTurnLeaseActive(current)) return null;
@@ -285,6 +359,18 @@ export function requestConversationTurnCancellation(input: {
 }
 
 export function releaseConversationTurnLease(lease: ConversationTurnLease): boolean {
+  const relationalCurrent = readPrimaryConversationTurnLease(lease.session_id);
+  if (relationalCurrent !== undefined) {
+    if (!relationalCurrent || relationalCurrent.lease_id !== lease.lease_id || relationalCurrent.fencing_token !== lease.fencing_token) return false;
+    const timestamp = nowIso();
+    const released = { ...relationalCurrent, status: "released" as const, heartbeat_at: timestamp, expires_at: timestamp };
+    const updated = updatePrimaryConversationTurnLease(released);
+    if (updated) {
+      if (!isConversationCompatibilityWriteDisabled()) writeLease(leasePath(released.workspace_id, released.session_id), released);
+      heartbeatObservations.delete(relationalCurrent.lease_id);
+    }
+    return updated;
+  }
   const filePath = leasePath(lease.workspace_id, lease.session_id);
   const current = readLease(filePath);
   if (!current || current.lease_id !== lease.lease_id || current.fencing_token !== lease.fencing_token) return false;

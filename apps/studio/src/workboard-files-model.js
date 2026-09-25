@@ -25,6 +25,13 @@ export function filterWorkboardFileDeliverables(items) {
   ));
 }
 
+export function isGeneratedFileChangeSet(changeSet) {
+  if (changeSet?.origin === "artifact") return true;
+  return changeSet?.origin === "conversation" && changeSet.changes?.length > 0 &&
+    changeSet.changes.every((change) => change.kind === "added" &&
+      /\.(?:md|markdown|txt|csv|tsv|xlsx?|docx?|pptx?|pdf|png|jpe?g|gif|webp|svg|html?)$/iu.test(change.relative_path || ""));
+}
+
 function normalizedFileName(value) {
   return String(value || "")
     .replaceAll("\\", "/")
@@ -34,18 +41,31 @@ function normalizedFileName(value) {
     .toLocaleLowerCase() || "";
 }
 
-export function mergeArtifactWorkspaceItems(artifactItems, workspaceItems) {
+export function mergeArtifactWorkspaceItems(artifactItems, workspaceItems, detail = {}) {
   const artifacts = Array.isArray(artifactItems) ? artifactItems : [];
   const workspace = Array.isArray(workspaceItems) ? workspaceItems : [];
+  const publications = new Map();
+  for (const source of [
+    ...(detail?.messages || []).filter((message) => message.kind === "artifact_card").map((message) => message.content),
+    ...(detail?.artifacts || []),
+    ...(detail?.attachments || []),
+  ]) {
+    const reference = source?.metadata || source;
+    const artifactId = source?.artifact_id || source?.attachment_id;
+    const changeSetId = reference?.applied_change_set_id || reference?.pending_change_set_id;
+    const relativePath = reference?.applied_change_set_id ? reference.published_relative_path : reference?.pending_relative_path;
+    if (artifactId && changeSetId && relativePath) publications.set(artifactId, { changeSetId, relativePath });
+  }
   const consumedArtifacts = new Set();
   const mergedWorkspace = workspace.map((workspaceItem) => {
-    if (workspaceItem?.origin !== "artifact") return workspaceItem;
     const workspaceName = normalizedFileName(workspaceItem.relativePath || workspaceItem.title);
-    const artifactIndex = artifacts.findIndex((artifact, index) => (
-      !consumedArtifacts.has(index) &&
-      workspaceName &&
-      normalizedFileName(artifact?.title) === workspaceName
-    ));
+    const artifactIndex = artifacts.findIndex((artifact, index) => {
+      if (consumedArtifacts.has(index)) return false;
+      const reference = publications.get(artifact?.artifactId);
+      if (reference) return reference.changeSetId === workspaceItem.changeSetId &&
+        String(reference.relativePath).replaceAll("\\", "/") === String(workspaceItem.relativePath || "").replaceAll("\\", "/");
+      return workspaceItem?.origin === "artifact" && workspaceName && normalizedFileName(artifact?.title) === workspaceName;
+    });
     if (artifactIndex < 0) return workspaceItem;
     consumedArtifacts.add(artifactIndex);
     const artifact = artifacts[artifactIndex];

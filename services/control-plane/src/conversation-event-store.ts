@@ -3,6 +3,13 @@ import path from "node:path";
 import { CONVERSATION_EVENTS_DIR, getConversationEventRetentionConfig } from "./config.js";
 import { getJsonStorageBackend } from "./storage-backend.js";
 import { generateEventId, nowIso } from "./utils.js";
+import {
+  appendPrimaryConversationEvent,
+  deletePrimaryConversationEventsThrough,
+  latestPrimaryConversationEventSequence,
+  listPrimaryConversationEvents,
+  readPrimaryConversationEventByIdempotencyKey,
+} from "./relational/conversation/primary-store.js";
 
 export interface ConversationEventRecord {
   event_id: string;
@@ -192,6 +199,8 @@ function eventPageAfterName(sequence: number): string {
 }
 
 function storedEventPage(sessionId: string, afterSequence = 0, limit = 1_000): ConversationEventRecord[] {
+  const relational = listPrimaryConversationEvents(sessionId, afterSequence, limit);
+  if (relational !== undefined) return relational;
   const storage = getJsonStorageBackend();
   return storage.listJsonFilesPage(sessionDir(sessionId), {
     afterName: eventPageAfterName(afterSequence),
@@ -203,6 +212,8 @@ function storedEventPage(sessionId: string, afterSequence = 0, limit = 1_000): C
 }
 
 function hotEvents(sessionId: string): ConversationEventRecord[] {
+  const relational = listPrimaryConversationEvents(sessionId, 0, 1_000_000);
+  if (relational !== undefined) return relational;
   const storage = getJsonStorageBackend();
   return storage.listJsonFiles(sessionDir(sessionId))
     .map((file) => storage.readJson<unknown>(file))
@@ -266,6 +277,7 @@ function appendPrunedRange(ranges: ConversationEventPrunedRange[], next: Convers
 }
 
 function readColdEvents(workspaceId: string, sessionId: string, afterSequence: number, limit = Number.POSITIVE_INFINITY): ConversationEventRecord[] {
+  if (latestPrimaryConversationEventSequence(sessionId) !== undefined) return [];
   const storage = getJsonStorageBackend();
   const state = readTierState(workspaceId, sessionId);
   const events: ConversationEventRecord[] = [];
@@ -292,6 +304,10 @@ function allStoredEvents(workspaceId: string, sessionId: string): ConversationEv
 }
 
 function loadCursor(workspaceId: string, sessionId: string): ConversationEventCursor {
+  const relationalSequence = latestPrimaryConversationEventSequence(sessionId);
+  if (relationalSequence !== undefined) {
+    return { workspace_id: workspaceId, session_id: sessionId, last_sequence: relationalSequence, updated_at: nowIso() };
+  }
   const storage = getJsonStorageBackend();
   const file = cursorPath(sessionId);
   if (storage.exists(file)) {
@@ -352,6 +368,30 @@ export function listConversationEventPage(input: { workspaceId: string; sessionI
 
 export function latestConversationEventSequence(sessionId: string, workspaceId = "default"): number {
   return loadCursor(workspaceId, sessionId).last_sequence;
+}
+
+/** O(1) compatibility lookup for request receipts written before receipt rows. */
+export function readConversationEventByIdempotencyKey(input: {
+  workspaceId: string;
+  sessionId: string;
+  idempotencyKey: string;
+}): ConversationEventRecord | null {
+  const relational = readPrimaryConversationEventByIdempotencyKey(input.sessionId, input.idempotencyKey);
+  if (relational !== undefined) return relational?.workspace_id === input.workspaceId ? relational : null;
+  const storage = getJsonStorageBackend();
+  const file = idempotencyPath(input.sessionId, input.idempotencyKey);
+  if (!storage.exists(file)) return null;
+  try {
+    const indexed = storage.readJson<ConversationEventIdempotencyRecord>(file);
+    return indexed.workspace_id === input.workspaceId && indexed.session_id === input.sessionId &&
+      indexed.idempotency_key === input.idempotencyKey && isEvent(indexed.event)
+      ? indexed.event
+      : null;
+  } catch {
+    // Historical idempotency state is a guard: an unreadable entry is handled
+    // by request receipt recovery rather than inferred as a new command.
+    return null;
+  }
 }
 
 export function compactConversationEvents(input: {
@@ -440,6 +480,7 @@ export function compactConversationEvents(input: {
         storage.writeJson(tierStatePath(input.sessionId), purgedState);
       };
       if (storage.transaction) storage.transaction(write); else write();
+      deletePrimaryConversationEventsThrough(input.sessionId, Math.max(...expired.map((segment) => segment.through_sequence)));
       prunedEvents = expired.reduce((total, segment) => total + segment.event_count, 0);
       prunedSegments = expired.length;
       tierMetrics.pruned_events += prunedEvents;
@@ -503,6 +544,39 @@ export function appendConversationEvent(input: {
 }): ConversationEventRecord {
   const storage = getJsonStorageBackend();
   const idempotencyKey = input.idempotencyKey?.trim() || null;
+  const relational = appendPrimaryConversationEvent({
+    event_id: generateEventId(),
+    workspace_id: input.workspaceId,
+    session_id: input.sessionId,
+    orchestration_event_id: input.orchestrationEventId || null,
+    type: input.type,
+    payload: structuredClone(input.payload),
+    idempotency_key: idempotencyKey,
+    created_at: nowIso(),
+  });
+  if (relational !== undefined) {
+    const mirror = () => {
+      storage.writeJson(cursorPath(input.sessionId), {
+        workspace_id: input.workspaceId,
+        session_id: input.sessionId,
+        last_sequence: relational.sequence,
+        updated_at: relational.created_at,
+      });
+      if (idempotencyKey) storage.writeJson(idempotencyPath(input.sessionId, idempotencyKey), {
+        workspace_id: input.workspaceId,
+        session_id: input.sessionId,
+        idempotency_key: idempotencyKey,
+        event: relational,
+      } satisfies ConversationEventIdempotencyRecord);
+      storage.writeJson(eventPath(input.sessionId, relational.sequence, relational.event_id), relational);
+    };
+    if (storage.transaction) storage.transaction(mirror); else mirror();
+    maybeCompactConversationEvents(input.workspaceId, input.sessionId, relational.sequence);
+    for (const listener of listeners.get(input.sessionId) || []) {
+      try { listener(relational); } catch { /* Event observers cannot change persistence. */ }
+    }
+    return relational;
+  }
   if (idempotencyKey) {
     const indexedPath = idempotencyPath(input.sessionId, idempotencyKey);
     if (storage.exists(indexedPath)) {

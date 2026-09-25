@@ -14,6 +14,10 @@
       "types": "./dist/runtime-protocol.d.ts",
       "import": "./dist/runtime-protocol.js"
     },
+    "./harness-contract": {
+      "types": "./dist/harness-contract.d.ts",
+      "import": "./dist/harness-contract.js"
+    },
     "./identity": {
       "types": "./dist/identity.d.ts",
       "import": "./dist/identity.js"
@@ -45,7 +49,7 @@
     "build": "tsc -p tsconfig.json",
     "check": "npm run check:generated && tsc -p tsconfig.json --noEmit",
     "pretest": "npm run build",
-    "test": "node --test test/control-plane.test.mjs test/domain-lifecycle.test.mjs"
+    "test": "node --test test/control-plane.test.mjs test/domain-lifecycle.test.mjs test/harness-contract.test.mjs"
   },
   "devDependencies": {
     "openapi-typescript": "^7.10.1",

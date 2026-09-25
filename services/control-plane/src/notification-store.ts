@@ -2,6 +2,8 @@ import { randomUUID } from "node:crypto";
 import path from "node:path";
 import { NOTIFICATIONS_DIR } from "./config.js";
 import { getJsonStorageBackend } from "./storage-backend.js";
+import { listPrimaryNotifications, readPrimaryNotification, writePrimaryNotification } from "./relational/artifact-governance/primary-store.js";
+import { readPrimaryNotificationProjectionCursor, writePrimaryNotificationProjectionCursor } from "./relational/artifact-governance/extended-primary-store.js";
 import { nowIso } from "./utils.js";
 
 export type NotificationKind =
@@ -77,17 +79,22 @@ export function createNotification(input: Omit<NotificationRecord, "notification
   };
   const existing = getNotification(record.workspace_id, record.notification_id);
   if (existing) return existing;
+  writePrimaryNotification(record);
   storage.writeJson(notificationPath(record.workspace_id, record.notification_id), record);
   return record;
 }
 
 export function getNotification(workspaceId: string, notificationId: string): NotificationRecord | null {
+  const relational = readPrimaryNotification(workspaceId, notificationId);
+  if (relational !== undefined) return relational;
   const storage = getJsonStorageBackend();
   const file = storedNotificationPath(workspaceId, notificationId);
   return storage.exists(file) ? storage.readJson<NotificationRecord>(file) : null;
 }
 
 export function listNotifications(workspaceId: string, status: "active" | "unread" | "all" = "active"): NotificationRecord[] {
+  const relational = listPrimaryNotifications(workspaceId, status);
+  if (relational !== undefined) return relational;
   const storage = getJsonStorageBackend();
   return storage.listJsonFiles(notificationDir(workspaceId))
     .map((file) => storage.readJson<NotificationRecord>(file))
@@ -105,6 +112,7 @@ export function updateNotificationState(
   const timestamp = nowIso();
   if (action === "read") record.read_at = record.read_at || timestamp;
   else record.dismissed_at = record.dismissed_at || timestamp;
+  writePrimaryNotification(record);
   getJsonStorageBackend().writeJson(storedNotificationPath(workspaceId, notificationId), record);
   return record;
 }
@@ -113,6 +121,8 @@ export function getNotificationProjectionCursor(
   workspaceId: string,
   projection: string,
 ): NotificationProjectionCursor | null {
+  const relational = readPrimaryNotificationProjectionCursor<NotificationProjectionCursor>(workspaceId, projection);
+  if (relational !== undefined) return relational;
   const storage = getJsonStorageBackend();
   const file = notificationProjectionPath(workspaceId, projection);
   if (!storage.exists(file)) return null;
@@ -150,6 +160,7 @@ export function saveNotificationProjectionCursor(input: {
     initialized_at: existing?.initialized_at || input.initializedAt || timestamp,
     updated_at: timestamp,
   };
+  writePrimaryNotificationProjectionCursor(record);
   getJsonStorageBackend().writeJson(
     notificationProjectionPath(input.workspaceId, input.projection),
     record,

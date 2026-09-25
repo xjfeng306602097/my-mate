@@ -57,6 +57,78 @@ export interface RuntimeWorkerRunResult {
   evidence: WorkerEvidence[];
 }
 
+const FAILURE_ROUTING_PORTS = new Set(["failure", "failed", "error", "rejected"]);
+
+export function buildRuntimeWorkerEvents(
+  job: RuntimeWorkerJob,
+  workerId: string,
+  result: HarnessResult,
+): WorkerEvent[] {
+  const timeline: Array<
+    | { kind: "report"; report: NormalizedExecutionReport }
+    | { kind: "handoff"; handoff: NonNullable<typeof result.handoffs>[number] }
+  > = [];
+  const successHandoffs = (result.handoffs || []).filter(
+    (handoff) => !FAILURE_ROUTING_PORTS.has(handoff.port.trim().toLowerCase()),
+  );
+  const failureHandoffs = (result.handoffs || []).filter(
+    (handoff) => FAILURE_ROUTING_PORTS.has(handoff.port.trim().toLowerCase()),
+  );
+  let successHandoffsAdded = false;
+  let failureHandoffsAdded = false;
+  for (const report of result.reports) {
+    // A handoff makes downstream nodes eligible, so it is only valid once this
+    // job is about to report successful completion.
+    if (!successHandoffsAdded && report.status === "completed") {
+      for (const handoff of successHandoffs) {
+        timeline.push({ kind: "handoff", handoff });
+      }
+      successHandoffsAdded = true;
+    }
+    if (!failureHandoffsAdded && report.status === "failed") {
+      for (const handoff of failureHandoffs) {
+        timeline.push({ kind: "handoff", handoff });
+      }
+      failureHandoffsAdded = true;
+    }
+    timeline.push({ kind: "report", report });
+  }
+  return timeline.map((item, index) => {
+    const sequence = index + 1;
+    const common = (kind: WorkerEvent["kind"], createdAt: string) => ({
+      event_id: `${job.job_id}:evt:${sequence}`,
+      idempotency_key: runtimeEventIdempotencyKey({
+        runId: job.run_id,
+        nodeRunId: job.node_run_id,
+        jobId: job.job_id,
+        sequence,
+        kind,
+      }),
+      sequence,
+      kind,
+      job_id: job.job_id,
+      run_id: job.run_id,
+      node_run_id: job.node_run_id,
+      worker_id: workerId,
+      created_at: createdAt,
+    });
+    if (item.kind === "handoff") {
+      const kind = "worker.handoff" as const;
+      return {
+        ...common(kind, item.handoff.created_at || nowIso()),
+        kind,
+        handoff: item.handoff,
+      } satisfies WorkerEvent;
+    }
+    const kind = eventKindFromReportStatus(item.report.status);
+    return {
+      ...common(kind, item.report.created_at || nowIso()),
+      kind,
+      report: item.report,
+    } satisfies WorkerEvent;
+  });
+}
+
 export async function runRuntimeWorkerJob(
   job: RuntimeWorkerJob,
   options?: {
@@ -138,60 +210,8 @@ export async function runRuntimeWorkerJob(
       handoff.content_ref = deliverables[0]?.storage_uri || null;
     }
   }
-  const timeline: Array<
-    | { kind: "report"; report: NormalizedExecutionReport }
-    | { kind: "handoff"; handoff: NonNullable<typeof result.handoffs>[number] }
-  > = [];
-  let handoffsAdded = false;
-  for (const report of result.reports) {
-    timeline.push({ kind: "report", report });
-    if (!handoffsAdded && report.status === "running") {
-      for (const handoff of result.handoffs || []) {
-        timeline.push({ kind: "handoff", handoff });
-      }
-      handoffsAdded = true;
-    }
-  }
-  if (!handoffsAdded) {
-    for (const handoff of result.handoffs || []) {
-      timeline.push({ kind: "handoff", handoff });
-    }
-  }
   return {
-    events: timeline.map((item, index) => {
-      const sequence = index + 1;
-      const common = (kind: WorkerEvent["kind"], createdAt: string) => ({
-        event_id: `${job.job_id}:evt:${sequence}`,
-        idempotency_key: runtimeEventIdempotencyKey({
-          runId: job.run_id,
-          nodeRunId: job.node_run_id,
-          jobId: job.job_id,
-          sequence,
-          kind,
-        }),
-        sequence,
-        kind,
-        job_id: job.job_id,
-        run_id: job.run_id,
-        node_run_id: job.node_run_id,
-        worker_id: workerId,
-        created_at: createdAt,
-      });
-      if (item.kind === "handoff") {
-        const kind = "worker.handoff" as const;
-        return {
-          ...common(kind, item.handoff.created_at || nowIso()),
-          kind,
-          handoff: item.handoff,
-        } satisfies WorkerEvent;
-      }
-      const kind = eventKindFromReportStatus(item.report.status);
-      return {
-        ...common(kind, item.report.created_at || nowIso()),
-        kind,
-        report: item.report,
-      } satisfies WorkerEvent;
-    }),
+    events: buildRuntimeWorkerEvents(job, workerId, result),
     evidence,
   };
 }

@@ -10,12 +10,15 @@ import { getJsonStorageBackend } from "./storage-backend.js";
 import type { MemoryCandidateRecord, MemoryMaintenanceResult, MemoryMaintenanceSweepResult } from "./types.js";
 import { nowIso } from "./utils.js";
 import { listWorkspaceRecords } from "./workspace-store.js";
+import { readPrimaryMemoryOperationResult, writePrimaryMemoryOperationResult } from "./relational/memory/primary-store.js";
 
 function maintenancePath(workspaceId: string): string {
   return path.join(MEMORY_MAINTENANCE_DIR, `${encodeURIComponent(workspaceId)}.json`);
 }
 
 export function getLastMemoryMaintenance(workspaceId = getActiveWorkspaceId() || "default"): MemoryMaintenanceResult | null {
+  const relational = readPrimaryMemoryOperationResult<MemoryMaintenanceResult>(workspaceId, "maintenance");
+  if (relational !== undefined) return relational;
   const file = maintenancePath(workspaceId);
   const storage = getJsonStorageBackend();
   return storage.exists(file) ? storage.readJson<MemoryMaintenanceResult>(file) : null;
@@ -66,6 +69,7 @@ function runCurrentWorkspaceMemoryMaintenance(): MemoryMaintenanceResult {
     duration_ms: Date.now() - startedAt,
     completed_at: nowIso(),
   };
+  writePrimaryMemoryOperationResult(workspaceId, `maintenance:${result.completed_at}`, "maintenance", result, result.completed_at);
   storage.writeJson(maintenancePath(workspaceId), result);
   recordMemoryMaintenance(retrievalRebuilt, migration);
   return result;

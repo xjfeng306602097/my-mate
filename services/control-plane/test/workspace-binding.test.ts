@@ -8,6 +8,8 @@ import {
   upsertProviderConnection,
 } from "../src/provider-connection-store.js";
 import { createSession, getSession } from "../src/session-store.js";
+import { getLocalProject, registerLocalProject } from "../src/local-project-store.js";
+import { runWithSystemWorkspaceContext } from "../src/request-security.js";
 import { getBrowserPreview } from "../src/browser-preview-store.js";
 import { getRun } from "../src/run-store.js";
 import {
@@ -27,6 +29,60 @@ import {
   seedTemplate,
   startTestServer,
 } from "./helpers.js";
+
+test("local Project registrations stay isolated by Control Plane Workspace", () => {
+  resetTestRoot();
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "my-mate-project-workspace-"));
+  try {
+    const first = runWithSystemWorkspaceContext("workspace-a", () => registerLocalProject({
+      workspaceId: "workspace-a",
+      desktopInstanceId: "desktop-shared",
+      capabilityId: "capability-a",
+      rootPath: root,
+    }));
+    const second = runWithSystemWorkspaceContext("workspace-b", () => registerLocalProject({
+      workspaceId: "workspace-b",
+      desktopInstanceId: "desktop-shared",
+      capabilityId: "capability-b",
+      rootPath: root,
+    }));
+    assert.notEqual(second.project_id, first.project_id);
+    assert.equal(first.workspace_id, "workspace-a");
+    assert.equal(second.workspace_id, "workspace-b");
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("Desktop binding creates the Project in the Session Workspace", async () => {
+  resetTestRoot();
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "my-mate-project-binding-workspace-"));
+  const server = await startTestServer({ desktopBridgeToken: "desktop-workspace-secret" });
+  try {
+    const created = await postJson(`${server.baseUrl}/api/sessions`, {
+      initial_message: "Use this Workspace",
+      created_by: "test",
+      defer_conversation_reply: true,
+    }, { "x-my-mate-workspace-id": "workspace-custom" });
+    assert.equal(created.status, 201);
+    const sessionId = created.body.session.session_id as string;
+    const bound = await postJson(`${server.baseUrl}/api/internal/desktop/workspace-bindings`, {
+      session_id: sessionId,
+      desktop_instance_id: "desktop-custom",
+      capability_id: "capability-custom",
+      root_path: root,
+      access: "snapshot-read",
+      scope: "session",
+    }, { authorization: "Bearer desktop-workspace-secret" });
+    assert.equal(bound.status, 201, JSON.stringify(bound.body));
+    const projectId = bound.body.project.project_id as string;
+    assert.equal(getLocalProject(projectId)?.workspace_id, "workspace-custom");
+    assert.equal(getSession(sessionId)?.metadata.local_project_id, projectId);
+  } finally {
+    await server.close();
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
 
 test("Desktop Workspace Bindings upgrade access in place and never silently downgrade", () => {
   resetTestRoot();

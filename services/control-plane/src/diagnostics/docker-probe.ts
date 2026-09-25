@@ -5,6 +5,7 @@ import { spawn } from "node:child_process";
 import { RUNTIME_PROTOCOL_VERSION } from "../runtime-protocol.js";
 import { deriveRuntimeWorkerToken } from "../runtime-worker-auth.js";
 import { runtimeWorkerWebSocketUrl } from "../runtime-worker-hub.js";
+import { managerEndpointFromUrl } from "../runtime-worker-network-policy.js";
 import type {
   DoctorCommandResult,
   DoctorCommandRunner,
@@ -112,6 +113,9 @@ export async function runDockerWorkerRegistrationProbe(input: {
   const workerId = `doctor-${suffix}`;
   const containerName = `my-mate-doctor-${suffix}`;
   const token = deriveRuntimeWorkerToken(workerId);
+  const managerUrl = dockerManagerUrl(input.publicBaseUrl, workerId);
+  const manager = managerEndpointFromUrl(managerUrl);
+  if (!manager) throw new Error("Docker Worker registration probe requires a Manager WebSocket URL.");
   input.workerHub.expectWorker({
     workerId,
     token,
@@ -128,12 +132,25 @@ export async function runDockerWorkerRegistrationProbe(input: {
         "--rm",
         "--name",
         containerName,
+        ...(manager.host === "host.docker.internal"
+          ? ["--add-host", "host.docker.internal:host-gateway"]
+          : []),
         "-e",
-        `MY_MATE_MANAGER_WS_URL=${dockerManagerUrl(input.publicBaseUrl, workerId)}`,
+        `MY_MATE_MANAGER_WS_URL=${managerUrl}`,
         "-e",
         `MY_MATE_WORKER_ID=${workerId}`,
         "-e",
         `MY_MATE_WORKER_TOKEN=${token}`,
+        // The probe only reaches its Manager. This is an application fetch
+        // guard, not a substitute for a network isolation policy.
+        "-e",
+        "MY_MATE_RUNTIME_WORKER_EGRESS_MODE=allowlist",
+        "-e",
+        `MY_MATE_RUNTIME_WORKER_EGRESS_ALLOWLIST=${manager.endpoint}`,
+        "-e",
+        `MY_MATE_RUNTIME_WORKER_MANAGER_PORT=${manager.port}`,
+        "-e",
+        "MY_MATE_RUNTIME_WORKER_ALLOW_UNRESTRICTED_EGRESS=0",
         input.image,
       ],
       timeoutMs: 30_000,

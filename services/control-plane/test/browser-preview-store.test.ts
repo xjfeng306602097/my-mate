@@ -1,14 +1,17 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { createHash } from "node:crypto";
 import {
   closeBrowserPreview,
   closeBrowserPreviewsForBinding,
   getBrowserPreview,
   listBrowserPreviews,
+  listPendingServicePreviews,
   markBrowserPreviewsStale,
   publicBrowserPreview,
   reconcileBrowserPreviews,
   registerBrowserPreview,
+  registerServicePreview,
   updateBrowserPreviewState,
 } from "../src/browser-preview-store.js";
 import { resetTestRoot } from "./helpers.js";
@@ -225,4 +228,71 @@ test("browser Preview reconcile refreshes live native surfaces and stales missed
   });
   assert.equal(closeBrowserPreviewsForBinding("wsbind_close")[0]?.preview_session_id, byBinding.preview_session_id);
   assert.equal(getBrowserPreview(byBinding.session_id, byBinding.preview_session_id)?.status, "closed");
+});
+
+test("origin-only service Previews mount via pending reconciliation without a static entry", () => {
+  resetTestRoot();
+  const capabilityId = "workspace-capability-secret";
+  const capabilityDigest = createHash("sha256").update(capabilityId).digest("hex");
+
+  const preview = registerServicePreview({
+    workspaceId: "default",
+    sessionId: "session-service",
+    allowedOrigin: "http://127.0.0.1:49999",
+    workspaceBindingId: "wsbind_service",
+    rootFingerprint: PREVIEW_ROOT_FINGERPRINT,
+    capabilityDigest,
+    desktopInstanceId: "desktop-service",
+  });
+  assert.match(preview.preview_session_id, /^preview_[A-Za-z0-9-]+$/u);
+  assert.equal(preview.entry_relative_path, "");
+  assert.equal(preview.root_relative_path, ".");
+  assert.equal(preview.allowed_origin, "http://127.0.0.1:49999");
+  assert.equal(preview.workspace_capability_digest, capabilityDigest);
+  assert.equal(preview.mount_status, "unmounted");
+  assert.equal(preview.status, "ready");
+
+  // An unclaimed service Preview must not be staled as a replaced runtime
+  // before the Desktop mounts it through the pending-preview flow.
+  const reconciled = reconcileBrowserPreviews({
+    desktopInstanceId: "desktop-service",
+    activeRuntimeId: "runtime-service",
+    livePreviewSessionIds: [],
+  });
+  assert.equal(reconciled.stale.some((item) => item.preview_session_id === preview.preview_session_id), false);
+  assert.equal(getBrowserPreview("session-service", preview.preview_session_id)?.status, "ready");
+
+  // A service Preview is pending only for its own Desktop instance, while a
+  // static-file Preview registered for the same Desktop must not be offered.
+  registerBrowserPreview({
+    workspaceId: "default",
+    sessionId: "session-static",
+    previewSessionId: "preview_52345678-1234-1234-1234-123456789abc",
+    allowedOrigin: "http://127.0.0.1:4321",
+    entryRelativePath: "dist/index.html",
+    rootRelativePath: "dist",
+    workspaceBindingId: "wsbind_static",
+    previewRootFingerprint: PREVIEW_ROOT_FINGERPRINT,
+    desktopInstanceId: "desktop-service",
+    desktopRuntimeId: "runtime-service",
+    workspaceCapabilityId: capabilityId,
+  });
+
+  const pending = listPendingServicePreviews("desktop-service");
+  assert.equal(pending.length, 1);
+  assert.equal(pending[0].preview_session_id, preview.preview_session_id);
+
+  const otherDesktop = listPendingServicePreviews("desktop-other");
+  assert.equal(otherDesktop.length, 0);
+
+  // Marking the service Preview mounted removes it from the pending set and
+  // binds it to the claiming Desktop runtime.
+  updateBrowserPreviewState({
+    sessionId: "session-service",
+    previewSessionId: preview.preview_session_id,
+    mounted: true,
+    desktopRuntimeId: "runtime-service",
+  });
+  assert.equal(listPendingServicePreviews("desktop-service").length, 0);
+  assert.equal(getBrowserPreview("session-service", preview.preview_session_id)?.desktop_runtime_id, "runtime-service");
 });

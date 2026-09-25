@@ -5,9 +5,12 @@ import { getActiveWorkspaceId } from "./request-security.js";
 import type {
   CreateTemplateRequest,
   DeriveTemplateRequest,
+  DeriveFromSharedTemplateRequest,
+  ImportTemplateRequest,
   TemplateLineageResponse,
   TemplateVersioningMetadata,
   UpdateTemplateRequest,
+  WorkflowTemplateExport,
   WorkflowTemplateRecord,
 } from "./types.js";
 import { ensureDir, isPlainObject, nowIso, slugify, writeJsonAtomic } from "./utils.js";
@@ -19,6 +22,8 @@ import {
   rebindAgentBindingSnapshot,
 } from "./agent-runtime-store.js";
 import { recordLegacyCompatibilityReads, type LegacyCompatibilityReadInput } from "./legacy-compatibility-telemetry.js";
+import { listPrimaryWorkflowTemplates, readPrimaryWorkflowTemplate, writePrimaryWorkflowTemplate } from "./relational/registry/primary-store.js";
+import { getMemoryShare } from "./memory-sharing-store.js";
 
 function templatePath(templateId: string): string {
   return path.join(TEMPLATES_DIR, `${templateId}.json`);
@@ -34,8 +39,16 @@ function canonicalizeTemplate(template: WorkflowTemplateRecord): WorkflowTemplat
   const legacy = template as WorkflowTemplateRecord & {
     agent_profile_bindings?: Record<string, unknown>;
   };
-  const { agent_profile_bindings: _legacyBindings, ...canonicalTemplate } = legacy;
   const compatibilityReads: LegacyCompatibilityReadInput[] = [];
+  if (Object.prototype.hasOwnProperty.call(legacy, "agent_profile_bindings")) {
+    compatibilityReads.push({
+      workspaceId: template.workspace_scope,
+      kind: "workflow_agent_profile",
+      resourceId: template.template_id,
+      field: "agent_profile_bindings",
+    });
+  }
+  const { agent_profile_bindings: _legacyBindings, ...canonicalTemplate } = legacy;
   const nodes = template.nodes.map((node) => {
     const legacyNode = node as typeof node & { agent_profile?: string | null; openclaw_agent_id?: string | null };
     if (legacyNode.agent_profile?.trim()) {
@@ -146,6 +159,7 @@ function saveTemplate(template: WorkflowTemplateRecord): WorkflowTemplateRecord 
   }
   const canonical = canonicalizeTemplate(template);
   assertValidTemplate(canonical);
+  writePrimaryWorkflowTemplate(canonical as unknown as Record<string, unknown>);
   writeJsonAtomic(templatePath(canonical.template_id), canonical);
   return canonical;
 }
@@ -156,7 +170,7 @@ function resolveTemplateId(preferredId: string): string {
   let candidate = baseId;
   let suffix = 2;
 
-  while (storage.exists(templatePath(candidate))) {
+  while (storage.exists(templatePath(candidate)) || Boolean(readPrimaryWorkflowTemplate(candidate))) {
     candidate = `${baseId}-${suffix}`;
     suffix += 1;
   }
@@ -243,7 +257,7 @@ function resolveTemplateIdForClone(input: {
       ? slugify(input.preferredId)
       : "";
   if (preferred) {
-    if (storage.exists(templatePath(preferred))) {
+    if (storage.exists(templatePath(preferred)) || Boolean(readPrimaryWorkflowTemplate(preferred))) {
       throw new Error("TEMPLATE_EXISTS");
     }
     return preferred;
@@ -253,6 +267,8 @@ function resolveTemplateIdForClone(input: {
 
 export function listTemplates(): WorkflowTemplateRecord[] {
   const storage = getJsonStorageBackend();
+  const primary = listPrimaryWorkflowTemplates(getActiveWorkspaceId() || undefined);
+  if (primary) return primary.map((record) => canonicalizeTemplate(record as unknown as WorkflowTemplateRecord)).sort((a, b) => b.updated_at.localeCompare(a.updated_at));
   const files = storage.listJsonFiles(TEMPLATES_DIR);
   const activeWorkspaceId = getActiveWorkspaceId();
   const templates = files
@@ -429,6 +445,13 @@ export function migrateWorkflowProviderConnectionBindings(input: {
 
 export function getTemplate(templateId: string): WorkflowTemplateRecord | null {
   const storage = getJsonStorageBackend();
+  const primary = readPrimaryWorkflowTemplate(templateId);
+  if (primary !== undefined) {
+    if (!primary) return null;
+    const normalized = canonicalizeTemplate(primary as unknown as WorkflowTemplateRecord);
+    const activeWorkspaceId = getActiveWorkspaceId();
+    return activeWorkspaceId && normalized.workspace_scope !== activeWorkspaceId ? null : normalized;
+  }
   const filePath = templatePath(templateId);
   if (!storage.exists(filePath)) {
     return null;
@@ -436,6 +459,22 @@ export function getTemplate(templateId: string): WorkflowTemplateRecord | null {
   const template = loadTemplate(filePath);
   const activeWorkspaceId = getActiveWorkspaceId();
   return activeWorkspaceId && template.workspace_scope !== activeWorkspaceId ? null : template;
+}
+
+/** Read a template from an explicitly authorized source Workspace. Ordinary
+ * request paths must continue using getTemplate() for workspace isolation. */
+export function getTemplateForWorkspace(templateId: string, workspaceId: string): WorkflowTemplateRecord | null {
+  const storage = getJsonStorageBackend();
+  const primary = readPrimaryWorkflowTemplate(templateId);
+  if (primary !== undefined) {
+    if (!primary) return null;
+    const normalized = canonicalizeTemplate(primary as unknown as WorkflowTemplateRecord);
+    return normalized.workspace_scope === workspaceId ? normalized : null;
+  }
+  const filePath = templatePath(templateId);
+  if (!storage.exists(filePath)) return null;
+  const template = loadTemplate(filePath);
+  return template.workspace_scope === workspaceId ? template : null;
 }
 
 export function createTemplate(input: CreateTemplateRequest): WorkflowTemplateRecord {
@@ -448,7 +487,8 @@ export function createTemplate(input: CreateTemplateRequest): WorkflowTemplateRe
       : "";
   const templateId = explicitTemplateId || resolveTemplateId(input.name);
 
-  if (explicitTemplateId && storage.exists(templatePath(templateId))) {
+  const primaryExisting = readPrimaryWorkflowTemplate(templateId);
+  if (explicitTemplateId && (storage.exists(templatePath(templateId)) || Boolean(primaryExisting))) {
     throw new Error("TEMPLATE_EXISTS");
   }
 
@@ -664,6 +704,188 @@ export function createNextTemplateVersion(
       generation: sourceVersioning.generation + 1,
     }),
   );
+}
+
+const EXPORT_REDACTED_KEY = /(?:secret|password|credential|api[_-]?key|private[_-]?key|authorization|cookie|provider_connection|connection_revision|workspace_id|workspace_scope|host_path|runtime_credential|(?:^|[_-])(?:access|refresh)?[_-]?token$)/iu;
+
+function sanitizeExportValue(value: unknown, key?: string): unknown {
+  if (key && EXPORT_REDACTED_KEY.test(key)) return undefined;
+  if (Array.isArray(value)) return value.map((item) => sanitizeExportValue(item));
+  if (isPlainObject(value)) {
+    const output: Record<string, unknown> = {};
+    for (const [childKey, childValue] of Object.entries(value)) {
+      const sanitized = sanitizeExportValue(childValue, childKey);
+      if (sanitized !== undefined) output[childKey] = sanitized;
+    }
+    return output;
+  }
+  return value;
+}
+
+function portableNodes(template: WorkflowTemplateRecord): WorkflowTemplateRecord["nodes"] {
+  return template.nodes.map((node) => {
+    const { agent_profile: _legacyAgentProfile, openclaw_agent_id: _legacyOpenClaw, ...portableNode } = node as WorkflowTemplateRecord["nodes"][number] & { agent_profile?: string | null; openclaw_agent_id?: string | null };
+    return {
+      ...portableNode,
+      // Agent bindings and provider connections are Workspace-local. A consumer
+      // must bind an Agent in the destination Workspace before execution.
+      agent_id: null,
+      agent_version: null,
+      agent_binding_snapshot: null,
+      config: (sanitizeExportValue(node.config) || {}) as Record<string, unknown>,
+    };
+  });
+}
+
+function exportTemplateFromRecord(template: WorkflowTemplateRecord): WorkflowTemplateExport {
+  return {
+    schema_version: 1,
+    kind: "workflow_template",
+    exported_at: nowIso(),
+    source: {
+      template_id: template.template_id,
+      version: template.version,
+      name: template.name,
+    },
+    template: {
+      name: template.name,
+      description: template.description,
+      input_schema: (sanitizeExportValue(template.input_schema) || {}) as Record<string, unknown>,
+      policy: (sanitizeExportValue(template.policy) || {}) as WorkflowTemplateRecord["policy"],
+      nodes: portableNodes(template),
+      edges: template.edges.map((edge) => ({ ...edge })),
+      metadata: (sanitizeExportValue(template.metadata) || {}) as Record<string, unknown>,
+    },
+  };
+}
+
+export function exportTemplate(templateId: string): WorkflowTemplateExport {
+  const template = getTemplate(templateId);
+  if (!template) throw new Error("TEMPLATE_NOT_FOUND");
+  return exportTemplateFromRecord(template);
+}
+
+function parsePortableTemplate(value: unknown): {
+  payload: Omit<WorkflowTemplateExport["template"], "metadata"> & { metadata?: Record<string, unknown> };
+  source: WorkflowTemplateExport["source"] | null;
+  exportedAt: string | null;
+} {
+  if (!isPlainObject(value)) throw new Error("TEMPLATE_IMPORT_INVALID");
+  const envelope = value.kind === "workflow_template" && isPlainObject(value.template)
+    ? value
+    : null;
+  const candidate = envelope ? envelope.template : value;
+  if (!isPlainObject(candidate)) throw new Error("TEMPLATE_IMPORT_INVALID");
+  if (typeof candidate.name !== "string" || !candidate.name.trim() ||
+      typeof candidate.description !== "string" ||
+      !isPlainObject(candidate.input_schema) || !isPlainObject(candidate.policy) ||
+      !Array.isArray(candidate.nodes) || !Array.isArray(candidate.edges)) {
+    throw new Error("TEMPLATE_IMPORT_INVALID");
+  }
+  const source = envelope && isPlainObject(envelope.source) &&
+    typeof envelope.source.template_id === "string" &&
+    typeof envelope.source.version === "number" &&
+    typeof envelope.source.name === "string"
+    ? {
+        template_id: envelope.source.template_id,
+        version: envelope.source.version,
+        name: envelope.source.name,
+      }
+    : null;
+  return {
+    payload: {
+      name: candidate.name,
+      description: candidate.description,
+      input_schema: candidate.input_schema as Record<string, unknown>,
+      policy: candidate.policy as unknown as WorkflowTemplateRecord["policy"],
+      nodes: candidate.nodes as WorkflowTemplateRecord["nodes"],
+      edges: candidate.edges as WorkflowTemplateRecord["edges"],
+      metadata: isPlainObject(candidate.metadata) ? candidate.metadata as Record<string, unknown> : {},
+    },
+    source,
+    exportedAt: envelope && typeof envelope.exported_at === "string" ? envelope.exported_at : null,
+  };
+}
+
+export function importTemplate(input: ImportTemplateRequest | unknown): WorkflowTemplateRecord {
+  const body = isPlainObject(input) ? input : {};
+  const candidate = "template" in body ? body.template : body;
+  const parsed = parsePortableTemplate(candidate);
+  const requestedId = typeof body.template_id === "string" && body.template_id.trim()
+    ? body.template_id.trim()
+    : undefined;
+  const name = typeof body.name === "string" && body.name.trim() ? body.name.trim() : parsed.payload.name;
+  const description = typeof body.description === "string" ? body.description : parsed.payload.description;
+  const metadata = {
+    ...parsed.payload.metadata,
+    ...(isPlainObject(body.metadata) ? body.metadata : {}),
+    import_source: parsed.source
+      ? { ...parsed.source, exported_at: parsed.exportedAt }
+      : undefined,
+  };
+  const createInput: CreateTemplateRequest = {
+    template_id: requestedId,
+    name,
+    description,
+    input_schema: parsed.payload.input_schema,
+    policy: parsed.payload.policy,
+    nodes: portableNodes({
+      ...(parsed.payload as WorkflowTemplateRecord),
+      template_id: requestedId || "import",
+      version: 1,
+      status: "draft",
+      workspace_scope: getActiveWorkspaceId() || "default",
+      metadata,
+      created_at: nowIso(),
+      updated_at: nowIso(),
+      published_at: null,
+    }),
+    edges: parsed.payload.edges,
+    metadata,
+  };
+  if (!assertTemplateDraftBody(createInput) || !createInput.name.trim() || !createInput.description.trim()) {
+    throw new Error("TEMPLATE_IMPORT_INVALID");
+  }
+  return createTemplate(createInput);
+}
+
+export function deriveTemplateFromShared(
+  input: DeriveFromSharedTemplateRequest,
+): WorkflowTemplateRecord {
+  const share = getMemoryShare(input.share_id);
+  const activeWorkspaceId = getActiveWorkspaceId() || "default";
+  if (!share || share.status !== "active") throw new Error("TEMPLATE_SHARE_NOT_FOUND");
+  if (share.source_workspace_id !== activeWorkspaceId && !share.target_workspace_ids.includes(activeWorkspaceId)) {
+    throw new Error("TEMPLATE_SHARE_FORBIDDEN");
+  }
+  let sharedPayload: unknown;
+  try {
+    sharedPayload = JSON.parse(share.published_content);
+  } catch {
+    throw new Error("TEMPLATE_SHARE_INVALID");
+  }
+  // Large templates can be shared as a compact source pointer because Memory
+  // publication intentionally caps content size. Resolve that pointer only
+  // against the share's source Workspace, never the caller's Workspace.
+  if (isPlainObject(sharedPayload) && typeof sharedPayload.template_id === "string") {
+    const source = getTemplateForWorkspace(sharedPayload.template_id, share.source_workspace_id);
+    if (!source || source.status === "archived") throw new Error("TEMPLATE_SHARE_INVALID");
+    sharedPayload = exportTemplateFromRecord(source);
+  }
+  const { share_id: _shareId, ...deriveOverrides } = input;
+  return importTemplate({
+    template: sharedPayload,
+    ...deriveOverrides,
+    metadata: {
+      ...(isPlainObject(deriveOverrides.metadata) ? deriveOverrides.metadata : {}),
+      shared_source: {
+        share_id: share.share_id,
+        source_workspace_id: share.source_workspace_id,
+        source_memory_id: share.source_memory_id,
+        source_memory_version: share.source_memory_version,
+      },
+    },
+  });
 }
 
 export function getTemplateLineage(templateId: string): TemplateLineageResponse | null {

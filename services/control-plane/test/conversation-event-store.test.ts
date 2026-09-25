@@ -11,6 +11,11 @@ import {
 } from "../src/conversation-event-store.js";
 import { resetTestRoot } from "./helpers.js";
 import { CONVERSATION_EVENTS_DIR } from "../src/config.js";
+import {
+  claimConversationRequestReceipt,
+  completeConversationRequestReceipt,
+  readConversationRequestReceipt,
+} from "../src/conversation-request-receipt-store.js";
 
 test("Conversation events persist monotonic sequence, cursor replay, and idempotency", () => {
   resetTestRoot();
@@ -157,4 +162,39 @@ test("Conversation event expiry is opt-in and exposes an explicit retention gap"
   assert.deepEqual(page.events.map((event) => event.sequence), [5, 6]);
   assert.equal(page.sequence_gap, null);
   assert.deepEqual(page.retention_gap, { from_sequence: 1, through_sequence: 4, reason: "cold_retention_expired" });
+});
+
+test("request receipts retain the terminal outcome after destructive event expiry", () => {
+  resetTestRoot();
+  const sessionId = "conversation-request-receipt-retention";
+  const requestId = "receipt-retention-request";
+  const claimed = claimConversationRequestReceipt({
+    workspaceId: "default",
+    sessionId,
+    requestId,
+    requestDigest: "a".repeat(64),
+    leaseId: "lease-retention",
+  });
+  assert.equal(claimed.claimed, true);
+  completeConversationRequestReceipt({
+    receipt: claimed.receipt,
+    leaseId: "lease-retention",
+    checkpointId: "checkpoint-retention",
+    terminalType: "conversation.completed",
+    terminalPayload: { type: "conversation.completed", request_id: requestId, session_id: sessionId },
+  });
+  for (let index = 1; index <= 6; index += 1) {
+    appendConversationEvent({ workspaceId: "default", sessionId, type: "conversation.delta", payload: { request_id: requestId, delta: String(index) } });
+  }
+  compactConversationEvents({ workspaceId: "default", sessionId, policy: { hotMaxEvents: 2, archiveBatchEvents: 4 } });
+  compactConversationEvents({
+    workspaceId: "default",
+    sessionId,
+    now: new Date(Date.now() + 2 * 60 * 60 * 1_000),
+    policy: { hotMaxEvents: 2, archiveBatchEvents: 4, coldRetentionHours: 1, allowDestructivePurge: true },
+  });
+  const retained = readConversationRequestReceipt({ workspaceId: "default", sessionId, requestId });
+  assert.equal(retained?.status, "terminal");
+  assert.equal(retained?.terminal_type, "conversation.completed");
+  assert.equal(retained?.terminal_payload?.request_id, requestId);
 });

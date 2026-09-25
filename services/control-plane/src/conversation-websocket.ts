@@ -6,14 +6,24 @@ import {
   appendConversationEvent,
   latestConversationEventSequence,
   listConversationEventPage,
+  readConversationEventByIdempotencyKey,
   subscribeConversationEvents,
   type ConversationEventRecord,
 } from "./conversation-event-store.js";
 import {
+  acquireConversationTurnLease,
   getConversationTurnLease,
   isConversationTurnLeaseActive,
+  releaseConversationTurnLease,
   requestConversationTurnCancellation,
 } from "./conversation-turn-lease-store.js";
+import {
+  claimConversationRequestReceipt,
+  completeConversationRequestReceipt,
+  readConversationRequestReceipt,
+  updateConversationRequestReceiptCheckpoint,
+  type ConversationRequestReceipt,
+} from "./conversation-request-receipt-store.js";
 import type {
   ConversationStreamTurnInput,
   ConversationStreamTurnResult,
@@ -27,16 +37,13 @@ import { getSession } from "./session-store.js";
 import { getConversationAction } from "./conversation-action-store.js";
 import type { ConversationDesktopCapabilityRequest } from "./conversation-tools.js";
 import { resolveProviderFirstResponseTimeoutMs } from "./conversation-provider.js";
-
-interface ConversationCommand {
-  type: "conversation.send";
-  request_id: string;
-  content?: string;
-  resume_latest_user?: boolean;
-  provider_connection_id?: string;
-  model?: string;
-  target_artifact_id?: string;
-}
+import { summarizeReasoningProgress } from "./reasoning-progress.js";
+import { getLatestTaskCheckpoint } from "./task-checkpoint-store.js";
+import {
+  cancelConversationInbox, claimConversationInbox, conversationInboxHeads, conversationRequestDigest,
+  enqueueConversationInbox, getConversationInbox, listConversationInbox, publicInboxItem, revalidateInboxContext, settleConversationInbox,
+  type ConversationCommand, type ConversationInboxItem,
+} from "./conversation-inbox-store.js";
 
 interface ConversationInterruptCommand {
   type: "conversation.interrupt";
@@ -46,6 +53,11 @@ interface ConversationInterruptCommand {
 interface ConversationAttachCommand {
   type: "conversation.attach";
   after_sequence?: number;
+}
+
+interface ConversationStatusCommand {
+  type: "conversation.status";
+  request_id: string;
 }
 
 interface ConversationSocketOptions {
@@ -63,7 +75,10 @@ interface DesktopCapabilityResultCommand {
 }
 
 interface DesktopCapabilityWaiter {
+  /** Session that receives and acknowledges the Desktop prompt. */
   sessionId: string;
+  /** Session containing the action whose durable state resolves the waiter. */
+  actionSessionId: string;
   actionId: string;
   payload: Record<string, unknown>;
   resolve: () => void;
@@ -81,6 +96,9 @@ interface ActiveConversationTurn {
   partialText: string;
   deltaBuffer: string;
   deltaTimer: NodeJS.Timeout | null;
+  reasoningBuffer: string;
+  reasoningTimer: NodeJS.Timeout | null;
+  reasoningProgress: string;
   toolProgress: Map<string, Record<string, unknown>>;
   phase: { phase: string; summary: string };
   phaseSequence: number;
@@ -104,6 +122,8 @@ interface ConversationSessionRuntime {
 const MAX_ACTIVE_TEXT_CHARACTERS = 200_000;
 const DELTA_FLUSH_INTERVAL_MS = 50;
 const DELTA_FLUSH_CHARACTERS = 384;
+const REASONING_FLUSH_INTERVAL_MS = 240;
+const REASONING_FLUSH_CHARACTERS = 240;
 const PROVIDER_WAIT_HEARTBEAT_MS = 5_000;
 const PROVIDER_FIRST_RESPONSE_TIMEOUT_MS = resolveProviderFirstResponseTimeoutMs();
 
@@ -125,6 +145,13 @@ function isDesktopCapabilityResultCommand(value: unknown): value is DesktopCapab
 function isConversationAttachCommand(value: unknown): value is ConversationAttachCommand {
   return !!value && typeof value === "object" && !Array.isArray(value) &&
     (value as Record<string, unknown>).type === "conversation.attach";
+}
+
+function isConversationStatusCommand(value: unknown): value is ConversationStatusCommand {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return false;
+  const command = value as Record<string, unknown>;
+  return command.type === "conversation.status" &&
+    typeof command.request_id === "string" && !!command.request_id.trim();
 }
 
 function parseJson(data: RawData): unknown {
@@ -176,8 +203,8 @@ function requestHeader(req: IncomingMessage, name: string): string | undefined {
   return Array.isArray(value) ? value[0] : value;
 }
 
-function send(socket: WebSocket, payload: Record<string, unknown>): void {
-  if (socket.readyState === WebSocket.OPEN) socket.send(JSON.stringify(payload));
+function send(socket: WebSocket | null, payload: Record<string, unknown>): void {
+  if (socket?.readyState === WebSocket.OPEN) socket.send(JSON.stringify(payload));
 }
 
 function conversationTerminalStatus(result: ConversationStreamTurnResult): "completed" | "interrupted" | "blocked" {
@@ -203,6 +230,9 @@ export class ConversationWebSocketHub {
   private readonly sessions = new Map<string, ConversationSessionRuntime>();
   private readonly desktopCapabilityWaiters = new Map<string, DesktopCapabilityWaiter>();
   private attached = false;
+  private inboxTimer: NodeJS.Timeout | null = null;
+  private stopped = false;
+  private readonly inboxRunning = new Set<string>();
   private readonly providerFirstResponseTimeoutMs: number;
   private readonly providerWaitHeartbeatMs: number;
 
@@ -218,6 +248,14 @@ export class ConversationWebSocketHub {
   attach(httpServer: HttpServer): void {
     if (this.attached) return;
     this.attached = true;
+    const startInbox = () => {
+      if (this.stopped) return;
+      this.inboxTimer = setInterval(() => this.drainInbox(), 1_000);
+      this.inboxTimer.unref();
+      this.drainInbox();
+    };
+    if (httpServer.listening) startInbox();
+    else httpServer.once("listening", startInbox);
     httpServer.on("upgrade", (req, socket, head) => {
       const sessionId = conversationSessionId(req);
       if (!sessionId) return;
@@ -240,10 +278,14 @@ export class ConversationWebSocketHub {
   }
 
   close(): void {
+    this.stopped = true;
+    if (this.inboxTimer) clearInterval(this.inboxTimer);
+    this.inboxTimer = null;
     for (const [sessionId, runtime] of this.sessions.entries()) {
       if (runtime.cleanupTimer) clearTimeout(runtime.cleanupTimer);
       if (runtime.activeTurn) {
         this.flushDelta(sessionId, runtime.activeTurn);
+        this.flushReasoning(sessionId, runtime.activeTurn);
         this.stopProviderWaitHeartbeat(runtime.activeTurn);
       }
       runtime.eventUnsubscribe?.();
@@ -326,6 +368,38 @@ export class ConversationWebSocketHub {
     }
   }
 
+  private flushReasoning(sessionId: string, activeTurn: ActiveConversationTurn): void {
+    if (activeTurn.reasoningTimer) {
+      clearTimeout(activeTurn.reasoningTimer);
+      activeTurn.reasoningTimer = null;
+    }
+    const progress = summarizeReasoningProgress(activeTurn.reasoningBuffer);
+    activeTurn.reasoningBuffer = "";
+    if (!progress || progress === activeTurn.reasoningProgress) return;
+    activeTurn.reasoningProgress = progress;
+    this.publish(sessionId, {
+      type: "conversation.reasoning",
+      request_id: activeTurn.requestId,
+      session_id: sessionId,
+      phase: "reasoning",
+      status: "running",
+      progress,
+    });
+  }
+
+  private queueReasoning(sessionId: string, activeTurn: ActiveConversationTurn, text: string): void {
+    if (!text) return;
+    activeTurn.reasoningBuffer = `${activeTurn.reasoningBuffer}${text}`.slice(-REASONING_FLUSH_CHARACTERS);
+    if (activeTurn.reasoningBuffer.length >= REASONING_FLUSH_CHARACTERS) {
+      this.flushReasoning(sessionId, activeTurn);
+      return;
+    }
+    if (!activeTurn.reasoningTimer) {
+      activeTurn.reasoningTimer = setTimeout(() => this.flushReasoning(sessionId, activeTurn), REASONING_FLUSH_INTERVAL_MS);
+      activeTurn.reasoningTimer.unref?.();
+    }
+  }
+
   private stopProviderWaitHeartbeat(activeTurn: ActiveConversationTurn): void {
     if (activeTurn.heartbeatTimer) clearInterval(activeTurn.heartbeatTimer);
     activeTurn.heartbeatTimer = null;
@@ -386,6 +460,119 @@ export class ConversationWebSocketHub {
     });
   }
 
+  /** A request receipt is retained independently of the compacted event log. */
+  private sendRequestReceipt(
+    sessionId: string,
+    workspaceId: string,
+    socket: WebSocket | null,
+    requestId: string,
+    expectedDigest?: string,
+  ): "not_found" | "active" | "terminal" | "recovery_required" | "conflict" {
+    const runtime = this.sessions.get(sessionId);
+    const active = runtime?.activeTurn?.requestId === requestId ? runtime.activeTurn : null;
+    const lease = getConversationTurnLease(workspaceId, sessionId);
+    let receipt: ConversationRequestReceipt | null;
+    try {
+      receipt = readConversationRequestReceipt({ workspaceId, sessionId, requestId });
+    } catch {
+      send(socket, {
+        type: "conversation.receipt",
+        status: "recovery_required",
+        request_id: requestId,
+        session_id: sessionId,
+        checkpoint_id: null,
+        code: "conversation_request_receipt_unavailable",
+        message: "The saved request receipt cannot be read. Review the Task state before retrying; it will not be replayed automatically.",
+        replayed: true,
+      });
+      return "recovery_required";
+    }
+    const actualDigest = receipt?.request_digest || lease?.request_digest || null;
+    if (expectedDigest && actualDigest !== expectedDigest && (receipt || lease?.request_id === requestId)) {
+      send(socket, {
+        type: "conversation.error",
+        request_id: requestId,
+        session_id: sessionId,
+        code: "conversation_request_conflict",
+        message: "This request id is already bound to different task input. Create a new request id before sending changed content.",
+      });
+      return "conflict";
+    }
+    if (receipt?.status === "terminal") {
+      send(socket, {
+        type: "conversation.receipt",
+        status: "terminal",
+        request_id: requestId,
+        session_id: sessionId,
+        checkpoint_id: receipt.checkpoint_id,
+        terminal_type: receipt.terminal_type,
+        sequence: receipt.terminal_sequence,
+        replayed: true,
+      });
+      if (receipt.terminal_payload) {
+        send(socket, {
+          ...receipt.terminal_payload,
+          ...(receipt.terminal_sequence ? { sequence: receipt.terminal_sequence } : {}),
+          replayed: true,
+          compacted: receipt.terminal_sequence === null,
+        });
+      }
+      return "terminal";
+    }
+    if (!receipt) {
+      const legacyKeys = [
+        `conversation.completed:${requestId}`,
+        `conversation.interrupted:${requestId}`,
+        `conversation.blocked:${requestId}`,
+        `conversation.error:${requestId}`,
+        `conversation.phase:${requestId}:accepted`,
+      ];
+      const legacy = legacyKeys.map((idempotencyKey) => readConversationEventByIdempotencyKey({ workspaceId, sessionId, idempotencyKey }))
+        .find((event): event is ConversationEventRecord => event !== null) || null;
+      if (legacy) {
+        const checkpointId = typeof legacy.payload.checkpoint_id === "string" ? legacy.payload.checkpoint_id : null;
+        send(socket, {
+          type: "conversation.receipt",
+          status: "recovery_required",
+          request_id: requestId,
+          session_id: sessionId,
+          checkpoint_id: checkpointId,
+          code: "conversation_request_legacy_recovery_required",
+          message: "This request predates durable request receipts. Review its saved Task state before retrying; it will not be replayed automatically.",
+          replayed: true,
+        });
+        return "recovery_required";
+      }
+    }
+    if (active || (isConversationTurnLeaseActive(lease) && lease?.request_id === requestId) || runtime?.queuedTurnRequestIds.has(requestId)) {
+      send(socket, {
+        type: "conversation.receipt",
+        status: "active",
+        request_id: requestId,
+        session_id: sessionId,
+        checkpoint_id: active?.checkpointId || receipt?.checkpoint_id || null,
+        lease_id: lease?.lease_id || null,
+        replayed: true,
+      });
+      if (active && socket) this.sendActiveSnapshot(sessionId, socket);
+      return "active";
+    }
+    if (receipt) {
+      send(socket, {
+        type: "conversation.receipt",
+        status: "recovery_required",
+        request_id: requestId,
+        session_id: sessionId,
+        checkpoint_id: receipt.checkpoint_id,
+        code: "conversation_request_recovery_required",
+        message: "This request was accepted previously, but its terminal state is not durable. Review the saved checkpoint before starting a new request.",
+        replayed: true,
+      });
+      return "recovery_required";
+    }
+    return "not_found";
+  }
+
   private sendActiveSnapshot(sessionId: string, socket: WebSocket): void {
     const active = this.sessions.get(sessionId)?.activeTurn;
     if (!active) {
@@ -405,6 +592,7 @@ export class ConversationWebSocketHub {
         checkpoint_id: active.checkpointId,
         partial_text: active.partialText,
         tool_progress: [...active.toolProgress.values()],
+        reasoning_progress: active.reasoningProgress || null,
         phase: active.phase,
         started_at: active.startedAt,
         latest_sequence: latestConversationEventSequence(sessionId, this.sessions.get(sessionId)?.workspaceId || "default"),
@@ -482,13 +670,15 @@ export class ConversationWebSocketHub {
     request: ConversationDesktopCapabilityRequest,
     requestId = "conversation-recovery",
   ): Promise<void> {
-    const sessionId = request.session_id;
+    const actionSessionId = request.session_id;
+    const sessionId = request.notification_session_id || actionSessionId;
     return new Promise<void>((resolve, reject) => {
       const capabilityRequestId = `desktop_${randomUUID()}`;
       const payload = {
         type: "conversation.desktop_action",
         request_id: requestId,
         session_id: sessionId,
+        action_session_id: actionSessionId,
         capability_request_id: capabilityRequestId,
         action_id: request.action_id,
         action_type: request.type,
@@ -509,7 +699,7 @@ export class ConversationWebSocketHub {
         }));
       }, 600_000);
       const attestationPoll = setInterval(() => {
-        const action = getConversationAction(sessionId, request.action_id);
+        const action = getConversationAction(actionSessionId, request.action_id);
         const approved = action?.status === "running" && action.result?.approved === true && action.result?.desktop_attested === true;
         const terminal = action?.status === "succeeded" || action?.status === "failed";
         if (!approved && !terminal) return;
@@ -522,6 +712,7 @@ export class ConversationWebSocketHub {
       }, 250);
       this.desktopCapabilityWaiters.set(capabilityRequestId, {
         sessionId,
+        actionSessionId,
         actionId: request.action_id,
         payload,
         resolve,
@@ -538,6 +729,11 @@ export class ConversationWebSocketHub {
     socket: WebSocket,
     context: Parameters<typeof runWithRequestContext>[0],
   ): void {
+    const session = getSession(sessionId);
+    if (!session || (session.workspace_id || "default") !== context.selected_workspace.workspace_id) {
+      socket.close(1008, "Session is not available in this workspace.");
+      return;
+    }
     const runtime = this.sessionRuntime(sessionId, context.selected_workspace.workspace_id);
     runtime.sockets.add(socket);
     this.subscribeRuntime(sessionId, runtime);
@@ -560,6 +756,35 @@ export class ConversationWebSocketHub {
         });
         return;
       }
+      if (command && typeof command === "object" && !Array.isArray(command) &&
+          ["conversation.enqueue", "conversation.queue", "conversation.cancel_queued"].includes(String((command as Record<string, unknown>).type))) {
+        const control = command as Record<string, unknown>;
+        try {
+          const freshContext = revalidateInboxContext(context, sessionId);
+          if (control.type === "conversation.enqueue") {
+            const pending = {
+              type: "conversation.send", request_id: control.request_id, content: control.content,
+              provider_connection_id: control.provider_connection_id, model: control.model,
+              ...(control.target_artifact_id !== undefined ? { target_artifact_id: control.target_artifact_id } : {}),
+            };
+            if (!isConversationCommand(pending) || (control.mode !== undefined && control.mode !== "follow_up") || control.resume_latest_user) {
+              throw new Error("Only a new follow-up message can be queued.");
+            }
+            const saved = enqueueConversationInbox(sessionId, pending, freshContext);
+            send(socket, { type: "conversation.queued", session_id: sessionId, request_id: saved.request_id,
+              item: publicInboxItem(saved) });
+          } else if (control.type === "conversation.cancel_queued") {
+            cancelConversationInbox(runtime.workspaceId, sessionId, String(control.request_id || ""), freshContext);
+          }
+          send(socket, { type: "conversation.queue", session_id: sessionId, control_id: control.control_id,
+            items: listConversationInbox(runtime.workspaceId, sessionId).map(publicInboxItem) });
+          this.drainInbox();
+        } catch (error) {
+          send(socket, { type: "conversation.queue_error", session_id: sessionId, request_id: control.request_id,
+            control_id: control.control_id, message: error instanceof Error ? error.message : "Queue operation failed." });
+        }
+        return;
+      }
       if (isDesktopCapabilityResultCommand(command)) {
         this.resolveDesktopCapability(sessionId, command);
         return;
@@ -569,6 +794,19 @@ export class ConversationWebSocketHub {
           this.replay(sessionId, socket, Math.max(0, command.after_sequence || 0));
         }
         this.sendActiveSnapshot(sessionId, socket);
+        return;
+      }
+      if (isConversationStatusCommand(command)) {
+        const receipt = this.sendRequestReceipt(sessionId, runtime.workspaceId, socket, command.request_id);
+        if (receipt === "not_found") {
+          send(socket, {
+            type: "conversation.receipt",
+            status: "not_found",
+            request_id: command.request_id,
+            session_id: sessionId,
+            replayed: true,
+          });
+        }
         return;
       }
       if (isConversationInterruptCommand(command)) {
@@ -584,19 +822,155 @@ export class ConversationWebSocketHub {
         return;
       }
 
-      const persistentLease = getConversationTurnLease(runtime.workspaceId, sessionId);
-      if (runtime.activeTurn || runtime.queuedTurnRequestIds.size || isConversationTurnLeaseActive(persistentLease)) {
+      void this.dispatchConversation(sessionId, socket, context, command).catch((error) => {
+        send(socket, { type: "conversation.error", session_id: sessionId, request_id: command.request_id,
+          code: "conversation_dispatch_failed", message: error instanceof Error ? error.message : "Dispatch failed." });
+      });
+    });
+
+    socket.on("close", () => {
+      runtime.sockets.delete(socket);
+      if (!runtime.sockets.size && !runtime.activeTurn && !runtime.terminalEvent) {
+        runtime.eventUnsubscribe?.();
+        runtime.eventUnsubscribe = null;
+        this.sessions.delete(sessionId);
+      }
+    });
+  }
+  /** Poll persisted heads, so queued work does not require a connected renderer. */
+  drainInbox(): void {
+    if (this.stopped) return;
+    let heads: ConversationInboxItem[];
+    try { heads = conversationInboxHeads(); }
+    catch (error) { console.error("Conversation inbox scan failed:", error); return; }
+    for (const entry of heads) {
+      if (this.inboxRunning.size >= 8) break;
+      if (this.inboxRunning.has(entry.session_id)) continue;
+      try {
+        if (entry.context.selected_workspace.workspace_id !== entry.workspace_id || entry.command.request_id !== entry.request_id ||
+            conversationRequestDigest(entry.command) !== entry.request_digest) {
+          throw new Error("Persisted queue identity or payload digest is inconsistent; automatic dispatch is disabled.");
+        }
+        const lease = getConversationTurnLease(entry.workspace_id, entry.session_id);
+        if (isConversationTurnLeaseActive(lease) || this.sessions.get(entry.session_id)?.activeTurn) continue;
+        const receipt = readConversationRequestReceipt({ workspaceId: entry.workspace_id, sessionId: entry.session_id, requestId: entry.request_id });
+        if (receipt) {
+          const completed = receipt.request_digest === entry.request_digest && receipt.status === "terminal" && receipt.terminal_type === "conversation.completed";
+          settleConversationInbox(entry, completed ? "completed" : "recovery_required", completed ? null : "Review the saved request outcome before continuing the queue.");
+          this.sendInboxSnapshot(entry);
+          continue;
+        }
+        if (entry.status === "dispatching") {
+          settleConversationInbox(entry, "recovery_required", "Dispatch was interrupted before a durable outcome; automatic replay is disabled.");
+          this.sendInboxSnapshot(entry);
+          continue;
+        }
+        if (entry.predecessor_request_id) {
+          const previous = readConversationRequestReceipt({ workspaceId: entry.workspace_id, sessionId: entry.session_id, requestId: entry.predecessor_request_id });
+          const previousQueue = getConversationInbox(entry.workspace_id, entry.session_id, entry.predecessor_request_id);
+          if (previousQueue?.status !== "cancelled" && previous?.terminal_type !== "conversation.completed") {
+            throw new Error("The preceding turn did not complete successfully. Review its saved state before running follow-up messages.");
+          }
+        }
+        const checkpoint = getLatestTaskCheckpoint(entry.session_id, entry.workspace_id);
+        if (checkpoint && ["resumable", "in_progress"].includes(checkpoint.status)) {
+          throw new Error("The preceding checkpoint requires recovery; queued follow-ups cannot implicitly resume it.");
+        }
+        const context = revalidateInboxContext(entry.context, entry.session_id);
+        this.inboxRunning.add(entry.session_id);
+        void runWithRequestContext(context, () => this.dispatchConversation(entry.session_id, null, context, entry.command, entry))
+          .catch((error) => console.error("Conversation inbox dispatch requires reconciliation:", error))
+          .finally(() => this.inboxRunning.delete(entry.session_id));
+      } catch (error) {
+        settleConversationInbox(entry, "recovery_required", error instanceof Error ? error.message : "Queue authorization or recovery failed.");
+        this.sendInboxSnapshot(entry);
+      }
+    }
+  }
+
+  private sendInboxSnapshot(entry: ConversationInboxItem): void {
+    const items = listConversationInbox(entry.workspace_id, entry.session_id).map(publicInboxItem);
+    for (const socket of this.sessions.get(entry.session_id)?.sockets || []) {
+      send(socket, { type: "conversation.queue", session_id: entry.session_id, items });
+    }
+  }
+
+  private async dispatchConversation(
+    sessionId: string, socket: WebSocket | null, context: Parameters<typeof runWithRequestContext>[0],
+    command: ConversationCommand, inboxEntry?: ConversationInboxItem,
+  ): Promise<void> {
+    const runtime = this.sessionRuntime(sessionId, context.selected_workspace.workspace_id);
+      const digest = conversationRequestDigest(command);
+      const receiptStatus = this.sendRequestReceipt(sessionId, runtime.workspaceId, socket, command.request_id, digest);
+      if (receiptStatus !== "not_found") return;
+      if (!inboxEntry && (getConversationInbox(runtime.workspaceId, sessionId, command.request_id) || listConversationInbox(runtime.workspaceId, sessionId).length)) {
+        send(socket, { type: "conversation.error", session_id: sessionId, request_id: command.request_id,
+          code: "conversation_request_queued", message: "Use the persisted queue; direct sending cannot overtake or replay queued messages." });
+        return;
+      }
+      if (runtime.activeTurn || runtime.queuedTurnRequestIds.size) {
         send(socket, {
           type: "conversation.error",
           request_id: command.request_id,
           session_id: sessionId,
           code: "conversation_turn_in_progress",
           message: "Another Conversation turn is already running for this Task.",
-          active_request_id: persistentLease?.request_id || runtime.activeTurn?.requestId || null,
-          lease_id: persistentLease?.lease_id || null,
+          active_request_id: runtime.activeTurn?.requestId || null,
+          lease_id: null,
         });
         return;
       }
+
+      // Claim the cross-process fence before emitting any accepted/terminal
+      // event. A losing process only attaches to this receipt; it never calls
+      // the Provider and therefore cannot publish a competing terminal error.
+      const turnLease = acquireConversationTurnLease({
+        workspaceId: runtime.workspaceId,
+        sessionId,
+        ownerId: `conversation-websocket:${process.pid}:${command.request_id}:${randomUUID()}`,
+        requestId: command.request_id,
+        requestDigest: digest,
+      });
+      if (!turnLease) {
+        const activeLease = getConversationTurnLease(runtime.workspaceId, sessionId);
+        if (isConversationTurnLeaseActive(activeLease) && activeLease?.request_id === command.request_id) {
+          this.sendRequestReceipt(sessionId, runtime.workspaceId, socket, command.request_id, digest);
+          return;
+        }
+        send(socket, {
+          type: "conversation.error",
+          request_id: command.request_id,
+          session_id: sessionId,
+          code: "conversation_turn_in_progress",
+          message: "Another Conversation turn is already running for this Task.",
+          active_request_id: activeLease?.request_id || null,
+          lease_id: activeLease?.lease_id || null,
+        });
+        return;
+      }
+      let claimed: ReturnType<typeof claimConversationRequestReceipt>;
+      try {
+        if (inboxEntry && !claimConversationInbox(inboxEntry, turnLease.lease_id)) {
+          releaseConversationTurnLease(turnLease);
+          return;
+        }
+        claimed = claimConversationRequestReceipt({
+        workspaceId: runtime.workspaceId,
+        sessionId,
+        requestId: command.request_id,
+        requestDigest: digest,
+        leaseId: turnLease.lease_id,
+        });
+      } catch (error) {
+        releaseConversationTurnLease(turnLease);
+        throw error;
+      }
+      if (!claimed.claimed) {
+        releaseConversationTurnLease(turnLease);
+        this.sendRequestReceipt(sessionId, runtime.workspaceId, socket, command.request_id, digest);
+        return;
+      }
+      const requestReceipt = claimed.receipt;
 
       const run = async () => {
         runtime.queuedTurnRequestIds.delete(command.request_id);
@@ -614,6 +988,9 @@ export class ConversationWebSocketHub {
           partialText: "",
           deltaBuffer: "",
           deltaTimer: null,
+          reasoningBuffer: "",
+          reasoningTimer: null,
+          reasoningProgress: "",
           toolProgress: new Map(),
           phase: { phase: "accepted", summary: "Request received" },
           phaseSequence: 0,
@@ -623,6 +1000,17 @@ export class ConversationWebSocketHub {
           heartbeatTimer: null,
         };
         runtime.activeTurn = activeTurn;
+        try {
+        if (inboxEntry) {
+          this.sendInboxSnapshot(inboxEntry);
+          // Server-started turns have no renderer pending Promise. Publish the
+          // existing active-snapshot shape so every hub/replay can adopt them.
+          this.publish(sessionId, {
+            type: "conversation.active", session_id: sessionId, request_id: command.request_id,
+            provider_connection_id: activeTurn.providerConnectionId, model: activeTurn.model,
+            partial_text: "", tool_progress: [], phase: activeTurn.phase, started_at: activeTurn.startedAt,
+          }, `conversation.active:${command.request_id}`);
+        }
         this.publish(sessionId, {
           type: "conversation.phase",
           request_id: command.request_id,
@@ -630,8 +1018,8 @@ export class ConversationWebSocketHub {
           phase: activeTurn.phase.phase,
           summary: activeTurn.phase.summary,
         }, `conversation.phase:${command.request_id}:accepted`);
-        try {
-          const result = await runWithRequestContext(context, () =>
+          const executionContext = inboxEntry ? revalidateInboxContext(context, sessionId) : context;
+          const result = await runWithRequestContext(executionContext, () =>
             this.options.turnHandler({
               sessionId,
               content: command.content,
@@ -639,6 +1027,7 @@ export class ConversationWebSocketHub {
               providerConnectionId: command.provider_connection_id,
               model: command.model,
               targetArtifactId: command.target_artifact_id,
+              turnLease,
               turnOwnerId: `conversation-websocket:${process.pid}:${command.request_id}`,
               turnRequestId: command.request_id,
               signal: activeTurn.controller.signal,
@@ -646,6 +1035,11 @@ export class ConversationWebSocketHub {
                 activeTurn.providerConnectionId = providerConnectionId || "";
                 activeTurn.model = model || "";
                 activeTurn.checkpointId = checkpointId;
+                updateConversationRequestReceiptCheckpoint({
+                  receipt: requestReceipt,
+                  leaseId: turnLease.lease_id,
+                  checkpointId: checkpointId || null,
+                });
                 this.publish(sessionId, {
                   type: "conversation.started",
                   request_id: command.request_id,
@@ -677,6 +1071,9 @@ export class ConversationWebSocketHub {
               },
               onDelta: (text) => {
                 this.queueDelta(sessionId, activeTurn, text);
+              },
+              onReasoningDelta: (text) => {
+                this.queueReasoning(sessionId, activeTurn, text);
               },
               onToolProgress: (progress) => {
                 this.flushDelta(sessionId, activeTurn);
@@ -722,6 +1119,7 @@ export class ConversationWebSocketHub {
             }),
           );
           this.flushDelta(sessionId, activeTurn);
+          this.flushReasoning(sessionId, activeTurn);
           const terminalStatus = conversationTerminalStatus(result);
           const terminalType = `conversation.${terminalStatus}`;
           runtime.terminalEvent = {
@@ -738,9 +1136,17 @@ export class ConversationWebSocketHub {
               message: conversationTerminalMessage(result, terminalStatus),
             }),
           };
+          completeConversationRequestReceipt({
+            receipt: requestReceipt,
+            leaseId: turnLease.lease_id,
+            checkpointId: activeTurn.checkpointId || null,
+            terminalType,
+            terminalPayload: runtime.terminalEvent,
+          });
           this.publish(sessionId, runtime.terminalEvent, `${terminalType}:${command.request_id}`);
         } catch (error) {
           this.flushDelta(sessionId, activeTurn);
+          this.flushReasoning(sessionId, activeTurn);
           const errorCode = error && typeof error === "object" && "code" in error
             ? String((error as { code?: unknown }).code || "conversation_failed")
             : "conversation_failed";
@@ -756,6 +1162,13 @@ export class ConversationWebSocketHub {
               ? "Task stopped. Conversation history, completed work, and generated files are saved; continue when you are ready."
               : error instanceof Error ? error.message : "Conversation failed.",
           };
+          completeConversationRequestReceipt({
+            receipt: requestReceipt,
+            leaseId: turnLease.lease_id,
+            checkpointId: activeTurn.checkpointId || null,
+            terminalType: String(runtime.terminalEvent.type),
+            terminalPayload: runtime.terminalEvent,
+          });
           this.publish(
             sessionId,
             runtime.terminalEvent,
@@ -763,8 +1176,10 @@ export class ConversationWebSocketHub {
           );
         } finally {
           this.flushDelta(sessionId, activeTurn);
+          this.flushReasoning(sessionId, activeTurn);
           this.stopProviderWaitHeartbeat(activeTurn);
           if (runtime.activeTurn === activeTurn) runtime.activeTurn = null;
+          releaseConversationTurnLease(turnLease);
           if (!runtime.sockets.size) {
             runtime.cleanupTimer = setTimeout(() => {
               if (!runtime.sockets.size && !runtime.activeTurn) {
@@ -779,15 +1194,7 @@ export class ConversationWebSocketHub {
       };
       runtime.queuedTurnRequestIds.add(command.request_id);
       runtime.commandChain = runtime.commandChain.then(run, run);
-    });
-
-    socket.on("close", () => {
-      runtime.sockets.delete(socket);
-      if (!runtime.sockets.size && !runtime.activeTurn && !runtime.terminalEvent) {
-        runtime.eventUnsubscribe?.();
-        runtime.eventUnsubscribe = null;
-        this.sessions.delete(sessionId);
-      }
-    });
+      await runtime.commandChain;
   }
+
 }

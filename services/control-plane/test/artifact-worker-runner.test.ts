@@ -34,6 +34,16 @@ function writePdfResult(args: string[], outputName: string, digest?: string): Bu
   return pdf;
 }
 
+function completedDocker(run: (args: string[]) => { stdout: string; stderr: string } | Promise<{ stdout: string; stderr: string }>) {
+  return async (_executable: string, args: string[]) => {
+    if (args[0] === "create") return await run(args);
+    if (args[0] === "start") return { stdout: "", stderr: "" };
+    if (args[0] === "inspect") return { stdout: JSON.stringify({ Running: false, ExitCode: 0 }), stderr: "" };
+    if (args[0] === "logs" || args[0] === "rm") return { stdout: "", stderr: "" };
+    throw new Error(`Unexpected Docker command: ${args[0]}`);
+  };
+}
+
 test("Artifact Worker runner uses an isolated Docker contract and verifies its output", async () => {
   let dockerArgs: string[] = [];
   const result = await runArtifactWorker({
@@ -41,23 +51,26 @@ test("Artifact Worker runner uses an isolated Docker contract and verifies its o
     content: "# Report\n\nVerified content.",
     title: "Report",
   }, {
-    execDocker: async (_executable, args) => {
+    execDocker: completedDocker((args) => {
       dockerArgs = args;
       const inputRoot = mountSource(args, "/input");
       const request = JSON.parse(fs.readFileSync(path.join(inputRoot, "request.json"), "utf8"));
       assert.equal(request.output_name, "report.pdf");
       writePdfResult(args, "report.pdf");
       return { stdout: "", stderr: "" };
-    },
+    }),
   });
   assert.equal(result.outputName, "report.pdf");
   assert.equal(result.extractedText, "Verified content.");
   assert.deepEqual(result.validation, { page_count: 1 });
   assert.ok(dockerArgs.includes("none"));
-  assert.deepEqual(dockerArgs.slice(0, 4), ["run", "--pull", "never", "--rm"]);
+  assert.deepEqual(dockerArgs.slice(0, 5), ["create", "--name", dockerArgs[2], "--pull", "never"]);
+  assert.match(dockerArgs[2] || "", /^my-mate-artifact-[0-9a-f-]{36}$/u);
   assert.ok(dockerArgs.includes("--read-only"));
   assert.ok(dockerArgs.includes("--cap-drop"));
   assert.ok(dockerArgs.includes("no-new-privileges"));
+  assert.equal(dockerArgs[dockerArgs.indexOf("--network") + 1], "none");
+  assert.ok(dockerArgs.includes("--tmpfs"));
 });
 
 test("Artifact Worker preflight checks Docker and the pinned local image", async () => {
@@ -104,7 +117,8 @@ test("Artifact Worker classifies the Windows Docker API named-pipe failure as un
 test("Artifact Worker preserves a safe structured worker error", async () => {
   await assert.rejects(
     () => runArtifactWorker({ outputName: "report.pdf", content: "content" }, {
-      execDocker: async () => {
+      execDocker: async (_executable, args) => {
+        if (args[0] === "rm") return { stdout: "", stderr: "" };
         throw Object.assign(new Error("worker exited"), {
           stdout: '{"ok":false,"code":"artifact_font_missing","message":"A CJK font is required."}\n',
         });
@@ -119,7 +133,7 @@ test("Artifact Worker preserves a safe structured worker error", async () => {
 test("Artifact Worker reports a missing declared output as a structured validation error", async () => {
   await assert.rejects(
     () => runArtifactWorker({ outputName: "missing.pdf", content: "content" }, {
-      execDocker: async (_executable, args) => {
+      execDocker: completedDocker((args) => {
         const outputRoot = mountSource(args, "/output");
         fs.writeFileSync(path.join(outputRoot, "extracted.txt"), "Nothing generated.");
         fs.writeFileSync(path.join(outputRoot, "manifest.json"), JSON.stringify({
@@ -132,7 +146,7 @@ test("Artifact Worker reports a missing declared output as a structured validati
           worker_version: "test",
         }));
         return { stdout: "", stderr: "" };
-      },
+      }),
     }),
     (error: unknown) => (error as { code?: string }).code === "artifact_output_invalid",
   );
@@ -141,11 +155,25 @@ test("Artifact Worker reports a missing declared output as a structured validati
 test("Artifact Worker runner rejects a manifest digest mismatch", async () => {
   await assert.rejects(
     () => runArtifactWorker({ outputName: "bad.pdf", content: "content" }, {
-      execDocker: async (_executable, args) => {
+      execDocker: completedDocker((args) => {
         writePdfResult(args, "bad.pdf", "0".repeat(64));
+        return { stdout: "", stderr: "" };
+      }),
+    }),
+    (error: unknown) => (error as { code?: string }).code === "artifact_digest_mismatch",
+  );
+});
+
+test("Artifact Worker surfaces an unconfirmed Docker cleanup", async () => {
+  await assert.rejects(
+    () => runArtifactWorker({ outputName: "cleanup.pdf", content: "content" }, {
+      execDocker: async (_executable, args) => {
+        if (args[0] === "inspect") return { stdout: JSON.stringify({ Running: false, ExitCode: 0 }), stderr: "" };
+        if (args[0] === "logs") return { stdout: "", stderr: "" };
+        if (args[0] === "rm") throw Object.assign(new Error("cleanup denied"), { code: "EIO" });
         return { stdout: "", stderr: "" };
       },
     }),
-    (error: unknown) => (error as { code?: string }).code === "artifact_digest_mismatch",
+    (error: unknown) => (error as { code?: string }).code === "artifact_worker_cleanup_failed",
   );
 });

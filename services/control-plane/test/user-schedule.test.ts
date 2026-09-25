@@ -154,6 +154,39 @@ test("due schedules execute through Conversation without a Desktop approval chan
   assert.equal(notifications[0]?.session_id, runs[0]?.session_id);
 });
 
+test("background schedules create Sessions in the persisted Workspace", async () => {
+  resetTestRoot();
+  const workspaceId = "cron-workspace";
+  const schedule = createUserSchedule({
+    workspaceId,
+    name: "Workspace-bound cron",
+    prompt: "Return the workspace id.",
+    autonomyMode: "assisted",
+    timezone: "UTC",
+    recurrence: { kind: "interval", interval_minutes: 60 },
+    createdBy: "schedule-owner",
+    now: new Date("2026-07-17T06:00:00.000Z"),
+  });
+  schedule.next_run_at = "2026-07-17T07:00:00.000Z";
+  saveUserSchedule(schedule);
+  const runner = new UserScheduleRunner({
+    now: () => new Date("2026-07-17T08:00:00.000Z"),
+    turnHandler: async (input) => {
+      const session = getSession(input.sessionId)!;
+      assert.equal(session.workspace_id, workspaceId);
+      return {
+        session,
+        assistantMessage: createSessionMessage({ session_id: session.session_id, role: "orchestrator", kind: "text", content: { text: "Workspace confirmed." } }),
+      };
+    },
+  });
+  const [run] = await runner.runDue();
+  assert.equal(run?.status, "completed");
+  const sessionId = run?.session_id;
+  assert.ok(sessionId);
+  assert.equal(getSession(sessionId)?.workspace_id, workspaceId);
+});
+
 test("a real clock-driven scan fires a due one-time schedule without runNow", async () => {
   resetTestRoot();
   let modelTurns = 0;
@@ -245,6 +278,25 @@ test("schedule and notification APIs expose durable lifecycle operations", async
 
     const deleted = await fetch(`${server.baseUrl}/api/schedules/${scheduleId}`, { method: "DELETE" });
     assert.equal(deleted.status, 204);
+  } finally {
+    await server.close();
+  }
+});
+
+test("schedule API preserves invalid trigger error contract", async () => {
+  resetTestRoot();
+  const server = await startTestServer();
+  try {
+    const response = await postJson(`${server.baseUrl}/api/schedules`, {
+      name: "Invalid schedule",
+      prompt: "Should fail validation.",
+      recurrence: { kind: "unsupported" },
+    });
+    assert.equal(response.status, 400);
+    assert.deepEqual(response.body, {
+      code: "invalid_schedule",
+      message: "SCHEDULE_RECURRENCE_INVALID",
+    });
   } finally {
     await server.close();
   }

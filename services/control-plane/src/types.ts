@@ -9,8 +9,11 @@ import type {
   RunStatus as SharedRunStatus,
   SessionStatus as SharedSessionStatus,
   TaskCheckpointStatus as SharedTaskCheckpointStatus,
+  WorkflowNodeStatus as SharedWorkflowNodeStatus,
+  WorkflowRunStatus as SharedWorkflowRunStatus,
   WorkerTargetKind as SharedWorkerTargetKind,
 } from "@my-mate/shared-types/domain-lifecycle";
+import type { WaitingHumanReason as SharedWaitingHumanReason } from "@my-mate/shared-types/runtime-protocol";
 
 export type RunStatus = SharedRunStatus;
 
@@ -33,6 +36,7 @@ export type GovernanceChangeStatus =
 export type TemplateDerivationKind = "derive" | "version";
 export type RunValidationMode = "warn" | "strict" | "bypass";
 export type SessionStatus = SharedSessionStatus;
+export type WaitingHumanReason = SharedWaitingHumanReason;
 export type PlannerValidationCategory = "required_input" | "registry" | "graph" | "other";
 export type PlannerValidationCode =
   | "missing_required_input"
@@ -570,6 +574,12 @@ export interface MissionView {
   updatedLabel: string;
 }
 
+/** Canonical mission projection for new consumers. Legacy fields remain read-only during migration. */
+export interface MissionProjection {
+  spec: MissionSpecContract | null;
+  view: MissionView;
+}
+
 export interface MissionListItem {
   mission_id: string;
   session_id: string;
@@ -586,9 +596,17 @@ export interface MissionListItem {
   latest_run_id: string | null;
   active_run_ids: string[];
   message_count: number;
+  /** The latest completed DAG has unverified results; distinct from generic human waits. */
+  agent_dag_acceptance_pending?: boolean;
+  /** Canonical projection; prefer this over the legacy duplicated mission_* fields. */
+  mission_projection: MissionProjection;
+  /** @deprecated Use mission_projection.spec. */
   mission_spec: MissionSpecSummary | null;
+  /** @deprecated Use mission_projection.spec. */
   mission_spec_contract: MissionSpecContract | null;
+  /** @deprecated Read the detail endpoint's projection instead. */
   mission_snapshot: MissionSnapshot | null;
+  /** @deprecated Use mission_projection.view. */
   mission_view: MissionView;
 }
 
@@ -601,6 +619,8 @@ export interface MissionDetailResponse {
   workspace_state?: Record<string, unknown>;
   next_actions?: string[];
   workspace_contract_version?: number | null;
+  /** Canonical mission projection. Legacy mission_* fields remain read-only. */
+  mission_projection: MissionProjection;
   mission_spec?: MissionSpecSummary | null;
   mission_spec_contract?: MissionSpecContract | null;
   mission_snapshot?: MissionSnapshot | null;
@@ -617,7 +637,11 @@ export interface SessionWorkspaceDetailResponse {
   attachments: SessionAttachmentRecord[];
   workspace_state: Record<string, unknown>;
   next_actions: string[];
+  /** Canonical reason for attention/waiting; consumers should not infer it from status alone. */
+  wait_state: TaskAttentionProjection;
   workspace_contract_version: number | null;
+  /** Canonical mission projection. Legacy mission_* fields remain read-only. */
+  mission_projection: MissionProjection;
   mission_spec: MissionSpecSummary | null;
   mission_spec_contract: MissionSpecContract | null;
   mission_snapshot: MissionSnapshot | null;
@@ -626,6 +650,9 @@ export interface SessionWorkspaceDetailResponse {
   artifacts?: ArtifactRecord[];
   agent_dag?: AgentDagRecord | null;
   agent_dags?: AgentDagRecord[];
+  /** Bounded, read-only Workflow Run projection. The AgentDag remains the only execution authority. */
+  workflow_runs?: WorkflowRunSummary[];
+  workflow_runs_summary?: WorkflowRunCollectionSummary;
   agent_dag_retry?: AgentDagRetryPlan | null;
   agent_dag_gates?: AgentDagGateRecord[];
   agent_dag_artifacts?: AgentArtifactReference[];
@@ -721,6 +748,29 @@ export interface BrowserDebugSummaryProjection {
   latest_action_at: string | null;
 }
 
+export type WorkspaceServiceStatus = "starting" | "running" | "stopped" | "crashed" | "error";
+
+export interface WorkspaceServiceRecord {
+  service_id: string;
+  session_id: string;
+  workspace_id: string;
+  workspace_binding_id: string;
+  container_name: string;
+  command: string;
+  args: string[];
+  cwd: string;
+  env: Record<string, string>;
+  host_port: number;
+  container_port: number;
+  allowed_origin: string;
+  preview_session_id: string | null;
+  status: WorkspaceServiceStatus;
+  last_heartbeat_at: string | null;
+  created_at: string;
+  updated_at: string;
+  stopped_at: string | null;
+}
+
 /**
  * A task-scoped projection of one DAG node. Hidden child Sessions remain an
  * implementation detail of the Control Plane, while this projection gives
@@ -768,6 +818,7 @@ export interface AgentDelegationProjection {
     deleted_lines: number;
     change_set_id: string | null;
   }>;
+  inspection_loaded: boolean;
   messages: SessionMessageRecord[];
   actions: ConversationActionRecord[];
   artifacts: AgentArtifactReference[];
@@ -788,6 +839,10 @@ export interface SessionWorkspaceChangeSetProjection {
   change_set_id: string;
   status: "pending" | "applied" | "rejected" | "blocked" | "apply_failed";
   origin: "runtime" | "conversation" | "artifact";
+  /** Server-owned apply decision. The UI must not re-derive this from checkpoints. */
+  can_apply?: boolean;
+  acceptance_state?: "ready" | "blocked" | "not_pending" | "unavailable";
+  acceptance_reason?: string | null;
   source_root: string;
   changes: SessionWorkspaceChangeProjection[];
   blocked_reason: string | null;
@@ -968,6 +1023,31 @@ export interface MemoryCandidateRecord {
   resolved_at: string | null;
   resolution_note: string | null;
   committed_memory_id: string | null;
+}
+
+export type MemoryLifecycleEventType =
+  | "memory_created"
+  | "memory_updated"
+  | "memory_superseded"
+  | "memory_deleted"
+  | "memory_expired"
+  | "memory_restored"
+  | "memory_purged"
+  | "candidate_proposed"
+  | "candidate_approved"
+  | "candidate_rejected";
+
+export interface MemoryLifecycleEvent {
+  schema_version: 1;
+  event_id: string;
+  event_type: MemoryLifecycleEventType;
+  workspace_id: string;
+  at: string;
+  actor: string;
+  memory_id: string | null;
+  candidate_id: string | null;
+  version: number | null;
+  data: Record<string, unknown>;
 }
 
 export interface CoreMemorySnapshotEntry {
@@ -1640,6 +1720,8 @@ export interface MemoryRetrievalIndexStatus {
   journal_records: number;
   indexed_records: number;
   active_records: number;
+  journal_fingerprint: string;
+  index_fingerprint: string | null;
   database_bytes: number;
   last_rebuilt_at: string | null;
   embedding: MemoryEmbeddingProviderStatus;
@@ -1681,6 +1763,27 @@ export interface MemoryKnowledgeQueryResult {
 }
 
 export type TaskCheckpointStatus = SharedTaskCheckpointStatus;
+
+export type TaskAttentionCategory =
+  | "none"
+  | "provider_configuration"
+  | "workspace_runtime"
+  | "workspace_authorization"
+  | "completion_contract"
+  | "loop_limit"
+  | "approval"
+  | "user_input"
+  | "task_failure"
+  | "recovery";
+
+export interface TaskAttentionProjection {
+  state: "idle" | "running" | "waiting" | "failed" | "completed";
+  category: TaskAttentionCategory;
+  reason: string | null;
+  actionable: boolean;
+  next_action: string | null;
+  source: "none" | "gate" | "checkpoint" | "approval" | "human_input" | "workspace_change" | "execution";
+}
 
 export type TaskCheckpointReason =
   | "turn_started"
@@ -1735,9 +1838,24 @@ export interface TaskCheckpointProviderState {
   };
 }
 
+/**
+ * Provenance for the message history used by a checkpoint continuation.
+ * `native` means the provider can continue from its own durable context;
+ * `synthetic_replay` means completed local tool evidence was reconstructed.
+ */
+export type TaskCheckpointContinuationMode = "native" | "synthetic_replay";
+
+export interface TaskCheckpointContinuation {
+  continuation_mode: TaskCheckpointContinuationMode;
+  reused_action_ids: string[];
+  source_checkpoint_id: string | null;
+  provider_message_format_version: number | null;
+}
+
 export interface TaskCheckpointRouteProfile {
   schema_version: 1;
   source_user_message_id: string;
+  requires_web_evidence?: boolean;
   orchestration_decision: OrchestrationDecision;
   capability_projection: {
     profile:
@@ -1788,6 +1906,13 @@ export interface LongTaskRuntimeState {
   exhausted_reason: "wall_time" | "turn_attempts" | "total_tokens" | null;
 }
 
+export interface TaskCheckpointContextSnapshot {
+  schema_version: 1;
+  summary: string | null;
+  constraints: string | null;
+  digest: string;
+}
+
 export interface TaskCheckpointRecord {
   schema_version: 1;
   checkpoint_id: string;
@@ -1801,11 +1926,17 @@ export interface TaskCheckpointRecord {
   source_user_message_id: string;
   source_assistant_message_id: string | null;
   resume_from_checkpoint_id: string | null;
+  continuation_mode: TaskCheckpointContinuationMode;
+  reused_action_ids: string[];
+  continuation_source_checkpoint_id: string | null;
+  provider_message_format_version: number | null;
   resume_attempts: number;
   max_resume_attempts: number;
   auto_resume_eligible: boolean;
   progress_summary: string | null;
   context_summary: string | null;
+  /** Immutable resume context captured when the checkpoint attempt starts. */
+  context_snapshot?: TaskCheckpointContextSnapshot;
   next_action: string | null;
   provider_state: TaskCheckpointProviderState | null;
   route_profile: TaskCheckpointRouteProfile | null;
@@ -2118,6 +2249,41 @@ export interface DeriveTemplateRequest {
   metadata?: Record<string, unknown>;
 }
 
+/** Portable, shareable Workflow Template payload. It intentionally omits
+ * workspace ownership, publication timestamps, and bound provider/runtime
+ * credentials so it can safely cross Workspace boundaries. */
+export interface WorkflowTemplateExport {
+  schema_version: 1;
+  kind: "workflow_template";
+  exported_at: string;
+  source: {
+    template_id: string;
+    version: number;
+    name: string;
+  };
+  template: {
+    name: string;
+    description: string;
+    input_schema: Record<string, unknown>;
+    policy: TemplatePolicy;
+    nodes: WorkflowNode[];
+    edges: WorkflowEdge[];
+    metadata: Record<string, unknown>;
+  };
+}
+
+export interface ImportTemplateRequest {
+  template?: unknown;
+  template_id?: string;
+  name?: string;
+  description?: string;
+  metadata?: Record<string, unknown>;
+}
+
+export interface DeriveFromSharedTemplateRequest extends DeriveTemplateRequest {
+  share_id: string;
+}
+
 export interface SessionRecord {
   session_id: string;
   workspace_id?: string;
@@ -2388,6 +2554,8 @@ export type AgentDagEventType =
   | "node.workspace_authorization_granted"
   | "node.workspace_runtime_required"
   | "node.workspace_runtime_restored"
+  | "node.provider_configuration_restored"
+  | "node.dispatch_receipt_abandoned"
   | "node.completed"
   | "node.completion.incomplete"
   | "node.completion.retry_scheduled"
@@ -2572,20 +2740,114 @@ export interface AgentTaskRecord {
 }
 
 export interface AgentResultRecord {
+  /** Versioned dependency handoff envelope. Legacy records may omit this. */
+  schema_version?: 1;
   result_id: string;
   task_id: string;
   agent_run_id: string;
+  producer_node_id?: string | null;
+  producer_task_id?: string | null;
+  producer_result_id?: string | null;
   status: "completed" | "blocked" | "failed" | "cancelled";
   summary: string;
   output: Record<string, unknown>;
+  /** Canonical structured output for typed dependency consumers. */
+  typed_output?: Record<string, unknown>;
   artifact_refs: AgentArtifactReference[];
+  /** Stable evidence identifiers associated with this result. */
+  evidence_refs?: string[];
   verification: {
     status: "unverified" | "verified" | "rejected";
     reviewer_agent_run_id: string | null;
     evidence: Record<string, unknown>;
   };
   error_code: string | null;
+  /** DAG state revision at which this result was produced (legacy records omit it). */
+  state_revision?: number;
   created_at: string;
+  generated_at?: string;
+}
+
+export interface AgentDependencyTruncation {
+  /** Versioned marker; consumers must not treat `value` as the full payload. */
+  schema_version?: 1;
+  value?: string;
+  truncated: true;
+  original_bytes: number;
+  /** Digest of the complete pre-compaction field. */
+  content_digest?: string;
+  /** Stable resolver reference for the complete pre-compaction field. */
+  content_ref?: string;
+  /** Deterministic, non-model summary of the omitted payload. */
+  summary?: string;
+  /** Stable page references for retrieving the omitted payload. */
+  evidence_page_refs?: string[];
+  evidence_page_count?: number;
+}
+
+export interface AgentDependencyResult {
+  schema_version: 1 | 0;
+  producer_node_id: string | null;
+  producer_task_id: string;
+  producer_result_id: string;
+  result_id: string;
+  agent_run_id: string;
+  /** Digest of the immutable producer result envelope. */
+  result_digest?: string;
+  /** Digest of the complete summary + typed output content. */
+  content_digest?: string;
+  status: AgentResultRecord["status"];
+  summary: string | AgentDependencyTruncation;
+  typed_output: Record<string, unknown> | AgentDependencyTruncation;
+  artifact_refs: AgentArtifactReference[];
+  evidence_refs: string[];
+  evidence_refs_truncated?: boolean;
+  evidence_refs_original_bytes?: number;
+  state_revision?: number | null;
+  generated_at: string;
+}
+
+export interface AgentDependencyResultBinding {
+  result_id: string;
+  state_revision: number | null;
+  generated_at: string;
+  /** Producer identity is part of the pin, not inferred from a later read. */
+  producer_node_id?: string | null;
+  producer_task_id?: string | null;
+  /** Digest of the immutable producer payload (verification metadata excluded). */
+  result_digest?: string | null;
+  agent_run_id?: string | null;
+  bound_at?: string;
+  legacy_fallback?: boolean;
+}
+
+export interface AgentDependencyResultBundle {
+  schema_version: 1;
+  dag_id: string;
+  state_revision: number;
+  generated_at: string;
+  dependencies: Array<{
+    node_id: string;
+    node_name: string | null;
+    node_status: AgentDagNode["status"] | null;
+    result_binding?: AgentDependencyResultBinding | null;
+    result: AgentDependencyResult | {
+      schema_version?: 0 | 1;
+      producer_node_id?: string | null;
+      producer_task_id?: string;
+      producer_result_id?: string;
+      result_id?: string;
+      agent_run_id?: string;
+      status: AgentDagNode["status"];
+      summary?: string;
+      typed_output: Record<string, unknown>;
+      artifact_refs: AgentArtifactReference[];
+      evidence_refs: string[];
+      evidence_refs_truncated?: boolean;
+      state_revision?: number | null;
+      generated_at?: string;
+    } | null;
+  }>;
 }
 
 export type AgentMessageType =
@@ -2624,6 +2886,9 @@ export interface AgentDagNode {
   node_id: string;
   name: string;
   task_id: string;
+  /** Canonical definition identity that produced this runtime node. */
+  definition_node_id?: string;
+  definition_node_kind?: DagDefinitionNodeKind;
   /** Immutable bounded objective copied from the AgentTask for Run Book projections. */
   objective?: string;
   /** Declared result shape for this node; kept optional for legacy persisted DAGs. */
@@ -2661,6 +2926,8 @@ export interface AgentDagRecord {
   objective: string;
   execution_contract?: ExecutionContract | null;
   status: SharedAgentDagStatus;
+  /** Structured reason and resume action when the DAG is waiting for a person. */
+  blocking_reason?: WaitingHumanReason | null;
   orchestrator_binding: AgentBindingSnapshot;
   parent_dag_id: string | null;
   delegation_depth: number;
@@ -2817,6 +3084,121 @@ export interface AgentRunEventRecord {
   created_at: string;
 }
 
+/** Product-facing Workflow status projected from AgentDag; never persisted as a second state machine. */
+export type WorkflowRunStatus = SharedWorkflowRunStatus;
+export type WorkflowNodeStatus = SharedWorkflowNodeStatus;
+
+export interface WorkflowNodeSummary {
+  workflow_run_id: string;
+  dag_id: string;
+  logical_node_id: string;
+  task_id: string;
+  name: string;
+  kind: DagDefinitionNodeKind;
+  status: WorkflowNodeStatus;
+  agent_id: string;
+  agent_name: string;
+  attempt_count: number;
+  latest_attempt_id: string | null;
+  latest_attempt_status: AgentRunStatus | null;
+  reviewer_verdict: "accepted" | "rejected" | "rework" | null;
+  current_blocker: string | null;
+  updated_at: string;
+}
+
+export interface WorkflowRunOutputSummary {
+  result_count: number;
+  artifact_count: number;
+  change_set_count: number;
+  changed_file_count: number;
+  available: boolean;
+}
+
+export interface WorkflowRunSummary {
+  /** Reuses the root AgentDag id; this identity is not separately persisted. */
+  workflow_run_id: string;
+  session_id: string;
+  proposal_id: string | null;
+  title: string;
+  objective: string;
+  status: WorkflowRunStatus;
+  active: boolean;
+  created_at: string;
+  started_at: string | null;
+  finished_at: string | null;
+  updated_at: string;
+  progress: {
+    queued: number;
+    running: number;
+    waiting: number;
+    completed: number;
+    failed: number;
+    cancelled: number;
+    skipped: number;
+    total: number;
+  };
+  result_summary: string | null;
+  next_action: string | null;
+  current_blocker: string | null;
+  wait_state?: TaskAttentionProjection;
+  output_summary: WorkflowRunOutputSummary;
+  node_summaries: WorkflowNodeSummary[];
+  node_summaries_truncated: boolean;
+  child_dag_count: number;
+  attempt_count: number;
+  detail_available: true;
+  endpoints: {
+    detail: string;
+    events: string;
+    attempts: string;
+    outputs: string;
+  };
+}
+
+export interface WorkflowRunCollectionSummary {
+  endpoint: string;
+  returned: number;
+  has_more: boolean;
+  next_before: string | null;
+}
+
+export interface WorkflowRunDetail {
+  run: WorkflowRunSummary;
+  dags: AgentDagRecord[];
+  tasks: AgentTaskRecord[];
+  gates: AgentDagGateRecord[];
+  attempt_count: number;
+  output_count: number;
+}
+
+export type TaskActivitySourceKind =
+  | "workflow"
+  | "dag_event"
+  | "agent_run"
+  | "gate"
+  | "reviewer"
+  | "checkpoint"
+  | "workspace_change_set";
+
+export interface TaskActivityEvent {
+  event_id: string;
+  lifecycle_key: string;
+  session_id: string;
+  workflow_run_id: string;
+  logical_node_id: string | null;
+  attempt_id: string | null;
+  sequence: number;
+  event_type: string;
+  lifecycle_phase: "queued" | "started" | "waiting" | "retrying" | "completed" | "failed" | "cancelled" | "updated";
+  terminal: boolean;
+  occurred_at: string;
+  source_kind: TaskActivitySourceKind;
+  source_id: string;
+  summary: string;
+  detail_available: boolean;
+  checkpoint_continuation?: TaskCheckpointContinuation;
+}
+
 export interface SessionMessageRecord {
   message_id: string;
   session_id: string;
@@ -2829,7 +3211,7 @@ export interface SessionMessageRecord {
 }
 
 export type ConversationActionRiskLevel = "T0" | "T1" | "T2" | "T3";
-export type ConversationActionStatus = "running" | "succeeded" | "failed" | "pending_approval";
+export type ConversationActionStatus = "running" | "unknown" | "succeeded" | "failed" | "pending_approval";
 
 export interface ConversationActionRecord {
   action_id: string;
@@ -2855,6 +3237,8 @@ export interface ConversationActionRecord {
   } | null;
   result: Record<string, unknown> | null;
   error_code: string | null;
+  /** A reconciled failure may be retried with the same idempotency key. */
+  retryable?: boolean;
   created_at: string;
   started_at: string;
   completed_at: string | null;
@@ -2862,6 +3246,7 @@ export interface ConversationActionRecord {
 }
 
 export interface CreateSessionRequest {
+  workspace_id?: string;
   title?: string;
   initial_message?: string;
   created_by?: string;
@@ -3228,6 +3613,7 @@ export interface ProviderConnectionRecord {
   credential_source: "managed" | "environment";
   credential_env: string;
   verification: ProviderConnectionVerification | null;
+  model_verifications?: ProviderConnectionVerification[];
   status: RegistryStatus;
   metadata: Record<string, unknown>;
   created_at: string;
@@ -3443,6 +3829,26 @@ export interface SkillPackageStatus {
   trust_level: SkillTrustLevel;
 }
 
+/** Relational index for a Skill package version; package files remain the content source. */
+export interface SkillPackageCatalogRecord {
+  catalog_id: string;
+  workspace_id: string;
+  skill_id: string;
+  version: string;
+  instructions_digest: string;
+  manifest_digest: string;
+  package_digest: string;
+  source: SkillPackageSource;
+  trust_level: SkillTrustLevel;
+  root_path: string;
+  manifest_path: string;
+  resources: string[];
+  scripts: SkillScriptDeclaration[];
+  discovered_at: string;
+  installed_at: string | null;
+  updated_at: string;
+}
+
 export interface SkillInvocationRecord {
   schema_version: 1;
   invocation_id: string;
@@ -3451,6 +3857,7 @@ export interface SkillInvocationRecord {
   skill_id: string;
   skill_version: string;
   instructions_digest: string;
+  package_digest: string;
   action_id: string | null;
   activation_source: SkillActivationSource;
   status: "loaded" | "completed" | "failed";
@@ -3648,6 +4055,10 @@ export interface ApprovalRecord {
   executor?: "worker" | "mcp" | null;
   risk_level?: ConversationActionRiskLevel | null;
   arguments?: Record<string, unknown>;
+  /** Durable side-effect reconciliation gate, resolved by explicit operator input. */
+  reconciliation_type?: "conversation_action" | "workspace_operation";
+  transaction_id?: string | null;
+  idempotency_key?: string | null;
 }
 
 export interface HumanInputRecord {
@@ -4160,6 +4571,7 @@ export interface DagProposalAssignment {
   metadata: Record<string, unknown>;
 }
 
+/** @deprecated Use TaskExecutionRoutePreferenceMode (`auto | direct | template`) at user boundaries. */
 export type OrchestrationDecisionMode = "direct" | "template" | "dynamic" | "manual";
 
 export interface OrchestrationDecision {
@@ -4504,6 +4916,8 @@ export interface RunRecord {
   source_run_id?: string | null;
   rerun_reason?: string | null;
   rerun_idempotency_key?: string | null;
+  /** Logical workflow key used by the cross-scheduler authority fence. */
+  workflow_authority_key?: string | null;
 }
 
 export interface DispatchEnvelope {
@@ -4532,6 +4946,8 @@ export interface DispatchEnvelope {
   retry_policy: {
     max_attempts: number;
     attempt: number;
+    /** Delay between transport retries; optional for legacy envelopes. */
+    backoff_seconds?: number;
   };
   input_payload: Record<string, unknown>;
   output_contract: Record<string, unknown>;
@@ -4671,6 +5087,50 @@ export interface MobileRunSummary {
   next_actions: string[];
 }
 
+/** Canonical AgentDag-backed execution summary exposed to Mobile. */
+export type MobileWorkflowControlAction = "run" | "pause" | "resume" | "cancel" | "retry";
+
+export interface MobileWorkflowSummary {
+  workflow_run_id: string;
+  session_id: string;
+  title: string;
+  objective: string;
+  status: WorkflowRunStatus;
+  active: boolean;
+  updated_at: string;
+  progress: WorkflowRunSummary["progress"];
+  next_action: string | null;
+  current_blocker: string | null;
+  wait_state?: TaskAttentionProjection;
+  artifact_count: number;
+  available_actions: MobileWorkflowControlAction[];
+}
+
+export interface MobileWorkflowTaskItem {
+  workflow_run_id: string;
+  dag_id: string;
+  node_id: string;
+  task_id: string;
+  name: string;
+  kind: string;
+  status: WorkflowNodeStatus;
+  progress: NodeProgress;
+  attempt: number;
+  current_blocker: string | null;
+  agent_name: string;
+  updated_at: string;
+}
+
+export interface MobileWorkflowDetail {
+  workflow: MobileWorkflowSummary;
+  tasks: MobileWorkflowTaskItem[];
+  gates: AgentDagGateRecord[];
+  timeline: TaskActivityEvent[];
+  artifacts: AgentArtifactReference[];
+  next_actions: string[];
+  wait_state?: TaskAttentionProjection;
+}
+
 export interface MobileHomeOverview {
   total_runs: number;
   active_runs: number;
@@ -4696,6 +5156,9 @@ export interface MobileHomeResponse {
   recent_sessions: MissionListItem[];
   focus_run: MobileRunSummary | null;
   recent_runs: MobileRunSummary[];
+  /** Canonical Workflow projection; legacy runs remain read-only compatibility data. */
+  focus_workflow?: MobileWorkflowSummary | null;
+  recent_workflows?: MobileWorkflowSummary[];
   inbox: {
     pending_count: number;
     pending_approval_count: number;
@@ -4706,15 +5169,25 @@ export interface MobileHomeResponse {
 export interface MobileInboxItem {
   kind: "approval" | "human_input";
   request_id: string;
-  run_id: string;
+  /** Legacy Run identity; null for canonical Workflow and conversation-action items. */
+  run_id: string | null;
+  workflow_run_id: string | null;
+  gate_id: string | null;
   node_run_id: string | null;
-  run_status: RunStatus;
+  run_status: RunStatus | WorkflowRunStatus;
   intent: string;
   summary: string;
   requested_at: string;
-  task: MobileRunTaskItem | null;
+  task: MobileRunTaskItem | MobileWorkflowTaskItem | null;
   input_schema: Record<string, unknown> | null;
   next_actions: string[];
+  category?: string | null;
+  source: "workflow_gate" | "legacy_run" | "conversation_action";
+  session_id: string | null;
+  action_id: string | null;
+  desktop_required: boolean;
+  actionable: boolean;
+  blocked_reason: string | null;
 }
 
 export interface MobileRunFollowUp {

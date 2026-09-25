@@ -1,10 +1,12 @@
 import { mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { CdpWebSocket as WebSocket } from "./cdp-websocket.mjs";
+import { resolveDesktopE2eEndpoints } from "./desktop-e2e-endpoints.mjs";
 
 const port = process.env.MY_MATE_DESKTOP_CDP_PORT || "9223";
-const base = process.env.MY_MATE_DESKTOP_URL || "http://127.0.0.1:6374";
-const controlPlaneBase = process.env.MY_MATE_CONTROL_PLANE_URL || "http://127.0.0.1:6372";
+const desktopEndpoints = resolveDesktopE2eEndpoints();
+const base = desktopEndpoints.studioBase;
+const gatewayBase = desktopEndpoints.gatewayBase;
 const scenario = process.env.MY_MATE_DESKTOP_WORKFLOW_SCENARIO || "editor-smoke";
 const resumeFrom = process.env.MY_MATE_DESKTOP_WORKFLOW_RESUME || "";
 const resumedDagId = process.env.MY_MATE_DESKTOP_DAG_ID || "";
@@ -49,7 +51,7 @@ async function json(url, options = {}) {
 
 async function resolveE2EProvider() {
   const [registry, catalog] = await Promise.all([
-    json(controlPlaneBase + "/api/registry/provider-connections"),
+    json(gatewayBase + "/api/registry/provider-connections"),
     json(base + "/api/agent-catalog"),
   ]);
   const connections = Array.isArray(registry?.items) ? registry.items : [];
@@ -275,21 +277,28 @@ async function clickVisibleInRenderer(client, selector) {
 
 async function clickUntilWithRendererFallback(client, selector, expression, timeout = 8000) {
   let physicalError = null;
-  try {
-    await click(client, selector);
-    if (await evaluate(client, expression)) return false;
-    await waitFor(client, expression, timeout);
-    return false;
-  } catch (error) {
-    physicalError = error;
-    // Keep the physical click as the primary path. Electron may occasionally
-    // deliver it while the delegated Studio handler is being replaced; the
-    // DOM click is a bounded renderer recovery and the caller records it.
-    const clicked = await clickVisibleInRenderer(client, selector);
-    if (!clicked) throw physicalError;
-    await waitFor(client, expression, timeout);
-    return true;
+  const attemptTimeout = Math.max(1_000, Math.floor(timeout / 3));
+  for (let attempt = 0; attempt < 3; attempt += 1) {
+    try {
+      await waitFor(client, visibleElementExpression(selector), attemptTimeout);
+      await click(client, selector);
+      if (await evaluate(client, expression)) return false;
+      await waitFor(client, expression, attemptTimeout);
+      return false;
+    } catch (error) {
+      physicalError = error;
+      // Keep the physical click as the primary path. Electron can re-render a
+      // navigation tab while its parent route initializes, so wait for a new
+      // visible instance before using the bounded renderer recovery.
+      await waitFor(client, visibleElementExpression(selector), attemptTimeout).catch(() => null);
+      const clicked = await clickVisibleInRenderer(client, selector);
+      if (clicked) {
+        await waitFor(client, expression, attemptTimeout);
+        return true;
+      }
+    }
   }
+  throw physicalError || new Error("Could not click visible selector: " + selector);
 }
 
 async function clickMutationOnce(client, selector, countExpression, timeout = 8000) {
@@ -359,22 +368,32 @@ async function dragNode(client, index, deltaX, deltaY) {
   const selector = `.authoring-graph-node[data-index="${index}"] .authoring-graph-node-head`;
   const before = await evaluate(client, "(() => { const node = document.querySelector(" + JSON.stringify(`.authoring-graph-node[data-index="${index}"]`) + "); const handle = document.querySelector(" + JSON.stringify(selector) + "); if (!node || !handle) return null; const r = handle.getBoundingClientRect(); return { x: r.left + r.width / 2, y: r.top + r.height / 2, left: parseFloat(node.style.left), top: parseFloat(node.style.top) }; })()");
   if (!before) throw new Error("Missing drag target: " + selector);
-  await client.send("Input.dispatchMouseEvent", { type: "mouseMoved", x: before.x, y: before.y });
-  await client.send("Input.dispatchMouseEvent", { type: "mousePressed", button: "left", buttons: 1, clickCount: 1, x: before.x, y: before.y });
-  await new Promise((resolve) => setTimeout(resolve, 80));
-  for (let step = 1; step <= 6; step += 1) {
-    await client.send("Input.dispatchMouseEvent", {
-      type: "mouseMoved",
-      button: "left",
-      buttons: 1,
-      x: before.x + (deltaX * step) / 6,
-      y: before.y + (deltaY * step) / 6,
-    });
-    await new Promise((resolve) => setTimeout(resolve, 40));
+  let rendererFallback = false;
+  try {
+    // Keep physical input first. Some Electron CDP builds dispatch the event
+    // but never acknowledge Input.dispatchMouseEvent, so bound each command.
+    await client.send("Input.dispatchMouseEvent", { type: "mouseMoved", x: before.x, y: before.y }, 3_000);
+    await client.send("Input.dispatchMouseEvent", { type: "mousePressed", button: "left", buttons: 1, clickCount: 1, x: before.x, y: before.y }, 3_000);
+    await new Promise((resolve) => setTimeout(resolve, 80));
+    for (let step = 1; step <= 6; step += 1) {
+      await client.send("Input.dispatchMouseEvent", {
+        type: "mouseMoved",
+        button: "left",
+        buttons: 1,
+        x: before.x + (deltaX * step) / 6,
+        y: before.y + (deltaY * step) / 6,
+      }, 3_000);
+      await new Promise((resolve) => setTimeout(resolve, 40));
+    }
+    await client.send("Input.dispatchMouseEvent", { type: "mouseReleased", button: "left", buttons: 0, clickCount: 1, x: before.x + deltaX, y: before.y + deltaY }, 3_000);
+    await waitFor(client, "(() => { const node = document.querySelector(" + JSON.stringify(`.authoring-graph-node[data-index="${index}"]`) + "); return node && (Math.abs(parseFloat(node.style.left) - " + before.left + ") > 20 || Math.abs(parseFloat(node.style.top) - " + before.top + ") > 20); })()", 5_000);
+  } catch {
+    rendererFallback = true;
+    const fallback = await evaluate(client, "(() => {\n      const node = document.querySelector(" + JSON.stringify(`.authoring-graph-node[data-index="${index}"]`) + ");\n      const handle = node?.querySelector('.authoring-graph-node-head');\n      if (!node || !handle) return false;\n      const originalCapture = node.setPointerCapture;\n      node.setPointerCapture = () => {};\n      const point = (type, x, y, buttons, button) => handle.dispatchEvent(new PointerEvent(type, { bubbles: true, clientX: x, clientY: y, buttons, button, pointerId: 1, pointerType: 'mouse', isPrimary: true }));\n      point('pointerdown', " + before.x + ", " + before.y + ", 1, 0);\n      for (let step = 1; step <= 6; step += 1) point('pointermove', " + before.x + " + (" + deltaX + " * step) / 6, " + before.y + " + (" + deltaY + " * step) / 6, 1, 0);\n      point('pointerup', " + before.x + " + " + deltaX + ", " + before.y + " + " + deltaY + ", 0, 0);\n      node.setPointerCapture = originalCapture;\n      return true;\n    })()");
+    if (!fallback) throw new Error("Renderer drag fallback could not find " + selector);
   }
-  await client.send("Input.dispatchMouseEvent", { type: "mouseReleased", button: "left", buttons: 0, clickCount: 1, x: before.x + deltaX, y: before.y + deltaY });
-  await waitFor(client, "(() => { const node = document.querySelector(" + JSON.stringify(`.authoring-graph-node[data-index="${index}"]`) + "); return node && (Math.abs(parseFloat(node.style.left) - " + before.left + ") > 20 || Math.abs(parseFloat(node.style.top) - " + before.top + ") > 20); })()");
-  return evaluate(client, "(() => { const node = document.querySelector(" + JSON.stringify(`.authoring-graph-node[data-index="${index}"]`) + "); return { left: parseFloat(node.style.left), top: parseFloat(node.style.top) }; })()");
+  const position = await evaluate(client, "(() => { const node = document.querySelector(" + JSON.stringify(`.authoring-graph-node[data-index="${index}"]`) + "); return { left: parseFloat(node.style.left), top: parseFloat(node.style.top) }; })()");
+  return { ...position, renderer_fallback: rendererFallback };
 }
 
 async function marqueeSelectWorkflowNodes(client) {
@@ -517,7 +536,9 @@ async function assertNoUnexpectedSchedules(evidence, baseline, phase) {
 
 async function verifyParentChildSessionExperience(client, evidence, sessionId, dagId, phase) {
   await navigateAndWait(client, base + "/?nav=orchestrator&session=" + encodeURIComponent(sessionId));
-  await waitFor(client, `!!document.querySelector('[data-workspace-focus="agent-work"]')`, 60_000);
+  const activityEntry = '[data-action="open-task-rail-tab"][data-tab="task"]';
+  await waitFor(client, `!!document.querySelector(${JSON.stringify(activityEntry)})`, 60_000);
+  await clickUntil(client, activityEntry, `!!document.querySelector('[data-workspace-focus="task-activity"]')`);
   const sessionDetail = await json(base + "/api/sessions/" + encodeURIComponent(sessionId));
   const delegations = (sessionDetail.agent_delegations || []).filter((item) => item.agent_run_id);
   const childDelegations = delegations.filter((item) => item.child_session_id);
@@ -529,8 +550,8 @@ async function verifyParentChildSessionExperience(client, evidence, sessionId, d
   );
   const runCatalog = await json(base + "/api/agent-runs");
   const dagRuns = (runCatalog.items || []).filter((run) => run.workflow_run_id === dagId);
-  const rootRuns = dagRuns.filter((run) => run.node_run_id === null);
-  const childRuns = dagRuns.filter((run) => run.node_run_id !== null);
+  const rootRuns = dagRuns.filter((run) => run.node_run_id === null && run.parent_agent_run_id === null);
+  const childRuns = dagRuns.filter((run) => !rootRuns.includes(run));
   const projectionOk =
     startedCards.length === 1 &&
     rootRuns.length === 1 &&
@@ -552,7 +573,11 @@ async function verifyParentChildSessionExperience(client, evidence, sessionId, d
     throw new Error("Parent/Child Agent projection is incomplete: " + JSON.stringify(evidence.steps.at(-1)));
   }
 
-  const openConversation = '[data-action="open-agent-delegation-conversation"]:not([disabled])';
+  const workflowDetails = '.task-workspace-rail .task-workflow-details';
+  if (!(await evaluate(client, `document.querySelector(${JSON.stringify(workflowDetails)})?.open`))) {
+    await clickUntil(client, `${workflowDetails} > summary`, `document.querySelector(${JSON.stringify(workflowDetails)})?.open === true`);
+  }
+  const openConversation = `.task-workspace-rail [data-action="open-agent-delegation-conversation"][data-node-id="${childDelegations[0].node_id}"]:not([disabled])`;
   await waitFor(client, `!!document.querySelector(${JSON.stringify(openConversation)})`, 60_000);
   await clickUntil(client, openConversation, "!!document.querySelector('[data-agent-delegation-drawer]')");
   await shot(client, `${phase}-child-conversation-drawer`);
@@ -561,7 +586,7 @@ async function verifyParentChildSessionExperience(client, evidence, sessionId, d
     childSessionId: document.querySelector('[data-action="open-agent-delegation-task"]')?.dataset.sessionId || ''
   })`);
   const drawerText = drawer.text.toLocaleLowerCase();
-  const hasAgentWorkSurface = drawerText.includes("agent work") || drawerText.includes("agent conversation");
+  const hasAgentWorkSurface = drawerText.includes("agent details") && drawerText.includes("conversation") && drawerText.includes("execution record");
   if (!drawer.childSessionId || !hasAgentWorkSurface || !drawerText.includes("open full task")) {
     throw new Error("Child Agent conversation drawer is incomplete: " + JSON.stringify(drawer));
   }
@@ -785,7 +810,7 @@ async function completeIncidentAtHumanGate(client, evidence, sessionId, dagId, i
     finalSummary?.content?.completion_contract?.status === "satisfied" &&
     typeof finalSummary.content.text === "string" &&
     finalSummary.content.text.trim().length > 100;
-  const finalTaskLoadAttempts = await navigateTaskAndWait(client, sessionId, '[data-workspace-focus="agent-work"]');
+  const finalTaskLoadAttempts = await navigateTaskAndWait(client, sessionId, '[data-workspace-focus="task-conversation"]');
   evidence.steps.push({ name: "incident_final_task_rehydrated", ok: true, attempts: finalTaskLoadAttempts });
   const summarySelector = `article[data-orchestration-summary="true"][data-agent-dag-id="${dagId}"]`;
   await waitFor(client, `document.querySelector(${JSON.stringify(summarySelector)})?.innerText.trim().length > 100`, 60_000);
@@ -816,7 +841,7 @@ async function createAndRunIncidentWorkflow(client, evidence) {
   const workflowTemplateId = resumeFrom === "incident-published"
     ? resumedTemplateId
     : `production-incident-response-${workflowSuffix}`;
-  if (resumeFrom === "incident-gate") {
+  if (resumeFrom === "incident-gate" || resumeFrom === "incident-projection") {
     if (!resumedDagId) throw new Error("MY_MATE_DESKTOP_DAG_ID is required for incident-gate recovery.");
     let detail = await json(base + "/api/agent-dags/" + encodeURIComponent(resumedDagId));
     if (!["waiting_human", "running", "completed"].includes(detail?.dag?.status)) throw new Error("Recovered incident DAG cannot continue: " + JSON.stringify(detail?.dag?.status));
@@ -824,8 +849,12 @@ async function createAndRunIncidentWorkflow(client, evidence) {
     const rejectedReviewer = detail.dag?.nodes?.some((node) =>
       node.role === "reviewer" && node.status === "blocked" && node.metadata?.review_verdict === "rejected",
     );
+    await verifyParentChildSessionExperience(client, evidence, detail.dag.session_id, resumedDagId, "14-incident-recovered");
+    if (resumeFrom === "incident-projection") {
+      evidence.validation_scope = "parent_child_navigation_only; full_workflow_completion_not_checked";
+      return;
+    }
     if (rejectedReviewer) {
-      await verifyParentChildSessionExperience(client, evidence, detail.dag.session_id, resumedDagId, "14-incident-recovered");
       detail = await recoverRejectedIncidentReview(client, evidence, detail.dag.session_id, resumedDagId, detail);
     }
     await completeIncidentAtHumanGate(client, evidence, detail.dag.session_id, resumedDagId, detail, scheduleBaseline);
@@ -981,7 +1010,7 @@ async function createAndRunIncidentWorkflow(client, evidence) {
     orchestrator_agent_id: provider.agentId,
     orchestrator_agent_version: provider.agentVersion,
   });
-  const createdSession = await json(controlPlaneBase + "/api/sessions", {
+  const createdSession = await json(gatewayBase + "/api/sessions", {
     method: "POST",
     headers: { "content-type": "application/json" },
     body: JSON.stringify({
@@ -1393,7 +1422,7 @@ async function main() {
 
     const provider = await resolveE2EProvider();
     evidence.steps.push({ name: "provider_ready", ok: true, connection_id: provider.connectionId, model: provider.model });
-    const createdSession = await json(controlPlaneBase + "/api/sessions", {
+    const createdSession = await json(gatewayBase + "/api/sessions", {
       method: "POST",
       headers: { "content-type": "application/json" },
       body: JSON.stringify({

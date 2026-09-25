@@ -11,6 +11,7 @@ import type {
   SkillWorkspaceProfile,
 } from "./types.js";
 import { nowIso } from "./utils.js";
+import { listPrimarySkillCatalogSources, listPrimarySkillEvaluations, readPrimarySkillLockfile, readPrimarySkillWorkspaceProfile, writePrimarySkillCatalogSource, writePrimarySkillEvaluation, writePrimarySkillLockfile, writePrimarySkillWorkspaceProfile } from "./relational/registry/primary-store.js";
 
 function encoded(value: string): string { return encodeURIComponent(value); }
 function profilePath(workspaceId: string): string { return path.join(DATA_DIR, "skill-platform", "profiles", `${encoded(workspaceId)}.json`); }
@@ -23,9 +24,15 @@ function readJson<T>(target: string): T | null {
 }
 
 export function getSkillWorkspaceProfile(workspaceId: string): SkillWorkspaceProfile {
+  const relational = readPrimarySkillWorkspaceProfile(workspaceId);
+  if (relational !== undefined) return relational || defaultProfile(workspaceId);
   const stored = readJson<SkillWorkspaceProfile>(profilePath(workspaceId));
   if (stored?.schema_version === 1 && stored.workspace_id === workspaceId) return stored;
   const timestamp = nowIso();
+  return defaultProfile(workspaceId, timestamp);
+}
+
+function defaultProfile(workspaceId: string, timestamp = nowIso()): SkillWorkspaceProfile {
   return {
     schema_version: 1,
     workspace_id: workspaceId,
@@ -50,6 +57,7 @@ export function updateSkillWorkspaceProfile(workspaceId: string, patch: Partial<
     pinned_versions: patch.pinned_versions && typeof patch.pinned_versions === "object" ? { ...patch.pinned_versions } : current.pinned_versions,
     updated_at: nowIso(),
   };
+  writePrimarySkillWorkspaceProfile(next);
   getJsonStorageBackend().writeJson(profilePath(workspaceId), next);
   return next;
 }
@@ -72,15 +80,20 @@ export function syncSkillLockfile(workspaceId: string, packages: SkillPackageSta
     };
   }).sort((left, right) => left.skill_id.localeCompare(right.skill_id));
   const record: SkillLockfileRecord = { schema_version: 1, workspace_id: workspaceId, entries, updated_at: timestamp };
+  writePrimarySkillLockfile(record);
   getJsonStorageBackend().writeJson(lockPath(workspaceId), record);
   return record;
 }
 
 export function getSkillLockfile(workspaceId: string): SkillLockfileRecord {
+  const relational = readPrimarySkillLockfile(workspaceId);
+  if (relational !== undefined) return relational || { schema_version: 1, workspace_id: workspaceId, entries: [], updated_at: nowIso() };
   return readJson<SkillLockfileRecord>(lockPath(workspaceId)) || { schema_version: 1, workspace_id: workspaceId, entries: [], updated_at: nowIso() };
 }
 
 export function listSkillCatalogSources(): SkillCatalogSourceRecord[] {
+  const relational = listPrimarySkillCatalogSources();
+  if (relational !== undefined) return relational;
   return getJsonStorageBackend().listJsonFiles(sourcesDir()).map((file) => readJson<SkillCatalogSourceRecord>(file)).filter((item): item is SkillCatalogSourceRecord => !!item)
     .sort((left, right) => left.name.localeCompare(right.name));
 }
@@ -100,6 +113,7 @@ export function upsertSkillCatalogSource(input: Partial<SkillCatalogSourceRecord
     created_at: current?.created_at || timestamp,
     updated_at: timestamp,
   };
+  writePrimarySkillCatalogSource(record);
   getJsonStorageBackend().writeJson(target, record);
   return record;
 }
@@ -117,6 +131,7 @@ export function recordSkillEvaluation(input: Omit<SkillEvaluationRecord, "evalua
     evaluation_id: existing?.evaluation_id || `skilleval_${randomUUID()}`,
     created_at: existing?.created_at || nowIso(),
   };
+  writePrimarySkillEvaluation(record);
   getJsonStorageBackend().writeJson(
     existingFile || path.join(evaluationsDir(input.workspace_id), `${record.evaluation_id}.json`),
     record,
@@ -125,6 +140,8 @@ export function recordSkillEvaluation(input: Omit<SkillEvaluationRecord, "evalua
 }
 
 export function listSkillEvaluations(workspaceId: string, skillId?: string): SkillEvaluationRecord[] {
+  const relational = listPrimarySkillEvaluations(workspaceId, skillId);
+  if (relational !== undefined) return relational;
   return getJsonStorageBackend().listJsonFiles(evaluationsDir(workspaceId)).map((file) => readJson<SkillEvaluationRecord>(file))
     .filter((item): item is SkillEvaluationRecord => !!item && (!skillId || item.skill_id === skillId))
     .sort((left, right) => right.created_at.localeCompare(left.created_at));

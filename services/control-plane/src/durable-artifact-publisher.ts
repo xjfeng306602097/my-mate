@@ -8,6 +8,7 @@ import type { ArtifactRecord, SessionAttachmentRecord } from "./types.js";
 import { runWorkspaceHostPath } from "./runtime/run-workspace.js";
 import { listWorkerLeaseRecords } from "./runtime/worker-lease-store.js";
 import { stageWorkspaceArtifactChange } from "./runtime/workspace-change-set.js";
+import { resolveForRead, writeFileGuarded } from "./workspace-path-guard.js";
 
 function isInside(root: string, target: string): boolean {
   const relative = path.relative(root, target);
@@ -127,15 +128,7 @@ function taskArtifactDestination(input: {
 }
 
 function atomicWrite(target: string, content: Buffer): void {
-  const temporary = `${target}.my-mate-${randomUUID()}.tmp`;
-  fs.writeFileSync(temporary, content, { mode: 0o600 });
-  try {
-    fs.renameSync(temporary, target);
-  } catch (error) {
-    if (!fs.existsSync(target)) throw error;
-    fs.copyFileSync(temporary, target);
-    fs.rmSync(temporary, { force: true });
-  }
+  writeFileGuarded(path.dirname(target), path.basename(target), content);
 }
 
 export function publishTaskArtifact(input: {

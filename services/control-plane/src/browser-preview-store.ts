@@ -1,7 +1,8 @@
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import path from "node:path";
 import { BROWSER_PREVIEWS_DIR } from "./config.js";
 import { getJsonStorageBackend } from "./storage-backend.js";
+import { listPrimaryBrowserPreviews, readPrimaryBrowserPreview, writePrimaryBrowserPreview } from "./relational/artifact-governance/primary-store.js";
 import type { BrowserPreviewSessionRecord, BrowserPreviewSessionProjection } from "./types.js";
 import { ensureDir, nowIso, writeJsonAtomic } from "./utils.js";
 
@@ -11,6 +12,11 @@ function sessionDir(sessionId: string): string {
 
 function recordPath(sessionId: string, previewSessionId: string): string {
   return path.join(sessionDir(sessionId), `${encodeURIComponent(previewSessionId)}.json`);
+}
+
+function persistBrowserPreview(record: BrowserPreviewSessionRecord): void {
+  writePrimaryBrowserPreview(record);
+  writeJsonAtomic(recordPath(record.session_id, record.preview_session_id), record);
 }
 
 function bounded(value: unknown, limit: number): string {
@@ -100,17 +106,82 @@ export function registerBrowserPreview(input: {
     closed_at: null,
   };
   ensureDir(sessionDir(input.sessionId));
-  writeJsonAtomic(recordPath(input.sessionId, previewSessionId), record);
+  persistBrowserPreview(record);
+  return record;
+}
+
+/**
+ * Registers an origin-only Preview for an agent-started Workspace service. A
+ * service Preview has no static entry file: the Desktop navigates its embedded
+ * surface directly to `allowed_origin`. The record is created unmounted so the
+ * Desktop's next reconcile heartbeat can pick it up and mount it.
+ */
+export function registerServicePreview(input: {
+  workspaceId: string;
+  sessionId: string;
+  allowedOrigin: string;
+  workspaceBindingId: string;
+  rootFingerprint: string;
+  capabilityDigest: string;
+  desktopInstanceId?: string;
+}): BrowserPreviewSessionRecord {
+  const previewSessionId = `preview_${randomUUID()}`;
+  const allowedOrigin = normalizeOrigin(input.allowedOrigin);
+  const workspaceBindingId = bounded(input.workspaceBindingId, 200);
+  const rootFingerprint = bounded(input.rootFingerprint, 128);
+  if (!workspaceBindingId || !/^[a-f0-9]{64}$/u.test(rootFingerprint)) throw new Error("BROWSER_PREVIEW_BINDING_INVALID");
+  const rootRelativePath = ".";
+  const previewRootFingerprint = createHash("sha256")
+    .update(workspaceBindingId)
+    .update("\0")
+    .update(rootFingerprint)
+    .update("\0")
+    .update(rootRelativePath)
+    .digest("hex");
+  for (const preview of listBrowserPreviews(input.sessionId)) {
+    if (preview.preview_session_id !== previewSessionId && preview.status !== "closed") {
+      closeBrowserPreview(input.sessionId, preview.preview_session_id, "replaced_by_new_preview");
+    }
+  }
+  const timestamp = nowIso();
+  const record: BrowserPreviewSessionRecord = {
+    preview_session_id: previewSessionId,
+    workspace_id: input.workspaceId,
+    session_id: input.sessionId,
+    owner_session_id: input.sessionId,
+    allowed_origin: allowedOrigin,
+    entry_relative_path: "",
+    root_relative_path: rootRelativePath,
+    workspace_binding_id: workspaceBindingId,
+    preview_root_fingerprint: previewRootFingerprint,
+    desktop_instance_id: bounded(input.desktopInstanceId, 160),
+    workspace_capability_digest: input.capabilityDigest,
+    status: "ready",
+    lifecycle_status: "active",
+    mount_status: "unmounted",
+    state_revision: 1,
+    last_heartbeat_at: timestamp,
+    close_reason: null,
+    created_at: timestamp,
+    updated_at: timestamp,
+    closed_at: null,
+  };
+  ensureDir(sessionDir(input.sessionId));
+  persistBrowserPreview(record);
   return record;
 }
 
 export function getBrowserPreview(sessionId: string, previewSessionId: string): BrowserPreviewSessionRecord | null {
+  const relational = readPrimaryBrowserPreview(sessionId, previewSessionId);
+  if (relational !== undefined) return relational;
   const storage = getJsonStorageBackend();
   const file = recordPath(sessionId, previewSessionId);
   return storage.exists(file) ? storage.readJson<BrowserPreviewSessionRecord>(file) : null;
 }
 
 export function listBrowserPreviews(sessionId: string): BrowserPreviewSessionRecord[] {
+  const relational = listPrimaryBrowserPreviews(sessionId);
+  if (relational !== undefined) return relational;
   const storage = getJsonStorageBackend();
   const directory = sessionDir(sessionId);
   if (!storage.exists(directory)) return [];
@@ -120,6 +191,8 @@ export function listBrowserPreviews(sessionId: string): BrowserPreviewSessionRec
 }
 
 export function listAllBrowserPreviews(): BrowserPreviewSessionRecord[] {
+  const relational = listPrimaryBrowserPreviews();
+  if (relational !== undefined) return relational;
   const storage = getJsonStorageBackend();
   if (!storage.exists(BROWSER_PREVIEWS_DIR)) return [];
   return storage.listDirs(BROWSER_PREVIEWS_DIR)
@@ -159,7 +232,7 @@ export function closeBrowserPreview(sessionId: string, previewSessionId: string,
   record.updated_at = timestamp;
   record.close_reason = bounded(closeReason, 240) || "closed";
   record.closed_at = timestamp;
-  writeJsonAtomic(recordPath(sessionId, previewSessionId), record);
+  persistBrowserPreview(record);
   return record;
 }
 
@@ -178,6 +251,24 @@ export function closeBrowserPreviewsForBinding(bindingId: string): BrowserPrevie
     .filter((preview): preview is BrowserPreviewSessionRecord => Boolean(preview));
 }
 
+/**
+ * Lists origin-only Workspace service Previews that a Desktop has not yet
+ * claimed. A service Preview is identified by an empty `entry_relative_path`
+ * (there is no static entry file) and remains `unmounted` until the Desktop's
+ * reconcile heartbeat creates its embedded surface and attests the mount.
+ */
+export function listPendingServicePreviews(desktopInstanceId: string): BrowserPreviewSessionRecord[] {
+  const instanceId = bounded(desktopInstanceId, 160);
+  if (!instanceId) return [];
+  return listAllBrowserPreviews()
+    .filter((preview) =>
+      preview.desktop_instance_id === instanceId &&
+      preview.entry_relative_path === "" &&
+      preview.mount_status === "unmounted" &&
+      ACTIVE_PREVIEW_STATUSES.has(preview.status),
+    );
+}
+
 export function reconcileBrowserPreviews(input: {
   desktopInstanceId: string;
   activeRuntimeId: string;
@@ -193,6 +284,11 @@ export function reconcileBrowserPreviews(input: {
 
   for (const preview of listAllBrowserPreviews()) {
     if (preview.desktop_instance_id !== input.desktopInstanceId || TERMINAL_PREVIEW_STATUSES.has(preview.status)) continue;
+    // An origin-only service Preview is claimed by the Desktop through the
+    // pending-preview mount flow, not through the static runtime heartbeat. It
+    // has no Desktop runtime id until that claim arrives, so it must not be
+    // staled as a "replaced runtime" while it is still waiting to mount.
+    if (preview.entry_relative_path === "" && !preview.desktop_runtime_id) continue;
     if (preview.desktop_runtime_id !== input.activeRuntimeId) {
       const updated = updateBrowserPreviewState({
         sessionId: preview.session_id,
@@ -208,7 +304,7 @@ export function reconcileBrowserPreviews(input: {
       // revision stable means an older state event cannot win a newer transition.
       preview.last_heartbeat_at = new Date(now).toISOString();
       preview.updated_at = preview.last_heartbeat_at;
-      writeJsonAtomic(recordPath(preview.session_id, preview.preview_session_id), preview);
+      persistBrowserPreview(preview);
       heartbeated.push(preview);
       continue;
     }
@@ -233,6 +329,7 @@ export function updateBrowserPreviewState(input: {
   mounted?: boolean;
   expectedRevision?: number;
   terminalReason?: string;
+  desktopRuntimeId?: string;
   consoleErrorCount?: number;
   consoleWarningCount?: number;
   networkFailureCount?: number;
@@ -254,6 +351,12 @@ export function updateBrowserPreviewState(input: {
     record.close_reason = bounded(input.terminalReason, 240) || null;
   }
   if (typeof input.mounted === "boolean") record.mount_status = input.mounted ? "mounted" : "unmounted";
+  if (typeof input.desktopRuntimeId === "string" && !record.desktop_runtime_id) {
+    // First claim of an origin-only service Preview binds it to the Desktop
+    // runtime that mounted it, after which it participates in the normal
+    // runtime-replacement and heartbeat lifecycle.
+    record.desktop_runtime_id = input.desktopRuntimeId.trim();
+  }
   if (Number.isFinite(input.consoleErrorCount)) record.console_error_count = Math.max(0, Math.floor(Number(input.consoleErrorCount)));
   if (Number.isFinite(input.consoleWarningCount)) record.console_warning_count = Math.max(0, Math.floor(Number(input.consoleWarningCount)));
   if (Number.isFinite(input.networkFailureCount)) record.network_failure_count = Math.max(0, Math.floor(Number(input.networkFailureCount)));
@@ -261,7 +364,7 @@ export function updateBrowserPreviewState(input: {
   record.state_revision = revision + 1;
   record.updated_at = nowIso();
   record.last_heartbeat_at = record.updated_at;
-  writeJsonAtomic(recordPath(input.sessionId, input.previewSessionId), record);
+  persistBrowserPreview(record);
   return record;
 }
 

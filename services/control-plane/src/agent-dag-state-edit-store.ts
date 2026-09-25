@@ -2,7 +2,8 @@ import { createHash, randomUUID } from "node:crypto";
 import path from "node:path";
 import { AGENT_DAGS_DIR, AGENT_DAG_STATE_EDITS_DIR } from "./config.js";
 import { appendAgentDagEvent } from "./agent-dag-event-store.js";
-import { addAgentDagTask, createAgentDag, getAgentDag, getAgentTask, listAgentDagGates, resolveAgentDagGate, saveAgentDag, saveAgentTask } from "./agent-orchestration-store.js";
+import { addAgentDagTask, createAgentDag, getAgentDag, getAgentTask, listAgentDagGates, listAgentResults, resolveAgentDagGate, saveAgentDag, saveAgentResult, saveAgentTask } from "./agent-orchestration-store.js";
+import { createAgentRun, saveAgentRun } from "./agent-runtime-store.js";
 import type {
   AgentDagRecord,
   AgentDagStateEditRecord,
@@ -11,6 +12,8 @@ import type {
 } from "./types.js";
 import { getJsonStorageBackend } from "./storage-backend.js";
 import { nowIso } from "./utils.js";
+import { listPrimaryStateEdits, readPrimaryStateEdit, writePrimaryStateEdit } from "./relational/workflow/legacy-primary-store.js";
+import { dependencyResultDigest, validateDependencyResultBinding } from "./dependency-result-content.js";
 
 const storage = () => getJsonStorageBackend();
 const scopedPath = (workspaceId: string, editId: string) => path.join(AGENT_DAG_STATE_EDITS_DIR, encodeURIComponent(workspaceId), `${encodeURIComponent(editId)}.json`);
@@ -112,11 +115,15 @@ function normalizeEdit(edit: AgentDagStateEditRecord): AgentDagStateEditRecord {
 }
 
 export function getAgentDagStateEdit(workspaceId: string, editId: string): AgentDagStateEditRecord | null {
+  const primary = readPrimaryStateEdit<AgentDagStateEditRecord>(workspaceId, editId);
+  if (primary !== undefined) return primary ? normalizeEdit(primary) : null;
   const edit = read<AgentDagStateEditRecord>(scopedPath(workspaceId, editId));
   return edit ? normalizeEdit(edit) : null;
 }
 
 export function listAgentDagStateEdits(workspaceId: string, dagId?: string): AgentDagStateEditRecord[] {
+  const primary = listPrimaryStateEdits<AgentDagStateEditRecord>(workspaceId, dagId);
+  if (primary !== undefined) return primary.map(normalizeEdit);
   return storage().listJsonFiles(path.join(AGENT_DAG_STATE_EDITS_DIR, encodeURIComponent(workspaceId)))
     .map((file) => normalizeEdit(storage().readJson<AgentDagStateEditRecord>(file)))
     .filter((edit) => !dagId || edit.dag_id === dagId)
@@ -176,6 +183,7 @@ export function createAgentDagStateEdit(input: {
     applied_at: null,
     applied_by: null,
   };
+  writePrimaryStateEdit(edit as unknown as Record<string, unknown>);
   write(scopedPath(edit.workspace_id, edit.edit_id), edit);
   appendAgentDagEvent({ workspaceId: edit.workspace_id, dagId: edit.dag_id, nodeId: edit.node_id || edit.dag_id, stateRevision: dag.state_revision, type: "state.edit.proposed", payload: { edit_id: edit.edit_id, changed_paths: edit.changed_paths, affected_nodes: edit.affected_nodes, before_digest: edit.before_digest, after_digest: edit.after_digest }, idempotencyKey: `state.edit.proposed:${edit.edit_id}` });
   return edit;
@@ -189,6 +197,7 @@ export function rejectAgentDagStateEdit(input: { workspaceId: string; editId: st
   edit.reason = input.reason?.trim().slice(0, 2_000) || edit.reason;
   edit.reviewed_at = nowIso();
   edit.reviewed_by = input.reviewedBy;
+  writePrimaryStateEdit(edit as unknown as Record<string, unknown>);
   write(scopedPath(edit.workspace_id, edit.edit_id), edit);
   const dag = getAgentDag(edit.workspace_id, edit.dag_id);
   appendAgentDagEvent({ workspaceId: edit.workspace_id, dagId: edit.dag_id, nodeId: edit.node_id || edit.dag_id, stateRevision: dag?.state_revision || edit.expected_state_revision, type: "state.edit.rejected", payload: { edit_id: edit.edit_id, reason: edit.reason }, idempotencyKey: `state.edit.rejected:${edit.edit_id}` });
@@ -217,6 +226,7 @@ export function applyAgentDagStateEdit(input: { workspaceId: string; editId: str
     edit.applied_at = nowIso();
     edit.applied_by = input.appliedBy;
     edit.forked_dag_id = forkedDag.dag_id;
+    writePrimaryStateEdit(edit as unknown as Record<string, unknown>);
     write(scopedPath(edit.workspace_id, edit.edit_id), edit);
     appendAgentDagEvent({ workspaceId: edit.workspace_id, dagId: edit.dag_id, nodeId: edit.node_id || edit.dag_id, stateRevision: dag.state_revision, type: "state.edit.applied", payload: { edit_id: edit.edit_id, changed_paths: edit.changed_paths, affected_nodes: edit.affected_nodes, before_digest: edit.before_digest, after_digest: edit.after_digest, resume_strategy: edit.resume_strategy, forked_dag_id: forkedDag.dag_id }, idempotencyKey: `state.edit.applied:${edit.edit_id}` });
     return edit;
@@ -254,6 +264,7 @@ export function applyAgentDagStateEdit(input: { workspaceId: string; editId: str
   edit.reviewed_by = edit.reviewed_by || input.appliedBy;
   edit.applied_at = nowIso();
   edit.applied_by = input.appliedBy;
+  writePrimaryStateEdit(edit as unknown as Record<string, unknown>);
   write(scopedPath(edit.workspace_id, edit.edit_id), edit);
   appendAgentDagEvent({ workspaceId: edit.workspace_id, dagId: edit.dag_id, nodeId: edit.node_id || edit.dag_id, stateRevision: dag.state_revision, type: "state.edit.applied", payload: { edit_id: edit.edit_id, changed_paths: edit.changed_paths, affected_nodes: edit.affected_nodes, before_digest: edit.before_digest, after_digest: edit.after_digest, resume_strategy: edit.resume_strategy }, idempotencyKey: `state.edit.applied:${edit.edit_id}` });
   return edit;
@@ -391,15 +402,130 @@ export function forkAgentDag(input: {
   });
   fork.state = structuredClone(input.state || source.state);
   fork.state_revision = source.state_revision;
+  const preservedResults = new Map<string, ReturnType<typeof saveAgentResult>>();
   for (const sourceNode of orderedNodes) {
+    const sourceTask = getAgentTask(source.workspace_id, sourceNode.task_id);
     const clonedNode = fork.nodes.find((node) => node.metadata.forked_from_node_id === sourceNode.node_id);
     const clonedTask = taskMap.get(sourceNode.node_id);
-    if (!clonedNode || !clonedTask) continue;
+    if (!sourceTask || !clonedNode || !clonedTask) continue;
     if (sourceNode.status === "completed" || sourceNode.status === "skipped") {
       clonedNode.status = sourceNode.status;
       clonedNode.metadata = { ...clonedNode.metadata, execution_origin: "fork", fork_preserved_status: sourceNode.status };
       clonedTask.status = sourceNode.status;
+      const requiresResult = typeof sourceNode.metadata.completed_result_id === "string"
+        || ["agent_task", "reviewer", "repeat_until", "review_loop", "subworkflow"].includes(sourceNode.kind);
+      if (sourceNode.status === "completed" && requiresResult) {
+        const completedResultId = typeof sourceNode.metadata.completed_result_id === "string"
+          ? sourceNode.metadata.completed_result_id
+          : null;
+        const fallbackBindings = completedResultId
+          ? []
+          : source.nodes.flatMap((candidate) => {
+              const bindings = candidate.metadata.dependency_result_bindings;
+              const binding = bindings && typeof bindings === "object" && !Array.isArray(bindings)
+                ? (bindings as Record<string, unknown>)[sourceNode.node_id]
+                : null;
+              return binding && typeof binding === "object" && !Array.isArray(binding) && typeof (binding as Record<string, unknown>).result_id === "string"
+                ? [binding as Record<string, unknown>]
+                : [];
+            });
+        const fallbackResultIds = [...new Set(fallbackBindings.map((binding) => String(binding.result_id)))];
+        if (fallbackResultIds.length > 1) {
+          throw Object.assign(new Error(`Completed source node ${sourceNode.node_id} has conflicting legacy result pins.`), {
+            code: "agent_dag_fork_result_binding_ambiguous",
+          });
+        }
+        const selectedFallbackBinding = fallbackBindings[0] || null;
+        const selectedResultId = completedResultId || fallbackResultIds[0] || null;
+        const sourceResult = selectedResultId
+          ? listAgentResults(sourceTask.task_id).find((result) => result.result_id === selectedResultId) || null
+          : null;
+        if (!sourceResult || sourceResult.status !== "completed") {
+          throw Object.assign(new Error(`Completed source node ${sourceNode.node_id} has no durable result to fork.`), {
+            code: "agent_dag_fork_result_missing",
+          });
+        }
+        validateDependencyResultBinding({
+          binding: selectedFallbackBinding || { result_id: sourceResult.result_id },
+          result: sourceResult,
+          expectedNode: sourceNode,
+          expectedTaskId: sourceTask.task_id,
+          context: "dependency",
+        });
+        // AgentResult has a durable AgentRun foreign key. A fork snapshot is
+        // local provenance, not a replay of the source provider invocation.
+        const snapshotRun = createAgentRun({
+          workspaceId: fork.workspace_id,
+          kind: "workflow_node",
+          bindingSnapshot: clonedTask.binding_snapshot,
+          workflowRunId: fork.dag_id,
+          nodeRunId: clonedNode.node_id,
+          attempt: 1,
+          executionOrigin: "fork",
+          metadata: {
+            fork_snapshot: true,
+            provider_invocation: false,
+            budgeted: false,
+            execution_boundary: "fork-snapshot",
+            source_dag_id: source.dag_id,
+            source_node_id: sourceNode.node_id,
+            source_task_id: sourceTask.task_id,
+            source_result_id: sourceResult.result_id,
+            source_agent_run_id: sourceResult.agent_run_id,
+          },
+        });
+        snapshotRun.status = "completed";
+        snapshotRun.finished_at = nowIso();
+        saveAgentRun(snapshotRun, { recovery: true });
+        const clonedResult = saveAgentResult({
+          task_id: clonedTask.task_id,
+          agent_run_id: snapshotRun.agent_run_id,
+          producer_node_id: clonedNode.node_id,
+          producer_task_id: clonedTask.task_id,
+          status: sourceResult.status,
+          summary: sourceResult.summary,
+          output: structuredClone(sourceResult.output),
+          typed_output: structuredClone(sourceResult.typed_output ?? sourceResult.output),
+          artifact_refs: structuredClone(sourceResult.artifact_refs),
+          evidence_refs: structuredClone(sourceResult.evidence_refs || []),
+          verification: structuredClone(sourceResult.verification),
+          error_code: sourceResult.error_code,
+          state_revision: sourceResult.state_revision,
+          generated_at: sourceResult.generated_at ?? sourceResult.created_at,
+        });
+        preservedResults.set(clonedNode.node_id, clonedResult);
+        clonedNode.metadata = { ...clonedNode.metadata, completed_result_id: clonedResult.result_id };
+      }
       saveAgentTask(clonedTask, { recovery: true, fork: true });
+    }
+  }
+  for (const clonedNode of fork.nodes) {
+    const bindings = clonedNode.depends_on.reduce<Record<string, unknown>>((current, dependencyId) => {
+      const result = preservedResults.get(dependencyId);
+      const dependency = fork.nodes.find((node) => node.node_id === dependencyId);
+      if (!result || !dependency) return current;
+      current[dependencyId] = {
+        result_id: result.result_id,
+        state_revision: result.state_revision ?? null,
+        generated_at: result.generated_at ?? result.created_at,
+        producer_node_id: dependency.node_id,
+        producer_task_id: dependency.task_id,
+        result_digest: dependencyResultDigest(result),
+        agent_run_id: result.agent_run_id,
+        bound_at: nowIso(),
+      };
+      return current;
+    }, {});
+    if (Object.keys(bindings).length) {
+      clonedNode.metadata = {
+        ...clonedNode.metadata,
+        dependency_result_bindings: {
+          ...(typeof clonedNode.metadata.dependency_result_bindings === "object" && clonedNode.metadata.dependency_result_bindings !== null
+            ? clonedNode.metadata.dependency_result_bindings as Record<string, unknown>
+            : {}),
+          ...bindings,
+        },
+      };
     }
   }
   fork.status = "ready";

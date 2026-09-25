@@ -2,6 +2,7 @@ import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { bindingDigest, sourceBinding } from "./desktop-release-binding.mjs";
 
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const runtimeRoot = path.join(repoRoot, "apps", "desktop", "runtime");
@@ -107,6 +108,8 @@ const manifest = {
     api_gateway: "services/api-gateway/dist/src/server.js",
     studio: "apps/studio/server.mjs",
   },
+  release_binding: sourceBinding(repoRoot),
 };
+manifest.release_binding_digest = bindingDigest(manifest.release_binding);
 fs.writeFileSync(path.join(runtimeRoot, "runtime-manifest.json"), `${JSON.stringify(manifest, null, 2)}\n`, "utf8");
 console.log(`Prepared packaged Desktop runtime at ${runtimeRoot}`);

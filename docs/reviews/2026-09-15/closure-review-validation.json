@@ -1,0 +1,164 @@
+{
+  "checked_at": "2026-09-15T16:13:50.198Z",
+  "head": "363a6c6c594deb71c8d04a3ef3e9a838d76560fa",
+  "source_stability": [
+    {
+      "path": "services/control-plane/src/app.ts",
+      "unchanged": true
+    },
+    {
+      "path": "services/control-plane/src/conversation-provider.ts",
+      "unchanged": true
+    },
+    {
+      "path": "services/control-plane/src/runtime-worker-conversation-turn.ts",
+      "unchanged": true
+    },
+    {
+      "path": "services/control-plane/src/agent-dag-runner.ts",
+      "unchanged": true
+    },
+    {
+      "path": "services/control-plane/src/agent-dag-budget-store.ts",
+      "unchanged": true
+    },
+    {
+      "path": "services/control-plane/src/agent-dependency-result-reader.ts",
+      "unchanged": true
+    },
+    {
+      "path": "services/control-plane/src/dependency-result-content.ts",
+      "unchanged": true
+    },
+    {
+      "path": "services/control-plane/src/conversation-tools.ts",
+      "unchanged": true
+    },
+    {
+      "path": "services/control-plane/src/memory-store.ts",
+      "unchanged": true
+    },
+    {
+      "path": "services/control-plane/src/memory-funnel-evaluator.ts",
+      "unchanged": true
+    },
+    {
+      "path": "services/control-plane/src/relational/memory/primary-store.ts",
+      "unchanged": true
+    },
+    {
+      "path": "services/control-plane/src/skill-host.ts",
+      "unchanged": true
+    },
+    {
+      "path": "services/control-plane/src/plugin-host.ts",
+      "unchanged": true
+    },
+    {
+      "path": "services/runtime-worker/src/harness/agent-result.ts",
+      "unchanged": true
+    },
+    {
+      "path": "apps/studio/src/app.js",
+      "unchanged": true
+    },
+    {
+      "path": "services/control-plane/src/task-checkpoint-store.ts",
+      "unchanged": true
+    },
+    {
+      "path": "services/control-plane/src/skill-script-runner.ts",
+      "unchanged": true
+    },
+    {
+      "path": "services/control-plane/src/capability-registry.ts",
+      "unchanged": true
+    },
+    {
+      "path": "services/control-plane/src/agent-turn-dispatcher.ts",
+      "unchanged": true
+    },
+    {
+      "path": "services/control-plane/src/relational/workflow/schema.ts",
+      "unchanged": true
+    }
+  ],
+  "root_checks": [
+    {
+      "name": "Control Plane TypeScript noEmit",
+      "exit_code": 0,
+      "log": "tmp/review-current/closure-control-plane-check.log"
+    },
+    {
+      "name": "Studio check",
+      "exit_code": 0,
+      "tests_passed": 408,
+      "tests_failed": 0,
+      "scope": "syntax, Node tests, smoke markers, graph layout; no real application interaction",
+      "log": "tmp/review-current/closure-studio-check.log"
+    },
+    {
+      "name": "app/dispatcher/relational Reviewer boundaries",
+      "exit_code": 1,
+      "tests_passed": 11,
+      "tests_failed": 1,
+      "failure": "agent-turn-dispatcher.test.ts expected capability object omits dependency_result_reader:true",
+      "log": "tmp/review-current/closure-app-boundaries.log"
+    }
+  ],
+  "independent_probes": [
+    {
+      "domain": "loop",
+      "test_count": 25,
+      "pass": 25,
+      "probe_count": 3,
+      "probe_semantics": "one defect reproduction, two correct-behavior checks",
+      "log": "tmp/review-current/astra-loop-closure/probe.log"
+    },
+    {
+      "domain": "memory/skills/plugins",
+      "test_count": 31,
+      "pass": 31,
+      "probe_semantics": "two defects reproduced; no actual Docker execution",
+      "log": "tmp/review-current/astra-memory-closure-probes.log"
+    },
+    {
+      "domain": "dag budget",
+      "test_count": 6,
+      "pass": 6,
+      "probe_semantics": "five correct-behavior tests and one defect reproduction",
+      "log": "tmp/review-current/closure-dag-budget.log"
+    },
+    {
+      "domain": "dag reader and control",
+      "test_count": 3,
+      "pass": 3,
+      "probe_semantics": "two correct-behavior checks and one pure-control runner defect reproduction",
+      "log": "tmp/review-current/closure-dag-reader.log"
+    },
+    {
+      "domain": "DAG inheritance/pin/rework",
+      "test_count": 7,
+      "pass": 7,
+      "scope": "same test bodies extracted into isolated copy; not complete original suite",
+      "log": "tmp/review-current/closure-dag-focused.log"
+    }
+  ],
+  "limits": [
+    "No final packaged Desktop E2E rerun in this closure review",
+    "No real Provider calls or competitor benchmark",
+    "Windows sandbox spawn EPERM attempts retained separately; authorized retries provided the final check results",
+    "No full repository CI run"
+  ],
+  "report_links": {
+    "checked": 40,
+    "errors": []
+  },
+  "confirmed_findings": {
+    "P1": 1,
+    "P2": 4,
+    "static_unreproduced": [
+      "terminal fast-path event append without fence"
+    ]
+  }
+}

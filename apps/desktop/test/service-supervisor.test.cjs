@@ -6,6 +6,9 @@ const {
   ServiceSupervisor,
   assertDesktopRuntimeEnvironment,
   controlPlaneMaxOldSpaceMb,
+  desktopLoopbackEndpoints,
+  desktopPortBase,
+  desktopStudioUrl,
   sanitizedServiceEnvironment,
 } = require("../src/service-supervisor.cjs");
 
@@ -38,6 +41,34 @@ test("Desktop bounds the Control Plane V8 heap with a configurable safe limit", 
   assert.equal(controlPlaneMaxOldSpaceMb({ MY_MATE_CONTROL_PLANE_MAX_OLD_SPACE_MB: "10000" }), 4096);
 });
 
+test("Desktop port base produces one validated loopback contract", () => {
+  assert.equal(desktopPortBase({}), 6372);
+  assert.equal(desktopPortBase({ MY_MATE_DESKTOP_PORT_BASE: "17000" }), 17000);
+  assert.deepEqual(desktopLoopbackEndpoints({ MY_MATE_DESKTOP_PORT_BASE: "17000" }), {
+    controlPlanePort: 17000,
+    gatewayPort: 17001,
+    studioPort: 17002,
+    controlPlaneBaseUrl: "http://127.0.0.1:17000",
+    gatewayBaseUrl: "http://127.0.0.1:17001",
+    studioBaseUrl: "http://127.0.0.1:17002",
+  });
+  for (const value of ["0", "65534", "6372.5", "http://127.0.0.1:6372", "words"]) {
+    assert.throws(() => desktopPortBase({ MY_MATE_DESKTOP_PORT_BASE: value }), /integer between 1 and 65533/u);
+  }
+});
+
+test("Desktop Studio URL stays on the configured loopback Studio port", () => {
+  const endpoints = desktopLoopbackEndpoints({ MY_MATE_DESKTOP_PORT_BASE: "17000" });
+  assert.equal(desktopStudioUrl({}, endpoints), "http://127.0.0.1:17002/");
+  assert.equal(
+    desktopStudioUrl({ MY_MATE_DESKTOP_STUDIO_URL: "http://127.0.0.1:17002/?nav=orchestrator" }, endpoints),
+    "http://127.0.0.1:17002/?nav=orchestrator",
+  );
+  for (const value of ["https://127.0.0.1:17002/", "http://localhost:17002/", "http://127.0.0.1:17003/", "https://example.com/"]) {
+    assert.throws(() => desktopStudioUrl({ MY_MATE_DESKTOP_STUDIO_URL: value }, endpoints), /must use http:\/\/127\.0\.0\.1:17002/u);
+  }
+});
+
 test("service supervisor reuses healthy services without spawning", async () => {
   let spawnCount = 0;
   const supervisor = new ServiceSupervisor({
@@ -59,8 +90,23 @@ test("all Desktop-managed services require the private ownership probe", () => {
   }
 });
 
+test("service supervisor applies one custom port base to every managed service", () => {
+  const supervisor = new ServiceSupervisor({ environment: { MY_MATE_DESKTOP_PORT_BASE: "17000" } });
+  const [controlPlane, gateway, studio] = supervisor.definitions();
+  assert.equal(controlPlane.env.PORT, "17000");
+  assert.equal(controlPlane.env.MY_MATE_PUBLIC_BASE_URL, "http://127.0.0.1:17000");
+  assert.equal(controlPlane.healthUrl, "http://127.0.0.1:17000/health");
+  assert.equal(gateway.env.PORT, "17001");
+  assert.equal(gateway.env.MY_MATE_CONTROL_PLANE_BASE_URL, "http://127.0.0.1:17000");
+  assert.equal(gateway.healthUrl, "http://127.0.0.1:17001/health");
+  assert.equal(studio.env.PORT, "17002");
+  assert.equal(studio.env.MY_MATE_API_GATEWAY_BASE_URL, "http://127.0.0.1:17001");
+  assert.equal(studio.healthUrl, "http://127.0.0.1:17002/");
+});
+
 test("service supervisor does not reuse a control plane with a mismatched Desktop bridge token", async () => {
   let bridgeChecks = 0;
+  let spawnCount = 0;
   const supervisor = new ServiceSupervisor({
     runtimeDataDir: path.join(__dirname, "missing-runtime"),
     fetchImpl: async (url) => {
@@ -70,13 +116,12 @@ test("service supervisor does not reuse a control plane with a mismatched Deskto
       }
       return { ok: true, status: 200 };
     },
-    spawnImpl: () => {
-      throw new Error("spawn should not be reached without a matching runtime lease");
-    },
+    spawnImpl: () => { spawnCount += 1; },
   });
   const [controlPlane] = supervisor.definitions();
-  await assert.rejects(() => supervisor.startOne(controlPlane));
+  await assert.rejects(() => supervisor.startOne(controlPlane), /failed the Desktop ownership probe/);
   assert.equal(bridgeChecks > 0, true);
+  assert.equal(spawnCount, 0);
 });
 
 test("service supervisor reports a managed service after startup", async () => {
@@ -140,18 +185,23 @@ test("packaged service definitions use compiled entrypoints and a user-data runt
     repoRoot: runtimeRoot,
     runtimeDataDir,
     packaged: true,
+    desktopBridgeToken: "desktop-bridge-secret",
   });
   const [controlPlane, gateway, studio] = supervisor.definitions();
   assert.equal(supervisor.startTimeoutMs, 180_000);
-  assert.deepEqual(controlPlane.args, ["--max-old-space-size=1536", path.join(runtimeRoot, "services", "control-plane", "dist", "src", "server.js")]);
+  assert.deepEqual(controlPlane.args, ["--experimental-sqlite", "--max-old-space-size=1536", path.join(runtimeRoot, "services", "control-plane", "dist", "src", "server.js")]);
   assert.deepEqual(gateway.args, [path.join(runtimeRoot, "services", "api-gateway", "dist", "src", "server.js")]);
   assert.deepEqual(studio.args, ["server.mjs"]);
   assert.equal(controlPlane.env.MY_MATE_DATA_DIR, runtimeDataDir);
-  assert.equal(controlPlane.env.MY_MATE_STORAGE_BACKEND, "sqlite");
+  assert.equal(controlPlane.env.MY_MATE_STORAGE_BACKEND, "");
   assert.equal(controlPlane.env.MY_MATE_STORAGE_AUTO_MIGRATE, "true");
   assert.equal(controlPlane.env.MY_MATE_STORAGE_SQLITE_HELPER_RUNTIME, "node");
   assert.equal(controlPlane.env.MY_MATE_DESKTOP_RUNTIME, "1");
+  assert.equal(controlPlane.env.MY_MATE_DESKTOP_STARTUP_CONVERSATION_RECOVERY, "1");
+  assert.equal(controlPlane.env.MY_MATE_ALLOW_DEV_IDENTITY, "1");
+  assert.equal(controlPlane.env.MY_MATE_INTERNAL_AUTH_SECRET, "desktop-bridge-secret");
   assert.equal(gateway.env.MY_MATE_ALLOW_DEV_IDENTITY, "1");
+  assert.equal(gateway.env.MY_MATE_INTERNAL_AUTH_SECRET, "desktop-bridge-secret");
   assert.equal(controlPlane.args.some((value) => value.includes("tsx")), false);
   assert.equal(gateway.args.some((value) => value.includes("tsx")), false);
 });
@@ -168,9 +218,21 @@ test("development can inspect the source lease without changing its storage mode
   assert.equal(supervisor.controlPlaneLeaseDataDir, path.resolve(leaseDataDir));
 });
 
-test("service supervisor keeps a shorter development timeout and honors explicit overrides", () => {
-  assert.equal(new ServiceSupervisor().startTimeoutMs, 45_000);
-  assert.equal(new ServiceSupervisor({ packaged: true, startTimeoutMs: 12_345 }).startTimeoutMs, 12_345);
+test("service supervisor gives Control Plane recovery a longer startup timeout", () => {
+  const development = new ServiceSupervisor();
+  const [controlPlane, gateway, studio] = development.definitions();
+  assert.equal(development.startTimeoutMs, 45_000);
+  assert.equal(controlPlane.startTimeoutMs, 180_000);
+  assert.equal(gateway.startTimeoutMs, undefined);
+  assert.equal(studio.startTimeoutMs, undefined);
+
+  const overridden = new ServiceSupervisor({
+    packaged: true,
+    startTimeoutMs: 12_345,
+    controlPlaneStartTimeoutMs: 67_890,
+  });
+  assert.equal(overridden.startTimeoutMs, 12_345);
+  assert.equal(overridden.definitions()[0].startTimeoutMs, 67_890);
 });
 
 test("service supervisor ignores a stale SIGTERM after replacement service is ready", async () => {

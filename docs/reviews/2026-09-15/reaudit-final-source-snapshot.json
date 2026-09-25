@@ -1,0 +1,66 @@
+{
+  "captured_at": "2026-09-15T14:46:01.2642402Z",
+  "head": "363a6c6c594deb71c8d04a3ef3e9a838d76560fa",
+  "files": [
+    {
+      "bytes": 1110058,
+      "sha256": "20978041F81ECA4398F6F49601BFD3CA872CE36372B8DC09D7BC33FC7851FC1E",
+      "path": "C:\\project\\my-mate\\services\\control-plane\\src\\app.ts",
+      "nonempty_lines": 24677
+    },
+    {
+      "bytes": 258509,
+      "sha256": "12820D74616A200E937D5BFD27FD6664F6113350270949702E0C86B2292E48CB",
+      "path": "C:\\project\\my-mate\\services\\control-plane\\src\\agent-dag-runner.ts",
+      "nonempty_lines": 4875
+    },
+    {
+      "bytes": 241776,
+      "sha256": "4828B55918DC3374A56656618FA1E345300D02C02AFBF38D5CA4A6DAC0D30EEB",
+      "path": "C:\\project\\my-mate\\services\\control-plane\\src\\conversation-provider.ts",
+      "nonempty_lines": 4949
+    },
+    {
+      "bytes": 14560,
+      "sha256": "FCF09931E0258158CE17C0F5614021ECFD22D9225FB1D3F43989CCDF517C841D",
+      "path": "C:\\project\\my-mate\\services\\control-plane\\src\\agent-dag-budget-store.ts",
+      "nonempty_lines": 237
+    },
+    {
+      "bytes": 37375,
+      "sha256": "EDDA2DCDD0742A64CDB5F2D2E11D90ED53344F5FC4AB930A334335E35913181D",
+      "path": "C:\\project\\my-mate\\services\\control-plane\\src\\runtime-worker-conversation-turn.ts",
+      "nonempty_lines": 794
+    },
+    {
+      "bytes": 22200,
+      "sha256": "3CDE3E6555BF6F7440F75BF8D8943707E6C9E67507614DC93730DFF02CC08B14",
+      "path": "C:\\project\\my-mate\\services\\control-plane\\src\\memory-retrieval-index.ts",
+      "nonempty_lines": 553
+    },
+    {
+      "bytes": 31116,
+      "sha256": "4B561F01F9D3AFD1C7F4CA5861856001B0F5A66999341C877B643D443153F33A",
+      "path": "C:\\project\\my-mate\\services\\control-plane\\src\\memory-store.ts",
+      "nonempty_lines": 756
+    },
+    {
+      "bytes": 23909,
+      "sha256": "5E50AFC7F4DDF2DC71B6492331B658800F930B6D1E3888636A74DE04F635952B",
+      "path": "C:\\project\\my-mate\\services\\control-plane\\src\\plugin-host.ts",
+      "nonempty_lines": 537
+    },
+    {
+      "bytes": 46498,
+      "sha256": "EFD6620505E6DFFC5F28219599D8FD36F3C6230ECD03C77505D195DA4A6583F7",
+      "path": "C:\\project\\my-mate\\services\\control-plane\\src\\skill-host.ts",
+      "nonempty_lines": 836
+    },
+    {
+      "bytes": 1343570,
+      "sha256": "21DF7646BEEE1426D59388ED9EDDF30634EC171838EB813E9BCD321185D686C4",
+      "path": "C:\\project\\my-mate\\apps\\studio\\src\\app.js",
+      "nonempty_lines": 25532
+    }
+  ]
+}

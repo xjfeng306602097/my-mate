@@ -11,6 +11,7 @@ import {
   assertLifecycleTransition,
   parseLifecycleStatus,
 } from "@my-mate/shared-types/domain-lifecycle";
+import { listPrimaryRuns, readPrimaryRun, writePrimaryRun } from "./relational/workflow/legacy-run-primary-store.js";
 
 function runPath(runId: string): string {
   return path.join(RUNS_DIR, `${runId}.json`);
@@ -24,11 +25,15 @@ export function saveRun(run: RunRecord, options: { recovery?: boolean } = {}): R
   }
   const storage = getJsonStorageBackend();
   const target = runPath(normalized.run_id);
-  if (storage.exists(target)) {
+  const relationalPrevious = readPrimaryRun(normalized.run_id);
+  if (relationalPrevious) {
+    assertLifecycleTransition(RUN_LIFECYCLE, relationalPrevious.status, normalized.status, options);
+  } else if (storage.exists(target)) {
     const previous = normalizeRunRecord(storage.readJson<RunRecord>(target));
     assertLifecycleTransition(RUN_LIFECYCLE, previous.status, normalized.status, options);
   }
   assertValidRun(normalized);
+  writePrimaryRun(normalized);
   writeJsonAtomic(runPath(normalized.run_id), normalized);
   markObservabilityRunDirty(normalized.run_id);
   return normalized;
@@ -57,6 +62,13 @@ function normalizeRunRecord(record: RunRecord): RunRecord {
     rerun_idempotency_key:
       typeof record.rerun_idempotency_key === "string" && record.rerun_idempotency_key.trim()
         ? record.rerun_idempotency_key.trim()
+        : null,
+    // Keep legacy records without an explicit key as null. RuntimeEngine can
+    // then resolve the key from the linked Session; materializing run:<id>
+    // here would permanently bypass that compatibility lookup.
+    workflow_authority_key:
+      typeof record.workflow_authority_key === "string" && record.workflow_authority_key.trim()
+        ? record.workflow_authority_key.trim()
         : null,
     workspace_binding_id:
       typeof record.workspace_binding_id === "string" && record.workspace_binding_id.trim()
@@ -113,6 +125,7 @@ export function buildRunRecord(
     source_run_id: null,
     rerun_reason: null,
     rerun_idempotency_key: null,
+    workflow_authority_key: null,
   };
 }
 
@@ -127,11 +140,13 @@ export function createRun(
 }
 
 export function listRuns(): RunRecord[] {
+  const activeWorkspaceId = getActiveWorkspaceId();
+  const relational = listPrimaryRuns(activeWorkspaceId || undefined);
+  if (relational !== undefined) return relational.map(normalizeRunRecord);
   ensureDir(RUNS_DIR);
   const storage = getJsonStorageBackend();
   const files = storage.listJsonFiles(RUNS_DIR);
 
-  const activeWorkspaceId = getActiveWorkspaceId();
   const runs = files.map((file) =>
     normalizeRunRecord(storage.readJson<RunRecord>(file)),
   ).filter((run) => !activeWorkspaceId || run.workspace_id === activeWorkspaceId);
@@ -141,6 +156,11 @@ export function listRuns(): RunRecord[] {
 }
 
 export function getRun(runId: string): RunRecord | null {
+  const relational = readPrimaryRun(runId);
+  if (relational !== undefined) {
+    const activeWorkspaceId = getActiveWorkspaceId();
+    return activeWorkspaceId && relational && relational.workspace_id !== activeWorkspaceId ? null : relational && normalizeRunRecord(relational);
+  }
   const storage = getJsonStorageBackend();
   const filePath = runPath(runId);
   if (!storage.exists(filePath)) {

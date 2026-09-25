@@ -11,7 +11,7 @@ import {
 } from "./config.js";
 import { getJsonStorageBackend, runJsonStorageTransaction } from "./storage-backend.js";
 import { getLegacyAgentProfile, listLegacyAgentProfiles } from "./legacy-agent-profile-store.js";
-import { getProviderConnection, listProviderConnections, providerConnectionStatus } from "./provider-connection-store.js";
+import { getProviderConnection, hasVerifiedProviderModel, listProviderConnections, providerConnectionStatus, providerModelVerification } from "./provider-connection-store.js";
 import { getSkillHost } from "./skill-host.js";
 import type {
   AgentAutonomyMode,
@@ -28,6 +28,18 @@ import type {
 } from "./types.js";
 import { resolveProviderModelLimits } from "./provider-connection-store.js";
 import { nowIso, slugify } from "./utils.js";
+import { listPrimaryAgentRuns, readPrimaryAgentRun, writePrimaryAgentRun } from "./relational/workflow/primary-store.js";
+import {
+  listPrimaryAgentDefinitions,
+  listPrimaryModelDeployments,
+  readPrimaryAgentDefinition,
+  readPrimaryAgentVersion,
+  writePrimaryAgentBindingSnapshot,
+  writePrimaryAgentDefinition,
+  writePrimaryAgentVersion,
+  writePrimaryModelDeployment,
+  writePrimaryProviderDefinition,
+} from "./relational/registry/primary-store.js";
 import {
   AGENT_RUN_LIFECYCLE,
   assertLifecycleTransition,
@@ -35,6 +47,7 @@ import {
 } from "@my-mate/shared-types/domain-lifecycle";
 import { assertSchemaValid, validateAgentRun } from "./validators.js";
 import { normalizeWorkspacePathScope } from "./workspace-scope-policy.js";
+import { recordLegacyCompatibilityReads } from "./legacy-compatibility-telemetry.js";
 
 const storage = () => getJsonStorageBackend();
 const file = (dir: string, id: string) => path.join(dir, `${encodeURIComponent(id)}.json`);
@@ -60,7 +73,7 @@ function agentModelRoutingMode(policy: AgentVersionRecord["model_policy"]): "inh
 function verifiedWorkspaceConnections(workspaceId: string): ProviderConnectionRecord[] {
   return listProviderConnections("active").filter((connection) => (
     (connection.workspace_id || "default") === workspaceId &&
-    connection.verification?.status === "verified" &&
+    hasVerifiedProviderModel(connection) &&
     providerConnectionStatus(connection).credential_configured
   ));
 }
@@ -75,7 +88,7 @@ function validateAgentProviderBinding(
       code: "agent_provider_unavailable",
     });
   }
-  if (connection.verification?.status !== "verified") {
+  if (!hasVerifiedProviderModel(connection)) {
     throw Object.assign(new Error(`Provider Connection ${connection.connection_id} must be verified before it can be assigned to an Agent.`), {
       code: "agent_provider_unverified",
     });
@@ -93,6 +106,11 @@ function validateAgentProviderBinding(
   if (!providerConnectionModels(connection).includes(model)) {
     throw Object.assign(new Error(`Model ${model} is not available from Provider Connection ${connection.connection_id}.`), {
       code: "agent_model_unavailable",
+    });
+  }
+  if (providerModelVerification(connection, model)?.status !== "verified") {
+    throw Object.assign(new Error(`Model ${model} has not been verified on Provider Connection ${connection.connection_id}.`), {
+      code: "agent_model_unverified",
     });
   }
 }
@@ -175,8 +193,22 @@ const LEGACY_TOOL_ALIASES: Record<string, string[]> = {
   web: ["web_search", "web_fetch"],
 };
 
-function normalizedAgentTools(items: unknown): string[] {
-  return [...new Set(normalizeStrings(items).flatMap((item) => LEGACY_TOOL_ALIASES[item] || [item]))];
+function normalizedAgentTools(items: unknown, context?: {
+  workspaceId?: string | null;
+  resourceId?: string | null;
+  field?: string;
+}): string[] {
+  const source = normalizeStrings(items);
+  const legacyAliases = source.filter((item) => Object.prototype.hasOwnProperty.call(LEGACY_TOOL_ALIASES, item));
+  if (context?.workspaceId && legacyAliases.length) {
+    recordLegacyCompatibilityReads(legacyAliases.map((alias) => ({
+      workspaceId: context.workspaceId,
+      kind: "legacy_tool_alias_read" as const,
+      resourceId: context.resourceId,
+      field: context.field || `tool_policy.${alias}`,
+    })));
+  }
+  return [...new Set(source.flatMap((item) => LEGACY_TOOL_ALIASES[item] || [item]))];
 }
 
 function normalizedAgentSkills(items: unknown): AgentVersionRecord["skill_policy"]["locked_skills"] {
@@ -289,7 +321,7 @@ function defaultVersion(profile: LegacyAgentSeed | null, workspaceId: string, ve
     system_prompt: "You are a reliable My Mate task agent. Complete the user's objective using available tools and report verified results.",
     model_policy: { routing_mode: profileValue.provider_connection_id ? "preferred" : "inherit", deployment_id: null, provider_connection_id: profileValue.provider_connection_id || null, model: null, allow_runtime_override: true, routing_preference: "balanced", fallback_models: [], allow_model_escalation: true },
     capability_policy: { capability_tags: [], allow_delegation: profileValue.profile_id === "default-agent", input_contract: {}, output_contract: {}, acceptance_criteria: ["Return a complete result with verifiable evidence."], verification_steps: [] },
-    tool_policy: { allowed_tools: normalizedAgentTools(profileValue.allowed_tools), denied_tools: [], max_tool_rounds: null },
+    tool_policy: { allowed_tools: normalizedAgentTools(profileValue.allowed_tools, { workspaceId, resourceId: profileValue.profile_id, field: "agent_profile.allowed_tools" }), denied_tools: [], max_tool_rounds: null },
     skill_policy: {
       locked_skills: normalizedAgentSkills(normalizeStrings(profileValue.default_skills).map((skill_id) => ({ skill_id, version: null }))),
       denied_skills: normalizeStrings(profileValue.disallowed_skills),
@@ -323,9 +355,11 @@ export function migrateLegacyAgentRegistry(workspaceId = "default"): { providers
     for (const connection of listProviderConnections("active")) {
       if ((connection.workspace_id || "default") !== workspaceId) continue;
       const provider = providerDefinitionFromConnection(connection);
+      writePrimaryProviderDefinition(provider);
       if (!read<ProviderDefinitionRecord>(file(PROVIDER_DEFINITIONS_DIR, provider.provider_id))) { write(file(PROVIDER_DEFINITIONS_DIR, provider.provider_id), provider); providers += 1; }
       for (const model of normalizeStrings(connection.models.length ? connection.models : [connection.default_model])) {
         const deployment = deploymentFromConnection(connection, provider, model);
+        writePrimaryModelDeployment(deployment);
         if (!read<ModelDeploymentRecord>(file(MODEL_DEPLOYMENTS_DIR, deployment.deployment_id))) { write(file(MODEL_DEPLOYMENTS_DIR, deployment.deployment_id), deployment); deployments += 1; }
       }
     }
@@ -344,8 +378,8 @@ export function migrateLegacyAgentRegistry(workspaceId = "default"): { providers
         if (published?.metadata?.migrated_from === "agent_profile" && published.metadata.capability_policy_migration !== "canonical_v1") {
           published.tool_policy = {
             ...published.tool_policy,
-            allowed_tools: normalizedAgentTools(published.tool_policy.allowed_tools),
-            denied_tools: normalizedAgentTools(published.tool_policy.denied_tools),
+            allowed_tools: normalizedAgentTools(published.tool_policy.allowed_tools, { workspaceId, resourceId: published.agent_id, field: "agent_version.tool_policy.allowed_tools" }),
+            denied_tools: normalizedAgentTools(published.tool_policy.denied_tools, { workspaceId, resourceId: published.agent_id, field: "agent_version.tool_policy.denied_tools" }),
           };
         published.skill_policy = {
           ...published.skill_policy,
@@ -365,16 +399,21 @@ export function migrateLegacyAgentRegistry(workspaceId = "default"): { providers
 }
 
 export function getAgentDefinition(agentId: string, workspaceId = "default"): AgentDefinitionRecord | null {
+  const relational = readPrimaryAgentDefinition(agentId, workspaceId);
+  if (relational !== undefined) return relational;
   migrateLegacyAgentRegistry(workspaceId);
   const item = read<AgentDefinitionRecord>(file(AGENT_DEFINITIONS_DIR, agentId));
   return item && item.workspace_id === workspaceId ? item : null;
 }
 export function listAgentDefinitions(workspaceId = "default"): AgentDefinitionRecord[] {
+  const relational = listPrimaryAgentDefinitions(workspaceId);
+  if (relational !== undefined) return relational;
   migrateLegacyAgentRegistry(workspaceId);
   return storage().listJsonFiles(AGENT_DEFINITIONS_DIR).map((item) => read<AgentDefinitionRecord>(item)).filter((item): item is AgentDefinitionRecord => !!item && item.workspace_id === workspaceId).sort((a, b) => a.name.localeCompare(b.name));
 }
 export function getAgentVersion(agentId: string, version: number, workspaceId = "default"): AgentVersionRecord | null {
-  const item = read<AgentVersionRecord>(versionFile(agentId, version));
+  const relational = readPrimaryAgentVersion(agentId, version, workspaceId);
+  const item = relational === undefined ? read<AgentVersionRecord>(versionFile(agentId, version)) : relational;
   return item && item.workspace_id === workspaceId
     ? {
         ...item,
@@ -447,7 +486,7 @@ export function evaluateAgentVersionReadiness(
     : null;
   const connection = routingMode === "pinned"
     ? preferredConnection
-    : preferredConnection && preferredConnection.verification?.status === "verified" && providerConnectionStatus(preferredConnection).credential_configured
+    : preferredConnection && preferredConnection.status === "active" && hasVerifiedProviderModel(preferredConnection) && providerConnectionStatus(preferredConnection).credential_configured
       ? preferredConnection
       : verifiedConnections[0] || null;
   const preferredModel = version.model_policy.model;
@@ -466,10 +505,12 @@ export function evaluateAgentVersionReadiness(
         : "No active Provider Connection"]
       : []),
     ...(connection?.status !== "active" ? ["Provider Connection is disabled"] : []),
-    ...(connection?.status === "active" && connection.verification?.status !== "verified" ? ["Provider Connection is not verified"] : []),
+    ...(connection?.status === "active" && !hasVerifiedProviderModel(connection) ? ["Provider Connection is not verified"] : []),
     ...(connection?.status === "active" && !credentialConfigured ? ["Provider credential is not configured"] : []),
     ...(connection && !model ? ["No model is available"] : []),
     ...(connection && model && !providerConnectionModels(connection).includes(model) ? [`Configured model is unavailable: ${model}`] : []),
+    ...(connection?.status === "active" && hasVerifiedProviderModel(connection) && model && providerConnectionModels(connection).includes(model) && providerModelVerification(connection, model)?.status !== "verified"
+      ? [`Configured model is not verified: ${model}`] : []),
   ];
   return {
     state: issues.length ? "blocked" : "ready",
@@ -493,7 +534,8 @@ export function upsertAgentDefinition(input: {
   const workspaceId = input.workspaceId || "default";
   const agentId = slugify(input.agentId || input.name) || `agent_${randomUUID()}`;
   const timestamp = nowIso();
-  const storedDefinition = read<AgentDefinitionRecord>(file(AGENT_DEFINITIONS_DIR, agentId));
+  const storedRelationalDefinition = readPrimaryAgentDefinition(agentId, undefined);
+  const storedDefinition = storedRelationalDefinition === undefined ? read<AgentDefinitionRecord>(file(AGENT_DEFINITIONS_DIR, agentId)) : storedRelationalDefinition;
   if (storedDefinition && storedDefinition.workspace_id !== workspaceId) {
     throw Object.assign(new Error(`Agent ID ${agentId} belongs to another Workspace.`), {
       code: "agent_id_conflict",
@@ -548,7 +590,12 @@ export function upsertAgentDefinition(input: {
       acceptance_criteria: normalizeStrings(requestedCapabilityPolicy.acceptance_criteria),
       verification_steps: normalizeStrings(requestedCapabilityPolicy.verification_steps),
     },
-    tool_policy: { ...base.tool_policy, ...requestedToolPolicy, allowed_tools: normalizedAgentTools(requestedToolPolicy.allowed_tools), denied_tools: normalizedAgentTools(requestedToolPolicy.denied_tools) },
+    tool_policy: {
+      ...base.tool_policy,
+      ...requestedToolPolicy,
+      allowed_tools: normalizedAgentTools(requestedToolPolicy.allowed_tools, { workspaceId, resourceId: agentId, field: "agent_version.tool_policy.allowed_tools" }),
+      denied_tools: normalizedAgentTools(requestedToolPolicy.denied_tools, { workspaceId, resourceId: agentId, field: "agent_version.tool_policy.denied_tools" }),
+    },
     skill_policy: {
       ...base.skill_policy,
       ...requestedSkillPolicy,
@@ -623,6 +670,8 @@ export function upsertAgentDefinition(input: {
     version.model_policy.allow_runtime_override = routingMode !== "pinned";
     validateAgentProviderBinding(connection, workspaceId, version.model_policy.model);
   }
+  writePrimaryAgentDefinition(definition);
+  writePrimaryAgentVersion(version);
   write(file(AGENT_DEFINITIONS_DIR, agentId), definition);
   write(versionFile(agentId, versionNumber), version);
   return { definition, version };
@@ -723,11 +772,14 @@ export function disableAgentDefinition(
     status: "disabled",
     updated_at: nowIso(),
   };
+  writePrimaryAgentDefinition(next);
   write(file(AGENT_DEFINITIONS_DIR, agentId), next);
   return next;
 }
 
 export function listModelDeployments(workspaceId = "default"): ModelDeploymentRecord[] {
+  const relational = listPrimaryModelDeployments(workspaceId);
+  if (relational !== undefined) return relational;
   migrateLegacyAgentRegistry(workspaceId);
   return storage().listJsonFiles(MODEL_DEPLOYMENTS_DIR).map((item) => read<ModelDeploymentRecord>(item)).filter((item): item is ModelDeploymentRecord => !!item && item.workspace_id === workspaceId);
 }
@@ -764,11 +816,13 @@ export function createAgentBindingSnapshot(input: {
     if (!connection) throw Object.assign(new Error(`Agent ${agentId} is not configured.`), { code: "agent_not_found" });
     const timestamp = nowIso();
     definition = { agent_id: agentId, workspace_id: workspaceId, name: "My Mate Agent", description: "Compatibility Agent generated from the existing Provider Connection.", latest_version: 1, published_version: 1, status: "active", metadata: { migrated_from: "connection" }, created_at: timestamp, updated_at: timestamp };
+    writePrimaryAgentDefinition(definition);
     write(file(AGENT_DEFINITIONS_DIR, agentId), definition);
     const compatibilityVersion = defaultVersion(null, workspaceId, 1, agentId);
     compatibilityVersion.model_policy.routing_mode = "preferred";
     compatibilityVersion.model_policy.provider_connection_id = connection.connection_id;
     compatibilityVersion.metadata = { migrated_from: "connection", capability_policy_migration: "canonical_v1" };
+    writePrimaryAgentVersion(compatibilityVersion);
     write(versionFile(agentId, 1), compatibilityVersion);
   }
   if (definition.status !== "active") {
@@ -799,7 +853,7 @@ export function createAgentBindingSnapshot(input: {
     preferredConnection &&
     preferredConnection.status === "active" &&
     (preferredConnection.workspace_id || "default") === workspaceId &&
-    preferredConnection.verification?.status === "verified" &&
+    hasVerifiedProviderModel(preferredConnection) &&
     providerConnectionStatus(preferredConnection).credential_configured,
   );
   const explicitConnectionOverride = input.allowProviderOverride === true && Boolean(input.providerConnectionId);
@@ -859,6 +913,7 @@ export function createAgentBindingSnapshot(input: {
     created_at: nowIso(),
   } satisfies Omit<AgentBindingSnapshot, "snapshot_digest">;
   const snapshot = normalizeAgentBindingSnapshot({ ...snapshotBase, snapshot_digest: digest(snapshotBase) });
+  writePrimaryAgentBindingSnapshot(snapshot);
   write(file(AGENT_BINDING_SNAPSHOTS_DIR, snapshot.binding_id), snapshot);
   return snapshot;
 }
@@ -888,6 +943,7 @@ export function rebindAgentBindingSnapshot(
     created_at: nowIso(),
   } satisfies Omit<AgentBindingSnapshot, "snapshot_digest">;
   const snapshot = normalizeAgentBindingSnapshot({ ...snapshotBase, snapshot_digest: digest(snapshotBase) });
+  writePrimaryAgentBindingSnapshot(snapshot);
   write(file(AGENT_BINDING_SNAPSHOTS_DIR, snapshot.binding_id), snapshot);
   return snapshot;
 }
@@ -914,25 +970,220 @@ export function resolveSessionAgentBinding(session: { workspace_id?: string; met
   return snapshot;
 }
 
+// Workspace-keyed path index for agent runs. Agent runs live in a flat
+// directory keyed by run id (workspace is only a JSON field), so a naive
+// listAgentRuns would read every run across all workspaces. This index caches
+// only file paths; contents and directory membership are read fresh so another
+// process's writes cannot remain invisible. Local writes maintain membership
+// incrementally and external additions/removals trigger a rebuild.
+interface AgentRunWorkspaceIndexState {
+  backend: ReturnType<typeof storage>;
+  runsDir: string;
+  paths: Set<string>;
+  byWorkspace: Map<string, string[]>;
+  byWorkflow: Map<string, string[]>;
+}
+
+export interface AgentRunLookupIndexConsistency {
+  ok: boolean;
+  canonical_records: number;
+  indexed_records: number;
+  issues: string[];
+}
+
+let agentRunWorkspaceIndex: AgentRunWorkspaceIndexState | null = null;
+
+function agentRunWorkflowIndexKey(workspaceId: string, workflowRunId: string): string {
+  return `${workspaceId}\u0000${workflowRunId}`;
+}
+
+function ensureAgentRunWorkspaceIndex(): AgentRunWorkspaceIndexState {
+  const backend = storage();
+  const runsDir = path.resolve(AGENT_RUNS_DIR);
+  const paths = backend.listJsonFiles(AGENT_RUNS_DIR);
+  if (agentRunWorkspaceIndex && agentRunWorkspaceIndex.backend === backend && agentRunWorkspaceIndex.runsDir === runsDir &&
+    agentRunWorkspaceIndex.paths.size === paths.length && paths.every((item) => agentRunWorkspaceIndex!.paths.has(item))) {
+    return agentRunWorkspaceIndex;
+  }
+  const byWorkspace = new Map<string, string[]>();
+  const byWorkflow = new Map<string, string[]>();
+  for (const item of paths) {
+    const run = read<AgentRunRecord>(item);
+    if (!run) continue;
+    const bucket = byWorkspace.get(run.workspace_id) || [];
+    bucket.push(item);
+    byWorkspace.set(run.workspace_id, bucket);
+    if (run.workflow_run_id) {
+      const workflowKey = agentRunWorkflowIndexKey(run.workspace_id, run.workflow_run_id);
+      const workflowBucket = byWorkflow.get(workflowKey) || [];
+      workflowBucket.push(item);
+      byWorkflow.set(workflowKey, workflowBucket);
+    }
+  }
+  agentRunWorkspaceIndex = { backend, runsDir, paths: new Set(paths), byWorkspace, byWorkflow };
+  return agentRunWorkspaceIndex;
+}
+
+function recordAgentRunWrite(workspaceId: string, targetFile: string, workflowRunId: string | null = null): void {
+  const backend = storage();
+  const runsDir = path.resolve(AGENT_RUNS_DIR);
+  if (!agentRunWorkspaceIndex || agentRunWorkspaceIndex.backend !== backend || agentRunWorkspaceIndex.runsDir !== runsDir) {
+    agentRunWorkspaceIndex = null;
+    return; // lazy build will capture the current backend and data root
+  }
+  const bucket = agentRunWorkspaceIndex.byWorkspace.get(workspaceId) || [];
+  agentRunWorkspaceIndex.paths.add(targetFile);
+  if (!bucket.includes(targetFile)) {
+    bucket.push(targetFile);
+    agentRunWorkspaceIndex.byWorkspace.set(workspaceId, bucket);
+  }
+  if (workflowRunId) {
+    const workflowKey = agentRunWorkflowIndexKey(workspaceId, workflowRunId);
+    const workflowBucket = agentRunWorkspaceIndex.byWorkflow.get(workflowKey) || [];
+    if (!workflowBucket.includes(targetFile)) {
+      workflowBucket.push(targetFile);
+      agentRunWorkspaceIndex.byWorkflow.set(workflowKey, workflowBucket);
+    }
+  }
+}
+
+function canonicalAgentRunLookupIndex(): Pick<AgentRunWorkspaceIndexState, "byWorkspace" | "byWorkflow"> & { records: number } {
+  const byWorkspace = new Map<string, string[]>();
+  const byWorkflow = new Map<string, string[]>();
+  let records = 0;
+  for (const item of storage().listJsonFiles(AGENT_RUNS_DIR)) {
+    const run = read<AgentRunRecord>(item);
+    if (!run) continue;
+    records += 1;
+    const workspace = byWorkspace.get(run.workspace_id) || [];
+    workspace.push(item);
+    byWorkspace.set(run.workspace_id, workspace);
+    if (run.workflow_run_id) {
+      const key = agentRunWorkflowIndexKey(run.workspace_id, run.workflow_run_id);
+      const workflow = byWorkflow.get(key) || [];
+      workflow.push(item);
+      byWorkflow.set(key, workflow);
+    }
+  }
+  return { byWorkspace, byWorkflow, records };
+}
+
+function indexMapsEqual(left: Map<string, string[]>, right: Map<string, string[]>): boolean {
+  if (left.size !== right.size) return false;
+  for (const [key, values] of left) {
+    const expected = right.get(key);
+    if (!expected || values.length !== expected.length) return false;
+    const actualPaths = [...values].sort();
+    const expectedPaths = [...expected].sort();
+    if (actualPaths.some((value, index) => value !== expectedPaths[index])) return false;
+  }
+  return true;
+}
+
+/** Compare the in-memory AgentRun lookup with canonical records without writing either. */
+export function checkAgentRunLookupIndex(): AgentRunLookupIndexConsistency {
+  const indexed = agentRunWorkspaceIndex?.backend === storage() && agentRunWorkspaceIndex.runsDir === path.resolve(AGENT_RUNS_DIR)
+    ? agentRunWorkspaceIndex
+    : ensureAgentRunWorkspaceIndex();
+  const canonical = canonicalAgentRunLookupIndex();
+  const indexedRecords = [...indexed.byWorkspace.values()].reduce((total, paths) => total + paths.length, 0);
+  const issues: string[] = [];
+  if (!indexMapsEqual(indexed.byWorkspace, canonical.byWorkspace)) {
+    issues.push("workspace lookup does not match canonical AgentRun records");
+  }
+  if (!indexMapsEqual(indexed.byWorkflow, canonical.byWorkflow)) {
+    issues.push("workflow lookup does not match canonical AgentRun records");
+  }
+  return {
+    ok: issues.length === 0,
+    canonical_records: canonical.records,
+    indexed_records: indexedRecords,
+    issues,
+  };
+}
+
+/** Discard and rebuild the derived AgentRun path lookups from canonical records. */
+export function rebuildAgentRunLookupIndex(): { records: number; workspaces: number; workflows: number } {
+  agentRunWorkspaceIndex = null;
+  const rebuilt = ensureAgentRunWorkspaceIndex();
+  return {
+    records: [...rebuilt.byWorkspace.values()].reduce((total, paths) => total + paths.length, 0),
+    workspaces: rebuilt.byWorkspace.size,
+    workflows: rebuilt.byWorkflow.size,
+  };
+}
+
 export function createAgentRun(input: { workspaceId: string; kind: AgentRunKind; bindingSnapshot: AgentBindingSnapshot; sessionId?: string | null; workflowRunId?: string | null; nodeRunId?: string | null; scheduleId?: string | null; scheduleRunId?: string | null; parentAgentRunId?: string | null; attempt?: number; executionOrigin?: AgentRunRecord["execution_origin"]; metadata?: Record<string, unknown> }): AgentRunRecord {
   const timestamp = nowIso();
   const run: AgentRunRecord = { agent_run_id: `agent_run_${randomUUID()}`, workspace_id: input.workspaceId, kind: input.kind, status: "running", binding_snapshot: normalizeAgentBindingSnapshot(input.bindingSnapshot), session_id: input.sessionId || null, workflow_run_id: input.workflowRunId || null, node_run_id: input.nodeRunId || null, schedule_id: input.scheduleId || null, schedule_run_id: input.scheduleRunId || null, parent_agent_run_id: input.parentAgentRunId || null, attempt: Math.max(1, Math.floor(input.attempt || 1)), execution_origin: input.executionOrigin || "initial", input_digest: null, output_digest: null, error_code: null, error_message: null, created_at: timestamp, started_at: timestamp, finished_at: null, metadata: input.metadata || {} };
-  return write(file(AGENT_RUNS_DIR, run.agent_run_id), normalizeAgentRun(run));
+  const normalized = normalizeAgentRun(run);
+  writePrimaryAgentRun(normalized);
+  const targetFile = file(AGENT_RUNS_DIR, run.agent_run_id);
+  const written = write(targetFile, normalized);
+  recordAgentRunWrite(run.workspace_id, targetFile, run.workflow_run_id);
+  return written;
 }
 export function saveAgentRun(run: AgentRunRecord, options: { recovery?: boolean } = {}): AgentRunRecord {
   const normalized = normalizeAgentRun(run);
   const targetFile = file(AGENT_RUNS_DIR, normalized.agent_run_id);
-  const previousRaw = read<AgentRunRecord>(targetFile);
+  const relationalPrevious = readPrimaryAgentRun(normalized.agent_run_id);
+  const previousRaw = relationalPrevious === undefined ? read<AgentRunRecord>(targetFile) : relationalPrevious;
   if (previousRaw) {
     const previous = normalizeAgentRun(previousRaw);
     assertLifecycleTransition(AGENT_RUN_LIFECYCLE, previous.status, normalized.status, options);
   }
-  return write(targetFile, normalized);
+  writePrimaryAgentRun(normalized);
+  const written = write(targetFile, normalized);
+  recordAgentRunWrite(normalized.workspace_id, targetFile, normalized.workflow_run_id);
+  return written;
 }
-export function getAgentRun(agentRunId: string): AgentRunRecord | null { const run = read<AgentRunRecord>(file(AGENT_RUNS_DIR, agentRunId)); return run ? normalizeAgentRun(run) : null; }
-export function listAgentRuns(workspaceId = "default", status?: AgentRunStatus): AgentRunRecord[] { return storage().listJsonFiles(AGENT_RUNS_DIR).map((item) => read<AgentRunRecord>(item)).filter((item): item is AgentRunRecord => !!item && item.workspace_id === workspaceId && (!status || item.status === status)).map(normalizeAgentRun).sort((a, b) => b.created_at.localeCompare(a.created_at)); }
+export function getAgentRun(agentRunId: string): AgentRunRecord | null { const relational = readPrimaryAgentRun(agentRunId); if (relational !== undefined) return relational ? normalizeAgentRun(relational) : null; const run = read<AgentRunRecord>(file(AGENT_RUNS_DIR, agentRunId)); return run ? normalizeAgentRun(run) : null; }
+export function listAgentRuns(workspaceId = "default", status?: AgentRunStatus): AgentRunRecord[] { const relational = listPrimaryAgentRuns(workspaceId); if (relational !== undefined) return relational.filter((item) => !status || item.status === status).map(normalizeAgentRun).sort((a, b) => b.created_at.localeCompare(a.created_at)); return (ensureAgentRunWorkspaceIndex().byWorkspace.get(workspaceId) || []).map((item) => read<AgentRunRecord>(item)).filter((item): item is AgentRunRecord => !!item && item.workspace_id === workspaceId && (!status || item.status === status)).map(normalizeAgentRun).sort((a, b) => b.created_at.localeCompare(a.created_at)); }
+
+/** Mark conversation/continuation runs abandoned by a crashed process.
+ * Workflow-node runs are owned by AgentDag recovery and are deliberately
+ * excluded here so a live DAG cannot be finalized by this broad sweep. */
+export function recoverOrphanedAgentRuns(workspaceId = "default", staleMs = 30 * 60_000): AgentRunRecord[] {
+  const cutoff = Date.now() - Math.max(1_000, staleMs);
+  const recovered: AgentRunRecord[] = [];
+  for (const run of listAgentRuns(workspaceId, "running")) {
+    if (run.workflow_run_id || (run.kind !== "conversation" && run.kind !== "continuation")) continue;
+    const started = Date.parse(run.started_at || run.created_at);
+    if (!Number.isFinite(started) || started > cutoff) continue;
+    run.status = "failed";
+    run.error_code = "agent_run_orphaned";
+    run.error_message = "The AgentRun was left active after its owning process stopped.";
+    run.finished_at = nowIso();
+    recovered.push(saveAgentRun(run, { recovery: true }));
+  }
+  return recovered;
+}
+
+export function listWorkflowAgentRuns(workspaceId: string, workflowRunId: string, status?: AgentRunStatus): AgentRunRecord[] {
+  const relational = listPrimaryAgentRuns(workspaceId);
+  if (relational !== undefined) return relational
+    .filter((item) => item.workflow_run_id === workflowRunId && (!status || item.status === status))
+    .map(normalizeAgentRun)
+    .sort((a, b) => b.created_at.localeCompare(a.created_at));
+  const key = agentRunWorkflowIndexKey(workspaceId, workflowRunId);
+  return (ensureAgentRunWorkspaceIndex().byWorkflow.get(key) || [])
+    .map((item) => read<AgentRunRecord>(item))
+    .filter((item): item is AgentRunRecord =>
+      !!item &&
+      item.workspace_id === workspaceId &&
+      item.workflow_run_id === workflowRunId &&
+      (!status || item.status === status)
+    )
+    .map(normalizeAgentRun)
+    .sort((a, b) => b.created_at.localeCompare(a.created_at));
+}
 
 export function findWorkflowAgentRun(workflowRunId: string, nodeRunId: string, jobId?: string | null): AgentRunRecord | null {
+  const relational = listPrimaryAgentRuns("default");
+  if (relational !== undefined) return relational
+    .filter((item) => item.kind === "workflow_node" && item.workflow_run_id === workflowRunId && item.node_run_id === nodeRunId)
+    .filter((item) => !jobId || item.metadata.job_id === jobId)
+    .sort((a, b) => b.created_at.localeCompare(a.created_at))[0] || null;
   return storage().listJsonFiles(AGENT_RUNS_DIR)
     .map((item) => read<AgentRunRecord>(item))
     .filter((item): item is AgentRunRecord => !!item && item.kind === "workflow_node" && item.workflow_run_id === workflowRunId && item.node_run_id === nodeRunId)

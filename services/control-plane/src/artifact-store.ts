@@ -1,6 +1,7 @@
 import path from "node:path";
 import { ARTIFACTS_DIR } from "./config.js";
 import { getJsonStorageBackend } from "./storage-backend.js";
+import { listPrimaryArtifacts, writePrimaryArtifact } from "./relational/artifact-governance/primary-store.js";
 import { getRun } from "./run-store.js";
 import type { ArtifactRecord, ExecutionArtifactRecord } from "./types.js";
 import { ensureDir, generateArtifactId, nowIso, writeJsonAtomic } from "./utils.js";
@@ -33,6 +34,7 @@ export function createArtifactRecord(input: {
 }
 
 export function saveArtifact(record: ArtifactRecord): ArtifactRecord {
+  writePrimaryArtifact(record);
   ensureDir(runArtifactsDir(record.run_id));
   writeJsonAtomic(artifactPath(record.run_id, record.artifact_id), record);
   return record;
@@ -47,6 +49,8 @@ export function upsertArtifacts(records: ArtifactRecord[]): ArtifactRecord[] {
 
 export function listArtifacts(runId: string): ArtifactRecord[] {
   if (!getRun(runId)) return [];
+  const relational = listPrimaryArtifacts(runId);
+  if (relational !== undefined) return relational;
   const storage = getJsonStorageBackend();
   const files = storage.listJsonFiles(runArtifactsDir(runId));
 

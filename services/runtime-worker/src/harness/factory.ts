@@ -10,8 +10,33 @@ import {
 } from "./synthetic-evidence.js";
 import { createProviderAdapterSession } from "../provider-adapters/registry.js";
 import type { HarnessClient, HarnessResult, RuntimeWorkerJob } from "../types.js";
+import { checkpointEvidence } from "./checkpoint-evidence.js";
 
 export type RuntimeWorkerHarness = HarnessClient;
+
+let degradedHarnessFallbackCount = 0;
+
+export interface RuntimeWorkerHarnessTelemetry {
+  degraded_fallbacks: number;
+}
+
+const HARNESS_SCOPED_CAPABILITIES = new Set([
+  "control.pause",
+  "control.resume",
+  "human-gate.native",
+]);
+
+const BASE_WORKER_CAPABILITIES = [
+  "workspace",
+  "artifacts",
+  "handoff",
+  "evidence",
+  "control.cancel",
+] as const;
+
+export function getHarnessTelemetry(): RuntimeWorkerHarnessTelemetry {
+  return { degraded_fallbacks: degradedHarnessFallbackCount };
+}
 
 function commandAvailable(command: string): boolean {
   const result = spawnSync(process.platform === "win32" ? "where.exe" : "which", [command], {
@@ -21,27 +46,85 @@ function commandAvailable(command: string): boolean {
   return result.status === 0;
 }
 
-export function getSupportedHarnesses(): string[] {
-  const supported = ["local", "claude-sdk", "glm"];
+function hasCredential(runtime: string, env: NodeJS.ProcessEnv): boolean {
+  return Boolean(getProviderDescriptor(runtime)?.credential_envs.some((name) => Boolean(env[name]?.trim())));
+}
+
+export function getSupportedHarnesses(env: NodeJS.ProcessEnv = process.env): string[] {
+  const supported = ["local"];
   const codexCommand = getProviderDescriptor("codex")?.harness_command_env;
+  const claudeCommand = getProviderDescriptor("claude-sdk")?.harness_command_env;
   const kimiCommand = getProviderDescriptor("kimi")?.harness_command_env;
-  if (process.env.MY_MATE_CODEX_BIN || (codexCommand && process.env[codexCommand]) || commandAvailable("codex")) {
+  const glmCommand = getProviderDescriptor("glm")?.harness_command_env;
+  if (env.MY_MATE_CODEX_BIN || (codexCommand && env[codexCommand]) || commandAvailable("codex")) {
     supported.push("codex");
   }
-  if (kimiCommand && process.env[kimiCommand]) {
+  if (env[claudeCommand || ""] || hasCredential("claude-sdk", env)) {
+    supported.push("claude-sdk");
+  }
+  const glmConfigured = hasCredential("glm", env) && Boolean(
+    getProviderDescriptor("glm")?.base_url_env &&
+    env[getProviderDescriptor("glm")!.base_url_env!]?.trim(),
+  );
+  if ((glmCommand && env[glmCommand]) || glmConfigured) {
+    supported.push("glm");
+  }
+  if (kimiCommand && env[kimiCommand]) {
     supported.push("kimi");
   }
   return supported;
 }
 
-export function getHarnessCapabilities(): Record<string, {
+/**
+ * Worker-level capabilities are safe to advertise across every harness. A
+ * control or human-gate capability is harness-scoped and must be read from
+ * `harness_capabilities` for the runtime used by a job.
+ */
+export function getWorkerCapabilities(env: NodeJS.ProcessEnv = process.env): string[] {
+  const configured = (env.MY_MATE_WORKER_CAPABILITIES || "")
+    .split(/[\s,]+/)
+    .map((value) => value.trim())
+    .filter((value) => value && !HARNESS_SCOPED_CAPABILITIES.has(value));
+  return [...new Set([...BASE_WORKER_CAPABILITIES, ...configured])];
+}
+
+export function getHarnessCapabilities(env: NodeJS.ProcessEnv = process.env): Record<string, {
   controls: Array<"pause" | "resume" | "cancel">;
   native_human_gate: boolean;
+  tool_budget_admission: "pre_tool" | "unsupported";
 }> {
-  return Object.fromEntries(getSupportedHarnesses().map((runtime) => [runtime, {
+  return Object.fromEntries(getSupportedHarnesses(env).map((runtime) => [runtime, {
     controls: runtime === "local" ? ["resume", "cancel"] : ["cancel"],
     native_human_gate: runtime === "local",
+    // Claude's SDK invokes canUseTool before a tool starts. The local harness
+    // has no provider tools and is therefore trivially bounded. Codex
+    // app-server and opaque command harnesses expose tool starts only after
+    // execution, so bounded turns cannot be admitted by this Worker boundary.
+    tool_budget_admission: runtime === "local" ||
+      (runtime === "claude-sdk" && (env.MY_MATE_CLAUDE_HARNESS || "agent-sdk") !== "command") ||
+      (runtime === "glm" && (env.MY_MATE_GLM_HARNESS || "agent-sdk") !== "command")
+      ? "pre_tool"
+      : "unsupported",
   }]));
+}
+
+export function getMissingWorkerCapabilities(
+  required: string[],
+  runtime: string,
+  env: NodeJS.ProcessEnv = process.env,
+): string[] {
+  const workerCapabilities = new Set(getWorkerCapabilities(env));
+  const harnessCapabilities = getHarnessCapabilities(env)[runtime];
+  return required.filter((capability) => {
+    if (capability === "human-gate.native") {
+      return !harnessCapabilities?.native_human_gate;
+    }
+    if (capability.startsWith("control.")) {
+      const control = capability.slice("control.".length);
+      return !harnessCapabilities?.controls.includes(control as "pause" | "resume" | "cancel");
+    }
+    return !workerCapabilities.has(capability);
+  });
 }
 
 function aggregateHarness(
@@ -72,7 +155,11 @@ function nativeCommandHarness(command: string): RuntimeWorkerHarness {
         } catch {
           return;
         }
-        for (const event of adapter.ingest(value)) await emit(event);
+        for (const event of adapter.ingest(value)) {
+          await emit(event);
+          const checkpoint = checkpointEvidence(event);
+          if (checkpoint) await emit(checkpoint);
+        }
       };
       const result = await runCommandHarness(job, command, {
         signal,
@@ -81,8 +168,26 @@ function nativeCommandHarness(command: string): RuntimeWorkerHarness {
           for (const event of adapter.finish()) await emit(event);
         },
         selectOutput: () => adapter.getOutputText(),
+        selectTerminalOutcome: () => adapter.getTerminalOutcome(),
       });
       if (adapter.recognizedEventCount() === 0) {
+        degradedHarnessFallbackCount += 1;
+        await emit({
+          kind: "degraded",
+          summary: `No recognized ${job.harness.agent_runtime} Provider events were observed; using synthetic result evidence.`,
+          source: {
+            provider: job.harness.agent_runtime,
+            model: null,
+            native_event_id: null,
+            synthetic: true,
+          },
+          inline_payload: {
+            degraded: true,
+            reason: "no_recognized_provider_events",
+            fallback: "synthetic_result_evidence",
+            recognized_event_count: adapter.recognizedEventCount(),
+          },
+        });
         await emitSyntheticResultEvidence(job, result, emit);
         return result;
       }

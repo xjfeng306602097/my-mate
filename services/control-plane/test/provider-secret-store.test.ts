@@ -6,6 +6,7 @@ import { PROVIDER_SECRETS_DIR } from "../src/config.js";
 import {
   getManagedProviderCredential,
   hasManagedProviderCredential,
+  managedProviderCredentialStatus,
   setManagedProviderCredential,
 } from "../src/provider-secret-store.js";
 import { resetTestRoot } from "./helpers.js";
@@ -47,6 +48,30 @@ test("managed Provider credentials require a configured, sufficiently strong mas
       () => setManagedProviderCredential({ connectionId: "short-key", workspaceId: "default", apiKey: "provider-api-key" }),
       /32-byte base64\/hex key or at least 32 characters/u,
     );
+  } finally {
+    if (previousKey === undefined) delete process.env.MY_MATE_PROVIDER_SECRET_KEY;
+    else process.env.MY_MATE_PROVIDER_SECRET_KEY = previousKey;
+  }
+});
+
+test("distinguishes an unavailable encrypted credential from a missing credential", () => {
+  resetTestRoot();
+  const previousKey = process.env.MY_MATE_PROVIDER_SECRET_KEY;
+  process.env.MY_MATE_PROVIDER_SECRET_KEY = "provider-secret-status-master-key-with-32-characters";
+  const secretPath = path.join(PROVIDER_SECRETS_DIR, "status-test.json");
+  try {
+    setManagedProviderCredential({
+      connectionId: "status-test",
+      workspaceId: "default",
+      apiKey: "status-provider-secret",
+    });
+    assert.equal(managedProviderCredentialStatus("status-test"), "configured");
+
+    process.env.MY_MATE_PROVIDER_SECRET_KEY = "a-different-provider-master-key-with-32-characters";
+    assert.equal(managedProviderCredentialStatus("status-test"), "unavailable");
+
+    fs.rmSync(secretPath, { force: true });
+    assert.equal(managedProviderCredentialStatus("status-test"), "missing");
   } finally {
     if (previousKey === undefined) delete process.env.MY_MATE_PROVIDER_SECRET_KEY;
     else process.env.MY_MATE_PROVIDER_SECRET_KEY = previousKey;

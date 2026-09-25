@@ -28,9 +28,12 @@ import type {
   RunEvidenceSnapshot,
   SnapshotCompleteness,
 } from "./types.js";
+import type { RunRecord } from "../types.js";
 import { classifyEvidenceCostCompleteness } from "../runtime/provider-evidence-projection.js";
+import { RUN_LIFECYCLE, isTerminalStatus } from "@my-mate/shared-types/domain-lifecycle";
 
-const TERMINAL_RUN_STATUSES = new Set(["completed", "failed", "cancelled"]);
+const isTerminalRunStatus = (status: RunRecord["status"]): boolean =>
+  isTerminalStatus(RUN_LIFECYCLE, status);
 const ACTIVE_JOB_STATUSES = new Set([
   "created",
   "queued",
@@ -177,7 +180,7 @@ export function buildRunEvidenceSnapshot(
   const interventions = listRunInterventions(runId);
   const dagPatches = listRunDagPatches(runId);
 
-  const terminal = TERMINAL_RUN_STATUSES.has(run.status);
+  const terminal = isTerminalRunStatus(run.status);
   const resourcesSettled =
     runtimeJobs.every((job) => !ACTIVE_JOB_STATUSES.has(job.status)) &&
     workerLeases.every((lease) => !ACTIVE_LEASE_STATUSES.has(lease.status)) &&

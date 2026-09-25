@@ -26,6 +26,7 @@ import type {
 } from "./types.js";
 import { getMemorySettings } from "./memory-settings-store.js";
 import { sessionAgentMemoryPolicy } from "./agent-memory-policy.js";
+import { resolveBoundSessionAgentId } from "./session-agent-id.js";
 
 function requireMemoryEnabled(session: SessionRecord): ReturnType<typeof sessionAgentMemoryPolicy> {
   const policy = sessionAgentMemoryPolicy(session);
@@ -105,7 +106,9 @@ export const memoryCorePlugin: CapabilityPluginModule = {
       const principalId = getActivePrincipalId() || session.created_by;
       const result = await searchMemoryRetrieval({
         query: String(args.query || ""),
+        workspaceId: session.workspace_id || "default",
         principalId,
+        agentId: resolveBoundSessionAgentId(session) || undefined,
         scopeKind: typeof args.scope_kind === "string" ? args.scope_kind as MemoryScopeKind : undefined,
         scopeId: typeof args.scope_id === "string" ? args.scope_id : undefined,
         kind: typeof args.kind === "string" ? args.kind as MemoryKind : undefined,
@@ -153,10 +156,16 @@ export const memoryCorePlugin: CapabilityPluginModule = {
         const proposal = proposalFromArguments(session, args, evidence.origin, evidence.messageId, actionId);
         const scopeKind = typeof args.scope_kind === "string" ? args.scope_kind as MemoryScopeKind : "workspace";
         const principalId = getActivePrincipalId() || session.created_by;
+        const agentId = resolveBoundSessionAgentId(session);
+        if (scopeKind === "agent" && (!agentId || !getMemorySettings(session.workspace_id || "default").scope_policy.agent_memory_enabled)) {
+          throw new CapabilityToolError("agent_memory_scope_unavailable", "Agent-scoped Memory requires an enabled bound Agent.");
+        }
         const scopeId = scopeKind === "user"
           ? principalId
           : scopeKind === "workspace"
             ? session.workspace_id
+            : scopeKind === "agent"
+              ? agentId!
             : typeof args.scope_id === "string"
               ? args.scope_id
               : principalId;

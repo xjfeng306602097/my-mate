@@ -1,0 +1,23 @@
+{
+  "version": 1,
+  "capturedAt": "2026-09-18",
+  "source": "Current working tree view, not git HEAD. This one-time migration baseline permits existing monolith size only; later growth must move to focused modules.",
+  "monoliths": {
+    "services/control-plane/src/app.ts": { "bytes": 1118766, "allowedGrowthBytes": 0 },
+    "apps/studio/src/app.js": { "bytes": 1392117, "allowedGrowthBytes": 0 },
+    "apps/studio/src/styles.css": { "bytes": 412987, "allowedGrowthBytes": 0 }
+  },
+  "migrationExemptions": {
+    "controlPlaneAppRouteLines": [
+      "app.get(\"/api/sessions/:sessionId/memory-reviews\", (req: Request, res: Response) => {",
+      "app.get(\"/api/execution-effectiveness\", (_req: Request, res: Response) => {",
+      "app.post(\"/api/templates/import\", (req: Request, res: Response) => {",
+      "app.get(\"/api/templates/:templateId/export\", (req: Request, res: Response) => {",
+      "app.post(\"/api/templates/derive-from-shared\", (req: Request, res: Response) => {",
+      "app.post(\"/api/registry/provider-connections/:connectionId/enable\", (req: Request, res: Response) => {",
+      "app.get(\"/api/mobile/workflows\", (_req: Request, res: Response) => {",
+      "app.get(\"/api/mobile/workflows/:workflowRunId\", (req: Request, res: Response) => {",
+      "app.post(\"/api/approvals/:approvalId/reconcile\", (req: Request, res: Response) => {"
+    ]
+  }
+}

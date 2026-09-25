@@ -105,6 +105,19 @@ test("Sub Agent event conversation collapses an exactly repeated completion stre
   assert.deepEqual(buildAgentEventConversation(events).map(({ text }) => text), [completedText]);
 });
 
+test("Sub Agent event conversation keeps a completion event when no deltas were recorded", () => {
+  const events = [{
+    sequence: 1,
+    type: "agent.message.completed",
+    created_at: "2026-07-25T03:00:00.000Z",
+    payload: { text: "The verification is complete." },
+  }];
+
+  assert.deepEqual(buildAgentEventConversation(events).map(({ text, source }) => ({ text, source })), [
+    { text: "The verification is complete.", source: "event" },
+  ]);
+});
+
 test("Sub Agent presentation accepts a structured result from the completion event", () => {
   const presentation = buildSubAgentConversationPresentation({
     objective: "Review the release.",

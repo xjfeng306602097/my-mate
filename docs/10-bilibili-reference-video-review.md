@@ -8,7 +8,7 @@ For the combined reading across both:
 - `BV1cuJH6LEvU` as the orchestration/runtime reference
 
 see
-[`docs/13-dual-video-product-alignment.md`](/C:/project/my-mate/docs/13-dual-video-product-alignment.md).
+[`docs/13-dual-video-product-alignment.md`](13-dual-video-product-alignment.md).
 
 This document records the reverse review of the reference Bilibili video:
 
@@ -31,9 +31,9 @@ What was successfully retrieved:
 
 Artifacts:
 
-- page screenshot: [`tmp/bilibili-page.png`](/C:/project/my-mate/tmp/bilibili-page.png)
-- storyboard metadata: [`tmp/bilibili-shots/videoshot.json`](/C:/project/my-mate/tmp/bilibili-shots/videoshot.json)
-- sampled frames: [`tmp/bilibili-shots/samples/manifest.json`](/C:/project/my-mate/tmp/bilibili-shots/samples/manifest.json)
+- page screenshot: `tmp/bilibili-page.png` (reference artifact not checked into this repository)
+- storyboard metadata: `tmp/bilibili-shots/videoshot.json` (reference artifact not checked into this repository)
+- sampled frames: `tmp/bilibili-shots/samples/manifest.json` (reference artifact not checked into this repository)
 
 ## Sampling Method
 
@@ -52,16 +52,7 @@ Sampled timestamps:
 
 Relevant frame files:
 
-- [`0000.png`](/C:/project/my-mate/tmp/bilibili-shots/samples/0000.png)
-- [`0020.png`](/C:/project/my-mate/tmp/bilibili-shots/samples/0020.png)
-- [`0060.png`](/C:/project/my-mate/tmp/bilibili-shots/samples/0060.png)
-- [`0120.png`](/C:/project/my-mate/tmp/bilibili-shots/samples/0120.png)
-- [`0180.png`](/C:/project/my-mate/tmp/bilibili-shots/samples/0180.png)
-- [`0240.png`](/C:/project/my-mate/tmp/bilibili-shots/samples/0240.png)
-- [`0360.png`](/C:/project/my-mate/tmp/bilibili-shots/samples/0360.png)
-- [`0480.png`](/C:/project/my-mate/tmp/bilibili-shots/samples/0480.png)
-- [`0600.png`](/C:/project/my-mate/tmp/bilibili-shots/samples/0600.png)
-- [`0680.png`](/C:/project/my-mate/tmp/bilibili-shots/samples/0680.png)
+- `0000.png`, `0020.png`, `0060.png`, `0120.png`, `0180.png`, `0240.png`, `0360.png`, `0480.png`, `0600.png`, `0680.png` (reference frame artifacts not checked into this repository)
 
 ## High-Level Product Shape
 

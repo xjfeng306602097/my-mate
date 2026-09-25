@@ -50,11 +50,48 @@ exports.register = (context) => {
 `, "utf-8");
 }
 
+function writeLifecyclePlugin(root: string): void {
+  const pluginRoot = path.join(root, "example-lifecycle");
+  fs.mkdirSync(pluginRoot, { recursive: true });
+  fs.writeFileSync(path.join(pluginRoot, "my-mate.plugin.json"), JSON.stringify({
+    schema_version: 1,
+    id: "example.lifecycle",
+    name: "Example Lifecycle",
+    version: "1.0.0",
+    description: "Tests plugin context cleanup.",
+    runtime: "control-plane",
+    entrypoint: "index.cjs",
+    capabilities: [{
+      id: "lifecycle_echo",
+      kind: "tool",
+      name: "Lifecycle echo",
+      description: "Returns a fixed result.",
+      risk_level: "T0",
+      permission_scopes: ["conversation.read"],
+      executor: "control-plane",
+      execution_policy: { side_effects: "none", max_attempts: 1 },
+      input_schema: { type: "object", properties: {}, additionalProperties: false },
+    }],
+  }, null, 2));
+  fs.writeFileSync(path.join(pluginRoot, "index.cjs"), `
+globalThis.__myMateLifecycle = globalThis.__myMateLifecycle || { contexts: [], disposals: 0 };
+exports.register = (context) => {
+  globalThis.__myMateLifecycle.contexts.push(context);
+  if (process.env.MY_MATE_PLUGIN_FAIL !== "1") {
+    context.registerTool("lifecycle_echo", () => ({ ok: true }));
+  }
+  return () => { globalThis.__myMateLifecycle.disposals += 1; };
+};
+`, "utf-8");
+}
+
 test("capability plugin host discovers disabled plugins and routes enabled tools through Conversation Actions", async () => {
   resetTestRoot();
   const priorPluginDirs = process.env.MY_MATE_PLUGIN_DIRS;
+  const priorTrustedPluginIds = process.env.MY_MATE_TRUSTED_CONTROL_PLANE_PLUGIN_IDS;
   const pluginRoot = path.join(TEST_ROOT, `plugins-${Date.now()}`);
   process.env.MY_MATE_PLUGIN_DIRS = pluginRoot;
+  delete process.env.MY_MATE_TRUSTED_CONTROL_PLANE_PLUGIN_IDS;
   writePlugin(pluginRoot);
   const host = getCapabilityPluginHost();
   const registry = getCapabilityRegistry();
@@ -86,11 +123,31 @@ test("capability plugin host discovers disabled plugins and routes enabled tools
     assert.equal(disabled?.status, "disabled");
     assert.equal(registry.hasTool("example_echo"), false);
 
+    assert.throws(
+      () => host.setEnabled("example.echo", true),
+      /not trusted for in-process Control Plane execution/u,
+    );
+    assert.equal(registry.hasTool("example_echo"), false);
+
+    process.env.MY_MATE_TRUSTED_CONTROL_PLANE_PLUGIN_IDS = "example.echo";
+
     const enabled = host.setEnabled("example.echo", true);
     assert.equal(enabled.status, "ready");
     assert.equal(registry.hasTool("example_echo"), true);
     assert.equal(getConversationToolDefinitions().some((tool) => tool.name === "example_echo"), true);
 
+    const deniedSession = createSession({ initial_message: "Echo this", created_by: "test" });
+    await assert.rejects(
+      () => getCapabilityRegistry().executeTool({
+        toolName: "example_echo",
+        session: deniedSession,
+        arguments: { text: "blocked" },
+      }),
+      (error: unknown) => error instanceof Error && "code" in error && (error as { code?: string }).code === "capability_permission_denied",
+    );
+    const server = await startTestServer();
+    const granted = await postJson(`${server.baseUrl}/api/registry/capability-grants`, { capability_id: "example_echo", scopes: ["conversation.read"] });
+    assert.equal(granted.status, 201);
     const session = createSession({ initial_message: "Echo this", created_by: "test" });
     const invalid = await executeConversationTool({
       session,
@@ -107,7 +164,6 @@ test("capability plugin host discovers disabled plugins and routes enabled tools
     assert.equal(result.content.text, "hello");
     assert.equal(result.content.session_id, session.session_id);
 
-    const server = await startTestServer();
     try {
       const plugins = await getJson(`${server.baseUrl}/api/registry/plugins`);
       assert.equal(plugins.status, 200);
@@ -127,6 +183,15 @@ test("capability plugin host discovers disabled plugins and routes enabled tools
 
     host.setEnabled("example.echo", true);
     assert.equal(registry.hasTool("example_echo"), true);
+    delete process.env.MY_MATE_TRUSTED_CONTROL_PLANE_PLUGIN_IDS;
+    host.resetForTests();
+    registry.clear();
+    const revokedTrust = host.discover().find((plugin) => plugin.plugin_id === "example.echo");
+    assert.equal(revokedTrust?.status, "error");
+    assert.match(revokedTrust?.error || "", /not trusted for in-process Control Plane execution/u);
+    assert.equal(registry.hasTool("example_echo"), false);
+
+    process.env.MY_MATE_TRUSTED_CONTROL_PLANE_PLUGIN_IDS = "example.echo";
     fs.rmSync(pluginRoot, { recursive: true, force: true });
     host.discover();
     assert.equal(registry.hasTool("example_echo"), false);
@@ -136,6 +201,61 @@ test("capability plugin host discovers disabled plugins and routes enabled tools
     registry.clear();
     if (priorPluginDirs === undefined) delete process.env.MY_MATE_PLUGIN_DIRS;
     else process.env.MY_MATE_PLUGIN_DIRS = priorPluginDirs;
+    if (priorTrustedPluginIds === undefined) delete process.env.MY_MATE_TRUSTED_CONTROL_PLANE_PLUGIN_IDS;
+    else process.env.MY_MATE_TRUSTED_CONTROL_PLANE_PLUGIN_IDS = priorTrustedPluginIds;
+    fs.rmSync(pluginRoot, { recursive: true, force: true });
+  }
+});
+
+test("plugin contexts expire on disable and discovery reloads, including failed registration cleanup", () => {
+  resetTestRoot();
+  const priorPluginDirs = process.env.MY_MATE_PLUGIN_DIRS;
+  const priorTrustedPluginIds = process.env.MY_MATE_TRUSTED_CONTROL_PLANE_PLUGIN_IDS;
+  const priorFailure = process.env.MY_MATE_PLUGIN_FAIL;
+  const pluginRoot = path.join(TEST_ROOT, `plugin-lifecycle-${Date.now()}`);
+  process.env.MY_MATE_PLUGIN_DIRS = pluginRoot;
+  process.env.MY_MATE_TRUSTED_CONTROL_PLANE_PLUGIN_IDS = "example.lifecycle";
+  delete process.env.MY_MATE_PLUGIN_FAIL;
+  delete (globalThis as Record<string, unknown>).__myMateLifecycle;
+  writeLifecyclePlugin(pluginRoot);
+  const host = getCapabilityPluginHost();
+  const registry = getCapabilityRegistry();
+  host.resetForTests();
+  registry.clear();
+  try {
+    host.discover();
+    host.setEnabled("example.lifecycle", true);
+    const state = (globalThis as unknown as { __myMateLifecycle: { contexts: Array<{ registerTool(id: string, handler: () => unknown): unknown }>; disposals: number } }).__myMateLifecycle;
+    const firstContext = state.contexts[0]!;
+    assert.equal(registry.hasTool("lifecycle_echo"), true);
+
+    host.setEnabled("example.lifecycle", false);
+    assert.equal(state.disposals, 1);
+    assert.equal(registry.hasTool("lifecycle_echo"), false);
+    assert.throws(() => firstContext.registerTool("lifecycle_echo", () => ({ ok: true })), /PLUGIN_CONTEXT_INACTIVE/u);
+    assert.equal(registry.hasTool("lifecycle_echo"), false);
+
+    host.setEnabled("example.lifecycle", true);
+    assert.equal(registry.hasTool("lifecycle_echo"), true);
+    host.discover();
+    assert.equal(state.disposals, 2);
+    assert.throws(() => firstContext.registerTool("lifecycle_echo", () => ({ ok: true })), /PLUGIN_CONTEXT_INACTIVE/u);
+    assert.equal(registry.hasTool("lifecycle_echo"), true);
+
+    process.env.MY_MATE_PLUGIN_FAIL = "1";
+    host.discover();
+    assert.equal(state.disposals, 4);
+    assert.equal(registry.hasTool("lifecycle_echo"), false);
+    assert.match(host.listPlugins().find((plugin) => plugin.plugin_id === "example.lifecycle")?.error || "", /did not register/u);
+  } finally {
+    host.resetForTests();
+    registry.clear();
+    if (priorPluginDirs === undefined) delete process.env.MY_MATE_PLUGIN_DIRS;
+    else process.env.MY_MATE_PLUGIN_DIRS = priorPluginDirs;
+    if (priorTrustedPluginIds === undefined) delete process.env.MY_MATE_TRUSTED_CONTROL_PLANE_PLUGIN_IDS;
+    else process.env.MY_MATE_TRUSTED_CONTROL_PLANE_PLUGIN_IDS = priorTrustedPluginIds;
+    if (priorFailure === undefined) delete process.env.MY_MATE_PLUGIN_FAIL;
+    else process.env.MY_MATE_PLUGIN_FAIL = priorFailure;
     fs.rmSync(pluginRoot, { recursive: true, force: true });
   }
 });

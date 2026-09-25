@@ -75,6 +75,10 @@
       "required": ["status", "tested_at", "detail", "duration_ms", "model", "capabilities", "timings"],
       "additionalProperties": false
     },
+    "model_verifications": {
+      "type": "array",
+      "items": { "allOf": [{ "$ref": "#/properties/verification" }, { "type": "object" }] }
+    },
     "status": { "enum": ["active", "disabled"] },
     "metadata": { "type": "object" },
     "created_at": { "$ref": "../common/timestamps.schema.json#/$defs/dateTime" },

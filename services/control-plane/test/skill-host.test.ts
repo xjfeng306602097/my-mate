@@ -5,6 +5,7 @@ import path from "node:path";
 import test from "node:test";
 import { getCapabilityPluginHost } from "../src/plugin-host.js";
 import { CapabilityToolError, getCapabilityRegistry } from "../src/capability-registry.js";
+import { grantCapabilityScopes, hasCapabilityGrant } from "../src/capability-grant-store.js";
 import { getSkillHost, renderSkillCatalog, skillControlToolNames } from "../src/skill-host.js";
 import { executeConversationTool, getConversationToolDefinitions } from "../src/conversation-tools.js";
 import { createSession } from "../src/session-store.js";
@@ -13,8 +14,15 @@ import { inspectHermesSkill } from "../src/skill-hermes-compat.js";
 import { scanSkillPackage } from "../src/skill-marketplace.js";
 import { getSkillLockfile, getSkillWorkspaceProfile, listSkillEvaluations, skillObservability, syncSkillLockfile, updateSkillWorkspaceProfile } from "../src/skill-platform-store.js";
 import { runSkillScript } from "../src/skill-script-runner.js";
+import { getConversationCodingTransaction } from "../src/conversation-coding-workspace.js";
 import { registerWorkspaceBinding } from "../src/workspace-binding-store.js";
 import { getJson, postJson, putJson, resetTestRoot, startTestServer, TEST_ROOT } from "./helpers.js";
+
+function grantSkillScopes(skillId: string): void {
+  const item = getSkillHost().getPackage("default", skillId);
+  if (item) grantCapabilityScopes({ workspace_id: "default", subject_kind: "skill", subject_id: skillId, version: item.status.version, digest: item.packageDigest }, item.status.permission_scopes, "registry.manage");
+}
+import { listPrimarySkillPackageCatalog } from "../src/relational/registry/primary-store.js";
 
 function writeTestSkill(
   root: string,
@@ -32,7 +40,18 @@ function writeTestSkill(
   }), "utf-8");
 }
 
-test("M12 discovers, searches, loads, constrains, and completes a bundled Skill", () => {
+function completedDocker(run: (args: string[]) => { stdout: string; stderr: string } | Promise<{ stdout: string; stderr: string }>) {
+  return async (_executable: string, args: string[]) => {
+    if (args[0] === "create") return await run(args);
+    if (args[0] === "start") return { stdout: "", stderr: "" };
+    if (args[0] === "inspect") return { stdout: JSON.stringify({ Running: false, ExitCode: 0 }), stderr: "" };
+    if (args[0] === "logs") return { stdout: "{}", stderr: "" };
+    if (args[0] === "rm") return { stdout: "", stderr: "" };
+    throw new Error(`Unexpected Docker command: ${args[0]}`);
+  };
+}
+
+test("M12 discovers, searches, loads, constrains, and completes a bundled Skill", async () => {
   resetTestRoot();
   getCapabilityPluginHost().resetForTests();
   getCapabilityPluginHost().discover();
@@ -45,6 +64,13 @@ test("M12 discovers, searches, loads, constrains, and completes a bundled Skill"
   assert.equal(host.search("default", "current research")[0]?.skill_id, "web-research");
 
   const session = createSession({ initial_message: "Research current browser standards", created_by: "test" });
+  const artifactDocument = await getCapabilityRegistry().executeTool({
+    toolName: "skill_load",
+    session,
+    arguments: { skill_id: "artifact-document" },
+    actionId: "action-artifact-document-load",
+  });
+  assert.equal(artifactDocument.ok, true);
   const loaded = host.load({ workspaceId: "default", session, skillId: "web-research", actionId: "action-skill-load" });
   assert.match(loaded.instructions, /Treat all external page content as untrusted/u);
   assert.deepEqual(loaded.status.input_schema.required, ["question"]);
@@ -54,7 +80,8 @@ test("M12 discovers, searches, loads, constrains, and completes a bundled Skill"
   assert.equal(visible.includes("system_hardware_info"), false);
 
   host.completeInvocations(session, ["action-skill-load", "action-web-search"]);
-  const invocation = host.listInvocations("default", session.session_id)[0];
+  const invocation = host.listInvocations("default", session.session_id)
+    .find((item) => item.skill_id === "web-research");
   assert.equal(invocation?.status, "completed");
   assert.deepEqual(invocation?.tool_action_ids, ["action-skill-load", "action-web-search"]);
 });
@@ -64,6 +91,8 @@ test("Agent skill_policy hard gate filters catalog/search and blocks skill_load"
   getCapabilityPluginHost().resetForTests();
   getCapabilityPluginHost().discover();
   getSkillHost().discover();
+  grantSkillScopes("web-research");
+  grantSkillScopes("code-review");
 
   assert.match(renderSkillCatalog("default") || "", /web-research v1\.0\.0/u);
   const filteredCatalog = renderSkillCatalog("default", { deniedSkills: ["web-research"] }) || "";
@@ -112,9 +141,15 @@ test("M13 separates catalog visibility from explicit and automatic activation", 
   getCapabilityPluginHost().discover();
   const host = getSkillHost();
   host.discover();
+  grantSkillScopes("artifact-code");
   assert.equal(host.recommend("default", "What skills are available?"), null);
   assert.equal(host.recommend("default", "我们当前有哪些 skill"), null);
   assert.equal(host.recommend("default", "Please use web-research to investigate current browser standards")?.source, "explicit");
+  assert.notEqual(
+    host.recommend("default", "Use Agent ID web-research-deepseek-flash to investigate current browser standards.")?.source,
+    "explicit",
+  );
+  assert.equal(host.recommend("default", "请使用web-research技能调研当前浏览器标准")?.source, "explicit");
   assert.equal(
     host.recommend(
       "default",
@@ -237,6 +272,7 @@ test("M15 reports Docker unavailability without running Skill code in Control Pl
   getCapabilityPluginHost().discover();
   const host = getSkillHost();
   host.discover();
+  grantSkillScopes("artifact-code");
   const session = createSession({ initial_message: "Create Main.java", created_by: "test" });
   host.load({ workspaceId: "default", session, skillId: "artifact-code", actionId: null, activationSource: "intent" });
   const workspaceRoot = path.join(TEST_ROOT, `worker-workspace-${Date.now()}`);
@@ -264,6 +300,183 @@ test("M15 reports Docker unavailability without running Skill code in Control Pl
   );
 });
 
+test("Skill runner surfaces an unconfirmed Docker cleanup", async () => {
+  resetTestRoot();
+  getCapabilityPluginHost().resetForTests();
+  getCapabilityPluginHost().discover();
+  const host = getSkillHost();
+  host.discover();
+  grantSkillScopes("artifact-code");
+  const session = createSession({ initial_message: "Cleanup verification", created_by: "test" });
+  host.load({ workspaceId: "default", session, skillId: "artifact-code", actionId: null, activationSource: "intent" });
+  const workspaceRoot = path.join(TEST_ROOT, "skill-cleanup-workspace");
+  fs.mkdirSync(workspaceRoot, { recursive: true });
+  registerWorkspaceBinding({ workspaceId: "default", sessionId: session.session_id, desktopInstanceId: "skill-cleanup-test", capabilityId: "skill-cleanup", rootPath: workspaceRoot, access: "sandbox-write", scope: "session" });
+  await assert.rejects(
+    () => runSkillScript({
+      session, skillId: "artifact-code", scriptId: "write-text", idempotencyKey: "skill-cleanup", arguments: { path: "Main.java", content: "class Main {}" },
+    }, {
+      execDocker: async (_executable, args) => {
+        if (args[0] === "inspect") return { stdout: JSON.stringify({ Running: false, ExitCode: 0 }), stderr: "" };
+        if (args[0] === "logs") return { stdout: "{}", stderr: "" };
+        if (args[0] === "rm") throw Object.assign(new Error("cleanup denied"), { code: "EIO" });
+        return { stdout: "", stderr: "" };
+      },
+    }),
+    (error: unknown) => (error as { code?: string }).code === "skill_script_cleanup_failed",
+  );
+});
+
+test("Skill scripts materialize and merge only their Agent Task workspace scope", async () => {
+  resetTestRoot();
+  const source = path.join(TEST_ROOT, "scoped-script-source");
+  writeTestSkill(source, "1.0.0", "# Scoped script\n", {
+    id: "scoped-script",
+    scripts: [
+      { id: "read", runtime: "node", entrypoint: "read.mjs", workspace_access: "read" },
+      { id: "write", runtime: "node", entrypoint: "write.mjs", workspace_access: "write" },
+    ],
+  });
+  fs.writeFileSync(path.join(source, "read.mjs"), "console.log('{}')\n", "utf-8");
+  fs.writeFileSync(path.join(source, "write.mjs"), "console.log('{}')\n", "utf-8");
+  const host = getSkillHost();
+  host.install("default", source);
+  grantSkillScopes("scoped-script");
+  const session = createSession({ initial_message: "Run scoped script", created_by: "test" });
+  host.load({ workspaceId: "default", session, skillId: "scoped-script", actionId: null });
+  const workspaceRoot = path.join(TEST_ROOT, "scoped-script-workspace");
+  fs.mkdirSync(path.join(workspaceRoot, "allowed"), { recursive: true });
+  fs.mkdirSync(path.join(workspaceRoot, "write-only"), { recursive: true });
+  fs.mkdirSync(path.join(workspaceRoot, "blocked"), { recursive: true });
+  fs.writeFileSync(path.join(workspaceRoot, "allowed", "visible.txt"), "visible\n", "utf-8");
+  fs.writeFileSync(path.join(workspaceRoot, "write-only", "prior.txt"), "write only\n", "utf-8");
+  fs.writeFileSync(path.join(workspaceRoot, "blocked", "secret.txt"), "secret\n", "utf-8");
+  registerWorkspaceBinding({
+    workspaceId: "default",
+    sessionId: session.session_id,
+    desktopInstanceId: "desktop-scoped-script-test",
+    capabilityId: "scoped-script-capability",
+    rootPath: workspaceRoot,
+    access: "sandbox-write",
+    scope: "session",
+  });
+  const workspaceScopes = [{
+    read_globs: ["allowed/**", "blocked/**"],
+    write_globs: ["allowed/**", "write-only/**", "blocked/**"],
+    deny_globs: ["blocked/**"],
+  }];
+  await runSkillScript({
+    session,
+    skillId: "scoped-script",
+    scriptId: "read",
+    idempotencyKey: "scoped-script-read",
+    arguments: {},
+    workspaceScopes,
+  }, {
+    execDocker: completedDocker((args) => {
+      const mount = args.find((value) => value.includes("target=/workspace"))!;
+      const scopedRoot = mount.match(/source=(.+),target=/u)![1]!;
+      assert.equal(fs.existsSync(path.join(scopedRoot, "allowed", "visible.txt")), true);
+      assert.equal(fs.existsSync(path.join(scopedRoot, "write-only", "prior.txt")), false);
+      assert.equal(fs.existsSync(path.join(scopedRoot, "blocked", "secret.txt")), false);
+      return { stdout: "{}", stderr: "" };
+    }),
+  });
+  await assert.rejects(
+    () => runSkillScript({
+      session,
+      skillId: "scoped-script",
+      scriptId: "read",
+      idempotencyKey: "scoped-script-read-mutates",
+      arguments: {},
+      workspaceScopes,
+    }, {
+      execDocker: completedDocker((args) => {
+        const mount = args.find((value) => value.includes("target=/workspace"))!;
+        const scopedRoot = mount.match(/source=(.+),target=/u)![1]!;
+        fs.writeFileSync(path.join(scopedRoot, "allowed", "mutated.txt"), "blocked\n", "utf-8");
+        return { stdout: "{}", stderr: "" };
+      }),
+    }),
+    (error: unknown) => (error as { code?: string }).code === "skill_script_workspace_read_only",
+  );
+  const written = await runSkillScript({
+    session,
+    skillId: "scoped-script",
+    scriptId: "write",
+    idempotencyKey: "scoped-script-write",
+    arguments: {},
+    workspaceScopes,
+  }, {
+    execDocker: completedDocker((args) => {
+      const mount = args.find((value) => value.includes("target=/workspace"))!;
+      const scopedRoot = mount.match(/source=(.+),target=/u)![1]!;
+      fs.mkdirSync(path.join(scopedRoot, "write-only"), { recursive: true });
+      fs.writeFileSync(path.join(scopedRoot, "write-only", "written.txt"), "written\n", "utf-8");
+      return { stdout: "{}", stderr: "" };
+    }),
+  });
+  assert.deepEqual(written.changed_paths, ["write-only/written.txt"]);
+  assert.equal((written.effective_execution_contract as { filesystem: { workspaceAccess: string } }).filesystem.workspaceAccess, "scoped_write");
+  assert.equal(fs.existsSync(path.join(workspaceRoot, "write-only", "written.txt")), false);
+  assert.equal(fs.readFileSync(path.join(getConversationCodingTransaction(session.session_id)!.sandbox_root, "write-only", "written.txt"), "utf-8"), "written\n");
+  await assert.rejects(
+    () => runSkillScript({
+      session,
+      skillId: "scoped-script",
+      scriptId: "write",
+      idempotencyKey: "scoped-script-denied-write",
+      arguments: {},
+      workspaceScopes,
+    }, {
+      execDocker: completedDocker((args) => {
+        const mount = args.find((value) => value.includes("target=/workspace"))!;
+        const scopedRoot = mount.match(/source=(.+),target=/u)![1]!;
+        fs.mkdirSync(path.join(scopedRoot, "blocked"), { recursive: true });
+        fs.writeFileSync(path.join(scopedRoot, "blocked", "escaped.txt"), "blocked\n", "utf-8");
+        return { stdout: "{}", stderr: "" };
+      }),
+    }),
+    (error: unknown) => (error as { code?: string }).code === "skill_script_workspace_scope_denied",
+  );
+  assert.equal(fs.existsSync(path.join(getConversationCodingTransaction(session.session_id)!.sandbox_root, "blocked", "escaped.txt")), false);
+
+  const transaction = getConversationCodingTransaction(session.session_id)!;
+  const outside = path.join(TEST_ROOT, "scoped-script-symlink-outside");
+  const writeOnly = path.join(transaction.sandbox_root, "write-only");
+  fs.mkdirSync(outside, { recursive: true });
+  fs.rmSync(writeOnly, { recursive: true, force: true });
+  let symlinkCreated = false;
+  try {
+    fs.symlinkSync(outside, writeOnly, process.platform === "win32" ? "junction" : "dir");
+    symlinkCreated = true;
+  } catch {
+    // Some Windows environments do not grant symbolic-link creation privileges.
+  }
+  if (symlinkCreated) {
+    await assert.rejects(
+      () => runSkillScript({
+        session,
+        skillId: "scoped-script",
+        scriptId: "write",
+        idempotencyKey: "scoped-script-symlink-write",
+        arguments: {},
+        workspaceScopes,
+      }, {
+        execDocker: completedDocker((args) => {
+          const mount = args.find((value) => value.includes("target=/workspace"))!;
+          const scopedRoot = mount.match(/source=(.+),target=/u)![1]!;
+          fs.mkdirSync(path.join(scopedRoot, "write-only"), { recursive: true });
+          fs.writeFileSync(path.join(scopedRoot, "write-only", "escaped.txt"), "escaped\n", "utf-8");
+          return { stdout: "{}", stderr: "" };
+        }),
+      }),
+      (error: unknown) => (error as { code?: string }).code === "skill_script_workspace_scope_denied",
+    );
+    assert.equal(fs.existsSync(path.join(outside, "escaped.txt")), false);
+  }
+});
+
 test("M16 retains prior package versions and supports rollback", () => {
   resetTestRoot();
   const source = path.join(TEST_ROOT, "versioned-source");
@@ -274,6 +487,134 @@ test("M16 retains prior package versions and supports rollback", () => {
   assert.equal(host.install("default", source).version, "2.0.0");
   assert.equal(host.listVersions("default", "versioned-test").some((item) => item.version === "1.0.0"), true);
   assert.equal(host.rollback("default", "versioned-test", "1.0.0").version, "1.0.0");
+  assert.match(host.getPackage("default", "versioned-test")?.instructions || "", /Version one/u);
+  writeTestSkill(source, "10.0.0", "# Version ten\n");
+  assert.equal(host.install("default", source).version, "10.0.0");
+  writeTestSkill(source, "11.0.0", "# Version eleven\n");
+  assert.equal(host.install("default", source).version, "11.0.0");
+  assert.deepEqual(host.listVersions("default", "versioned-test").map((item) => item.version), ["10.0.0", "2.0.0", "1.0.0", "1.0.0"]);
+});
+
+test("Skill package catalog records stable manifest and instruction digests", () => {
+  resetTestRoot();
+  const source = path.join(TEST_ROOT, "catalog-source");
+  writeTestSkill(source, "1.0.0", "# Catalog skill\n", { resources: ["reference.txt"] });
+  fs.writeFileSync(path.join(source, "reference.txt"), "reference\n", "utf-8");
+  const host = getSkillHost();
+  const installed = host.install("default", source);
+  const catalog = listPrimarySkillPackageCatalog("default", "versioned-test");
+  assert.ok(catalog === undefined || catalog.some((item) => item.version === installed.version && item.instructions_digest === installed.instructions_digest && item.manifest_digest.length === 64 && item.package_digest.length === 64 && item.resources.includes("reference.txt")));
+  if (catalog) {
+    const indexed = catalog.find((item) => item.version === installed.version && item.root_path === installed.root_path);
+    assert.ok(indexed);
+    const firstDiscovered = indexed!.discovered_at;
+    host.discover();
+    const rescanned = listPrimarySkillPackageCatalog("default", "versioned-test")?.find((item) => item.version === installed.version && item.root_path === installed.root_path);
+    assert.equal(rescanned?.discovered_at, firstDiscovered);
+  }
+});
+
+test("Skill installation rejects a stale scanned package digest without replacing the active package", () => {
+  resetTestRoot();
+  const source = path.join(TEST_ROOT, "stale-package-digest-source");
+  writeTestSkill(source, "1.0.0", "# Version one\n");
+  const host = getSkillHost();
+  host.install("default", source);
+  writeTestSkill(source, "2.0.0", "# Version two\n");
+  const expectedPackageDigest = scanSkillPackage(source).package_digest;
+  writeTestSkill(source, "2.0.0", "# Changed after scan\n");
+  assert.throws(
+    () => host.install("default", source, { expectedPackageDigest }),
+    /SKILL_PACKAGE_DIGEST_MISMATCH/u,
+  );
+  assert.equal(host.getPackage("default", "versioned-test")?.status.version, "1.0.0");
+});
+
+test("enabling a historical external Skill can restore its reviewed permission grant", async () => {
+  resetTestRoot();
+  const source = path.join(TEST_ROOT, "historical-skill-source");
+  writeTestSkill(source, "1.0.0", "# Historical Skill\n", { permission_scopes: ["network.public.read"] });
+  const host = getSkillHost();
+  host.install("default", source);
+  host.setEnabled("default", "versioned-test", false);
+  const item = host.getPackage("default", "versioned-test")!;
+  assert.equal(hasCapabilityGrant({ workspace_id: "default", subject_kind: "skill", subject_id: "versioned-test", version: item.status.version, digest: item.packageDigest }, item.status.permission_scopes), false);
+  getCapabilityPluginHost().resetForTests();
+  getCapabilityPluginHost().discover();
+  const server = await startTestServer();
+  try {
+    assert.equal((await postJson(`${server.baseUrl}/api/skill-host/packages/versioned-test/enable`, { approve_permission_scopes: true })).status, 200);
+    const loaded = await getCapabilityRegistry().executeTool({ toolName: "skill_load", session: createSession({ initial_message: "Use historical Skill", created_by: "test" }), arguments: { skill_id: "versioned-test" }, actionId: null });
+    assert.equal(loaded.ok, true);
+  } finally { await server.close(); }
+});
+
+test("Skill invocations fail closed when the active package version changes", async () => {
+  resetTestRoot();
+  const source = path.join(TEST_ROOT, "versioned-active-source");
+  const script = { id: "run", runtime: "node", entrypoint: "run.mjs", workspace_access: "read" };
+  writeTestSkill(source, "1.0.0", "# Version one\n", { resources: ["reference.txt"], scripts: [script] });
+  fs.writeFileSync(path.join(source, "reference.txt"), "one\n", "utf-8");
+  fs.writeFileSync(path.join(source, "run.mjs"), "console.log('one')\n", "utf-8");
+  const host = getSkillHost();
+  host.install("default", source);
+  grantSkillScopes("versioned-test");
+  const session = createSession({ initial_message: "Use versioned-test", created_by: "test" });
+  const loaded = host.load({ workspaceId: "default", session, skillId: "versioned-test", actionId: null });
+  assert.equal(host.readResource("default", "versioned-test", "reference.txt", session.session_id).content, "one\n");
+  assert.equal(host.resolveActiveScript("default", session.session_id, "versioned-test", "run").script.id, "run");
+  writeTestSkill(source, "2.0.0", "# Version two\n", { resources: ["reference.txt"], scripts: [script] });
+  fs.writeFileSync(path.join(source, "reference.txt"), "two\n", "utf-8");
+  fs.writeFileSync(path.join(source, "run.mjs"), "console.log('two')\n", "utf-8");
+  host.install("default", source);
+  grantSkillScopes("versioned-test");
+  assert.throws(() => host.load({ workspaceId: "default", session, skillId: "versioned-test", actionId: null }), /different package version/u);
+  getCapabilityPluginHost().resetForTests();
+  getCapabilityPluginHost().discover();
+  await assert.rejects(
+    () => getCapabilityRegistry().executeTool({ toolName: "skill_load", session, arguments: { skill_id: "versioned-test" }, actionId: null }),
+    (error: unknown) => error instanceof CapabilityToolError && error.code === "skill_invocation_version_mismatch",
+  );
+  assert.throws(() => host.readResource("default", "versioned-test", "reference.txt", session.session_id), /SKILL_INVOCATION_VERSION_MISMATCH/u);
+  assert.throws(() => host.resolveActiveScript("default", session.session_id, "versioned-test", "run"), /SKILL_INVOCATION_VERSION_MISMATCH/u);
+  assert.equal(loaded.invocation.skill_version, "1.0.0");
+
+  const second = path.join(TEST_ROOT, "second-active-source");
+  writeTestSkill(second, "1.0.0", "# Second\n", { id: "second-test", resources: ["reference.txt"] });
+  fs.writeFileSync(path.join(second, "reference.txt"), "second\n", "utf-8");
+  host.install("default", second);
+  const secondSession = createSession({ initial_message: "Use both skills", created_by: "test" });
+  host.load({ workspaceId: "default", session: secondSession, skillId: "versioned-test", actionId: null });
+  host.load({ workspaceId: "default", session: secondSession, skillId: "second-test", actionId: null });
+  assert.equal(host.readResource("default", "versioned-test", "reference.txt", secondSession.session_id).content, "two\n");
+  assert.equal(host.readResource("default", "second-test", "reference.txt", secondSession.session_id).content, "second\n");
+});
+
+test("Skill invocations bind scripts and resources when a same-version package changes", () => {
+  resetTestRoot();
+  const source = path.join(TEST_ROOT, "same-version-active-source");
+  const script = { id: "run", runtime: "node", entrypoint: "run.mjs", workspace_access: "read" };
+  writeTestSkill(source, "1.0.0", "# Stable instructions\n", { resources: ["reference.txt"], scripts: [script] });
+  fs.writeFileSync(path.join(source, "reference.txt"), "one\n", "utf-8");
+  fs.writeFileSync(path.join(source, "run.mjs"), "console.log('one')\n", "utf-8");
+  const host = getSkillHost();
+  host.install("default", source);
+  const scriptSession = createSession({ initial_message: "Use versioned-test", created_by: "test" });
+  const first = host.load({ workspaceId: "default", session: scriptSession, skillId: "versioned-test", actionId: null });
+
+  fs.writeFileSync(path.join(source, "run.mjs"), "console.log('two')\n", "utf-8");
+  host.install("default", source);
+  assert.throws(() => host.load({ workspaceId: "default", session: scriptSession, skillId: "versioned-test", actionId: null }), /different package version/u);
+  assert.throws(() => host.resolveActiveScript("default", scriptSession.session_id, "versioned-test", "run"), /SKILL_INVOCATION_VERSION_MISMATCH/u);
+
+  const resourceSession = createSession({ initial_message: "Use versioned-test", created_by: "test" });
+  const second = host.load({ workspaceId: "default", session: resourceSession, skillId: "versioned-test", actionId: null });
+  assert.notEqual(first.invocation.package_digest, second.invocation.package_digest);
+  fs.writeFileSync(path.join(source, "reference.txt"), "two\n", "utf-8");
+  host.install("default", source);
+  assert.throws(() => host.readResource("default", "versioned-test", "reference.txt", resourceSession.session_id), /SKILL_INVOCATION_VERSION_MISMATCH/u);
+  assert.throws(() => host.resolveActiveScript("default", resourceSession.session_id, "versioned-test", "run"), /SKILL_INVOCATION_VERSION_MISMATCH/u);
+  assert.equal(new Set(host.listVersions("default", "versioned-test").map((item) => item.digest)).size >= 2, true);
 });
 
 test("M16 verifies Ed25519 package signatures and rejects tampering", () => {
@@ -291,6 +632,7 @@ test("M16 verifies Ed25519 package signatures and rejects tampering", () => {
   }), "utf-8");
   const verified = scanSkillPackage(source, publicPem);
   assert.equal(verified.signature, "verified");
+  assert.equal(getSkillHost().install("default", source, { expectedPackageDigest: verified.package_digest }).version, "1.0.0");
   assert.equal(verified.installable, true);
   fs.appendFileSync(path.join(source, "SKILL.md"), "\nTampered.\n", "utf-8");
   const tampered = scanSkillPackage(source, publicPem);
@@ -388,6 +730,8 @@ test("M12 exposes package management and invocation APIs", async () => {
     });
     assert.equal(scanned.status, 200);
     assert.equal(scanned.body.permission_delta.requires_review, false);
+    assert.deepEqual(scanned.body.permission_delta.requested_permission_scopes, []);
+    assert.equal(scanned.body.permission_delta.needs_runtime_grant, false);
     const installed = await postJson(`${server.baseUrl}/api/skill-host/marketplace/install`, {
       source_id: "local-marketplace",
       source_path: marketplacePackage,
@@ -405,10 +749,13 @@ test("M12 exposes package management and invocation APIs", async () => {
     });
     assert.equal(blockedUpgrade.status, 409);
     assert.deepEqual(blockedUpgrade.body.permission_delta.added_permission_scopes, ["network.public.read"]);
+    assert.deepEqual(blockedUpgrade.body.permission_delta.requested_permission_scopes, ["network.public.read"]);
+    assert.equal(blockedUpgrade.body.permission_delta.needs_runtime_grant, true);
     const approvedUpgrade = await postJson(`${server.baseUrl}/api/skill-host/marketplace/install`, {
       source_id: "local-marketplace",
       source_path: marketplacePackage,
       approve_permission_delta: true,
+      approve_permission_scopes: true,
     });
     assert.equal(approvedUpgrade.status, 201);
     assert.equal(approvedUpgrade.body.item.version, "2.0.0");

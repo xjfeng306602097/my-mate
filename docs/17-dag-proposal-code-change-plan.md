@@ -4,7 +4,7 @@ This document turns the `DagProposal` draft into a code-level implementation
 plan against the current repository structure.
 
 It is intentionally narrower than the domain draft in
-[`docs/16-dag-proposal-domain-and-api-draft.md`](/C:/project/my-mate/docs/16-dag-proposal-domain-and-api-draft.md).
+[`docs/16-dag-proposal-domain-and-api-draft.md`](16-dag-proposal-domain-and-api-draft.md).
 
 The goal here is practical:
 

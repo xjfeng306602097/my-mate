@@ -3,7 +3,7 @@ import test from "node:test";
 import { AgentDagRunner } from "../src/agent-dag-runner.js";
 import { listAgentDagEvents } from "../src/agent-dag-event-store.js";
 import { getNodeExecutionEvidenceView } from "../src/agent-dag-evidence-view.js";
-import { addAgentDagTask, createAgentDag, getAgentDag, getAgentTask, listAgentDagGates, resolveAgentDagGate, saveAgentDag } from "../src/agent-orchestration-store.js";
+import { addAgentDagTask, createAgentDag, getAgentDag, getAgentTask, listAgentDagGates, listAgentResults, resolveAgentDagGate, saveAgentDag, saveAgentResult } from "../src/agent-orchestration-store.js";
 import { createAgentBindingSnapshot, listAgentRuns, upsertAgentDefinition } from "../src/agent-runtime-store.js";
 import { createConversationAction } from "../src/conversation-action-store.js";
 import { executeConversationTool, getConversationToolDefinitions } from "../src/conversation-tools.js";
@@ -105,7 +105,7 @@ function createLoopFixture(overrides: Partial<AgentDagLoopConfig> = {}) {
     maxToolRounds: 32,
     idempotencyKey: "refine-result",
   });
-  return { dag, node: added.node, session };
+  return { dag, node: added.node, session, worker };
 }
 
 function resultHandler(outputs: string[], onTurn?: (sessionId: string, call: number) => void) {
@@ -169,14 +169,38 @@ test("controlled loop limit creates an Inbox gate and continue resumes as a revi
 });
 
 test("controlled loop can accept the last partial result without another model call", async () => {
-  const { dag } = createLoopFixture({ max_iterations: 1 });
+  const { dag, node, worker } = createLoopFixture({ max_iterations: 1 });
+  const downstream = addAgentDagTask({
+    dag,
+    name: "Consume partial result",
+    objective: "Consume the accepted partial result and finish.",
+    binding: worker,
+    dependsOn: [node.node_id],
+    idempotencyKey: "consume-partial-result",
+  }).node;
   let calls = 0;
-  const runner = new AgentDagRunner({ turnHandler: resultHandler(['{"ready":false,"draft":1}'], () => { calls += 1; }) });
+  const runner = new AgentDagRunner({ turnHandler: resultHandler(['{"ready":false,"draft":1}', '{"done":true}'], () => { calls += 1; }) });
   assert.equal((await runner.run({ workspaceId: "default", dagId: dag.dag_id })).status, "waiting_human");
+  const sourceResult = listAgentResults(getAgentTask("default", node.task_id)!.task_id).at(-1)!;
+  saveAgentResult({
+    task_id: sourceResult.task_id,
+    agent_run_id: sourceResult.agent_run_id,
+    producer_node_id: node.node_id,
+    producer_task_id: sourceResult.task_id,
+    status: "completed",
+    summary: "late result that must not replace the gate decision input",
+    output: { ready: true, draft: 2 },
+    artifact_refs: [],
+    verification: { status: "unverified", reviewer_agent_run_id: null, evidence: {} },
+    error_code: null,
+  });
   const gate = listAgentDagGates("default", dag.dag_id)[0]!;
   resolveAgentDagGate({ workspaceId: "default", gateId: gate.gate_id, approved: true, response: { decision: "accept_partial" }, resolvedBy: "test" });
   assert.equal((await runner.run({ workspaceId: "default", dagId: dag.dag_id })).status, "completed");
-  assert.equal(calls, 1);
+  assert.equal(calls, 2);
+  assert.ok(sourceResult);
+  assert.equal(getAgentDag("default", dag.dag_id)?.nodes.find((candidate) => candidate.node_id === node.node_id)?.metadata.completed_result_id, sourceResult.result_id);
+  assert.equal(getAgentDag("default", dag.dag_id)?.nodes.find((candidate) => candidate.node_id === downstream.node_id)?.status, "completed");
 });
 
 test("controlled loop stop decision fails the DAG deterministically", async () => {
@@ -391,6 +415,19 @@ test("P3 checkpoint Fork preserves the source timeline and resumes only queued w
   assert.equal((await sourceRunner.run({ workspaceId: "default", dagId: source.dag_id })).status, "waiting_human");
   assert.equal(getAgentDag("default", source.dag_id)?.nodes.find((node) => node.node_id === first.node.node_id)?.status, "completed");
   assert.equal(getAgentDag("default", source.dag_id)?.nodes.find((node) => node.node_id === second.node.node_id)?.status, "blocked");
+  const completedResult = listAgentResults(first.task.task_id).at(-1)!;
+  saveAgentResult({
+    task_id: first.task.task_id,
+    agent_run_id: "late-fork-source-result",
+    producer_node_id: first.node.node_id,
+    producer_task_id: first.task.task_id,
+    status: "completed",
+    summary: "late result that was not part of the checkpoint",
+    output: { source_done: false, late: true },
+    artifact_refs: [],
+    verification: { status: "unverified", reviewer_agent_run_id: null, evidence: {} },
+    error_code: null,
+  });
   const fork = forkAgentDag({ workspaceId: "default", dagId: source.dag_id, checkpointId: "checkpoint-4", state: { checkpoint: { value: "forked" } }, idempotencyKey: "fork:checkpoint-4", createdBy: "user" });
   assert.equal(fork.parent_dag_id, source.dag_id);
   assert.deepEqual(fork.state, { checkpoint: { value: "forked" } });
@@ -399,6 +436,9 @@ test("P3 checkpoint Fork preserves the source timeline and resumes only queued w
   assert.equal(forkSecond.status, "queued");
   assert.equal(forkSecond.metadata.next_execution_origin, "fork");
   const forkFirst = fork.nodes.find((node) => node.metadata.forked_from_node_id === first.node.node_id)!;
+  const forkedResult = listAgentResults(forkFirst.task_id).at(-1)!;
+  assert.notEqual(forkedResult.producer_result_id, completedResult.result_id);
+  assert.equal(forkedResult.summary, completedResult.summary);
   const forkReviewer = fork.nodes.find((node) => node.metadata.forked_from_node_id === reviewer.node.node_id)!;
   assert.ok(forkReviewer, JSON.stringify(fork.nodes.map((node) => ({ node_id: node.node_id, source: node.metadata.forked_from_node_id, status: node.status }))));
   assert.equal(forkFirst.reviewer_node_id, forkReviewer.node_id);

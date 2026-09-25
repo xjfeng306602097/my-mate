@@ -45,6 +45,8 @@ packages/
 
 ## Current Design Documents
 
+- [Agent Harness comparison and runtime simplification](docs/121-agent-harness-comparison-and-runtime-simplification-2026-08-16.md)
+- [Agent Runtime simplification and optimization tracking plan](docs/122-agent-runtime-simplification-and-optimization-tracking-plan-2026-08-16.md)
 - [Current status and next steps](docs/08-current-status-and-next-steps.md)
 - [Progress and acceptance tracking](docs/19-progress-tracking-checklist.md)
 - [Mission workspace contract](docs/20-mission-workspace-contract.md)

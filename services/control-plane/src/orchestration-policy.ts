@@ -18,8 +18,20 @@ import type {
 } from "./types.js";
 import { nowIso } from "./utils.js";
 import { parseParallelJoinIntent } from "./dag-intent-topology.js";
+import { hasCountedAgentAssignmentRequest } from "./orchestration-signals.js";
+import { executionShapeFromDecisionParts } from "./execution-classification.js";
 
 export const EXECUTION_SHAPE_POLICY_VERSION = "execution-shape-policy-v1";
+
+/**
+ * Resolve the canonical execution shape from a persisted decision. Older
+ * records only carry OrchestrationDecisionMode; this adapter is deliberately
+ * kept at the storage boundary so callers never hand-roll a second collapse
+ * that could turn delegated execution into direct execution.
+ */
+export function executionShapeFromDecision(decision: Pick<OrchestrationDecision, "mode" | "turn_execution_shape">): ExecutionShape {
+  return executionShapeFromDecisionParts(decision);
+}
 
 export interface OrchestrationPolicyInput {
   missionSpec: MissionSpecContract | null;
@@ -35,9 +47,11 @@ interface PolicySignals {
   scores: Record<ExecutionShape, number>;
 }
 
-const EXPLICIT_ORCHESTRATION_PATTERN = /\b(?:dag|workflow|orchestrat(?:e|ion))\b|(?:\u5de5\u4f5c\u6d41|\u7f16\u6392|\u6d41\u7a0b\u56fe|\u6301\u7eed\u4efb\u52a1\u6d41\u7a0b)/iu;
+const EXPLICIT_ORCHESTRATION_PATTERN = /\b(?:dag(?:_propose)?|workflow|orchestrat(?:e|ion))\b|(?:\u5de5\u4f5c\u6d41|\u7f16\u6392|\u6d41\u7a0b\u56fe|\u6301\u7eed\u4efb\u52a1\u6d41\u7a0b)/iu;
 const EXPLICIT_PARALLEL_AGENT_PATTERN = /(?:\b(?:parallel|concurrent|fan.?out)\b.{0,48}\b\d+\s+(?:agents?|workers?)\b|\b\d+\s+(?:agents?|workers?)\b.{0,48}\b(?:parallel|concurrent|fan.?out)\b|(?:\u5e76\u884c|\u5e76\u53d1|\u540c\u65f6|\u591a\u8def).{0,24}(?:\u5f00|\u542f|\u8fd0\u884c|\u8c03\u7528|\u59d4\u6d3e).{0,12}\d+\s*(?:\u4e2a|\u8def)?\s*(?:agent|\u5b50\s*agent|\u5de5\u4f5c\u8005))/iu;
-const NEGATED_ORCHESTRATION_PATTERN = /(?:\b(?:do not|don't|never|without|avoid)\b.{0,64}\b(?:dag|workflow|orchestrat(?:e|ion))\b|(?:\u4e0d\u8981|\u65e0\u9700|\u4e0d\u9700\u8981|\u7981\u6b62|\u52ff).{0,48}(?:dag|workflow|orchestrat(?:e|ion)|\u5de5\u4f5c\u6d41|\u7f16\u6392|\u6d41\u7a0b\u56fe|\u6301\u7eed\u4efb\u52a1\u6d41\u7a0b))/iu;
+const NEGATED_ORCHESTRATION_PATTERN = /(?:\b(?:do not|don't|never|without|avoid)\b[^.!?;,\n。！？；，]{0,64}\b(?:dag(?:_propose)?|workflow|orchestrat(?:e|ion))\b|(?:\u4e0d\u8981|\u65e0\u9700|\u4e0d\u9700\u8981|\u7981\u6b62|\u52ff)[^.!?;,\n。！？；，]{0,48}(?:dag|workflow|orchestrat(?:e|ion)|\u5de5\u4f5c\u6d41|\u7f16\u6392|\u6d41\u7a0b\u56fe|\u6301\u7eed\u4efb\u52a1\u6d41\u7a0b))/iu;
+const PROPOSAL_CONFIRMATION_PATTERN = /(?:\b(?:reviewable|review)\s+(?:execution\s+)?proposal\b[\s\S]{0,96}\b(?:wait|await|pending)\b[\s\S]{0,32}\b(?:my\s+)?confirmation\b|\b(?:wait|await|pending)\b[\s\S]{0,32}\b(?:my\s+)?confirmation\b[\s\S]{0,96}\b(?:reviewable|review)\s+(?:execution\s+)?proposal\b|(?:\u53ef\u5ba1\u9605|\u5f85\u5ba1\u6838|\u8bc4\u5ba1).{0,32}(?:\u65b9\u6848|\u8ba1\u5212).{0,48}(?:\u7b49\u5f85|\u5f85).{0,16}(?:\u6211|\u4eba\u5de5)?.{0,12}(?:\u786e\u8ba4|\u5ba1\u6279|\u6279\u51c6))/iu;
+const DISCUSSION_ONLY_PATTERN = /(?:\b(?:just|only)\s+(?:discuss|explain|compare)\b|\b(?:do not|don't|never)\s+(?:create|draft|propose|run|execute|start)\b[\s\S]{0,64}\b(?:just|only)\s+(?:discuss|explain|compare)\b|(?:\u53ea|\u4ec5)\s*(?:\u60f3|\u9700\u8981)?(?:\u8ba8\u8bba|\u4e86\u89e3|\u89e3\u91ca|\u6bd4\u8f83)|(?:\u4e0d\u6267\u884c|\u4e0d\u8fd0\u884c).{0,24}(?:\u53ea|\u4ec5).{0,16}(?:\u8ba8\u8bba|\u4e86\u89e3|\u89e3\u91ca|\u6bd4\u8f83))/iu;
 
 function policyText(missionSpec: MissionSpecContract | null, userText?: string | null): string {
   return [userText, missionSpec?.title, missionSpec?.objective, missionSpec?.sourceBrief]
@@ -95,6 +109,11 @@ function collectSignals(input: {
     scores.direct += 100;
     rationale.push("The request explicitly declines durable orchestration.");
   }
+  if (DISCUSSION_ONLY_PATTERN.test(value)) {
+    signals.push("discussion_only");
+    scores.direct += 100;
+    rationale.push("The request asks to discuss the structure without creating or running work.");
+  }
   if (hasAny(value, [/\b(parallel|fan.?out|concurrent)\b|并行|同时处理|多个(?:角色|agent|智能体)|调研.*实现|研究.*开发/iu])) {
     signals.push("parallel_or_multi_role");
     scores.delegated += 35;
@@ -106,15 +125,30 @@ function collectSignals(input: {
     scores.durable_dag += 50;
     rationale.push("The request explicitly asks for a counted set of parallel Agents, which must be represented by one durable DAG.");
   }
-  if (parseParallelJoinIntent(value).required) {
-    signals.push("parallel_join_or_synthesis");
+  if (hasCountedAgentAssignmentRequest(value)) {
+    signals.push("counted_agent_assignment");
     scores.durable_dag += 50;
-    rationale.push("The counted parallel work must join before a synthesis or final report node.");
+    rationale.push("The request starts a counted set of Agents with separate assignments, which is durable fan-out work.");
+  }
+  const parallelJoinIntent = parseParallelJoinIntent(value);
+  if (parallelJoinIntent.required) {
+    signals.push(parallelJoinIntent.fan_out_kind === "independent_branches"
+      ? "independent_branch_join"
+      : "parallel_join_or_synthesis");
+    scores.durable_dag += 50;
+    rationale.push(parallelJoinIntent.fan_out_kind === "independent_branches"
+      ? "Independent work branches must join before synthesis or delivery."
+      : "The counted parallel work must join before a synthesis or final report node.");
   }
   if (hasAny(value, [/\b(reviewer|review|human.?gate|approval|acceptance)\b|审核|验收|复核|评审|人工确认|审批/iu])) {
     signals.push("review_or_human_gate");
     scores.durable_dag += 30;
     rationale.push("The task requests independent review or a human approval boundary.");
+  }
+  if (PROPOSAL_CONFIRMATION_PATTERN.test(value)) {
+    signals.push("proposal_confirmation_gate");
+    scores.durable_dag += 50;
+    rationale.push("The user requests a reviewable Proposal that waits for confirmation.");
   }
   if (hasAny(value, [/\b(checkpoint|resume|recover|long.?running|long task|retry)\b|长任务|断点|恢复|重试|续回|上下文压缩/iu])) {
     signals.push("durability_or_recovery");
@@ -149,7 +183,7 @@ function recommendedShape(signals: PolicySignals): ExecutionShape {
   if (signals.signals.includes("template_selected") || signals.signals.includes("manual_graph_submitted")) {
     return "durable_dag";
   }
-  if (signals.signals.includes("orchestration_declined")) return "direct";
+  if (signals.signals.includes("orchestration_declined") || signals.signals.includes("discussion_only")) return "direct";
   if (signals.scores.durable_dag >= 40) return "durable_dag";
   if (signals.scores.delegated >= 25) return "delegated";
   return "direct";

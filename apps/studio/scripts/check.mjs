@@ -4,6 +4,7 @@ import { readFileSync, readdirSync } from "node:fs";
 const files = [
   "server.mjs",
   "src/app.js",
+  "src/mcp-settings-actions.js",
   "src/dag-layout.js",
   "src/graph-editor-model.js",
   "src/runtime-graph-model.js",
@@ -13,9 +14,21 @@ const files = [
   "src/runtime-evaluation-view.js",
   "src/runtime-node-drawer.js",
   "src/task-guidance-model.js",
+  "src/task-activity-controller.js",
+  "src/task-activity-store.js",
+  "src/task-activity-view.js",
+  "src/agent-inspection-controller.js",
+  "src/agent-inspection-store.js",
+  "src/agent-inspection-view.js",
+  "src/workspace-review-controller.js",
+  "src/workspace-file-preview-controller.js",
+  "src/task-files-view.js",
+  "src/workspace-review-store.js",
+  "src/workspace-review-view.js",
   "src/task-timeline-model.js",
   "src/conversation-timeline-model.js",
   "src/task-intelligence-model.js",
+  "src/mission-projection-model.js",
   "src/workspace-change-diff-model.js",
   "src/workboard-files-model.js",
   "src/agent-model-binding-model.js",
@@ -33,6 +46,10 @@ const files = [
   "src/async-resource-model.js",
   "src/feedback-center-model.js",
   "src/task-execution-route-model.js",
+  "src/task-composer-model.js",
+  "src/task-composer-store.js",
+  "src/task-composer-view.js",
+  "src/task-composer-controller.js",
   "src/conversation-usage-model.js",
   "src/task-workspace-model.js",
   "src/studio-sidebar-resize-model.js",
@@ -41,6 +58,9 @@ const files = [
   "scripts/visual-check.mjs",
   "scripts/conversation-ui-regression.mjs",
   "scripts/desktop-workflow-e2e.mjs",
+  "scripts/desktop-greeting-files-e2e.mjs",
+  "scripts/desktop-dag-file-contract-e2e.mjs",
+  "scripts/studio-browser-real-e2e.mjs",
   "scripts/agent-run-grid-desktop-check.mjs",
   "scripts/authoring-graph-visual-check.mjs",
   "scripts/runtime-graph-visual-check.mjs",
@@ -65,11 +85,21 @@ const tests = spawnSync(process.execPath, ["--test", ...testFiles], {
 if (tests.status !== 0) process.exit(tests.status || 1);
 
 const appSource = readFileSync("src/app.js", "utf8");
+const missionProjectionSource = readFileSync("src/mission-projection-model.js", "utf8");
 const styleSource = readFileSync("src/styles.css", "utf8");
+const taskActivityStyleSource = readFileSync("src/styles/task-activity.css", "utf8");
+const taskComposerStyleSource = readFileSync("src/styles/task-composer.css", "utf8");
+const workspaceReviewStyleSource = readFileSync("src/styles/workspace-review.css", "utf8");
 const layoutSource = readFileSync("src/dag-layout.js", "utf8");
 const runtimeModelSource = readFileSync("src/runtime-graph-model.js", "utf8");
 const runtimeViewSource = readFileSync("src/runtime-graph-view.js", "utf8");
 const agentConversationPresenterSource = readFileSync("src/agent-conversation-presenter.js", "utf8");
+const taskActivityControllerSource = readFileSync("src/task-activity-controller.js", "utf8");
+const taskActivityViewSource = readFileSync("src/task-activity-view.js", "utf8");
+const agentInspectionControllerSource = readFileSync("src/agent-inspection-controller.js", "utf8");
+const agentInspectionViewSource = readFileSync("src/agent-inspection-view.js", "utf8");
+const workspaceReviewControllerSource = readFileSync("src/workspace-review-controller.js", "utf8");
+const workspaceReviewViewSource = readFileSync("src/workspace-review-view.js", "utf8");
 const studioServerSource = readFileSync("server.mjs", "utf8");
 const desktopWorkflowE2eSource = readFileSync("scripts/desktop-workflow-e2e.mjs", "utf8");
 const smokeMarkers = [
@@ -117,7 +147,7 @@ const smokeMarkers = [
   ["Advanced Operate section", appSource, 'renderAdvancedGroup("Operate"'],
   ["Advanced System section", appSource, 'renderAdvancedGroup("System"'],
   ["navigation tab ownership", appSource, 'aria-controls="nav-panel-task"'],
-  ["Task-first primary navigation", appSource, '>Tasks</button>'],
+  ["Task-first primary navigation", appSource, 'id="nav-tab-task"'],
   ["conversation-first task CTA", appSource, "Start conversation"],
   ["Control Plane status recovery", appSource, "function controlPlaneBanner"],
   ["Workflow editor default view", appSource, 'if (nav === "templates") state.activeView = "template"'],
@@ -128,8 +158,8 @@ const smokeMarkers = [
   ["workflow family list de-duplication", appSource, "groupWorkflowFamilies(state.templates)"],
   ["workflow generator native click retry", desktopWorkflowE2eSource, "await clickUntil("],
   ["delegation drawer cleared across task navigation", appSource, "delegationDrawerWasOpen"],
-  ["Agent activity event stream", appSource, "function openAgentEventStream"],
-  ["Agent event stream protocol", appSource, 'source.addEventListener("agent.event"'],
+  ["Agent activity event stream", agentInspectionControllerSource, "function openStream"],
+  ["Agent event stream protocol", agentInspectionControllerSource, 'source.addEventListener("agent.event"'],
   ["inline task progress disclosure", appSource, "data-task-progress-disclosure"],
   ["inline task step list", styleSource, ".task-progress-step-list"],
   ["inline task progress segments", styleSource, ".task-progress-segments"],
@@ -138,10 +168,10 @@ const smokeMarkers = [
   ["Preview narrow rail core grid", styleSource, "grid-template-columns: 30px minmax(116px, 1fr) repeat(3, 30px)"],
   ["Preview expanded toolbar accounts for five trailing controls", styleSource, "repeat(5, 32px)"],
   ["mobile Agent card layout isolation", styleSource, ".agent-delegation-row.agent-delegation-card"],
-  ["Agent activity timeline", appSource, "data-agent-activity-timeline"],
-  ["Agent Conversation-first detail tabs", appSource, '["conversation", "Conversation"], ["outputs", "Outputs"]'],
-  ["Agent event stream cleanup", appSource, "closeAgentEventStream();"],
-  ["Agent running status projection", appSource, "agentDelegationStatusFromEvent"],
+  ["Agent activity timeline", agentInspectionViewSource, "data-agent-activity-timeline"],
+  ["Agent Conversation-first detail tabs", agentInspectionViewSource, '["conversation", "Conversation"], ["outputs", "Outputs"]'],
+  ["Agent event stream cleanup", agentInspectionControllerSource, "function closeStream"],
+  ["Agent running status projection", agentInspectionControllerSource, "agentDelegationStatusFromEvent"],
   ["Agent running breathing indicator", styleSource, "agent-running-breathe"],
   ["Studio Agent event SSE proxy", studioServerSource, "agent-runs"],
   ["Studio SSE resume cursor forwarding", studioServerSource, 'req.headers["last-event-id"]'],
@@ -174,9 +204,14 @@ const smokeMarkers = [
   ["task recommended advance", appSource, 'data-action="${escapeHtml(guidance.primaryAction)}"'],
   ["task proactive decision action", appSource, 'action === "open-task-inbox"'],
   ["task results first surface", appSource, "function renderTaskResults"],
-  ["unified task activity timeline", appSource, "function renderTaskActivityTimeline"],
-  ["task activity timeline filters", appSource, 'data-action="set-task-timeline-filter"'],
-  ["task-local change review", appSource, "Review & apply"],
+  ["unified task activity timeline", taskActivityViewSource, "function renderTimeline"],
+  ["task activity timeline filters", taskActivityViewSource, 'data-action="set-task-timeline-filter"'],
+  ["task activity feature style layer", taskActivityStyleSource, ".task-workspace-rail"],
+  ["task composer feature style layer", taskComposerStyleSource, ".task-execution-options-popover"],
+  ["workspace review feature style layer", workspaceReviewStyleSource, ".workspace-change-review-header"],
+  ["task activity controller", taskActivityControllerSource, "export function createTaskActivityController"],
+  ["workflow inspection view", taskActivityViewSource, "renderTaskWorkflowInspectionModal: renderWorkflowInspection"],
+  ["task-local change review", workspaceReviewViewSource, "Review & apply"],
   ["task execution overview", appSource, 'component: "execution_overview"'],
   ["compact task result row", appSource, 'class="task-result-file"'],
   ["task result preview action", appSource, 'data-action="open-artifact-preview"'],
@@ -198,20 +233,20 @@ const smokeMarkers = [
   ["SUP-01 alert inbox", appSource, "resolveSupervisionAlert"],
   ["SUP-01 generated repair", appSource, "function renderGeneratedRepair"],
   ["attention inbox loader", appSource, "async function loadInbox"],
-  ["workspace change set loader", appSource, "/api/runtime/workspace-change-sets"],
-  ["workspace visual diff renderer", appSource, "function renderWorkspaceDiff"],
-  ["workboard inline Diff preview", appSource, "function renderWorkspaceDiffPreviewModal"],
+  ["workspace change set loader", workspaceReviewControllerSource, "/api/runtime/workspace-change-sets"],
+  ["workspace visual diff renderer", workspaceReviewViewSource, "function renderWorkspaceDiff"],
+  ["workboard inline Diff preview", workspaceReviewViewSource, "function renderWorkspaceDiffPreviewModal"],
   ["workboard inline Diff action", appSource, 'data-action="open-workspace-diff-preview"'],
   ["conversation turn change receipt", appSource, "function renderConversationChangeReceipt"],
   ["conversation turn timeline", appSource, "function renderConversationTurnTimelineBlock"],
   ["conversation turn timeline model", appSource, "buildConversationTurnTimeline"],
   ["conversation turn timeline cache", appSource, "function cachedConversationLiveTurn"],
-  ["sub Agent conversation timeline", appSource, "turnTimeline.turns.map((turn) => renderConversationTurnTimelineBlock(turn))"],
+  ["sub Agent conversation timeline", agentInspectionViewSource, "(timeline.turns || []).map((turn) => renderTurnTimeline(turn))"],
   ["conversation turn expansion persistence", appSource, "conversationTurnExpanded"],
   ["conversation step expansion persistence", appSource, "conversationStepExpanded"],
-  ["conversation change review file selector", appSource, 'data-action="select-workspace-diff-preview-file"'],
-  ["workspace change review surface", appSource, "function renderWorkspaceChangeReview"],
-  ["workspace change apply action", appSource, "async function resolveWorkspaceChangeSet"],
+  ["conversation change review file selector", workspaceReviewViewSource, 'data-action="select-workspace-diff-preview-file"'],
+  ["workspace change review surface", workspaceReviewViewSource, "function renderWorkspaceChangeReview"],
+  ["workspace change apply action", workspaceReviewControllerSource, "async function resolve"],
   ["workboard file search", appSource, 'data-field="workboard.query"'],
   ["workboard bounded pagination", appSource, "buildWorkboardPage(resultItems"],
   ["workspace external application action", appSource, "openDesktopWorkspaceExternal"],
@@ -301,7 +336,8 @@ const smokeMarkers = [
   ["workspace feed filter url", appSource, 'params.set("wf", feedFilter)'],
   ["workspace feed expanded url", appSource, 'params.set("wfe", "1")'],
   ["mission workspace contract version helper", appSource, "function hasVersionedMissionWorkspaceSnapshot"],
-  ["mission workspace contract spec guard", appSource, "if (hasVersionedMissionWorkspaceSnapshot(snapshot))"],
+  ["mission workspace contract spec reader delegation", appSource, "return readMissionSpec(detail);"],
+  ["mission workspace contract projection guard", missionProjectionSource, "if (hasVersionedMissionWorkspaceSnapshot(snapshot))"],
   ["mission workspace contract version model", appSource, "workspaceContractVersion"],
   ["mission workspace contract sections", appSource, "const workspaceSections = Array.isArray(snapshot?.workspaceSections) ? snapshot.workspaceSections : []"],
   ["mission workspace objective section rank", appSource, "objective: 0"],
@@ -368,11 +404,11 @@ const smokeMarkers = [
   ["task conversation Session ID clipboard fallback", appSource, 'document.execCommand("copy")'],
   ["task conversation WebSocket transport", appSource, "sendConversationSocketTurn"],
   ["task conversation streaming delta", appSource, 'payload.type === "conversation.delta"'],
-  ["task conversation plain message composer", appSource, 'placeholder="Message My Mate"'],
+  ["task conversation plain message composer", appSource, 'aria-label="Message My Mate"'],
   ["task scroll preservation", appSource, "captureTaskWorkspaceScroll"],
   ["session stream alert debounce", appSource, "sessionStreamErrorTimer"],
   ["session stream unchanged snapshot guard", appSource, "getWorkspaceRenderSignature"],
-  ["provider-backed conversation evidence", appSource, "message.content?.response_source"],
+  ["provider-backed conversation evidence", appSource, 'conversationMessageContent(message).response_source === "provider"'],
   ["new task invalidates stale workspace loads", appSource, "workspaceLoadSeq += 1;\n  closeSessionStream();\n  resetWorkspaceDrilldownState();"],
   ["session stream rejects stale events", appSource, "const isCurrentStream = () =>"],
   ["conversation model source badge", styleSource, ".conversation-source"],
@@ -463,6 +499,43 @@ if (appSource.includes('state.activeNav === "sessions" ? loadSessions(false)')) 
 if (appSource.includes("function renderTaskProjectWorkspace")) {
   console.error("Per-task Project configuration must not return to the primary task workboard.");
   process.exit(1);
+}
+
+for (const marker of [
+  "function renderTaskActivityTimeline",
+  "function renderTaskWorkflowInspectionModal",
+  "async function loadTaskTimelineDetails",
+  "async function openTaskWorkflowInspection",
+]) {
+  if (appSource.includes(marker)) {
+    console.error(`Task Activity feature logic must remain outside app.js (${marker}).`);
+    process.exit(1);
+  }
+}
+
+for (const marker of [
+  "function renderAgentDelegationConversationModal",
+  "function renderAgentDelegationLiveSurface",
+  "async function loadAgentDelegationInspection",
+  "function openAgentEventStream",
+]) {
+  if (appSource.includes(marker)) {
+    console.error(`Agent inspection feature logic must remain outside app.js (${marker}).`);
+    process.exit(1);
+  }
+}
+
+for (const marker of [
+  "function renderWorkspaceDiffPreviewModal",
+  "function renderWorkspaceChangeReview",
+  "async function openWorkspaceDiffPreview",
+  "async function resolveWorkspaceChangeSet",
+  "async function loadWorkspaceChangeArtifactPreview",
+]) {
+  if (appSource.includes(marker)) {
+    console.error(`Workspace review feature logic must remain outside app.js (${marker}).`);
+    process.exit(1);
+  }
 }
 
 const workspaceTreeStart = appSource.indexOf("function renderDesktopWorkspaceTree()");

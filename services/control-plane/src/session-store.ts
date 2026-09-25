@@ -14,10 +14,20 @@ import { ensureDir, generateSessionId, nowIso, writeJsonAtomic } from "./utils.j
 import {
   SESSION_LIFECYCLE,
   assertLifecycleTransition,
+  isTerminalStatus,
+  LifecycleTransitionError,
   parseLifecycleStatus,
 } from "@my-mate/shared-types/domain-lifecycle";
 import { assertSchemaValid, validateSession } from "./validators.js";
 import { setTaskExecutionRoutePreference } from "./task-execution-route.js";
+import { appendAuditEvent } from "./audit-store.js";
+import { getTaskWorkspace } from "./task-workspace-store.js";
+import {
+  deletePrimaryConversationSession,
+  listPrimarySessions,
+  readPrimarySession,
+  writePrimarySession,
+} from "./relational/conversation/primary-store.js";
 
 function sessionPath(sessionId: string): string {
   return path.join(SESSIONS_DIR, `${sessionId}.json`);
@@ -39,27 +49,117 @@ function deriveTitle(input: CreateSessionRequest): string {
   return compact.length > 72 ? `${compact.slice(0, 72).trimEnd()}...` : compact;
 }
 
-export function saveSession(session: SessionRecord): SessionRecord {
+export interface SaveSessionOptions {
+  /**
+   * Allow an explicitly requested terminal -> draft recovery transition.
+   * Ordinary Session writes remain strict even when the record is terminal.
+   */
+  recovery?: boolean;
+}
+
+export function saveSession(
+  session: SessionRecord,
+  options: SaveSessionOptions = {},
+): SessionRecord {
   ensureDir(SESSIONS_DIR);
   const normalized = normalizeSessionRecord(session);
   const activeWorkspaceId = getActiveWorkspaceId();
   if (activeWorkspaceId && normalized.workspace_id !== activeWorkspaceId) {
     throw new Error("WORKSPACE_SCOPE_MISMATCH");
   }
+  const taskWorkspace = getTaskWorkspace(normalized.session_id);
+  if (taskWorkspace) {
+    if (taskWorkspace.workspace_id !== normalized.workspace_id) {
+      throw new Error("TASK_WORKSPACE_SCOPE_MISMATCH");
+    }
+    normalized.metadata = {
+      ...normalized.metadata,
+      local_project_id: taskWorkspace.project_id,
+      task_workspace_id: taskWorkspace.task_workspace_id,
+      task_output_relative_path: taskWorkspace.output_relative_path,
+    };
+  }
   const storage = getJsonStorageBackend();
   const target = sessionPath(normalized.session_id);
-  if (storage.exists(target)) {
+  const relationalPrevious = readPrimarySession(normalized.session_id);
+  if (relationalPrevious !== undefined) {
+    if (relationalPrevious) {
+      assertLifecycleTransition(
+        SESSION_LIFECYCLE,
+        normalizeSessionRecord(relationalPrevious).status,
+        normalized.status,
+        { recovery: options.recovery === true },
+      );
+    }
+  } else if (storage.exists(target)) {
     const previous = normalizeSessionRecord(storage.readJson<SessionRecord>(target));
-    assertLifecycleTransition(SESSION_LIFECYCLE, previous.status, normalized.status);
+    assertLifecycleTransition(
+      SESSION_LIFECYCLE,
+      previous.status,
+      normalized.status,
+      { recovery: options.recovery === true },
+    );
   }
   assertSchemaValid(validateSession, normalized, "Session");
+  if (relationalPrevious !== undefined && !writePrimarySession(normalized)) {
+    throw new Error("CONVERSATION_RELATIONAL_PRIMARY_WRITE_FAILED");
+  }
+  // Keep the JSON/KV projection for stores which have not yet cut over.
   writeJsonAtomic(target, normalized);
   return normalized;
+}
+
+/**
+ * Persist a callback-owned projection without allowing an older async result
+ * to reopen or replace a settled Session. Ordinary writes must continue to
+ * use saveSession so invalid lifecycle transitions remain visible to callers.
+ */
+export function saveSessionFromAsyncProjection(
+  session: SessionRecord,
+  source: string,
+): SessionRecord {
+  try {
+    return saveSession(session);
+  } catch (error) {
+    if (!(error instanceof LifecycleTransitionError)) throw error;
+    const latest = getSession(session.session_id);
+    if (!latest || !isTerminalStatus(SESSION_LIFECYCLE, latest.status)) throw error;
+    try {
+      appendAuditEvent({
+        workspaceId: latest.workspace_id,
+        principalId: "control-plane",
+        principalType: "service",
+        action: "session.async_projection_ignored",
+        method: "INTERNAL",
+        path: `/sessions/${encodeURIComponent(latest.session_id)}`,
+        resourceType: "session",
+        resourceId: latest.session_id,
+        outcome: "denied",
+        statusCode: 409,
+        metadata: {
+          source: source.slice(0, 160),
+          persisted_status: latest.status,
+          attempted_status: session.status,
+        },
+      });
+    } catch {
+      // The terminal Session is already authoritative; audit failure must not
+      // turn a harmless late callback into an unhandled background failure.
+    }
+    return latest;
+  }
 }
 
 export function createSession(input: CreateSessionRequest): SessionRecord {
   ensureDir(SESSIONS_DIR);
 
+  const activeWorkspaceId = getActiveWorkspaceId();
+  const requestedWorkspaceId = typeof input.workspace_id === "string" && input.workspace_id.trim()
+    ? input.workspace_id.trim()
+    : null;
+  if (activeWorkspaceId && requestedWorkspaceId && requestedWorkspaceId !== activeWorkspaceId) {
+    throw new Error("WORKSPACE_SCOPE_MISMATCH");
+  }
   const timestamp = nowIso();
   const currentGoal =
     typeof input.initial_message === "string" && input.initial_message.trim()
@@ -76,7 +176,7 @@ export function createSession(input: CreateSessionRequest): SessionRecord {
 
   const session: SessionRecord = {
     session_id: generateSessionId(),
-    workspace_id: getActiveWorkspaceId() || "default",
+    workspace_id: requestedWorkspaceId || activeWorkspaceId || "default",
     title: deriveTitle(input),
     status: "draft",
     created_by: getActivePrincipalId() ||
@@ -100,6 +200,7 @@ export function createSession(input: CreateSessionRequest): SessionRecord {
     hidden_at: null,
     hidden_by: null,
     metadata: {
+      title_source: input.title?.trim() ? "explicit" : "initial_message",
       working_goal: currentGoal,
       constraints_summary: null,
       open_questions: [],
@@ -186,10 +287,17 @@ function normalizeSessionRecord(record: SessionRecord): SessionRecord {
 
 export function listSessions(): SessionRecord[] {
   ensureDir(SESSIONS_DIR);
+  const relationalSessions = listPrimarySessions();
+  const activeWorkspaceId = getActiveWorkspaceId();
+  if (relationalSessions !== undefined) {
+    return relationalSessions
+      .map(normalizeSessionRecord)
+      .filter((session) => !activeWorkspaceId || session.workspace_id === activeWorkspaceId)
+      .sort((a, b) => b.updated_at.localeCompare(a.updated_at));
+  }
   const storage = getJsonStorageBackend();
   const files = storage.listJsonFiles(SESSIONS_DIR);
 
-  const activeWorkspaceId = getActiveWorkspaceId();
   const sessions = files.map((filePath) =>
     normalizeSessionRecord(storage.readJson<SessionRecord>(filePath)),
   ).filter((session) => !activeWorkspaceId || session.workspace_id === activeWorkspaceId);
@@ -199,6 +307,13 @@ export function listSessions(): SessionRecord[] {
 }
 
 export function getSession(sessionId: string): SessionRecord | null {
+  const relationalSession = readPrimarySession(sessionId);
+  if (relationalSession !== undefined) {
+    if (!relationalSession) return null;
+    const session = normalizeSessionRecord(relationalSession);
+    const activeWorkspaceId = getActiveWorkspaceId();
+    return activeWorkspaceId && session.workspace_id !== activeWorkspaceId ? null : session;
+  }
   const storage = getJsonStorageBackend();
   const filePath = sessionPath(sessionId);
   if (!storage.exists(filePath)) {
@@ -339,6 +454,10 @@ export function deleteSession(sessionId: string): DeleteSessionResult | null {
     return null;
   }
   const storage = getJsonStorageBackend();
+  const relationalSession = readPrimarySession(sessionId);
+  if (relationalSession !== undefined && !deletePrimaryConversationSession(sessionId)) {
+    throw new Error("CONVERSATION_RELATIONAL_PRIMARY_DELETE_FAILED");
+  }
   let deleted = 0;
   const relatedDirs = [
     SESSION_MESSAGES_DIR,

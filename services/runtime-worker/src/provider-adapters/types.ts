@@ -1,4 +1,4 @@
-import type { HarnessEvidenceEvent } from "../types.js";
+import type { HarnessEvidenceEvent, TerminalOutcome } from "../types.js";
 
 export interface ProviderAdapterSession {
   ingest(value: unknown): HarnessEvidenceEvent[];
@@ -6,6 +6,8 @@ export interface ProviderAdapterSession {
   getOutputText(): string | null;
   recognizedEventCount(): number;
   usageEventCount(): number;
+  /** Normalized provider terminal state, when the provider emitted one. */
+  getTerminalOutcome(): TerminalOutcome | null;
 }
 
 export interface ProviderAdapterOptions {

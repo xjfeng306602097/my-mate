@@ -37,6 +37,21 @@ components:
       scheme: bearer
       bearerFormat: JWT
   schemas:
+    PluginPackageVersion:
+      type: object
+      required: [plugin_id, version, digest, installed_at, installed_by]
+      properties:
+        plugin_id: { type: string }
+        version: { type: string }
+        digest: { type: string, pattern: '^[a-f0-9]{64}$' }
+        installed_at: { type: string, format: date-time }
+        installed_by: { type: string }
+    PluginPackageActivation:
+      type: object
+      required: [item, enabled]
+      properties:
+        item: { $ref: '#/components/schemas/PluginPackageVersion' }
+        enabled: { type: boolean, const: false }
     Error:
       type: object
       properties:
@@ -2387,6 +2402,51 @@ components:
           type: string
         metadata:
           type: object
+    WorkflowTemplateExport:
+      type: object
+      properties:
+        schema_version: { type: integer, const: 1 }
+        kind: { type: string, const: workflow_template }
+        exported_at: { type: string, format: date-time }
+        source:
+          type: object
+          properties:
+            template_id: { type: string }
+            version: { type: integer, minimum: 1 }
+            name: { type: string }
+          required: [template_id, version, name]
+        template:
+          type: object
+          properties:
+            name: { type: string }
+            description: { type: string }
+            input_schema: { type: object }
+            policy: { type: object }
+            nodes: { type: array, items: { type: object } }
+            edges: { type: array, items: { type: object } }
+            metadata: { type: object }
+          required: [name, description, input_schema, policy, nodes, edges, metadata]
+      required: [schema_version, kind, exported_at, source, template]
+    ImportTemplateRequest:
+      type: object
+      properties:
+        template:
+          description: WorkflowTemplateExport envelope or its portable template payload
+          oneOf:
+            - $ref: "#/components/schemas/WorkflowTemplateExport"
+            - type: object
+              additionalProperties: true
+        template_id: { type: string }
+        name: { type: string }
+        description: { type: string }
+        metadata: { type: object }
+    DeriveFromSharedTemplateRequest:
+      allOf:
+        - $ref: "#/components/schemas/DeriveTemplateRequest"
+        - type: object
+          properties:
+            share_id: { type: string }
+          required: [share_id]
     TemplateLineageResponse:
       type: object
       properties:
@@ -2454,6 +2514,9 @@ components:
           enum: [managed, environment]
         credential_env: { type: string }
         credential_configured: { type: boolean }
+        credential_status:
+          type: string
+          enum: [configured, missing, unavailable]
         verification:
           type: [object, "null"]
           properties:
@@ -2467,13 +2530,20 @@ components:
             capabilities: { $ref: "#/components/schemas/ProviderCapabilities" }
             timings: { $ref: "#/components/schemas/ProviderProbeTimings" }
           required: [status, tested_at, detail, duration_ms, model, capabilities, timings]
+        model_verifications:
+          type: array
+          description: Latest server-recorded probe for each configured model.
+          items:
+            type: object
+            allOf:
+              - $ref: "#/components/schemas/ProviderConnection/properties/verification"
         status:
           type: string
           enum: [active, disabled]
         metadata: { type: object }
         created_at: { type: string, format: date-time }
         updated_at: { type: string, format: date-time }
-      required: [connection_id, workspace_id, name, agent_runtime, provider, protocol, base_url, models, default_model, model_descriptors, max_input_tokens, max_output_tokens, context_compression_enabled, context_compression_threshold_percent, max_continuation_rounds, max_tool_rounds, credential_source, credential_env, credential_configured, verification, status, metadata, created_at, updated_at]
+      required: [connection_id, workspace_id, name, agent_runtime, provider, protocol, base_url, models, default_model, model_descriptors, max_input_tokens, max_output_tokens, context_compression_enabled, context_compression_threshold_percent, max_continuation_rounds, max_tool_rounds, credential_source, credential_env, credential_configured, credential_status, verification, status, metadata, created_at, updated_at]
     ProviderConnectionReference:
       type: object
       properties:
@@ -3387,7 +3457,7 @@ components:
           type: [integer, "null"]
         kind:
           type: string
-          enum: [prompt, model_turn, model_text, thinking, tool_call, tool_result, handoff, artifact_ref, error, usage, log]
+          enum: [prompt, model_turn, model_text, thinking, tool_call, tool_result, handoff, artifact_ref, error, usage, log, degraded]
         source:
           $ref: "#/components/schemas/WorkerEvidenceSource"
         trace:
@@ -4574,6 +4644,10 @@ components:
         decision_id: { type: string }
         mission_spec_id: { type: [string, "null"] }
         mode: { type: string, enum: [direct, template, dynamic, manual] }
+        turn_execution_shape:
+          type: string
+          enum: [direct, delegated, durable_dag]
+          description: Canonical execution shape used by the runtime. This is the preferred field for new consumers.
         requires_dag: { type: boolean }
         reason: { type: string }
         selected_template_id: { type: [string, "null"] }
@@ -5176,7 +5250,11 @@ components:
         request_id:
           type: string
         run_id:
-          type: string
+          type: [string, "null"]
+        workflow_run_id:
+          type: [string, "null"]
+        gate_id:
+          type: [string, "null"]
         node_run_id:
           type: [string, "null"]
         run_status:
@@ -5191,7 +5269,24 @@ components:
         task:
           anyOf:
             - $ref: "#/components/schemas/MobileTask"
+            - $ref: "#/components/schemas/MobileWorkflowTask"
             - type: "null"
+        input_schema:
+          type: [object, "null"]
+          additionalProperties: true
+        source:
+          type: string
+          enum: [workflow_gate, legacy_run, conversation_action]
+        session_id:
+          type: [string, "null"]
+        action_id:
+          type: [string, "null"]
+        desktop_required:
+          type: boolean
+        actionable:
+          type: boolean
+        blocked_reason:
+          type: [string, "null"]
         next_actions:
           type: array
           items:
@@ -5200,18 +5295,108 @@ components:
         - kind
         - request_id
         - run_id
+        - workflow_run_id
+        - gate_id
         - node_run_id
         - run_status
         - intent
         - summary
         - requested_at
         - task
+        - input_schema
+        - source
+        - session_id
+        - action_id
+        - desktop_required
+        - actionable
+        - blocked_reason
         - next_actions
+    MobileWorkflowSummary:
+      type: object
+      properties:
+        workflow_run_id: { type: string }
+        session_id: { type: string }
+        title: { type: string }
+        objective: { type: string }
+        status: { type: string }
+        active: { type: boolean }
+        updated_at: { type: string, format: date-time }
+        progress: { type: object, additionalProperties: true }
+        next_action: { type: [string, "null"] }
+        current_blocker: { type: [string, "null"] }
+        artifact_count: { type: integer, minimum: 0 }
+        available_actions:
+          type: array
+          items:
+            type: string
+            enum: [run, pause, resume, cancel, retry]
+      required: [workflow_run_id, session_id, title, objective, status, active, updated_at, progress, next_action, current_blocker, artifact_count, available_actions]
+    MobileWorkflowTask:
+      type: object
+      properties:
+        workflow_run_id: { type: string }
+        dag_id: { type: string }
+        node_id: { type: string }
+        task_id: { type: string }
+        name: { type: string }
+        kind: { type: string }
+        status: { type: string }
+        progress: { type: object, additionalProperties: true }
+        attempt: { type: integer, minimum: 1 }
+        current_blocker: { type: [string, "null"] }
+        agent_name: { type: string }
+        updated_at: { type: string, format: date-time }
+      required: [workflow_run_id, dag_id, node_id, task_id, name, kind, status, progress, attempt, current_blocker, agent_name, updated_at]
+    MobileWorkflowGate:
+      type: object
+      additionalProperties: true
+    MobileWorkflowTimeline:
+      type: object
+      additionalProperties: true
+    MobileWorkflowArtifact:
+      type: object
+      additionalProperties: true
+    MobileWorkflowDetail:
+      type: object
+      properties:
+        workflow:
+          $ref: "#/components/schemas/MobileWorkflowSummary"
+        tasks:
+          type: array
+          items:
+            $ref: "#/components/schemas/MobileWorkflowTask"
+        gates:
+          type: array
+          items:
+            $ref: "#/components/schemas/MobileWorkflowGate"
+        timeline:
+          type: array
+          items:
+            $ref: "#/components/schemas/MobileWorkflowTimeline"
+        artifacts:
+          type: array
+          items:
+            $ref: "#/components/schemas/MobileWorkflowArtifact"
+        next_actions:
+          type: array
+          items: { type: string }
+      required: [workflow, tasks, gates, timeline, artifacts, next_actions]
     MobileHomeResponse:
       type: object
       properties:
         overview:
           type: object
+        missions:
+          type: object
+          additionalProperties: true
+        focus_session:
+          type: [object, "null"]
+          additionalProperties: true
+        recent_sessions:
+          type: array
+          items:
+            type: object
+            additionalProperties: true
         focus_run:
           anyOf:
             - $ref: "#/components/schemas/MobileRunSummary"
@@ -5220,9 +5405,17 @@ components:
           type: array
           items:
             $ref: "#/components/schemas/MobileRunSummary"
+        focus_workflow:
+          anyOf:
+            - $ref: "#/components/schemas/MobileWorkflowSummary"
+            - type: "null"
+        recent_workflows:
+          type: array
+          items:
+            $ref: "#/components/schemas/MobileWorkflowSummary"
         inbox:
           type: object
-      required: [overview, focus_run, recent_runs, inbox]
+      required: [overview, missions, focus_session, recent_sessions, focus_run, recent_runs, focus_workflow, recent_workflows, inbox]
     MobileRunDetail:
       type: object
       properties:
@@ -5768,6 +5961,7 @@ paths:
               schema: { $ref: "#/components/schemas/AutopilotController" }
   /api/dashboard/summary:
     get:
+      operationId: getDashboardSummary
       tags: [Observability]
       summary: Query the indexed runtime dashboard summary
       parameters:
@@ -5818,6 +6012,7 @@ paths:
 
   /api/templates:
     get:
+      operationId: getTemplates
       tags: [Templates]
       summary: List templates
       responses:
@@ -5834,6 +6029,7 @@ paths:
                       $ref: "#/components/schemas/TemplateSummary"
                 required: [items]
     post:
+      operationId: postTemplates
       tags: [Templates]
       summary: Create template
       requestBody:
@@ -5858,6 +6054,7 @@ paths:
 
   /api/templates/{templateId}:
     get:
+      operationId: getTemplatesByTemplateId
       tags: [Templates]
       summary: Get template detail
       parameters:
@@ -5874,6 +6071,7 @@ paths:
               schema:
                 type: object
     put:
+      operationId: updateTemplatesByTemplateId
       tags: [Templates]
       summary: Update template draft
       parameters:
@@ -5896,8 +6094,57 @@ paths:
               schema:
                 type: object
 
+  /api/templates/import:
+    post:
+      operationId: postTemplatesImport
+      tags: [Templates]
+      summary: Import a portable Workflow Template as a draft
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/ImportTemplateRequest"
+      responses:
+        "201":
+          description: Imported draft
+          content:
+            application/json:
+              schema:
+                type: object
+        "409":
+          description: Explicit template id already exists
+        "422":
+          description: Invalid template export
+
+  /api/templates/derive-from-shared:
+    post:
+      operationId: postTemplatesDeriveFromShared
+      tags: [Templates]
+      summary: Derive a draft from an authorized shared template payload
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/DeriveFromSharedTemplateRequest"
+      responses:
+        "201":
+          description: Derived draft
+          content:
+            application/json:
+              schema:
+                type: object
+        "403":
+          description: Workspace is not an authorized share recipient
+        "404":
+          description: Share is missing or revoked
+        "422":
+          description: Shared payload is invalid
+
   /api/templates/{templateId}/publish:
     post:
+      operationId: postTemplatesByTemplateIdPublish
       tags: [Templates]
       summary: Publish template version
       parameters:
@@ -5914,8 +6161,30 @@ paths:
               schema:
                 $ref: "#/components/schemas/PublishTemplateResponse"
 
+  /api/templates/{templateId}/export:
+    get:
+      operationId: getTemplatesByTemplateIdExport
+      tags: [Templates]
+      summary: Export a portable Workflow Template payload
+      parameters:
+        - in: path
+          name: templateId
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Portable template export
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/WorkflowTemplateExport"
+        "404":
+          description: Template not found
+
   /api/templates/{templateId}/test:
     post:
+      operationId: postTemplatesByTemplateIdTest
       tags: [Templates]
       summary: Validate and canonically compile workflow mock input without executing it
       parameters:
@@ -5960,6 +6229,7 @@ paths:
 
   /api/templates/{templateId}/lineage:
     get:
+      operationId: getTemplatesByTemplateIdLineage
       tags: [Templates]
       summary: Get template lineage
       parameters:
@@ -5978,6 +6248,7 @@ paths:
 
   /api/templates/{templateId}/derive:
     post:
+      operationId: postTemplatesByTemplateIdDerive
       tags: [Templates]
       summary: Derive a new draft template from source
       parameters:
@@ -5998,6 +6269,7 @@ paths:
 
   /api/templates/{templateId}/new-version:
     post:
+      operationId: postTemplatesByTemplateIdNewVersion
       tags: [Templates]
       summary: Create next-version draft from a published template
       parameters:
@@ -6018,6 +6290,7 @@ paths:
 
   /api/templates/{templateId}/archive:
     post:
+      operationId: postTemplatesByTemplateIdArchive
       tags: [Templates]
       summary: Archive template
       parameters:
@@ -6036,6 +6309,7 @@ paths:
 
   /api/skill-host/packages:
     get:
+      operationId: getSkillHostPackages
       tags: [SkillHost]
       summary: List executable Skill packages for the selected Workspace
       responses:
@@ -6076,6 +6350,7 @@ paths:
               schema: { $ref: "#/components/schemas/Error" }
   /api/skill-host/packages/{skillId}:
     get:
+      operationId: getSkillHostPackagesBySkillId
       tags: [SkillHost]
       summary: Read one Skill package and its exact instructions
       parameters:
@@ -6084,12 +6359,14 @@ paths:
         "200": { description: Skill package detail }
   /api/skill-host/reload:
     post:
+      operationId: postSkillHostReload
       tags: [SkillHost]
       summary: Reload Skill package discovery
       responses:
         "200": { description: Reloaded package catalog }
   /api/skill-host/install:
     post:
+      operationId: postSkillHostInstall
       tags: [SkillHost]
       summary: Install a local Skill package into the selected Workspace
       requestBody:
@@ -6107,6 +6384,7 @@ paths:
         "201": { description: Installed Skill package }
   /api/skill-host/packages/{skillId}/enable:
     post:
+      operationId: postSkillHostPackagesBySkillIdEnable
       tags: [SkillHost]
       summary: Enable a Skill package
       parameters:
@@ -6115,6 +6393,7 @@ paths:
         "200": { description: Enabled Skill package }
   /api/skill-host/packages/{skillId}/disable:
     post:
+      operationId: postSkillHostPackagesBySkillIdDisable
       tags: [SkillHost]
       summary: Disable a Skill package
       parameters:
@@ -6123,6 +6402,7 @@ paths:
         "200": { description: Disabled Skill package }
   /api/skill-host/invocations:
     get:
+      operationId: getSkillHostInvocations
       tags: [SkillHost]
       summary: List Skill invocation history
       responses:
@@ -6137,29 +6417,34 @@ paths:
                 required: [items]
   /api/skill-host/profile:
     get:
+      operationId: getSkillHostProfile
       tags: [SkillHost]
       summary: Read the Workspace Skill activation and trust policy
       responses:
         "200": { description: Workspace Skill profile, content: { application/json: { schema: { $ref: "#/components/schemas/SkillWorkspaceProfile" } } } }
     put:
+      operationId: updateSkillHostProfile
       tags: [SkillHost]
       summary: Update the Workspace Skill activation and trust policy
       responses:
         "200": { description: Updated Workspace Skill profile }
   /api/skill-host/lockfile:
     get:
+      operationId: getSkillHostLockfile
       tags: [SkillHost]
       summary: Read locked Skill versions and digests
       responses:
         "200": { description: Skill lockfile }
   /api/skill-host/lockfile/sync:
     post:
+      operationId: postSkillHostLockfileSync
       tags: [SkillHost]
       summary: Synchronize the Workspace Skill lockfile
       responses:
         "200": { description: Synchronized Skill lockfile }
   /api/skill-host/packages/{skillId}/versions:
     get:
+      operationId: getSkillHostPackagesBySkillIdVersions
       tags: [SkillHost]
       summary: List retained Skill package versions
       parameters:
@@ -6168,6 +6453,7 @@ paths:
         "200": { description: Retained Skill versions }
   /api/skill-host/packages/{skillId}/rollback:
     post:
+      operationId: postSkillHostPackagesBySkillIdRollback
       tags: [SkillHost]
       summary: Roll back to a retained Skill package version
       parameters:
@@ -6176,17 +6462,20 @@ paths:
         "200": { description: Restored Skill package }
   /api/skill-host/sources:
     get:
+      operationId: getSkillHostSources
       tags: [SkillHost]
       summary: List Skill catalog sources
       responses:
         "200": { description: Skill catalog sources }
     post:
+      operationId: postSkillHostSources
       tags: [SkillHost]
       summary: Register a governed Skill catalog source
       responses:
         "201": { description: Registered Skill catalog source }
   /api/skill-host/marketplace/scan:
     post:
+      operationId: postSkillHostMarketplaceScan
       tags: [SkillHost]
       summary: Quarantine-scan a Skill package
       requestBody:
@@ -6203,6 +6492,7 @@ paths:
         "200": { description: Skill package scan result }
   /api/skill-host/marketplace/install:
     post:
+      operationId: postSkillHostMarketplaceInstall
       tags: [SkillHost]
       summary: Scan and install a package from a governed Skill source
       requestBody:
@@ -6221,23 +6511,27 @@ paths:
         "409": { description: Permission delta requires explicit review }
   /api/skill-host/hermes/inspect:
     post:
+      operationId: postSkillHostHermesInspect
       tags: [SkillHost]
       summary: Inspect Hermes Skill compatibility without installation
       responses:
         "200": { description: Hermes compatibility report }
   /api/skill-host/evaluations:
     get:
+      operationId: getSkillHostEvaluations
       tags: [SkillHost]
       summary: List Skill quality evaluations
       responses:
         "200": { description: Skill quality evaluations }
     post:
+      operationId: postSkillHostEvaluations
       tags: [SkillHost]
       summary: Record a Skill acceptance evaluation
       responses:
         "201": { description: Recorded Skill evaluation }
   /api/skill-host/observability:
     get:
+      operationId: getSkillHostObservability
       tags: [SkillHost]
       summary: Read Skill success, latency, compatibility, and Curator recommendations
       responses:
@@ -6245,6 +6539,7 @@ paths:
 
   /api/registry/provider-connections:
     get:
+      operationId: getRegistryProviderConnections
       tags: [Agents]
       summary: List Provider Connections without secret values
       responses:
@@ -6261,6 +6556,7 @@ paths:
                       $ref: "#/components/schemas/ProviderConnection"
                 required: [items]
     post:
+      operationId: postRegistryProviderConnections
       tags: [Agents]
       summary: Upsert a multi-model Provider Connection with a managed or environment credential
       requestBody:
@@ -6279,6 +6575,7 @@ paths:
 
   /api/registry/provider-connections/{connectionId}:
     get:
+      operationId: getRegistryProviderConnectionsByConnectionId
       tags: [Agents]
       summary: Get a Provider Connection
       parameters:
@@ -6305,6 +6602,7 @@ paths:
               schema:
                 $ref: "#/components/schemas/ProviderConnection"
     delete:
+      operationId: deleteRegistryProviderConnectionsByConnectionId
       tags: [Agents]
       summary: Permanently delete a disabled Provider Connection without active references
       parameters:
@@ -6326,6 +6624,7 @@ paths:
 
   /api/registry/provider-connections/{connectionId}/references:
     get:
+      operationId: getRegistryProviderConnectionsByConnectionIdReferences
       tags: [Agents]
       summary: Inspect active, blocking, and historical references before removing a Provider Connection
       parameters:
@@ -6342,6 +6641,7 @@ paths:
 
   /api/registry/provider-connections/{connectionId}/migrate:
     post:
+      operationId: postRegistryProviderConnectionsByConnectionIdMigrate
       tags: [Agents]
       summary: Atomically migrate active bindings from a disabled Provider Connection
       parameters:
@@ -6368,6 +6668,7 @@ paths:
 
   /api/registry/provider-connections/{connectionId}/test:
     post:
+      operationId: postRegistryProviderConnectionsByConnectionIdTest
       tags: [Agents]
       summary: Verify Provider generation and the complete tool-result continuation loop
       parameters:
@@ -6402,6 +6703,7 @@ paths:
 
   /api/registry/provider-connections/{connectionId}/disable:
     post:
+      operationId: postRegistryProviderConnectionsByConnectionIdDisable
       tags: [Agents]
       summary: Disable a Provider Connection
       parameters:
@@ -6417,8 +6719,27 @@ paths:
               schema:
                 $ref: "#/components/schemas/ProviderConnection"
 
+  /api/registry/provider-connections/{connectionId}/enable:
+    post:
+      operationId: postRegistryProviderConnectionsByConnectionIdEnable
+      tags: [Agents]
+      summary: Enable a verified or configured Provider Connection for task execution
+      parameters:
+        - in: path
+          name: connectionId
+          required: true
+          schema: { type: string }
+      responses:
+        "200":
+          description: Enabled Provider Connection
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ProviderConnection"
+
   /api/registry/mcp-connector-presets:
     get:
+      operationId: getRegistryMcpConnectorPresets
       tags: [Agents]
       summary: List built-in MCP connector presets without secret values
       responses:
@@ -6436,6 +6757,7 @@ paths:
 
   /api/registry/mcp-servers:
     get:
+      operationId: getRegistryMcpServers
       tags: [Agents]
       summary: List Workspace-scoped MCP servers without secret values
       responses:
@@ -6451,6 +6773,7 @@ paths:
                     items: { $ref: "#/components/schemas/McpServer" }
                 required: [items]
     post:
+      operationId: postRegistryMcpServers
       tags: [Agents]
       summary: Upsert a public Streamable HTTP MCP server
       description: Stdio servers require the Desktop-only authenticated configuration route.
@@ -6470,6 +6793,7 @@ paths:
 
   /api/registry/mcp-servers/reload:
     post:
+      operationId: postRegistryMcpServersReload
       tags: [Agents]
       summary: Reload MCP servers in the selected Workspace
       responses:
@@ -6487,6 +6811,7 @@ paths:
 
   /api/registry/mcp-servers/{serverId}/test:
     post:
+      operationId: postRegistryMcpServersByServerIdTest
       tags: [Agents]
       summary: Connect and rediscover a Streamable HTTP MCP server
       parameters:
@@ -6503,6 +6828,7 @@ paths:
 
   /api/registry/mcp-servers/{serverId}/enable:
     post:
+      operationId: postRegistryMcpServersByServerIdEnable
       tags: [Agents]
       summary: Enable a Streamable HTTP MCP server
       parameters:
@@ -6519,6 +6845,7 @@ paths:
 
   /api/registry/mcp-servers/{serverId}/disable:
     post:
+      operationId: postRegistryMcpServersByServerIdDisable
       tags: [Agents]
       summary: Disable an MCP server and unregister its tools
       parameters:
@@ -6535,6 +6862,7 @@ paths:
 
   /api/agents:
     get:
+      operationId: getAgents
       tags: [Agents]
       summary: List versioned Agents, published versions, deployments, and Workflow migration diagnostics
       responses:
@@ -6551,6 +6879,7 @@ paths:
                   workflow_migration: { type: object, additionalProperties: true }
                 required: [items, versions, deployments, workflow_migration]
     post:
+      operationId: postAgents
       tags: [Agents]
       summary: Publish a new Agent definition or immutable version
       requestBody:
@@ -6570,6 +6899,7 @@ paths:
 
   /api/agents/{agentId}:
     get:
+      operationId: getAgentsByAgentId
       tags: [Agents]
       summary: Get an Agent definition and selected version
       parameters:
@@ -6585,6 +6915,7 @@ paths:
 
   /api/agents/{agentId}/bind:
     post:
+      operationId: postAgentsByAgentIdBind
       tags: [Agents]
       summary: Resolve an immutable Agent binding snapshot
       parameters:
@@ -6605,6 +6936,7 @@ paths:
 
   /api/agents/{agentId}/disable:
     post:
+      operationId: postAgentsByAgentIdDisable
       tags: [Agents]
       summary: Disable an Agent definition
       parameters:
@@ -6621,8 +6953,19 @@ paths:
 
   /api/agent-runs:
     get:
+      operationId: getAgentRuns
       tags: [Agents]
       summary: List AgentRun lifecycle evidence
+      parameters:
+        - in: query
+          name: before
+          schema: { type: string }
+        - in: query
+          name: limit
+          schema: { type: integer, minimum: 1, maximum: 500, default: 100 }
+        - in: query
+          name: status
+          schema: { type: string }
       responses:
         "200":
           description: Agent runs
@@ -6632,10 +6975,13 @@ paths:
                 type: object
                 properties:
                   items: { type: array, items: { $ref: "#/components/schemas/AgentRun" } }
-                required: [items]
+                  has_more: { type: boolean }
+                  next_before: { type: string, nullable: true }
+                required: [items, has_more, next_before]
 
   /api/agent-runs/{agentRunId}/events:
     get:
+      operationId: getAgentRunsByAgentRunIdEvents
       tags: [Agents]
       summary: List ordered user-facing activity for one AgentRun
       parameters:
@@ -6670,6 +7016,7 @@ paths:
 
   /api/agent-runs/{agentRunId}/events/stream:
     get:
+      operationId: getAgentRunsByAgentRunIdEventsStream
       tags: [Agents]
       summary: Stream ordered AgentRun activity with resumable SSE ids
       parameters:
@@ -6697,6 +7044,7 @@ paths:
 
   /api/agent-teams:
     get:
+      operationId: getAgentTeams
       tags: [Agents]
       summary: List version-pinned Agent Teams
       responses:
@@ -6710,6 +7058,7 @@ paths:
                   items: { type: array, items: { $ref: "#/components/schemas/AgentTeam" } }
                 required: [items]
     post:
+      operationId: postAgentTeams
       tags: [Agents]
       summary: Create or update an Agent Team
       requestBody:
@@ -6726,8 +7075,19 @@ paths:
 
   /api/agent-dags:
     get:
+      operationId: getAgentDags
       tags: [Agents]
       summary: List durable Agent DAGs
+      parameters:
+        - in: query
+          name: session_id
+          schema: { type: string }
+        - in: query
+          name: before
+          schema: { type: string }
+        - in: query
+          name: limit
+          schema: { type: integer, minimum: 1, maximum: 500, default: 100 }
       responses:
         "200":
           description: Agent DAGs
@@ -6737,8 +7097,11 @@ paths:
                 type: object
                 properties:
                   items: { type: array, items: { $ref: "#/components/schemas/AgentDag" } }
-                required: [items]
+                  has_more: { type: boolean }
+                  next_before: { type: string, nullable: true }
+                required: [items, has_more, next_before]
     post:
+      operationId: postAgentDags
       tags: [Agents]
       summary: Create a durable Agent DAG
       requestBody:
@@ -6755,6 +7118,7 @@ paths:
 
   /api/agent-dags/{dagId}:
     get:
+      operationId: getAgentDagsByDagId
       tags: [Agents]
       summary: Get DAG nodes, Agent Tasks, and Agent Protocol messages
       parameters:
@@ -6778,6 +7142,7 @@ paths:
 
   /api/agent-dags/{dagId}/tasks:
     post:
+      operationId: postAgentDagsByDagIdTasks
       tags: [Agents]
       summary: Add a version-pinned Agent Task node
       parameters:
@@ -6795,6 +7160,7 @@ paths:
 
   /api/agent-dags/{dagId}/grid:
     get:
+      operationId: getAgentDagsByDagIdGrid
       tags: [Agents]
       summary: Compare stable workflow nodes across durable Agent DAG runs
       parameters:
@@ -6815,6 +7181,7 @@ paths:
 
   /api/agent-dags/{dagId}/events:
     get:
+      operationId: getAgentDagsByDagIdEvents
       tags: [Agents]
       summary: List the durable DAG-level orchestration timeline
       parameters:
@@ -6845,6 +7212,7 @@ paths:
 
   /api/agent-dags/{dagId}/events/stream:
     get:
+      operationId: getAgentDagsByDagIdEventsStream
       tags: [Agents]
       summary: Stream the resumable DAG-level orchestration timeline
       parameters:
@@ -6868,6 +7236,7 @@ paths:
 
   /api/agent-dags/{dagId}/nodes/{nodeId}/evidence:
     get:
+      operationId: getAgentDagsByDagIdNodesByNodeIdEvidence
       tags: [Agents]
       summary: Get the verified input, output, execution, and routing evidence for one DAG node
       parameters:
@@ -6889,6 +7258,7 @@ paths:
 
   /api/agent-dags/{dagId}/state-edits:
     get:
+      operationId: getAgentDagsByDagIdStateEdits
       tags: [Agents]
       summary: List durable state edit proposals for an Agent DAG
       parameters:
@@ -6907,6 +7277,7 @@ paths:
                   items: { type: array, items: { $ref: "#/components/schemas/AgentDagStateEdit" } }
                 required: [items]
     post:
+      operationId: postAgentDagsByDagIdStateEdits
       tags: [Agents]
       summary: Propose a reviewed edit to explicitly editable checkpoint state
       parameters:
@@ -6942,6 +7313,7 @@ paths:
 
   /api/agent-dags/{dagId}/state-edits/{editId}/apply:
     post:
+      operationId: postAgentDagsByDagIdStateEditsByEditIdApply
       tags: [Agents]
       summary: Apply a reviewed state edit and resume or fork the DAG
       parameters:
@@ -6967,6 +7339,7 @@ paths:
 
   /api/agent-dags/{dagId}/state-edits/{editId}/reject:
     post:
+      operationId: postAgentDagsByDagIdStateEditsByEditIdReject
       tags: [Agents]
       summary: Reject a pending state edit without changing the source DAG
       parameters:
@@ -6991,6 +7364,7 @@ paths:
 
   /api/agent-dags/{dagId}/fork:
     post:
+      operationId: postAgentDagsByDagIdFork
       tags: [Agents]
       summary: Fork a new Agent DAG timeline from a durable checkpoint
       parameters:
@@ -7021,6 +7395,7 @@ paths:
 
   /api/agent-dags/{dagId}/run:
     post:
+      operationId: postAgentDagsByDagIdRun
       tags: [Agents]
       summary: Run ready Agent DAG nodes within policy budgets
       parameters:
@@ -7033,6 +7408,7 @@ paths:
 
   /api/agent-dags/{dagId}/cancel:
     post:
+      operationId: postAgentDagsByDagIdCancel
       tags: [Agents]
       summary: Cancel an Agent DAG and cascade to active children
       parameters:
@@ -7045,6 +7421,7 @@ paths:
 
   /api/agent-dags/{dagId}/pause:
     post:
+      operationId: postAgentDagsByDagIdPause
       tags: [Agents]
       summary: Pause an Agent DAG and preserve its unfinished frontier for resume
       parameters:
@@ -7065,6 +7442,7 @@ paths:
 
   /api/agent-dags/{dagId}/resume:
     post:
+      operationId: postAgentDagsByDagIdResume
       tags: [Agents]
       summary: Resume a paused Agent DAG from its durable frontier
       parameters:
@@ -7085,6 +7463,7 @@ paths:
 
   /api/agent-dags/{dagId}/retry:
     post:
+      operationId: postAgentDagsByDagIdRetry
       tags: [Agents]
       summary: Reset failed or blocked nodes for recovery
       parameters:
@@ -7097,6 +7476,7 @@ paths:
 
   /api/agent-dags/{dagId}/gates:
     get:
+      operationId: getAgentDagsByDagIdGates
       tags: [Agents]
       summary: List durable Human Gates for an Agent DAG
       parameters:
@@ -7117,6 +7497,7 @@ paths:
 
   /api/agent-dags/{dagId}/gates/{gateId}/resolve:
     post:
+      operationId: postAgentDagsByDagIdGatesByGateIdResolve
       tags: [Agents]
       summary: Resolve an Agent DAG Human Gate and optionally resume execution
       parameters:
@@ -7143,6 +7524,7 @@ paths:
 
   /api/registry/skills:
     get:
+      operationId: getRegistrySkills
       tags: [Templates]
       summary: List skills
       responses:
@@ -7159,6 +7541,7 @@ paths:
                       $ref: "#/components/schemas/Skill"
                 required: [items]
     post:
+      operationId: postRegistrySkills
       tags: [Templates]
       summary: Upsert skill
       requestBody:
@@ -7173,6 +7556,7 @@ paths:
 
   /api/registry/skills/{skillId}:
     get:
+      operationId: getRegistrySkillsBySkillId
       tags: [Templates]
       summary: Get skill
       parameters:
@@ -7191,6 +7575,7 @@ paths:
 
   /api/registry/skills/{skillId}/disable:
     post:
+      operationId: postRegistrySkillsBySkillIdDisable
       tags: [Templates]
       summary: Disable skill
       parameters:
@@ -7205,6 +7590,7 @@ paths:
 
   /api/sessions/{sessionId}/dag-proposals:
     post:
+      operationId: postSessionsBySessionIdDagProposals
       tags: [Sessions]
       summary: Create durable DAG proposal for a session
       parameters:
@@ -7239,6 +7625,7 @@ paths:
               schema:
                 $ref: "#/components/schemas/Error"
     get:
+      operationId: getSessionsBySessionIdDagProposals
       tags: [Sessions]
       summary: List session DAG proposals
       parameters:
@@ -7267,6 +7654,7 @@ paths:
 
   /api/sessions/{sessionId}/dag-proposals/{proposalId}:
     get:
+      operationId: getSessionsBySessionIdDagProposalsByProposalId
       tags: [Sessions]
       summary: Get session DAG proposal
       parameters:
@@ -7294,6 +7682,7 @@ paths:
 
   /api/sessions/{sessionId}/dag-proposals/{proposalId}/assignments:
     patch:
+      operationId: patchSessionsBySessionIdDagProposalsByProposalIdAssignments
       tags: [Sessions]
       summary: Replace editable DAG proposal assignments
       parameters:
@@ -7327,6 +7716,7 @@ paths:
 
   /api/sessions/{sessionId}/dag-proposals/{proposalId}/confirm:
     post:
+      operationId: postSessionsBySessionIdDagProposalsByProposalIdConfirm
       tags: [Sessions]
       summary: Confirm a DAG proposal as the session execution source
       parameters:
@@ -7366,6 +7756,7 @@ paths:
 
   /api/sessions/{sessionId}/dag-proposals/{proposalId}/reject:
     post:
+      operationId: postSessionsBySessionIdDagProposalsByProposalIdReject
       tags: [Sessions]
       summary: Reject a DAG proposal
       parameters:
@@ -7399,6 +7790,7 @@ paths:
 
   /api/sessions/{sessionId}/dag-proposals/{proposalId}/supersede:
     post:
+      operationId: postSessionsBySessionIdDagProposalsByProposalIdSupersede
       tags: [Sessions]
       summary: Supersede a DAG proposal with a newer proposal
       parameters:
@@ -8014,6 +8406,31 @@ paths:
           content:
             application/json:
               schema: { $ref: "#/components/schemas/MemoryEffectiveness" }
+
+  /api/sessions/{sessionId}/memory-reviews:
+    get:
+      operationId: listSessionMemoryReviewFunnels
+      tags: [Memory]
+      summary: Inspect durable Memory review stages and observed activation feedback for a Session
+      parameters:
+        - in: path
+          name: sessionId
+          required: true
+          schema: { type: string }
+      responses:
+        "200":
+          description: Per-turn Memory reviews with explicit stage outcomes and observed usage
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items]
+                properties:
+                  items:
+                    type: array
+                    items: { type: object, additionalProperties: true }
+        "404":
+          description: Session not found in the current Workspace
 
   /api/sessions/{sessionId}/memory-review:
     post:
@@ -9030,6 +9447,7 @@ paths:
 
   /api/runs:
     get:
+      operationId: getRuns
       tags: [Runs]
       summary: List runs
       parameters:
@@ -9055,6 +9473,7 @@ paths:
                       $ref: "#/components/schemas/RunSummary"
                 required: [items]
     post:
+      operationId: postRuns
       tags: [Runs]
       summary: Retired direct legacy Run creation endpoint
       description: >
@@ -9091,6 +9510,7 @@ paths:
 
   /api/mobile/home:
     get:
+      operationId: getMobileHomeOverview
       tags: [Mobile]
       summary: Get mobile home overview
       responses:
@@ -9103,6 +9523,7 @@ paths:
 
   /api/mobile/inbox:
     get:
+      operationId: getMobileInboxItems
       tags: [Mobile]
       summary: Get mobile inbox items
       responses:
@@ -9119,8 +9540,48 @@ paths:
                       $ref: "#/components/schemas/MobileInboxItem"
                 required: [items]
 
+  /api/mobile/workflows:
+    get:
+      operationId: listMobileWorkflowSummaries
+      tags: [Mobile]
+      summary: List canonical mobile Workflow summaries
+      responses:
+        "200":
+          description: Canonical Workflow summaries
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  items:
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/MobileWorkflowSummary"
+                required: [items]
+
+  /api/mobile/workflows/{workflowRunId}:
+    get:
+      operationId: getMobileWorkflowDetail
+      tags: [Mobile]
+      summary: Get canonical mobile Workflow detail
+      parameters:
+        - in: path
+          name: workflowRunId
+          required: true
+          schema: { type: string }
+      responses:
+        "200":
+          description: Canonical Workflow detail
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/MobileWorkflowDetail"
+        "404":
+          description: Workflow not found in the selected workspace
+
   /api/mobile/runs:
     get:
+      operationId: listMobileRunSummaries
       tags: [Mobile]
       summary: List mobile run summaries
       responses:
@@ -9139,6 +9600,7 @@ paths:
 
   /api/mobile/runs/{runId}:
     get:
+      operationId: getMobileRunDetail
       tags: [Mobile]
       summary: Get mobile run detail
       parameters:
@@ -9157,6 +9619,7 @@ paths:
 
   /api/mobile/runs/{runId}/follow-up:
     get:
+      operationId: getMobileRunFollowUp
       tags: [Mobile]
       summary: Get mobile run follow-up payload
       parameters:
@@ -9175,6 +9638,7 @@ paths:
 
   /api/runs/{runId}:
     get:
+      operationId: getRunsByRunId
       tags: [Runs]
       summary: Get run detail
       parameters:
@@ -9193,6 +9657,7 @@ paths:
 
   /api/runs/{runId}/route:
     get:
+      operationId: getRunsByRunIdRoute
       tags: [Runs]
       summary: Get the immutable canonical route snapshot for a run
       parameters:
@@ -9599,6 +10064,7 @@ paths:
 
   /api/runs/{runId}/reruns:
     post:
+      operationId: postRunsByRunIdReruns
       tags: [Runs]
       summary: Create a linked run from the frozen effective plan
       parameters:
@@ -9746,6 +10212,7 @@ paths:
 
   /api/runs/{runId}/events:
     get:
+      operationId: getRunsByRunIdEvents
       tags: [Runs]
       summary: Get run events
       parameters:
@@ -9770,6 +10237,7 @@ paths:
 
   /api/runs/{runId}/artifacts:
     get:
+      operationId: getRunsByRunIdArtifacts
       tags: [Runs]
       summary: Get run artifacts
       parameters:
@@ -9794,6 +10262,7 @@ paths:
 
   /api/runs/{runId}/actions/pause:
     post:
+      operationId: postRunsByRunIdActionsPause
       tags: [Runs]
       summary: Pause run
       parameters:
@@ -9808,6 +10277,7 @@ paths:
 
   /api/runs/{runId}/actions/resume:
     post:
+      operationId: postRunsByRunIdActionsResume
       tags: [Runs]
       summary: Resume run
       parameters:
@@ -9822,6 +10292,7 @@ paths:
 
   /api/runs/{runId}/actions/cancel:
     post:
+      operationId: postRunsByRunIdActionsCancel
       tags: [Runs]
       summary: Cancel run
       parameters:
@@ -9836,6 +10307,7 @@ paths:
 
   /api/runs/{runId}/nodes/{nodeRunId}/actions/retry:
     post:
+      operationId: postRunsByRunIdNodesByNodeRunIdActionsRetry
       tags: [Runs]
       summary: Retry node
       parameters:
@@ -9855,6 +10327,7 @@ paths:
 
   /api/runs/{runId}/nodes/{nodeRunId}/actions/skip:
     post:
+      operationId: postRunsByRunIdNodesByNodeRunIdActionsSkip
       tags: [Runs]
       summary: Skip node
       parameters:
@@ -9874,6 +10347,7 @@ paths:
 
   /api/schedules:
     get:
+      operationId: getSchedules
       tags: [Schedules]
       summary: List Workspace schedules
       responses:
@@ -9889,6 +10363,7 @@ paths:
                     items: { $ref: "#/components/schemas/UserSchedule" }
                 required: [items]
     post:
+      operationId: postSchedules
       tags: [Schedules]
       summary: Create a Workspace schedule
       requestBody:
@@ -9910,6 +10385,7 @@ paths:
 
   /api/schedules/{scheduleId}:
     patch:
+      operationId: patchSchedulesByScheduleId
       tags: [Schedules]
       summary: Update or enable a Workspace schedule
       parameters:
@@ -9932,6 +10408,7 @@ paths:
               schema: { $ref: "#/components/schemas/UserSchedule" }
         "404": { description: Schedule not found }
     delete:
+      operationId: deleteSchedulesByScheduleId
       tags: [Schedules]
       summary: Delete a Workspace schedule while retaining run history
       parameters:
@@ -9945,6 +10422,7 @@ paths:
 
   /api/schedules/{scheduleId}/runs:
     get:
+      operationId: getSchedulesByScheduleIdRuns
       tags: [Schedules]
       summary: List durable schedule execution history
       parameters:
@@ -9971,6 +10449,7 @@ paths:
 
   /api/schedules/{scheduleId}/run:
     post:
+      operationId: postSchedulesByScheduleIdRun
       tags: [Schedules]
       summary: Run a schedule immediately through the normal Conversation boundary
       parameters:
@@ -9988,6 +10467,7 @@ paths:
 
   /api/notifications:
     get:
+      operationId: getNotifications
       tags: [Notifications]
       summary: List Workspace in-app notifications
       parameters:
@@ -10010,6 +10490,7 @@ paths:
 
   /api/notifications/{notificationId}/{action}:
     post:
+      operationId: postNotificationsByNotificationIdByAction
       tags: [Notifications]
       summary: Mark a notification read or dismiss it
       parameters:
@@ -10031,6 +10512,7 @@ paths:
 
   /api/approvals:
     get:
+      operationId: getApprovals
       tags: [Approvals]
       summary: List pending approvals
       responses:
@@ -10049,6 +10531,7 @@ paths:
 
   /api/runtime/workspace-change-sets:
     get:
+      operationId: getRuntimeWorkspaceChangeSets
       tags: [RuntimeWorkspaceChanges]
       summary: List Runtime Worker workspace change sets
       parameters:
@@ -10058,6 +10541,12 @@ paths:
           schema:
             type: string
             enum: [pending, applied, rejected, blocked, apply_failed]
+        - in: query
+          name: before
+          schema: { type: string }
+        - in: query
+          name: limit
+          schema: { type: integer, minimum: 1, maximum: 500, default: 100 }
       responses:
         "200":
           description: Workspace change set list
@@ -10070,10 +10559,13 @@ paths:
                     type: array
                     items:
                       $ref: "#/components/schemas/RuntimeWorkspaceChangeSet"
-                required: [items]
+                  has_more: { type: boolean }
+                  next_before: { type: string, nullable: true }
+                required: [items, has_more, next_before]
 
   /api/runtime/workspace-change-sets/{changeSetId}:
     get:
+      operationId: getRuntimeWorkspaceChangeSetsByChangeSetId
       tags: [RuntimeWorkspaceChanges]
       summary: Get a Runtime Worker workspace change set
       parameters:
@@ -10092,6 +10584,7 @@ paths:
 
   /api/runtime/workspace-change-sets/{changeSetId}/apply:
     post:
+      operationId: postRuntimeWorkspaceChangeSetsByChangeSetIdApply
       tags: [RuntimeWorkspaceChanges]
       summary: Apply a reviewed workspace change set to its source workspace
       parameters:
@@ -10116,6 +10609,7 @@ paths:
 
   /api/runtime/workspace-change-sets/{changeSetId}/reject:
     post:
+      operationId: postRuntimeWorkspaceChangeSetsByChangeSetIdReject
       tags: [RuntimeWorkspaceChanges]
       summary: Reject a pending workspace change set
       parameters:
@@ -10140,6 +10634,7 @@ paths:
 
   /api/approvals/{approvalId}/approve:
     post:
+      operationId: postApprovalsByApprovalIdApprove
       tags: [Approvals]
       summary: Approve request
       parameters:
@@ -10158,8 +10653,40 @@ paths:
         "200":
           description: Approved
 
+  /api/approvals/{approvalId}/reconcile:
+    post:
+      operationId: postApprovalsByApprovalIdReconcile
+      tags: [Approvals]
+      summary: Reconcile an externally completed approval action
+      parameters:
+        - in: path
+          name: approvalId
+          required: true
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                outcome:
+                  type: string
+                  enum: [succeeded, failed, retry]
+                response:
+                  type: object
+                  additionalProperties: true
+              required: [outcome]
+      responses:
+        "200":
+          description: Reconciled approval
+        "400": { description: Invalid reconciliation request }
+        "404": { description: Reconciliation gate not found }
+
   /api/approvals/{approvalId}/reject:
     post:
+      operationId: postApprovalsByApprovalIdReject
       tags: [Approvals]
       summary: Reject request
       parameters:
@@ -10180,6 +10707,7 @@ paths:
 
   /api/human-inputs:
     get:
+      operationId: getHumanInputs
       tags: [HumanInputs]
       summary: List pending human input requests
       responses:
@@ -10198,6 +10726,7 @@ paths:
 
   /api/human-inputs/{inputRequestId}/submit:
     post:
+      operationId: postHumanInputsByInputRequestIdSubmit
       tags: [HumanInputs]
       summary: Submit human input payload
       parameters:
@@ -10218,6 +10747,7 @@ paths:
 
   /api/internal/ops/execution/dispatch-sweep:
     post:
+      operationId: postInternalOpsExecutionDispatchSweep
       tags: [InternalOps]
       summary: Trigger execution adapter dispatch maintenance sweep
       responses:
@@ -10236,6 +10766,7 @@ paths:
 
   /api/planner/template-selection:
     post:
+      operationId: postPlannerTemplateSelection
       tags: [Planner]
       summary: Recommend template for intent
       requestBody:
@@ -10266,6 +10797,7 @@ paths:
 
   /api/planner/dag-draft:
     post:
+      operationId: postPlannerDagDraft
       tags: [Planner]
       summary: Generate an editable DAG draft from intent
       requestBody:
@@ -10302,6 +10834,7 @@ paths:
 
   /api/planner/candidate-plan:
     post:
+      operationId: postPlannerCandidatePlan
       tags: [Planner]
       summary: Generate candidate plan under template constraints
       requestBody:
@@ -10403,6 +10936,1841 @@ paths:
                 $ref: "#/components/schemas/MissionMaterializerConsistencyReport"
         "404":
           description: Mission not found
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+  /api/sessions/{sessionId}:
+    parameters:
+      - in: path
+        name: sessionId
+        required: true
+        schema: { type: string }
+    delete:
+      operationId: deleteSessionsBySessionId
+      tags: [Sessions]
+      summary: Delete Api Sessions SessionId
+      x-contract-scope: public
+      responses:
+        "200":
+          description: Successful response
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: true
+        "4XX":
+          description: Request rejected
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+    get:
+      operationId: getSessionsBySessionId
+      tags: [Sessions]
+      summary: Get Api Sessions SessionId
+      x-contract-scope: public
+      responses:
+        "200":
+          description: Successful response
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: true
+        "4XX":
+          description: Request rejected
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+  /api/sessions/{sessionId}/attachments/{attachmentId}:
+    parameters:
+      - in: path
+        name: sessionId
+        required: true
+        schema: { type: string }
+      - in: path
+        name: attachmentId
+        required: true
+        schema: { type: string }
+    delete:
+      operationId: deleteSessionsBySessionIdAttachmentsByAttachmentId
+      tags: [Sessions]
+      summary: Delete Api Sessions SessionId Attachments AttachmentId
+      x-contract-scope: public
+      responses:
+        "200":
+          description: Successful response
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: true
+        "4XX":
+          description: Request rejected
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+  /api/agent-catalog:
+    get:
+      operationId: getAgentCatalog
+      tags: [Agents]
+      summary: Get Api Agent Catalog
+      x-contract-scope: public
+      responses:
+        "200":
+          description: Successful response
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: true
+        "4XX":
+          description: Request rejected
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+  /api/agent-runs/{agentRunId}/inspection:
+    parameters:
+      - in: path
+        name: agentRunId
+        required: true
+        schema: { type: string }
+    get:
+      operationId: getAgentRunsByAgentRunIdInspection
+      tags: [Agents]
+      summary: Get Api Agent Runs AgentRunId Inspection
+      x-contract-scope: public
+      responses:
+        "200":
+          description: Successful response
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: true
+        "4XX":
+          description: Request rejected
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+  /api/diagnostics/runtime-memory:
+    get:
+      operationId: getDiagnosticsRuntimeMemory
+      tags: [Diagnostics]
+      summary: Get Api Diagnostics Runtime Memory
+      x-contract-scope: internal
+      responses:
+        "200":
+          description: Successful response
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: true
+        "4XX":
+          description: Request rejected
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+  /api/execution-effectiveness:
+    get:
+      operationId: getExecutionEffectiveness
+      tags: [Sessions]
+      summary: Get Api Execution Effectiveness
+      x-contract-scope: internal
+      responses:
+        "200":
+          description: Successful response
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: true
+        "4XX":
+          description: Request rejected
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+  /api/internal/desktop/health:
+    get:
+      operationId: getInternalDesktopHealth
+      tags: [InternalOps]
+      summary: Get Api Internal Desktop Health
+      x-contract-scope: internal
+      responses:
+        "200":
+          description: Successful response
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: true
+        "4XX":
+          description: Request rejected
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+  /api/internal/desktop/sessions/{sessionId}/browser-preview-owner:
+    parameters:
+      - in: path
+        name: sessionId
+        required: true
+        schema: { type: string }
+    get:
+      operationId: getInternalDesktopSessionsBySessionIdBrowserPreviewOwner
+      tags: [InternalOps]
+      summary: Get Api Internal Desktop Sessions SessionId Browser Preview Owner
+      x-contract-scope: internal
+      responses:
+        "200":
+          description: Successful response
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: true
+        "4XX":
+          description: Request rejected
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+  /api/missions:
+    get:
+      operationId: getMissions
+      tags: [Sessions]
+      summary: Get Api Missions
+      x-contract-scope: public
+      responses:
+        "200":
+          description: Successful response
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: true
+        "4XX":
+          description: Request rejected
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+  /api/missions/{sessionId}:
+    parameters:
+      - in: path
+        name: sessionId
+        required: true
+        schema: { type: string }
+    get:
+      operationId: getMissionsBySessionId
+      tags: [Sessions]
+      summary: Get Api Missions SessionId
+      x-contract-scope: public
+      responses:
+        "200":
+          description: Successful response
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: true
+        "4XX":
+          description: Request rejected
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+  /api/missions/{sessionId}/orchestration-state:
+    parameters:
+      - in: path
+        name: sessionId
+        required: true
+        schema: { type: string }
+    get:
+      operationId: getMissionsBySessionIdOrchestrationState
+      tags: [Sessions]
+      summary: Get Api Missions SessionId Orchestration State
+      x-contract-scope: public
+      responses:
+        "200":
+          description: Successful response
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: true
+        "4XX":
+          description: Request rejected
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+  /api/registry/capabilities:
+    get:
+      operationId: getRegistryCapabilities
+      tags: [Governance]
+      summary: Get Api Registry Capabilities
+      x-contract-scope: public
+      responses:
+        "200":
+          description: Successful response
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: true
+        "4XX":
+          description: Request rejected
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+  /api/registry/plugins/install:
+    post:
+      operationId: installRegistryPluginPackage
+      summary: Import a bounded local plugin directory and leave it disabled for review
+      tags: [InternalOps]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [source_path]
+              properties:
+                source_path: { type: string }
+                expected_current_digest: { type: [string, 'null'] }
+      responses:
+        '201':
+          description: Installed locally; enable with explicit scope approval separately
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/PluginPackageActivation' }
+        '400': { description: Invalid package or reserved plugin identity }
+        '403': { description: Registry management permission required }
+        '409': { description: Current digest changed; refresh before replacing }
+  /api/registry/plugins/{pluginId}/versions:
+    get:
+      operationId: listRegistryPluginPackageVersions
+      summary: List local immutable plugin versions and the current content digest
+      tags: [InternalOps]
+      parameters:
+        - name: pluginId
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        '200':
+          description: Locally retained versions
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items, current_digest]
+                properties:
+                  items:
+                    type: array
+                    items: { $ref: '#/components/schemas/PluginPackageVersion' }
+                  current_digest: { type: [string, 'null'] }
+  /api/registry/plugins/{pluginId}/rollback:
+    post:
+      operationId: rollbackRegistryPluginPackage
+      summary: Restore a verified local version and leave it disabled for review
+      tags: [InternalOps]
+      parameters:
+        - name: pluginId
+          in: path
+          required: true
+          schema: { type: string }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [digest, expected_current_digest]
+              properties:
+                digest: { type: string }
+                expected_current_digest: { type: [string, 'null'] }
+      responses:
+        '200':
+          description: Verified package restored and disabled
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/PluginPackageActivation' }
+        '400': { description: Invalid version or content digest mismatch }
+        '403': { description: Registry management permission required }
+        '409': { description: Current digest changed; refresh before replacing }
+  /api/registry/plugins:
+    get:
+      operationId: getRegistryPlugins
+      tags: [Governance]
+      summary: Get Api Registry Plugins
+      x-contract-scope: public
+      responses:
+        "200":
+          description: Successful response
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: true
+        "4XX":
+          description: Request rejected
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+  /api/registry/capability-grants:
+    get:
+      operationId: getRegistryCapabilityGrants
+      tags: [Governance]
+      summary: List reviewed capability permission grants
+      x-contract-scope: public
+      responses:
+        "200": { description: Capability grants }
+    post:
+      operationId: postRegistryCapabilityGrants
+      tags: [Governance]
+      summary: Grant reviewed scopes to the current external capability version
+      x-contract-scope: public
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [capability_id, scopes]
+              properties:
+                capability_id: { type: string }
+                scopes: { type: array, items: { type: string }, minItems: 1 }
+      responses:
+        "201": { description: Capability grant created }
+        "400": { description: Invalid grant }
+  /api/registry/capability-grants/{grantId}/revoke:
+    parameters:
+      - in: path
+        name: grantId
+        required: true
+        schema: { type: string }
+    post:
+      operationId: postRegistryCapabilityGrantsByGrantIdRevoke
+      tags: [Governance]
+      summary: Revoke a capability permission grant
+      x-contract-scope: public
+      responses:
+        "200": { description: Capability grant revoked }
+        "404": { description: Capability grant not found }
+  /api/runs/{runId}/artifacts/{artifactId}:
+    parameters:
+      - in: path
+        name: runId
+        required: true
+        schema: { type: string }
+      - in: path
+        name: artifactId
+        required: true
+        schema: { type: string }
+    get:
+      operationId: getRunsByRunIdArtifactsByArtifactId
+      tags: [Runs]
+      summary: Get Api Runs RunId Artifacts ArtifactId
+      x-contract-scope: public
+      responses:
+        "200":
+          description: Successful response
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: true
+        "4XX":
+          description: Request rejected
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+  /api/runs/{runId}/artifacts/{artifactId}/download:
+    parameters:
+      - in: path
+        name: runId
+        required: true
+        schema: { type: string }
+      - in: path
+        name: artifactId
+        required: true
+        schema: { type: string }
+    get:
+      operationId: getRunsByRunIdArtifactsByArtifactIdDownload
+      tags: [Runs]
+      summary: Get Api Runs RunId Artifacts ArtifactId Download
+      x-contract-scope: public
+      responses:
+        "200":
+          description: Successful response
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: true
+        "4XX":
+          description: Request rejected
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+  /api/runs/{runId}/graph:
+    parameters:
+      - in: path
+        name: runId
+        required: true
+        schema: { type: string }
+    get:
+      operationId: getRunsByRunIdGraph
+      tags: [Runs]
+      summary: Get Api Runs RunId Graph
+      x-contract-scope: public
+      responses:
+        "200":
+          description: Successful response
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: true
+        "4XX":
+          description: Request rejected
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+  /api/runs/{runId}/nodes:
+    parameters:
+      - in: path
+        name: runId
+        required: true
+        schema: { type: string }
+    get:
+      operationId: getRunsByRunIdNodes
+      tags: [Runs]
+      summary: Get Api Runs RunId Nodes
+      x-contract-scope: public
+      responses:
+        "200":
+          description: Successful response
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: true
+        "4XX":
+          description: Request rejected
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+  /api/runs/{runId}/plan:
+    parameters:
+      - in: path
+        name: runId
+        required: true
+        schema: { type: string }
+    get:
+      operationId: getRunsByRunIdPlan
+      tags: [Runs]
+      summary: Get Api Runs RunId Plan
+      x-contract-scope: public
+      responses:
+        "200":
+          description: Successful response
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: true
+        "4XX":
+          description: Request rejected
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+  /api/runs/{runId}/runtime:
+    parameters:
+      - in: path
+        name: runId
+        required: true
+        schema: { type: string }
+    get:
+      operationId: getRunsByRunIdRuntime
+      tags: [Runs]
+      summary: Get Api Runs RunId Runtime
+      x-contract-scope: public
+      responses:
+        "200":
+          description: Successful response
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: true
+        "4XX":
+          description: Request rejected
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+  /api/runtime/summary:
+    get:
+      operationId: getRuntimeSummary
+      tags: [Sessions]
+      summary: Get Api Runtime Summary
+      x-contract-scope: internal
+      responses:
+        "200":
+          description: Successful response
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: true
+        "4XX":
+          description: Request rejected
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+  /api/sessions:
+    get:
+      operationId: getSessions
+      tags: [Sessions]
+      summary: Get Api Sessions
+      x-contract-scope: public
+      responses:
+        "200":
+          description: Successful response
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: true
+        "4XX":
+          description: Request rejected
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+    post:
+      operationId: postSessions
+      tags: [Sessions]
+      summary: Post Api Sessions
+      x-contract-scope: public
+      responses:
+        "200":
+          description: Successful response
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: true
+        "4XX":
+          description: Request rejected
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+  /api/sessions/{sessionId}/artifacts/{artifactId}/preview:
+    parameters:
+      - in: path
+        name: sessionId
+        required: true
+        schema: { type: string }
+      - in: path
+        name: artifactId
+        required: true
+        schema: { type: string }
+    get:
+      operationId: getSessionsBySessionIdArtifactsByArtifactIdPreview
+      tags: [Sessions]
+      summary: Get Api Sessions SessionId Artifacts ArtifactId Preview
+      x-contract-scope: public
+      responses:
+        "200":
+          description: Successful response
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: true
+        "4XX":
+          description: Request rejected
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+  /api/sessions/{sessionId}/attachments:
+    parameters:
+      - in: path
+        name: sessionId
+        required: true
+        schema: { type: string }
+    get:
+      operationId: getSessionsBySessionIdAttachments
+      tags: [Sessions]
+      summary: Get Api Sessions SessionId Attachments
+      x-contract-scope: public
+      responses:
+        "200":
+          description: Successful response
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: true
+        "4XX":
+          description: Request rejected
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+    post:
+      operationId: postSessionsBySessionIdAttachments
+      tags: [Sessions]
+      summary: Post Api Sessions SessionId Attachments
+      x-contract-scope: public
+      responses:
+        "200":
+          description: Successful response
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: true
+        "4XX":
+          description: Request rejected
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+  /api/sessions/{sessionId}/compare:
+    parameters:
+      - in: path
+        name: sessionId
+        required: true
+        schema: { type: string }
+    get:
+      operationId: getSessionsBySessionIdCompare
+      tags: [Sessions]
+      summary: Get Api Sessions SessionId Compare
+      x-contract-scope: public
+      responses:
+        "200":
+          description: Successful response
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: true
+        "4XX":
+          description: Request rejected
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+  /api/sessions/{sessionId}/conversation-events/retention:
+    parameters:
+      - in: path
+        name: sessionId
+        required: true
+        schema: { type: string }
+    get:
+      operationId: getSessionsBySessionIdConversationEventsRetention
+      tags: [Sessions]
+      summary: Get Api Sessions SessionId Conversation Events Retention
+      x-contract-scope: public
+      responses:
+        "200":
+          description: Successful response
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: true
+        "4XX":
+          description: Request rejected
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+  /api/sessions/{sessionId}/messages:
+    parameters:
+      - in: path
+        name: sessionId
+        required: true
+        schema: { type: string }
+    get:
+      operationId: getSessionsBySessionIdMessages
+      tags: [Sessions]
+      summary: Get Api Sessions SessionId Messages
+      x-contract-scope: public
+      responses:
+        "200":
+          description: Successful response
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: true
+        "4XX":
+          description: Request rejected
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+    post:
+      operationId: postSessionsBySessionIdMessages
+      tags: [Sessions]
+      summary: Post Api Sessions SessionId Messages
+      x-contract-scope: public
+      responses:
+        "200":
+          description: Successful response
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: true
+        "4XX":
+          description: Request rejected
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+  /api/sessions/{sessionId}/stream:
+    parameters:
+      - in: path
+        name: sessionId
+        required: true
+        schema: { type: string }
+    get:
+      operationId: getSessionsBySessionIdStream
+      tags: [Sessions]
+      summary: Get Api Sessions SessionId Stream
+      x-contract-scope: public
+      responses:
+        "200":
+          description: Successful response
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: true
+        "4XX":
+          description: Request rejected
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+  /api/sessions/{sessionId}/workflow-runs:
+    parameters:
+      - in: path
+        name: sessionId
+        required: true
+        schema: { type: string }
+    get:
+      operationId: getSessionsBySessionIdWorkflowRuns
+      tags: [Sessions]
+      summary: Get Api Sessions SessionId Workflow Runs
+      x-contract-scope: public
+      responses:
+        "200":
+          description: Successful response
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: true
+        "4XX":
+          description: Request rejected
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+  /api/sessions/{sessionId}/workflow-runs/{workflowRunId}:
+    parameters:
+      - in: path
+        name: sessionId
+        required: true
+        schema: { type: string }
+      - in: path
+        name: workflowRunId
+        required: true
+        schema: { type: string }
+    get:
+      operationId: getSessionsBySessionIdWorkflowRunsByWorkflowRunId
+      tags: [Sessions]
+      summary: Get Api Sessions SessionId Workflow Runs WorkflowRunId
+      x-contract-scope: public
+      responses:
+        "200":
+          description: Successful response
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: true
+        "4XX":
+          description: Request rejected
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+  /api/sessions/{sessionId}/workflow-runs/{workflowRunId}/attempts:
+    parameters:
+      - in: path
+        name: sessionId
+        required: true
+        schema: { type: string }
+      - in: path
+        name: workflowRunId
+        required: true
+        schema: { type: string }
+    get:
+      operationId: getSessionsBySessionIdWorkflowRunsByWorkflowRunIdAttempts
+      tags: [Sessions]
+      summary: Get Api Sessions SessionId Workflow Runs WorkflowRunId Attempts
+      x-contract-scope: public
+      responses:
+        "200":
+          description: Successful response
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: true
+        "4XX":
+          description: Request rejected
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+  /api/sessions/{sessionId}/workflow-runs/{workflowRunId}/events:
+    parameters:
+      - in: path
+        name: sessionId
+        required: true
+        schema: { type: string }
+      - in: path
+        name: workflowRunId
+        required: true
+        schema: { type: string }
+    get:
+      operationId: getSessionsBySessionIdWorkflowRunsByWorkflowRunIdEvents
+      tags: [Sessions]
+      summary: Get Api Sessions SessionId Workflow Runs WorkflowRunId Events
+      x-contract-scope: public
+      responses:
+        "200":
+          description: Successful response
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: true
+        "4XX":
+          description: Request rejected
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+  /api/sessions/{sessionId}/workflow-runs/{workflowRunId}/outputs:
+    parameters:
+      - in: path
+        name: sessionId
+        required: true
+        schema: { type: string }
+      - in: path
+        name: workflowRunId
+        required: true
+        schema: { type: string }
+    get:
+      operationId: getSessionsBySessionIdWorkflowRunsByWorkflowRunIdOutputs
+      tags: [Sessions]
+      summary: Get Api Sessions SessionId Workflow Runs WorkflowRunId Outputs
+      x-contract-scope: public
+      responses:
+        "200":
+          description: Successful response
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: true
+        "4XX":
+          description: Request rejected
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+  /health:
+    get:
+      operationId: get
+      tags: [Diagnostics]
+      summary: Get Health
+      x-contract-scope: public
+      responses:
+        "200":
+          description: Successful response
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: true
+        "4XX":
+          description: Request rejected
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+  /api/internal/desktop/sessions/{sessionId}/browser-previews/{previewId}:
+    parameters:
+      - in: path
+        name: sessionId
+        required: true
+        schema: { type: string }
+      - in: path
+        name: previewId
+        required: true
+        schema: { type: string }
+    patch:
+      operationId: patchInternalDesktopSessionsBySessionIdBrowserPreviewsByPreviewId
+      tags: [InternalOps]
+      summary: Patch Api Internal Desktop Sessions SessionId Browser Previews PreviewId
+      x-contract-scope: internal
+      responses:
+        "200":
+          description: Successful response
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: true
+        "4XX":
+          description: Request rejected
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+  /api/agent-dags/{dagId}/aggregate:
+    parameters:
+      - in: path
+        name: dagId
+        required: true
+        schema: { type: string }
+    post:
+      operationId: postAgentDagsByDagIdAggregate
+      tags: [Agents]
+      summary: Post Api Agent Dags DagId Aggregate
+      x-contract-scope: public
+      responses:
+        "200":
+          description: Successful response
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: true
+        "4XX":
+          description: Request rejected
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+  /api/agents/repair-model-bindings:
+    post:
+      operationId: postAgentsRepairModelBindings
+      tags: [Agents]
+      summary: Post Api Agents Repair Model Bindings
+      x-contract-scope: internal
+      responses:
+        "200":
+          description: Successful response
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: true
+        "4XX":
+          description: Request rejected
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+  /api/agents/workflow-migration/backup-restore-rehearsal:
+    post:
+      operationId: postAgentsWorkflowMigrationBackupRestoreRehearsal
+      tags: [Agents]
+      summary: Post Api Agents Workflow Migration Backup Restore Rehearsal
+      x-contract-scope: internal
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [evidence_ref]
+              properties:
+                evidence_ref:
+                  type: string
+                  minLength: 1
+                  maxLength: 2048
+      responses:
+        "201":
+          description: Successful response
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: true
+        "4XX":
+          description: Request rejected
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+  /api/agents/workflow-migration/compatibility-observation/start:
+    post:
+      operationId: postAgentsWorkflowMigrationCompatibilityObservationStart
+      tags: [Agents]
+      summary: Post Api Agents Workflow Migration Compatibility Observation Start
+      x-contract-scope: internal
+      responses:
+        "200":
+          description: Successful response
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: true
+        "4XX":
+          description: Request rejected
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+  /api/internal/desktop/browser-previews/reconcile:
+    post:
+      operationId: postInternalDesktopBrowserPreviewsReconcile
+      tags: [InternalOps]
+      summary: Post Api Internal Desktop Browser Previews Reconcile
+      x-contract-scope: internal
+      responses:
+        "200":
+          description: Successful response
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: true
+        "4XX":
+          description: Request rejected
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+  /api/internal/desktop/projects:
+    post:
+      operationId: postInternalDesktopProjects
+      tags: [InternalOps]
+      summary: Post Api Internal Desktop Projects
+      x-contract-scope: internal
+      responses:
+        "200":
+          description: Successful response
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: true
+        "4XX":
+          description: Request rejected
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+  /api/internal/desktop/projects/{projectId}/archive:
+    parameters:
+      - in: path
+        name: projectId
+        required: true
+        schema: { type: string }
+    post:
+      operationId: postInternalDesktopProjectsByProjectIdArchive
+      tags: [InternalOps]
+      summary: Post Api Internal Desktop Projects ProjectId Archive
+      x-contract-scope: internal
+      responses:
+        "200":
+          description: Successful response
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: true
+        "4XX":
+          description: Request rejected
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+  /api/internal/desktop/registry/mcp-servers:
+    post:
+      operationId: postInternalDesktopRegistryMcpServers
+      tags: [InternalOps]
+      summary: Post Api Internal Desktop Registry Mcp Servers
+      x-contract-scope: internal
+      responses:
+        "200":
+          description: Successful response
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: true
+        "4XX":
+          description: Request rejected
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+  /api/internal/desktop/registry/mcp-servers/{serverId}/{operation}:
+    parameters:
+      - in: path
+        name: serverId
+        required: true
+        schema: { type: string }
+      - in: path
+        name: operation
+        required: true
+        schema: { type: string }
+    post:
+      operationId: postInternalDesktopRegistryMcpServersByServerIdByOperation
+      tags: [InternalOps]
+      summary: Post Api Internal Desktop Registry Mcp Servers ServerId Operation
+      x-contract-scope: internal
+      responses:
+        "200":
+          description: Successful response
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: true
+        "4XX":
+          description: Request rejected
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+  /api/internal/desktop/sessions/{sessionId}/browser-previews:
+    parameters:
+      - in: path
+        name: sessionId
+        required: true
+        schema: { type: string }
+    post:
+      operationId: postInternalDesktopSessionsBySessionIdBrowserPreviews
+      tags: [InternalOps]
+      summary: Post Api Internal Desktop Sessions SessionId Browser Previews
+      x-contract-scope: internal
+      responses:
+        "200":
+          description: Successful response
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: true
+        "4XX":
+          description: Request rejected
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+  /api/internal/desktop/sessions/{sessionId}/browser-previews/{previewId}/close:
+    parameters:
+      - in: path
+        name: sessionId
+        required: true
+        schema: { type: string }
+      - in: path
+        name: previewId
+        required: true
+        schema: { type: string }
+    post:
+      operationId: postInternalDesktopSessionsBySessionIdBrowserPreviewsByPreviewIdClose
+      tags: [InternalOps]
+      summary: Post Api Internal Desktop Sessions SessionId Browser Previews PreviewId Close
+      x-contract-scope: internal
+      responses:
+        "200":
+          description: Successful response
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: true
+        "4XX":
+          description: Request rejected
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+  /api/internal/desktop/sessions/{sessionId}/conversation-actions/{actionId}/result:
+    parameters:
+      - in: path
+        name: sessionId
+        required: true
+        schema: { type: string }
+      - in: path
+        name: actionId
+        required: true
+        schema: { type: string }
+    post:
+      operationId: postInternalDesktopSessionsBySessionIdConversationActionsByActionIdResult
+      tags: [InternalOps]
+      summary: Post Api Internal Desktop Sessions SessionId Conversation Actions ActionId Result
+      x-contract-scope: internal
+      responses:
+        "200":
+          description: Successful response
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: true
+        "4XX":
+          description: Request rejected
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+  /api/internal/desktop/workspace-bindings:
+    post:
+      operationId: postInternalDesktopWorkspaceBindings
+      tags: [InternalOps]
+      summary: Post Api Internal Desktop Workspace Bindings
+      x-contract-scope: internal
+      responses:
+        "200":
+          description: Successful response
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: true
+        "4XX":
+          description: Request rejected
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+  /api/internal/desktop/workspace-bindings/{bindingId}/revoke:
+    parameters:
+      - in: path
+        name: bindingId
+        required: true
+        schema: { type: string }
+    post:
+      operationId: postInternalDesktopWorkspaceBindingsByBindingIdRevoke
+      tags: [InternalOps]
+      summary: Post Api Internal Desktop Workspace Bindings BindingId Revoke
+      x-contract-scope: internal
+      responses:
+        "200":
+          description: Successful response
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: true
+        "4XX":
+          description: Request rejected
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+  /api/internal/desktop/workspace-change-sets/{changeSetId}/apply:
+    parameters:
+      - in: path
+        name: changeSetId
+        required: true
+        schema: { type: string }
+    post:
+      operationId: postInternalDesktopWorkspaceChangeSetsByChangeSetIdApply
+      tags: [InternalOps]
+      summary: Post Api Internal Desktop Workspace Change Sets ChangeSetId Apply
+      x-contract-scope: internal
+      responses:
+        "200":
+          description: Successful response
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: true
+        "4XX":
+          description: Request rejected
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+  /api/internal/runtime/reports:
+    post:
+      operationId: postInternalRuntimeReports
+      tags: [InternalOps]
+      summary: Post Api Internal Runtime Reports
+      x-contract-scope: internal
+      responses:
+        "200":
+          description: Successful response
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: true
+        "4XX":
+          description: Request rejected
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+  /api/registry/plugins/{pluginId}/disable:
+    parameters:
+      - in: path
+        name: pluginId
+        required: true
+        schema: { type: string }
+    post:
+      operationId: postRegistryPluginsByPluginIdDisable
+      tags: [Governance]
+      summary: Post Api Registry Plugins PluginId Disable
+      x-contract-scope: public
+      responses:
+        "200":
+          description: Successful response
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: true
+        "4XX":
+          description: Request rejected
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+  /api/registry/plugins/{pluginId}/enable:
+    parameters:
+      - in: path
+        name: pluginId
+        required: true
+        schema: { type: string }
+    post:
+      operationId: postRegistryPluginsByPluginIdEnable
+      tags: [Governance]
+      summary: Post Api Registry Plugins PluginId Enable
+      x-contract-scope: public
+      responses:
+        "200":
+          description: Successful response
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: true
+        "4XX":
+          description: Request rejected
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+  /api/registry/plugins/reload:
+    post:
+      operationId: postRegistryPluginsReload
+      tags: [Governance]
+      summary: Post Api Registry Plugins Reload
+      x-contract-scope: public
+      responses:
+        "200":
+          description: Successful response
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: true
+        "4XX":
+          description: Request rejected
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+  /api/sessions/{sessionId}/archive:
+    parameters:
+      - in: path
+        name: sessionId
+        required: true
+        schema: { type: string }
+    post:
+      operationId: postSessionsBySessionIdArchive
+      tags: [Sessions]
+      summary: Post Api Sessions SessionId Archive
+      x-contract-scope: public
+      responses:
+        "200":
+          description: Successful response
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: true
+        "4XX":
+          description: Request rejected
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+  /api/sessions/{sessionId}/conversation/interrupt:
+    parameters:
+      - in: path
+        name: sessionId
+        required: true
+        schema: { type: string }
+    post:
+      operationId: postSessionsBySessionIdConversationInterrupt
+      tags: [Sessions]
+      summary: Post Api Sessions SessionId Conversation Interrupt
+      x-contract-scope: public
+      responses:
+        "200":
+          description: Successful response
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: true
+        "4XX":
+          description: Request rejected
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+  /api/sessions/{sessionId}/dag-draft:
+    parameters:
+      - in: path
+        name: sessionId
+        required: true
+        schema: { type: string }
+    post:
+      operationId: postSessionsBySessionIdDagDraft
+      tags: [Sessions]
+      summary: Post Api Sessions SessionId Dag Draft
+      x-contract-scope: public
+      responses:
+        "200":
+          description: Successful response
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: true
+        "4XX":
+          description: Request rejected
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+  /api/sessions/{sessionId}/hide:
+    parameters:
+      - in: path
+        name: sessionId
+        required: true
+        schema: { type: string }
+    post:
+      operationId: postSessionsBySessionIdHide
+      tags: [Sessions]
+      summary: Post Api Sessions SessionId Hide
+      x-contract-scope: public
+      responses:
+        "200":
+          description: Successful response
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: true
+        "4XX":
+          description: Request rejected
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+  /api/sessions/{sessionId}/interventions:
+    parameters:
+      - in: path
+        name: sessionId
+        required: true
+        schema: { type: string }
+    post:
+      operationId: postSessionsBySessionIdInterventions
+      tags: [Sessions]
+      summary: Post Api Sessions SessionId Interventions
+      x-contract-scope: public
+      responses:
+        "200":
+          description: Successful response
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: true
+        "4XX":
+          description: Request rejected
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+  /api/sessions/{sessionId}/patches/{patchId}/confirm:
+    parameters:
+      - in: path
+        name: sessionId
+        required: true
+        schema: { type: string }
+      - in: path
+        name: patchId
+        required: true
+        schema: { type: string }
+    post:
+      operationId: postSessionsBySessionIdPatchesByPatchIdConfirm
+      tags: [Sessions]
+      summary: Post Api Sessions SessionId Patches PatchId Confirm
+      x-contract-scope: public
+      responses:
+        "200":
+          description: Successful response
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: true
+        "4XX":
+          description: Request rejected
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+  /api/sessions/{sessionId}/patches/{patchId}/reject:
+    parameters:
+      - in: path
+        name: sessionId
+        required: true
+        schema: { type: string }
+      - in: path
+        name: patchId
+        required: true
+        schema: { type: string }
+    post:
+      operationId: postSessionsBySessionIdPatchesByPatchIdReject
+      tags: [Sessions]
+      summary: Post Api Sessions SessionId Patches PatchId Reject
+      x-contract-scope: public
+      responses:
+        "200":
+          description: Successful response
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: true
+        "4XX":
+          description: Request rejected
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+  /api/sessions/{sessionId}/plan:
+    parameters:
+      - in: path
+        name: sessionId
+        required: true
+        schema: { type: string }
+    post:
+      operationId: postSessionsBySessionIdPlan
+      tags: [Sessions]
+      summary: Post Api Sessions SessionId Plan
+      x-contract-scope: public
+      responses:
+        "200":
+          description: Successful response
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: true
+        "4XX":
+          description: Request rejected
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+  /api/sessions/{sessionId}/plan/confirm:
+    parameters:
+      - in: path
+        name: sessionId
+        required: true
+        schema: { type: string }
+    post:
+      operationId: postSessionsBySessionIdPlanConfirm
+      tags: [Sessions]
+      summary: Post Api Sessions SessionId Plan Confirm
+      x-contract-scope: public
+      responses:
+        "200":
+          description: Successful response
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: true
+        "4XX":
+          description: Request rejected
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+  /api/sessions/{sessionId}/plan/revise:
+    parameters:
+      - in: path
+        name: sessionId
+        required: true
+        schema: { type: string }
+    post:
+      operationId: postSessionsBySessionIdPlanRevise
+      tags: [Sessions]
+      summary: Post Api Sessions SessionId Plan Revise
+      x-contract-scope: public
+      responses:
+        "200":
+          description: Successful response
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: true
+        "4XX":
+          description: Request rejected
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+  /api/sessions/{sessionId}/runs:
+    parameters:
+      - in: path
+        name: sessionId
+        required: true
+        schema: { type: string }
+    post:
+      operationId: postSessionsBySessionIdRuns
+      tags: [Runs]
+      summary: Post Api Sessions SessionId Runs
+      x-contract-scope: public
+      responses:
+        "200":
+          description: Successful response
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: true
+        "4XX":
+          description: Request rejected
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+  /api/sessions/{sessionId}/unarchive:
+    parameters:
+      - in: path
+        name: sessionId
+        required: true
+        schema: { type: string }
+    post:
+      operationId: postSessionsBySessionIdUnarchive
+      tags: [Sessions]
+      summary: Post Api Sessions SessionId Unarchive
+      x-contract-scope: public
+      responses:
+        "200":
+          description: Successful response
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: true
+        "4XX":
+          description: Request rejected
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+  /api/sessions/{sessionId}/unhide:
+    parameters:
+      - in: path
+        name: sessionId
+        required: true
+        schema: { type: string }
+    post:
+      operationId: postSessionsBySessionIdUnhide
+      tags: [Sessions]
+      summary: Post Api Sessions SessionId Unhide
+      x-contract-scope: public
+      responses:
+        "200":
+          description: Successful response
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: true
+        "4XX":
+          description: Request rejected
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+  /api/sessions/bulk-archive:
+    post:
+      operationId: postSessionsBulkArchive
+      tags: [Sessions]
+      summary: Post Api Sessions Bulk Archive
+      x-contract-scope: public
+      responses:
+        "200":
+          description: Successful response
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: true
+        "4XX":
+          description: Request rejected
           content:
             application/json:
               schema:

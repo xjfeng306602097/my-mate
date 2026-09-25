@@ -1,4 +1,6 @@
-import { mergeArtifactWorkspaceItems, mergeWorkspaceChangeSetHistory } from "./workboard-files-model.js";
+import { isGeneratedFileChangeSet, mergeArtifactWorkspaceItems, mergeWorkspaceChangeSetHistory } from "./workboard-files-model.js";
+import { missionSpecContractOf, missionSpecOf } from "./mission-projection-model.js";
+import { taskOutputKeys } from "./task-workspace-model.js";
 
 const ACTIVE_RUN_STATUSES = new Set(["queued", "running", "provisioning", "dispatching"]);
 const TERMINAL_SUCCESS_STATUSES = new Set(["completed", "succeeded", "success"]);
@@ -26,10 +28,10 @@ function resultCount(detail) {
   const outputs = Array.isArray(detail?.mission_snapshot?.outputs) ? detail.mission_snapshot.outputs : [];
   const returnedOutputs = outputs
     .filter((item) => item?.status === "returned" || item?.status === "completed")
-    .map((item) => ({ title: item.title || item.name || item.key || "" }));
+    .map((item) => ({ title: item.title || item.name || item.key || "", artifactId: item.latestGeneratedArtifactId || "" }));
   const artifacts = (Array.isArray(detail?.artifacts) ? detail.artifacts : [])
-    .map((item) => ({ title: item.name || item.kind || item.artifact_id || "" }));
-  const agentDagArtifacts = Array.isArray(detail?.agent_dag_artifacts) ? detail.agent_dag_artifacts.length : 0;
+    .map((item) => ({ title: item.name || item.kind || item.artifact_id || "", artifactId: item.artifact_id || "" }));
+  const agentDagArtifacts = Array.isArray(detail?.agent_dag_artifacts) ? detail.agent_dag_artifacts : [];
   const workspaceChanges = mergeWorkspaceChangeSetHistory(
     detail?.workspace_change_sets,
     detail?.workspace_change_set,
@@ -38,15 +40,18 @@ function resultCount(detail) {
     title: change.relative_path,
     relativePath: change.relative_path,
     origin: changeSet.origin || "runtime",
+    changeSetId: changeSet.change_set_id,
   }));
   const artifactResults = returnedOutputs.length ? returnedOutputs : artifacts;
-  return mergeArtifactWorkspaceItems(artifactResults, workspaceChanges).length + agentDagArtifacts;
+  const primary = mergeArtifactWorkspaceItems(artifactResults, workspaceChanges, detail);
+  const primaryKeys = new Set(primary.flatMap(taskOutputKeys));
+  return primary.length + agentDagArtifacts.filter((artifact) => !taskOutputKeys(artifact).some((key) => primaryKeys.has(key))).length;
 }
 
 function routeIsStale(detail) {
+  const missionSpec = missionSpecOf(detail);
   return Boolean(
-    detail?.mission_spec?.route?.stale ||
-      detail?.mission_snapshot?.spec?.route?.stale ||
+    missionSpec?.route?.stale ||
       detail?.session?.metadata?.route_stale,
   );
 }
@@ -96,6 +101,17 @@ function effectiveExecutionStatus(detail, fallbackStatus) {
   return fallbackStatus;
 }
 
+export function hasPendingDispatchReceiptGate(detail) {
+  const dag = detail?.agent_dag;
+  if (normalizedStatus(dag?.status, "") !== "waiting_human") return false;
+  const dagId = dag?.dag_id;
+  return (Array.isArray(detail?.agent_dag_gates) ? detail.agent_dag_gates : []).some((gate) =>
+    normalizedStatus(gate?.status, "") === "pending" &&
+    gate?.category === "dispatch_receipt" &&
+    (!gate?.dag_id || gate.dag_id === dagId),
+  );
+}
+
 function rejectedReviewer(detail) {
   const nodes = Array.isArray(detail?.agent_dag?.nodes) ? detail.agent_dag.nodes : [];
   return nodes.find((node) =>
@@ -120,6 +136,21 @@ function reviewerRejectionDetail(node) {
   return remaining ? `${reason} ${remaining} more review item${remaining === 1 ? "" : "s"} will be passed into the retry.` : reason;
 }
 
+function currentDagAcceptancePending(detail) {
+  const dag = detail?.agent_dag;
+  if (normalizedStatus(dag?.status, "") !== "completed") return null;
+  const contract = missionSpecContractOf(detail)?.executionContract;
+  if (normalizedStatus(contract?.status, "") !== "awaiting_acceptance") return null;
+  const dagId = String(dag?.dag_id || "");
+  const pending = (Array.isArray(detail?.agent_delegations) ? detail.agent_delegations : [])
+    .filter((delegation) =>
+      (!dagId || !delegation?.dag_id || String(delegation.dag_id) === dagId) &&
+      normalizedStatus(delegation?.status, "") === "completed" &&
+      !["verified", "accepted", "satisfied"].includes(normalizedStatus(delegation?.acceptance_result?.status, "pending")),
+    );
+  return { count: pending.length, names: pending.map((delegation) => delegation.agent_name || delegation.objective || delegation.node_id).filter(Boolean) };
+}
+
 function deriveTaskGuidanceBase(detail, options = {}) {
   const session = detail?.session || null;
   if (!session) {
@@ -138,7 +169,7 @@ function deriveTaskGuidanceBase(detail, options = {}) {
   const approvals = Array.isArray(detail?.pending_approvals) ? detail.pending_approvals : [];
   const humanInputs = Array.isArray(detail?.pending_human_inputs) ? detail.pending_human_inputs : [];
   const pendingWorkspaceChangeSet = detail?.workspace_change_set?.status === "pending";
-  const pendingGeneratedFiles = pendingWorkspaceChangeSet && detail?.workspace_change_set?.origin === "artifact";
+  const pendingGeneratedFiles = pendingWorkspaceChangeSet && isGeneratedFileChangeSet(detail.workspace_change_set);
   const decisionCount = approvals.length + humanInputs.length + (pendingWorkspaceChangeSet ? 1 : 0);
   const reportedRunStatus = normalizedStatus(
     detail?.latest_run?.status ||
@@ -157,6 +188,9 @@ function deriveTaskGuidanceBase(detail, options = {}) {
   const checkpointContract = detail?.task_checkpoint?.provider_state?.completion_contract || null;
   const checkpointStatus = normalizedStatus(detail?.task_checkpoint?.status, "");
   const checkpointFailed = checkpointStatus === "failed" || checkpointStatus === "error";
+  const hasActiveTurn = ACTIVE_RUN_STATUSES.has(runStatus) || ACTIVE_RUN_STATUSES.has(sessionStatus);
+  const pendingDispatchReceipt = hasPendingDispatchReceiptGate(detail);
+  const acceptancePending = currentDagAcceptancePending(detail);
   const directSteps = Array.isArray(detail?.task_guide) ? detail.task_guide : [];
   const directCheckpointCompleted =
     normalizedStatus(detail?.task_checkpoint?.status) === "completed" &&
@@ -169,10 +203,50 @@ function deriveTaskGuidanceBase(detail, options = {}) {
     directSteps.length > 0 &&
     directSteps.every((step) => ["completed", "skipped"].includes(normalizedStatus(step?.status)));
 
-  // A bounded provider/resume failure is terminal evidence even when the
-  // session remains waiting_human so that an operator can explicitly retry.
-  // It must take precedence over the generic decision copy below.
-  if (checkpointFailed) {
+  if (pendingDispatchReceipt) {
+    return {
+      phase: "decision",
+      tone: "warn",
+      statusLabel: "Waiting for you",
+      title: "Review the interrupted attempt",
+      detail: "The previous attempt has no verifiable result. Abandon it to let My Mate try to resume the workflow.",
+      primaryAction: "review-task-receipt",
+      primaryLabel: "Review recovery",
+      decisionKind: "dispatch_receipt",
+      signals: signals.map((signal, index) =>
+        index === 0
+          ? { ...signal, value: "Waiting for you", tone: "warn" }
+          : index === 1
+            ? { ...signal, value: String(Math.max(1, decisionCount)), tone: "warn" }
+            : signal,
+      ),
+    };
+  }
+
+  if (acceptancePending) {
+    const pendingDescription = acceptancePending.count
+      ? `${acceptancePending.count} Agent result${acceptancePending.count === 1 ? "" : "s"} still need verification`
+      : "The completed workflow still needs verification";
+    return {
+      phase: "verification",
+      tone: "warn",
+      statusLabel: "Verification required",
+      title: pendingDescription,
+      detail: "The current workflow completed. Inspect its evidence and verify the outstanding Agent results before accepting the task.",
+      primaryAction: "view-task-progress",
+      primaryLabel: "Inspect verification",
+      signals: signals.map((signal, index) => index === 0
+        ? { ...signal, value: "Completed", tone: "success" }
+        : signal),
+    };
+  }
+
+  // A failed checkpoint is the durable terminal outcome of the current turn.
+  // Current dispatch and acceptance boundaries above are newer than it.
+  if (checkpointFailed && !hasActiveTurn) {
+    const retryableDag = Boolean(detail?.agent_dag?.dag_id) &&
+      detail?.agent_dag_retry?.retryable === true &&
+      (!detail.agent_dag_retry?.dag_id || detail.agent_dag_retry.dag_id === detail?.agent_dag?.dag_id);
     return {
       phase: "recovery",
       tone: "danger",
@@ -181,8 +255,23 @@ function deriveTaskGuidanceBase(detail, options = {}) {
       detail: detail?.task_checkpoint?.detail ||
         detail?.task_checkpoint?.next_action ||
         "The selected model or provider could not finish this task after the allowed retries. Review the saved state before retrying.",
-      primaryAction: "review-task-recovery",
-      primaryLabel: "Review failure",
+      primaryAction: retryableDag ? "retry-task-agent-dag" : "review-task-recovery",
+      primaryLabel: retryableDag ? "Retry workflow" : "Review failure",
+      signals,
+    };
+  }
+
+  if (checkpointStatus === "resumable" && !detail?.agent_dag && !decisionCount &&
+    !ACTIVE_RUN_STATUSES.has(runStatus) && !TERMINAL_SUCCESS_STATUSES.has(runStatus) &&
+    !TERMINAL_SUCCESS_STATUSES.has(sessionStatus) && !TERMINAL_FAILURE_STATUSES.has(runStatus) &&
+    !TERMINAL_FAILURE_STATUSES.has(sessionStatus)) {
+    const timedOut = detail.task_checkpoint.last_error_code === "conversation_provider_timeout";
+    return {
+      phase: "paused", tone: "warn", statusLabel: "Paused",
+      title: timedOut ? "Model response timed out" : "Task paused and saved",
+      detail: detail.task_checkpoint.next_action || "Continue from the saved task state. Completed work is preserved.",
+      primaryAction: "resume-task-checkpoint",
+      primaryLabel: timedOut ? "Retry now" : "Continue",
       signals,
     };
   }
@@ -240,13 +329,16 @@ function deriveTaskGuidanceBase(detail, options = {}) {
     return {
       phase: "decision",
       tone: "warn",
-      statusLabel: "Waiting for your decision",
+      statusLabel: pendingGeneratedFiles ? "Files ready" : "Waiting for your decision",
       title: changeCount
-        ? `${changeCount} file${changeCount === 1 ? " is" : "s are"} ready for review`
+        ? `${changeCount} file${changeCount === 1 ? " is" : "s are"} ready${pendingGeneratedFiles ? " to preview" : " for review"}`
         : "Changes are ready for review",
-      detail: "Review the Diff, then apply or reject the Change Set before this task can be completed.",
-      primaryAction: "review-task-workspace-change",
-      primaryLabel: pendingGeneratedFiles ? "Review & save" : "Review changes",
+      detail: pendingGeneratedFiles
+        ? "Preview the generated files, then save them to your workspace when ready."
+        : "Review the file changes, then apply or reject them before this task can be completed.",
+      primaryAction: pendingGeneratedFiles ? "review-task-results" : "review-task-workspace-change",
+      primaryLabel: pendingGeneratedFiles ? "Preview files" : "Review changes",
+      decisionKind: "delivery_review",
       signals,
     };
   }
@@ -267,7 +359,21 @@ function deriveTaskGuidanceBase(detail, options = {}) {
         "Review the execution plan before starting the Agent DAG.",
       primaryAction: "review-task-plan",
       primaryLabel: "Review plan",
+      decisionKind: "plan_review",
       signals,
+    };
+  }
+
+  if (!decisionCount && checkpointStatus === "waiting_human" && normalizedStatus(checkpointContract?.status, "") === "blocked") {
+    return {
+      phase: "decision",
+      tone: "warn",
+      statusLabel: "Waiting for you",
+      title: "The task is blocked",
+      detail: checkpointContract.reason || detail.task_checkpoint.detail || "Review the task blocker before continuing.",
+      primaryAction: "review-task-conversation",
+      primaryLabel: "Review blocker",
+      signals: signals.map((signal, index) => index === 0 ? { ...signal, value: "Blocked", tone: "warn" } : signal),
     };
   }
 
@@ -284,11 +390,12 @@ function deriveTaskGuidanceBase(detail, options = {}) {
       detail: "My Mate paused the affected work and collected only the decisions that can change risk, cost, permission, or the result.",
       primaryAction: pendingGeneratedFiles ? "review-task-generated-files" : "open-task-inbox",
       primaryLabel: pendingGeneratedFiles ? "Review & save" : "Review decision",
+      decisionKind: "runtime_decision",
       signals,
     };
   }
 
-  if (TERMINAL_SUCCESS_STATUSES.has(runStatus) || TERMINAL_SUCCESS_STATUSES.has(sessionStatus) || directCheckpointCompleted) {
+  if (!hasActiveTurn && (TERMINAL_SUCCESS_STATUSES.has(runStatus) || TERMINAL_SUCCESS_STATUSES.has(sessionStatus) || directCheckpointCompleted)) {
     const qualityNeedsCheck = quality?.state === "unchecked";
     const qualityNeedsReview = quality?.state === "review" || quality?.state === "partial";
     const qualityExplicitlyTrusted = quality?.state === "trusted";
@@ -331,7 +438,7 @@ function deriveTaskGuidanceBase(detail, options = {}) {
     };
   }
 
-  if (ACTIVE_RUN_STATUSES.has(runStatus)) {
+  if (hasActiveTurn) {
     return {
       phase: "running",
       tone: "info",
@@ -470,6 +577,7 @@ const TASK_LIFECYCLE = [
 function lifecycleIndex(guidance, quality) {
   if (guidance.phase === "intake" || guidance.phase === "clarify") return 0;
   if (guidance.phase === "prepare") return 1;
+  if (guidance.decisionKind === "dispatch_receipt") return 3;
   if (guidance.phase === "decision" || (guidance.phase === "ready" && guidance.primaryAction === "review-task-plan")) return 2;
   if (["running", "paused", "recovery"].includes(guidance.phase)) return 3;
   if (guidance.phase === "verification") return 4;
@@ -492,8 +600,14 @@ export function deriveTaskGuidance(detail, options = {}) {
   const guidance = deriveTaskGuidanceBase(detail, options);
   const index = lifecycleIndex(guidance, options.quality);
   const progress = executionProgress(detail);
+  const conversationOnly = Boolean(detail?.session) && !detail?.agent_dag && !detail?.latest_run &&
+    !detail?.workspace_state?.latest_proposal_id && !detail?.workspace_change_set &&
+    resultCount(detail) === 0;
   return {
     ...guidance,
+    // The reply and composer already carry ordinary conversation; keep the
+    // page-level intervention surface for actual work and decisions.
+    hidden: conversationOnly && ["clarify", "result"].includes(guidance.phase),
     stage: { ...TASK_LIFECYCLE[index], index, total: TASK_LIFECYCLE.length, steps: TASK_LIFECYCLE },
     reason: guidance.detail,
     progressLabel: progress?.label || guidance.signals?.[0]?.value || null,

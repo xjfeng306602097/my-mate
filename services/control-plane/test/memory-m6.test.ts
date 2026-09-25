@@ -9,7 +9,18 @@ import { exportMemories, importMemories } from "../src/memory-transfer.js";
 import { createSessionMessage, listSessionMessages } from "../src/session-message-store.js";
 import { createSession, saveSession } from "../src/session-store.js";
 import { updateMemorySettings } from "../src/memory-settings-store.js";
+import { runWithRequestContext } from "../src/request-security.js";
 import { resetTestRoot } from "./helpers.js";
+
+function runAsMemoryOwner<T>(principalId: string, callback: () => T): T {
+  return runWithRequestContext({
+    schema_version: 1,
+    principal: { principal_id: principalId, display_name: principalId, principal_type: "user" },
+    memberships: [{ workspace_id: "default", workspace_name: "Default", role: "owner" }],
+    selected_workspace: { workspace_id: "default", workspace_name: "Default", role: "owner" },
+    permissions: ["memory.read"], auth_method: "bearer", issued_at: new Date().toISOString(), request_id: `test-${principalId}`,
+  }, callback);
+}
 
 test("M6 background review is idempotent and follows assisted/autopilot policy", async () => {
   resetTestRoot();
@@ -101,7 +112,8 @@ test("M6 Project memory extends but does not mutate the frozen base snapshot", (
   assert.equal(extended.project_binding?.project_id, "project-alpha");
   assert.deepEqual(extended.entries.map((entry) => entry.memory_id), initial.entries.map((entry) => entry.memory_id));
   assert.ok(extended.entries.some((entry) => entry.memory_id === base.memory_id));
-  assert.ok(extended.entries.some((entry) => entry.memory_id === agent.memory_id));
+  // A draft Session without a verified Provider has no immutable Agent binding.
+  assert.equal(extended.entries.some((entry) => entry.memory_id === agent.memory_id), false);
   assert.ok(extended.project_entries.some((entry) => entry.memory_id === project.memory_id));
   assert.notEqual(extended.digest, initial.digest);
 });
@@ -174,7 +186,7 @@ test("M6 fueling loop: a committed low-risk preference is recalled on the next t
     kind: "text",
     content: { text: "写这个服务该用 TypeScript 还是 JavaScript？" },
   });
-  const recall = await buildAutomaticMemoryRecall(session, listSessionMessages(session.session_id));
+  const recall = await runAsMemoryOwner("fuel-owner", () => buildAutomaticMemoryRecall(session, listSessionMessages(session.session_id)));
   assert.ok(recall, "a committed memory must be recallable on the next turn");
   assert.match(recall, /TypeScript/);
 });

@@ -6,7 +6,7 @@
   "private": true,
   "main": "electron/main.cjs",
   "scripts": {
-    "dev": "electron .",
+    "dev": "node scripts/dev.cjs",
     "pack:dir": "node node_modules/electron-builder/cli.js --dir --win --x64 --config.win.signAndEditExecutable=false",
     "dist:win": "node scripts/build-windows.cjs",
     "smoke:browser": "electron scripts/browser-capability-smoke.cjs",

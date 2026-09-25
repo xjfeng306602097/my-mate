@@ -1,4 +1,5 @@
 import { CapabilityToolError } from "./capability-registry.js";
+import { hasCapabilityGrant } from "./capability-grant-store.js";
 import type { CapabilityPluginModule } from "./plugin-host.js";
 import { getSkillHost } from "./skill-host.js";
 import type { SessionRecord } from "./types.js";
@@ -51,9 +52,22 @@ function assertSkillAllowedByAgentPolicy(session: SessionRecord, skillId: string
   }
 }
 
+function assertSkillScopesGranted(session: SessionRecord, skillId: string): void {
+  const workspaceId = session.workspace_id || "default";
+  const item = getSkillHost().getPackage(workspaceId, skillId);
+  if (!item || item.status.source === "bundled") return;
+  if (!hasCapabilityGrant({ workspace_id: workspaceId, subject_kind: "skill", subject_id: skillId, version: item.status.version, digest: item.packageDigest }, item.status.permission_scopes)) {
+    throw new CapabilityToolError("capability_permission_denied", `Skill ${skillId} requires an active reviewed permission grant.`);
+  }
+}
+
 function fail(error: unknown): never {
+  if (error instanceof CapabilityToolError) throw error;
   const message = error instanceof Error ? error.message : "Skill Host operation failed.";
-  const code = /^SKILL_[A-Z0-9_]+$/u.test(message) ? message.toLowerCase() : "skill_host_failed";
+  const errorCode = error && typeof error === "object" ? (error as { code?: unknown }).code : null;
+  const code = typeof errorCode === "string" && /^SKILL_[A-Z0-9_]+$/u.test(errorCode)
+    ? errorCode.toLowerCase()
+    : /^SKILL_[A-Z0-9_]+$/u.test(message) ? message.toLowerCase() : "skill_host_failed";
   throw new CapabilityToolError(code, message);
 }
 
@@ -86,6 +100,7 @@ export const skillsCorePlugin: CapabilityPluginModule = {
     });
     context.registerTool("skill_load", ({ session, arguments: args, action_id: actionId }) => {
       assertSkillAllowedByAgentPolicy(session, String(args.skill_id || ""));
+      assertSkillScopesGranted(session, String(args.skill_id || ""));
       try {
         const loaded = getSkillHost().load({
           workspaceId: session.workspace_id || "default",
@@ -113,6 +128,7 @@ export const skillsCorePlugin: CapabilityPluginModule = {
     });
     context.registerTool("skill_resource_read", ({ session, arguments: args }) => {
       assertSkillAllowedByAgentPolicy(session, String(args.skill_id || ""));
+      assertSkillScopesGranted(session, String(args.skill_id || ""));
       try {
         const resource = getSkillHost().readResource(
           session.workspace_id || "default",

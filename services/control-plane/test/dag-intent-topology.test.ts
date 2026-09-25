@@ -3,7 +3,7 @@ import test from "node:test";
 import { resolveExplicitDagIntentTopology } from "../src/dag-intent-topology.js";
 import { buildProposalAgentRequirements } from "../src/dag-proposal-store.js";
 import { generateDagDraft } from "../src/planner/index.js";
-import { dagDefinitionFromPlannerDraft, evaluateExplicitDagIntentConformance } from "../src/orchestration-protocol.js";
+import { dagDefinitionFromPlannerDraft, evaluateExplicitDagIntentConformance, inferExplicitDagNodeCount } from "../src/orchestration-protocol.js";
 import type { DagDefinition } from "../src/types.js";
 import { resetTestRoot, seedAgentProfile } from "./helpers.js";
 
@@ -23,6 +23,18 @@ function seedRoleAgent(profileId: string, name: string, roles: string[]): void {
     policy_tags: roles,
   });
 }
+
+test("asking the planner to choose dependencies does not prescribe an explicit edge", () => {
+  const nodes = [{ node_id: "analysis", name: "分析" }, { node_id: "review", name: "复核" }];
+  const instruction = "自行决定如何拆解、依赖关系和分工，不要把计划节点当作执行证据。";
+  const autonomous = resolveExplicitDagIntentTopology(instruction, nodes);
+  assert.equal(autonomous.required, false);
+  assert.deepEqual(autonomous.gaps, []);
+  const constrained = resolveExplicitDagIntentTopology(instruction + "复核 依赖 分析。", nodes);
+  assert.equal(constrained.required, true);
+  assert.deepEqual(constrained.edges, [{ from_node_id: "analysis", to_node_id: "review" }]);
+  assert.deepEqual(constrained.gaps, []);
+});
 
 test("explicit topology parser resolves named dependencies, role groups, and parallel work", () => {
   const nodes = [
@@ -456,4 +468,153 @@ test("counted parallel research passes with sibling roots and one all-join synth
   const result = evaluateExplicitDagIntentConformance({ objective, definition });
   assert.equal(result.status, "passed");
   assert.deepEqual(result.gaps, []);
+});
+
+test("independent branches describe fan-out roots rather than the total executable node count", () => {
+  const objective = [
+    "Research this task with two independent branches, then synthesize both results.",
+    "The reviewer must reject the first deterministic draft, rework it once, then accept the revised result.",
+  ].join(" ");
+  const worker = (node_id: string) => ({
+    node_id,
+    name: node_id,
+    kind: "agent_task" as const,
+    objective: `Complete ${node_id}.`,
+    agent_selector: null,
+    depends_on: [],
+    join_policy: "all" as const,
+    join_quorum: null,
+    condition: null,
+    state_input: {},
+    state_output: [],
+    human_gate: null,
+    allowed_skills: [],
+    allowed_tools: [],
+    input_contract: {},
+    output_contract: {},
+    acceptance_criteria: [],
+    verification_steps: [],
+    retry_policy: { max_attempts: 1, backoff_seconds: 0 },
+    autonomy_mode: "assisted" as const,
+    max_tool_rounds: null,
+    max_runtime_seconds: null,
+    reviewer_node_id: null,
+    metadata: {},
+  });
+  const workerA = worker("worker_a");
+  const workerB = worker("worker_b");
+  const synthesis = { ...worker("synthesis"), name: "Synthesis", objective: "Synthesize both branch results.", depends_on: [workerA.node_id, workerB.node_id] };
+  const reviewer = { ...worker("reviewer"), name: "Reviewer", kind: "reviewer" as const, objective: "Review the synthesized result.", depends_on: [synthesis.node_id] };
+  const definition = {
+    definition_id: "two-branch-review",
+    schema_version: 1 as const,
+    revision: 1,
+    title: "Two branch review",
+    objective,
+    source: { kind: "model" as const, template_id: null, message_id: null },
+    nodes: [workerA, workerB, synthesis, reviewer, { ...worker("end"), kind: "end" as const, agent_selector: null, depends_on: [reviewer.node_id] }],
+    edges: [
+      { edge_id: "worker-a-synthesis", from_node_id: workerA.node_id, from_port: "success", to_node_id: synthesis.node_id, to_port: "input", condition: null, label: null, priority: 0, metadata: {} },
+      { edge_id: "worker-b-synthesis", from_node_id: workerB.node_id, from_port: "success", to_node_id: synthesis.node_id, to_port: "input", condition: null, label: null, priority: 1, metadata: {} },
+      { edge_id: "synthesis-reviewer", from_node_id: synthesis.node_id, from_port: "success", to_node_id: reviewer.node_id, to_port: "input", condition: null, label: null, priority: 2, metadata: {} },
+      { edge_id: "reviewer-end", from_node_id: reviewer.node_id, from_port: "success", to_node_id: "end", to_port: "input", condition: null, label: null, priority: 3, metadata: {} },
+    ],
+    initial_state: {}, state_schema: {}, policy: {}, metadata: {}, created_at: new Date().toISOString(),
+  } as unknown as DagDefinition;
+
+  const result = evaluateExplicitDagIntentConformance({ objective, definition });
+  assert.equal(result.status, "passed");
+  assert.equal(inferExplicitDagNodeCount(objective), null);
+  assert.equal(result.expected_node_count, null);
+  assert.equal(result.actual_node_count, 4);
+  assert.deepEqual(result.gaps, []);
+
+  const exactNodeObjective = `Use exactly two nodes. ${objective}`;
+  const exactNodeResult = evaluateExplicitDagIntentConformance({ objective: exactNodeObjective, definition });
+  assert.equal(inferExplicitDagNodeCount(exactNodeObjective), 2);
+  assert.equal(exactNodeResult.status, "failed");
+  assert.match(exactNodeResult.gaps.join("\n"), /Expected 2 executable nodes/);
+});
+
+test("count-before-parallel Chinese fan-out recognizes a separately assigned synthesis Agent", () => {
+  const objective = "请安排4个Agent并行调研广州、北京、上海、深圳的工资数据，另安排一个汇总Agent等待四城结果。";
+  const researchNodes = ["guangzhou", "beijing", "shanghai", "shenzhen"].map((nodeId) => ({
+    node_id: `research_${nodeId}`,
+    name: `Research ${nodeId}`,
+    kind: "agent_task" as const,
+    objective: `Research ${nodeId} salary data`,
+    agent_selector: { agent_id: `${nodeId}-agent`, agent_version: null, role: "worker" as const, capability_tags: [] },
+    depends_on: [], join_policy: "all" as const, join_quorum: null, condition: null, state_input: {}, state_output: [], human_gate: null,
+    allowed_skills: [], allowed_tools: [], input_contract: {}, output_contract: {}, acceptance_criteria: [], verification_steps: [],
+    retry_policy: { max_attempts: 1, backoff_seconds: 0 }, autonomy_mode: "assisted" as const,
+    max_tool_rounds: null, max_runtime_seconds: null, reviewer_node_id: null, metadata: {},
+  }));
+  const synthesis = {
+    ...researchNodes[0]!,
+    node_id: "aggregate_comparison",
+    name: "Aggregate comparison",
+    objective: "汇总四城结果并生成比较报告",
+    agent_selector: { agent_id: "aggregate-agent", agent_version: null, role: "worker" as const, capability_tags: [] },
+    depends_on: researchNodes.map((node) => node.node_id),
+    join_policy: "all" as const,
+  };
+  const definition = {
+    definition_id: "salary-research-fanout",
+    schema_version: 1 as const,
+    revision: 1,
+    title: "Salary research",
+    objective,
+    source: { kind: "model" as const, template_id: null, message_id: null },
+    nodes: [...researchNodes, synthesis],
+    edges: researchNodes.map((node, index) => ({
+      edge_id: `edge-${index}`,
+      from_node_id: node.node_id,
+      to_node_id: synthesis.node_id,
+      from_port: "success",
+      to_port: "input",
+      condition: null,
+      label: null,
+      priority: index,
+      metadata: {},
+    })),
+    initial_state: {}, state_schema: {}, policy: {}, metadata: {}, created_at: new Date().toISOString(),
+  } as unknown as DagDefinition;
+
+  const result = evaluateExplicitDagIntentConformance({ objective, definition });
+  assert.equal(result.required, true);
+  assert.equal(result.status, "passed");
+  assert.deepEqual(result.gaps, []);
+});
+
+test("count-before-parallel Chinese syntax still rejects a missing all-join synthesis node", () => {
+  const objective = "请安排4个Agent并行调研广州、北京、上海、深圳的工资数据，另安排一个汇总Agent等待四城结果。";
+  const nodes = ["guangzhou", "beijing", "shanghai", "shenzhen"].map((nodeId) => ({
+    node_id: `research_${nodeId}`,
+    name: `Research ${nodeId}`,
+    kind: "agent_task" as const,
+    objective: `Research ${nodeId} salary data`,
+    agent_selector: { agent_id: `${nodeId}-agent`, agent_version: null, role: "worker" as const, capability_tags: [] },
+    depends_on: [], join_policy: "all" as const, join_quorum: null, condition: null, state_input: {}, state_output: [], human_gate: null,
+    allowed_skills: [], allowed_tools: [], input_contract: {}, output_contract: {}, acceptance_criteria: [], verification_steps: [],
+    retry_policy: { max_attempts: 1, backoff_seconds: 0 }, autonomy_mode: "assisted" as const,
+    max_tool_rounds: null, max_runtime_seconds: null, reviewer_node_id: null, metadata: {},
+  }));
+  const result = evaluateExplicitDagIntentConformance({
+    objective,
+    definition: {
+      definition_id: "salary-research-without-join",
+      schema_version: 1 as const,
+      revision: 1,
+      title: "Salary research",
+      objective,
+      source: { kind: "model" as const, template_id: null, message_id: null },
+      nodes,
+      edges: [],
+      initial_state: {}, state_schema: {}, policy: {}, metadata: {}, created_at: new Date().toISOString(),
+    } as unknown as DagDefinition,
+  });
+  assert.equal(result.required, true);
+  assert.equal(result.status, "failed");
+  assert.ok(result.gaps.some((gap) => gap.includes("all-join synthesis")));
+  assert.deepEqual(result.gaps.filter((gap) => gap.includes("Unsupported explicit topology")), []);
 });

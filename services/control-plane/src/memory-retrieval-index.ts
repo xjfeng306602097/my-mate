@@ -24,6 +24,7 @@ import type {
 import { nowIso } from "./utils.js";
 import { recordMemoryRetrieval } from "./memory-observability.js";
 import { deserializeMemoryRecord } from "./memory-encryption.js";
+import { listPrimaryMemories } from "./relational/memory/primary-store.js";
 
 interface MemoryJournalRecord {
   schema_version: 1;
@@ -62,6 +63,8 @@ interface LocalIndexResponse {
   journal_records?: number;
   indexed_records?: number;
   active_records?: number;
+  journal_fingerprint?: string;
+  index_fingerprint?: string | null;
 }
 
 interface EmbeddingCache {
@@ -72,7 +75,10 @@ interface EmbeddingCache {
 
 export interface MemoryRetrievalSearchInput {
   query: string;
+  workspaceId?: string;
   principalId?: string;
+  /** Trusted runtime identity. Omit to exclude Agent-scoped memory. */
+  agentId?: string;
   scopeKind?: MemoryScopeKind;
   scopeId?: string;
   kind?: MemoryKind;
@@ -81,6 +87,7 @@ export interface MemoryRetrievalSearchInput {
 
 const retrievalCache = new Map<string, {
   generation: number;
+  fingerprint: string;
   expiresAt: number;
   result: MemoryRetrievalResult;
 }>();
@@ -93,6 +100,12 @@ function invalidateRetrievalCache(): void {
 
 function journalPath(): string {
   return path.join(MEMORY_RETRIEVAL_INDEX_DIR, "journal.jsonl");
+}
+
+function journalFingerprint(): string {
+  return createHash("sha256")
+    .update(fs.existsSync(journalPath()) ? fs.readFileSync(journalPath()) : Buffer.alloc(0))
+    .digest("hex");
 }
 
 function databasePath(): string {
@@ -125,6 +138,11 @@ function canonicalDigest(record: MemoryRecord): string {
       record.content,
       record.tags,
       record.updated_at,
+      record.importance,
+      record.confidence,
+      record.valid_from,
+      record.valid_until,
+      record.expires_at,
       "journal-v2-private-redaction",
     ]))
     .digest("hex");
@@ -150,9 +168,12 @@ function journalRecord(record: MemoryRecord): MemoryJournalRecord {
   };
 }
 
-function rawMemories(): MemoryRecord[] {
+function rawMemories(workspaceId?: string): MemoryRecord[] {
+  const relational = listPrimaryMemories(workspaceId ?? null, { status: "all" });
+  if (relational !== undefined) return relational;
   const storage = getJsonStorageBackend();
-  return storage.listDirs(MEMORIES_DIR).flatMap((workspaceDirectory) =>
+  const directories = workspaceId ? [path.join(MEMORIES_DIR, encodeURIComponent(workspaceId))] : storage.listDirs(MEMORIES_DIR);
+  return directories.flatMap((workspaceDirectory) =>
     storage.listJsonFiles(workspaceDirectory).map((file) =>
       deserializeMemoryRecord(storage.readJson<unknown>(file)).record,
     ),
@@ -204,7 +225,23 @@ function detectPython(): string {
 }
 
 function ensureJournal(): boolean {
-  if (fs.existsSync(journalPath())) return false;
+  if (fs.existsSync(journalPath())) {
+    const canonical = listPrimaryMemories(null, { status: "all" });
+    if (canonical === undefined) return false;
+    // ponytail: compare the current primary snapshot on index access. An
+    // incremental database generation can replace this scan at larger scale.
+    try {
+      const latest = new Map<string, string>();
+      for (const line of fs.readFileSync(journalPath(), "utf-8").split("\n")) {
+        if (!line.trim()) continue;
+        const entry = JSON.parse(line) as MemoryJournalRecord;
+        latest.set(entry.memory_id, entry.digest);
+      }
+      if (latest.size === canonical.length && canonical.every((record) => latest.get(record.memory_id) === canonicalDigest(record))) return false;
+    } catch {
+      // A partial or corrupt derived journal is rebuilt from the primary.
+    }
+  }
   rebuildMemoryRetrievalIndex();
   return true;
 }
@@ -214,6 +251,7 @@ function runLocalIndex(request: Record<string, unknown>): LocalIndexResponse {
     encoding: "utf-8",
     input: JSON.stringify({
       ...request,
+      journal_fingerprint: journalFingerprint(),
       db_path: databasePath(),
       journal_path: journalPath(),
     }),
@@ -250,11 +288,12 @@ function currentlyValid(record: MemoryRecord, timestamp: string): boolean {
 
 function visibleRecords(input: MemoryRetrievalSearchInput, workspaceId: string, principalId: string): MemoryRecord[] {
   const timestamp = nowIso();
-  return rawMemories()
+  return rawMemories(workspaceId)
     .filter((record) => record.workspace_id === workspaceId)
     .filter((record) => currentlyValid(record, timestamp))
     .filter((record) => record.sensitivity !== "restricted")
     .filter((record) => record.scope_kind !== "user" || record.scope_id === principalId)
+    .filter((record) => record.scope_kind !== "agent" || Boolean(input.agentId) && record.scope_id === input.agentId)
     .filter((record) => record.sensitivity !== "private" || (record.scope_kind === "user" && record.scope_id === principalId))
     .filter((record) => !input.scopeKind || record.scope_kind === input.scopeKind)
     .filter((record) => !input.scopeId || record.scope_id === input.scopeId)
@@ -365,7 +404,11 @@ function privateMemoryRanks(query: string, records: MemoryRecord[]): {
 }
 
 async function searchMemoryRetrievalInternal(input: MemoryRetrievalSearchInput): Promise<MemoryRetrievalResult> {
-  const workspaceId = getActiveWorkspaceId() || "default";
+  const activeWorkspaceId = getActiveWorkspaceId();
+  const workspaceId = input.workspaceId || activeWorkspaceId || "default";
+  if (activeWorkspaceId && input.workspaceId && input.workspaceId !== activeWorkspaceId) {
+    throw new Error("WORKSPACE_SCOPE_MISMATCH");
+  }
   const principalId = input.principalId || getActivePrincipalId() || "dev-user";
   const limit = Math.min(20, Math.max(1, Math.floor(input.limit || 8)));
   const request = {
@@ -373,6 +416,7 @@ async function searchMemoryRetrievalInternal(input: MemoryRetrievalSearchInput):
     query: input.query.trim(),
     workspace_id: workspaceId,
     principal_id: principalId,
+    agent_id: input.agentId || null,
     scope_kind: input.scopeKind || null,
     scope_id: input.scopeId || null,
     kind: input.kind || null,
@@ -392,6 +436,9 @@ async function searchMemoryRetrievalInternal(input: MemoryRetrievalSearchInput):
     recordMap = new Map(records.map((record) => [record.memory_id, record]));
   }
   const embedding = await embeddingRanks(input.query, records);
+  // Embedding can await external I/O. A record deleted, expired or rebound
+  // while it was in flight must not be returned with its earlier visibility.
+  const currentRecords = new Map(visibleRecords(input, workspaceId, principalId).map((record) => [record.memory_id, record]));
   const privateMemory = privateMemoryRanks(input.query, records);
   const embeddingEnabled = Boolean(getMemoryEmbeddingProvider()) && !embedding.fallback;
   const localHits = new Map((indexed.response.hits || []).map((hit) => [hit.memory_id, hit]));
@@ -401,8 +448,9 @@ async function searchMemoryRetrievalInternal(input: MemoryRetrievalSearchInput):
     ...privateMemory.ranks.keys(),
   ]);
   const hits: MemoryRetrievalHit[] = [...candidateIds].flatMap((memoryId) => {
-    const memory = recordMap.get(memoryId);
-    if (!memory) return [];
+    const original = recordMap.get(memoryId);
+    const memory = currentRecords.get(memoryId);
+    if (!memory || !original || canonicalDigest(memory) !== canonicalDigest(original)) return [];
     const local = localHits.get(memoryId);
     const embeddingRank = embedding.ranks.get(memoryId) || null;
     const privateRank = privateMemory.ranks.get(memoryId) || null;
@@ -455,27 +503,38 @@ export async function searchMemoryRetrievalCached(
   input: MemoryRetrievalSearchInput,
   ttlSeconds = 60,
 ): Promise<{ result: MemoryRetrievalResult; cache_hit: boolean }> {
-  const workspaceId = getActiveWorkspaceId() || "default";
+  const activeWorkspaceId = getActiveWorkspaceId();
+  const workspaceId = input.workspaceId || activeWorkspaceId || "default";
+  if (activeWorkspaceId && input.workspaceId && input.workspaceId !== activeWorkspaceId) {
+    throw new Error("WORKSPACE_SCOPE_MISMATCH");
+  }
   const principalId = input.principalId || getActivePrincipalId() || "dev-user";
   const key = JSON.stringify([
     workspaceId,
     principalId,
+    input.agentId || null,
     input.query.trim().toLowerCase(),
     input.scopeKind || null,
     input.scopeId || null,
     input.kind || null,
     input.limit || 8,
+    getMemoryEmbeddingProvider()?.fingerprint || null,
   ]);
+  const fingerprint = () => createHash("sha256")
+    .update(JSON.stringify(visibleRecords(input, workspaceId, principalId).map(canonicalDigest).sort()))
+    .digest("hex");
+  const currentFingerprint = fingerprint();
   const cached = retrievalCache.get(key);
-  if (ttlSeconds > 0 && cached && cached.generation === retrievalGeneration && cached.expiresAt > Date.now()) {
-    return { result: cached.result, cache_hit: true };
+  if (ttlSeconds > 0 && cached && cached.generation === retrievalGeneration && cached.fingerprint === currentFingerprint && cached.expiresAt > Date.now()) {
+    return { result: structuredClone(cached.result), cache_hit: true };
   }
   const result = await searchMemoryRetrieval(input);
-  if (ttlSeconds > 0) {
+  if (ttlSeconds > 0 && fingerprint() === currentFingerprint) {
     retrievalCache.set(key, {
       generation: retrievalGeneration,
+      fingerprint: currentFingerprint,
       expiresAt: Date.now() + ttlSeconds * 1_000,
-      result,
+      result: structuredClone(result),
     });
   }
   return { result, cache_hit: false };
@@ -514,6 +573,8 @@ export function getMemoryRetrievalIndexStatus(): MemoryRetrievalIndexStatus {
     journal_records: indexed.response.journal_records || 0,
     indexed_records: indexed.response.indexed_records || 0,
     active_records: indexed.response.active_records || 0,
+    journal_fingerprint: journalFingerprint(),
+    index_fingerprint: indexed.response.index_fingerprint || null,
     database_bytes: fs.existsSync(databasePath()) ? fs.statSync(databasePath()).size : 0,
     last_rebuilt_at: lastRebuiltAt(),
     embedding,

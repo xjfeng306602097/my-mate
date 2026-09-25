@@ -120,7 +120,16 @@ middleware.
 ## Security Boundary
 
 Control Plane plugins execute in-process and must therefore be treated as trusted
-code. Non-bundled plugins are disabled by default and require explicit enablement.
+code. By default, only bundled plugins may use the `control-plane` runtime.
+Data-directory and custom plugins may use `desktop`, `browser`, or `worker`
+executors without loading JavaScript into the Control Plane process.
+
+An administrator may explicitly allow a reviewed non-bundled plugin to execute
+in-process by listing its exact manifest id in
+`MY_MATE_TRUSTED_CONTROL_PLANE_PLUGIN_IDS` (comma-separated). This is a local
+trust decision for the plugin's code, not a replacement for sandboxing or a
+signature check. The host rejects both a new enable request and a previously
+persisted enabled state when the id is absent from this list.
 
 The host additionally enforces:
 
@@ -134,9 +143,8 @@ The host additionally enforces:
 - automatic capability removal on disable or reload;
 - normal Conversation Action persistence for success and failure.
 
-Third-party plugins that require stronger isolation should use a future
-`worker`, `browser`, or `mcp` executor instead of an in-process Control Plane
-entrypoint.
+Third-party plugins should use a `worker`, `browser`, or `mcp` executor instead
+of an in-process Control Plane entrypoint whenever possible.
 
 ## Planned Capability Order
 

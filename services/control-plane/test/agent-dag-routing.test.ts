@@ -1,21 +1,25 @@
 import assert from "node:assert/strict";
+import path from "node:path";
 import test from "node:test";
 import { AgentDagRunner } from "../src/agent-dag-runner.js";
 import { appendAgentDagRouteDecision, listAgentDagEvents, listLatestAgentDagRouteEvents } from "../src/agent-dag-event-store.js";
 import { getAgentDagEvidenceStoragePath } from "../src/agent-dag-evidence-store.js";
 import { getNodeExecutionEvidenceView } from "../src/agent-dag-evidence-view.js";
-import { addAgentDagTask, createAgentDag, getAgentDag, listAgentDagGates, resolveAgentDagGate, saveAgentDag } from "../src/agent-orchestration-store.js";
+import { addAgentDagTask, createAgentDag, getAgentDag, getAgentDagRetryPlan, getAgentTask, listAgentDagGates, listAgentResults, resolveAgentDagGate, retryAgentDag, saveAgentDag } from "../src/agent-orchestration-store.js";
 import { createAgentBindingSnapshot, upsertAgentDefinition } from "../src/agent-runtime-store.js";
 import { compileDagProposalToAgentDag, dagDefinitionFromWorkflowTemplate } from "../src/orchestration-protocol.js";
 import { recordProviderConnectionVerification, upsertProviderConnection } from "../src/provider-connection-store.js";
 import { createSessionMessage } from "../src/session-message-store.js";
 import { createSession, getSession } from "../src/session-store.js";
-import { getJsonStorageBackend } from "../src/storage-backend.js";
+import { createJsonStorageBackend, getJsonStorageBackend, setJsonStorageBackend } from "../src/storage-backend.js";
+import { runRelationalCutover } from "../src/relational-cutover.js";
+import { isWorkflowRuntimeRelationalPrimaryAdapterActive } from "../src/relational/workflow/primary-store.js";
+import { getAgentDagLease, releaseAgentDagLease } from "../src/agent-dag-lease-store.js";
 import { createDagPatch } from "../src/dag-patch-store.js";
 import type { AgentDagRouteDecision, DagProposalRecord, WorkflowTemplateRecord } from "../src/types.js";
 import { resetTestRoot, seedAgentProfile, startTestServer } from "./helpers.js";
 
-function configureRoutingAgents() {
+function configureRoutingAgents(relationalFixture = false) {
   const connection = upsertProviderConnection({
     connection_id: "routing-provider",
     name: "Routing Provider",
@@ -33,6 +37,14 @@ function configureRoutingAgents() {
   });
   recordProviderConnectionVerification(connection.connection_id, { status: "verified", tested_at: new Date().toISOString(), detail: "test", duration_ms: 1, model: "routing-model" });
   seedAgentProfile({ profile_id: "routing-main", name: "Routing Main", provider_connection_id: connection.connection_id, allowed_tools: ["dag_status"] });
+  if (relationalFixture) upsertAgentDefinition({
+    agentId: "routing-main", name: "Routing Main", createdBy: "test",
+    version: {
+      role: "orchestrator", model_policy: { deployment_id: null, provider_connection_id: connection.connection_id, model: "routing-model", allow_runtime_override: false },
+      tool_policy: { allowed_tools: ["dag_status"], denied_tools: [], max_tool_rounds: 4 },
+      workspace_policy: { read: true, write: false, allowed_project_ids: [] },
+    },
+  });
   upsertAgentDefinition({
     agentId: "routing-worker",
     name: "Routing Worker",
@@ -48,6 +60,91 @@ function configureRoutingAgents() {
     main: createAgentBindingSnapshot({ agentId: "routing-main" }),
     worker: createAgentBindingSnapshot({ agentId: "routing-worker" }),
   };
+}
+
+for (const backend of ["file-json", "relational_primary"] as const) {
+  test(`explicit routes wait for both revised branches before synthesis (${backend})`, { timeout: 30_000 }, async () => {
+    resetTestRoot();
+    if (backend === "relational_primary") {
+      process.env.MY_MATE_STORAGE_BACKEND = "sqlite";
+      process.env.MY_MATE_SQLITE_PATH = path.join(process.env.MY_MATE_DATA_DIR!, "_storage", "control-plane.sqlite3");
+      process.env.MY_MATE_STORAGE_SQLITE_HELPER_RUNTIME = "node";
+      setJsonStorageBackend(createJsonStorageBackend("sqlite"));
+    }
+    const { main, worker } = configureRoutingAgents(backend === "relational_primary");
+    upsertAgentDefinition({
+      agentId: "routing-reviewer", name: "Routing Reviewer", createdBy: "test",
+      version: {
+        role: "reviewer", model_policy: { deployment_id: null, provider_connection_id: worker.provider_connection_id, model: worker.model, allow_runtime_override: false },
+        tool_policy: { allowed_tools: [], denied_tools: [], max_tool_rounds: 2 },
+        workspace_policy: { read: true, write: false, allowed_project_ids: [] },
+      },
+    });
+    const reviewer = createAgentBindingSnapshot({ agentId: "routing-reviewer" });
+    const session = createSession({ title: "Explicit route rework", provider_connection_id: main.provider_connection_id, model: main.model });
+    const dag = createAgentDag({
+      workspaceId: "default", sessionId: session.session_id, idempotencyKey: "explicit-route-rework", title: "Explicit route rework",
+      objective: "Revise both branches before synthesizing", orchestratorBinding: main, createdBy: "test",
+      policy: { require_reviewer: true, max_concurrency: 2, max_total_agent_runs: 12 },
+    });
+    const branchA = addAgentDagTask({ dag, name: "A", objective: "Return branch A", binding: worker, idempotencyKey: "route-rework-a" });
+    const branchB = addAgentDagTask({ dag, name: "B", objective: "Return branch B", binding: worker, idempotencyKey: "route-rework-b" });
+    const synthesis = addAgentDagTask({ dag, name: "Synthesis", objective: "Combine both current results", binding: worker, dependsOn: [branchA.node.node_id, branchB.node.node_id], joinPolicy: "all", idempotencyKey: "route-rework-synthesis" });
+    const review = addAgentDagTask({ dag, name: "Review", objective: "Reject once then accept", binding: reviewer, role: "reviewer", dependsOn: [synthesis.node.node_id], context: { review_task_id: synthesis.task.task_id }, idempotencyKey: "route-rework-review" });
+    const end = addAgentDagTask({ dag, name: "End", objective: "Deliver accepted result", binding: main, kind: "end", dependsOn: [review.node.node_id], idempotencyKey: "route-rework-end" });
+    dag.edges = [
+      [branchA.node.node_id, synthesis.node.node_id],
+      [branchB.node.node_id, synthesis.node.node_id],
+      [synthesis.node.node_id, review.node.node_id],
+      [review.node.node_id, end.node.node_id],
+    ].map(([from, to], index) => ({ edge_id: `route-rework-${index}`, from_node_id: from!, from_port: "success", to_node_id: to!, to_port: "input", condition: null, label: null, priority: index, metadata: {} }));
+    saveAgentDag(dag);
+    if (backend === "relational_primary") {
+      const cutover = runRelationalCutover({
+        databasePath: process.env.MY_MATE_SQLITE_PATH!, dataDir: process.env.MY_MATE_DATA_DIR!, domains: ["workflow-runtime"],
+        targetPhase: "relational_primary", updatedBy: "explicit-route-rework-test",
+        runtimeCapabilities: { "workflow-runtime": { reader: true, writer: true, isActive: ({ database }) => isWorkflowRuntimeRelationalPrimaryAdapterActive({ database }), evidence: "explicit route rework regression" } },
+      });
+      assert.equal(cutover.domains[0]?.phase, "relational_primary");
+    }
+    const calls = new Map<string, number>();
+    let revisedInput: string | null = null;
+    const runner = new AgentDagRunner({ turnHandler: async (input) => {
+      const child = getSession(input.sessionId)!;
+      const taskId = String(child.metadata.agent_task_id);
+      const attempt = (calls.get(taskId) || 0) + 1;
+      calls.set(taskId, attempt);
+      // Give A time to settle while B's revision remains in flight. Old routes
+      // must not admit synthesis into the newly free execution slot.
+      if (taskId === branchB.task.task_id && attempt === 2) await new Promise((resolve) => setTimeout(resolve, 50));
+      if (taskId === synthesis.task.task_id) {
+        for (const branch of [branchA, branchB]) {
+          assert.equal(getAgentTask("default", branch.task.task_id)?.status, "completed", "Synthesis must wait for both branches in this attempt");
+          assert.equal(listAgentResults(branch.task.task_id).at(-1)?.output.version, attempt, "Synthesis must not consume an earlier branch result");
+        }
+        if (attempt === 2) revisedInput = String(input.content);
+      }
+      const text = taskId === review.task.task_id
+        ? JSON.stringify({ verdict: attempt === 1 ? "rejected" : "accepted", criteria: [{ name: "revision", passed: attempt > 1, detail: "Check both branches" }], issues: attempt === 1 ? ["revise both branches"] : [], required_revisions: attempt === 1 ? ["Produce a new version of A and B"] : [] })
+        : JSON.stringify({ version: attempt, branch: taskId });
+      return { session: child, assistantMessage: createSessionMessage({ session_id: child.session_id, role: "orchestrator", kind: "text", content: { text } }) };
+    } });
+    assert.equal((await runner.run({ workspaceId: "default", dagId: dag.dag_id })).status, "completed");
+    for (const entry of [branchA, branchB, synthesis, review]) assert.equal(calls.get(entry.task.task_id), 2);
+    assert.match(revisedInput || "", /"version":2/u);
+    assert.doesNotMatch(revisedInput || "", /"version":1/u);
+    const completed = getAgentDag("default", dag.dag_id)!;
+    assert.ok(completed.nodes.every((node) => node.status === "completed" && getAgentTask("default", node.task_id)?.status === node.status));
+    const events = listAgentDagEvents({ workspaceId: "default", dagId: dag.dag_id }) as import("../src/types.js").AgentDagEventRecord<{ execution_generation?: number; accepted?: boolean }>[];
+    const revisedSynthesis = events.find((event) => event.node_id === synthesis.node.node_id && event.type === "node.started" && event.payload.execution_generation === 2)!;
+    for (const branch of [branchA, branchB]) {
+      const revisedCompletion = events.find((event) => event.node_id === branch.node.node_id && event.type === "node.completed" && event.payload.execution_generation === 2)!;
+      assert.ok(revisedCompletion.sequence < revisedSynthesis.sequence);
+    }
+    assert.equal(events.filter((event) => event.type === "node.waiting_human" && event.payload.accepted === false).length, 1);
+    assert.equal(events.filter((event) => ["run.completed", "run.failed", "run.cancelled"].includes(event.type)).length, 1);
+    assert.ok(events.some((event) => event.type === "run.completed"));
+  });
 }
 
 function proposalFor(definition: ReturnType<typeof dagDefinitionFromWorkflowTemplate>, sessionId: string, orchestratorAgentId: string): DagProposalRecord {
@@ -121,6 +218,10 @@ test("Workflow ports and conditions survive compilation and route only the selec
   const session = createSession({ title: "Explicit branch", provider_connection_id: main.provider_connection_id, model: main.model });
   const dag = compileDagProposalToAgentDag({ workspaceId: "default", proposal: proposalFor(definition, session.session_id, main.agent_id), orchestratorBinding: main, createdBy: "test" });
   assert.deepEqual(dag.edges.map((edge) => edge.from_port), ["true", "false"]);
+  assert.deepEqual(
+    dag.nodes.map((node) => [node.definition_node_id, node.definition_node_kind]),
+    [["decision", "condition"], ["approved", "agent_task"], ["rejected", "agent_task"]],
+  );
   let calls = 0;
   const runner = new AgentDagRunner({ turnHandler: async (input) => {
     calls += 1;
@@ -130,8 +231,8 @@ test("Workflow ports and conditions survive compilation and route only the selec
   assert.equal((await runner.run({ workspaceId: "default", dagId: dag.dag_id })).status, "completed");
   const completed = getAgentDag("default", dag.dag_id)!;
   assert.equal(calls, 1);
-  assert.equal(completed.nodes.find((node) => node.metadata.definition_node_id === "approved")?.status, "completed");
-  assert.equal(completed.nodes.find((node) => node.metadata.definition_node_id === "rejected")?.status, "skipped");
+  assert.equal(completed.nodes.find((node) => node.definition_node_id === "approved")?.status, "completed");
+  assert.equal(completed.nodes.find((node) => node.definition_node_id === "rejected")?.status, "skipped");
   const allEvents = listAgentDagEvents({ workspaceId: "default", dagId: dag.dag_id });
   const conditionNodeId = completed.nodes.find((node) => node.metadata.definition_node_id === "decision")!.node_id;
   const approvedNodeId = completed.nodes.find((node) => node.metadata.definition_node_id === "approved")!.node_id;
@@ -144,6 +245,126 @@ test("Workflow ports and conditions survive compilation and route only the selec
   assert.equal(events[0]?.payload.selected_edge_ids.length, 1);
   assert.equal((await new AgentDagRunner({ turnHandler: async () => { throw new Error("terminal DAG must not execute"); } }).run({ workspaceId: "default", dagId: dag.dag_id })).terminal, true);
   assert.equal(listAgentDagEvents({ workspaceId: "default", dagId: dag.dag_id }).filter((event) => event.type === "route.evaluated").length, 1);
+});
+
+test("work-conserving scheduling never backfills beyond the DAG AgentRun budget", async () => {
+  resetTestRoot();
+  const { main, worker } = configureRoutingAgents();
+  const session = createSession({ title: "AgentRun budget", provider_connection_id: main.provider_connection_id, model: main.model });
+  const dag = createAgentDag({
+    workspaceId: "default",
+    sessionId: session.session_id,
+    idempotencyKey: "agent-run-budget",
+    title: "AgentRun budget",
+    objective: "Run no more than one delegated task.",
+    orchestratorBinding: main,
+    policy: { max_concurrency: 1, max_total_agent_runs: 2 },
+    createdBy: "test",
+  });
+  addAgentDagTask({ dag, name: "First", objective: "Finish first.", binding: worker, idempotencyKey: "budget-first" });
+  addAgentDagTask({ dag, name: "Second", objective: "Finish second.", binding: worker, idempotencyKey: "budget-second" });
+  // The creation guard requires enough capacity for the declared graph. Lower
+  // the runtime policy afterwards to exercise the scheduler's reservation.
+  dag.policy.max_total_agent_runs = 1;
+  saveAgentDag(dag);
+
+  let calls = 0;
+  const runner = new AgentDagRunner({ turnHandler: async (input) => {
+    calls += 1;
+    const child = getSession(input.sessionId)!;
+    return { session: child, assistantMessage: createSessionMessage({ session_id: child.session_id, role: "orchestrator", kind: "text", content: { text: "Task completed." } }) };
+  } });
+
+  const outcome = await runner.run({ workspaceId: "default", dagId: dag.dag_id });
+  const persisted = getAgentDag("default", dag.dag_id)!;
+  assert.equal(outcome.status, "waiting_human");
+  assert.equal(calls, 1);
+  assert.equal(persisted.budget_usage.agent_runs, 1);
+  assert.equal(persisted.nodes.filter((node) => node.status === "completed").length, 1);
+  assert.equal(persisted.nodes.filter((node) => node.status === "queued").length, 1);
+});
+
+test("a pool rejection aborts and drains already-started sibling nodes before releasing the run", async () => {
+  resetTestRoot();
+  const { main, worker } = configureRoutingAgents();
+  const session = createSession({ title: "Sibling cancellation", provider_connection_id: main.provider_connection_id, model: main.model });
+  const dag = createAgentDag({
+    workspaceId: "default",
+    sessionId: session.session_id,
+    idempotencyKey: "sibling-cancellation",
+    title: "Sibling cancellation",
+    objective: "Drain a failed parallel pool.",
+    orchestratorBinding: main,
+    policy: { max_concurrency: 2, max_total_agent_runs: 2 },
+    createdBy: "test",
+  });
+  const failing = addAgentDagTask({ dag, name: "Failing", objective: "Fail immediately.", binding: worker, idempotencyKey: "sibling-failing" });
+  const sibling = addAgentDagTask({ dag, name: "Sibling", objective: "Wait for cancellation.", binding: worker, idempotencyKey: "sibling-slow" });
+  saveAgentDag(dag);
+
+  let siblingAbortObserved = false;
+  let siblingProviderSettled = false;
+  const runner = new AgentDagRunner({
+    turnHandler: async (input) => {
+      const taskId = getSession(input.sessionId)?.metadata?.agent_task_id;
+      if (taskId === failing.task.task_id) {
+        const lease = getAgentDagLease("default", dag.dag_id);
+        if (lease) releaseAgentDagLease(lease);
+        throw Object.assign(new Error("synthetic lease loss"), { code: "agent_dag_lease_lost" });
+      }
+      input.signal?.addEventListener("abort", () => { siblingAbortObserved = true; }, { once: true });
+      await new Promise((resolve) => setTimeout(resolve, 100));
+      siblingProviderSettled = true;
+      return { session: getSession(input.sessionId)!, assistantMessage: createSessionMessage({ session_id: input.sessionId, role: "orchestrator", kind: "text", content: { text: "late sibling result" } }) };
+    },
+  });
+
+  const outcome = await runner.run({ workspaceId: "default", dagId: dag.dag_id });
+  assert.equal(outcome.lease_lost, true);
+  assert.equal(siblingAbortObserved, true);
+  const afterRun = getAgentDag("default", dag.dag_id)!;
+  assert.equal(afterRun.status, "waiting_human");
+  assert.equal(afterRun.nodes.find((node) => node.node_id === failing.node.node_id)?.status, "blocked");
+  assert.equal(afterRun.nodes.find((node) => node.node_id === sibling.node.node_id)?.status, "blocked");
+  const receiptGates = listAgentDagGates("default", dag.dag_id).filter((gate) => gate.category === "dispatch_receipt" && gate.status === "pending");
+  assert.deepEqual(new Set(receiptGates.map((gate) => gate.node_id)), new Set([failing.node.node_id, sibling.node.node_id]));
+  assert.equal(getAgentDagRetryPlan("default", dag.dag_id).reason_code, "agent_dag_dispatch_receipt_pending");
+  const eventsAfterRun = listAgentDagEvents({ workspaceId: "default", dagId: dag.dag_id }).length;
+  await new Promise((resolve) => setTimeout(resolve, 150));
+  assert.equal(siblingProviderSettled, true);
+  assert.equal(listAgentDagEvents({ workspaceId: "default", dagId: dag.dag_id }).length, eventsAfterRun);
+});
+
+test("a retried skipped End node settles after the final AgentRun budget is consumed", async () => {
+  resetTestRoot();
+  const { main, worker } = configureRoutingAgents();
+  const session = createSession({ title: "Retry End control", provider_connection_id: main.provider_connection_id, model: main.model });
+  const dag = createAgentDag({
+    workspaceId: "default", sessionId: session.session_id, idempotencyKey: "retry-end-control", title: "Retry End control",
+    objective: "Finish the control node after retry.", orchestratorBinding: main,
+    policy: { max_total_agent_runs: 2, max_concurrency: 1 }, createdBy: "test",
+  });
+  const workerNode = addAgentDagTask({ dag, name: "Retry worker", objective: "Fail once, then complete.", binding: worker, retryPolicy: { max_attempts: 1, backoff_seconds: 0 }, idempotencyKey: "retry-end-worker" });
+  const endNode = addAgentDagTask({ dag, name: "End", objective: "Close the workflow.", binding: main, kind: "end", dependsOn: [workerNode.node.node_id], idempotencyKey: "retry-end-node" });
+  saveAgentDag(dag);
+  let calls = 0;
+  const runner = new AgentDagRunner({ turnHandler: async (input) => {
+    calls += 1;
+    if (calls === 1) throw Object.assign(new Error("first attempt failed"), { code: "synthetic_failure" });
+    const child = getSession(input.sessionId)!;
+    return { session: child, assistantMessage: createSessionMessage({ session_id: child.session_id, role: "orchestrator", kind: "text", content: { text: "Retry completed." } }) };
+  } });
+
+  assert.equal((await runner.run({ workspaceId: "default", dagId: dag.dag_id })).status, "failed");
+  assert.equal(getAgentDag("default", dag.dag_id)?.nodes.find((node) => node.node_id === endNode.node.node_id)?.status, "skipped");
+  retryAgentDag("default", dag.dag_id, "retry the failed worker");
+  assert.equal(getAgentDag("default", dag.dag_id)?.nodes.find((node) => node.node_id === endNode.node.node_id)?.status, "queued");
+
+  assert.equal((await runner.run({ workspaceId: "default", dagId: dag.dag_id })).status, "completed");
+  const completed = getAgentDag("default", dag.dag_id)!;
+  assert.equal(calls, 2);
+  assert.equal(completed.budget_usage.agent_runs, 2);
+  assert.equal(completed.nodes.find((node) => node.node_id === endNode.node.node_id)?.status, "completed");
 });
 
 test("an exhausted failure can continue through one explicit failure route", async () => {
@@ -167,6 +388,33 @@ test("an exhausted failure can continue through one explicit failure route", asy
   assert.equal(completed.nodes.find((node) => node.node_id === recovery.node.node_id)?.status, "completed");
   const routeEvents = listAgentDagEvents({ workspaceId: "default", dagId: dag.dag_id }).filter((event) => event.type === "route.evaluated") as import("../src/types.js").AgentDagEventRecord<AgentDagRouteDecision>[];
   assert.equal(routeEvents[0]?.payload.reason, "route_selected");
+});
+
+test("Provider configuration failures create a categorized Gate and resume the same node after approval", async () => {
+  resetTestRoot();
+  const { main, worker } = configureRoutingAgents();
+  const session = createSession({ title: "Provider recovery", provider_connection_id: main.provider_connection_id, model: main.model });
+  const dag = createAgentDag({ workspaceId: "default", sessionId: session.session_id, idempotencyKey: "provider-recovery", title: "Provider recovery", objective: "Recover Provider setup", orchestratorBinding: main, createdBy: "test" });
+  const task = addAgentDagTask({ dag, name: "Provider task", objective: "Produce the result", binding: worker, idempotencyKey: "provider-task" });
+  saveAgentDag(dag);
+
+  const blockedRunner = new AgentDagRunner({ turnHandler: async () => {
+    throw Object.assign(new Error("Provider model is not ready."), { code: "agent_model_unavailable" });
+  } });
+  assert.equal((await blockedRunner.run({ workspaceId: "default", dagId: dag.dag_id })).status, "waiting_human");
+  const blocked = getAgentDag("default", dag.dag_id)!;
+  const gate = listAgentDagGates("default", dag.dag_id).find((item) => item.node_id === task.node.node_id);
+  assert.equal(blocked.nodes.find((node) => node.node_id === task.node.node_id)?.status, "blocked");
+  assert.equal(gate?.category, "provider_configuration");
+  assert.match(gate?.prompt || "", /Provider or model configuration/u);
+
+  resolveAgentDagGate({ workspaceId: "default", gateId: gate!.gate_id, approved: true, response: { configured: true }, resolvedBy: "test" });
+  const resumedRunner = new AgentDagRunner({ turnHandler: async (input) => {
+    const child = getSession(input.sessionId)!;
+    return { session: child, assistantMessage: createSessionMessage({ session_id: child.session_id, role: "orchestrator", kind: "text", content: { text: "Provider recovery completed." } }) };
+  } });
+  assert.equal((await resumedRunner.run({ workspaceId: "default", dagId: dag.dag_id })).status, "completed");
+  assert.equal(getAgentDag("default", dag.dag_id)?.nodes.find((node) => node.node_id === task.node.node_id)?.status, "completed");
 });
 
 test("delegated retries receive authoritative runtime capabilities without replaying prior Agent prose", async () => {

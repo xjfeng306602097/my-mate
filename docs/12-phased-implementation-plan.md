@@ -8,11 +8,11 @@ what should be built in each phase so the product moves steadily from the curren
 
 It builds on:
 
-- [`docs/08-current-status-and-next-steps.md`](/C:/project/my-mate/docs/08-current-status-and-next-steps.md)
-- [`docs/09-conversation-first-orchestrator-redesign.md`](/C:/project/my-mate/docs/09-conversation-first-orchestrator-redesign.md)
-- [`docs/10-bilibili-reference-video-review.md`](/C:/project/my-mate/docs/10-bilibili-reference-video-review.md)
-- [`docs/11-openclaw-conversation-product-implementation.md`](/C:/project/my-mate/docs/11-openclaw-conversation-product-implementation.md)
-- [`docs/13-dual-video-product-alignment.md`](/C:/project/my-mate/docs/13-dual-video-product-alignment.md)
+- [`docs/08-current-status-and-next-steps.md`](08-current-status-and-next-steps.md)
+- [`docs/09-conversation-first-orchestrator-redesign.md`](09-conversation-first-orchestrator-redesign.md)
+- [`docs/10-bilibili-reference-video-review.md`](10-bilibili-reference-video-review.md)
+- [`docs/11-openclaw-conversation-product-implementation.md`](11-openclaw-conversation-product-implementation.md)
+- [`docs/13-dual-video-product-alignment.md`](13-dual-video-product-alignment.md)
 
 ## Phase Design Principles
 

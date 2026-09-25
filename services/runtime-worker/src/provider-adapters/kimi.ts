@@ -1,8 +1,11 @@
 import type { HarnessEvidenceEvent } from "../types.js";
 import { BaseProviderSession } from "./base-session.js";
 import { asRecord, asString, normalizeUsage, textFromContent } from "./utils.js";
+import { normalizeTerminalOutcome } from "@my-mate/shared-types/runtime-protocol";
 
 export class KimiProviderSession extends BaseProviderSession {
+  private readonly terminalToolCalls = new Set<string>();
+
   constructor(model?: string | null) {
     super("kimi", model);
   }
@@ -58,6 +61,7 @@ export class KimiProviderSession extends BaseProviderSession {
 
     if (type === "turn_complete" || type === "done" || type === "TurnEnd") {
       this.begin(value);
+      this.terminalOutcome = normalizeTerminalOutcome(asString(record.status) || asString(record.outcome) || "completed") || "completed";
       const events = [...this.flushTextBuffers(), ...this.flushThinkingBuffers()];
       const usage = normalizeUsage(record.usage, {
         durationMs: record.duration_ms,
@@ -75,6 +79,7 @@ export class KimiProviderSession extends BaseProviderSession {
 
     if (type === "error") {
       this.begin(value);
+      this.terminalOutcome = "failed";
       return [this.emit("error", asString(record.message) || "Kimi provider error.", { payload: record })];
     }
 
@@ -99,14 +104,17 @@ export class KimiProviderSession extends BaseProviderSession {
     }
     if (type === "tool_call_update") {
       const id = asString(update.toolCallId) || asString(update.id) || "kimi-acp-tool";
-      const status = asString(update.status) || "updated";
-      if (!["completed", "failed", "error"].includes(status)) return [];
+      const status = (asString(update.status) || "updated").toLowerCase();
+      const succeeded = ["completed", "success", "succeeded", "done"].includes(status);
+      const failed = ["failed", "error", "cancelled", "canceled"].includes(status);
+      if ((!succeeded && !failed) || this.terminalToolCalls.has(id)) return [];
+      this.terminalToolCalls.add(id);
       return [this.emit("tool_result", `Tool ${id} ${status}.`, {
         toolCallId: id,
         payload: {
           id,
           output: update.content ?? update.rawOutput ?? "",
-          is_error: status !== "completed",
+          is_error: failed,
         },
       })];
     }

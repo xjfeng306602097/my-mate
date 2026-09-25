@@ -418,6 +418,29 @@ test("OpenAI-compatible live probe validates the declared model with an optimize
   assert.equal(typeof result.timings.tool_continuation_ms, "number");
 });
 
+test("OpenCode Go live probe uses an isolated stable session header", async () => {
+  const requests: Array<{ url: string; init: RequestInit }> = [];
+  await runLiveProviderProbe({
+    runtime: "codex",
+    env: {
+      OPENAI_API_KEY: "opencode-go-secret",
+      OPENAI_BASE_URL: "https://opencode.ai/zen/go/v1",
+      MY_MATE_CODEX_MODEL: "deepseek-v4-flash",
+    },
+    fetchImpl: (async (input, init = {}) => {
+      requests.push({ url: String(input), init });
+      return String(input).endsWith("/v1/models")
+        ? Response.json({ data: [{ id: "deepseek-v4-flash" }] })
+        : openAiProbeResponse(init, "deepseek-v4-flash");
+    }) as typeof fetch,
+  });
+
+  const headers = requests.map((request) => Object.fromEntries(new Headers(request.init.headers).entries()));
+  assert.equal(requests.length, 3);
+  assert.ok(headers.every((header) => header["x-opencode-session"] === "provider-probe-codex-deepseek-v4-flash"));
+  assert.equal(new Set(headers.map((header) => header["x-opencode-session"])).size, 1);
+});
+
 test("OpenAI-compatible live probe starts model catalog and tool-call checks in parallel", async () => {
   let firstStageCalls = 0;
   let releaseFirstStage!: () => void;
@@ -488,6 +511,100 @@ test("OpenAI-compatible live probe retries without forced tool choice for thinki
     tool_definitions: true,
     tool_continuation: true,
   });
+});
+
+test("DeepSeek Flash probes omit unsupported forced tool choice up front", async () => {
+  const requests: Array<Record<string, unknown>> = [];
+  const result = await runLiveProviderProbe({
+    runtime: "codex",
+    provider: "deepseek",
+    env: {
+      OPENAI_API_KEY: "deepseek-secret-value",
+      OPENAI_BASE_URL: "https://api.deepseek.example/v1/",
+      MY_MATE_CODEX_MODEL: "deepseek-flash",
+    },
+    fetchImpl: (async (input, init = {}) => {
+      if (String(input).endsWith("/v1/models")) return Response.json({ data: [{ id: "deepseek-flash" }] });
+      const body = JSON.parse(String(init.body || "{}")) as Record<string, unknown>;
+      requests.push(body);
+      return openAiProbeResponse(init, "deepseek-flash");
+    }) as typeof fetch,
+  });
+
+  assert.equal(requests.length, 2);
+  assert.equal("tool_choice" in requests[0]!, false);
+  assert.equal(result.capabilities.generation, true);
+  assert.equal(result.capabilities.tool_definitions, true);
+  assert.equal(result.capabilities.tool_continuation, true);
+});
+
+test("ordinary provider 400 remains a probe failure instead of compatibility retry", async () => {
+  let requests = 0;
+  await assert.rejects(() => runLiveProviderProbe({
+    runtime: "codex",
+    env: {
+      OPENAI_API_KEY: "ordinary-secret-value",
+      OPENAI_BASE_URL: "https://ordinary.example.test/v1/",
+      MY_MATE_CODEX_MODEL: "ordinary-model",
+    },
+    fetchImpl: (async (input, init = {}) => {
+      if (String(input).endsWith("/v1/models")) return Response.json({ data: [{ id: "ordinary-model" }] });
+      requests += 1;
+      return Response.json({ error: { message: "invalid request" } }, { status: 400 });
+    }) as typeof fetch,
+  }), /Provider returned HTTP 400/u);
+  assert.equal(requests, 1);
+});
+
+test("DeepSeek Flash Anthropic-compatible probes omit unsupported tool choice", async () => {
+  const requests: Array<Record<string, unknown>> = [];
+  const result = await runLiveProviderProbe({
+    runtime: "claude-sdk",
+    provider: "anthropic",
+    env: {
+      ANTHROPIC_API_KEY: "deepseek-secret-value",
+      ANTHROPIC_BASE_URL: "https://api.deepseek.example/anthropic",
+      MY_MATE_CLAUDE_MODEL: "deepseek-flash",
+    },
+    fetchImpl: (async (_input, init = {}) => {
+      const body = JSON.parse(String(init.body || "{}")) as Record<string, unknown>;
+      requests.push(body);
+      return anthropicProbeResponse(init, "deepseek-flash");
+    }) as typeof fetch,
+  });
+
+  assert.equal(requests.length, 2);
+  assert.equal("tool_choice" in requests[0]!, false);
+  assert.equal(result.capabilities.generation, true);
+  assert.equal(result.capabilities.tool_definitions, true);
+  assert.equal(result.capabilities.tool_continuation, true);
+});
+
+test("DeepSeek Flash Anthropic-compatible probe records basic generation when thinking ignores the tool", async () => {
+  const requests: Array<Record<string, unknown>> = [];
+  const result = await runLiveProviderProbe({
+    runtime: "claude-sdk",
+    provider: "anthropic",
+    env: {
+      ANTHROPIC_API_KEY: "deepseek-secret-value",
+      ANTHROPIC_BASE_URL: "https://api.deepseek.example/anthropic",
+      MY_MATE_CLAUDE_MODEL: "deepseek-flash",
+    },
+    fetchImpl: (async (_input, init = {}) => {
+      const body = JSON.parse(String(init.body || "{}")) as Record<string, unknown>;
+      requests.push(body);
+      return Response.json({ model: "deepseek-flash", stop_reason: "end_turn", content: [{ type: "text", text: "OK" }] });
+    }) as typeof fetch,
+  });
+
+  assert.equal(requests.length, 1);
+  assert.equal("tool_choice" in requests[0]!, false);
+  assert.deepEqual(result.capabilities, {
+    generation: true,
+    tool_definitions: true,
+    tool_continuation: false,
+  });
+  assert.equal(result.timings.tool_continuation_ms, null);
 });
 
 test("OpenAI Responses live probe uses the native Responses request shape", async () => {

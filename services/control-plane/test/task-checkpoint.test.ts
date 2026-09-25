@@ -1,10 +1,12 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { createApp } from "../src/app.js";
-import { completeConversationAction, getConversationAction, listConversationActions } from "../src/conversation-action-store.js";
+import path from "node:path";
+import { checkpointResumeToolHistory, createApp } from "../src/app.js";
+import { checkpointSuccessfulDagProposalActions } from "../src/conversation-checkpoint-evidence.js";
+import { completeConversationAction, createConversationAction, getConversationAction, listConversationActions } from "../src/conversation-action-store.js";
 import { listConversationEvents } from "../src/conversation-event-store.js";
 import { recordProviderConnectionVerification, upsertProviderConnection } from "../src/provider-connection-store.js";
-import { createSessionMessage, listSessionMessages } from "../src/session-message-store.js";
+import { createSessionMessage, listSessionMessages, saveSessionMessage } from "../src/session-message-store.js";
 import { archiveSession, createSession, getSession, saveSession } from "../src/session-store.js";
 import {
   beginTaskCheckpoint,
@@ -13,6 +15,7 @@ import {
   listTaskCheckpoints,
   markInterruptedCheckpointsForRecovery,
   transitionTaskCheckpoint,
+  updateTaskCheckpointContinuation,
   updateTaskCheckpointLongTaskRuntime,
 } from "../src/task-checkpoint-store.js";
 import {
@@ -21,6 +24,293 @@ import {
   resetLongTaskBudgetClocksForTest,
 } from "../src/long-task-budget-clock.js";
 import { getJson, postJson, resetTestRoot, startTestServer } from "./helpers.js";
+import { streamProviderConversationReply, type ConversationProviderEvidence } from "../src/conversation-provider.js";
+import { TASK_CHECKPOINTS_DIR } from "../src/config.js";
+import { getJsonStorageBackend } from "../src/storage-backend.js";
+
+const LEGACY_CLARIFICATION_REASON =
+  "The Provider needs additional user input before it can deliver the requested outcome.";
+const NORMALIZED_CLARIFICATION_REASON =
+  "The Provider completed a clarification response; no structured user action is pending.";
+
+function seedLegacyClarification(input: { request: string; reply: string }) {
+  const session = createSession({ initial_message: input.request, created_by: "checkpoint-user" });
+  const userMessage = createSessionMessage({
+    session_id: session.session_id,
+    role: "user",
+    kind: "text",
+    content: { text: input.request },
+  });
+  const assistantMessage = createSessionMessage({
+    session_id: session.session_id,
+    role: "orchestrator",
+    kind: "text",
+    content: {
+      text: input.reply,
+      completion_contract: {
+        status: "blocked",
+        reason: LEGACY_CLARIFICATION_REASON,
+        successful_action_ids: [],
+        failed_action_ids: [],
+      },
+    },
+  });
+  const started = beginTaskCheckpoint({ session, sourceUserMessageId: userMessage.message_id });
+  const providerEvidence = {
+    response_source: "provider",
+    provider_connection_id: "legacy-clarification-provider",
+    provider: "openai-compatible",
+    protocol: "openai-compatible",
+    model: "legacy-clarification-model",
+    requested_model: "legacy-clarification-model",
+    response_model: "legacy-clarification-model",
+    usage: { input_tokens: null, output_tokens: null },
+    finish_reason: "stop",
+    continuation_rounds: 0,
+    semantic_repair_rounds: 0,
+    continuation_limit_reached: false,
+    context_compacted: false,
+    compaction_count: 0,
+    in_loop_compaction_count: 0,
+    context_snapshot_id: null,
+    context_pressure_peak_tokens: 0,
+    active_context_tokens: null,
+    pruned_tool_result_count: 0,
+    repeated_tool_call_limit_reached: false,
+    tool_rounds: 0,
+    tool_round_limit_reached: false,
+    action_ids: [],
+    memory_context_id: null,
+    active_skills: [],
+    completion_contract: {
+      status: "blocked",
+      reason: LEGACY_CLARIFICATION_REASON,
+      successful_action_ids: [],
+      failed_action_ids: [],
+    },
+  } as ConversationProviderEvidence;
+  const waiting = transitionTaskCheckpoint(started, {
+    status: "waiting_human",
+    reason: "waiting_approval",
+    sourceAssistantMessageId: assistantMessage.message_id,
+    progressSummary: input.reply,
+    nextAction: LEGACY_CLARIFICATION_REASON,
+    providerEvidence,
+  });
+  const waitingSession = saveSession({
+    ...session,
+    status: "waiting_human",
+    updated_at: new Date(Date.now() - 60_000).toISOString(),
+    metadata: {
+      ...session.metadata,
+      pending_decision: LEGACY_CLARIFICATION_REASON,
+      latest_orchestrator_intent: "task_completion_blocked",
+    },
+  });
+  return { session: waitingSession, userMessage, assistantMessage, checkpoint: waiting };
+}
+
+test("DeepSeek checkpoint tool history carries reasoning_content on the first resumed request", async () => {
+  resetTestRoot();
+  const connection = upsertProviderConnection({
+    connection_id: "checkpoint-reasoning-provider",
+    name: "Checkpoint Reasoning Provider",
+    agent_runtime: "codex",
+    provider: "openai-compatible",
+    protocol: "openai-compatible",
+    base_url: "https://checkpoint-reasoning.example",
+    models: ["deepseek-checkpoint"],
+    default_model: "deepseek-checkpoint",
+    credential_source: "managed",
+    api_key: "checkpoint-reasoning-secret",
+    status: "active",
+    metadata: {},
+  });
+  recordProviderConnectionVerification(connection.connection_id, {
+    status: "verified",
+    tested_at: new Date().toISOString(),
+    detail: "test",
+    duration_ms: 1,
+    model: "deepseek-checkpoint",
+  });
+  const session = createSession({
+    initial_message: "Resume the verified checkpoint.",
+    provider_connection_id: connection.connection_id,
+    model: "deepseek-checkpoint",
+  });
+  const userMessage = createSessionMessage({
+    session_id: session.session_id,
+    role: "user",
+    kind: "text",
+    content: { text: "Resume the verified checkpoint." },
+  });
+  const completedAction = completeConversationAction({
+    action: createConversationAction({
+      workspaceId: "default",
+      sessionId: session.session_id,
+      toolCallId: "original-checkpoint-call",
+      toolName: "system_host_info",
+      arguments: {},
+      riskLevel: "T0",
+    }),
+    result: { ok: true, platform: "test" },
+  });
+  let requestBody: Record<string, unknown> | null = null;
+  const providerFetch: typeof fetch = async (_url, init) => {
+    requestBody = JSON.parse(String(init?.body || "{}")) as Record<string, unknown>;
+    const assistantToolMessage = ((requestBody.messages || []) as Array<Record<string, unknown>>)
+      .find((message) => message.role === "assistant" && Array.isArray(message.tool_calls));
+    if (!assistantToolMessage?.reasoning_content) {
+      return Response.json({
+        error: {
+          type: "invalid_request_error",
+          code: "invalid_request_error",
+          message: "The `reasoning_content` in the thinking mode must be passed back to the API.",
+        },
+      }, { status: 400 });
+    }
+    return new Response([
+      'data: {"model":"deepseek-checkpoint","choices":[{"delta":{"content":"Checkpoint resumed."},"finish_reason":"stop"}]}\n\n',
+      "data: [DONE]\n\n",
+    ].join(""), { status: 200, headers: { "content-type": "text/event-stream" } });
+  };
+
+  const reply = await streamProviderConversationReply({
+    session,
+    messages: [userMessage],
+    fetchImpl: providerFetch,
+    resumeToolHistory: checkpointResumeToolHistory([completedAction]),
+    onDelta: () => {},
+  });
+  const capturedRequest = requestBody as Record<string, unknown> | null;
+  const assistantToolMessage = (((capturedRequest && capturedRequest.messages) || []) as Array<Record<string, unknown>>)
+    .find((message) => message.role === "assistant" && Array.isArray(message.tool_calls));
+  assert.equal(reply.text, "Checkpoint resumed.");
+  assert.equal(
+    assistantToolMessage?.reasoning_content,
+    "Restoring completed tool evidence from the persisted checkpoint.",
+  );
+});
+
+test("a resumed checkpoint carries only its own successful dag proposal as non-replayable evidence", () => {
+  resetTestRoot();
+  const session = createSession({ initial_message: "Draft a durable workflow.", created_by: "checkpoint-user" });
+  const userMessage = createSessionMessage({
+    session_id: session.session_id,
+    role: "user",
+    kind: "text",
+    content: { text: "Draft a durable workflow." },
+  });
+  const dagAction = completeConversationAction({
+    action: createConversationAction({
+      workspaceId: "default",
+      sessionId: session.session_id,
+      toolCallId: "checkpoint-dag-propose",
+      toolName: "dag_propose",
+      arguments: { title: "Recovered proposal" },
+      riskLevel: "T1",
+    }),
+    result: { ok: true, proposal_id: "proposal-recovered" },
+  });
+  const unrelatedSession = createSession({ initial_message: "Other workflow", created_by: "checkpoint-user" });
+  const unrelatedAction = completeConversationAction({
+    action: createConversationAction({
+      workspaceId: "default",
+      sessionId: unrelatedSession.session_id,
+      toolCallId: "other-dag-propose",
+      toolName: "dag_propose",
+      arguments: { title: "Other proposal" },
+      riskLevel: "T1",
+    }),
+    result: { ok: true, proposal_id: "proposal-other" },
+  });
+  const started = beginTaskCheckpoint({ session, sourceUserMessageId: userMessage.message_id });
+  const resumable = transitionTaskCheckpoint(started, {
+    status: "resumable",
+    reason: "provider_interrupted",
+    providerEvidence: {
+      action_ids: [dagAction.action_id, unrelatedAction.action_id],
+      completion_contract: {
+        status: "incomplete",
+        reason: "Provider interrupted after the durable proposal.",
+        successful_action_ids: [dagAction.action_id, unrelatedAction.action_id],
+        failed_action_ids: [],
+      },
+    } as unknown as ConversationProviderEvidence,
+    completionContract: {
+      status: "incomplete",
+      reason: "Provider interrupted after the durable proposal.",
+      successful_action_ids: [dagAction.action_id, unrelatedAction.action_id],
+      failed_action_ids: [],
+    },
+  });
+
+  const recovered = checkpointSuccessfulDagProposalActions(session.session_id, resumable);
+  assert.deepEqual(recovered.map((action) => action.action_id), [dagAction.action_id]);
+  assert.deepEqual(checkpointResumeToolHistory(recovered).flatMap((message) =>
+    message.role === "tool_results" ? message.results.map((result) => result.action_id) : [],
+  ), [dagAction.action_id]);
+});
+
+test("checkpoint continuation provenance is durable and legacy records normalize safely", () => {
+  resetTestRoot();
+  const session = createSession({ initial_message: "Persist continuation provenance", created_by: "checkpoint-user" });
+  const userMessage = createSessionMessage({
+    session_id: session.session_id,
+    role: "user",
+    kind: "text",
+    content: { text: "Persist continuation provenance" },
+  });
+  const started = beginTaskCheckpoint({ session, sourceUserMessageId: userMessage.message_id });
+  assert.equal(started.continuation_mode, "native");
+  assert.deepEqual(started.reused_action_ids, []);
+  assert.equal(started.continuation_source_checkpoint_id, null);
+  assert.equal(started.provider_message_format_version, null);
+
+  const interrupted = transitionTaskCheckpoint(started, {
+    status: "resumable",
+    reason: "provider_interrupted",
+  });
+  const resumed = beginTaskCheckpoint({ session, sourceUserMessageId: userMessage.message_id, resumeFrom: interrupted });
+  // Resume creation records lineage first. The app marks synthetic replay only
+  // after it has classified which completed actions are safe to reuse.
+  assert.equal(resumed.continuation_mode, "native");
+  assert.equal(resumed.continuation_source_checkpoint_id, interrupted.checkpoint_id);
+  const replayed = updateTaskCheckpointContinuation(resumed, {
+    continuation_mode: "synthetic_replay",
+    reused_action_ids: ["action-a", "action-a", "action-b"],
+    source_checkpoint_id: interrupted.checkpoint_id,
+    provider_message_format_version: 1,
+  });
+  assert.equal(replayed.continuation_mode, "synthetic_replay");
+  assert.deepEqual(replayed.reused_action_ids, ["action-a", "action-b"]);
+  assert.equal(replayed.continuation_source_checkpoint_id, interrupted.checkpoint_id);
+  assert.equal(replayed.provider_message_format_version, 1);
+  assert.equal(getLatestTaskCheckpoint(session.session_id)?.continuation_mode, "synthetic_replay");
+
+  const storage = getJsonStorageBackend();
+  const legacyPath = path.join(
+    TASK_CHECKPOINTS_DIR,
+    encodeURIComponent(resumed.workspace_id),
+    encodeURIComponent(resumed.session_id),
+    `${encodeURIComponent(resumed.checkpoint_id)}.json`,
+  );
+  const legacy = storage.readJson<Record<string, unknown>>(legacyPath);
+  delete legacy.continuation_mode;
+  delete legacy.reused_action_ids;
+  delete legacy.continuation_source_checkpoint_id;
+  delete legacy.provider_message_format_version;
+  storage.writeJson(legacyPath, legacy);
+  const normalizedLegacy = getTaskCheckpointSessionAggregate(session.session_id);
+  assert.ok(normalizedLegacy);
+  const normalizedCheckpoint = getLatestTaskCheckpoint(session.session_id);
+  // Legacy records infer replay mode from their resume lineage when the new
+  // provenance fields are absent.
+  assert.equal(normalizedCheckpoint?.continuation_mode, "synthetic_replay");
+  assert.deepEqual(normalizedCheckpoint?.reused_action_ids, []);
+  assert.equal(normalizedCheckpoint?.continuation_source_checkpoint_id, interrupted.checkpoint_id);
+  assert.equal(normalizedCheckpoint?.provider_message_format_version, null);
+});
 
 test("Task checkpoints enforce bounded mode-aware resume transitions", () => {
   resetTestRoot();
@@ -57,6 +347,68 @@ test("Task checkpoints enforce bounded mode-aware resume transitions", () => {
   const resumeChain = listTaskCheckpoints(assisted.session_id);
   assert.equal(resumeChain.find((item) => item.checkpoint_id === interrupted.checkpoint_id)?.status, "superseded");
 
+  const restarted = transitionTaskCheckpoint(automaticallyResumed, {
+    status: "resumable",
+    reason: "server_restart",
+    detail: "The process stopped after the automatic resume checkpoint was persisted.",
+  });
+  const resumedAfterRestart = beginTaskCheckpoint({
+    session: assisted,
+    sourceUserMessageId: assistedUser.message_id,
+    resumeFrom: restarted,
+    automaticResume: true,
+  });
+  const aggregate = getTaskCheckpointSessionAggregate(assisted.session_id);
+  assert.ok(aggregate);
+  assert.deepEqual(
+    aggregate?.lineage_transitions.map((transition) => transition.reason),
+    [
+      "turn_started",
+      "provider_interrupted",
+      "automatic_resume",
+      "automatic_resume",
+      "server_restart",
+      "automatic_resume",
+      "automatic_resume",
+    ],
+  );
+  assert.equal(
+    aggregate?.lineage_transitions.filter((transition) => transition.reason === "server_restart").length,
+    1,
+  );
+  assert.equal(resumedAfterRestart.resume_from_checkpoint_id, restarted.checkpoint_id);
+
+  const manuallyStoppedSession = createSession({
+    initial_message: "Continue after stopping a task",
+    autonomy_mode: "assisted",
+    created_by: "checkpoint-user",
+  });
+  const manuallyStoppedUser = createSessionMessage({
+    session_id: manuallyStoppedSession.session_id,
+    role: "user",
+    kind: "text",
+    content: { text: "Continue after stopping a task" },
+  });
+  const manuallyStopped = transitionTaskCheckpoint(beginTaskCheckpoint({
+    session: manuallyStoppedSession,
+    sourceUserMessageId: manuallyStoppedUser.message_id,
+  }), {
+    status: "resumable",
+    reason: "manual_interrupt",
+    autoResumeEligible: false,
+  });
+  const explicitlyContinued = beginTaskCheckpoint({
+    session: manuallyStoppedSession,
+    sourceUserMessageId: manuallyStoppedUser.message_id,
+    resumeFrom: manuallyStopped,
+    automaticResume: false,
+  });
+  assert.equal(explicitlyContinued.auto_resume_eligible, true);
+  const recoveredAfterExplicitContinue = markInterruptedCheckpointsForRecovery()
+    .find((checkpoint) => checkpoint.session_id === manuallyStoppedSession.session_id);
+  assert.equal(recoveredAfterExplicitContinue?.status, "resumable");
+  assert.equal(recoveredAfterExplicitContinue?.auto_resume_eligible, true);
+
   const reviewFirst = createSession({
     initial_message: "Wait for review",
     autonomy_mode: "review_first",
@@ -88,6 +440,219 @@ test("Task checkpoints enforce bounded mode-aware resume transitions", () => {
   assert.equal(recoveredAutopilot?.status, "resumable");
   assert.equal(recoveredAutopilot?.reason, "server_restart");
   assert.equal(recoveredAutopilot?.auto_resume_eligible, true);
+});
+
+test("startup recovery tolerates legacy provider state without a completion contract", () => {
+  resetTestRoot();
+  const legacySession = createSession({ initial_message: "Recover a legacy checkpoint", created_by: "checkpoint-user" });
+  const legacyMessage = createSessionMessage({
+    session_id: legacySession.session_id,
+    role: "user",
+    kind: "text",
+    content: { text: "Recover legacy work" },
+  });
+  const legacyCheckpoint = beginTaskCheckpoint({ session: legacySession, sourceUserMessageId: legacyMessage.message_id });
+  const modernSession = createSession({ initial_message: "Recover a modern checkpoint", created_by: "checkpoint-user" });
+  const modernMessage = createSessionMessage({
+    session_id: modernSession.session_id,
+    role: "user",
+    kind: "text",
+    content: { text: "Recover modern work" },
+  });
+  beginTaskCheckpoint({ session: modernSession, sourceUserMessageId: modernMessage.message_id });
+
+  const storage = getJsonStorageBackend();
+  const legacyPath = path.join(
+    TASK_CHECKPOINTS_DIR,
+    encodeURIComponent(legacyCheckpoint.workspace_id),
+    encodeURIComponent(legacyCheckpoint.session_id),
+    `${encodeURIComponent(legacyCheckpoint.checkpoint_id)}.json`,
+  );
+  const legacyRecord = storage.readJson<Record<string, unknown>>(legacyPath);
+  legacyRecord.provider_state = {
+    finish_reason: "stop",
+    continuation_rounds: 0,
+    continuation_limit_reached: false,
+    context_compacted: false,
+    compaction_count: 0,
+    in_loop_compaction_count: 0,
+    context_snapshot_id: null,
+    context_pressure_peak_tokens: 0,
+    active_context_tokens: null,
+    pruned_tool_result_count: 0,
+    repeated_tool_call_limit_reached: false,
+    tool_rounds: 0,
+    tool_round_limit_reached: false,
+    action_ids: [],
+  };
+  storage.writeJson(legacyPath, legacyRecord);
+
+  const recovered = markInterruptedCheckpointsForRecovery();
+  const recoveredLegacy = recovered.find((checkpoint) => checkpoint.session_id === legacySession.session_id);
+  const recoveredModern = recovered.find((checkpoint) => checkpoint.session_id === modernSession.session_id);
+  assert.equal(recoveredLegacy?.status, "resumable");
+  assert.equal(recoveredLegacy?.provider_state?.completion_contract.status, "incomplete");
+  assert.equal(recoveredModern?.status, "resumable");
+});
+
+test("session detail migrates the persisted direct clarification blocker", async () => {
+  resetTestRoot();
+  const { session, assistantMessage, checkpoint } = seedLegacyClarification({
+    request: "今天天气如何？",
+    reply: "今天的天气需要先知道你的位置才能查询。请告诉我城市名，我马上帮你查。",
+  });
+  assert.equal(checkpoint.status, "waiting_human");
+  const legacyUpdatedAt = session.updated_at;
+
+  const server = await startTestServer();
+  try {
+    const [response, concurrentResponse] = await Promise.all([
+      getJson(`${server.baseUrl}/api/sessions/${session.session_id}`),
+      getJson(`${server.baseUrl}/api/sessions/${session.session_id}`),
+    ]);
+    assert.equal(response.status, 200);
+    assert.equal(concurrentResponse.status, 200);
+    assert.equal(response.body.session.status, "completed");
+    assert.equal(concurrentResponse.body.session.status, "completed");
+    assert.equal(response.body.task_checkpoint.status, "completed");
+    assert.equal(response.body.task_checkpoint.provider_state.completion_contract.status, "satisfied");
+    assert.equal(response.body.session.pending_decision, null);
+    assert.notEqual(response.body.session.updated_at, legacyUpdatedAt);
+    assert.equal(
+      response.body.session.metadata.legacy_clarification_state_normalized_at,
+      response.body.session.updated_at,
+    );
+    const projectedAssistant = response.body.messages.find((message: { message_id: string }) => message.message_id === assistantMessage.message_id);
+    assert.equal(projectedAssistant.content.completion_contract.status, "satisfied");
+    assert.equal(getSession(session.session_id)?.status, "completed");
+    assert.equal(getLatestTaskCheckpoint(session.session_id)?.status, "completed");
+  } finally {
+    await server.close();
+  }
+});
+
+test("session detail migrates an English non-location clarification blocker", async () => {
+  resetTestRoot();
+  const { session, assistantMessage } = seedLegacyClarification({
+    request: "Prepare the export.",
+    reply: "Do you prefer CSV or JSON?",
+  });
+
+  const server = await startTestServer();
+  try {
+    const response = await getJson(`${server.baseUrl}/api/sessions/${session.session_id}`);
+    assert.equal(response.status, 200);
+    assert.equal(response.body.session.status, "completed");
+    assert.equal(response.body.task_checkpoint.status, "completed");
+    const projectedAssistant = response.body.messages.find(
+      (message: { message_id: string }) => message.message_id === assistantMessage.message_id,
+    );
+    assert.equal(projectedAssistant.content.completion_contract.status, "satisfied");
+  } finally {
+    await server.close();
+  }
+});
+
+test("session detail finishes migration after message and checkpoint were already normalized", async () => {
+  resetTestRoot();
+  const { session, assistantMessage, checkpoint } = seedLegacyClarification({
+    request: "Check the latest price.",
+    reply: "Could you provide the stock ticker symbol so I can continue?",
+  });
+  const satisfiedContract = {
+    status: "satisfied" as const,
+    reason: NORMALIZED_CLARIFICATION_REASON,
+    successful_action_ids: [],
+    failed_action_ids: [],
+  };
+  saveSessionMessage({
+    ...assistantMessage,
+    content: { ...assistantMessage.content, completion_contract: satisfiedContract },
+  });
+  transitionTaskCheckpoint(checkpoint, {
+    status: "completed",
+    reason: "turn_completed",
+    nextAction: null,
+    completionContract: satisfiedContract,
+  });
+
+  const server = await startTestServer();
+  try {
+    const response = await getJson(`${server.baseUrl}/api/sessions/${session.session_id}`);
+    assert.equal(response.status, 200);
+    assert.equal(response.body.session.status, "completed");
+    assert.equal(response.body.session.pending_decision, null);
+    assert.equal(getSession(session.session_id)?.status, "completed");
+  } finally {
+    await server.close();
+  }
+});
+
+test("legacy clarification migration rewrites only the checkpoint-linked assistant message", async () => {
+  resetTestRoot();
+  const { session, assistantMessage } = seedLegacyClarification({
+    request: "Check the latest price.",
+    reply: "Could you provide the stock ticker symbol so I can continue?",
+  });
+  const newerMessage = createSessionMessage({
+    session_id: session.session_id,
+    role: "orchestrator",
+    kind: "text",
+    content: {
+      text: "Could you provide a preferred currency so I can continue?",
+      completion_contract: {
+        status: "blocked",
+        reason: LEGACY_CLARIFICATION_REASON,
+        successful_action_ids: [],
+        failed_action_ids: [],
+      },
+    },
+  });
+
+  const server = await startTestServer();
+  try {
+    const response = await getJson(`${server.baseUrl}/api/sessions/${session.session_id}`);
+    assert.equal(response.status, 200);
+    const sourceMessage = response.body.messages.find(
+      (message: { message_id: string }) => message.message_id === assistantMessage.message_id,
+    );
+    const appendedMessage = response.body.messages.find(
+      (message: { message_id: string }) => message.message_id === newerMessage.message_id,
+    );
+    assert.equal(sourceMessage.content.completion_contract.status, "satisfied");
+    assert.equal(appendedMessage.content.completion_contract.status, "blocked");
+  } finally {
+    await server.close();
+  }
+});
+
+test("legacy clarification migration preserves a session with durable task activity", async () => {
+  resetTestRoot();
+  const { session, checkpoint } = seedLegacyClarification({
+    request: "Check the latest price.",
+    reply: "Could you provide the stock ticker symbol so I can continue?",
+  });
+  createConversationAction({
+    workspaceId: session.workspace_id || "default",
+    sessionId: session.session_id,
+    toolCallId: "durable-activity-call",
+    toolName: "system_host_info",
+    arguments: {},
+    riskLevel: "T0",
+  });
+
+  const server = await startTestServer();
+  try {
+    const response = await getJson(`${server.baseUrl}/api/sessions/${session.session_id}`);
+    assert.equal(response.status, 200);
+    assert.equal(response.body.session.status, "waiting_human");
+    assert.equal(response.body.task_checkpoint.status, "waiting_human");
+    assert.equal(getSession(session.session_id)?.status, "waiting_human");
+    assert.equal(getLatestTaskCheckpoint(session.session_id)?.checkpoint_id, checkpoint.checkpoint_id);
+    assert.equal(getLatestTaskCheckpoint(session.session_id)?.status, "waiting_human");
+  } finally {
+    await server.close();
+  }
 });
 
 test("Task checkpoint resume lineage inherits cumulative runtime without double-counting aggregate evidence", () => {
@@ -208,6 +773,61 @@ test("Task checkpoint Session aggregate keeps multi-turn token evidence visible"
   assert.equal(aggregate?.tool_rounds, 19);
   assert.equal(aggregate?.compaction_count, 3);
   assert.equal(aggregate?.max_turn_attempts, second.long_task_runtime.max_turn_attempts);
+});
+
+test("a hung Provider turn converges to a resumable checkpoint instead of staying in progress", async () => {
+  resetTestRoot();
+  const connection = upsertProviderConnection({
+    connection_id: "hung-provider-checkpoint",
+    name: "Hung Provider Checkpoint",
+    agent_runtime: "codex",
+    provider: "openai-compatible",
+    protocol: "openai-compatible",
+    base_url: "https://hung-provider.example",
+    models: ["hung-model"],
+    default_model: "hung-model",
+    credential_source: "managed",
+    credential_env: "OPENAI_API_KEY",
+    api_key: "hung-provider-secret",
+    status: "active",
+    metadata: {},
+  });
+  recordProviderConnectionVerification(connection.connection_id, {
+    status: "verified",
+    tested_at: new Date().toISOString(),
+    detail: "test",
+    duration_ms: 1,
+    model: "hung-model",
+  });
+  const app = createApp({
+    conversation: {
+      fetchImpl: async () => await new Promise<Response>(() => {}),
+      firstResponseTimeoutMs: 5_000,
+    },
+  });
+  const session = createSession({
+    initial_message: "Wait for a bounded Provider failure.",
+    provider_connection_id: connection.connection_id,
+    model: "hung-model",
+  });
+  createSessionMessage({
+    session_id: session.session_id,
+    role: "user",
+    kind: "text",
+    content: { text: "Wait for a bounded Provider failure." },
+  });
+  const startedAt = Date.now();
+  await app.locals.streamConversationTurn({
+    sessionId: session.session_id,
+    resumeLatestUser: true,
+    onDelta: () => {},
+  });
+  assert.ok(Date.now() - startedAt < 15_000, "a hung Provider must converge within the configured test timeout");
+  const checkpoint = getLatestTaskCheckpoint(session.session_id);
+  assert.equal(checkpoint?.status, "resumable");
+  assert.equal(checkpoint?.reason, "provider_interrupted");
+  assert.equal(checkpoint?.last_error_code, "conversation_provider_timeout");
+  assert.equal(getSession(session.session_id)?.status, "waiting_human");
 });
 
 test("trusted clock lookup bypasses the Provider and completes deterministically", async () => {
@@ -673,12 +1293,25 @@ test("Autopilot and Assisted continue across safe checkpoints while Review First
       session_id: reviewSessionId,
       checkpoint_id: reviewCheckpointId,
     });
+    const idempotentResume = await postJson(
+      `${server.baseUrl}/api/sessions/${reviewSessionId}/checkpoints/${reviewCheckpointId}/resume`,
+      { request_id: "manual-checkpoint-resume" },
+    );
+    assert.equal(idempotentResume.status, 202);
+    assert.deepEqual(idempotentResume.body, {
+      accepted: true,
+      idempotent_replay: true,
+      request_id: "manual-checkpoint-resume",
+      session_id: reviewSessionId,
+      checkpoint_id: reviewCheckpointId,
+    });
     const duplicateResume = await postJson(
       `${server.baseUrl}/api/sessions/${reviewSessionId}/checkpoints/${reviewCheckpointId}/resume`,
       { request_id: "duplicate-checkpoint-resume" },
     );
     assert.equal(duplicateResume.status, 409);
     assert.equal(duplicateResume.body.code, "conversation_turn_in_progress");
+    assert.equal(duplicateResume.body.active_request_id, "manual-checkpoint-resume");
     assert.equal(getLatestTaskCheckpoint(reviewSessionId)?.status, "in_progress");
 
     releaseReviewResume();
@@ -716,6 +1349,18 @@ test("Autopilot and Assisted continue across safe checkpoints while Review First
       session: interruptedSession,
       sourceUserMessageId: interruptedUser.message_id,
     });
+    const legacyManualSession = createSession({
+      initial_message: "legacy manual interruption",
+      autonomy_mode: "autopilot",
+      provider_connection_id: "checkpoint-provider",
+      model: "checkpoint-model",
+    });
+    const legacyManualUser = createSessionMessage({ session_id: legacyManualSession.session_id, role: "user", kind: "text", content: { text: "legacy manual interruption" } });
+    const legacyManualCheckpoint = transitionTaskCheckpoint(beginTaskCheckpoint({
+      session: legacyManualSession,
+      sourceUserMessageId: legacyManualUser.message_id,
+    }), { status: "resumable", reason: "manual_interrupt", errorCode: "conversation_manual_interrupt", detail: "legacy stop" });
+    assert.equal(legacyManualCheckpoint.auto_resume_eligible, true);
     const archivedSession = createSession({
       initial_message: "archived recovery checkpoint task",
       autonomy_mode: "autopilot",
@@ -734,8 +1379,9 @@ test("Autopilot and Assisted continue across safe checkpoints while Review First
     });
     archiveSession(archivedSession.session_id, "checkpoint-test", "Do not resume archived work.");
     const recovery = await app.locals.recoverConversationCheckpoints();
-    assert.equal(recovery.recovered, 2);
+    assert.equal(recovery.recovered, 3);
     assert.equal(recovery.results.find((item: { checkpoint_id: string; status: string }) => item.checkpoint_id === archivedCheckpoint.checkpoint_id)?.status, "deferred");
+    assert.equal(recovery.results.find((item: { checkpoint_id: string; status: string }) => item.checkpoint_id === legacyManualCheckpoint.checkpoint_id)?.status, "deferred");
     assert.equal(recovery.results.find((item: { checkpoint_id: string; status: string }) => item.checkpoint_id !== archivedCheckpoint.checkpoint_id)?.status, "resumed");
     assert.equal(getLatestTaskCheckpoint(interruptedSession.session_id)?.status, "completed");
 

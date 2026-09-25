@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { prepareAgentTaskFileContract } from "./agent-task-file-contract.js";
 import path from "node:path";
 import {
   AGENT_DAG_GATES_DIR,
@@ -8,7 +9,7 @@ import {
   AGENT_TASKS_DIR,
   AGENT_TEAMS_DIR,
 } from "./config.js";
-import { getJsonStorageBackend } from "./storage-backend.js";
+import { getJsonStorageBackend, runJsonStorageTransaction } from "./storage-backend.js";
 import type {
   AgentArtifactReference,
   AgentAutonomyMode,
@@ -33,8 +34,11 @@ import type {
   AgentTeamRecord,
   AgentVersionRecord,
 } from "./types.js";
-import { nowIso, slugify } from "./utils.js";
+import { isPlainObject, nowIso, slugify } from "./utils.js";
 import { getAgentRun, getAgentVersion, getPublishedAgentVersion, listAgentDefinitions, listAgentRuns, normalizeAgentBindingSnapshot, saveAgentRun } from "./agent-runtime-store.js";
+import { getLatestTaskCheckpoint } from "./task-checkpoint-store.js";
+import { appendAgentDagEvent } from "./agent-dag-event-store.js";
+import { reconcileDispatchedAgentDagBudgetReservations } from "./agent-dag-budget-store.js";
 import {
   acquireAgentDagLease,
   assertAgentDagLeaseFence,
@@ -45,6 +49,7 @@ import {
   requestAgentDagCancellation,
 } from "./agent-dag-lease-store.js";
 import { reviewerOutputContract } from "./agent-reviewer-contract.js";
+import { agentRolesCompatible } from "./agent-role-policy.js";
 import {
   AGENT_DAG_LIFECYCLE,
   AGENT_TASK_LIFECYCLE,
@@ -53,6 +58,8 @@ import {
 } from "@my-mate/shared-types/domain-lifecycle";
 import { assertSchemaValid, validateAgentDag, validateAgentTask } from "./validators.js";
 import { normalizeWorkspacePathScope } from "./workspace-scope-policy.js";
+import { listAllPrimaryAgentDags, listPrimaryAgentDagGates, listPrimaryAgentDags, listPrimaryAgentMessages, listPrimaryAgentResults, listPrimaryAgentTasks, readPrimaryAgentDag, readPrimaryAgentDagGate, readPrimaryAgentTask, updatePrimaryAgentResultVerification, withWorkflowRuntimeRelationalTransaction, writePrimaryAgentDag, writePrimaryAgentDagAndTask, writePrimaryAgentDagGate, writePrimaryAgentMessage, writePrimaryAgentResult, writePrimaryAgentTask } from "./relational/workflow/primary-store.js";
+import { listPrimaryAgentTeams, readPrimaryAgentTeam, writePrimaryAgentTeam } from "./relational/registry/primary-store.js";
 
 const storage = () => getJsonStorageBackend();
 const target = (dir: string, id: string) => path.join(dir, `${encodeURIComponent(id)}.json`);
@@ -65,6 +72,30 @@ function write<T>(file: string, value: T): T { storage().writeJson(file, value);
 function read<T>(file: string): T | null { return storage().exists(file) ? storage().readJson<T>(file) : null; }
 function autonomyRank(mode: AgentAutonomyMode): number { return mode === "review_first" ? 0 : mode === "assisted" ? 1 : 2; }
 function lowerAutonomy(left: AgentAutonomyMode, right: AgentAutonomyMode): AgentAutonomyMode { return autonomyRank(left) <= autonomyRank(right) ? left : right; }
+
+function isReattachableRuntimeWorkerReceipt(dag: AgentDagRecord, node: AgentDagNode, run: ReturnType<typeof listAgentRuns>[number]): boolean {
+  const generation = Number(node.metadata.execution_generation || 0);
+  const binding = run.metadata.dispatch_binding;
+  if (!Number.isInteger(generation) || generation < 1 || !isPlainObject(binding)) return false;
+  const required = ["reservation_id", "agent_run_id", "child_session_id", "checkpoint_id", "runtime_job_id", "runtime_run_id", "runtime_node_run_id", "provider_request_key"];
+  if (required.some((key) => typeof binding[key] !== "string" || !String(binding[key]).trim())) return false;
+  return binding.execution_boundary === "runtime-worker" &&
+    run.metadata.execution_boundary === "runtime-worker" &&
+    binding.reservation_id === `dag_budget_${dag.dag_id}_${node.node_id}_${generation}` &&
+    binding.agent_run_id === run.agent_run_id &&
+    binding.child_session_id === run.session_id &&
+    Number(binding.execution_generation) === generation;
+}
+
+function isReattachableInProcessCheckpoint(node: AgentDagNode, run: ReturnType<typeof listAgentRuns>[number], workspaceId: string): boolean {
+  // A durable checkpoint identifies progress, not the execution authority
+  // that produced it. Unknown and legacy boundaries must therefore remain
+  // receipt-review work instead of being replayed by this process.
+  if (run.metadata.execution_boundary !== "control-plane-in-process" || !run.session_id) return false;
+  if (Number(run.metadata.execution_generation || 0) !== Number(node.metadata.execution_generation || 0)) return false;
+  const checkpoint = getLatestTaskCheckpoint(run.session_id, workspaceId);
+  return checkpoint?.status === "in_progress" || checkpoint?.status === "resumable" || checkpoint?.status === "completed";
+}
 
 function normalizeDagNode(node: AgentDagNode): AgentDagNode {
   return {
@@ -252,7 +283,7 @@ export function upsertAgentTeam(input: {
   policy.max_total_tool_rounds = Math.max(1, Math.min(100_000, Math.floor(policy.max_total_tool_rounds)));
   policy.max_runtime_seconds = Math.max(60, Math.min(604_800, Math.floor(policy.max_runtime_seconds)));
   const timestamp = nowIso();
-  return write(file, {
+  const record: AgentTeamRecord = {
     team_id: teamId,
     workspace_id: input.workspaceId,
     name: input.name.trim().slice(0, 160),
@@ -265,10 +296,14 @@ export function upsertAgentTeam(input: {
     metadata: input.metadata || current?.metadata || {},
     created_at: current?.created_at || timestamp,
     updated_at: timestamp,
-  });
+  };
+  writePrimaryAgentTeam(record as unknown as Record<string, unknown>);
+  return write(file, record);
 }
 
 export function listAgentTeams(workspaceId: string): AgentTeamRecord[] {
+  const primary = listPrimaryAgentTeams(workspaceId);
+  if (primary) return primary as unknown as AgentTeamRecord[];
   return storage().listJsonFiles(path.join(AGENT_TEAMS_DIR, encodeURIComponent(workspaceId)))
     .map((file) => storage().readJson<AgentTeamRecord>(file))
     .sort((a, b) => a.name.localeCompare(b.name));
@@ -308,7 +343,7 @@ export function ensureDefaultExecutionPolicy(
     metadata: { bundled: true, auto_created: true },
   });
 }
-export function getAgentTeam(workspaceId: string, teamId: string): AgentTeamRecord | null { return read(scopedTarget(AGENT_TEAMS_DIR, workspaceId, teamId)); }
+export function getAgentTeam(workspaceId: string, teamId: string): AgentTeamRecord | null { const primary = readPrimaryAgentTeam(teamId); return primary === undefined ? read(scopedTarget(AGENT_TEAMS_DIR, workspaceId, teamId)) : primary as unknown as AgentTeamRecord | null; }
 
 export function createAgentDag(input: {
   workspaceId: string;
@@ -369,19 +404,23 @@ export function createAgentDag(input: {
 export function saveAgentDag(dag: AgentDagRecord, options: {
   recovery?: boolean;
   fork?: boolean;
+  /** Narrow historical repair: requeue one completed Reviewer without replaying its completed targets. */
+  historicalReviewRepair?: boolean;
   fence?: { lease_id: string; fencing_token: number };
 } = {}): AgentDagRecord {
   const normalized = normalizeDagRecord(dag);
   const targetFile = scopedTarget(AGENT_DAGS_DIR, normalized.workspace_id, normalized.dag_id);
-  const previousRaw = read<AgentDagRecord>(targetFile);
+  const relationalPrevious = readPrimaryAgentDag(normalized.workspace_id, normalized.dag_id);
+  const previousRaw = relationalPrevious === undefined ? read<AgentDagRecord>(targetFile) : relationalPrevious;
   const latestFencingToken = getAgentDagFencingToken(normalized.workspace_id, normalized.dag_id);
   const previousToken = Number(previousRaw?.lease_fencing_token || 0);
   const incomingToken = Number(normalized.lease_fencing_token || 0);
-  const currentLease = previousRaw?.status === "running"
-    ? getAgentDagLease(normalized.workspace_id, normalized.dag_id)
-    : null;
+  // Once a lease is active it owns every DAG mutation, including the initial
+  // ready -> running transition. Checking the lease independently of the
+  // previous persisted status closes the unfenced transition window.
+  const currentLease = getAgentDagLease(normalized.workspace_id, normalized.dag_id);
   const activeRunningLease = currentLease?.status === "active" && Date.parse(currentLease.expires_at) > Date.now();
-  if (activeRunningLease && !options.fence) {
+  if (activeRunningLease && !options.fence && (normalized.status === "running" || previousRaw?.status === "running")) {
     throw Object.assign(new Error("An active Agent DAG can only be changed by its fenced lease owner."), {
       code: "agent_dag_fence_required",
     });
@@ -409,17 +448,29 @@ export function saveAgentDag(dag: AgentDagRecord, options: {
   }
   if (previousRaw) {
     const previous = normalizeDagRecord(previousRaw);
-    assertLifecycleTransition(AGENT_DAG_LIFECYCLE, previous.status, normalized.status, options);
     const previousNodes = new Map(previous.nodes.map((node) => [node.node_id, node]));
+    const changedNodeIds = normalized.nodes.filter((node) => previousNodes.get(node.node_id)?.status !== node.status).map((node) => node.node_id);
+    const repairedNode = changedNodeIds.length === 1 ? normalized.nodes.find((node) => node.node_id === changedNodeIds[0]) : null;
+    const historicalReviewRepair = options.historicalReviewRepair === true &&
+      Boolean(options.fence && assertAgentDagLeaseFence({ workspace_id: normalized.workspace_id, dag_id: normalized.dag_id, ...options.fence })) &&
+      previous.status === "completed" && normalized.status === "ready" &&
+      repairedNode?.role === "reviewer" && previousNodes.get(repairedNode.node_id)?.status === "completed" && repairedNode.status === "queued";
+    if (!historicalReviewRepair) assertLifecycleTransition(AGENT_DAG_LIFECYCLE, previous.status, normalized.status, options);
     for (const node of normalized.nodes) {
       const previousNode = previousNodes.get(node.node_id);
-      if (previousNode && !(options.fork && previousNode.status === "queued" && node.status === "completed")) {
+      const repairedReviewer = historicalReviewRepair && previousNode?.role === "reviewer" && previousNode.status === "completed" && node.status === "queued";
+      if (previousNode && !repairedReviewer && !(options.fork && previousNode.status === "queued" && node.status === "completed")) {
         assertLifecycleTransition(AGENT_TASK_LIFECYCLE, previousNode.status, node.status, options);
       }
     }
   }
   for (const node of normalized.nodes) {
-    const task = getAgentTask(normalized.workspace_id, node.task_id);
+    // Dynamic fan-out stages a new task mirror before the expanded DAG can
+    // create its relational node row. During that narrow topology update the
+    // relational-primary reader correctly returns null, so validate against
+    // the staged mirror and project it immediately after the DAG write.
+    const task = getAgentTask(normalized.workspace_id, node.task_id)
+      || read<AgentTaskRecord>(scopedTarget(AGENT_TASKS_DIR, normalized.workspace_id, node.task_id));
     if (!task || task.dag_id !== normalized.dag_id || task.node_id !== node.node_id) {
       throw Object.assign(new Error(`Agent DAG node ${node.node_id} has no matching AgentTask.`), {
         code: "agent_dag_task_reference_mismatch",
@@ -451,13 +502,23 @@ export function saveAgentDag(dag: AgentDagRecord, options: {
     }
   }
   assertAgentDagGraphAcyclic(normalized);
+  writePrimaryAgentDag(normalized);
+  for (const node of normalized.nodes) {
+    const task = getAgentTask(normalized.workspace_id, node.task_id)
+      || read<AgentTaskRecord>(scopedTarget(AGENT_TASKS_DIR, normalized.workspace_id, node.task_id));
+    if (task) writePrimaryAgentTask(normalizeAgentTask(task));
+  }
   return write(targetFile, normalized);
 }
 export function getAgentDag(workspaceId: string, dagId: string): AgentDagRecord | null {
+  const relational = readPrimaryAgentDag(workspaceId, dagId);
+  if (relational !== undefined) return relational ? normalizeDagRecord(relational) : null;
   const dag = read<AgentDagRecord>(scopedTarget(AGENT_DAGS_DIR, workspaceId, dagId));
   return dag ? normalizeDagRecord(dag) : null;
 }
 export function listAgentDags(workspaceId: string, sessionId?: string): AgentDagRecord[] {
+  const relational = listPrimaryAgentDags(workspaceId);
+  if (relational !== undefined) return relational.map(normalizeDagRecord).filter((item) => !sessionId || item.session_id === sessionId).sort((a, b) => b.updated_at.localeCompare(a.updated_at));
   return storage().listJsonFiles(path.join(AGENT_DAGS_DIR, encodeURIComponent(workspaceId)))
     .map((file) => normalizeDagRecord(storage().readJson<AgentDagRecord>(file)))
     .filter((item) => !sessionId || item.session_id === sessionId)
@@ -465,6 +526,8 @@ export function listAgentDags(workspaceId: string, sessionId?: string): AgentDag
 }
 
 export function listAllAgentDags(): AgentDagRecord[] {
+  const relational = listAllPrimaryAgentDags();
+  if (relational !== undefined) return relational.map(normalizeDagRecord).sort((a, b) => b.updated_at.localeCompare(a.updated_at));
   return storage().listDirs(AGENT_DAGS_DIR)
     .flatMap((workspaceDir) => storage().listJsonFiles(workspaceDir))
     .map((file) => normalizeDagRecord(storage().readJson<AgentDagRecord>(file)))
@@ -532,10 +595,11 @@ export function addAgentDagTask(input: {
   if (dependencies.some((nodeId) => !knownNodeIds.has(nodeId))) {
     throw Object.assign(new Error("Every Agent DAG dependency must reference an existing node."), { code: "agent_dag_dependency_invalid" });
   }
-  const role = input.role || input.binding.agent_role;
-  if (role !== input.binding.agent_role) {
-    throw Object.assign(new Error(`DAG role ${role} does not match bound Agent role ${input.binding.agent_role}.`), { code: "agent_role_binding_mismatch" });
+  const requestedRole = input.role || input.binding.agent_role;
+  if (!agentRolesCompatible(requestedRole, input.binding.agent_role)) {
+    throw Object.assign(new Error(`DAG role ${requestedRole} does not match bound Agent role ${input.binding.agent_role}.`), { code: "agent_role_binding_mismatch" });
   }
+  const role = input.binding.agent_role;
   const kind = role === "reviewer" ? "reviewer" : input.kind || "agent_task";
   if (kind === "reviewer" && role !== "reviewer") {
     throw Object.assign(new Error("Reviewer DAG nodes must bind an Agent with the reviewer role."), { code: "agent_reviewer_binding_required" });
@@ -548,22 +612,19 @@ export function addAgentDagTask(input: {
   }
   const depth = parentTask ? parentTask.depth + 1 : input.dag.delegation_depth + 1;
   if (depth > input.dag.policy.max_delegation_depth) throw Object.assign(new Error("Maximum Agent delegation depth exceeded."), { code: "agent_delegation_depth_exceeded" });
-  const bindingTools = input.binding.tool_policy.allowed_tools;
-  const parentTools = parentTask?.permission_ceiling.allowed_tools || input.dag.orchestrator_binding.tool_policy.allowed_tools;
-  // `undefined` means inherit the Agent allowlist. An explicit empty array is
-  // a least-privilege declaration from the Workflow node and must stay empty.
-  const allowed = input.allowedTools === undefined ? bindingTools : unique(input.allowedTools);
-  const effectiveTools = allowed.filter((tool) => (!bindingTools.length || bindingTools.includes(tool)) && (!parentTools.length || parentTools.includes(tool)));
-  const requestsWorkspaceWrite = effectiveTools.some((tool) => tool === "workspace_apply_operations" || tool === "workspace_run_command");
+  const parentTasks: AgentTaskRecord[] = [];
+  for (let ancestor = parentTask; ancestor; ancestor = ancestor.parent_task_id ? getAgentTask(input.dag.workspace_id, ancestor.parent_task_id) : null) parentTasks.unshift(ancestor);
+  const fileContract = prepareAgentTaskFileContract({
+    ...input, orchestratorBinding: input.dag.orchestrator_binding, parentTasks,
+    acceptanceCriteria: input.acceptanceCriteria?.length ? input.acceptanceCriteria : input.binding.capability_policy?.acceptance_criteria,
+    verificationSteps: input.verificationSteps?.length ? input.verificationSteps : input.binding.capability_policy?.verification_steps,
+  });
+  const { effectiveTools, bindingScope: bindingWorkspaceScope } = fileContract;
   const requestedAutonomy = input.requestedAutonomy || "assisted";
   const autonomy = lowerAutonomy(lowerAutonomy(requestedAutonomy, input.binding.autonomy_ceiling), parentTask?.permission_ceiling.autonomy_mode || input.dag.orchestrator_binding.autonomy_ceiling);
   const timestamp = nowIso();
   const previousDagStatus = input.dag.status;
   const nodeId = `node_${randomUUID()}`;
-  const bindingWorkspaceScope = normalizeWorkspacePathScope(input.binding.workspace_policy, {
-    read: input.binding.workspace_policy.read,
-    write: requestsWorkspaceWrite && input.binding.workspace_policy.write,
-  });
   const task: AgentTaskRecord = {
     task_id: `agent_task_${randomUUID()}`,
     workspace_id: input.dag.workspace_id,
@@ -575,8 +636,13 @@ export function addAgentDagTask(input: {
     status: "queued",
     title: input.name.trim().slice(0, 160),
     objective: input.objective.trim().slice(0, 32_000),
-    context: input.context || {},
-    expected_output: kind === "reviewer" ? reviewerOutputContract(input.expectedOutput) : input.expectedOutput || {},
+    context: {
+      ...(input.context || {}),
+      ...(input.allowedTools !== undefined
+        ? { requested_allowed_tools: unique(input.allowedTools) }
+        : {}),
+    },
+    expected_output: kind === "reviewer" ? reviewerOutputContract(fileContract.expectedOutput) : fileContract.expectedOutput,
     acceptance_criteria: unique(input.acceptanceCriteria?.length ? input.acceptanceCriteria : input.binding.capability_policy?.acceptance_criteria),
     verification_steps: unique(input.verificationSteps?.length ? input.verificationSteps : input.binding.capability_policy?.verification_steps),
     binding_snapshot: input.binding,
@@ -584,9 +650,7 @@ export function addAgentDagTask(input: {
       autonomy_mode: autonomy,
       allowed_tools: effectiveTools,
       workspace_read: input.binding.workspace_policy.read,
-      workspace_write: requestsWorkspaceWrite
-        && input.binding.workspace_policy.write
-        && (parentTask?.permission_ceiling.workspace_write ?? input.dag.orchestrator_binding.workspace_policy.write),
+      workspace_write: fileContract.workspaceWrite,
       read_globs: bindingWorkspaceScope.read_globs,
       write_globs: bindingWorkspaceScope.write_globs,
       deny_globs: bindingWorkspaceScope.deny_globs,
@@ -632,11 +696,12 @@ export function addAgentDagTask(input: {
       },
     },
   };
-  saveAgentTask(task);
   input.dag.nodes.push(node);
   input.dag.revision += 1;
   input.dag.status = "ready";
   input.dag.updated_at = timestamp;
+  writePrimaryAgentDagAndTask(input.dag, task);
+  saveAgentTask(task);
   saveAgentDag(input.dag, { recovery: previousDagStatus === "failed" || previousDagStatus === "waiting_human" });
   appendAgentMessage({ workspaceId: task.workspace_id, dagId: task.dag_id, taskId: task.task_id, messageType: "task.request", fromAgentRunId: null, toAgentRunId: null, correlationId: task.task_id, causationId: null, idempotencyKey: `task.request:${task.idempotency_key}`, payload: { title: task.title, objective: task.objective, node_id: task.node_id }, artifactRefs: [] });
   return { dag: input.dag, task, node };
@@ -662,30 +727,39 @@ function normalizeAgentTask(task: AgentTaskRecord): AgentTaskRecord {
   assertSchemaValid(validateAgentTask, normalized, "AgentTask");
   return normalized;
 }
-export function saveAgentTask(task: AgentTaskRecord, options: { recovery?: boolean; fork?: boolean } = {}): AgentTaskRecord {
+export function saveAgentTask(task: AgentTaskRecord, options: { recovery?: boolean; fork?: boolean; historicalReviewRepair?: { lease_id: string; fencing_token: number } } = {}): AgentTaskRecord {
   task.updated_at = nowIso();
   const normalized = normalizeAgentTask(task);
   const targetFile = scopedTarget(AGENT_TASKS_DIR, normalized.workspace_id, normalized.task_id);
-  const previousRaw = read<AgentTaskRecord>(targetFile);
+  const relationalPrevious = readPrimaryAgentTask(normalized.workspace_id, normalized.task_id);
+  const previousRaw = relationalPrevious === undefined ? read<AgentTaskRecord>(targetFile) : relationalPrevious;
   if (previousRaw) {
     const previous = normalizeAgentTask(previousRaw);
-    if (!(options.fork && previous.status === "queued" && normalized.status === "completed")) {
+    const repairFence = options.historicalReviewRepair;
+    const repairDag = repairFence ? getAgentDag(normalized.workspace_id, normalized.dag_id) : null;
+    const repairNode = repairDag?.nodes.find((node) => node.task_id === normalized.task_id) || null;
+    const historicalReviewRepair = Boolean(repairFence && repairDag?.status === "completed" && repairNode?.role === "reviewer" && repairNode.status === "completed" && assertAgentDagLeaseFence({ workspace_id: normalized.workspace_id, dag_id: normalized.dag_id, ...repairFence }));
+    if (!(options.fork && previous.status === "queued" && normalized.status === "completed") &&
+      !(historicalReviewRepair && previous.status === "completed" && normalized.status === "queued")) {
       assertLifecycleTransition(AGENT_TASK_LIFECYCLE, previous.status, normalized.status, options);
     }
   }
+  writePrimaryAgentTask(normalized);
   return write(targetFile, normalized);
 }
-export function getAgentTask(workspaceId: string, taskId: string): AgentTaskRecord | null { const task = read<AgentTaskRecord>(scopedTarget(AGENT_TASKS_DIR, workspaceId, taskId)); return task ? normalizeAgentTask(task) : null; }
-export function listAgentTasks(workspaceId: string, dagId?: string): AgentTaskRecord[] { return storage().listJsonFiles(path.join(AGENT_TASKS_DIR, encodeURIComponent(workspaceId))).map((file) => normalizeAgentTask(storage().readJson<AgentTaskRecord>(file))).filter((item) => !dagId || item.dag_id === dagId); }
+export function getAgentTask(workspaceId: string, taskId: string): AgentTaskRecord | null { const relational = readPrimaryAgentTask(workspaceId, taskId); if (relational !== undefined) return relational ? normalizeAgentTask(relational) : null; const task = read<AgentTaskRecord>(scopedTarget(AGENT_TASKS_DIR, workspaceId, taskId)); return task ? normalizeAgentTask(task) : null; }
+export function listAgentTasks(workspaceId: string, dagId?: string): AgentTaskRecord[] { const relational = listPrimaryAgentTasks(workspaceId, dagId); if (relational !== undefined) return relational.map(normalizeAgentTask); return storage().listJsonFiles(path.join(AGENT_TASKS_DIR, encodeURIComponent(workspaceId))).map((file) => normalizeAgentTask(storage().readJson<AgentTaskRecord>(file))).filter((item) => !dagId || item.dag_id === dagId); }
 
 export function appendAgentMessage(input: { workspaceId: string; dagId: string; dagRunId?: string | null; taskId: string; messageType: AgentMessageType; fromAgentRunId?: string | null; toAgentRunId?: string | null; correlationId: string; causationId?: string | null; idempotencyKey: string; payload?: Record<string, unknown>; artifactRefs?: AgentArtifactReference[] }): AgentMessageEnvelope {
   const dir = path.join(AGENT_MESSAGES_DIR, encodeURIComponent(input.workspaceId), encodeURIComponent(input.dagId));
   const duplicate = storage().listJsonFiles(dir).map((file) => storage().readJson<AgentMessageEnvelope>(file)).find((item) => item.idempotency_key === input.idempotencyKey);
   if (duplicate) return duplicate;
   const message: AgentMessageEnvelope = { schema_version: 1, message_id: `agent_message_${randomUUID()}`, message_type: input.messageType, workspace_id: input.workspaceId, dag_id: input.dagId, dag_run_id: input.dagRunId || null, task_id: input.taskId, from_agent_run_id: input.fromAgentRunId || null, to_agent_run_id: input.toAgentRunId || null, correlation_id: input.correlationId, causation_id: input.causationId || null, idempotency_key: input.idempotencyKey, payload: input.payload || {}, artifact_refs: input.artifactRefs || [], created_at: nowIso() };
+  const relational = writePrimaryAgentMessage(message);
+  if (relational) return write(target(dir, message.message_id), relational);
   return write(target(dir, message.message_id), message);
 }
-export function listAgentMessages(workspaceId: string, dagId: string): AgentMessageEnvelope[] { return storage().listJsonFiles(path.join(AGENT_MESSAGES_DIR, encodeURIComponent(workspaceId), encodeURIComponent(dagId))).map((file) => storage().readJson<AgentMessageEnvelope>(file)).sort((a, b) => a.created_at.localeCompare(b.created_at)); }
+export function listAgentMessages(workspaceId: string, dagId: string): AgentMessageEnvelope[] { const relational = listPrimaryAgentMessages(workspaceId, dagId); if (relational !== undefined) return relational; return storage().listJsonFiles(path.join(AGENT_MESSAGES_DIR, encodeURIComponent(workspaceId), encodeURIComponent(dagId))).map((file) => storage().readJson<AgentMessageEnvelope>(file)).sort((a, b) => a.created_at.localeCompare(b.created_at)); }
 
 export function createAgentDagGate(input: {
   dag: AgentDagRecord;
@@ -715,16 +789,21 @@ export function createAgentDagGate(input: {
     resolved_at: null,
     resolved_by: null,
   };
+  writePrimaryAgentDagGate(gate);
   write(scopedTarget(AGENT_DAG_GATES_DIR, gate.workspace_id, gate.gate_id), gate);
-  appendAgentMessage({ workspaceId: gate.workspace_id, dagId: gate.dag_id, taskId: gate.task_id, messageType: "gate.requested", correlationId: gate.gate_id, idempotencyKey: `gate.requested:${gate.gate_id}`, payload: { gate_id: gate.gate_id, gate_type: gate.gate_type, prompt: gate.prompt }, artifactRefs: [] });
+  appendAgentMessage({ workspaceId: gate.workspace_id, dagId: gate.dag_id, taskId: gate.task_id, messageType: "gate.requested", correlationId: gate.gate_id, idempotencyKey: `gate.requested:${gate.gate_id}`, payload: { gate_id: gate.gate_id, gate_type: gate.gate_type, category: gate.category || null, prompt: gate.prompt }, artifactRefs: [] });
   return gate;
 }
 
 export function getAgentDagGate(workspaceId: string, gateId: string): AgentDagGateRecord | null {
+  const relational = readPrimaryAgentDagGate(workspaceId, gateId);
+  if (relational !== undefined) return relational;
   return read(scopedTarget(AGENT_DAG_GATES_DIR, workspaceId, gateId));
 }
 
 export function listAgentDagGates(workspaceId: string, dagId?: string): AgentDagGateRecord[] {
+  const relational = listPrimaryAgentDagGates(workspaceId, dagId);
+  if (relational !== undefined) return relational;
   return storage().listJsonFiles(path.join(AGENT_DAG_GATES_DIR, encodeURIComponent(workspaceId)))
     .map((file) => storage().readJson<AgentDagGateRecord>(file))
     .filter((gate) => !dagId || gate.dag_id === dagId)
@@ -741,35 +820,69 @@ export function resolveAgentDagGate(input: {
   const gate = getAgentDagGate(input.workspaceId, input.gateId);
   if (!gate) throw Object.assign(new Error("Agent DAG Gate not found."), { code: "agent_dag_gate_not_found" });
   if (gate.status !== "pending") throw Object.assign(new Error("Agent DAG Gate is not pending."), { code: "agent_dag_gate_not_pending" });
+  if (gate.category === "dispatch_receipt" && (!input.approved || input.response?.decision !== "abandon")) {
+    throw Object.assign(new Error("A dispatch receipt Gate remains pending until the previous attempt is explicitly abandoned."), {
+      code: "agent_dag_dispatch_receipt_decision_invalid",
+    });
+  }
   gate.status = input.approved ? (gate.gate_type === "input" ? "submitted" : "approved") : "rejected";
   gate.response = input.response || {};
   gate.resolved_at = nowIso();
   gate.resolved_by = input.resolvedBy;
+  writePrimaryAgentDagGate(gate);
   write(scopedTarget(AGENT_DAG_GATES_DIR, gate.workspace_id, gate.gate_id), gate);
   appendAgentMessage({ workspaceId: gate.workspace_id, dagId: gate.dag_id, taskId: gate.task_id, messageType: "gate.resolved", correlationId: gate.gate_id, idempotencyKey: `gate.resolved:${gate.gate_id}`, payload: { gate_id: gate.gate_id, status: gate.status, response: gate.response || {} }, artifactRefs: [] });
   return gate;
 }
 
 export function saveAgentResult(input: Omit<AgentResultRecord, "result_id" | "created_at">): AgentResultRecord {
+  const relational = listPrimaryAgentResults(input.task_id);
+  if (relational !== undefined) {
+    const current = relational.find((item) => item.agent_run_id === input.agent_run_id);
+    if (current) return current;
+  }
   const current = storage().listJsonFiles(path.join(AGENT_RESULTS_DIR, encodeURIComponent(input.task_id))).map((file) => storage().readJson<AgentResultRecord>(file)).find((item) => item.agent_run_id === input.agent_run_id);
   if (current) return current;
-  const result: AgentResultRecord = { ...input, result_id: `agent_result_${randomUUID()}`, created_at: nowIso() };
+  const resultId = `agent_result_${randomUUID()}`;
+  const generatedAt = input.generated_at || nowIso();
+  const result: AgentResultRecord = {
+    ...input,
+    schema_version: 1,
+    producer_node_id: input.producer_node_id ?? null,
+    producer_task_id: input.producer_task_id ?? input.task_id,
+    producer_result_id: input.producer_result_id ?? resultId,
+    typed_output: input.typed_output ?? input.output,
+    evidence_refs: input.evidence_refs || [],
+    result_id: resultId,
+    created_at: generatedAt,
+    generated_at: generatedAt,
+  };
+  writePrimaryAgentResult(result);
   return write(path.join(AGENT_RESULTS_DIR, encodeURIComponent(input.task_id), `${encodeURIComponent(result.result_id)}.json`), result);
 }
 export function listAgentResults(taskId: string): AgentResultRecord[] {
+  const relational = listPrimaryAgentResults(taskId);
+  if (relational !== undefined) return relational;
   return storage().listJsonFiles(path.join(AGENT_RESULTS_DIR, encodeURIComponent(taskId)))
     .map((file) => storage().readJson<AgentResultRecord>(file))
     .sort((left, right) => left.created_at.localeCompare(right.created_at) || left.result_id.localeCompare(right.result_id));
 }
-export function verifyAgentTaskResult(taskId: string, reviewerAgentRunId: string, evidence: Record<string, unknown>, accepted = true): AgentResultRecord | null {
-  const result = listAgentResults(taskId).at(-1) || null;
+export function verifyAgentTaskResult(taskId: string, reviewerAgentRunId: string, evidence: Record<string, unknown>, accepted = true, targetResultId?: string): AgentResultRecord | null {
+  const result = targetResultId
+    ? listAgentResults(taskId).find((candidate) => candidate.result_id === targetResultId) || null
+    : listAgentResults(taskId).at(-1) || null;
   if (!result) return null;
-  result.verification = {
-    status: accepted ? "verified" : "rejected",
-    reviewer_agent_run_id: reviewerAgentRunId,
-    evidence: { ...(result.verification.evidence || {}), ...evidence },
+  const verified: AgentResultRecord = {
+    ...result,
+    verification: {
+      status: accepted ? "verified" : "rejected",
+      reviewer_agent_run_id: reviewerAgentRunId,
+      evidence: { ...(result.verification.evidence || {}), ...evidence },
+    },
   };
-  return write(path.join(AGENT_RESULTS_DIR, encodeURIComponent(taskId), `${encodeURIComponent(result.result_id)}.json`), result);
+  const relational = updatePrimaryAgentResultVerification(verified.result_id, verified.verification);
+  if (relational === false) throw new Error(`Agent result verification target was not found: ${verified.result_id}`);
+  return write(path.join(AGENT_RESULTS_DIR, encodeURIComponent(taskId), `${encodeURIComponent(verified.result_id)}.json`), verified);
 }
 
 export function cancelAgentDag(
@@ -779,6 +892,52 @@ export function cancelAgentDag(
   options: { fenceForDag?: (dagId: string) => { lease_id: string; fencing_token: number } | undefined } = {},
 ): AgentDagRecord {
   return cancelAgentDagInternal(workspaceId, dagId, reason, new Set(), options);
+}
+
+/** Clear pins that would otherwise make a downstream join consume a prior revision. */
+export function invalidateDependencyResultBindingsForRevision(
+  dag: AgentDagRecord,
+  revisionNodeIds: ReadonlySet<string>,
+  timestamp = nowIso(),
+): void {
+  if (!revisionNodeIds.size) return;
+  for (const node of dag.nodes) {
+    let metadata = node.metadata;
+    let changed = false;
+    if (node.depends_on.some((dependencyId) => revisionNodeIds.has(dependencyId)) && isPlainObject(metadata.dependency_result_bindings)) {
+      const bindings = { ...metadata.dependency_result_bindings } as Record<string, unknown>;
+      for (const dependencyId of revisionNodeIds) {
+        if (!(dependencyId in bindings)) continue;
+        delete bindings[dependencyId];
+        changed = true;
+      }
+      if (changed) metadata = { ...metadata, dependency_result_bindings: bindings, dependency_bindings_invalidated_for_revision: timestamp };
+    }
+
+    // A Reviewer pins the exact upstream result it inspected. When a
+    // reviewer-driven rework creates a new result for one of its targets,
+    // release only that target's pin so the next review binds the revised
+    // result. Pins for unaffected parallel targets remain authoritative.
+    if (node.role === "reviewer" && isPlainObject(metadata.review_result_bindings)) {
+      const reviewBindings = { ...metadata.review_result_bindings } as Record<string, unknown>;
+      let reviewBindingsChanged = false;
+      for (const taskId of Object.keys(reviewBindings)) {
+        const reviewedNode = dag.nodes.find((candidate) => candidate.task_id === taskId);
+        if (!reviewedNode || !revisionNodeIds.has(reviewedNode.node_id)) continue;
+        delete reviewBindings[taskId];
+        reviewBindingsChanged = true;
+      }
+      if (reviewBindingsChanged) {
+        metadata = {
+          ...metadata,
+          review_result_bindings: reviewBindings,
+          review_bindings_invalidated_for_revision: timestamp,
+        };
+        changed = true;
+      }
+    }
+    if (changed) node.metadata = metadata;
+  }
 }
 
 /**
@@ -822,7 +981,7 @@ export function pauseAgentDag(
         instruction: "Resume from the saved task state. Do not repeat completed work.",
       },
     };
-    saveAgentTask(task, { recovery: true });
+      saveAgentTask(task, { recovery: true });
     appendAgentMessage({
       workspaceId,
       dagId,
@@ -896,7 +1055,15 @@ function cancelAgentDagInternal(
   // lease and be applied at a loop boundary.  Without an active lease there is
   // no owner to honour the request, so cancelling directly is both safe and
   // required -- otherwise an abandoned running DAG could never be cancelled.
-  if (dag.status === "running" && !fence && requestAgentDagCancellation(workspaceId, dagId, reason)) {
+  const cancellationRequested = dag.status === "running" && !fence && Boolean(requestAgentDagCancellation(workspaceId, dagId, reason));
+  if (cancellationRequested) {
+    // A remote owner will apply this DAG's request at its heartbeat. Propagate
+    // now so active children do not wait for the parent owner's next tick.
+    if (dag.policy.cancel_children_on_parent_cancel) {
+      for (const child of listAgentDags(workspaceId).filter((item) => item.parent_dag_id === dagId && !["completed", "failed", "cancelled"].includes(item.status))) {
+        cancelAgentDagInternal(workspaceId, child.dag_id, `Parent DAG ${dagId} was cancelled: ${reason}`, visited, options);
+      }
+    }
     return dag;
   }
   dag.status = "cancelled";
@@ -986,6 +1153,10 @@ export function retryAgentDag(workspaceId: string, dagId: string, reason: string
     saveAgentTask(task, { recovery: true });
     appendAgentMessage({ workspaceId, dagId, taskId: task.task_id, messageType: "task.progress", correlationId: task.task_id, idempotencyKey: `task.retry:${task.task_id}:${dag.revision + 1}`, payload: { state: dependencyRecovery ? "queued_after_dependency_recovery" : "queued_for_retry", reason }, artifactRefs: [] });
   }
+  // A reviewer-driven revision explicitly re-runs upstream work. Downstream
+  // join nodes must bind the revised result on their next execution; ordinary
+  // retries deliberately retain their existing durable bindings.
+  invalidateDependencyResultBindingsForRevision(dag, revisionNodeIds, timestamp);
   dag.status = "ready";
   dag.revision += 1;
   dag.updated_at = timestamp;
@@ -1015,6 +1186,16 @@ export function getAgentDagRetryPlan(workspaceId: string, dagId: string): AgentD
       retryable: false,
       reason_code: "agent_dag_not_retryable",
       reason: "Only failed or waiting Agent DAGs can enter recovery.",
+      recovery_node_ids: [],
+      revision_node_ids: [],
+      rejected_reviewer_node_ids: [],
+    };
+  }
+  if (listAgentDagGates(workspaceId, dagId).some((gate) => gate.status === "pending" && gate.category === "dispatch_receipt")) {
+    return {
+      retryable: false,
+      reason_code: "agent_dag_dispatch_receipt_pending",
+      reason: "Resolve the dispatch receipt review before retrying this DAG.",
       recovery_node_ids: [],
       revision_node_ids: [],
       rejected_reviewer_node_ids: [],
@@ -1142,22 +1323,152 @@ export function recoverInterruptedAgentDags(workspaceId?: string): AgentDagRecor
       try {
         const timestamp = nowIso();
         let changed = false;
+        let waitingForReceiptReview = false;
+        const receiptRecovery = reconcileDispatchedAgentDagBudgetReservations({
+          workspaceId: currentWorkspaceId,
+          dagId: dag.dag_id,
+          ownerId: `agent-dag-recovery:${process.pid}`,
+          leaseId: recoveryLease.lease_id,
+          fencingToken: recoveryLease.fencing_token,
+        });
+        const reattachReservationIds = new Set(receiptRecovery?.reattach_reservation_ids || []);
+
+        // A prior version recovered only the DAG's active projection and then
+        // unconditionally requeued it.  That can overwrite a terminal task
+        // mirror, or replay an attempt whose durable receipt is ambiguous.
+        // Reconcile the projection with durable records for this generation
+        // before deciding whether a node is safe to replay.
+        const runs = listAgentRuns(currentWorkspaceId).filter((candidate) => candidate.workflow_run_id === dag.dag_id);
+        for (const node of dag.nodes) {
+          const task = getAgentTask(currentWorkspaceId, node.task_id);
+          if (!task) continue;
+          const generation = Number(node.metadata.execution_generation || 0);
+          const nodeRuns = runs.filter((candidate) =>
+            candidate.node_run_id === node.node_id && Number(candidate.metadata.execution_generation || 0) === generation,
+          );
+          const assignedRun = task.assigned_agent_run_id
+            ? runs.find((candidate) => candidate.agent_run_id === task.assigned_agent_run_id) || null
+            : null;
+          const assignedGeneration = Number(assignedRun?.metadata.execution_generation || 0);
+          if (assignedRun && assignedRun.node_run_id === node.node_id
+            && ["running", "waiting_human"].includes(assignedRun.status)
+            && (generation !== assignedGeneration || node.status !== task.status)) {
+            node.status = task.status;
+            node.metadata = {
+              ...node.metadata,
+              execution_generation: assignedGeneration,
+              reconciled_after_restart: true,
+              reconciled_at: timestamp,
+            };
+            changed = true;
+            continue;
+          }
+          const terminalRun = nodeRuns.find((candidate) => candidate.status === "failed" || candidate.status === "cancelled" || candidate.status === "completed");
+          const checkpoint = terminalRun?.session_id ? getLatestTaskCheckpoint(terminalRun.session_id, currentWorkspaceId) : null;
+          const terminalStatus = checkpoint?.status === "failed"
+            ? checkpoint.status
+            : terminalRun?.status === "failed" || terminalRun?.status === "cancelled" || terminalRun?.status === "completed"
+              ? terminalRun.status
+              : null;
+          const terminalEvidenceApplies = node.status === terminalStatus
+            || node.status === "running"
+            || node.status === "accepted"
+            || task.assigned_agent_run_id === terminalRun?.agent_run_id;
+          if (terminalStatus && terminalEvidenceApplies && (node.status !== terminalStatus || task.status !== terminalStatus)) {
+            // Only a current-generation run or checkpoint establishes an
+            // automatic terminal state. A task terminal state without that
+            // evidence is handled as an ambiguous receipt below.
+            if (task.status !== terminalStatus) {
+              task.status = terminalStatus;
+              saveAgentTask(task, { recovery: true });
+            }
+            node.status = terminalStatus;
+            node.metadata = { ...node.metadata, reconciled_after_restart: true, reconciled_at: timestamp };
+            changed = true;
+            continue;
+          }
+          const activeRun = nodeRuns.find((candidate) => candidate.status === "running" || candidate.status === "waiting_human");
+          if (activeRun && node.status !== task.status && ["queued", "accepted", "running", "blocked"].includes(task.status)) {
+            node.status = task.status;
+            node.metadata = { ...node.metadata, reconciled_after_restart: true, reconciled_at: timestamp };
+            changed = true;
+          }
+        }
         for (const node of dag.nodes) {
           if (node.status !== "running" && node.status !== "accepted") continue;
-          for (const run of listAgentRuns(currentWorkspaceId).filter((candidate) =>
-            candidate.workflow_run_id === dag.dag_id &&
-            candidate.node_run_id === node.node_id &&
-            candidate.status === "running"
-          )) {
-            run.status = "failed";
-            run.error_code = "agent_dag_lease_lost";
-            run.error_message = "The Agent DAG execution lease expired before this attempt completed. The node was requeued from its durable checkpoint.";
-            run.finished_at = timestamp;
-            run.metadata = {
-              ...run.metadata,
-              interruption: { kind: "lease_lost", recovered_at: timestamp },
+          const generation = Number(node.metadata.execution_generation || 0);
+          const nodeRuns = runs.filter((candidate) => candidate.node_run_id === node.node_id && Number(candidate.metadata.execution_generation || 0) === generation);
+          const hasDurableReceipt = nodeRuns.some((candidate) => {
+            const binding = candidate.metadata.dispatch_binding;
+            return isReattachableRuntimeWorkerReceipt(dag, node, candidate) &&
+              isPlainObject(binding) && reattachReservationIds.has(String(binding.reservation_id));
+          });
+          const inProcessRun = nodeRuns.find((candidate) => isReattachableInProcessCheckpoint(node, candidate, currentWorkspaceId));
+          const hasInProcessCheckpoint = Boolean(inProcessRun);
+          if (hasDurableReceipt || hasInProcessCheckpoint) {
+            // The runner enters its reattach path from the queued frontier.
+            // Preserve the AgentRun and immutable binding, then queue only the
+            // projection; this cannot create a new Provider request.
+            const task = getAgentTask(currentWorkspaceId, node.task_id);
+            if (task && task.status !== "queued") {
+              task.status = "queued";
+              saveAgentTask(task, { recovery: true });
+            }
+            if (inProcessRun) {
+              inProcessRun.error_code = "agent_dag_lease_lost";
+              inProcessRun.error_message = "The in-process Control Plane owner exited; resume from the durable checkpoint.";
+              saveAgentRun(inProcessRun, { recovery: true });
+            }
+            node.status = "queued";
+            node.metadata = {
+              ...node.metadata,
+              next_execution_origin: hasInProcessCheckpoint ? "replay" : node.metadata.next_execution_origin,
+              recovered_after_restart: true,
+              recovered_after_lease_loss: true,
+              recovered_at: timestamp,
             };
-            saveAgentRun(run);
+            appendAgentDagEvent({
+              workspaceId: dag.workspace_id,
+              dagId: dag.dag_id,
+              nodeId: node.node_id,
+              stateRevision: dag.state_revision,
+              type: "run.resumed",
+              payload: { recovery: "durable_in_process_checkpoint", checkpoint_status: getLatestTaskCheckpoint(inProcessRun?.session_id || "", currentWorkspaceId)?.status || null },
+              idempotencyKey: `dag.recovery.in_process_checkpoint:${dag.dag_id}:${node.node_id}:${generation}`,
+              fence: { lease_id: recoveryLease.lease_id, fencing_token: recoveryLease.fencing_token },
+            });
+            changed = true;
+            continue;
+          }
+          const task = getAgentTask(currentWorkspaceId, node.task_id);
+          if (nodeRuns.length || ["failed", "cancelled", "completed"].includes(task?.status || "")) {
+            // A durable local run without a dispatch receipt cannot prove that
+            // the Provider boundary was not crossed.  It requires explicit
+            // review instead of a blind replay.
+            const existingGate = typeof node.metadata.dispatch_receipt_gate_id === "string"
+              ? getAgentDagGate(currentWorkspaceId, node.metadata.dispatch_receipt_gate_id)
+              : null;
+            const gate = existingGate?.status === "pending" ? existingGate : createAgentDagGate({
+              dag,
+              node,
+              task: task!,
+              config: {
+                gate_type: "input",
+                category: "dispatch_receipt",
+                prompt: `The previous dispatch for "${node.name}" has no verifiable Runtime Worker receipt. Explicitly abandon it before retrying.`,
+                input_schema: { type: "object", properties: { decision: { enum: ["abandon"] } }, required: ["decision"] },
+                auto_resume: true,
+              },
+            });
+            if (task && task.status !== "blocked") {
+              task.status = "blocked";
+              saveAgentTask(task, { recovery: true });
+            }
+            node.status = "blocked";
+            node.metadata = { ...node.metadata, recovery_receipt_review_required: true, dispatch_receipt_gate_id: gate.gate_id, dispatch_reservation_id: typeof nodeRuns[0]?.metadata.dispatch_binding === "object" && nodeRuns[0].metadata.dispatch_binding ? String((nodeRuns[0].metadata.dispatch_binding as Record<string, unknown>).reservation_id || "") : null, error_code: "agent_dag_recovery_dispatch_receipt_required", recovered_at: timestamp };
+            waitingForReceiptReview = true;
+            changed = true;
+            continue;
           }
           node.status = "queued";
           node.metadata = {
@@ -1167,7 +1478,6 @@ export function recoverInterruptedAgentDags(workspaceId?: string): AgentDagRecor
             recovered_after_lease_loss: true,
             recovered_at: timestamp,
           };
-          const task = getAgentTask(currentWorkspaceId, node.task_id);
           if (task) {
             task.status = "queued";
             task.assigned_agent_run_id = null;
@@ -1177,7 +1487,16 @@ export function recoverInterruptedAgentDags(workspaceId?: string): AgentDagRecor
           changed = true;
         }
         const pendingGate = listAgentDagGates(currentWorkspaceId, dag.dag_id).some((gate) => gate.status === "pending");
-        dag.status = pendingGate ? "waiting_human" : "ready";
+        const terminalNodeStatuses = dag.nodes.map((node) => node.status);
+        dag.status = pendingGate || waitingForReceiptReview
+          ? "waiting_human"
+          : terminalNodeStatuses.some((status) => status === "failed")
+            ? "failed"
+            : terminalNodeStatuses.length > 0 && terminalNodeStatuses.every((status) => status === "cancelled")
+              ? "cancelled"
+              : terminalNodeStatuses.length > 0 && terminalNodeStatuses.every((status) => status === "completed" || status === "skipped")
+                ? "completed"
+                : "ready";
         if (changed) dag.revision += 1;
         dag.updated_at = timestamp;
         recovered.push(saveAgentDag(dag, {
@@ -1190,4 +1509,154 @@ export function recoverInterruptedAgentDags(workspaceId?: string): AgentDagRecor
     }
   }
   return recovered;
+}
+
+export interface AggregationFailureRecoveryCandidate {
+  workspace_id: string;
+  dag_id: string;
+  node_ids: string[];
+  reason: string;
+}
+
+/**
+ * Finds historical failed DAGs stranded by the pre dependency-consumer
+ * completion gate. The operation is deliberately narrow and idempotent:
+ * only failed DAGs with an all-join agent node whose persisted completion
+ * issue mentions the old Web-evidence gate are returned.
+ */
+export function planAggregationFailureRecovery(workspaceId?: string): AggregationFailureRecoveryCandidate[] {
+  const dags = workspaceId ? listAgentDags(workspaceId) : listAllAgentDags();
+  const candidates: AggregationFailureRecoveryCandidate[] = [];
+  for (const dag of dags) {
+    if (dag.status !== "failed") continue;
+    const nodeIds = dag.nodes.filter((node) => {
+      if (node.status !== "failed" && node.status !== "blocked") return false;
+      if (node.kind !== "agent_task" || node.join_policy !== "all" || !node.depends_on.length) return false;
+      const task = getAgentTask(dag.workspace_id, node.task_id);
+      const requestedTools = Array.isArray(task?.context.requested_allowed_tools)
+        ? task!.context.requested_allowed_tools.filter((tool): tool is string => typeof tool === "string")
+        : [];
+      if (node.metadata.requires_live_verification === true || node.metadata.evidence_mode === "live_verified" || requestedTools.some((tool) => ["web_search", "web_fetch", "browser_navigate", "browser_snapshot"].includes(tool))) return false;
+      const upstreamComplete = node.depends_on.every((dependencyId) => {
+        const dependency = dag.nodes.find((candidate) => candidate.node_id === dependencyId);
+        const result = dependency ? listAgentResults(dependency.task_id).at(-1) : null;
+        return dependency?.status === "completed" && result?.status === "completed";
+      });
+      if (!upstreamComplete) return false;
+      const result = task ? listAgentResults(task.task_id).at(-1) : null;
+      const issues = result?.verification?.evidence?.completion_contract;
+      const text = JSON.stringify(issues || node.metadata.completion_contract_issues || "");
+      return /(?:requires web research|requires Web evidence|no successful web evidence)/iu.test(text);
+    }).map((node) => node.node_id);
+    const unresolvedNodeIds = dag.nodes
+      .filter((node) => node.status === "failed" || node.status === "blocked")
+      .map((node) => node.node_id);
+    if (unresolvedNodeIds.some((nodeId) => !nodeIds.includes(nodeId))) continue;
+    const hasOtherPendingGate = listAgentDagGates(dag.workspace_id, dag.dag_id).some((gate) =>
+      gate.status === "pending" && !(gate.category === "completion_contract" && dag.nodes.some((node) =>
+        nodeIds.includes(node.node_id) &&
+        node.metadata.completion_limit_gate_id === gate.gate_id &&
+        gate.node_id === node.node_id && gate.task_id === node.task_id
+      ))
+    );
+    if (hasOtherPendingGate) continue;
+    if (nodeIds.length) candidates.push({
+      workspace_id: dag.workspace_id,
+      dag_id: dag.dag_id,
+      node_ids: nodeIds,
+      reason: "legacy_aggregation_web_evidence_gate",
+    });
+  }
+  return candidates;
+}
+
+/** Applies a planned repair, or returns the same plan in dry-run mode. */
+export function repairAggregationFailureDags(input: { workspaceId?: string; dagId?: string; dryRun?: boolean; actor?: string }): AggregationFailureRecoveryCandidate[] {
+  const plan = planAggregationFailureRecovery(input.workspaceId).filter((candidate) => !input.dagId || candidate.dag_id === input.dagId);
+  if (input.dryRun !== false) return plan;
+  const actor = input.actor || "system:aggregation-recovery";
+  const repaired: AggregationFailureRecoveryCandidate[] = [];
+  for (const candidate of plan) {
+    const lease = acquireAgentDagLease({ workspaceId: candidate.workspace_id, dagId: candidate.dag_id, ownerId: `agent-dag-aggregation-repair:${process.pid}` });
+    if (!lease) continue;
+    try {
+      const repair = () => runJsonStorageTransaction(() => {
+        // Re-plan under the lease so a concurrent retry or state edit cannot
+        // turn a formerly eligible historical DAG into a repair target.
+        const current = planAggregationFailureRecovery(candidate.workspace_id)
+          .find((item) => item.dag_id === candidate.dag_id);
+        const dag = getAgentDag(candidate.workspace_id, candidate.dag_id);
+        if (!current || !dag || dag.status !== "failed") return false;
+        // Pin every upstream result before the repaired join can be queued.
+        // Existing pins are authoritative: a dangling or non-completed pin is
+        // evidence loss, not an invitation to silently adopt a newer result.
+        for (const nodeId of current.node_ids) {
+          const node = dag.nodes.find((item) => item.node_id === nodeId);
+          if (!node) return false;
+          const bindings = isPlainObject(node.metadata.dependency_result_bindings)
+            ? { ...node.metadata.dependency_result_bindings } as Record<string, unknown>
+            : {};
+          for (const dependencyId of node.depends_on) {
+            const dependency = dag.nodes.find((item) => item.node_id === dependencyId);
+            if (!dependency) return false;
+            const results = listAgentResults(dependency.task_id);
+            const existing = isPlainObject(bindings[dependencyId]) ? bindings[dependencyId] as Record<string, unknown> : null;
+            const pinnedResultId = typeof existing?.result_id === "string" ? existing.result_id : null;
+            const result = pinnedResultId
+              ? results.find((item) => item.result_id === pinnedResultId)
+              : results.at(-1);
+            if (!result || result.status !== "completed" || (existing && !pinnedResultId)) return false;
+            if (!existing) bindings[dependencyId] = {
+              result_id: result.result_id,
+              state_revision: result.state_revision ?? null,
+              generated_at: result.generated_at ?? result.created_at,
+              bound_at: nowIso(),
+            };
+          }
+          node.metadata = { ...node.metadata, dependency_result_bindings: bindings };
+        }
+        let changed = false;
+        const cancelledGateIds: string[] = [];
+        for (const nodeId of current.node_ids) {
+          const node = dag.nodes.find((item) => item.node_id === nodeId);
+          const task = node ? getAgentTask(dag.workspace_id, node.task_id) : null;
+          if (!node || !task || !["failed", "blocked"].includes(node.status)) continue;
+          const legacyGateId = typeof node.metadata.completion_limit_gate_id === "string"
+            ? node.metadata.completion_limit_gate_id
+            : null;
+          const legacyGate = legacyGateId ? getAgentDagGate(dag.workspace_id, legacyGateId) : null;
+          if (legacyGate && legacyGate.status === "pending" && legacyGate.category === "completion_contract" && legacyGate.dag_id === dag.dag_id && legacyGate.node_id === node.node_id && legacyGate.task_id === task.task_id) {
+            legacyGate.status = "cancelled";
+            legacyGate.response = { reason: "obsolete_legacy_aggregation_web_evidence_gate" };
+            legacyGate.resolved_at = nowIso();
+            legacyGate.resolved_by = actor;
+            writePrimaryAgentDagGate(legacyGate);
+            write(scopedTarget(AGENT_DAG_GATES_DIR, legacyGate.workspace_id, legacyGate.gate_id), legacyGate);
+            appendAgentMessage({ workspaceId: legacyGate.workspace_id, dagId: legacyGate.dag_id, taskId: legacyGate.task_id, messageType: "gate.resolved", correlationId: legacyGate.gate_id, idempotencyKey: `gate.cancelled:legacy-aggregation:${legacyGate.gate_id}`, payload: { gate_id: legacyGate.gate_id, status: "cancelled", reason: "obsolete_legacy_aggregation_web_evidence_gate" }, artifactRefs: [] });
+            cancelledGateIds.push(legacyGate.gate_id);
+          }
+          node.status = "queued";
+          const metadata = { ...node.metadata };
+          for (const key of ["completion_attempts", "completion_no_progress_count", "completion_last_progress_key", "completion_contract_issues", "completion_limit_reason", "completion_limit_gate_id"]) delete metadata[key];
+          node.metadata = { ...metadata, recovery_reason: current.reason, recovery_actor: actor, recovery_repaired_at: nowIso(), next_execution_origin: "recovery" };
+          task.status = "queued";
+          task.assigned_agent_run_id = null;
+          saveAgentTask(task, { recovery: true });
+          changed = true;
+        }
+        if (!changed) return false;
+        dag.status = "ready";
+        dag.revision += 1;
+        dag.updated_at = nowIso();
+        saveAgentDag(dag, { recovery: true, fence: { lease_id: lease.lease_id, fencing_token: lease.fencing_token } });
+        appendAgentDagEvent({ workspaceId: dag.workspace_id, dagId: dag.dag_id, nodeId: dag.dag_id, stateRevision: dag.state_revision, type: "run.resumed", payload: { recovery: "legacy_aggregation_web_evidence_gate", actor, node_ids: current.node_ids, cancelled_gate_ids: cancelledGateIds }, idempotencyKey: `dag.recovery.aggregation:${dag.dag_id}:${dag.revision}` });
+        return true;
+      });
+      const changed = withWorkflowRuntimeRelationalTransaction(repair) ?? repair();
+      if (changed) repaired.push(candidate);
+    } finally {
+      releaseAgentDagLease(lease);
+    }
+  }
+  return repaired;
 }

@@ -186,6 +186,77 @@ export const NODE_LIFECYCLE = defineLifecycle<NodeStatus>({
   recoveryTransitions: { running: ["ready"], failed: ["ready"], cancelled: ["ready"] },
 });
 
+/**
+ * Product-facing Workflow projections intentionally have a smaller vocabulary
+ * than the persisted AgentDag/Run records.  Keep that vocabulary here so
+ * projections, API types, and terminal checks cannot drift independently.
+ */
+export const WORKFLOW_RUN_STATUSES = [
+  "queued",
+  "running",
+  "waiting_human",
+  "completed",
+  "failed",
+  "cancelled",
+] as const;
+export type WorkflowRunStatus = (typeof WORKFLOW_RUN_STATUSES)[number];
+export const WORKFLOW_RUN_LIFECYCLE = defineLifecycle<WorkflowRunStatus>({
+  name: "WorkflowRun",
+  values: WORKFLOW_RUN_STATUSES,
+  initial: "queued",
+  active: ["queued", "running"],
+  waiting: ["waiting_human"],
+  successful: ["completed"],
+  unsuccessful: ["failed", "cancelled"],
+  terminal: ["completed", "failed", "cancelled"],
+  transitions: {
+    queued: ["running", "waiting_human", "completed", "failed", "cancelled"],
+    running: ["waiting_human", "completed", "failed", "cancelled"],
+    waiting_human: ["running", "completed", "failed", "cancelled"],
+    completed: [],
+    failed: [],
+    cancelled: [],
+  },
+  recoveryTransitions: {
+    failed: ["running"],
+    cancelled: ["running"],
+  },
+});
+
+export const WORKFLOW_NODE_STATUSES = [
+  "queued",
+  "running",
+  "waiting_human",
+  "completed",
+  "failed",
+  "cancelled",
+  "skipped",
+] as const;
+export type WorkflowNodeStatus = (typeof WORKFLOW_NODE_STATUSES)[number];
+export const WORKFLOW_NODE_LIFECYCLE = defineLifecycle<WorkflowNodeStatus>({
+  name: "WorkflowNode",
+  values: WORKFLOW_NODE_STATUSES,
+  initial: "queued",
+  active: ["queued", "running"],
+  waiting: ["waiting_human"],
+  successful: ["completed", "skipped"],
+  unsuccessful: ["failed", "cancelled"],
+  terminal: ["completed", "failed", "cancelled", "skipped"],
+  transitions: {
+    queued: ["running", "waiting_human", "completed", "failed", "cancelled", "skipped"],
+    running: ["waiting_human", "completed", "failed", "cancelled"],
+    waiting_human: ["running", "completed", "failed", "cancelled", "skipped"],
+    completed: [],
+    failed: [],
+    cancelled: [],
+    skipped: [],
+  },
+  recoveryTransitions: {
+    failed: ["running"],
+    cancelled: ["running"],
+  },
+});
+
 export const SESSION_STATUSES = ["draft", "planning", "ready_to_run", "running", "waiting_human", "completed", "failed", "cancelled"] as const;
 export type SessionStatus = (typeof SESSION_STATUSES)[number];
 export const SESSION_LIFECYCLE = defineLifecycle<SessionStatus>({
@@ -196,16 +267,28 @@ export const SESSION_LIFECYCLE = defineLifecycle<SessionStatus>({
   waiting: ["waiting_human"],
   successful: ["completed"],
   unsuccessful: ["failed", "cancelled"],
-  terminal: [],
+  // A Session is terminal once the current conversation/task has settled.
+  // Re-opening one for a follow-up is an explicit recovery action (see
+  // recoveryTransitions), rather than a normal lifecycle transition. This
+  // keeps projections and streams able to rely on a stable terminal contract.
+  terminal: ["completed", "failed", "cancelled"],
   transitions: {
     draft: ["planning", "ready_to_run", "running", "waiting_human", "completed", "failed", "cancelled"],
     planning: ["draft", "ready_to_run", "running", "waiting_human", "completed", "failed", "cancelled"],
     ready_to_run: ["draft", "planning", "running", "waiting_human", "completed", "failed", "cancelled"],
     running: ["draft", "planning", "ready_to_run", "waiting_human", "completed", "failed", "cancelled"],
     waiting_human: ["draft", "planning", "ready_to_run", "running", "completed", "failed", "cancelled"],
-    completed: ["draft", "planning", "ready_to_run", "running", "waiting_human"],
-    failed: ["draft", "planning", "ready_to_run", "running", "waiting_human"],
-    cancelled: ["draft", "planning", "ready_to_run", "running", "waiting_human"],
+    completed: [],
+    failed: [],
+    cancelled: [],
+  },
+  // A new user message may intentionally reopen a settled Session. Keep this
+  // escape hatch explicit so ordinary writes cannot silently mutate a
+  // terminal record back into an active state.
+  recoveryTransitions: {
+    completed: ["draft"],
+    failed: ["draft"],
+    cancelled: ["draft"],
   },
 });
 

@@ -1,14 +1,16 @@
 // DOM-level regression coverage for the Task workspace right rail tab
-// contract (TW-01 D1/D4/D6): the Workflow / Outputs / Preview tab strip, the
-// Outputs grouping, and the rail Preview mount slot. Rendered with the real
+// contract (TW-01 D1/D4/D6): the Workflow / Outputs / Workspace / Preview tab strip,
+// Outputs grouping, Workbench entry point, and rail Preview mount slot. Rendered with the real
 // app.js functions through test/helpers/app-render-harness.mjs — no browser
 // required.
 
 import test from "node:test";
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 
 import { createAppRenderHarness, createStudioState, readAppSource } from "./helpers/app-render-harness.mjs";
 import { deriveTaskGuidance } from "../src/task-guidance-model.js";
+import { isGeneratedFileChangeSet } from "../src/workboard-files-model.js";
 import {
   agentStepInspectionPresentation,
   buildTaskWorkflowGraph,
@@ -16,6 +18,7 @@ import {
   clampTaskRailWidth,
   effectiveAgentDelegationForInspection,
   groupAgentOutputs,
+  hasTaskActivity,
   hasTaskBreakdown,
   normalizeGuideSteps,
   pendingAgentDagGateForStep,
@@ -29,6 +32,10 @@ import {
 } from "../src/task-workspace-model.js";
 import { buildTaskExecutionRouteModel, taskExecutionRouteLabel } from "../src/task-execution-route-model.js";
 import { isAgentDelegationRunning } from "../src/agent-run-status-model.js";
+import { genericStatusTone } from "../src/lifecycle-status-model.js";
+import { createTaskWorkbenchModel } from "../src/task-workbench-model.js";
+import { buildTaskTimeline, filterTaskTimeline, taskTimelineFilters } from "../src/task-timeline-model.js";
+import { createTaskActivityView } from "../src/task-activity-view.js";
 import {
   agentFieldLabel,
   buildSubAgentConversationPresentation,
@@ -67,12 +74,14 @@ const RAIL_UI = {
 };
 
 function createRailHarness(stateOverrides = {}) {
+  const taskWorkbenchModel = createTaskWorkbenchModel();
+  const taskActivityView = createTaskActivityView();
   const state = createStudioState({
     ui: { ...RAIL_UI, ...(stateOverrides.ui || {}) },
     browserPreview: { viewport: "desktop", debugOpen: false, ...(stateOverrides.browserPreview || {}) },
   });
   const harness = createAppRenderHarness({
-    functions: ["renderTaskWorkspaceRail"],
+    functions: ["renderTaskWorkspaceRail", "renderTaskExecutionCenterTrigger"],
     exclude: [
       "activeTaskPreview",
       "buildTaskExperience",
@@ -81,11 +90,15 @@ function createRailHarness(stateOverrides = {}) {
       "renderTaskTechnicalSection",
       "buildTaskResultItems",
       "getWorkspaceMissionSpec",
+      "renderDesktopWorkspaceBrowser",
     ],
     globals: {
       deriveTaskGuidance,
+      isGeneratedFileChangeSet,
+      dagProposalReviewPresentation: () => ({ visible: false, blocked: false }),
       normalizeGuideSteps,
       buildTaskWorkflowGraph,
+      hasTaskActivity,
       hasTaskBreakdown,
       buildTaskRunbook,
       taskProgressPresentation,
@@ -100,14 +113,21 @@ function createRailHarness(stateOverrides = {}) {
       clampTaskRailWidth,
       TASK_RAIL_MIN_WIDTH,
       TASK_RAIL_MAX_WIDTH,
-      TASK_RAIL_TAB_LABELS: { task: "Workflow", outputs: "Outputs", preview: "Preview" },
+      TASK_RAIL_TAB_LABELS: { task: "Workflow", outputs: "Outputs", workspace: "Workspace", preview: "Preview" },
+      TASK_WORKBENCH_WORKSPACE_LABELS: { explorer: "Explorer", changes: "Changes" },
+      taskWorkbenchModel,
       buildTaskExecutionRouteModel,
       taskExecutionRouteLabel,
+      buildTaskTimeline,
+      filterTaskTimeline,
+      taskTimelineFilters,
       isAgentDelegationRunning,
+      genericStatusTone,
       agentFieldLabel,
       buildSubAgentConversationPresentation,
       visibleAgentResultEntries,
       parseAgentStructuredResult,
+      taskActivityView,
       desktopHost: { preview: {} },
       activeTaskPreview: () => null,
       renderTaskResults: () => '<div data-test-final-outputs>FINAL OUTPUTS</div>',
@@ -115,13 +135,14 @@ function createRailHarness(stateOverrides = {}) {
       renderTaskTechnicalSection: () => "",
       buildTaskResultItems: () => ({ resultItems: [] }),
       getWorkspaceMissionSpec: () => null,
+      renderDesktopWorkspaceBrowser: () => '<div data-test-workspace-explorer>EXPLORER</div>',
       buildTaskExperience: (detail) => ({
         guidance: deriveTaskGuidance(detail, { proposalStatus: state.planner.activeProposal?.status || "" }),
       }),
     },
     state,
   });
-  return { state, sandbox: harness.sandbox, ...harness.fns };
+  return { state, taskWorkbenchModel, sandbox: harness.sandbox, ...harness.fns };
 }
 
 function previewState() {
@@ -141,15 +162,15 @@ function createPreviewRailHarness(stateOverrides = {}) {
   return harness;
 }
 
-test("DAG tasks render Workflow and Outputs without an unavailable Preview tab", () => {
+test("DAG tasks render Workflow, Outputs, and Workspace without an unavailable Preview tab", () => {
   const { renderTaskWorkspaceRail } = createRailHarness();
   const html = renderTaskWorkspaceRail(railDetail());
   assert.match(html, /class="task-workspace-rail-tabs"/);
-  assert.match(html, /--task-rail-tab-count:2/);
+  assert.match(html, /--task-rail-tab-count:3/);
   const tabs = [...html.matchAll(/data-action="select-task-rail-tab" data-tab="(\w+)">(\w+)</g)].map(
     (match) => [match[1], match[2]],
   );
-  assert.deepEqual(tabs, [["task", "Workflow"], ["outputs", "Outputs"]]);
+  assert.deepEqual(tabs, [["task", "Workflow"], ["outputs", "Outputs"], ["workspace", "Workspace"]]);
   assert.match(html, /aria-label="Task activity"/);
   assert.match(html, /<strong>Task activity<\/strong>/);
   assert.match(html, /Assigned tasks, workflow, and outputs/);
@@ -185,7 +206,28 @@ test("rail stays hidden until requested", () => {
   assert.equal(renderTaskWorkspaceRail(railDetail()), "");
 });
 
-test("Reviewer rejection opens the untouched Guide rail with the recovery action", () => {
+test("a plain Provider follow-up cannot mount Task activity even when a previous task left the rail open", () => {
+  const { renderTaskWorkspaceRail } = createRailHarness({
+    ui: { taskRailCollapsed: false, taskRailVisibilityTouched: true },
+  });
+  assert.equal(renderTaskWorkspaceRail({
+    session: { session_id: "weather-follow-up", status: "completed" },
+    messages: [{ role: "orchestrator", content: { text: "请告诉我您的城市。" } }],
+  }), "");
+});
+
+test("a pending approval keeps Task activity visible without other execution records", () => {
+  const { renderTaskWorkspaceRail } = createRailHarness({
+    ui: { taskRailCollapsed: false, taskRailVisibilityTouched: true },
+  });
+  const html = renderTaskWorkspaceRail({
+    session: { session_id: "approval-only", status: "waiting_human" },
+    pending_approvals: [{ approval_id: "approval-1", status: "pending", summary: "Approve access" }],
+  });
+  assert.match(html, /Task activity/);
+});
+
+test("Reviewer rejection opens the Guide rail without duplicating main recovery", () => {
   const { renderTaskWorkspaceRail } = createRailHarness({
     ui: { taskRailCollapsed: false, taskRailVisibilityTouched: false },
   });
@@ -207,8 +249,8 @@ test("Reviewer rejection opens the untouched Guide rail with the recovery action
     },
     agent_delegations: [{ node_id: "review", status: "blocked", agent_name: "Reviewer" }],
   }));
-  assert.match(html, /data-action="retry-task-agent-dag"/);
-  assert.match(html, /Revise and retry/);
+  assert.doesNotMatch(html, /data-action="retry-task-agent-dag"/);
+  assert.match(html, /Revision requested/);
 });
 
 test("manual collapse remains authoritative when a task needs recovery", () => {
@@ -231,15 +273,173 @@ test("manual collapse remains authoritative when a task needs recovery", () => {
   })), "");
 });
 
-test("Workflow tab is the default while work is running and only shows the DAG", () => {
+test("Task activity starts compact while work is running and reveals the DAG on demand", () => {
   const { renderTaskWorkspaceRail } = createRailHarness();
   const html = renderTaskWorkspaceRail(railDetail());
   assert.match(html, /aria-selected="true" class="selected" data-action="select-task-rail-tab" data-tab="task"/);
   assert.match(html, /<section class="task-guide-rail task-workflow-rail"/);
+  assert.match(html, /<h3>Task activity<\/h3>/);
+  assert.match(html, /<details class="task-workflow-details" data-task-guide-group="[^"]*" >/);
+  assert.match(html, /<summary>Workflow details/);
   assert.match(html, /class="task-workflow-map"/);
+  assert.match(html, /<h3>Recent activity<\/h3>/);
   assert.ok(!html.includes("task-context-panel"));
   assert.ok(!html.includes("task-output-rail"));
   assert.ok(!html.includes("task-preview-surface"));
+});
+
+test("Task Activity disclosures retain an explicit foreground hit-test layer", () => {
+  const styles = readFileSync(new URL("../src/styles.css", import.meta.url), "utf8");
+  assert.match(styles, /\.task-workspace-rail-body\s*\{[\s\S]*?position:\s*relative;[\s\S]*?z-index:\s*1;/);
+  assert.match(styles, /\.task-workspace-rail-stack\s*\{[\s\S]*?pointer-events:\s*auto;/);
+  assert.match(styles, /\.task-workflow-details > summary,[\s\S]*?\.task-activity-panel > summary\s*\{[\s\S]*?z-index:\s*2;[\s\S]*?pointer-events:\s*auto;/);
+  assert.match(styles, /\.task-activity-item\s*\{[\s\S]*?z-index:\s*2;[\s\S]*?pointer-events:\s*auto;/);
+});
+
+test("conversation workspace reserves a usable chat track and scrolls its center surface", () => {
+  const styles = readFileSync(new URL("../src/styles.css", import.meta.url), "utf8");
+  assert.match(styles, /\.task-workspace-grid > \.desktop-center\s*\{[\s\S]*?overflow-y:\s*auto;/u);
+  assert.match(styles, /\.conversation-first-workbench\s*\{[\s\S]*?grid-template-rows:\s*auto auto minmax\(450px, 1fr\);[\s\S]*?height:\s*auto;[\s\S]*?overflow:\s*visible;/u);
+  assert.match(styles, /\.task-center-conversation\s*\{[\s\S]*?grid-row:\s*3;[\s\S]*?min-height:\s*450px;/u);
+  assert.match(styles, /\.orchestrator-chat-panel\.task-conversation-panel\s*\{[\s\S]*?grid-template-rows:\s*minmax\(200px, 1fr\) auto;/u);
+});
+
+test("a Human Gate opens Workflow details so its decision controls remain visible", () => {
+  const { renderTaskWorkspaceRail } = createRailHarness();
+  const html = renderTaskWorkspaceRail(railDetail({
+    agent_dag: {
+      dag_id: "dag-gate",
+      status: "waiting_human",
+      nodes: [{ node_id: "approval", name: "Human Gate", kind: "human_gate", status: "waiting_human" }],
+    },
+    agent_delegations: [],
+    agent_dag_gates: [{
+      gate_id: "gate-approval",
+      dag_id: "dag-gate",
+      node_id: "approval",
+      status: "pending",
+      gate_type: "approval",
+      prompt: "Approve the release?",
+    }],
+  }));
+  assert.match(html, /<details class="task-workflow-details" data-task-guide-group="[^"]*" open>/);
+  assert.match(html, /Approve the release\?/);
+  assert.match(html, /data-action="resolve-task-agent-dag-gate"/);
+});
+
+test("execution center prioritizes a pending receipt gate over failed sibling status", () => {
+  const { renderTaskExecutionCenterTrigger } = createRailHarness();
+  const html = renderTaskExecutionCenterTrigger(railDetail({
+    session: { status: "waiting_human" },
+    task_checkpoint: { status: "failed" },
+    agent_dag: {
+      dag_id: "dag-receipt",
+      status: "waiting_human",
+      nodes: [
+        { node_id: "failed", name: "Prior attempt", status: "failed", depends_on: [] },
+        { node_id: "receipt", name: "Recovery", status: "waiting_human", depends_on: ["failed"] },
+      ],
+    },
+    agent_delegations: [
+      { node_id: "failed", status: "failed" },
+      { node_id: "receipt", status: "waiting_human" },
+    ],
+    agent_dag_gates: [{ dag_id: "dag-receipt", status: "pending", category: "dispatch_receipt" }],
+  }));
+  assert.match(html, /task-execution-center-trigger warn/);
+  assert.match(html, />Waiting for you<\/span><b>0\/2<\/b>/);
+  assert.doesNotMatch(html, />Failed/);
+});
+
+test("Workflow rail exposes verification when the completed current DAG has unverified results", () => {
+  const { renderTaskWorkspaceRail } = createRailHarness({
+    ui: { taskRailTab: "task", taskRailUserSelected: true },
+  });
+  const html = renderTaskWorkspaceRail(railDetail({
+    session: { status: "completed" },
+    task_checkpoint: { status: "failed" },
+    mission_spec_contract: { executionContract: { status: "awaiting_acceptance" } },
+    agent_dag: {
+      dag_id: "dag-current",
+      status: "completed",
+      nodes: [{ node_id: "worker", name: "Worker", status: "completed" }],
+    },
+    agent_delegations: [{
+      dag_id: "dag-current",
+      node_id: "worker",
+      status: "completed",
+      agent_name: "Worker",
+      acceptance_result: { status: "pending" },
+    }],
+  }));
+  assert.match(html, /Verification required/);
+  assert.match(html, /1 of 1 succeeded/);
+  assert.doesNotMatch(html, /Review failure/);
+});
+
+test("receipt review opens the current Workflow rail", () => {
+  let rendered = false;
+  let timelineLoaded = false;
+  const state = createStudioState({
+    selectedSessionId: "session-receipt",
+    workspaceDetail: { session: { session_id: "session-receipt" } },
+    ui: { ...RAIL_UI, taskRailCollapsed: true, taskRailVisibilityTouched: false },
+  });
+  const { fns } = createAppRenderHarness({
+    functions: ["openTaskActivityRail"],
+    exclude: ["renderTaskWorkspaceSurface"],
+    globals: {
+      taskWorkbenchModel: {
+        setActiveSession: () => {},
+        selectView: () => {},
+        openView: () => Promise.resolve(),
+      },
+      renderTaskWorkspaceSurface: () => { rendered = true; },
+      taskActivityController: { loadTimelineDetails: () => { timelineLoaded = true; } },
+    },
+    state,
+  });
+  fns.openTaskActivityRail();
+  assert.equal(state.ui.taskRailTab, "task");
+  assert.equal(state.ui.taskRailCollapsed, false);
+  assert.equal(state.ui.taskRailVisibilityTouched, true);
+  assert.equal(rendered, true);
+  assert.equal(timelineLoaded, true);
+});
+
+test("task refresh preserves activity scroll without applying it to another session", () => {
+  const state = createStudioState({ activeNav: "orchestrator", workspaceDetail: { session: { session_id: "scroll-session" } } });
+  let activity = { scrollTop: 480 };
+  const frames = [];
+  const { fns } = createAppRenderHarness({
+    functions: ["captureTaskWorkspaceScroll", "restoreTaskWorkspaceScroll"],
+    state,
+    globals: {
+      TASK_CONVERSATION_PIN_THRESHOLD_PX: 80,
+      document: { querySelector: (selector) => selector === ".task-workspace-rail-body" ? activity : null },
+      window: { scrollX: 0, scrollY: 0, matchMedia: () => ({ matches: false }), requestAnimationFrame: (fn) => frames.push(fn) },
+    },
+  });
+  const snapshot = fns.captureTaskWorkspaceScroll();
+  activity = { scrollTop: 0 };
+  fns.restoreTaskWorkspaceScroll(snapshot);
+  assert.equal(activity.scrollTop, 480);
+  state.workspaceDetail.session.session_id = "another-session";
+  activity.scrollTop = 12;
+  frames.forEach((fn) => fn());
+  fns.restoreTaskWorkspaceScroll(snapshot);
+  assert.equal(activity.scrollTop, 12);
+});
+
+test("Workflow disclosure retains the user's selection across refreshed task renders", () => {
+  const { state, renderTaskWorkspaceRail } = createRailHarness({ ui: { taskRailTab: "task", taskRailUserSelected: true } });
+  const detail = railDetail({ session: { session_id: "disclosure-session" } });
+  state.ui.taskGuideGroupsExpanded["workflow:disclosure-session"] = true;
+  for (let refresh = 0; refresh < 2; refresh += 1) {
+    assert.match(renderTaskWorkspaceRail(detail), /class="task-workflow-details" data-task-guide-group="workflow:disclosure-session" open/);
+  }
+  state.ui.taskGuideGroupsExpanded["workflow:disclosure-session"] = false;
+  assert.doesNotMatch(renderTaskWorkspaceRail(detail), /class="task-workflow-details"[^>]*\bopen/);
 });
 
 test("Workflow status separates failed and skipped nodes from succeeded progress", () => {
@@ -305,7 +505,7 @@ test("a review-ready Proposal is actionable inside the Workflow tab", () => {
   assert.ok(!html.includes("Workflow ready for review"));
 });
 
-test("Guide projects one canonical Start workflow action for a confirmed Proposal", () => {
+test("Guide shows readiness while the main guidance owns Start workflow", () => {
   const { state, renderTaskWorkspaceRail } = createRailHarness();
   state.planner.activeProposal = { proposal_id: "proposal-1", status: "confirmed" };
   state.ui.taskRailTab = "task";
@@ -316,7 +516,7 @@ test("Guide projects one canonical Start workflow action for a confirmed Proposa
     agent_delegations: [],
   }));
   assert.match(html, /<span class="badge success">Ready<\/span>/);
-  assert.equal((html.match(/data-action="launch-proposal-run"/g) || []).length, 1);
+  assert.equal((html.match(/data-action="launch-proposal-run"/g) || []).length, 0);
 });
 
 test("Outputs tab renders final deliverables and the supporting group", () => {
@@ -363,6 +563,21 @@ test("user-selected tab wins over the model default", () => {
   assert.match(html, /aria-selected="true" class="selected" data-action="select-task-rail-tab" data-tab="outputs"/);
 });
 
+test("Workspace tab keeps Explorer and Changes without a duplicate Processes view", () => {
+  const { taskWorkbenchModel, renderTaskWorkspaceRail } = createRailHarness({
+    ui: { taskRailTab: "workspace", taskRailUserSelected: true },
+  });
+  const detail = railDetail({ session: { session_id: "workbench-session" } });
+  taskWorkbenchModel.setActiveSession("workbench-session");
+  taskWorkbenchModel.selectWorkspaceView("workbench-session", "processes");
+  const html = renderTaskWorkspaceRail(detail);
+  assert.match(html, /data-workspace-view="explorer">Explorer/);
+  assert.match(html, /data-workspace-view="changes">Changes/);
+  assert.ok(!html.includes('data-workspace-view="processes"'));
+  assert.ok(!html.includes("DAG and Agent processes"));
+  assert.match(html, /data-test-workspace-explorer/);
+});
+
 test("app.js source contract: rail tabs, Preview docking, and pin threshold stay wired", () => {
   const source = readAppSource();
   // renderTaskWorkspaceRail wires only the task surfaces that actually exist.
@@ -371,12 +586,14 @@ test("app.js source contract: rail tabs, Preview docking, and pin threshold stay
   const rail = source.slice(railStart, railEnd);
   assert.match(rail, /taskWorkspaceRailTabs\(detail\)/);
   assert.match(rail, /taskWorkspaceDefaultRailTab\(detail\)/);
-  assert.match(rail, /state\.ui\.taskRailUserSelected \? state\.ui\.taskRailTab : fallback/);
+  assert.match(rail, /taskWorkbenchModel\.setActiveSession/);
+  assert.match(rail, /taskWorkbenchModel\.selectView/);
+  assert.match(rail, /renderTaskWorkbenchWorkspace\(detail\)/);
   assert.match(rail, /class="task-workspace-rail-tabs"/);
   assert.match(rail, /data-action="select-task-rail-tab"/);
   assert.match(rail, /renderTaskOutputsRail\(detail\)/);
   assert.match(rail, /renderTaskPreviewSurface\("rail"\)/);
-  assert.match(rail, /railBody = renderTaskGuideRail\(detail\)/);
+  assert.match(rail, /renderTaskGuideRail\(detail\).*taskActivityView\.renderTaskActivityTimeline\(detail, state\.ui\)/);
   assert.ok(!rail.includes('"task",\n    ...modelTabs'));
   // Preview opened from Outputs no longer forces the expanded center surface.
   const openStart = source.indexOf("async function previewDesktopWorkspaceSite");
@@ -399,6 +616,7 @@ test("app.js source contract: rail tabs, Preview docking, and pin threshold stay
   const refreshEnd = source.indexOf("function render()", refreshStart);
   const refresh = source.slice(refreshStart, refreshEnd);
   assert.match(refresh, /shell\.classList\.remove\("task-shell-home"\)/);
+  assert.match(refresh, /renderDesktopWorkspaceTreeSurface\(\)/);
   assert.match(refresh, /renderTaskExecutionCenterTrigger\(state\.workspaceDetail\)/);
   assert.match(refresh, /actions\.innerHTML = `\$\{state\.ui\.taskConversationVisible[\s\S]+renderTaskExecutionCenterTrigger/u);
   // Cross-task navigation removes an open Agent drawer before asynchronous
@@ -406,7 +624,7 @@ test("app.js source contract: rail tabs, Preview docking, and pin threshold stay
   const navigationStart = source.indexOf("async function openSessionFromCommand");
   const navigationEnd = source.indexOf("async function openWorkspaceFocusPanel", navigationStart);
   const navigation = source.slice(navigationStart, navigationEnd);
-  assert.match(navigation, /closeAgentEventStream\(\)/);
+  assert.match(navigation, /agentInspectionController\.closeStream\(\)/);
   assert.match(navigation, /delegationDrawer\?\.remove\(\)/);
 });
 

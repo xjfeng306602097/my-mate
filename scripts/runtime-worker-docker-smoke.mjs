@@ -1,9 +1,11 @@
-import { spawn, spawnSync } from "node:child_process";
+import { spawn } from "node:child_process";
+import { randomBytes } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { resolveRuntimeWorkerImage } from "./runtime-worker-release.mjs";
+import { executeSmokeCommand } from "./smoke-command.mjs";
 
 const __filename = fileURLToPath(import.meta.url);
 const repoRoot = path.resolve(path.dirname(__filename), "..");
@@ -15,18 +17,44 @@ const gatewayBaseUrl = `http://127.0.0.1:${gatewayPort}`;
 const image = resolveRuntimeWorkerImage();
 const keepData = process.env.MY_MATE_DOCKER_SMOKE_KEEP_DATA === "true";
 const superviseTimeoutSeconds = Number(process.env.MY_MATE_DOCKER_SMOKE_TIMEOUT_SECONDS || 90);
+const faultMode = (process.env.MY_MATE_DOCKER_SMOKE_FAULT || "").trim().toLowerCase();
+if (faultMode && faultMode !== "sigkill") {
+  throw new Error(`Unsupported MY_MATE_DOCKER_SMOKE_FAULT: ${faultMode}`);
+}
+const faultTimeoutSeconds = Number(process.env.MY_MATE_DOCKER_SMOKE_FAULT_TIMEOUT_SECONDS || 8);
+if (faultMode === "sigkill" && (!Number.isInteger(faultTimeoutSeconds) || faultTimeoutSeconds < 6 || faultTimeoutSeconds > 30)) {
+  throw new Error("MY_MATE_DOCKER_SMOKE_FAULT_TIMEOUT_SECONDS must be an integer between 6 and 30.");
+}
+const managerId = `docker-smoke-${process.pid}-${Date.now()}`;
+// Keep the smoke self-contained: the gateway is intentionally auth-enabled,
+// so use a process-local credential instead of depending on a developer's
+// shell configuration or persisted CLI config.
+const apiKey = `docker-smoke-${process.pid}-${Date.now()}`;
+const internalAuthSecret = randomBytes(32).toString("hex");
 
-function run(command, args, options = {}) {
-  const result = spawnSync(command, args, {
+async function run(command, args, options = {}) {
+  const result = await executeSmokeCommand(command, args, {
     cwd: repoRoot,
     encoding: "utf-8",
     windowsHide: true,
     ...options,
   });
-  if (result.status !== 0) {
-    throw new Error(result.stderr || result.stdout || `${command} failed`);
-  }
   return result.stdout.trim();
+}
+
+async function cleanupManagedWorkers() {
+  try {
+    const listed = await run("docker", [
+      "ps", "-aq",
+      "--filter", "label=my-mate.runtime-worker=true",
+      "--filter", `label=my-mate.manager-id=${managerId}`,
+    ], { timeout: 15_000 });
+    const ids = listed.split(/\s+/u).filter(Boolean);
+    if (ids.length) await run("docker", ["rm", "-f", ...ids], { timeout: 15_000 });
+  } catch (error) {
+    process.exitCode = 1;
+    console.error(`Docker Worker cleanup failed for manager ${managerId}: ${error.message}`);
+  }
 }
 
 async function waitForHealth(url) {
@@ -47,7 +75,9 @@ async function waitForRuntimeSettled(runId) {
   let lastError = null;
   while (Date.now() < deadline) {
     try {
-      const response = await fetch(`${baseUrl}/api/runs/${runId}/runtime`);
+      const response = await fetch(`${gatewayBaseUrl}/api/runs/${encodeURIComponent(runId)}/runtime`, {
+        headers: gatewayHeaders(),
+      });
       if (!response.ok) throw new Error(`Runtime projection failed with ${response.status}.`);
       projection = await response.json();
       if (
@@ -66,6 +96,66 @@ async function waitForRuntimeSettled(runId) {
     `Docker runtime resources did not settle: ${JSON.stringify(projection?.summary || {})}; ` +
       `last_error=${lastError instanceof Error ? lastError.message : "none"}`,
   );
+}
+
+async function waitForFaultGate(runId) {
+  const deadline = Date.now() + 30_000;
+  let projection = null;
+  while (Date.now() < deadline) {
+    projection = await getGatewayJson(`/api/runs/${encodeURIComponent(runId)}/runtime`);
+    const job = projection.jobs.find((item) =>
+      item.job?.node_id === "draft" && item.status === "waiting_human",
+    );
+    const lease = job && projection.leases.find((item) =>
+      item.job_id === job.job_id && typeof item.container_id === "string" && item.container_id,
+    );
+    if (job && lease) return { projection, job, containerId: lease.container_id };
+    await new Promise((resolve) => setTimeout(resolve, 100));
+  }
+  throw new Error(`SIGKILL fault did not reach the bounded Human Gate: ${JSON.stringify(projection)}`);
+}
+
+async function waitForFaultFailure(runId) {
+  const deadline = Date.now() + 45_000;
+  let projection = null;
+  let run = null;
+  while (Date.now() < deadline) {
+    [projection, run] = await Promise.all([
+      getGatewayJson(`/api/runs/${encodeURIComponent(runId)}/runtime`),
+      getGatewayJson(`/api/runs/${encodeURIComponent(runId)}`),
+    ]);
+    const draft = projection.jobs.find((item) => item.job?.node_id === "draft");
+    if (
+      run.status === "failed" &&
+      draft?.status === "failed" &&
+      projection.summary.active_jobs === 0 &&
+      projection.summary.connected_workers === 0 &&
+      projection.summary.active_leases === 0
+    ) {
+      return { projection, run, draft };
+    }
+    await new Promise((resolve) => setTimeout(resolve, 250));
+  }
+  throw new Error(`SIGKILL fault did not fail closed: ${JSON.stringify({ run, summary: projection?.summary, jobs: projection?.jobs })}`);
+}
+
+async function managedWorkerContainerIds() {
+  const listed = await run("docker", [
+    "ps", "-aq",
+    "--filter", "label=my-mate.runtime-worker=true",
+    "--filter", `label=my-mate.manager-id=${managerId}`,
+  ]);
+  return listed.split(/\s+/u).filter(Boolean);
+}
+
+async function killFaultContainer(containerId) {
+  const owner = await run("docker", [
+    "inspect", "--format", "{{ index .Config.Labels \"my-mate.manager-id\" }}", containerId,
+  ]);
+  if (owner !== managerId) {
+    throw new Error(`Refusing SIGKILL for container outside this smoke manager: ${containerId}`);
+  }
+  return run("docker", ["kill", "--signal", "KILL", containerId]);
 }
 
 function captureOutput(process) {
@@ -89,17 +179,17 @@ async function stopProcess(process) {
   await Promise.race([exited, new Promise((resolve) => setTimeout(resolve, 3000))]);
 }
 
-run("docker", ["version", "--format", "{{.Server.Version}}"]);
+await run("docker", ["version", "--format", "{{.Server.Version}}"]);
 if (process.env.MY_MATE_RUNTIME_WORKER_BUILD_BEFORE_SMOKE === "true") {
-  run(process.execPath, [path.join(repoRoot, "scripts", "build-runtime-worker-image.mjs")]);
+  await run(process.execPath, [path.join(repoRoot, "scripts", "build-runtime-worker-image.mjs")], { timeout: 600_000 });
 }
-run("docker", ["image", "inspect", image, "--format", "{{.Id}}"]);
+await run("docker", ["image", "inspect", image, "--format", "{{.Id}}"]);
 const npmCli = process.env.npm_execpath;
 if (!npmCli) throw new Error("npm_execpath is required to build the CLI for smoke testing.");
-run(process.execPath, [npmCli, "--prefix", "apps/cli", "run", "build"]);
+await run(process.execPath, [npmCli, "--prefix", "apps/cli", "run", "build"]);
 
 const tsx = path.join(repoRoot, "services", "control-plane", "node_modules", "tsx", "dist", "cli.mjs");
-const child = spawn(process.execPath, [tsx, path.join(repoRoot, "services/control-plane/src/server.ts")], {
+const child = spawn(process.execPath, ["--experimental-sqlite", "--import", "tsx", path.join(repoRoot, "services/control-plane/src/server.ts")], {
   cwd: path.join(repoRoot, "services", "control-plane"),
   windowsHide: true,
   stdio: ["ignore", "pipe", "pipe"],
@@ -107,11 +197,20 @@ const child = spawn(process.execPath, [tsx, path.join(repoRoot, "services/contro
     ...process.env,
     PORT: String(port),
     MY_MATE_PUBLIC_BASE_URL: baseUrl,
+    MY_MATE_INTERNAL_AUTH_SECRET: internalAuthSecret,
     MY_MATE_DATA_DIR: dataDir,
     MY_MATE_RUNTIME_DISPATCHER: "docker-worker",
     MY_MATE_RUNTIME_DEFAULT_TARGET_KIND: "docker-worker",
     MY_MATE_RUNTIME_WORKER_IMAGE: image,
+    MY_MATE_RUNTIME_MANAGER_ID: managerId,
+    MY_MATE_RUNTIME_WORKER_PASSTHROUGH_ENV: "MY_MATE_RUNTIME_WORKER_DEBUG",
+    MY_MATE_RUNTIME_WORKER_DEBUG: "1",
     MY_MATE_EXECUTION_ADAPTER: "local",
+    MY_MATE_ENABLE_LEGACY_RUN_CREATION: "1",
+    ...(faultMode === "sigkill" ? {
+      MY_MATE_RUNTIME_WORKER_STALE_AFTER_MS: "1000",
+      MY_MATE_RECOVERY_SCAN_INTERVAL_MS: "250",
+    } : {}),
   },
 });
 const gatewayTsx = path.join(repoRoot, "services", "api-gateway", "node_modules", "tsx", "dist", "cli.mjs");
@@ -126,6 +225,8 @@ const gatewayChild = spawn(
       ...process.env,
       PORT: String(gatewayPort),
       MY_MATE_CONTROL_PLANE_BASE_URL: baseUrl,
+      MY_MATE_INTERNAL_AUTH_SECRET: internalAuthSecret,
+      MY_MATE_API_GATEWAY_API_KEY: apiKey,
       MY_MATE_API_GATEWAY_REQUEST_TIMEOUT_MS: "120000",
     },
   },
@@ -134,16 +235,67 @@ const controlPlaneOutput = captureOutput(child);
 const gatewayOutput = captureOutput(gatewayChild);
 const cli = path.join(repoRoot, "apps", "cli", "dist", "src", "index.js");
 
-function runCli(args) {
-  const stdout = run(process.execPath, [cli, "--base-url", gatewayBaseUrl, ...args]);
+async function runCli(args) {
+  const stdout = await run(process.execPath, [cli, "--base-url", gatewayBaseUrl, ...args], {
+    env: { ...process.env, MY_MATE_API_KEY: apiKey },
+    timeout: Math.max(120_000, (superviseTimeoutSeconds + 30) * 1000),
+  });
   return stdout ? JSON.parse(stdout) : null;
+}
+
+async function runCliRaw(args, timeoutMs) {
+  try {
+    return await executeSmokeCommand(process.execPath, [cli, "--base-url", gatewayBaseUrl, ...args], {
+      cwd: repoRoot,
+      env: { ...process.env, MY_MATE_API_KEY: apiKey },
+      timeout: timeoutMs,
+    });
+  } catch (error) {
+    if (typeof error.code === "number") return error;
+    throw error;
+  }
+}
+
+async function waitForDockerDoctor(timeoutMs = 30_000) {
+  const deadline = Date.now() + timeoutMs;
+  let lastReport = null;
+  let lastError = null;
+  while (Date.now() < deadline) {
+    try {
+      const result = await runCliRaw(["doctor", "--mode", "docker", "--json"], Math.max(1, deadline - Date.now()));
+      lastReport = JSON.parse(result.stdout || "null");
+      if (typeof result.code === "number" && result.code !== 0) {
+        const stderr = String(result.stderr || "").trim();
+        throw new Error(
+          `Docker doctor command failed with exit code ${result.code}${stderr ? `: ${stderr}` : ""}`,
+        );
+      }
+      if (lastReport?.runtime_ready && lastReport?.deterministic_ready) {
+        return lastReport;
+      }
+    } catch (error) {
+      lastError = error.message;
+      // The gateway may still be warming up; retry until the bounded deadline.
+    }
+    await new Promise((resolve) => setTimeout(resolve, Math.max(0, Math.min(500, deadline - Date.now()))));
+  }
+  throw new Error(`Docker doctor did not become ready: ${JSON.stringify(lastReport)}; last_error=${lastError || "none"}`);
+}
+
+function gatewayHeaders(extra = {}) {
+  return {
+    authorization: `Bearer ${apiKey}`,
+    ...extra,
+  };
 }
 
 async function getGatewayJson(pathname) {
   let lastError = null;
   for (let attempt = 1; attempt <= 3; attempt += 1) {
     try {
-      const response = await fetch(`${gatewayBaseUrl}${pathname}`);
+      const response = await fetch(`${gatewayBaseUrl}${pathname}`, {
+        headers: gatewayHeaders(),
+      });
       if (!response.ok) {
         throw new Error(`Gateway ${pathname} failed with ${response.status}: ${await response.text()}`);
       }
@@ -164,7 +316,7 @@ async function getGatewayJson(pathname) {
 try {
   await waitForHealth(baseUrl);
   await waitForHealth(gatewayBaseUrl);
-  const doctor = runCli(["doctor", "--mode", "docker", "--json"]);
+  const doctor = await waitForDockerDoctor();
   if (!doctor.runtime_ready || !doctor.deterministic_ready) {
     throw new Error(`Docker doctor failed: ${JSON.stringify(doctor)}`);
   }
@@ -180,7 +332,7 @@ try {
   }
   const templateResponse = await fetch(`${gatewayBaseUrl}/api/templates`, {
     method: "POST",
-    headers: { "content-type": "application/json" },
+    headers: gatewayHeaders({ "content-type": "application/json" }),
     body: JSON.stringify({
       template_id: "docker-worker-smoke",
       name: "Docker Worker Smoke",
@@ -209,12 +361,19 @@ try {
           allowed_skills: [],
           config: {
             worker_target_kind: "docker-worker",
+            ...(faultMode === "sigkill" ? {
+              deterministic_human_gate: {
+                gate_id: "docker-smoke-sigkill-gate",
+                kind: "approval",
+                summary: "SIGKILL smoke holds this Worker before completion.",
+              },
+            } : {}),
             deterministic_output:
               "Release checklist:\n1. Confirm scope.\n2. Build the backend.\n3. Run smoke tests.\n4. Verify rollback.\n5. Publish release notes.",
             output_contract: { expected_artifacts: ["draft-summary"] },
           },
           retry_policy: { max_attempts: 1, backoff_seconds: 0 },
-          timeout_seconds: 120,
+          timeout_seconds: faultMode === "sigkill" ? faultTimeoutSeconds : 120,
           parallelism: 1,
           approval_kind: null,
           human_input_schema: null,
@@ -245,9 +404,12 @@ try {
     }),
   });
   if (!templateResponse.ok) throw new Error(await templateResponse.text());
-  const publishResponse = await fetch(`${gatewayBaseUrl}/api/templates/docker-worker-smoke/publish`, { method: "POST" });
+  const publishResponse = await fetch(`${gatewayBaseUrl}/api/templates/docker-worker-smoke/publish`, {
+    method: "POST",
+    headers: gatewayHeaders(),
+  });
   if (!publishResponse.ok) throw new Error(await publishResponse.text());
-  const created = runCli([
+  const created = await runCli([
     "run",
     "--template-id",
     "docker-worker-smoke",
@@ -265,7 +427,74 @@ try {
   if (created.route?.work_packages?.length !== 2) {
     throw new Error("Direct run did not preserve both explicit work packages.");
   }
-  const supervised = runCli([
+  if (faultMode === "sigkill") {
+    const gated = await waitForFaultGate(created.run_id);
+    const reviewBeforeKill = gated.projection.graph?.nodes?.find((node) => node.nodeId === "review");
+    if (reviewBeforeKill?.status !== "pending" || reviewBeforeKill.attempt !== 0) {
+      throw new Error(`SIGKILL fault released review before the Human Gate resumed: ${JSON.stringify(reviewBeforeKill)}`);
+    }
+    const killOutput = await killFaultContainer(gated.containerId);
+    if (!killOutput) throw new Error(`Docker did not confirm SIGKILL for ${gated.containerId}.`);
+    const terminal = await waitForFaultFailure(created.run_id);
+    if (
+      terminal.projection.jobs.length !== 1 ||
+      terminal.projection.jobs.some((job) => job.status === "completed") ||
+      terminal.projection.jobs[0]?.job?.node_id !== "draft" ||
+      terminal.projection.handoffs.length !== 0 ||
+      terminal.projection.artifacts.length !== 0
+    ) {
+      throw new Error(`SIGKILL fault allowed completion or replay: ${JSON.stringify(terminal.projection)}`);
+    }
+    const reviewAfterFailure = terminal.projection.graph?.nodes?.find((node) => node.nodeId === "review");
+    if (reviewAfterFailure?.status !== "pending" || reviewAfterFailure.attempt !== 0) {
+      throw new Error(`SIGKILL fault released review after the draft failure: ${JSON.stringify(reviewAfterFailure)}`);
+    }
+    if (
+      typeof terminal.draft.last_error !== "string" ||
+      !/deadline exceeded/iu.test(terminal.draft.last_error) ||
+      typeof terminal.run.blocked_reason !== "string" ||
+      !/execution deadline exceeded/iu.test(terminal.run.blocked_reason)
+    ) {
+      throw new Error(`SIGKILL fault did not retain the timeout-compensation reason: ${JSON.stringify({ run: terminal.run, job: terminal.draft })}`);
+    }
+    const remaining = await managedWorkerContainerIds();
+    if (remaining.length !== 0) {
+      throw new Error(`SIGKILL fault retained Runtime Worker containers: ${remaining.join(",")}`);
+    }
+    console.log(JSON.stringify({
+      fault: "sigkill",
+      run: terminal.run,
+      gate: {
+        job_id: gated.job.job_id,
+        status: gated.job.status,
+        container_id: gated.containerId,
+      },
+      review: {
+        status_before_kill: reviewBeforeKill.status,
+        attempt_before_kill: reviewBeforeKill.attempt,
+        status_after_failure: reviewAfterFailure.status,
+        attempt_after_failure: reviewAfterFailure.attempt,
+      },
+      kill: {
+        signal: "KILL",
+        output: killOutput,
+      },
+      failure: {
+        job_status: terminal.draft.status,
+        job_error: terminal.draft.last_error,
+        run_status: terminal.run.status,
+        run_blocked_reason: terminal.run.blocked_reason,
+      },
+      runtime: terminal.projection.summary,
+      jobs: terminal.projection.jobs.map((job) => ({
+        job_id: job.job_id,
+        node_id: job.job?.node_id,
+        status: job.status,
+        execution_kind: job.execution_kind || "standard",
+      })),
+    }, null, 2));
+  } else {
+  const supervised = await runCli([
     "supervise",
     created.run_id,
     "--follow",
@@ -276,11 +505,11 @@ try {
   if (supervised.status !== "completed" || !supervised.settled) {
     throw new Error(`Docker runtime smoke did not settle: ${JSON.stringify(supervised)}`);
   }
-  const scorecard = runCli(["scorecard", created.run_id, "--json"]);
+  const scorecard = await runCli(["scorecard", created.run_id, "--json"]);
   if (scorecard.pipeline_verdict !== "pass") {
     throw new Error(`Docker scorecard did not pass: ${JSON.stringify(scorecard)}`);
   }
-  const evaluation = runCli(["eval", created.run_id, "--evaluator", "none", "--json"]);
+  const evaluation = await runCli(["eval", created.run_id, "--evaluator", "none", "--json"]);
   if (
     evaluation.status !== "completed" ||
     evaluation.pipeline_verdict !== "pass" ||
@@ -289,7 +518,7 @@ try {
   ) {
     throw new Error(`Deterministic evaluation conflated verdict dimensions: ${JSON.stringify(evaluation)}`);
   }
-  const trace = runCli(["trace", created.run_id, "--json"]);
+  const trace = await runCli(["trace", created.run_id, "--json"]);
   if (
     trace.completeness !== "complete" ||
     !trace.spans.some((span) => span.kind === "run") ||
@@ -300,7 +529,7 @@ try {
   ) {
     throw new Error(`Docker trace projection is incomplete: ${JSON.stringify(trace)}`);
   }
-  const replay = runCli(["replay", created.run_id, "--json"]);
+  const replay = await runCli(["replay", created.run_id, "--json"]);
   if (
     replay.event_completeness !== "complete" ||
     replay.verification !== "pass" ||
@@ -309,7 +538,7 @@ try {
   ) {
     throw new Error(`Docker audit replay did not match persisted projections: ${JSON.stringify(replay)}`);
   }
-  const replayPlan = runCli(["replay-plan", created.run_id, "--json"]);
+  const replayPlan = await runCli(["replay-plan", created.run_id, "--json"]);
   if (replayPlan.replay_id !== replay.replay_id || replayPlan.recommendations.length !== 0) {
     throw new Error(`Docker replay plan invented remediation for an aligned run: ${JSON.stringify(replayPlan)}`);
   }
@@ -409,14 +638,47 @@ try {
       replay_verification: surfaceReplay.verification,
     },
   }, null, 2));
+  }
 } catch (error) {
   const control = controlPlaneOutput();
   const gateway = gatewayOutput();
+  const cause = error instanceof Error ? error.cause : null;
+  const causeDiagnostic = cause && typeof cause === "object"
+    ? {
+        code: typeof cause.code === "string" ? cause.code : null,
+        message: typeof cause.message === "string" ? cause.message.slice(0, 512) : null,
+      }
+    : null;
+  let workerInventory = "";
+  try {
+    workerInventory = await run("docker", [
+      "ps", "-a",
+      "--filter", "label=my-mate.runtime-worker=true",
+      "--filter", `label=my-mate.manager-id=${managerId}`,
+      "--format", "{{.ID}} {{.Names}} {{.Status}}",
+    ]);
+  } catch (inventoryError) {
+    workerInventory = inventoryError instanceof Error ? inventoryError.message : String(inventoryError);
+  }
+  let workerLogs = "";
+  for (const line of workerInventory.split(/\r?\n/u).filter(Boolean)) {
+    const containerId = line.split(/\s+/u)[0];
+    try {
+      workerLogs += `--- Worker ${containerId} ---\n${await run("docker", ["logs", "--tail", "200", containerId])}\n`;
+    } catch (workerError) {
+      workerLogs += `--- Worker ${containerId} logs unavailable ---\n${workerError instanceof Error ? workerError.message : String(workerError)}\n`;
+    }
+  }
   throw new Error([
     error instanceof Error ? error.stack || error.message : String(error),
+    `Error cause: ${JSON.stringify(causeDiagnostic)}`,
     `Control Plane process: exit=${child.exitCode ?? "running"}; signal=${child.signalCode || "none"}`,
     `Gateway process: exit=${gatewayChild.exitCode ?? "running"}; signal=${gatewayChild.signalCode || "none"}`,
     `Smoke data: ${dataDir}`,
+    "--- Runtime Worker inventory ---",
+    workerInventory,
+    "--- Runtime Worker logs ---",
+    workerLogs,
     "--- Control Plane stdout ---",
     control.stdout,
     "--- Control Plane stderr ---",
@@ -428,6 +690,7 @@ try {
   ].join("\n"));
 } finally {
   await Promise.all([stopProcess(gatewayChild), stopProcess(child)]);
+  await cleanupManagedWorkers();
   if (!keepData) {
     fs.rmSync(dataDir, { recursive: true, force: true });
   }

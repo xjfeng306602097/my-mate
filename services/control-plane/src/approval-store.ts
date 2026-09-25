@@ -1,6 +1,7 @@
 import path from "node:path";
 import { APPROVALS_DIR } from "./config.js";
 import { getJsonStorageBackend } from "./storage-backend.js";
+import { listPrimaryApprovals, readPrimaryApproval, writePrimaryApproval } from "./relational/artifact-governance/primary-store.js";
 import { getRun } from "./run-store.js";
 import type { ApprovalRecord } from "./types.js";
 import { ensureDir, generateApprovalId, nowIso, writeJsonAtomic } from "./utils.js";
@@ -31,12 +32,15 @@ export function createApprovalRecord(input: {
 }
 
 export function saveApproval(record: ApprovalRecord): ApprovalRecord {
+  writePrimaryApproval(record);
   ensureDir(APPROVALS_DIR);
   writeJsonAtomic(approvalPath(record.approval_id), record);
   return record;
 }
 
 export function listApprovals(status?: ApprovalRecord["status"]): ApprovalRecord[] {
+  const relational = listPrimaryApprovals(status);
+  if (relational !== undefined) return relational.filter((item) => getRun(item.run_id) !== null);
   const storage = getJsonStorageBackend();
   const files = storage.listJsonFiles(APPROVALS_DIR);
 
@@ -50,6 +54,8 @@ export function listApprovals(status?: ApprovalRecord["status"]): ApprovalRecord
 }
 
 export function getApproval(approvalId: string): ApprovalRecord | null {
+  const relational = readPrimaryApproval(approvalId);
+  if (relational !== undefined) return relational && getRun(relational.run_id) ? relational : null;
   const storage = getJsonStorageBackend();
   const filePath = approvalPath(approvalId);
   if (!storage.exists(filePath)) {

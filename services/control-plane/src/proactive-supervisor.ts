@@ -9,7 +9,7 @@ import {
   listSessionMemoryRecommendations,
 } from "./memory-recommendation.js";
 import { getCoreMemorySnapshot } from "./memory-snapshot-store.js";
-import { getProviderConnection } from "./provider-connection-store.js";
+import { getProviderConnection, hasVerifiedProviderModel, providerModelVerification } from "./provider-connection-store.js";
 import { getPublishedAgentVersion } from "./agent-runtime-store.js";
 import { getActiveWorkspaceId, runWithSystemWorkspaceContext } from "./request-security.js";
 import { getRun } from "./run-store.js";
@@ -72,7 +72,7 @@ function providerReady(session: SessionRecord): boolean {
     null;
   if (!connectionId) return false;
   const connection = getProviderConnection(connectionId);
-  if (connection?.status !== "active" || connection.verification?.status !== "verified") return false;
+  if (connection?.status !== "active" || !hasVerifiedProviderModel(connection)) return false;
   const model =
     nonEmptyString(metadata.conversation_model) ||
     nonEmptyString(snapshot.model) ||
@@ -80,7 +80,7 @@ function providerReady(session: SessionRecord): boolean {
     connection.default_model ||
     connection.models[0] ||
     null;
-  return !!model && (connection.models.length === 0 || connection.models.includes(model));
+  return !!model && connection.models.includes(model) && providerModelVerification(connection, model)?.status === "verified";
 }
 
 const STALE_DRAFT_AFTER_MS = 24 * 60 * 60 * 1000;

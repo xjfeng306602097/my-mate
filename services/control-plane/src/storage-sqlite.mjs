@@ -25,6 +25,7 @@ function baseName(value) {
 
 function ensureSchema(database) {
   database.exec(`
+    PRAGMA busy_timeout = 30000;
     PRAGMA journal_mode = WAL;
     PRAGMA synchronous = FULL;
     CREATE TABLE IF NOT EXISTS json_records (

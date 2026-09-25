@@ -1,6 +1,6 @@
 import http from "node:http";
 import { runRuntimeWorkerJob } from "./worker-runtime.js";
-import { getSupportedHarnesses } from "./harness/factory.js";
+import { getHarnessTelemetry, getSupportedHarnesses } from "./harness/factory.js";
 import { getRuntimeWorkerBuildInfo } from "./build-info.js";
 import type { RuntimeWorkerJob } from "./types.js";
 
@@ -41,6 +41,7 @@ export function createRuntimeWorkerServer(): http.Server {
         worker_kind: "runtime-worker",
         build: getRuntimeWorkerBuildInfo(),
         supported_harnesses: getSupportedHarnesses(),
+        harness_telemetry: getHarnessTelemetry(),
       });
       return;
     }

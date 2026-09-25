@@ -5,6 +5,7 @@
 
 import test from "node:test";
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 
 import { createAppRenderHarness, createStudioState, readAppSource } from "./helpers/app-render-harness.mjs";
 import { deriveTaskGuidance } from "../src/task-guidance-model.js";
@@ -17,6 +18,7 @@ import {
   normalizeGuideSteps,
   pendingAgentDagGateForStep,
   conversationMessageIdentity,
+  mergeConversationMessages,
   taskProgressPresentation,
 } from "../src/task-workspace-model.js";
 import { buildTaskExecutionRouteModel, taskExecutionRouteLabel } from "../src/task-execution-route-model.js";
@@ -27,6 +29,8 @@ import {
   parseAgentStructuredResult,
   visibleAgentResultEntries,
 } from "../src/agent-conversation-presenter.js";
+
+const agentInspectionViewSource = readFileSync(new URL("../src/agent-inspection-view.js", import.meta.url), "utf8");
 
 function dagDetail(overrides = {}) {
   return {
@@ -83,6 +87,7 @@ function createPanelHarness(stateOverrides = {}) {
       agentFieldLabel,
       buildSubAgentConversationPresentation,
       visibleAgentResultEntries,
+      agentInspectionView: { renderPendingTaskAgentDagGate: () => "" },
       parseAgentStructuredResult,
       activeTaskPreview: () => null,
       buildTaskExperience: (detail) => ({
@@ -168,8 +173,55 @@ test("assistant replies remain visible, including structured message envelopes",
     { message_id: "assistant-2", role: "assistant", content: { message: { text: "The report is ready." } } },
   ];
   const visible = harness.fns.getVisibleOrchestratorMessages(messages);
-  assert.deepEqual(visible.map((message) => message.message_id), ["user-1", "assistant-1", "assistant-2"]);
+  assert.deepEqual(Array.from(visible.map((message) => message.message_id)), ["user-1", "assistant-1", "assistant-2"]);
   assert.equal(harness.fns.getMessageText(messages[2]), "The report is ready.");
+});
+
+test("same-turn duplicate orchestrator replies retain provider source metadata", () => {
+  const harness = createAppRenderHarness({
+    functions: ["getVisibleOrchestratorMessages", "getMessageText"],
+    globals: { conversationMessageIdentity, mergeConversationMessages },
+    state: createStudioState(),
+  });
+  const visible = harness.fns.getVisibleOrchestratorMessages([
+    { message_id: "user-1", role: "user", content: { text: "Build it" } },
+    { message_id: "provider-1", role: "orchestrator", content: { text: "Ready", response_source: "provider", model: "gpt-test", evidence: { trace_id: "trace-1" } } },
+    { message_id: "projection-1", role: "orchestrator", content: { text: "Ready", response_source: "unknown" } },
+  ]);
+  assert.equal(visible.length, 2);
+  assert.equal(visible[1].content.response_source, "provider");
+  assert.equal(visible[1].content.model, "gpt-test");
+  assert.deepEqual(visible[1].content.evidence, { trace_id: "trace-1" });
+});
+
+test("conversation history does not silently drop messages after the first 40", () => {
+  const harness = createAppRenderHarness({
+    functions: ["getVisibleOrchestratorMessages", "getMessageText"],
+    globals: { conversationMessageIdentity },
+    state: createStudioState(),
+  });
+  const messages = Array.from({ length: 41 }, (_, index) => ({
+    message_id: `message-${index + 1}`,
+    role: index % 2 === 0 ? "user" : "orchestrator",
+    content: { text: `Message ${index + 1}` },
+  }));
+  const visible = harness.fns.getVisibleOrchestratorMessages(messages);
+  assert.equal(visible.length, 41);
+  assert.equal(visible[0].message_id, "message-1");
+});
+
+test("conversation header count uses the durable session total when only a page is loaded", () => {
+  const harness = createAppRenderHarness({
+    functions: ["getConversationMessageCount"],
+    state: createStudioState(),
+  });
+  assert.equal(
+    harness.fns.getConversationMessageCount(
+      { session: { message_count: 87 }, conversation_summary: { message_count: null } },
+      Array.from({ length: 12 }, () => ({})),
+    ),
+    87,
+  );
 });
 
 test("Main Agent workflow updates remain in the conversation when delegations exist", () => {
@@ -183,7 +235,7 @@ test("Main Agent workflow updates remain in the conversation when delegations ex
     { message_id: "activity-1", role: "system", kind: "agent_activity", content: { event_key: "n1:started", text: "Collector started working." } },
   ];
   assert.deepEqual(
-    harness.fns.getVisibleOrchestratorMessages(messages).map((message) => message.message_id),
+    Array.from(harness.fns.getVisibleOrchestratorMessages(messages).map((message) => message.message_id)),
     ["user-1", "activity-1"],
   );
 });
@@ -201,6 +253,36 @@ test("task workflow preserves DAG order, parallel branches, and the Human Gate",
   assert.match(html, /data-action="resolve-task-agent-dag-gate"[^>]+data-decision="continue"/);
   assert.match(html, /data-action="resolve-task-agent-dag-gate"[^>]+data-decision="stop"/);
   assert.match(html, /data-task-gate-response="gate-1"/);
+});
+
+test("task workflow renders dispatch receipt recovery without generic gate controls", () => {
+  const { renderTaskGuideRail } = createPanelHarness();
+  const html = renderTaskGuideRail(dagDetail({
+    session: { status: "waiting_human" },
+    task_checkpoint: { status: "failed" },
+    agent_dag: {
+      ...dagDetail().agent_dag,
+      status: "waiting_human",
+      nodes: [{ ...dagDetail().agent_dag.nodes[0], status: "failed" }, ...dagDetail().agent_dag.nodes.slice(1)],
+    },
+    agent_dag_gates: [{
+      gate_id: "gate-receipt",
+      dag_id: "dag-1",
+      node_id: "n5",
+      status: "pending",
+      gate_type: "input",
+      category: "dispatch_receipt",
+      prompt: "Previous dispatch has no verifiable Runtime Worker receipt.",
+    }],
+  }));
+
+  assert.match(html, /data-task-gate="gate-receipt"/);
+  assert.match(html, /no verifiable result\. Abandon it to let My Mate try to resume the workflow\./);
+  assert.match(html, /data-decision="abandon"/);
+  assert.match(html, /Abandon previous attempt/);
+  assert.match(html, /<header>[\s\S]*?Task activity[\s\S]*?badge warn">Waiting for you/);
+  assert.doesNotMatch(html, /data-task-gate-response="gate-receipt"/);
+  assert.doesNotMatch(html, /data-decision="(?:continue|stop)"/);
 });
 
 function activityMessage(event, extra = {}) {
@@ -239,6 +321,19 @@ test("agent_activity expansion persists via agentActivityExpanded keyed by messa
   assert.ok(!/\bopen>$/.test(folded));
 });
 
+test("folded activity exposes the actual result and leaves model details inside disclosure", () => {
+  const { renderAgentActivityMessage } = createPanelHarness();
+  const html = renderAgentActivityMessage(activityMessage("completed", {
+    summary: JSON.stringify({ summary: "Reviewed 12 files; found two accessibility issues.", node_id: "internal-node" }),
+    model: "inspection-model",
+  }));
+  const summary = html.match(/<summary>([\s\S]*?)<\/summary>/)?.[1] || "";
+  assert.match(summary, /Reviewed 12 files; found two accessibility issues\./);
+  assert.doesNotMatch(summary, /inspection-model|internal-node|Workflow update/);
+  assert.match(html, /inspection-model/);
+  assert.doesNotMatch(activityDetailsTag(html), /\bopen>$/);
+});
+
 test("app.js source contract: progressive disclosure state and wiring stay intact", () => {
   const source = readAppSource();
   // Expansion state maps live in state.ui with documented keys.
@@ -261,8 +356,11 @@ test("app.js source contract: progressive disclosure state and wiring stay intac
   assert.match(panel, /including while a Human[\s\S]*Gate is waiting/);
   assert.match(source, /message\.role === "assistant"/);
   assert.doesNotMatch(source, /!hasDelegationGroup \|\| message\.kind !== "agent_activity"/);
-  assert.match(source, /agentDelegationTab: "conversation"/);
-  assert.match(source, /\[\["conversation", "Conversation"\], \["outputs", "Outputs"\]\]/);
+  assert.match(source, /function getConversationMessageCount\(/);
+  assert.match(source, /const conversationMessageCount = getConversationMessageCount\(state\.workspaceDetail, visibleMessages\)/);
+  assert.match(source, /data-action="load-earlier-conversation-messages"/);
+  assert.match(source, /agentInspection: emptyAgentInspectionState\(\)/);
+  assert.match(agentInspectionViewSource, /\[\["conversation", "Conversation"\], \["outputs", "Outputs"\]\]/);
   // The Main Conversation must not embed the expandable Orchestrator run
   // book. The single-line Task activity header entry is the only route to the
   // full Workflow surface.
@@ -272,10 +370,11 @@ test("app.js source contract: progressive disclosure state and wiring stay intac
   assert.doesNotMatch(conversation, /renderAgentDelegationPanel\(/);
   assert.match(source, /function renderTaskActivityHeaderEntry/);
   assert.match(source, /class="task-activity-header-entry/);
-  assert.match(source, /buildAgentEventConversation\(rawEvents\)/);
-  assert.match(source, /const reviewer = String\(item\.role \|\| item\.agent_role/);
-  assert.match(source, /agent-activity-event .*agent\.narrative/);
-  assert.match(source, /conversation: \(presentation\.conversation \|\| \[\]\)\.filter\(\(entry\) => !\["event", "progress"\]/);
+  assert.match(agentInspectionViewSource, /buildEventConversation\(rawEvents\)/);
+  assert.match(agentInspectionViewSource, /const reviewer = String\(item\.role \|\| item\.agent_role/);
+  assert.match(agentInspectionViewSource, /agent-activity-event .*agent\.narrative/);
+  assert.match(agentInspectionViewSource, /data-agent-conversation-transcript/);
+  assert.match(agentInspectionViewSource, /conversation: \(presentation\.conversation \|\| \[\]\)\.filter/);
   // Workflow uses durable dependencies rather than regrouping nodes by status.
   const railStart = source.indexOf("function renderTaskGuideRail");
   const railEnd = source.indexOf("function renderTaskOutputsRail", railStart);
@@ -285,5 +384,5 @@ test("app.js source contract: progressive disclosure state and wiring stay intac
   assert.match(rail, /level\.map\(renderWorkflowNode\)/);
   // Native Activity disclosure toggles must survive a subsequent partial render.
   assert.match(source, /details\.task-activity-panel/);
-  assert.match(source, /state\.ui\.taskTimelineExpanded = taskActivity\.open/);
+  assert.match(source, /taskActivityController\.setTimelineExpanded\(taskActivity\.open\)/);
 });

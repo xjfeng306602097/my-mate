@@ -2,7 +2,7 @@ import { spawn } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const controlPlaneDir = path.join(repoRoot, "services", "control-plane");
@@ -12,6 +12,7 @@ const gatewayPort = Number(process.env.MY_MATE_LOCAL_SMOKE_GATEWAY_PORT || 4231)
 const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "my-mate-local-runtime-"));
 const baseUrl = `http://127.0.0.1:${port}`;
 const gatewayBaseUrl = `http://127.0.0.1:${gatewayPort}`;
+const apiKey = `local-smoke-${process.pid}-${Date.now()}`;
 
 function writeJson(filePath, value) {
   fs.mkdirSync(path.dirname(filePath), { recursive: true });
@@ -129,7 +130,9 @@ async function waitForHealth(url) {
 }
 
 async function requestJson(url, options) {
-  const response = await fetch(url, options);
+  const headers = new Headers(options?.headers);
+  headers.set("authorization", `Bearer ${apiKey}`);
+  const response = await fetch(url, { ...options, headers });
   const text = await response.text();
   if (!response.ok) throw new Error(`${options?.method || "GET"} ${url} failed (${response.status}): ${text}`);
   return text ? JSON.parse(text) : null;
@@ -147,9 +150,9 @@ async function waitForRun(runId) {
 
 seedRuntimeData();
 const node = process.execPath;
-const controlPlaneTsx = path.join(controlPlaneDir, "node_modules", "tsx", "dist", "cli.mjs");
 const gatewayTsx = path.join(gatewayDir, "node_modules", "tsx", "dist", "cli.mjs");
-const controlPlane = spawn(node, [controlPlaneTsx, path.join(controlPlaneDir, "src", "server.ts")], {
+const controlPlaneLoader = pathToFileURL(path.join(controlPlaneDir, "node_modules", "tsx", "dist", "loader.mjs")).href;
+const controlPlane = spawn(node, ["--experimental-sqlite", "--import", controlPlaneLoader, path.join(controlPlaneDir, "src", "server.ts")], {
   cwd: controlPlaneDir,
   windowsHide: true,
   stdio: ["ignore", "pipe", "pipe"],
@@ -161,6 +164,7 @@ const controlPlane = spawn(node, [controlPlaneTsx, path.join(controlPlaneDir, "s
     MY_MATE_RUNTIME_DISPATCHER: "worker",
     MY_MATE_RUNTIME_DEFAULT_TARGET_KIND: "local",
     MY_MATE_EXECUTION_ADAPTER: "local",
+    MY_MATE_ENABLE_LEGACY_RUN_CREATION: "1",
   },
 });
 const gateway = spawn(node, [gatewayTsx, path.join(gatewayDir, "src", "server.ts")], {
@@ -171,6 +175,7 @@ const gateway = spawn(node, [gatewayTsx, path.join(gatewayDir, "src", "server.ts
     ...process.env,
     PORT: String(gatewayPort),
     MY_MATE_CONTROL_PLANE_BASE_URL: baseUrl,
+    MY_MATE_API_GATEWAY_API_KEY: apiKey,
   },
 });
 const controlOutput = captureOutput(controlPlane);

@@ -25,6 +25,9 @@ Current MVP scope:
 - inspect side-by-side route graph diffs before confirming or revising
 - attach local desktop context references by drag/drop or file picker metadata
 - browse current mission context files and generated outputs from the workspace
+- open generated files through the conversation's `Files` entry, with content
+  previews for artifacts and complete new Markdown/text file snapshots before
+  or after saving; truncated snapshots remain available as bounded diffs
 - add / remove / edit DAG nodes
 - add / remove / edit DAG edges
 - plan from an intent through the API gateway planner endpoints
@@ -135,4 +138,8 @@ cleanup attempt status, and frozen-identity Replay of the selected failed node.
 - Registry edits use the control-plane upsert APIs; disabled records remain visible for audit and can be re-enabled by saving with `active` status.
 - In enforced governance mode, protected Agent Profile, Skill, and Template
   lifecycle actions stage a proposal instead of writing directly. Approval and
-  apply remain separate actions, and the Registry refreshes only after apply.
+apply remain separate actions, and the Registry refreshes only after apply.
+
+## Known Limitations and Deferred Work
+
+Cross-platform packaging and the remaining dense-workbench decomposition are deferred.

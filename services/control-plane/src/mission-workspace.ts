@@ -1470,25 +1470,16 @@ function buildMissionSpecSummaryFromSession(
     : session.confirmed_plan_option ||
       asPlanOption(persistedRevisionLineage?.confirmed_option) ||
       asPlanOption(persistedRouteState?.confirmed_option) || runRoute?.plan_option || null;
-  const selectedTemplateId =
-    (typeof workspaceState.active_plan_template_id === "string" &&
-    workspaceState.active_plan_template_id.trim()
-      ? workspaceState.active_plan_template_id.trim()
-      : null) ||
-    (typeof activePlanContent?.template_id === "string" && activePlanContent.template_id.trim()
-      ? activePlanContent.template_id.trim()
-      : null) ||
-    (typeof activePlanContent?.execution_template_id === "string" &&
-    activePlanContent.execution_template_id.trim()
-      ? activePlanContent.execution_template_id.trim()
-      : null) ||
-    (typeof persistedRouteState?.selected_template_id === "string" &&
-    persistedRouteState.selected_template_id.trim()
-      ? persistedRouteState.selected_template_id.trim()
-      : null) ||
-    runRoute?.template_id ||
-    null;
-  const selectedTemplateName =
+  // Older direct Change Sets stored a display marker in the template ID field.
+  const selectedTemplateId = [
+    workspaceState.active_plan_template_id,
+    activePlanContent?.template_id,
+    activePlanContent?.execution_template_id,
+    persistedRouteState?.selected_template_id,
+    runRoute?.template_id,
+  ].map((value) => typeof value === "string" ? value.trim() : "")
+    .find((value) => value && value.toLowerCase() !== "conversation-direct") || null;
+  const selectedTemplateName = selectedTemplateId ? (
     (typeof workspaceState.active_plan_template_name === "string" &&
     workspaceState.active_plan_template_name.trim()
       ? workspaceState.active_plan_template_name.trim()
@@ -1496,12 +1487,13 @@ function buildMissionSpecSummaryFromSession(
     (typeof activePlanContent?.template_name === "string" && activePlanContent.template_name.trim()
       ? activePlanContent.template_name.trim()
       : null) ||
-    (typeof persistedRouteState?.selected_template_name === "string" &&
+    (persistedRouteState?.selected_template_id === selectedTemplateId &&
+    typeof persistedRouteState?.selected_template_name === "string" &&
     persistedRouteState.selected_template_name.trim()
       ? persistedRouteState.selected_template_name.trim()
       : null) ||
     runRoute?.template_name ||
-    selectedTemplateId;
+    selectedTemplateId) : null;
   const sourceRevision =
     planContext.sourceRevision ??
     asNumber(persistedRevisionLineage?.source_revision);
@@ -1606,6 +1598,38 @@ function getLatestTimestamp(
   ]).sort((left, right) => right.localeCompare(left))[0] || session.updated_at;
 }
 
+function isAgentDagAcceptanceBlocked(
+  session: SessionRecord,
+  messages: SessionMessageRecord[],
+): boolean {
+  if (session.status !== "completed") return false;
+  const metadata = session.metadata || {};
+  if (metadata.latest_agent_dag_acceptance_status === "succeeded") return false;
+  const currentDagId = typeof metadata.latest_agent_dag_id === "string"
+    ? metadata.latest_agent_dag_id
+    : null;
+  const aggregatedDagId = typeof metadata.latest_aggregated_agent_dag_id === "string"
+    ? metadata.latest_aggregated_agent_dag_id
+    : null;
+  const currentCompletedDag = currentDagId && currentDagId === aggregatedDagId &&
+    metadata.latest_agent_dag_aggregation_dag_status === "completed";
+  if (!currentCompletedDag) return false;
+  if (metadata.latest_agent_dag_acceptance_status === "blocked") return true;
+  const summary = getLatestMessage(messages, (message) =>
+    message.content.orchestration_summary === true &&
+    message.content.agent_dag_id === currentDagId &&
+    message.content.agent_dag_status === "completed"
+  );
+  const nodes = summary?.content.runtime_facts && typeof summary.content.runtime_facts === "object"
+    ? (summary.content.runtime_facts as { nodes?: unknown }).nodes
+    : null;
+  return Array.isArray(nodes) && nodes.some((node) =>
+    typeof node === "object" && node !== null &&
+    ["agent_task", "reviewer", "repeat_until", "review_loop", "subworkflow"].includes(String((node as { kind?: unknown }).kind || "")) &&
+    (node as { verification?: { status?: unknown } }).verification?.status !== "verified"
+  );
+}
+
 function buildExecutionContract(
   session: SessionRecord,
   missionSpec: MissionSpecSummary,
@@ -1631,7 +1655,10 @@ function buildExecutionContract(
     ...(/test|测试|回归|e2e|验收/u.test(conversationText) ? ["Run the requested automated and end-to-end checks."] : []),
     "Record Reviewer or user acceptance before closing the Task.",
   ]);
-  const status: NonNullable<MissionSpecContract["executionContract"]>["status"] = session.status === "completed"
+  const acceptanceBlocked = isAgentDagAcceptanceBlocked(session, messages);
+  const status: NonNullable<MissionSpecContract["executionContract"]>["status"] = acceptanceBlocked
+    ? "awaiting_acceptance"
+    : session.status === "completed"
     ? "satisfied"
     : session.status === "failed"
       ? "blocked"
@@ -1661,6 +1688,9 @@ function buildMissionSpecContract(input: {
   workspaceState: Record<string, unknown>;
 }): MissionSpecContract {
   const { session, messages, missionSpec, workspaceState } = input;
+  const projectedStatus = isAgentDagAcceptanceBlocked(session, messages)
+    ? "waiting_human"
+    : session.status;
   const latestMessage = getLatestMessage(messages);
   const latestUserMessage = getLatestMessage(
     messages,
@@ -1682,7 +1712,7 @@ function buildMissionSpecContract(input: {
     sessionId: session.session_id,
     schemaVersion: 1,
     title: session.title || missionSpec.objective || "Mission",
-    status: session.status,
+    status: projectedStatus,
     objective: missionSpec.objective,
     sourceBrief: missionSpec.sourceBrief,
     constraints: [...missionSpec.constraints],
@@ -1767,6 +1797,10 @@ export function buildMissionWorkspaceProjection(input: {
       .find((message) => message.kind === "draft_card") || null;
   const activeRouteRevision = missionSpec.route.activeRevision;
   const activeRouteOption = missionSpec.route.activeOption;
+  const directConversationDelivery = !missionSpec.route.selectedTemplateId
+    && !session.latest_run_id
+    && !session.confirmed_proposal_id
+    && session.metadata?.latest_workspace_change_set_status === "applied";
   const conversationRail = buildMissionConversationRailFromSession({
     messages,
     workspaceState,
@@ -1831,6 +1865,8 @@ export function buildMissionWorkspaceProjection(input: {
             ? "Draft workflow shape is ready"
             : missionSpec.route.selectedTemplateName
               ? missionSpec.route.selectedTemplateName
+            : directConversationDelivery
+              ? "Direct conversation execution"
             : "No route yet",
       detail:
         typeof workspaceState.stale_reason === "string" && workspaceState.stale_reason.trim()
@@ -1843,13 +1879,15 @@ export function buildMissionWorkspaceProjection(input: {
             ? `${typeof workspaceState.draft_node_count === "number" ? workspaceState.draft_node_count : 0} draft node(s)`
             : missionSpec.route.selectedTemplateName
               ? "route selected"
+            : directConversationDelivery
+              ? "direct execution"
             : "route pending",
       tone:
         typeof workspaceState.plan_stale === "boolean" && workspaceState.plan_stale
           ? "warn"
           : latestPlanningMessage || latestDraftMessage
             ? "warn"
-            : missionSpec.route.selectedTemplateName
+            : missionSpec.route.selectedTemplateName || directConversationDelivery
               ? "success"
             : "neutral",
       status:
@@ -1857,7 +1895,7 @@ export function buildMissionWorkspaceProjection(input: {
           ? "active"
           : latestPlanningMessage || latestDraftMessage
             ? "done"
-            : missionSpec.route.selectedTemplateName
+            : missionSpec.route.selectedTemplateName || directConversationDelivery
               ? "done"
             : "pending",
     },

@@ -14,6 +14,7 @@ import {
   assertLifecycleTransition,
   parseLifecycleStatus,
 } from "@my-mate/shared-types/domain-lifecycle";
+import { listPrimaryRunPlans, readPrimaryRunPlan, writePrimaryRunPlan } from "./relational/workflow/legacy-primary-store.js";
 
 function runPlanPath(runId: string): string {
   return path.join(RUN_PLANS_DIR, `${runId}.json`);
@@ -105,7 +106,10 @@ function normalizeRunPlanRecord(plan: RunPlanRecord): RunPlanRecord {
       allowed_tools: node.allowed_tools || [],
       approval_kind: node.approval_kind ?? null,
       human_input_schema: node.human_input_schema ?? null,
-      execution_ref: normalizeExecutionRef(node.execution_ref),
+      execution_ref: normalizeExecutionRef(node.execution_ref, {
+        workspaceId: plan.workspace_id,
+        resourceId: `${plan.run_id}:${node.node_run_id}`,
+      }),
       work_package: normalizeCompiledWorkPackage(node, index),
       registry_provenance: node.registry_provenance,
     };
@@ -123,6 +127,7 @@ function normalizeRunPlanRecord(plan: RunPlanRecord): RunPlanRecord {
 export function saveRunPlan(plan: RunPlanRecord, options: { recovery?: boolean } = {}): RunPlanRecord {
   ensureDir(RUN_PLANS_DIR);
   const normalized = normalizeRunPlanRecord(plan);
+  writePrimaryRunPlan(normalized as unknown as Record<string, unknown>);
   const storage = getJsonStorageBackend();
   const target = runPlanPath(normalized.run_id);
   if (storage.exists(target)) {
@@ -140,6 +145,8 @@ export function saveRunPlan(plan: RunPlanRecord, options: { recovery?: boolean }
 }
 
 export function getRunPlan(runId: string): RunPlanRecord | null {
+  const primary = readPrimaryRunPlan<RunPlanRecord>(runId);
+  if (primary !== undefined) return primary ? normalizeRunPlanRecord(primary) : null;
   const storage = getJsonStorageBackend();
   const filePath = runPlanPath(runId);
   if (!storage.exists(filePath)) {
@@ -149,6 +156,8 @@ export function getRunPlan(runId: string): RunPlanRecord | null {
 }
 
 export function listRunPlans(workspaceId?: string): RunPlanRecord[] {
+  const primary = listPrimaryRunPlans<RunPlanRecord>(workspaceId);
+  if (primary !== undefined) return primary.map(normalizeRunPlanRecord);
   const storage = getJsonStorageBackend();
   return storage.listJsonFiles(RUN_PLANS_DIR)
     .map((file) => normalizeRunPlanRecord(storage.readJson<RunPlanRecord>(file)))

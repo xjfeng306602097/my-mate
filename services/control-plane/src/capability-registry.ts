@@ -1,6 +1,7 @@
 import { createRequire } from "node:module";
 import type { AnySchema, ValidateFunction } from "ajv";
 import type { ConversationActionRiskLevel, SessionRecord } from "./types.js";
+import { hasCapabilityGrant, type CapabilityGrantSubject } from "./capability-grant-store.js";
 
 const require = createRequire(import.meta.url);
 type AjvLike = { compile(schema: AnySchema): ValidateFunction };
@@ -94,6 +95,19 @@ export type CapabilityToolHandler = (
 export class CapabilityToolError extends Error {
   constructor(readonly code: string, message: string) {
     super(message);
+  }
+}
+
+export class CapabilityPermissionError extends CapabilityToolError {
+  constructor(
+    readonly capabilityId: string,
+    readonly requiredScopes: readonly string[],
+    readonly grantedScopes: readonly string[],
+  ) {
+    super(
+      "capability_permission_denied",
+      `Capability ${capabilityId} requires permission scopes: ${requiredScopes.join(", ")}.`,
+    );
   }
 }
 
@@ -259,6 +273,28 @@ function isAvailableInWorkspace(descriptor: CapabilityDescriptor, workspaceId?: 
     ? descriptor.metadata.workspace_id
     : null;
   return !scopedWorkspaceId || !workspaceId || scopedWorkspaceId === workspaceId;
+}
+
+function requiresRuntimePermission(descriptor: CapabilityDescriptor): boolean {
+  return descriptor.metadata.permission_enforcement === "required";
+}
+
+export function capabilityGrantSubject(descriptor: CapabilityDescriptor, workspaceId: string): CapabilityGrantSubject | null {
+  const metadata = descriptor.metadata;
+  const subjectKind = metadata.authorization_subject_kind;
+  const subjectId = metadata.authorization_subject_id;
+  const digest = metadata.authorization_digest;
+  if (!(["plugin", "mcp", "skill"] as const).includes(subjectKind as "plugin" | "mcp" | "skill") ||
+    typeof subjectId !== "string" || typeof digest !== "string") return null;
+  return { workspace_id: workspaceId, subject_kind: subjectKind as CapabilityGrantSubject["subject_kind"], subject_id: subjectId, version: descriptor.version, digest };
+}
+
+export function assertCapabilityExecutionAuthorized(descriptor: CapabilityDescriptor, workspaceId: string): void {
+  if (!requiresRuntimePermission(descriptor)) return;
+  const subject = capabilityGrantSubject(descriptor, workspaceId);
+  if (!subject || !hasCapabilityGrant(subject, descriptor.permission_scopes)) {
+    throw new CapabilityPermissionError(descriptor.capability_id, descriptor.permission_scopes, []);
+  }
 }
 
 export class CapabilityRegistry {
@@ -550,6 +586,7 @@ export class CapabilityRegistry {
         `Capability tool ${input.toolName} is not available in this Workspace.`,
       );
     }
+    assertCapabilityExecutionAuthorized(tool.descriptor, input.session.workspace_id || "default");
     if (!tool.handler) {
       throw new CapabilityToolError(
         "capability_executor_mismatch",

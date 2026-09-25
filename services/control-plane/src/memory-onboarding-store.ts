@@ -9,6 +9,7 @@ import { getActivePrincipalId, getActiveWorkspaceId } from "./request-security.j
 import { getJsonStorageBackend } from "./storage-backend.js";
 import type { MemoryKind, MemoryOnboardingRecord, MemorySensitivity } from "./types.js";
 import { nowIso } from "./utils.js";
+import { readPrimaryMemoryOnboarding, writePrimaryMemoryOnboarding } from "./relational/memory/primary-store.js";
 
 type DraftEntry = MemoryOnboardingRecord["draft_entries"][number];
 const KINDS = new Set<MemoryKind>(["preference", "fact", "convention", "decision", "lesson"]);
@@ -48,6 +49,7 @@ function emptyRecord(workspaceId: string, principalId: string): MemoryOnboarding
 }
 
 function save(record: MemoryOnboardingRecord): MemoryOnboardingRecord {
+  writePrimaryMemoryOnboarding(record);
   getJsonStorageBackend().writeJson(
     recordPath(record.workspace_id, record.principal_id),
     serializeMemoryOnboarding(record),
@@ -57,6 +59,8 @@ function save(record: MemoryOnboardingRecord): MemoryOnboardingRecord {
 
 export function getMemoryOnboarding(): MemoryOnboardingRecord {
   const { workspaceId, principalId } = identity();
+  const relational = readPrimaryMemoryOnboarding(workspaceId, principalId);
+  if (relational !== undefined) return relational || emptyRecord(workspaceId, principalId);
   const storage = getJsonStorageBackend();
   const file = recordPath(workspaceId, principalId);
   if (!storage.exists(file)) return emptyRecord(workspaceId, principalId);

@@ -20,6 +20,8 @@ import {
   saveWorkerLeaseRecord,
   type WorkerLeaseRecord,
 } from "./worker-lease-store.js";
+import { getRuntimeWorkerRecord } from "./runtime-worker-store.js";
+import { listPendingRuntimeWorkerSpool } from "./worker-message-spool-store.js";
 import { findExecutionReplayByJobId, saveExecutionReplay } from "./execution-replay-store.js";
 
 export interface RuntimeRecoverySummary {
@@ -267,6 +269,27 @@ export async function recoverRuntimeState(input: {
       }
       interrupted = true;
       const job = findLatestRuntimeJobRecordForNode(run.run_id, nodeRun.node_run_id);
+      const recoveredWorker = job?.worker_id ? getRuntimeWorkerRecord(job.worker_id) : null;
+      const pendingWorkerMessage = job?.worker_id
+        ? listPendingRuntimeWorkerSpool(job.worker_id).some((message) =>
+            message.run_id === run.run_id &&
+            message.job_id === job.job_id &&
+            message.node_run_id === nodeRun.node_run_id,
+          )
+        : false;
+      const workerReconnected = Boolean(
+        job &&
+        ["dispatching", "accepted", "running", "waiting_human"].includes(job.status) &&
+        (recoveredWorker?.status === "connected" || recoveredWorker?.status === "busy" || pendingWorkerMessage) &&
+        (recoveredWorker?.active_job_id === job.job_id || pendingWorkerMessage),
+      );
+      if (workerReconnected) {
+        // A surviving Worker may reconnect while this process is starting,
+        // or may still have a terminal/event spool waiting for replay. Keep
+        // the node running; the Hub/Worker protocol will finish the durable
+        // event before normal timeout recovery takes over.
+        continue;
+      }
       if (job && !["completed", "failed", "cancelled"].includes(job.status)) {
         job.status = "failed";
         job.finished_at = timestamp;

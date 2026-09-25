@@ -1,8 +1,10 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { createApp } from "../src/app.js";
-import { getAgentDag } from "../src/agent-orchestration-store.js";
-import { upsertAgentDefinition } from "../src/agent-runtime-store.js";
+import { createApp, filterActionableDagProposals } from "../src/app.js";
+import type { DagProposalRecord } from "../src/types.js";
+import { createAgentDag, getAgentDag, saveAgentDag } from "../src/agent-orchestration-store.js";
+import { createAgentBindingSnapshot, upsertAgentDefinition } from "../src/agent-runtime-store.js";
+import { guardConversationOrchestrationClaims } from "../src/conversation-orchestration-claim.js";
 import { executeConversationTool, getConversationToolDefinitions } from "../src/conversation-tools.js";
 import { evaluateExplicitDagIntentConformance } from "../src/orchestration-protocol.js";
 import { getCapabilityPluginHost } from "../src/plugin-host.js";
@@ -17,13 +19,13 @@ import { createSession, getSession, saveSession } from "../src/session-store.js"
 import { getTaskExecutionRoutePreference, setTaskExecutionRoutePreference } from "../src/task-execution-route.js";
 import { getJson, postJson, resetTestRoot, seedAgentProfile, startTestServer } from "./helpers.js";
 
-function configureOrchestration() {
+function configureOrchestration(provider = "glm") {
   getCapabilityPluginHost().ensureDiscovered();
   const connection = upsertProviderConnection({
     connection_id: "conversation-dag-provider",
     name: "Conversation DAG Provider",
     agent_runtime: "glm",
-    provider: "glm",
+    provider,
     protocol: "openai-compatible",
     base_url: "https://provider.example",
     models: ["conversation-dag-model"],
@@ -92,6 +94,124 @@ function configureOrchestration() {
   });
   return connection;
 }
+
+test("a completed-DAG proposal is no longer an actionable route", () => {
+  const proposal = (compiled_agent_dag_id: string | null) =>
+    ({ compiled_agent_dag_id } as DagProposalRecord);
+  const dagStatus = (dagId: string) => {
+    if (dagId === "done") return "completed";
+    if (dagId === "failed") return "failed";
+    if (dagId === "cancelled") return "cancelled";
+    if (dagId === "running") return "running";
+    return null;
+  };
+
+  const proposals = [
+    proposal("done"),
+    proposal("failed"),
+    proposal("cancelled"),
+    proposal("running"),
+    proposal("missing"),
+    proposal(null),
+  ];
+
+  const actionable = filterActionableDagProposals(proposals, dagStatus);
+  assert.deepEqual(
+    actionable.map((item) => item.compiled_agent_dag_id),
+    ["running", "missing", null],
+    "terminal-DAG proposals must be excluded; running/dangling/uncompiled proposals stay actionable",
+  );
+});
+
+test("DAG claim verification uses session-owned durable records without requiring metadata pointers", () => {
+  resetTestRoot();
+  configureOrchestration();
+  const session = createSession({ title: "Delegated DAG claim" });
+  const other = createSession({ title: "Unrelated conversation" });
+  const binding = createAgentBindingSnapshot({ agentId: "conversation-worker" });
+  const makeDag = (sessionId: string, key: string) => createAgentDag({
+    workspaceId: "default", sessionId, idempotencyKey: key,
+    title: key, objective: "Research independently", orchestratorBinding: binding, createdBy: "test",
+  });
+  const dag = makeDag(session.session_id, "delegated");
+  const foreignDag = makeDag(other.session_id, "foreign");
+  assert.equal(getSession(session.session_id)?.metadata.latest_agent_dag_id, undefined);
+  assert.equal(listSessionDagProposals(session.session_id).length, 0);
+  for (const text of [`Started Agent DAG ${dag.dag_id}.`, "已创建 Agent DAG 并开始执行。"]) {
+    assert.deepEqual(guardConversationOrchestrationClaims(session.session_id, text), {
+      text, rejected: false, invalidIds: [],
+    });
+  }
+  const uniquePrefix = dag.dag_id.slice(0, -8);
+  assert.equal(guardConversationOrchestrationClaims(session.session_id, `Started ${uniquePrefix}.`).rejected, false);
+  for (const id of ["agent_dag_missing", foreignDag.dag_id, foreignDag.dag_id.slice(0, -8)]) {
+    assert.deepEqual(guardConversationOrchestrationClaims(session.session_id, `Started Agent DAG ${id}.`).invalidIds, [id]);
+  }
+
+  // A stale or foreign pointer must not authorize another conversation's DAG.
+  const empty = createSession({ title: "No DAG" });
+  empty.metadata = { ...empty.metadata, latest_agent_dag_id: foreignDag.dag_id };
+  saveSession(empty);
+  assert.equal(guardConversationOrchestrationClaims(empty.session_id, "Started Agent DAG.").rejected, true);
+  assert.equal(guardConversationOrchestrationClaims(empty.session_id, "Hello!").rejected, false);
+
+  const sibling = makeDag(session.session_id, "second-delegation");
+  const colliding = `${uniquePrefix}ffffffff`;
+  sibling.dag_id = colliding === dag.dag_id ? `${uniquePrefix}eeeeeeee` : colliding;
+  saveAgentDag(sibling);
+  assert.equal(guardConversationOrchestrationClaims(session.session_id, `Started ${uniquePrefix}.`).rejected, true);
+  assert.equal(guardConversationOrchestrationClaims(session.session_id, `Started ${dag.dag_id}.`).rejected, false);
+});
+
+test("conversation claims and status resolve a delegated DAG when the latest-DAG pointer is absent", async () => {
+  resetTestRoot();
+  const connection = configureOrchestration();
+  const session = createSession({
+    title: "Delegated status", provider_connection_id: connection.connection_id,
+    model: "conversation-dag-model", agent_id: "default-agent",
+  });
+  const dag = createAgentDag({
+    workspaceId: "default", sessionId: session.session_id, idempotencyKey: "delegated-status",
+    title: "Research", objective: "Research independently",
+    orchestratorBinding: createAgentBindingSnapshot({ agentId: "conversation-worker" }), createdBy: "test",
+  });
+  dag.status = "ready";
+  saveAgentDag(dag);
+  dag.status = "running";
+  saveAgentDag(dag);
+  session.current_goal = "Research independently";
+  saveSession(session);
+  assert.equal(getSession(session.session_id)?.metadata.latest_agent_dag_id, undefined);
+  let providerTurns = 0;
+  const claim = `Started Agent DAG ${dag.dag_id}.`;
+  const providerFetch: typeof fetch = async () => {
+    providerTurns += 1;
+    return new Response(`data: ${JSON.stringify({
+      model: "conversation-dag-model",
+      choices: [{ delta: { content: claim }, finish_reason: "stop" }],
+      usage: { prompt_tokens: 10, completion_tokens: 5 },
+    })}\n\ndata: [DONE]\n\n`, { status: 200, headers: { "content-type": "text/event-stream" } });
+  };
+  const app = createApp({ conversation: { fetchImpl: providerFetch } });
+  const response = await app.locals.streamConversationTurn({
+    sessionId: session.session_id, content: "Explain the approach in one sentence.",
+    providerConnectionId: connection.connection_id, model: "conversation-dag-model",
+    turnOwnerId: "claim-durable-owner", turnRequestId: "claim-durable-turn", onDelta: () => {},
+  });
+  assert.equal(response.assistantMessage.content.text, claim);
+  assert.notEqual(getSession(session.session_id)?.metadata.latest_orchestrator_intent, "orchestration_claim_rejected");
+  const callsBeforeStatus = providerTurns;
+  const result = await app.locals.streamConversationTurn({
+    sessionId: session.session_id, content: "目前进度如何",
+    providerConnectionId: connection.connection_id, model: "conversation-dag-model",
+    turnOwnerId: "status-durable-owner", turnRequestId: "status-durable-turn", onDelta: () => {},
+  });
+  const text = String(result.assistantMessage.content.text);
+  assert.match(text, new RegExp(dag.dag_id));
+  assert.match(text, /running/);
+  assert.doesNotMatch(text, /没有真实|No durable/);
+  assert.equal(providerTurns, callsBeforeStatus, "status must read durable state without asking the Provider");
+});
 
 test("Conversation Agent cannot promote temporary delegation into a durable DAG", async () => {
   resetTestRoot();
@@ -475,7 +595,7 @@ test("Desktop conversational confirmation requires an explicit Proposal approval
   assert.doesNotMatch(statusDeltas.join(""), /run_fictional|agent_run_fictional/);
 });
 
-test("dynamic dag_propose assigns distinct role contracts and preserves explicit missing roles", async () => {
+test("dynamic dag_propose enriches contracts without expanding an explicit dependency topology", async () => {
   resetTestRoot();
   const connection = configureOrchestration();
   const session = createSession({
@@ -484,7 +604,7 @@ test("dynamic dag_propose assigns distinct role contracts and preserves explicit
     model: "conversation-dag-model",
     agent_id: "default-agent",
   });
-  session.current_goal = "Create a release-ready workflow with Architect, Frontend, Core Implementer, Tester, Technical Writer, and Reviewer roles.";
+  session.current_goal = "Create a release-ready workflow with architecture, frontend, core implementation, testing, documentation, and reviewer roles.";
   saveSession(session);
   const proposed = await executeConversationTool({
     session,
@@ -508,20 +628,13 @@ test("dynamic dag_propose assigns distinct role contracts and preserves explicit
   const definition = proposal.dag_definition;
   assert.ok(definition);
   const executable = definition.nodes.filter((node) => node.kind !== "end");
-  assert.deepEqual(executable.map((node) => node.metadata.planner_node_role), ["frontend", "review", "architecture", "implementation", "test", "documentation"]);
+  assert.deepEqual(executable.map((node) => node.metadata.planner_node_role), ["frontend", "review"]);
   assert.equal(new Set(executable.map((node) => node.objective)).size, executable.length);
   assert.equal(executable.every((node) => (node.acceptance_criteria || []).length > 0 && (node.verification_steps || []).length > 0), true);
-  assert.equal(executable.some((node) => node.name === "Architect" && node.agent_selector?.agent_id === null), true);
   const byRole = new Map(executable.map((node) => [String(node.metadata.planner_node_role), node]));
-  assert.deepEqual(byRole.get("architecture")?.depends_on, []);
-  assert.deepEqual(byRole.get("frontend")?.depends_on, [byRole.get("architecture")?.node_id]);
-  assert.deepEqual(byRole.get("implementation")?.depends_on, [byRole.get("architecture")?.node_id]);
-  assert.deepEqual(new Set(byRole.get("test")?.depends_on), new Set([byRole.get("frontend")?.node_id, byRole.get("implementation")?.node_id]));
-  assert.deepEqual(byRole.get("documentation")?.depends_on, [byRole.get("implementation")?.node_id]);
-  assert.deepEqual(new Set(byRole.get("review")?.depends_on), new Set([byRole.get("test")?.node_id, byRole.get("documentation")?.node_id]));
-  const end = definition.nodes.find((node) => node.kind === "end");
-  assert.deepEqual(end?.depends_on, [byRole.get("review")?.node_id]);
-  assert.equal(definition.edges.some((edge) => edge.from_node_id === byRole.get("frontend")?.node_id && edge.to_node_id === byRole.get("implementation")?.node_id), false);
+  assert.deepEqual(byRole.get("frontend")?.depends_on, []);
+  assert.deepEqual(byRole.get("review")?.depends_on, [byRole.get("frontend")?.node_id]);
+  assert.deepEqual(definition.edges.map((edge) => [edge.from_node_id, edge.to_node_id]), [["frontend", "review"]]);
   assert.equal(proposal.status, "review_ready");
 });
 
@@ -882,6 +995,90 @@ test("an explicit DAG brief uses the Main Agent dag_propose path instead of dete
   assert.match(String(persistedSession?.metadata.pending_decision || ""), /Review and confirm/);
 });
 
+test("Provider dag_propose preserves an all-join declared only with depends_on", async () => {
+  resetTestRoot();
+  const connection = configureOrchestration();
+  const objective = "MATE-UI-TOPOLOGY: Create a durable workflow that runs exactly four parallel simulated research branches, then all-joins their durable results into one comparison. Keep the UI work visible while I inspect another session.";
+  const session = createSession({
+    title: "Provider all-join topology",
+    provider_connection_id: connection.connection_id,
+    model: "conversation-dag-model",
+    agent_id: "default-agent",
+  });
+  session.current_goal = objective;
+  saveSession(session);
+  const branchIds = ["research-alpha", "research-beta", "research-gamma", "research-delta"];
+  let providerTurns = 0;
+  const app = createApp({
+    conversation: {
+      fetchImpl: async () => {
+        providerTurns += 1;
+        if (providerTurns === 1) {
+          const argumentsJson = JSON.stringify({
+            title: "Explicit four-branch provider proposal",
+            objective,
+            idempotency_key: "provider-explicit-all-join",
+            nodes: [
+              ...branchIds.map((node_id) => ({
+                node_id,
+                name: node_id,
+                kind: "agent_task",
+                objective: `Complete ${node_id}.`,
+                agent_id: "conversation-worker",
+                role: "worker",
+                depends_on: [],
+                allowed_tools: [],
+                evidence_mode: "simulated",
+              })),
+              {
+                node_id: "all-join",
+                name: "All-join",
+                kind: "agent_task",
+                objective: "Compare exactly the four durable dependency results.",
+                agent_id: "conversation-worker",
+                role: "worker",
+                depends_on: branchIds,
+                allowed_tools: [],
+                evidence_mode: "simulated",
+              },
+            ],
+          });
+          return new Response([
+            `data: ${JSON.stringify({ model: "conversation-dag-model", choices: [{ delta: { tool_calls: [{ index: 0, id: "call_explicit_all_join", type: "function", function: { name: "dag_propose", arguments: argumentsJson } }] }, finish_reason: "tool_calls" }] })}\n\n`,
+            "data: [DONE]\n\n",
+          ].join(""), { status: 200, headers: { "content-type": "text/event-stream" } });
+        }
+        return new Response([
+          'data: {"model":"conversation-dag-model","choices":[{"delta":{"content":"The explicit all-join proposal is ready for review."},"finish_reason":"stop"}]}\n\n',
+          "data: [DONE]\n\n",
+        ].join(""), { status: 200, headers: { "content-type": "text/event-stream" } });
+      },
+    },
+  });
+
+  const deltas: string[] = [];
+  await app.locals.streamConversationTurn({
+    sessionId: session.session_id,
+    content: objective,
+    providerConnectionId: connection.connection_id,
+    model: "conversation-dag-model",
+    turnOwnerId: "provider-explicit-all-join-test",
+    turnRequestId: "provider-explicit-all-join-turn",
+    onDelta: (delta: string) => { deltas.push(delta); },
+  });
+
+  const proposal = listSessionDagProposals(session.session_id)[0];
+  assert.equal(providerTurns, 2);
+  assert.equal(proposal?.status, "review_ready", deltas.join(""));
+  assert.deepEqual(proposal?.dag_definition?.nodes.map((node) => node.node_id), [...branchIds, "all-join"]);
+  assert.deepEqual(proposal?.dag_definition?.nodes.find((node) => node.node_id === "all-join")?.depends_on, branchIds);
+  assert.deepEqual(
+    proposal?.dag_definition?.edges.map((edge) => [edge.from_node_id, edge.to_node_id]),
+    branchIds.map((nodeId) => [nodeId, "all-join"]),
+  );
+  assert.equal(proposal?.dag_definition?.nodes.some((node) => node.node_id === "role_frontend" || node.name === "Frontend"), false);
+});
+
 test("a prose-only Main Agent DAG response fails instead of creating a local fallback Proposal", async () => {
   resetTestRoot();
   const connection = configureOrchestration();
@@ -913,6 +1110,54 @@ test("a prose-only Main Agent DAG response fails instead of creating a local fal
     onDelta: (delta: string) => { deltas.push(delta); },
   });
 
+  assert.equal(listSessionDagProposals(session.session_id).length, 0);
+  assert.match(deltas.join(""), /did not call dag_propose|没有调用 dag_propose/u);
+  assert.equal(result.assistantMessage.content.completion_contract?.status, "blocked");
+  assert.equal(getLatestTaskCheckpoint(session.session_id)?.status, "failed");
+});
+
+test("OpenCode Go DAG planning uses a generic required choice at the app boundary", async () => {
+  resetTestRoot();
+  const connection = configureOrchestration("opencode-go");
+  const objective = "Create a DAG Proposal with four parallel research Agents and one synthesis Agent; do not start it.";
+  const session = createSession({
+    title: "OpenCode Go DAG tool gate",
+    provider_connection_id: connection.connection_id,
+    model: "conversation-dag-model",
+    agent_id: "default-agent",
+  });
+  session.current_goal = objective;
+  saveSession(session);
+
+  let requestBody: Record<string, unknown> | null = null;
+  const app = createApp({
+    conversation: {
+      fetchImpl: async (_url, init) => {
+        requestBody = JSON.parse(String(init?.body || "{}")) as Record<string, unknown>;
+        return new Response([
+          'data: {"model":"conversation-dag-model","choices":[{"delta":{"content":"I created the DAG and it is ready to run."},"finish_reason":"stop"}],"usage":{"prompt_tokens":10,"completion_tokens":5}}\n\n',
+          "data: [DONE]\n\n",
+        ].join(""), { status: 200, headers: { "content-type": "text/event-stream" } });
+      },
+    },
+  });
+  const deltas: string[] = [];
+  const result = await app.locals.streamConversationTurn({
+    sessionId: session.session_id,
+    content: objective,
+    providerConnectionId: connection.connection_id,
+    model: "conversation-dag-model",
+    turnOwnerId: "opencode-go-dag-gate-test",
+    turnRequestId: "opencode-go-dag-gate-turn",
+    onDelta: (delta: string) => { deltas.push(delta); },
+  });
+
+  const observedRequestBody = requestBody as unknown as Record<string, unknown>;
+  assert.equal(observedRequestBody.tool_choice, "required");
+  const projectedTools = Array.isArray(observedRequestBody.tools)
+    ? observedRequestBody.tools as Array<Record<string, any>>
+    : [];
+  assert.deepEqual(projectedTools.map((tool) => tool.function?.name), ["dag_propose"]);
   assert.equal(listSessionDagProposals(session.session_id).length, 0);
   assert.match(deltas.join(""), /did not call dag_propose|没有调用 dag_propose/u);
   assert.equal(result.assistantMessage.content.completion_contract?.status, "blocked");
@@ -983,7 +1228,7 @@ test("a leftover conformance-failed draft does not suppress the dag_propose requ
   assert.equal(getLatestTaskCheckpoint(session.session_id)?.status, "failed");
 });
 
-test("Main Agent only hard-blocks a multi-Agent request without building a DAG contract", async () => {
+test("Direct route upgrades a multi-Agent request before building the DAG contract", async () => {
   resetTestRoot();
   const connection = configureOrchestration();
   const objective = "Run three specialist Agents in parallel to review the release from independent perspectives.";
@@ -1010,7 +1255,7 @@ test("Main Agent only hard-blocks a multi-Agent request without building a DAG c
     },
   });
   const deltas: string[] = [];
-  await app.locals.streamConversationTurn({
+  const result = await app.locals.streamConversationTurn({
     sessionId: session.session_id,
     content: objective,
     providerConnectionId: connection.connection_id,
@@ -1020,15 +1265,13 @@ test("Main Agent only hard-blocks a multi-Agent request without building a DAG c
     onDelta: (delta: string) => { deltas.push(delta); },
   });
 
-  assert.equal(providerTurns, 0, "the hard block must short-circuit before the Provider");
-  assert.match(deltas.join(""), /Main Agent only/i);
-  assert.match(deltas.join(""), /Switch the execution strategy to Auto/i);
+  assert.equal(providerTurns, 2, "the promoted route retries one required-tool turn before blocking");
+  assert.doesNotMatch(deltas.join(""), /Switch the execution strategy to Auto/i);
   assert.equal(listSessionDagProposals(session.session_id).length, 0, "no Proposal must be created");
   const refreshed = getSession(session.session_id);
-  assert.equal(refreshed?.status, "waiting_human");
-  assert.equal(refreshed?.metadata.latest_orchestrator_intent, "single_agent_boundary_blocked");
-  assert.equal(refreshed?.metadata.latest_agent_dag_id, undefined);
-  assert.equal((refreshed?.metadata.active_agent_dag_ids as string[] | undefined)?.length || 0, 0);
+  assert.equal(getTaskExecutionRoutePreference(refreshed!).mode, "auto");
+  assert.equal((refreshed?.metadata.task_execution_route_auto_upgrade as { from_mode?: string }).from_mode, "direct");
+  assert.equal(result.assistantMessage.content.completion_contract?.status, "blocked");
 });
 
 test("delegated Agent turns bypass Main Agent DAG intent routing", async () => {
@@ -1163,9 +1406,37 @@ test("Auto reaches delegated shape for independent multi-perspective work withou
   assert.equal(getTaskExecutionRoutePreference(refreshed!).mode, "auto");
 });
 
-test("Main Agent only rejects DAG draft and confirmation through the management API", async () => {
+test("Direct route auto-upgrades for DAG draft and confirmation through the management API", async () => {
   resetTestRoot();
   const connection = configureOrchestration();
+  upsertAgentDefinition({
+    agentId: "conversation-worker",
+    name: "Conversation Worker",
+    createdBy: "test",
+    version: {
+      capability_policy: { capability_tags: ["implementation", "test"], allow_delegation: false, input_contract: {}, output_contract: {}, acceptance_criteria: [], verification_steps: [] },
+      workspace_policy: { read: true, write: true, allowed_project_ids: [] },
+    },
+  });
+  upsertAgentDefinition({
+    agentId: "conversation-reviewer",
+    name: "Conversation Reviewer",
+    createdBy: "test",
+    version: {
+      capability_policy: { capability_tags: ["review"], allow_delegation: false, input_contract: {}, output_contract: {}, acceptance_criteria: [], verification_steps: [] },
+    },
+  });
+  upsertAgentDefinition({
+    agentId: "conversation-tester",
+    name: "Tester",
+    createdBy: "test",
+    version: {
+      model_policy: { deployment_id: null, provider_connection_id: connection.connection_id, model: "conversation-dag-model", allow_runtime_override: false },
+      capability_policy: { capability_tags: ["test"], allow_delegation: false, input_contract: {}, output_contract: {}, acceptance_criteria: [], verification_steps: [] },
+      tool_policy: { allowed_tools: ["web_search", "web_fetch"], denied_tools: [], max_tool_rounds: 2 },
+      workspace_policy: { read: true, write: false, allowed_project_ids: [] },
+    },
+  });
   const session = createSession({
     title: "Main Agent only management boundary",
     provider_connection_id: connection.connection_id,
@@ -1177,25 +1448,19 @@ test("Main Agent only rejects DAG draft and confirmation through the management 
 
   const server = await startTestServer();
   try {
-    // R4: under Main Agent only, /dag-draft is rejected with no persistent side effect.
+    // R4: a direct route is promoted to Auto and the requested draft proceeds.
     const direct = getSession(session.session_id)!;
     setTaskExecutionRoutePreference(direct, { mode: "direct", source: "user", reason: "Main Agent only." });
     saveSession(direct);
     const drafted = await postJson(`${server.baseUrl}/api/sessions/${session.session_id}/dag-draft`, {});
-    assert.equal(drafted.status, 403, JSON.stringify(drafted.body));
-    assert.equal(drafted.body.code, "single_agent_route_enforced");
-    assert.equal(listSessionDagProposals(session.session_id).length, 0);
-
-    // Create a proposal while Auto, then switch back to Main Agent only.
-    const auto = getSession(session.session_id)!;
-    setTaskExecutionRoutePreference(auto, { mode: "auto", source: "user", reason: "Allow planning." });
-    saveSession(auto);
-    const proposed = await postJson(`${server.baseUrl}/api/sessions/${session.session_id}/dag-proposals`, {});
-    assert.equal(proposed.status, 201, JSON.stringify(proposed.body));
-    const proposalId = String(proposed.body.proposal.proposal_id || "");
+    assert.equal(drafted.status, 200, JSON.stringify(drafted.body));
+    assert.equal(getTaskExecutionRoutePreference(getSession(session.session_id)!).mode, "auto");
+    const proposalId = String(drafted.body.proposal?.proposal_id || "");
+    assert.ok(proposalId);
     assert.equal(getDagProposal(session.session_id, proposalId)?.status, "review_ready");
 
-    // R5: confirming a historical Proposal under Main Agent only is rejected with no compile/start.
+    // R5: switching back to Direct cannot strand an existing review target;
+    // confirmation promotes the route again and compiles the DAG.
     const backToDirect = getSession(session.session_id)!;
     setTaskExecutionRoutePreference(backToDirect, { mode: "direct", source: "user", reason: "Main Agent only." });
     saveSession(backToDirect);
@@ -1203,10 +1468,13 @@ test("Main Agent only rejects DAG draft and confirmation through the management 
       `${server.baseUrl}/api/sessions/${session.session_id}/dag-proposals/${proposalId}/confirm`,
       { start: false },
     );
-    assert.equal(confirmed.status, 403, JSON.stringify(confirmed.body));
-    assert.equal(confirmed.body.code, "single_agent_route_enforced");
-    assert.equal(getDagProposal(session.session_id, proposalId)?.status, "review_ready");
-    assert.equal(getSession(session.session_id)?.confirmed_proposal_id ?? null, null);
+    assert.equal(confirmed.status, 200, JSON.stringify(confirmed.body));
+    const proposal = getDagProposal(session.session_id, proposalId)!;
+    assert.equal(proposal.status, "confirmed");
+    assert.ok(proposal.compiled_agent_dag_id);
+    assert.equal(getAgentDag("default", proposal.compiled_agent_dag_id)?.session_id, session.session_id);
+    assert.equal(getSession(session.session_id)?.confirmed_proposal_id, proposalId);
+    assert.equal(getTaskExecutionRoutePreference(getSession(session.session_id)!).mode, "auto");
   } finally {
     await server.close();
   }

@@ -66,6 +66,15 @@ const args = [
   ".",
 ];
 
+if (process.env.MY_MATE_NODE_IMAGE?.trim()) {
+  args.splice(-1, 0, "--build-arg", `MY_MATE_NODE_IMAGE=${process.env.MY_MATE_NODE_IMAGE.trim()}`);
+}
+if (process.env.MY_MATE_NPM_REGISTRY?.trim()) {
+  args.splice(-1, 0, "--build-arg", `MY_MATE_NPM_REGISTRY=${process.env.MY_MATE_NPM_REGISTRY.trim()}`);
+}
+if (process.env.MY_MATE_NPM_LOGLEVEL?.trim()) {
+  args.splice(-1, 0, "--build-arg", `MY_MATE_NPM_LOGLEVEL=${process.env.MY_MATE_NPM_LOGLEVEL.trim()}`);
+}
 run(dockerBin, args, { stdio: "inherit" });
 process.stdout.write(
   `${JSON.stringify({ image, identity: identity.kind, version: runtimeWorkerReleaseVersion, revision, built_at: builtAt, source })}\n`,
