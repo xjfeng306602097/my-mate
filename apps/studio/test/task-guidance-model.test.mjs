@@ -29,6 +29,22 @@ function detail(input = {}) {
   };
 }
 
+test("a current DAG authorization gate takes precedence over an old failed main reply and queued summary", () => {
+  const current = detail({
+    session: { session_id: "parent", status: "draft" },
+    task_checkpoint: { status: "failed", last_error_code: "conversation_invalid_approval_claim" },
+    agent_dag: { dag_id: "dag-current", status: "waiting_human", blocking_reason: { message: "Authorize sandbox writes for the summary." } },
+    agent_delegations: [{ status: "completed" }, { status: "queued" }],
+    agent_dag_gates: [{ dag_id: "dag-current", gate_id: "write-gate", status: "pending", category: "workspace_authorization" }],
+  });
+  const guidance = deriveTaskGuidance(current);
+  assert.equal(guidance.statusKey, "needs_decision");
+  assert.equal(guidance.primaryAction, "review-task-gate");
+  assert.match(guidance.detail, /sandbox writes/);
+  const unrelated = deriveTaskGuidance({ ...current, agent_dag_gates: [{ ...current.agent_dag_gates[0], dag_id: "old-dag" }] });
+  assert.notEqual(unrelated.primaryAction, "review-task-gate");
+});
+
 test("a saved conversation resumes through guidance without inventing an Inbox decision", () => {
   const paused = detail({
     session: { session_id: "paused", status: "waiting_human" },

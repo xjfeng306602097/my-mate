@@ -248,6 +248,19 @@ function deriveTaskGuidanceBase(detail, options = {}) {
     };
   }
 
+  // A parent reply can fail while its independently dispatched DAG continues.
+  // A current step's persisted gate is more actionable than that older failure
+  // or a queued downstream node (which does not mean work is still running).
+  if (normalizedStatus(detail?.agent_dag?.status, "") === "waiting_human" && hasPendingCurrentStepGate(detail)) {
+    return {
+      phase: "decision", tone: "warn", statusLabel: "Waiting for you",
+      title: "A workflow step needs your decision",
+      detail: detail.agent_dag.blocking_reason?.message || "Review the stopped workflow step to continue. Completed Agent results are saved.",
+      primaryAction: "review-task-gate", primaryLabel: "Review decision",
+      decisionKind: "runtime_decision", signals,
+    };
+  }
+
   // A failed checkpoint is the durable terminal outcome of the current turn.
   // Current dispatch and acceptance boundaries above are newer than it.
   if (checkpointFailed && !hasActiveTurn) {

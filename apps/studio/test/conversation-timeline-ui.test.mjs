@@ -272,6 +272,18 @@ test("blocked Provider replies use an action-required presentation", () => {
   assert.equal(presentation.tone, "warn");
 });
 
+test("a failed main response distinguishes continuing delegated work from a stopped task", () => {
+  const state = createStudioState({ workspaceDetail: { session: { session_id: "parent" }, agent_dag: { dag_id: "dag", status: "running" } } });
+  const { fns } = createAppRenderHarness({ functions: ["conversationCompletionPresentation"], state });
+  const source = { session_id: "parent", content: { completion_contract: { status: "incomplete", reason: "Reply validation failed." } } };
+  const presentation = fns.conversationCompletionPresentation(source);
+  assert.match(presentation.title, /Agents still running/);
+  assert.match(presentation.detail, /Reply validation failed/);
+  assert.match(presentation.detail, /continue independently/);
+  state.workspaceDetail.agent_dag.status = "waiting_human";
+  assert.equal(fns.conversationCompletionPresentation(source).title, "Model response interrupted");
+});
+
 test("turns waiting on the user default to collapsed", () => {
   const { renderConversationTurnTimelineBlock } = createTimelineHarness();
   const timeline = buildConversationTurnTimeline({

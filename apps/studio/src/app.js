@@ -20990,15 +20990,19 @@ function conversationCompletionPresentation(source) {
   const status = String(source?.terminalStatus || contract?.status || "").toLowerCase();
   if (!contract || !["incomplete", "blocked", "interrupted"].includes(status)) return null;
   const blocked = status === "blocked";
+  const activeDag = state.workspaceDetail?.agent_dag;
+  const delegatedRunning = !blocked && ["queued", "running"].includes(activeDag?.status) &&
+    (!source?.session_id || source.session_id === state.workspaceDetail?.session?.session_id) &&
+    (!source?.sessionId || source.sessionId === state.workspaceDetail?.session?.session_id);
   const successful = Array.isArray(contract.successful_action_ids) ? contract.successful_action_ids.length : 0;
   const failed = Array.isArray(contract.failed_action_ids) ? contract.failed_action_ids.length : 0;
   return {
     status: blocked ? "blocked" : "interrupted",
-    tone: blocked ? "warn" : "danger",
-    title: blocked ? "Action required" : "Model response interrupted",
+    tone: blocked || delegatedRunning ? "warn" : "danger",
+    title: blocked ? "Action required" : delegatedRunning ? "Main response interrupted; Agents still running" : "Model response interrupted",
     detail: String(source?.terminalMessage || contract.reason || (
       blocked ? "Resolve the required action before continuing." : "Completed progress was saved for the next attempt."
-    )),
+    )) + (delegatedRunning ? " Delegated Agents continue independently; follow their progress in Steps." : ""),
     successful,
     failed,
   };

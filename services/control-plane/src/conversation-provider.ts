@@ -1,3 +1,4 @@
+import { isDeepStrictEqual } from "node:util";
 import {
   getProviderConnection,
   hasVerifiedProviderModel,
@@ -3040,6 +3041,32 @@ function delegationActionIdentity(action: { tool_name: string; arguments: Record
     : null;
 }
 
+function hasSuccessfulDelegationRoleCorrection(
+  failure: ReturnType<typeof getConversationAction>,
+  successes: Array<ReturnType<typeof createConversationAction>>,
+): boolean {
+  if (!failure || failure.error_code !== "agent_role_binding_mismatch") return false;
+  // This validation error precedes dispatch. Bind the repair to the same batch
+  // goal, named tasks, Agents, capabilities and synthesis contract. Child
+  // instructions may be reworded on retry; runtime failures remain unresolved.
+  const work = (args: Record<string, unknown>) => {
+    const result = structuredClone(args);
+    delete result.idempotency_key;
+    delete result.role;
+    for (const task of Array.isArray(result.tasks) ? result.tasks : []) {
+      if (task && typeof task === "object" && !Array.isArray(task)) delete (task as Record<string, unknown>).objective;
+    }
+    for (const item of [...(Array.isArray(result.tasks) ? result.tasks : []), result.synthesis]) {
+      if (item && typeof item === "object" && !Array.isArray(item)) delete (item as Record<string, unknown>).role;
+    }
+    return result;
+  };
+  if (typeof failure.arguments.objective !== "string" || !failure.arguments.objective.trim()) return false;
+  return successes.some((success) => success.status === "succeeded" && success.result?.ok === true &&
+    typeof success.result.dag_id === "string" && success.created_at >= failure.created_at &&
+    success.tool_name === failure.tool_name && isDeepStrictEqual(work(failure.arguments), work(success.arguments)));
+}
+
 function carriedDelegationFailures(session: SessionRecord, messages: SessionMessageRecord[]): Array<{ actionId: string; identity: string | null }> {
   let latestUserIndex = -1;
   for (let index = messages.length - 1; index >= 0; index -= 1) {
@@ -3066,9 +3093,10 @@ function carriedDelegationFailures(session: SessionRecord, messages: SessionMess
 
 export function unresolvedCarriedDelegationFailureActionIds(session: SessionRecord, messages: SessionMessageRecord[], results: ConversationToolResult[]): string[] {
   const latestUserAt = [...messages].reverse().find((message) => message.role === "user")?.created_at || "";
-  const successfulIdentities = new Set(listConversationActions(session.session_id).flatMap((action) => {
-    if (latestUserAt && action.created_at < latestUserAt) return [];
-    if (action.status !== "succeeded" || (action.tool_name !== "delegate_task" && action.tool_name !== "delegate_batch")) return [];
+  const successfulActions = listConversationActions(session.session_id).filter((action) =>
+    (!latestUserAt || action.created_at >= latestUserAt) && action.status === "succeeded" &&
+    (action.tool_name === "delegate_task" || action.tool_name === "delegate_batch"));
+  const successfulIdentities = new Set(successfulActions.flatMap((action) => {
     const identity = delegationActionIdentity(action);
     return identity ? [identity] : [];
   }));
@@ -3080,10 +3108,16 @@ export function unresolvedCarriedDelegationFailureActionIds(session: SessionReco
   }
   return carriedDelegationFailures(session, messages)
     .filter((failure) => !failure.identity || !successfulIdentities.has(failure.identity))
+    .filter((failure) => !hasSuccessfulDelegationRoleCorrection(getConversationAction(session.session_id, failure.actionId), successfulActions))
     .map((failure) => failure.actionId);
 }
 
 export function completionContractToolResults(session: SessionRecord, results: ConversationToolResult[], priorFailureActionIds: string[]): ConversationToolResult[] {
+  const successfulActions = results.flatMap((result) => {
+    const action = !result.is_error && (result.tool_name === "delegate_task" || result.tool_name === "delegate_batch")
+      ? getConversationAction(session.session_id, result.action_id) : null;
+    return action ? [action] : [];
+  });
   const successfulIdentities = new Set(results.flatMap((result) => {
     if (result.is_error || (result.tool_name !== "delegate_task" && result.tool_name !== "delegate_batch")) return [];
     const action = getConversationAction(session.session_id, result.action_id);
@@ -3108,7 +3142,7 @@ export function completionContractToolResults(session: SessionRecord, results: C
     if (!result.is_error || (result.tool_name !== "delegate_task" && result.tool_name !== "delegate_batch")) return true;
     const action = getConversationAction(session.session_id, result.action_id);
     const identity = action ? delegationActionIdentity(action) : null;
-    return !identity || !successfulIdentities.has(identity);
+    return (!identity || !successfulIdentities.has(identity)) && !hasSuccessfulDelegationRoleCorrection(action, successfulActions);
   });
 }
 
@@ -3456,7 +3490,13 @@ function recordLoadedSkills(
 }
 
 function rejectUnsupportedApprovalClaim(text: string): void {
-  const claimsPendingApproval = /(?:waiting\s+for\s+(?:your\s+)?(?:permission|approval)|awaiting\s+(?:your\s+)?(?:permission|approval)|(?:once|after)\s+you\s+(?:approve|confirm)[,\s]+i(?:'ll|\s+will)\s+(?:run|execute)|等待(?:执行)?(?:权限|授权|批准)(?:确认)?|(?:你|您)确认后[,，]?我(?:会|将)(?:运行|执行))/iu.test(text);
+  const claims = text.matchAll(/(?:waiting\s+for\s+(?:your\s+)?(?:permission|approval)|awaiting\s+(?:your\s+)?(?:permission|approval)|(?:once|after)\s+you\s+(?:approve|confirm)[,\s]+i(?:'ll|\s+will)\s+(?:run|execute)|等待(?:执行)?(?:权限|授权|批准)(?:确认)?|(?:你|您)确认后[,，]?我(?:会|将)(?:运行|执行))/giu);
+  const claimsPendingApproval = [...claims].some((claim) => {
+    const prefix = text.slice(Math.max(0, claim.index - 48), claim.index).replace(/[*_`]/gu, "");
+    // Negation must immediately qualify this claim. A denied wait in another
+    // clause must not excuse an unsupported approval claim later in the reply.
+    return !/(?:不是|并非|无需|不用|不必|不再|没有)(?:排队|正在|需要|在)?\s*$|\b(?:not|never|without|no\s+longer|isn['’]t|aren['’]t|wasn['’]t|weren['’]t)(?:\s+currently)?\s+$/iu.test(prefix);
+  });
   if (!claimsPendingApproval) return;
   throw Object.assign(
     new Error("Conversation Provider claimed a pending approval without creating a structured Action."),
