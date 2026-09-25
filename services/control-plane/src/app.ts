@@ -19478,7 +19478,8 @@ export function createApp(options?: {
     if (!name) return res.status(400).json({ code: "invalid_request", message: "name is required." });
     if (rejectGovernanceProtectedMutation(res, "agent.upsert")) return;
     try {
-      const result = upsertAgentDefinition({ workspaceId: getActiveWorkspaceId() || "default", agentId: req.body.agent_id, name, description: req.body.description, version: req.body.version, createdBy: requestActor(req) });
+      const metadata = req.body?.metadata && typeof req.body.metadata === "object" && !Array.isArray(req.body.metadata) ? req.body.metadata : undefined;
+      const result = upsertAgentDefinition({ workspaceId: getActiveWorkspaceId() || "default", agentId: req.body.agent_id, name, description: req.body.description, version: req.body.version, metadata, createdBy: requestActor(req) });
       return res.status(201).json(result);
     } catch (error) {
       return res.status(400).json({ code: "agent_upsert_failed", message: error instanceof Error ? error.message : "Agent upsert failed." });

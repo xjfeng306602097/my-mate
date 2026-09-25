@@ -35,6 +35,26 @@ function resolveExactLoopbackBase(name, configured, expected) {
   return expected;
 }
 
+export const PRIMARY_DESKTOP_PORT_BASE = 6372;
+
+/**
+ * E2E scripts that create model connections, Agents, or Workflows must not
+ * write them into the Desktop someone uses every day: those records used to
+ * pile up in Settings. Run them against an isolated Desktop (its own
+ * MY_MATE_DESKTOP_PORT_BASE and MY_MATE_DATA_DIR), or opt in on purpose with
+ * MY_MATE_E2E_ALLOW_PRIMARY_DESKTOP=1.
+ */
+export function assertIsolatedDesktopTarget(environment = process.env) {
+  const portBase = readPortBase(environment);
+  if (portBase !== PRIMARY_DESKTOP_PORT_BASE) return { portBase, primary: false };
+  if (String(environment.MY_MATE_E2E_ALLOW_PRIMARY_DESKTOP || "").trim() === "1") return { portBase, primary: true };
+  throw new Error(
+    `This E2E creates test model connections, Agents, or Workflows. Point it at an isolated Desktop ` +
+    `(set MY_MATE_DESKTOP_PORT_BASE to something other than ${PRIMARY_DESKTOP_PORT_BASE} and give that Desktop its own MY_MATE_DATA_DIR), ` +
+    "or set MY_MATE_E2E_ALLOW_PRIMARY_DESKTOP=1 to write into the everyday Desktop on purpose.",
+  );
+}
+
 export function resolveDesktopE2eEndpoints(environment = process.env) {
   const controlPlanePort = readPortBase(environment);
   const gatewayPort = controlPlanePort + 1;

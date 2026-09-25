@@ -6894,6 +6894,10 @@ paths:
                 name: { type: string }
                 description: { type: string }
                 version: { type: object, additionalProperties: true }
+                metadata:
+                  type: object
+                  additionalProperties: true
+                  description: Definition metadata merged into the stored Agent. E2E fixtures set test_fixture so Studio can hide and archive them.
               required: [name]
       responses:
         "201": { description: Agent version published }

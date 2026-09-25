@@ -1,9 +1,10 @@
 import { mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { CdpWebSocket as WebSocket } from "./cdp-websocket.mjs";
-import { resolveDesktopE2eEndpoints } from "./desktop-e2e-endpoints.mjs";
+import { assertIsolatedDesktopTarget, resolveDesktopE2eEndpoints } from "./desktop-e2e-endpoints.mjs";
 
 const port = process.env.MY_MATE_DESKTOP_CDP_PORT || "9223";
+assertIsolatedDesktopTarget();
 const desktopEndpoints = resolveDesktopE2eEndpoints();
 const base = desktopEndpoints.studioBase;
 const gatewayBase = desktopEndpoints.gatewayBase;

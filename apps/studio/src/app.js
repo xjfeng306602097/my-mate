@@ -52,6 +52,15 @@ import {
 } from "./workspace-change-diff-model.js";
 import { groupWorkspaceTasks, reassignSessionProjectMetadata } from "./workspace-task-tree-model.js";
 import {
+  describeTestFixtureSummary,
+  isTestFixtureAgent,
+  isTestFixtureConnection,
+  isTestFixtureTemplate,
+  summarizeTestFixtures,
+  testFixtureArchivePlan,
+  testFixtureCount,
+} from "./test-fixture-model.js";
+import {
   missionProjectionOf as readMissionProjection,
   missionSnapshotOf as readMissionSnapshot,
   missionSpecOf as readMissionSpec,
@@ -956,6 +965,8 @@ const state = {
   },
   ui: {
     navigationTab: "task",
+    showTestData: readStoredFlag("my-mate.show-test-data"),
+    testDataArchive: { confirming: false, running: false, done: 0, total: 0, failed: [] },
     workflowGeneratorOpen: false,
     workflowHistoryOpen: false,
     workspaceFeedFilter: "all",
@@ -1552,7 +1563,7 @@ const OPERATE_NAV_IDS = new Set([
   "dashboard",
   "memory",
 ]);
-const SYSTEM_NAV_IDS = new Set(["settings", "registry", "operations"]);
+const SYSTEM_NAV_IDS = new Set(["registry", "operations"]);
 // Kept as an alias for older routing helpers and persisted locations.
 const ADMIN_NAV_IDS = SYSTEM_NAV_IDS;
 const ADVANCED_NAV_IDS = new Set([...BUILD_NAV_IDS, ...OPERATE_NAV_IDS, ...SYSTEM_NAV_IDS, ...LEGACY_RECORD_NAV_IDS]);
@@ -8655,10 +8666,45 @@ async function loadTemplates(nextSelectedId = state.selectedId) {
   }
 }
 
+function readStoredFlag(key) {
+  try {
+    return globalThis.localStorage?.getItem(key) === "1";
+  } catch {
+    return false;
+  }
+}
+
+// Test records from E2E runs stay out of every list, picker, and count until
+// the user asks to see them in System.
+function showsRecord(isTestFixture, record) {
+  return state.ui.showTestData === true || !isTestFixture(record);
+}
+
+function visibleProviderConnections() {
+  return state.providerConnections.filter((connection) => showsRecord(isTestFixtureConnection, connection));
+}
+
+function visibleActiveAgents() {
+  return state.agentDefinitions.filter((agent) => agent.status === "active" && showsRecord(isTestFixtureAgent, agent));
+}
+
+function visibleLibraryWorkflows() {
+  return currentPublishedWorkflowTemplates(state.templates).filter((template) => showsRecord(isTestFixtureTemplate, template));
+}
+
+function currentTestFixtureSummary() {
+  return summarizeTestFixtures({ connections: state.providerConnections, agents: state.agentDefinitions, templates: state.templates });
+}
+
+function renderHiddenTestRecordsNote(count, noun) {
+  if (state.ui.showTestData || !count) return "";
+  return `<p class="test-data-hidden-note">${escapeHtml(`${count} test ${noun} hidden.`)} <button class="link-button" type="button" data-action="toggle-test-data-visibility">Show</button></p>`;
+}
+
 function getSetupConnection(preferredId = state.registryEditor.connection.connectionId) {
   const defaultConnectionId = state.agentVersions.find((version) => version.agent_id === "default-agent")
     ?.model_policy?.provider_connection_id || "";
-  return selectSetupConnection(state.providerConnections, preferredId || defaultConnectionId);
+  return selectSetupConnection(visibleProviderConnections(), preferredId || defaultConnectionId);
 }
 
 function createSetupConnectionEditor() {
@@ -14103,15 +14149,14 @@ function switchDesktopNav(nav) {
   render();
 }
 
+function navigationTabForNav(nav) {
+  if (nav === "scheduled" || nav === "inbox" || nav === "settings") return nav;
+  return ADVANCED_NAV_IDS.has(nav) ? "advanced" : "task";
+}
+
 function switchDesktopNavigationTab(tab) {
   const nextTab = ["task", "scheduled", "inbox", "advanced"].includes(tab) ? tab : "task";
-  const currentTab = state.activeNav === "scheduled"
-    ? "scheduled"
-    : state.activeNav === "inbox"
-      ? "inbox"
-      : ADVANCED_NAV_IDS.has(state.activeNav)
-        ? "advanced"
-        : "task";
+  const currentTab = navigationTabForNav(state.activeNav);
   state.ui.navigationTab = nextTab;
   if (nextTab === currentTab) {
     return;
@@ -15166,6 +15211,35 @@ function finishStudioSetup() {
   globalThis.localStorage?.removeItem(STUDIO_SETUP_DISMISSED_STORAGE);
   state.notice = "Setup complete.";
   pushStudioFeedback("success", "Model, machine, and Workspace are ready.", { title: "Setup complete", scope: "setup" });
+  render();
+}
+
+async function archiveTestData() {
+  const archive = state.ui.testDataArchive;
+  if (archive.running) return;
+  const plan = testFixtureArchivePlan(currentTestFixtureSummary());
+  if (!plan.length) return;
+  if (["agent.disable", "template.archive"].some(isGovernedAction)) {
+    archive.confirming = false;
+    state.error = "Change governance requires approval to disable Agents or archive Workflows. Switch Governance to advisory, then archive again.";
+    render();
+    return;
+  }
+  Object.assign(archive, { running: true, done: 0, total: plan.length, failed: [] });
+  render();
+  for (const item of plan) {
+    try {
+      await request(item.path, { method: "POST", body: JSON.stringify({}) });
+      archive.done += 1;
+    } catch (error) {
+      archive.failed.push(`${item.label}: ${error.message || "request failed"}`);
+    }
+  }
+  await Promise.all([loadRegistry(false), loadTemplates(state.selectedId)]).catch(() => {});
+  Object.assign(archive, { running: false, confirming: false });
+  state.notice = archive.failed.length
+    ? `Archived ${archive.done} of ${archive.total} test records. ${archive.failed.length} could not be changed.`
+    : `Archived ${archive.done} test records. Nothing was deleted.`;
   render();
 }
 
@@ -16246,7 +16320,7 @@ function resetAuthoringGraphSelection() {
 }
 
 function renderTemplateList() {
-  return groupWorkflowFamilies(state.templates)
+  return groupWorkflowFamilies(state.templates.filter((template) => template.template_id === state.selectedId || showsRecord(isTestFixtureTemplate, template)))
     .map(
       (family) => {
         const template = family.displayTemplate;
@@ -16384,48 +16458,23 @@ function renderDesktopNav() {
     isInventoryRunningStatus(item?.status || item?.workspace_state?.run_status) ||
     Boolean(activeConversationForSession(item?.session_id)),
   ).length;
-  const buildItems = [
+  // Advanced is five destinations. Settings stays outside it, the Workflow
+  // editor opens from Workflows, and Runtime health lives inside System.
+  const advancedItems = [
     { id: "agents", label: "Agents", count: state.agentOrchestration.dags.filter((dag) => dag.status === "running" || dag.status === "waiting_human").length },
-    { id: "library", label: "Workflow library" },
-    { id: "templates", label: "Workflow editor" },
-  ];
-  const operateItems = [
-    { id: "dashboard", label: "Runtime dashboard" },
+    { id: "library", label: "Workflows", also: ["templates"] },
     { id: "memory", label: "Memory" },
-  ];
-  const systemItems = [
     { id: "registry", label: "Provider & Skills" },
-    { id: "operations", label: "System details" },
+    { id: "operations", label: "System", also: ["dashboard"] },
   ];
-  const legacyItems = [
-    { id: "missions", label: "Mission records" },
-    { id: "sessions", label: "Session records" },
-  ];
-  const activeTab = state.activeNav === "scheduled"
-    ? "scheduled"
-    : state.activeNav === "inbox"
-      ? "inbox"
-      : ADVANCED_NAV_IDS.has(state.activeNav)
-        ? "advanced"
-        : "task";
+  const activeTab = navigationTabForNav(state.activeNav);
   const inboxOpenCount = getInboxOpenCount();
   const renderItems = (items) => items.map((item) => `
-    <button class="desktop-nav-item ${state.activeNav === item.id ? "selected" : ""}" data-action="switch-nav" data-nav="${item.id}">
+    <button class="desktop-nav-item ${state.activeNav === item.id || item.also?.includes(state.activeNav) ? "selected" : ""}" data-action="switch-nav" data-nav="${item.id}">
       <strong>${item.label}</strong>
       ${Number(item.count || 0) > 0 ? `<span class="desktop-nav-count">${item.count}</span>` : ""}
     </button>
   `).join("");
-  const renderAdvancedGroup = (label, items) => label === "Legacy records" ? `
-    <details class="desktop-nav-advanced-group desktop-nav-advanced-group-collapsed" aria-label="${escapeHtml(label)}">
-      <summary><small>${escapeHtml(label)}</small><span aria-hidden="true">&#8250;</span></summary>
-      ${renderItems(items)}
-    </details>
-  ` : `
-    <section class="desktop-nav-advanced-group" aria-label="${escapeHtml(label)}">
-      <small>${escapeHtml(label)}</small>
-      ${renderItems(items)}
-    </section>
-  `;
   return `
     <nav class="desktop-nav" aria-label="Main navigation">
       <button class="desktop-nav-new-task" type="button" data-action="new-task"><span aria-hidden="true">+</span>New task</button>
@@ -16439,12 +16488,9 @@ function renderDesktopNav() {
       </div>
       ${activeTab === "advanced" ? `
         <div id="nav-panel-advanced" class="desktop-nav-bookmark-panel advanced" role="tabpanel" aria-labelledby="nav-tab-advanced" aria-label="Advanced navigation">
-          ${renderAdvancedGroup("Build", buildItems)}
-          ${renderAdvancedGroup("Operate", operateItems)}
-          ${renderAdvancedGroup("System", systemItems)}
-          ${renderAdvancedGroup("Legacy records", legacyItems)}
+          <section class="desktop-nav-advanced-group" aria-label="Advanced">${renderItems(advancedItems)}</section>
         </div>
-      ` : `<div id="nav-panel-${activeTab}" class="visually-hidden" role="tabpanel" aria-labelledby="nav-tab-${activeTab}"></div>`}
+      ` : activeTab === "settings" ? "" : `<div id="nav-panel-${activeTab}" class="visually-hidden" role="tabpanel" aria-labelledby="nav-tab-${activeTab}"></div>`}
     </nav>
   `;
 }
@@ -16854,11 +16900,12 @@ function renderDashboardWorkspace() {
   const tone = dashboard?.runtime_health?.attention_tone || "neutral";
 
   return `
+    ${renderSystemPageTabs()}
     <section class="panel dashboard-panel advanced-page-surface dashboard-page-surface">
       <div class="panel-header advanced-page-header dashboard-page-header">
         <div>
-          <h3>Unified Dashboard</h3>
-          <p>Top-level runtime workload, operator backlog, and waiting or failure hotspots.</p>
+          <h3>Activity</h3>
+          <p>Workload, waiting work, and failure hotspots.</p>
         </div>
         ${renderDashboardFilters(dashboard?.observability || null)}
       </div>
@@ -17335,46 +17382,6 @@ function renderDesktopRail() {
   `;
 }
 
-function renderRegistryPanel() {
-  const activeAgents = state.agentDefinitions.filter((agent) => agent.status === "active");
-  const activeSkills = state.skills.filter((skill) => skill.status === "active");
-
-  return `
-    <div class="sidebar-panel">
-      <div class="sidebar-panel-header">
-        <strong>Agent Registry</strong>
-        <button class="mini-button" data-action="refresh-registry">${state.registryLoading ? "..." : "Ref"}</button>
-      </div>
-      ${
-        activeAgents.length
-          ? activeAgents
-              .slice(0, 6)
-              .map(
-                (agent) => `
-                  <div class="registry-item">
-                    <strong>${escapeHtml(agent.name || agent.agent_id)}</strong>
-                    <small>${escapeHtml(`${agent.agent_id}@${agent.published_version || agent.latest_version}`)}</small>
-                  </div>
-                `,
-              )
-              .join("")
-          : '<p class="sidebar-muted">No active Agents.</p>'
-      }
-      <div class="sidebar-panel-header slim"><strong>Skills</strong><span>${activeSkills.length}</span></div>
-      <div class="skill-chip-list">
-        ${
-          activeSkills.length
-            ? activeSkills
-                .slice(0, 10)
-                .map((skill) => `<span class="skill-chip">${escapeHtml(skill.skill_id)}</span>`)
-                .join("")
-            : '<span class="skill-chip muted">none</span>'
-        }
-      </div>
-    </div>
-  `;
-}
-
 function renderLineagePanel(readOnly) {
   if (!state.lineage || !state.lineage.items?.length) {
     return "";
@@ -17523,19 +17530,21 @@ function renderMcpServerModal() {
 }
 
 function renderProviderConnectionManager() {
+  const connections = visibleProviderConnections();
   return `
     <div class="provider-connection-manager">
       <div class="registry-manager-header">
         <div>
           <h4>Provider Connections</h4>
-          <p>${state.providerConnections.length} connection(s)</p>
+          <p>${connections.length} connection(s)</p>
         </div>
         <button class="primary compact-button" data-action="new-provider-connection">New connection</button>
       </div>
+      ${renderHiddenTestRecordsNote(state.providerConnections.length - connections.length, "connections")}
       <div class="provider-connection-list">
         ${
-          state.providerConnections.length
-            ? state.providerConnections.map((connection) => {
+          connections.length
+            ? connections.map((connection) => {
                 const verification = connection.verification;
                 const testStatus = connection.credential_status === "unavailable"
                   ? { label: "Credential unavailable", tone: "warn" }
@@ -17828,7 +17837,7 @@ function renderStudioSetupModal() {
   const editor = state.registryEditor.connection;
   const preset = PROVIDER_PRESETS[editor.preset] || PROVIDER_PRESETS.custom;
   const defaults = PROVIDER_DEFAULTS[editor.agentRuntime] || {};
-  const activeConnections = state.providerConnections.filter((item) => item.status === "active");
+  const activeConnections = visibleProviderConnections().filter((item) => item.status === "active");
   const connection = state.providerConnections.find(
     (item) => item.connection_id === editor.connectionId,
   ) || getSetupConnection();
@@ -18307,6 +18316,8 @@ function renderSkillManager() {
           ${(state.skillHost.invocations || []).slice(0, 8).map((item) => `<span><code>${escapeHtml(item.skill_id)}</code><small>${escapeHtml(item.status)} / ${escapeHtml(item.activation_source || "model")} / ${escapeHtml(item.verification_status || "pending")} / ${escapeHtml(item.session_id)}</small></span>`).join("") || '<p class="muted">No Skill invocations yet.</p>'}
         </div>
       </section>
+      <details class="advanced-technical-details legacy-skill-registry" ${state.skills.length && selectedId ? "open" : ""}>
+      <summary><span>Legacy Skill Registry</span><small>${escapeHtml(`${state.skills.length} skill(s) kept for older Workflows`)}</small></summary>
       <div class="registry-manager-header">
         <div>
           <h4>Legacy Skill Registry</h4>
@@ -18356,6 +18367,7 @@ function renderSkillManager() {
           <button class="secondary danger-action" data-action="disable-skill" ${state.registryDisabling || editor.mode !== "edit" || editor.status === "disabled" ? "disabled" : ""}>${state.registryDisabling ? "Disabling..." : "Disable"}</button>
         </div>
       </div>
+      </details>
     </div>
   `;
 }
@@ -18469,25 +18481,23 @@ function renderGovernancePanel(embedded = false) {
 }
 
 function renderRegistryManagerPanel() {
-  const section = ["connections", "mcp", "skills", "governance"].includes(state.ui.registrySection)
+  // Governance moved to System > Change governance; a stored "governance"
+  // section falls back to Connections.
+  const section = ["connections", "mcp", "skills"].includes(state.ui.registrySection)
     ? state.ui.registrySection
     : "connections";
   const tabs = [
-    ["connections", "Connections", state.providerConnections.length],
+    ["connections", "Connections", visibleProviderConnections().length],
     ["mcp", "MCP", state.mcpServers.length],
-    ["skills", "Skills", state.skills.length],
-    ["governance", "Governance", state.governance.changes.length],
+    ["skills", "Skills", state.skillHost.packages.length],
   ];
   const sectionContent = section === "mcp"
       ? renderMcpServerManager()
     : section === "skills"
       ? renderSkillManager()
-      : section === "governance"
-        ? renderGovernancePanel(true)
-        : renderProviderConnectionManager();
+      : renderProviderConnectionManager();
   return `
     <section class="panel registry-manager-panel advanced-page-surface registry-page-surface">
-      <header class="advanced-page-header registry-page-header"><div><span class="task-start-kicker">Advanced</span><h3>Provider & Skills</h3><p>Manage the connections, tools, and governance used by Tasks.</p></div></header>
       <div class="registry-section-bar">
         <nav class="registry-section-tabs" role="tablist" aria-label="Registry sections">
           ${tabs.map(([id, label, count]) => `
@@ -20049,7 +20059,7 @@ function renderAgentDefinitionEditor() {
 
 function renderAgentCatalog() {
   const orchestration = state.agentOrchestration;
-  const activeDefinitions = state.agentDefinitions.filter((agent) => agent.status === "active");
+  const activeDefinitions = visibleActiveAgents();
   const versionFor = (agent) => state.agentVersions.find((version) => version.agent_id === agent.agent_id && version.version === (agent.published_version || agent.latest_version)) || null;
   const readinessFor = (agent) => state.agentReadiness.find((item) => item.agent_id === agent.agent_id && item.agent_version === (agent.published_version || agent.latest_version)) || null;
   const disabledBindingGroups = new Map();
@@ -20084,6 +20094,7 @@ function renderAgentCatalog() {
   return `<div class="agent-catalog-layout ${orchestration.agentCreateOpen ? "is-editing" : "is-browsing"}">
     <section class="agent-library-pane">
       <div class="agent-pane-heading"><div><strong>Agent library</strong><small>${activeDefinitions.length} available</small></div><button class="primary compact-button" data-action="open-agent-creator">New Agent</button></div>
+      ${renderHiddenTestRecordsNote(state.agentDefinitions.filter((agent) => agent.status === "active").length - activeDefinitions.length, "Agents")}
       ${disabledBindingRepair}
       <div class="agent-library-list">${activeDefinitions.map(renderAgentEntry).join("") || '<div class="agent-library-empty"><strong>No Agents yet</strong><p>Create focused Agents for research, coding, review, document production, or any reusable responsibility.</p></div>'}</div>
     </section>
@@ -20093,12 +20104,12 @@ function renderAgentCatalog() {
 
 function renderAgentOrchestrationDesign() {
   const orchestration = state.agentOrchestration;
-  const activeDefinitions = state.agentDefinitions.filter((agent) => agent.status === "active");
+  const activeDefinitions = visibleActiveAgents();
   const versionFor = (agentId) => state.agentVersions.find((version) => version.agent_id === agentId) || null;
   const orchestrators = activeDefinitions.filter((agent) => versionFor(agent.agent_id)?.role === "orchestrator");
   const workers = activeDefinitions.filter((agent) => ["worker", "specialist", "supervisor"].includes(versionFor(agent.agent_id)?.role));
   const reviewers = activeDefinitions.filter((agent) => versionFor(agent.agent_id)?.role === "reviewer");
-  const templates = currentPublishedWorkflowTemplates(state.templates).slice(0, 6);
+  const templates = visibleLibraryWorkflows().slice(0, 6);
   return `<div class="agent-design-surface">
     <section class="agent-design-intro"><div><span class="agent-eyebrow">Recommended path</span><h3>Describe the workflow. Let the Main Agent design the graph.</h3><p>The Main Agent clarifies your goal, recommends suitable Agents and Skills, proposes an editable DAG, and only creates a run after you confirm it.</p></div><button class="primary agent-design-button" data-action="design-agent-dag">Design with Main Agent</button></section>
     <section class="agent-design-band"><div class="agent-section-title"><strong>Start from a template</strong><small>Templates guide the conversation; they do not bypass review.</small></div><div class="agent-template-list">${templates.map((template) => `<button class="agent-template-row" data-action="design-agent-dag" data-template-id="${escapeHtml(template.template_id)}"><span><strong>${escapeHtml(template.name || template.template_id)}</strong><small>${escapeHtml(template.description || `${template.nodes?.length || 0} workflow nodes`)}</small></span><span>Discuss</span></button>`).join("") || '<p class="muted">No published workflow templates are available.</p>'}</div></section>
@@ -20346,7 +20357,7 @@ function renderAgentHostingPanel() {
   const orchestration = state.agentOrchestration;
   const errors = [...new Set([orchestration.registryError, orchestration.error].filter(Boolean))];
   const tabs = [
-    ["agents", "Catalog", state.agentDefinitions.filter((agent) => agent.status === "active").length],
+    ["agents", "Catalog", visibleActiveAgents().length],
     ["runs", "Activity", orchestration.dags.length],
     ["compare", "Compare", orchestration.grid?.totalRunCount || orchestration.dags.length],
   ];
@@ -20354,6 +20365,44 @@ function renderAgentHostingPanel() {
   const pageTitle = orchestration.activeTab === "runs" ? "Workflow activity" : "Agents";
   const pageDescription = orchestration.activeTab === "runs" ? "Inspect live delegated work and its audit trail." : "Define reusable responsibilities and inspect their live delegated work.";
   return `<div class="agents-page"><section class="agents-page-header"><div><h3>${pageTitle}</h3><p>${pageDescription}</p></div><div class="panel-actions"><button class="secondary" data-action="design-agent-dag">Design workflow</button><button class="secondary" data-action="refresh-agent-orchestration" ${orchestration.loading ? "disabled" : ""}>${orchestration.loading ? "Refreshing..." : "Refresh"}</button></div></section>${errors.map((message) => `<div class="alert danger">${escapeHtml(message)}</div>`).join("")}<div class="agent-page-tabs" role="tablist" aria-label="Agent workspace">${tabs.map(([id, label, count]) => `<button id="agent-tab-${id}" role="tab" aria-controls="agent-panel-${id}" tabindex="${orchestration.activeTab === id ? "0" : "-1"}" aria-selected="${orchestration.activeTab === id}" class="${orchestration.activeTab === id ? "selected" : ""}" data-action="switch-agent-tab" data-tab="${id}"><span>${label}</span><small>${count}</small></button>`).join("")}</div><div id="agent-panel-${orchestration.activeTab}" class="agent-page-body" role="tabpanel" aria-labelledby="agent-tab-${orchestration.activeTab}">${body}</div></div>`;
+}
+
+function renderSystemPageTabs() {
+  const tabs = [["operations", "Status"], ["dashboard", "Activity"]];
+  return `<nav class="system-page-tabs" aria-label="System sections">${tabs.map(([nav, label]) => `<button type="button" class="system-page-tab ${state.activeNav === nav ? "selected" : ""}" data-action="switch-nav" data-nav="${nav}" aria-current="${state.activeNav === nav ? "page" : "false"}">${label}</button>`).join("")}</nav>`;
+}
+
+function renderTestDataPanel() {
+  const summary = currentTestFixtureSummary();
+  const total = testFixtureCount(summary);
+  if (!total) return "";
+  const archive = state.ui.testDataArchive;
+  const plan = testFixtureArchivePlan(summary);
+  const disabling = describeTestFixtureSummary({
+    connections: plan.filter((item) => item.kind === "connection"),
+    agents: plan.filter((item) => item.kind === "agent"),
+    templates: [],
+  });
+  const archiving = describeTestFixtureSummary({ connections: [], agents: [], templates: summary.templates.filter((template) => plan.some((item) => item.id === template.template_id)) });
+  const planSentence = [disabling && `disables ${disabling}`, archiving && `archives ${archiving}`].filter(Boolean).join(" and ");
+  const action = archive.running
+    ? `<span class="muted" role="status">${escapeHtml(`Archiving ${archive.done} of ${archive.total}...`)}</span>`
+    : !plan.length
+      ? '<span class="badge neutral">Archived</span>'
+      : archive.confirming
+        ? '<button class="secondary" data-action="cancel-test-data-archive">Cancel</button><button class="primary" data-action="archive-test-data">Archive now</button>'
+        : '<button class="secondary" data-action="confirm-test-data-archive">Archive test data</button>';
+  const toggle = `<button class="secondary" data-action="toggle-test-data-visibility">${state.ui.showTestData ? "Hide in lists" : "Show in lists"}</button>`;
+  return `
+    <section class="subpanel span-2 system-test-data" data-system-test-data="true">
+      <div class="subpanel-header">
+        <div><strong>Test data</strong><p>${escapeHtml(`E2E and resilience runs left ${describeTestFixtureSummary(summary)}. ${!plan.length ? "They are archived and hidden from lists and pickers." : state.ui.showTestData ? "They are shown in lists right now." : "They are hidden from lists and pickers."}`)}</p></div>
+      </div>
+      ${archive.confirming && plan.length ? `<p class="system-test-data-plan">${escapeHtml(`This ${planSentence} so Tasks cannot pick them. Nothing is deleted. A connection or Agent can be turned back on from its editor.`)}</p>` : ""}
+      ${archive.failed.length ? `<ul class="warning-list compact">${archive.failed.slice(0, 6).map((line) => `<li>${escapeHtml(line)}</li>`).join("")}</ul>` : ""}
+      <div class="system-test-data-actions">${archive.confirming || archive.running ? "" : toggle}${action}</div>
+    </section>
+  `;
 }
 
 function renderSettingsPanel() {
@@ -20369,11 +20418,8 @@ function renderSettingsPanel() {
   const desktopServices = state.desktop.services || [];
 
   return `
+    ${renderSystemPageTabs()}
     <section class="panel settings-panel advanced-page-surface operations-page-surface">
-      <div class="panel-header advanced-page-header operations-page-header">
-        <div><span class="task-start-kicker">Advanced</span><h3>System details</h3><p>Inspect local services, identity, and runtime health when you need to diagnose the desktop.</p></div>
-        <button class="secondary" data-action="refresh-runtime" ${state.runtimeLoading ? "disabled" : ""}>${state.runtimeLoading ? "Refreshing..." : "Refresh runtime"}</button>
-      </div>
       <div class="settings-grid">
         ${state.desktop.available ? `
         <section class="subpanel span-2 desktop-runtime-console">
@@ -20401,6 +20447,10 @@ function renderSettingsPanel() {
           </div>
         </section>
         ` : ""}
+        ${renderTestDataPanel()}
+        <details class="advanced-technical-details system-team-security span-2">
+          <summary><span>Team and security</span><small>API token, Workspace members, and the security audit log</small></summary>
+          <div class="system-details-stack">
         <section class="subpanel span-2 security-console" data-security-console="true">
           <div class="subpanel-header">
             <div>
@@ -20471,8 +20521,15 @@ function renderSettingsPanel() {
             `).join("") || '<p class="muted">No security audit events.</p>'}
           </div>
         </section>
+          </div>
+        </details>
+        <details class="advanced-technical-details system-governance span-2">
+          <summary><span>Change governance</span><small>Approval rules for Agent, Workflow, and Skill changes</small></summary>
+          ${renderGovernancePanel(true)}
+        </details>
         <details class="advanced-technical-details operations-diagnostics">
           <summary><span>Runtime diagnostics</span><small>Dispatcher, Planner, and Registry details</small></summary>
+          <div class="system-diagnostics-actions"><button class="secondary" data-action="refresh-runtime" ${state.runtimeLoading ? "disabled" : ""}>${state.runtimeLoading ? "Refreshing..." : "Refresh runtime"}</button></div>
           <div class="advanced-technical-grid">
         <section class="subpanel">
           <div class="subpanel-header"><strong>Native Agent Runtime</strong></div>
@@ -22010,7 +22067,7 @@ function parseConversationTargetValue(value) {
 }
 
 function getConversationTargets() {
-  return state.providerConnections
+  return visibleProviderConnections()
     .filter(
       (connection) =>
         connection.status === "active" &&
@@ -22967,24 +23024,6 @@ function renderDesktopSidebarContent() {
       </div>
     `;
   }
-  if (state.activeNav === "library") {
-    const workflowCount = groupWorkflowFamilies(state.templates).length;
-    return `
-      <div class="sidebar-section-header"><strong>Library</strong></div>
-      <div class="sidebar-panel">
-        <div class="registry-item"><strong>${workflowCount} workflows</strong><small>Reusable starting points selected automatically for new tasks.</small></div>
-      </div>
-    `;
-  }
-  if (state.activeNav === "settings") {
-    const setupState = providerConnectionSetupState(state.providerConnections);
-    return `
-      <div class="sidebar-section-header"><strong>Readiness</strong></div>
-      <div class="sidebar-panel">
-        <div class="registry-item"><strong>${setupState.verifiedConnections.length ? `${setupState.verifiedConnections.length} verified model${setupState.verifiedConnections.length === 1 ? "" : "s"}` : setupState.disabledVerifiedConnections.length ? `${setupState.disabledVerifiedConnections.length} verified but disabled` : "Model needs verification"}</strong><small>Model and machine checks are managed from one setup flow.</small></div>
-      </div>
-    `;
-  }
   if (state.activeNav === "sessions") {
     return `
       <div class="sidebar-section-header">
@@ -22999,61 +23038,6 @@ function renderDesktopSidebarContent() {
       <div class="template-list">${renderSessionList()}</div>
     `;
   }
-  if (state.activeNav === "dashboard") {
-    return `
-      <div class="sidebar-section-header">
-        <strong>Dashboard</strong>
-        <button class="mini-button" data-action="refresh-dashboard" aria-label="Refresh dashboard">${state.dashboardLoading ? "..." : "Refresh"}</button>
-      </div>
-      <div class="sidebar-panel">
-        <div class="sidebar-panel-header"><strong>Attention</strong></div>
-        <div class="registry-item">
-          <strong>${escapeHtml(state.dashboardSummary?.runtime_health?.attention_tone || "neutral")}</strong>
-          <small>${escapeHtml((state.dashboardSummary?.runtime_health?.summary_lines || []).join(" / ") || "Runtime summary unavailable.")}</small>
-        </div>
-      </div>
-      <div class="sidebar-panel">
-        <div class="sidebar-panel-header"><strong>Backlog</strong></div>
-        <div class="registry-item">
-          <strong>${escapeHtml(String((state.dashboardSummary?.backlog?.pending_approvals || 0) + (state.dashboardSummary?.backlog?.pending_human_inputs || 0)))}</strong>
-          <small>${escapeHtml(`approvals ${state.dashboardSummary?.backlog?.pending_approvals || 0} / input ${state.dashboardSummary?.backlog?.pending_human_inputs || 0}`)}</small>
-        </div>
-      </div>
-    `;
-  }
-  if (state.activeNav === "memory") {
-    const retrieval = state.memory.retrievalStatus;
-    const knowledge = state.memory.knowledgeStatus;
-    return `
-      <div class="sidebar-section-header">
-        <strong>Memory</strong>
-        <button class="mini-button" data-action="refresh-memory" aria-label="Refresh memory">${state.memoryLoading ? "..." : "Refresh"}</button>
-      </div>
-      <div class="sidebar-panel">
-        <div class="registry-item">
-          <strong>${escapeHtml(retrieval?.retrieval || "Loading")}</strong>
-          <small>${escapeHtml(`${retrieval?.active_records || 0} active / ${retrieval?.indexed_records || 0} indexed`)}</small>
-        </div>
-        <div class="registry-item">
-          <strong>${escapeHtml(knowledge?.provider_id || "Knowledge provider")}</strong>
-          <small>${escapeHtml(knowledge?.state || "Loading")}</small>
-        </div>
-      </div>
-    `;
-  }
-  if (state.activeNav === "agents") {
-    const activeAgents = state.agentDefinitions.filter((agent) => agent.status === "active");
-    const activeRuns = state.agentOrchestration.dags.filter((dag) => ["running", "waiting_human"].includes(dag.status));
-    return `
-      <div class="sidebar-section-header">
-        <strong>Agent workspace</strong>
-      </div>
-      <div class="sidebar-panel agent-sidebar-summary">
-        <div class="registry-item"><strong>${activeAgents.length} Agents</strong><small>Reusable, versioned capability profiles</small></div>
-        <div class="registry-item"><strong>${activeRuns.length} active runs</strong><small>${state.agentOrchestration.dags.length} durable DAGs recorded</small></div>
-      </div>
-    `;
-  }
   if (state.activeNav === "templates") {
     return `
       <button class="primary full" data-action="open-workflow-generator">Generate workflow</button>
@@ -23061,22 +23045,9 @@ function renderDesktopSidebarContent() {
       <div class="template-list">${renderTemplateList()}</div>
     `;
   }
-  if (state.activeNav === "registry") {
-    return renderRegistryPanel();
-  }
-  return `
-    <div class="sidebar-panel">
-      <div class="sidebar-panel-header"><strong>Workspace Status</strong></div>
-      <div class="registry-item">
-        <strong>Runtime</strong>
-        <small>${escapeHtml(state.runtimeSummary?.execution_runtime?.runtime_health?.detail || "Runtime summary unavailable.")}</small>
-      </div>
-      <div class="registry-item">
-        <strong>Planner</strong>
-        <small>${escapeHtml(state.runtimeSummary?.planner?.provider_name || "Planner summary unavailable.")}</small>
-      </div>
-    </div>
-  `;
+  // Settings and Advanced pages carry their own summaries; repeating them
+  // under the navigation only doubled what the page already says.
+  return "";
 }
 
 function findMissionForRun(runId) {
@@ -23210,21 +23181,26 @@ function renderInboxWorkspace() {
 }
 
 function renderLibraryWorkspace() {
-  const reusable = currentPublishedWorkflowTemplates(state.templates);
+  const reusable = visibleLibraryWorkflows();
+  const hidden = currentPublishedWorkflowTemplates(state.templates).length - reusable.length;
   return `
     <section class="product-surface library-surface library-page-surface">
       <div class="product-surface-heading product-page-heading library-page-header">
         <div><h3>Reusable workflows</h3><p>Choose a starting point only when you want one. New tasks can select a workflow automatically.</p></div>
         <span class="badge neutral">${reusable.length} available</span>
       </div>
+      ${renderHiddenTestRecordsNote(hidden, "workflows")}
       <div class="library-grid">
         ${reusable.map((template) => `
           <article class="library-item">
-            <div><span class="inbox-item-kind">Workflow</span><strong>${escapeHtml(template.name || template.template_id)}</strong><p>${escapeHtml(template.description || "Reusable task workflow")}</p></div>
+            <div><strong>${escapeHtml(template.name || template.template_id)}</strong><p>${escapeHtml(template.description || "Reusable task workflow")}</p></div>
             <div class="library-item-meta"><span>${escapeHtml(String(template.node_count ?? template.nodes?.length ?? 0))} steps</span><span>Published</span></div>
-            <button class="primary" data-action="use-library-workflow" data-id="${escapeHtml(template.template_id)}">Use for a task</button>
+            <div class="library-item-actions">
+              <button class="primary" data-action="use-library-workflow" data-id="${escapeHtml(template.template_id)}">Use for a task</button>
+              <button class="secondary" data-action="edit-library-workflow" data-id="${escapeHtml(template.template_id)}">Edit</button>
+            </div>
           </article>
-        `).join("") || '<div class="product-empty"><strong>No reusable workflows yet</strong><span>Add one workflow so tasks can start with a validated route.</span><button class="primary" data-action="open-workflow-builder">Open workflow builder</button></div>'}
+        `).join("") || '<div class="product-empty"><strong>No reusable workflows yet</strong><span>Add one workflow so tasks can start with a validated route.</span><button class="primary" data-action="new-template">New workflow</button></div>'}
       </div>
     </section>
   `;
@@ -23307,7 +23283,7 @@ function renderScheduledWorkspace() {
 }
 
 function renderProductSettingsPanel() {
-  const setupState = providerConnectionSetupState(state.providerConnections);
+  const setupState = providerConnectionSetupState(visibleProviderConnections());
   const { activeConnections, verifiedConnections, disabledVerifiedConnections } = setupState;
   const runtime = state.runtimeSummary?.execution_runtime || null;
   const runtimeReady = runtime?.runtime_health?.status === "ok";
@@ -23335,7 +23311,7 @@ function renderProductSettingsPanel() {
   return `
     <section class="product-surface settings-home settings-page-surface">
       <div class="product-surface-heading product-page-heading settings-page-header">
-        <div><h3>Ready to work</h3><p>Model access and machine readiness are managed here. Advanced runtime details stay optional.</p></div>
+        <div><h3>Ready to work</h3><p>A verified model and a working local runtime are all a Task needs.</p></div>
         <span class="badge ${state.registryLoading ? "info" : verifiedConnections.length && runtimeReady ? "success" : "warn"}">${state.registryLoading ? "Loading" : verifiedConnections.length && runtimeReady ? "Ready" : disabledVerifiedConnection ? "Verified, but disabled" : "Needs attention"}</span>
       </div>
       <div class="settings-home-list">
@@ -23361,7 +23337,7 @@ function renderProductSettingsPanel() {
           }).join("")}
         </div>
       </section>
-      <button class="product-advanced-link" data-action="open-registry-advanced">Open Build settings for models, agents, and governance</button>
+      <button class="product-advanced-link" data-action="open-registry-advanced">Model connections, Agents, and Skills are under Advanced</button>
     </section>
   `;
 }
@@ -23442,6 +23418,8 @@ function renderMemoryWorkspace() {
       </div>
       ${renderMemoryOnboarding()}
       ${!records.length && !coreUnavailable ? `<section class="memory-empty-activation"><div><strong>Memory is not influencing replies yet</strong><small>No active canonical Memory exists in this Workspace. Complete guided setup or approve a Memory Candidate from Inbox.</small></div><button class="primary" data-action="start-memory-onboarding">Initialize Memory</button></section>` : ""}
+      <details class="memory-advanced-section memory-diagnostics">
+        <summary>Memory diagnostics</summary>
       <div class="memory-status-table" aria-label="Memory activation effectiveness">
         <div><span>Turn contexts</span><strong>${escapeHtml(String(effectiveness?.turn_contexts || 0))}</strong></div>
         <div><span>Accepted recommendations</span><strong>${escapeHtml(String(effectiveness?.accepted_recommendations || 0))}</strong></div>
@@ -23453,6 +23431,7 @@ function renderMemoryWorkspace() {
         <div class="memory-results-heading"><strong>Memory funnel</strong><small>${funnels.length} reviewed turn${funnels.length === 1 ? "" : "s"}</small></div>
         ${funnels.map((funnel) => `<article class="memory-context-row" data-testid="memory-funnel-review"><div><span><strong>${escapeHtml(funnel.review?.trigger || "conversation_turn")}</strong><small>${escapeHtml(funnel.review?.reviewed_at || "")}</small></span></div><p>Eligible: ${escapeHtml(funnel.eligible)} | Extraction: ${escapeHtml(funnel.extraction)} | Candidate: ${escapeHtml(String(funnel.candidate?.proposed || 0))} | Review: ${escapeHtml(funnel.review_stage)} | Commit: ${escapeHtml(funnel.commit?.status)} | Recall: ${escapeHtml(funnel.recall?.status)} | <span data-testid="memory-funnel-usage">User selection: ${escapeHtml(funnel.user_selection)}</span></p>${funnel.terminal_reason ? `<small>${escapeHtml(funnel.terminal_reason)}</small>` : ""}</article>`).join("") || '<p class="muted">No Memory review has run for this Task.</p>'}
       </section>
+      </details>
       <div class="memory-record-list" aria-live="polite">
         <div class="memory-results-heading"><strong>${records.length} canonical memories</strong><small>Canonical records are soft-deleted and remain auditable.</small></div>
         ${coreUnavailable && !records.length ? '<div class="product-empty"><strong>Memory data is unavailable</strong><span>Retry the refresh before changing filters or starting Memory setup.</span></div>' : records.map((memory) => {
@@ -23967,13 +23946,13 @@ function render() {
       : state.activeNav === "scheduled"
         ? "Scheduled"
       : state.activeNav === "library"
-        ? "Library"
+        ? "Workflows"
       : state.activeNav === "settings"
         ? "Settings"
       : state.activeNav === "missions" || state.activeNav === "sessions"
         ? workspaceSession?.title || "Mission Workspace"
-        : state.activeNav === "dashboard"
-          ? "Unified Dashboard"
+        : state.activeNav === "dashboard" || state.activeNav === "operations"
+          ? "System"
           : state.activeNav === "memory"
             ? "Memory"
           : state.activeNav === "templates"
@@ -23981,8 +23960,8 @@ function render() {
         : state.activeNav === "agents"
           ? "Agents"
         : state.activeNav === "registry"
-          ? "Registry Workspace"
-          : "System Details";
+          ? "Provider & Skills"
+          : "System";
   const workspaceSubtitle =
     state.activeNav === "orchestrator"
       ? workspaceSession
@@ -23993,15 +23972,15 @@ function render() {
       : state.activeNav === "scheduled"
         ? "Run a Task once at a set time, or on a repeating schedule."
       : state.activeNav === "library"
-        ? "Reusable workflows and results without exposing authoring internals."
+        ? "Reusable starting points for Tasks. Open one to change its steps."
       : state.activeNav === "settings"
-        ? "Configure a model, verify this machine, and manage your workspace."
+        ? "Model access, this computer, and how My Mate should act."
       : state.activeNav === "missions" || state.activeNav === "sessions"
         ? workspaceSession?.workspace_state?.next_recommended_detail ||
           state.workspaceDetail?.mission_snapshot?.nextActionDetail ||
           "Mission-first workspace for brief, work, checkpoints, outputs, and runtime."
-      : state.activeNav === "dashboard"
-          ? "Inspect platform workload, operator backlog, and runtime posture in one view."
+      : state.activeNav === "dashboard" || state.activeNav === "operations"
+          ? "Local services, recent activity, and diagnostics."
           : state.activeNav === "memory"
             ? "Inspect hybrid retrieval indexes and optional knowledge providers."
       : state.activeNav === "templates"
@@ -24009,8 +23988,8 @@ function render() {
         : state.activeNav === "agents"
           ? "Define capabilities first, then let the Main Agent turn a conversation into an editable multi-agent workflow."
         : state.activeNav === "registry"
-          ? "Manage reusable agent profiles and skills."
-          : "Observe runtime, planner, and registry ownership boundaries.";
+          ? "Model connections, MCP tools, and Skills used by Tasks."
+          : "Local services, recent activity, and diagnostics.";
   const titleBadge =
     state.activeNav === "orchestrator"
       ? taskGuidance?.statusLabel || "ready"
@@ -24019,7 +23998,7 @@ function render() {
       : state.activeNav === "scheduled"
         ? `${state.schedules.items.filter((schedule) => schedule.enabled).length} enabled`
       : state.activeNav === "library"
-        ? `${currentPublishedWorkflowTemplates(state.templates).length} workflows`
+        ? `${visibleLibraryWorkflows().length} workflows`
       : state.activeNav === "templates"
         ? workflowStatusLabel
         : state.activeNav === "missions" || state.activeNav === "sessions"
@@ -24079,9 +24058,9 @@ function render() {
               : state.activeNav === "scheduled"
                 ? `<button class="secondary" data-action="refresh-schedules" ${state.schedules.loading ? "disabled" : ""}>${state.schedules.loading ? "Refreshing..." : "Refresh"}</button><button class="primary" data-action="new-schedule">New schedule</button>`
               : state.activeNav === "library"
-                ? `<button class="secondary" data-action="refresh">Refresh library</button>`
-              : state.activeNav === "settings"
-                ? `<button class="primary" data-action="open-studio-setup">Run setup</button>`
+                ? `<button class="secondary" data-action="refresh">Refresh</button><button class="primary" data-action="new-template">New workflow</button>`
+              : state.activeNav === "settings" || state.activeNav === "registry" || state.activeNav === "dashboard" || state.activeNav === "operations"
+                ? ""
               : state.activeNav === "memory"
                 ? `<button class="secondary" data-action="refresh-memory" ${state.memoryLoading ? "disabled" : ""}>${state.memoryLoading ? "Refreshing..." : "Refresh"}</button>`
               : state.activeNav === "agents"
@@ -24108,11 +24087,11 @@ function render() {
         ${state.activeNav === "templates" && state.editor.status === "published" ? '<div class="alert info"><strong>Published workflow</strong><span>Edit creates protected unpublished changes. Running tasks keep the workflow they started with.</span></div>' : ""}
         ${state.activeNav === "templates" && state.editor.status === "draft" && selectedWorkflowFamily?.published ? '<div class="alert info"><strong>Unpublished changes</strong><span>The published workflow remains active until these changes are published.</span></div>' : ""}
 
-        <div class="desktop-grid ${taskWorkspaceActive ? "task-workspace-grid" : ""} ${taskWorkspaceActive && !state.ui.taskConversationVisible ? "task-conversation-hidden" : ""} ${taskWorkspaceActive && taskRailIsVisible(state.workspaceDetail) ? "" : "task-rail-collapsed"} ${["inbox", "scheduled", "agents", "library", "templates", "settings", "operations", "memory"].includes(state.activeNav) || (state.activeNav === "orchestrator" && !workspaceSession) ? "product-single-column" : ""}" ${taskWorkspaceActive ? `style="--task-rail-width:${escapeHtml(String(clampTaskRailWidth(state.ui.taskRailWidth)))}px"` : ""}>
+        <div class="desktop-grid ${taskWorkspaceActive ? "task-workspace-grid" : ""} ${taskWorkspaceActive && !state.ui.taskConversationVisible ? "task-conversation-hidden" : ""} ${taskWorkspaceActive && taskRailIsVisible(state.workspaceDetail) ? "" : "task-rail-collapsed"} ${["inbox", "scheduled", "agents", "library", "templates", "settings", "operations", "memory", "registry", "dashboard"].includes(state.activeNav) || (state.activeNav === "orchestrator" && !workspaceSession) ? "product-single-column" : ""}" ${taskWorkspaceActive ? `style="--task-rail-width:${escapeHtml(String(clampTaskRailWidth(state.ui.taskRailWidth)))}px"` : ""}>
           <div class="desktop-center">
             ${renderDesktopCenter(readOnly, warnings, preview)}
           </div>
-          ${state.activeNav === "orchestrator" && workspaceSession && state.ui.taskConversationVisible ? renderOrchestratorRail() : state.activeNav === "missions" || state.activeNav === "sessions" || state.activeNav === "dashboard" || state.activeNav === "registry" ? renderDesktopRail() : ""}
+          ${state.activeNav === "orchestrator" && workspaceSession && state.ui.taskConversationVisible ? renderOrchestratorRail() : state.activeNav === "missions" || state.activeNav === "sessions" ? renderDesktopRail() : ""}
         </div>
       </section>
     </main>
@@ -25590,9 +25569,28 @@ document.addEventListener("click", (event) => {
     buildStudioLocationState();
     render();
   }
-  if (action === "open-workflow-builder") {
+  if (action === "edit-library-workflow") {
+    unsavedBlankWorkflowActive = false;
+    templateListLoadSeq += 1;
     switchDesktopNav("templates");
+    void selectTemplate(button.dataset.id);
   }
+  if (action === "toggle-test-data-visibility") {
+    state.ui.showTestData = !state.ui.showTestData;
+    try {
+      globalThis.localStorage?.setItem("my-mate.show-test-data", state.ui.showTestData ? "1" : "0");
+    } catch {}
+    render();
+  }
+  if (action === "confirm-test-data-archive") {
+    state.ui.testDataArchive.confirming = true;
+    render();
+  }
+  if (action === "cancel-test-data-archive") {
+    state.ui.testDataArchive.confirming = false;
+    render();
+  }
+  if (action === "archive-test-data") void archiveTestData();
   if (action === "save-autonomy-mode") {
     void saveProductAutonomyMode(button.dataset.mode || "assisted");
   }

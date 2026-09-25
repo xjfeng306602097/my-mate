@@ -4,7 +4,7 @@ import { mkdir, readFile, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { CdpWebSocket as WebSocket } from "./cdp-websocket.mjs";
-import { assertDesktopLaunchRecord, resolveDesktopE2eEndpoints } from "./desktop-e2e-endpoints.mjs";
+import { assertDesktopLaunchRecord, assertIsolatedDesktopTarget, resolveDesktopE2eEndpoints } from "./desktop-e2e-endpoints.mjs";
 
 // This test deliberately drives the installed Electron window.  The Provider is
 // local only so the recovery assertions are deterministic and never bill a user
@@ -463,6 +463,7 @@ async function createResilienceAgent() {
       agent_id: resilienceAgentId,
       name: "Desktop resilience local Agent",
       description: "Disposable isolated Agent for Electron conversation recovery verification.",
+      metadata: { test_fixture: "desktop-conversation-resilience-e2e" },
       version: {
         role: "orchestrator",
         model_policy: {
@@ -527,6 +528,8 @@ async function competeContinue(client, sessionId) {
 }
 
 export async function runDesktopConversationResilienceE2e() {
+  // Checked here, not at import, so the unit tests can import the input helpers.
+  assertIsolatedDesktopTarget();
   await mkdir(outputDir, { recursive: true });
   const evidence = {
     schema_version: 1,
