@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { createAppRenderHarness, createStudioState } from "./helpers/app-render-harness.mjs";
+import { createAppRenderHarness, createStudioState, readAppSource } from "./helpers/app-render-harness.mjs";
 import { createAgentInspectionView } from "../src/agent-inspection-view.js";
 import {
   buildConversationExecutionCards,
@@ -52,19 +52,16 @@ function delegationDetail() {
   };
 }
 
-test("rendered execution cards preserve each DAG and node identity", () => {
-  const detail = delegationDetail();
-  const state = createStudioState({ workspaceDetail: detail });
-  const harness = createAppRenderHarness({
-    functions: ["renderConversationExecutionCards"],
-    globals: { buildConversationExecutionCards },
-    state,
-  });
-
-  const html = harness.fns.renderConversationExecutionCards(detail);
-  assert.match(html, /data-dag-id="dag-parent" data-node-id="domestic"[^>]*>[\s\S]*?Domestic research[\s\S]*?Domestic Researcher/);
-  assert.match(html, /data-dag-id="dag-parent" data-node-id="international"[^>]*>[\s\S]*?International research[\s\S]*?International Researcher/);
-  assert.match(html, /data-dag-id="dag-parent" data-node-id="learning"[^>]*>[\s\S]*?Learning UX research[\s\S]*?Learning UX Researcher/);
+test("execution cards preserve each DAG and node identity", () => {
+  // The cards no longer render inside the conversation (the Task panel shows
+  // progress); the model that feeds step identity still keeps each pair apart.
+  const cards = buildConversationExecutionCards(delegationDetail());
+  const byNode = new Map(cards.map((card) => [card.nodeId, card]));
+  assert.equal(byNode.get("domestic")?.dagId, "dag-parent");
+  assert.equal(byNode.get("domestic")?.agentName, "Domestic Researcher");
+  assert.equal(byNode.get("international")?.agentName, "International Researcher");
+  assert.equal(byNode.get("learning")?.agentName, "Learning UX Researcher");
+  assert.doesNotMatch(readAppSource(), /renderConversationExecutionCards\(/);
 });
 
 test("the Agent drawer is rendered from the selected DAG-node pair", () => {

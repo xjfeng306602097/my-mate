@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 
 import { createAppRenderHarness, createStudioState, indexAppFunctions, readAppSource } from "./helpers/app-render-harness.mjs";
+import { renderNextStepSection, taskNeedsUserAction } from "../src/task-panel-view.js";
 
 const source = readAppSource();
 const composerSource = readFileSync(new URL("../src/task-composer-view.js", import.meta.url), "utf8");
@@ -95,15 +96,15 @@ test("legacy Mission intake also keeps one conversation-first primary action", (
   assert.doesNotMatch(renderer, />Plan Task</u);
 });
 
-test("active Task workbench renders the four-phase guidance and leaves its Next action unique", () => {
+test("the conversation owns the Task column; Next step lives in the Task panel with one Next action", () => {
   const state = createStudioState({
     workspaceDetail: { session: { session_id: "session-1", title: "Review report" }, messages: [] },
     browserPreview: { expanded: false },
     desktop: { workspace: null, projects: [], available: false },
   });
   const calls = [];
-  const { renderOrchestratorWorkbench } = createAppRenderHarness({
-    functions: ["renderOrchestratorWorkbench"],
+  const { renderOrchestratorWorkbench, renderTaskNextStep } = createAppRenderHarness({
+    functions: ["renderOrchestratorWorkbench", "renderTaskNextStep"],
     exclude: [
       "getWorkspaceMissionSpec",
       "currentTaskExecutionRouteModel",
@@ -134,9 +135,9 @@ test("active Task workbench renders the four-phase guidance and leaves its Next 
       renderWorkspaceMentionPickerContent: () => "",
       renderConversationModelPicker: () => "",
       renderTaskExecutionOptions: () => "",
-      buildTaskExperience: () => ({ guidance: { phase: "decision" } }),
+      buildTaskExperience: () => ({ guidance: { phase: "decision", statusLabel: "Needs your decision", tone: "warn" } }),
       activeTaskPreview: () => null,
-      renderTaskGuidance: () => '<section data-task-guidance>GUIDANCE</section>',
+      renderTaskGuidance: (_detail, _experience, options) => `<section data-task-guidance data-in-panel="${options?.inPanel === true}">GUIDANCE</section>`,
       renderGeneratedDecisionQueue: (_detail, _experience, options) => {
         calls.push(options);
         return '<section data-task-decisions>DECISIONS</section>';
@@ -144,14 +145,19 @@ test("active Task workbench renders the four-phase guidance and leaves its Next 
       renderTaskConversationRail: () => '<section data-task-conversation>CONVERSATION</section>',
       renderTaskPreviewSurface: () => "",
       escapeHtml: (value) => String(value ?? ""),
+      taskNeedsUserAction,
+      renderNextStepSection,
     },
     state,
   }).fns;
 
-  const html = renderOrchestratorWorkbench();
-  assert.match(html, /data-task-guidance/u);
-  assert.match(html, /data-task-decisions/u);
-  assert.match(html, /data-task-conversation/u);
+  const center = renderOrchestratorWorkbench();
+  assert.match(center, /data-task-conversation/u);
+  assert.doesNotMatch(center, /data-task-guidance|data-task-decisions/u);
+
+  const panel = renderTaskNextStep(state.workspaceDetail);
+  assert.match(panel, /<details class="task-panel-section task-next-step-section" data-task-panel-section="next" data-default-open="true" open>/u);
+  assert.match(panel, /data-task-guidance data-in-panel="true"[\s\S]*data-task-decisions/u);
   assert.equal(calls.length, 1);
   assert.equal(calls[0]?.showPrimaryAction, false);
 });

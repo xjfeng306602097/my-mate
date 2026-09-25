@@ -345,4 +345,5 @@ tickets:
 - 2026-09-24 · doc 130 · 用量卡片只在打开任务时显示（位置保留在侧栏，这是既有测试固定的产品决定）；「Workflow details5/5」拼接加空格；任务 ⋯ 菜单加 Copy Task ID。
 - 2026-09-24 · 语言 · 保持英文界面，只统一用词。会话里的系统消息仍按用户输入的语言返回（中文输入得到中文说明），这是既有设计且有测试；toast 统一英文。整体中文化见 U-20。
 - 2026-09-24 · 测试 · Studio `node scripts/test.mjs` 517/517；Control Plane `tsc --noEmit` 通过，全量结果见提交说明。改了断言的旧用例都是状态词变化（Waiting for you → Needs your decision 等），不是放宽校验。
+- 2026-09-25 · U-03（返工） · 上一版只在「已完成」状态下量了会话高度；在「计划待审 / 需要你决定」时，顶部 NEXT STEP 卡片（含 4 步流程条）和会话里的 Workflow progress 条仍占掉约 40% 高度。本次改为：会话独占主列；NEXT STEP 移到右侧 Task 面板，作为第一个可折叠分区（需要你处理时默认展开，运行中/已完成时折叠成一行状态），下面依次是 Progress、Recent activity；会话里的 Workflow progress 条删除（与 Progress 重复）；面板关闭或窗口 ≤1150px 时，输入框上方出现一行动作条（标题 + 主操作 + Details），窄屏不再自动弹出覆盖会话的面板；步骤关卡的「Review decision」直接定位到该步骤的 Retry this step，而不是跳到 Inbox；Agent 结果预览把 Markdown 转成纯文本（原来直接显示「## 对比结论 | 维度 | …」）。实测（需要你决定的状态，1280×720 / 1440×900）：会话区 298→453px（41%→63%）、394→633px（44%→70%）；面板关闭时 1280×720 为 395px（含动作条）。新增逻辑在 `apps/studio/src/task-panel-view.js`，app.js 仍低于体积基线。· 测试 `task-panel-layout.test.mjs`（7 条）、`task-primary-path-simplification.test.mjs` 改为断言新布局
 

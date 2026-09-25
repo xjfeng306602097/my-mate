@@ -3,9 +3,10 @@
  *
  * Loaded last. At 1280x720 the conversation used to get 148px because the
  * header (two-line title), the Next step card, a separate "Conversation" title
- * row and a tall composer were stacked above and below it. The conversation now
- * keeps at least half the viewport; the Next step card stays full size only
- * when it asks the user to act.
+ * row and a tall composer were stacked above and below it. The conversation
+ * now owns the main column: Next step, progress and activity live in the
+ * right-hand Task panel as collapsible sections, and a one-line action bar
+ * above the composer appears only while that panel is out of view.
  */
 
 /* Header: one-line title (full title on hover), tighter padding. */
@@ -32,67 +33,6 @@
 
 .task-shell-active .task-header-title-row .badge {
   flex: none;
-}
-
-/* Next step: a one-line bar while the work is running or done. */
-.task-guidance-panel.task-guidance-running,
-.task-guidance-panel.task-guidance-result {
-  margin: 8px 24px 0;
-  padding: 8px 14px;
-  gap: 6px;
-}
-
-.task-guidance-panel.task-guidance-running {
-  display: flex;
-  align-items: center;
-  gap: 12px;
-}
-
-.task-guidance-running .task-guidance-heading {
-  flex: 1 1 auto;
-  min-width: 0;
-}
-
-.task-guidance-running .task-guidance-heading > div,
-.task-guidance-result .task-guidance-heading > div {
-  display: flex;
-  align-items: baseline;
-  gap: 10px;
-  min-width: 0;
-}
-
-.task-guidance-running .task-start-kicker,
-.task-guidance-result .task-start-kicker,
-.task-guidance-running .task-lifecycle,
-.task-guidance-running .task-guidance-signals,
-.task-guidance-running .task-guidance-heading-meta .badge,
-.task-guidance-result .task-guidance-heading-meta .badge {
-  display: none;
-}
-
-.task-guidance-running .task-guidance-heading h3,
-.task-guidance-result .task-guidance-heading h3 {
-  flex: none;
-  font-size: 14px;
-  line-height: 20px;
-}
-
-.task-guidance-running .task-guidance-heading p {
-  margin: 0;
-  overflow: hidden;
-  color: var(--color-text-muted, #566174);
-  font-size: 13px;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.task-guidance-running .task-guidance-actions {
-  flex: none;
-}
-
-.task-guidance-running .task-guidance-actions button {
-  min-height: 30px;
-  padding: 4px 12px;
 }
 
 /* The conversation needs no title row of its own: keep the heading for screen
@@ -245,10 +185,6 @@
   background: color-mix(in srgb, var(--color-surface, #fff) 88%, transparent);
 }
 
-.task-guidance-panel.task-guidance-running,
-.task-guidance-panel.task-guidance-result {
-  padding: 6px 14px;
-}
 
 /* Recovery gates and automatic retries on a workflow step (docs/146 U-05). */
 .task-guide-gate-actions.is-recovery > div {
@@ -319,4 +255,168 @@
 
 .task-shell-active .task-conversation-rail.has-parent-task {
   grid-template-rows: auto minmax(0, 1fr);
+}
+
+/* Task panel: "Next step" is the first collapsible section. */
+.task-next-step-section {
+  margin: 0 0 10px;
+  border: 1px solid var(--color-border, #d6dde8);
+  border-radius: 10px;
+  background: var(--color-surface, #fff);
+}
+
+.task-next-step-section > summary {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 10px 12px;
+  cursor: pointer;
+  list-style: none;
+}
+
+.task-next-step-section > summary::-webkit-details-marker {
+  display: none;
+}
+
+.task-next-step-section > summary::after {
+  content: "";
+  width: 7px;
+  height: 7px;
+  margin-left: 4px;
+  border-right: 1.5px solid currentColor;
+  border-bottom: 1.5px solid currentColor;
+  transform: rotate(45deg);
+  opacity: 0.55;
+  transition: transform 120ms ease;
+}
+
+.task-next-step-section[open] > summary::after {
+  transform: rotate(225deg);
+}
+
+.task-panel-section-title {
+  flex: 1 1 auto;
+  font-size: 14px;
+  font-weight: 650;
+}
+
+.task-panel-section-body {
+  display: grid;
+  gap: 10px;
+  padding: 0 12px 12px;
+}
+
+.task-next-step-section .task-guidance-panel {
+  margin: 0;
+  padding: 0;
+  gap: 10px;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  box-shadow: none;
+}
+
+.task-next-step-section .task-start-kicker,
+.task-next-step-section .task-guidance-heading-meta {
+  display: none;
+}
+
+.task-next-step-section .task-guidance-heading h3 {
+  font-size: 15px;
+  line-height: 22px;
+}
+
+.task-next-step-section .task-guidance-heading p {
+  margin: 4px 0 0;
+  font-size: 13px;
+  line-height: 1.5;
+}
+
+.task-next-step-section .task-lifecycle {
+  max-width: none;
+}
+
+.task-next-step-section .task-lifecycle-step small {
+  font-size: 11px;
+  line-height: 14px;
+  text-align: center;
+}
+
+.task-next-step-section .task-guidance-actions button {
+  width: 100%;
+}
+
+/* One line above the composer while the panel's Next step is out of view. */
+.task-action-bar {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 6px 8px 6px 12px;
+  border: 1px solid #eadbb8;
+  border-radius: 8px;
+  background: #fffcf4;
+}
+
+.task-action-bar.danger {
+  border-color: #efcfd4;
+  background: #fff9fa;
+}
+
+.task-action-bar-copy {
+  display: flex;
+  flex: 1 1 auto;
+  align-items: baseline;
+  gap: 8px;
+  min-width: 0;
+}
+
+.task-action-bar-copy strong {
+  overflow: hidden;
+  font-size: 13px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.task-action-bar-copy small {
+  flex: none;
+  color: var(--color-text-muted, #566174);
+  font-size: 12px;
+}
+
+.task-next-step-section > summary .badge {
+  flex: none;
+  white-space: nowrap;
+}
+
+/* In the narrow panel only the current lifecycle step keeps its label. */
+.task-next-step-section .task-lifecycle-step small {
+  white-space: nowrap;
+}
+
+.task-next-step-section .task-lifecycle-step:not(.current) small {
+  visibility: hidden;
+}
+
+/* Next step already carries the Task status; the Progress card below keeps
+ * its recovery buttons but not a second status badge. */
+.task-workspace-rail .task-guide-rail > header > .badge {
+  display: none;
+}
+
+.task-panel-section-title {
+  white-space: nowrap;
+}
+
+.task-next-step-section .task-lifecycle-step.current small {
+  overflow: visible;
+  text-overflow: clip;
+}
+
+.task-next-step-section .task-lifecycle-step:first-child.current small {
+  justify-self: start;
+}
+
+.task-next-step-section .task-lifecycle-step:last-child.current small {
+  justify-self: end;
 }

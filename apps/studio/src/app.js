@@ -153,6 +153,7 @@ import {
   workflowStepStatusLabel,
 } from "./task-status-vocabulary.js";
 import { renderAutomaticRetryNote, renderProposalWarningsMarkup, renderRecoveryGateMarkup } from "./task-recovery-view.js";
+import { markdownPreviewText, nextStepToggleChoice, renderNextStepSection, renderTaskActionBar, taskNeedsUserAction } from "./task-panel-view.js";
 import {
   createFeedbackCenter,
   dismissFeedback,
@@ -184,7 +185,6 @@ import {
   agentStepInspectionPresentation,
   buildTaskWorkflowGraph,
   buildTaskRunbook,
-  buildConversationExecutionCards,
   clampTaskRailWidth,
   conversationMessageIdentity,
   conversationMessageContent,
@@ -3621,6 +3621,7 @@ function resetWorkspaceDrilldownState({ resetFeed = true } = {}) {
   state.ui.taskProgressTouched = false;
   state.ui.taskRailUserSelected = false;
   state.ui.taskRailVisibilityTouched = false;
+  state.ui.taskNextStepOpen = null;
   state.ui.taskContextExpanded = false;
   state.ui.taskRuntimeExpanded = false;
   state.ui.taskPlanExpanded = false;
@@ -14639,7 +14640,7 @@ function applyPendingWorkspaceFocus() {
     // "Review plan" lands on the approve control (U-10).
     const approve = focus === "task-plan"
       ? [...document.querySelectorAll('[data-action="confirm-dag-proposal"]')].find((element) => element.offsetParent)
-      : null;
+      : focus === "task-gate" ? document.querySelector(".task-guide-gate-actions button") : null;
     const target = approve || document.querySelector(`[data-workspace-focus="${focus}"]`);
     if (!target) return;
     target.scrollIntoView({ block: approve ? "center" : "start", behavior: "smooth" });
@@ -20822,24 +20823,6 @@ function renderAgentActivityMessage(message) {
   </article>`;
 }
 
-function renderConversationExecutionCards(detail = state.workspaceDetail, stream = null) {
-  const cards = buildConversationExecutionCards(detail || {}, stream);
-  if (!cards.length) return "";
-  return `<section class="conversation-execution-cards" aria-label="Workflow execution progress" data-conversation-execution-cards>
-    <header><span class="task-start-kicker">Execution</span><strong>Workflow progress</strong><small>Open an Agent card to inspect its conversation.</small></header>
-    <div class="conversation-execution-card-list">
-      ${cards.map((card) => {
-        const tone = delegationStatusTone(card.status);
-        const content = `<span class="status-dot ${tone} ${card.status === "working" ? "agent-running-indicator" : ""}" aria-hidden="true"></span><span class="conversation-execution-card-copy"><strong>${escapeHtml(card.title)}</strong><small>${escapeHtml(`${card.agentName}${card.model ? ` / ${card.model}` : ""}`)}</small></span><span class="badge ${tone}">${escapeHtml(delegationStatusLabel(card.status))}</span>`;
-        const detail = card.summary || card.objective || "No execution summary yet.";
-        return card.clickable
-          ? `<button type="button" class="conversation-execution-card ${tone} ${card.status === "working" ? "is-running" : ""}" data-action="open-agent-delegation-conversation" data-dag-id="${escapeHtml(card.dagId)}" data-node-id="${escapeHtml(card.nodeId)}" title="${escapeHtml(detail)}">${content}<span class="conversation-execution-card-open" aria-hidden="true">&#8250;</span></button>`
-          : `<article class="conversation-execution-card ${tone} ${card.status === "working" ? "is-running" : ""}" title="${escapeHtml(detail)}">${content}</article>`;
-      }).join("")}
-    </div>
-  </section>`;
-}
-
 function renderConversationChangeReceipt(message) {
   const changeSetId = String(message?.content?.workspace_change_set_id || "").trim();
   const changeSet = state.workspaceDetail?.workspace_change_set || null;
@@ -21020,7 +21003,6 @@ function renderOrchestratorConversation(messages) {
           `;
         })
         .join("") : '<p class="muted conversation-empty">Start by describing the outcome. My Mate will respond here.</p>'}
-      ${renderConversationExecutionCards(state.workspaceDetail, stream)}
       ${showOptimisticUser ? `<article class="orchestrator-message user pending" data-conversation-search-item><header><span>You</span></header><p data-conversation-search-text>${escapeHtml(stream.userText)}</p></article>` : ""}
       ${stream ? `<article class="orchestrator-message orchestrator streaming ${stream.terminalStatus ? "is-terminal" : ""}" data-conversation-search-item data-conversation-stream-id="${escapeHtml(stream.requestId)}"><header><span>My Mate</span><small class="conversation-source provider">${escapeHtml(stream.model || "Connecting...")}</small></header><div class="conversation-phase" role="status" aria-live="polite" data-conversation-phase data-phase="${escapeHtml(stream.phase?.phase || "accepted")}">${escapeHtml(stream.phase?.summary || "Working on the request")}</div><div data-conversation-reasoning>${renderConversationReasoningProgress(stream.reasoningProgress)}</div><div class="conversation-tool-progress-list" data-conversation-tool-progress>${renderConversationTurnTimelineBlock(turnTimeline.liveTurn, { live: true, waterfall: true })}</div><div class="conversation-stream-body"><div class="conversation-markdown" data-conversation-search-text data-conversation-stream-text>${renderMarkdown(stream.text)}</div><span class="conversation-stream-caret" aria-hidden="true"></span></div>${renderConversationCompletionNotice(stream)}</article>` : ""}
       ${turnTimeline.orphanTurns.map((turn) => renderConversationTurnTimelineBlock(turn)).join("")}
@@ -21354,10 +21336,10 @@ function buildTaskExperience(detail = state.workspaceDetail) {
   };
 }
 
-function renderTaskGuidance(detail, experience = buildTaskExperience(detail)) {
+function renderTaskGuidance(detail, experience = buildTaskExperience(detail), options = {}) {
   const guidance = experience.guidance;
   if (guidance.hidden) return "";
-  const completedGuidance = guidance.phase === "result";
+  const completedGuidance = guidance.phase === "result" && !options.inPanel;
   const signals = (guidance.signals || []).filter((signal) =>
     String(signal?.label || "").toLowerCase() !== "progress" &&
     !["none", "pending"].includes(String(signal?.value || "").toLowerCase()),
@@ -21710,7 +21692,7 @@ function renderSubAgentConversationPresentation(presentation, options = {}) {
 function subAgentResultPreview(presentation) {
   const result = presentation.result;
   if (!result) return "Waiting for this Agent to start.";
-  if (!result.structured) return result.text;
+  if (!result.structured) return markdownPreviewText(result.text);
   if (typeof result.structured.summary === "string" && result.structured.summary.trim()) return result.structured.summary.trim();
   const labels = visibleAgentResultEntries(result.structured).map(([key]) => agentFieldLabel(key));
   return labels.length ? `Returned ${labels.slice(0, 3).join(", ")}${labels.length > 3 ? ` and ${labels.length - 3} more` : ""}.` : "Returned a structured result.";
@@ -21923,6 +21905,7 @@ function renderTaskConversationRail(messages, options = {}) {
         <div class="task-memory-recommendations" data-task-memory-recommendations>${renderTaskMemoryRecommendationContent()}</div>
       </div>
       <div class="orchestrator-composer task-chat-composer" data-conversation-file-drop="true">
+        ${renderConversationActionBar()}
         <div class="task-composer-context" aria-live="polite"><span class="status-dot ${escapeHtml(conversationGuidance?.tone || "neutral")} ${activeConversation ? "is-running" : ""}" aria-hidden="true"></span><span class="task-composer-context-status">${escapeHtml(activeConversation ? activeConversation.phase?.summary || "Working on the previous message" : conversationGuidance?.statusLabel || "Ready for your next instruction")}</span></div>
         ${attachments.length ? `<div class="task-chat-attachments">${attachments.slice(-6).map((attachment) => `<span class="task-chat-attachment" title="${escapeHtml(attachment.summary || attachment.storage_uri || attachment.name)}"><span>${escapeHtml(attachment.name || "Attached file")}</span><button class="icon-button" type="button" data-action="remove-conversation-attachment" data-attachment-id="${escapeHtml(attachment.attachment_id)}" title="Remove attachment" aria-label="Remove ${escapeHtml(attachment.name || "attachment")}" ${state.attachmentSaving ? "disabled" : ""}>&#10005;</button></span>`).join("")}</div>` : ""}
         ${pendingConversationFiles.length ? `<div class="task-chat-attachments" aria-label="Files waiting to attach">${pendingConversationFiles.map((file, index) => `<span class="task-chat-attachment" title="Will attach when the Task starts"><span>${escapeHtml(file?.name || `pasted-file-${index + 1}`)}</span><button class="icon-button" type="button" data-action="remove-pending-conversation-file" data-file-index="${index}" title="Remove pending file" aria-label="Remove pending file">&#10005;</button></span>`).join("")}</div>` : ""}
@@ -22513,15 +22496,11 @@ function renderOrchestratorWorkbench() {
       </div>
     `;
   }
-  const taskExperience = buildTaskExperience(detail);
   const previewExpanded = state.browserPreview.expanded && activeTaskPreview(detail);
-  const guidance = renderTaskGuidance(detail, taskExperience);
-  // Guidance owns the page-level next action. The decision queue keeps its
-  // supporting counts and local approval controls without duplicating it.
-  const decision = renderGeneratedDecisionQueue(detail, taskExperience, { showPrimaryAction: false });
+  // The conversation owns the column; Next step lives in the Task panel.
   return `
-    <div class="orchestrator-workbench task-active-workbench conversation-first-workbench" data-task-center-mode="${previewExpanded ? "preview" : decision && taskExperience.guidance?.phase === "decision" ? "decision" : "conversation"}">
-      ${previewExpanded ? renderTaskPreviewSurface("center") : `${guidance}${decision}<div class="task-center-conversation">${renderTaskConversationRail(messages, { center: true })}</div>`}
+    <div class="orchestrator-workbench task-active-workbench conversation-first-workbench" data-task-center-mode="${previewExpanded ? "preview" : "conversation"}">
+      ${previewExpanded ? renderTaskPreviewSurface("center") : `<div class="task-center-conversation">${renderTaskConversationRail(messages, { center: true })}</div>`}
     </div>
   `;
 }
@@ -22881,7 +22860,7 @@ function renderTaskWorkspaceRail(detail) {
       ? '<div class="task-preview-empty"><strong>Preview is expanded</strong><small>Collapse the center Preview to dock it back here.</small></div>'
       : renderTaskPreviewSurface("rail");
   } else {
-    railBody = `${renderTaskGuideRail(detail)}${taskActivityView.renderTaskActivityTimeline(detail, state.ui)}`;
+    railBody = `${renderTaskNextStep(detail)}${renderTaskGuideRail(detail)}${taskActivityView.renderTaskActivityTimeline(detail, state.ui)}`;
   }
   return `<aside class="desktop-rail task-workspace-rail is-drawer" aria-label="Task activity">
     <div class="task-workspace-rail-resize-handle" role="separator" aria-label="Resize task details" aria-orientation="vertical" aria-valuemin="${TASK_RAIL_MIN_WIDTH}" aria-valuemax="${TASK_RAIL_MAX_WIDTH}" aria-valuenow="${escapeHtml(String(railWidth))}" tabindex="0" data-task-rail-resize-handle></div>
@@ -22893,18 +22872,33 @@ function renderTaskWorkspaceRail(detail) {
 
 function taskRailNeedsImmediateAttention(detail = state.workspaceDetail) {
   if (!detail?.session) return false;
-  const phase = buildTaskExperience(detail).guidance?.phase || "";
-  return phase === "decision" || phase === "recovery";
+  const experience = buildTaskExperience(detail);
+  return taskNeedsUserAction(experience.guidance, detail, experience);
+}
+
+// Shown only while the panel's Next step is out of view.
+function renderConversationActionBar(detail = state.workspaceDetail) {
+  const experience = buildTaskExperience(detail);
+  if (!taskNeedsUserAction(experience.guidance, detail, experience)) return "";
+  if (taskRailIsVisible(detail) && activeTaskRailTabId(detail) === "task") return "";
+  return renderTaskActionBar(experience.guidance, escapeHtml);
+}
+
+function renderTaskNextStep(detail, experience = buildTaskExperience(detail)) {
+  const body = `${renderTaskGuidance(detail, experience, { inPanel: true })}${renderGeneratedDecisionQueue(detail, experience, { showPrimaryAction: false })}`.trim();
+  const defaultOpen = taskNeedsUserAction(experience.guidance, detail, experience);
+  return renderNextStepSection({ guidance: experience.guidance, body, open: state.ui.taskNextStepOpen ?? defaultOpen, defaultOpen }, escapeHtml);
 }
 
 function taskRailIsCollapsed(detail = state.workspaceDetail) {
   if (state.ui.taskRailVisibilityTouched) return state.ui.taskRailCollapsed;
-  return !taskRailNeedsImmediateAttention(detail);
+  // Narrow windows overlay the panel on the conversation; the action bar asks instead.
+  return globalThis.innerWidth <= 1150 || !taskRailNeedsImmediateAttention(detail);
 }
 
 function taskRailIsVisible(detail = state.workspaceDetail) {
   const hasPendingProposal = Boolean(state.planner.activeProposal?.proposal_id);
-  return (hasTaskActivity(detail) || hasPendingProposal || buildTaskResultItems(detail).resultItems.length > 0) && !taskRailIsCollapsed(detail);
+  return (hasTaskActivity(detail) || hasPendingProposal || buildTaskResultItems(detail).resultItems.length > 0 || taskRailNeedsImmediateAttention(detail)) && !taskRailIsCollapsed(detail);
 }
 
 function openTaskPlanRail() {
@@ -25281,8 +25275,9 @@ document.addEventListener("click", (event) => {
     openTaskActivityRail(button.dataset.tab || "task");
     return;
   }
-  if (action === "review-task-receipt") {
+  if (action === "review-task-receipt" || action === "review-task-gate") {
     openTaskActivityRail();
+    if (action === "review-task-gate") { pendingWorkspaceFocus = "task-gate"; applyPendingWorkspaceFocus(); }
     return;
   }
   if (action === "load-more-task-timeline") {
@@ -25391,6 +25386,12 @@ document.addEventListener("click", (event) => {
   if (action === "select-conversation-model") {
     // state.planner.conversationProviderConnectionId = button.dataset.connectionId; state.planner.conversationModel = button.dataset.model
     taskComposerController.selectConversationModel(button.dataset.connectionId || "", button.dataset.model || "");
+    return;
+  }
+  if (action === "open-task-next-step") {
+    openTaskPlanRail();
+    state.ui.taskNextStepOpen = true;
+    render();
     return;
   }
   if (action === "select-task-route") {
@@ -26305,6 +26306,10 @@ document.addEventListener("click", (event) => {
 
 document.addEventListener("change", (event) => handleChange(event.target));
 document.addEventListener("toggle", (event) => {
+  if (event.target.matches?.('details[data-task-panel-section="next"]')) {
+    state.ui.taskNextStepOpen = nextStepToggleChoice(event.target);
+    return;
+  }
   const taskActivity = event.target.closest?.("details.task-activity-panel");
   if (taskActivity === event.target) {
     taskActivityController.setTimelineExpanded(taskActivity.open);

@@ -12,7 +12,7 @@ import { deriveTaskGuidance } from "../src/task-guidance-model.js";
 function createFilesHarness() {
   return createAppRenderHarness({
     functions: ["renderTaskFilesHeaderEntry", "renderTaskResults", "renderTaskOutputsRail", "taskRailIsVisible"],
-    exclude: ["getWorkspaceMissionSpec", "getExecutionQueueItems", "statusTone", "taskStatusLabel"],
+    exclude: ["getWorkspaceMissionSpec", "getExecutionQueueItems", "statusTone", "taskStatusLabel", "taskRailNeedsImmediateAttention"],
     globals: {
       buildWorkboardPage, filterWorkboardFileDeliverables, mergeArtifactWorkspaceItems,
       mergeWorkspaceChangeSetHistory, groupAgentOutputs, hasTaskActivity, taskOutputKeys,
@@ -23,6 +23,7 @@ function createFilesHarness() {
       getExecutionQueueItems: () => [],
       statusTone: () => "neutral",
       taskStatusLabel: (status) => status,
+      taskRailNeedsImmediateAttention: () => false,
     },
     state: createStudioState({
       ui: { taskRailVisibilityTouched: true, taskRailCollapsed: true, taskRailTab: "outputs", workboardPage: 1 },

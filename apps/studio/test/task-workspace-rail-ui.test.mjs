@@ -43,6 +43,7 @@ import {
   visibleAgentResultEntries,
 } from "../src/agent-conversation-presenter.js";
 import { renderAutomaticRetryNote, renderRecoveryGateMarkup } from "../src/task-recovery-view.js";
+import { taskNeedsUserAction } from "../src/task-panel-view.js";
 
 function railDetail(overrides = {}) {
   return {
@@ -86,6 +87,7 @@ function createRailHarness(stateOverrides = {}) {
     exclude: [
       "activeTaskPreview",
       "buildTaskExperience",
+      "renderTaskNextStep",
       "renderTaskResults",
       "renderDagProposalSummary",
       "renderTaskTechnicalSection",
@@ -96,6 +98,8 @@ function createRailHarness(stateOverrides = {}) {
     globals: {
       renderRecoveryGateMarkup,
       renderAutomaticRetryNote,
+      taskNeedsUserAction,
+      renderTaskNextStep: () => '<details data-task-panel-section="next">NEXT STEP</details>',
       deriveTaskGuidance,
       isGeneratedFileChangeSet,
       dagProposalReviewPresentation: () => ({ visible: false, blocked: false }),
@@ -596,7 +600,7 @@ test("app.js source contract: rail tabs, Preview docking, and pin threshold stay
   assert.match(rail, /data-action="select-task-rail-tab"/);
   assert.match(rail, /renderTaskOutputsRail\(detail\)/);
   assert.match(rail, /renderTaskPreviewSurface\("rail"\)/);
-  assert.match(rail, /renderTaskGuideRail\(detail\).*taskActivityView\.renderTaskActivityTimeline\(detail, state\.ui\)/);
+  assert.match(rail, /renderTaskNextStep\(detail\)\}\$\{renderTaskGuideRail\(detail\).*taskActivityView\.renderTaskActivityTimeline\(detail, state\.ui\)/);
   assert.ok(!rail.includes('"task",\n    ...modelTabs'));
   // Preview opened from Outputs no longer forces the expanded center surface.
   const openStart = source.indexOf("async function previewDesktopWorkspaceSite");
@@ -608,8 +612,11 @@ test("app.js source contract: rail tabs, Preview docking, and pin threshold stay
   assert.ok(
     !source.includes('if (state.ui.taskRailTab === "preview" && activeTaskPreview()) state.browserPreview.expanded = true;'),
   );
-  // Center decision mode tracks the guidance model phase vocabulary.
-  assert.match(source, /taskExperience\.guidance\?\.phase === "decision"/);
+  // The conversation owns the center; Next step lives in the Task panel and a
+  // one-line action bar stands in while the panel is out of view.
+  assert.match(source, /data-task-center-mode="\$\{previewExpanded \? "preview" : "conversation"\}"/);
+  assert.match(source, /railBody = `\$\{renderTaskNextStep\(detail\)\}\$\{renderTaskGuideRail\(detail\)\}/);
+  assert.match(source, /\$\{renderConversationActionBar\(\)\}/);
   // Scroll pin threshold is shared between streaming and snapshot restore.
   assert.match(source, /chatPinnedToBottom: distanceFromChatBottom <= TASK_CONVERSATION_PIN_THRESHOLD_PX/);
   // Debug console truncation is signposted.

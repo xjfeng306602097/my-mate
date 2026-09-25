@@ -30,6 +30,7 @@ import {
   visibleAgentResultEntries,
 } from "../src/agent-conversation-presenter.js";
 import { renderAutomaticRetryNote, renderRecoveryGateMarkup } from "../src/task-recovery-view.js";
+import { markdownPreviewText, taskNeedsUserAction } from "../src/task-panel-view.js";
 
 const agentInspectionViewSource = readFileSync(new URL("../src/agent-inspection-view.js", import.meta.url), "utf8");
 
@@ -74,6 +75,8 @@ function createPanelHarness(stateOverrides = {}) {
     globals: {
       renderRecoveryGateMarkup,
       renderAutomaticRetryNote,
+      markdownPreviewText,
+      taskNeedsUserAction,
       deriveTaskGuidance,
       normalizeGuideSteps,
       buildTaskWorkflowGraph,

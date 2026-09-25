@@ -102,6 +102,12 @@ function effectiveExecutionStatus(detail, fallbackStatus) {
   return fallbackStatus;
 }
 
+function hasPendingCurrentStepGate(detail) {
+  const dagId = String(detail?.agent_dag?.dag_id || "");
+  return Boolean(dagId) && (Array.isArray(detail?.agent_dag_gates) ? detail.agent_dag_gates : []).some((gate) =>
+    gate?.status === "pending" && String(gate.dag_id || "") === dagId && gate.category !== "dispatch_receipt");
+}
+
 export function hasPendingDispatchReceiptGate(detail) {
   const dag = detail?.agent_dag;
   if (normalizedStatus(dag?.status, "") !== "waiting_human") return false;
@@ -388,7 +394,10 @@ function deriveTaskGuidanceBase(detail, options = {}) {
       statusLabel: "Awaiting confirmation",
       title: decisionCount > 1 ? `${decisionCount} decisions need you` : "One decision needs you",
       detail: "My Mate paused the affected work until you decide.",
-      primaryAction: pendingGeneratedFiles ? "review-task-generated-files" : "open-task-inbox",
+      // A workflow step's own gate is answered on that step, not in the Inbox.
+      primaryAction: pendingGeneratedFiles
+        ? "review-task-generated-files"
+        : hasPendingCurrentStepGate(detail) ? "review-task-gate" : "open-task-inbox",
       primaryLabel: pendingGeneratedFiles ? "Review & save" : "Review decision",
       decisionKind: "runtime_decision",
       signals,
