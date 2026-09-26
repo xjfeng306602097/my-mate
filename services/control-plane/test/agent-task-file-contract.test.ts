@@ -68,6 +68,20 @@ test("shared task preflight rejects reader and restricted tools/scopes without m
   assert.equal(attachmentOnly.workspaceWrite, false);
 });
 
+test("a text-only research task does not invent a file deliverable", () => {
+  const { main, reader } = fixture();
+  const contract = prepareAgentTaskFileContract({
+    name: "Research four cities",
+    objective: "Research the four cities and return a concise comparison in the response.",
+    binding: reader,
+    orchestratorBinding: main,
+    allowedTools: ["web_search", "web_fetch"],
+  });
+  assert.deepEqual(contract.expectedOutput, {});
+  assert.equal(contract.workspaceWrite, false);
+  assert.equal(contract.effectiveTools.includes("workspace_apply_operations"), false);
+});
+
 test("task creation persists an explicit file contract before Desktop authorization", () => {
   const { main, writer, session } = fixture();
   const dag = createAgentDag({ workspaceId: "default", sessionId: session.session_id, title: "File test", objective: "Consolidate notes", orchestratorBinding: main, idempotencyKey: "file-dag", createdBy: "test" });

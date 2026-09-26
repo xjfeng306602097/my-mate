@@ -580,6 +580,7 @@ import {
   saveAgentRun,
   upsertAgentDefinition,
 } from "./agent-runtime-store.js";
+import { isAgentAvailableForRealTask } from "./test-fixture-policy.js";
 import { listAgentRunEvents, subscribeAgentRunEvents } from "./agent-run-event-store.js";
 import {
   appendAgentDagEvent,
@@ -3198,7 +3199,7 @@ async function buildProviderDagProposalContext(session: SessionRecord, objective
   const workspaceId = session.workspace_id || "default";
   const availableToolNames = getConversationToolDefinitions(workspaceId).map((tool) => tool.name);
   const agents = listAgentDefinitions(workspaceId)
-    .filter((definition) => definition.status === "active")
+    .filter((definition) => definition.status === "active" && isAgentAvailableForRealTask(definition))
     .flatMap((definition) => {
       const version = getPublishedAgentVersion(definition.agent_id, workspaceId);
       if (!version) return [];

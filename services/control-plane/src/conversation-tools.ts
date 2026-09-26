@@ -65,6 +65,7 @@ import {
 } from "./agent-orchestration-store.js";
 import { createAgentBindingSnapshot, evaluateAgentVersionReadiness, getPublishedAgentVersion, listAgentDefinitions, resolveSessionAgentBinding } from "./agent-runtime-store.js";
 import { agentRolesCompatible } from "./agent-role-policy.js";
+import { isAgentAvailableForRealTask, isTestFixtureAgent } from "./test-fixture-policy.js";
 import {
   createDagProposal,
   getConfirmedProposalForAgentDag,
@@ -1913,6 +1914,12 @@ function assertDagDefinitionAgentAssignments(definition: DagDefinition, workspac
     const agentId = node.agent_selector?.agent_id?.trim() || "";
     if (!agentId) continue;
     const registered = definitions.get(agentId) || null;
+    if (isTestFixtureAgent(registered)) {
+      throw new ConversationToolError(
+        "proposal_agent_test_fixture_excluded",
+        `Agent ${agentId} is a test fixture and cannot be assigned to a real task. Call agent_list and choose another Agent.`,
+      );
+    }
     const version = registered ? getPublishedAgentVersion(agentId, workspaceId) : null;
     if (!registered || !version) {
       const looksLikeModel = knownModels.has(agentId.toLowerCase()) || /^(?:gpt|o\d|claude|gemini|deepseek|kimi|glm|qwen|mistral|llama)[-_.\d]/iu.test(agentId);
@@ -1974,7 +1981,7 @@ async function agentOrchestrationToolResult(session: SessionRecord, toolName: st
   const workspaceId = session.workspace_id || "default";
   if (toolName === "agent_list") {
     const availableToolNames = getConversationToolDefinitions(workspaceId).map((tool) => tool.name);
-    const agents = listAgentDefinitions(workspaceId).filter((item) => item.status === "active").flatMap((definition) => {
+    const agents = listAgentDefinitions(workspaceId).filter((item) => item.status === "active" && isAgentAvailableForRealTask(item)).flatMap((definition) => {
       const version = getPublishedAgentVersion(definition.agent_id, workspaceId);
       if (!version) return [];
       const readiness = evaluateAgentVersionReadiness(version, { workspaceId, availableToolNames });
@@ -2223,9 +2230,11 @@ async function agentOrchestrationToolResult(session: SessionRecord, toolName: st
       };
     }
     const rawNodes = args.nodes as Array<Record<string, unknown>>;
-    const knownAgentIds = new Set(listAgentDefinitions(workspaceId).map((definition) => definition.agent_id));
+    const eligibleDefinitions = listAgentDefinitions(workspaceId)
+      .filter((definition) => definition.status === "active" && isAgentAvailableForRealTask(definition));
+    const knownAgentIds = new Set(eligibleDefinitions.map((definition) => definition.agent_id));
     const modelAgentMatches = new Map<string, string[]>();
-    for (const definition of listAgentDefinitions(workspaceId).filter((item) => item.status === "active")) {
+    for (const definition of eligibleDefinitions) {
       const version = getPublishedAgentVersion(definition.agent_id, workspaceId);
       const model = version?.model_policy.model?.trim().toLocaleLowerCase();
       if (!model) continue;

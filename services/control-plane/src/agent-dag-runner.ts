@@ -125,6 +125,52 @@ const activeLeaseByDagId = new Map<string, AgentDagExecutionLease>();
 const activeAuthorityByDagId = new Map<string, WorkflowAuthorityClaim>();
 const activeControllerByDagId = new Map<string, AbortController>();
 
+const WEB_LOGIN_OR_CHALLENGE = /(?:\blogin\b|\bsign[ -]?in\b|\bcaptcha\b|\bchallenge\b|\bverify you are human\b|\baccess denied\b|\bchecking your browser\b|登录|登陆|验证码|人机验证|验证您是人类)/iu;
+
+/**
+ * A successful tool action is only transport evidence. A research node needs
+ * readable source content, otherwise a login page or an empty search response
+ * can incorrectly make the DAG green.
+ */
+export function usableWebEvidence(actions: Array<{
+  tool_name: string;
+  status: string;
+  result?: Record<string, unknown> | null;
+}>): { usable: boolean; reason: "source_content" | "login_or_challenge" | "empty_content" | "search_only" | "unavailable" } {
+  let sawSearch = false;
+  let sawRejectedContent = false;
+  for (const action of actions) {
+    if (action.status !== "succeeded" || !action.result) continue;
+    const result = action.result;
+    if (action.tool_name === "web_search") {
+      sawSearch = true;
+      if (result.ok !== true || result.search_status === "no_results" || result.search_status === "unavailable") continue;
+      continue;
+    }
+    if (action.tool_name !== "web_fetch" && action.tool_name !== "browser_snapshot") continue;
+    if (action.tool_name === "web_fetch" && result.ok !== true) continue;
+    const text = [result.content, result.text, result.body, result.description]
+      .filter((value): value is string => typeof value === "string")
+      .join("\n")
+      .replace(/\s+/gu, " ")
+      .trim();
+    const pageIdentity = [result.url, result.title]
+      .filter((value): value is string => typeof value === "string")
+      .join("\n");
+    // Check the URL/title and only the page lead. A normal article may discuss
+    // login or CAPTCHA later without being a login/challenge page itself.
+    if (WEB_LOGIN_OR_CHALLENGE.test(`${pageIdentity}\n${text.slice(0, 600)}`)) {
+      sawRejectedContent = true;
+      continue;
+    }
+    if (text.length >= 120) return { usable: true, reason: "source_content" };
+    sawRejectedContent = true;
+  }
+  if (sawRejectedContent) return { usable: false, reason: "login_or_challenge" };
+  if (sawSearch) return { usable: false, reason: "search_only" };
+  return { usable: false, reason: "empty_content" };
+}
+
 /**
  * Number of consecutive failed lease renewals before a Runner concludes its
  * lease is genuinely lost. A single "unreadable" result (transient I/O) must
@@ -1046,6 +1092,9 @@ interface NodeCompletionAssessment {
   missing_artifacts: string[];
   /** The step needs web evidence but was given no web tool: retrying the same way cannot work. */
   web_tools_unavailable?: boolean;
+  /** Web actions completed, but none contained readable source material. */
+  web_evidence_unusable?: boolean;
+  web_evidence_reason?: string;
 }
 
 /** Web tools this step's Agent is allowed, whatever its task was later narrowed to. */
@@ -1263,15 +1312,21 @@ function assessNodeCompletion(input: {
     /(?:权威|实时|今天|今日|调研|研究|搜索|检索|竞品|最新|天气)/u.test(objective)
   )));
   const webActions = requiresWebEvidence
-    ? conversationActionsAcross(input.sessionIds).filter((action) =>
-      ["web_search", "web_fetch", "browser_navigate", "browser_snapshot"].includes(action.tool_name) && action.status === "succeeded",
-    )
+    ? conversationActionsAcross(input.sessionIds).filter((action) => WEB_EVIDENCE_TOOLS.has(action.tool_name) && action.status === "succeeded")
     : [];
   const webToolsUnavailable = requiresWebEvidence && !webActions.length && !effectiveTools.some((tool) => WEB_EVIDENCE_TOOLS.has(tool));
   if (webToolsUnavailable) {
     issues.push("This step needs web evidence, but it runs without any web tool (web_search, web_fetch).");
   } else if (requiresWebEvidence) {
-    if (!webActions.length) issues.push("The current node requires Web evidence, but no successful Web action was recorded.");
+    const webEvidence = usableWebEvidence(webActions);
+    if (!webEvidence.usable) {
+      const reason = webEvidence.reason === "login_or_challenge"
+        ? "a login or challenge page was returned"
+        : webEvidence.reason === "search_only"
+          ? "only search results were returned"
+          : "no readable source content was recorded";
+      issues.push(`The current node requires usable Web evidence, but ${reason}.`);
+    }
   } else if (isJoinAggregator && nodeMetadata.requires_upstream_evidence === true && input.node && input.dag) {
     const missingUpstream = input.node.depends_on.filter((dependencyId) => {
       const dependency = input.dag!.nodes.find((candidate) => candidate.node_id === dependencyId);
@@ -1314,6 +1369,12 @@ function assessNodeCompletion(input: {
     expected_artifacts: expectedArtifacts,
     missing_artifacts: missingArtifacts,
     ...(webToolsUnavailable ? { web_tools_unavailable: true } : {}),
+    ...(requiresWebEvidence && !webToolsUnavailable
+      ? (() => {
+        const evidence = usableWebEvidence(webActions);
+        return evidence.usable ? {} : { web_evidence_unusable: true, web_evidence_reason: evidence.reason };
+      })()
+      : {}),
   };
 }
 

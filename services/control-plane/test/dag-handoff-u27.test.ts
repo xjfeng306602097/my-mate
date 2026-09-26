@@ -250,6 +250,7 @@ test("the medxv4 corrected delegation resolves the rejected one and the dispatch
   const contract = completionContractForReply({ session, text: "已派发。", finishReason: "stop", continuationLimitReached: false, toolRoundLimitReached: false,
     orchestrationBoundaryReached: true, toolResults: completionContractToolResults(session, results, []) });
   assert.equal(contract.status, "satisfied");
+  assert.deepEqual(contract.failed_action_ids, [], "a corrected dispatch must not expose the superseded validation failure");
 
   // A runtime failure of the same work is never repaired by a new dispatch.
   resetTestRoot();

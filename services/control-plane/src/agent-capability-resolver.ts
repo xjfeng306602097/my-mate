@@ -19,6 +19,7 @@ import type {
 } from "./types.js";
 import { nowIso } from "./utils.js";
 import { agentRolesCompatible } from "./agent-role-policy.js";
+import { isAgentAvailableForRealTask } from "./test-fixture-policy.js";
 
 function strings(value: unknown): string[] {
   if (!Array.isArray(value)) return [];
@@ -213,7 +214,7 @@ export function resolveAgentCapabilities(input: {
   createdAt?: string;
 }): AgentCapabilityPlanRecord {
   const workspaceId = input.workspaceId || "default";
-  const definitions = listAgentDefinitions(workspaceId).filter((definition) => definition.status === "active");
+  const definitions = listAgentDefinitions(workspaceId).filter((definition) => definition.status === "active" && isAgentAvailableForRealTask(definition));
   const candidates: AgentCapabilityPlanRecord["candidates"] = {};
   const selectedBindings: AgentCapabilityPlanRecord["selected_bindings"] = {};
   const gaps: AgentCapabilityGap[] = [];

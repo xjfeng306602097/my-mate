@@ -4,7 +4,7 @@
 // tools out of such a step reports a capability gap before approval.
 import assert from "node:assert/strict";
 import test from "node:test";
-import { AgentDagRunner } from "../src/agent-dag-runner.js";
+import { AgentDagRunner, usableWebEvidence } from "../src/agent-dag-runner.js";
 import { addAgentDagTask, createAgentDag, getAgentDag, getAgentTask, listAgentDagGates, resolveAgentDagGate, saveAgentDag } from "../src/agent-orchestration-store.js";
 import { createAgentBindingSnapshot, upsertAgentDefinition } from "../src/agent-runtime-store.js";
 import { recordProviderConnectionVerification, upsertProviderConnection } from "../src/provider-connection-store.js";
@@ -46,6 +46,8 @@ test("a web research step without web tools asks at once, and Retry restores its
     if (tools.includes("web_search")) {
       const action = createConversationAction({ workspaceId: "default", sessionId: child.session_id, toolCallId: `search-${toolLists.length}`, toolName: "web_search", arguments: { query: "Guangzhou salaries" }, riskLevel: "T0", executor: "runtime-worker" });
       completeConversationAction({ action, result: { ok: true, results: [{ title: "Report", url: "https://example.test/report" }] } });
+      const fetch = createConversationAction({ workspaceId: "default", sessionId: child.session_id, toolCallId: `fetch-${toolLists.length}`, toolName: "web_fetch", arguments: { url: "https://example.test/report" }, riskLevel: "T0", executor: "runtime-worker" });
+      completeConversationAction({ action: fetch, result: { ok: true, url: "https://example.test/report", title: "Report", content: "A readable salary report with enough source material to verify the result. Median salary is 25k/month for the Guangzhou sample." } });
     }
     return {
       session: child,
@@ -68,6 +70,12 @@ test("a web research step without web tools asks at once, and Retry restores its
   assert.equal(second.status, "completed");
   assert.ok(toolLists.at(-1)!.includes("web_search") && toolLists.at(-1)!.includes("web_fetch"));
   assert.deepEqual(getAgentTask("default", research.task.task_id)!.permission_ceiling.allowed_tools.filter((tool) => tool.startsWith("web_")).sort(), ["web_fetch", "web_search"]);
+});
+
+test("successful search alone, empty content, and login pages are not usable Web evidence", () => {
+  assert.equal(usableWebEvidence([{ tool_name: "web_search", status: "succeeded", result: { ok: true, search_status: "results", results: [{ url: "https://example.test" }] } }]).usable, false);
+  assert.equal(usableWebEvidence([{ tool_name: "web_fetch", status: "succeeded", result: { ok: true, url: "https://example.test/login", title: "Login", content: "登录职友集" } }]).reason, "login_or_challenge");
+  assert.equal(usableWebEvidence([{ tool_name: "web_fetch", status: "succeeded", result: { ok: true, url: "https://example.test/report", title: "Report", content: "A readable report body with enough factual source material to support a research conclusion and cite the page. It also includes the date, methodology, and several observations that can be checked by the downstream summarizer." } }]).usable, true);
 });
 
 test("a plan step that needs live web evidence but lists no web tool is a capability gap", () => {

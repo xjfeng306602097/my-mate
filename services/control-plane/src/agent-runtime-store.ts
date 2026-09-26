@@ -48,6 +48,7 @@ import {
 import { assertSchemaValid, validateAgentRun } from "./validators.js";
 import { normalizeWorkspacePathScope } from "./workspace-scope-policy.js";
 import { recordLegacyCompatibilityReads } from "./legacy-compatibility-telemetry.js";
+import { isAgentAvailableForRealTask, isTestFixtureAgent } from "./test-fixture-policy.js";
 
 const storage = () => getJsonStorageBackend();
 const file = (dir: string, id: string) => path.join(dir, `${encodeURIComponent(id)}.json`);
@@ -798,6 +799,8 @@ export function createAgentBindingSnapshot(input: {
   providerConnectionId?: string | null;
   model?: string | null;
   autonomyMode?: AgentAutonomyMode;
+  /** Internal test fixture escape hatch; never exposed through model tools. */
+  includeTestFixtures?: boolean;
 }): AgentBindingSnapshot {
   const workspaceId = input.workspaceId || "default";
   migrateLegacyAgentRegistry(workspaceId);
@@ -824,6 +827,11 @@ export function createAgentBindingSnapshot(input: {
     compatibilityVersion.metadata = { migrated_from: "connection", capability_policy_migration: "canonical_v1" };
     writePrimaryAgentVersion(compatibilityVersion);
     write(versionFile(agentId, 1), compatibilityVersion);
+  }
+  if (isTestFixtureAgent(definition) && !input.includeTestFixtures) {
+    throw Object.assign(new Error(`Agent ${definition.agent_id} is a test fixture and is unavailable for real task execution.`), {
+      code: "agent_test_fixture_excluded",
+    });
   }
   if (definition.status !== "active") {
     throw Object.assign(new Error(`Agent ${definition.agent_id} is disabled.`), {
@@ -956,6 +964,12 @@ export function resolveSessionAgentBinding(session: { workspace_id?: string; met
   if (existing && typeof existing === "object" && (existing as AgentBindingSnapshot).schema_version === 2 &&
       (!requestedConnection || (existing as AgentBindingSnapshot).provider_connection_id === requestedConnection) &&
       (!requestedModel || (existing as AgentBindingSnapshot).model === requestedModel)) {
+    const existingAgent = getAgentDefinition((existing as AgentBindingSnapshot).agent_id, session.workspace_id || "default");
+    if (!isAgentAvailableForRealTask(existingAgent)) {
+      throw Object.assign(new Error(`Agent ${(existing as AgentBindingSnapshot).agent_id} is a test fixture and is unavailable for real task execution.`), {
+        code: "agent_test_fixture_excluded",
+      });
+    }
     return normalizeAgentBindingSnapshot(existing as AgentBindingSnapshot);
   }
   const snapshot = createAgentBindingSnapshot({

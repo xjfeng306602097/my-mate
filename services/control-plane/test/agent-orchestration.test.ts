@@ -29,6 +29,7 @@ import { getTaskExecutionRoutePreference } from "../src/task-execution-route.js"
 import { summaryContradictsAcceptedReviewer } from "../src/agent-dag-aggregation.js";
 import { readAgentDependencyResultPage } from "../src/agent-dependency-result-reader.js";
 import { dependencyResultDigest, dependencyResultFieldDigest } from "../src/dependency-result-content.js";
+import { resolveAgentCapabilities } from "../src/agent-capability-resolver.js";
 
 test("Main Agent aggregation detects explicit missing Reviewer claims", () => {
   assert.equal(summaryContradictsAcceptedReviewer("No reviewer was recorded."), true);
@@ -1880,6 +1881,8 @@ test("Agent DAG aggregation consumes upstream Web evidence without requiring Web
     if (taskId === research.task.task_id) {
       const action = createConversationAction({ workspaceId: "default", sessionId: child.session_id, toolCallId: "upstream-web-search", toolName: "web_search", arguments: { query: "source material" }, riskLevel: "T0", executor: "runtime-worker" });
       completeConversationAction({ action, result: { ok: true, results: [{ title: "Source", url: "https://example.test/source" }] } });
+      const fetch = createConversationAction({ workspaceId: "default", sessionId: child.session_id, toolCallId: "upstream-web-fetch", toolName: "web_fetch", arguments: { url: "https://example.test/source" }, riskLevel: "T0", executor: "runtime-worker" });
+      completeConversationAction({ action: fetch, result: { ok: true, url: "https://example.test/source", title: "Source", content: "Readable source material with enough factual detail for the downstream aggregation node to cite and summarize. The source includes a publication date, methodology, representative figures, and context that can be checked by the final report." } });
     } else if (taskId === summary.task.task_id) {
       summaryTools = input.allowedToolNames || [];
     }
@@ -2470,7 +2473,7 @@ test("four-city delegation creates durable DAG and AgentRun handles when the sel
   configureAgents();
   const connection = upsertProviderConnection({ connection_id: "city-salary-provider", name: "City salary research", agent_runtime: "glm", provider: "glm", protocol: "openai-compatible", base_url: "https://city-salary.example", models: ["deepseek-v4-flash"], default_model: "deepseek-v4-flash", api_key: "city-salary-secret", credential_source: "managed", credential_env: "GLM_API_KEY", status: "active", metadata: {} });
   recordProviderConnectionVerification(connection.connection_id, { status: "verified", tested_at: new Date().toISOString(), detail: "deepseek fixture", duration_ms: 1, model: "deepseek-v4-flash" });
-  for (const [agentId, role] of [["r16-architect-sol", "specialist"], ["e2e-medium-orchestrator", "orchestrator"]] as const) {
+  for (const [agentId, role] of [["r16-architect-sol", "specialist"], ["city-summary-orchestrator", "orchestrator"]] as const) {
     upsertAgentDefinition({ agentId, name: agentId, createdBy: "test", version: { role, model_policy: { deployment_id: null, provider_connection_id: connection.connection_id, model: "deepseek-v4-flash", allow_runtime_override: false }, tool_policy: { allowed_tools: [], denied_tools: [], max_tool_rounds: 8 }, workspace_policy: { read: true, write: false, allowed_project_ids: [] } } });
   }
   const session = createSession({ title: "四城市年薪调研", provider_connection_id: "orchestration-provider", model: "orchestration-model", agent_id: "default-agent" });
@@ -2495,7 +2498,7 @@ test("four-city delegation creates durable DAG and AgentRun handles when the sel
           idempotency_key: "four-city-salary",
           autonomy_mode: "assisted",
           tasks: ["广州", "北京", "上海", "深圳"].map((city) => ({ name: `${city}年薪调研`, objective: `调研${city}人均年薪及薪酬分布，注明数据年份和来源。`, agent_id: "r16-architect-sol", agent_version: 1, role: "worker" })),
-          synthesis: { name: "四城市年薪汇总", objective: "汇总四城市年薪调研结果，输出对比表、排名与来源。", agent_id: "e2e-medium-orchestrator", agent_version: 1, role: "orchestrator" },
+          synthesis: { name: "四城市年薪汇总", objective: "汇总四城市年薪调研结果，输出对比表、排名与来源。", agent_id: "city-summary-orchestrator", agent_version: 1, role: "orchestrator" },
         },
       },
     });
@@ -2910,6 +2913,41 @@ test("Main Agent proposes a complete DAG atomically and confirmation compilation
   const reviewerContract = getAgentTask("default", compiled.nodes[1]!.task_id)?.expected_output;
   assert.deepEqual((reviewerContract?.required as string[]).sort(), ["criteria", "issues", "required_revisions", "summary", "verdict"]);
   assert.equal(getConversationToolDefinitions().some((tool) => tool.name === "dag_propose"), true);
+});
+
+test("test-fixture Agents are excluded from discovery, proposals, capability ranking, and binding", async () => {
+  resetTestRoot();
+  configureAgents();
+  const connection = upsertProviderConnection({ connection_id: "fixture-policy-provider", name: "Fixture policy provider", agent_runtime: "glm", provider: "glm", protocol: "openai-compatible", base_url: "https://fixture-policy.example", models: ["fixture-policy-model", "qa-real-model"], default_model: "fixture-policy-model", api_key: "fixture-policy-secret", credential_source: "managed", credential_env: "GLM_API_KEY", status: "active", metadata: {} });
+  recordProviderConnectionVerification(connection.connection_id, { status: "verified", tested_at: new Date().toISOString(), detail: "deterministic test fixture", duration_ms: 1, model: "fixture-policy-model" });
+  recordProviderConnectionVerification(connection.connection_id, { status: "verified", tested_at: new Date().toISOString(), detail: "deterministic test fixture", duration_ms: 1, model: "qa-real-model" });
+  upsertAgentDefinition({ agentId: "fixture-policy-agent", name: "QA Test Analyst", metadata: { test_fixture: "policy-regression" }, version: { role: "worker", model_policy: { deployment_id: null, provider_connection_id: connection.connection_id, model: "fixture-policy-model", allow_runtime_override: false } } });
+  upsertAgentDefinition({ agentId: "qa-test-analyst", name: "QA Test Analyst (real)", version: { role: "worker", model_policy: { deployment_id: null, provider_connection_id: connection.connection_id, model: "qa-real-model", allow_runtime_override: false } } });
+
+  const session = authorizeDagSession(createSession({ title: "Fixture policy", provider_connection_id: "orchestration-provider", model: "orchestration-model", agent_id: "default-agent" }));
+  const listed = await executeConversationTool({ session, call: { id: "fixture-agent-list", name: "agent_list", arguments: {} } });
+  assert.equal(listed.is_error, false, JSON.stringify(listed.content));
+  const listedIds = (listed.content.agents as Array<{ agent_id: string }>).map((agent) => agent.agent_id);
+  assert.equal(listedIds.includes("fixture-policy-agent"), false);
+  assert.equal(listedIds.includes("qa-test-analyst"), true);
+
+  assert.throws(
+    () => createAgentBindingSnapshot({ agentId: "fixture-policy-agent", providerConnectionId: connection.connection_id, model: "fixture-policy-model" }),
+    (error: unknown) => (error as { code?: string }).code === "agent_test_fixture_excluded",
+  );
+  assert.doesNotThrow(() => createAgentBindingSnapshot({ agentId: "fixture-policy-agent", providerConnectionId: connection.connection_id, model: "fixture-policy-model", includeTestFixtures: true }));
+
+  const capabilityPlan = resolveAgentCapabilities({ workspaceId: "default", missionId: "fixture-policy-mission", sessionId: session.session_id, missionRevisionId: "r1", requirements: [{ requirement_id: "worker", node_id: null, role: "worker", capability_tags: [], preferred_agent_id: "fixture-policy-agent", preferred_agent_version: null, required_skills: [], required_tools: [], model_constraints: { provider_connection_id: null, model: null, minimum_context_window: null }, memory_policy: {}, permission_policy: { workspace_read: false, workspace_write: false, autonomy_ceiling: null }, isolation_requirement: "auto", input_contract: {}, output_contract: {} }] });
+  assert.deepEqual(capabilityPlan.candidates.worker, []);
+  assert.equal(capabilityPlan.selected_bindings.worker, null);
+
+  const proposed = await executeConversationTool({ session, call: { id: "fixture-agent-proposal", name: "dag_propose", arguments: { title: "Fixture assignment", objective: "Use the fixture", idempotency_key: "fixture-policy-proposal", nodes: [{ node_id: "fixture", name: "Fixture", kind: "agent_task", objective: "Do work", agent_id: "fixture-policy-agent", role: "worker", depends_on: [] }] } } });
+  assert.equal(proposed.is_error, true);
+  assert.equal(proposed.content.code, "proposal_agent_test_fixture_excluded");
+
+  const alias = await executeConversationTool({ session, call: { id: "fixture-model-alias", name: "dag_propose", arguments: { title: "Fixture model", objective: "Use the fixture model", idempotency_key: "fixture-model-alias", nodes: [{ node_id: "fixture", name: "Fixture", kind: "agent_task", objective: "Do work", model: "fixture-policy-model", role: "worker", depends_on: [] }] } } });
+  assert.equal(alias.is_error, true);
+  assert.equal(alias.content.code, "proposal_model_agent_not_found");
 });
 
 test("dynamic DAG nodes inherit published Web tools when allowed_tools is omitted", async () => {
