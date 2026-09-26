@@ -1,4 +1,5 @@
 import { isDeepStrictEqual } from "node:util";
+import { createInlineToolCallStreamFilter, parseInlineToolCalls, type InlineToolCallMarkup } from "./provider-inline-tool-calls.js";
 import {
   getProviderConnection,
   hasVerifiedProviderModel,
@@ -11,7 +12,8 @@ import { getProviderDescriptor, type OpenAiToolSchemaDialect } from "@my-mate/sh
 import { getManagedProviderCredential } from "./provider-secret-store.js";
 import { providerFetchWithRetry } from "./provider-fetch.js";
 import { listSessionAttachments } from "./session-attachment-store.js";
-import { saveSession } from "./session-store.js";
+import { getSession, saveSession } from "./session-store.js";
+import { carryDelegatedAgentDagLinks } from "./agent-dag-session-status.js";
 import {
   completeConversationAction,
   createConversationAction,
@@ -87,6 +89,8 @@ export interface ConversationProviderEvidence {
     output_tokens: number | null;
   }>;
   malformed_sse_frames?: number;
+  /** Rounds whose reply text carried DSML tool-call markup (docs/146 U-27). */
+  inline_tool_call_rounds?: number;
   fallback?: {
     from_connection_id: string;
     from_model: string;
@@ -1385,7 +1389,7 @@ async function maybeCompactConversationContext(input: {
           : input.model,
       },
     };
-    saveSession(input.session);
+    saveTurnSession(input.session);
     return { contextCompacted: true, compactionCount: nextCount };
   } catch (error) {
     if (input.signal?.aborted) throw error;
@@ -1396,7 +1400,7 @@ async function maybeCompactConversationContext(input: {
         : "Context compression failed.",
       conversation_context_compaction_failed_at: new Date().toISOString(),
     };
-    saveSession(input.session);
+    saveTurnSession(input.session);
     return { contextCompacted: false, compactionCount: currentCount };
   }
 }
@@ -1473,7 +1477,7 @@ async function conversationRequestContext(input: {
   let binding = resolveSessionAgentBinding(input.session);
   if (input.session.metadata?.agent_binding_snapshot !== binding) {
     input.session.metadata = { ...(input.session.metadata || {}), agent_binding_snapshot: binding };
-    saveSession(input.session);
+    saveTurnSession(input.session);
   }
   const compaction = await maybeCompactConversationContext({
     session: input.session,
@@ -1617,6 +1621,14 @@ async function conversationRequestContext(input: {
   };
 }
 
+// A turn holds the Session it loaded at the start. Delegation tools that ran
+// during the turn stored their DAG links on the persisted Session; saving the
+// turn's copy must not erase them (docs/146 U-27, medxv4).
+function saveTurnSession(session: SessionRecord): void {
+  carryDelegatedAgentDagLinks(session, getSession(session.session_id));
+  saveSession(session);
+}
+
 function finalizeContextEngineTurn(
   session: SessionRecord,
   assembly: ContextAssemblyResult,
@@ -1640,7 +1652,7 @@ function finalizeContextEngineTurn(
     ...(session.metadata || {}),
     context_engine_last_turn_outcome: outcome,
   };
-  saveSession(session);
+  saveTurnSession(session);
 }
 
 function conversationSignal(signal?: AbortSignal): AbortSignal {
@@ -1851,6 +1863,13 @@ interface ProviderRoundResult {
   reasoningContent?: string;
   /** DeepSeek thinking mode rejects forced tool_choice; remember this for later rounds. */
   requiredToolChoiceOmitted?: boolean;
+  /**
+   * The reply text carried DSML tool-call markup. "parsed": it became real
+   * tool calls; "tools_closed": this round offered no tools, so the calls were
+   * dropped; "malformed": the markup could not be read. The markup itself is
+   * never part of `text`.
+   */
+  inlineToolCallMarkup?: InlineToolCallMarkup | "tools_closed";
 }
 
 interface ProviderRoundAccountingState {
@@ -2510,7 +2529,7 @@ function persistProviderRecoverySnapshot(
       summary,
     },
   };
-  saveSession(session);
+  saveTurnSession(session);
   return snapshotId;
 }
 
@@ -2604,7 +2623,7 @@ function compactProviderRequestHistory(input: {
       summary,
     },
   };
-  saveSession(input.session);
+  saveTurnSession(input.session);
   return {
     snapshotId,
     history,
@@ -2846,6 +2865,21 @@ export function providerContinuationAction(input: {
   return { kind: "done" };
 }
 
+export function inlineToolCallRepairPrompt(markup: NonNullable<ProviderRoundResult["inlineToolCallMarkup"]>, afterDispatch: boolean): string {
+  const handoff = afterDispatch
+    ? " The delegated Agents are already running: tell the user in two or three sentences what was dispatched and that the combined result follows when they finish. Do not report findings yet."
+    : "";
+  return markup === "malformed"
+    ? `Your previous reply contained tool-call markup as plain text, which is never executed. Call tools only through the function-calling interface, or answer in plain prose.${handoff}`
+    : `Tools are closed for this reply, so the tool-call markup you wrote was not executed. Do not write tool calls or tool-call markup. Answer in plain prose.${handoff}`;
+}
+
+export function delegationHandoffText(userRequest: string): string {
+  return /[\u3400-\u9fff]/u.test(userRequest)
+    ? "已把任务派发给子 Agent 并行处理，它们完成后会汇总结果。进度可以在 Steps 里查看。"
+    : "The work was dispatched to Sub Agents running in parallel; the combined result follows when they finish. Follow their progress in Steps.";
+}
+
 function semanticFinalizationPrompt(): string {
   return "Your previous response only narrated planned or in-progress work and did not deliver the requested outcome. Do not use any more tools. Using the evidence already collected, provide a complete, self-contained final answer now. Do not say that you will search, fetch, analyze, process, generate, or continue later. Clearly state any material uncertainty instead.";
 }
@@ -3066,6 +3100,72 @@ function delegationActionIdentity(action: { tool_name: string; arguments: Record
     : null;
 }
 
+// Validation failures raised before any DAG exists. Runtime failures of work
+// that already started are never considered repaired by a new dispatch.
+const PRE_DISPATCH_DELEGATION_FAILURES = new Set(["agent_role_binding_mismatch", "invalid_arguments"]);
+
+function normalizedGoalText(value: unknown): string {
+  return typeof value === "string" ? value.replace(/\s+/gu, " ").trim().toLowerCase() : "";
+}
+
+// Dice coefficient over character bigrams; tolerant of CJK text, spacing and
+// punctuation. 1 is identical, 0 shares nothing.
+export function rewordedTextSimilarity(left: unknown, right: unknown): number {
+  const grams = (value: unknown) => {
+    const text = normalizedGoalText(value).replace(/[\s\p{P}\p{S}]+/gu, "");
+    const counts = new Map<string, number>();
+    for (let index = 0; index < Math.max(1, text.length - 1); index += 1) {
+      const gram = text.slice(index, index + 2);
+      if (gram) counts.set(gram, (counts.get(gram) || 0) + 1);
+    }
+    return counts;
+  };
+  const a = grams(left);
+  const b = grams(right);
+  const total = [...a.values(), ...b.values()].reduce((sum, count) => sum + count, 0);
+  if (!total) return 1;
+  let shared = 0;
+  for (const [gram, count] of a) shared += Math.min(count, b.get(gram) || 0);
+  return (2 * shared) / total;
+}
+
+const REWORDED_TEXT_SIMILARITY = 0.6;
+
+function plainRecord(value: unknown): Record<string, unknown> | null {
+  return value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : null;
+}
+
+/**
+ * A rejected batch is usually re-sent with reworded names or instructions
+ * (medxv4: "B组-九市调查与全国代表性数据" came back as "B组-九市调查与全国实测数据").
+ * It is the same work when the batch goal matches, every task keeps its Agent
+ * and a similar name, and the synthesis keeps its Agent and a similar
+ * objective. Dropping a task, swapping an Agent or changing what the synthesis
+ * produces is different work and stays unresolved.
+ */
+export function sameDelegatedBatchWork(failed: Record<string, unknown>, retried: Record<string, unknown>): boolean {
+  const goals = (args: Record<string, unknown>) => [normalizedGoalText(args.name), normalizedGoalText(args.objective)].filter(Boolean);
+  const before = goals(failed);
+  if (!before.length || !goals(retried).some((goal) => before.includes(goal))) return false;
+  const tasks = (args: Record<string, unknown>) => (Array.isArray(args.tasks) ? args.tasks : [args]).map(plainRecord);
+  const failedTasks = tasks(failed);
+  const retriedTasks = tasks(retried);
+  if (!failedTasks.length || failedTasks.length !== retriedTasks.length) return false;
+  const tasksMatch = failedTasks.every((task, index) => {
+    const other = retriedTasks[index];
+    return Boolean(task && other) &&
+      String(task!.agent_id || "") === String(other!.agent_id || "") &&
+      rewordedTextSimilarity(task!.name, other!.name) >= REWORDED_TEXT_SIMILARITY;
+  });
+  if (!tasksMatch) return false;
+  const failedSynthesis = plainRecord(failed.synthesis);
+  const retriedSynthesis = plainRecord(retried.synthesis);
+  if (!failedSynthesis || !retriedSynthesis) return !failedSynthesis && !retriedSynthesis;
+  return String(failedSynthesis.agent_id || "") === String(retriedSynthesis.agent_id || "") &&
+    rewordedTextSimilarity(failedSynthesis.name, retriedSynthesis.name) >= REWORDED_TEXT_SIMILARITY &&
+    rewordedTextSimilarity(failedSynthesis.objective, retriedSynthesis.objective) >= REWORDED_TEXT_SIMILARITY;
+}
+
 function hasSuccessfulDelegationRetry(
   failure: ReturnType<typeof getConversationAction>,
   successes: Array<ReturnType<typeof createConversationAction>>,
@@ -3079,6 +3179,9 @@ function hasSuccessfulDelegationRetry(
     // created within the same millisecond still have an explicit order.
     (success.created_at > failure.created_at || success.action_id > failure.action_id));
   if (identity && laterSuccesses.some((success) => delegationActionIdentity(success) === identity)) return true;
+  if (!PRE_DISPATCH_DELEGATION_FAILURES.has(String(failure.error_code || ""))) return false;
+  if (typeof failure.result?.dag_id === "string" && failure.result.dag_id.trim()) return false;
+  if (laterSuccesses.some((success) => sameDelegatedBatchWork(failure.arguments, success.arguments))) return true;
   if (failure.error_code !== "agent_role_binding_mismatch") return false;
   // This validation error precedes dispatch. Bind the repair to the same batch
   // goal, named tasks, Agents, capabilities and synthesis contract. Child
@@ -3700,10 +3803,16 @@ async function streamProviderRound(input: {
   let malformedSseFrames = 0;
   let reasoningActivityReported = false;
   let reasoningContent = "";
+  let inlineToolCallMarkup: ProviderRoundResult["inlineToolCallMarkup"];
+  const inlineFilter = createInlineToolCallStreamFilter();
+  const emitVisible = async (visible: string) => {
+    if (!visible) return;
+    text += visible;
+    await input.onDelta(visible);
+  };
   const emit = async (delta: string) => {
     if (!delta) return;
-    text += delta;
-    await input.onDelta(delta);
+    await emitVisible(inlineFilter.push(delta));
   };
   const observeReasoning = async (delta: unknown) => {
     if (typeof delta !== "string" || !delta) return;
@@ -4047,7 +4156,23 @@ async function streamProviderRound(input: {
   // any text or tool side effect is accepted.  Do not refer to the non-stream
   // `parsed` response here: it does not exist on this execution path.
   if (responseModel) assertSelectedModelUsed(input.model, responseModel);
+  const held = inlineFilter.finish();
+  await emitVisible(held.tail);
+  if (held.captured) {
+    const inline = parseInlineToolCalls(held.captured);
+    if (inline.visibleText) await emitVisible(`${text && !/\s$/u.test(text) ? "\n\n" : ""}${inline.visibleText}`);
+    if (!toolCalls.length) {
+      if (inline.calls.length && input.toolsEnabled) {
+        toolCalls = inline.calls;
+        finishReason = "tool_calls";
+        inlineToolCallMarkup = "parsed";
+      } else {
+        inlineToolCallMarkup = inline.calls.length ? "tools_closed" : "malformed";
+      }
+    }
+  }
   return {
+    inlineToolCallMarkup,
     text,
     responseModel,
     inputTokens,
@@ -4199,6 +4324,19 @@ async function generateProviderRound(input: {
   } else {
     throw new Error(`Protocol ${input.connection.protocol} does not support conversational HTTP turns.`);
   }
+  const inline = parseInlineToolCalls(parsed.text);
+  if (inline.markup) {
+    parsed.text = inline.visibleText;
+    if (!parsed.toolCalls.length) {
+      if (inline.calls.length && input.toolsEnabled) {
+        parsed.toolCalls = inline.calls;
+        parsed.finishReason = "tool_calls";
+        parsed.inlineToolCallMarkup = "parsed";
+      } else {
+        parsed.inlineToolCallMarkup = inline.calls.length ? "tools_closed" : "malformed";
+      }
+    }
+  }
   return {
     ...parsed,
     compatibilityRetries: (parsed.compatibilityRetries || 0) + compatibilityRetries,
@@ -4282,6 +4420,8 @@ async function runProviderConversation(
   let reasoningOutputCharacters = 0;
   let finalReasoningContent = "";
   let malformedSseFrames = 0;
+  let inlineToolCallRounds = 0;
+  let inlineToolCallRepairs = 0;
   let continuationRounds = 0;
   let semanticRepairRounds = 0;
   let continuationLimitReached = false;
@@ -4511,6 +4651,7 @@ async function runProviderConversation(
       throw error;
     }
     const round = routed.round;
+    if (round.inlineToolCallMarkup) inlineToolCallRounds += 1;
     requiredToolChoiceOmitted ||= round.requiredToolChoiceOmitted === true;
     roundFirstOutputMs ??= Math.max(0, Date.now() - roundStartedMs);
     roundTimings.push({
@@ -4663,6 +4804,25 @@ async function runProviderConversation(
       if (repeatedToolCallLimitReached) toolFinalizationRequested = true;
       continue;
     }
+    if (round.inlineToolCallMarkup && !round.text.trim()) {
+      // The model wrote tool calls as text (DSML) that could not be run: tools
+      // were closed for this round, or the markup was unreadable. Never end the
+      // turn on that. Ask once or twice for a proper reply; after a durable
+      // dispatch, fall back to a plain handoff instead of an empty answer.
+      if (inlineToolCallRepairs < 2 && continuationRounds < activeRoute.connection.max_continuation_rounds) {
+        inlineToolCallRepairs += 1;
+        continuationRounds += 1;
+        appendProviderContinuation(requestHistory, round, inlineToolCallRepairPrompt(round.inlineToolCallMarkup, orchestrationBoundaryReached));
+        continue;
+      }
+      if (orchestrationBoundaryReached && !text.trim()) {
+        text = delegationHandoffText(completionContext.userRequest);
+        finishReason = "stop";
+        markVisibleOutput();
+        await input.onDelta(text);
+        break;
+      }
+    }
     if (requiredToolName) {
       if (requiredToolRetryCount < 1) {
         requiredToolRetryCount += 1;
@@ -4775,6 +4935,7 @@ async function runProviderConversation(
       provider_elapsed_ms: Math.max(0, Date.now() - providerStartedMs),
       round_timings: roundTimings,
       malformed_sse_frames: malformedSseFrames,
+      ...(inlineToolCallRounds ? { inline_tool_call_rounds: inlineToolCallRounds } : {}),
       ...(fallbackAudit ? { fallback: fallbackAudit } : {}),
       finish_reason: finishReason,
       continuation_rounds: continuationRounds,
@@ -4865,6 +5026,7 @@ async function runProviderConversation(
         provider_elapsed_ms: Math.max(0, Date.now() - providerStartedMs),
         round_timings: roundTimings,
         malformed_sse_frames: malformedSseFrames,
+        ...(inlineToolCallRounds ? { inline_tool_call_rounds: inlineToolCallRounds } : {}),
         ...(fallbackAudit ? { fallback: fallbackAudit } : {}),
         finish_reason: finishReason,
         continuation_rounds: continuationRounds,

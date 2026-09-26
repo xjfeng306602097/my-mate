@@ -191,3 +191,6 @@
   .task-workflow-progress-copy { display: grid; gap: 3px; }
   .prototype-secondary-surface .task-workflow-run-summary dl { grid-template-columns: repeat(3, minmax(0, 1fr)); }
 }
+
+/* docs/146 U-27: Resume action for queued Sub Agents with no runner. */
+.conversation-completion-notice .conversation-completion-action { justify-self: start; margin-top: 4px; }

@@ -77,6 +77,31 @@ test("Desktop startup reconciles historical DAG receipts without auto-running th
   }
 });
 
+test("Desktop startup runs a DAG that the restart interrupted moments ago (docs/146 U-27)", async () => {
+  const previousDesktopRuntime = process.env.MY_MATE_DESKTOP_RUNTIME;
+  process.env.MY_MATE_DESKTOP_RUNTIME = "1";
+  try {
+    resetTestRoot();
+    const { session, binding } = configureBoundaryFixture();
+    // medxv4 after recovery: the DAG is ready again and its node is queued,
+    // but no runner exists in the new process.
+    const dag = createAgentDag({ workspaceId: "default", sessionId: session.session_id, title: "Interrupted DAG", objective: "Finish the delegated work.", orchestratorBinding: binding, createdBy: "test", idempotencyKey: "desktop-interrupted" });
+    addAgentDagTask({ dag, name: "Delegated work", objective: "Return the result.", binding, allowedTools: [], idempotencyKey: "desktop-interrupted-node" });
+    dag.status = "ready";
+    saveAgentDag(dag);
+
+    const jobs: RuntimeWorkerJob[] = [];
+    const app = createApp({ dispatcher: completingWorkerDispatcher(jobs), agentDagExecutionBoundary: "runtime-worker" });
+    await app.locals.recoverAgentDags();
+    await app.locals.waitForAgentDagSupervisorIdle();
+    assert.equal(jobs.length, 1, "the interrupted DAG must not wait for someone to press Run");
+    assert.equal(getAgentDag("default", dag.dag_id)?.status, "completed");
+  } finally {
+    if (previousDesktopRuntime === undefined) delete process.env.MY_MATE_DESKTOP_RUNTIME;
+    else process.env.MY_MATE_DESKTOP_RUNTIME = previousDesktopRuntime;
+  }
+});
+
 function configureBoundaryFixture() {
   const connection = upsertProviderConnection({
     connection_id: "worker-boundary-provider", name: "Worker boundary provider", agent_runtime: "glm",

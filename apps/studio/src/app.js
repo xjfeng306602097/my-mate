@@ -135,6 +135,7 @@ import {
   normalizeAgentRunGrid,
 } from "./agent-run-grid-model.js";
 import { agentDagPollingDecision, mergeAgentDagSummary } from "./agent-dag-polling-model.js";
+import { delegatedAgentLiveness } from "./agent-dag-liveness-model.js";
 import { genericStatusTone } from "./lifecycle-status-model.js";
 import {
   authoringConnectionPath,
@@ -9359,6 +9360,24 @@ async function retryTaskAgentDag() {
     await loadSessionWorkspace(sessionId, false).catch(() => {});
   } finally {
     setActionLoading("task-agent-dag-retry", dagId, false);
+    render();
+  }
+}
+
+async function resumeTaskAgents(dagId) {
+  const sessionId = state.workspaceDetail?.session?.session_id || state.selectedSessionId || "";
+  if (!dagId || isActionLoading("task-agent-dag-resume", dagId)) return;
+  setActionLoading("task-agent-dag-resume", dagId, true);
+  state.error = null;
+  render();
+  try {
+    await request(`/api/agent-dags/${encodeURIComponent(dagId)}/run`, { method: "POST", body: "{}" });
+    if (sessionId) await loadSessionWorkspace(sessionId, false);
+    state.notice = "The Sub Agents are running again from their saved progress.";
+  } catch (error) {
+    state.error = error.message || "The Sub Agents could not be resumed.";
+  } finally {
+    setActionLoading("task-agent-dag-resume", dagId, false);
     render();
   }
 }
@@ -20991,18 +21010,22 @@ function conversationCompletionPresentation(source) {
   if (!contract || !["incomplete", "blocked", "interrupted"].includes(status)) return null;
   const blocked = status === "blocked";
   const activeDag = state.workspaceDetail?.agent_dag;
-  const delegatedRunning = !blocked && ["queued", "running"].includes(activeDag?.status) &&
-    (!source?.session_id || source.session_id === state.workspaceDetail?.session?.session_id) &&
+  const sameSession = (!source?.session_id || source.session_id === state.workspaceDetail?.session?.session_id) &&
     (!source?.sessionId || source.sessionId === state.workspaceDetail?.session?.session_id);
+  // docs/146 U-27: queued Sub Agents with no runner need Resume, not "still running".
+  const liveness = !activeDag || blocked || !sameSession ? "none" : delegatedAgentLiveness(activeDag);
+  const delegatedRunning = liveness === "running" || liveness === "starting";
+  const stalled = liveness === "stalled";
   const successful = Array.isArray(contract.successful_action_ids) ? contract.successful_action_ids.length : 0;
   const failed = Array.isArray(contract.failed_action_ids) ? contract.failed_action_ids.length : 0;
   return {
     status: blocked ? "blocked" : "interrupted",
-    tone: blocked || delegatedRunning ? "warn" : "danger",
-    title: blocked ? "Action required" : delegatedRunning ? "Main response interrupted; Agents still running" : "Model response interrupted",
+    tone: blocked || delegatedRunning || stalled ? "warn" : "danger",
+    title: blocked ? "Action required" : delegatedRunning ? "Main response interrupted; Agents still running" : stalled ? "Sub Agents are waiting to resume" : "Model response interrupted",
     detail: String(source?.terminalMessage || contract.reason || (
       blocked ? "Resolve the required action before continuing." : "Completed progress was saved for the next attempt."
-    )) + (delegatedRunning ? " Delegated Agents continue independently; follow their progress in Steps." : ""),
+    )) + (delegatedRunning ? " Delegated Agents continue independently; follow their progress in Steps." : stalled ? " Their work is queued but nothing is running it. Resume to continue from the saved progress." : ""),
+    ...(stalled && activeDag.dag_id ? { resumeDagId: activeDag.dag_id } : {}),
     successful,
     failed,
   };
@@ -21017,7 +21040,7 @@ function renderConversationCompletionNotice(source) {
   ].filter(Boolean).join(" / ");
   return `<aside class="conversation-completion-notice ${escapeHtml(presentation.tone)}" role="status">
     <span class="status-dot ${escapeHtml(presentation.tone)}"></span>
-    <span><strong>${escapeHtml(presentation.title)}</strong><small>${escapeHtml(presentation.detail)}</small>${evidence ? `<small class="conversation-completion-evidence">${escapeHtml(evidence)}; progress is saved</small>` : ""}</span>
+    <span><strong>${escapeHtml(presentation.title)}</strong><small>${escapeHtml(presentation.detail)}</small>${evidence ? `<small class="conversation-completion-evidence">${escapeHtml(evidence)}; progress is saved</small>` : ""}${presentation.resumeDagId ? `<button type="button" class="secondary conversation-completion-action" data-action="resume-task-agents" data-dag-id="${escapeHtml(presentation.resumeDagId)}" ${isActionLoading("task-agent-dag-resume", presentation.resumeDagId) ? "disabled" : ""}>Resume Agents</button>` : ""}</span>
   </aside>`;
 }
 
@@ -25197,6 +25220,7 @@ document.addEventListener("click", (event) => {
   if (action === "close-agent-task-editor") { state.agentOrchestration.addTaskOpen = false; render(); return; }
   if (action === "add-agent-dag-task") { reviseAgentDagProposalFromRuns(); return; }
   if (action === "run-agent-dag") { void applyAgentDagAction(button.dataset.dagId || "", "run"); return; }
+  if (action === "resume-task-agents") { void resumeTaskAgents(button.dataset.dagId || ""); return; }
   if (action === "open-agent-dag-node-evidence") { void loadAgentDagNodeEvidence(button.dataset.dagId || "", button.dataset.nodeId || ""); return; }
   if (action === "close-agent-dag-node-evidence") { state.agentOrchestration.nodeEvidence = null; state.agentOrchestration.nodeEvidenceError = null; render(); return; }
   if (action === "retry-agent-dag") { void applyAgentDagAction(button.dataset.dagId || "", "retry"); return; }

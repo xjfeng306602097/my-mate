@@ -596,7 +596,8 @@ import {
   listAgentDagStateEdits,
   rejectAgentDagStateEdit,
 } from "./agent-dag-state-edit-store.js";
-import { sessionHasUnfinishedAgentDag } from "./agent-dag-session-status.js";
+import { carryDelegatedAgentDagLinks, sessionHasUnfinishedAgentDag } from "./agent-dag-session-status.js";
+import { desktopStartupHistoricalDagIds } from "./desktop-startup-dags.js";
 import {
   addAgentDagTask,
   createAgentDag,
@@ -9228,6 +9229,7 @@ export function createApp(options?: {
           ? `${routeAutoUpgradeNotice}\n\n${reply.text}`
           : reply.text;
         conversationEvidence = reply.evidence;
+        carryDelegatedAgentDagLinks(session, getSession(input.sessionId));
         if (providerDagProposalObligation) {
           const dagProposalAction = [
             ...reply.evidence.action_ids
@@ -9404,6 +9406,7 @@ export function createApp(options?: {
       }
       if (manuallyInterrupted) {
         assertTurnLease();
+        carryDelegatedAgentDagLinks(session, getSession(input.sessionId));
         saveSession(session);
         throw Object.assign(
           new Error("Task stopped. Conversation history, completed work, and generated files are saved; continue when you are ready."),
@@ -9959,6 +9962,9 @@ export function createApp(options?: {
         providerEvidence,
       });
     }
+    // Delegation tools recorded their DAG on the stored Session during this
+    // turn; keep those links before settling or saving (docs/146 U-27).
+    carryDelegatedAgentDagLinks(session, getSession(input.sessionId));
     // Inventory rows read this so the sidebar can say "Waiting for your reply"
     // without loading every Task's checkpoints (docs/146 U-01).
     session.metadata = {
@@ -11068,11 +11074,12 @@ export function createApp(options?: {
   // A Desktop profile may contain interrupted historical DAGs from an older
   // runtime.  Replaying those records during process startup can monopolize
   // the Control Plane event loop (and make the local bridge look dead). Keep
-  // their durable state for inspection, but only auto-run DAGs created after
-  // this Desktop instance starts. New DAGs are still supervised normally.
+  // their durable state for inspection and only auto-run DAGs created after
+  // this Desktop instance starts, plus the few that this restart interrupted
+  // (docs/146 U-27). New DAGs are still supervised normally.
   const desktopRuntime = process.env.MY_MATE_DESKTOP_RUNTIME === "1";
   const desktopStartupDagIds = desktopRuntime
-    ? new Set(listAllAgentDags().map((dag) => dag.dag_id))
+    ? desktopStartupHistoricalDagIds(listAllAgentDags())
     : new Set<string>();
   const agentDagSupervisor = new AgentDagSupervisor({
     listDags: listAllAgentDags,

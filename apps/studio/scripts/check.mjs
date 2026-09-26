@@ -39,6 +39,7 @@ const files = [
   "src/agent-run-status-model.js",
   "src/agent-run-grid-model.js",
   "src/agent-dag-polling-model.js",
+  "src/agent-dag-liveness-model.js",
   "src/authoring-graph-interaction-model.js",
   "src/proposal-presentation-model.js",
   "src/proposal-workspace-authorization.js",

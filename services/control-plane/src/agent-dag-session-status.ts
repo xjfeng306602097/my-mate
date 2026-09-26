@@ -32,3 +32,49 @@ export function sessionHasUnfinishedAgentDag(session: SessionRecord): boolean {
   }
   return false;
 }
+
+const TERMINAL_DAG_STATUSES = new Set(["completed", "failed", "cancelled"]);
+
+/**
+ * A Provider turn holds the Session it loaded at the start. Delegation tools
+ * that run inside the turn record the new DAG on the stored Session, and the
+ * turn's final save used to overwrite those links (docs/146 U-27, medxv4). The
+ * turn then believed no DAG existed: it auto-resumed the Main Agent while the
+ * Sub Agents were working and could have marked the Task completed.
+ *
+ * Carry the DAG links (and the running status they imply) from the stored
+ * Session into the turn's copy before it is saved or settled.
+ */
+export function carryDelegatedAgentDagLinks(target: SessionRecord, stored: SessionRecord | null | undefined): boolean {
+  if (!stored || stored === target) return false;
+  const workspaceId = target.workspace_id || "default";
+  const storedMeta = isPlainObject(stored.metadata) ? stored.metadata : {};
+  const meta = isPlainObject(target.metadata) ? target.metadata : {};
+  const next: Record<string, unknown> = { ...meta };
+  let changed = false;
+  const createdAt = (dagId: unknown) => (typeof dagId === "string" && dagId ? getAgentDag(workspaceId, dagId)?.created_at || "" : "");
+  for (const key of ["latest_agent_dag_id", "latest_delegated_agent_dag_id"] as const) {
+    const storedValue = storedMeta[key];
+    if (typeof storedValue !== "string" || !storedValue || next[key] === storedValue) continue;
+    if (typeof next[key] === "string" && next[key] && createdAt(next[key]) >= createdAt(storedValue)) continue;
+    next[key] = storedValue;
+    changed = true;
+  }
+  const ids = (value: unknown) => Array.isArray(value) ? value.filter((item): item is string => typeof item === "string" && Boolean(item)) : [];
+  const ownIds = ids(meta.active_agent_dag_ids);
+  const carried = ids(storedMeta.active_agent_dag_ids).filter((dagId) => {
+    if (ownIds.includes(dagId)) return false;
+    const dag = getAgentDag(workspaceId, dagId);
+    return Boolean(dag) && !TERMINAL_DAG_STATUSES.has(dag!.status);
+  });
+  if (carried.length) {
+    next.active_agent_dag_ids = [...ownIds, ...carried];
+    changed = true;
+  }
+  if (!changed) return false;
+  target.metadata = next;
+  if (stored.status === "running" && !["completed", "failed", "cancelled", "waiting_human"].includes(target.status) && sessionHasUnfinishedAgentDag(target)) {
+    target.status = "running";
+  }
+  return true;
+}

@@ -15,6 +15,7 @@ import {
 } from "../src/conversation-timeline-model.js";
 import { formatWorkspaceBytes } from "../src/workspace-change-diff-model.js";
 import { agentFieldLabel, visibleAgentResultEntries } from "../src/agent-conversation-presenter.js";
+import { delegatedAgentLiveness } from "../src/agent-dag-liveness-model.js";
 
 function action(input = {}) {
   return {
@@ -274,7 +275,7 @@ test("blocked Provider replies use an action-required presentation", () => {
 
 test("a failed main response distinguishes continuing delegated work from a stopped task", () => {
   const state = createStudioState({ workspaceDetail: { session: { session_id: "parent" }, agent_dag: { dag_id: "dag", status: "running" } } });
-  const { fns } = createAppRenderHarness({ functions: ["conversationCompletionPresentation"], state });
+  const { fns } = createAppRenderHarness({ functions: ["conversationCompletionPresentation"], globals: { delegatedAgentLiveness }, state });
   const source = { session_id: "parent", content: { completion_contract: { status: "incomplete", reason: "Reply validation failed." } } };
   const presentation = fns.conversationCompletionPresentation(source);
   assert.match(presentation.title, /Agents still running/);
@@ -282,6 +283,38 @@ test("a failed main response distinguishes continuing delegated work from a stop
   assert.match(presentation.detail, /continue independently/);
   state.workspaceDetail.agent_dag.status = "waiting_human";
   assert.equal(fns.conversationCompletionPresentation(source).title, "Model response interrupted");
+});
+
+test("queued Sub Agents with no runner offer Resume instead of claiming they are running", () => {
+  const escapeHtml = (value) => String(value).replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;").replaceAll('"', "&quot;");
+  const queued = { status: "queued", updated_at: "2026-09-26T02:37:32.000Z" };
+  const state = createStudioState({
+    actionLoading: {},
+    workspaceDetail: {
+      session: { session_id: "parent" },
+      agent_dag: { dag_id: "agent_dag_cf85", status: "ready", updated_at: "2026-09-26T02:37:32.000Z", nodes: [queued, queued, queued, queued] },
+    },
+  });
+  const { fns } = createAppRenderHarness({
+    functions: ["conversationCompletionPresentation", "renderConversationCompletionNotice"],
+    globals: { delegatedAgentLiveness, escapeHtml },
+    state,
+  });
+  const source = { session_id: "parent", content: { completion_contract: { status: "incomplete", reason: "Reply validation failed.", successful_action_ids: ["a"], failed_action_ids: [] } } };
+  const presentation = fns.conversationCompletionPresentation(source);
+  assert.equal(presentation.title, "Sub Agents are waiting to resume");
+  assert.doesNotMatch(presentation.title, /still running/);
+  assert.equal(presentation.tone, "warn");
+  assert.equal(presentation.resumeDagId, "agent_dag_cf85");
+  const html = fns.renderConversationCompletionNotice(source);
+  assert.match(html, /data-action="resume-task-agents"/);
+  assert.match(html, /data-dag-id="agent_dag_cf85"/);
+  assert.match(html, />Resume Agents</);
+  state.actionLoading = { "task-agent-dag-resume:agent_dag_cf85": true };
+  assert.match(fns.renderConversationCompletionNotice(source), /disabled>Resume Agents/);
+  state.workspaceDetail.agent_dag.nodes = [{ ...queued, status: "running" }, queued];
+  assert.match(fns.conversationCompletionPresentation(source).title, /Agents still running/);
+  assert.doesNotMatch(fns.renderConversationCompletionNotice(source), /resume-task-agents/);
 });
 
 test("turns waiting on the user default to collapsed", () => {
