@@ -3,6 +3,7 @@ export interface PersistedConversationCompletionContract {
   reason: string;
   successful_action_ids: string[];
   failed_action_ids: string[];
+  auto_resume_eligible?: boolean;
   awaiting_user_reply?: boolean;
 }
 
@@ -60,6 +61,7 @@ export function normalizePersistedCompletionContract(
     } : {}),
     successful_action_ids: successfulActionIds,
     failed_action_ids: failedActionIds,
+    ...(status === "incomplete" && persisted.auto_resume_eligible === false ? { auto_resume_eligible: false } : {}),
     ...(status === "satisfied" && persisted.awaiting_user_reply === true ? { awaiting_user_reply: true } : {}),
   };
 }

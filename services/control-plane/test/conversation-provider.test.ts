@@ -29,6 +29,7 @@ import { AgentTaskFileCapabilityError } from "../src/agent-task-file-contract.js
 import { createSessionMessage, listSessionMessages } from "../src/session-message-store.js";
 import { createSession, getSession } from "../src/session-store.js";
 import { saveSession } from "../src/session-store.js";
+import { getLatestTaskCheckpoint } from "../src/task-checkpoint-store.js";
 import { recordProviderConnectionVerification, upsertProviderConnection } from "../src/provider-connection-store.js";
 import { createAgentBindingSnapshot } from "../src/agent-runtime-store.js";
 import {
@@ -355,6 +356,210 @@ test("current-value Web lookup can complete from a relevant search result", () =
     }],
   });
   assert.equal(completion.status, "satisfied");
+});
+
+test("official source table requests require extracted table or document evidence", () => {
+  const baseInput = {
+    text: "Here is the requested table.",
+    userRequest: "可以，你把就是官方的简化表，把4岁的P3P15，P50，P85，P897这些全部都给我列出来。",
+    requiresWebEvidence: false,
+    finishReason: "stop" as const,
+    continuationLimitReached: false,
+    toolRoundLimitReached: false,
+  };
+  const fetchResult = (evidence_kind: "link_index" | "page" | "table" | "document", content: string, truncated = false) => ({
+    tool_call_id: `fetch-${evidence_kind}`,
+    tool_name: "web_fetch",
+    action_id: `action-fetch-${evidence_kind}`,
+    is_error: false,
+    content: {
+      ok: true,
+      content,
+      evidence_kind,
+      truncated,
+      ...(evidence_kind === "link_index" ? { links: [{ text: "PDF", url: "https://example.test/table.pdf" }] } : {}),
+    },
+  });
+
+  for (const result of [
+    fetchResult("link_index", "Download: PDF | Excel"),
+    fetchResult("page", "A summary of the percentile references."),
+    fetchResult("document", "Extracted PDF table: percentile 50 = 12.3", true),
+  ]) {
+    const completion = completionContractForReply({ ...baseInput, toolResults: [result] });
+    assert.equal(completion.status, "incomplete");
+    assert.match(completion.reason, /source table|navigation links/iu);
+  }
+  const officialGrowthLinkIndex = completionContractForReply({
+    ...baseInput,
+    userRequest: "Read the official growth table for four-year-olds.",
+    toolResults: [fetchResult("link_index", "Download: PDF | Excel")],
+  });
+  assert.equal(officialGrowthLinkIndex.status, "incomplete");
+  for (const result of [
+    fetchResult("table", "Percentile, value\n50, 12.3"),
+    fetchResult("document", "Extracted PDF table: percentile 50 = 12.3"),
+  ]) {
+    const completion = completionContractForReply({ ...baseInput, toolResults: [result] });
+    assert.equal(completion.status, "satisfied");
+  }
+  const localTableOrganization = completionContractForReply({ ...baseInput, toolResults: [] });
+  assert.equal(localTableOrganization.status, "satisfied");
+});
+
+test("general_direct Provider loop cannot complete an official table request after a link index fetch", async () => {
+  resetTestRoot();
+  const connection = upsertProviderConnection({
+    connection_id: "official-table-general-direct",
+    name: "official-table-general-direct",
+    agent_runtime: "codex",
+    provider: "openai-compatible",
+    protocol: "openai-compatible",
+    base_url: "https://official-table.example",
+    models: ["official-table-model"],
+    default_model: "official-table-model",
+    credential_source: "managed",
+    credential_env: "OPENAI_API_KEY",
+    api_key: "official-table-secret",
+    status: "active",
+    metadata: {},
+  });
+  recordProviderConnectionVerification(connection.connection_id, {
+    status: "verified", tested_at: new Date().toISOString(), detail: "test", duration_ms: 1, model: "official-table-model",
+  });
+  const userRequest = "可以，你把就是官方的简化表，把4岁的P3P15，P50，P85，P897这些全部都给我列出来。";
+  const session = createSession({ initial_message: userRequest, provider_connection_id: connection.connection_id, model: "official-table-model" });
+  let round = 0;
+  const reply = await generateProviderConversationReply({
+    session,
+    messages: listSessionMessages(session.session_id),
+    allowedToolNames: ["web_fetch"],
+    capabilityProjection: {
+      profile: "general_direct",
+      confidence: "low",
+      allowed_tool_names: ["web_fetch"],
+      finalization_mode: "agent_loop",
+      reason: "test general_direct path",
+    },
+    completionContext: {
+      schema_version: 1,
+      source_user_request: userRequest,
+      capability_projection: {
+        profile: "general_direct",
+        confidence: "low",
+        allowed_tool_names: ["web_fetch"],
+        finalization_mode: "agent_loop",
+        reason: "test general_direct path",
+      },
+    },
+    fetchImpl: async () => {
+      round += 1;
+      return Response.json(round === 1
+        ? { model: "official-table-model", choices: [{ message: { role: "assistant", content: null, tool_calls: [{ id: "fetch-index", type: "function", function: { name: "web_fetch", arguments: '{"url":"https://example.test/table"}' } }] }, finish_reason: "tool_calls" }] }
+        : { model: "official-table-model", choices: [{ message: { role: "assistant", content: "以下是官方简化表。" }, finish_reason: "stop" }] });
+    },
+    toolExecutor: async ({ call }) => ({
+      tool_call_id: call.id,
+      tool_name: call.name,
+      action_id: "fetch-index-action",
+      is_error: false,
+      content: { ok: true, content: "Download: PDF | Excel", evidence_kind: "link_index", truncated: false, links: [{ text: "PDF", url: "https://example.test/table.pdf" }] },
+    }),
+  });
+  assert.equal(round, 2);
+  assert.equal(reply.evidence.completion_contract.status, "incomplete");
+  assert.match(reply.evidence.completion_contract.reason, /source table|navigation links/iu);
+});
+
+test("HTTP conversation entry leaves an official-table evidence gap resumable without retrying the Provider", async () => {
+  resetTestRoot();
+  const userRequest = "可以，你把就是官方的简化表，把4岁的P3P15，P50，P85，P897这些全部都给我列出来。";
+  let streamedProviderRounds = 0;
+  const providerFetch: typeof fetch = async (_url, init) => {
+    const body = JSON.parse(String(init?.body || "{}")) as { stream?: boolean };
+    if (!body.stream) return Response.json({ data: [{ id: "official-table-http-model" }] });
+    streamedProviderRounds += 1;
+    if (streamedProviderRounds === 1) {
+      return new Response([
+        'data: {"model":"official-table-http-model","choices":[{"delta":{"tool_calls":[{"index":0,"id":"fetch-index","type":"function","function":{"name":"web_fetch","arguments":"{\\"url\\":\\"https://example.test/table\\",\\"max_chars\\":2000,\\"format\\":\\"text\\"}"}}]}}]}\n\n',
+        'data: {"model":"official-table-http-model","choices":[{"delta":{},"finish_reason":"tool_calls"}]}\n\n',
+        "data: [DONE]\n\n",
+      ].join(""), { status: 200, headers: { "content-type": "text/event-stream" } });
+    }
+    if (streamedProviderRounds === 2) {
+      return new Response([
+        'data: {"model":"official-table-http-model","choices":[{"delta":{"content":"以下是官方简化表。"}}]}\n\n',
+        'data: {"model":"official-table-http-model","choices":[{"delta":{},"finish_reason":"stop"}]}\n\n',
+        "data: [DONE]\n\n",
+      ].join(""), { status: 200, headers: { "content-type": "text/event-stream" } });
+    }
+    if (streamedProviderRounds === 3) {
+      return new Response([
+        'data: {"model":"official-table-http-model","choices":[{"delta":{"content":"我仍需要已提取的官方表格内容。"}}]}\n\n',
+        'data: {"model":"official-table-http-model","choices":[{"delta":{},"finish_reason":"stop"}]}\n\n',
+        "data: [DONE]\n\n",
+      ].join(""), { status: 200, headers: { "content-type": "text/event-stream" } });
+    }
+    throw new Error("The incomplete completion contract must not start another Provider round.");
+  };
+  const server = await startTestServer({
+    conversation: {
+      fetchImpl: providerFetch,
+      toolExecutor: async ({ call }) => ({
+        tool_call_id: call.id,
+        tool_name: call.name,
+        action_id: "fetch-index-action",
+        is_error: false,
+        content: { ok: true, content: "Download: PDF | Excel", evidence_kind: "link_index", truncated: false, links: [{ text: "PDF", url: "https://example.test/table.pdf" }] },
+      }),
+    },
+  });
+  try {
+    const connection = upsertProviderConnection({
+      connection_id: "official-table-http",
+      name: "official-table-http",
+      agent_runtime: "codex",
+      provider: "openai-compatible",
+      protocol: "openai-compatible",
+      base_url: "https://official-table-http.example",
+      models: ["official-table-http-model"],
+      default_model: "official-table-http-model",
+      credential_source: "managed",
+      credential_env: "OPENAI_API_KEY",
+      api_key: "official-table-http-secret",
+      status: "active",
+      metadata: {},
+    });
+    recordProviderConnectionVerification(connection.connection_id, {
+      status: "verified", tested_at: new Date().toISOString(), detail: "test", duration_ms: 1, model: "official-table-http-model",
+    });
+    const created = await postJson(`${server.baseUrl}/api/sessions`, {
+      initial_message: userRequest,
+      provider_connection_id: connection.connection_id,
+      model: "official-table-http-model",
+    });
+    assert.equal(created.status, 201, JSON.stringify(created.body));
+    const reply = (created.body.messages as Array<Record<string, any>>)
+      .find((message) => message.role === "orchestrator" && message.kind === "text");
+    assert.equal(reply?.content.completion_contract?.status, "incomplete");
+    assert.match(String(reply?.content.completion_contract?.reason || ""), /source table|navigation links/iu);
+    assert.equal(streamedProviderRounds, 2);
+    const checkpoint = getLatestTaskCheckpoint(String(created.body.session.session_id));
+    assert.equal(checkpoint?.status, "resumable");
+    assert.equal(checkpoint?.auto_resume_eligible, false);
+    const recovery = await server.app.locals.recoverConversationCheckpoints();
+    assert.equal(recovery.results.find((item: { checkpoint_id: string }) => item.checkpoint_id === checkpoint?.checkpoint_id)?.status, "deferred");
+    assert.equal(streamedProviderRounds, 2);
+    await server.app.locals.streamConversationTurn({
+      sessionId: String(created.body.session.session_id),
+      resumeLatestUser: true,
+      automaticResume: false,
+      onDelta: () => {},
+    });
+    assert.equal(streamedProviderRounds, 3);
+  } finally {
+    await server.close();
+  }
 });
 
 test("Kimi and Moonshot connections use the Moonshot tool schema dialect independently of Agent Runtime", () => {

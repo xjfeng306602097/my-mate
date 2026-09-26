@@ -222,6 +222,99 @@ test("Web Fetch falls back to the isolated browser without exposing an intermedi
   }
 });
 
+test("Web Fetch cache is specific to requested format and content limit", async () => {
+  resetTestRoot();
+  const host = getCapabilityPluginHost();
+  const registry = getCapabilityRegistry();
+  host.resetForTests();
+  registry.clear();
+  let requests = 0;
+  const body = `<html><body><main>${"Source content ".repeat(300)}</main></body></html>`;
+  setWebRequestForTests(async (input) => {
+    requests += 1;
+    return await response({ url: String(input.url), contentType: "text/html", body });
+  });
+  try {
+    host.discover();
+    const session = createSession({ initial_message: "Read source formats", created_by: "test" });
+    const webTurnState = createConversationWebTurnState();
+    const read = async (id: string, format: "text" | "html", max_chars: number) => await executeConversationTool({
+      session,
+      call: { id, name: "web_fetch", arguments: { url: "https://example.com/source", format, max_chars } },
+      webTurnState,
+    });
+    const shortText = await read("web-cache-short-text", "text", 1_000);
+    const longText = await read("web-cache-long-text", "text", 2_000);
+    const html = await read("web-cache-html", "html", 2_000);
+    const repeatedHtml = await read("web-cache-html-repeat", "html", 2_000);
+    const repeatedHtmlAgain = await read("web-cache-html-repeat-again", "html", 2_000);
+    assert.equal(shortText.is_error, false);
+    assert.equal(longText.is_error, false);
+    assert.equal(html.is_error, false);
+    assert.equal(longText.content.format, "text");
+    assert.equal(String(longText.content.content).length, 2_000);
+    assert.equal(html.content.format, "html");
+    assert.equal(String(html.content.content), body.slice(0, 2_000));
+    assert.equal(repeatedHtml.content.cache_hit, true);
+    assert.equal(repeatedHtmlAgain.content.cache_hit, true);
+    assert.equal(requests, 3);
+    assert.equal(webTurnState.budget_exhausted, true);
+  } finally {
+    setWebRequestForTests(null);
+    host.resetForTests();
+    registry.clear();
+  }
+});
+
+test("Web Fetch can use its browser fallback after a text read of the same URL", async () => {
+  resetTestRoot();
+  const host = getCapabilityPluginHost();
+  const registry = getCapabilityRegistry();
+  host.resetForTests();
+  registry.clear();
+  let blocked = false;
+  let browserCalls = 0;
+  setWebRequestForTests(async (input) => await response({
+    url: String(input.url), contentType: "text/html", body: blocked ? "blocked" : `<main>${"Direct text ".repeat(200)}</main>`, status: blocked ? 403 : 200,
+  }));
+  try {
+    host.discover();
+    const session = createSession({ initial_message: "Retry protected source", created_by: "test" });
+    const webTurnState = createConversationWebTurnState();
+    const desktop = async (request: ConversationDesktopCapabilityRequest) => {
+      browserCalls += 1;
+      const action = getConversationAction(session.session_id, request.action_id);
+      assert.ok(action);
+      const result = request.capability_id === "browser_navigate"
+        ? { ok: true, browser_session_id: "browser_cached_text", url: request.arguments?.url, title: "Protected source" }
+        : request.capability_id === "browser_snapshot"
+          ? { ok: true, browser_session_id: "browser_cached_text", url: request.arguments?.url, title: "Protected source", text: "Browser source content ".repeat(30) }
+          : { ok: true, browser_session_id: "browser_cached_text", closed: true };
+      completeConversationAction({ action, result });
+    };
+    const text = await executeConversationTool({
+      session,
+      call: { id: "cached-text", name: "web_fetch", arguments: { url: "https://example.com/protected-source", format: "text", max_chars: 1_000 } },
+      webTurnState,
+    });
+    blocked = true;
+    const html = await executeConversationTool({
+      session,
+      call: { id: "fallback-after-text", name: "web_fetch", arguments: { url: "https://example.com/protected-source", format: "html", max_chars: 1_000 } },
+      webTurnState,
+      onDesktopCapability: desktop,
+    });
+    assert.equal(text.is_error, false);
+    assert.equal(html.is_error, false);
+    assert.equal(html.content.fetch_mode, "isolated_browser");
+    assert.equal(browserCalls, 3);
+  } finally {
+    setWebRequestForTests(null);
+    host.resetForTests();
+    registry.clear();
+  }
+});
+
 test("Web Fetch does not enter recursive browser fallback after its Turn is fenced", async () => {
   resetTestRoot();
   const host = getCapabilityPluginHost();

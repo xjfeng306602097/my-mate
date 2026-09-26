@@ -29,6 +29,86 @@ test("browser URL policy blocks local and private destinations", async () => {
   assert.equal(parsed.hostname, "example.com");
 });
 
+test("browser URL policy requires a pinned transport for proxy Fake-IP hostnames", async () => {
+  const dohFetchImpl = async () => ({
+    ok: true,
+    json: async () => ({ Status: 0, Answer: [{ type: 1, data: "93.184.216.34" }] }),
+  });
+  await assert.rejects(
+    () => assertPublicBrowserUrl("https://public.example.org/", {
+      lookup: async () => [{ address: "198.18.0.44", family: 4 }],
+      dohFetchImpl,
+    }),
+    (error) => error?.code === "browser_fake_ip_requires_safe_transport",
+  );
+  await assert.rejects(
+    () => assertPublicBrowserUrl("https://198.18.0.44/"),
+    (error) => error?.code === "browser_url_private",
+  );
+  await assert.rejects(
+    () => assertPublicBrowserUrl("https://public.example.org/", {
+      lookup: async () => [{ address: "198.18.0.44", family: 4 }, { address: "93.184.216.34", family: 4 }],
+    }),
+    (error) => error?.code === "browser_url_private",
+  );
+});
+
+test("isolated browser routes HTTP and WebSocket requests through its pinned proxy", async () => {
+  let interceptor;
+  let requestFilter;
+  let loginHandler;
+  let proxyClosed = false;
+  let webRtcPolicy = "";
+  const proxySettings = [];
+  const isolatedSession = {
+    setProxy: async (config) => { proxySettings.push(config); },
+    closeAllConnections: async () => undefined,
+    setPermissionCheckHandler: () => undefined,
+    setPermissionRequestHandler: () => undefined,
+    on: () => undefined,
+    webRequest: { onBeforeRequest: (filter, handler) => { requestFilter = filter; interceptor = handler; } },
+  };
+  const session = {
+    fromPartition: () => isolatedSession,
+  };
+  class BrowserWindow {
+    constructor() {
+      this.destroyed = false;
+      this.webContents = {
+        setWindowOpenHandler: () => undefined,
+        setWebRTCIPHandlingPolicy: (policy) => { webRtcPolicy = policy; },
+        on: (event, handler) => { if (event === "login") loginHandler = handler; },
+      };
+    }
+    isDestroyed() { return this.destroyed; }
+    destroy() { this.destroyed = true; }
+  }
+  const host = new BrowserCapabilityHost({
+    BrowserWindow,
+    session,
+    dialog: {},
+    app: {},
+    createPinnedBrowserProxy: async () => ({ host: "127.0.0.1", port: 43210, username: "test", password: "test", close: async () => { proxyClosed = true; } }),
+  });
+  const browser = await host.createIsolated("session-1");
+  const fakeIp = await new Promise((resolve) => interceptor({ url: "https://198.18.0.44/redirect-target" }, resolve));
+  const cancel = await new Promise((resolve) => interceptor({ url: "http://127.0.0.1/private" }, resolve));
+  assert.deepEqual(fakeIp, { cancel: false });
+  assert.deepEqual(cancel, { cancel: false });
+  assert.deepEqual(requestFilter.urls, ["http://*/*", "https://*/*", "ws://*/*", "wss://*/*"]);
+  let prevented = false;
+  let credentials;
+  loginHandler({ preventDefault: () => { prevented = true; } }, {}, { isProxy: true, host: "127.0.0.1", port: 43210 }, (...values) => { credentials = values; });
+  assert.equal(prevented, true);
+  assert.deepEqual(credentials, ["test", "test"]);
+  assert.equal(webRtcPolicy, "disable_non_proxied_udp");
+  host.sessions.set(browser.id, browser);
+  await host.close(browser);
+  assert.equal(proxySettings[0].mode, "fixed_servers");
+  assert.equal(proxySettings.at(-1).mode, "direct");
+  assert.equal(proxyClosed, true);
+});
+
 test("browser tools accept only snapshot references and known capabilities", async () => {
   assert.equal(normalizeElementRef("@e12"), "e12");
   assert.throws(() => normalizeElementRef("button.submit"), /snapshot/u);

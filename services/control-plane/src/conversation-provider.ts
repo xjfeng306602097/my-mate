@@ -133,6 +133,7 @@ export interface ConversationProviderEvidence {
     reason: string;
     successful_action_ids: string[];
     failed_action_ids: string[];
+    auto_resume_eligible?: boolean;
   };
 }
 
@@ -2239,10 +2240,31 @@ function requiresCurrentWebEvidence(userRequest: string): boolean {
   return /(?:\b(?:weather|forecast|temperature|price|stock|exchange\s+rate|score|flight|traffic|availability)\b|天气|预报|气温|价格|股价|汇率|比分|航班|路况|库存|余票)/iu.test(userRequest);
 }
 
+function requiresPrimarySourceTable(userRequest: string): boolean {
+  return /(?:\b(?:official|primary|original|source)\s+(?:simplified\s+)?(?:table|data|document)\b|\b(?:official|primary|original|source)\s+(?:growth|reference|percentile|standards?)\s+table\b|(?:官方|原始|原表|来源)(?:的)?(?:简化)?(?:表|数据|文档)|原始(?:生长|参考|百分位|标准)(?:表|数据))/iu.test(userRequest);
+}
+
+function primarySourceTableNeedsWebEvidence(userRequest: string, results: ConversationToolResult[]): boolean {
+  return requiresPrimarySourceTable(userRequest) && (
+    /(?:\b(?:online|web|website|webpage|url|link)\b|官网|官方网站|在线|网页|网站|链接|网址|网络)/iu.test(userRequest) ||
+    results.some((result) => result.tool_name === "web_search" || result.tool_name === "web_fetch")
+  );
+}
+
+function hasPrimarySourceTableEvidence(results: ConversationToolResult[]): boolean {
+  return results.some((result) =>
+    !result.is_error && result.tool_name === "web_fetch" && result.content.ok === true &&
+    typeof result.content.content === "string" && result.content.content.trim().length > 0 &&
+    result.content.truncated !== true &&
+    (result.content.evidence_kind === "table" || result.content.evidence_kind === "document"),
+  );
+}
+
 export function webEvidenceIsSufficient(
   results: ConversationToolResult[],
   userRequest = "",
 ): boolean {
+  if (requiresPrimarySourceTable(userRequest)) return hasPrimarySourceTableEvidence(results);
   if (results.some((result) =>
     !result.is_error && result.tool_name === "web_fetch" && result.content.ok === true &&
     typeof result.content.content === "string" && result.content.content.trim().length > 0
@@ -2964,17 +2986,20 @@ export function completionContractForReply(input: {
   // only structured actions (for example a workspace authorization or a DAG
   // Human Gate) may put a Session into waiting_human.
   const clarificationReply = looksLikeClarificationRequest(input.text);
+  const primarySourceTableRequested = primarySourceTableNeedsWebEvidence(input.userRequest || "", input.toolResults);
   if (
-    input.requiresWebEvidence === true &&
-    requiresCurrentWebEvidence(input.userRequest || "") &&
+    ((input.requiresWebEvidence === true && requiresCurrentWebEvidence(input.userRequest || "")) || primarySourceTableRequested) &&
     !clarificationReply &&
     !webEvidenceIsSufficient(input.toolResults, input.userRequest || "")
   ) {
     return {
       status: "incomplete",
-      reason: "The current-value lookup has no sufficient Web evidence; the response must not be treated as a completed answer.",
+      reason: primarySourceTableRequested
+        ? "The requested original or official source table was not retrieved as table or document evidence; estimates or navigation links cannot complete the request."
+        : "The current-value lookup has no sufficient Web evidence; the response must not be treated as a completed answer.",
       successful_action_ids: successfulActionIds,
       failed_action_ids: failedActionIds,
+      ...(primarySourceTableRequested ? { auto_resume_eligible: false } : {}),
     };
   }
   if (input.budgetLimitReason) {
@@ -3199,7 +3224,7 @@ function toolBudgetFinalizationPrompt(): string {
 }
 
 function webResearchFinalizationPrompt(): string {
-  return "Web research is closed for this turn because its evidence budget was reached or the web infrastructure repeatedly failed. Do not request more web or browser calls. Use the evidence already collected, state any material evidence limitation, continue only with necessary non-web tools, and complete the requested outcome.";
+  return "Web research is closed for this turn because its evidence budget was reached or the web infrastructure repeatedly failed. Do not request more web or browser calls. Use the evidence already collected, state any material evidence limitation, continue only with necessary non-web tools, and complete the requested outcome. If the user requested an original or official source table/document that was not retrieved as complete table or document evidence, explicitly say that it was not obtained; do not present estimates, interpolations, summaries, or navigation links as that source. When complete table or document evidence is available, cite its source URL, reproduce only its supplied values, and do not combine values from different tables as though they were one official table.";
 }
 
 const TERMINAL_WEB_INFRASTRUCTURE_ERRORS = new Set([

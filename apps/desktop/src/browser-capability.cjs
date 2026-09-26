@@ -1,4 +1,3 @@
-const dns = require("node:dns");
 const fs = require("node:fs");
 const net = require("node:net");
 const path = require("node:path");
@@ -6,6 +5,7 @@ const { spawn } = require("node:child_process");
 const { createHash, randomUUID } = require("node:crypto");
 const WebSocket = require("ws");
 const { boundedText } = require("./preview-surface-host.cjs");
+const { createPinnedBrowserProxy, isPrivateAddress, resolvePublicBrowserUrl } = require("./browser-network-proxy.cjs");
 
 const MAX_SNAPSHOT_ELEMENTS = 200;
 const DEFAULT_SNAPSHOT_CHARS = 20_000;
@@ -49,38 +49,6 @@ function withTimeout(promise, timeoutMs, code, message) {
   });
 }
 
-function isPrivateIpv4(address) {
-  const parts = address.split(".").map(Number);
-  if (parts.length !== 4 || parts.some((part) => !Number.isInteger(part) || part < 0 || part > 255)) return true;
-  const [a, b, c] = parts;
-  return a === 0 || a === 10 || a === 127 ||
-    (a === 100 && b >= 64 && b <= 127) ||
-    (a === 169 && b === 254) ||
-    (a === 172 && b >= 16 && b <= 31) ||
-    (a === 192 && b === 0 && c === 0) ||
-    (a === 192 && b === 0 && c === 2) ||
-    (a === 192 && b === 88 && c === 99) ||
-    (a === 192 && b === 168) ||
-    (a === 198 && (b === 18 || b === 19)) ||
-    (a === 198 && b === 51 && c === 100) ||
-    (a === 203 && b === 0 && c === 113) ||
-    a >= 224;
-}
-
-function isPrivateAddress(address) {
-  const normalized = String(address || "").trim().toLowerCase().split("%")[0];
-  if (net.isIP(normalized) === 4) return isPrivateIpv4(normalized);
-  if (net.isIP(normalized) !== 6) return true;
-  if (normalized === "::" || normalized === "::1") return true;
-  if (normalized.startsWith("::ffff:")) {
-    const mapped = normalized.slice(7);
-    return net.isIP(mapped) !== 4 || isPrivateIpv4(mapped);
-  }
-  return normalized.startsWith("fc") || normalized.startsWith("fd") ||
-    /^(?:fe[89ab])/u.test(normalized) || normalized.startsWith("ff") ||
-    normalized.startsWith("2001:db8:");
-}
-
 function safeBrowserEvidenceUrl(value) {
   try {
     const parsed = new URL(String(value || ""));
@@ -95,6 +63,14 @@ function safeBrowserEvidenceUrl(value) {
 }
 
 async function assertPublicBrowserUrl(value, options = {}) {
+  const resolved = await resolvePublicBrowserUrl(value, options);
+  if (resolved.usesFakeIp && options.allowFakeIp !== true) {
+    throw capabilityError("browser_fake_ip_requires_safe_transport", "Browser navigation through a proxy Fake-IP requires a pinned safe transport.");
+  }
+  return resolved.url;
+}
+
+function assertIsolatedBrowserUrl(value) {
   let parsed;
   try {
     parsed = new URL(String(value || "").trim());
@@ -104,18 +80,10 @@ async function assertPublicBrowserUrl(value, options = {}) {
   if (!["http:", "https:"].includes(parsed.protocol) || parsed.username || parsed.password) {
     throw capabilityError("browser_url_blocked", "Only credential-free public HTTP and HTTPS URLs are allowed.");
   }
-  const hostname = parsed.hostname.toLowerCase();
-  if (!hostname || hostname === "localhost" || hostname.endsWith(".localhost") || hostname.endsWith(".local")) {
-    throw capabilityError("browser_url_private", "Local and private browser destinations are blocked.");
-  }
+  const hostname = parsed.hostname.toLowerCase().replace(/^\[|\]$/gu, "");
   const literalFamily = net.isIP(hostname);
-  const addresses = literalFamily
-    ? [{ address: hostname, family: literalFamily }]
-    : await (options.lookup || dns.promises.lookup)(hostname, { all: true, verbatim: true }).catch(() => {
-      throw capabilityError("browser_dns_failed", "Browser destination could not be resolved safely.");
-    });
-  if (!addresses.length || addresses.some((entry) => isPrivateAddress(entry.address))) {
-    throw capabilityError("browser_url_private", "Local, private, reserved, and non-routable browser destinations are blocked.");
+  if (!hostname || hostname === "localhost" || hostname.endsWith(".localhost") || hostname.endsWith(".local") || (literalFamily && isPrivateAddress(hostname))) {
+    throw capabilityError("browser_url_private", "Local and private browser destinations are blocked.");
   }
   return parsed;
 }
@@ -336,6 +304,7 @@ class BrowserCapabilityHost {
     this.app = options.app;
     this.getParentWindow = options.getParentWindow || (() => null);
     this.fetchImpl = options.fetchImpl || fetch;
+    this.createPinnedBrowserProxy = options.createPinnedBrowserProxy || createPinnedBrowserProxy;
     this.WebSocketImpl = options.WebSocketImpl || WebSocket;
     this.sessions = new Map();
     this.userBrowsers = new Map();
@@ -421,8 +390,10 @@ class BrowserCapabilityHost {
       await this.navigateSession(browser, target.href, args.read_only_extract === true);
       return await this.state(browser, { created: false, preview_session_id: browser.id });
     }
-    const parsed = await assertPublicBrowserUrl(args.url);
     const requestedMode = ["chrome", "edge"].includes(args.mode) ? args.mode : "isolated";
+    const parsed = requestedMode === "isolated"
+      ? assertIsolatedBrowserUrl(args.url)
+      : await assertPublicBrowserUrl(args.url);
     let browser = args.browser_session_id
       ? this.requireSession(ownerSessionId, args.browser_session_id)
       : null;
@@ -450,27 +421,57 @@ class BrowserCapabilityHost {
     const id = `browser_${randomUUID()}`;
     const partition = `my-mate-isolated-${randomUUID()}`;
     const isolatedSession = this.electronSession.fromPartition(partition, { cache: false });
+    const proxy = await this.createPinnedBrowserProxy();
+    try {
+      await isolatedSession.setProxy({
+        mode: "fixed_servers",
+        proxyRules: `http=${proxy.host}:${proxy.port};https=${proxy.host}:${proxy.port}`,
+        proxyBypassRules: "<-loopback>",
+      });
+      await isolatedSession.closeAllConnections?.();
+    } catch (error) {
+      await isolatedSession.setProxy?.({ mode: "direct" }).catch(() => null);
+      await isolatedSession.closeAllConnections?.().catch(() => null);
+      await proxy.close();
+      throw error;
+    }
     isolatedSession.setPermissionCheckHandler(() => false);
     isolatedSession.setPermissionRequestHandler((_contents, _permission, callback) => callback(false));
     isolatedSession.on("will-download", (event) => event.preventDefault());
-    isolatedSession.webRequest.onBeforeRequest({ urls: ["http://*/*", "https://*/*"] }, (details, callback) => {
-      void assertPublicBrowserUrl(details.url)
-        .then(() => callback({ cancel: false }))
-        .catch(() => callback({ cancel: true }));
+    isolatedSession.webRequest.onBeforeRequest({ urls: ["http://*/*", "https://*/*", "ws://*/*", "wss://*/*"] }, (details, callback) => {
+      try {
+        callback({ cancel: !["http:", "https:", "ws:", "wss:"].includes(new URL(details.url).protocol) });
+      } catch {
+        callback({ cancel: true });
+      }
     });
-    const window = new this.BrowserWindow({
-      show: false,
-      width: 1280,
-      height: 900,
-      webPreferences: {
-        partition,
-        contextIsolation: true,
-        sandbox: true,
-        nodeIntegration: false,
-        webSecurity: true,
-        allowRunningInsecureContent: false,
-      },
+    let window;
+    try {
+      window = new this.BrowserWindow({
+        show: false,
+        width: 1280,
+        height: 900,
+        webPreferences: {
+          partition,
+          contextIsolation: true,
+          sandbox: true,
+          nodeIntegration: false,
+          webSecurity: true,
+          allowRunningInsecureContent: false,
+        },
+      });
+    } catch (error) {
+      await isolatedSession.setProxy?.({ mode: "direct" }).catch(() => null);
+      await isolatedSession.closeAllConnections?.().catch(() => null);
+      await proxy.close();
+      throw error;
+    }
+    window.webContents.on("login", (event, _details, authInfo, callback) => {
+      event.preventDefault();
+      if (authInfo?.isProxy && authInfo.host === proxy.host && Number(authInfo.port) === proxy.port) callback(proxy.username, proxy.password);
+      else callback();
     });
+    window.webContents.setWebRTCIPHandlingPolicy?.("disable_non_proxied_udp");
     window.webContents.setWindowOpenHandler(() => ({ action: "deny" }));
     window.webContents.on("will-navigate", (event, url) => {
       try {
@@ -479,7 +480,7 @@ class BrowserCapabilityHost {
         event.preventDefault();
       }
     });
-    const browser = { id, ownerSessionId, mode: "isolated", window, webContents: window.webContents, url: "", title: "", console: [], networkFailures: [] };
+    const browser = { id, ownerSessionId, mode: "isolated", window, webContents: window.webContents, proxy, isolatedSession, url: "", title: "", console: [], networkFailures: [] };
     this.attachDebugCapture(browser, isolatedSession);
     return browser;
   }
@@ -763,6 +764,9 @@ class BrowserCapabilityHost {
     this.sessions.delete(browser.id);
     if (browser.mode === "isolated") {
       if (!browser.window.isDestroyed()) browser.window.destroy();
+      await browser.isolatedSession?.setProxy?.({ mode: "direct" }).catch(() => null);
+      await browser.isolatedSession?.closeAllConnections?.().catch(() => null);
+      await browser.proxy?.close?.().catch(() => null);
     } else if (browser.mode === "local-preview") {
       await browser.closeSurface();
     } else {

@@ -357,6 +357,9 @@ export function transitionTaskCheckpoint(
   const timestamp = nowIso();
   const version = checkpoint.version + 1;
   const provider = input.providerEvidence;
+  const completionContract = input.completionContract || provider?.completion_contract;
+  const autoResumeEligible = input.autoResumeEligible ??
+    (completionContract?.auto_resume_eligible === false ? false : checkpoint.auto_resume_eligible);
   const selectedRuntime = input.longTaskRuntime || checkpoint.long_task_runtime;
   const longTaskRuntime = input.status === "in_progress"
     ? selectedRuntime
@@ -378,7 +381,7 @@ export function transitionTaskCheckpoint(
     ...checkpoint,
     status: input.status,
     reason: input.reason,
-    auto_resume_eligible: input.autoResumeEligible ?? checkpoint.auto_resume_eligible,
+    auto_resume_eligible: autoResumeEligible,
     version,
     context_snapshot: contextSnapshot,
     source_assistant_message_id: input.sourceAssistantMessageId ?? checkpoint.source_assistant_message_id,

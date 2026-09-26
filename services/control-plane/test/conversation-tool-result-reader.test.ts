@@ -166,6 +166,28 @@ test("tool_result_read supports stable 16 KiB pages within its response budget",
   assert.ok(Buffer.byteLength(JSON.stringify(read.content), "utf8") <= MAX_PROVIDER_TOOL_CONTENT_BYTES);
 });
 
+test("tool_result_read reports the valid page range when a requested page is absent", async () => {
+  resetTestRoot();
+  const session = createSession({ title: "out of range reader" });
+  const value = { source: "single page" };
+  const action = persistedResult(session.session_id, value);
+  const read = await executeConversationTool({
+    session,
+    call: {
+      id: "out-of-range-page",
+      name: "tool_result_read",
+      arguments: { action_id: action.action_id, digest: dependencyResultFieldDigest(value), page: 2 },
+    },
+  });
+  assert.equal(read.is_error, true);
+  assert.equal(read.content.code, "tool_result_page_out_of_range");
+  assert.equal(read.content.requested_page, 2);
+  assert.equal(read.content.page_count, 1);
+  assert.equal(read.content.valid_page_range, "1-1");
+  assert.equal(read.content.page_protocol_version, 2);
+  assert.equal(read.content.original_bytes, Buffer.byteLength(JSON.stringify(value), "utf8"));
+});
+
 test("tool_result_read uses digest-bound encoded pages despite escaping and page_bytes hints", async () => {
   resetTestRoot();
   const session = createSession({ title: "encoded pages" });

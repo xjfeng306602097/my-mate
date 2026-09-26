@@ -1837,6 +1837,8 @@ export interface TaskCheckpointProviderState {
     reason: string;
     successful_action_ids: string[];
     failed_action_ids: string[];
+    /** False when repeating this completed attempt cannot obtain the missing evidence. */
+    auto_resume_eligible?: boolean;
     /** A satisfied turn whose reply asks the user a question; the Task waits for their answer. */
     awaiting_user_reply?: boolean;
   };

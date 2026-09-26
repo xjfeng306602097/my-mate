@@ -12,6 +12,7 @@ if (!fs.existsSync(source)) {
 
 fs.mkdirSync(path.dirname(destination), { recursive: true });
 fs.cpSync(source, destination, { recursive: true, force: true });
+fs.copyFileSync(path.join(serviceRoot, "src", "web-document-extractor.mjs"), path.join(serviceRoot, "dist", "src", "web-document-extractor.mjs"));
 
 const migrations = fs.readdirSync(destination, { withFileTypes: true })
   .filter((entry) => entry.isFile() && /^\d{4,}-[a-z0-9][a-z0-9_-]*\.sql$/u.test(entry.name));

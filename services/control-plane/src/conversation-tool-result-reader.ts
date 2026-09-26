@@ -3,7 +3,7 @@ import { dependencyResultFieldDigest, dependencyResultFieldPage } from "./depend
 import type { SessionRecord } from "./types.js";
 
 export class ConversationToolResultReadError extends Error {
-  constructor(readonly code: string, message: string) {
+  constructor(readonly code: string, message: string, readonly details: Record<string, unknown> = {}) {
     super(message);
   }
 }
@@ -50,7 +50,20 @@ export function readConversationToolResultPage(input: {
   // protocol version, so changing a hint cannot skip or overlap source bytes.
   positiveInteger(input.pageBytes, "page_bytes", MAX_PAGE_BYTES, MAX_PAGE_BYTES);
   const slice = dependencyResultFieldPage(action.result, page);
-  if (!slice) throw new ConversationToolResultReadError("tool_result_page_out_of_range", "The requested tool result page does not exist.");
+  if (!slice) {
+    const first = dependencyResultFieldPage(action.result, 1)!;
+    throw new ConversationToolResultReadError(
+      "tool_result_page_out_of_range",
+      `The requested tool result page does not exist. Available pages: 1-${first.page_count}.`,
+      {
+        requested_page: page,
+        page_count: first.page_count,
+        valid_page_range: `1-${first.page_count}`,
+        original_bytes: first.original_bytes,
+        page_protocol_version: first.page_protocol_version,
+      },
+    );
+  }
   const response = {
     ok: true,
     action_id: action.action_id,

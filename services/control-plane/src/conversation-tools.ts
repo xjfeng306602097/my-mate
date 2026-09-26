@@ -2784,6 +2784,19 @@ function normalizedWebTarget(value: unknown): { url: string; hostname: string } 
   }
 }
 
+function normalizedWebFetchRequest(arguments_: Record<string, unknown>): { target: { url: string; hostname: string }; cacheKey: string; format: "text" | "html" } | null {
+  const target = normalizedWebTarget(arguments_.url);
+  if (!target) return null;
+  const format = arguments_.format === "html" ? "html" : "text";
+  const maxChars = Number(arguments_.max_chars || 30_000);
+  return { target, format, cacheKey: JSON.stringify([target.url, format, maxChars]) };
+}
+
+function cacheWebFetchResult(state: ConversationWebTurnState, arguments_: Record<string, unknown>, result: Record<string, unknown>): void {
+  const request = normalizedWebFetchRequest(arguments_);
+  if (request && result.format === request.format) state.fetched_pages.set(request.cacheKey, structuredClone(result));
+}
+
 function browserSnapshotHasUsefulContent(snapshot: Record<string, unknown>, hostname: string): boolean {
   const title = String(snapshot.title || "").trim();
   const text = String(snapshot.text || "").replace(/\s+/gu, " ").trim();
@@ -3029,8 +3042,8 @@ export async function executeConversationTool(input: {
       if (webState.search_calls >= MAX_WEB_SEARCH_CALLS_PER_TURN) webState.budget_exhausted = true;
     }
     if (input.call.name === "web_fetch" && webState) {
-      const target = normalizedWebTarget(input.call.arguments.url);
-      const cached = target ? webState.fetched_pages.get(target.url) : null;
+      const request = normalizedWebFetchRequest(input.call.arguments);
+      const cached = request ? webState.fetched_pages.get(request.cacheKey) : null;
       if (cached) {
         markDuplicateWebRead(webState);
         const result = { ...structuredClone(cached), cache_hit: true };
@@ -3045,11 +3058,11 @@ export async function executeConversationTool(input: {
           content: result,
         };
       }
-      const blockedReason = target ? webState.blocked_hosts.get(target.hostname) : null;
+      const blockedReason = request ? webState.blocked_hosts.get(request.target.hostname) : null;
       if (blockedReason) {
         throw new ConversationToolError(
           "web_host_circuit_open",
-          `Further reads from ${target!.hostname} are paused for this turn after ${blockedReason}. Choose another source or use existing evidence.`,
+          `Further reads from ${request!.target.hostname} are paused for this turn after ${blockedReason}. Choose another source or use existing evidence.`,
         );
       }
       if (webState.fetch_calls >= MAX_WEB_FETCH_CALLS_PER_TURN) {
@@ -3064,9 +3077,8 @@ export async function executeConversationTool(input: {
     }
     if (input.call.name === "browser_navigate" && webState && !input.internalBrowserFallback) {
       const target = normalizedWebTarget(input.call.arguments.url);
-      if (target && (webState.fetched_pages.has(target.url) || webState.seen_browser_urls.has(target.url))) {
+      if (target && webState.seen_browser_urls.has(target.url)) {
         markDuplicateWebRead(webState);
-        const cached = webState.fetched_pages.get(target.url);
         const result = {
           ok: true,
           skipped: true,
@@ -3075,7 +3087,6 @@ export async function executeConversationTool(input: {
           browser_session_available: false,
           do_not_snapshot: true,
           message: "This exact webpage was already read in the current turn. Use the evidence already collected.",
-          ...(cached ? { evidence: structuredClone(cached) } : {}),
         };
         assertExecutionActive();
         const completed = completeConversationAction({ action, result });
@@ -3450,8 +3461,7 @@ export async function executeConversationTool(input: {
     // Do not publish that result as the active Turn's committed outcome.
     assertExecutionActive();
     if (input.call.name === "web_fetch" && input.webTurnState) {
-      const target = normalizedWebTarget(input.call.arguments.url);
-      if (target) input.webTurnState.fetched_pages.set(target.url, structuredClone(result));
+      cacheWebFetchResult(input.webTurnState, input.call.arguments, result);
     }
     const resultFailed = result.ok === false ||
       (input.call.name === "workspace_run_command" && result.exit_code !== 0);
@@ -3622,22 +3632,22 @@ export async function executeConversationTool(input: {
               browserSessionId = "";
             }
             const result: Record<string, unknown> = {
-            ok: true,
-            url: String(snapshot.content.url || target.url),
-            status: null,
-            content_type: "text/html; browser-rendered",
-            title: String(snapshot.content.title || target.hostname),
-            description: "",
-            format: "text",
-            content: String(snapshot.content.text || ""),
-            truncated: snapshot.content.truncated === true,
-            untrusted_content: true,
-            fetch_mode: "isolated_browser",
-            direct_fetch_error: { code, message },
-            related_action_ids: relatedActionIds(browserResults),
-          };
+              ok: true,
+              url: String(snapshot.content.url || target.url),
+              status: null,
+              content_type: "text/html; browser-rendered",
+              title: String(snapshot.content.title || target.hostname),
+              description: "",
+              format: "text",
+              content: String(snapshot.content.text || ""),
+              truncated: snapshot.content.truncated === true,
+              untrusted_content: true,
+              fetch_mode: "isolated_browser",
+              direct_fetch_error: { code, message },
+              related_action_ids: relatedActionIds(browserResults),
+            };
             if (input.webTurnState) {
-              input.webTurnState.fetched_pages.set(target.url, structuredClone(result));
+              cacheWebFetchResult(input.webTurnState, input.call.arguments, result);
               input.webTurnState.seen_browser_urls.add(target.url);
             }
             assertExecutionActive();
@@ -3688,7 +3698,11 @@ export async function executeConversationTool(input: {
     if (target && input.webTurnState && WEB_FETCH_BROWSER_FALLBACK_CODES.has(code)) {
       input.webTurnState.blocked_hosts.set(target.hostname, code);
     }
-    const result = { ...errorResult(code, message), ...(error instanceof AgentTaskFileCapabilityError ? error.details : {}) };
+    const result = {
+      ...errorResult(code, message),
+      ...(error instanceof AgentTaskFileCapabilityError ? error.details : {}),
+      ...(error instanceof ConversationToolResultReadError ? error.details : {}),
+    };
     assertExecutionActive();
     const completed = completeConversationAction({ action, result, errorCode: code });
     await emit(

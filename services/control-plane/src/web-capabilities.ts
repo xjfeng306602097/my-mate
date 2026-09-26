@@ -1,5 +1,6 @@
 import { parseHTML } from "linkedom";
 import { safeWebRequest, WebNetworkError } from "./web-network.js";
+import { extractWebDocument } from "./web-document-reader.js";
 
 type WebRequest = typeof safeWebRequest;
 let webRequest: WebRequest = safeWebRequest;
@@ -31,14 +32,37 @@ function normalizedText(value: string): string {
 
 function publicResultUrl(value: string, baseUrl?: string): string | null {
   try {
-    const url = new URL(value, baseUrl);
-    if (url.hostname.endsWith("duckduckgo.com") && url.searchParams.get("uddg")) {
-      return new URL(url.searchParams.get("uddg")!).toString();
+    let url = new URL(value, baseUrl);
+    if ((url.hostname === "duckduckgo.com" || url.hostname.endsWith(".duckduckgo.com")) && url.searchParams.get("uddg")) {
+      url = new URL(url.searchParams.get("uddg")!);
+    } else if ((url.hostname === "bing.com" || url.hostname.endsWith(".bing.com")) && url.pathname === "/ck/a") {
+      const encoded = url.searchParams.get("u") || "";
+      if (encoded.startsWith("a1")) url = new URL(Buffer.from(encoded.slice(2), "base64url").toString("utf8"));
     }
-    return ["http:", "https:"].includes(url.protocol) ? url.toString() : null;
+    return ["http:", "https:"].includes(url.protocol) && !url.username && !url.password ? url.toString() : null;
   } catch {
     return null;
   }
+}
+
+function assertSearchPage(html: string): void {
+  const { document } = parseHTML(html);
+  const title = document.querySelector("title")?.textContent || "";
+  if (document.querySelector('[id*="captcha"], [class*="captcha"], #challenge-form') || /verify you are human|just a moment|access denied|验证|安全检查/iu.test(title)) {
+    throw new WebNetworkError("web_search_challenge", "The search engine returned a verification page instead of results.");
+  }
+}
+
+function hasUsableSearchResults(query: string, results: WebSearchResult[]): boolean {
+  const words = [...new Intl.Segmenter("zh", { granularity: "word" }).segment(query.toLowerCase())]
+    .filter((part) => part.isWordLike && /\p{L}/u.test(part.segment) && part.segment.length >= 2)
+    .map((part) => part.segment).filter((word) => !["the", "for", "and", "with", "from"].includes(word));
+  if (!words.length) return true;
+  if (results.some((result) => words.some((word) => `${result.title} ${result.description}`.toLowerCase().includes(word)))) return true;
+  // A Chinese query can legitimately return an English source. Lexical
+  // non-overlap alone must not discard that evidence. Reject only the observed
+  // numeric encyclopedia fallback, not arbitrary cross-language results.
+  return results.some((result) => !/^\s*\d+\s*(?:$|[-–—|]\s*(?:wikipedia|wiktionary|维基百科|百度百科)|[（(]\s*(?:自然数|数字|数))/iu.test(result.title));
 }
 
 const duckDuckGoProvider: WebSearchProvider = {
@@ -53,6 +77,7 @@ const duckDuckGoProvider: WebSearchProvider = {
     if (response.status < 200 || response.status >= 300) {
       throw new WebNetworkError("web_search_http_error", `DuckDuckGo returned HTTP ${response.status}.`);
     }
+    assertSearchPage(decodeBody(response.body));
     const { document } = parseHTML(decodeBody(response.body));
     const candidates = [...document.querySelectorAll(".result")];
     const results: WebSearchResult[] = [];
@@ -82,6 +107,7 @@ const bingProvider: WebSearchProvider = {
     if (response.status < 200 || response.status >= 300) {
       throw new WebNetworkError("web_search_http_error", `Bing returned HTTP ${response.status}.`);
     }
+    assertSearchPage(decodeBody(response.body));
     const { document } = parseHTML(decodeBody(response.body));
     const results: WebSearchResult[] = [];
     for (const candidate of [...document.querySelectorAll("li.b_algo")]) {
@@ -192,13 +218,33 @@ function activeSearchProvider(): WebSearchProvider {
 
 export async function searchWeb(query: string, limit: number): Promise<Record<string, unknown>> {
   const provider = activeSearchProvider();
-  const results = await provider.search(query, limit);
+  const automatic = (process.env.MY_MATE_WEB_SEARCH_PROVIDER || "auto").trim().toLowerCase() === "auto";
+  const candidates = automatic ? [provider, provider.id === "bing" ? duckDuckGoProvider : bingProvider] : [provider];
+  const attempts: Array<{ provider: string; status: string; code?: string; result_count?: number }> = [];
+  for (const candidate of candidates) {
+    try {
+      const results = await candidate.search(query, limit);
+      const overlap = hasUsableSearchResults(query, results);
+      attempts.push({ provider: candidate.id, status: !results.length ? "no_results" : overlap ? "results" : "unrelated_results", result_count: results.length });
+      if (results.length && overlap) return { ok: true, provider: candidate.id, query, results, result_count: results.length, search_status: "results", attempts, untrusted_content: true };
+    } catch (error) {
+      // Policy failures cannot be bypassed by trying a different engine.
+      const code = error instanceof WebNetworkError ? error.code : "web_search_response_invalid";
+      if (/^web_(?:url_|fake_ip_|tls_)/u.test(code)) throw error;
+      attempts.push({ provider: candidate.id, status: "unavailable", code });
+    }
+  }
+  const unavailable = attempts.every((attempt) => attempt.status === "unavailable");
   return {
-    ok: true,
+    ok: !unavailable,
     provider: provider.id,
     query,
-    results,
-    result_count: results.length,
+    results: [],
+    result_count: 0,
+    search_status: unavailable ? "unavailable" : "no_results",
+    ...(unavailable ? { code: "web_search_unavailable" } : {}),
+    message: "No usable search evidence was retrieved. Use a known source URL or report the evidence gap; do not invent source links or values.",
+    attempts,
     untrusted_content: true,
   };
 }
@@ -207,9 +253,11 @@ function extractedHtml(html: string, sourceUrl: string): {
   title: string;
   description: string;
   content: string;
+  links: Array<{ text: string; url: string }>;
+  evidence_kind: "link_index" | "page" | "table";
 } {
   const { document } = parseHTML(html);
-  for (const selector of ["script", "style", "noscript", "template", "svg", "canvas", "iframe", "nav", "footer"]) {
+  for (const selector of ["script", "style", "noscript", "template", "svg", "canvas", "iframe", "nav", "header", "footer", '[role="navigation"]']) {
     for (const node of [...document.querySelectorAll(selector)]) node.remove();
   }
   const title = normalizedText(document.querySelector("title")?.textContent || "");
@@ -217,7 +265,21 @@ function extractedHtml(html: string, sourceUrl: string): {
     document.querySelector('meta[name="description"]')?.getAttribute("content") || "",
   );
   const root = document.querySelector("article") || document.querySelector("main") || document.body;
-  if (!root) return { title, description, content: "" };
+  if (!root) return { title, description, content: "", links: [], evidence_kind: "page" };
+  const links: Array<{ text: string; url: string }> = [];
+  const seenLinks = new Set<string>();
+  for (const anchor of [...root.querySelectorAll("a[href]")]) {
+    const url = publicResultUrl(anchor.getAttribute("href") || "", sourceUrl);
+    if (!url || url.length > 2048) continue;
+    const text = normalizedText(anchor.textContent || "").slice(0, 300);
+    if (!seenLinks.has(url)) {
+      links.push({ text, url });
+      seenLinks.add(url);
+    }
+    // Keep the destination beside its label in the bounded text, even when
+    // the original link was relative. Documents never execute these links.
+    anchor.textContent = `${text || "Link"} (${url})`;
+  }
   const lines: string[] = [];
   for (const node of [...root.querySelectorAll("h1,h2,h3,h4,h5,h6,p,li,pre,blockquote,tr")]) {
     const text = normalizedText(node.textContent || "");
@@ -237,6 +299,8 @@ function extractedHtml(html: string, sourceUrl: string): {
     title: title || new URL(sourceUrl).hostname,
     description,
     content,
+    links: links.sort((a, b) => Number(/\.(?:pdf|xlsx?|csv|docx?)(?:[?#]|$)/iu.test(b.url)) - Number(/\.(?:pdf|xlsx?|csv|docx?)(?:[?#]|$)/iu.test(a.url))).slice(0, 100),
+    evidence_kind: root.querySelector("table tr td") ? "table" : links.some((link) => /\.(?:pdf|xlsx?|csv|docx?)(?:[?#]|$)/iu.test(link.url)) ? "link_index" : "page",
   };
 }
 
@@ -260,6 +324,18 @@ export async function fetchWeb(input: {
     throw new WebNetworkError(code, `Web page returned HTTP ${response.status}.`);
   }
   const contentType = (response.headers["content-type"] || "application/octet-stream").toLowerCase();
+  const binaryFormat = contentType.includes("application/pdf") ? "pdf"
+    : contentType.includes("application/vnd.openxmlformats-officedocument.spreadsheetml.sheet") ? "xlsx" : null;
+  if (binaryFormat) {
+    const extracted = await extractWebDocument(response.body, binaryFormat);
+    return {
+      ok: true, url: response.url, status: response.status, fetched_at: new Date().toISOString(),
+      content_type: contentType, format: "text", evidence_kind: "document", document_format: binaryFormat,
+      content: extracted.content.slice(0, input.max_chars), truncated: extracted.truncated || extracted.content.length > input.max_chars,
+      ...(extracted.pages !== undefined ? { pages: extracted.pages } : {}),
+      ...(extracted.rows !== undefined ? { rows: extracted.rows } : {}), untrusted_content: true,
+    };
+  }
   const textual = contentType.startsWith("text/") || /(?:json|xml|javascript|xhtml|yaml)/u.test(contentType);
   if (!textual) {
     throw new WebNetworkError(
@@ -281,6 +357,7 @@ export async function fetchWeb(input: {
     content_type: contentType,
     title: extracted.title,
     description: extracted.description,
+    ...("links" in extracted ? { links: extracted.links, evidence_kind: extracted.evidence_kind } : { evidence_kind: /^(?:text\/csv|text\/tab-separated-values)(?:;|$)/u.test(contentType) ? "table" : "page" }),
     format: input.format,
     content: truncated ? selected.slice(0, input.max_chars) : selected,
     truncated,
