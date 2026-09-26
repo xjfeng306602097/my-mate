@@ -2547,7 +2547,7 @@ async function agentOrchestrationToolResult(session: SessionRecord, toolName: st
       saveSession(ownerSession);
     }
     const execution = agentDagExecutionHandler ? await agentDagExecutionHandler({ workspaceId, dagId: dag.dag_id }) : { queued: true, reason: "Agent DAG Runner is unavailable." };
-    return { ok: true, delegated: true, dag_id: dag.dag_id, task_id: added.task.task_id, node_id: added.node.node_id, reviewer_task_id: reviewerTaskId, execution };
+    return { ok: true, delegated: true, dag_id: dag.dag_id, task_id: added.task.task_id, node_id: added.node.node_id, reviewer_task_id: reviewerTaskId, execution, next_step: DELEGATED_WORK_NEXT_STEP };
   }
   if (toolName === "delegate_batch") {
     const durableDecision = evaluateOrchestrationPolicy({
@@ -2747,10 +2747,15 @@ async function agentOrchestrationToolResult(session: SessionRecord, toolName: st
       synthesis_task_id: created.synthesisTask.task.task_id,
       synthesis_node_id: created.synthesisTask.node.node_id,
       execution,
+      next_step: DELEGATED_WORK_NEXT_STEP,
     };
   }
   throw new ConversationToolError("tool_not_allowed", "Unsupported Agent orchestration tool.");
 }
+
+// Returned with every durable delegation so the Main Agent knows how the
+// result comes back (docs/146 U-28): nothing to poll, nothing to ask for.
+const DELEGATED_WORK_NEXT_STEP = "The Control Plane runs the Sub Agents now. When they finish, the Main Agent synthesis posts the combined result in this conversation automatically. Do not poll, do not estimate their findings, and do not ask the user to continue.";
 
 function workspaceToolNeedsDesktopApproval(
   session: SessionRecord,

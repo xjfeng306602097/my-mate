@@ -10702,13 +10702,18 @@ export function createApp(options?: {
         ? content.completion_contract
         : null;
       if (completionContract?.status !== "satisfied") {
+        // Keep the reason as the error and the written summary as a draft
+        // the user can read (docs/146 U-28); it used to be stored as the error.
         throw Object.assign(
           new Error(
-            typeof content.text === "string" && content.text.trim()
-              ? content.text.trim().slice(0, 2_000)
+            typeof completionContract?.reason === "string" && completionContract.reason.trim()
+              ? completionContract.reason.trim().slice(0, 2_000)
               : "The Main Agent final summary did not satisfy its completion contract.",
           ),
-          { code: "agent_dag_aggregation_incomplete" },
+          {
+            code: "agent_dag_aggregation_incomplete",
+            draftText: typeof content.text === "string" ? content.text.trim() : "",
+          },
         );
       }
       const summaryText = String(content.text || content.summary || "").trim();
@@ -10867,6 +10872,32 @@ export function createApp(options?: {
       };
       refreshed.updated_at = aggregationRun.finished_at;
       saveSessionFromAsyncProjection(refreshed, "agent_dag_aggregation_failed");
+      // Say so in the conversation, with the draft when one was written, so
+      // the Task does not silently stop after "results will follow".
+      const draftText = String((error as { draftText?: unknown })?.draftText || "").trim();
+      try {
+        appendSessionMessage({
+          sessionId: parentSession.session_id,
+          role: "orchestrator",
+          kind: "text",
+          content: {
+            text: draftText || (dag.status === "completed"
+              ? "The Sub Agents finished, but the Main Agent could not write the final summary."
+              : `The delegated work ended ${dag.status}, and the Main Agent could not write the final summary.`),
+            agent_dag_id: dag.dag_id,
+            agent_dag_status: dag.status,
+            orchestration_summary_draft: true,
+            completion_contract: {
+              status: "incomplete",
+              reason: aggregationRun.error_message,
+              successful_action_ids: [],
+              failed_action_ids: [],
+            },
+          },
+        });
+      } catch (noticeError) {
+        console.warn(`Agent DAG ${dag.dag_id} summary failure notice was not saved:`, noticeError);
+      }
       return null;
     }
   }

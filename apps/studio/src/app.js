@@ -9364,20 +9364,21 @@ async function retryTaskAgentDag() {
   }
 }
 
-async function resumeTaskAgents(dagId) {
+async function resumeTaskAgents(dagId, operation = "run") {
   const sessionId = state.workspaceDetail?.session?.session_id || state.selectedSessionId || "";
-  if (!dagId || isActionLoading("task-agent-dag-resume", dagId)) return;
-  setActionLoading("task-agent-dag-resume", dagId, true);
+  const loadingKey = operation === "run" ? "task-agent-dag-resume" : "task-agent-dag-summary";
+  if (!dagId || isActionLoading(loadingKey, dagId)) return;
+  setActionLoading(loadingKey, dagId, true);
   state.error = null;
   render();
   try {
-    await request(`/api/agent-dags/${encodeURIComponent(dagId)}/run`, { method: "POST", body: "{}" });
-    if (sessionId) await loadSessionWorkspace(sessionId, false);
-    state.notice = "The Sub Agents are running again from their saved progress.";
+    await request(`/api/agent-dags/${encodeURIComponent(dagId)}/${operation}`, { method: "POST", body: "{}" });
+    state.notice = operation === "run" ? "The Sub Agents are running again from their saved progress." : "The final summary is ready.";
   } catch (error) {
-    state.error = error.message || "The Sub Agents could not be resumed.";
+    state.error = error.message || (operation === "run" ? "The Sub Agents could not be resumed." : "The final summary could not be written.");
   } finally {
-    setActionLoading("task-agent-dag-resume", dagId, false);
+    if (sessionId) await loadSessionWorkspace(sessionId, false).catch(() => {});
+    setActionLoading(loadingKey, dagId, false);
     render();
   }
 }
@@ -21018,6 +21019,13 @@ function conversationCompletionPresentation(source) {
   const stalled = liveness === "stalled";
   const successful = Array.isArray(contract.successful_action_ids) ? contract.successful_action_ids.length : 0;
   const failed = Array.isArray(contract.failed_action_ids) ? contract.failed_action_ids.length : 0;
+  // docs/146 U-28: the Main Agent summary of finished Sub Agent work did not pass its check.
+  if (content.orchestration_summary_draft === true) return {
+    status: "interrupted", tone: "warn", title: "Final summary not verified",
+    detail: `${contract.reason || "The final summary did not pass its completion check."} Completed Sub Agent work is kept; retrying writes only the summary again.`,
+    ...(content.agent_dag_id ? { summaryDagId: String(content.agent_dag_id) } : {}),
+    successful, failed,
+  };
   return {
     status: blocked ? "blocked" : "interrupted",
     tone: blocked || delegatedRunning || stalled ? "warn" : "danger",
@@ -21040,7 +21048,7 @@ function renderConversationCompletionNotice(source) {
   ].filter(Boolean).join(" / ");
   return `<aside class="conversation-completion-notice ${escapeHtml(presentation.tone)}" role="status">
     <span class="status-dot ${escapeHtml(presentation.tone)}"></span>
-    <span><strong>${escapeHtml(presentation.title)}</strong><small>${escapeHtml(presentation.detail)}</small>${evidence ? `<small class="conversation-completion-evidence">${escapeHtml(evidence)}; progress is saved</small>` : ""}${presentation.resumeDagId ? `<button type="button" class="secondary conversation-completion-action" data-action="resume-task-agents" data-dag-id="${escapeHtml(presentation.resumeDagId)}" ${isActionLoading("task-agent-dag-resume", presentation.resumeDagId) ? "disabled" : ""}>Resume Agents</button>` : ""}</span>
+    <span><strong>${escapeHtml(presentation.title)}</strong><small>${escapeHtml(presentation.detail)}</small>${evidence ? `<small class="conversation-completion-evidence">${escapeHtml(evidence)}; progress is saved</small>` : ""}${presentation.resumeDagId ? `<button type="button" class="secondary conversation-completion-action" data-action="resume-task-agents" data-dag-id="${escapeHtml(presentation.resumeDagId)}" ${isActionLoading("task-agent-dag-resume", presentation.resumeDagId) ? "disabled" : ""}>Resume Agents</button>` : ""}${presentation.summaryDagId ? `<button type="button" class="secondary conversation-completion-action" data-action="retry-task-summary" data-dag-id="${escapeHtml(presentation.summaryDagId)}" ${isActionLoading("task-agent-dag-summary", presentation.summaryDagId) ? "disabled" : ""}>Retry final summary</button>` : ""}</span>
   </aside>`;
 }
 
@@ -25221,6 +25229,7 @@ document.addEventListener("click", (event) => {
   if (action === "add-agent-dag-task") { reviseAgentDagProposalFromRuns(); return; }
   if (action === "run-agent-dag") { void applyAgentDagAction(button.dataset.dagId || "", "run"); return; }
   if (action === "resume-task-agents") { void resumeTaskAgents(button.dataset.dagId || ""); return; }
+  if (action === "retry-task-summary") { void resumeTaskAgents(button.dataset.dagId || "", "aggregate"); return; }
   if (action === "open-agent-dag-node-evidence") { void loadAgentDagNodeEvidence(button.dataset.dagId || "", button.dataset.nodeId || ""); return; }
   if (action === "close-agent-dag-node-evidence") { state.agentOrchestration.nodeEvidence = null; state.agentOrchestration.nodeEvidenceError = null; render(); return; }
   if (action === "retry-agent-dag") { void applyAgentDagAction(button.dataset.dagId || "", "retry"); return; }

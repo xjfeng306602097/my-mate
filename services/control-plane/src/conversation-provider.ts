@@ -3020,8 +3020,14 @@ export function completionContractForReply(input: {
   // only structured actions (for example a workspace authorization or a DAG
   // Human Gate) may put a Session into waiting_human.
   const clarificationReply = looksLikeClarificationRequest(input.text);
-  const primarySourceTableRequested = primarySourceTableNeedsWebEvidence(input.userRequest || "", input.toolResults);
+  // The Main Agent synthesis of a DAG has no tools by design. Its evidence is
+  // in the node results its prompt carries, and every node already had to
+  // meet its own evidence bar. The assembled prompt is not a user request, so
+  // the Web-evidence rules below must not be read from it (docs/146 U-28).
+  const dagSynthesisTurn = input.session?.metadata?.orchestration_reduce === true;
+  const primarySourceTableRequested = !dagSynthesisTurn && primarySourceTableNeedsWebEvidence(input.userRequest || "", input.toolResults);
   if (
+    !dagSynthesisTurn &&
     ((input.requiresWebEvidence === true && requiresCurrentWebEvidence(input.userRequest || "")) || primarySourceTableRequested) &&
     !clarificationReply &&
     !webEvidenceIsSufficient(input.toolResults, input.userRequest || "")
@@ -3320,6 +3326,18 @@ function resolvedWorkspaceAuthorizationFailureActionIds(session: SessionRecord |
 
 function toolBudgetWarningPrompt(remainingRounds: number): string {
   return `Tool budget: ${remainingRounds} action unit(s) remain. Use them only for essential unfinished work; reserve required write or verification actions, avoid rereading unchanged files, and otherwise answer now from collected evidence.`;
+}
+
+/**
+ * The round after a durable dispatch (delegate_batch / delegate_task /
+ * dag_run). Tools close because the work was handed off, not because a
+ * budget ran out. The tool-budget wording made the Main Agent write a full
+ * report from partial evidence, say it had no budget left and ask the user
+ * to reply "continue" while the Sub Agents were still working (docs/146
+ * U-28, vvz53j).
+ */
+export function delegationHandoffPrompt(): string {
+  return "The delegated Sub Agents were dispatched and the Control Plane is running them now. When they finish, the Main Agent synthesis posts the combined result in this conversation automatically; the user does not need to reply, say continue, or ask for it. Tools are closed for this reply because the work was handed off, not because a budget ran out. Write a short handoff in the user's language, a few sentences at most: what was dispatched, what each Sub Agent covers, and that the combined result will follow here. Do not report findings, figures, or estimates yet, do not say that a budget ran out, do not describe the dispatch as stuck or queued, and do not ask the user to continue.";
 }
 
 function toolBudgetFinalizationPrompt(): string {
@@ -4500,12 +4518,12 @@ async function runProviderConversation(
     const remainingToolCalls = maxToolCalls === null ? Number.POSITIVE_INFINITY : maxToolCalls - executedToolCalls;
     const remainingToolBudget = Math.min(remainingToolRounds, remainingToolCalls);
     const systemAdditions = [
-      ...(toolFinalizationRequested ? [toolBudgetFinalizationPrompt()] : []),
+      ...(toolFinalizationRequested ? [orchestrationBoundaryReached ? delegationHandoffPrompt() : toolBudgetFinalizationPrompt()] : []),
       ...(semanticFinalizationRequested ? [semanticFinalizationPrompt()] : []),
       ...(!toolFinalizationRequested && !semanticFinalizationRequested && toolsEnabled && remainingToolBudget <= 3
         ? [toolBudgetWarningPrompt(remainingToolBudget)]
         : []),
-      ...(webTurnState.budget_exhausted ? [webResearchFinalizationPrompt()] : []),
+      ...(webTurnState.budget_exhausted && !orchestrationBoundaryReached ? [webResearchFinalizationPrompt()] : []),
     ];
     const roundSystem = lightweightFinalizationRequested
       ? lightweightWebFinalizationSystemPrompt()

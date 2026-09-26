@@ -317,6 +317,40 @@ test("queued Sub Agents with no runner offer Resume instead of claiming they are
   assert.doesNotMatch(fns.renderConversationCompletionNotice(source), /resume-task-agents/);
 });
 
+test("a final summary that failed its check is shown as a draft with Retry final summary", () => {
+  const escapeHtml = (value) => String(value).replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;").replaceAll('"', "&quot;");
+  const state = createStudioState({
+    actionLoading: {},
+    workspaceDetail: { session: { session_id: "parent" }, agent_dag: { dag_id: "agent_dag_17d7", status: "completed", nodes: [{ status: "completed" }] } },
+  });
+  const { fns } = createAppRenderHarness({
+    functions: ["conversationCompletionPresentation", "renderConversationCompletionNotice"],
+    globals: { delegatedAgentLiveness, escapeHtml },
+    state,
+  });
+  const draft = {
+    session_id: "parent",
+    content: {
+      text: "# Final summary draft",
+      agent_dag_id: "agent_dag_17d7",
+      orchestration_summary_draft: true,
+      completion_contract: { status: "incomplete", reason: "The response still describes pending work.", successful_action_ids: [], failed_action_ids: [] },
+    },
+  };
+  const presentation = fns.conversationCompletionPresentation(draft);
+  assert.equal(presentation.title, "Final summary not verified");
+  assert.equal(presentation.tone, "warn");
+  assert.match(presentation.detail, /still describes pending work/);
+  assert.match(presentation.detail, /Completed Sub Agent work is kept/);
+  assert.equal(presentation.summaryDagId, "agent_dag_17d7");
+  const html = fns.renderConversationCompletionNotice(draft);
+  assert.match(html, /data-action="retry-task-summary"/);
+  assert.match(html, /data-dag-id="agent_dag_17d7"/);
+  assert.doesNotMatch(html, /resume-task-agents/);
+  state.actionLoading = { "task-agent-dag-summary:agent_dag_17d7": true };
+  assert.match(fns.renderConversationCompletionNotice(draft), /disabled>Retry final summary/);
+});
+
 test("turns waiting on the user default to collapsed", () => {
   const { renderConversationTurnTimelineBlock } = createTimelineHarness();
   const timeline = buildConversationTurnTimeline({
