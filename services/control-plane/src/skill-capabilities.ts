@@ -10,6 +10,53 @@ interface SessionAgentSkillPolicy {
   dynamic_activation: boolean;
 }
 
+export interface SelectedSkillPin {
+  skill_id: string;
+  version: string;
+  package_digest?: string;
+}
+
+/** Returns the immutable task selection, preserving an explicit empty list. */
+export function selectedSkillPins(session: SessionRecord): SelectedSkillPin[] | undefined {
+  const snapshot = session.metadata?.agent_binding_snapshot;
+  if (!snapshot || typeof snapshot !== "object" || Array.isArray(snapshot)) return undefined;
+  const selection = (snapshot as Record<string, unknown>).capability_selection;
+  if (!selection || typeof selection !== "object" || Array.isArray(selection)) return undefined;
+  const skills = (selection as Record<string, unknown>).skills;
+  if (!Array.isArray(skills)) return undefined;
+  return skills.flatMap((item) => {
+    if (!item || typeof item !== "object" || Array.isArray(item)) return [];
+    const raw = item as Record<string, unknown>;
+    const skillId = typeof raw.skill_id === "string" ? raw.skill_id.trim() : "";
+    const version = typeof raw.version === "string" ? raw.version.trim() : "";
+    if (!skillId || !version) return [];
+    const digest = typeof raw.package_digest === "string" ? raw.package_digest.trim() : undefined;
+    return [{ skill_id: skillId, version, ...(digest ? { package_digest: digest } : {}) }];
+  });
+}
+
+/** Enforces policy, grants, and the persisted package pin before any load/read. */
+export function assertSkillRuntimeAllowed(session: SessionRecord, skillId: string, expected?: { version?: string; package_digest?: string }): void {
+  assertSkillAllowedByAgentPolicy(session, skillId);
+  assertSkillScopesGranted(session, skillId);
+  const selected = selectedSkillPins(session);
+  const pin = selected?.find((item) => item.skill_id === skillId);
+  if (selected !== undefined && !pin) {
+    throw new CapabilityToolError("skill_not_selected", `Skill ${skillId} is not selected for this task.`);
+  }
+  const packageItem = getSkillHost().getPackage(session.workspace_id || "default", skillId);
+  if (!packageItem || packageItem.status.status !== "ready") {
+    throw new CapabilityToolError("skill_pin_unavailable", `Selected Skill ${skillId} is unavailable.`);
+  }
+  const required = expected || pin;
+  if (required?.version && packageItem.status.version !== required.version) {
+    throw new CapabilityToolError("skill_pin_version_mismatch", `Selected Skill ${skillId} is ${packageItem.status.version}, expected ${required.version}.`);
+  }
+  if (required?.package_digest && packageItem.packageDigest !== required.package_digest) {
+    throw new CapabilityToolError("skill_pin_digest_mismatch", `Selected Skill ${skillId} package digest changed.`);
+  }
+}
+
 // Read-only extraction of the bound Agent's skill_policy from the session's
 // binding snapshot. Sessions without a snapshot (e.g. direct tool tests) are
 // unrestricted; resolveSessionAgentBinding is intentionally not used here to
@@ -99,8 +146,7 @@ export const skillsCorePlugin: CapabilityPluginModule = {
       }
     });
     context.registerTool("skill_load", ({ session, arguments: args, action_id: actionId }) => {
-      assertSkillAllowedByAgentPolicy(session, String(args.skill_id || ""));
-      assertSkillScopesGranted(session, String(args.skill_id || ""));
+      assertSkillRuntimeAllowed(session, String(args.skill_id || ""));
       try {
         const loaded = getSkillHost().load({
           workspaceId: session.workspace_id || "default",
@@ -127,8 +173,7 @@ export const skillsCorePlugin: CapabilityPluginModule = {
       }
     });
     context.registerTool("skill_resource_read", ({ session, arguments: args }) => {
-      assertSkillAllowedByAgentPolicy(session, String(args.skill_id || ""));
-      assertSkillScopesGranted(session, String(args.skill_id || ""));
+      assertSkillRuntimeAllowed(session, String(args.skill_id || ""));
       try {
         const resource = getSkillHost().readResource(
           session.workspace_id || "default",

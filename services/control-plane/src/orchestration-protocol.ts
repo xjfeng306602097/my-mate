@@ -48,6 +48,7 @@ import {
   resolveExplicitDagIntentTopology,
 } from "./dag-intent-topology.js";
 import { applyRuntimeNodeDefinitionIdentity } from "./dag-definition-runtime-adapter.js";
+import { resolveDelegationCapabilities } from "./delegation-capabilities.js";
 
 const AGENT_ROLES = new Set<AgentRole>(["orchestrator", "supervisor", "worker", "reviewer", "specialist"]);
 const AUTONOMY_MODES = new Set<AgentAutonomyMode>(["review_first", "assisted", "autopilot"]);
@@ -986,7 +987,12 @@ export function normalizeDagDefinition(
       max_tool_rounds: Number.isInteger(node.max_tool_rounds) && Number(node.max_tool_rounds) > 0 ? node.max_tool_rounds : null,
       max_runtime_seconds: Number.isInteger(node.max_runtime_seconds) && Number(node.max_runtime_seconds) >= 30 ? node.max_runtime_seconds : null,
       reviewer_node_id: node.reviewer_node_id?.trim() || null,
-      metadata: record(node.metadata),
+      metadata: {
+        ...record(node.metadata),
+        ...((node as unknown as Record<string, unknown>).capabilities && typeof (node as unknown as Record<string, unknown>).capabilities === "object" && !Array.isArray((node as unknown as Record<string, unknown>).capabilities)
+          ? { capabilities: record((node as unknown as Record<string, unknown>).capabilities) }
+          : {}),
+      },
     })),
     edges: normalizedEdges,
     state_schema: stateSchema,
@@ -1096,7 +1102,10 @@ export function compileDagProposalToAgentDag(input: {
   if (!input.proposal.dag_definition) {
     throw Object.assign(new Error("The proposal has no canonical DagDefinition."), { code: "dag_definition_missing" });
   }
-  const definition = normalizeDagDefinition(input.proposal.dag_definition);
+  const definition = normalizeDagDefinition(input.proposal.dag_definition, {
+    allowUnassignedAgentSelectors: input.proposal.dag_definition.nodes.some((node) =>
+      !node.agent_selector?.agent_id && (Boolean((node.metadata as Record<string, unknown> | undefined)?.capabilities) || node.allowed_skills.length > 0)),
+  });
   const intentConformance = evaluateExplicitDagIntentConformance({
     objective: input.intentObjective?.trim()
       || input.proposal.mission_spec_contract?.objective?.trim()
@@ -1146,7 +1155,19 @@ export function compileDagProposalToAgentDag(input: {
     // Inherit and Prefer explicitly allow the selected Task route. Pin is a
     // hard Agent contract and must not be silently replaced by the main chat.
     const useSessionRoute = selectedRoutingMode !== "pinned";
-    const binding = requiresAgent ? createAgentBindingSnapshot({
+    const storedSelection = node.metadata.capabilities as { tools?: string[]; skills?: string[]; plugins?: Array<{ plugin_id: string; tools: string[] }> } | undefined;
+    const capabilitySelection = storedSelection || (node.allowed_skills.length ? { skills: node.allowed_skills } : undefined);
+    const binding = requiresAgent && (!selector?.agent_id || capabilitySelection)
+      ? resolveDelegationCapabilities({
+        workspaceId: input.workspaceId,
+        parentBinding: input.orchestratorBinding,
+        templateBinding: selector?.agent_id ? createAgentBindingSnapshot({ workspaceId: input.workspaceId, agentId: selector.agent_id, agentVersion: selector.agent_version, bindingMode: "pinned" }) : null,
+        selection: capabilitySelection,
+        taskScoped: !selector?.agent_id,
+        role: selector?.role || undefined,
+        name: node.name,
+      })
+      : requiresAgent ? createAgentBindingSnapshot({
       workspaceId: input.workspaceId,
       agentId: selector!.agent_id,
       agentVersion: selector!.agent_version,

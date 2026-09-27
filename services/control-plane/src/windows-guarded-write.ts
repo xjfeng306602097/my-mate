@@ -118,17 +118,28 @@ const script = `$ErrorActionPreference = 'Stop'\n$ProgressPreference = 'Silently
 
 export function writeWindowsWorkspaceFile(root: string, relative: string, content: string | Buffer): void {
   const executable = path.join(process.env.SystemRoot || "C:\\Windows", "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
-  const receipt = randomUUID();
-  const acknowledgement = `my-mate-guarded-write:${receipt}`;
-  const startedAt = Date.now();
-  const result = spawnSync(executable, ["-NoLogo", "-NoProfile", "-NonInteractive", "-EncodedCommand", Buffer.from(script, "utf16le").toString("base64")], {
-    input: JSON.stringify({ root: path.resolve(root), relative, content: Buffer.from(content).toString("base64"), receipt }),
-    encoding: "utf8", windowsHide: true, timeout: 30_000, maxBuffer: 64 * 1024,
-  });
-  if (result.error || result.status !== 0 || String(result.stdout || "").trim() !== acknowledgement) {
+  const encodedScript = Buffer.from(script, "utf16le").toString("base64");
+  let lastFailure: Error | undefined;
+  // PowerShell can exit cleanly without flushing stdout when several isolated
+  // Control Plane turns start the native helper at once (for example, after a
+  // parallel DAG barrier). A missing receipt is ambiguous: the write may have
+  // completed, so retry the same idempotent content before surfacing failure.
+  for (let attempt = 0; attempt < 3; attempt += 1) {
+    const receipt = randomUUID();
+    const acknowledgement = `my-mate-guarded-write:${receipt}`;
+    const startedAt = Date.now();
+    const result = spawnSync(executable, ["-NoLogo", "-NoProfile", "-NonInteractive", "-EncodedCommand", encodedScript], {
+      input: JSON.stringify({ root: path.resolve(root), relative, content: Buffer.from(content).toString("base64"), receipt }),
+      encoding: "utf8", windowsHide: true, timeout: 30_000, maxBuffer: 64 * 1024,
+    });
+    if (!result.error && result.status === 0 && String(result.stdout || "").trim() === acknowledgement) return;
     const output = String(result.stdout || "").trim();
     const acknowledgementState = output === acknowledgement ? "matched" : output ? "mismatched" : "missing";
     const diagnostics = `status=${result.status ?? "null"} signal=${result.signal || "none"} error=${result.error ? "spawn_error" : "none"} pid=${result.pid} elapsed_ms=${Date.now() - startedAt} acknowledgement=${acknowledgementState} stdout_bytes=${Buffer.byteLength(String(result.stdout || ""))} stderr_bytes=${Buffer.byteLength(String(result.stderr || ""))}`;
-    throw Object.assign(new Error(`Guarded Windows write failed: ${diagnostics}`), { code: "workspace_guarded_write_failed" });
+    lastFailure = Object.assign(new Error(`Guarded Windows write failed: ${diagnostics}`), { code: "workspace_guarded_write_failed" });
+    // A nonzero exit or explicit spawn/timeout error is deterministic; do not
+    // hide it behind retries. Only retry a clean process with no matching proof.
+    if (result.error || result.status !== 0) break;
   }
+  throw lastFailure || Object.assign(new Error("Guarded Windows write failed."), { code: "workspace_guarded_write_failed" });
 }

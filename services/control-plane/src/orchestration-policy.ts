@@ -52,6 +52,8 @@ const EXPLICIT_PARALLEL_AGENT_PATTERN = /(?:\b(?:parallel|concurrent|fan.?out)\b
 const NEGATED_ORCHESTRATION_PATTERN = /(?:\b(?:do not|don't|never|without|avoid)\b[^.!?;,\n。！？；，]{0,64}\b(?:dag(?:_propose)?|workflow|orchestrat(?:e|ion))\b|(?:\u4e0d\u8981|\u65e0\u9700|\u4e0d\u9700\u8981|\u7981\u6b62|\u52ff)[^.!?;,\n。！？；，]{0,48}(?:dag|workflow|orchestrat(?:e|ion)|\u5de5\u4f5c\u6d41|\u7f16\u6392|\u6d41\u7a0b\u56fe|\u6301\u7eed\u4efb\u52a1\u6d41\u7a0b))/iu;
 const PROPOSAL_CONFIRMATION_PATTERN = /(?:\b(?:reviewable|review)\s+(?:execution\s+)?proposal\b[\s\S]{0,96}\b(?:wait|await|pending)\b[\s\S]{0,32}\b(?:my\s+)?confirmation\b|\b(?:wait|await|pending)\b[\s\S]{0,32}\b(?:my\s+)?confirmation\b[\s\S]{0,96}\b(?:reviewable|review)\s+(?:execution\s+)?proposal\b|(?:\u53ef\u5ba1\u9605|\u5f85\u5ba1\u6838|\u8bc4\u5ba1).{0,32}(?:\u65b9\u6848|\u8ba1\u5212).{0,48}(?:\u7b49\u5f85|\u5f85).{0,16}(?:\u6211|\u4eba\u5de5)?.{0,12}(?:\u786e\u8ba4|\u5ba1\u6279|\u6279\u51c6))/iu;
 const DISCUSSION_ONLY_PATTERN = /(?:\b(?:just|only)\s+(?:discuss|explain|compare)\b|\b(?:do not|don't|never)\s+(?:create|draft|propose|run|execute|start)\b[\s\S]{0,64}\b(?:just|only)\s+(?:discuss|explain|compare)\b|(?:\u53ea|\u4ec5)\s*(?:\u60f3|\u9700\u8981)?(?:\u8ba8\u8bba|\u4e86\u89e3|\u89e3\u91ca|\u6bd4\u8f83)|(?:\u4e0d\u6267\u884c|\u4e0d\u8fd0\u884c).{0,24}(?:\u53ea|\u4ec5).{0,16}(?:\u8ba8\u8bba|\u4e86\u89e3|\u89e3\u91ca|\u6bd4\u8f83))/iu;
+const WORKFLOW_REFERENCE_ONLY_PATTERN = /(?:\b(?:my|our|existing|current|this|that)\s+(?:workflow|orchestration)\b|(?:\u6211\u7684|\u6211\u4eec\u7684|\u73b0\u6709|\u5df2\u6709|\u5f53\u524d|\u8fd9\u4e2a|\u8be5)\s*(?:\u5de5\u4f5c\u6d41|\u7f16\u6392)|(?:\u901a\u8fc7|\u57fa\u4e8e)\s*(?:\u6211\u7684|\u73b0\u6709|\u5df2\u6709)?\s*(?:\u5de5\u4f5c\u6d41|workflow))/iu;
+const WORKFLOW_EXECUTION_ACTION_PATTERN = /(?:\b(?:create|draft|propose|run|execute|start|use|follow)\b[\s\S]{0,32}\b(?:workflow|orchestration)\b|(?:\u8bf7|\u8bf7\u6309|\u5e2e\u6211|\u521b\u5efa|\u751f\u6210|\u8fd0\u884c|\u6267\u884c|\u542f\u52a8|\u7f16\u6392|\u6309).{0,24}(?:\u5de5\u4f5c\u6d41|\u7f16\u6392|\u6d41\u7a0b\u56fe|workflow|orchestration))/iu;
 
 function policyText(missionSpec: MissionSpecContract | null, userText?: string | null): string {
   return [userText, missionSpec?.title, missionSpec?.objective, missionSpec?.sourceBrief]
@@ -65,7 +67,12 @@ function hasAny(value: string, patterns: RegExp[]): boolean {
 }
 
 function explicitlyRequestsOrchestration(value: string): boolean {
-  return EXPLICIT_ORCHESTRATION_PATTERN.test(value) && !NEGATED_ORCHESTRATION_PATTERN.test(value);
+  if (!EXPLICIT_ORCHESTRATION_PATTERN.test(value) || NEGATED_ORCHESTRATION_PATTERN.test(value)) return false;
+  // Mentioning an existing product workflow is context, not an instruction to
+  // create and run a durable DAG for the current turn. Require an execution
+  // verb before treating that reference as an orchestration request.
+  if (WORKFLOW_REFERENCE_ONLY_PATTERN.test(value) && !WORKFLOW_EXECUTION_ACTION_PATTERN.test(value)) return false;
+  return true;
 }
 
 function explicitlyDeclinesOrchestration(value: string): boolean {

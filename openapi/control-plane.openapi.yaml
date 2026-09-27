@@ -118,6 +118,36 @@ components:
         tool_policy: { type: object, additionalProperties: true }
         skill_policy: { type: object, additionalProperties: true }
         capability_policy: { type: object, additionalProperties: true }
+        capability_selection:
+          type: object
+          properties:
+            tools: { type: array, items: { type: string } }
+            skills:
+              type: array
+              items:
+                type: object
+                properties:
+                  skill_id: { type: string }
+                  version: { type: string }
+                  package_digest: { type: string }
+                required: [skill_id, version, package_digest]
+                additionalProperties: false
+            plugins:
+              type: array
+              items:
+                type: object
+                properties:
+                  plugin_id: { type: string }
+                  version: { type: string }
+                  source_digest: { type: string }
+                  tools: { type: array, items: { type: string } }
+                required: [plugin_id, version, source_digest, tools]
+                additionalProperties: false
+            template_binding_id: { type: [string, "null"] }
+            template_agent_id: { type: [string, "null"] }
+            task_scoped: { type: boolean }
+          required: [tools, skills, plugins, template_binding_id, template_agent_id, task_scoped]
+          additionalProperties: false
         memory_policy: { type: object, additionalProperties: true }
         context_policy: { type: object, additionalProperties: true }
         runtime_policy: { type: object, additionalProperties: true }

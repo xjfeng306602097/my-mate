@@ -51,16 +51,32 @@ export function prepareAgentTaskFileContract(input: {
 }) {
   const parent = input.parentTasks?.at(-1);
   const bindingTools = input.binding.tool_policy.allowed_tools;
-  const parentTools = parent?.permission_ceiling.allowed_tools || input.orchestratorBinding.tool_policy.allowed_tools;
+  const parentBindings = [input.orchestratorBinding, ...(input.parentTasks || []).map((task) => task.binding_snapshot)];
+  const parentToolCeilings = parentBindings.map((binding, index) => {
+    const delegated = binding.capability_policy?.delegation_tools;
+    const tools = delegated ?? (index === 0 ? binding.tool_policy.allowed_tools : input.parentTasks![index - 1]!.permission_ceiling.allowed_tools);
+    // Old snapshots used an empty list as unrestricted. An explicit delegation
+    // ceiling (including []) always has literal, fail-closed semantics.
+    return { tools, strict: delegated !== undefined || binding.capability_selection !== undefined };
+  });
   const deniedTools = new Set([...input.binding.tool_policy.denied_tools, ...input.orchestratorBinding.tool_policy.denied_tools,
     ...(input.parentTasks || []).flatMap((task) => task.binding_snapshot.tool_policy.denied_tools)]);
   const allowed = input.allowedTools === undefined ? bindingTools : [...new Set(input.allowedTools)];
-  const effectiveTools = allowed.filter((tool) => !deniedTools.has(tool) && (!bindingTools.length || bindingTools.includes(tool)) && (!parentTools.length || parentTools.includes(tool)));
+  const effectiveTools = allowed.filter((tool) => !deniedTools.has(tool)
+    && ((!input.binding.capability_selection && !bindingTools.length) || bindingTools.includes(tool))
+    && parentToolCeilings.every(({ tools, strict }) => (!strict && !tools.length) || tools.includes(tool)));
   const requestsWrite = effectiveTools.some((tool) => tool === "workspace_apply_operations" || tool === "workspace_run_command");
   const workspaceWrite = requestsWrite && input.binding.workspace_policy.write
     && (parent?.permission_ceiling.workspace_write ?? input.orchestratorBinding.workspace_policy.write);
   const bindingScope = normalizeWorkspacePathScope(input.binding.workspace_policy, { read: input.binding.workspace_policy.read, write: requestsWrite && input.binding.workspace_policy.write });
-  const files = inferExplicitWorkspaceFileDeliverables([input.name, input.objective, ...(input.acceptanceCriteria || []), ...(input.verificationSteps || [])]);
+  // Binding capability policy is an Agent default, not a user deliverable.
+  // Only explicit task criteria may add file requirements.
+  const files = inferExplicitWorkspaceFileDeliverables([
+    input.name,
+    input.objective,
+    ...(input.acceptanceCriteria || []),
+    ...(input.verificationSteps || []),
+  ]);
   if (files.length) {
     const scopes = [normalizeWorkspacePathScope(input.orchestratorBinding.workspace_policy, input.orchestratorBinding.workspace_policy),
       ...(input.parentTasks || []).map((task) => normalizeWorkspacePathScope(task.permission_ceiling, { read: task.permission_ceiling.workspace_read, write: task.permission_ceiling.workspace_write })), bindingScope];

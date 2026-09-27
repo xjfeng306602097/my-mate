@@ -97,9 +97,19 @@ export function projectTaskGuide(input: {
 
   // Direct work the Main Agent broke into a checklist shows those steps.
   const checklist = taskChecklistGuideSteps(input.session);
+  const activeDirectAction = (input.actions || []).some((action) =>
+    action.status === "running" || action.status === "pending_approval",
+  );
+  const directExecutionTerminal = !activeDirectAction && (
+    ["completed", "succeeded", "success"].includes(String(input.session.status || "").toLowerCase()) ||
+    ["completed", "succeeded", "success"].includes(String(input.checkpoint?.status || "").toLowerCase())
+  );
+  const projectedChecklist = directExecutionTerminal
+    ? checklist.map((step) => ["working", "queued"].includes(step.status) ? { ...step, status: "completed" as const } : step)
+    : checklist;
   const checkpointStatus = guideStatus(input.checkpoint?.status || input.session.status);
   const objective = bounded(input.missionSpec?.objective || input.session.current_goal || input.session.title, 160) || "Complete task objective";
-  const steps: TaskGuideStepProjection[] = checklist.length ? checklist : [{
+  const steps: TaskGuideStepProjection[] = projectedChecklist.length ? projectedChecklist : [{
     step_id: "direct-objective",
     title: objective,
     status: checkpointStatus,
@@ -118,7 +128,7 @@ export function projectTaskGuide(input: {
       ...(latestAction.status === "pending_approval" ? { blocked_reason: "User approval is required." } : {}),
     });
   }
-  return checklist.length ? steps : steps.slice(0, 3);
+  return projectedChecklist.length ? steps : steps.slice(0, 3);
 }
 
 export function projectBrowserDebugSummary(

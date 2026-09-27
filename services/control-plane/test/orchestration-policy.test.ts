@@ -26,6 +26,16 @@ test("Orchestration Policy keeps a focused request on the direct Conversation pa
   assert.deepEqual(decision.evidence?.signals, []);
 });
 
+test("Orchestration Policy does not treat a product's existing workflow as a request to run a DAG", () => {
+  const decision = evaluateOrchestrationPolicy({
+    missionSpec: null,
+    userText: "我想做绘本+语音+伴读这个垂类，目前已经通过我的工作流实现了大部分能力，你可以看 c:/project/story。",
+  });
+  assert.equal(decision.mode, "direct");
+  assert.equal(decision.requires_dag, false);
+  assert.equal(decision.evidence?.signals.includes("explicit_orchestration_request"), false);
+});
+
 test("Orchestration Policy records deterministic evidence for a dynamic multi-Agent DAG", () => {
   const decision = evaluateOrchestrationPolicy({
     missionSpec: null,

@@ -311,6 +311,11 @@ export class CapabilityRegistry {
     }
   }
 
+  /** Core host tools plus enabled plugin tools, for bootstrapping the system Agent. */
+  availableToolNames(workspaceId: string): string[] {
+    return [...new Set([...this.reservedCapabilityIds, ...this.listToolDefinitions(workspaceId).map((tool) => tool.name)])].sort();
+  }
+
   registerTool(input: CapabilityToolRegistration): CapabilityDescriptor {
     const capabilityId = input.descriptor.capability_id.trim();
     const pluginId = input.descriptor.plugin_id.trim();

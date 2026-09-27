@@ -41,3 +41,23 @@ test("Windows guarded write accepts only its matching receipt", async () => {
     syncBuiltinESMExports();
   }
 });
+
+test("Windows guarded write retries a clean process that returned no receipt", async () => {
+  const childProcess = createRequire(import.meta.url)("node:child_process") as typeof import("node:child_process");
+  const original = childProcess.spawnSync;
+  let attempts = 0;
+  try {
+    (childProcess as { spawnSync: typeof childProcess.spawnSync }).spawnSync = ((_command: string, _args: readonly string[] | undefined, options?: { input?: string | Buffer }) => {
+      attempts += 1;
+      const receipt = String(JSON.parse(String(options?.input || "{}")).receipt || "");
+      return { status: 0, signal: null, output: [], pid: attempts, stdout: attempts === 1 ? "" : `my-mate-guarded-write:${receipt}\n`, stderr: "", error: undefined };
+    }) as unknown as typeof childProcess.spawnSync;
+    syncBuiltinESMExports();
+    const { writeWindowsWorkspaceFile } = await import(`../src/windows-guarded-write.js?retrying-receipt=${Date.now()}`);
+    assert.doesNotThrow(() => writeWindowsWorkspaceFile("C:\\workspace", "result.txt", "private payload"));
+    assert.equal(attempts, 2);
+  } finally {
+    (childProcess as { spawnSync: typeof childProcess.spawnSync }).spawnSync = original;
+    syncBuiltinESMExports();
+  }
+});

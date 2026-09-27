@@ -58,10 +58,10 @@ test("a corrected role binding with a new retry key creates exactly one durable 
     tool_policy: { allowed_tools: [], denied_tools: [], max_tool_rounds: 8 }, workspace_policy: { read: true, write: false, allowed_project_ids: [] },
   } });
   const session = createSession({ title: "Role correction", provider_connection_id: connection.connection_id, model: "role-retry-model", agent_id: "default-agent" });
-  createSessionMessage({ session_id: session.session_id, role: "user", kind: "text", content: { text: "Research two sources and synthesize them." } });
+  createSessionMessage({ session_id: session.session_id, role: "user", kind: "text", content: { text: "Process the two supplied notes and synthesize them." } });
   const rejectedArgs = {
     idempotency_key: "retry-v1", name: "Research", objective: "Compare two sources",
-    tasks: ["First", "Second"].map((name) => ({ name, objective: `Research ${name.toLowerCase()}`, role: "specialist", agent_id: "specialist" })),
+    tasks: ["First", "Second"].map((name) => ({ name, objective: `Return the supplied note ${name.toLowerCase()}; do not browse or create files.`, role: "specialist", agent_id: "specialist" })),
     synthesis: { name: "Report", objective: "Synthesize the research", role: "orchestrator", agent_id: "specialist" },
   };
   const rejected = await executeConversationTool({ session, call: { id: "rejected", name: "delegate_batch", arguments: rejectedArgs } });

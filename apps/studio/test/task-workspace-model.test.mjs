@@ -84,6 +84,34 @@ test("current Conversation projection excludes sibling root DAG history", () => 
   ]);
 });
 
+test("completed direct turns close stale working task-guide rows", () => {
+  const detail = {
+    session: { session_id: "direct-complete", status: "completed" },
+    task_checkpoint: {
+      status: "completed",
+      provider_state: { completion_contract: { status: "satisfied" } },
+    },
+    wait_state: { state: "completed", actionable: false },
+    task_guide: [
+      { step_id: "research-frame", title: "Research frame", status: "completed" },
+      { step_id: "confirmed-conclusions", title: "Confirmed conclusions", status: "working" },
+    ],
+  };
+
+  const steps = normalizeGuideSteps(detail);
+  assert.deepEqual(steps.map((step) => step.status), ["completed", "completed"]);
+  assert.equal(taskProgressPresentation({ steps, guidance: { phase: "result" } }).running, 0);
+  assert.equal(taskProgressPresentation({ steps, guidance: { phase: "result" } }).label, "All steps completed");
+});
+
+test("active direct turns keep a working task-guide row active", () => {
+  const detail = {
+    session: { session_id: "direct-running", status: "running" },
+    task_guide: [{ step_id: "research", title: "Research", status: "working" }],
+  };
+  assert.equal(normalizeGuideSteps(detail)[0].status, "working");
+});
+
 test("Agent inspection resolves the exact DAG and sibling node without reusing another conversation", () => {
   const detail = {
     agent_dag: {
@@ -751,6 +779,27 @@ test("R17 stale completed guide step fails closed to canonical blocked and rejec
   assert.equal(guide[0].changed_file_count, 1);
   assert.equal(guide[0].child_session_id, "child-architect");
   assert.deepEqual(guide[0].projected_metadata, { source: "task_guide", revision: 7 });
+});
+
+test("blocked completion exposes the recovery reason before the Gate is expanded", () => {
+  const guide = normalizeGuideSteps({
+    task_guide: [{ dag_id: "dag-1", step_id: "guangzhou", title: "广州数据分析", status: "waiting_human" }],
+    agent_dag: {
+      dag_id: "dag-1",
+      nodes: [{ node_id: "guangzhou", name: "广州数据分析", status: "blocked", metadata: { recovery_reason: "evidence_incomplete" } }],
+    },
+    agent_dag_gates: [{
+      dag_id: "dag-1",
+      node_id: "guangzhou",
+      gate_id: "gate-1",
+      category: "completion_contract",
+      status: "pending",
+      prompt: "This step was not marked complete because its required evidence is incomplete. Retry only after supplying the missing evidence.",
+      input_schema: { properties: { decision: { enum: ["continue", "accept_partial", "stop"] } } },
+    }],
+  });
+  assert.equal(guide[0].recovery_reason, "evidence_incomplete");
+  assert.match(guide[0].blocked_reason, /Retry only after supplying the missing evidence/u);
 });
 
 test("canonical DAG execution state is not overwritten by a separate acceptance result", () => {

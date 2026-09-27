@@ -16,6 +16,7 @@ import {
 } from "../src/conversation-tools.js";
 import {
   completionContractForReply,
+  clearResolvedInvalidArgumentFailures,
   generateProviderConversationReply,
   recordInvalidToolArgumentFailures,
   streamProviderConversationReply,
@@ -44,6 +45,39 @@ test("repeated invalid tool arguments trip the fast fuse on the second identical
   assert.equal(recordInvalidToolArgumentFailures([call], [failure(call.id)], counts), false);
   assert.equal(recordInvalidToolArgumentFailures([{ ...call, id: "call-2" }], [failure("call-2")], counts), true);
   assert.equal(recordInvalidToolArgumentFailures([{ ...call, id: "call-3", arguments: { path: "src/index.ts" } }], [failure("call-3")], counts), false);
+});
+
+test("a successful retry clears the prior invalid-arguments failure from completion evidence", () => {
+  const failedCall: ConversationToolCall = { id: "dag-propose-invalid", name: "dag_propose", arguments: { title: "Plan", objective: "Plan work" } };
+  const retryCall: ConversationToolCall = { ...failedCall, id: "dag-propose-retry" };
+  const previous: ConversationToolResult[] = [{
+    tool_call_id: failedCall.id, tool_name: failedCall.name, action_id: "invalid-action", is_error: true,
+    content: { ok: false, code: "invalid_arguments", message: "invalid" },
+  }];
+  const success: ConversationToolResult = {
+    tool_call_id: retryCall.id, tool_name: retryCall.name, action_id: "proposal-action", is_error: false,
+    content: { ok: true, proposal_id: "prop_retry" },
+  };
+  clearResolvedInvalidArgumentFailures(previous, [failedCall, retryCall], [success]);
+  const contract = completionContractForReply({ text: "Proposal is ready for review.", finishReason: "stop", continuationLimitReached: false, toolRoundLimitReached: false, toolResults: [...previous, success] });
+  assert.equal(contract.status, "satisfied");
+  assert.deepEqual(contract.failed_action_ids, []);
+});
+
+test("a corrected DAG proposal clears prior role validation failures", () => {
+  const failed: ConversationToolResult = {
+    tool_call_id: "proposal-invalid-role", tool_name: "dag_propose", action_id: "role-action", is_error: true,
+    content: { ok: false, code: "proposal_agent_role_mismatch", message: "role mismatch" },
+  };
+  const success: ConversationToolResult = {
+    tool_call_id: "proposal-corrected", tool_name: "dag_propose", action_id: "proposal-action", is_error: false,
+    content: { ok: true, proposal_id: "prop_corrected" },
+  };
+  const previous = [failed];
+  clearResolvedInvalidArgumentFailures(previous, [], [success]);
+  const contract = completionContractForReply({ text: "Proposal is ready for review.", finishReason: "stop", continuationLimitReached: false, toolRoundLimitReached: false, toolResults: [...previous, success] });
+  assert.equal(contract.status, "satisfied");
+  assert.deepEqual(contract.failed_action_ids, []);
 });
 
 for (const streaming of [false, true]) {
