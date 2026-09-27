@@ -422,6 +422,57 @@ test("Provider configuration failures create a categorized Gate and resume the s
   assert.equal(getAgentDag("default", dag.dag_id)?.nodes.find((node) => node.node_id === task.node.node_id)?.status, "completed");
 });
 
+test("Human Gate input is validated and an unmatched explicit route cannot produce a false completed DAG", async () => {
+  resetTestRoot();
+  const { main, worker } = configureRoutingAgents();
+  const session = createSession({ title: "Invalid Human Gate route", provider_connection_id: main.provider_connection_id, model: main.model });
+  const dag = createAgentDag({
+    workspaceId: "default", sessionId: session.session_id, idempotencyKey: "invalid-human-gate-route",
+    title: "Invalid Human Gate route", objective: "Reject a malformed route", orchestratorBinding: main, createdBy: "test",
+  });
+  const gate = addAgentDagTask({
+    dag, name: "Collect scope", objective: "Collect the audit scope", binding: main, kind: "human_gate",
+    humanGate: {
+      gate_type: "input", prompt: "Provide the project and scope.",
+      input_schema: {
+        type: "object",
+        required: ["project_path", "access_confirmed", "audit_scope"],
+        properties: {
+          project_path: { type: "string" },
+          access_confirmed: { type: "boolean" },
+          audit_scope: { type: "string" },
+        },
+      },
+      auto_resume: true,
+    },
+    idempotencyKey: "invalid-human-gate-input",
+  });
+  const downstream = addAgentDagTask({ dag, name: "Inspect repository", objective: "Inspect the repository", binding: worker, dependsOn: [gate.node.node_id], idempotencyKey: "invalid-human-gate-downstream" });
+  dag.edges = [{
+    edge_id: "malformed-gate-route", from_node_id: gate.node.node_id, from_port: "audit_scope",
+    to_node_id: downstream.node.node_id, to_port: "input", condition: null, label: null, priority: 0, metadata: {},
+  }];
+  saveAgentDag(dag);
+  const runner = new AgentDagRunner({ turnHandler: async () => { throw new Error("Human Gate route test must not invoke a model."); } });
+  assert.equal((await runner.run({ workspaceId: "default", dagId: dag.dag_id })).status, "waiting_human");
+  const gateRecord = listAgentDagGates("default", dag.dag_id)[0]!;
+  assert.throws(
+    () => resolveAgentDagGate({ workspaceId: "default", gateId: gateRecord.gate_id, approved: true, response: { approval: true }, resolvedBy: "test" }),
+    (error: unknown) => (error as { code?: string }).code === "agent_dag_gate_input_invalid",
+  );
+  assert.equal(listAgentDagGates("default", dag.dag_id)[0]!.status, "pending");
+  resolveAgentDagGate({
+    workspaceId: "default", gateId: gateRecord.gate_id, approved: true,
+    response: { project_path: "C:/project/story", access_confirmed: true, audit_scope: "全部" }, resolvedBy: "test",
+  });
+  const outcome = await runner.run({ workspaceId: "default", dagId: dag.dag_id });
+  assert.equal(outcome.status, "failed");
+  const persisted = getAgentDag("default", dag.dag_id)!;
+  assert.equal(persisted.nodes.find((node) => node.node_id === downstream.node.node_id)?.metadata.skipped_reason, "upstream_route_not_selected");
+  assert.equal((persisted.state._control as { execution_failure?: { code?: string } }).execution_failure?.code, "agent_dag_route_unmatched");
+  assert.equal(listAgentDagEvents({ workspaceId: "default", dagId: dag.dag_id }).some((event) => event.type === "run.failed" && (event.payload as { code?: string }).code === "agent_dag_route_unmatched"), true);
+});
+
 test("delegated retries receive authoritative runtime capabilities without replaying prior Agent prose", async () => {
   resetTestRoot();
   const { main, worker } = configureRoutingAgents();

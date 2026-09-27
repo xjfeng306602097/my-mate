@@ -183,6 +183,28 @@ function canonicalGuideRuntimeStatus(node, delegation) {
   return normalizedGuideRuntimeStatus(delegation?.status);
 }
 
+// A direct conversation can finish before the task-guide projection is
+// updated. Once the durable session/checkpoint is terminal, a stale
+// `working` row must not keep the desktop progress UI alive. This is limited
+// to snapshots without an execution topology so real DAG node state remains
+// authoritative.
+function directGuideProjectionIsTerminal(detail = {}) {
+  if (detail?.agent_dag || detail?.runtime_graph || detail?.latest_run) return false;
+  if (Array.isArray(detail?.agent_delegations) && detail.agent_delegations.length) return false;
+  if (Array.isArray(detail?.pending_approvals) && detail.pending_approvals.length) return false;
+  if (Array.isArray(detail?.pending_human_inputs) && detail.pending_human_inputs.length) return false;
+  if (detail?.workspace_change_set?.status === "pending") return false;
+
+  const sessionStatus = String(detail?.session?.status || "").toLowerCase();
+  if (["completed", "succeeded", "success"].includes(sessionStatus)) return true;
+
+  const checkpointStatus = String(detail?.task_checkpoint?.status || "").toLowerCase();
+  if (["completed", "succeeded", "success"].includes(checkpointStatus)) return true;
+
+  const waitState = detail?.wait_state || {};
+  return String(waitState?.state || "").toLowerCase() === "completed" && waitState?.actionable !== true;
+}
+
 export function resolveAgentDelegationForNode(detail = {}, { dagId = "", nodeId = "" } = {}) {
   const delegations = Array.isArray(detail?.agent_delegations) ? detail.agent_delegations : [];
   const normalizedDagId = String(dagId || "");
@@ -322,6 +344,7 @@ export function normalizeGuideSteps(detail = {}) {
   const dags = currentAgentDagTree(detail);
   const dag = detail.agent_dag || dags[0] || null;
   const delegationItems = Array.isArray(detail.agent_delegations) ? detail.agent_delegations : [];
+  const directTerminal = directGuideProjectionIsTerminal(detail);
   const delegationKey = (dagId, nodeId) => `${String(dagId || "")}:${String(nodeId || "")}`;
   const delegations = new Map(delegationItems.map((item) => [delegationKey(item?.dag_id, item?.node_id), item]));
   const delegationFor = (dagId, nodeId) => {
@@ -343,7 +366,8 @@ export function normalizeGuideSteps(detail = {}) {
       const delegation = delegationFor(stepDagId, step.step_id);
       const canonicalStatus = canonicalGuideRuntimeStatus(node, delegation);
       const canonicalAcceptance = String(delegation?.acceptance_result?.status || "").toLowerCase();
-      const status = canonicalStatus || normalizedGuideRuntimeStatus(step.status) || "queued";
+      let status = canonicalStatus || normalizedGuideRuntimeStatus(step.status) || "queued";
+      if (directTerminal && ["working", "queued"].includes(status)) status = "completed";
       const gate = status === "waiting_human" ? pendingAgentDagGateForStep(detail, step.step_id, stepDagId) : null;
       return {
         ...step,
@@ -356,9 +380,10 @@ export function normalizeGuideSteps(detail = {}) {
           gate_choices: agentDagGateDecisionChoices(gate),
         } : {}),
         ...(agentDagNodeAutomaticRetry(node) ? { automatic_retry: agentDagNodeAutomaticRetry(node) } : {}),
+        ...(node?.metadata?.recovery_reason ? { recovery_reason: node.metadata.recovery_reason } : {}),
         ...(canonicalAcceptance ? { acceptance_status: canonicalAcceptance } : {}),
         ...(status === "waiting_human" || status === "failed"
-          ? { blocked_reason: step.blocked_reason || delegation?.latest_summary || "" }
+          ? { blocked_reason: step.blocked_reason || gate?.prompt || delegation?.latest_summary || "" }
           : {}),
       };
     });
@@ -387,7 +412,8 @@ export function normalizeGuideSteps(detail = {}) {
           gate_choices: agentDagGateDecisionChoices(gate),
         } : {}),
         ...(agentDagNodeAutomaticRetry(node) ? { automatic_retry: agentDagNodeAutomaticRetry(node) } : {}),
-        blocked_reason: status === "waiting_human" || status === "failed" ? delegation?.latest_summary || "" : "",
+        ...(node?.metadata?.recovery_reason ? { recovery_reason: node.metadata.recovery_reason } : {}),
+        blocked_reason: status === "waiting_human" || status === "failed" ? gate?.prompt || delegation?.latest_summary || "" : "",
       };
     }));
   }

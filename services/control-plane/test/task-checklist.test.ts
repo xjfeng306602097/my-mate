@@ -87,6 +87,30 @@ test("direct work with a checklist shows its steps in the Task guide", () => {
   assert.equal(plain[0]?.step_id, "direct-objective");
 });
 
+test("a terminal direct turn closes a stale in-progress checklist projection", () => {
+  const session = {
+    session_id: "direct-complete-checklist",
+    title: "Research brief",
+    status: "completed",
+    metadata: {
+      task_checklist: {
+        updated_at: "2026-09-27T00:00:00.000Z",
+        items: [
+          { title: "Collect evidence", status: "completed" },
+          { title: "Confirm conclusions", status: "in_progress" },
+          { title: "List missing data", status: "pending" },
+        ],
+      },
+    },
+  } as unknown as SessionRecord;
+
+  const guide = projectTaskGuide({
+    session,
+    checkpoint: { status: "completed" },
+  });
+  assert.deepEqual(guide.map((step) => step.status), ["completed", "completed", "completed"]);
+});
+
 test("the direct and multi-step capability profiles offer the checklist; one-shot lookups do not", () => {
   const direct = { mode: "direct" as const, requiresDag: false };
   const includes = (message: string) =>

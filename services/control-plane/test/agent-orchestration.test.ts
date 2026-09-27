@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
 import test from "node:test";
-import { AgentDagRunner, dependencyResultBundle, limitDependencyResultBundle, MAX_DEPENDENCY_RESULT_BUNDLE_BYTES, workerDependencyBundleValidationError } from "../src/agent-dag-runner.js";
+import { AgentDagRunner, dependencyResultBundle, limitDependencyResultBundle, MAX_DEPENDENCY_RESULT_BUNDLE_BYTES, semanticResultFailure, workerDependencyBundleValidationError } from "../src/agent-dag-runner.js";
 import { addAgentDagTask, cancelAgentDag, createAgentDag, ensureDefaultExecutionPolicy, getAgentDag, getAgentTask, listAgentDagGates, listAgentDags, listAgentMessages, listAgentResults, listAgentTeams, pauseAgentDag, planAggregationFailureRecovery, recoverInterruptedAgentDags, repairAggregationFailureDags, resolveAgentDagGate, resumeAgentDag, retryAgentDag, saveAgentDag, saveAgentResult, saveAgentTask, upsertAgentTeam } from "../src/agent-orchestration-store.js";
 import { createAgentBindingSnapshot, createAgentRun, listAgentRuns, recoverOrphanedAgentRuns, saveAgentRun, upsertAgentDefinition } from "../src/agent-runtime-store.js";
 import { recordProviderConnectionVerification, upsertProviderConnection } from "../src/provider-connection-store.js";
@@ -26,10 +26,11 @@ import { getNodeExecutionEvidenceView } from "../src/agent-dag-evidence-view.js"
 import { listAgentDagEvents } from "../src/agent-dag-event-store.js";
 import { beginTaskCheckpoint, getLatestTaskCheckpoint, getTaskCheckpoint, listTaskCheckpoints, transitionTaskCheckpoint, updateTaskCheckpointLongTaskRuntime } from "../src/task-checkpoint-store.js";
 import { getTaskExecutionRoutePreference } from "../src/task-execution-route.js";
-import { summaryContradictsAcceptedReviewer } from "../src/agent-dag-aggregation.js";
+import { aggregationNodeResultsForPrompt, summaryContradictsAcceptedReviewer } from "../src/agent-dag-aggregation.js";
 import { readAgentDependencyResultPage } from "../src/agent-dependency-result-reader.js";
 import { dependencyResultDigest, dependencyResultFieldDigest } from "../src/dependency-result-content.js";
 import { resolveAgentCapabilities } from "../src/agent-capability-resolver.js";
+import { getCapabilityPluginHost } from "../src/plugin-host.js";
 
 test("Main Agent aggregation detects explicit missing Reviewer claims", () => {
   assert.equal(summaryContradictsAcceptedReviewer("No reviewer was recorded."), true);
@@ -43,6 +44,23 @@ test("Main Agent aggregation ignores unrelated negative facts near an accepted R
     summaryContradictsAcceptedReviewer("No external dependencies; verified and reviewer-accepted."),
     false,
   );
+});
+
+test("explicit Chinese unmet-result language prevents a node from being marked complete", () => {
+  assert.equal(semanticResultFailure({ text: "本轮不达标，本任务不应被标记为已完成。" }, "本轮不达标，本任务不应被标记为已完成。")?.status, "blocked");
+  assert.equal(semanticResultFailure({ text: "本交付不应被视为数据结论已完成，证据不足。" }, "本交付不应被视为数据结论已完成，证据不足。")?.status, "blocked");
+  assert.equal(semanticResultFailure({ text: "已完成，数据有官方来源。" }, "已完成，数据有官方来源。"), null);
+});
+
+test("aggregation prompt preserves every node and excludes bulky execution evidence", () => {
+  const projected = aggregationNodeResultsForPrompt([
+    { node_id: "node:a", name: "A", summary: "A result", output: { session_id: "session:a", text: "A", evidence: { huge: "x".repeat(100_000) } }, verification: { status: "verified", evidence: { huge: "x".repeat(100_000) } } },
+    { node_id: "node:b", name: "B", summary: "B result", output: { session_id: "session:b", text: "B" }, verification: { status: "rejected" } },
+  ]);
+  assert.deepEqual(projected.map((item) => item.name), ["A", "B"]);
+  assert.equal(JSON.stringify(projected).includes("x".repeat(1_000)), false);
+  assert.equal(JSON.stringify(projected).includes("A result"), true);
+  assert.equal(JSON.stringify(projected).includes("B result"), true);
 });
 
 test("dependency result input is byte bounded while retaining handoff identity and artifacts", () => {
@@ -169,11 +187,13 @@ test("Worker dependency input rejects compacted page references but accepts comp
   assert.equal(workerDependencyBundleValidationError(compactedEvidence), "unresolved_compacted_reference");
 });
 
-function configureAgents() {
+function configureAgents(web = false) {
+  if (web) getCapabilityPluginHost().discover();
+  const webTools = web ? ["web_search", "web_fetch"] : [];
   const connection = upsertProviderConnection({ connection_id: "orchestration-provider", name: "Orchestration Provider", agent_runtime: "glm", provider: "glm", protocol: "openai-compatible", base_url: "https://provider.example", models: ["orchestration-model", "unique-research-model", "shared-research-model"], default_model: "orchestration-model", api_key: "orchestration-secret", credential_source: "managed", credential_env: "GLM_API_KEY", status: "active", metadata: {} });
   recordProviderConnectionVerification(connection.connection_id, { status: "verified", tested_at: new Date().toISOString(), detail: "deterministic test fixture", duration_ms: 1, model: "orchestration-model" });
-  seedAgentProfile({ profile_id: "default-agent", name: "Main Agent", description: "Main", provider_connection_id: connection.connection_id, agent_runtime: "glm", default_skills: [], allowed_tools: ["workspace_read_text", "workspace_search", "dag_status", "delegate_task"], policy_tags: ["autopilot"], status: "active", metadata: {} });
-  upsertAgentDefinition({ agentId: "worker-agent", name: "Worker Agent", createdBy: "test", version: { role: "worker", model_policy: { deployment_id: null, provider_connection_id: connection.connection_id, model: "orchestration-model", allow_runtime_override: false }, tool_policy: { allowed_tools: ["workspace_read_text", "workspace_search"], denied_tools: [], max_tool_rounds: 8 }, workspace_policy: { read: true, write: false, allowed_project_ids: [] } } });
+  seedAgentProfile({ profile_id: "default-agent", name: "Main Agent", description: "Main", provider_connection_id: connection.connection_id, agent_runtime: "glm", default_skills: [], allowed_tools: ["workspace_read_text", "workspace_search", "dag_status", "delegate_task", ...webTools], policy_tags: ["autopilot"], status: "active", metadata: {} });
+  upsertAgentDefinition({ agentId: "worker-agent", name: "Worker Agent", createdBy: "test", version: { role: "worker", model_policy: { deployment_id: null, provider_connection_id: connection.connection_id, model: "orchestration-model", allow_runtime_override: false }, tool_policy: { allowed_tools: ["workspace_read_text", "workspace_search", ...webTools], denied_tools: [], max_tool_rounds: 8 }, workspace_policy: { read: true, write: false, allowed_project_ids: [] } } });
   upsertAgentDefinition({ agentId: "reviewer-agent", name: "Reviewer Agent", createdBy: "test", version: { role: "reviewer", model_policy: { deployment_id: null, provider_connection_id: connection.connection_id, model: "orchestration-model", allow_runtime_override: false }, tool_policy: { allowed_tools: ["workspace_read_text"], denied_tools: [], max_tool_rounds: 4 }, workspace_policy: { read: true, write: false, allowed_project_ids: [] } } });
 }
 
@@ -590,6 +610,10 @@ test("a Worker-declared blocked result cannot become completed through diagnosti
   assert.equal(result.verification.status, "rejected");
   assert.equal(run.status, "waiting_human");
   assert.equal(run.error_code, "agent_reported_blocked");
+  const gate = listAgentDagGates("default", dag.dag_id).find((item) => item.node_id === added.node.node_id);
+  assert.equal(gate?.category, "completion_contract");
+  assert.match(gate?.prompt || "", /not marked complete.*required evidence.*Retry only after supplying/u);
+  assert.equal(getAgentDag("default", dag.dag_id)?.nodes.find((node) => node.node_id === added.node.node_id)?.metadata.recovery_reason, "evidence_incomplete");
 });
 
 test("structured findings that describe validation limits do not block a completed Agent node", async () => {
@@ -2406,7 +2430,7 @@ test("Main Agent exposes only canonical Proposal and delegation tools", async ()
 
 test("delegate_batch creates one parallel DAG with an all-join synthesis node", async () => {
   resetTestRoot();
-  configureAgents();
+  configureAgents(true);
   const session = createSession({
     title: "Batch delegation",
     provider_connection_id: "orchestration-provider",
@@ -2470,11 +2494,11 @@ test("delegate_batch creates one parallel DAG with an all-join synthesis node", 
 
 test("four-city delegation creates durable DAG and AgentRun handles when the selected model is verified", async () => {
   resetTestRoot();
-  configureAgents();
+  configureAgents(true);
   const connection = upsertProviderConnection({ connection_id: "city-salary-provider", name: "City salary research", agent_runtime: "glm", provider: "glm", protocol: "openai-compatible", base_url: "https://city-salary.example", models: ["deepseek-v4-flash"], default_model: "deepseek-v4-flash", api_key: "city-salary-secret", credential_source: "managed", credential_env: "GLM_API_KEY", status: "active", metadata: {} });
   recordProviderConnectionVerification(connection.connection_id, { status: "verified", tested_at: new Date().toISOString(), detail: "deepseek fixture", duration_ms: 1, model: "deepseek-v4-flash" });
   for (const [agentId, role] of [["r16-architect-sol", "specialist"], ["city-summary-orchestrator", "orchestrator"]] as const) {
-    upsertAgentDefinition({ agentId, name: agentId, createdBy: "test", version: { role, model_policy: { deployment_id: null, provider_connection_id: connection.connection_id, model: "deepseek-v4-flash", allow_runtime_override: false }, tool_policy: { allowed_tools: [], denied_tools: [], max_tool_rounds: 8 }, workspace_policy: { read: true, write: false, allowed_project_ids: [] } } });
+    upsertAgentDefinition({ agentId, name: agentId, createdBy: "test", version: { role, model_policy: { deployment_id: null, provider_connection_id: connection.connection_id, model: "deepseek-v4-flash", allow_runtime_override: false }, tool_policy: { allowed_tools: ["web_search", "web_fetch"], denied_tools: [], max_tool_rounds: 8 }, workspace_policy: { read: true, write: false, allowed_project_ids: [] } } });
   }
   const session = createSession({ title: "四城市年薪调研", provider_connection_id: "orchestration-provider", model: "orchestration-model", agent_id: "default-agent" });
   const runner = new AgentDagRunner({
@@ -2822,7 +2846,7 @@ test("Main Agent proposes a complete DAG atomically and confirmation compilation
       objective: "Produce independently reviewed evidence",
       idempotency_key: "unified-proposal",
       nodes: [
-        { node_id: "research", name: "Research", kind: "agent_task", objective: "Produce evidence", agent_id: "worker-agent", role: "worker", depends_on: [], allowed_tools: ["workspace_read_text"] },
+        { node_id: "research", name: "Local evidence", kind: "agent_task", objective: "Produce evidence", agent_id: "worker-agent", role: "worker", depends_on: [], allowed_tools: ["workspace_read_text"] },
         { node_id: "review", name: "Review", kind: "agent_task", objective: "Verify evidence", agent_id: "reviewer-agent", role: "reviewer", depends_on: ["research"], allowed_tools: ["workspace_read_text"], output_contract: { summary: "string" }, requires_upstream_evidence: true, outcome_path: "verdict" },
       ],
       edges: [{ edge_id: "research-review", from_node_id: "research", from_port: "success", to_node_id: "review", to_port: "input", label: "Review evidence" }],
@@ -3217,7 +3241,7 @@ test("dynamic DAG proposal rejects a model name used as an Agent id without pers
 
 test("dynamic DAG proposal resolves a unique model preference to its published Agent", async () => {
   resetTestRoot();
-  configureAgents();
+  configureAgents(true);
   const uniqueConnection = upsertProviderConnection({ connection_id: "unique-research-provider", name: "Unique Research Provider", agent_runtime: "glm", provider: "glm", protocol: "openai-compatible", base_url: "https://unique-provider.example", models: ["unique-research-model"], default_model: "unique-research-model", api_key: "unique-research-secret", credential_source: "managed", credential_env: "GLM_API_KEY", status: "active", metadata: {} });
   recordProviderConnectionVerification(uniqueConnection.connection_id, { status: "verified", tested_at: new Date().toISOString(), detail: "test", duration_ms: 1, model: "unique-research-model" });
   upsertAgentDefinition({
@@ -3227,7 +3251,7 @@ test("dynamic DAG proposal resolves a unique model preference to its published A
     version: {
       role: "worker",
       model_policy: { deployment_id: null, provider_connection_id: "unique-research-provider", model: "unique-research-model", allow_runtime_override: false },
-      tool_policy: { allowed_tools: ["workspace_read_text"], denied_tools: [], max_tool_rounds: 4 },
+      tool_policy: { allowed_tools: ["workspace_read_text", "web_search", "web_fetch"], denied_tools: [], max_tool_rounds: 4 },
       workspace_policy: { read: true, write: false, allowed_project_ids: [] },
     },
   });
@@ -3301,7 +3325,7 @@ test("dynamic DAG proposal rejects an ambiguous model preference before persisti
 
 test("DAG proposal keeps simulated research and live verification as distinct evidence stages", async () => {
   resetTestRoot();
-  configureAgents();
+  configureAgents(true);
   const session = authorizeDagSession(createSession({ title: "Evidence stages", provider_connection_id: "orchestration-provider", model: "orchestration-model", agent_id: "default-agent" }), "Create a DAG Workflow with a simulated research stage followed by live factual verification.");
   const missingStage = await executeConversationTool({
     session,

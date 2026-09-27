@@ -74,8 +74,69 @@ test("a web research step without web tools asks at once, and Retry restores its
 
 test("successful search alone, empty content, and login pages are not usable Web evidence", () => {
   assert.equal(usableWebEvidence([{ tool_name: "web_search", status: "succeeded", result: { ok: true, search_status: "results", results: [{ url: "https://example.test" }] } }]).usable, false);
+  assert.equal(usableWebEvidence([{ tool_name: "web_search", status: "succeeded", result: { ok: true, search_status: "no_results", results: [] } }]).reason, "no_results");
   assert.equal(usableWebEvidence([{ tool_name: "web_fetch", status: "succeeded", result: { ok: true, url: "https://example.test/login", title: "Login", content: "登录职友集" } }]).reason, "login_or_challenge");
+  assert.equal(usableWebEvidence([{ tool_name: "web_fetch", status: "succeeded", result: { ok: true, url: "https://example.test/article", title: "Article", content: "Login is only a navigation link. Median value: 25k." } }]).usable, true);
+  assert.equal(usableWebEvidence([{ tool_name: "web_fetch", status: "succeeded", result: { ok: true, url: "https://example.test/short", title: "Data", content: "Tokyo: 25k" } }]).usable, true);
   assert.equal(usableWebEvidence([{ tool_name: "web_fetch", status: "succeeded", result: { ok: true, url: "https://example.test/report", title: "Report", content: "A readable report body with enough factual source material to support a research conclusion and cite the page. It also includes the date, methodology, and several observations that can be checked by the downstream summarizer." } }]).usable, true);
+});
+
+test("isolated Web DAG branches keep invalid evidence out of the join and bound retries", async () => {
+  const cases = ["search-only", "no-results", "login", "empty", "short-valid", "nav-login-valid"] as const;
+  for (const mode of cases) {
+    resetTestRoot();
+    configureWebAgent();
+    const main = createAgentBindingSnapshot({ agentId: "default-agent" });
+    const web = createAgentBindingSnapshot({ agentId: "web-agent" });
+    const session = createSession({ title: `Web ${mode}`, provider_connection_id: main.provider_connection_id, model: main.model });
+    const dag = createAgentDag({ workspaceId: "default", sessionId: session.session_id, idempotencyKey: `web-${mode}`, title: `Web ${mode}`, objective: "Research current city data", orchestratorBinding: main, createdBy: "isolated-web-test" });
+    const research = addAgentDagTask({ dag, name: "City research", objective: "Research current city data", binding: web, allowedTools: ["web_search", "web_fetch"], idempotencyKey: `research-${mode}` });
+    research.node.metadata = { ...research.node.metadata, evidence_mode: "live_verified", max_completion_attempts: 2 };
+    const summary = addAgentDagTask({ dag, name: "City summary", objective: "Combine completed city research", binding: web, allowedTools: [], dependsOn: [research.node.node_id], joinPolicy: "all", idempotencyKey: `summary-${mode}` });
+    summary.node.metadata = { ...summary.node.metadata, requires_upstream_evidence: true };
+    saveAgentDag(dag);
+    let researchAttempts = 0;
+    let summaryAttempts = 0;
+    const runner = new AgentDagRunner({ turnHandler: async (input) => {
+      const child = getSession(input.sessionId)!;
+      const taskId = String(child.metadata.agent_task_id || "");
+      if (taskId === research.task.task_id) {
+        researchAttempts += 1;
+        if (mode !== "search-only" && mode !== "no-results") {
+          const fetch = createConversationAction({ workspaceId: "default", sessionId: child.session_id, toolCallId: `fetch-${mode}-${researchAttempts}`, toolName: "web_fetch", arguments: { url: `https://fixture.test/${mode}` }, riskLevel: "T0", executor: "runtime-worker" });
+          const content = mode === "login" ? "Login" : mode === "empty" ? "" : mode === "short-valid" ? "Tokyo: 25k" : "Login is only a navigation link. Median value: 25k.";
+          completeConversationAction({ action: fetch, result: { ok: true, url: `https://fixture.test/${mode}`, title: mode === "login" ? "Login" : "City data", content } });
+        } else {
+          const search = createConversationAction({ workspaceId: "default", sessionId: child.session_id, toolCallId: `search-${mode}-${researchAttempts}`, toolName: "web_search", arguments: { query: mode }, riskLevel: "T0", executor: "runtime-worker" });
+          completeConversationAction({ action: search, result: { ok: true, search_status: mode === "no-results" ? "no_results" : "results", results: mode === "no-results" ? [] : [{ url: "https://fixture.test/none" }] } });
+        }
+      } else if (taskId === summary.task.task_id) {
+        summaryAttempts += 1;
+      }
+      return {
+        session: child,
+        assistantMessage: createSessionMessage({ session_id: child.session_id, role: "orchestrator", kind: "text", content: { text: taskId === summary.task.task_id ? "Combined city data." : "City research result." } }),
+        providerEvidence: { response_source: "provider", provider: "fixture", model: "web-model", usage: { input_tokens: 1, output_tokens: 1 }, completion_contract: { status: "satisfied", reason: "complete", successful_action_ids: [], failed_action_ids: [] } } as never,
+      };
+    } });
+    let outcome = await runner.run({ workspaceId: "default", dagId: dag.dag_id });
+    for (let i = 0; i < 3 && outcome.status === "queued"; i += 1) outcome = await runner.run({ workspaceId: "default", dagId: dag.dag_id });
+    const persisted = getAgentDag("default", dag.dag_id)!;
+    const researchNode = persisted.nodes.find((node) => node.node_id === research.node.node_id)!;
+    const summaryNode = persisted.nodes.find((node) => node.node_id === summary.node.node_id)!;
+    if (mode === "short-valid" || mode === "nav-login-valid") {
+      assert.equal(outcome.status, "completed", mode);
+      assert.equal(researchNode.status, "completed", mode);
+      assert.equal(summaryNode.status, "completed", mode);
+      assert.equal(summaryAttempts, 1, mode);
+    } else {
+      assert.ok(["waiting_human", "queued"].includes(String(outcome.status)), mode);
+      assert.notEqual(researchNode.status, "completed", mode);
+      assert.notEqual(summaryNode.status, "completed", mode);
+      assert.equal(summaryAttempts, 0, mode);
+      assert.ok(researchAttempts <= 2, `${mode} retried forever`);
+    }
+  }
 });
 
 test("a plan step that needs live web evidence but lists no web tool is a capability gap", () => {

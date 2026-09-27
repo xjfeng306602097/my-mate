@@ -42,6 +42,7 @@ import {
   type ConversationWebTurnState,
 } from "./conversation-tools.js";
 import { getSkillHost, renderSkillCatalog, skillControlToolNames } from "./skill-host.js";
+import { assertSkillRuntimeAllowed, selectedSkillPins } from "./skill-capabilities.js";
 import { getPublishedAgentVersion, resolveSessionAgentBinding } from "./agent-runtime-store.js";
 import { createAgentRun, saveAgentRun } from "./agent-runtime-store.js";
 import { getContextEngine, type ContextAssemblyResult, type ContextWorkingSetMessage } from "./context-engine.js";
@@ -174,6 +175,50 @@ export function recordInvalidToolArgumentFailures(
     if (count >= limit) exhausted = true;
   }
   return exhausted;
+}
+
+export function clearResolvedInvalidArgumentFailures(
+  previousResults: ConversationToolResult[],
+  calls: ConversationToolCall[],
+  results: ConversationToolResult[],
+  failureSignatures: Map<string, string> = new Map(),
+): void {
+  for (const result of results) {
+    if (!result.is_error || result.content?.code !== "invalid_arguments") continue;
+    const call = calls.find((candidate) => candidate.id === result.tool_call_id);
+    if (call) failureSignatures.set(result.tool_call_id, toolCallSignature(call));
+  }
+  const successfulToolNames = new Set(results
+    .filter((result) => !result.is_error)
+    .map((result) => result.tool_name));
+  const resolvedProposalValidationCodes = new Set([
+    "proposal_agent_role_mismatch",
+    "proposal_agent_not_found",
+    "proposal_agent_version_not_published",
+    "proposal_agent_test_fixture_excluded",
+    "proposal_model_used_as_agent_id",
+    "proposal_live_verification_stage_missing",
+    "agent_capability_gap",
+  ]);
+  if (!successfulToolNames.size) return;
+  for (let index = results.length - 1; index >= 0; index -= 1) {
+    const result = results[index];
+    if (result.is_error && result.content?.code === "invalid_arguments" && successfulToolNames.has(result.tool_name)) {
+      failureSignatures.delete(result.tool_call_id);
+      results.splice(index, 1);
+    }
+  }
+  for (let index = previousResults.length - 1; index >= 0; index -= 1) {
+    const failed = previousResults[index];
+    if (!failed.is_error) continue;
+    const code = String(failed.content?.code || "");
+    const resolved = code === "invalid_arguments"
+      || (failed.tool_name === "dag_propose" && resolvedProposalValidationCodes.has(code));
+    if (resolved && successfulToolNames.has(failed.tool_name)) {
+      previousResults.splice(index, 1);
+      failureSignatures.delete(failed.tool_call_id);
+    }
+  }
 }
 
 export interface ConversationContextCompactionEvent {
@@ -1429,13 +1474,13 @@ async function conversationRequestContext(input: {
   compactionCount: number;
   memoryContextId: string | null;
   automaticRecall: Awaited<ReturnType<typeof buildAutomaticMemoryRecallContext>>;
-  activeSkill: {
+  activeSkills: Array<{
     skillId: string;
     version: string;
     invocationId: string;
     activationSource: string;
     allowedTools: string[];
-  } | null;
+  }>;
   agentBinding: import("./types.js").AgentBindingSnapshot;
   contextAssembly: ContextAssemblyResult;
 }> {
@@ -1525,18 +1570,22 @@ async function conversationRequestContext(input: {
   const latestUserText = [...input.messages].reverse().find((message) => message.role === "user");
   const preserveScheduleTools = isDeferredScheduleIntent(input.messages);
   const deniedSkillIds = new Set(binding.skill_policy.denied_skills);
-  let intentRecommendation = input.skillActivation !== false && binding.skill_policy.dynamic_activation !== false && latestUserText
+  const selectedPins = selectedSkillPins(input.session);
+  let intentRecommendation = selectedPins !== undefined
+    ? null
+    : input.skillActivation !== false && binding.skill_policy.dynamic_activation !== false && latestUserText
     ? getSkillHost().recommend(input.session.workspace_id || "default", messageText(latestUserText))
     : null;
   if (intentRecommendation && (
     deniedSkillIds.has(intentRecommendation.status.skill_id) ||
     (intentRecommendation.source === "intent" && !automaticallyActivatedSkillHasCompatibleTools(
+      input.session,
       intentRecommendation.status.allowed_tools,
-      input.allowedToolNames,
+      effectiveProviderCeiling(input.session, input.allowedToolNames),
     ))
   )) intentRecommendation = null;
   const lockedSkills = binding.skill_policy.locked_skills;
-  const singleLockedSkill = input.skillActivation !== false && lockedSkills.length === 1
+  const singleLockedSkill = selectedPins === undefined && input.skillActivation !== false && lockedSkills.length === 1
     ? lockedSkills[0]
     : null;
   const lockedPackage = singleLockedSkill
@@ -1556,25 +1605,26 @@ async function conversationRequestContext(input: {
   }
   // A single locked Skill is the Agent's execution contract. Generic intent
   // matching must not replace it with an unrelated Skill for delegated work.
-  const recommendation = lockedPackage
-    ? { status: lockedPackage.status, source: "preloaded" as const }
-    : intentRecommendation;
-  const activated = recommendation
-    ? getSkillHost().load({
-        workspaceId: input.session.workspace_id || "default",
-        session: input.session,
-        skillId: recommendation.status.skill_id,
-        actionId: null,
-        activationSource: recommendation.source,
-      })
-    : null;
-  const activeSkillPrompt = activated
-    ? [
-        `Active Skill: ${activated.status.skill_id} v${activated.status.version}. Follow these exact instructions for this turn.`,
-        activated.instructions,
-        `Skill output guidance: ${JSON.stringify(activated.status.output_contract)}`,
+  const recommendations = selectedPins !== undefined
+    ? selectedPins.map((pin) => ({ status: { skill_id: pin.skill_id, version: pin.version }, source: "preloaded" as const, pin }))
+    : (lockedPackage ? [{ status: lockedPackage.status, source: "preloaded" as const }] : intentRecommendation ? [intentRecommendation] : []);
+  const activated = recommendations.map((recommendation) => {
+    assertSkillRuntimeAllowed(input.session, recommendation.status.skill_id, "pin" in recommendation ? recommendation.pin : undefined);
+    return getSkillHost().load({
+      workspaceId: input.session.workspace_id || "default",
+      session: input.session,
+      skillId: recommendation.status.skill_id,
+      actionId: null,
+      activationSource: recommendation.source,
+    });
+  });
+  const activeSkillPrompt = activated.length
+    ? activated.map((item) => [
+        `Active Skill: ${item.status.skill_id} v${item.status.version}. Follow these exact instructions for this turn.`,
+        item.instructions,
+        `Skill output guidance: ${JSON.stringify(item.status.output_contract)}`,
         "If the caller supplies a response or node output schema, that caller schema is authoritative. Adapt the Skill evidence to it instead of returning a conflicting shape.",
-      ].join("\n\n")
+      ].join("\n\n")).join("\n\n")
     : null;
   const prompt = conversationPrompt(
     input.session,
@@ -1588,10 +1638,15 @@ async function conversationRequestContext(input: {
       { id: "agent_binding", content: binding.system_prompt, priority: 100, required: true, max_token_share: 0.14 },
       { id: "durable_orchestration_context", content: input.orchestrationContext?.trim() || null, priority: 99, required: true, max_token_share: 0.16 },
       { id: "activated_memory", content: activatedMemory, priority: 90, max_token_share: 0.18 },
-      { id: "active_skill", content: activeSkillPrompt, priority: 86, max_token_share: 0.18 },
-      { id: "skill_catalog", content: renderSkillCatalog(input.session.workspace_id || "default", { deniedSkills: deniedSkillIds }), priority: 58, max_token_share: 0.12 },
+      { id: "active_skill", content: activeSkillPrompt, priority: 86, required: selectedPins !== undefined, max_token_share: 0.18 },
+      { id: "skill_catalog", content: selectedPins !== undefined ? null : renderSkillCatalog(input.session.workspace_id || "default", { deniedSkills: deniedSkillIds }), priority: 58, max_token_share: 0.12 },
     ],
   );
+  if (selectedPins !== undefined && activated.some((item) => !prompt.system.includes(item.instructions))) {
+    throw Object.assign(new Error("Selected Skill instructions exceed the conversation context budget."), {
+      code: "agent_selected_skill_context_overflow",
+    });
+  }
   return {
     connection,
     apiKey,
@@ -1602,20 +1657,20 @@ async function conversationRequestContext(input: {
     compactionCount: compaction.compactionCount,
     memoryContextId,
     automaticRecall,
-    activeSkill: activated ? {
-      skillId: activated.status.skill_id,
-      version: activated.status.version,
-      invocationId: activated.invocation.invocation_id,
-      activationSource: activated.invocation.activation_source,
+    activeSkills: activated.map((item) => ({
+      skillId: item.status.skill_id,
+      version: item.status.version,
+      invocationId: item.invocation.invocation_id,
+      activationSource: item.invocation.activation_source,
       allowedTools: [
-        ...activated.status.allowed_tools,
+        ...item.status.allowed_tools,
         ...skillControlToolNames(),
         ...(preserveScheduleTools
           ? ["schedule_create", "schedule_list", "schedule_update", "schedule_delete", "system_clock_read"]
           : []),
         ...skillRoleToolNames(input.session),
       ],
-  } : null,
+    })),
     agentBinding: binding,
     contextAssembly: prompt,
   };
@@ -3486,11 +3541,11 @@ function allowedToolsAfterSkillLoad(
   results: ConversationToolResult[],
   ceiling?: Iterable<string>,
 ): Set<string> | null {
-  const loaded = results.find((result) => result.tool_name === "skill_load" && !result.is_error && result.content?.activated === true);
-  if (!loaded) return current;
-  const declared = Array.isArray(loaded.content?.allowed_tools)
+  const loadedSkills = results.filter((result) => result.tool_name === "skill_load" && !result.is_error && result.content?.activated === true);
+  if (!loadedSkills.length) return current;
+  const declared = loadedSkills.flatMap((loaded) => Array.isArray(loaded.content?.allowed_tools)
     ? loaded.content.allowed_tools.filter((item): item is string => typeof item === "string")
-    : [];
+    : []);
   const loadedTools = new Set([...skillControlToolNames(), ...declared, ...skillRoleToolNames(session)]);
   if (!ceiling) return loadedTools;
   const allowed = new Set(ceiling);
@@ -3575,7 +3630,19 @@ function initialAllowedTools(
   ceiling: Iterable<string> | undefined,
   skillTools: string[] | undefined,
 ): Set<string> | null {
-  const routeCeiling = filterToolsForTaskRoute(session, ceiling);
+  const binding = resolveSessionAgentBinding(session);
+  const selectedTools = bindingToolCeiling(binding);
+  const deniedTools = new Set(binding.tool_policy.denied_tools || []);
+  const callerCeiling = filterToolsForTaskRoute(session, ceiling);
+  const routeCeiling = selectedTools
+    ? new Set([...new Set(callerCeiling || selectedTools)].filter((tool) => selectedTools.has(tool) && !deniedTools.has(tool)))
+    : callerCeiling;
+  if (selectedTools && callerCeiling) {
+    const scopedCeiling = routeCeiling || new Set<string>();
+    for (const scoped of ["agent_dependency_result_read", "tool_result_read"]) {
+      if (callerCeiling.has(scoped) && !deniedTools.has(scoped)) scopedCeiling.add(scoped);
+    }
+  }
   const ceilingSet = routeCeiling ? new Set(routeCeiling) : null;
   if (!skillTools) return ceilingSet;
   const activeSkillTools = new Set([...skillControlToolNames(), ...skillTools]);
@@ -3586,19 +3653,43 @@ function initialAllowedTools(
   return projected;
 }
 
+function bindingToolCeiling(binding: import("./types.js").AgentBindingSnapshot): Set<string> | null {
+  if (binding.capability_selection) return new Set(binding.capability_selection.tools.filter((tool) => !binding.tool_policy.denied_tools.includes(tool)));
+  if (binding.capability_policy?.delegation_tools !== undefined) return new Set(binding.tool_policy.allowed_tools.filter((tool) => !binding.tool_policy.denied_tools.includes(tool)));
+  return null;
+}
+
+function effectiveProviderCeiling(session: SessionRecord, caller: Iterable<string> | undefined): Set<string> | undefined {
+  const binding = resolveSessionAgentBinding(session);
+  const bindingCeiling = bindingToolCeiling(binding);
+  if (!bindingCeiling) return caller ? new Set(caller) : undefined;
+  const callerSet = caller ? new Set(caller) : bindingCeiling;
+  const effective = new Set([...callerSet].filter((tool) => bindingCeiling.has(tool) && !binding.tool_policy.denied_tools.includes(tool)));
+  for (const scoped of ["agent_dependency_result_read", "tool_result_read"]) {
+    if (callerSet.has(scoped) && !binding.tool_policy.denied_tools.includes(scoped)) effective.add(scoped);
+  }
+  return effective;
+}
+
 function skillRoleToolNames(session: SessionRecord): string[] {
   return resolveSessionAgentBinding(session).agent_role === "orchestrator"
-    ? ["agent_list", "agent_team_list", "workflow_recommend", "dag_propose", "dag_status", "dag_run", "dag_cancel", "delegate_task", "delegate_batch"]
+    ? ["agent_list", "agent_team_list", "agent_capabilities", "workflow_recommend", "dag_propose", "dag_status", "dag_run", "dag_cancel", "delegate_task", "delegate_batch"]
     : ["dag_status"];
 }
 
 function automaticallyActivatedSkillHasCompatibleTools(
+  session: SessionRecord,
   skillTools: Iterable<string>,
   callerCeiling: Iterable<string> | undefined,
 ): boolean {
   if (!callerCeiling) return true;
   const allowed = new Set(callerCeiling);
-  return [...skillTools].some((toolName) => allowed.has(toolName));
+  const supported = new Set(skillTools);
+  const controlTools = new Set([...skillControlToolNames(), ...skillRoleToolNames(session), "agent_dependency_result_read"]);
+  // An inferred Skill must not discard the caller's task capabilities just
+  // because it shares a generic tool (e.g. workspace_read_text) with them.
+  return [...supported].some((toolName) => allowed.has(toolName)) &&
+    [...allowed].every((toolName) => controlTools.has(toolName) || supported.has(toolName));
 }
 
 const MEMORY_TOOL_NAMES = new Set(["memory_search", "memory_remember", "memory_forget"]);
@@ -4401,7 +4492,7 @@ async function runProviderConversation(
     compactionCount,
     memoryContextId,
     automaticRecall,
-    activeSkill,
+    activeSkills,
     agentBinding,
     contextAssembly,
   } = await conversationRequestContext(input);
@@ -4466,6 +4557,7 @@ async function runProviderConversation(
   let requiredToolChoiceOmitted = false;
   const toolCallCounts = new Map<string, number>();
   const invalidToolCallCounts = new Map<string, number>();
+  const invalidToolCallSignatures = new Map<string, string>();
   const trustedRequiredToolResults = trustedRequiredToolResultsInResumeHistory(
     input.session.session_id,
     input.resumeToolHistory,
@@ -4479,7 +4571,7 @@ async function runProviderConversation(
   const webTurnState = createConversationWebTurnState();
   let allowedToolNames = enforceAgentMemoryToolPolicy(
     input.session,
-    initialAllowedTools(input.session, input.allowedToolNames, activeSkill?.allowedTools),
+    initialAllowedTools(input.session, input.allowedToolNames, activeSkills.length ? activeSkills.flatMap((item) => item.allowedTools) : undefined),
   );
   const initialToolsEnabled = input.toolsEnabled !== false && !directProviderRequiresSingleRound(input.session, activeRoute.connection, activeRoute.model);
   const initialProjectedToolNames = !initialToolsEnabled
@@ -4493,9 +4585,9 @@ async function runProviderConversation(
     workspaceId: input.session.workspace_id || "default",
     allowedToolNames: initialToolsEnabled ? initialProjectedToolNames : [],
   });
-  const activeSkills: ConversationProviderEvidence["active_skills"] = activeSkill ? [{
-    skill_id: activeSkill.skillId, version: activeSkill.version, invocation_id: activeSkill.invocationId, activation_source: activeSkill.activationSource,
-  }] : [];
+  const activeSkillEvidence: ConversationProviderEvidence["active_skills"] = activeSkills.map((item) => ({
+    skill_id: item.skillId, version: item.version, invocation_id: item.invocationId, activation_source: item.activationSource,
+  }));
   const agentRun = createAgentRun({ workspaceId: input.session.workspace_id || "default", kind: "conversation", bindingSnapshot: agentBinding, sessionId: input.session.session_id, parentAgentRunId: sessionMetadataString(input.session, "parent_agent_run_id") });
 
   try {
@@ -4745,6 +4837,7 @@ async function runProviderConversation(
           toolExecutor: input.toolExecutor,
         });
       if (recordInvalidToolArgumentFailures(round.toolCalls, results, invalidToolCallCounts)) repeatedToolCallLimitReached = true;
+      clearResolvedInvalidArgumentFailures(toolResults, round.toolCalls, results, invalidToolCallSignatures);
       executedToolCalls += results.filter((result) =>
         Boolean(result.action_id) && result.content.checkpoint_cached_replay !== true
       ).length;
@@ -4776,16 +4869,20 @@ async function runProviderConversation(
       }
       requiredToolSatisfied ||= results.some((result) => result.tool_name === requiredToolName && !result.is_error);
       appendUniqueActionIds(actionIds, results);
+      const postDiscoveryCeiling = effectiveProviderCeiling(
+        input.session,
+        input.discoverableToolNames || input.allowedToolNames,
+      );
       allowedToolNames = enforceAgentMemoryToolPolicy(
         input.session,
         allowedToolsAfterToolSearch(
-          allowedToolsAfterSkillLoad(input.session, allowedToolNames, results, input.discoverableToolNames || input.allowedToolNames),
+          allowedToolsAfterSkillLoad(input.session, allowedToolNames, results, postDiscoveryCeiling),
           results,
-          input.discoverableToolNames || input.allowedToolNames,
+          postDiscoveryCeiling,
         ),
       );
       if (orchestrationBoundaryReached) allowedToolNames = new Set();
-      recordLoadedSkills(activeSkills, results);
+      recordLoadedSkills(activeSkillEvidence, results);
       requestHistory.push({ role: "tool_results", results: compactToolResultsForProviderHistory(input.session, results) });
       input.signal?.throwIfAborted();
       const workspaceInterruption = terminalWorkspaceInterruption(results);
@@ -4901,7 +4998,7 @@ async function runProviderConversation(
       typeof input.session.metadata?.agent_dag_id === "string",
   });
   if (completionContract.status === "satisfied") {
-    getSkillHost().completeInvocations(input.session, actionIds, activeSkills.map((item) => item.invocation_id));
+    getSkillHost().completeInvocations(input.session, actionIds, activeSkillEvidence.map((item) => item.invocation_id));
   } else {
     getSkillHost().failInvocations(input.session, `conversation_completion_${completionContract.status}`);
   }
@@ -4992,7 +5089,7 @@ async function runProviderConversation(
       action_ids: actionIds,
       memory_context_id: memoryContextId,
       memory_recall: { status: automaticRecall.status, error_code: automaticRecall.error_code },
-      active_skills: activeSkills,
+      active_skills: activeSkillEvidence,
       agent_id: agentBinding.agent_id,
       agent_version: agentBinding.agent_version,
       agent_binding_snapshot_digest: agentBinding.snapshot_digest,
@@ -5073,7 +5170,7 @@ async function runProviderConversation(
         action_ids: [...actionIds],
         memory_context_id: memoryContextId,
         memory_recall: { status: automaticRecall.status, error_code: automaticRecall.error_code },
-        active_skills: activeSkills,
+      active_skills: activeSkillEvidence,
         agent_id: agentBinding.agent_id,
         agent_version: agentBinding.agent_version,
         agent_binding_snapshot_digest: agentBinding.snapshot_digest,

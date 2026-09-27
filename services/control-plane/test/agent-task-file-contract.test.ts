@@ -82,6 +82,25 @@ test("a text-only research task does not invent a file deliverable", () => {
   assert.equal(contract.effectiveTools.includes("workspace_apply_operations"), false);
 });
 
+test("delegation authority is independent of the parent's loaded tools and preserves denials", () => {
+  const { main, writer, session } = fixture();
+  const parent = { ...main,
+    tool_policy: { ...main.tool_policy, allowed_tools: ["delegate_task"] },
+    capability_policy: { ...main.capability_policy!, delegation_tools: ["workspace_read_text", "workspace_apply_operations"] },
+  };
+  const base = { name: "Writer", objective: "Save outputs/report.md.", binding: writer, orchestratorBinding: parent };
+  assert.deepEqual(prepareAgentTaskFileContract(base).effectiveTools, ["workspace_read_text", "workspace_apply_operations"]);
+  const dag = createAgentDag({ workspaceId: "default", sessionId: session.session_id, title: "Dispatch authority", objective: "Return a report", orchestratorBinding: parent, idempotencyKey: "dispatch-authority", createdBy: "test" });
+  const { task } = addAgentDagTask({ dag, name: base.name, objective: base.objective, binding: writer, idempotencyKey: "dispatch-writer" });
+  assert.deepEqual(task.permission_ceiling.allowed_tools, ["workspace_read_text", "workspace_apply_operations"]);
+  assert.throws(() => prepareAgentTaskFileContract({ ...base, orchestratorBinding: {
+    ...parent, capability_policy: { ...parent.capability_policy, delegation_tools: [] },
+  } }), AgentTaskFileCapabilityError);
+  assert.throws(() => prepareAgentTaskFileContract({ ...base, orchestratorBinding: {
+    ...parent, tool_policy: { ...parent.tool_policy, denied_tools: ["workspace_apply_operations"] },
+  } }), AgentTaskFileCapabilityError);
+});
+
 test("task creation persists an explicit file contract before Desktop authorization", () => {
   const { main, writer, session } = fixture();
   const dag = createAgentDag({ workspaceId: "default", sessionId: session.session_id, title: "File test", objective: "Consolidate notes", orchestratorBinding: main, idempotencyKey: "file-dag", createdBy: "test" });
@@ -113,7 +132,7 @@ test("batch preflight rejects incompatible synthesis before any DAG or execution
 });
 
 for (const filePolicyTarget of ["file-reader", "file-reviewer"]) {
-  test(`single delegation preflights default file requirements for ${filePolicyTarget} before persistence`, async () => {
+  test(`single delegation does not infer a file deliverable from ${filePolicyTarget} Agent defaults`, async () => {
     const { session, reader } = fixture(filePolicyTarget);
     let starts = 0;
     configureSubagentProvider(null);
@@ -123,10 +142,9 @@ for (const filePolicyTarget of ["file-reader", "file-reviewer"]) {
         name: "Notes", objective: "Return text notes.", agent_id: reader.agent_id, idempotency_key: "single",
         ...(filePolicyTarget === "file-reviewer" ? { require_reviewer: true, reviewer_agent_id: filePolicyTarget } : {}),
       } } });
-      assert.equal(result.content.code, "agent_capability_gap");
-      assert.deepEqual(result.content.required_artifacts, ["report.md"]);
-      assert.equal(starts, 0);
-      assert.deepEqual(listAgentDags("default", session.session_id), []);
+      assert.equal(result.is_error, false);
+      assert.equal(starts, 1);
+      assert.equal(listAgentDags("default", session.session_id).length, 1);
     } finally { configureAgentDagExecutionHandler(null); }
   });
 }

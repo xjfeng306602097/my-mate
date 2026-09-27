@@ -9,11 +9,14 @@ import { CdpWebSocket } from "./cdp-websocket.mjs";
 
 // Real source Electron, disposable workspace/profile, deterministic local model.
 const root = path.resolve(import.meta.dirname, "../../..");
+const selectionScenario = process.env.MY_MATE_DAG_CAPABILITY_SELECTION_E2E === "1"
+  ? await import("./desktop-delegated-capability-scenario.mjs") : null;
+const suite = selectionScenario ? "desktop-delegated-capability-e2e" : "desktop-dag-file-contract-e2e";
 const stamp = new Date().toISOString().replace(/[:.]/gu, "-");
-const output = path.join(root, "output/desktop-dag-file-contract-e2e", stamp);
-const profile = path.join(root, "tmp/desktop-dag-file-contract-e2e", stamp, "profile");
-const workspace = path.join(root, "tmp/desktop-dag-file-contract-e2e", stamp, "workspace");
-const portBase = Number(process.env.MY_MATE_DAG_FILE_PORT_BASE || 20460);
+const output = path.join(root, "output", suite, stamp);
+const profile = path.join(root, "tmp", suite, stamp, "profile");
+const workspace = path.join(root, "tmp", suite, stamp, "workspace");
+const portBase = Number(process.env.MY_MATE_DAG_FILE_PORT_BASE || (selectionScenario ? 24460 : 20460));
 const gateway = "http://127.0.0.1:" + (portBase + 1);
 const studio = "http://127.0.0.1:" + (portBase + 2);
 const model = "dag-file-contract-fixture";
@@ -93,6 +96,8 @@ async function createProvider() {
         if (probe) {
           if (!toolResults.length) toolCall = call("my_mate_connection_probe", {}, "probe");
           content = "OK";
+        } else if (selectionScenario) {
+          ({ toolCall, content } = selectionScenario.reply({ messages, tools, user, system, toolResults, child, reducer, call, evidence }));
         } else if (reducer) {
           content = "The specialist notes and salary report are complete. salary_report_2025.md is ready to preview and review in Files.";
         } else if (child) {
@@ -137,6 +142,7 @@ async function createProvider() {
   return `http://127.0.0.1:${provider.address().port}`;
 }
 async function createAgents() {
+  if (selectionScenario) return selectionScenario.createAgents({ gateway, json, connectionId, model });
   for (const agent of [
     { id: "default-agent", role: "orchestrator", write: true, tools: ["delegate_task", "delegate_batch", "agent_list", "workspace_apply_operations", "workspace_read_text", "workspace_list"] },
     { id: "salary-notes-reader", role: "worker", write: false, tools: ["workspace_read_text"] },
@@ -181,6 +187,9 @@ try {
   await wait(() => evaluate(`!!document.querySelector('[data-action="select-conversation-model"][data-connection-id="${connectionId}"]')`), "fixture model picker");
   await click(".task-chat-model-picker > summary"); await click(`[data-action="select-conversation-model"][data-connection-id="${connectionId}"][data-model="${model}"]`);
   evidence.authorization_scope = "Sandbox write access is fixture configuration through the Desktop bridge; native authorization dialog is outside this test.";
+  if (selectionScenario) {
+    await selectionScenario.run({ gateway, json, newSession, type, click, wait, evaluate, capture, evidence, workspace });
+  } else {
   const blockedSession = await newSession(); evidence.blocked_session_id = blockedSession;
   await type('[aria-label="Message My Mate"]', "Use parallel specialist help on the supplied salary notes. BATCH_CAPABILITY_E2E"); await click('[data-action="orchestrator-send-message"]');
   await wait(() => evaluate("document.body.innerText.includes('改用有写权限的 Agent')"), "actionable capability error", 60_000);
@@ -233,6 +242,19 @@ try {
   const written = await wait(async () => { const detail = await json(`${gateway}/api/sessions/${writerSession}`); return detail.agent_dag?.status === "completed" && detail.workspace_change_set?.changes?.some((change) => change.relative_path === "salary_report_2025.md") ? detail : null; }, "writer DAG completes with real file change", 90_000);
   await click(`.workspace-task-item[data-session-id="${writerSession}"]`);
   await wait(() => evaluate(`new URL(location.href).searchParams.get('session') === ${JSON.stringify(writerSession)} && !!document.querySelector('[data-action="review-task-results"], .task-files-header-entry')`), "switched back to completed writer Task through sidebar UI");
+  const returnedAgentResults = await wait(() => evaluate(`(() => {
+    const cards = [...document.querySelectorAll('[data-agent-result-inline]')].filter((card) => {
+      const rect = card.getBoundingClientRect();
+      const style = getComputedStyle(card);
+      return rect.width > 0 && rect.height > 0 && style.display !== 'none' && style.visibility !== 'hidden';
+    });
+    const text = cards.map((card) => card.textContent || '').join('\\n');
+    return cards.length >= 3 && text.includes('Returned') && text.includes('Supplied note verified') && text.includes('salary report has been written')
+      ? { count: cards.length, text: text.slice(0, 1200) }
+      : null;
+  })()`), "each completed Agent result visible in the parent conversation", 45_000);
+  evidence.agent_results_visible = returnedAgentResults;
+  await capture("04-agent-results-visible");
   const dagDetail = await json(`${gateway}/api/agent-dags/${written.agent_dag.dag_id}`);
   const writerNode = dagDetail.dag.nodes.filter((node) => node.name === "Salary report" && node.status === "completed");
   assert.equal(writerNode.length, 1, "Writer DAG must have exactly one completed synthesis node");
@@ -264,6 +286,7 @@ try {
   await wait(() => evaluate(`document.querySelector('.artifact-markdown-preview')?.textContent.includes('DAG_FILE_PREVIEW_VERIFIED') && document.querySelector('.artifact-markdown-preview')?.textContent.includes(${JSON.stringify(sourceA)}) && document.querySelector('.artifact-markdown-preview')?.textContent.includes(${JSON.stringify(sourceB)})`), "DAG real markdown preview with both forwarded receipts");
   await capture("03-dag-file-preview");
   evidence.steps.push({ name: "writer_dag_produces_workspace_file_and_ui_preview", ok: true });
+  }
   evidence.ok = true;
 } catch (error) {
   evidence.error = error.stack || String(error); process.exitCode = 1;

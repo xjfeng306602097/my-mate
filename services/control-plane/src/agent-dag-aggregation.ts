@@ -17,3 +17,37 @@ export function summaryContradictsAcceptedReviewer(summaryText: string): boolean
     /(?:review(?:er)?[_ ]verdict)\s*[:：]\s*(?:null|none|missing|未记录)/iu,
   ].some((pattern) => pattern.test(text));
 }
+
+/**
+ * Build the reducer input without applying one global character slice. A
+ * global slice can keep the first node and silently discard every later node
+ * (and can leave invalid JSON). Keep the durable user-facing summary for each
+ * node, while omitting execution logs that are already available through the
+ * inspection endpoint.
+ */
+export function aggregationNodeResultsForPrompt<T extends object>(items: readonly T[]): Array<Record<string, unknown>> {
+  return items.map((item) => {
+    const record = item as Record<string, unknown>;
+    const summary = typeof record.summary === "string" ? record.summary : "";
+    const output = record.output && typeof record.output === "object" && !Array.isArray(record.output)
+      ? Object.fromEntries(Object.entries(record.output as Record<string, unknown>).filter(([key]) => key !== "verification" && key !== "evidence"))
+      : record.output ?? null;
+    return {
+      node_id: record.node_id ?? null,
+      name: record.name ?? null,
+      kind: record.kind ?? null,
+      role: record.role ?? null,
+      objective: record.objective ?? null,
+      status: record.status ?? null,
+      result_status: record.result_status ?? null,
+      review_verdict: record.review_verdict ?? null,
+      error_code: record.error_code ?? null,
+      artifacts: record.artifacts ?? [],
+      verification: record.verification && typeof record.verification === "object"
+        ? { status: (record.verification as Record<string, unknown>).status ?? null, reviewer_agent_run_id: (record.verification as Record<string, unknown>).reviewer_agent_run_id ?? null }
+        : null,
+      summary,
+      output,
+    };
+  });
+}

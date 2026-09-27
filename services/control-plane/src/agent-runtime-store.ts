@@ -49,6 +49,7 @@ import { assertSchemaValid, validateAgentRun } from "./validators.js";
 import { normalizeWorkspacePathScope } from "./workspace-scope-policy.js";
 import { recordLegacyCompatibilityReads } from "./legacy-compatibility-telemetry.js";
 import { isAgentAvailableForRealTask, isTestFixtureAgent } from "./test-fixture-policy.js";
+import { getCapabilityRegistry } from "./capability-registry.js";
 
 const storage = () => getJsonStorageBackend();
 const file = (dir: string, id: string) => path.join(dir, `${encodeURIComponent(id)}.json`);
@@ -58,6 +59,40 @@ const normalizeStrings = (items: unknown): string[] => Array.isArray(items)
   ? [...new Set(items.filter((item): item is string => typeof item === "string" && item.trim().length > 0).map((item) => item.trim()))]
   : [];
 const digest = (value: unknown) => createHash("sha256").update(JSON.stringify(value)).digest("hex");
+
+function bootstrapAgentTools(workspaceId: string): string[] {
+  // Fresh installs can research without granting shell/file mutations to every
+  // delegated task. Those still require an explicitly configured writer Agent.
+  const defaults = new Set([
+    "system_clock_read", "tool_search", "tool_result_read", "task_checklist_update",
+    "workspace_status", "workspace_list", "workspace_read_text", "workspace_search",
+    "web_search", "web_fetch", "memory_search", "skill_list", "skill_load",
+    "agent_list", "agent_team_list", "agent_capabilities", "workflow_recommend", "dag_propose",
+    "dag_status", "dag_run", "dag_cancel", "delegate_task", "delegate_batch",
+  ]);
+  return getCapabilityRegistry().availableToolNames(workspaceId).filter((name) => defaults.has(name));
+}
+
+/** Publish corrected defaults without mutating any historical binding snapshot. */
+export function ensureBootstrapAgentTools(agentId: string, workspaceId = "default"): AgentVersionRecord | null {
+  const published = getPublishedAgentVersion(agentId, workspaceId);
+  if (published?.version !== 1 || published.created_by !== "system"
+    || published.metadata.migrated_from !== "connection" || (published.metadata.bootstrap_tool_policy && published.tool_policy.allowed_tools.includes("agent_capabilities"))
+    || (published.tool_policy.allowed_tools.length && !published.metadata.bootstrap_tool_policy)
+    || published.tool_policy.denied_tools.length) return published;
+  if (published.metadata.bootstrap_tool_policy && published.tool_policy.allowed_tools.length) {
+    const definition = getAgentDefinition(agentId, workspaceId)!;
+    return upsertAgentDefinition({ workspaceId, agentId, name: definition.name, description: definition.description, createdBy: "system", version: { ...published, tool_policy: { ...published.tool_policy, allowed_tools: [...published.tool_policy.allowed_tools, "agent_capabilities"] }, metadata: { ...published.metadata, bootstrap_tool_policy: "registered_v2" } } }).version;
+  }
+  const tools = bootstrapAgentTools(workspaceId);
+  if (!tools.length || evaluateAgentVersionReadiness(published, { workspaceId }).state !== "ready") return published;
+  const definition = getAgentDefinition(agentId, workspaceId)!;
+  return upsertAgentDefinition({
+    workspaceId, agentId, name: definition.name, description: definition.description, createdBy: "system",
+    version: { ...published, tool_policy: { ...published.tool_policy, allowed_tools: tools },
+      metadata: { ...published.metadata, bootstrap_tool_policy: "registered_v1" } },
+  }).version;
+}
 
 function providerConnectionModels(connection: ProviderConnectionRecord): string[] {
   return normalizeStrings([connection.default_model, ...connection.models]);
@@ -156,8 +191,24 @@ export function normalizeAgentBindingSnapshot(snapshot: AgentBindingSnapshot): A
         write: snapshot.workspace_policy?.write === true,
       }),
     },
+    ...(snapshot.capability_selection ? {
+      capability_selection: {
+        ...snapshot.capability_selection,
+        tools: [...new Set(snapshot.capability_selection.tools || [])],
+        skills: (snapshot.capability_selection.skills || []).map((skill) => ({ ...skill })),
+        plugins: (snapshot.capability_selection.plugins || []).map((plugin) => ({ ...plugin, tools: [...new Set(plugin.tools || [])] })),
+      },
+    } : {}),
   } satisfies Omit<AgentBindingSnapshot, "snapshot_digest">;
   return { ...normalized, snapshot_digest: digest(normalized) };
+}
+
+/** Persist a derived immutable binding snapshot without creating an Agent definition. */
+export function saveAgentBindingSnapshot(snapshot: AgentBindingSnapshot): AgentBindingSnapshot {
+  const normalized = normalizeAgentBindingSnapshot(structuredClone(snapshot));
+  writePrimaryAgentBindingSnapshot(normalized);
+  write(file(AGENT_BINDING_SNAPSHOTS_DIR, normalized.binding_id), normalized);
+  return structuredClone(normalized);
 }
 
 function normalizeAgentRun(run: AgentRunRecord): AgentRunRecord {
@@ -824,7 +875,8 @@ export function createAgentBindingSnapshot(input: {
     const compatibilityVersion = defaultVersion(null, workspaceId, 1, agentId);
     compatibilityVersion.model_policy.routing_mode = "preferred";
     compatibilityVersion.model_policy.provider_connection_id = connection.connection_id;
-    compatibilityVersion.metadata = { migrated_from: "connection", capability_policy_migration: "canonical_v1" };
+    compatibilityVersion.tool_policy.allowed_tools = bootstrapAgentTools(workspaceId);
+    compatibilityVersion.metadata = { migrated_from: "connection", capability_policy_migration: "canonical_v1", bootstrap_tool_policy: "registered_v1" };
     writePrimaryAgentVersion(compatibilityVersion);
     write(versionFile(agentId, 1), compatibilityVersion);
   }
@@ -837,6 +889,12 @@ export function createAgentBindingSnapshot(input: {
     throw Object.assign(new Error(`Agent ${definition.agent_id} is disabled.`), {
       code: "agent_unavailable",
     });
+  }
+  // Upgrade only the untouched system-generated default. Published user policies
+  // and explicitly pinned historical versions must never acquire new permissions.
+  if (!input.agentVersion) {
+    ensureBootstrapAgentTools(definition.agent_id, workspaceId);
+    definition = getAgentDefinition(definition.agent_id, workspaceId)!;
   }
   const version = input.agentVersion || definition.published_version || definition.latest_version;
   const agent = getAgentVersion(definition.agent_id, version, workspaceId);
@@ -921,9 +979,7 @@ export function createAgentBindingSnapshot(input: {
     created_at: nowIso(),
   } satisfies Omit<AgentBindingSnapshot, "snapshot_digest">;
   const snapshot = normalizeAgentBindingSnapshot({ ...snapshotBase, snapshot_digest: digest(snapshotBase) });
-  writePrimaryAgentBindingSnapshot(snapshot);
-  write(file(AGENT_BINDING_SNAPSHOTS_DIR, snapshot.binding_id), snapshot);
-  return snapshot;
+  return saveAgentBindingSnapshot(snapshot);
 }
 
 export function rebindAgentBindingSnapshot(

@@ -268,6 +268,14 @@ test("Subagent capabilities use explicit DAG/session policy and enforce denied t
   assert.equal(unscoped.limits.max_delegation_depth, null);
   assert.equal(scoped.limits.max_delegation_depth, getAgentDag("default", handle.dag_id)?.policy.max_delegation_depth);
   assert.deepEqual(scoped.capability_ids, ["subagent-policy-allowed"]);
+  const dispatchOnly = { ...policyBinding,
+    tool_policy: { ...policyBinding.tool_policy, allowed_tools: ["delegate_task"] },
+    capability_policy: { ...policyBinding.capability_policy!, delegation_tools: ["subagent-policy-allowed", "subagent-policy-denied"] },
+  };
+  assert.deepEqual((await provider.capabilities({ workspaceId: "default", binding: dispatchOnly })).capability_ids, ["subagent-policy-allowed"]);
+  assert.deepEqual((await provider.capabilities({ workspaceId: "default", binding: {
+    ...dispatchOnly, capability_policy: { ...dispatchOnly.capability_policy, delegation_tools: [] },
+  } })).capability_ids, []);
   await assert.rejects(
     provider.capabilities({ workspaceId: "default", dagId: handle.dag_id, sessionId: "other-session" }),
     (error: unknown) => (error as { code?: string }).code === "subagent_capability_context_invalid",

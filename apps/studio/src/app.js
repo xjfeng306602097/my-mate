@@ -20910,15 +20910,29 @@ function renderAgentActivityMessage(message) {
   const activitySummary = status === "completed"
     ? subAgentResultPreview(activityPresentation)
     : stop?.summary || content.summary || content.text || "Agent activity recorded.";
+  const activityResult = status === "completed" && activityPresentation.result
+    ? `<section class="conversation-agent-activity-result" data-agent-result-preview data-conversation-search-item>
+        <header><strong>Result</strong><span class="badge success">Returned</span></header>
+        <div class="conversation-agent-activity-result-body" data-conversation-search-text>${activityPresentation.result.structured
+          ? renderAgentReadableValue(activityPresentation.result.structured)
+          : `<div class="conversation-markdown">${renderMarkdown(activityPresentation.result.text)}</div>`}</div>
+      </section>`
+    : "";
+  const inlineResult = status === "completed" && activityPresentation.result
+    ? `<div class="conversation-agent-activity-inline-result" data-agent-result-inline data-conversation-search-item>
+        <span class="badge success">Returned</span>
+        <span data-conversation-search-text>${escapeHtml(activitySummary)}</span>
+      </div>`
+    : "";
   const inspection = agentStepInspectionPresentation(content, delegation);
   const activityKey = String(message.message_id || `${content.node_id || "agent"}:${content.event || "activity"}`);
   const activityOpen = state.ui.agentActivityExpanded[activityKey] ?? false;
   return `<article class="conversation-agent-activity ${tone} ${running ? "is-running" : ""}" data-conversation-search-item ${running ? 'aria-busy="true"' : ""}>
     <span class="status-dot ${tone} ${running ? "agent-running-indicator" : ""}" aria-hidden="true"></span>
     <details class="conversation-agent-activity-detail" data-agent-activity-key="${escapeHtml(activityKey)}" ${activityOpen ? "open" : ""}>
-      <summary><header><strong>${escapeHtml(content.agent_name || delegation?.agent_name || "Agent")}</strong><span class="badge ${tone}">${escapeHtml(delegationStatusLabel(displayStatus))}</span></header><span class="conversation-activity-summary" data-conversation-search-text>${escapeHtml(activitySummary)}</span></summary>
-      <div>${stop?.output ? `<p class="conversation-activity-output" data-conversation-search-text>${escapeHtml(stop.output)}</p>` : ""}<small>${escapeHtml(content.model || delegation?.model || "Model unavailable")}</small><button class="secondary" type="button" data-action="open-agent-delegation-conversation" data-dag-id="${escapeHtml(content.agent_dag_id || delegation?.dag_id || state.workspaceDetail?.agent_dag?.dag_id || "")}" data-node-id="${escapeHtml(content.node_id || delegation?.node_id || "")}" title="${escapeHtml(inspection.detail)}" ${inspection.available ? "" : "disabled"}>${escapeHtml(inspection.label)}</button></div>
-    </details>
+      <summary><header><strong>${escapeHtml(content.agent_name || delegation?.agent_name || "Agent")}</strong><span class="badge ${tone}">${escapeHtml(delegationStatusLabel(displayStatus))}</span>${status === "completed" ? '<span class="badge success">Returned</span>' : ""}</header><span class="conversation-activity-summary" data-conversation-search-text>${escapeHtml(activitySummary)}</span></summary>
+      <div>${activityResult}${stop?.output ? `<p class="conversation-activity-output" data-conversation-search-text>${escapeHtml(stop.output)}</p>` : ""}<small>${escapeHtml(content.model || delegation?.model || "Model unavailable")}</small><button class="secondary" type="button" data-action="open-agent-delegation-conversation" data-dag-id="${escapeHtml(content.agent_dag_id || delegation?.dag_id || state.workspaceDetail?.agent_dag?.dag_id || "")}" data-node-id="${escapeHtml(content.node_id || delegation?.node_id || "")}" title="${escapeHtml(inspection.detail)}" ${inspection.available ? "" : "disabled"}>${escapeHtml(inspection.label)}</button></div>
+    </details>${inlineResult}
   </article>`;
 }
 
@@ -21806,10 +21820,20 @@ function renderSubAgentConversationPresentation(presentation, options = {}) {
 function subAgentResultPreview(presentation) {
   const result = presentation.result;
   if (!result) return "Waiting for this Agent to start.";
-  if (!result.structured) return markdownPreviewText(result.text);
-  if (typeof result.structured.summary === "string" && result.structured.summary.trim()) return result.structured.summary.trim();
+  const compact = (value) => {
+    const text = String(value || "").trim();
+    if (text.length <= 360) return text;
+    const markers = ["一句话交付结论", "核心交付结论", "结论与下一步建议", "结论", "总结", "findings", "conclusion", "summary", "result"];
+    const markerIndex = markers.reduce((best, marker) => Math.max(best, text.toLowerCase().lastIndexOf(marker.toLowerCase())), -1);
+    return markerIndex > 0 ? `${text.slice(markerIndex, markerIndex + 357).trimEnd()}...` : `${text.slice(0, 357).trimEnd()}...`;
+  };
+  if (!result.structured) return compact(markdownPreviewText(result.text));
+  if (typeof result.structured.summary === "string" && result.structured.summary.trim()) return compact(result.structured.summary);
+  for (const key of ["text", "result", "message", "content", "answer", "output"]) {
+    if (typeof result.structured[key] === "string" && result.structured[key].trim()) return compact(markdownPreviewText(result.structured[key]));
+  }
   const labels = visibleAgentResultEntries(result.structured).map(([key]) => agentFieldLabel(key));
-  return labels.length ? `Returned ${labels.slice(0, 3).join(", ")}${labels.length > 3 ? ` and ${labels.length - 3} more` : ""}.` : "Returned a structured result.";
+  return labels.length ? `Returned ${labels.slice(0, 3).join(", ")}${labels.length > 3 ? " and " + (labels.length - 3) + " more" : ""}.` : "Returned a structured result.";
 }
 
 function renderSubAgentTaskConversation(messages) {

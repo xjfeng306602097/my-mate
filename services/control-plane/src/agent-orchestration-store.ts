@@ -616,8 +616,8 @@ export function addAgentDagTask(input: {
   for (let ancestor = parentTask; ancestor; ancestor = ancestor.parent_task_id ? getAgentTask(input.dag.workspace_id, ancestor.parent_task_id) : null) parentTasks.unshift(ancestor);
   const fileContract = prepareAgentTaskFileContract({
     ...input, orchestratorBinding: input.dag.orchestrator_binding, parentTasks,
-    acceptanceCriteria: input.acceptanceCriteria?.length ? input.acceptanceCriteria : input.binding.capability_policy?.acceptance_criteria,
-    verificationSteps: input.verificationSteps?.length ? input.verificationSteps : input.binding.capability_policy?.verification_steps,
+    acceptanceCriteria: input.acceptanceCriteria,
+    verificationSteps: input.verificationSteps,
   });
   const { effectiveTools, bindingScope: bindingWorkspaceScope } = fileContract;
   const requestedAutonomy = input.requestedAutonomy || "assisted";
@@ -820,6 +820,43 @@ export function resolveAgentDagGate(input: {
   const gate = getAgentDagGate(input.workspaceId, input.gateId);
   if (!gate) throw Object.assign(new Error("Agent DAG Gate not found."), { code: "agent_dag_gate_not_found" });
   if (gate.status !== "pending") throw Object.assign(new Error("Agent DAG Gate is not pending."), { code: "agent_dag_gate_not_pending" });
+  if (gate.gate_type === "input") {
+    const schema = isPlainObject(gate.input_schema) ? gate.input_schema : {};
+    const response = input.response || {};
+    if (schema.type === "object" && !isPlainObject(response)) {
+      throw Object.assign(new Error("Human Gate input must be an object."), { code: "agent_dag_gate_input_invalid" });
+    }
+    const required = Array.isArray(schema.required)
+      ? schema.required.filter((name): name is string => typeof name === "string" && name.trim().length > 0)
+      : [];
+    const missing = required.filter((name) => response[name] === undefined || response[name] === null || response[name] === "");
+    if (missing.length) {
+      throw Object.assign(new Error(`Human Gate input is missing required field(s): ${missing.join(", ")}.`), {
+        code: "agent_dag_gate_input_invalid",
+        missing_fields: missing,
+      });
+    }
+    const properties = isPlainObject(schema.properties) ? schema.properties : {};
+    for (const [name, definition] of Object.entries(properties)) {
+      if (response[name] === undefined || !isPlainObject(definition)) continue;
+      const expectedType = typeof definition.type === "string" ? definition.type : null;
+      const actual = response[name];
+      const validType = expectedType === null
+        || (expectedType === "string" && typeof actual === "string")
+        || (expectedType === "boolean" && typeof actual === "boolean")
+        || (expectedType === "number" && typeof actual === "number")
+        || (expectedType === "integer" && typeof actual === "number" && Number.isInteger(actual))
+        || (expectedType === "array" && Array.isArray(actual))
+        || (expectedType === "object" && isPlainObject(actual));
+      const enumValues = Array.isArray(definition.enum) ? definition.enum : null;
+      if (!validType || (enumValues && !enumValues.some((value) => JSON.stringify(value) === JSON.stringify(actual)))) {
+        throw Object.assign(new Error(`Human Gate input field \"${name}\" does not satisfy its schema.`), {
+          code: "agent_dag_gate_input_invalid",
+          field: name,
+        });
+      }
+    }
+  }
   if (gate.category === "dispatch_receipt" && (!input.approved || input.response?.decision !== "abandon")) {
     throw Object.assign(new Error("A dispatch receipt Gate remains pending until the previous attempt is explicitly abandoned."), {
       code: "agent_dag_dispatch_receipt_decision_invalid",

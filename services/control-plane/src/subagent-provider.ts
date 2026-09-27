@@ -443,11 +443,14 @@ export class AgentDagSubagentProvider implements SubagentProvider {
 
   async capabilities(input: SubagentCapabilitiesInput): Promise<SubagentCapabilities> {
     const binding = input.binding;
+    const delegationTools = binding?.capability_policy?.delegation_tools;
+    const ceiling = delegationTools ?? binding?.tool_policy.allowed_tools;
+    const strictCeiling = delegationTools !== undefined || binding?.capability_selection !== undefined;
     const capabilityIds = getCapabilityRegistry()
       .listCapabilities(input.workspaceId)
       .map((descriptor) => descriptor.capability_id)
       .filter((capabilityId) => !binding || (
-        (binding.tool_policy.allowed_tools.length === 0 || binding.tool_policy.allowed_tools.includes(capabilityId)) &&
+        ((!strictCeiling && ceiling?.length === 0) || ceiling?.includes(capabilityId)) &&
         !binding.tool_policy.denied_tools.includes(capabilityId)
       ));
     const dag = capabilityPolicyDag(input);

@@ -94,6 +94,7 @@ function createPanelHarness(stateOverrides = {}) {
       isAgentDelegationRunning,
       agentActivityDisplayStatus,
       agentFieldLabel,
+      renderMarkdown: (value) => String(value || ""),
       buildSubAgentConversationPresentation,
       visibleAgentResultEntries,
       agentInspectionView: { renderPendingTaskAgentDagGate: () => "" },
@@ -341,6 +342,82 @@ test("folded activity exposes the actual result and leaves model details inside 
   assert.doesNotMatch(summary, /inspection-model|internal-node|Workflow update/);
   assert.match(html, /inspection-model/);
   assert.doesNotMatch(activityDetailsTag(html), /\bopen>$/);
+});
+
+test("completed Agent activity renders its returned result inside the card", () => {
+  const harness = createPanelHarness({
+    workspaceDetail: {
+      agent_dag: { dag_id: "dag-1" },
+      agent_delegations: [{
+        dag_id: "dag-1",
+        node_id: "n5",
+        status: "completed",
+        agent_name: "Researcher",
+        latest_summary: "The source report confirms three findings.",
+        messages: [{
+          message_id: "child-result",
+          role: "orchestrator",
+          kind: "text",
+          content: { text: "The source report confirms three findings." },
+        }],
+      }],
+    },
+  });
+  const html = harness.renderAgentActivityMessage(activityMessage("completed", {
+    agent_dag_id: "dag-1",
+    node_id: "n5",
+    summary: "The source report confirms three findings.",
+  }));
+  assert.match(html, /data-agent-result-preview/);
+  assert.match(html, /data-agent-result-inline/);
+  assert.match(html, /Returned/);
+  assert.match(html, /The source report confirms three findings\./);
+});
+
+test("completed long Agent results preview the conclusion instead of the setup narrative", () => {
+  const { renderAgentActivityMessage } = createPanelHarness({
+    workspaceDetail: {
+      agent_dag: { dag_id: "dag-1" },
+      agent_delegations: [{
+        dag_id: "dag-1",
+        node_id: "n5",
+        status: "completed",
+        agent_name: "Researcher",
+        latest_summary: `${"setup narrative ".repeat(80)}结论与下一步建议：三项指标已经核验。`,
+      }],
+    },
+  });
+  const html = renderAgentActivityMessage(activityMessage("completed", {
+    agent_dag_id: "dag-1",
+    node_id: "n5",
+    summary: `${"setup narrative ".repeat(80)}结论与下一步建议：三项指标已经核验。`,
+  }));
+  const summary = html.match(/<span class="conversation-activity-summary"[^>]*>([\s\S]*?)<\/span>/)?.[1] || "";
+  assert.match(summary, /结论与下一步建议：三项指标已经核验/);
+  assert.doesNotMatch(summary, /setup narrative setup narrative setup narrative/);
+});
+
+test("structured Agent results preview their returned text instead of field names", () => {
+  const { renderAgentActivityMessage } = createPanelHarness({
+    workspaceDetail: {
+      agent_dag: { dag_id: "dag-1" },
+      agent_delegations: [{
+        dag_id: "dag-1",
+        node_id: "n5",
+        status: "completed",
+        agent_name: "Researcher",
+        latest_summary: JSON.stringify({ text: "The Agent returned the verified finding." }),
+      }],
+    },
+  });
+  const html = renderAgentActivityMessage(activityMessage("completed", {
+    agent_dag_id: "dag-1",
+    node_id: "n5",
+    summary: JSON.stringify({ text: "The Agent returned the verified finding." }),
+  }));
+  const summary = html.match(/class="conversation-agent-activity-inline-result"[\s\S]*?<\/div>/)?.[0] || "";
+  assert.match(summary, /The Agent returned the verified finding\./);
+  assert.doesNotMatch(summary, /Returned Text\./);
 });
 
 test("app.js source contract: progressive disclosure state and wiring stay intact", () => {

@@ -5076,6 +5076,23 @@ export type components = {
             readonly capability_policy?: {
                 readonly [key: string]: unknown;
             };
+            readonly capability_selection?: {
+                readonly plugins: readonly {
+                    readonly plugin_id: string;
+                    readonly source_digest: string;
+                    readonly tools: readonly string[];
+                    readonly version: string;
+                }[];
+                readonly skills: readonly {
+                    readonly package_digest: string;
+                    readonly skill_id: string;
+                    readonly version: string;
+                }[];
+                readonly task_scoped: boolean;
+                readonly template_agent_id: string | null;
+                readonly template_binding_id: string | null;
+                readonly tools: readonly string[];
+            };
             readonly connection_revision: string;
             readonly context_policy: {
                 readonly [key: string]: unknown;
