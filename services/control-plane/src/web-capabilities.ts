@@ -7,6 +7,7 @@ let webRequest: WebRequest = safeWebRequest;
 
 export function setWebRequestForTests(request: WebRequest | null): void {
   webRequest = request || safeWebRequest;
+  providerHealth.clear();
 }
 
 export interface WebSearchResult {
@@ -48,21 +49,56 @@ function publicResultUrl(value: string, baseUrl?: string): string | null {
 function assertSearchPage(html: string): void {
   const { document } = parseHTML(html);
   const title = document.querySelector("title")?.textContent || "";
-  if (document.querySelector('[id*="captcha"], [class*="captcha"], #challenge-form') || /verify you are human|just a moment|access denied|验证|安全检查/iu.test(title)) {
+  if (document.querySelector('[id*="captcha"], [class*="captcha"], #challenge-form') || /verify you are human|just a moment|access denied|验证|安全检查|访问异常/iu.test(title)) {
     throw new WebNetworkError("web_search_challenge", "The search engine returned a verification page instead of results.");
   }
 }
 
-function hasUsableSearchResults(query: string, results: WebSearchResult[]): boolean {
-  const words = [...new Intl.Segmenter("zh", { granularity: "word" }).segment(query.toLowerCase())]
+const CJK = /[\u3400-\u9fff\uf900-\ufaff]/u;
+
+function queryWords(query: string): string[] {
+  return [...new Set([...new Intl.Segmenter("zh", { granularity: "word" }).segment(query.toLowerCase())]
     .filter((part) => part.isWordLike && /\p{L}/u.test(part.segment) && part.segment.length >= 2)
-    .map((part) => part.segment).filter((word) => !["the", "for", "and", "with", "from"].includes(word));
+    .map((part) => part.segment).filter((word) => !STOP_WORDS.has(word)))];
+}
+
+const STOP_WORDS = new Set(["the", "for", "and", "with", "from", "of", "in", "on", "at", "to", "by", "is", "an", "or", "vs"]);
+
+// Latin words match whole words ("of" must not match "software"); CJK has no
+// word boundaries, so its words match as substrings.
+function textHasWord(text: string, word: string): boolean {
+  if (!/^[\p{Script=Latin}\d]+$/u.test(word)) return text.includes(word);
+  return new RegExp(`(?:^|[^\\p{L}\\d])${word}(?:$|[^\\p{L}\\d])`, "u").test(text);
+}
+
+const NUMERIC_ENCYCLOPEDIA_FALLBACK = /^\s*\d+\s*(?:$|[-–—|]\s*(?:wikipedia|wiktionary|维基百科|百度百科)|[（(]\s*(?:自然数|数字|数))/iu;
+
+/**
+ * Search engines that suspect a bot, or cannot parse a query, answer with
+ * pages about one word of it (the city in "上海 程序员 薪资 2025 报告"
+ * returns the Shanghai encyclopedia page) or about nothing in it (a
+ * cigarette shop for a salary query). Those are not results (docs/146 U-29,
+ * sessions vkmdo4 and bat45r). The result titles together must name enough
+ * of the query: one word for a one- or two-word query, otherwise at least two
+ * and about a third of its words. A page whose only overlap is in the
+ * snippet does not count, because encyclopedia and portal snippets mention
+ * almost everything. Results with no overlap count only when they are in
+ * another script than a Chinese query, which is how an English source for a
+ * Chinese question looks.
+ */
+export function hasUsableSearchResults(query: string, results: WebSearchResult[]): boolean {
+  const words = queryWords(query);
   if (!words.length) return true;
-  if (results.some((result) => words.some((word) => `${result.title} ${result.description}`.toLowerCase().includes(word)))) return true;
-  // A Chinese query can legitimately return an English source. Lexical
-  // non-overlap alone must not discard that evidence. Reject only the observed
-  // numeric encyclopedia fallback, not arbitrary cross-language results.
-  return results.some((result) => !/^\s*\d+\s*(?:$|[-–—|]\s*(?:wikipedia|wiktionary|维基百科|百度百科)|[（(]\s*(?:自然数|数字|数))/iu.test(result.title));
+  const inTitles = new Set(words.filter((word) => results.some((result) => textHasWord(result.title.toLowerCase(), word))));
+  const needed = words.length >= 3 ? Math.max(2, Math.ceil(words.length * 0.35)) : 1;
+  if (inTitles.size >= needed) return true;
+  const anyOverlap = results.some((result) => words.some((word) => textHasWord(`${result.title} ${result.description}`.toLowerCase(), word)));
+  if (anyOverlap || !CJK.test(query)) return false;
+  const otherScript = results.filter((result) =>
+    !CJK.test(result.title) &&
+    !NUMERIC_ENCYCLOPEDIA_FALLBACK.test(result.title) &&
+    (result.title.match(/\p{L}{2,}/gu) || []).length >= 2);
+  return otherScript.length > 0 && otherScript.length * 2 >= results.length;
 }
 
 const duckDuckGoProvider: WebSearchProvider = {
@@ -121,6 +157,46 @@ const bingProvider: WebSearchProvider = {
         description: normalizedText(candidate.querySelector(".b_caption p")?.textContent || ""),
         position: results.length + 1,
       });
+      if (results.length >= limit) break;
+    }
+    return results;
+  },
+};
+
+const SO360_OWN_HOSTS = /(?:^|\.)(?:so\.com|360\.cn|360\.com)$/iu;
+
+/**
+ * 360 Search. From a mainland network it answered Chinese queries with
+ * on-topic results while Bing returned one-word matches and DuckDuckGo a
+ * challenge (docs/146 U-29). Each organic result carries its destination in
+ * data-mdurl; 360's own video, image and "related searches" cards do not and
+ * are skipped.
+ */
+const so360Provider: WebSearchProvider = {
+  id: "so360",
+  available: () => true,
+  async search(query, limit) {
+    const response = await webRequest({
+      url: `https://www.so.com/s?q=${encodeURIComponent(query)}`,
+      headers: { accept: "text/html,application/xhtml+xml" },
+      max_bytes: 1_500_000,
+    });
+    if (response.status < 200 || response.status >= 300) {
+      throw new WebNetworkError("web_search_http_error", `360 Search returned HTTP ${response.status}.`);
+    }
+    assertSearchPage(decodeBody(response.body));
+    const { document } = parseHTML(decodeBody(response.body));
+    const results: WebSearchResult[] = [];
+    for (const candidate of [...document.querySelectorAll("li.res-list")]) {
+      const anchor = candidate.querySelector("h3 a") as HTMLAnchorElement | null;
+      if (!anchor) continue;
+      const href = anchor.getAttribute("href") || "";
+      const url = publicResultUrl(anchor.getAttribute("data-mdurl") || "", response.url) ||
+        (/^https?:\/\/(?:www\.)?so\.com\/link\?/iu.test(href) ? null : publicResultUrl(href, response.url));
+      const title = normalizedText(anchor.textContent || "");
+      if (!url || !title || SO360_OWN_HOSTS.test(new URL(url).hostname)) continue;
+      const snippet = candidate.querySelector(".res-desc, .res-comm-con, .res-rich p") || candidate.querySelector("p");
+      results.push({ title, url, description: normalizedText(snippet?.textContent || ""), position: results.length + 1 });
       if (results.length >= limit) break;
     }
     return results;
@@ -198,52 +274,87 @@ const tavilyProvider: WebSearchProvider = {
 };
 
 const searchProviders = new Map(
-  [braveProvider, tavilyProvider, bingProvider, duckDuckGoProvider].map((provider) => [provider.id, provider]),
+  [braveProvider, tavilyProvider, bingProvider, duckDuckGoProvider, so360Provider].map((provider) => [provider.id, provider]),
 );
+const PROVIDER_ALIASES = new Map([["360", "so360"], ["so", "so360"]]);
 
-function activeSearchProvider(): WebSearchProvider {
+function configuredSearchProvider(): WebSearchProvider | null {
   const configured = (process.env.MY_MATE_WEB_SEARCH_PROVIDER || "auto").trim().toLowerCase();
-  if (configured !== "auto") {
-    const provider = searchProviders.get(configured);
-    if (!provider) throw new Error(`Unknown Web Search provider: ${configured}.`);
-    if (!provider.available()) throw new Error(`Web Search provider ${configured} is not configured.`);
-    return provider;
+  if (configured === "auto") return null;
+  const provider = searchProviders.get(PROVIDER_ALIASES.get(configured) || configured);
+  if (!provider) throw new Error(`Unknown Web Search provider: ${configured}.`);
+  if (!provider.available()) throw new Error(`Web Search provider ${configured} is not configured.`);
+  return provider;
+}
+
+// A keyless engine that keeps answering with unrelated pages or challenges is
+// tried last for a while instead of first on every query.
+const DEGRADED_AFTER = 3;
+const DEGRADED_FOR_MS = 10 * 60_000;
+const providerHealth = new Map<string, { failures: number; degradedUntil: number }>();
+
+function recordProviderOutcome(providerId: string, usable: boolean, nowMs = Date.now()): void {
+  if (usable) {
+    providerHealth.delete(providerId);
+    return;
   }
-  return braveProvider.available()
-    ? braveProvider
-    : tavilyProvider.available()
-      ? tavilyProvider
-      : bingProvider;
+  const failures = (providerHealth.get(providerId)?.failures || 0) + 1;
+  providerHealth.set(providerId, { failures, degradedUntil: failures >= DEGRADED_AFTER ? nowMs + DEGRADED_FOR_MS : 0 });
+}
+
+function providerDegraded(providerId: string, nowMs = Date.now()): boolean {
+  return (providerHealth.get(providerId)?.degradedUntil || 0) > nowMs;
+}
+
+/**
+ * Automatic order: a configured search API first, then the keyless engines.
+ * Chinese queries go to 360 before Bing and DuckDuckGo; other queries keep
+ * Bing and DuckDuckGo first. Degraded engines move to the end.
+ */
+export function automaticSearchProviderOrder(query: string, nowMs = Date.now()): string[] {
+  const keyed = [braveProvider, tavilyProvider].filter((provider) => provider.available()).map((provider) => provider.id);
+  const keyless = CJK.test(query) ? ["so360", "bing", "duckduckgo"] : ["bing", "duckduckgo", "so360"];
+  const healthy = keyless.filter((id) => !providerDegraded(id, nowMs));
+  const degraded = keyless.filter((id) => providerDegraded(id, nowMs));
+  return [...keyed.slice(0, 1), ...healthy, ...degraded];
 }
 
 export async function searchWeb(query: string, limit: number): Promise<Record<string, unknown>> {
-  const provider = activeSearchProvider();
-  const automatic = (process.env.MY_MATE_WEB_SEARCH_PROVIDER || "auto").trim().toLowerCase() === "auto";
-  const candidates = automatic ? [provider, provider.id === "bing" ? duckDuckGoProvider : bingProvider] : [provider];
+  const configured = configuredSearchProvider();
+  const candidates = configured
+    ? [configured]
+    : automaticSearchProviderOrder(query).map((id) => searchProviders.get(id)!);
   const attempts: Array<{ provider: string; status: string; code?: string; result_count?: number }> = [];
   for (const candidate of candidates) {
     try {
       const results = await candidate.search(query, limit);
       const overlap = hasUsableSearchResults(query, results);
       attempts.push({ provider: candidate.id, status: !results.length ? "no_results" : overlap ? "results" : "unrelated_results", result_count: results.length });
+      recordProviderOutcome(candidate.id, results.length > 0 && overlap);
       if (results.length && overlap) return { ok: true, provider: candidate.id, query, results, result_count: results.length, search_status: "results", attempts, untrusted_content: true };
     } catch (error) {
       // Policy failures cannot be bypassed by trying a different engine.
       const code = error instanceof WebNetworkError ? error.code : "web_search_response_invalid";
       if (/^web_(?:url_|fake_ip_|tls_)/u.test(code)) throw error;
       attempts.push({ provider: candidate.id, status: "unavailable", code });
+      recordProviderOutcome(candidate.id, false);
     }
   }
   const unavailable = attempts.every((attempt) => attempt.status === "unavailable");
+  // Every engine failed or answered off-topic: rewording the query rarely
+  // helps, so say so instead of letting the Agent spend its budget on it.
+  const degraded = attempts.length > 0 && attempts.every((attempt) => attempt.status !== "no_results");
   return {
     ok: !unavailable,
-    provider: provider.id,
+    provider: candidates[0]!.id,
     query,
     results: [],
     result_count: 0,
     search_status: unavailable ? "unavailable" : "no_results",
     ...(unavailable ? { code: "web_search_unavailable" } : {}),
-    message: "No usable search evidence was retrieved. Use a known source URL or report the evidence gap; do not invent source links or values.",
+    message: degraded
+      ? "The search engines returned only unrelated pages or were unavailable, so search is degraded right now. Rewording the query rarely helps: fetch a known authoritative URL with web_fetch, or report the evidence gap. Do not invent source links or values."
+      : "No usable search evidence was retrieved. Use a known source URL or report the evidence gap; do not invent source links or values.",
     attempts,
     untrusted_content: true,
   };
