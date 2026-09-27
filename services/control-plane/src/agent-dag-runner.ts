@@ -1405,7 +1405,12 @@ function assessNodeCompletion(input: {
       const latestCitation = citationChecks.at(-1);
       const cited = Number(latestCitation?.cited || 0);
       const unknown = Array.isArray(latestCitation?.unknown_labels) ? latestCitation.unknown_labels.length : 0;
-      if (!latestCitation || cited < 1 || unknown > 0) {
+      const strictCitationRequired = (input.evidenceMode === "live_verified" || nodeMetadata.requires_live_verification === true)
+        && input.sessionIds.some((sessionId) => {
+          const owner = getSession(sessionId);
+          return owner ? listWebSources(rootSessionFor(owner)).some((source) => source.usability === "usable") : false;
+        });
+      if (strictCitationRequired && (!latestCitation || cited < 1 || unknown > 0)) {
         issues.push(!latestCitation
           ? "The current node collected usable Web evidence but its final response contains no verified source citation."
           : "The current node contains missing or unknown Web citations.");
