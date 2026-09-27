@@ -448,6 +448,19 @@ export function saveAgentDag(dag: AgentDagRecord, options: {
   }
   if (previousRaw) {
     const previous = normalizeDagRecord(previousRaw);
+    // A stale Runner can persist its task projection before a newer Runner's
+    // DAG write becomes visible. When the durable task is already successful,
+    // its terminal status is authoritative for the mirrored DAG node; repair
+    // the stale failure before lifecycle validation instead of rejecting the
+    // whole DAG write as an impossible mismatch.
+    for (const node of normalized.nodes) {
+      const task = getAgentTask(normalized.workspace_id, node.task_id);
+      if (task && ["completed", "skipped"].includes(task.status) &&
+        ["failed", "blocked", "cancelled"].includes(node.status)) {
+        node.status = task.status;
+        node.metadata = { ...node.metadata, stale_runner_reconciled_at: nowIso() };
+      }
+    }
     const previousNodes = new Map(previous.nodes.map((node) => [node.node_id, node]));
     const changedNodeIds = normalized.nodes.filter((node) => previousNodes.get(node.node_id)?.status !== node.status).map((node) => node.node_id);
     const repairedNode = changedNodeIds.length === 1 ? normalized.nodes.find((node) => node.node_id === changedNodeIds[0]) : null;
@@ -477,7 +490,7 @@ export function saveAgentDag(dag: AgentDagRecord, options: {
       });
     }
     if (task.status !== node.status) {
-      throw Object.assign(new Error(`Agent DAG node ${node.node_id} and AgentTask status differ.`), {
+      throw Object.assign(new Error(`Agent DAG node ${node.node_id} and AgentTask status differ (node=${node.status}, task=${task.status}).`), {
         code: "agent_dag_task_status_mismatch",
       });
     }
@@ -735,6 +748,13 @@ export function saveAgentTask(task: AgentTaskRecord, options: { recovery?: boole
   const previousRaw = relationalPrevious === undefined ? read<AgentTaskRecord>(targetFile) : relationalPrevious;
   if (previousRaw) {
     const previous = normalizeAgentTask(previousRaw);
+    // A stale Runner may finish after a newer attempt has already completed
+    // the mirrored task. Preserve the durable successful task instead of
+    // applying a late failed/cancelled write from the old Runner.
+    if (["completed", "skipped"].includes(previous.status) &&
+      ["failed", "cancelled", "blocked"].includes(normalized.status)) {
+      return previous;
+    }
     const repairFence = options.historicalReviewRepair;
     const repairDag = repairFence ? getAgentDag(normalized.workspace_id, normalized.dag_id) : null;
     const repairNode = repairDag?.nodes.find((node) => node.task_id === normalized.task_id) || null;
@@ -820,6 +840,14 @@ export function resolveAgentDagGate(input: {
   const gate = getAgentDagGate(input.workspaceId, input.gateId);
   if (!gate) throw Object.assign(new Error("Agent DAG Gate not found."), { code: "agent_dag_gate_not_found" });
   if (gate.status !== "pending") throw Object.assign(new Error("Agent DAG Gate is not pending."), { code: "agent_dag_gate_not_pending" });
+  // Dispatch-receipt gates have a deliberately narrow protocol. Validate the
+  // abandon decision before generic input-schema validation so callers receive
+  // the actionable receipt-review error, including for malformed responses.
+  if (gate.category === "dispatch_receipt" && (!input.approved || input.response?.decision !== "abandon")) {
+    throw Object.assign(new Error("A dispatch receipt Gate remains pending until the previous attempt is explicitly abandoned."), {
+      code: "agent_dag_dispatch_receipt_decision_invalid",
+    });
+  }
   if (gate.gate_type === "input") {
     const schema = isPlainObject(gate.input_schema) ? gate.input_schema : {};
     const response = input.response || {};
@@ -856,11 +884,6 @@ export function resolveAgentDagGate(input: {
         });
       }
     }
-  }
-  if (gate.category === "dispatch_receipt" && (!input.approved || input.response?.decision !== "abandon")) {
-    throw Object.assign(new Error("A dispatch receipt Gate remains pending until the previous attempt is explicitly abandoned."), {
-      code: "agent_dag_dispatch_receipt_decision_invalid",
-    });
   }
   gate.status = input.approved ? (gate.gate_type === "input" ? "submitted" : "approved") : "rejected";
   gate.response = input.response || {};

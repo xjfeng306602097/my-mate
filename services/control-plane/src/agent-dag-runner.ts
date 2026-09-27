@@ -3514,6 +3514,17 @@ export class AgentDagRunner {
         }
       }
       persistResolvedRoutes(dag);
+      // Reconcile a late stale-runner failure before deriving the DAG terminal
+      // status. A newer Runner may have durably completed the task while this
+      // in-memory snapshot still carries the older failed node projection.
+      for (const node of dag.nodes) {
+        if (!["failed", "blocked", "cancelled"].includes(node.status)) continue;
+        const durableTask = getAgentTask(dag.workspace_id, node.task_id);
+        if (durableTask && ["completed", "skipped"].includes(durableTask.status)) {
+          node.status = durableTask.status;
+          node.metadata = { ...node.metadata, stale_runner_reconciled_at: nowIso() };
+        }
+      }
       const routeFailureNodes = dag.nodes.filter((node) => node.metadata.route_failure === true);
       const routeFailureReason = routeFailureNodes.length
         ? `No outgoing route matched the completed upstream node for ${routeFailureNodes.map((node) => node.name).join(", ")}.`
@@ -5790,6 +5801,20 @@ export class AgentDagRunner {
       });
       const failureErrorCode = failure.errorCode;
       const providerBlocked = failure.disposition === "provider_configuration";
+      // Another Runner may have completed this node while this stale attempt
+      // was unwinding its provider/error path.  Do not overwrite that durable
+      // terminal result with a late failure; adopt the persisted projection and
+      // let the owner continue the DAG.
+      const persistedDagAfterFailure = getAgentDag(dag.workspace_id, dag.dag_id);
+      const persistedNodeAfterFailure = persistedDagAfterFailure?.nodes.find((candidate) => candidate.node_id === node.node_id);
+      const persistedTaskAfterFailure = getAgentTask(dag.workspace_id, task.task_id);
+      if (persistedNodeAfterFailure && persistedTaskAfterFailure &&
+        ["completed", "skipped"].includes(persistedTaskAfterFailure.status) &&
+        (node.status !== persistedTaskAfterFailure.status || task.status !== persistedTaskAfterFailure.status)) {
+        Object.assign(dag, persistedDagAfterFailure);
+        ownershipLost = true;
+        return;
+      }
       captureDagNodeEvidence({ dag, node, kind: "output", value: { error_code: failureErrorCode, message, cancelled, provider_blocked: providerBlocked, workspace_runtime_blocked: runtimeBlocked } });
       runJsonStorageTransaction(() => {
       task.status = cancelled ? "cancelled" : providerBlocked || runtimeBlocked ? "blocked" : "failed";
