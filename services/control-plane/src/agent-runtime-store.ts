@@ -1200,6 +1200,15 @@ export function saveAgentRun(run: AgentRunRecord, options: { recovery?: boolean 
   const previousRaw = relationalPrevious === undefined ? read<AgentRunRecord>(targetFile) : relationalPrevious;
   if (previousRaw) {
     const previous = normalizeAgentRun(previousRaw);
+    // A bounded attempt is immutable once it reaches a terminal state. A
+    // stale runner can still execute its catch/finally cleanup after another
+    // writer has recorded the result; preserve the durable terminal receipt
+    // instead of attempting an invalid terminal-to-terminal transition.
+    if (AGENT_RUN_LIFECYCLE.terminal.includes(previous.status) &&
+      AGENT_RUN_LIFECYCLE.terminal.includes(normalized.status) &&
+      previous.status !== normalized.status) {
+      return previous;
+    }
     assertLifecycleTransition(AGENT_RUN_LIFECYCLE, previous.status, normalized.status, options);
   }
   writePrimaryAgentRun(normalized);

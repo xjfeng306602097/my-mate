@@ -4613,6 +4613,28 @@ test("Control Plane restart recovery requires explicit abandonment before replay
   assert.equal(listAgentRuns("default").filter((run) => run.node_run_id === added.node.node_id && run.status === "completed").length, 1);
 });
 
+test("stale AgentRun cleanup cannot replace a durable terminal receipt", () => {
+  resetTestRoot();
+  configureAgents();
+  const binding = createAgentBindingSnapshot({ agentId: "worker-agent" });
+  const completed = createAgentRun({ workspaceId: "default", kind: "delegation", bindingSnapshot: binding });
+  completed.status = "completed";
+  completed.finished_at = new Date().toISOString();
+  saveAgentRun(completed);
+
+  const staleFailure = { ...completed, status: "failed" as const, error_code: "late_cleanup" };
+  assert.doesNotThrow(() => saveAgentRun(staleFailure, { recovery: true }));
+  assert.equal(listAgentRuns("default").find((run) => run.agent_run_id === completed.agent_run_id)?.status, "completed");
+
+  const failed = createAgentRun({ workspaceId: "default", kind: "delegation", bindingSnapshot: binding });
+  failed.status = "failed";
+  failed.finished_at = new Date().toISOString();
+  saveAgentRun(failed);
+  const staleCompletion = { ...failed, status: "completed" as const };
+  assert.doesNotThrow(() => saveAgentRun(staleCompletion, { recovery: true }));
+  assert.equal(listAgentRuns("default").find((run) => run.agent_run_id === failed.agent_run_id)?.status, "failed");
+});
+
 test("expired DAG lease is recovered without letting the stale Runner cancel the workflow", async () => {
   resetTestRoot();
   configureAgents();
