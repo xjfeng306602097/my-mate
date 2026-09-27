@@ -5685,7 +5685,7 @@ paths:
         schema: { type: string }
       - in: query
         name: session_id
-        required: false
+        required: true
         schema: { type: string }
     get:
       operationId: getWebSourcesBySourceId

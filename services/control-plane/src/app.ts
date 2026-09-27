@@ -52,7 +52,7 @@ import {
   getConversationEventRetentionStatus,
   getConversationEventTierMetrics,
 } from "./conversation-event-store.js";
-import { findWebSource, getWebSource, listWebSources, resolveWebCitations, rootSessionFor } from "./web-source-store.js";
+import { getWebSource, listWebSources, resolveWebCitations, rootSessionFor } from "./web-source-store.js";
 import { LatestOnlySseWriter, formatSseEvent } from "./latest-only-sse-writer.js";
 import {
   acquireConversationTurnLease,
@@ -20597,8 +20597,9 @@ export function createApp(options?: {
   app.get("/api/web-sources/:sourceId", (req: Request, res: Response) => {
     const sourceId = getSingleParam(req.params.sourceId) || "";
     const sessionId = getSingleParam(req.query.session_id);
-    const session = sessionId ? getSession(sessionId) : null;
-    const source = session ? getWebSource(rootSessionFor(session), sourceId) : findWebSource(sourceId);
+    if (!sessionId) return res.status(400).json({ code: "session_context_required", message: "session_id is required to read a Web source." });
+    const session = getSession(sessionId);
+    const source = session ? getWebSource(rootSessionFor(session), sourceId) : null;
     if (!source) return res.status(404).json({ code: "not_found", message: "Web source not found." });
     return res.json({ source });
   });
