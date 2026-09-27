@@ -2414,6 +2414,8 @@ export interface AgentVersionRecord {
   capability_policy?: {
     capability_tags: string[];
     allow_delegation: boolean;
+    /** Tools this Agent may dispatch to a child; absent preserves legacy allowed_tools. */
+    delegation_tools?: string[];
     input_contract: Record<string, unknown>;
     output_contract: Record<string, unknown>;
     acceptance_criteria: string[];
@@ -2812,6 +2814,7 @@ export interface AgentDependencyResult {
   typed_output: Record<string, unknown> | AgentDependencyTruncation;
   artifact_refs: AgentArtifactReference[];
   evidence_refs: string[];
+  sources?: Array<{ label: string; source_id: string; kind: string; url: string; title: string; retrieved_at: string; usability: string }>;
   evidence_refs_truncated?: boolean;
   evidence_refs_original_bytes?: number;
   state_revision?: number | null;
@@ -3016,6 +3019,8 @@ export interface AgentBindingSnapshot {
   tool_policy: AgentVersionRecord["tool_policy"];
   skill_policy: AgentVersionRecord["skill_policy"];
   capability_policy?: NonNullable<AgentVersionRecord["capability_policy"]>;
+  /** Immutable capability pins selected for this task-scoped binding. */
+  capability_selection?: DelegationCapabilitySelectionSnapshot;
   memory_policy: AgentVersionRecord["memory_policy"];
   context_policy: AgentVersionRecord["context_policy"];
   runtime_policy: AgentVersionRecord["runtime_policy"];
@@ -3025,6 +3030,15 @@ export interface AgentBindingSnapshot {
   delivery_policy: Record<string, unknown>;
   snapshot_digest: string;
   created_at: string;
+}
+
+export interface DelegationCapabilitySelectionSnapshot {
+  tools: string[];
+  skills: Array<{ skill_id: string; version: string; package_digest: string }>;
+  plugins: Array<{ plugin_id: string; version: string; source_digest: string; tools: string[] }>;
+  template_binding_id: string | null;
+  template_agent_id: string | null;
+  task_scoped: boolean;
 }
 
 export interface AgentRunRecord {

@@ -124,6 +124,7 @@ export let CONVERSATION_ACTIONS_DIR = path.join(DATA_DIR, "conversation-actions"
 export let BROWSER_PREVIEWS_DIR = path.join(DATA_DIR, "browser-previews");
 export let WORKSPACE_SERVICES_DIR = path.join(DATA_DIR, "workspace-services");
 export let CONVERSATION_EVENTS_DIR = path.join(DATA_DIR, "conversation-events");
+export let WEB_SOURCES_DIR = path.join(DATA_DIR, "web-sources");
 export let CONVERSATION_TURN_LEASES_DIR = path.join(DATA_DIR, "conversation-turn-leases");
 export let MCP_SERVERS_DIR = path.join(DATA_DIR, "mcp-servers");
 export let MCP_SECRETS_DIR = path.join(DATA_DIR, "mcp-secrets");

@@ -63,7 +63,7 @@ import {
   listAgentTasks,
   listAgentTeams,
 } from "./agent-orchestration-store.js";
-import { createAgentBindingSnapshot, evaluateAgentVersionReadiness, getPublishedAgentVersion, listAgentDefinitions, resolveSessionAgentBinding } from "./agent-runtime-store.js";
+import { createAgentBindingSnapshot, ensureBootstrapAgentTools, evaluateAgentVersionReadiness, getPublishedAgentVersion, listAgentDefinitions, resolveSessionAgentBinding } from "./agent-runtime-store.js";
 import { agentRolesCompatible } from "./agent-role-policy.js";
 import { isAgentAvailableForRealTask, isTestFixtureAgent } from "./test-fixture-policy.js";
 import {
@@ -86,6 +86,7 @@ import {
 } from "./task-execution-route.js";
 import { runJsonStorageTransaction } from "./storage-backend.js";
 import { AgentTaskFileCapabilityError, prepareAgentTaskFileContract } from "./agent-task-file-contract.js";
+import { taskWebCapabilityGap } from "./agent-task-web-contract.js";
 import { nowIso } from "./utils.js";
 import {
   assertWorkspacePathAllowed,
@@ -97,6 +98,9 @@ import {
 import type { SubagentProvider } from "./subagent-provider.js";
 import { AgentDependencyResultReadError, readAgentDependencyResultPage } from "./agent-dependency-result-reader.js";
 import { ConversationToolResultReadError, readConversationToolResultPage } from "./conversation-tool-result-reader.js";
+import { listDelegationCapabilities, resolveDelegationCapabilities, type DelegationCapabilitySelection } from "./delegation-capabilities.js";
+import { listWebSources, registerWebSourcesFailOpen, rootSessionFor } from "./web-source-store.js";
+import { appendConversationEvent } from "./conversation-event-store.js";
 
 const require = createRequire(import.meta.url);
 type AjvLike = { compile(schema: AnySchema): ValidateFunction };
@@ -559,13 +563,18 @@ const BUILT_IN_CONVERSATION_TOOL_DEFINITIONS = [
   },
   {
     name: "agent_list",
-    description: "List active versioned Agents and their Roles, tools, Skills, and model policy before designing a DAG.",
+    description: "List active versioned Agents and their Roles, tools, Skills, and model policy before designing a DAG. One Agent configuration can serve multiple independent parallel child runs; separate Agent definitions are not required. Use its declared role or omit role when delegating, and check its tools against each task's needs.",
     input_schema: { type: "object", properties: {}, additionalProperties: false },
   },
   {
     name: "agent_team_list",
     description: "List versioned Agent Teams available to the Main Agent for DAG planning and delegation.",
     input_schema: { type: "object", properties: {}, additionalProperties: false },
+  },
+  {
+    name: "agent_capabilities",
+    description: "Discover tools, Skills, and plugins available to delegated Agents within the current parent authority.",
+    input_schema: { type: "object", properties: { query: { type: "string", maxLength: 200 }, limit: { type: "integer", minimum: 1, maximum: 100 }, offset: { type: "integer", minimum: 0, maximum: 10000 } }, additionalProperties: false },
   },
   {
     name: "workflow_recommend",
@@ -668,6 +677,7 @@ const BUILT_IN_CONVERSATION_TOOL_DEFINITIONS = [
               },
               allowed_tools: { type: "array", maxItems: 200, items: { type: "string" } },
               allowed_skills: { type: "array", maxItems: 100, items: { type: "string" } },
+              capabilities: { type: "object", properties: { tools: { type: "array", items: { type: "string" } }, skills: { type: "array", items: { type: "string" } }, plugins: { type: "array", items: { type: "object", properties: { plugin_id: { type: "string" }, tools: { type: "array", items: { type: "string" } } }, required: ["plugin_id", "tools"], additionalProperties: false } } }, additionalProperties: false },
               input_contract: { type: "object" },
               output_contract: { type: "object" },
               acceptance_criteria: { type: "array", maxItems: 50, items: { type: "string", maxLength: 2000 } },
@@ -737,6 +747,8 @@ const BUILT_IN_CONVERSATION_TOOL_DEFINITIONS = [
         agent_version: { type: "integer", minimum: 1 },
         role: { type: "string", enum: ["orchestrator", "supervisor", "worker", "reviewer", "specialist"] },
         allowed_tools: { type: "array", maxItems: 200, items: { type: "string" } },
+        allowed_skills: { type: "array", maxItems: 100, items: { type: "string" } },
+        capabilities: { type: "object", properties: { tools: { type: "array", items: { type: "string" } }, skills: { type: "array", items: { type: "string" } }, plugins: { type: "array", items: { type: "object", properties: { plugin_id: { type: "string" }, tools: { type: "array", items: { type: "string" } } }, required: ["plugin_id", "tools"], additionalProperties: false } } }, additionalProperties: false },
         autonomy_mode: { type: "string", enum: ["review_first", "assisted", "autopilot"] },
         max_tool_rounds: { type: "integer", minimum: 1, maximum: 128 },
         max_runtime_seconds: { type: "integer", minimum: 30, maximum: 86400 },
@@ -745,7 +757,7 @@ const BUILT_IN_CONVERSATION_TOOL_DEFINITIONS = [
         reviewer_agent_version: { type: "integer", minimum: 1 },
         idempotency_key: { type: "string", minLength: 1, maxLength: 160 },
       },
-      required: ["name", "objective", "agent_id", "idempotency_key"],
+      required: ["name", "objective", "idempotency_key"],
       additionalProperties: false,
     },
   },
@@ -770,11 +782,13 @@ const BUILT_IN_CONVERSATION_TOOL_DEFINITIONS = [
               agent_version: { type: "integer", minimum: 1 },
               role: { type: "string", enum: ["orchestrator", "supervisor", "worker", "reviewer", "specialist"] },
               allowed_tools: { type: "array", maxItems: 200, items: { type: "string" } },
+              allowed_skills: { type: "array", maxItems: 100, items: { type: "string" } },
+              capabilities: { type: "object", properties: { tools: { type: "array", items: { type: "string" } }, skills: { type: "array", items: { type: "string" } }, plugins: { type: "array", items: { type: "object", properties: { plugin_id: { type: "string" }, tools: { type: "array", items: { type: "string" } } }, required: ["plugin_id", "tools"], additionalProperties: false } } }, additionalProperties: false },
               autonomy_mode: { type: "string", enum: ["review_first", "assisted", "autopilot"] },
               max_tool_rounds: { type: "integer", minimum: 1, maximum: 128 },
               max_runtime_seconds: { type: "integer", minimum: 30, maximum: 86400 },
             },
-            required: ["name", "objective", "agent_id"],
+            required: ["name", "objective"],
             additionalProperties: false,
           },
         },
@@ -787,11 +801,13 @@ const BUILT_IN_CONVERSATION_TOOL_DEFINITIONS = [
             agent_version: { type: "integer", minimum: 1 },
             role: { type: "string", enum: ["orchestrator", "supervisor", "worker", "reviewer", "specialist"] },
             allowed_tools: { type: "array", maxItems: 200, items: { type: "string" } },
+            allowed_skills: { type: "array", maxItems: 100, items: { type: "string" } },
+            capabilities: { type: "object", properties: { tools: { type: "array", items: { type: "string" } }, skills: { type: "array", items: { type: "string" } }, plugins: { type: "array", items: { type: "object", properties: { plugin_id: { type: "string" }, tools: { type: "array", items: { type: "string" } } }, required: ["plugin_id", "tools"], additionalProperties: false } } }, additionalProperties: false },
             autonomy_mode: { type: "string", enum: ["review_first", "assisted", "autopilot"] },
             max_tool_rounds: { type: "integer", minimum: 1, maximum: 128 },
             max_runtime_seconds: { type: "integer", minimum: 30, maximum: 86400 },
           },
-          required: ["name", "objective", "agent_id"],
+          required: ["name", "objective"],
           additionalProperties: false,
         },
       },
@@ -827,6 +843,15 @@ const BUILT_IN_CONVERSATION_TOOL_DEFINITIONS = [
         page_bytes: { type: "integer", minimum: 128, maximum: 16384 },
       },
       required: ["action_id", "digest", "page"],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "web_sources_list",
+    description: "List server-registered web sources for this Task. Use the returned S labels in the final answer; never invent source labels or URLs.",
+    input_schema: {
+      type: "object",
+      properties: { usability: { type: "string", enum: ["usable", "login_or_challenge", "empty", "snippet_only"] }, limit: { type: "integer", minimum: 1, maximum: 200 } },
       additionalProperties: false,
     },
   },
@@ -1270,7 +1295,7 @@ function toolRiskLevel(toolName: string, workspaceId: string): ConversationActio
   if (toolName === "workspace_apply_operations" || toolName === "workspace_run_command" || toolName === "workspace_start_service" ||
       toolName === "workspace_stop_service" || toolName === "presentation_create" ||
       toolName === "document_create" || toolName === "spreadsheet_create" || toolName === "pdf_create") return "T2";
-  if (["tool_search", "system_clock_read", "system_host_info", "system_hardware_info", "system_storage_info", "system_recycle_bin_inspect", "workspace_list", "workspace_read_text", "workspace_search", "workspace_status", "workspace_service_status", "schedule_list", "agent_list", "agent_team_list", "workflow_recommend", "dag_status", TASK_CHECKLIST_TOOL_NAME].includes(toolName)) return "T0";
+  if (["tool_search", "system_clock_read", "system_host_info", "system_hardware_info", "system_storage_info", "system_recycle_bin_inspect", "workspace_list", "workspace_read_text", "workspace_search", "workspace_status", "workspace_service_status", "schedule_list", "agent_list", "agent_team_list", "agent_capabilities", "workflow_recommend", "dag_status", "web_sources_list", TASK_CHECKLIST_TOOL_NAME].includes(toolName)) return "T0";
   if (["schedule_create", "schedule_update", "schedule_delete", "dag_propose", "dag_run", "dag_cancel", "delegate_task", "delegate_batch"].includes(toolName)) return "T1";
   if (toolName.startsWith("system_")) return "T0";
   const capabilityRisk = getCapabilityRegistry().toolRiskLevel(toolName, workspaceId);
@@ -1642,6 +1667,83 @@ function createDelegationBinding(input: Parameters<typeof createAgentBindingSnap
   }
 }
 
+function delegationSelection(value: unknown): DelegationCapabilitySelection | undefined {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return undefined;
+  const item = value as Record<string, unknown>;
+  const invalid = (label: string): never => { throw new ConversationToolError("agent_capability_selection_invalid", `${label} must be an array of non-empty strings.`); };
+  for (const label of ["tools", "skills"] as const) {
+    if (item[label] !== undefined && (!Array.isArray(item[label]) || item[label].some((v) => typeof v !== "string" || !v.trim()))) invalid(`capabilities.${label}`);
+  }
+  if (item.plugins !== undefined && (!Array.isArray(item.plugins) || item.plugins.some((raw) => {
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) return true;
+    const plugin = raw as Record<string, unknown>;
+    return typeof plugin.plugin_id !== "string" || !plugin.plugin_id.trim() || !Array.isArray(plugin.tools)
+      || plugin.tools.some((tool) => typeof tool !== "string" || !tool.trim());
+  }))) invalid("capabilities.plugins");
+  return item as unknown as DelegationCapabilitySelection;
+}
+
+function selectedTools(selection: unknown, legacy: unknown, label: string): string[] | undefined {
+  const parsed = delegationSelection(selection);
+  const modern = parsed?.tools;
+  const old = Array.isArray(legacy) ? legacy.filter((v): v is string => typeof v === "string") : undefined;
+  if (modern && old && JSON.stringify([...new Set(modern)].sort()) !== JSON.stringify([...new Set(old)].sort())) {
+    throw new ConversationToolError("agent_capability_selection_conflict", `${label} specifies conflicting capabilities.tools and allowed_tools.`);
+  }
+  return modern ?? old;
+}
+function effectiveDelegatedTools(selection: unknown, legacy: unknown, binding: ReturnType<typeof createAgentBindingSnapshot>, label: string): string[] | undefined {
+  selectedTools(selection, legacy, label);
+  return delegationSelection(selection) ? binding.tool_policy.allowed_tools : (Array.isArray(legacy) ? legacy as string[] : undefined);
+}
+
+function resolveDelegationBinding(input: {
+  workspaceId: string;
+  parentBinding: ReturnType<typeof createAgentBindingSnapshot>;
+  agentId?: unknown;
+  agentVersion?: unknown;
+  selection?: unknown;
+  role?: unknown;
+  name?: string;
+}): ReturnType<typeof createAgentBindingSnapshot> {
+  const selection = delegationSelection(input.selection);
+  if (!selection && typeof input.agentId === "string" && input.agentId.trim()) {
+    return createDelegationBinding({ workspaceId: input.workspaceId, agentId: input.agentId, agentVersion: typeof input.agentVersion === "number" ? input.agentVersion : null, bindingMode: "pinned" });
+  }
+  try {
+    return resolveDelegationCapabilities({
+      workspaceId: input.workspaceId,
+      parentBinding: input.parentBinding,
+      templateBinding: typeof input.agentId === "string" && input.agentId.trim()
+        ? createDelegationBinding({ workspaceId: input.workspaceId, agentId: input.agentId, agentVersion: typeof input.agentVersion === "number" ? input.agentVersion : null, bindingMode: "pinned" })
+        : null,
+      selection,
+      taskScoped: !(typeof input.agentId === "string" && input.agentId.trim()),
+      role: typeof input.role === "string" ? agentRole(input.role) : undefined,
+      name: input.name,
+    });
+  } catch (error) {
+    const code = error && typeof error === "object" && "code" in error && typeof error.code === "string" ? error.code : "agent_capability_gap";
+    const missing = error && typeof error === "object" && "missing_capabilities" in error && Array.isArray(error.missing_capabilities) ? error.missing_capabilities : [];
+    const message = error instanceof Error ? error.message : "Delegated Agent capabilities are unavailable.";
+    const wrapped = new ConversationToolError("agent_capability_gap", `${message} (code=${code})`);
+    Object.assign(wrapped, { recoverable: true, missing_capabilities: missing, capability_code: code });
+    throw wrapped;
+  }
+}
+
+function assertDelegatedWebCapabilities(input: Parameters<typeof prepareAgentTaskFileContract>[0] & {
+  workspaceId: string; evidenceMode?: unknown; requiresLiveVerification?: boolean; isJoinAggregator?: boolean;
+}): void {
+  const { effectiveTools } = prepareAgentTaskFileContract(input);
+  const gap = taskWebCapabilityGap({ ...input,
+    objective: [input.name, input.objective, ...(input.acceptanceCriteria || [])].join("\n"),
+    requestedTools: input.allowedTools, effectiveTools,
+    availableTools: getConversationToolDefinitions(input.workspaceId).map((tool) => tool.name),
+  });
+  if (gap) throw new ConversationToolError("agent_capability_gap", gap);
+}
+
 function enrichDynamicDagContracts(definition: DagDefinition, missionObjective: string): DagDefinition {
   const agentNodes = definition.nodes.filter((node) => node.agent_selector && node.kind !== "end");
   const requestedRoles = [
@@ -1945,6 +2047,34 @@ function assertDagDefinitionAgentAssignments(definition: DagDefinition, workspac
   }
 }
 
+function assertDagDefinitionTaskCapabilities(definition: DagDefinition, workspaceId: string, orchestratorBinding: ReturnType<typeof createAgentBindingSnapshot>): void {
+  for (const node of definition.nodes) {
+    if (!["agent_task", "reviewer", "repeat_until", "review_loop", "subworkflow"].includes(node.kind)) continue;
+    const binding = resolveDelegationBinding({
+      workspaceId,
+      parentBinding: orchestratorBinding,
+      agentId: node.agent_selector?.agent_id || undefined,
+      agentVersion: node.agent_selector?.agent_version || undefined,
+      selection: node.metadata.capabilities || (node.allowed_skills.length ? { skills: node.allowed_skills } : undefined),
+      role: node.agent_selector?.role || undefined,
+      name: node.name,
+    });
+    assertDelegatedWebCapabilities({
+      workspaceId,
+      name: node.name,
+      objective: node.objective,
+      binding,
+      orchestratorBinding,
+      allowedTools: node.metadata.allowed_tools_explicit === false ? undefined : node.allowed_tools,
+      acceptanceCriteria: node.acceptance_criteria,
+      verificationSteps: node.verification_steps,
+      evidenceMode: node.metadata.evidence_mode,
+      requiresLiveVerification: node.metadata.requires_live_verification === true,
+      isJoinAggregator: node.kind === "agent_task" && node.join_policy === "all" && node.depends_on.length > 0,
+    });
+  }
+}
+
 function assertDagEvidenceStages(definition: DagDefinition): void {
   const downstream = new Map(definition.nodes.map((node) => [node.node_id, new Set<string>()]));
   for (const node of definition.nodes) {
@@ -1982,7 +2112,7 @@ async function agentOrchestrationToolResult(session: SessionRecord, toolName: st
   if (toolName === "agent_list") {
     const availableToolNames = getConversationToolDefinitions(workspaceId).map((tool) => tool.name);
     const agents = listAgentDefinitions(workspaceId).filter((item) => item.status === "active" && isAgentAvailableForRealTask(item)).flatMap((definition) => {
-      const version = getPublishedAgentVersion(definition.agent_id, workspaceId);
+      const version = ensureBootstrapAgentTools(definition.agent_id, workspaceId);
       if (!version) return [];
       const readiness = evaluateAgentVersionReadiness(version, { workspaceId, availableToolNames });
       return [{
@@ -2081,7 +2211,12 @@ async function agentOrchestrationToolResult(session: SessionRecord, toolName: st
     const dagId = resolveConversationAgentDagId(session, String(args.dag_id));
     const dag = getAgentDag(workspaceId, dagId);
     if (!dag) throw new ConversationToolError("agent_dag_not_found", "The requested Agent DAG does not exist.");
-    return { ok: true, dag, tasks: listAgentTasks(workspaceId, dag.dag_id), messages: listAgentMessages(workspaceId, dag.dag_id), gates: listAgentDagGates(workspaceId, dag.dag_id) };
+    const sourceCounts = listWebSources(rootSessionFor(session)).reduce((counts, source) => {
+      if (source.usability === "usable") counts.usable += 1;
+      else counts.unusable += 1;
+      return counts;
+    }, { usable: 0, unusable: 0 });
+    return { ok: true, dag, tasks: listAgentTasks(workspaceId, dag.dag_id), messages: listAgentMessages(workspaceId, dag.dag_id), gates: listAgentDagGates(workspaceId, dag.dag_id), web_sources: sourceCounts };
   }
   if (toolName === "dag_cancel") {
     const reason = typeof args.reason === "string" ? args.reason : "Cancelled by Main Agent.";
@@ -2095,6 +2230,17 @@ async function agentOrchestrationToolResult(session: SessionRecord, toolName: st
     return await agentDagExecutionHandler({ workspaceId, dagId, operation: "run" });
   }
   const orchestratorBinding = resolveSessionAgentBinding(session);
+  if (toolName === "agent_capabilities") {
+    const catalog = listDelegationCapabilities({ workspaceId, parentBinding: orchestratorBinding });
+    const query = typeof args.query === "string" ? args.query.trim().toLocaleLowerCase() : "";
+    const capabilityItems = [...catalog.tools, ...catalog.skills, ...catalog.plugins];
+    const filtered = query
+      ? capabilityItems.filter((item) => JSON.stringify(item).toLocaleLowerCase().includes(query))
+      : capabilityItems;
+    const offset = typeof args.offset === "number" ? args.offset : 0;
+    const limit = typeof args.limit === "number" ? args.limit : 50;
+    return { ok: true, capabilities: filtered.slice(offset, offset + limit), count: filtered.length, offset, limit };
+  }
   if (orchestratorBinding.agent_role !== "orchestrator") {
     throw new ConversationToolError("agent_role_not_orchestrator", "Only a Main Agent with role=orchestrator can create or delegate Agent DAG work.");
   }
@@ -2146,6 +2292,8 @@ async function agentOrchestrationToolResult(session: SessionRecord, toolName: st
           ? args.initial_state as Record<string, unknown>
           : {}),
       };
+      assertDagDefinitionAgentAssignments(definition, workspaceId);
+      assertDagDefinitionTaskCapabilities(definition, workspaceId, orchestratorBinding);
       const assignments = definition.nodes.filter((node) => node.agent_selector).map((node) => ({
         node_id: node.node_id,
         node_name: node.name,
@@ -2331,6 +2479,7 @@ async function agentOrchestrationToolResult(session: SessionRecord, toolName: st
             // published policy at confirmation time. Preserve the distinction
             // from an explicit [] least-privilege restriction.
             allowed_tools_explicit: Object.prototype.hasOwnProperty.call(node, "allowed_tools"),
+            ...(node.capabilities && typeof node.capabilities === "object" && !Array.isArray(node.capabilities) ? { capabilities: node.capabilities as Record<string, unknown> } : {}),
             requires_upstream_evidence: node.requires_upstream_evidence === true,
             evidence_mode: ["simulated", "live_verified", "mixed"].includes(String(node.evidence_mode))
               ? String(node.evidence_mode)
@@ -2362,7 +2511,7 @@ async function agentOrchestrationToolResult(session: SessionRecord, toolName: st
       policy: args.policy && typeof args.policy === "object" && !Array.isArray(args.policy) ? args.policy as DagDefinition["policy"] : {},
       metadata: { team_id: typeof args.team_id === "string" ? args.team_id : null },
       created_at: nowIso(),
-    });
+    }, { allowUnassignedAgentSelectors: true });
     // Models occasionally omit the Agent selector on a fan-in node even when
     // every sibling explicitly names the same Agent. Repair that unambiguous
     // omission before validation; conflicting or wholly unassigned graphs
@@ -2403,6 +2552,9 @@ async function agentOrchestrationToolResult(session: SessionRecord, toolName: st
     }));
     const intentObjective = session.current_goal?.trim() || session.mission_spec_contract?.objective?.trim() || definition.objective;
     const intentConformance = evaluateExplicitDagIntentConformance({ objective: intentObjective, definition });
+    // Invalid drafts remain reviewable as diagnostics; they cannot be confirmed
+    // or executed. Validate capabilities once the proposal satisfies user intent.
+    if (intentConformance.status !== "failed") assertDagDefinitionTaskCapabilities(definition, workspaceId, orchestratorBinding);
     const proposal = createDagProposal({
       missionId: session.mission_spec_contract?.missionId || session.session_id,
       sessionId: session.session_id,
@@ -2454,7 +2606,7 @@ async function agentOrchestrationToolResult(session: SessionRecord, toolName: st
         "This Task requires one reviewable durable DAG. Submit every parallel Agent as a sibling node in one dag_propose call; do not create separate top-level delegate_task DAGs.",
       );
     }
-    const binding = createDelegationBinding({ workspaceId, agentId: String(args.agent_id), agentVersion: typeof args.agent_version === "number" ? args.agent_version : null, bindingMode: "pinned" });
+    const binding = resolveDelegationBinding({ workspaceId, parentBinding: parentDag?.orchestrator_binding || orchestratorBinding, agentId: args.agent_id, agentVersion: args.agent_version, selection: args.capabilities, role: args.role, name: String(args.name) });
     const parentTools =
       parentDag?.orchestrator_binding.tool_policy.allowed_tools ||
       orchestratorBinding.tool_policy.allowed_tools;
@@ -2472,33 +2624,28 @@ async function agentOrchestrationToolResult(session: SessionRecord, toolName: st
       binding,
       role: delegatedBindingRole(args.role, binding, String(args.name)),
       requestedAutonomy: autonomyMode(args.autonomy_mode),
-      ...(Array.isArray(args.allowed_tools) ? { allowedTools: args.allowed_tools as string[] } : {}),
+      ...(effectiveDelegatedTools(args.capabilities, args.allowed_tools, binding, String(args.name)) ? { allowedTools: effectiveDelegatedTools(args.capabilities, args.allowed_tools, binding, String(args.name)) } : {}),
       maxToolRounds: typeof args.max_tool_rounds === "number" ? args.max_tool_rounds : undefined,
       maxRuntimeSeconds: typeof args.max_runtime_seconds === "number" ? args.max_runtime_seconds : undefined,
     };
-    prepareAgentTaskFileContract({ ...taskSpec, orchestratorBinding,
-      acceptanceCriteria: binding.capability_policy?.acceptance_criteria,
-      verificationSteps: binding.capability_policy?.verification_steps,
-    });
+    assertDelegatedWebCapabilities({ ...taskSpec, orchestratorBinding, workspaceId });
     let dag;
     let added;
     let reviewerTaskId: string | null = null;
     let reviewer;
     if (args.require_reviewer === true) {
       if (typeof args.reviewer_agent_id !== "string" || !args.reviewer_agent_id.trim()) throw new ConversationToolError("reviewer_agent_required", "require_reviewer=true requires reviewer_agent_id.");
+      const reviewerBinding = resolveDelegationBinding({ workspaceId, parentBinding: parentDag?.orchestrator_binding || orchestratorBinding, agentId: args.reviewer_agent_id, agentVersion: args.reviewer_agent_version, selection: args.capabilities, role: "reviewer", name: `Review: ${String(args.name)}` });
       reviewer = {
         name: `Review: ${String(args.name)}`,
         objective: `Independently verify the delegated result for: ${String(args.objective)}. Report evidence, defects, and whether the result is acceptable.`,
-        binding: createDelegationBinding({ workspaceId, agentId: args.reviewer_agent_id, agentVersion: typeof args.reviewer_agent_version === "number" ? args.reviewer_agent_version : null, bindingMode: "pinned" }),
+        binding: reviewerBinding,
         role: "reviewer" as const,
         requestedAutonomy: "review_first" as const,
-        ...(Array.isArray(args.allowed_tools) ? { allowedTools: args.allowed_tools as string[] } : {}),
+        ...(effectiveDelegatedTools(args.capabilities, args.allowed_tools, reviewerBinding, `Review: ${String(args.name)}`) ? { allowedTools: effectiveDelegatedTools(args.capabilities, args.allowed_tools, reviewerBinding, `Review: ${String(args.name)}`) } : {}),
       };
       delegatedBindingRole("reviewer", reviewer.binding, reviewer.name);
-      prepareAgentTaskFileContract({ ...reviewer, orchestratorBinding,
-        acceptanceCriteria: reviewer.binding.capability_policy?.acceptance_criteria,
-        verificationSteps: reviewer.binding.capability_policy?.verification_steps,
-      });
+      prepareAgentTaskFileContract({ ...reviewer, orchestratorBinding });
     }
     if (subagentProvider) {
       const spawned = await subagentProvider.spawn({
@@ -2574,12 +2721,7 @@ async function agentOrchestrationToolResult(session: SessionRecord, toolName: st
     const synthesis = args.synthesis as Record<string, unknown>;
     const batchAutonomy = args.autonomy_mode;
     const resolvedTasks = tasks.map((task) => {
-      const binding = createDelegationBinding({
-        workspaceId,
-        agentId: String(task.agent_id),
-        agentVersion: typeof task.agent_version === "number" ? task.agent_version : null,
-        bindingMode: "pinned",
-      });
+      const binding = resolveDelegationBinding({ workspaceId, parentBinding: parentDag?.orchestrator_binding || orchestratorBinding, agentId: task.agent_id, agentVersion: task.agent_version, selection: task.capabilities, role: task.role, name: String(task.name) });
       const parentTools =
         parentDag?.orchestrator_binding.tool_policy.allowed_tools ||
         orchestratorBinding.tool_policy.allowed_tools;
@@ -2594,20 +2736,15 @@ async function agentOrchestrationToolResult(session: SessionRecord, toolName: st
       const role = delegatedBindingRole(task.role, binding, String(task.name));
       return { task, binding, role };
     });
-    const synthesisBinding = createDelegationBinding({
-      workspaceId,
-      agentId: String(synthesis.agent_id),
-      agentVersion: typeof synthesis.agent_version === "number" ? synthesis.agent_version : null,
-      bindingMode: "pinned",
-    });
+    const synthesisBinding = resolveDelegationBinding({ workspaceId, parentBinding: parentDag?.orchestrator_binding || orchestratorBinding, agentId: synthesis.agent_id, agentVersion: synthesis.agent_version, selection: synthesis.capabilities, role: synthesis.role, name: String(synthesis.name) });
     const synthesisRole = delegatedBindingRole(synthesis.role, synthesisBinding, String(synthesis.name));
     // Validate the entire batch before either spawning or persisting any sibling.
     for (const { task, binding } of [...resolvedTasks, { task: synthesis, binding: synthesisBinding }]) {
-      prepareAgentTaskFileContract({
+      assertDelegatedWebCapabilities({
+        workspaceId,
         name: String(task.name), objective: String(task.objective), binding, orchestratorBinding,
         allowedTools: Array.isArray(task.allowed_tools) ? task.allowed_tools as string[] : undefined,
-        acceptanceCriteria: binding.capability_policy?.acceptance_criteria,
-        verificationSteps: binding.capability_policy?.verification_steps,
+        isJoinAggregator: task === synthesis,
       });
     }
     const idempotencyKey = String(args.idempotency_key);
@@ -2635,7 +2772,7 @@ async function agentOrchestrationToolResult(session: SessionRecord, toolName: st
             binding,
             role,
             requestedAutonomy: autonomyMode(task.autonomy_mode ?? batchAutonomy),
-            ...(Array.isArray(task.allowed_tools) ? { allowedTools: task.allowed_tools as string[] } : {}),
+            ...(effectiveDelegatedTools(task.capabilities, task.allowed_tools, binding, String(task.name)) ? { allowedTools: effectiveDelegatedTools(task.capabilities, task.allowed_tools, binding, String(task.name)) } : {}),
             maxToolRounds: typeof task.max_tool_rounds === "number" ? task.max_tool_rounds : undefined,
             maxRuntimeSeconds: typeof task.max_runtime_seconds === "number" ? task.max_runtime_seconds : undefined,
           })),
@@ -2645,7 +2782,7 @@ async function agentOrchestrationToolResult(session: SessionRecord, toolName: st
             binding: synthesisBinding,
             role: synthesisRole,
             requestedAutonomy: autonomyMode(synthesis.autonomy_mode ?? batchAutonomy),
-            ...(Array.isArray(synthesis.allowed_tools) ? { allowedTools: synthesis.allowed_tools as string[] } : {}),
+            ...(effectiveDelegatedTools(synthesis.capabilities, synthesis.allowed_tools, synthesisBinding, String(synthesis.name)) ? { allowedTools: effectiveDelegatedTools(synthesis.capabilities, synthesis.allowed_tools, synthesisBinding, String(synthesis.name)) } : {}),
             maxToolRounds: typeof synthesis.max_tool_rounds === "number" ? synthesis.max_tool_rounds : undefined,
             maxRuntimeSeconds: typeof synthesis.max_runtime_seconds === "number" ? synthesis.max_runtime_seconds : undefined,
           },
@@ -2973,6 +3110,9 @@ export async function executeConversationTool(input: {
       : capabilityExecutor || "control-plane",
   });
   await emit(action, "running");
+  if (input.call.name === "web_search") {
+    appendConversationEvent({ workspaceId, sessionId: input.session.session_id, type: "web.search_started", payload: { action_id: action.action_id, query: String(input.call.arguments.query || ""), allowed_domains: input.call.arguments.allowed_domains || null } });
+  }
   assertExecutionActive();
   try {
     if (executionPolicy?.idempotency_required && !idempotencyKey) {
@@ -3063,13 +3203,15 @@ export async function executeConversationTool(input: {
         const result = { ...structuredClone(cached), cache_hit: true };
         assertExecutionActive();
         const completed = completeConversationAction({ action, result });
+        const registration = registerWebSourcesFailOpen({ session: input.session, action: completed });
+        const labeled = registration.result;
         await emit(completed, "succeeded", "Using webpage already read in this turn");
         return {
           tool_call_id: input.call.id,
           tool_name: input.call.name,
           action_id: action.action_id,
           is_error: false,
-          content: result,
+          content: labeled,
         };
       }
       const blockedReason = request ? webState.blocked_hosts.get(request.target.hostname) : null;
@@ -3236,6 +3378,13 @@ export async function executeConversationTool(input: {
       page: input.call.arguments.page,
       pageBytes: input.call.arguments.page_bytes,
     });
+    else if (input.call.name === "web_sources_list") {
+      const sources = listWebSources(rootSessionFor(input.session), {
+        usability: input.call.arguments.usability as "usable" | "login_or_challenge" | "empty" | "snippet_only" | undefined,
+      });
+      const limit = Math.max(1, Math.min(200, Number(input.call.arguments.limit || 50)));
+      result = { ok: true, sources: sources.slice(0, limit).map((source) => ({ label: source.label, source_id: source.source_id, kind: source.kind, url: source.url, title: source.title, retrieved_at: source.retrieved_at, usability: source.usability, action_id: source.action_id })), total: sources.length };
+    }
     else if (input.call.name === TASK_CHECKLIST_TOOL_NAME) result = updateTaskChecklist(input.session, input.call.arguments);
     else if (input.call.name === "system_recycle_bin_inspect") result = await inspectRecycleBin(input.call.arguments);
     else if (input.call.name === "desktop_application_open") {
@@ -3357,7 +3506,7 @@ export async function executeConversationTool(input: {
     }
     else if (input.call.name === "workspace_status") result = conversationWorkspaceStatus(input.session, workspaceScopes);
     else if (input.call.name.startsWith("schedule_")) result = scheduleToolResult(input.session, input.call.name, input.call.arguments);
-    else if (["agent_list", "agent_team_list", "workflow_recommend", "dag_propose", "dag_status", "dag_run", "dag_cancel", "delegate_task", "delegate_batch"].includes(input.call.name)) result = await agentOrchestrationToolResult(input.session, input.call.name, input.call.arguments);
+    else if (["agent_list", "agent_team_list", "agent_capabilities", "workflow_recommend", "dag_propose", "dag_status", "dag_run", "dag_cancel", "delegate_task", "delegate_batch"].includes(input.call.name)) result = await agentOrchestrationToolResult(input.session, input.call.name, input.call.arguments);
     else if (capabilityExecutor === "desktop" || capabilityExecutor === "browser") {
       if (!input.onDesktopCapability) {
         throw new ConversationToolError(
@@ -3503,13 +3652,21 @@ export async function executeConversationTool(input: {
     }
     assertExecutionActive();
     const completed = completeConversationAction({ action, result });
+    const registration = registerWebSourcesFailOpen({ session: input.session, action: completed });
+    const labeledResult = registration.result;
+    if (input.call.name === "web_fetch" || input.call.name === "browser_snapshot") {
+      appendConversationEvent({ workspaceId, sessionId: input.session.session_id, type: "web.page_opened", payload: { action_id: action.action_id, url: String(result.url || input.call.arguments.url || ""), http_status: result.status ?? null, evidence_kind: result.evidence_kind || null, truncated: result.truncated === true, usability: registration.sources[0]?.usability || null } });
+    }
+    if (input.call.name === "web_search") {
+      appendConversationEvent({ workspaceId, sessionId: input.session.session_id, type: "web.search_completed", payload: { action_id: action.action_id, provider: result.provider || null, search_status: result.search_status || null, result_count: Array.isArray(result.results) ? result.results.length : 0 } });
+    }
     await emit(completed, "succeeded");
     return {
       tool_call_id: input.call.id,
       tool_name: input.call.name,
       action_id: action.action_id,
       is_error: false,
-      content: result,
+      content: labeledResult,
     };
   } catch (error) {
     if (input.signal?.aborted) assertExecutionActive();

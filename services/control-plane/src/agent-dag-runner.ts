@@ -25,6 +25,7 @@ import {
 } from "./agent-orchestration-store.js";
 import { createAgentRun, listAgentRuns, saveAgentRun } from "./agent-runtime-store.js";
 import { listConversationActions } from "./conversation-action-store.js";
+import { listWebSources, rootSessionFor } from "./web-source-store.js";
 import { appendAgentRunEvent } from "./agent-run-event-store.js";
 import { appendAgentDagEvent, appendAgentDagRouteDecision, listAgentDagEvents, listLatestAgentDagRouteEvents } from "./agent-dag-event-store.js";
 import { captureAgentDagEvidence } from "./agent-dag-evidence-store.js";
@@ -43,6 +44,8 @@ import type { AgentArtifactReference, AgentDagCondition, AgentDagEventRecord, Ag
 import { isPlainObject, nowIso } from "./utils.js";
 import { expectedContractArtifacts, normalizeContractSchema } from "./dag-state-contract.js";
 import { explicitDagArtifactPaths, inferExplicitWorkspaceFileDeliverables, WORKSPACE_FILE_DESTINATION } from "./agent-task-file-contract.js";
+import { requiresTaskWebEvidence, WEB_EVIDENCE_TOOLS } from "./agent-task-web-contract.js";
+import { assertDelegationCapabilitySelection } from "./delegation-capabilities.js";
 import {
   acquireAgentDagLease,
   assertAgentDagLeaseFence,
@@ -101,7 +104,6 @@ const ALWAYS_BLOCKED_CHILD_TOOLS = new Set([
 ]);
 const DELEGATION_TOOLS = new Set(["dag_create", "dag_add_task", "dag_run", "dag_cancel", "delegate_task"]);
 const WRITE_TOOLS = new Set(["workspace_apply_operations", "workspace_run_command"]);
-const WEB_EVIDENCE_TOOLS = new Set(["web_search", "web_fetch", "browser_navigate", "browser_snapshot"]);
 const WORKSPACE_AUTHORIZATION_GATE_CATEGORY = "workspace_authorization";
 const WORKSPACE_RUNTIME_GATE_CATEGORY = "workspace_runtime";
 const PROVIDER_CONFIGURATION_GATE_CATEGORY = "provider_configuration";
@@ -125,7 +127,8 @@ const activeLeaseByDagId = new Map<string, AgentDagExecutionLease>();
 const activeAuthorityByDagId = new Map<string, WorkflowAuthorityClaim>();
 const activeControllerByDagId = new Map<string, AbortController>();
 
-const WEB_LOGIN_OR_CHALLENGE = /(?:\blogin\b|\bsign[ -]?in\b|\bcaptcha\b|\bchallenge\b|\bverify you are human\b|\baccess denied\b|\bchecking your browser\b|登录|登陆|验证码|人机验证|验证您是人类)/iu;
+const WEB_LOGIN_OR_CHALLENGE = /(?:\b(?:please\s+)?(?:log\s+in|sign\s+in)\s+(?:to|before|for)\b|\b(?:captcha|challenge|access\s+denied|verify\s+you\s+are\s+human|checking\s+your\s+browser)\b|(?:请登录|登录后|登陆后|验证码|人机验证|验证您是人类))/iu;
+const WEB_LOGIN_ONLY_PAGE = /^\s*(?:login|sign[ -]?in)\s*$|^\s*(?:登录|登陆)[^。.!?\n]{0,20}\s*$/iu;
 
 /**
  * A successful tool action is only transport evidence. A research node needs
@@ -136,38 +139,45 @@ export function usableWebEvidence(actions: Array<{
   tool_name: string;
   status: string;
   result?: Record<string, unknown> | null;
-}>): { usable: boolean; reason: "source_content" | "login_or_challenge" | "empty_content" | "search_only" | "unavailable" } {
+}>): { usable: boolean; reason: "source_content" | "login_or_challenge" | "empty_content" | "search_only" | "no_results" | "unavailable" } {
   let sawSearch = false;
+  let sawNoResults = false;
   let sawRejectedContent = false;
+  let sawInsufficientContent = false;
   for (const action of actions) {
     if (action.status !== "succeeded" || !action.result) continue;
     const result = action.result;
     if (action.tool_name === "web_search") {
       sawSearch = true;
-      if (result.ok !== true || result.search_status === "no_results" || result.search_status === "unavailable") continue;
+      if (result.ok !== true || result.search_status === "no_results") sawNoResults = true;
       continue;
     }
-    if (action.tool_name !== "web_fetch" && action.tool_name !== "browser_snapshot") continue;
+    if (action.tool_name !== "web_fetch" && action.tool_name !== "browser_snapshot" && action.tool_name !== "browser_navigate") continue;
     if (action.tool_name === "web_fetch" && result.ok !== true) continue;
     const text = [result.content, result.text, result.body, result.description]
       .filter((value): value is string => typeof value === "string")
       .join("\n")
       .replace(/\s+/gu, " ")
       .trim();
-    const pageIdentity = [result.url, result.title]
-      .filter((value): value is string => typeof value === "string")
-      .join("\n");
-    // Check the URL/title and only the page lead. A normal article may discuss
-    // login or CAPTCHA later without being a login/challenge page itself.
-    if (WEB_LOGIN_OR_CHALLENGE.test(`${pageIdentity}\n${text.slice(0, 600)}`)) {
+    if (!text) continue;
+    // URL/title labels are navigation metadata, not page evidence. Only reject
+    // explicit challenge language in the body, or a page containing just a
+    // login label. A factual page may mention login in its navigation.
+    if (WEB_LOGIN_OR_CHALLENGE.test(text) || WEB_LOGIN_ONLY_PAGE.test(text)) {
       sawRejectedContent = true;
       continue;
     }
-    if (text.length >= 120) return { usable: true, reason: "source_content" };
-    sawRejectedContent = true;
+    const words = text.match(/[\p{L}\p{N}]{2,}/gu) || [];
+    const hasNumber = /\d/u.test(text);
+    if (text.length >= 8 && (words.length >= 4 || (hasNumber && words.length >= 2))) {
+      return { usable: true, reason: "source_content" };
+    }
+    sawInsufficientContent = true;
   }
   if (sawRejectedContent) return { usable: false, reason: "login_or_challenge" };
+  if (sawNoResults) return { usable: false, reason: "no_results" };
   if (sawSearch) return { usable: false, reason: "search_only" };
+  if (sawInsufficientContent) return { usable: false, reason: "empty_content" };
   return { usable: false, reason: "empty_content" };
 }
 
@@ -840,6 +850,20 @@ function explicitRouteState(
   return { explicit: true, satisfied, resolved };
 }
 
+function unmatchedRouteSources(
+  dag: AgentDagRecord,
+  node: AgentDagNode,
+  routeEvents: Map<string, AgentDagEventRecord<AgentDagRouteDecision>>,
+): AgentDagEventRecord<AgentDagRouteDecision>[] {
+  const incoming = dag.edges.filter((edge) => edge.to_node_id === node.node_id);
+  const sourceIds = [...new Set(incoming.map((edge) => edge.from_node_id))];
+  return sourceIds
+    .map((sourceId) => routeEvents.get(sourceId))
+    .filter((event): event is AgentDagEventRecord<AgentDagRouteDecision> => Boolean(
+      event && event.payload.reason === "no_matching_edge" && event.payload.selected_edge_ids.length === 0,
+    ));
+}
+
 function retryNotBefore(node: AgentDagNode): number {
   const value = typeof node.metadata.retry_not_before === "string"
     ? Date.parse(node.metadata.retry_not_before)
@@ -850,7 +874,7 @@ function retryNotBefore(node: AgentDagNode): number {
 function isRetryableNodeFailure(errorCode: string): boolean {
   if (!errorCode) return true;
   if (/cancel|abort|rejected/iu.test(errorCode)) return false;
-  if (/budget|contract|schema|permission|unauthori[sz]ed|forbidden|invalid|missing|not_found|unavailable_tool|role_binding/iu.test(errorCode)) return false;
+  if (/budget|contract|schema|permission|unauthori[sz]ed|forbidden|invalid|missing|not_found|unavailable_tool|role_binding|snapshot_replaced/iu.test(errorCode)) return false;
   return true;
 }
 
@@ -1046,9 +1070,20 @@ function nodeExecutionSessionIds(dag: AgentDagRecord, node: AgentDagNode): strin
 }
 
 function nodeEvidenceRefs(dag: AgentDagRecord, node: AgentDagNode): string[] {
-  return conversationActionsAcross(nodeExecutionSessionIds(dag, node))
+  const sessionIds = nodeExecutionSessionIds(dag, node);
+  const actions = conversationActionsAcross(sessionIds)
     .filter((action) => action.status === "succeeded")
     .map((action) => action.action_id);
+  const sourceRefs = new Set<string>();
+  for (const sessionId of sessionIds) {
+    const session = getSession(sessionId);
+    if (!session) continue;
+    const actionIds = new Set(actions);
+    for (const source of listWebSources(rootSessionFor(session))) {
+      if (actionIds.has(source.action_id) && source.usability === "usable") sourceRefs.add(`web-source:${source.source_id}`);
+    }
+  }
+  return [...actions, ...sourceRefs];
 }
 
 function assertExecutionEvidence(task: AgentTaskRecord, sessionIds: string[], output: Record<string, unknown>): void {
@@ -1097,6 +1132,37 @@ interface NodeCompletionAssessment {
   web_evidence_reason?: string;
 }
 
+/**
+ * Keep recovery language tied to the actual failure class. A blocked result
+ * is not the same thing as a transient Provider interruption: retrying the
+ * former without changing its inputs just repeats the same failure.
+ */
+function completionRecoveryReason(assessment: NodeCompletionAssessment): "evidence_incomplete" | "missing_web_tools" | "web_evidence_unusable" | "workspace_authorization" | "agent_failure" {
+  if (assessment.web_tools_unavailable) return "missing_web_tools";
+  if (assessment.web_evidence_unusable) return "web_evidence_unusable";
+  if (assessment.failed) return "agent_failure";
+  if (assessment.blocked && assessment.issues.some((issue) => /Workspace write permission|authorization/iu.test(issue))) return "workspace_authorization";
+  return "evidence_incomplete";
+}
+
+function completionRecoveryPrompt(assessment: NodeCompletionAssessment, attempt: number): string {
+  const reason = completionRecoveryReason(assessment);
+  const details = assessment.issues.join(" ").slice(0, 800);
+  if (reason === "missing_web_tools") {
+    return `This step was not completed because it needs Web tools that were not available (attempt ${attempt}). Retry only after the Agent has web_search/web_fetch, or keep the partial result and stop.`;
+  }
+  if (reason === "web_evidence_unusable") {
+    return `This step was not completed because the Web evidence was not usable (attempt ${attempt}). Retry after changing the search or source, or keep the partial result and stop. Details: ${details}`;
+  }
+  if (reason === "workspace_authorization") {
+    return `This step was not completed because Workspace write authorization is missing (attempt ${attempt}). Grant write access before retrying, or keep the partial result and stop.`;
+  }
+  if (reason === "agent_failure") {
+    return `This step reported a failed execution (attempt ${attempt}). Retry after correcting the failure, or keep the partial result and stop. Details: ${details}`;
+  }
+  return `This step was not marked complete because its required evidence or validation is incomplete (attempt ${attempt}). Retry only after supplying the missing evidence or changing the input; retrying the same input will repeat the block. You can also keep the recorded partial result or stop. Details: ${details}`;
+}
+
 /** Web tools this step's Agent is allowed, whatever its task was later narrowed to. */
 function agentWebTools(task: AgentTaskRecord): string[] {
   const denied = new Set(task.binding_snapshot.tool_policy.denied_tools);
@@ -1113,7 +1179,7 @@ function webEvidenceStepWithoutWebTools(dag: AgentDagRecord, task: AgentTaskReco
   return needsWeb && !allowedTools(dag, task, node).some((tool) => WEB_EVIDENCE_TOOLS.has(tool));
 }
 
-function semanticResultFailure(value: unknown, summary: string): { status: "blocked" | "failed"; reason: string } | null {
+export function semanticResultFailure(value: unknown, summary: string): { status: "blocked" | "failed"; reason: string } | null {
   const records: Record<string, unknown>[] = [];
   const visit = (candidate: unknown, depth = 0): void => {
     if (!candidate || typeof candidate !== "object" || Array.isArray(candidate) || depth > 3) return;
@@ -1159,6 +1225,12 @@ function semanticResultFailure(value: unknown, summary: string): { status: "bloc
     /\bunavailable\b.{0,120}\bprevent(?:s|ed|ing)?\b/iu.test(text)
   ) {
     return { status: "blocked", reason: "Worker narrative explicitly reports a blocked outcome." };
+  }
+  if (
+    /(?:本轮|本次|当前|该)(?:任务|交付|结果|报告)?[^。！？\n]{0,80}(?:未达标|不达标|未完成|无法完成|不应被(?:标记|视为)[^。！？\n]{0,20}(?:已完成|完成)|证据不足|数据不完整)/iu.test(text)
+    || /(?:不应被(?:标记|视为)[^。！？\n]{0,20}(?:已完成|完成)|未达成(?:验收|交付)?标准|验收标准[^。！？\n]{0,80}(?:未达成|未满足))/iu.test(text)
+  ) {
+    return { status: "blocked", reason: "Worker narrative explicitly reports an unmet completion requirement." };
   }
   return null;
 }
@@ -1307,10 +1379,8 @@ function assessNodeCompletion(input: {
   const isJoinAggregator = input.node?.kind === "agent_task"
     && input.node.join_policy === "all"
     && input.node.depends_on.length > 0;
-  const requiresWebEvidence = !simulated && (explicitLiveVerification || (!isJoinAggregator && (
-    /\b(?:research|investigate|compare|survey|latest|current|today|weather|live)\b/iu.test(objective) ||
-    /(?:权威|实时|今天|今日|调研|研究|搜索|检索|竞品|最新|天气)/u.test(objective)
-  )));
+  const requiresWebEvidence = requiresTaskWebEvidence({ objective, evidenceMode: simulated ? "simulated" : input.evidenceMode,
+    requiresLiveVerification: explicitLiveVerification, isJoinAggregator });
   const webActions = requiresWebEvidence
     ? conversationActionsAcross(input.sessionIds).filter((action) => WEB_EVIDENCE_TOOLS.has(action.tool_name) && action.status === "succeeded")
     : [];
@@ -1322,9 +1392,11 @@ function assessNodeCompletion(input: {
     if (!webEvidence.usable) {
       const reason = webEvidence.reason === "login_or_challenge"
         ? "a login or challenge page was returned"
-        : webEvidence.reason === "search_only"
-          ? "only search results were returned"
-          : "no readable source content was recorded";
+        : webEvidence.reason === "no_results"
+          ? "the Web search returned no results"
+          : webEvidence.reason === "search_only"
+            ? "only search results were returned"
+            : "no readable source content was recorded";
       issues.push(`The current node requires usable Web evidence, but ${reason}.`);
     }
   } else if (isJoinAggregator && nodeMetadata.requires_upstream_evidence === true && input.node && input.dag) {
@@ -1683,8 +1755,14 @@ function reviewerEvidenceBundle(dag: AgentDagRecord, node: AgentDagNode, selecti
   return evidence;
 }
 
-export function typedDependencyResult(result: AgentResultRecord, node: AgentDagNode, taskId: string): AgentDependencyResult {
+export function typedDependencyResult(result: AgentResultRecord, node: AgentDagNode, taskId: string, sourceRootSessionId?: string): AgentDependencyResult {
   const typedOutput = result.typed_output ?? result.output;
+  const sourceRefs = (Array.isArray(result.evidence_refs) ? result.evidence_refs : []).filter((ref): ref is string => typeof ref === "string" && ref.startsWith("web-source:"));
+  const sourceRecords = sourceRefs.flatMap((ref) => {
+    const source = ref.slice("web-source:".length);
+    if (!sourceRootSessionId) return [];
+    return listWebSources(sourceRootSessionId).filter((item) => item.source_id === source).map((item) => ({ label: item.label, source_id: item.source_id, kind: item.kind, url: item.url, title: item.title, retrieved_at: item.retrieved_at, usability: item.usability }));
+  }).slice(0, 30);
   return {
     schema_version: result.schema_version === 1 ? 1 : 0,
     producer_node_id: result.producer_node_id ?? node.node_id,
@@ -1699,6 +1777,7 @@ export function typedDependencyResult(result: AgentResultRecord, node: AgentDagN
     typed_output: typedOutput,
     artifact_refs: result.artifact_refs as AgentArtifactReference[],
     evidence_refs: Array.isArray(result.evidence_refs) ? result.evidence_refs.filter((ref): ref is string => typeof ref === "string") : [],
+    sources: sourceRecords,
     generated_at: result.generated_at ?? result.created_at,
   };
 }
@@ -1877,6 +1956,8 @@ export function limitDependencyResultBundle(bundle: AgentDependencyResultBundle)
 }
 
 export function dependencyResultBundle(dag: AgentDagRecord, node: AgentDagNode): AgentDependencyResultBundle {
+  const dagSession = getSession(dag.session_id);
+  const sourceRootSessionId = dagSession ? rootSessionFor(dagSession) : dag.session_id;
   const bundle: AgentDependencyResultBundle = {
     schema_version: 1,
     dag_id: dag.dag_id,
@@ -1940,7 +2021,7 @@ export function dependencyResultBundle(dag: AgentDagRecord, node: AgentDagNode):
           ...(legacyFallback ? { legacy_fallback: true } : {}),
         } : null,
         result: result ? {
-          ...typedDependencyResult(result, dependency || ({ node_id: dependencyId } as AgentDagNode), task?.task_id || result.task_id),
+          ...typedDependencyResult(result, dependency || ({ node_id: dependencyId } as AgentDagNode), task?.task_id || result.task_id, sourceRootSessionId),
           state_revision: result.state_revision ?? null,
         } : dependency?.kind === "human_gate" && dependency.metadata.gate_status
           ? { status: dependency.status, typed_output: { gate_id: dependency.metadata.gate_id, gate_status: dependency.metadata.gate_status, response: dependency.metadata.gate_response || {} }, artifact_refs: [], evidence_refs: [`agent-dag-gate:${dependency.metadata.gate_id}`] }
@@ -3087,11 +3168,26 @@ export class AgentDagRunner {
         const dependencySkipped = frontier.dependencySkipped;
         for (const node of dependencySkipped) {
           const task = getAgentTask(dag.workspace_id, node.task_id);
+          const unmatchedRoutes = unmatchedRouteSources(dag, node, routeEvents);
+          const skippedReason = unmatchedRoutes.length
+            ? "upstream_route_not_selected"
+            : "dependency_not_satisfied";
           node.status = "skipped";
-          node.metadata = { ...node.metadata, skipped_reason: "dependency_not_satisfied", skipped_at: nowIso() };
+          node.metadata = {
+            ...node.metadata,
+            skipped_reason: skippedReason,
+            skipped_at: nowIso(),
+            ...(unmatchedRoutes.length
+              ? {
+                route_failure: true,
+                route_source_node_ids: unmatchedRoutes.map((event) => event.payload.source_node_id),
+                route_event_ids: unmatchedRoutes.map((event) => event.event_id),
+              }
+              : {}),
+          };
           if (task) { task.status = "skipped"; saveAgentTask(task); }
-          appendAgentMessage({ workspaceId: dag.workspace_id, dagId: dag.dag_id, taskId: node.task_id, messageType: "task.progress", correlationId: node.task_id, idempotencyKey: `task.skipped:${node.node_id}`, payload: { state: "skipped", reason: "dependency_not_satisfied" }, artifactRefs: [] });
-          appendDagNodeEvent({ dag, node, type: "node.skipped", payload: { reason: "dependency_not_satisfied" }, idempotencySuffix: String(dag.state_revision) });
+          appendAgentMessage({ workspaceId: dag.workspace_id, dagId: dag.dag_id, taskId: node.task_id, messageType: "task.progress", correlationId: node.task_id, idempotencyKey: `task.skipped:${node.node_id}`, payload: { state: "skipped", reason: skippedReason, ...(unmatchedRoutes.length ? { route_source_node_ids: unmatchedRoutes.map((event) => event.payload.source_node_id) } : {}) }, artifactRefs: [] });
+          appendDagNodeEvent({ dag, node, type: "node.skipped", payload: { reason: skippedReason, ...(unmatchedRoutes.length ? { route_source_node_ids: unmatchedRoutes.map((event) => event.payload.source_node_id), route_event_ids: unmatchedRoutes.map((event) => event.event_id) } : {}) }, idempotencySuffix: String(dag.state_revision) });
         }
         const candidates = frontier.candidates;
         const waitingForRetry = frontier.waitingForRetry;
@@ -3401,6 +3497,10 @@ export class AgentDagRunner {
         }
       }
       persistResolvedRoutes(dag);
+      const routeFailureNodes = dag.nodes.filter((node) => node.metadata.route_failure === true);
+      const routeFailureReason = routeFailureNodes.length
+        ? `No outgoing route matched the completed upstream node for ${routeFailureNodes.map((node) => node.name).join(", ")}.`
+        : null;
       const hasFailed = dag.nodes.some((node) => node.status === "failed" && node.metadata.failure_routed !== true);
       const allTerminal = dag.nodes.length > 0 && dag.nodes.every((node) => ["completed", "skipped", "failed", "cancelled", "blocked"].includes(node.status));
       const hasBlocked = dag.nodes.some((node) => node.status === "blocked" && node.metadata.block_routed !== true);
@@ -3437,9 +3537,12 @@ export class AgentDagRunner {
           });
         }
       }
-      if (deadlockReason) {
-        const code = dag.nodes.length === 0 ? "agent_dag_empty" : "agent_dag_deadlock";
-        assignAtPath(dag.state, "_control.execution_failure", { code, message: deadlockReason });
+      const executionFailureReason = deadlockReason || routeFailureReason;
+      if (executionFailureReason) {
+        const code = deadlockReason
+          ? dag.nodes.length === 0 ? "agent_dag_empty" : "agent_dag_deadlock"
+          : "agent_dag_route_unmatched";
+        assignAtPath(dag.state, "_control.execution_failure", { code, message: executionFailureReason, ...(routeFailureNodes.length ? { node_ids: routeFailureNodes.map((node) => node.node_id) } : {}) });
         dag.state_revision += 1;
         const eventNode = dag.nodes[0] || null;
         if (eventNode) {
@@ -3449,8 +3552,8 @@ export class AgentDagRunner {
             nodeId: eventNode.node_id,
             stateRevision: dag.state_revision,
             type: "run.failed",
-            idempotencyKey: `dag.deadlock:${dag.revision}`,
-            payload: { scope: "dag", code, message: deadlockReason },
+            idempotencyKey: `dag.failure:${dag.revision}:${code}`,
+            payload: { scope: "dag", code, message: executionFailureReason, ...(routeFailureNodes.length ? { node_ids: routeFailureNodes.map((node) => node.node_id) } : {}) },
           });
         }
       }
@@ -3475,7 +3578,7 @@ export class AgentDagRunner {
         }
       }
       if (!(["cancelled", "paused"] as const).includes(dag.status as "cancelled" | "paused")) {
-        dag.status = deadlockReason || hasFailed
+        dag.status = executionFailureReason || hasFailed
           ? "failed"
           : hasPendingHumanGate || hasBlocked || completionIssues.length || budgetBlocksRemainingWork || (allTerminal && !reviewerSatisfied)
             ? "waiting_human"
@@ -4342,6 +4445,25 @@ export class AgentDagRunner {
   private async executeNode(dag: AgentDagRecord, node: AgentDagNode, dagSignal: AbortSignal, dagDeadlineMs: number, budgetReservation?: AgentDagBudgetReservation | null): Promise<void> {
     const task = getAgentTask(dag.workspace_id, node.task_id);
     if (!task || task.status === "cancelled") return;
+    // Revalidate immutable task-scoped capability pins on every attempt. Recovery
+    // must fail closed if a Skill or plugin was replaced after the snapshot.
+    try {
+      assertDelegationCapabilitySelection(task.binding_snapshot, dag.workspace_id);
+    } catch (error) {
+      const failure = error instanceof Error ? error : new Error(String(error));
+      const errorCode = typeof (error as { code?: unknown })?.code === "string"
+        ? String((error as { code: string }).code)
+        : "delegation_snapshot_replaced";
+      node.status = "failed";
+      task.status = "failed";
+      node.metadata = { ...node.metadata, error_code: errorCode, error_message: failure.message, failed_at: nowIso() };
+      task.assigned_agent_run_id = null;
+      captureDagNodeEvidence({ dag, node, kind: "output", value: { error_code: errorCode, message: failure.message } });
+      saveAgentTask(task, { recovery: true });
+      appendDagNodeEvent({ dag, node, type: "node.failed", payload: { error_code: errorCode, message: failure.message, capability_validation: true } });
+      this.saveDag(dag, { recovery: true });
+      return;
+    }
     if (requiresAgentExecution(node) && node.depends_on.length && !task.binding_snapshot.tool_policy.denied_tools.includes("agent_dependency_result_read") &&
       this.turnDispatcher.capabilities.dependency_result_reader !== true && this.turnDispatcher.capabilities.dependency_result_inline !== true) {
       throw Object.assign(new Error(`Agent turn dispatcher ${this.turnDispatcher.kind} cannot read pinned dependency results.`), {
@@ -5487,7 +5609,36 @@ export class AgentDagRunner {
           }
           this.ensureWorkspaceAuthorizationGate(dag, node, task, "execution_blocked");
         } else {
-          appendDagNodeEvent({ dag, node, type: "node.waiting_human", payload: { agent_run_id: agentRun.agent_run_id, child_session_id: session.session_id, reason: "completion_contract_blocked", issues: completionAssessment.issues } });
+          // A semantic block is a real recovery decision, not an invisible
+          // waiting state. Persist a Gate so the user can retry after the
+          // evidence channel recovers, accept the recorded partial result, or
+          // stop the branch. Without this Gate the scheduler intentionally
+          // holds dependants, but the UI has no action that can release it.
+          const gate = createAgentDagGate({
+            dag,
+            node,
+            task,
+            config: {
+              gate_type: "input",
+              category: COMPLETION_CONTRACT_GATE_CATEGORY,
+              prompt: completionRecoveryPrompt(completionAssessment, completionAttempts),
+              input_schema: {
+                type: "object",
+                properties: { decision: { enum: ["continue", "accept_partial", "stop"] } },
+                required: ["decision"],
+              },
+              auto_resume: true,
+            },
+          });
+          node.metadata = {
+            ...node.metadata,
+            completion_limit_gate_id: gate.gate_id,
+            completion_decision_result_id: savedResult.result_id,
+            completion_decision_execution_generation: Number(agentRun.metadata.execution_generation || 0),
+            recovery_reason: completionRecoveryReason(completionAssessment),
+            recovery_retryable: true,
+          };
+          appendDagNodeEvent({ dag, node, type: "node.waiting_human", payload: { gate_id: gate.gate_id, gate_type: gate.gate_type, prompt: gate.prompt, agent_run_id: agentRun.agent_run_id, child_session_id: session.session_id, reason: "completion_contract_blocked", recovery_reason: completionRecoveryReason(completionAssessment), issues: completionAssessment.issues } });
         }
       } else if (continuationOutcome === "failed") {
         appendDagNodeEvent({

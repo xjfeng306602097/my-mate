@@ -37,7 +37,7 @@ import {
 } from "./runtime/workspace-change-set.js";
 import { conversationChangeSetUpdating, finalizeConversationCodingTransaction, getConversationCodingTransaction, reconcileConversationWorkspaceOperation } from "./conversation-coding-workspace.js";
 import { listArtifacts } from "./artifact-store.js";
-import { summaryContradictsAcceptedReviewer } from "./agent-dag-aggregation.js";
+import { aggregationNodeResultsForPrompt, summaryContradictsAcceptedReviewer } from "./agent-dag-aggregation.js";
 import {
   publishTaskArtifact,
   resolvePublishedRuntimeArtifactPath,
@@ -52,6 +52,7 @@ import {
   getConversationEventRetentionStatus,
   getConversationEventTierMetrics,
 } from "./conversation-event-store.js";
+import { findWebSource, getWebSource, listWebSources, resolveWebCitations, rootSessionFor } from "./web-source-store.js";
 import { LatestOnlySseWriter, formatSseEvent } from "./latest-only-sse-writer.js";
 import {
   acquireConversationTurnLease,
@@ -10679,6 +10680,18 @@ export function createApp(options?: {
         artifact_count: item.artifacts.length,
         error_code: item.error_code,
       }));
+      const dagStateForPrompt = isPlainObject(dag.state) && isPlainObject(dag.state.nodes)
+        ? {
+            nodes: Object.fromEntries(Object.entries(dag.state.nodes as Record<string, unknown>).map(([nodeId, value]) => {
+              const state = isPlainObject(value) ? value : {};
+              return [nodeId, {
+                status: state.status || null,
+                result_id: state.result_id || state.completed_result_id || null,
+                error_code: state.error_code || null,
+              }];
+            })),
+          }
+        : {};
       const prompt = [
         "Act as the Main Agent completing a multi-Agent task.",
         "Synthesize the durable DAG results below into one final user-facing answer.",
@@ -10688,8 +10701,8 @@ export function createApp(options?: {
         `Original objective: ${dag.objective}`,
         `DAG status: ${dag.status}`,
         `Canonical compact node summary: ${JSON.stringify(canonicalNodeSummary)}`,
-        `DAG state: ${JSON.stringify(dag.state).slice(0, 24_000)}`,
-        `Node results: ${JSON.stringify(nodeResults).slice(0, 96_000)}`,
+        `DAG state (durable status only): ${JSON.stringify(dagStateForPrompt)}`,
+        `Node results: ${JSON.stringify(aggregationNodeResultsForPrompt(nodeResults))}`,
       ].join("\n\n");
       const generated = await streamSessionConversationTurn({
         sessionId: synthesisSession.session_id,
@@ -16025,16 +16038,16 @@ export function createApp(options?: {
     linkedNodeRunId?: string | null;
     createdAt?: string;
   }): SessionMessageRecord {
+    const session = getSession(input.sessionId);
     const message = createSessionMessage({
       session_id: input.sessionId,
       role: input.role,
       kind: input.kind,
-      content: input.content,
+      content: session && input.role === "orchestrator" ? resolveWebCitations(session, input.content) : input.content,
       created_at: input.createdAt,
       linked_run_id: input.linkedRunId,
       linked_node_run_id: input.linkedNodeRunId,
     });
-    const session = getSession(input.sessionId);
     appendConversationEvent({
       workspaceId: session?.workspace_id || "default",
       sessionId: input.sessionId,
@@ -20567,6 +20580,27 @@ export function createApp(options?: {
       }),
       metrics: getConversationEventTierMetrics(),
     });
+  });
+
+  app.get("/api/sessions/:sessionId/web-sources", (req: Request, res: Response) => {
+    const sessionId = getSingleParam(req.params.sessionId);
+    const session = sessionId ? getSession(sessionId) : null;
+    if (!session) return res.status(404).json({ code: "not_found", message: "Session not found." });
+    const requested = getSingleParam(req.query.usability);
+    const usability = ["usable", "login_or_challenge", "empty", "snippet_only"].includes(requested || "")
+      ? requested as "usable" | "login_or_challenge" | "empty" | "snippet_only"
+      : undefined;
+    const sources = listWebSources(rootSessionFor(session), { usability });
+    return res.json({ session_id: session.session_id, root_session_id: rootSessionFor(session), count: sources.length, sources });
+  });
+
+  app.get("/api/web-sources/:sourceId", (req: Request, res: Response) => {
+    const sourceId = getSingleParam(req.params.sourceId) || "";
+    const sessionId = getSingleParam(req.query.session_id);
+    const session = sessionId ? getSession(sessionId) : null;
+    const source = session ? getWebSource(rootSessionFor(session), sourceId) : findWebSource(sourceId);
+    if (!source) return res.status(404).json({ code: "not_found", message: "Web source not found." });
+    return res.json({ source });
   });
 
   app.get("/api/sessions/:sessionId/memory-snapshot", (req: Request, res: Response) => {
