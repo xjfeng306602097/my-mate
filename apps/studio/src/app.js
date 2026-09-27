@@ -239,6 +239,7 @@ import {
   serializeWorkspaceMentionComposer,
 } from "./workspace-mention-model.js";
 import { createTaskWorkbenchModel } from "./task-workbench-model.js";
+import { renderWebCitationPanel } from "./web-source-view.js";
 import hljs from "/node_modules/@highlightjs/cdn-assets/es/highlight.min.js";
 
 // Initialize renderer callbacks before passing them to dependent views.
@@ -21110,6 +21111,7 @@ function renderOrchestratorConversation(messages) {
               <header><span>${escapeHtml(role === "user" ? "You" : "My Mate")}</span>${role === "orchestrator" && sourceLabel ? `<small class="conversation-source ${source === "provider" ? "provider" : "fallback"}" title="${escapeHtml(sourceDetail)}">${escapeHtml(sourceLabel)}</small>` : ""}${role === "orchestrator" && message.content?.memory_context_id ? `<small class="conversation-memory-context ${activatedMemoryCount ? "active" : "empty"}" title="${escapeHtml(activatedMemoryCount ? `${activatedMemoryCount} durable Memory item${activatedMemoryCount === 1 ? "" : "s"} influenced this reply.` : "No durable Memory item influenced this reply.")}">Memory ${escapeHtml(String(activatedMemoryCount))}</small>` : ""}</header>
               ${role === "orchestrator" && activeSkills.length ? `<div class="conversation-active-skills">${activeSkills.map((skill) => `<span title="${escapeHtml(`Invocation ${skill.invocation_id || "unknown"} / ${skill.activation_source || "model"}`)}">Skill: ${escapeHtml(skill.skill_id || "unknown")} <small>v${escapeHtml(skill.version || "?")}</small></span>`).join("")}</div>` : ""}
               ${role === "orchestrator" ? `<div class="conversation-markdown" data-conversation-search-text>${renderMarkdown(text)}</div>` : `<p data-conversation-search-text>${escapeHtml(text)}</p>`}
+              ${role === "orchestrator" ? renderWebCitationPanel(message, escapeHtml) : ""}
               ${role === "orchestrator" ? renderConversationCompletionNotice(message) : ""}
               ${role === "orchestrator" ? renderConversationMessageTurns(message, turnTimeline) : ""}
               ${role === "orchestrator" ? renderConversationChangeReceipt(message) : ""}
