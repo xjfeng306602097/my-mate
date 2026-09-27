@@ -4971,8 +4971,8 @@ export type paths = {
     };
     readonly "/api/web-sources/{sourceId}": {
         readonly parameters: {
-            readonly query?: {
-                readonly session_id?: string;
+            readonly query: {
+                readonly session_id: string;
             };
             readonly header?: never;
             readonly path: {
@@ -18510,8 +18510,8 @@ export interface operations {
     };
     readonly getWebSourcesBySourceId: {
         readonly parameters: {
-            readonly query?: {
-                readonly session_id?: string;
+            readonly query: {
+                readonly session_id: string;
             };
             readonly header?: never;
             readonly path: {
