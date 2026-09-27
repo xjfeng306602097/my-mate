@@ -5651,6 +5651,58 @@ security:
   - bearerAuth: []
 
 paths:
+  /api/sessions/{sessionId}/web-sources:
+    parameters:
+      - in: path
+        name: sessionId
+        required: true
+        schema: { type: string }
+      - in: query
+        name: usability
+        required: false
+        schema: { type: string, enum: [usable, login_or_challenge, empty, snippet_only] }
+    get:
+      operationId: getSessionsBySessionIdWebSources
+      tags: [Sessions]
+      summary: List registered Web sources for a Task
+      x-contract-scope: public
+      responses:
+        "200":
+          description: Successful response
+          content:
+            application/json:
+              schema: { type: object, additionalProperties: true }
+        "4XX":
+          description: Request rejected
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
+  /api/web-sources/{sourceId}:
+    parameters:
+      - in: path
+        name: sourceId
+        required: true
+        schema: { type: string }
+      - in: query
+        name: session_id
+        required: false
+        schema: { type: string }
+    get:
+      operationId: getWebSourcesBySourceId
+      tags: [Sessions]
+      summary: Get a registered Web source
+      x-contract-scope: public
+      responses:
+        "200":
+          description: Successful response
+          content:
+            application/json:
+              schema: { type: object, additionalProperties: true }
+        "4XX":
+          description: Request rejected
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
   /api/supervision/alerts:
     get:
       operationId: listSupervisionAlerts

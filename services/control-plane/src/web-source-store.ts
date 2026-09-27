@@ -17,6 +17,7 @@ export interface WebSourceRecord {
   workspace_id: string;
   root_session_id: string;
   session_id: string;
+  node_id?: string | null;
   action_id: string;
   result_locator: { action_id: string; digest: string } | null;
   kind: WebSourceKind;
@@ -81,6 +82,7 @@ export function listWebSources(rootSessionId: string, filter?: { nodeId?: string
   const index = loadIndex(rootSessionId);
   return index.ids.flatMap((id) => {
     try { const source = storage.readJson<WebSourceRecord>(sourcePath(rootSessionId, id));
+      if (filter?.nodeId && source.node_id !== filter.nodeId) return [];
       if (filter?.usability && source.usability !== filter.usability) return [];
       return [source];
     } catch { return []; }
@@ -103,7 +105,8 @@ export function findWebSource(sourceId: string): WebSourceRecord | null {
 function sourcePayload(action: ConversationActionRecord, session: SessionRecord): Array<Omit<WebSourceRecord, "schema_version" | "source_id" | "label" | "root_session_id" | "created_at">> {
   const result = action.result || {};
   const root = rootSessionId(session);
-  const base = { workspace_id: session.workspace_id || "default", session_id: session.session_id, action_id: action.action_id, result_locator: null, retrieved_at: nowIso(), http_status: Number.isFinite(Number(result.status)) ? Number(result.status) : null, content_type: typeof result.content_type === "string" ? result.content_type : null, evidence_kind: typeof result.evidence_kind === "string" ? result.evidence_kind : null, truncated: result.truncated === true };
+  const nodeId = typeof session.metadata?.node_id === "string" ? session.metadata.node_id : typeof session.metadata?.agent_dag_node_id === "string" ? session.metadata.agent_dag_node_id : null;
+  const base = { workspace_id: session.workspace_id || "default", session_id: session.session_id, node_id: nodeId, action_id: action.action_id, result_locator: null, retrieved_at: nowIso(), http_status: Number.isFinite(Number(result.status)) ? Number(result.status) : null, content_type: typeof result.content_type === "string" ? result.content_type : null, evidence_kind: typeof result.evidence_kind === "string" ? result.evidence_kind : null, truncated: result.truncated === true };
   if (action.tool_name === "web_search" && result.search_status === "results" && Array.isArray(result.results)) return result.results.flatMap((item, index) => {
     if (!item || typeof item !== "object") return [];
     const value = item as Record<string, unknown>; const url = String(value.url || "").trim(); if (!url) return [];
@@ -167,7 +170,7 @@ export function resolveWebCitations(session: SessionRecord, content: Record<stri
   const urls = [...textValue.matchAll(/https?:\/\/[^\s)\]>]+/giu)].map((match) => match[0]);
   const registeredUrls = new Set(sources.map((source) => source.canonical_url));
   const unregisteredUrls = urls.filter((url) => !registeredUrls.has(canonicalUrl(url)));
-  if (!citations.length && !unknown.length && !unregisteredUrls.length) return content;
+  if (!sources.length && !citations.length && !unknown.length && !unregisteredUrls.length) return content;
   return { ...content, citations, citation_check: { cited: citations.length, unknown_labels: [...new Set(unknown)], unregistered_urls: [...new Set(unregisteredUrls)], usable_sources_available: sources.filter((source) => source.usability === "usable").length } };
 }
 

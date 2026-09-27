@@ -4253,6 +4253,27 @@ export type paths = {
         readonly patch?: never;
         readonly trace?: never;
     };
+    readonly "/api/sessions/{sessionId}/web-sources": {
+        readonly parameters: {
+            readonly query?: {
+                readonly usability?: "usable" | "login_or_challenge" | "empty" | "snippet_only";
+            };
+            readonly header?: never;
+            readonly path: {
+                readonly sessionId: string;
+            };
+            readonly cookie?: never;
+        };
+        /** List registered Web sources for a Task */
+        readonly get: operations["getSessionsBySessionIdWebSources"];
+        readonly put?: never;
+        readonly post?: never;
+        readonly delete?: never;
+        readonly options?: never;
+        readonly head?: never;
+        readonly patch?: never;
+        readonly trace?: never;
+    };
     readonly "/api/sessions/{sessionId}/workflow-runs": {
         readonly parameters: {
             readonly query?: never;
@@ -4942,6 +4963,27 @@ export type paths = {
         readonly put?: never;
         /** Import a portable Workflow Template as a draft */
         readonly post: operations["postTemplatesImport"];
+        readonly delete?: never;
+        readonly options?: never;
+        readonly head?: never;
+        readonly patch?: never;
+        readonly trace?: never;
+    };
+    readonly "/api/web-sources/{sourceId}": {
+        readonly parameters: {
+            readonly query?: {
+                readonly session_id?: string;
+            };
+            readonly header?: never;
+            readonly path: {
+                readonly sourceId: string;
+            };
+            readonly cookie?: never;
+        };
+        /** Get a registered Web source */
+        readonly get: operations["getWebSourcesBySourceId"];
+        readonly put?: never;
+        readonly post?: never;
         readonly delete?: never;
         readonly options?: never;
         readonly head?: never;
@@ -17289,6 +17331,41 @@ export interface operations {
             };
         };
     };
+    readonly getSessionsBySessionIdWebSources: {
+        readonly parameters: {
+            readonly query?: {
+                readonly usability?: "usable" | "login_or_challenge" | "empty" | "snippet_only";
+            };
+            readonly header?: never;
+            readonly path: {
+                readonly sessionId: string;
+            };
+            readonly cookie?: never;
+        };
+        readonly requestBody?: never;
+        readonly responses: {
+            /** @description Request rejected */
+            readonly "4XX": {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": components["schemas"]["Error"];
+                };
+            };
+            /** @description Successful response */
+            readonly 200: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": {
+                        readonly [key: string]: unknown;
+                    };
+                };
+            };
+        };
+    };
     readonly getSessionsBySessionIdWorkflowRuns: {
         readonly parameters: {
             readonly query?: never;
@@ -18428,6 +18505,41 @@ export interface operations {
                     readonly [name: string]: unknown;
                 };
                 content?: never;
+            };
+        };
+    };
+    readonly getWebSourcesBySourceId: {
+        readonly parameters: {
+            readonly query?: {
+                readonly session_id?: string;
+            };
+            readonly header?: never;
+            readonly path: {
+                readonly sourceId: string;
+            };
+            readonly cookie?: never;
+        };
+        readonly requestBody?: never;
+        readonly responses: {
+            /** @description Request rejected */
+            readonly "4XX": {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": components["schemas"]["Error"];
+                };
+            };
+            /** @description Successful response */
+            readonly 200: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": {
+                        readonly [key: string]: unknown;
+                    };
+                };
             };
         };
     };
