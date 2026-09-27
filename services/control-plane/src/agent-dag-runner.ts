@@ -1398,6 +1398,18 @@ function assessNodeCompletion(input: {
             ? "only search results were returned"
             : "no readable source content was recorded";
       issues.push(`The current node requires usable Web evidence, but ${reason}.`);
+    } else {
+      const citationChecks = input.sessionIds.flatMap((sessionId) => listSessionMessages(sessionId))
+        .filter((message) => message.role === "orchestrator" && isPlainObject(message.content?.citation_check))
+        .map((message) => message.content.citation_check as Record<string, unknown>);
+      const latestCitation = citationChecks.at(-1);
+      const cited = Number(latestCitation?.cited || 0);
+      const unknown = Array.isArray(latestCitation?.unknown_labels) ? latestCitation.unknown_labels.length : 0;
+      if (!latestCitation || cited < 1 || unknown > 0) {
+        issues.push(!latestCitation
+          ? "The current node collected usable Web evidence but its final response contains no verified source citation."
+          : "The current node contains missing or unknown Web citations.");
+      }
     }
   } else if (isJoinAggregator && nodeMetadata.requires_upstream_evidence === true && input.node && input.dag) {
     const missingUpstream = input.node.depends_on.filter((dependencyId) => {

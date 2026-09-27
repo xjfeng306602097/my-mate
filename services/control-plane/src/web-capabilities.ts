@@ -319,7 +319,7 @@ export function automaticSearchProviderOrder(query: string, nowMs = Date.now()):
   return [...keyed.slice(0, 1), ...healthy, ...degraded];
 }
 
-export async function searchWeb(query: string, limit: number): Promise<Record<string, unknown>> {
+export async function searchWeb(query: string, limit: number, filters?: { allowedDomains?: string[]; blockedDomains?: string[] }): Promise<Record<string, unknown>> {
   const configured = configuredSearchProvider();
   const candidates = configured
     ? [configured]
@@ -328,10 +328,13 @@ export async function searchWeb(query: string, limit: number): Promise<Record<st
   for (const candidate of candidates) {
     try {
       const results = await candidate.search(query, limit);
-      const overlap = hasUsableSearchResults(query, results);
-      attempts.push({ provider: candidate.id, status: !results.length ? "no_results" : overlap ? "results" : "unrelated_results", result_count: results.length });
-      recordProviderOutcome(candidate.id, results.length > 0 && overlap);
-      if (results.length && overlap) return { ok: true, provider: candidate.id, query, results, result_count: results.length, search_status: "results", attempts, untrusted_content: true };
+      const allowed = new Set((filters?.allowedDomains || []).map((domain) => domain.toLowerCase().replace(/^\*\./u, "")));
+      const blocked = new Set((filters?.blockedDomains || []).map((domain) => domain.toLowerCase().replace(/^\*\./u, "")));
+      const filtered = results.filter((item) => { try { const host = new URL(item.url).hostname.toLowerCase(); return (!allowed.size || [...allowed].some((domain) => host === domain || host.endsWith(`.${domain}`))) && ![...blocked].some((domain) => host === domain || host.endsWith(`.${domain}`)); } catch { return false; } });
+      const overlap = hasUsableSearchResults(query, filtered);
+      attempts.push({ provider: candidate.id, status: !filtered.length ? "no_results" : overlap ? "results" : "unrelated_results", result_count: filtered.length });
+      recordProviderOutcome(candidate.id, filtered.length > 0 && overlap);
+      if (filtered.length && overlap) return { ok: true, provider: candidate.id, query, results: filtered, result_count: filtered.length, search_status: "results", attempts, untrusted_content: true, ...(filters?.allowedDomains?.length ? { allowed_domains: filters.allowedDomains } : {}), ...(filters?.blockedDomains?.length ? { blocked_domains: filters.blockedDomains } : {}) };
     } catch (error) {
       // Policy failures cannot be bypassed by trying a different engine.
       const code = error instanceof WebNetworkError ? error.code : "web_search_response_invalid";
@@ -419,6 +422,7 @@ export async function fetchWeb(input: {
   url: string;
   max_chars: number;
   format: "text" | "html";
+  find?: string;
 }): Promise<Record<string, unknown>> {
   const response = await webRequest({
     url: input.url,
@@ -460,7 +464,7 @@ export async function fetchWeb(input: {
     : { title: new URL(response.url).hostname, description: "", content: raw };
   const selected = input.format === "html" && contentType.includes("html") ? raw : extracted.content;
   const truncated = selected.length > input.max_chars;
-  return {
+  const output = {
     ok: true,
     url: response.url,
     status: response.status,
@@ -474,4 +478,9 @@ export async function fetchWeb(input: {
     truncated,
     untrusted_content: true,
   };
+  if (input.find?.trim()) {
+    const needle = input.find.trim().slice(0, 200); const index = output.content.toLocaleLowerCase().indexOf(needle.toLocaleLowerCase());
+    return { ...output, find: needle, find_match: index >= 0, find_offset: index, find_excerpt: index >= 0 ? output.content.slice(Math.max(0, index - 240), index + needle.length + 240) : null };
+  }
+  return output;
 }

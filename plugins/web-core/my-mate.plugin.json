@@ -33,7 +33,9 @@
             "minimum": 1,
             "maximum": 10,
             "default": 5
-          }
+          },
+          "allowed_domains": { "type": "array", "maxItems": 50, "items": { "type": "string", "maxLength": 120 } },
+          "blocked_domains": { "type": "array", "maxItems": 50, "items": { "type": "string", "maxLength": 120 } }
         },
         "required": ["query"],
         "additionalProperties": false
@@ -69,7 +71,8 @@
             "type": "string",
             "enum": ["text", "html"],
             "default": "text"
-          }
+          },
+          "find": { "type": "string", "maxLength": 200, "description": "Optional phrase to locate in the extracted page without re-fetching." }
         },
         "required": ["url"],
         "additionalProperties": false

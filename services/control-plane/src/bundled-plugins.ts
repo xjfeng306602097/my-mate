@@ -6,13 +6,17 @@ import { skillsCorePlugin } from "./skill-capabilities.js";
 const webCorePlugin: CapabilityPluginModule = {
   register(context) {
     context.registerTool("web_search", async ({ arguments: args }) => {
-      return await searchWeb(String(args.query || "").trim(), Number(args.limit || 5));
+      return await searchWeb(String(args.query || "").trim(), Number(args.limit || 5), {
+        allowedDomains: Array.isArray(args.allowed_domains) ? args.allowed_domains.filter((value): value is string => typeof value === "string") : [],
+        blockedDomains: Array.isArray(args.blocked_domains) ? args.blocked_domains.filter((value): value is string => typeof value === "string") : [],
+      });
     });
     context.registerTool("web_fetch", async ({ arguments: args }) => {
       return await fetchWeb({
         url: String(args.url || "").trim(),
         max_chars: Number(args.max_chars || 30_000),
         format: args.format === "html" ? "html" : "text",
+        find: typeof args.find === "string" ? args.find : undefined,
       });
     });
   },
