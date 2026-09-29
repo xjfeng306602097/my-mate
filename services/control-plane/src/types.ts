@@ -2996,6 +2996,7 @@ export interface AgentDagGateRecord {
 }
 
 export interface AgentBindingSnapshot {
+  resolved_route?: ResolvedModelRoute | null;
   schema_version: 2;
   binding_id: string;
   binding_mode: AgentBindingMode;
@@ -4584,6 +4585,8 @@ export interface DagProposalPlannerContext {
 }
 
 export interface DagProposalAssignment {
+  model_requirement?: ModelRequirement | null;
+  resolved_route?: ResolvedModelRoute | null;
   node_id: string;
   node_name: string | null;
   agent_id: string | null;
@@ -4657,7 +4660,32 @@ export interface ExecutionShapeDecisionRecord {
   created_at: string;
 }
 
+export type ProviderModelCapability = "generation" | "tool_definitions" | "tool_continuation";
+
+/** Per-execution routing requirements; not the identity of a logical Agent. */
+export interface ModelRequirement {
+  mode: "exact" | "inherit" | "preferred";
+  model: string | null;
+  provider_connection_id: string | null;
+  required_capabilities: ProviderModelCapability[];
+  minimum_context_window: number | null;
+  minimum_output_tokens: number | null;
+  fallback: "forbid";
+}
+
+/** Secret-free route selected from one verified deployment. */
+export interface ResolvedModelRoute {
+  provider_connection_id: string;
+  model: string;
+  model_deployment_id: string;
+  connection_revision: string;
+  requirement: ModelRequirement;
+  verification_tested_at: string | null;
+}
+
 export interface AgentRequirement {
+  model_requirement?: ModelRequirement | null;
+  required_tools_explicit?: boolean;
   requirement_id: string;
   node_id: string | null;
   preferred_agent_id: string | null;
@@ -4683,6 +4711,7 @@ export interface AgentRequirement {
 }
 
 export interface AgentCapabilityCandidate {
+  resolved_route?: ResolvedModelRoute | null;
   agent_id: string;
   agent_version: number;
   agent_name: string;
@@ -4713,7 +4742,7 @@ export interface AgentCapabilityPlanRecord {
   mission_revision_id: string;
   requirements: AgentRequirement[];
   candidates: Record<string, AgentCapabilityCandidate[]>;
-  selected_bindings: Record<string, { agent_id: string; agent_version: number } | null>;
+  selected_bindings: Record<string, { agent_id: string; agent_version: number; resolved_route?: ResolvedModelRoute | null } | null>;
   gaps: AgentCapabilityGap[];
   status: "ready" | "partial" | "blocked";
   task_scoped_agent_recommended: boolean;
@@ -4745,6 +4774,7 @@ export interface DagDefinitionAgentSelector {
 }
 
 export interface DagDefinitionNode {
+  model_requirement?: ModelRequirement | null;
   node_id: string;
   name: string;
   kind: DagDefinitionNodeKind;

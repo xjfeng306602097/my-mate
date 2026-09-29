@@ -79,3 +79,12 @@ export function proposalStatusLabel(status) {
     superseded: "Replaced",
   }[status] || "Preparing";
 }
+
+/** Surface the immutable route reviewed for an assignment, with legacy fields as fallback. */
+export function proposalAssignmentRoute(assignment = {}) {
+  const route = record(assignment.resolved_route);
+  return {
+    provider: String(route.provider_connection_id || assignment.provider || ""),
+    model: String(route.model || assignment.model || ""),
+  };
+}

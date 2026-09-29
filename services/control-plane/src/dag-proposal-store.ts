@@ -3,6 +3,9 @@ import { DAG_PROPOSALS_DIR } from "./config.js";
 import { getJsonStorageBackend } from "./storage-backend.js";
 import { resolveAgentCapabilities } from "./agent-capability-resolver.js";
 import { synchronizeMissionEvolution } from "./mission-evolution.js";
+import { getSession } from "./session-store.js";
+import { normalizeModelRequirement } from "./provider-model-resolution.js";
+import { saveAgentCapabilityPlan } from "./orchestration-fact-store.js";
 import type {
   AgentCapabilityGap,
   AgentCapabilityPlanRecord,
@@ -21,6 +24,27 @@ function sessionDagProposalDir(sessionId: string): string {
 
 function dagProposalPath(sessionId: string, proposalId: string): string {
   return path.join(sessionDagProposalDir(sessionId), `${proposalId}.json`);
+}
+
+function proposalRoutingContext(sessionId: string) {
+  const session = getSession(sessionId);
+  const metadata = session?.metadata || {};
+  const connection = metadata.conversation_provider_connection_id;
+  const model = metadata.conversation_model;
+  return {
+    workspaceId: session?.workspace_id || "default",
+    defaultRoute: typeof connection === "string" && typeof model === "string" && connection && model
+      ? { provider_connection_id: connection, model } : null,
+  };
+}
+
+function assignmentsWithRoutes(assignments: DagProposalRecord["assignments"], plan: AgentCapabilityPlanRecord | null): DagProposalRecord["assignments"] {
+  if (!plan) return assignments;
+  return assignments.map((assignment) => {
+    const requirement = plan.requirements.find((item) => item.node_id === assignment.node_id);
+    if (!requirement?.model_requirement) return assignment;
+    return { ...assignment, model_requirement: requirement.model_requirement, resolved_route: assignment.resolved_route || plan.selected_bindings[requirement.requirement_id]?.resolved_route || null };
+  });
 }
 
 function normalizeDagProposalRecord(record: DagProposalRecord): DagProposalRecord {
@@ -82,12 +106,14 @@ function normalizeDagProposalRecord(record: DagProposalRecord): DagProposalRecor
 export function buildProposalAgentRequirements(input: {
   definition: NonNullable<DagProposalRecord["dag_definition"]>;
   assignments: DagProposalRecord["assignments"];
+  workspaceId?: string;
 }): AgentRequirement[] {
   const assignments = new Map(input.assignments.map((assignment) => [assignment.node_id, assignment]));
   return input.definition.nodes
     .filter((node) => !!node.agent_selector)
     .map((node) => {
       const assignment = assignments.get(node.node_id);
+      const modelRequirement = normalizeModelRequirement(node.model_requirement ?? assignment?.model_requirement, assignment?.model);
       const workspaceTools = node.allowed_tools.filter((tool) => tool.toLocaleLowerCase().startsWith("workspace_"));
       const workspaceWrite = workspaceTools.some((tool) => /write|apply|patch|delete|move|rename|run_command/iu.test(tool));
       const requestedIsolation = typeof node.metadata.isolation_requirement === "string"
@@ -105,12 +131,13 @@ export function buildProposalAgentRequirements(input: {
         ].filter(Boolean))],
         required_skills: node.allowed_skills,
         required_tools: node.allowed_tools,
+        required_tools_explicit: node.metadata.allowed_tools_explicit !== false,
+        ...(modelRequirement ? { model_requirement: modelRequirement } : {}),
         model_constraints: {
-          provider_connection_id: null,
-          model: assignment?.model || null,
-          minimum_context_window: typeof node.metadata.minimum_context_window === "number"
-            ? node.metadata.minimum_context_window
-            : null,
+          provider_connection_id: modelRequirement?.provider_connection_id || null,
+          model: modelRequirement?.model || assignment?.model || null,
+          minimum_context_window: Math.max(modelRequirement?.minimum_context_window || 0, typeof node.metadata.minimum_context_window === "number"
+            ? node.metadata.minimum_context_window : 0) || null,
         },
         memory_policy: {},
         permission_policy: {
@@ -186,6 +213,7 @@ export function createDagProposal(input: {
   let capabilityPlanId: string | null = null;
   let capabilityPlanStatus: "ready" | "partial" | "blocked" | null = null;
   let capabilityGapCount = 0;
+  let resolvedPlan: AgentCapabilityPlanRecord | null = null;
   const capabilityWarnings: string[] = [];
   if (input.missionSpecContract && input.dagDefinition) {
     const evolution = synchronizeMissionEvolution({
@@ -196,8 +224,10 @@ export function createDagProposal(input: {
     const requirements = buildProposalAgentRequirements({
       definition: input.dagDefinition,
       assignments: input.assignments || [],
+      workspaceId: proposalRoutingContext(input.sessionId).workspaceId,
     });
     const capabilityPlan = resolveAgentCapabilities({
+      ...proposalRoutingContext(input.sessionId),
       missionId: input.missionId,
       sessionId: input.sessionId,
       missionRevisionId: evolution.revision.revision_id,
@@ -205,6 +235,7 @@ export function createDagProposal(input: {
       additionalGaps: proposalWebToolGaps(input.dagDefinition),
       createdAt: timestamp,
     });
+    resolvedPlan = capabilityPlan;
     capabilityPlanId = capabilityPlan.plan_id;
     capabilityPlanStatus = capabilityPlan.status;
     capabilityGapCount = capabilityPlan.gaps.length;
@@ -230,7 +261,7 @@ export function createDagProposal(input: {
     planner_context: input.plannerContext,
     dag_draft: input.dagDraft,
     route_compare: input.routeCompare,
-    assignments: input.assignments || [],
+    assignments: assignmentsWithRoutes(input.assignments || [], resolvedPlan),
     orchestration_decision: input.orchestrationDecision || null,
     dag_definition: input.dagDefinition || null,
     compiled_agent_dag_id: null,
@@ -271,18 +302,38 @@ export function refreshDagProposalCapabilityPlan(input: {
     createdAt: timestamp,
   });
   const plan = resolveAgentCapabilities({
-    workspaceId: input.workspaceId,
+    ...proposalRoutingContext(input.proposal.session_id),
+    ...(input.workspaceId ? { workspaceId: input.workspaceId } : {}),
     missionId: input.proposal.mission_id,
     sessionId: input.proposal.session_id,
     missionRevisionId: evolution.revision.revision_id,
     requirements: buildProposalAgentRequirements({
       definition: input.proposal.dag_definition,
       assignments: input.proposal.assignments,
+      workspaceId: proposalRoutingContext(input.proposal.session_id).workspaceId,
     }),
     availableToolNames: input.availableToolNames,
     additionalGaps: proposalWebToolGaps(input.proposal.dag_definition),
     createdAt: timestamp,
   });
+  for (const assignment of input.proposal.assignments) {
+    if (!assignment.resolved_route) continue;
+    const requirement = plan.requirements.find((item) => item.node_id === assignment.node_id);
+    const nextRoute = requirement ? plan.selected_bindings[requirement.requirement_id]?.resolved_route : null;
+    if (!requirement || !nextRoute || (nextRoute.provider_connection_id === assignment.resolved_route.provider_connection_id
+      && nextRoute.model === assignment.resolved_route.model
+      && nextRoute.model_deployment_id === assignment.resolved_route.model_deployment_id
+      && nextRoute.connection_revision === assignment.resolved_route.connection_revision)) continue;
+    plan.gaps.push({
+      gap_id: `capability_gap_route_changed_${assignment.node_id}`,
+      requirement_id: requirement.requirement_id,
+      kind: "provider", value: `Node ${assignment.node_id} model route changed after proposal review.`,
+      blocking: true, resolution_hint: "Revise and review the proposal before using a different Provider, model, or request configuration.",
+    });
+    plan.selected_bindings[requirement.requirement_id] = null;
+    plan.status = Object.values(plan.selected_bindings).some(Boolean) ? "partial" : "blocked";
+  }
+  saveAgentCapabilityPlan(plan);
   const warningPattern = /^(?:\d+ Agent capability gap\(s\) must be resolved before execution\.|Agent capability gap:)/u;
   const warnings = input.proposal.warnings.filter((warning) => !warningPattern.test(warning));
   if (plan.status !== "ready") {
@@ -293,6 +344,7 @@ export function refreshDagProposalCapabilityPlan(input: {
   }
   const proposal = updateDagProposal(input.proposal.session_id, input.proposal.proposal_id, (current) => ({
     ...current,
+    assignments: assignmentsWithRoutes(current.assignments, plan),
     warnings: [...new Set(warnings)],
     metadata: {
       ...current.metadata,

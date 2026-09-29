@@ -1,4 +1,5 @@
 import { execFile } from "node:child_process";
+import { createHash } from "node:crypto";
 import fs from "node:fs";
 import { createRequire } from "node:module";
 import os from "node:os";
@@ -19,7 +20,7 @@ import { resolveForRead } from "./workspace-path-guard.js";
 import { assertCapabilityExecutionAuthorized, CapabilityToolError, getCapabilityRegistry } from "./capability-registry.js";
 import { ArtifactWorkerError } from "./artifact-worker-runner.js";
 import { runSkillScript } from "./skill-script-runner.js";
-import { getProviderConnection } from "./provider-connection-store.js";
+import { getProviderConnection, hasVerifiedProviderModel, listProviderConnections, providerConnectionStatus, providerModelVerification } from "./provider-connection-store.js";
 import {
   createUserSchedule,
   deleteUserSchedule,
@@ -63,7 +64,7 @@ import {
   listAgentTasks,
   listAgentTeams,
 } from "./agent-orchestration-store.js";
-import { createAgentBindingSnapshot, ensureBootstrapAgentTools, evaluateAgentVersionReadiness, getPublishedAgentVersion, listAgentDefinitions, resolveSessionAgentBinding } from "./agent-runtime-store.js";
+import { createAgentBindingSnapshot, ensureBootstrapAgentTools, evaluateAgentVersionReadiness, getAgentDefinition, getPublishedAgentVersion, listAgentDefinitions, resolveSessionAgentBinding, upsertAgentDefinition } from "./agent-runtime-store.js";
 import { agentRolesCompatible } from "./agent-role-policy.js";
 import { isAgentAvailableForRealTask, isTestFixtureAgent } from "./test-fixture-policy.js";
 import {
@@ -101,6 +102,7 @@ import { ConversationToolResultReadError, readConversationToolResultPage } from 
 import { listDelegationCapabilities, resolveDelegationCapabilities, type DelegationCapabilitySelection } from "./delegation-capabilities.js";
 import { listWebSources, registerWebSourcesFailOpen, rootSessionFor } from "./web-source-store.js";
 import { appendConversationEvent } from "./conversation-event-store.js";
+import { MODEL_REQUIREMENT_SCHEMA, normalizeModelRequirement, searchProviderModels } from "./provider-model-resolution.js";
 
 const require = createRequire(import.meta.url);
 type AjvLike = { compile(schema: AnySchema): ValidateFunction };
@@ -108,6 +110,11 @@ type AjvConstructor = new (options?: { allErrors?: boolean; strict?: boolean }) 
 const Ajv = require("ajv").default as AjvConstructor;
 const conversationToolAjv = new Ajv({ allErrors: true, strict: false });
 const conversationToolValidators = new Map<string, ValidateFunction>();
+
+function nodeModelRequirement(value: unknown, legacyModel?: string | null) {
+  try { return normalizeModelRequirement(value, legacyModel); }
+  catch (error) { throw new ConversationToolError("model_requirement_invalid", error instanceof Error ? error.message : "Invalid model requirement."); }
+}
 
 export type AgentDagExecutionHandler = (input: { workspaceId: string; dagId: string; operation?: "run" | "pause" | "resume" | "cancel" | "retry"; reason?: string }) => Promise<Record<string, unknown>>;
 let agentDagExecutionHandler: AgentDagExecutionHandler | null = null;
@@ -563,8 +570,43 @@ const BUILT_IN_CONVERSATION_TOOL_DEFINITIONS = [
   },
   {
     name: "agent_list",
-    description: "List active versioned Agents and their Roles, tools, Skills, and model policy before designing a DAG. One Agent configuration can serve multiple independent parallel child runs; separate Agent definitions are not required. Use its declared role or omit role when delegating, and check its tools against each task's needs.",
+    description: "List assignable Agents and verified Provider/model choices for this Task. Task-created Agents from another Task are never visible or assignable.",
     input_schema: { type: "object", properties: {}, additionalProperties: false },
+  },
+  {
+    name: "provider_model_search",
+    description: "Search configured models in this Task's Workspace. Returns exact model IDs, Provider connections, per-model verification and capability gaps without credentials. Search is local and read-only. Use exact IDs with dag_propose model_requirement; a suggested name is not an executable match. Reuse a logical Agent instead of creating one just to change models.",
+    input_schema: {
+      type: "object",
+      properties: {
+        query: { type: "string", maxLength: 200 },
+        match_mode: { type: "string", enum: ["exact", "exact_or_alias", "suggestions"] },
+        required_capabilities: { type: "array", uniqueItems: true, items: { type: "string", enum: ["generation", "tool_definitions", "tool_continuation"] } },
+        minimum_context_window: { type: "integer", minimum: 1 },
+        minimum_output_tokens: { type: "integer", minimum: 1 },
+        offset: { type: "integer", minimum: 0, maximum: 10000 },
+        limit: { type: "integer", minimum: 1, maximum: 100 },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "agent_provision",
+    description: "Create a Task-scoped, published Sub Agent pinned to one verified Provider Connection and exact model. Call agent_capabilities first and request only the tools, Skills, and plugin tools this node needs. The system clips every capability and workspace permission to the Main Agent. Reuse the returned agent_id in dag_propose. Existing user Agents are never modified; idempotency_key retries with different inputs fail.",
+    input_schema: {
+      type: "object",
+      properties: {
+        name: { type: "string", minLength: 1, maxLength: 160 },
+        objective: { type: "string", minLength: 1, maxLength: 4000 },
+        provider_connection_id: { type: "string", minLength: 1, maxLength: 160 },
+        model: { type: "string", minLength: 1, maxLength: 200 },
+        role: { type: "string", enum: ["worker", "reviewer", "specialist"] },
+        capabilities: { type: "object", properties: { tools: { type: "array", maxItems: 200, items: { type: "string", minLength: 1 } }, skills: { type: "array", maxItems: 100, items: { type: "string", minLength: 1 } }, plugins: { type: "array", maxItems: 100, items: { type: "object", properties: { plugin_id: { type: "string", minLength: 1 }, tools: { type: "array", maxItems: 200, items: { type: "string", minLength: 1 } } }, required: ["plugin_id", "tools"], additionalProperties: false } } }, additionalProperties: false },
+        idempotency_key: { type: "string", minLength: 1, maxLength: 160 },
+      },
+      required: ["name", "objective", "idempotency_key"],
+      additionalProperties: false,
+    },
   },
   {
     name: "agent_team_list",
@@ -590,7 +632,7 @@ const BUILT_IN_CONVERSATION_TOOL_DEFINITIONS = [
   },
   {
     name: "dag_propose",
-    description: "Atomically propose one editable multi-Agent DAG for the current Task. Prefer a published Workflow by passing template_id after workflow_recommend; provide nodes only when no suitable Workflow exists. Use agent_id from agent_list, never a model name; when a user's model preference is available, pass it as model and the Control Plane will resolve a unique published Agent bound to that model. Mark research nodes as evidence_mode=simulated, live_verified, or mixed; when simulated work requires later factual verification, set requires_live_verification=true and add a distinct downstream live_verified node. It never starts execution; Agent versions and permissions are pinned only after confirmation.",
+    description: "Atomically propose one editable multi-Agent DAG for the current Task. Prefer a published Workflow by passing template_id after workflow_recommend; provide nodes only when no suitable published Workflow exists. Use agent_id from agent_list for the logical role. Discover model IDs with provider_model_search, then set each node's model_requirement; the same non-pinned Agent can serve multiple models. Exact requirements never silently fall back. Provision a task Agent only if the required role/capabilities do not exist. Mark research evidence_mode=simulated, live_verified, or mixed; simulated work requiring later verification needs a distinct downstream live_verified node. It never starts execution; Agent versions, routes, and permissions are pinned after confirmation.",
     input_schema: {
       type: "object",
       properties: {
@@ -614,6 +656,7 @@ const BUILT_IN_CONVERSATION_TOOL_DEFINITIONS = [
               objective: { type: "string", minLength: 1, maxLength: 32000 },
               agent_id: { type: ["string", "null"], maxLength: 160 },
               model: { type: ["string", "null"], maxLength: 160, description: "Optional exact model preference; use agent_id for the published Agent identity." },
+              model_requirement: MODEL_REQUIREMENT_SCHEMA,
               agent_version: { type: ["integer", "null"], minimum: 1 },
               role: { type: ["string", "null"], enum: ["orchestrator", "supervisor", "worker", "reviewer", "specialist", null] },
               capability_tags: { type: "array", maxItems: 100, items: { type: "string" } },
@@ -1295,8 +1338,8 @@ function toolRiskLevel(toolName: string, workspaceId: string): ConversationActio
   if (toolName === "workspace_apply_operations" || toolName === "workspace_run_command" || toolName === "workspace_start_service" ||
       toolName === "workspace_stop_service" || toolName === "presentation_create" ||
       toolName === "document_create" || toolName === "spreadsheet_create" || toolName === "pdf_create") return "T2";
-  if (["tool_search", "system_clock_read", "system_host_info", "system_hardware_info", "system_storage_info", "system_recycle_bin_inspect", "workspace_list", "workspace_read_text", "workspace_search", "workspace_status", "workspace_service_status", "schedule_list", "agent_list", "agent_team_list", "agent_capabilities", "workflow_recommend", "dag_status", "web_sources_list", TASK_CHECKLIST_TOOL_NAME].includes(toolName)) return "T0";
-  if (["schedule_create", "schedule_update", "schedule_delete", "dag_propose", "dag_run", "dag_cancel", "delegate_task", "delegate_batch"].includes(toolName)) return "T1";
+  if (["tool_search", "system_clock_read", "system_host_info", "system_hardware_info", "system_storage_info", "system_recycle_bin_inspect", "workspace_list", "workspace_read_text", "workspace_search", "workspace_status", "workspace_service_status", "schedule_list", "agent_list", "agent_team_list", "agent_capabilities", "provider_model_search", "workflow_recommend", "dag_status", "web_sources_list", TASK_CHECKLIST_TOOL_NAME].includes(toolName)) return "T0";
+  if (["schedule_create", "schedule_update", "schedule_delete", "agent_provision", "dag_propose", "dag_run", "dag_cancel", "delegate_task", "delegate_batch"].includes(toolName)) return "T1";
   if (toolName.startsWith("system_")) return "T0";
   const capabilityRisk = getCapabilityRegistry().toolRiskLevel(toolName, workspaceId);
   return capabilityRisk || "T1";
@@ -1337,7 +1380,7 @@ export function scheduledConversationToolNames(
     .map((tool) => tool.name)
     .filter((toolName) => {
       if (toolName.startsWith("schedule_") && toolName !== "schedule_list") return false;
-      if (["dag_propose", "dag_run", "dag_cancel", "delegate_task", "delegate_batch"].includes(toolName)) return false;
+      if (["agent_provision", "dag_propose", "dag_run", "dag_cancel", "delegate_task", "delegate_batch"].includes(toolName)) return false;
       if (toolName === "desktop_application_open") return false;
       const executor = registry.toolExecutor(toolName, workspaceId);
       if (executor === "desktop" || executor === "browser" || executor === "mcp") return false;
@@ -1452,6 +1495,8 @@ function progressSummary(
         ? "Updating scheduled Task"
       : toolName === "schedule_delete"
         ? "Deleting scheduled Task"
+      : toolName === "provider_model_search"
+        ? "Finding available models"
       : toolName === "agent_list"
         ? "Listing Agents"
       : toolName === "agent_team_list"
@@ -1661,6 +1706,8 @@ function createDelegationBinding(input: Parameters<typeof createAgentBindingSnap
       "agent_model_required",
       "agent_model_unavailable",
       "agent_model_unverified",
+      "agent_model_route_blocked",
+      "agent_model_route_ambiguous",
     ]);
     if (!code || !safeCodes.has(code)) throw error;
     throw new ConversationToolError(code, error instanceof Error ? error.message : "The requested Agent binding is unavailable.");
@@ -1705,19 +1752,27 @@ function resolveDelegationBinding(input: {
   selection?: unknown;
   role?: unknown;
   name?: string;
+  modelRequirement?: import("./types.js").ModelRequirement | null;
+  requiredTools?: string[];
 }): ReturnType<typeof createAgentBindingSnapshot> {
   const selection = delegationSelection(input.selection);
+  const routeOptions = input.modelRequirement ? {
+    modelRequirement: input.modelRequirement,
+    defaultRoute: { provider_connection_id: input.parentBinding.provider_connection_id, model: input.parentBinding.model },
+    requiredTools: input.requiredTools,
+  } : {};
   if (!selection && typeof input.agentId === "string" && input.agentId.trim()) {
-    return createDelegationBinding({ workspaceId: input.workspaceId, agentId: input.agentId, agentVersion: typeof input.agentVersion === "number" ? input.agentVersion : null, bindingMode: "pinned" });
+    return createDelegationBinding({ workspaceId: input.workspaceId, agentId: input.agentId, agentVersion: typeof input.agentVersion === "number" ? input.agentVersion : null, bindingMode: "pinned", ...routeOptions });
   }
   try {
     return resolveDelegationCapabilities({
       workspaceId: input.workspaceId,
       parentBinding: input.parentBinding,
       templateBinding: typeof input.agentId === "string" && input.agentId.trim()
-        ? createDelegationBinding({ workspaceId: input.workspaceId, agentId: input.agentId, agentVersion: typeof input.agentVersion === "number" ? input.agentVersion : null, bindingMode: "pinned" })
+        ? createDelegationBinding({ workspaceId: input.workspaceId, agentId: input.agentId, agentVersion: typeof input.agentVersion === "number" ? input.agentVersion : null, bindingMode: "pinned", ...routeOptions, ...(input.modelRequirement ? { requiredTools: [] } : {}) })
         : null,
       selection,
+      ...routeOptions,
       taskScoped: !(typeof input.agentId === "string" && input.agentId.trim()),
       role: typeof input.role === "string" ? agentRole(input.role) : undefined,
       name: input.name,
@@ -1944,6 +1999,8 @@ function dagProposalToolProjection(proposal: ReturnType<typeof createDagProposal
     status: proposal.status,
     title: proposal.title,
     summary: proposal.summary,
+    assignments: proposal.assignments.map(assignment => ({ node_id: assignment.node_id, agent_id: assignment.agent_id,
+      model_requirement: assignment.model_requirement || null, resolved_route: assignment.resolved_route || null })),
     compiled_agent_dag_id: runtimeDagId,
     confirmation_required: !runtimeDagId,
     next_action: runtimeDagId
@@ -1986,7 +2043,7 @@ function assertTaskRouteAllowsOrchestrationTool(session: SessionRecord, toolName
   const executionRoute = getTaskExecutionRoutePreference(session);
   if (
     executionRoute.mode === "direct" &&
-    ["workflow_recommend", "dag_propose", "delegate_task", "delegate_batch"].includes(toolName)
+    ["workflow_recommend", "agent_provision", "dag_propose", "delegate_task", "delegate_batch"].includes(toolName)
   ) {
     if (session.metadata?.subagent !== true) {
       const upgraded = assertTaskExecutionRouteAllowsOrchestration(session, `calling ${toolName}`);
@@ -2000,7 +2057,7 @@ function assertTaskRouteAllowsOrchestrationTool(session: SessionRecord, toolName
   }
 }
 
-function assertDagDefinitionAgentAssignments(definition: DagDefinition, workspaceId: string): void {
+function assertDagDefinitionAgentAssignments(definition: DagDefinition, workspaceId: string, sessionId: string): void {
   const definitions = new Map(listAgentDefinitions(workspaceId).map((item) => [item.agent_id, item]));
   const publishedVersions = [...definitions.keys()].flatMap((agentId) => {
     const version = getPublishedAgentVersion(agentId, workspaceId);
@@ -2032,6 +2089,9 @@ function assertDagDefinitionAgentAssignments(definition: DagDefinition, workspac
           : `Published Agent ${agentId} was not found. Call agent_list and use an assignable Agent id.`,
       );
     }
+    if (registered.metadata.task_scoped === true && registered.metadata.task_session_id !== sessionId) {
+      throw new ConversationToolError("proposal_agent_task_scope_mismatch", `Task-scoped Agent ${agentId} belongs to another Task. Call agent_list and provision an Agent for this Task.`);
+    }
     if (node.agent_selector?.agent_version && node.agent_selector.agent_version !== version.version) {
       throw new ConversationToolError(
         "proposal_agent_version_not_published",
@@ -2047,7 +2107,8 @@ function assertDagDefinitionAgentAssignments(definition: DagDefinition, workspac
   }
 }
 
-function assertDagDefinitionTaskCapabilities(definition: DagDefinition, workspaceId: string, orchestratorBinding: ReturnType<typeof createAgentBindingSnapshot>): void {
+function assertDagDefinitionTaskCapabilities(definition: DagDefinition, workspaceId: string, orchestratorBinding: ReturnType<typeof createAgentBindingSnapshot>) {
+  const bindings = new Map<string, ReturnType<typeof createAgentBindingSnapshot>>();
   for (const node of definition.nodes) {
     if (!["agent_task", "reviewer", "repeat_until", "review_loop", "subworkflow"].includes(node.kind)) continue;
     const binding = resolveDelegationBinding({
@@ -2055,9 +2116,11 @@ function assertDagDefinitionTaskCapabilities(definition: DagDefinition, workspac
       parentBinding: orchestratorBinding,
       agentId: node.agent_selector?.agent_id || undefined,
       agentVersion: node.agent_selector?.agent_version || undefined,
-      selection: node.metadata.capabilities || (node.allowed_skills.length ? { skills: node.allowed_skills } : undefined),
+      selection: node.metadata.capabilities,
       role: node.agent_selector?.role || undefined,
       name: node.name,
+      modelRequirement: node.model_requirement,
+      requiredTools: node.metadata.allowed_tools_explicit === false ? undefined : node.allowed_tools,
     });
     assertDelegatedWebCapabilities({
       workspaceId,
@@ -2072,7 +2135,9 @@ function assertDagDefinitionTaskCapabilities(definition: DagDefinition, workspac
       requiresLiveVerification: node.metadata.requires_live_verification === true,
       isJoinAggregator: node.kind === "agent_task" && node.join_policy === "all" && node.depends_on.length > 0,
     });
+    bindings.set(node.node_id, binding);
   }
+  return bindings;
 }
 
 function assertDagEvidenceStages(definition: DagDefinition): void {
@@ -2111,7 +2176,7 @@ async function agentOrchestrationToolResult(session: SessionRecord, toolName: st
   const workspaceId = session.workspace_id || "default";
   if (toolName === "agent_list") {
     const availableToolNames = getConversationToolDefinitions(workspaceId).map((tool) => tool.name);
-    const agents = listAgentDefinitions(workspaceId).filter((item) => item.status === "active" && isAgentAvailableForRealTask(item)).flatMap((definition) => {
+    const agents = listAgentDefinitions(workspaceId).filter((item) => item.status === "active" && isAgentAvailableForRealTask(item) && (item.metadata.task_scoped !== true || item.metadata.task_session_id === session.session_id)).flatMap((definition) => {
       const version = ensureBootstrapAgentTools(definition.agent_id, workspaceId);
       if (!version) return [];
       const readiness = evaluateAgentVersionReadiness(version, { workspaceId, availableToolNames });
@@ -2132,7 +2197,24 @@ async function agentOrchestrationToolResult(session: SessionRecord, toolName: st
         assignable: readiness.state === "ready",
       }];
     });
-    return { ok: true, agents, count: agents.length, ready_count: agents.filter((agent) => agent.assignable).length };
+    const provider_choices = listProviderConnections("active").filter((connection) => (connection.workspace_id || "default") === workspaceId && hasVerifiedProviderModel(connection) && providerConnectionStatus(connection).credential_configured).map((connection) => ({
+      provider_connection_id: connection.connection_id,
+      name: connection.name,
+      models: [...new Set([connection.default_model, ...connection.models].filter((model): model is string => typeof model === "string" && Boolean(model.trim())))].filter((model) => providerModelVerification(connection, model)?.status === "verified"),
+    })).filter((connection) => connection.models.length > 0);
+    return { ok: true, agents, count: agents.length, ready_count: agents.filter((agent) => agent.assignable).length, provider_choices };
+  }
+  if (toolName === "provider_model_search") {
+    return { ok: true, ...searchProviderModels({
+      workspaceId,
+      query: typeof args.query === "string" ? args.query : undefined,
+      matchMode: args.match_mode as "exact" | "exact_or_alias" | "suggestions" | undefined,
+      requiredCapabilities: args.required_capabilities as import("./types.js").ProviderModelCapability[] | undefined,
+      minimumContextWindow: typeof args.minimum_context_window === "number" ? args.minimum_context_window : undefined,
+      minimumOutputTokens: typeof args.minimum_output_tokens === "number" ? args.minimum_output_tokens : undefined,
+      offset: typeof args.offset === "number" ? args.offset : undefined,
+      limit: typeof args.limit === "number" ? args.limit : undefined,
+    }) };
   }
   if (toolName === "agent_team_list") {
     const availableToolNames = getConversationToolDefinitions(workspaceId).map((tool) => tool.name);
@@ -2244,6 +2326,63 @@ async function agentOrchestrationToolResult(session: SessionRecord, toolName: st
   if (orchestratorBinding.agent_role !== "orchestrator") {
     throw new ConversationToolError("agent_role_not_orchestrator", "Only a Main Agent with role=orchestrator can create or delegate Agent DAG work.");
   }
+  if (toolName === "agent_provision") {
+    if (session.metadata?.subagent === true || session.metadata?.agent_dag_id) {
+      throw new ConversationToolError("agent_provision_top_level_only", "Only the top-level Main Agent can provision task Agents.");
+    }
+    const idempotencyKey = String(args.idempotency_key).trim();
+    const name = String(args.name).trim();
+    const objective = String(args.objective).trim();
+    const providerConnectionId = typeof args.provider_connection_id === "string" ? args.provider_connection_id.trim() : "";
+    const model = typeof args.model === "string" ? args.model.trim() : "";
+    if (Boolean(providerConnectionId) !== Boolean(model)) {
+      throw new ConversationToolError("agent_provision_route_incomplete", "Provide both provider_connection_id and model, or omit both to create a model-agnostic logical Agent.");
+    }
+    const parsedSelection = delegationSelection(args.capabilities);
+    const selection: DelegationCapabilitySelection = parsedSelection || { tools: [], skills: [], plugins: [] };
+    const role = args.role === "reviewer" || args.role === "specialist" ? args.role : "worker";
+    const normalizedSelection = {
+      tools: [...(selection.tools || [])].sort(),
+      skills: [...(selection.skills || [])].sort(),
+      plugins: [...(selection.plugins || [])].map((plugin) => ({ plugin_id: plugin.plugin_id, tools: [...plugin.tools].sort() })).sort((a, b) => a.plugin_id.localeCompare(b.plugin_id)),
+    };
+    const identity = `task-agent-${createHash("sha256").update(`${session.session_id}\0${idempotencyKey}`).digest("hex").slice(0, 24)}`;
+    const fingerprint = createHash("sha256").update(JSON.stringify({ name, objective, providerConnectionId, model, role, capabilities: normalizedSelection })).digest("hex");
+    const existing = getAgentDefinition(identity, workspaceId);
+    if (existing) {
+      if (existing.metadata.task_scoped !== true || existing.metadata.task_session_id !== session.session_id || existing.metadata.provision_fingerprint !== fingerprint) {
+        throw new ConversationToolError("agent_provision_idempotency_conflict", "This idempotency_key already provisioned an Agent with different inputs. Use a new key.");
+      }
+      const version = getPublishedAgentVersion(identity, workspaceId);
+      if (!version) throw new ConversationToolError("agent_provision_record_incomplete", "The prior Agent provision record is incomplete; use a new idempotency_key.");
+      return { ok: true, created: false, task_scoped: true, agent_id: identity, agent_version: version.version, provider_connection_id: version.model_policy.provider_connection_id, model: version.model_policy.model, capabilities: { tools: version.tool_policy.allowed_tools, skills: version.skill_policy.locked_skills } };
+    }
+    const connection = providerConnectionId ? getProviderConnection(providerConnectionId) : null;
+    if (providerConnectionId && (!connection || connection.status !== "active" || (connection.workspace_id || "default") !== workspaceId)) throw new ConversationToolError("agent_provider_unavailable", "Select an active Provider Connection from the current Workspace.");
+    if (connection && (!hasVerifiedProviderModel(connection) || !providerConnectionStatus(connection).credential_configured || providerModelVerification(connection, model)?.status !== "verified")) throw new ConversationToolError("agent_provider_model_unverified", "The Provider Connection must have credentials and the exact model must be verified before assignment.");
+    const capabilityBinding = resolveDelegationBinding({ workspaceId, parentBinding: orchestratorBinding, selection: normalizedSelection, role, name });
+    const published = upsertAgentDefinition({
+      workspaceId,
+      agentId: identity,
+      name,
+      description: objective,
+      createdBy: `task:${session.session_id}`,
+      metadata: { task_scoped: true, task_session_id: session.session_id, provision_fingerprint: fingerprint },
+      version: {
+        role,
+        responsibility: objective,
+        system_prompt: `You are a task-scoped ${role} Agent. Complete this responsibility and return concrete evidence and results:\n\n${objective}`,
+        model_policy: { routing_mode: providerConnectionId ? "pinned" : "inherit", deployment_id: null, provider_connection_id: providerConnectionId || null, model: model || null, allow_runtime_override: !providerConnectionId, fallback_models: [], allow_model_escalation: false },
+        capability_policy: { ...(capabilityBinding.capability_policy || { capability_tags: [], allow_delegation: false, input_contract: {}, output_contract: {}, acceptance_criteria: [], verification_steps: [] }), allow_delegation: false, delegation_tools: [] },
+        tool_policy: { ...capabilityBinding.tool_policy },
+        skill_policy: { ...capabilityBinding.skill_policy, dynamic_activation: false },
+        workspace_policy: { ...capabilityBinding.workspace_policy },
+        autonomy_ceiling: orchestratorBinding.autonomy_ceiling,
+        metadata: { task_scoped: true, task_session_id: session.session_id },
+      },
+    });
+    return { ok: true, created: true, task_scoped: true, agent_id: published.definition.agent_id, agent_version: published.version.version, provider_connection_id: providerConnectionId || null, model: model || null, capabilities: { tools: published.version.tool_policy.allowed_tools, skills: published.version.skill_policy.locked_skills } };
+  }
   const parentDagId = typeof session.metadata?.agent_dag_id === "string" ? session.metadata.agent_dag_id : null;
   const parentDag = parentDagId ? getAgentDag(workspaceId, parentDagId) : null;
   const childDelegationDepth = parentDagId ? Math.max(1, Number(session.metadata?.delegation_depth || 0) + 1) : 0;
@@ -2292,14 +2431,15 @@ async function agentOrchestrationToolResult(session: SessionRecord, toolName: st
           ? args.initial_state as Record<string, unknown>
           : {}),
       };
-      assertDagDefinitionAgentAssignments(definition, workspaceId);
-      assertDagDefinitionTaskCapabilities(definition, workspaceId, orchestratorBinding);
+      assertDagDefinitionAgentAssignments(definition, workspaceId, session.session_id);
+      const reviewedBindings = assertDagDefinitionTaskCapabilities(definition, workspaceId, orchestratorBinding);
       const assignments = definition.nodes.filter((node) => node.agent_selector).map((node) => ({
         node_id: node.node_id,
         node_name: node.name,
         agent_id: node.agent_selector?.agent_id || null,
         provider: null,
         model: null,
+        ...(node.model_requirement ? { model_requirement: node.model_requirement, resolved_route: reviewedBindings.get(node.node_id)?.resolved_route || null } : {}),
         allowed_tools: node.allowed_tools,
         allowed_skills: node.allowed_skills,
         input_context: Object.keys(node.input_contract).length ? JSON.stringify(node.input_contract) : null,
@@ -2379,7 +2519,7 @@ async function agentOrchestrationToolResult(session: SessionRecord, toolName: st
     }
     const rawNodes = args.nodes as Array<Record<string, unknown>>;
     const eligibleDefinitions = listAgentDefinitions(workspaceId)
-      .filter((definition) => definition.status === "active" && isAgentAvailableForRealTask(definition));
+      .filter((definition) => definition.status === "active" && isAgentAvailableForRealTask(definition) && (definition.metadata.task_scoped !== true || definition.metadata.task_session_id === session.session_id));
     const knownAgentIds = new Set(eligibleDefinitions.map((definition) => definition.agent_id));
     const modelAgentMatches = new Map<string, string[]>();
     for (const definition of eligibleDefinitions) {
@@ -2391,7 +2531,14 @@ async function agentOrchestrationToolResult(session: SessionRecord, toolName: st
     const resolveModelAlias = (requestedAgentId: string | null, requestedModel: string | null): { agentId: string | null; model: string | null } => {
       const candidate = requestedAgentId?.trim() || null;
       const explicitModel = requestedModel?.trim() || null;
-      if (candidate && knownAgentIds.has(candidate)) return { agentId: candidate, model: explicitModel };
+      if (candidate && knownAgentIds.has(candidate)) {
+        const assigned = eligibleDefinitions.find((item) => item.agent_id === candidate);
+        const assignedVersion = assigned ? getPublishedAgentVersion(candidate, workspaceId) : null;
+        if (assigned?.metadata.task_scoped === true && explicitModel && explicitModel !== assignedVersion?.model_policy.model) {
+          throw new ConversationToolError("proposal_task_agent_model_mismatch", `Task-scoped Agent ${candidate} is pinned to model ${assignedVersion?.model_policy.model || "unknown"}; provision another Agent to change its Provider or model.`);
+        }
+        return { agentId: candidate, model: explicitModel };
+      }
       const model = explicitModel || candidate;
       const matches = model ? modelAgentMatches.get(model.toLocaleLowerCase()) || [] : [];
       if (matches.length === 1) return { agentId: matches[0], model };
@@ -2419,7 +2566,10 @@ async function agentOrchestrationToolResult(session: SessionRecord, toolName: st
       nodes: rawNodes.map((node) => {
         const requestedAgentId = typeof node.agent_id === "string" ? node.agent_id : null;
         const requestedModel = typeof node.model === "string" ? node.model : null;
-        const resolved = resolveModelAlias(requestedAgentId, requestedModel);
+        const modelRequirement = nodeModelRequirement(node.model_requirement, requestedModel);
+        const resolved = node.model_requirement
+          ? { agentId: requestedAgentId, model: modelRequirement?.model || null }
+          : resolveModelAlias(requestedAgentId, requestedModel);
         const kind = ["reviewer", "human_gate", "condition", "fanout", "combine", "foreach", "branch", "join", "repeat_until", "review_loop", "wait", "subworkflow", "end"].includes(String(node.kind))
           ? node.kind as DagDefinition["nodes"][number]["kind"]
           : "agent_task";
@@ -2435,6 +2585,7 @@ async function agentOrchestrationToolResult(session: SessionRecord, toolName: st
           name: String(node.name || node.node_id || "DAG node"),
           kind,
           objective,
+          ...(modelRequirement ? { model_requirement: modelRequirement } : {}),
           agent_selector: kind === "agent_task" || kind === "reviewer" || kind === "repeat_until" || kind === "review_loop" || kind === "subworkflow" ? {
             agent_id: resolved.agentId,
             agent_version: typeof node.agent_version === "number" ? node.agent_version : null,
@@ -2528,7 +2679,7 @@ async function agentOrchestrationToolResult(session: SessionRecord, toolName: st
         }
       : rawDefinition;
     const definition = enrichDynamicDagContracts(repairedDefinition, String(args.objective));
-    assertDagDefinitionAgentAssignments(definition, workspaceId);
+    assertDagDefinitionAgentAssignments(definition, workspaceId, session.session_id);
     assertDagEvidenceStages(definition);
     const decision = evaluateOrchestrationPolicy({
       missionSpec: session.mission_spec_contract || null,
@@ -2538,23 +2689,24 @@ async function agentOrchestrationToolResult(session: SessionRecord, toolName: st
     });
     decision.required_capabilities = definition.nodes.flatMap((node) => node.agent_selector?.capability_tags || []);
     decision.risk_level = args.risk_level === "high" || args.risk_level === "low" ? args.risk_level : "medium";
+    const intentObjective = session.current_goal?.trim() || session.mission_spec_contract?.objective?.trim() || definition.objective;
+    const intentConformance = evaluateExplicitDagIntentConformance({ objective: intentObjective, definition });
+    // Invalid drafts stay reviewable but cannot execute; valid proposals pin the reviewed route.
+    const reviewedBindings = intentConformance.status !== "failed"
+      ? assertDagDefinitionTaskCapabilities(definition, workspaceId, orchestratorBinding) : new Map<string, ReturnType<typeof createAgentBindingSnapshot>>();
     const assignments = definition.nodes.filter((node) => node.agent_selector).map((node) => ({
       node_id: node.node_id,
       node_name: node.name,
       agent_id: node.agent_selector?.agent_id || null,
       provider: null,
       model: typeof node.metadata.requested_model === "string" ? node.metadata.requested_model : null,
+      ...(node.model_requirement ? { model_requirement: node.model_requirement, resolved_route: reviewedBindings.get(node.node_id)?.resolved_route || null } : {}),
       allowed_tools: node.allowed_tools,
       allowed_skills: node.allowed_skills,
       input_context: Object.keys(node.input_contract).length ? JSON.stringify(node.input_contract) : null,
       output_contract: Object.keys(node.output_contract).length ? JSON.stringify(node.output_contract) : null,
       metadata: { role: node.agent_selector?.role || null, node_kind: node.kind },
     }));
-    const intentObjective = session.current_goal?.trim() || session.mission_spec_contract?.objective?.trim() || definition.objective;
-    const intentConformance = evaluateExplicitDagIntentConformance({ objective: intentObjective, definition });
-    // Invalid drafts remain reviewable as diagnostics; they cannot be confirmed
-    // or executed. Validate capabilities once the proposal satisfies user intent.
-    if (intentConformance.status !== "failed") assertDagDefinitionTaskCapabilities(definition, workspaceId, orchestratorBinding);
     const proposal = createDagProposal({
       missionId: session.mission_spec_contract?.missionId || session.session_id,
       sessionId: session.session_id,
@@ -3506,7 +3658,7 @@ export async function executeConversationTool(input: {
     }
     else if (input.call.name === "workspace_status") result = conversationWorkspaceStatus(input.session, workspaceScopes);
     else if (input.call.name.startsWith("schedule_")) result = scheduleToolResult(input.session, input.call.name, input.call.arguments);
-    else if (["agent_list", "agent_team_list", "agent_capabilities", "workflow_recommend", "dag_propose", "dag_status", "dag_run", "dag_cancel", "delegate_task", "delegate_batch"].includes(input.call.name)) result = await agentOrchestrationToolResult(input.session, input.call.name, input.call.arguments);
+    else if (["agent_list", "agent_team_list", "agent_capabilities", "provider_model_search", "agent_provision", "workflow_recommend", "dag_propose", "dag_status", "dag_run", "dag_cancel", "delegate_task", "delegate_batch"].includes(input.call.name)) result = await agentOrchestrationToolResult(input.session, input.call.name, input.call.arguments);
     else if (capabilityExecutor === "desktop" || capabilityExecutor === "browser") {
       if (!input.onDesktopCapability) {
         throw new ConversationToolError(

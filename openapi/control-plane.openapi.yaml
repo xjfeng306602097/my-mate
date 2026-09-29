@@ -97,6 +97,32 @@ components:
     AgentTaskStatus:
       type: string
       enum: [queued, accepted, running, blocked, completed, skipped, failed, cancelled]
+    ModelRequirement:
+      type: object
+      properties:
+        mode: { type: string, enum: [exact, inherit, preferred] }
+        model: { type: [string, "null"], minLength: 1, maxLength: 200 }
+        provider_connection_id: { type: [string, "null"], minLength: 1, maxLength: 160 }
+        required_capabilities:
+          type: array
+          uniqueItems: true
+          items: { type: string, enum: [generation, tool_definitions, tool_continuation] }
+        minimum_context_window: { type: [integer, "null"], minimum: 1 }
+        minimum_output_tokens: { type: [integer, "null"], minimum: 1 }
+        fallback: { type: string, const: forbid }
+      required: [mode, model, provider_connection_id, required_capabilities, minimum_context_window, minimum_output_tokens, fallback]
+      additionalProperties: false
+    ResolvedModelRoute:
+      type: object
+      properties:
+        provider_connection_id: { type: string }
+        model: { type: string }
+        model_deployment_id: { type: string }
+        connection_revision: { type: string }
+        requirement: { $ref: "#/components/schemas/ModelRequirement" }
+        verification_tested_at: { type: [string, "null"] }
+      required: [provider_connection_id, model, model_deployment_id, connection_revision, requirement, verification_tested_at]
+      additionalProperties: false
     AgentBindingSnapshot:
       type: object
       properties:
@@ -114,6 +140,10 @@ components:
         model_deployment_id: { type: string }
         model: { type: string }
         model_routing_policy: { type: object, additionalProperties: true }
+        resolved_route:
+          anyOf:
+            - $ref: "#/components/schemas/ResolvedModelRoute"
+            - type: "null"
         system_prompt: { type: string }
         tool_policy: { type: object, additionalProperties: true }
         skill_policy: { type: object, additionalProperties: true }
@@ -4633,6 +4663,14 @@ components:
     DagProposalAssignment:
       type: object
       properties:
+        model_requirement:
+          anyOf:
+            - $ref: "#/components/schemas/ModelRequirement"
+            - type: "null"
+        resolved_route:
+          anyOf:
+            - $ref: "#/components/schemas/ResolvedModelRoute"
+            - type: "null"
         node_id:
           type: string
         node_name:
@@ -4721,6 +4759,10 @@ components:
     DagDefinitionNode:
       type: object
       properties:
+        model_requirement:
+          anyOf:
+            - $ref: "#/components/schemas/ModelRequirement"
+            - type: "null"
         node_id: { type: string }
         name: { type: string }
         kind: { type: string, enum: [agent_task, reviewer, human_gate, condition, fanout, combine, foreach, branch, join, repeat_until, review_loop, wait, subworkflow, end] }
@@ -7013,7 +7055,15 @@ paths:
       requestBody:
         content:
           application/json:
-            schema: { type: object, additionalProperties: true }
+            schema:
+              type: object
+              properties:
+                version: { type: integer, minimum: 1 }
+                binding_mode: { type: string, enum: [pinned, follow_latest] }
+                provider_connection_id: { type: string }
+                model: { type: string }
+                model_requirement: { $ref: "#/components/schemas/ModelRequirement" }
+                autonomy_mode: { type: string, enum: [review_first, assisted, autopilot] }
       responses:
         "201":
           description: Agent binding snapshot

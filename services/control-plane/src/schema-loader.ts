@@ -34,6 +34,7 @@ const schemaPaths = [
   path.join(SCHEMAS_ROOT, "common", "enums.schema.json"),
   path.join(SCHEMAS_ROOT, "common", "timestamps.schema.json"),
   path.join(SCHEMAS_ROOT, "common", "pagination.schema.json"),
+  path.join(SCHEMAS_ROOT, "agent", "model-requirement.schema.json"),
   path.join(SCHEMAS_ROOT, "agent", "agent-binding-snapshot.schema.json"),
   path.join(SCHEMAS_ROOT, "agent", "agent-run.schema.json"),
   path.join(SCHEMAS_ROOT, "orchestration", "orchestration-decision.schema.json"),

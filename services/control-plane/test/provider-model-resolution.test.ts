@@ -1,0 +1,156 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import { resetTestRoot } from "./helpers.js";
+import { getProviderConnection, providerModelConfigurationRevision, recordProviderConnectionVerification, upsertProviderConnection } from "../src/provider-connection-store.js";
+import { runWithSystemWorkspaceContext } from "../src/request-security.js";
+import { recordProviderCircuitFailure } from "../src/provider-circuit-breaker.js";
+import { normalizeModelRequirement, resolveAgentRoute, searchProviderModels } from "../src/provider-model-resolution.js";
+import type { AgentVersionRecord, ProviderModelCapability } from "../src/types.js";
+
+function seed(id: string, models = ["route-model"], options: { workspace?: string; capabilities?: Partial<Record<ProviderModelCapability, boolean>>; verified?: boolean; credential?: boolean; context?: number; metadata?: Record<string, unknown> } = {}) {
+  return runWithSystemWorkspaceContext(options.workspace || "default", () => {
+    const record = upsertProviderConnection({ connection_id: id, name: id, agent_runtime: "codex", protocol: "openai-compatible", base_url: "http://127.0.0.1:19876/v1", models, default_model: models[0], ...(options.credential !== false ? { api_key: "fake-local-test-key" } : { credential_source: "managed" as const }), ...(options.context ? { model_descriptors: models.map((model) => ({ model, context_window: options.context!, max_output_tokens: 4096 })) } : {}), metadata: options.metadata || {} });
+    if (options.verified !== false) for (const model of models) recordProviderConnectionVerification(id, { status: "verified", tested_at: "2026-09-29T00:00:00.000Z", model, duration_ms: 1, detail: "Local deterministic fixture", capabilities: { generation: true, tool_definitions: true, tool_continuation: true, ...options.capabilities } });
+    return record;
+  });
+}
+
+function policy(mode: "inherit" | "preferred" | "pinned", connection: string | null = null, model: string | null = null) {
+  return { workspace_id: "default", model_policy: { routing_mode: mode, provider_connection_id: connection, model, deployment_id: null, allow_runtime_override: mode !== "pinned" }, tool_policy: { allowed_tools: [], denied_tools: [], max_tool_rounds: 0 } } as unknown as AgentVersionRecord;
+}
+
+test("model discovery is workspace scoped, bounded, secret-free and read-only", () => {
+  resetTestRoot();
+  seed("route-a", ["model-a", "model-b", "model-c"]);
+  seed("other-workspace", ["private-model"], { workspace: "other" });
+  const result = searchProviderModels({ workspaceId: "default", limit: 2 });
+  assert.equal(result.total, 3);
+  assert.equal(result.candidates.length, 2);
+  assert.equal(result.next_offset, 2);
+  const text = JSON.stringify(result);
+  for (const hidden of ["fake-local-test-key", "credential_env", "base_url", "private-model", "other-workspace"]) assert.equal(text.includes(hidden), false);
+  assert.equal(searchProviderModels({ workspaceId: "default", offset: 2 }).candidates[0]?.model, "model-c");
+  assert.throws(() => searchProviderModels({ workspaceId: "default", limit: 1000 }));
+});
+
+test("explicit aliases are discoverable but spelling suggestions cannot bind", () => {
+  resetTestRoot();
+  seed("route-a", ["gpt-5.6-terra"], { metadata: { model_aliases: { "gpt5.6 terra": "gpt-5.6-terra" } } });
+  const alias = searchProviderModels({ workspaceId: "default", query: "gpt5.6 terra", matchMode: "exact_or_alias" });
+  assert.equal(alias.candidates[0]?.match, "explicit_alias");
+  assert.equal(alias.candidates[0]?.model, "gpt-5.6-terra");
+  const suggestion = searchProviderModels({ workspaceId: "default", query: "terra", matchMode: "suggestions" });
+  assert.equal(suggestion.candidates[0]?.match, "suggestion");
+  assert.equal(suggestion.candidates[0]?.eligible, false);
+  assert.equal(resolveAgentRoute({ workspaceId: "default", requirement: { mode: "exact", model: "terra" } }).status, "blocked");
+});
+
+test("per-model probes cannot be substituted by connection-wide verification or tool budgets", () => {
+  resetTestRoot();
+  seed("route-a", ["verified-model", "unverified-model"], { verified: false });
+  recordProviderConnectionVerification("route-a", { status: "verified", tested_at: "2026-09-29T00:00:00.000Z", model: "verified-model", duration_ms: 1, detail: "Fixture", capabilities: { generation: true, tool_definitions: true, tool_continuation: false } });
+  const unavailable = resolveAgentRoute({ workspaceId: "default", requirement: { mode: "exact", model: "unverified-model" } });
+  assert.equal(unavailable.status, "blocked");
+  assert.ok(unavailable.candidates[0]?.reasons.includes("unverified"));
+  const noTools = resolveAgentRoute({ workspaceId: "default", requirement: { mode: "exact", model: "verified-model" }, requiredTools: ["web_search"] });
+  assert.equal(noTools.status, "blocked");
+  assert.ok(noTools.candidates[0]?.reasons.includes("capability_unsupported:tool_continuation"));
+});
+
+test("same-name models require an explicit or task-default connection preference", () => {
+  resetTestRoot();
+  seed("route-a"); seed("route-b");
+  assert.equal(resolveAgentRoute({ workspaceId: "default", requirement: { mode: "exact", model: "route-model" } }).status, "ambiguous");
+  const chosen = resolveAgentRoute({ workspaceId: "default", requirement: { mode: "exact", model: "route-model" }, defaultRoute: { provider_connection_id: "route-b", model: "other-model" } });
+  assert.equal(chosen.route?.provider_connection_id, "route-b");
+  assert.equal(chosen.route?.model, "route-model");
+});
+
+test("exact requirements never fall back to the Main Agent model and old pins remain hard", () => {
+  resetTestRoot();
+  seed("main", ["main-model"]); seed("worker", ["worker-model"]);
+  const input = { workspaceId: "default", defaultRoute: { provider_connection_id: "main", model: "main-model" }, requirement: { mode: "exact", model: "worker-model" } };
+  const chosen = resolveAgentRoute({ ...input, agentVersion: policy("inherit") });
+  assert.equal(chosen.route?.provider_connection_id, "worker");
+  assert.equal(chosen.route?.model, "worker-model");
+  assert.equal(resolveAgentRoute({ ...input, agentVersion: policy("pinned", "main", "main-model") }).status, "blocked");
+  assert.equal(resolveAgentRoute({ ...input, requirement: { mode: "exact", model: "missing-model" } }).status, "blocked");
+});
+
+test("one candidate must satisfy both tool and context requirements", () => {
+  resetTestRoot();
+  seed("small-with-tools", ["route-model"], { context: 8192 });
+  seed("large-without-tools", ["route-model"], { context: 131072, capabilities: { tool_continuation: false } });
+  const result = resolveAgentRoute({ workspaceId: "default", requirement: { mode: "exact", model: "route-model", minimum_context_window: 32768 }, requiredTools: ["web_search"] });
+  assert.equal(result.status, "blocked");
+  assert.ok(result.candidates.every((candidate) => !candidate.eligible));
+});
+
+test("inferred legacy limits cannot prove a required context window", () => {
+  resetTestRoot();
+  seed("unknown-context");
+  const result = resolveAgentRoute({ workspaceId: "default", requirement: { mode: "exact", model: "route-model", minimum_context_window: 4096 } });
+  assert.equal(result.status, "blocked");
+  assert.ok(result.candidates[0]?.reasons.includes("context_window_unknown"));
+});
+
+test("credential absence and circuit health remain distinct from verification", () => {
+  resetTestRoot();
+  seed("missing-credential", ["route-model"], { credential: false });
+  seed("degraded", ["route-model"]);
+  for (let i = 0; i < 3; i++) recordProviderCircuitFailure("degraded", "route-model");
+  const result = searchProviderModels({ workspaceId: "default", query: "route-model" });
+  assert.ok(result.candidates.find((candidate) => candidate.provider_connection_id === "missing-credential")?.reasons.includes("credential_missing"));
+  assert.ok(result.candidates.find((candidate) => candidate.provider_connection_id === "degraded")?.reasons.includes("provider_degraded"));
+  assert.ok(result.candidates.every((candidate) => candidate.verification.status === "verified"));
+});
+
+test("invalid model requirements fail closed instead of dropping constraints", () => {
+  assert.equal(normalizeModelRequirement(undefined), null);
+  assert.deepEqual(normalizeModelRequirement({ mode: "exact", model: "route-model" }), { mode: "exact", model: "route-model", provider_connection_id: null, required_capabilities: [], minimum_context_window: null, minimum_output_tokens: null, fallback: "forbid" });
+  for (const value of [{ mode: "exact" }, { mode: "exact", model: "a", fallback: "allow" }, { mode: "exact", model: "a", required_capabilities: ["fake"] }, { mode: "exact", model: "a", minimum_context_window: "12000" }, { mode: "inherit", minimum_output_tokens: -1 }]) assert.throws(() => normalizeModelRequirement(value));
+});
+
+test("route revisions ignore labels and probe time but change with request configuration", () => {
+  resetTestRoot();
+  seed("stable-route", ["route-model"], { context: 32768 });
+  const initial = getProviderConnection("stable-route")!;
+  const revision = providerModelConfigurationRevision(initial, "route-model");
+  recordProviderConnectionVerification("stable-route", { status: "verified", tested_at: "2026-09-29T01:00:00.000Z", model: "route-model", duration_ms: 12, detail: "Repeated fixture probe", capabilities: { generation: true, tool_definitions: true, tool_continuation: true } });
+  const renamed = upsertProviderConnection({ ...getProviderConnection("stable-route")!, name: "New display name" });
+  assert.equal(providerModelConfigurationRevision(renamed, "route-model"), revision);
+  assert.equal(resolveAgentRoute({ workspaceId: "default", requirement: { mode: "exact", model: "route-model", minimum_context_window: 32768 } }).status, "resolved");
+  const changed = upsertProviderConnection({ ...renamed, base_url: "http://127.0.0.1:19877/v1" });
+  assert.notEqual(providerModelConfigurationRevision(changed, "route-model"), revision);
+  assert.equal(resolveAgentRoute({ workspaceId: "default", requirement: { mode: "exact", model: "route-model" } }).status, "blocked");
+});
+
+test("search obeys an active workspace scope even when callers supply another workspace", () => {
+  resetTestRoot();
+  seed("workspace-a", ["model-a"]);
+  seed("workspace-b", ["model-b"], { workspace: "other" });
+  runWithSystemWorkspaceContext("default", () => {
+    assert.deepEqual(searchProviderModels({ workspaceId: "other" }).candidates, []);
+    assert.equal(resolveAgentRoute({ workspaceId: "default", requirement: { mode: "exact", model: "model-b", provider_connection_id: "workspace-b" } }).status, "blocked");
+  });
+});
+
+test("inherited routing stays on the task model and declared output limits are enforced", () => {
+  resetTestRoot();
+  seed("main", ["main-model"], { context: 32768 });
+  seed("worker", ["worker-model"], { context: 131072 });
+  const inherited = resolveAgentRoute({ workspaceId: "default", agentVersion: policy("inherit"), defaultRoute: { provider_connection_id: "main", model: "main-model" } });
+  assert.equal(inherited.route?.provider_connection_id, "main");
+  assert.equal(inherited.route?.model, "main-model");
+  const output = resolveAgentRoute({ workspaceId: "default", requirement: { mode: "exact", model: "worker-model", minimum_output_tokens: 8192 } });
+  assert.equal(output.status, "blocked");
+  assert.ok(output.candidates[0]?.reasons.includes("output_limit_insufficient"));
+});
+
+test("caller metadata cannot claim inferred limits were explicitly configured", () => {
+  resetTestRoot();
+  seed("forged-limit-source", ["route-model"], { metadata: { model_descriptor_sources: { "route-model": "configured" } } });
+  const result = resolveAgentRoute({ workspaceId: "default", requirement: { mode: "exact", model: "route-model", minimum_context_window: 4096 } });
+  assert.equal(result.status, "blocked");
+  assert.ok(result.candidates[0]?.reasons.includes("context_window_unknown"));
+});

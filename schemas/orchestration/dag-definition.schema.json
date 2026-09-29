@@ -104,6 +104,7 @@
         "kind": { "enum": ["agent_task", "reviewer", "human_gate", "condition", "fanout", "combine", "foreach", "branch", "join", "repeat_until", "review_loop", "wait", "subworkflow", "end"] },
         "objective": { "type": "string" },
         "agent_selector": { "oneOf": [{ "$ref": "#/$defs/agentSelector" }, { "type": "null" }] },
+        "model_requirement": { "oneOf": [{ "$ref": "../agent/model-requirement.schema.json" }, { "type": "null" }] },
         "depends_on": { "type": "array", "items": { "type": "string" }, "uniqueItems": true },
         "join_policy": { "enum": ["all", "any", "quorum"] },
         "join_quorum": { "type": ["integer", "null"], "minimum": 1 },

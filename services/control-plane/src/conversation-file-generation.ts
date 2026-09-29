@@ -183,5 +183,8 @@ export async function generateConversationFile<TFile>(input: {
       file: null,
       evidence: lastReply.evidence,
       semanticRepairRounds: maxAttempts - 1,
+      failureReason: /[\u3400-\u9fff]/u.test(input.request.userInstruction)
+        ? "模型连续返回了说明性回复，但没有提供完整文件内容。本轮保持未完成，请重试文件生成。"
+        : "The model repeatedly returned explanatory text without the complete file. This task remains incomplete; retry file generation.",
     };
 }

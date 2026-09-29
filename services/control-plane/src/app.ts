@@ -3200,7 +3200,7 @@ async function buildProviderDagProposalContext(session: SessionRecord, objective
   const workspaceId = session.workspace_id || "default";
   const availableToolNames = getConversationToolDefinitions(workspaceId).map((tool) => tool.name);
   const agents = listAgentDefinitions(workspaceId)
-    .filter((definition) => definition.status === "active" && isAgentAvailableForRealTask(definition))
+    .filter((definition) => definition.status === "active" && isAgentAvailableForRealTask(definition) && (definition.metadata.task_scoped !== true || definition.metadata.task_session_id === session.session_id))
     .flatMap((definition) => {
       const version = getPublishedAgentVersion(definition.agent_id, workspaceId);
       if (!version) return [];
@@ -3257,8 +3257,8 @@ async function buildProviderDagProposalContext(session: SessionRecord, objective
     "Preloaded durable orchestration context from the Control Plane. This is authoritative registry evidence for this Proposal turn.",
     JSON.stringify({ objective, agents, workflow_recommendation: recommendation }),
     recommendation.confident_match && recommendation.selected_template_id
-      ? `Call dag_propose exactly once with template_id=${recommendation.selected_template_id} and omit nodes.`
-      : "Call dag_propose exactly once with nodes that use only assignable agent_id values from this registry. Do not call agent_list, agent_team_list, workflow_recommend, delegate_task, or delegate_batch in this turn.",
+      ? `Call dag_propose exactly once with template_id=${recommendation.selected_template_id} and omit nodes. If the requested model differs from the template route, use provider_model_search, then submit explicit nodes with a compatible logical Agent and model_requirement. Provision an Agent only when the required role/capabilities are missing.`
+      : "Use provider_model_search for verified models. Reuse a non-pinned agent_id with per-node model_requirement; only provision when the role/capabilities are missing. Call dag_propose once with the complete graph. Do not call agent_team_list, workflow_recommend, delegate_task, or delegate_batch in this turn.",
   ].join("\n\n");
 }
 
@@ -8993,7 +8993,7 @@ export function createApp(options?: {
         const providerDagResponseContract = providerDagProposalRequired
           ? [
               resumeContract,
-              "This turn requires one durable DAG Proposal. The Control Plane already supplied the available Agent registry and Workflow recommendation. Call dag_propose exactly once with the complete graph or recommended template. Represent explicitly requested parallel Agents as sibling nodes with identical dependency depth in that one Proposal. Do not substitute prose or multiple top-level delegate_task calls. If the requested structure cannot be preserved, call dag_propose with the best faithful draft so the Control Plane can expose the blocking validation gaps.",
+              "This turn requires one durable DAG Proposal. The Control Plane supplied the available Agent registry and Workflow recommendation. Call provider_model_search to discover requested models. Reuse a non-pinned Agent with model_requirement per node; only provision a task Agent when no existing role/capability profile fits. Then call dag_propose exactly once with the complete graph. Represent requested parallel Agents as sibling nodes at identical dependency depth. Do not substitute prose or multiple top-level delegate_task calls. If the requested structure cannot be preserved, call dag_propose with the best faithful draft so the Control Plane can expose the blocking validation gaps.",
             ].filter(Boolean).join("\n\n")
           : resumeContract;
         const allProviderToolNames = getConversationToolDefinitions(
@@ -9106,7 +9106,7 @@ export function createApp(options?: {
         } else {
         const providerAllowedToolNames = providerDagProposalRequired
           ? new Set(allProviderToolNames.filter((toolName) =>
-              !["agent_list", "agent_team_list", "workflow_recommend", "delegate_task", "delegate_batch"].includes(toolName)
+              ["agent_capabilities", "provider_model_search", "agent_provision", "dag_propose", "tool_result_read"].includes(toolName)
             ))
           : capabilityProjection.allowed_tool_names !== null
             ? new Set(capabilityProjection.allowed_tool_names)
@@ -9144,6 +9144,13 @@ export function createApp(options?: {
           streamedText = routeAutoUpgradeNotice;
           await input.onDelta(`${routeAutoUpgradeNotice}\n\n`);
         }
+        // Providers such as OpenCode require a generic `tool_choice=required`
+        // to enter the orchestration tool path. Keep that compatibility gate
+        // for ordinary DAG requests, but leave the round unconstrained when
+        // the user explicitly names a model so the Main Agent can search the
+        // catalog before submitting the proposal.
+        const modelSelectionRequested = /(?:\b(?:gpt|o\d|claude|gemini|deepseek|kimi|glm|qwen|mistral|llama)[-_\w.]*\b|模型|provider|连接)/iu.test(checkpointSourceUserText);
+        const requiredOrchestrationTool = providerDagProposalRequired && !modelSelectionRequested ? "dag_propose" : undefined;
         const reply = await streamProviderConversationReply({
           session,
           messages: listSessionMessages(input.sessionId),
@@ -9155,7 +9162,7 @@ export function createApp(options?: {
           responseContract: providerDagResponseContract,
           orchestrationContext: providerDagOrchestrationContext,
           allowedToolNames: providerAllowedToolNames,
-          requiredToolName: providerDagProposalRequired ? "dag_propose" : undefined,
+          requiredToolName: requiredOrchestrationTool,
           discoverableToolNames: providerDiscoverableToolNames,
           capabilityProjection,
           completionContext,
@@ -9627,10 +9634,27 @@ export function createApp(options?: {
     const incompleteArtifactInvocationIds = guardedArtifactClaims.rejected
       ? []
       : unfinishedArtifactPromise(streamedText.trim(), conversationEvidence);
-    if (incompleteArtifactInvocationIds.length) {
+    const artifactProgressText = /(?:请稍等|稍等一下|正在(?:调用|生成|导出|处理)|我现在(?:开始|马上)|please\s+wait|working\s+on\s+it|(?:now\s+)?(?:starting|generating|exporting|creating)[\s\S]{0,80}(?:file|pdf|docx|pptx|xlsx))/iu.test(streamedText);
+    const artifactPromiseWithoutInvocation = !guardedArtifactClaims.rejected &&
+      conversationEvidence.response_source === "provider" &&
+      artifactProgressText;
+    if (incompleteArtifactInvocationIds.length || artifactPromiseWithoutInvocation) {
+      const artifactInvocationIds = artifactPromiseWithoutInvocation
+        ? getSkillHost().listInvocations(session.workspace_id || "default", session.session_id)
+          // The provider completion contract can fail the invocation before
+          // this outer deliverable guard runs. Keep that same-turn artifact
+          // invocation eligible for the more specific output-verification
+          // error instead of leaving the generic provider failure behind.
+          .filter((invocation) =>
+            (invocation.status === "loaded" || (
+              invocation.status === "failed" &&
+              (invocation.error_code === "conversation_provider_failed" || invocation.error_code?.startsWith("conversation_completion_"))
+            )) && invocation.skill_id.startsWith("artifact-"))
+          .map((invocation) => invocation.invocation_id)
+        : [];
       getSkillHost().verifyInvocations(
         session,
-        incompleteArtifactInvocationIds,
+        [...new Set([...incompleteArtifactInvocationIds, ...artifactInvocationIds])],
         "failed",
         "skill_artifact_output_unverified",
       );
@@ -9784,7 +9808,7 @@ export function createApp(options?: {
         pending_decision: "Review the exhausted long-task budget before continuing.",
         latest_orchestrator_intent: "long_task_budget_exhausted",
       };
-    } else if (incompleteArtifactInvocationIds.length > 0) {
+    } else if (incompleteArtifactInvocationIds.length > 0 || artifactPromiseWithoutInvocation) {
       finalCheckpoint = transitionTaskCheckpoint(latestCheckpoint, {
         status: "waiting_human",
         reason: "completion_contract_incomplete",
@@ -19367,7 +19391,7 @@ export function createApp(options?: {
   };
 
   const buildCanonicalAgentCatalog = (workspaceId: string) => {
-    const items = listAgentDefinitions(workspaceId);
+    const items = listAgentDefinitions(workspaceId).filter((definition) => definition.metadata.task_scoped !== true);
     const versions = items
       .map((definition) => getPublishedAgentVersion(definition.agent_id, workspaceId))
       .filter((item): item is NonNullable<typeof item> => Boolean(item));
@@ -19557,7 +19581,7 @@ export function createApp(options?: {
 
   app.post("/api/agents/:agentId/bind", (req: Request, res: Response) => {
     try {
-      const snapshot = createAgentBindingSnapshot({ workspaceId: getActiveWorkspaceId() || "default", agentId: getSingleParam(req.params.agentId), agentVersion: Number.isInteger(req.body?.version) ? req.body.version : null, bindingMode: req.body?.binding_mode === "follow_latest" ? "follow_latest" : "pinned", providerConnectionId: typeof req.body?.provider_connection_id === "string" ? req.body.provider_connection_id : null, model: typeof req.body?.model === "string" ? req.body.model : null, autonomyMode: req.body?.autonomy_mode });
+      const snapshot = createAgentBindingSnapshot({ workspaceId: getActiveWorkspaceId() || "default", agentId: getSingleParam(req.params.agentId), agentVersion: Number.isInteger(req.body?.version) ? req.body.version : null, bindingMode: req.body?.binding_mode === "follow_latest" ? "follow_latest" : "pinned", providerConnectionId: typeof req.body?.provider_connection_id === "string" ? req.body.provider_connection_id : null, model: typeof req.body?.model === "string" ? req.body.model : null, modelRequirement: req.body?.model_requirement, autonomyMode: req.body?.autonomy_mode });
       return res.status(201).json(snapshot);
     } catch (error) {
       return res.status(400).json({ code: (error as { code?: string })?.code || "agent_binding_failed", message: error instanceof Error ? error.message : "Agent binding failed." });

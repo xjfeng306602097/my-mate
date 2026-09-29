@@ -315,7 +315,7 @@ export function ensureDefaultExecutionPolicy(
 ): AgentTeamRecord | null {
   const existing = listAgentTeams(workspaceId);
   if (existing.length) return existing.find((item) => item.team_id === "default-execution-policy") || null;
-  const definitions = listAgentDefinitions(workspaceId).filter((item) => item.status === "active");
+  const definitions = listAgentDefinitions(workspaceId).filter((item) => item.status === "active" && item.metadata.task_scoped !== true);
   const versions = definitions.flatMap((definition) => {
     const version = getPublishedAgentVersion(definition.agent_id, workspaceId);
     return version && (!options.isVersionReady || options.isVersionReady(version)) ? [{ definition, version }] : [];

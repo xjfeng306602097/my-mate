@@ -3,7 +3,6 @@ import {
   getAgentVersion,
   getPublishedAgentVersion,
   listAgentDefinitions,
-  listModelDeployments,
 } from "./agent-runtime-store.js";
 import {
   orchestrationFactId,
@@ -16,7 +15,9 @@ import type {
   AgentCapabilityPlanRecord,
   AgentRequirement,
   AgentVersionRecord,
+  ModelRequirement,
 } from "./types.js";
+import { normalizeModelRequirement, resolveAgentRoute } from "./provider-model-resolution.js";
 import { nowIso } from "./utils.js";
 import { agentRolesCompatible } from "./agent-role-policy.js";
 import { isAgentAvailableForRealTask } from "./test-fixture-policy.js";
@@ -28,13 +29,6 @@ function strings(value: unknown): string[] {
 
 function normalized(values: string[]): string[] {
   return strings(values).map((value) => value.toLocaleLowerCase());
-}
-
-function modelRoutingMode(version: AgentVersionRecord): "inherit" | "preferred" | "pinned" {
-  const mode = version.model_policy.routing_mode;
-  if (mode === "inherit" || mode === "preferred" || mode === "pinned") return mode;
-  if (!version.model_policy.provider_connection_id && !version.model_policy.model) return "inherit";
-  return version.model_policy.allow_runtime_override === false ? "pinned" : "preferred";
 }
 
 function agentCapabilities(
@@ -56,10 +50,30 @@ function candidateFor(input: {
   definitionMetadata: Record<string, unknown>;
   version: AgentVersionRecord;
   availableToolNames?: Iterable<string>;
+  defaultRoute?: { provider_connection_id: string; model: string } | null;
 }): AgentCapabilityCandidate {
+  const modelRequirement = normalizeModelRequirement(input.requirement.model_requirement, input.requirement.model_constraints.model);
+  const effectiveRequirement: ModelRequirement | null = modelRequirement ? {
+    ...modelRequirement,
+    provider_connection_id: modelRequirement.provider_connection_id || input.requirement.model_constraints.provider_connection_id,
+    minimum_context_window: Math.max(modelRequirement.minimum_context_window || 0, input.requirement.model_constraints.minimum_context_window || 0) || null,
+  } : (input.requirement.model_constraints.provider_connection_id || input.requirement.model_constraints.minimum_context_window) ? {
+    mode: "inherit", model: null, provider_connection_id: input.requirement.model_constraints.provider_connection_id,
+    minimum_context_window: input.requirement.model_constraints.minimum_context_window,
+    minimum_output_tokens: null, required_capabilities: [], fallback: "forbid",
+  } : null;
+  const requiredTools = input.requirement.required_tools_explicit === false
+    ? input.version.tool_policy.allowed_tools : input.requirement.required_tools;
+  const route = effectiveRequirement ? resolveAgentRoute({
+    workspaceId: input.version.workspace_id, modelPolicy: input.version.model_policy,
+    requirement: effectiveRequirement, defaultRoute: input.defaultRoute, requiredTools,
+  }) : null;
   const readiness = evaluateAgentVersionReadiness(input.version, {
     workspaceId: input.version.workspace_id,
     availableToolNames: input.availableToolNames,
+    modelRequirement: effectiveRequirement,
+    defaultRoute: input.defaultRoute,
+    requiredTools,
   });
   const availableCapabilities = normalized(agentCapabilities(input.definitionMetadata, input.version));
   const requiredCapabilities = normalized(input.requirement.capability_tags);
@@ -86,6 +100,10 @@ function candidateFor(input: {
     (tool) => !availableTools.has(tool.toLocaleLowerCase()),
   );
   const issues = [...readiness.issues];
+  if (modelRequirement?.provider_connection_id && input.requirement.model_constraints.provider_connection_id
+    && modelRequirement.provider_connection_id !== input.requirement.model_constraints.provider_connection_id) {
+    issues.push("Model requirement conflicts with the required Provider Connection.");
+  }
   if (input.requirement.permission_policy.workspace_read && !input.version.workspace_policy.read) {
     issues.push("Workspace read permission is unavailable.");
   }
@@ -98,33 +116,6 @@ function candidateFor(input: {
   ) {
     issues.push(`Required ${input.requirement.isolation_requirement} isolation is unavailable.`);
   }
-  const routingMode = modelRoutingMode(input.version);
-  const deployments = listModelDeployments(input.version.workspace_id).filter((item) => item.status === "active");
-  const eligibleDeployments = deployments.filter((item) => {
-    if (routingMode === "pinned" && input.version.model_policy.provider_connection_id !== item.connection_id) return false;
-    if (routingMode === "pinned" && input.version.model_policy.model !== item.model) return false;
-    if (input.requirement.model_constraints.provider_connection_id && item.connection_id !== input.requirement.model_constraints.provider_connection_id) return false;
-    if (input.requirement.model_constraints.model && item.model !== input.requirement.model_constraints.model) return false;
-    return true;
-  });
-  if (input.requirement.model_constraints.provider_connection_id && !eligibleDeployments.length) {
-    issues.push(routingMode === "pinned"
-      ? "The pinned Provider Connection cannot satisfy the required Connection."
-      : "No active Provider Connection can satisfy the model requirement at runtime.");
-  } else if (input.requirement.model_constraints.model && !eligibleDeployments.length) {
-    issues.push(routingMode === "pinned"
-      ? "The pinned model cannot satisfy the required model."
-      : "No active model deployment can satisfy the model requirement at runtime.");
-  }
-  if (input.requirement.model_constraints.minimum_context_window) {
-    const deployment = eligibleDeployments.find(
-      (item) => item.context_window >= input.requirement.model_constraints.minimum_context_window!,
-    );
-    if (!deployment) {
-      issues.push(`The model context window is below ${input.requirement.model_constraints.minimum_context_window}.`);
-    }
-  }
-
   const roleMatches = agentRolesCompatible(input.requirement.role, input.version.role);
   const score = Math.max(
     0,
@@ -136,6 +127,7 @@ function candidateFor(input: {
       - issues.length * 10,
   );
   return {
+    ...(route?.route ? { resolved_route: route.route } : {}),
     agent_id: input.agentId,
     agent_version: input.version.version,
     agent_name: input.agentName,
@@ -209,12 +201,13 @@ export function resolveAgentCapabilities(input: {
   missionRevisionId: string;
   requirements: AgentRequirement[];
   availableToolNames?: Iterable<string>;
+  defaultRoute?: { provider_connection_id: string; model: string } | null;
   /** Gaps the caller found in the plan itself, such as a step's own tool list. */
   additionalGaps?: AgentCapabilityGap[];
   createdAt?: string;
 }): AgentCapabilityPlanRecord {
   const workspaceId = input.workspaceId || "default";
-  const definitions = listAgentDefinitions(workspaceId).filter((definition) => definition.status === "active" && isAgentAvailableForRealTask(definition));
+  const definitions = listAgentDefinitions(workspaceId).filter((definition) => definition.status === "active" && isAgentAvailableForRealTask(definition) && (definition.metadata.task_scoped !== true || definition.metadata.task_session_id === input.sessionId));
   const candidates: AgentCapabilityPlanRecord["candidates"] = {};
   const selectedBindings: AgentCapabilityPlanRecord["selected_bindings"] = {};
   const gaps: AgentCapabilityGap[] = [];
@@ -226,7 +219,7 @@ export function resolveAgentCapabilities(input: {
           ? getAgentVersion(definition.agent_id, requirement.preferred_agent_version, workspaceId)
           : getPublishedAgentVersion(definition.agent_id, workspaceId);
         return version
-          ? candidateFor({ requirement, agentId: definition.agent_id, agentName: definition.name, definitionMetadata: definition.metadata, version, availableToolNames: input.availableToolNames })
+          ? candidateFor({ requirement, agentId: definition.agent_id, agentName: definition.name, definitionMetadata: definition.metadata, version, availableToolNames: input.availableToolNames, defaultRoute: input.defaultRoute })
           : null;
       })
       .filter((candidate): candidate is AgentCapabilityCandidate => !!candidate)
@@ -234,7 +227,7 @@ export function resolveAgentCapabilities(input: {
     candidates[requirement.requirement_id] = ranked;
     const selected = ranked.find((candidate) => candidate.readiness === "ready") || null;
     selectedBindings[requirement.requirement_id] = selected
-      ? { agent_id: selected.agent_id, agent_version: selected.agent_version }
+      ? { agent_id: selected.agent_id, agent_version: selected.agent_version, ...(selected.resolved_route ? { resolved_route: selected.resolved_route } : {}) }
       : null;
     if (!selected) gaps.push(...gapsFor(requirement, ranked));
   }

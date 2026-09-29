@@ -11,6 +11,7 @@ import { canonicalizeForEvidence } from "./evaluation/canonical-json.js";
 import { getProviderDescriptor, type OpenAiToolSchemaDialect } from "@my-mate/shared-types/provider-descriptor";
 import { getManagedProviderCredential } from "./provider-secret-store.js";
 import { providerFetchWithRetry } from "./provider-fetch.js";
+import { resolveAgentRoute } from "./provider-model-resolution.js";
 import { listSessionAttachments } from "./session-attachment-store.js";
 import { getSession, saveSession } from "./session-store.js";
 import { carryDelegatedAgentDagLinks } from "./agent-dag-session-status.js";
@@ -286,6 +287,8 @@ function sessionMetadataString(session: SessionRecord, key: string): string | nu
 }
 
 function resolveConnection(session: SessionRecord): ProviderConnectionRecord | null {
+  const resolved = (session.metadata?.agent_binding_snapshot as import("./types.js").AgentBindingSnapshot | undefined)?.resolved_route;
+  if (resolved) return getProviderConnection(resolved.provider_connection_id);
   // A Provider/model explicitly selected for this Conversation takes
   // precedence over a previously materialized Agent snapshot. This keeps the
   // UI selection and the runtime route from diverging after an Agent was
@@ -314,7 +317,40 @@ function resolveConnection(session: SessionRecord): ProviderConnectionRecord | n
   ) || null;
 }
 
+function assertResolvedSessionRoute(session: SessionRecord, requiredTools?: string[]): void {
+  const snapshot = session.metadata?.agent_binding_snapshot as import("./types.js").AgentBindingSnapshot | undefined;
+  const pinned = snapshot?.resolved_route;
+  if (!snapshot || !pinned) return;
+  const selectedConnection = sessionMetadataString(session, "conversation_provider_connection_id");
+  const selectedModel = sessionMetadataString(session, "conversation_model");
+  const drift = (detail: string): never => {
+    throw Object.assign(new Error(`The confirmed model binding cannot execute: ${detail}`), { code: "agent_binding_drift" });
+  };
+  if (snapshot.provider_connection_id !== pinned.provider_connection_id || snapshot.model !== pinned.model
+    || snapshot.connection_revision !== pinned.connection_revision
+    || snapshot.model_deployment_id !== pinned.model_deployment_id
+    || (selectedConnection && selectedConnection !== pinned.provider_connection_id)
+    || (selectedModel && selectedModel !== pinned.model)) {
+    return drift("Session routing no longer matches the immutable node binding. Review the route before resuming.");
+  }
+  const resolution = resolveAgentRoute({
+    workspaceId: session.workspace_id || "default",
+    requirement: { ...pinned.requirement, mode: "exact", provider_connection_id: pinned.provider_connection_id, model: pinned.model },
+    requiredTools,
+  });
+  // A transient circuit opening belongs to the existing retry policy, not a
+  // configuration gate. Every other eligibility change invalidates this route.
+  const degraded = resolution.candidates.find(candidate => candidate.provider_connection_id === pinned.provider_connection_id
+    && candidate.model === pinned.model && candidate.reasons.length === 1 && candidate.reasons[0] === "provider_degraded");
+  if (resolution.status !== "resolved" && !degraded) return drift(resolution.reasons.join(", "));
+  if ((resolution.route || degraded)!.connection_revision !== pinned.connection_revision) {
+    drift("Provider request configuration changed after confirmation. Review and bind the route again.");
+  }
+}
+
 function resolveModel(session: SessionRecord, connection: ProviderConnectionRecord): string | null {
+  const resolved = (session.metadata?.agent_binding_snapshot as import("./types.js").AgentBindingSnapshot | undefined)?.resolved_route;
+  if (resolved) return resolved.provider_connection_id === connection.connection_id ? resolved.model : null;
   const selectedModel = sessionMetadataString(session, "conversation_model");
   if (selectedModel) return connection.models.includes(selectedModel) ? selectedModel : null;
   const binding = session.metadata?.agent_binding_snapshot;
@@ -830,7 +866,7 @@ function baseSystemPrompt(session: SessionRecord, toolsEnabled = true, allowedTo
       ? "You are the Main Agent. Call dag_propose when the user explicitly requests a DAG or Workflow, selects a published Workflow, asks to revise an existing Proposal, or Automatic routing finds durable Workflow signals. Use the preloaded durable orchestration context when it is present; otherwise inspect the registry with agent_list and optionally agent_team_list before assigning nodes. A proposal does not execute work. Report the editable review-ready Proposal and wait for the user's explicit confirmation and compiled AgentDag evidence before using dag_run. Explicit Direct execution or a request to avoid DAGs always prohibits dag_propose."
       : null,
     dagProposalAvailable
-      ? "When the user names models, treat those as model preferences rather than Agent IDs. Use agent_list to select the published Agent whose model matches; pass model only as an exact preference when needed, and never invent an Agent ID from a model name."
+      ? "Discover requested model IDs with provider_model_search. Reuse a compatible logical Agent from agent_list and put each node's model_requirement on dag_propose; exact requests forbid fallback. Create an Agent only for a missing role or capability, never just for another model."
       : null,
     dagProposalAvailable && workflowRecommendationAvailable
       ? "When no preloaded Workflow recommendation is present, call workflow_recommend once with the complete Task objective. When it returns confident_match=true, reuse that published Workflow by passing template_id to dag_propose and omit nodes. Generate dynamic nodes only when no confident Workflow match exists. Reusing a Workflow creates a Task execution instance, not a new Workflow definition or version."
@@ -1484,6 +1520,7 @@ async function conversationRequestContext(input: {
   agentBinding: import("./types.js").AgentBindingSnapshot;
   contextAssembly: ContextAssemblyResult;
 }> {
+  assertResolvedSessionRoute(input.session);
   const connection = resolveConnection(input.session);
   if (!connection) {
     throw Object.assign(
@@ -2156,6 +2193,26 @@ export function compactToolResultContent(
   if (toolName === "agent_list") {
     return compactAgentListWithinLimit(content, serialized, locator);
   }
+  if (toolName === "provider_model_search" && Array.isArray(content.candidates)) {
+    const resultLocator = toolResultLocator(content, locator);
+    const compacted = {
+      ok: content.ok, compacted: true, total: content.total, offset: content.offset, limit: content.limit,
+      next_offset: content.next_offset, original_candidate_count: content.candidates.length,
+      candidates: content.candidates.slice(0, 3).map((value) => {
+        if (!value || typeof value !== "object" || Array.isArray(value)) return null;
+        const candidate = value as Record<string, unknown>;
+        return Object.fromEntries(["provider_connection_id", "model", "match", "eligible", "reasons", "capabilities", "verification", "limits"]
+          .filter((key) => candidate[key] !== undefined).map((key) => [key, candidate[key]]));
+      }).filter(Boolean),
+      candidates_sampled: content.candidates.length > 3,
+      ...(resultLocator ? { result_locator: resultLocator } : {}),
+    };
+    while (compacted.candidates.length > 1 && Buffer.byteLength(JSON.stringify(compacted), "utf8") > MAX_COMPACTED_TOOL_RESULT_BYTES) {
+      compacted.candidates.pop();
+      compacted.candidates_sampled = true;
+    }
+    return enforceCompactedToolResultLimit(compacted, content, serialized, locator);
+  }
   const resultLocator = toolResultLocator(content, locator);
   const compacted: Record<string, unknown> = {
     compacted: true,
@@ -2252,6 +2309,7 @@ const FALLBACK_SAFE_READ_ONLY_TOOLS = new Set([
   "schedule_list",
   "agent_list",
   "agent_team_list",
+  "provider_model_search",
   "workflow_recommend",
   "dag_status",
   "web_search",
@@ -3007,7 +3065,7 @@ export function completionContractForReply(input: {
     .filter(Boolean),
   ])];
   const nonBlockingObservationTools = new Set([
-    "agent_list", "agent_team_list", "browser_console", "browser_network_failures", "browser_snapshot",
+    "agent_list", "agent_team_list", "provider_model_search", "browser_console", "browser_network_failures", "browser_snapshot",
     "memory_search", "schedule_list", "session_recall", "skill_load", "skill_resource_read", "skill_search",
     "system_clock_read", "system_hardware_info", "system_host_info", "system_recycle_bin_inspect", "system_storage_info", "task_checklist_update", "tool_result_read", "tool_search",
     "web_fetch", "web_search", "workflow_recommend", "workspace_list", "workspace_read_text", "workspace_search", "workspace_status",
@@ -3673,7 +3731,7 @@ function effectiveProviderCeiling(session: SessionRecord, caller: Iterable<strin
 
 function skillRoleToolNames(session: SessionRecord): string[] {
   return resolveSessionAgentBinding(session).agent_role === "orchestrator"
-    ? ["agent_list", "agent_team_list", "agent_capabilities", "workflow_recommend", "dag_propose", "dag_status", "dag_run", "dag_cancel", "delegate_task", "delegate_batch"]
+    ? ["agent_list", "agent_team_list", "agent_capabilities", "provider_model_search", "agent_provision", "workflow_recommend", "dag_propose", "dag_status", "dag_run", "dag_cancel", "delegate_task", "delegate_batch"]
     : ["dag_status"];
 }
 
@@ -4701,6 +4759,10 @@ async function runProviderConversation(
     const roundStartedAt = new Date(roundStartedMs).toISOString();
     let roundFirstOutputMs: number | null = null;
     let routed: Awaited<ReturnType<typeof executeProviderRoundWithFallback>>;
+    // Recheck the actual projected tools, including scoped dependency readers,
+    // before every request; discovery and the initial snapshot are not grants.
+    assertResolvedSessionRoute(input.session, toolsEnabled
+      ? getConversationToolDefinitions(input.session.workspace_id || "default", roundAllowedToolNames || undefined).map(tool => tool.name) : []);
     try {
       routed = await executeProviderRoundWithFallback({
         routes,

@@ -23,6 +23,7 @@ import type {
   AgentRunStatus,
   AgentVersionRecord,
   ModelDeploymentRecord,
+  ModelRequirement,
   ProviderDefinitionRecord,
   ProviderConnectionRecord,
 } from "./types.js";
@@ -50,6 +51,7 @@ import { normalizeWorkspacePathScope } from "./workspace-scope-policy.js";
 import { recordLegacyCompatibilityReads } from "./legacy-compatibility-telemetry.js";
 import { isAgentAvailableForRealTask, isTestFixtureAgent } from "./test-fixture-policy.js";
 import { getCapabilityRegistry } from "./capability-registry.js";
+import { normalizeModelRequirement, resolveAgentRoute } from "./provider-model-resolution.js";
 
 const storage = () => getJsonStorageBackend();
 const file = (dir: string, id: string) => path.join(dir, `${encodeURIComponent(id)}.json`);
@@ -67,7 +69,7 @@ function bootstrapAgentTools(workspaceId: string): string[] {
     "system_clock_read", "tool_search", "tool_result_read", "task_checklist_update",
     "workspace_status", "workspace_list", "workspace_read_text", "workspace_search",
     "web_search", "web_fetch", "memory_search", "skill_list", "skill_load",
-    "agent_list", "agent_team_list", "agent_capabilities", "workflow_recommend", "dag_propose",
+    "agent_list", "agent_team_list", "agent_capabilities", "provider_model_search", "agent_provision", "workflow_recommend", "dag_propose",
     "dag_status", "dag_run", "dag_cancel", "delegate_task", "delegate_batch",
   ]);
   return getCapabilityRegistry().availableToolNames(workspaceId).filter((name) => defaults.has(name));
@@ -76,13 +78,14 @@ function bootstrapAgentTools(workspaceId: string): string[] {
 /** Publish corrected defaults without mutating any historical binding snapshot. */
 export function ensureBootstrapAgentTools(agentId: string, workspaceId = "default"): AgentVersionRecord | null {
   const published = getPublishedAgentVersion(agentId, workspaceId);
-  if (published?.version !== 1 || published.created_by !== "system"
-    || published.metadata.migrated_from !== "connection" || (published.metadata.bootstrap_tool_policy && published.tool_policy.allowed_tools.includes("agent_capabilities"))
+  if (!published || published.created_by !== "system"
+    || (published.version !== 1 && !["registered_v1", "registered_v2", "registered_v3"].includes(String(published.metadata.bootstrap_tool_policy)))
+    || published.metadata.migrated_from !== "connection" || (published.metadata.bootstrap_tool_policy && published.tool_policy.allowed_tools.includes("agent_capabilities") && published.tool_policy.allowed_tools.includes("agent_provision") && published.tool_policy.allowed_tools.includes("provider_model_search"))
     || (published.tool_policy.allowed_tools.length && !published.metadata.bootstrap_tool_policy)
     || published.tool_policy.denied_tools.length) return published;
   if (published.metadata.bootstrap_tool_policy && published.tool_policy.allowed_tools.length) {
     const definition = getAgentDefinition(agentId, workspaceId)!;
-    return upsertAgentDefinition({ workspaceId, agentId, name: definition.name, description: definition.description, createdBy: "system", version: { ...published, tool_policy: { ...published.tool_policy, allowed_tools: [...published.tool_policy.allowed_tools, "agent_capabilities"] }, metadata: { ...published.metadata, bootstrap_tool_policy: "registered_v2" } } }).version;
+    return upsertAgentDefinition({ workspaceId, agentId, name: definition.name, description: definition.description, createdBy: "system", version: { ...published, tool_policy: { ...published.tool_policy, allowed_tools: [...new Set([...published.tool_policy.allowed_tools, "agent_capabilities", "agent_provision", "provider_model_search"])] }, metadata: { ...published.metadata, bootstrap_tool_policy: "registered_v4" } } }).version;
   }
   const tools = bootstrapAgentTools(workspaceId);
   if (!tools.length || evaluateAgentVersionReadiness(published, { workspaceId }).state !== "ready") return published;
@@ -520,7 +523,7 @@ export interface AgentVersionReadiness {
 
 export function evaluateAgentVersionReadiness(
   version: AgentVersionRecord,
-  options: { workspaceId?: string; availableToolNames?: Iterable<string> } = {},
+  options: { workspaceId?: string; availableToolNames?: Iterable<string>; modelRequirement?: ModelRequirement | null; defaultRoute?: { provider_connection_id: string; model: string } | null; requiredTools?: string[] } = {},
 ): AgentVersionReadiness {
   const workspaceId = options.workspaceId || version.workspace_id || "default";
   const missingSkills = unavailableLockedSkills(workspaceId, version.skill_policy.locked_skills);
@@ -528,6 +531,11 @@ export function evaluateAgentVersionReadiness(
   const missingTools = availableTools
     ? version.tool_policy.allowed_tools.filter((tool) => !availableTools.has(tool))
     : [];
+  if (options.modelRequirement) {
+    const resolution = resolveAgentRoute({ workspaceId, modelPolicy: version.model_policy, requirement: options.modelRequirement, defaultRoute: options.defaultRoute, requiredTools: options.requiredTools ?? version.tool_policy.allowed_tools });
+    const issues = [...missingSkills.map((id) => `Missing Skill: ${id}`), ...missingTools.map((name) => `Missing tool: ${name}`), ...resolution.issues];
+    return { state: issues.length ? "blocked" : "ready", issues, missing_skills: missingSkills, missing_tools: missingTools, provider_connection_id: resolution.route?.provider_connection_id || null, model: resolution.route?.model || null };
+  }
   const workspaceConnections = listProviderConnections()
     .filter((connection) => (connection.workspace_id || "default") === workspaceId);
   const activeConnections = workspaceConnections.filter((connection) => connection.status === "active");
@@ -757,7 +765,7 @@ export function repairAgentProviderBindings(input: {
 
   const requestedIds = new Set(normalizeStrings(input.agentIds));
   const candidates = listAgentDefinitions(workspaceId).flatMap((definition) => {
-    if (definition.status !== "active" || (requestedIds.size && !requestedIds.has(definition.agent_id))) return [];
+    if (definition.status !== "active" || definition.metadata.task_scoped === true || (requestedIds.size && !requestedIds.has(definition.agent_id))) return [];
     const version = getPublishedAgentVersion(definition.agent_id, workspaceId);
     if (!version || version.model_policy.provider_connection_id !== sourceConnectionId) return [];
     return [{ definition, version }];
@@ -849,6 +857,9 @@ export function createAgentBindingSnapshot(input: {
   allowProviderOverride?: boolean;
   providerConnectionId?: string | null;
   model?: string | null;
+  modelRequirement?: ModelRequirement | null;
+  defaultRoute?: { provider_connection_id: string; model: string } | null;
+  requiredTools?: string[];
   autonomyMode?: AgentAutonomyMode;
   /** Internal test fixture escape hatch; never exposed through model tools. */
   includeTestFixtures?: boolean;
@@ -901,6 +912,18 @@ export function createAgentBindingSnapshot(input: {
   if (!agent || agent.status === "retired") throw Object.assign(new Error(`Agent version ${definition.agent_id}@${version} is unavailable.`), { code: "agent_version_not_found" });
   validateLockedSkills(workspaceId, agent.skill_policy.locked_skills);
   const routingMode = agentModelRoutingMode(agent.model_policy);
+  const requirement = input.modelRequirement != null ? normalizeModelRequirement(input.modelRequirement, input.model) : null;
+  if (requirement && input.providerConnectionId) {
+    if (requirement.provider_connection_id && requirement.provider_connection_id !== input.providerConnectionId) {
+      throw Object.assign(new Error("Provider Connection conflicts with model_requirement."), { code: "model_requirement_invalid" });
+    }
+    requirement.provider_connection_id = input.providerConnectionId;
+  }
+  const resolution = requirement ? resolveAgentRoute({ workspaceId, modelPolicy: agent.model_policy, requirement, defaultRoute: input.defaultRoute, requiredTools: input.requiredTools ?? agent.tool_policy.allowed_tools.filter(tool => !agent.tool_policy.denied_tools.includes(tool)) }) : null;
+  if (resolution && resolution.status !== "resolved") {
+    throw Object.assign(new Error(resolution.issues.join(" ")), { code: resolution.status === "ambiguous" ? "agent_model_route_ambiguous" : "agent_model_route_blocked", issues: resolution.issues });
+  }
+  const resolvedRoute = resolution?.route || null;
   const pinnedConnectionId = agent.model_policy.provider_connection_id;
   const pinnedModel = agent.model_policy.model;
   const runtimeOverrideAllowed = routingMode !== "pinned" || input.allowProviderOverride === true;
@@ -923,7 +946,7 @@ export function createAgentBindingSnapshot(input: {
     providerConnectionStatus(preferredConnection).credential_configured,
   );
   const explicitConnectionOverride = input.allowProviderOverride === true && Boolean(input.providerConnectionId);
-  const connectionId = explicitConnectionOverride
+  const connectionId = resolvedRoute ? resolvedRoute.provider_connection_id : explicitConnectionOverride
     ? input.providerConnectionId
     : routingMode === "pinned"
       ? pinnedConnectionId
@@ -932,7 +955,7 @@ export function createAgentBindingSnapshot(input: {
   if (!connection) throw Object.assign(new Error("No Provider Connection is available for the Agent."), { code: "agent_provider_unavailable" });
   const preferredModelAvailable = Boolean(pinnedModel && providerConnectionModels(connection).includes(pinnedModel));
   const explicitModelOverride = input.allowProviderOverride === true && Boolean(input.model);
-  const model = explicitModelOverride
+  const model = resolvedRoute ? resolvedRoute.model : explicitModelOverride
     ? input.model
     : routingMode === "pinned"
       ? pinnedModel
@@ -956,14 +979,15 @@ export function createAgentBindingSnapshot(input: {
     responsibility: agent.responsibility || definition.description,
     provider_id: provider.provider_id,
     provider_connection_id: connection.connection_id,
-    connection_revision: deployment.connection_revision,
+    connection_revision: resolvedRoute?.connection_revision || deployment.connection_revision,
     model_deployment_id: deployment.deployment_id,
     model: deployment.model,
+    ...(resolvedRoute ? { resolved_route: resolvedRoute } : {}),
     model_routing_policy: {
-      routing_mode: routingMode,
+      routing_mode: resolvedRoute ? "pinned" as const : routingMode,
       routing_preference: agent.model_policy.routing_preference || "balanced",
-      fallback_models: normalizeStrings(agent.model_policy.fallback_models),
-      allow_model_escalation: agent.model_policy.allow_model_escalation !== false,
+      fallback_models: resolvedRoute ? [] : normalizeStrings(agent.model_policy.fallback_models),
+      allow_model_escalation: resolvedRoute ? false : agent.model_policy.allow_model_escalation !== false,
     },
     system_prompt: agent.system_prompt,
     tool_policy: agent.tool_policy,
@@ -992,6 +1016,16 @@ export function rebindAgentBindingSnapshot(
   const model = input.model?.trim() || connection?.default_model || connection?.models[0] || null;
   if (!model) throw new Error("Provider Connection migration requires a target model.");
   validateAgentProviderBinding(connection, workspaceId, model);
+  // This entry point is an explicit connection migration, not runtime fallback.
+  // Preserve capability requirements but record and validate the new chosen route.
+  const resolution = source.resolved_route ? resolveAgentRoute({
+    workspaceId,
+    requirement: { ...source.resolved_route.requirement, mode: "exact", model, provider_connection_id: input.providerConnectionId },
+    requiredTools: source.tool_policy.allowed_tools.filter(tool => !source.tool_policy.denied_tools.includes(tool)),
+  }) : null;
+  if (resolution && resolution.status !== "resolved") {
+    throw Object.assign(new Error(resolution.issues.join(" ")), { code: "agent_model_route_blocked", issues: resolution.issues });
+  }
   const provider = providerDefinitionFromConnection(connection);
   const deployment = deploymentFromConnection(connection, provider, model);
   const { snapshot_digest: _sourceDigest, ...sourceWithoutDigest } = source;
@@ -1001,9 +1035,10 @@ export function rebindAgentBindingSnapshot(
     agent_version: input.agentVersion || source.agent_version,
     provider_id: provider.provider_id,
     provider_connection_id: connection.connection_id,
-    connection_revision: deployment.connection_revision,
+    connection_revision: resolution?.route?.connection_revision || deployment.connection_revision,
     model_deployment_id: deployment.deployment_id,
     model: deployment.model,
+    ...(resolution?.route ? { resolved_route: resolution.route } : {}),
     created_at: nowIso(),
   } satisfies Omit<AgentBindingSnapshot, "snapshot_digest">;
   const snapshot = normalizeAgentBindingSnapshot({ ...snapshotBase, snapshot_digest: digest(snapshotBase) });

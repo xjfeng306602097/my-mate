@@ -79,11 +79,12 @@ test(`${role} preserves web tools with ${workspaceTools.length ? "mixed read-onl
 }
 }
 
-test("skill_load retains delegate_batch only when the caller ceiling permits it", async () => {
+for (const controlTool of ["delegate_batch", "provider_model_search", "agent_provision"]) {
+test(`skill_load retains ${controlTool} only when the caller ceiling permits it`, async () => {
   resetTestRoot();
   getSkillHost().discover();
-  const connection = setupAgent({ agentId: "delegating-orchestrator", role: "orchestrator", tools: ["skill_load", "delegate_batch"] });
-  for (const allowedToolNames of [["skill_load", "delegate_batch"], ["skill_load"]]) {
+  const connection = setupAgent({ agentId: "delegating-orchestrator", role: "orchestrator", tools: ["skill_load", controlTool] });
+  for (const allowedToolNames of [["skill_load", controlTool], ["skill_load"]]) {
     const session = createSession({ provider_connection_id: connection.connection_id, model: "skill-delegation-model", agent_id: "delegating-orchestrator" });
     createSessionMessage({ session_id: session.session_id, role: "user", kind: "text", content: { text: "Use artifact-code, then coordinate the research work." } });
     const requests: unknown[] = [];
@@ -99,23 +100,24 @@ test("skill_load retains delegate_batch only when the caller ceiling permits it"
         const message = round === 1
           ? { role: "assistant", content: "", tool_calls: [{ id: "load", type: "function", function: { name: "skill_load", arguments: "{\"skill_id\":\"artifact-code\"}" } }] }
           : round === 2
-            ? { role: "assistant", content: "", tool_calls: [{ id: "batch", type: "function", function: { name: "delegate_batch", arguments: "{\"tasks\":[]}" } }] }
+            ? { role: "assistant", content: "", tool_calls: [{ id: "control", type: "function", function: { name: controlTool, arguments: "{}" } }] }
             : { role: "assistant", content: "Done." };
         return Response.json({ model: "skill-delegation-model", choices: [{ message, finish_reason: round < 3 ? "tool_calls" : "stop" }] });
       },
       toolExecutor: async (input) => {
-        if (input.call.name === "delegate_batch") {
+        if (input.call.name === controlTool) {
           executed.push(input.call.name);
           return { tool_call_id: input.call.id, tool_name: input.call.name, action_id: "batch-action", is_error: false, content: { ok: true } };
         }
         return executeConversationTool(input);
       },
     });
-    assert.equal(toolNames(requests[1]).includes("delegate_batch"), allowedToolNames.includes("delegate_batch"));
-    assert.equal(executed.length, allowedToolNames.includes("delegate_batch") ? 1 : 0);
+    assert.equal(toolNames(requests[1]).includes(controlTool), allowedToolNames.includes(controlTool));
+    assert.equal(executed.length, allowedToolNames.includes(controlTool) ? 1 : 0);
     assert.equal(reply.text, "Done.");
   }
 });
+}
 
 test("four-city DAG retains web access through the actual provider loop and reaches synthesis", async () => {
   resetTestRoot();

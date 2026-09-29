@@ -6,6 +6,7 @@ import {
   proposalStatusLabel,
   proposalStepContractSummary,
   proposalStepObjective,
+  proposalAssignmentRoute,
 } from "../src/proposal-presentation-model.js";
 
 test("proposal presentation separates Agent work from system control steps", () => {
@@ -26,4 +27,12 @@ test("proposal presentation summarizes business contracts without JSON editing",
     { receives: ["brief"], delivers: ["api-spec", "test-report"] },
   );
   assert.equal(proposalStatusLabel("review_ready"), "Ready for approval");
+});
+
+test("proposal presentation prefers the reviewed resolved route over legacy assignment fields", () => {
+  assert.deepEqual(proposalAssignmentRoute({ provider: "legacy", model: "old", resolved_route: { provider_connection_id: "verified-connection", model: "deepseek-flash" } }), {
+    provider: "verified-connection",
+    model: "deepseek-flash",
+  });
+  assert.deepEqual(proposalAssignmentRoute({ provider: "legacy", model: "old" }), { provider: "legacy", model: "old" });
 });

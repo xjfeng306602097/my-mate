@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { createAgentBindingSnapshot, getPublishedAgentVersion, upsertAgentDefinition } from "../src/agent-runtime-store.js";
 import { configureAgentDagExecutionHandler, configureSubagentProvider, executeConversationTool } from "../src/conversation-tools.js";
-import { listAgentDags, listAgentTasks } from "../src/agent-orchestration-store.js";
+import { listAgentDags, listAgentTasks, listAgentResults } from "../src/agent-orchestration-store.js";
 import { recordProviderConnectionVerification, upsertProviderConnection } from "../src/provider-connection-store.js";
 import { createSession, saveSession } from "../src/session-store.js";
 import { getCapabilityRegistry } from "../src/capability-registry.js";
@@ -74,7 +74,7 @@ test(`provider-only four-city research reaches the synthesis and completes witho
     const result = await executeConversationTool({ session, call: { id: "run-batch", name: "delegate_batch", arguments: batch(binding.agent_id) } });
     assert.equal(result.is_error, false, JSON.stringify(result.content));
     const outcome = await runner.run({ workspaceId: "default", dagId: String(result.content.dag_id) });
-    assert.equal(outcome.status, "completed");
+    assert.equal(outcome.status, "completed", JSON.stringify(listAgentTasks("default", String(result.content.dag_id)).map(task => ({ title: task.title, status: task.status, results: listAgentResults(task.task_id).map(result => ({ code: result.error_code, summary: result.summary })) }))));
     assert.equal(researchRuns, 4);
     assert.equal(synthesisRuns, 1);
   } finally { configureAgentDagExecutionHandler(null); }

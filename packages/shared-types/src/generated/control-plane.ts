@@ -5112,6 +5112,7 @@ export type components = {
             };
             readonly provider_connection_id: string;
             readonly provider_id: string;
+            readonly resolved_route?: components["schemas"]["ResolvedModelRoute"] | null;
             readonly responsibility?: string;
             readonly runtime_policy: {
                 readonly [key: string]: unknown;
@@ -5873,6 +5874,7 @@ export type components = {
             readonly metadata: {
                 readonly [key: string]: unknown;
             };
+            readonly model_requirement?: components["schemas"]["ModelRequirement"] | null;
             readonly name: string;
             readonly node_id: string;
             readonly objective: string;
@@ -5902,10 +5904,12 @@ export type components = {
             readonly input_context: string | null;
             readonly metadata: Record<string, never>;
             readonly model: string | null;
+            readonly model_requirement?: components["schemas"]["ModelRequirement"] | null;
             readonly node_id: string;
             readonly node_name: string | null;
             readonly output_contract: string | null;
             readonly provider: string | null;
+            readonly resolved_route?: components["schemas"]["ResolvedModelRoute"] | null;
         };
         readonly DagProposalPlannerContext: {
             readonly fallback_reason: string | null;
@@ -7526,6 +7530,17 @@ export type components = {
         readonly MobileWorkflowTimeline: {
             readonly [key: string]: unknown;
         };
+        readonly ModelRequirement: {
+            /** @constant */
+            readonly fallback: "forbid";
+            readonly minimum_context_window: number | null;
+            readonly minimum_output_tokens: number | null;
+            /** @enum {string} */
+            readonly mode: "exact" | "inherit" | "preferred";
+            readonly model: string | null;
+            readonly provider_connection_id: string | null;
+            readonly required_capabilities: readonly ("generation" | "tool_definitions" | "tool_continuation")[];
+        };
         readonly NodeExecutionEvidence: {
             readonly agent_events: readonly components["schemas"]["AgentRunEvent"][];
             readonly agent_run_id: string | null;
@@ -7962,6 +7977,14 @@ export type components = {
             readonly schema_version: 1;
             /** @enum {string} */
             readonly verification: "pass" | "fail" | "partial";
+        };
+        readonly ResolvedModelRoute: {
+            readonly connection_revision: string;
+            readonly model: string;
+            readonly model_deployment_id: string;
+            readonly provider_connection_id: string;
+            readonly requirement: components["schemas"]["ModelRequirement"];
+            readonly verification_tested_at: string | null;
         };
         readonly ResolveMemoryCandidateRequest: {
             readonly note?: string;
@@ -9188,6 +9211,7 @@ export type SchemaMobileWorkflowGate = components['schemas']['MobileWorkflowGate
 export type SchemaMobileWorkflowSummary = components['schemas']['MobileWorkflowSummary'];
 export type SchemaMobileWorkflowTask = components['schemas']['MobileWorkflowTask'];
 export type SchemaMobileWorkflowTimeline = components['schemas']['MobileWorkflowTimeline'];
+export type SchemaModelRequirement = components['schemas']['ModelRequirement'];
 export type SchemaNodeExecutionEvidence = components['schemas']['NodeExecutionEvidence'];
 export type SchemaNodeHandoffRecord = components['schemas']['NodeHandoffRecord'];
 export type SchemaNodeStatus = components['schemas']['NodeStatus'];
@@ -9219,6 +9243,7 @@ export type SchemaReplayDifference = components['schemas']['ReplayDifference'];
 export type SchemaReplayPlanRecommendation = components['schemas']['ReplayPlanRecommendation'];
 export type SchemaReplayPlanResult = components['schemas']['ReplayPlanResult'];
 export type SchemaReplayResult = components['schemas']['ReplayResult'];
+export type SchemaResolvedModelRoute = components['schemas']['ResolvedModelRoute'];
 export type SchemaResolveMemoryCandidateRequest = components['schemas']['ResolveMemoryCandidateRequest'];
 export type SchemaResumeTaskCheckpointRequest = components['schemas']['ResumeTaskCheckpointRequest'];
 export type SchemaResumeTaskCheckpointResponse = components['schemas']['ResumeTaskCheckpointResponse'];
@@ -10198,7 +10223,14 @@ export interface operations {
         readonly requestBody?: {
             readonly content: {
                 readonly "application/json": {
-                    readonly [key: string]: unknown;
+                    /** @enum {string} */
+                    readonly autonomy_mode?: "review_first" | "assisted" | "autopilot";
+                    /** @enum {string} */
+                    readonly binding_mode?: "pinned" | "follow_latest";
+                    readonly model?: string;
+                    readonly model_requirement?: components["schemas"]["ModelRequirement"];
+                    readonly provider_connection_id?: string;
+                    readonly version?: number;
                 };
             };
         };

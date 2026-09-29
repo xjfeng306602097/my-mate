@@ -17,6 +17,7 @@
     "connection_revision": { "type": "string" },
     "model_deployment_id": { "type": "string" },
     "model": { "type": "string" },
+    "resolved_route": { "oneOf": [{ "$ref": "#/$defs/resolvedRoute" }, { "type": "null" }] },
     "model_routing_policy": { "type": "object" },
     "system_prompt": { "type": "string" },
     "tool_policy": { "type": "object" },
@@ -51,5 +52,20 @@
     "tool_policy", "skill_policy", "memory_policy", "context_policy", "runtime_policy", "workspace_policy",
     "autonomy_ceiling", "artifact_policy", "delivery_policy", "snapshot_digest", "created_at"
   ],
-  "additionalProperties": false
+  "additionalProperties": false,
+  "$defs": {
+    "resolvedRoute": {
+      "type": "object",
+      "properties": {
+        "provider_connection_id": { "type": "string", "minLength": 1 },
+        "model": { "type": "string", "minLength": 1 },
+        "model_deployment_id": { "type": "string", "minLength": 1 },
+        "connection_revision": { "type": "string", "minLength": 1 },
+        "requirement": { "$ref": "model-requirement.schema.json" },
+        "verification_tested_at": { "type": ["string", "null"] }
+      },
+      "required": ["provider_connection_id", "model", "model_deployment_id", "connection_revision", "requirement", "verification_tested_at"],
+      "additionalProperties": false
+    }
+  }
 }

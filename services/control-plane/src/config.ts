@@ -242,6 +242,7 @@ export function overrideDataDir(dataDir: string): void {
   LOCAL_PROJECTS_DIR = path.join(DATA_DIR, "local-projects");
   TASK_WORKSPACES_DIR = path.join(DATA_DIR, "task-workspaces");
   CONVERSATION_ACTIONS_DIR = path.join(DATA_DIR, "conversation-actions");
+  WEB_SOURCES_DIR = path.join(DATA_DIR, "web-sources");
   BROWSER_PREVIEWS_DIR = path.join(DATA_DIR, "browser-previews");
   WORKSPACE_SERVICES_DIR = path.join(DATA_DIR, "workspace-services");
   CONVERSATION_EVENTS_DIR = path.join(DATA_DIR, "conversation-events");

@@ -31,6 +31,7 @@ import { readAgentDependencyResultPage } from "../src/agent-dependency-result-re
 import { dependencyResultDigest, dependencyResultFieldDigest } from "../src/dependency-result-content.js";
 import { resolveAgentCapabilities } from "../src/agent-capability-resolver.js";
 import { getCapabilityPluginHost } from "../src/plugin-host.js";
+import { runWithSystemWorkspaceContext } from "../src/request-security.js";
 
 test("Main Agent aggregation detects explicit missing Reviewer claims", () => {
   assert.equal(summaryContradictsAcceptedReviewer("No reviewer was recorded."), true);
@@ -1706,7 +1707,7 @@ test("Agent DAG Loop rejects cardinality overflow before invoking a model", asyn
   assert.equal(listAgentMessages("default", dag.dag_id).some((message) => message.payload.error_code === "agent_dag_fanout_limit_exceeded"), true);
 });
 
-test("a false Condition does not dispatch a success-edge fanout", async () => {
+test("a false Condition without a matching outgoing route fails without dispatching its fanout", async () => {
   resetTestRoot();
   configureAgents();
   const main = createAgentBindingSnapshot({ agentId: "default-agent" });
@@ -1758,11 +1759,14 @@ test("a false Condition does not dispatch a success-edge fanout", async () => {
     throw new Error("No model turn should run for this control-only DAG.");
   } });
   const outcome = await runner.run({ workspaceId: "default", dagId: dag.dag_id });
-  assert.equal(outcome.status, "completed");
+  // An explicit graph needs a false/else route to finish successfully. An
+  // unmatched route is a plan error, not a successful no-op execution.
+  assert.equal(outcome.status, "failed");
   const completed = getAgentDag("default", dag.dag_id)!;
   assert.equal(completed.nodes.find((node) => node.node_id === condition.node.node_id)?.status, "completed");
   assert.equal(completed.nodes.find((node) => node.node_id === fanout.node.node_id)?.status, "skipped");
-  assert.equal(completed.nodes.find((node) => node.node_id === fanout.node.node_id)?.metadata.skipped_reason, "dependency_not_satisfied");
+  assert.equal(completed.nodes.find((node) => node.node_id === fanout.node.node_id)?.metadata.skipped_reason, "upstream_route_not_selected");
+  assert.equal((completed.state._control as { execution_failure?: { code?: string } }).execution_failure?.code, "agent_dag_route_unmatched");
 });
 
 test("expired Agent DAG lease can be taken over after a crashed owner", async () => {
@@ -2426,6 +2430,273 @@ test("Main Agent exposes only canonical Proposal and delegation tools", async ()
   } finally {
     configureAgentDagExecutionHandler(null);
   }
+});
+
+test("agent_provision pins a task Agent to the requested verified Provider/model and clips capabilities to the Main Agent", async () => {
+  resetTestRoot();
+  configureAgents();
+  const childProvider = upsertProviderConnection({
+    connection_id: "provision-deepseek-provider",
+    name: "Provision DeepSeek",
+    agent_runtime: "glm",
+    provider: "deepseek",
+    protocol: "openai-compatible",
+    base_url: "https://deepseek.example",
+    models: ["deepseek-flash"],
+    default_model: "deepseek-flash",
+    api_key: "provision-secret",
+    credential_source: "managed",
+    credential_env: "GLM_API_KEY",
+    status: "active",
+    metadata: {},
+  });
+  recordProviderConnectionVerification(childProvider.connection_id, {
+    status: "verified",
+    tested_at: new Date().toISOString(),
+    detail: "deterministic provision fixture",
+    duration_ms: 1,
+    model: "deepseek-flash",
+  });
+  const session = authorizeDagSession(createSession({
+    title: "Provision a DeepSeek worker",
+    provider_connection_id: "orchestration-provider",
+    model: "orchestration-model",
+    agent_id: "default-agent",
+  }), "Create a DAG Workflow with a DeepSeek worker.");
+  const provisioned = await executeConversationTool({
+    session,
+    call: {
+      id: "provision-deepseek",
+      name: "agent_provision",
+      arguments: {
+        name: "DeepSeek input worker",
+        objective: "Read the supplied input and return a concise note.",
+        provider_connection_id: childProvider.connection_id,
+        model: "deepseek-flash",
+        capabilities: { tools: ["workspace_read_text"] },
+        idempotency_key: "deepseek-research-worker",
+      },
+    },
+  });
+  assert.equal(provisioned.is_error, false, JSON.stringify(provisioned.content));
+  assert.equal(provisioned.content.ok, true);
+  assert.equal(provisioned.content.created, true);
+  assert.equal(provisioned.content.task_scoped, true);
+  assert.equal(provisioned.content.provider_connection_id, childProvider.connection_id);
+  assert.equal(provisioned.content.model, "deepseek-flash");
+  assert.deepEqual(provisioned.content.capabilities, { tools: ["workspace_read_text"], skills: [] });
+
+  const agentId = String(provisioned.content.agent_id);
+  const listed = await executeConversationTool({ session, call: { id: "provision-agent-list", name: "agent_list", arguments: {} } });
+  assert.equal(listed.is_error, false, JSON.stringify(listed.content));
+  assert.equal((listed.content.agents as Array<{ agent_id: string }>).some((agent) => agent.agent_id === agentId), true);
+
+  const proposalResult = await executeConversationTool({
+    session,
+    call: {
+      id: "provisioned-agent-dag-proposal",
+      name: "dag_propose",
+      arguments: {
+        title: "DeepSeek input DAG",
+        objective: "Create a DAG Workflow with the provisioned DeepSeek worker for the supplied input.",
+        idempotency_key: "provisioned-agent-dag",
+        nodes: [{ node_id: "input", name: "Read input", kind: "agent_task", objective: "Read the supplied input and return a concise note.", agent_id: agentId, role: "worker", depends_on: [] }],
+      },
+    },
+  });
+  assert.equal(proposalResult.is_error, false, JSON.stringify(proposalResult.content));
+  const proposalId = String((proposalResult.content.proposal as { proposal_id?: string }).proposal_id || "");
+  const proposalRecord = getDagProposal(session.session_id, proposalId)!;
+  const orchestratorBinding = createAgentBindingSnapshot({ agentId: "default-agent" });
+  const compiled = compileDagProposalToAgentDag({ workspaceId: "default", proposal: proposalRecord, orchestratorBinding, createdBy: "test" });
+  const inputTask = getAgentTask("default", compiled.nodes.find((node) => node.definition_node_id === "input")!.task_id)!;
+  assert.equal(inputTask.binding_snapshot.agent_id, agentId);
+  assert.equal(inputTask.binding_snapshot.agent_version, provisioned.content.agent_version);
+  assert.equal(inputTask.binding_snapshot.provider_connection_id, childProvider.connection_id);
+  assert.equal(inputTask.binding_snapshot.model, "deepseek-flash");
+  assert.deepEqual(inputTask.binding_snapshot.tool_policy.allowed_tools, ["workspace_read_text"]);
+
+  const forbidden = await executeConversationTool({
+    session,
+    call: {
+      id: "provision-forbidden-capability",
+      name: "agent_provision",
+      arguments: {
+        name: "Escalating worker",
+        objective: "Try to escape the parent capability ceiling.",
+        provider_connection_id: childProvider.connection_id,
+        model: "deepseek-flash",
+        capabilities: { tools: ["workspace_run_command"] },
+        idempotency_key: "forbidden-capability-worker",
+      },
+    },
+  });
+  assert.equal(forbidden.is_error, true, JSON.stringify(forbidden.content));
+  assert.equal(forbidden.content.code, "agent_capability_gap");
+});
+
+test("agent_provision retries idempotently and rejects changed inputs for the same key", async () => {
+  resetTestRoot();
+  configureAgents();
+  const childProvider = upsertProviderConnection({
+    connection_id: "provision-terra-provider",
+    name: "Provision Terra",
+    agent_runtime: "glm",
+    provider: "fixture",
+    protocol: "openai-compatible",
+    base_url: "https://terra.example",
+    models: ["gpt-5.6-terra", "gpt-5.6-sol"],
+    default_model: "gpt-5.6-terra",
+    api_key: "provision-terra-secret",
+    credential_source: "managed",
+    credential_env: "GLM_API_KEY",
+    status: "active",
+    metadata: {},
+  });
+  for (const model of ["gpt-5.6-terra", "gpt-5.6-sol"]) {
+    recordProviderConnectionVerification(childProvider.connection_id, {
+      status: "verified",
+      tested_at: new Date().toISOString(),
+      detail: "deterministic provision fixture",
+      duration_ms: 1,
+      model,
+    });
+  }
+  const session = createSession({ title: "Idempotent provision", provider_connection_id: "orchestration-provider", model: "orchestration-model", agent_id: "default-agent" });
+  const args = {
+    name: "Terra worker",
+    objective: "Produce a bounded comparison.",
+    provider_connection_id: childProvider.connection_id,
+    model: "gpt-5.6-terra",
+    idempotency_key: "terra-worker-v1",
+  };
+  const first = await executeConversationTool({ session, call: { id: "provision-first", name: "agent_provision", arguments: args } });
+  assert.equal(first.is_error, false, JSON.stringify(first.content));
+  assert.equal(first.content.created, true);
+  const second = await executeConversationTool({ session, call: { id: "provision-replay", name: "agent_provision", arguments: args } });
+  assert.equal(second.is_error, false, JSON.stringify(second.content));
+  assert.equal(second.content.created, false);
+  assert.equal(second.content.agent_id, first.content.agent_id);
+  assert.equal(second.content.agent_version, first.content.agent_version);
+  const conflict = await executeConversationTool({
+    session,
+    call: {
+      id: "provision-conflict",
+      name: "agent_provision",
+      arguments: { ...args, model: "gpt-5.6-sol" },
+    },
+  });
+  assert.equal(conflict.is_error, true, JSON.stringify(conflict.content));
+  assert.equal(conflict.content.code, "agent_provision_idempotency_conflict");
+});
+
+test("agent_provision fails closed for unverified and cross-workspace Provider Connections", async () => {
+  resetTestRoot();
+  configureAgents();
+  const unverified = upsertProviderConnection({
+    connection_id: "provision-unverified",
+    name: "Unverified Provider",
+    agent_runtime: "glm",
+    provider: "fixture",
+    protocol: "openai-compatible",
+    base_url: "https://unverified.example",
+    models: ["unverified-model"],
+    default_model: "unverified-model",
+    api_key: "unverified-secret",
+    credential_source: "managed",
+    credential_env: "GLM_API_KEY",
+    status: "active",
+    metadata: {},
+  });
+  const session = createSession({ title: "Provider guard", provider_connection_id: "orchestration-provider", model: "orchestration-model", agent_id: "default-agent" });
+  const unverifiedResult = await executeConversationTool({
+    session,
+    call: {
+      id: "provision-unverified-call",
+      name: "agent_provision",
+      arguments: { name: "Unverified worker", objective: "Should fail", provider_connection_id: unverified.connection_id, model: "unverified-model", idempotency_key: "unverified-worker" },
+    },
+  });
+  assert.equal(unverifiedResult.is_error, true, JSON.stringify(unverifiedResult.content));
+  assert.equal(unverifiedResult.content.code, "agent_provider_model_unverified");
+
+  const foreign = runWithSystemWorkspaceContext("foreign-provision-workspace", () => upsertProviderConnection({
+    connection_id: "provision-foreign",
+    name: "Foreign Provider",
+    agent_runtime: "glm",
+    provider: "fixture",
+    protocol: "openai-compatible",
+    base_url: "https://foreign.example",
+    models: ["foreign-model"],
+    default_model: "foreign-model",
+    api_key: "foreign-secret",
+    credential_source: "managed",
+    credential_env: "GLM_API_KEY",
+    status: "active",
+    metadata: {},
+  }));
+  runWithSystemWorkspaceContext("foreign-provision-workspace", () => recordProviderConnectionVerification(foreign.connection_id, {
+    status: "verified",
+    tested_at: new Date().toISOString(),
+    detail: "foreign fixture",
+    duration_ms: 1,
+    model: "foreign-model",
+  }));
+  const foreignResult = await executeConversationTool({
+    session,
+    call: {
+      id: "provision-foreign-call",
+      name: "agent_provision",
+      arguments: { name: "Foreign worker", objective: "Should fail", provider_connection_id: foreign.connection_id, model: "foreign-model", idempotency_key: "foreign-worker" },
+    },
+  });
+  assert.equal(foreignResult.is_error, true, JSON.stringify(foreignResult.content));
+  assert.equal(foreignResult.content.code, "agent_provider_unavailable");
+});
+
+test("task-scoped provisioned Agents are visible only to their owner Task and cannot be assigned by another Task", async () => {
+  resetTestRoot();
+  configureAgents();
+  const childProvider = upsertProviderConnection({
+    connection_id: "provision-scope-provider",
+    name: "Provision Scope Provider",
+    agent_runtime: "glm",
+    provider: "fixture",
+    protocol: "openai-compatible",
+    base_url: "https://scope.example",
+    models: ["scope-model"],
+    default_model: "scope-model",
+    api_key: "scope-secret",
+    credential_source: "managed",
+    credential_env: "GLM_API_KEY",
+    status: "active",
+    metadata: {},
+  });
+  recordProviderConnectionVerification(childProvider.connection_id, { status: "verified", tested_at: new Date().toISOString(), detail: "scope fixture", duration_ms: 1, model: "scope-model" });
+  const owner = authorizeDagSession(createSession({ title: "Owner Task", provider_connection_id: "orchestration-provider", model: "orchestration-model", agent_id: "default-agent" }), "Create a DAG Workflow for the owner Task.");
+  const provisioned = await executeConversationTool({ session: owner, call: { id: "provision-scope", name: "agent_provision", arguments: { name: "Scoped worker", objective: "Work only for the owner Task.", provider_connection_id: childProvider.connection_id, model: "scope-model", idempotency_key: "scoped-worker" } } });
+  assert.equal(provisioned.is_error, false, JSON.stringify(provisioned.content));
+  const agentId = String(provisioned.content.agent_id);
+
+  const other = authorizeDagSession(createSession({ title: "Other Task", provider_connection_id: "orchestration-provider", model: "orchestration-model", agent_id: "default-agent" }), "Create a DAG Workflow for a different Task.");
+  const listed = await executeConversationTool({ session: other, call: { id: "other-agent-list", name: "agent_list", arguments: {} } });
+  assert.equal(listed.is_error, false, JSON.stringify(listed.content));
+  assert.equal((listed.content.agents as Array<{ agent_id: string }>).some((agent) => agent.agent_id === agentId), false);
+  const proposal = await executeConversationTool({
+    session: other,
+    call: {
+      id: "other-task-proposal",
+      name: "dag_propose",
+      arguments: {
+        title: "Illegal scoped assignment",
+        objective: "Create a DAG Workflow using the other Task's Agent.",
+        idempotency_key: "illegal-scoped-assignment",
+        nodes: [{ node_id: "worker", name: "Worker", kind: "agent_task", objective: "Do bounded work.", agent_id: agentId, role: "worker", depends_on: [] }],
+      },
+    },
+  });
+  assert.equal(proposal.is_error, true, JSON.stringify(proposal.content));
+  assert.equal(proposal.content.code, "proposal_agent_task_scope_mismatch");
 });
 
 test("delegate_batch creates one parallel DAG with an all-join synthesis node", async () => {

@@ -148,6 +148,7 @@ import {
   proposalStatusLabel,
   proposalStepContractSummary,
   proposalStepObjective,
+  proposalAssignmentRoute,
 } from "./proposal-presentation-model.js";
 import { confirmProposalAfterWorkspaceAuthorization } from "./proposal-workspace-authorization.js";
 import {
@@ -2150,14 +2151,20 @@ function proposalOverridesFromAssignments(proposal) {
   const overrides = {};
   for (const assignment of proposal?.assignments || []) {
     if (!assignment?.node_id) continue;
+    const route = typeof proposalAssignmentRoute === "function"
+      ? proposalAssignmentRoute(assignment)
+      : {
+          provider: assignment.provider || assignment.resolved_route?.provider_connection_id || "",
+          model: assignment.model || assignment.resolved_route?.model || "",
+        };
     overrides[assignment.node_id] = {
       agentId: assignment.agent_id || "",
       skillsText: (assignment.allowed_skills || []).join(", "),
       // An empty, never-edited tool list means "use the Agent's tools"; only a
       // real list counts as the user's choice (docs/146 U-23).
       ...(assignment.metadata?.allowed_tools_explicit === true || assignment.allowed_tools?.length ? { toolsText: (assignment.allowed_tools || []).join(", ") } : {}),
-      provider: assignment.provider || "",
-      model: assignment.model || "",
+      provider: route.provider,
+      model: route.model,
       contextText: assignment.input_context || "",
       outputContractText: assignment.output_contract || "{}",
     };
@@ -21145,6 +21152,12 @@ function renderProposalAssignmentEditor(node, index, recommendation) {
   const agentOptions = getWorkflowAgentOptions();
   const knownAgent = agentOptions.some(({ definition }) => definition.agent_id === draft.agentId);
   const bindingSummary = getWorkflowAgentBindingSummary(draft.agentId);
+  const routeConnection = draft.provider
+    ? state.providerConnections.find((connection) => connection.connection_id === draft.provider)
+    : null;
+  const routeLabel = draft.model
+    ? `${draft.model}${draft.provider ? ` · ${routeConnection?.name || draft.provider}` : ""}`
+    : "Task model (inherited)";
   const selectedOption = agentOptions.find(({ definition }) => definition.agent_id === draft.agentId) || null;
   const needsAgent = proposalNodeNeedsAgent(draft.type);
   const assignmentNeedsRepair = needsAgent && (
@@ -21177,7 +21190,7 @@ function renderProposalAssignmentEditor(node, index, recommendation) {
         </div>
         ${needsAgent ? assignmentNeedsRepair
           ? `<label class="proposal-agent-assignment">Choose a responsible Agent<select data-field="proposal.agent_id" data-key="${escapeHtml(draft.key)}"><option value="">Choose an Agent</option>${!knownAgent && draft.agentId ? `<option value="${escapeHtml(draft.agentId)}" selected>${escapeHtml(`${draft.agentId} (unavailable)`)}</option>` : ""}${agentOptions.map(({ definition, version, readiness }) => `<option value="${escapeHtml(definition.agent_id)}" ${definition.agent_id === draft.agentId ? "selected" : ""}>${escapeHtml(`${definition.name || definition.agent_id} - ${version?.role || "worker"}${readiness?.state === "blocked" ? " (needs setup)" : ""}`)}</option>`).join("")}</select><span class="workflow-agent-profile muted">Assignment needs attention before this plan can start.</span></label>`
-          : `<div class="proposal-agent-summary"><span>Responsible Agent</span><strong>${escapeHtml(bindingSummary?.name || selectedOption?.definition?.name || draft.agentId)}</strong><small>${escapeHtml(bindingSummary?.role || selectedOption?.version?.role || "Agent")} / uses Agent defaults</small><details><summary>Change Agent</summary><label class="proposal-agent-assignment"><span class="visually-hidden">Responsible Agent</span><select data-field="proposal.agent_id" data-key="${escapeHtml(draft.key)}">${agentOptions.map(({ definition, version, readiness }) => `<option value="${escapeHtml(definition.agent_id)}" ${definition.agent_id === draft.agentId ? "selected" : ""}>${escapeHtml(`${definition.name || definition.agent_id} - ${version?.role || "worker"}${readiness?.state === "blocked" ? " (needs setup)" : ""}`)}</option>`).join("")}</select></label></details></div>`
+          : `<div class="proposal-agent-summary"><span>Responsible Agent</span><strong>${escapeHtml(bindingSummary?.name || selectedOption?.definition?.name || draft.agentId)}</strong><small>${escapeHtml(bindingSummary?.role || selectedOption?.version?.role || "Agent")} / uses Agent defaults</small><small data-proposal-model-route>${escapeHtml(routeLabel)}</small><details><summary>Change Agent</summary><label class="proposal-agent-assignment"><span class="visually-hidden">Responsible Agent</span><select data-field="proposal.agent_id" data-key="${escapeHtml(draft.key)}">${agentOptions.map(({ definition, version, readiness }) => `<option value="${escapeHtml(definition.agent_id)}" ${definition.agent_id === draft.agentId ? "selected" : ""}>${escapeHtml(`${definition.name || definition.agent_id} - ${version?.role || "worker"}${readiness?.state === "blocked" ? " (needs setup)" : ""}`)}</option>`).join("")}</select></label></details></div>`
           : '<div class="proposal-system-step"><strong>Handled automatically</strong><span>This routing step does not need an Agent assignment.</span></div>'}
         ${recommendation ? `<details class="proposal-recommendation-details"><summary><span>Why this assignment?</span><span>${escapeHtml(recommendation.agent_name || recommendation.agent_id || "Orchestrator recommendation")}</span></summary><div class="proposal-recommendation-block"><div class="proposal-recommendation-head"><strong>${escapeHtml(recommendation.agent_name || recommendation.agent_id || "Registry recommendation")}</strong><span class="badge ${Number(recommendation.score || 0) > 0 ? "success" : "warn"}">${escapeHtml(formatPlannerScore(Number(recommendation.score || 0)) || "n/a")}</span></div><small>${escapeHtml(recommendation.reason || "Selected from the available Agent registry.")}</small>${recommendationEvidenceChips}${recommendationEvidenceLines.map((line) => `<small>${escapeHtml(line)}</small>`).join("")}${recommendation.warnings?.length ? `<ul class="warning-list compact">${recommendation.warnings.map((warning) => `<li>${escapeHtml(warning)}</li>`).join("")}</ul>` : ""}</div></details>` : ""}
         <details class="proposal-technical-details"><summary>Technical details</summary><div class="proposal-technical-body"><div><strong>Step requirements</strong><span>${escapeHtml(parseCsv(draft.skillsText).length ? `${parseCsv(draft.skillsText).length} Skill restriction(s)` : "No step-specific Skill restriction")}</span><span>${escapeHtml(parseCsv(draft.toolsText).length ? `${parseCsv(draft.toolsText).length} tool permission(s)` : "No step-specific tool permission")}</span></div><div><strong>Input contract</strong><pre>${escapeHtml(draft.contextText || "Inherited from Mission state")}</pre></div><div><strong>Output contract</strong><pre>${escapeHtml(draft.outputContractText || "Structured result")}</pre></div></div></details>

@@ -1,0 +1,21 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://my-mate.local/schemas/agent/model-requirement.schema.json",
+  "title": "Node Model Requirement",
+  "type": "object",
+  "properties": {
+    "mode": { "enum": ["exact", "inherit", "preferred"] },
+    "model": { "type": ["string", "null"], "minLength": 1, "maxLength": 200 },
+    "provider_connection_id": { "type": ["string", "null"], "minLength": 1, "maxLength": 160 },
+    "required_capabilities": { "type": "array", "uniqueItems": true, "items": { "enum": ["generation", "tool_definitions", "tool_continuation"] } },
+    "minimum_context_window": { "type": ["integer", "null"], "minimum": 1 },
+    "minimum_output_tokens": { "type": ["integer", "null"], "minimum": 1 },
+    "fallback": { "const": "forbid" }
+  },
+  "required": ["mode", "model", "provider_connection_id", "required_capabilities", "minimum_context_window", "minimum_output_tokens", "fallback"],
+  "allOf": [
+    { "if": { "properties": { "mode": { "const": "exact" } } }, "then": { "properties": { "model": { "type": "string", "minLength": 1 } } } },
+    { "if": { "properties": { "mode": { "const": "inherit" } } }, "then": { "properties": { "model": { "type": "null" } } } }
+  ],
+  "additionalProperties": false
+}

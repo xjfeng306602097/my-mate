@@ -225,7 +225,7 @@ function getRegistryAgent(agentId: string | null): PlannerAgentRecord | null {
 export function listRegistryAgents(status?: "active" | "disabled"): PlannerAgentRecord[] {
   const workspaceId = getActiveWorkspaceId() || "default";
   return listAgentDefinitions(workspaceId).flatMap((definition) => {
-    if ((status && definition.status !== status) || !definition.published_version) return [];
+    if ((status && definition.status !== status) || !definition.published_version || definition.metadata.task_scoped === true) return [];
     const version = getAgentVersion(definition.agent_id, definition.published_version, workspaceId);
     return version ? [plannerAgentFromVersion(definition, version)] : [];
   });

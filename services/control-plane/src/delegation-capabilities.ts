@@ -4,7 +4,7 @@ import { hasCapabilityGrant } from "./capability-grant-store.js";
 import { getSkillHost } from "./skill-host.js";
 import { getCapabilityPluginHost } from "./plugin-host.js";
 import { createAgentBindingSnapshot, normalizeAgentBindingSnapshot, saveAgentBindingSnapshot } from "./agent-runtime-store.js";
-import type { AgentBindingSnapshot, DelegationCapabilitySelectionSnapshot } from "./types.js";
+import type { AgentBindingSnapshot, DelegationCapabilitySelectionSnapshot, ModelRequirement } from "./types.js";
 
 export interface DelegationCapabilitySelection {
   tools?: string[];
@@ -74,6 +74,8 @@ export function resolveDelegationCapabilities(input: {
   taskScoped?: boolean;
   role?: AgentBindingSnapshot["agent_role"];
   name?: string;
+  modelRequirement?: ModelRequirement | null;
+  defaultRoute?: { provider_connection_id: string; model: string } | null;
 }): AgentBindingSnapshot {
   for (const [label, value] of [["tools", input.selection?.tools], ["skills", input.selection?.skills]] as const) if (value !== undefined && (!Array.isArray(value) || value.some((item) => typeof item !== "string" || !item.trim()))) fail("delegation_selection_invalid", `${label} must be an array of non-empty strings.`);
   if (input.selection?.plugins !== undefined && (!Array.isArray(input.selection.plugins) || input.selection.plugins.some((plugin) => !plugin || typeof plugin.plugin_id !== "string" || !Array.isArray(plugin.tools) || plugin.tools.some((tool) => typeof tool !== "string" || !tool.trim())))) fail("delegation_selection_invalid", "plugins must enumerate non-empty tool names.");
@@ -135,6 +137,15 @@ export function resolveDelegationCapabilities(input: {
   if (parentProjects.length && baseProjects.length && !parentProjects.some((id) => baseProjects.includes(id))) fail("delegation_workspace_scope_empty", "Parent and template workspace scopes have no intersection.");
   const restrictGlobs = (parentGlobs: string[] = [], baseGlobs: string[] = []) => parentGlobs.includes("**/*") ? [...baseGlobs] : baseGlobs.includes("**/*") ? [...parentGlobs] : [...new Set(baseGlobs.filter((glob) => parentGlobs.includes(glob)))];
   const derived = normalizeAgentBindingSnapshot({ ...base, binding_id: `binding_${randomUUID()}`, binding_mode: "pinned", agent_name: input.name?.trim() || base.agent_name, agent_role: snapshotSelection.task_scoped ? (input.role || "worker") : (template?.agent_role || input.role || parent.agent_role), tool_policy: { ...base.tool_policy, allowed_tools: [...selectedTools].sort(), denied_tools: [...new Set([...parent.tool_policy.denied_tools, ...base.tool_policy.denied_tools])] }, capability_policy: { ...(base.capability_policy || { capability_tags: [], allow_delegation: false, input_contract: {}, output_contract: {}, acceptance_criteria: [], verification_steps: [] }), delegation_tools: [] }, skill_policy: { ...base.skill_policy, locked_skills: selectedSkills.map(({ item }) => ({ skill_id: item.skill_id, version: item.version })), dynamic_activation: false }, workspace_policy: { ...base.workspace_policy, read: parent.workspace_policy.read && base.workspace_policy.read, write: parent.workspace_policy.write && base.workspace_policy.write, allowed_project_ids: parentProjects.length ? baseProjects.filter((id) => parentProjects.includes(id)) : [...baseProjects], read_globs: restrictGlobs(parent.workspace_policy.read_globs, base.workspace_policy.read_globs), write_globs: restrictGlobs(parent.workspace_policy.write_globs, base.workspace_policy.write_globs), deny_globs: [...new Set([...(parent.workspace_policy.deny_globs || []), ...(base.workspace_policy.deny_globs || [])])] }, capability_selection: snapshotSelection });
+  if (input.modelRequirement) {
+    const route = createAgentBindingSnapshot({ workspaceId: input.workspaceId, agentId: base.agent_id, agentVersion: base.agent_version,
+      modelRequirement: input.modelRequirement, defaultRoute: input.defaultRoute,
+      requiredTools: derived.tool_policy.allowed_tools.filter(tool => !derived.tool_policy.denied_tools.includes(tool)),
+    });
+    Object.assign(derived, { provider_id: route.provider_id, provider_connection_id: route.provider_connection_id,
+      model: route.model, model_deployment_id: route.model_deployment_id, connection_revision: route.connection_revision,
+      resolved_route: route.resolved_route, model_routing_policy: route.model_routing_policy });
+  }
   return saveAgentBindingSnapshot(derived);
 }
 

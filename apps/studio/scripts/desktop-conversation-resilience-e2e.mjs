@@ -21,7 +21,10 @@ const outputDir = path.resolve(process.cwd(), "output", "desktop-conversation-re
 const runSlug = stamp.toLowerCase().replace(/[^a-z0-9]+/gu, "-");
 const providerModel = `my-mate-resilience-slow-${runSlug}`;
 const providerConnectionId = `desktop-resilience-${runSlug}`;
-const resilienceAgentId = `desktop-resilience-agent-${runSlug}`;
+// This is a disposable Task-scoped Agent, but it must still exercise the same
+// real-task eligibility path as production. Fixture-marked or reserved IDs are
+// intentionally rejected by the Control Plane.
+const resilienceAgentId = `desktop-recovery-agent-${runSlug}`;
 const inputTrace = [];
 const existingSessionArgument = process.argv.find((argument) => argument === "--existing-session" || argument.startsWith("--existing-session="));
 const existingSessionId = existingSessionArgument === "--existing-session"
@@ -462,8 +465,8 @@ async function createResilienceAgent() {
     body: JSON.stringify({
       agent_id: resilienceAgentId,
       name: "Desktop resilience local Agent",
-      description: "Disposable isolated Agent for Electron conversation recovery verification.",
       metadata: { test_fixture: "desktop-conversation-resilience-e2e" },
+      description: "Disposable isolated Agent for Electron conversation recovery verification.",
       version: {
         role: "orchestrator",
         model_policy: {

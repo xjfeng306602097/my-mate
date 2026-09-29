@@ -49,6 +49,7 @@ import {
 } from "./dag-intent-topology.js";
 import { applyRuntimeNodeDefinitionIdentity } from "./dag-definition-runtime-adapter.js";
 import { resolveDelegationCapabilities } from "./delegation-capabilities.js";
+import { normalizeModelRequirement } from "./provider-model-resolution.js";
 
 const AGENT_ROLES = new Set<AgentRole>(["orchestrator", "supervisor", "worker", "reviewer", "specialist"]);
 const AUTONOMY_MODES = new Set<AgentAutonomyMode>(["review_first", "assisted", "autopilot"]);
@@ -734,6 +735,9 @@ export function dagDefinitionFromPlannerDraft(input: {
       : strings(config.allowed_tools);
     return {
       node_id: nodeId,
+      ...(assignment?.model_requirement || assignment?.model || item.model_requirement || config.model_requirement
+        ? { model_requirement: normalizeModelRequirement(assignment?.model_requirement || item.model_requirement || config.model_requirement, assignment?.model) }
+        : {}),
       name: nodeName,
       kind,
       objective,
@@ -957,6 +961,8 @@ export function normalizeDagDefinition(
     objective: value.objective?.trim().slice(0, 32_000) || "",
     nodes: value.nodes.map((node) => ({
       node_id: node.node_id?.trim() || "",
+      ...(node.model_requirement !== undefined && node.model_requirement !== null
+        ? { model_requirement: normalizeModelRequirement(node.model_requirement) } : {}),
       name: node.name?.trim().slice(0, 160) || node.node_id,
       kind: ["agent_task", "reviewer", "human_gate", "condition", "fanout", "combine", "foreach", "branch", "join", "repeat_until", "review_loop", "wait", "subworkflow", "end"].includes(node.kind)
         ? node.kind
@@ -1132,6 +1138,7 @@ export function compileDagProposalToAgentDag(input: {
     throw Object.assign(new Error("DagDefinition has no executable nodes before End."), { code: "dag_definition_empty" });
   }
   const executableIds = new Set(executable.map((node) => node.node_id));
+  const assignments = new Map(input.proposal.assignments.map((item) => [item.node_id, item]));
   const planned = executable.map((node) => {
     if (node.depends_on.some((dependency) => !executableIds.has(dependency))) {
       throw Object.assign(new Error(`Node ${node.node_id} depends on a non-executable node.`), { code: "agent_dag_dependency_unsupported" });
@@ -1156,18 +1163,40 @@ export function compileDagProposalToAgentDag(input: {
     // hard Agent contract and must not be silently replaced by the main chat.
     const useSessionRoute = selectedRoutingMode !== "pinned";
     const storedSelection = node.metadata.capabilities as { tools?: string[]; skills?: string[]; plugins?: Array<{ plugin_id: string; tools: string[] }> } | undefined;
-    const capabilitySelection = storedSelection || (node.allowed_skills.length ? { skills: node.allowed_skills } : undefined);
+    // Legacy allowed_skills are already part of the published Agent/template
+    // contract. Only modern capability metadata is a task-scoped selection;
+    // re-resolving legacy IDs here would make old registry-backed Skills look
+    // unavailable during confirmation.
+    const capabilitySelection = storedSelection;
+    const assignment = assignments.get(node.node_id);
+    const modelRequirement = normalizeModelRequirement(node.model_requirement ?? assignment?.model_requirement, assignment?.model);
+    if (modelRequirement && typeof node.metadata.minimum_context_window === "number") {
+      modelRequirement.minimum_context_window = Math.max(modelRequirement.minimum_context_window || 0, node.metadata.minimum_context_window);
+    }
+    const routedBinding = requiresAgent && modelRequirement && selector?.agent_id ? createAgentBindingSnapshot({
+      workspaceId: input.workspaceId,
+      agentId: selector?.agent_id || input.orchestratorBinding.agent_id,
+      agentVersion: selector?.agent_id ? selector.agent_version : input.orchestratorBinding.agent_version,
+      bindingMode: "pinned",
+      modelRequirement,
+      defaultRoute: { provider_connection_id: input.orchestratorBinding.provider_connection_id, model: input.orchestratorBinding.model },
+      requiredTools: capabilitySelection ? [] : (node.metadata.allowed_tools_explicit === false
+        ? selectedVersion?.tool_policy.allowed_tools || input.orchestratorBinding.tool_policy.allowed_tools
+        : node.allowed_tools),
+    }) : null;
     const binding = requiresAgent && (!selector?.agent_id || capabilitySelection)
       ? resolveDelegationCapabilities({
         workspaceId: input.workspaceId,
         parentBinding: input.orchestratorBinding,
-        templateBinding: selector?.agent_id ? createAgentBindingSnapshot({ workspaceId: input.workspaceId, agentId: selector.agent_id, agentVersion: selector.agent_version, bindingMode: "pinned" }) : null,
+        templateBinding: routedBinding || (selector?.agent_id ? createAgentBindingSnapshot({ workspaceId: input.workspaceId, agentId: selector.agent_id, agentVersion: selector.agent_version, bindingMode: "pinned" }) : null),
         selection: capabilitySelection,
+        modelRequirement,
+        defaultRoute: { provider_connection_id: input.orchestratorBinding.provider_connection_id, model: input.orchestratorBinding.model },
         taskScoped: !selector?.agent_id,
         role: selector?.role || undefined,
         name: node.name,
       })
-      : requiresAgent ? createAgentBindingSnapshot({
+      : requiresAgent ? routedBinding || createAgentBindingSnapshot({
       workspaceId: input.workspaceId,
       agentId: selector!.agent_id,
       agentVersion: selector!.agent_version,
@@ -1178,7 +1207,7 @@ export function compileDagProposalToAgentDag(input: {
         model: input.orchestratorBinding.model,
       } : {}),
     }) : input.orchestratorBinding;
-    if (requiresAgent && useSessionRoute && (
+    if (requiresAgent && !modelRequirement && useSessionRoute && (
       binding.provider_connection_id !== input.orchestratorBinding.provider_connection_id ||
       binding.model !== input.orchestratorBinding.model
     )) {
@@ -1193,6 +1222,19 @@ export function compileDagProposalToAgentDag(input: {
         requested_model: input.orchestratorBinding.model,
         resolved_provider_connection_id: binding.provider_connection_id,
         resolved_model: binding.model,
+      });
+    }
+    // Reconfirmation must never silently substitute a different deployment
+    // from the one shown in the reviewed proposal.
+    if (requiresAgent && assignment?.resolved_route && (
+      binding.provider_connection_id !== assignment.resolved_route.provider_connection_id ||
+      binding.model !== assignment.resolved_route.model ||
+      binding.model_deployment_id !== assignment.resolved_route.model_deployment_id ||
+      binding.resolved_route?.connection_revision !== assignment.resolved_route.connection_revision
+    )) {
+      throw Object.assign(new Error(`Node ${node.node_id} model route changed after proposal review.`), {
+        code: "agent_model_route_changed", node_id: node.node_id,
+        reviewed_route: assignment.resolved_route, resolved_route: binding.resolved_route || null,
       });
     }
     if (!agentRolesCompatible(selector?.role || null, binding.agent_role)) {

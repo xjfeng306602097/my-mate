@@ -41,7 +41,7 @@ function syncRelationalProviderIdentity(record: ProviderConnectionRecord): void 
   writePrimaryProviderDefinition(provider);
   for (const model of [...new Set([record.default_model, ...record.models].filter((value): value is string => typeof value === "string" && !!value.trim()))]) {
     const limits = resolveProviderModelLimits(record, model);
-    writePrimaryModelDeployment({ deployment_id: `deployment_${record.connection_id}_${slugify(model)}`, workspace_id: record.workspace_id || "default", provider_id: providerId, connection_id: record.connection_id, model, display_name: `${record.name} / ${model}`, modalities: ["text"], context_window: limits.context_window, max_output_tokens: limits.max_output_tokens, supports_tools: record.max_tool_rounds > 0, supports_streaming: true, status: record.status, connection_revision: createHash("sha256").update(JSON.stringify({ updated_at: record.updated_at, model, context_window: limits.context_window, max_output_tokens: limits.max_output_tokens })).digest("hex"), metadata: { source: "provider-connection" }, created_at: record.created_at, updated_at: record.updated_at });
+    writePrimaryModelDeployment({ deployment_id: `deployment_${record.connection_id}_${slugify(model)}`, workspace_id: record.workspace_id || "default", provider_id: providerId, connection_id: record.connection_id, model, display_name: `${record.name} / ${model}`, modalities: ["text"], context_window: limits.context_window, max_output_tokens: limits.max_output_tokens, supports_tools: record.max_tool_rounds > 0, supports_streaming: true, status: record.status, connection_revision: providerModelConfigurationRevision(record, model), metadata: { source: "provider-connection" }, created_at: record.created_at, updated_at: record.updated_at });
   }
 }
 
@@ -430,7 +430,25 @@ export function upsertProviderConnection(input: UpsertProviderConnectionRequest)
     credential_env: credentialEnv,
     verification: null,
     status: normalizeStatus(input.status || current?.status),
-    metadata: input.metadata || current?.metadata || {},
+    metadata: {
+      ...(input.metadata || current?.metadata || {}),
+      // Limits inferred for legacy records cannot prove a model's capacity.
+      // Keep model names in values rather than object keys: metadata key
+      // validation treats arbitrary keys as field names and may reject a
+      // perfectly valid model such as `workspace-authorization-retry-model`
+      // as if it were a secret-bearing field. The resolver accepts the legacy
+      // object representation when reading older records.
+      model_descriptor_sources: models.map((model) => ({
+        model,
+        source: input.model_descriptors?.some((descriptor) => descriptor.model === model)
+          ? "configured"
+          : input.model_descriptors === undefined
+            ? ((current?.metadata.model_descriptor_sources as Record<string, unknown> | undefined)?.[model] === "configured"
+              ? "configured"
+              : "inferred_or_legacy")
+            : "inferred_or_legacy",
+      })),
+    },
     created_at: current?.created_at || timestamp,
     updated_at: timestamp,
   };
@@ -479,6 +497,21 @@ export function resolveProviderModelLimits(
     context_window: Math.min(connection.max_input_tokens, descriptor.context_window),
     max_output_tokens: Math.min(connection.max_output_tokens, descriptor.max_output_tokens),
   };
+}
+
+/** Request-affecting configuration only; labels and repeated probes do not change a route. */
+export function providerModelConfigurationRevision(connection: ProviderConnectionRecord, model: string): string {
+  return createHash("sha256").update(JSON.stringify({
+    connection_id: connection.connection_id, workspace_id: connection.workspace_id,
+    agent_runtime: connection.agent_runtime, provider: connection.provider, protocol: connection.protocol,
+    base_url: connection.base_url, credential_source: connection.credential_source, credential_env: connection.credential_env,
+    status: connection.status, model, limits: resolveProviderModelLimits(connection, model),
+    max_tool_rounds: connection.max_tool_rounds, max_continuation_rounds: connection.max_continuation_rounds,
+    context_compression_enabled: connection.context_compression_enabled,
+    context_compression_threshold_percent: connection.context_compression_threshold_percent,
+    openai_tool_schema_dialect: connection.metadata.openai_tool_schema_dialect ?? null,
+    context_compression_model: connection.metadata.context_compression_model ?? null,
+  })).digest("hex");
 }
 
 export function recordProviderConnectionVerification(
