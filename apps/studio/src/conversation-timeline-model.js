@@ -27,7 +27,19 @@ const TURN_WINDOW_AFTER_MS = 30 * 1000;
 
 // Read-only tools whose consecutive successes are folded into one
 // "使用了 N 个工具" entry when a run exceeds the fold threshold.
-const READ_ONLY_TOOL_PATTERN = /(?:read|list|search|fetch|browse|browser|web)/iu;
+const READ_ONLY_TOOL_PATTERN = /(?:read|list|search|fetch|browse|web)/iu;
+// Browser tools are named uniformly, so they are classified explicitly instead
+// of by keyword: clicks, typing, and navigation must stay visible in the
+// timeline because they change the page or the task's browser state.
+const BROWSER_READ_ONLY_TOOLS = new Set([
+  "browser_snapshot",
+  "browser_console",
+  "browser_network_failures",
+  "browser_screenshot",
+  "browser_tabs",
+  "browser_wait_for",
+  "browser_scroll",
+]);
 const FOLD_THRESHOLD = 3;
 
 const COPY = {
@@ -38,10 +50,33 @@ const COPY = {
     searched: (query) => `搜索 ${query}`,
     retrieved: (target) => `检索 ${target}`,
     browsed: (target) => `浏览 ${target}`,
+    clicked: (target) => `点击 ${target}`,
+    typed: (target) => `在 ${target} 输入`,
+    pressed: (key) => `按键 ${key}`,
+    selected: (target) => `选择 ${target}`,
+    hovered: (target) => `悬停 ${target}`,
+    dragged: (from, to) => `拖拽 ${from} → ${to}`,
+    scrolled: "滚动页面",
+    openedTab: "打开新标签页",
+    switchedTab: "切换标签页",
+    closedTab: "关闭标签页",
+    wentBack: "返回上一页",
+    reloaded: "重新加载页面",
+    waitedFor: (target) => `等待 ${target}`,
+    readPage: "读取页面",
+    capturedScreenshot: "截图",
+    readConsole: "读取控制台",
+    readFailedRequests: "读取失败请求",
+    listedTabs: "列出标签页",
+    setViewport: (mode) => `切换视口 ${mode}`,
+    pausedBrowser: "暂停浏览器，等待你操作",
+    resumedBrowser: "恢复浏览器操作",
+    closedBrowser: "关闭浏览器",
     usedTools: (count) => `使用了 ${count} 个工具`,
     steps: (count) => `${count} 个步骤`,
     running: "运行中",
     failed: "失败",
+    recovered: "已恢复",
     waitingApproval: "待批准",
     completed: "已完成",
     completedWithWarnings: "已完成，有警告",
@@ -49,6 +84,8 @@ const COPY = {
     request: "Request",
     response: "Response",
     error: "错误",
+    searchResults: (count) => `返回 ${count} 条结果`,
+    screenshots: "截图证据",
   },
   en: {
     wroteFiles: (count) => `Wrote ${count} file${count === 1 ? "" : "s"}`,
@@ -57,10 +94,33 @@ const COPY = {
     searched: (query) => `Searched ${query}`,
     retrieved: (target) => `Retrieved ${target}`,
     browsed: (target) => `Browsed ${target}`,
+    clicked: (target) => `Clicked ${target}`,
+    typed: (target) => `Typed in ${target}`,
+    pressed: (key) => `Pressed ${key}`,
+    selected: (target) => `Selected ${target}`,
+    hovered: (target) => `Hovered ${target}`,
+    dragged: (from, to) => `Dragged ${from} to ${to}`,
+    scrolled: "Scrolled the page",
+    openedTab: "Opened a new tab",
+    switchedTab: "Switched tab",
+    closedTab: "Closed a tab",
+    wentBack: "Went back",
+    reloaded: "Reloaded the page",
+    waitedFor: (target) => `Waited for ${target}`,
+    readPage: "Read the page",
+    capturedScreenshot: "Captured a screenshot",
+    readConsole: "Read the console",
+    readFailedRequests: "Read failed requests",
+    listedTabs: "Listed tabs",
+    setViewport: (mode) => `Switched viewport to ${mode}`,
+    pausedBrowser: "Paused the browser for you",
+    resumedBrowser: "Resumed browsing",
+    closedBrowser: "Closed the browser",
     usedTools: (count) => `Used ${count} tools`,
     steps: (count) => `${count} step${count === 1 ? "" : "s"}`,
     running: "Running",
     failed: "Failed",
+    recovered: "Recovered",
     waitingApproval: "Pending approval",
     completed: "Completed",
     completedWithWarnings: "Completed with warnings",
@@ -68,6 +128,8 @@ const COPY = {
     request: "Request",
     response: "Response",
     error: "Error",
+    searchResults: (count) => `Returned ${count} results`,
+    screenshots: "Screenshots",
   },
 };
 
@@ -107,6 +169,7 @@ export function isReadOnlyConversationTool(toolName, args = {}) {
   const name = String(toolName || "");
   if (/workspace_apply_operations|workspace_run_command|write|delete|apply/iu.test(name)) return false;
   if (args.command && /run_command/iu.test(name)) return false;
+  if (/^browser_/u.test(name)) return BROWSER_READ_ONLY_TOOLS.has(name);
   return READ_ONLY_TOOL_PATTERN.test(name);
 }
 
@@ -184,16 +247,87 @@ export function conversationActionStepTitle(action, locale = "zh") {
     const target = firstString(args, ["query", "q", "url"]) || "";
     return { icon: "⌕", title: copy.retrieved(trimMiddle(target, 64) || "…") };
   }
-  if (tool === "web_fetch" || /^browser_/u.test(tool)) {
+  if (tool === "web_fetch") {
     const target = firstString(args, ["url", "target", "path"]) || "";
     return { icon: "⧉", title: copy.browsed(trimMiddle(target, 64) || "…") };
+  }
+  if (/^browser_/u.test(tool)) {
+    return { icon: "⧉", title: browserActionTitle(tool, args, copy) };
   }
   return { icon: "•", title: tool || "tool" };
 }
 
+// A browser step must say what the agent did, not just "Browsed …": clicks,
+// typing, and navigation each get their own verb. Typed text is never echoed.
+function browserActionTitle(tool, args, copy) {
+  const target = (keys) => trimMiddle(firstString(args, keys), 48) || "…";
+  switch (tool) {
+    case "browser_navigate": return copy.browsed(target(["url"]));
+    case "browser_click": return copy.clicked(target(["ref"]));
+    case "browser_type": return copy.typed(target(["ref"]));
+    case "browser_press": return copy.pressed(target(["key"]));
+    case "browser_select": return copy.selected(target(["ref"]));
+    case "browser_hover": return copy.hovered(target(["ref"]));
+    case "browser_drag": return copy.dragged(target(["from_ref"]), target(["to_ref"]));
+    case "browser_scroll": return copy.scrolled;
+    case "browser_wait_for": return copy.waitedFor(target(["text", "selector", "url"]));
+    case "browser_snapshot": return copy.readPage;
+    case "browser_screenshot": return copy.capturedScreenshot;
+    case "browser_console": return copy.readConsole;
+    case "browser_network_failures": return copy.readFailedRequests;
+    case "browser_tabs": return copy.listedTabs;
+    case "browser_switch_tab": return copy.switchedTab;
+    case "browser_new_tab": return copy.openedTab;
+    case "browser_close_tab": return copy.closedTab;
+    case "browser_back": return copy.wentBack;
+    case "browser_reload": return copy.reloaded;
+    case "browser_set_viewport": return copy.setViewport(target(["mode"]));
+    case "browser_pause": return copy.pausedBrowser;
+    case "browser_resume": return copy.resumedBrowser;
+    case "browser_close": return copy.closedBrowser;
+    default: return tool;
+  }
+}
+
 function commandPreview(action) {
   const command = firstString(action?.arguments, ["command", "script"]);
-  return command ? trimMiddle(command, 160) : "";
+  const args = action?.arguments?.args;
+  const suffix = Array.isArray(args) ? args.map((argument) => JSON.stringify(argument)).join(" ") : "";
+  return command ? trimMiddle([command, suffix].filter(Boolean).join(" "), 500) : "";
+}
+
+// Typed text may be a password the user pasted; the one-line preview keeps the
+// reference but never the value. The expandable detail still shows the call.
+function previewArguments(action) {
+  if (String(action?.tool_name || "") !== "browser_type" || !action.arguments) return action?.arguments;
+  return { ...action.arguments, text: "[redacted]" };
+}
+
+// Screenshot evidence is a bounded list of stored attachments. Only the fields
+// the Renderer needs travel to the timeline; bytes never do.
+const MAX_STEP_IMAGES = 4;
+
+function actionImageEvidence(action) {
+  const evidence = action?.result?.image_evidence;
+  if (!Array.isArray(evidence)) return [];
+  return evidence
+    .filter((item) => item && typeof item === "object" && typeof item.download_url === "string" && item.download_url)
+    .slice(-MAX_STEP_IMAGES)
+    .map((item) => ({
+      url: item.download_url,
+      mimeType: typeof item.mime_type === "string" ? item.mime_type : "image/png",
+      attachmentId: typeof item.attachment_id === "string" ? item.attachment_id : "",
+    }));
+}
+
+function toolResultPreview(result, locale) {
+  const text = typeof result === "string" ? result : firstString(result, ["summary", "stdout", "stderr", "text", "content", "message", "error", "iso_utc"]);
+  if (text) return trimMiddle(text, 280);
+  if (Array.isArray(result?.results)) {
+    const titles = result.results.slice(0, 3).map((entry) => firstString(entry, ["title", "url", "name"])).filter(Boolean);
+    return trimMiddle([conversationTimelineCopy(locale).searchResults(result.results.length), ...titles].join(" · "), 280);
+  }
+  return "";
 }
 
 function stepFromAction(action, locale) {
@@ -207,6 +341,8 @@ function stepFromAction(action, locale) {
     status: String(action.status || "running"),
     toolName: action.tool_name || "",
     summary: commandPreview(action) || trimMiddle(action.result?.summary || "", 120),
+    preview: commandPreview(action) || trimMiddle(firstString(action.arguments, ["query", "q", "url", "path", "relative_path", "pattern", "context_ref", "result_ref", "ref", "from_ref", "to_ref"]), 500) || (action.tool_name !== "task_checklist_update" && action.arguments && Object.keys(action.arguments).length ? trimMiddle(JSON.stringify(previewArguments(action)), 200) : ""),
+    resultPreview: toolResultPreview(action.result, locale),
     timestamp: actionTimestamp(action),
     durationMs: (() => {
       const started = asTime(action?.started_at || action?.created_at);
@@ -218,6 +354,9 @@ function stepFromAction(action, locale) {
       response: action.result ?? null,
       error: action.error_code || "",
       files: action.tool_name === "workspace_apply_operations" ? applyOperationsPaths(action) : [],
+      // Screenshots are stored by the Control Plane as session attachments;
+      // the step shows the picture instead of an opaque reference.
+      images: actionImageEvidence(action),
     },
     readOnly: isReadOnlyConversationTool(action.tool_name, action.arguments),
     failed: conversationActionFailed(action),
@@ -227,22 +366,22 @@ function stepFromAction(action, locale) {
 
 function stepFromStreamProgress(progress, persistedByActionId, locale) {
   const persisted = progress.actionId ? persistedByActionId.get(progress.actionId) : null;
-  if (persisted) {
-    const step = stepFromAction(persisted, locale);
-    // While the turn is live the stream owns the status line; the persisted
-    // record owns Request/Response detail.
-    step.status = progress.status || step.status;
-    step.tone = progress.status === "failed"
-      ? "danger"
-      : progress.status === "running"
-        ? "info"
-        : step.tone;
-    if (progress.summary) step.summary = progress.summary;
-    return step;
+  if (progress.arguments !== undefined || persisted) {
+    return stepFromAction({
+      ...persisted,
+      action_id: progress.actionId,
+      tool_name: progress.toolName || persisted?.tool_name,
+      status: progress.status || persisted?.status,
+      arguments: progress.arguments ?? persisted?.arguments ?? {},
+      result: progress.result !== undefined ? progress.result : persisted?.result,
+      error_code: progress.errorCode !== undefined ? progress.errorCode : persisted?.error_code,
+      created_at: progress.createdAt || persisted?.created_at,
+      completed_at: progress.completedAt !== undefined ? progress.completedAt : persisted?.completed_at,
+    }, locale);
   }
   const status = String(progress.status || "running");
   return {
-    key: `stream:${progress.actionId || `${progress.toolName}:${progress.summary || ""}`}`,
+    key: `action:${progress.actionId || `${progress.toolName}:${progress.summary || ""}`}`,
     actionId: progress.actionId || "",
     icon: "•",
     title: progress.summary || progress.toolName || "tool",
@@ -430,12 +569,38 @@ export function buildConversationTurnTimeline({ messages = [], conversationActio
     const claimed = new Set();
     for (const actionId of actionIds) {
       const turn = actionTurn.get(actionId);
-      if (turn && !claimed.has(turn.key)) {
+      // A resumed reply can cite earlier action evidence. Keep each timeline
+      // under its original reply instead of rendering it again in a later turn.
+      if (turn && !turn.messageIds.length && !claimed.has(turn.key)) {
         claimed.add(turn.key);
         if (message.message_id) turn.messageIds.push(message.message_id);
       }
     }
     if (claimed.size && message.message_id) turnsByMessageId[message.message_id] = [...claimed];
+    const contract = message.content?.completion_contract;
+    if (contract?.status === "satisfied" && Array.isArray(contract.failed_action_ids) && Array.isArray(contract.successful_action_ids)) {
+      for (const key of claimed) {
+        const turn = turns.find(candidate => candidate.key === key);
+        if (!turn?.failedCount) continue;
+        const flat = turn.steps.flatMap(step => step.merged ? step.merged.steps : [step]);
+        for (const [index, step] of flat.entries()) {
+          if (!step.failed || step.toolName !== "dag_propose" || !actionIds.includes(step.actionId) || contract.failed_action_ids.includes(step.actionId)) continue;
+          const repaired = flat.slice(index + 1).some(success => success.toolName === "dag_propose" && !success.failed
+            && ["succeeded", "completed"].includes(success.status) && actionIds.includes(success.actionId)
+            && contract.successful_action_ids.includes(success.actionId));
+          if (repaired) {
+            step.resolved = true;
+            step.tone = "neutral";
+          }
+        }
+        if (flat.some(step => step.resolved)) {
+          turn.status = turnStatus(flat.filter(step => !step.resolved));
+          turn.tone = turnTone(turn.status);
+          turn.failedCount = flat.filter(step => step.failed && !step.resolved).length;
+          turn.recoveredCount = flat.filter(step => step.resolved).length;
+        }
+      }
+    }
   }
 
   turns.sort((left, right) => left.startedMs - right.startedMs);
@@ -446,6 +611,13 @@ export function buildConversationTurnTimeline({ messages = [], conversationActio
   const orphanTurns = turns.filter((turn) => (
     !claimedTurnKeys.has(turn.key) && (!liveRequestId || turn.requestId !== liveRequestId)
   ));
+  for (const turn of orphanTurns) {
+    // A partial history may omit the reply that owns these actions. Place the
+    // remaining record before the next dated message, never below a new turn.
+    const nextMessage = turn.completedMs ? (Array.isArray(messages) ? messages : []).find(message => message?.message_id &&
+      asTime(message.created_at) >= turn.completedMs) : null;
+    turn.beforeMessageId = nextMessage?.message_id || "";
+  }
 
   // Live turn: stream toolProgress merged with persisted actions of the same
   // request (deduped by action_id; stream owns live status).
@@ -500,6 +672,7 @@ export function conversationTurnHeadline(turn, locale = "zh") {
   const parts = [copy.steps(turn?.stepCount || 0)];
   if (turn?.runningCount) parts.push(`${turn.runningCount} ${copy.running}`);
   if (turn?.failedCount) parts.push(`${turn.failedCount} ${copy.failed}`);
+  if (turn?.recoveredCount) parts.push(`${turn.recoveredCount} ${copy.recovered}`);
   return parts.join(" · ");
 }
 

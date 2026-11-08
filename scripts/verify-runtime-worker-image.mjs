@@ -1,4 +1,5 @@
-import { spawnSync } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
+import { randomUUID } from "node:crypto";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import {
@@ -47,6 +48,27 @@ expect("OCI revision", labels["org.opencontainers.image.revision"], expectedRevi
 expect("Worker protocol", labels["io.my-mate.runtime-protocol"], "my_mate_runtime_v1");
 expect("Worker version env", environment.get("MY_MATE_RUNTIME_WORKER_VERSION"), runtimeWorkerReleaseVersion);
 expect("Worker image env", environment.get("MY_MATE_RUNTIME_WORKER_IMAGE"), image);
+expect("Native sandbox policy", environment.get("MY_MATE_NATIVE_SANDBOX"), "landlock");
+
+const sandboxEntrypoint = "/usr/local/bin/my-mate-sandbox";
+const nativeSandbox = JSON.parse(run(dockerBin, [
+  "run", "--rm", "--network", "none", "--read-only", "--cap-drop", "ALL",
+  "--security-opt", "no-new-privileges", "--entrypoint", sandboxEntrypoint, image, "--probe",
+]));
+if (nativeSandbox.implementation !== "landlock" || nativeSandbox.available !== true || nativeSandbox.abi < 3) {
+  failures.push(`Required filesystem sandbox is unavailable: ${JSON.stringify(nativeSandbox)}`);
+}
+
+const pythonToolchain = JSON.parse(run(dockerBin, [
+  "run", "--rm", "--network", "none", "--read-only", "--cap-drop", "ALL",
+  "--security-opt", "no-new-privileges", "--tmpfs", "/tmp:rw,noexec,nosuid,size=64m",
+  "--entrypoint", "python3", image, "-c",
+  "import json, pathlib, subprocess, sys, tempfile, venv; " +
+    "directory = tempfile.TemporaryDirectory(); " +
+    "venv.create(directory.name, with_pip=True, symlinks=True); " +
+    "pip = subprocess.check_output([str(pathlib.Path(directory.name) / 'bin/python'), '-m', 'pip', '--version'], text=True).strip(); " +
+    "print(json.dumps({'python': sys.version.split()[0], 'venv_pip': pip})); directory.cleanup()",
+], { timeout: 30_000 }));
 
 const codexEntrypoint = "/app/services/runtime-worker/node_modules/.bin/codex";
 const codexVersion = run(dockerBin, [
@@ -69,28 +91,52 @@ const initializeRequest = {
     capabilities: { experimentalApi: true },
   },
 };
-let initializeResponse = null;
-let initializeOutput = "";
-for (let attempt = 1; attempt <= 3 && !initializeResponse; attempt += 1) {
-  initializeOutput = run(dockerBin, [
-    "run", "--rm", "-i", "--entrypoint", codexEntrypoint,
-    image, "app-server", "--stdio",
-  ], {
-    input: `${JSON.stringify(initializeRequest)}\n`,
-    timeout: 30_000,
-  });
-  for (const line of initializeOutput.split(/\r?\n/)) {
-    try {
-      const value = JSON.parse(line);
-      if (value?.id === 1) initializeResponse = value;
-    } catch {}
+async function initializeCodex() {
+  const container = `my-mate-image-verify-${randomUUID()}`;
+  const child = spawn(dockerBin, [
+    "run", "--rm", "--name", container, "--network", "none", "--cap-drop", "ALL",
+    "--security-opt", "no-new-privileges", "--workdir", "/workspace", "-i", "--entrypoint", sandboxEntrypoint,
+    image, "--workspace", "/workspace", "--", codexEntrypoint, "app-server", "--stdio",
+  ], { cwd: repoRoot, windowsHide: true, stdio: ["pipe", "pipe", "pipe"] });
+  let timer;
+  let stderr = "";
+  try {
+    return await new Promise((resolve, reject) => {
+      timer = setTimeout(() => reject(new Error("Codex app-server initialization timed out.")), 30_000);
+      child.once("error", reject);
+      child.once("close", code => reject(new Error(`Codex app-server exited before initialization (${code}): ${stderr}`)));
+      child.stdin.on("error", reject);
+      child.stderr.on("data", chunk => { stderr = (stderr + chunk).slice(-8_000); });
+      let pending = "";
+      child.stdout.setEncoding("utf8");
+      child.stdout.on("data", chunk => {
+        pending += chunk;
+        if (pending.length > 1024 * 1024) return reject(new Error("Codex initialization output exceeded its limit."));
+        let newline;
+        while ((newline = pending.indexOf("\n")) !== -1) {
+          const line = pending.slice(0, newline); pending = pending.slice(newline + 1);
+          try {
+            const response = JSON.parse(line);
+            if (response?.id === initializeRequest.id) resolve(response);
+          } catch {}
+        }
+      });
+      // EOF may stop app-server before its async initialize handler replies.
+      child.stdin.write(`${JSON.stringify(initializeRequest)}\n`);
+    });
+  } finally {
+    clearTimeout(timer);
+    child.stdin.end();
+    const cleanup = spawnSync(dockerBin, ["rm", "--force", container], { encoding: "utf8", windowsHide: true, timeout: 15_000 });
+    if (child.exitCode === null) child.kill();
+    if (cleanup.error || (cleanup.status !== 0 && !/no such container/iu.test(`${cleanup.stderr}${cleanup.stdout}`))) {
+      throw new Error(`Image verification container cleanup failed: ${cleanup.error || cleanup.stderr || cleanup.stdout}`);
+    }
   }
 }
+const initializeResponse = await initializeCodex();
 if (!initializeResponse?.result || initializeResponse.error) {
-  failures.push(
-    "Codex app-server did not complete the image verification JSON-RPC handshake: " +
-      (initializeOutput.slice(-500) || "<no stdout>"),
-  );
+  failures.push(`Codex app-server initialization failed: ${JSON.stringify(initializeResponse).slice(-500)}`);
 }
 
 const created = labels["org.opencontainers.image.created"];
@@ -111,6 +157,8 @@ process.stdout.write(
     revision: expectedRevision,
     created,
     source,
+    python_toolchain: pythonToolchain,
+    native_sandbox: nativeSandbox,
     agent_harness: {
       codex_version: codexVersion,
       app_server_initialize: initializeResponse?.result ? "passed" : "failed",

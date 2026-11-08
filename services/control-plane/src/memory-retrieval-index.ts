@@ -1,3 +1,4 @@
+import { memoryPrincipalId, ownsUserMemory } from "./memory-identity.js";
 import { createHash } from "node:crypto";
 import { spawnSync } from "node:child_process";
 import fs from "node:fs";
@@ -11,7 +12,7 @@ import {
   getMemoryEmbeddingProvider,
   memoryEmbeddingProviderStatus,
 } from "./memory-embedding-provider.js";
-import { getActivePrincipalId, getActiveWorkspaceId } from "./request-security.js";
+import { getActiveWorkspaceId } from "./request-security.js";
 import { getJsonStorageBackend } from "./storage-backend.js";
 import type {
   MemoryKind,
@@ -292,9 +293,9 @@ function visibleRecords(input: MemoryRetrievalSearchInput, workspaceId: string, 
     .filter((record) => record.workspace_id === workspaceId)
     .filter((record) => currentlyValid(record, timestamp))
     .filter((record) => record.sensitivity !== "restricted")
-    .filter((record) => record.scope_kind !== "user" || record.scope_id === principalId)
+    .filter((record) => record.scope_kind !== "user" || ownsUserMemory(record.scope_id, principalId))
     .filter((record) => record.scope_kind !== "agent" || Boolean(input.agentId) && record.scope_id === input.agentId)
-    .filter((record) => record.sensitivity !== "private" || (record.scope_kind === "user" && record.scope_id === principalId))
+    .filter((record) => record.sensitivity !== "private" || (record.scope_kind === "user" && ownsUserMemory(record.scope_id, principalId)))
     .filter((record) => !input.scopeKind || record.scope_kind === input.scopeKind)
     .filter((record) => !input.scopeId || record.scope_id === input.scopeId)
     .filter((record) => !input.kind || record.kind === input.kind);
@@ -409,7 +410,7 @@ async function searchMemoryRetrievalInternal(input: MemoryRetrievalSearchInput):
   if (activeWorkspaceId && input.workspaceId && input.workspaceId !== activeWorkspaceId) {
     throw new Error("WORKSPACE_SCOPE_MISMATCH");
   }
-  const principalId = input.principalId || getActivePrincipalId() || "dev-user";
+  const principalId = input.principalId || memoryPrincipalId() || "dev-user";
   const limit = Math.min(20, Math.max(1, Math.floor(input.limit || 8)));
   const request = {
     action: "search",
@@ -508,7 +509,7 @@ export async function searchMemoryRetrievalCached(
   if (activeWorkspaceId && input.workspaceId && input.workspaceId !== activeWorkspaceId) {
     throw new Error("WORKSPACE_SCOPE_MISMATCH");
   }
-  const principalId = input.principalId || getActivePrincipalId() || "dev-user";
+  const principalId = input.principalId || memoryPrincipalId() || "dev-user";
   const key = JSON.stringify([
     workspaceId,
     principalId,
@@ -563,7 +564,7 @@ export function getMemoryRetrievalIndexStatus(): MemoryRetrievalIndexStatus {
   const indexed = executeLocalIndex({
     action: "status",
     workspace_id: workspaceId,
-    principal_id: getActivePrincipalId() || "dev-user",
+    principal_id: memoryPrincipalId() || "dev-user",
   });
   const embedding = memoryEmbeddingProviderStatus(embeddingCacheCount());
   return {

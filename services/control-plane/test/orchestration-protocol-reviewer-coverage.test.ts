@@ -1,9 +1,11 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { readAgentDependencyResultPage } from "../src/agent-dependency-result-reader.js";
+import { dependencyResultFieldDigest } from "../src/dependency-result-content.js";
 import { AgentDagRunner } from "../src/agent-dag-runner.js";
-import { getAgentDag, getAgentTask, listAgentResults } from "../src/agent-orchestration-store.js";
+import { getAgentDag, getAgentTask, listAgentResults, saveAgentDag, saveAgentTask } from "../src/agent-orchestration-store.js";
 import { createAgentBindingSnapshot, upsertAgentDefinition } from "../src/agent-runtime-store.js";
-import { compileDagProposalToAgentDag } from "../src/orchestration-protocol.js";
+import { evaluateExplicitDagIntentConformance, compileDagProposalToAgentDag } from "../src/orchestration-protocol.js";
 import { recordProviderConnectionVerification, upsertProviderConnection } from "../src/provider-connection-store.js";
 import { createSessionMessage } from "../src/session-message-store.js";
 import { createSession, getSession } from "../src/session-store.js";
@@ -115,9 +117,15 @@ test("compiled reviewer binds explicitly assigned upstream worker results throug
   }
   const main = createAgentBindingSnapshot({ agentId: "coverage-main" });
   const session = createSession({ title: "Reviewer coverage", provider_connection_id: main.provider_connection_id, model: main.model });
-  const dag = compileDagProposalToAgentDag({ workspaceId: "default", proposal: proposal(session.session_id), orchestratorBinding: main, createdBy: "test" });
+  const reviewProposal = proposal(session.session_id);
+  reviewProposal.dag_definition!.nodes.find(node => node.kind === "reviewer")!.output_contract = {
+    type: "object", properties: { verdict: { type: "string", enum: ["approved", "rejected"] } }, required: ["verdict"],
+  };
+  const dag = compileDagProposalToAgentDag({ workspaceId: "default", proposal: reviewProposal, orchestratorBinding: main, createdBy: "test" });
   const runtime = Object.fromEntries(dag.nodes.map((item) => [item.definition_node_id!, item]));
   const reviewer = runtime.reviewer!;
+  const expectedOutput = getAgentTask("default", reviewer.task_id)!.expected_output;
+  assert.deepEqual((expectedOutput.properties as Record<string, unknown>).verdict, { type: "string", enum: ["accepted", "rejected"] });
   const reviewedTaskIds = getAgentTask("default", reviewer.task_id)!.context.review_task_ids as string[];
   assert.deepEqual(new Set(reviewedTaskIds), new Set([runtime["worker-a"]!.task_id, runtime["worker-b"]!.task_id, runtime.synthesis!.task_id]));
 
@@ -141,11 +149,28 @@ test("compiled reviewer binds explicitly assigned upstream worker results throug
     Object.keys((completed.nodes.find((item) => item.definition_node_id === "reviewer")?.metadata.review_result_bindings || {}) as Record<string, unknown>).sort(),
     [...reviewedTaskIds].sort(),
   );
-  const evidence = JSON.parse(reviewerPrompt.split("Upstream execution evidence (durable Control Plane records, not model claims):\n")[1]!.split("\n\nEvidence stage:")[0]!);
+  const reviewResult = listAgentResults(reviewer.task_id).at(-1)!;
+  const child = getSession(String(reviewResult.output.session_id))!;
+  for (const taskId of reviewedTaskIds) {
+    const upstreamResult = listAgentResults(taskId).at(-1)!;
+    const page = readAgentDependencyResultPage({ session: child, resultId: upstreamResult.result_id, field: "summary", digest: dependencyResultFieldDigest(upstreamResult.summary), page: 1 });
+    assert.equal(JSON.parse(String(page.content)), upstreamResult.summary, "assigned upstream review targets must be readable through their frozen pins");
+  }
+  const evidence = JSON.parse(reviewerPrompt.split("Upstream execution evidence (durable Control Plane records, not model claims):\n")[1]!.split("\n\nReview targets retain exact result pins.")[0]!);
   assert.deepEqual(
     new Set(evidence.review_targets.dependencies.map((dependency: { result_binding: { producer_task_id: string } }) => dependency.result_binding.producer_task_id)),
     new Set(reviewedTaskIds),
   );
+  const producer = completed.nodes.find(node => node.definition_node_id === "worker-a")!;
+  const selected = listAgentResults(producer.task_id).at(-1)!;
+  producer.reviewer_node_id = null;
+  const reviewerTask = getAgentTask("default", reviewer.task_id)!;
+  reviewerTask.context.review_task_ids = reviewedTaskIds.filter(id => id !== producer.task_id);
+  saveAgentTask(reviewerTask);
+  saveAgentDag(completed);
+  assert.throws(() => readAgentDependencyResultPage({ session: child, resultId: selected.result_id, field: "summary",
+    digest: dependencyResultFieldDigest(selected.summary), page: 1 }), (error: unknown) => (error as { code: string }).code === "agent_dependency_result_not_authorized",
+    "a pin alone cannot authorize an unrelated ancestor result");
 });
 
 test("compile rejects reviewer assignments that are missing, non-reviewer, or not downstream", () => {
@@ -181,4 +206,28 @@ test("compile rejects reviewer assignments that are missing, non-reviewer, or no
       (error: unknown) => (error as { code?: string }).code === "agent_reviewer_assignment_invalid",
     );
   }
+});
+
+
+test("a four-person model-qualified scoring panel cannot collapse into one synthesis", () => {
+  resetTestRoot();
+  upsertProviderConnection({ connection_id: "panel-models", name: "Panel", provider: "glm", agent_runtime: "glm", protocol: "openai-compatible",
+    base_url: "https://fixture.invalid", models: ["deepseek-v4-pro"], api_key: "fixture-secret", credential_env: "GLM_API_KEY", credential_source: "managed", metadata: { model_aliases: { "deepseek-pro": "deepseek-v4-pro" } } });
+  const draft = proposal("panel-session");
+  const source = { ...node("research", "flash-worker", "worker"), objective: "调研广州餐厅来源。" };
+  const panel = Array.from({ length: 4 }, (_, index) => ({ ...node(`judge-${index}`, "pro-worker", "worker", [source.node_id]),
+    name: `评分成员 ${index}`, objective: "评审上游餐厅候选，独立评分。", model_requirement: { mode: "exact", model: "deepseek-v4-pro", provider_connection_id: null,
+      required_capabilities: [], minimum_context_window: null, minimum_output_tokens: null, fallback: "forbid" } as import("../src/types.js").ModelRequirement }));
+  const objective = "开启多个deepseek-flash agent调研四城餐厅，再开启4个deepseek-pro agent评审团，评审top 5。";
+  const check = (members: typeof panel) => evaluateExplicitDagIntentConformance({ objective, definition: { ...draft.dag_definition!, nodes: [source, ...members], edges: [] } });
+  assert.equal(check(panel.slice(0, 1)).status, "failed");
+  assert.match(check(panel.slice(0, 1)).gaps.join(" "), /Expected 4 independent deepseek-pro/);
+  assert.equal(check(panel).status, "passed", check(panel).gaps.join(" "));
+  const serial = panel.map((member, index) => ({ ...member, depends_on: index ? [panel[index - 1]!.node_id] : [source.node_id] }));
+  assert.equal(check(serial).status, "failed");
+  const other = { ...node("other-city", "flash-worker", "worker"), objective: "调研深圳餐厅来源。" };
+  const incompleteInputs = evaluateExplicitDagIntentConformance({ objective, definition: { ...draft.dag_definition!, nodes: [source, other, ...panel], edges: [] } });
+  assert.equal(incompleteInputs.status, "failed");
+  assert.match(incompleteInputs.gaps.join(" "), /missing upstream nodes: other-city/);
+  assert.equal(check(panel.map(member => ({ ...member, depends_on: [] }))).status, "failed");
 });

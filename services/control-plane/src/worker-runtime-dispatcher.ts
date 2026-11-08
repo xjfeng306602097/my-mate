@@ -168,6 +168,10 @@ export class WorkerRuntimeDispatcher implements RuntimeDispatcher {
     return this.workerHub.addEvidenceListener(listener);
   }
 
+  registerJobToolBridge(...args: Parameters<RuntimeWorkerHub["registerJobToolBridge"]>): () => void {
+    return this.workerHub.registerJobToolBridge(...args);
+  }
+
   enqueueRun(_runId: string): void {
     // RuntimeEngine owns the ready frontier and calls dispatchJob directly.
   }
@@ -539,6 +543,7 @@ export class WorkerRuntimeDispatcher implements RuntimeDispatcher {
   }
 
   cancelJob(jobId: string, reason = "cancelled by conversation turn"): boolean {
+    this.workerHub.invalidateJobToolBridge(jobId);
     this.cancellationReasons.set(jobId, reason);
     const lease = findActiveWorkerLeaseForJob(jobId);
     if (!lease) return false;

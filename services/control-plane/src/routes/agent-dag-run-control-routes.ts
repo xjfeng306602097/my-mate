@@ -1,4 +1,5 @@
 import type { Express, Request, Response } from "express";
+import type { AgentDagBudgetExtension } from "../agent-orchestration-store.js";
 
 interface AgentDagLike {
   dag_id: string;
@@ -29,10 +30,11 @@ export interface AgentDagRunControlRouteDependencies<
     dag: TDag;
     proposal: TProposal | null;
   };
+  listAgentDagGates(workspaceId: string, dagId: string): Array<{ status: string }>;
   runAgentDag(input: { workspaceId: string; dagId: string }): Promise<unknown>;
   cancelAgentDag(input: { workspaceId: string; dagId: string; reason: string }): TDag;
   pauseAgentDag(input: { workspaceId: string; dagId: string; reason: string }): TDag;
-  resumeAgentDag(input: { workspaceId: string; dagId: string; reason: string }): TDag;
+  resumeAgentDag(input: { workspaceId: string; dagId: string; reason: string; budgetExtension?: AgentDagBudgetExtension }): TDag;
   retryAgentDag(input: { workspaceId: string; dagId: string; reason: string }): TDag;
   synthesizeAgentDagOutcome(workspaceId: string, dagId: string): Promise<unknown>;
   sendDomainError(res: Response, error: unknown, fallback: DomainErrorFallback): Response;
@@ -55,7 +57,7 @@ export function registerAgentDagRunControlRoutes<
       if (["completed", "failed", "cancelled"].includes(dag.status)) {
         return res.json({ ok: true, dag_id: dag.dag_id, status: dag.status, terminal: true });
       }
-      if (dag.status === "waiting_human") {
+      if (dag.status === "waiting_human" && dependencies.listAgentDagGates(workspaceId, dagId).some(gate => gate.status === "pending")) {
         return res.status(409).json({
           code: "agent_dag_waiting_human",
           message: "Resolve the pending Human Gate or reviewer decision before resuming this DAG.",
@@ -142,6 +144,9 @@ export function registerAgentDagRunControlRoutes<
         workspaceId,
         dagId: dag.dag_id,
         reason: typeof req.body?.reason === "string" ? req.body.reason : "Resume requested by user.",
+        budgetExtension: req.body?.budget && typeof req.body.budget === "object" && !Array.isArray(req.body.budget)
+          ? req.body.budget as AgentDagBudgetExtension
+          : undefined,
       }));
     } catch (error) {
       return dependencies.sendDomainError(res, error, {

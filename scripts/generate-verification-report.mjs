@@ -2,6 +2,7 @@ import { execFileSync } from "node:child_process";
 import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { validateCommandEvidence } from "./verification-evidence.mjs";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const outputDir = path.resolve(root, process.env.MY_MATE_VERIFICATION_REPORT_DIR || "output/verification");
@@ -16,7 +17,10 @@ function readCommandResults() {
     const parsed = JSON.parse(readFileSync(resultPath, "utf8"));
     if (!parsed || typeof parsed !== "object" || !Array.isArray(parsed.commands)) return null;
     return {
-      status: ["passed", "failed"].includes(String(parsed.status)) ? parsed.status : "not_run",
+      status: parsed.status === "passed" && validateCommandEvidence(parsed, root) ? "passed" : "failed",
+      source_binding: parsed.source_binding || null,
+      source_stable: validateCommandEvidence(parsed, root),
+      scope: parsed.scope || "unknown",
       commands: parsed.commands.map((item) => ({
         name: typeof item?.name === "string" ? item.name : "unknown",
         command: typeof item?.command === "string" ? item.command : "unknown",
@@ -25,6 +29,7 @@ function readCommandResults() {
         duration_ms: Number.isFinite(item?.duration_ms) ? item.duration_ms : null,
         started_at: typeof item?.started_at === "string" ? item.started_at : null,
         finished_at: typeof item?.finished_at === "string" ? item.finished_at : null,
+        evidence: item?.evidence || null,
       })),
     };
   } catch {
@@ -45,7 +50,7 @@ function readDesktopE2E() {
       typeof evidence?.completed_at === "string" &&
       finalSummary?.completion_contract_status === "satisfied";
     return {
-      status: completed ? "passed" : "failed",
+      status: completed ? "historical_unbound" : "failed",
       evidence_file: path.relative(root, desktopEvidencePath).replaceAll("\\", "/"),
       scenario: "production-incident",
       started_at: typeof evidence?.started_at === "string" ? evidence.started_at : null,
@@ -81,7 +86,7 @@ function readConversationResilienceE2E() {
     ]);
     const passed = evidence?.ok === true && required.size === phases.filter((phase) => phase?.ok === true && required.has(phase?.name)).length;
     return {
-      status: passed ? "passed" : "failed",
+      status: passed ? "historical_unbound" : "failed",
       evidence_file: path.relative(root, evidencePath).replaceAll("\\", "/"),
       started_at: typeof evidence?.started_at === "string" ? evidence.started_at : null,
       completed_at: typeof evidence?.completed_at === "string" ? evidence.completed_at : null,
@@ -135,7 +140,10 @@ const report = {
     architecture: process.arch,
   },
   verification: {
-    status: process.env.MY_MATE_VERIFICATION_STATUS || commandResults?.status || "not_run",
+    status: commandResults?.status || "not_run",
+    source_binding: commandResults?.source_binding || null,
+    source_stable: commandResults?.source_stable || false,
+    scope: commandResults?.scope || "unknown",
     commands,
     command_results: commandResults?.commands || [],
     discovered_test_files: testFiles.length,

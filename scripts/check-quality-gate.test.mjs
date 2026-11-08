@@ -123,6 +123,32 @@ test("committed CSS growth is constrained even though CSS is not scanned for Typ
   } finally { fs.rmSync(dir, { recursive: true, force: true }); }
 });
 
+test("local monolith shrink is checked against the working tree when the index is unchanged", () => {
+  const dir = repository();
+  try {
+    write(dir, "apps/studio/src/app.js", "old oversized source"); git(dir, ["add", "."]); git(dir, ["commit", "--quiet", "-m", "existing monolith"]);
+    write(dir, "apps/studio/src/app.js", "old");
+    const result = run(dir, ["--baseline", baseline(dir, { "apps/studio/src/app.js": { bytes: 3, allowedGrowthBytes: 0 } })]);
+    assert.equal(result.status, 0, result.output);
+    write(dir, "apps/studio/src/app.js", "staged growth"); git(dir, ["add", "apps/studio/src/app.js"]); write(dir, "apps/studio/src/app.js", "old");
+    assert.equal(run(dir, ["--baseline", baseline(dir, { "apps/studio/src/app.js": { bytes: 3, allowedGrowthBytes: 0 } })]).status, 1);
+  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
+test("the extracted provider facade cannot grow past its new budget", () => {
+  const dir = repository();
+  try {
+    const file = "services/control-plane/src/conversation-provider.ts";
+    write(dir, file, "export {};\n");
+    const limit = baseline(dir, { [file]: { bytes: 11, allowedGrowthBytes: 0 } });
+    assert.equal(run(dir, ["--baseline", limit]).status, 0);
+    write(dir, file, "export {};\n// move new behavior to a focused module\n");
+    const result = run(dir, ["--baseline", limit]);
+    assert.equal(result.status, 1);
+    assert.match(result.output, /conversation-provider\.ts.*exceeds migration budget/u);
+  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
 test("staged monolith budget reads the index rather than the working tree", () => {
   const dir = repository();
   try {
@@ -163,7 +189,42 @@ test("a regex non-capturing any group is not a TypeScript any annotation", () =>
   } finally { fs.rmSync(dir, { recursive: true, force: true }); }
 });
 
-test("whole-tree route checks permit a pinned migration but reject new and duplicate routes", () => {
+test("a public import uses the portable frozen route inventory without weakening later checks", () => {
+  const dir = repository();
+  try {
+    const file = "services/control-plane/src/app.ts";
+    const route = 'app.get("/api/existing", handler);\n';
+    write(dir, file, route);
+    git(dir, ["add", file]); git(dir, ["commit", "--quiet", "-m", "import"]);
+    const baselinePath = baseline(dir, { [file]: { bytes: 10000 } });
+    const config = JSON.parse(fs.readFileSync(baselinePath, "utf8"));
+    config.migrationExemptions.controlPlaneAppRouteRevision = "unavailable-private-development-revision";
+    config.migrationExemptions.controlPlaneAppRouteSnapshot = [route.trim()];
+    fs.writeFileSync(baselinePath, JSON.stringify(config));
+    const emptyTree = git(dir, ["hash-object", "-t", "tree", "--stdin"]).trim();
+    const scopes = [["--all"], [file], ["--base", emptyTree, "--head", "HEAD"]];
+    for (const args of scopes) {
+      const result = run(dir, [...args, "--baseline", baselinePath]);
+      assert.equal(result.status, 0, result.output);
+    }
+    for (const added of [route, 'app.post("/api/new", handler);\n', "const unsafe: any = 1;\n"]) {
+      write(dir, file, route + added);
+      git(dir, ["add", file]); git(dir, ["commit", "--quiet", "-m", "violation"]);
+      for (const args of [...scopes, ["--base", "HEAD^", "--head", "HEAD"]]) {
+        const result = run(dir, [...args, "--baseline", baselinePath]);
+        assert.equal(result.status, 1, result.output);
+        assert.match(result.output, added.includes("unsafe") ? /explicit any/u : /new HTTP routes/u);
+      }
+      git(dir, ["reset", "--hard", "HEAD^"]);
+    }
+  } finally {
+    assert.equal(path.dirname(dir), path.resolve(os.tmpdir()));
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+for (const scope of ["all", "file"]) {
+test(`${scope} route checks permit a pinned migration but reject new and duplicate routes`, () => {
   const dir = repository();
   try {
     const file = "services/control-plane/src/app.ts";
@@ -175,13 +236,17 @@ test("whole-tree route checks permit a pinned migration but reject new and dupli
     const config = JSON.parse(fs.readFileSync(baselinePath, "utf8"));
     config.migrationExemptions.controlPlaneAppRouteRevision = revision;
     fs.writeFileSync(baselinePath, JSON.stringify(config));
-    const initial = run(dir, ["--all", "--baseline", baselinePath]);
+    const args = scope === "all" ? ["--all"] : [file];
+    const initial = run(dir, [...args, "--baseline", baselinePath]);
     assert.equal(initial.status, 0, initial.output);
     for (const added of [route, 'app.post("/api/new", handler);\n']) {
       write(dir, file, route + added);
-      assert.equal(run(dir, ["--all", "--baseline", baselinePath]).status, 1);
+      const result = run(dir, [...args, "--baseline", baselinePath]);
+      assert.equal(result.status, 1, result.output);
+      assert.match(result.output, /new HTTP routes must be registered/);
     }
     write(dir, file, route + 'const unsafe: any = 1;\n');
-    assert.match(run(dir, ["--all", "--baseline", baselinePath]).output, /explicit any/);
+    assert.match(run(dir, [...args, "--baseline", baselinePath]).output, /explicit any/);
   } finally { fs.rmSync(dir, { recursive: true, force: true }); }
 });
+}

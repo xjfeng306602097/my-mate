@@ -4,7 +4,8 @@ import path from "node:path";
 import test from "node:test";
 import { CapabilityToolError, getCapabilityRegistry } from "../src/capability-registry.js";
 import { finalizeConversationCodingTransaction } from "../src/conversation-coding-workspace.js";
-import { executeConversationTool } from "../src/conversation-tools.js";
+import { createConversationWebTurnState, executeConversationTool } from "../src/conversation-tools.js";
+import { recordWebInfrastructureFailures } from "../src/conversation-provider.js";
 import { createSession } from "../src/session-store.js";
 import { registerWorkspaceBinding } from "../src/workspace-binding-store.js";
 import { resetTestRoot, TEST_ROOT } from "./helpers.js";
@@ -127,4 +128,39 @@ test("core Workspace mutations replay before a pending Change Set can reject a d
   assert.equal(replay.is_error, false, JSON.stringify(replay.content));
   assert.equal(replay.content.idempotent_replay, true);
   assert.equal(replay.content.original_action_id, first.action_id);
+});
+
+
+test("Web circuits isolate source origins and search sessions while retaining per-source protection", async () => {
+  resetTestRoot();
+  const registry = getCapabilityRegistry();
+  registry.clear();
+  const session = createSession({ title: "City A" });
+  const sibling = createSession({ title: "City B" });
+  for (const toolName of ["web_fetch", "web_search"]) {
+    let calls = 0;
+    registry.registerTool({ descriptor: { capability_id: toolName, plugin_id: "policy.test", name: toolName, description: "Circuit fixture", version: "1.0.0",
+      risk_level: "T0", permission_scopes: ["test.read"], executor: "control-plane", metadata: {} },
+      input_schema: { type: "object", additionalProperties: true },
+      execution_policy: { max_attempts: 1, retryable_error_codes: ["web_request_timeout"], circuit_breaker: { failure_threshold: 2, reset_timeout_ms: 30000 } },
+      handler: ({ arguments: args }) => { calls += 1; if (args.fail) throw new CapabilityToolError("web_request_timeout", "Source unavailable"); return { ok: true }; } });
+    const execute = (owner: typeof session, url: string, fail = true) => registry.executeTool({ toolName, session: owner, arguments: { url, fail } });
+    await assert.rejects(execute(session, "https://failed.example/a"), /Source unavailable/);
+    await assert.rejects(execute(session, "https://failed.example/b"), /Source unavailable/);
+    await assert.rejects(execute(session, "https://failed.example/c"), (error: unknown) => (error as { code: string }).code === "capability_circuit_open");
+    assert.equal(calls, 2);
+    assert.deepEqual(await execute(toolName === "web_search" ? sibling : session, "https://healthy.example/data", false), { ok: true });
+    await assert.rejects(execute(session, "https://failed.example/d"), (error: unknown) => (error as { code: string }).code === "capability_circuit_open");
+    assert.equal(calls, 3, "another scope's success must not reset the failed source circuit");
+  }
+});
+
+
+test("a source circuit does not revoke all Web tools in the conversation", () => {
+  const state = createConversationWebTurnState();
+  for (let index = 0; index < 3; index += 1) recordWebInfrastructureFailures(state, [{ tool_call_id: `source-${index}`, tool_name: "web_fetch", action_id: `receipt-${index}`, is_error: true, content: { code: "capability_circuit_open" } }]);
+  assert.equal(state.budget_exhausted, false);
+  assert.equal(state.infrastructure_failures.size, 0);
+  for (let index = 0; index < 2; index += 1) recordWebInfrastructureFailures(state, [{ tool_call_id: `network-${index}`, tool_name: "web_fetch", action_id: `network-${index}`, is_error: true, content: { code: "web_dns_timeout" } }]);
+  assert.equal(state.budget_exhausted, true, "repeated network failure remains bounded");
 });

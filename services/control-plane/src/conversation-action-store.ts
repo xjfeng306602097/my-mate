@@ -6,7 +6,7 @@ import type {
   ConversationActionRecord,
   ConversationActionRiskLevel,
 } from "./types.js";
-import type { CapabilityExecutor } from "./capability-registry.js";
+import { getCapabilityRegistry, isCheckpointReusableReadOnlyTool, type CapabilityExecutor, type ToolExecutionPolicy } from "./capability-registry.js";
 import {
   ensureDir,
   generateConversationActionId,
@@ -47,6 +47,7 @@ export function conversationActionArgumentsDigest(args: Record<string, unknown>)
 }
 
 export function saveConversationAction(action: ConversationActionRecord): ConversationActionRecord {
+  if (action.status !== "running" && action.status !== "pending_approval") activeConversationActionIds.delete(action.action_id);
   ensureDir(sessionDir(action.session_id));
   if (!writePrimaryConversationAction(action)) {
     const relational = readPrimaryConversationAction(action.session_id, action.action_id);
@@ -57,12 +58,14 @@ export function saveConversationAction(action: ConversationActionRecord): Conver
 }
 
 function normalizeConversationAction(action: ConversationActionRecord): ConversationActionRecord {
+  const resultFailed = action.status === "succeeded" && (action.result?.ok === false || action.result?.isError === true);
   const normalizedStatus = action.status === "running" && !activeConversationActionIds.has(action.action_id)
     ? "unknown"
-    : action.status;
+    : resultFailed ? "failed" : action.status;
   return {
     ...action,
     status: normalizedStatus,
+    error_code: resultFailed ? action.error_code || String(action.result?.error_code || action.result?.code || "tool_result_failed") : action.error_code,
     turn_request_id: typeof action.turn_request_id === "string" && action.turn_request_id.trim()
       ? action.turn_request_id.trim()
       : null,
@@ -93,7 +96,8 @@ export function findConversationActionByIdempotencyKey(
   if (!normalized) return null;
   return listConversationActions(sessionId)
     .reverse()
-    .find((action) => action.action_id !== excludeActionId && action.tool_name === toolName && action.idempotency_key === normalized) || null;
+    .find((action) => action.action_id !== excludeActionId && !action.idempotency_source_action_id &&
+      action.tool_name === toolName && action.idempotency_key === normalized) || null;
 }
 
 export function findSucceededConversationActionByDigest(input: {
@@ -112,7 +116,8 @@ export function findSucceededConversationActionByDigest(input: {
       action.tool_name === input.toolName &&
       action.arguments_digest === digest &&
       action.status === "succeeded" &&
-      action.result !== null
+      action.result !== null && action.result.ok !== false && action.result.isError !== true &&
+      (!action.recovery_policy || action.recovery_policy.side_effects === "none")
     ) || null;
 }
 
@@ -126,8 +131,16 @@ export function createConversationAction(input: {
   idempotencyKey?: string | null;
   riskLevel: ConversationActionRiskLevel;
   executor?: Exclude<CapabilityExecutor, "worker"> | "runtime-worker";
+  executionPolicy?: ToolExecutionPolicy | null;
+  checkpointReadOnly?: boolean;
+  idempotencySourceActionId?: string | null;
 }): ConversationActionRecord {
   const timestamp = nowIso();
+  const policy = input.executionPolicy === undefined
+    ? getCapabilityRegistry().toolExecutionPolicy(input.toolName, input.workspaceId)
+    : input.executionPolicy;
+  const checkpointReadOnly = input.checkpointReadOnly ?? isCheckpointReusableReadOnlyTool(input.toolName, input.workspaceId);
+  const sideEffects = policy?.side_effects || (checkpointReadOnly ? "none" : "unknown");
   const action = saveConversationAction({
     action_id: generateConversationActionId(),
     workspace_id: input.workspaceId,
@@ -144,6 +157,15 @@ export function createConversationAction(input: {
     approval_id: null,
     result: null,
     error_code: null,
+    recovery_policy: {
+      side_effects: sideEffects,
+      max_attempts: sideEffects === "none" ? policy?.max_attempts || 1 : 1,
+      retryable_error_codes: sideEffects === "none" ? [...(policy?.retryable_error_codes || [])] : [],
+      replay: checkpointReadOnly && sideEffects === "none"
+        ? "checkpoint_read"
+        : policy?.idempotency_required ? "idempotent_result" : "reconcile",
+    },
+    idempotency_source_action_id: input.idempotencySourceActionId || null,
     created_at: timestamp,
     started_at: timestamp,
     completed_at: null,
@@ -157,13 +179,18 @@ export function completeConversationAction(input: {
   action: ConversationActionRecord;
   result: Record<string, unknown>;
   errorCode?: string | null;
+  failed?: boolean;
 }): ConversationActionRecord {
   const timestamp = nowIso();
+  const resultFailed = input.failed === true || input.result.ok === false || input.result.isError === true;
+  const errorCode = input.errorCode || (resultFailed
+    ? String(input.result.error_code || input.result.code || "tool_result_failed")
+    : null);
   const completed = saveConversationAction({
     ...input.action,
-    status: input.errorCode ? "failed" : "succeeded",
+    status: errorCode ? "failed" : "succeeded",
     result: input.result,
-    error_code: input.errorCode || null,
+    error_code: errorCode,
     completed_at: timestamp,
     updated_at: timestamp,
   });
@@ -182,6 +209,12 @@ export function markConversationActionPendingApproval(
     approval_request: approvalRequest || action.approval_request || null,
     updated_at: nowIso(),
   });
+}
+
+export function claimPendingConversationAction(action: ConversationActionRecord): ConversationActionRecord | null {
+  if (action.status !== "pending_approval" || action.result?.approved === true || activeConversationActionIds.has(action.action_id)) return null;
+  activeConversationActionIds.add(action.action_id);
+  return action;
 }
 
 export function markConversationActionApproved(

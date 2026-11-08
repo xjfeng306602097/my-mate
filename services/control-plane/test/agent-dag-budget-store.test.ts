@@ -66,6 +66,150 @@ test("DAG budget reservations atomically admit, commit, and remain idempotent", 
   }
 });
 
+test("unspecified token ceilings preserve accounting without blocking large reservations", () => {
+  const { database, directory } = fixture();
+  try {
+    const limits = { agent_runs: 2, tool_rounds: 8, runtime_seconds: 100 };
+    const reservation = reserveAgentDagBudgetInDatabase(database, {
+      ...input(), limits, reserved: { agent_runs: 1, tool_rounds: 4, tokens: 300_000 },
+    });
+    assert.ok(reservation);
+    const committed = commitAgentDagBudgetReservationInDatabase(database, {
+      reservationId: reservation.reservation_id, ownerId: "runner-1",
+      actual: { agent_runs: 1, tool_rounds: 4, tokens: 320_000 },
+      now: "2026-01-01T00:00:01.000Z",
+    });
+    assert.equal(committed?.actual?.tokens, 320_000);
+    assert.equal(reserveAgentDagBudgetInDatabase(database, {
+      ...input(), limits: { ...limits, tokens: 256_000 },
+      idempotencyKey: "explicit-token-limit", reserved: { agent_runs: 1, tokens: 300_000 },
+    }), null);
+    assert.ok(reserveAgentDagBudgetInDatabase(database, {
+      ...input(), limits, idempotencyKey: "next-work",
+      reserved: { agent_runs: 1, tool_rounds: 4, tokens: 300_000 },
+    }));
+    assert.equal(reserveAgentDagBudgetInDatabase(database, {
+      ...input(), limits: { ...limits, agent_runs: 1 }, idempotencyKey: "run-limit",
+    }), null);
+  } finally {
+    database.close();
+    fs.rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+test("auxiliary reservations settle into shared coordination and aggregation token buckets", () => {
+  const { database, directory } = fixture();
+  try {
+    const limits = { agent_runs: 4, tool_rounds: 8, runtime_seconds: 100, tokens: 1_000 };
+    const coordination = reserveAgentDagBudgetInDatabase(database, input({
+      limits,
+      reserved: { agent_runs: 1, tool_rounds: 1, tokens: 200 },
+      idempotencyKey: "coordination:dag-1:boundary-1",
+      reservationId: "budget-coordination-1",
+    }));
+    assert.ok(coordination);
+    const coordinationCommit = commitAgentDagBudgetReservationInDatabase(database, {
+      reservationId: coordination.reservation_id,
+      ownerId: "runner-1",
+      actual: { agent_runs: 1, tool_rounds: 1, runtime_seconds: 2, tokens: 30 },
+      accountingStatus: "partial",
+      now: "2026-01-01T00:00:01.000Z",
+    });
+    assert.equal(coordinationCommit?.status, "committed");
+
+    const aggregation = reserveAgentDagBudgetInDatabase(database, input({
+      limits,
+      reserved: { agent_runs: 1, tool_rounds: 1, tokens: 200 },
+      idempotencyKey: "aggregation:dag-1:revision-1",
+      reservationId: "budget-aggregation-1",
+      now: "2026-01-01T00:00:02.000Z",
+    }));
+    assert.ok(aggregation);
+    assert.equal(commitAgentDagBudgetReservationInDatabase(database, {
+      reservationId: aggregation.reservation_id,
+      ownerId: "runner-1",
+      actual: { agent_runs: 1, tool_rounds: 1, runtime_seconds: 3, tokens: 20 },
+      accountingStatus: "complete",
+      now: "2026-01-01T00:00:03.000Z",
+    })?.status, "committed");
+
+    const state = JSON.parse(String((database.prepare("SELECT state_json FROM relational_agent_dags WHERE dag_id=?").get("dag-1") as { state_json: string }).state_json)) as {
+      budget_usage: Record<string, unknown>;
+    };
+    assert.equal(state.budget_usage.tokens, 50);
+    assert.equal(state.budget_usage.coordination_tokens, 30);
+    assert.equal(state.budget_usage.aggregation_tokens, 20);
+    assert.equal(state.budget_usage.cost_status, "partial");
+  } finally {
+    database.close();
+    fs.rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+test("USD reservations preserve fractional values and reject an over-limit sibling", () => {
+  const { database, directory } = fixture();
+  try {
+    const limits = { agent_runs: 3, tool_rounds: 12, runtime_seconds: 100, tokens: 10_000, cost_usd: 0.10 };
+    const first = reserveAgentDagBudgetInDatabase(database, input({
+      limits,
+      reserved: { agent_runs: 1, tool_rounds: 2, cost_usd: 0.08 },
+      idempotencyKey: "node:cost-a:1",
+      reservationId: "budget-cost-a",
+    }));
+    assert.ok(first);
+    assert.equal(first.reserved.cost_usd, 0.08);
+    assert.equal(reserveAgentDagBudgetInDatabase(database, input({
+      limits,
+      reserved: { agent_runs: 1, tool_rounds: 2, cost_usd: 0.03 },
+      idempotencyKey: "node:cost-b:1",
+      reservationId: "budget-cost-b",
+    })), null);
+  } finally {
+    database.close();
+    fs.rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+test("committed USD usage leaves active capacity free while durable usage enforces the ceiling", () => {
+  const { database, directory } = fixture();
+  try {
+    const limits = { agent_runs: 3, tool_rounds: 12, runtime_seconds: 100, tokens: 10_000, cost_usd: 0.10 };
+    const first = reserveAgentDagBudgetInDatabase(database, input({
+      limits,
+      reserved: { agent_runs: 1, tool_rounds: 2, cost_usd: 0.08 },
+      idempotencyKey: "node:cost-commit:1",
+      reservationId: "budget-cost-commit",
+    }));
+    assert.ok(first);
+    const committed = commitAgentDagBudgetReservationInDatabase(database, {
+      reservationId: first.reservation_id,
+      ownerId: "runner-1",
+      actual: { agent_runs: 1, tool_rounds: 1, tokens: 40, cost_usd: 0.079 },
+      now: "2026-01-01T00:00:01.000Z",
+    });
+    assert.equal(committed?.actual?.cost_usd, 0.079);
+    database.prepare("UPDATE relational_agent_dags SET state_json=? WHERE dag_id=?").run(
+      JSON.stringify({ budget_usage: { agent_runs: 1, tool_rounds: 1, tokens: 40, estimated_cost_usd: 0.079 } }),
+      "dag-1",
+    );
+    assert.ok(reserveAgentDagBudgetInDatabase(database, input({
+      limits,
+      reserved: { agent_runs: 1, tool_rounds: 2, cost_usd: 0.02 },
+      idempotencyKey: "node:cost-next:1",
+      reservationId: "budget-cost-next",
+    })));
+    assert.equal(reserveAgentDagBudgetInDatabase(database, input({
+      limits,
+      reserved: { agent_runs: 1, tool_rounds: 2, cost_usd: 0.022 },
+      idempotencyKey: "node:cost-over:1",
+      reservationId: "budget-cost-over",
+    })), null);
+  } finally {
+    database.close();
+    fs.rmSync(directory, { recursive: true, force: true });
+  }
+});
+
 test("expired reservations are reclaimed and cannot be committed", () => {
   const { database, directory } = fixture();
   try {
@@ -495,3 +639,120 @@ test("a fenced recovery owner commits the exact generation's durable zero-usage 
     fs.rmSync(directory, { recursive: true, force: true });
   }
 });
+
+test("recovery persists the accepted AgentRun's actual fractional cost", () => {
+  const { database, directory } = fixture();
+  try {
+    const limits = { agent_runs: 2, tool_rounds: 8, runtime_seconds: 100, tokens: 1_000, cost_usd: 0.10 };
+    const reservation = reserveAgentDagBudgetInDatabase(database, input({
+      limits,
+      reserved: { agent_runs: 1, tool_rounds: 2, cost_usd: 0.08 },
+      nodeId: "node-cost-recovery",
+      executionGeneration: 1,
+      idempotencyKey: "node:cost-recovery:1",
+      reservationId: "budget-cost-recovery",
+    }));
+    assert.ok(reservation);
+    assert.ok(dispatchAgentDagBudgetReservationInDatabase(database, { reservationId: reservation.reservation_id, ownerId: "runner-1" }));
+    database.prepare("UPDATE relational_agent_dags SET state_json=? WHERE dag_id=?").run(
+      JSON.stringify({ budget_usage: { agent_runs: 1, tool_rounds: 1, runtime_seconds: 2, tokens: 33, estimated_cost_usd: 0.071 } }),
+      "dag-1",
+    );
+    database.exec("PRAGMA foreign_keys = OFF");
+    database.prepare(`INSERT INTO relational_agent_runs(
+      agent_run_id,workflow_run_id,dag_id,node_id,workspace_id,attempt,kind,status,metadata_json,created_at,started_at,finished_at
+    ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)`).run(
+      "run-cost-recovery", "dag-1", "dag-1", "node-cost-recovery", "workspace-1", 1, "delegation", "completed",
+      JSON.stringify({ metadata: { execution_generation: 1, usage_summary: { tool_rounds: 1, runtime_seconds: 2, total_tokens: 33, estimated_cost_usd: 0.071 } } }),
+      "2026-01-01T00:00:00.000Z", "2026-01-01T00:00:00.000Z", "2026-01-01T00:00:02.000Z",
+    );
+    database.exec("PRAGMA foreign_keys = ON");
+    database.prepare(`INSERT INTO relational_agent_dag_execution_leases(
+      lease_id,dag_id,workspace_id,fencing_token,owner_id,status,acquired_at,heartbeat_at,expires_at
+    ) VALUES(?,?,?,?,?,'active',?,?,?)`).run(
+      "cost-recovery-lease", "dag-1", "workspace-1", 2, "runner-2",
+      "2026-01-01T00:00:02.000Z", "2026-01-01T00:00:02.000Z", "2026-01-01T01:00:00.000Z",
+    );
+    const recovered = reconcileDispatchedAgentDagBudgetReservationsInDatabase(database, {
+      workspaceId: "workspace-1", dagId: "dag-1", ownerId: "runner-2", leaseId: "cost-recovery-lease", fencingToken: 2,
+      now: "2026-01-01T00:00:03.000Z",
+    });
+    assert.deepEqual(recovered, { settled_reservation_ids: [reservation.reservation_id], unknown_reservation_ids: [] });
+    const settled = database.prepare("SELECT status,actual_cost_usd FROM relational_agent_dag_budget_reservations WHERE reservation_id=?").get(reservation.reservation_id) as { status: string; actual_cost_usd: number };
+    assert.equal(settled.status, "committed");
+    assert.equal(settled.actual_cost_usd, 0.071);
+  } finally {
+    database.close();
+    fs.rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+for (const scenario of ["current", "legacy", "zero", "missing", "invalid", "unprojected", "wrong_generation", "wrong_binding", "running", "unpriced", "undispatched"] as const) {
+  test(`coordination recovery preserves exact receipts without inventing usage: ${scenario}`, () => {
+    const { database, directory } = fixture();
+    try {
+      const reservation = reserveAgentDagBudgetInDatabase(database, input({
+        idempotencyKey: "coordination:dag-1:request-1", executionGeneration: 1,
+        reserved: { agent_runs: 1, tool_rounds: 4, runtime_seconds: 60, tokens: 100, cost_usd: 0.08 },
+        limits: { agent_runs: 2, tool_rounds: 8, runtime_seconds: 100, tokens: 1_000, cost_usd: 0.10 },
+      }));
+      assert.ok(reservation);
+      const binding = {
+        reservation_id: reservation.reservation_id, agent_run_id: "coordination-run", child_session_id: "coordination-session",
+        execution_generation: 1, execution_boundary: "control-plane-in-process", checkpoint_id: null,
+        runtime_job_id: null, runtime_run_id: null, runtime_node_run_id: null, provider_request_key: "coordination-request",
+      };
+      bindAgentDagBudgetReservationInDatabase(database, { reservationId: reservation.reservation_id, ownerId: "runner-1", binding });
+      if (scenario !== "undispatched") dispatchAgentDagBudgetReservationInDatabase(database, { reservationId: reservation.reservation_id, ownerId: "runner-1", now: input().now });
+      const receipt = scenario === "zero"
+        ? { tool_rounds: 0, runtime_seconds: 0, total_tokens: 0, estimated_cost_usd: 0 }
+        : { tool_rounds: 1, runtime_seconds: 2, total_tokens: 33, estimated_cost_usd: 0.071 };
+      const state = JSON.stringify({ budget_usage: scenario === "unprojected" ? {} : {
+        agent_runs: 1, tool_rounds: receipt.tool_rounds, runtime_seconds: receipt.runtime_seconds,
+        tokens: receipt.total_tokens, coordination_tokens: receipt.total_tokens, estimated_cost_usd: receipt.estimated_cost_usd,
+      } });
+      database.prepare("UPDATE relational_agent_dags SET state_json=? WHERE dag_id=?").run(state, "dag-1");
+      database.exec("PRAGMA foreign_keys = OFF");
+      database.prepare(`INSERT INTO relational_agent_runs(
+        agent_run_id,workflow_run_id,dag_id,node_id,workspace_id,attempt,kind,status,metadata_json,created_at,finished_at
+      ) VALUES(?,?,?,?,?,?,?,?,?,?,?)`).run(
+        "coordination-run", "dag-1", null, null, "workspace-1", 1, "continuation", scenario === "running" ? "running" : "completed",
+        JSON.stringify({ metadata: {
+          orchestration_phase: "coordinate", budget_reservation_id: reservation.reservation_id,
+          ...(scenario === "legacy" || scenario === "wrong_binding" ? {} : { execution_generation: scenario === "wrong_generation" ? 2 : 1 }),
+          dispatch_binding: scenario === "wrong_binding" ? { ...binding, provider_request_key: "unrelated-request" } : binding,
+          usage_summary: scenario === "missing" || scenario === "undispatched" ? undefined : scenario === "invalid" ? {} : scenario === "unpriced" ? { ...receipt, estimated_cost_usd: null } : receipt,
+        } }), input().now, "2026-01-01T00:00:02.000Z",
+      );
+      database.exec("PRAGMA foreign_keys = ON");
+      database.prepare(`INSERT INTO relational_agent_dag_execution_leases(
+        lease_id,dag_id,workspace_id,fencing_token,owner_id,status,acquired_at,heartbeat_at,expires_at
+      ) VALUES(?,?,?,?,?,'active',?,?,?)`).run(
+        "coordination-recovery-lease", "dag-1", "workspace-1", 2, "runner-2", input().now, input().now, "2026-01-01T01:00:00.000Z",
+      );
+      const recoveryInput = { workspaceId: "workspace-1", dagId: "dag-1", ownerId: "runner-2",
+        leaseId: "coordination-recovery-lease", fencingToken: 2, now: "2026-01-01T00:00:20.000Z" };
+      if (scenario === "undispatched") assert.equal(reclaimExpiredAgentDagBudgetReservationsInDatabase(database, recoveryInput.now), 0);
+      const settled = scenario === "current" || scenario === "legacy" || scenario === "zero";
+      assert.deepEqual(reconcileDispatchedAgentDagBudgetReservationsInDatabase(database, recoveryInput), {
+        settled_reservation_ids: settled ? [reservation.reservation_id] : [],
+        unknown_reservation_ids: settled ? [] : [reservation.reservation_id],
+      });
+      const persisted = database.prepare("SELECT status,owner_id,actual_tokens,actual_tool_rounds,actual_runtime_seconds,actual_cost_usd FROM relational_agent_dag_budget_reservations WHERE reservation_id=?")
+        .get(reservation.reservation_id) as { status: string; owner_id: string; actual_tokens: number | null; actual_tool_rounds: number | null; actual_runtime_seconds: number | null; actual_cost_usd: number | null };
+      assert.equal(persisted.status, settled ? "committed" : "reserved");
+      assert.equal(persisted.owner_id, "runner-1");
+      assert.equal(persisted.actual_tokens, settled ? receipt.total_tokens : null);
+      assert.equal(persisted.actual_tool_rounds, settled ? receipt.tool_rounds : null);
+      assert.equal(persisted.actual_runtime_seconds, settled ? receipt.runtime_seconds : null);
+      assert.equal(persisted.actual_cost_usd, settled ? receipt.estimated_cost_usd : null);
+      assert.equal((database.prepare("SELECT state_json FROM relational_agent_dags WHERE dag_id=?").get("dag-1") as { state_json: string }).state_json, state);
+      if (settled) assert.deepEqual(reconcileDispatchedAgentDagBudgetReservationsInDatabase(database, recoveryInput), {
+        settled_reservation_ids: [], unknown_reservation_ids: [],
+      });
+    } finally {
+      database.close();
+      fs.rmSync(directory, { recursive: true, force: true });
+    }
+  });
+}

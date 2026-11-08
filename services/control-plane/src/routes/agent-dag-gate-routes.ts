@@ -53,6 +53,7 @@ export interface AgentDagGateRouteDependencies<
     response: Record<string, unknown>;
     resolvedBy: string;
   }): TGate;
+  requestBusinessRevision?(gate: TGate, feedback: string): unknown | null;
   runAgentDag(input: { workspaceId: string; dagId: string }): Promise<unknown>;
   synthesizeAgentDagOutcome(workspaceId: string, dagId: string): Promise<unknown>;
   sendDomainError(res: Response, error: unknown, fallback: DomainErrorFallback): Response;
@@ -99,6 +100,13 @@ export function registerAgentDagGateRoutes<
         }
       }
 
+      if (req.body?.approved === false && !gate.category && dependencies.requestBusinessRevision) {
+        const feedback = isPlainObject(req.body?.response) && typeof req.body.response.feedback === "string"
+          ? req.body.response.feedback : "";
+        const revision = dependencies.requestBusinessRevision(gate, feedback);
+        if (revision) return res.json({ gate, human_review_queued: true, review: revision, auto_resume_started: false });
+      }
+
       const resolved = dependencies.resolveAgentDagGate({
         workspaceId,
         gateId: gate.gate_id,
@@ -106,12 +114,13 @@ export function registerAgentDagGateRoutes<
         response: isPlainObject(req.body?.response) ? req.body.response : {},
         resolvedBy: dependencies.requestActor(req),
       });
-      if (resolved.auto_resume) {
+      const resumeStarted = resolved.auto_resume || req.body?.resume === true;
+      if (resumeStarted) {
         void dependencies.runAgentDag({ workspaceId, dagId })
           .then(() => dependencies.synthesizeAgentDagOutcome(workspaceId, dagId))
           .catch(() => {});
       }
-      return res.json({ gate: resolved, auto_resume_started: resolved.auto_resume });
+      return res.json({ gate: resolved, auto_resume_started: resumeStarted });
     } catch (error) {
       return dependencies.sendDomainError(res, error, {
         code: "agent_dag_gate_resolve_failed",

@@ -15,12 +15,12 @@ export function taskNeedsUserAction(guidance, detail = {}, experience = {}) {
 }
 
 /** The "Next step" section at the top of the Task panel. */
-export function renderNextStepSection({ guidance, body, open, defaultOpen = open }, escapeHtml) {
+export function renderNextStepSection({ guidance, body, open, defaultOpen = open, label = "Next step", showStatus = true }, escapeHtml) {
   if (!body) return "";
-  const badge = guidance?.statusLabel
+  const badge = showStatus && guidance?.statusLabel
     ? `<span class="badge ${escapeHtml(guidance.tone || "neutral")}">${escapeHtml(guidance.statusLabel)}</span>`
     : "";
-  return `<details class="task-panel-section task-next-step-section" data-task-panel-section="next" data-default-open="${defaultOpen ? "true" : "false"}" ${open ? "open" : ""}><summary><span class="task-panel-section-title">Next step</span>${badge}</summary><div class="task-panel-section-body">${body}</div></details>`;
+  return `<details class="task-panel-section task-next-step-section" data-task-panel-section="next" data-default-open="${defaultOpen ? "true" : "false"}" ${open ? "open" : ""}><summary><span class="task-panel-section-title">${escapeHtml(label)}</span>${badge}</summary><div class="task-panel-section-body">${body}</div></details>`;
 }
 
 /**

@@ -12,7 +12,7 @@ import {
 } from "../src/memory-tier-store.js";
 import { createMemory } from "../src/memory-store.js";
 import { createSession } from "../src/session-store.js";
-import { createAgentDag, saveAgentDag } from "../src/agent-orchestration-store.js";
+import { addAgentDagTask, createAgentDag, saveAgentDag } from "../src/agent-orchestration-store.js";
 import { createAgentBindingSnapshot } from "../src/agent-runtime-store.js";
 import { recordProviderConnectionVerification, upsertProviderConnection } from "../src/provider-connection-store.js";
 import { registerWorkspaceBinding } from "../src/workspace-binding-store.js";
@@ -118,6 +118,29 @@ test("World State ignores a stale latest DAG pointer when a newer related DAG ex
   assert.equal(state.dag_id, newDag.dag_id);
 });
 
+test("child World State keeps the local assignment and dependencies without the parent mission or siblings", () => {
+  resetTestRoot();
+  const connection = upsertProviderConnection({ connection_id: "scoped-world", name: "Scoped World", agent_runtime: "glm", protocol: "openai-compatible",
+    base_url: "https://world.invalid", models: ["world-model"], default_model: "world-model", api_key: "fixture-key", status: "active" });
+  recordProviderConnectionVerification(connection.connection_id, { status: "verified", tested_at: new Date().toISOString(), detail: "test", duration_ms: 1, model: "world-model" });
+  const binding = createAgentBindingSnapshot({ providerConnectionId: connection.connection_id });
+  const root = createSession({ initial_message: "PARENT_GOAL_SENTINEL" });
+  const dag = createAgentDag({ workspaceId: "default", sessionId: root.session_id, idempotencyKey: "scoped-world", title: "Local flow",
+    objective: "GLOBAL_MISSION_SENTINEL", orchestratorBinding: binding, createdBy: "test" });
+  const dependency = addAgentDagTask({ dag, name: "DEPENDENCY_SENTINEL", objective: "Collect inputs", binding, idempotencyKey: "dependency" });
+  const own = addAgentDagTask({ dag, name: "LOCAL_TITLE", objective: "LOCAL_OBJECTIVE", binding, dependsOn: [dependency.node.node_id],
+    context: { mission_inputs: { goal: "GLOBAL_CONTEXT_SENTINEL" } }, idempotencyKey: "own" });
+  addAgentDagTask({ dag, name: "SIBLING_SENTINEL", objective: "Unrelated work", binding, idempotencyKey: "sibling" });
+  const child = createSession({ initial_message: "PARENT_GOAL_SENTINEL" });
+  child.metadata = { agent_task_id: own.task.task_id, agent_dag_id: dag.dag_id };
+  const projected = buildConversationWorldState(child).text;
+  assert.match(projected, /LOCAL_OBJECTIVE/);
+  assert.match(projected, /DEPENDENCY_SENTINEL/);
+  assert.doesNotMatch(projected, /PARENT_GOAL_SENTINEL|GLOBAL_MISSION_SENTINEL|GLOBAL_CONTEXT_SENTINEL|SIBLING_SENTINEL/);
+  assert.match(buildConversationWorldState(root).text, /GLOBAL_MISSION_SENTINEL/);
+  assert.match(buildConversationWorldState(root).text, /SIBLING_SENTINEL/);
+});
+
 test("World State exposes only ready browser Previews with an active Workspace Binding", () => {
   resetTestRoot();
   const workspaceRoot = path.join(TEST_ROOT, "world-state-preview");
@@ -148,12 +171,17 @@ test("World State exposes only ready browser Previews with an active Workspace B
   });
 
   assert.match(buildConversationWorldState(session).text, /preview_world-state-ready/u);
+  updateBrowserPreviewState({ sessionId: session.session_id, previewSessionId: preview.preview_session_id, runtimeState: { url: "http://127.0.0.1:4321/board", active_tab_id: "preview", tabs: [{ tab_id: "preview", url: "http://127.0.0.1:4321/board", title: "Board" }], paused: true } });
+  const sharedContext = buildConversationWorldState(session).text;
+  assert.match(sharedContext, /"control_owner":"user"/);
+  assert.match(sharedContext, /"owner_task_id":/);
   updateBrowserPreviewState({
     sessionId: session.session_id,
     previewSessionId: preview.preview_session_id,
     status: "stale",
-    expectedRevision: preview.state_revision,
     terminalReason: "desktop_heartbeat_timeout",
   });
   assert.doesNotMatch(buildConversationWorldState(session).text, /preview_world-state-ready/u);
+  assert.match(buildConversationWorldState(session).text, /desktop_heartbeat_timeout/);
+  assert.match(buildConversationWorldState(session).text, /no_ready_preview/);
 });

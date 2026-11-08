@@ -29,6 +29,13 @@ test("a counted Agent assignment stays a fresh goal for per-turn orchestration",
   assert.equal(routed.directive_text, request);
 });
 
+test("a single model-qualified Sub Agent assignment stays a fresh delegated goal", () => {
+  const request = "创建一个使用 deepseek-flash 的 sub agent，列出北京、上海、广州。";
+  const routed = routeConversationIntent(request);
+  assert.equal(routed.intent, "capture_goal");
+  assert.equal(routed.directive_text, request);
+});
+
 test("a DAG creation command wins over a trailing next-step status phrase", () => {
   const request = [
     "\u8bf7\u5148\u751f\u6210\u5e76\u63a8\u8350\u4e00\u4e2a\u5305\u542b\u4ea7\u54c1\u62c6\u5206\u3001\u524d\u7aef\u3001\u540e\u7aef\u3001\u6d4b\u8bd5\u548c Reviewer \u7684 DAG Proposal\uff0c",
@@ -72,11 +79,36 @@ test("a concise Chinese task remains a goal when it excludes orchestration", () 
   assert.equal(routeConversationIntent(request).intent, "capture_goal");
 });
 
+test("host cleanup requests keep their operation intent despite incidental constraints", () => {
+  for (const request of [
+    "现在请实际清理刚才 plan_id=cleanup_aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee 的候选。如果被拒绝，不要自动重试。",
+    "我现在重新明确授权清理同一个冻结计划 cleanup_aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee，请调用 desktop_cleanup_execute，保留 recent-keep.txt，不要把删除字节数伪装成已验证的 C盘释放空间。",
+    "Inspect Windows temporary files, keep recent files and do not delete anything.",
+  ]) {
+    const routed = routeConversationIntent(request);
+    assert.equal(routed.intent, "capture_goal");
+    assert.ok(routed.confidence >= 0.85);
+  }
+  assert.equal(routeConversationIntent("Why was desktop_cleanup_execute denied?").intent, "clarify");
+  assert.equal(routeConversationIntent("生成 Windows 清理的 DAG Proposal，不要立即执行。").intent, "ask_draft");
+});
+
 test("an English negated DAG instruction is not routed as a workflow draft", () => {
   assert.equal(
     routeConversationIntent("Create a small note, but do not create a DAG or delegate to agents.").intent,
     "capture_goal",
   );
+});
+
+test("workflow explanations and negated draft aliases are not workflow creation commands", () => {
+  for (const request of [
+    "请详细解释为什么可恢复的 DAG 不应重复执行已完成节点，以及主 Agent 和子 Agent 如何协作。分八段讲清楚，直接用中文回复，不调用工具、不创建文件、不创建新工作流。",
+    "Explain the workflow, do not draft workflow or execute it.",
+    "解释已有的工作流草稿，不创建新工作流。",
+  ]) {
+    assert.notEqual(routeConversationIntent(request).intent, "ask_draft", request);
+  }
+  assert.equal(routeConversationIntent("创建工作流草稿，等待我确认，不执行。").intent, "ask_draft");
 });
 
 test("bare Chinese confirmation is a confirmation intent", () => {
@@ -183,6 +215,15 @@ test("status requests stay read-only even while a proposal awaits confirmation",
     { ...emptyContext, has_review_ready_proposal: true, has_route: true, requires_dag: true },
   );
   assert.equal(resolved.intent, "ask_status");
+});
+
+test("an explicit Proposal correction cannot become approval while waiting for review", () => {
+  for (const request of ["请修订当前提案，明确人工驳回后的定向返工，并修复 Agent 绑定。不执行工作流。", "Please revise the current proposal without executing it."]) {
+    const routed = routeConversationIntent(request);
+    assert.equal(routed.intent, "ask_revise");
+    assert.equal(resolveContextualConversationIntent(request, routed,
+      { ...emptyContext, has_review_ready_proposal: true, has_route: true, requires_dag: true }).intent, "ask_revise");
+  }
 });
 
 

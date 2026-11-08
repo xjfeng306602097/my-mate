@@ -1,8 +1,11 @@
 const INTERNAL_CONTEXT_MARKERS = [
   "Mission inputs (authoritative user-supplied workflow inputs):",
   "DAG state input:",
+  "Node-local execution contract (authoritative assignment):",
+  "Direct dependency manifest (durable Control Plane pins):",
   "Direct dependency results (durable Control Plane records):",
   "Return a JSON object matching this output contract:",
+  "Return a JSON object matching this output schema:",
   "Acceptance criteria:",
   "Verification steps:",
   "Reviewer feedback from the previous attempt:",
@@ -39,10 +42,25 @@ export function stripAgentProtocolContext(text) {
   const value = String(text || "").trim();
   let end = value.length;
   for (const marker of INTERNAL_CONTEXT_MARKERS) {
-    const index = value.indexOf(`\n\n${marker}`);
+    const index = value.indexOf(marker);
     if (index >= 0) end = Math.min(end, index);
   }
   return value.slice(0, end).trim();
+}
+
+function replyPresentation(text, suppliedResult = null, canonicalText = text) {
+  const structured = parseAgentStructuredResult(text);
+  if (structured) return { narrative: "", structured };
+  const suffixes = [...String(text).matchAll(/(?:^|\n)(```json\s*|\{)/giu)];
+  for (const suffix of suffixes) {
+    const index = suffix.index + suffix[0].length - suffix[1].length;
+    const parsed = parseAgentStructuredResult(text.slice(index));
+    if (parsed) return { narrative: text.slice(0, index).trim(), structured: parsed };
+  }
+  const resultEntries = suppliedResult ? Object.entries(suppliedResult).filter(([, value]) =>
+    !text || typeof value !== "string" || (value.trim() !== text.trim() && value.trim() !== canonicalText.trim()),
+  ) : [];
+  return { narrative: text, structured: resultEntries.length ? Object.fromEntries(resultEntries) : null };
 }
 
 export function isAgentProtocolPrompt(text) {
@@ -50,14 +68,30 @@ export function isAgentProtocolPrompt(text) {
   return INTERNAL_CONTEXT_MARKERS.some((marker) => value.includes(marker));
 }
 
-export function parseAgentStructuredResult(text) {
+export function parseAgentStructuredResult(text, { allowEmbeddedJson = false } = {}) {
   const source = String(text || "").trim();
   if (!source) return null;
   const fenced = source.match(/^```(?:json)?\s*([\s\S]*?)\s*```$/iu);
-  const candidate = fenced ? fenced[1].trim() : source;
+  const blocks = allowEmbeddedJson && !fenced && (source.match(/^\s*```/gmu) || []).length === 2
+    ? [...source.matchAll(/^\s*```json[ \t]*\r?\n([\s\S]*?)^\s*```[ \t]*$/gimu)] : [];
+  const candidate = fenced ? fenced[1].trim() : blocks.length === 1 ? blocks[0][1].trim() : source;
   try {
     const value = JSON.parse(candidate);
-    return value && typeof value === "object" ? value : null;
+    if (!value || typeof value !== "object") return null;
+    const block = blocks[0];
+    if (block) {
+      const narrative = text => {
+        const prose = text.trim();
+        return /^(?:I have read|已(?:完整)?读取)[\s\S]{0,300}typed_output|^(?:\*\*)?(?:执行说明|供主\s*Agent\s*复核)/iu.test(prose) ? "" : prose;
+      };
+      const intro = narrative(source.slice(0, block.index));
+      const notes = narrative(source.slice(block.index + block[0].length));
+      if (intro || notes) return {
+        ...(intro ? { narrative_reply: intro } : {}), report: value,
+        ...(notes ? { data_caveats: notes } : {}),
+      };
+    }
+    return value;
   } catch {
     return null;
   }
@@ -99,6 +133,8 @@ export function buildAgentEventConversation(events = []) {
     .filter(Boolean);
   const conversation = [];
   let current = null;
+  let responseStart = 0;
+  let streamedText = "";
   const flush = () => {
     if (current?.text?.trim()) {
       let text = current.text.trim();
@@ -117,6 +153,7 @@ export function buildAgentEventConversation(events = []) {
 
   for (const event of orderedEvents) {
     if (event?.type === "agent.message.delta" && typeof event.payload?.text === "string") {
+      streamedText += event.payload.text;
       if (!current) {
         current = {
           role: "agent",
@@ -133,7 +170,17 @@ export function buildAgentEventConversation(events = []) {
       const text = event.payload.text.trim();
       if (current) {
         flush();
-      } else if (text && !conversation.some((entry) => entry.role === "agent" && entry.text === text)) {
+      }
+      const responseEntries = conversation.slice(responseStart).filter((entry) => entry.source === "event");
+      if (text && streamedText.trim() === text && responseEntries.length) {
+        responseEntries.at(-1).completion_text = text;
+        responseStart = conversation.length;
+        streamedText = "";
+        continue;
+      }
+      if (text && !conversation.some((entry) => entry.role === "agent" && entry.text === text)) {
+        const last = responseEntries.at(-1);
+        if (last && text.endsWith(last.text)) conversation.splice(conversation.indexOf(last), 1);
         conversation.push({
           role: "agent",
           source: "event",
@@ -142,6 +189,8 @@ export function buildAgentEventConversation(events = []) {
           sequence: Number(event.sequence || 0),
         });
       }
+      responseStart = conversation.length;
+      streamedText = "";
       continue;
     }
     flush();
@@ -177,33 +226,52 @@ export function buildSubAgentConversationPresentation(input = {}) {
   const suppliedResult = input.latestResult && typeof input.latestResult === "object" && !Array.isArray(input.latestResult)
     ? input.latestResult
     : null;
-  const structuredResult = suppliedResult || parseAgentStructuredResult(resultText);
+  const resultPresentation = replyPresentation(resultText, suppliedResult);
+  const eventConversation = buildAgentEventConversation(input.events);
+  if (resultText && resultPresentation.structured) {
+    const completedResult = JSON.stringify(resultPresentation.structured);
+    const streamedResult = eventConversation.findLast((entry) => entry.source === "event" &&
+      JSON.stringify(replyPresentation(entry.text).structured) === completedResult);
+    if (streamedResult) streamedResult.completion_text = resultText;
+  }
 
   const messageConversation = textMessages.flatMap((message) => {
     const text = messageText(message);
     if (!text) return [];
     if (message === assignmentMessage) return [];
     if (message.role === "user" && isAgentProtocolPrompt(text)) return [];
-    if (message.role === "orchestrator") {
-      if (message === latestReply || text === resultText || parseAgentStructuredResult(text)) return [];
-    }
-    return [{ role: message.role === "user" ? "user" : "agent", text, message }];
+    if (message.role === "orchestrator" && eventConversation.some((entry) => entry.completion_text === text)) return [];
+    return [{ role: message.role === "user" ? "user" : "agent", text, message,
+      created_at: message.created_at || null,
+      final: message === latestReply,
+      ...(message.role === "orchestrator" ? replyPresentation(text, message === latestReply ? suppliedResult : null) : {}),
+    }];
   });
-  const eventConversation = buildAgentEventConversation(input.events);
   const seenAgentText = new Set(messageConversation
     .filter((entry) => entry.role === "agent")
     .map((entry) => entry.text));
-  const conversation = [
-    ...messageConversation,
-    ...eventConversation.filter((entry) => !seenAgentText.has(entry.text)),
+  const eventEntries = eventConversation.filter((entry) => !seenAgentText.has(entry.text))
+    .map((entry) => {
+      const final = entry.text === resultText || entry.completion_text === resultText;
+      return { ...entry, ...replyPresentation(entry.text, final ? suppliedResult : null, resultText), final };
+    });
+  const finalIndex = messageConversation.findIndex((entry) => entry.final);
+  const conversation = finalIndex < 0 ? [...messageConversation, ...eventEntries] : [
+    ...messageConversation.slice(0, finalIndex), ...eventEntries, ...messageConversation.slice(finalIndex),
   ];
+  if ((resultText || resultPresentation.structured) && !conversation.some((entry) => entry.role === "agent" &&
+    (entry.text === resultText || entry.completion_text === resultText))) {
+    conversation.push({ role: "agent", text: resultText, final: true, ...resultPresentation });
+  }
+  conversation.sort((left, right) => left.created_at && right.created_at
+    ? Date.parse(left.created_at) - Date.parse(right.created_at) : 0);
 
   return {
     assignment,
     conversation,
-    result: resultText || structuredResult ? {
+    result: resultText || resultPresentation.structured ? {
       text: resultText,
-      structured: structuredResult,
+      ...resultPresentation,
       message: latestReply,
     } : null,
   };

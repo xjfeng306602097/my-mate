@@ -376,7 +376,7 @@ export const TASK_CHECKPOINT_LIFECYCLE = defineLifecycle<TaskCheckpointStatus>({
   transitions: {
     in_progress: ["resumable", "waiting_human", "completed", "failed", "superseded"],
     resumable: ["in_progress", "waiting_human", "failed", "superseded"],
-    waiting_human: ["in_progress", "completed", "failed", "superseded"],
+    waiting_human: ["in_progress", "resumable", "completed", "failed", "superseded"],
     completed: [],
     failed: [],
     superseded: [],

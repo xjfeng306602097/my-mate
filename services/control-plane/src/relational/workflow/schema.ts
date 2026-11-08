@@ -586,6 +586,48 @@ export function installWorkflowAgentResultVerificationSchema(database: { exec(sq
   database.exec(WORKFLOW_AGENT_RESULT_VERIFICATION_SCHEMA_SQL);
 }
 
+export const WORKFLOW_AGENT_RESULT_PARTIAL_SCHEMA_DESCRIPTOR =
+  "workflow agent result partial status v1";
+
+export function installWorkflowAgentResultPartialSchema(database: {
+  exec(sql: string): void;
+  prepare(sql: string): { get(...parameters: unknown[]): unknown };
+}): void {
+  const row = database.prepare("SELECT sql FROM sqlite_master WHERE type='table' AND name='relational_agent_results'").get();
+  const tableSql = row && typeof row === "object" && !Array.isArray(row)
+    ? String((row as { sql?: unknown }).sql || "")
+    : "";
+  if (!tableSql || /'partial'/u.test(tableSql)) return;
+  database.exec(`
+DROP TRIGGER IF EXISTS relational_agent_results_no_update;
+DROP TRIGGER IF EXISTS relational_agent_results_no_delete;
+DROP INDEX IF EXISTS relational_agent_results_task_created;
+ALTER TABLE relational_agent_results RENAME TO relational_agent_results_partial_upgrade;
+CREATE TABLE relational_agent_results (
+  result_id TEXT PRIMARY KEY,
+  task_id TEXT NOT NULL REFERENCES relational_agent_tasks(task_id) ON DELETE RESTRICT,
+  agent_run_id TEXT NOT NULL REFERENCES relational_agent_runs(agent_run_id) ON DELETE RESTRICT,
+  status TEXT NOT NULL CHECK(status IN ('completed', 'partial', 'blocked', 'failed', 'cancelled')),
+  summary TEXT NOT NULL,
+  output_json TEXT NOT NULL DEFAULT '{}',
+  artifact_refs_json TEXT NOT NULL DEFAULT '[]',
+  verification_json TEXT NOT NULL DEFAULT '{}',
+  error_code TEXT,
+  created_at TEXT NOT NULL,
+  UNIQUE (task_id, agent_run_id)
+);
+INSERT INTO relational_agent_results(result_id,task_id,agent_run_id,status,summary,output_json,artifact_refs_json,verification_json,error_code,created_at)
+  SELECT result_id,task_id,agent_run_id,status,summary,output_json,artifact_refs_json,verification_json,error_code,created_at
+  FROM relational_agent_results_partial_upgrade;
+DROP TABLE relational_agent_results_partial_upgrade;
+CREATE INDEX relational_agent_results_task_created
+  ON relational_agent_results(task_id, created_at DESC);
+CREATE TRIGGER relational_agent_results_no_delete
+BEFORE DELETE ON relational_agent_results BEGIN SELECT RAISE(ABORT, 'agent results are append-only'); END;
+`);
+  installWorkflowAgentResultVerificationSchema(database);
+}
+
 /**
  * Durable in-flight DAG budget reservations.  `reserved_*` protects admission
  * while a node is running; `actual_*` is an audit projection written when the
@@ -612,10 +654,12 @@ CREATE TABLE IF NOT EXISTS relational_agent_dag_budget_reservations (
   reserved_tool_rounds INTEGER NOT NULL CHECK(reserved_tool_rounds >= 0),
   reserved_runtime_seconds INTEGER NOT NULL CHECK(reserved_runtime_seconds >= 0),
   reserved_tokens INTEGER NOT NULL CHECK(reserved_tokens >= 0),
+  reserved_cost_usd REAL NOT NULL DEFAULT 0 CHECK(reserved_cost_usd >= 0),
   actual_agent_runs INTEGER,
   actual_tool_rounds INTEGER,
   actual_runtime_seconds INTEGER,
   actual_tokens INTEGER,
+  actual_cost_usd REAL,
   created_at TEXT NOT NULL,
   expires_at TEXT NOT NULL,
   committed_at TEXT,
@@ -626,6 +670,7 @@ CREATE TABLE IF NOT EXISTS relational_agent_dag_budget_reservations (
   CHECK(actual_tool_rounds IS NULL OR actual_tool_rounds >= 0),
   CHECK(actual_runtime_seconds IS NULL OR actual_runtime_seconds >= 0),
   CHECK(actual_tokens IS NULL OR actual_tokens >= 0),
+  CHECK(actual_cost_usd IS NULL OR actual_cost_usd >= 0),
   CHECK((status = 'reserved' AND committed_at IS NULL AND released_at IS NULL)
     OR (status = 'committed' AND committed_at IS NOT NULL)
     OR (status IN ('released', 'expired') AND released_at IS NOT NULL))
@@ -639,9 +684,15 @@ CREATE INDEX IF NOT EXISTS relational_agent_dag_budget_reservations_expiry
 // Keep the existing workflow:0021 ledger checksum stable for deployed
 // relational-primary profiles. New columns belong in a new migration entry.
 export const WORKFLOW_AGENT_DAG_BUDGET_RESERVATION_SCHEMA_V1_SQL =
-  WORKFLOW_AGENT_DAG_BUDGET_RESERVATION_SCHEMA_SQL.replace("  dispatch_binding_json TEXT,\n", "");
+  WORKFLOW_AGENT_DAG_BUDGET_RESERVATION_SCHEMA_SQL
+    .replace("  dispatch_binding_json TEXT,\n", "")
+    .replace("  reserved_cost_usd REAL NOT NULL DEFAULT 0 CHECK(reserved_cost_usd >= 0),\n", "")
+    .replace("  actual_cost_usd REAL,\n", "")
+    .replace("  CHECK(actual_cost_usd IS NULL OR actual_cost_usd >= 0),\n", "");
 export const WORKFLOW_AGENT_DAG_DISPATCH_BINDING_SCHEMA_DESCRIPTOR =
   "workflow agent DAG dispatch binding column v1";
+export const WORKFLOW_AGENT_DAG_BUDGET_COST_SCHEMA_DESCRIPTOR =
+  "workflow agent DAG budget cost reservation v1";
 
 export function installWorkflowAgentDagBudgetReservationSchema(database: { exec(sql: string): void }): void {
   database.exec(WORKFLOW_AGENT_DAG_BUDGET_RESERVATION_SCHEMA_SQL);
@@ -654,6 +705,8 @@ export function installWorkflowAgentDagBudgetReservationSchema(database: { exec(
     ["claimed_at", "TEXT"],
     ["dispatched_at", "TEXT"],
     ["dispatch_binding_json", "TEXT"],
+    ["reserved_cost_usd", "REAL NOT NULL DEFAULT 0"],
+    ["actual_cost_usd", "REAL"],
   ] as const) {
     if (!columns.has(name)) database.exec(`ALTER TABLE relational_agent_dag_budget_reservations ADD COLUMN ${name} ${definition}`);
   }

@@ -1,3 +1,6 @@
+import * as workflowGateView from "../../src/workflow-gate-view.js";
+import { renderScheduledTaskControl } from "../../src/schedule-manager-view.js";
+import * as taskStatusVocabulary from "../../src/task-status-vocabulary.js";
 // Component-level render harness for apps/studio/src/app.js.
 //
 // app.js is a browser-only module (top-level DOM listeners, remote /node_modules
@@ -19,6 +22,14 @@ import { readFileSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import vm from "node:vm";
+import * as taskResultsView from "../../src/task-results-view.js";
+import * as workflowReworkView from "../../src/workflow-rework-view.js";
+import * as workflowSaveModel from "../../src/workflow-save-model.js";
+import * as proposalModelChoiceModel from "../../src/proposal-model-choice-model.js";
+import * as memoryWorkspaceView from "../../src/memory-workspace-view.js";
+import * as memoryWorkspaceActions from "../../src/memory-workspace-actions.js";
+import * as memorySettingsActions from "../../src/memory-settings-actions.js";
+import { renderConversationWorkflowLinks, renderConversationWorkflowPicker, renderSessionWorkflowHistory } from "../../src/session-workflow-history.js";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const studioRoot = path.resolve(here, "..", "..");
@@ -256,16 +267,21 @@ let cachedIndex = null;
 // Map of name -> { name, start, end, source } for every top-level function
 // declaration in app.js (declarations are formatted at column 0).
 export function indexAppFunctions(source = readAppSource()) {
+  // Browser workspace functions moved out of the shell; execute the same
+  // function bodies with the existing browser and state fixture globals.
+  source += "\n" + readSource("src/browser-workspace.js")
+    .replace(/^export function createBrowserWorkspace[^\n]+\n/m, "")
+    .replace(/^ {2}/gm, "");
   if (cachedIndex && source === cachedIndex.source) return cachedIndex.map;
   const map = new Map();
-  const pattern = /^(?:async\s+)?function\s+([A-Za-z_$][\w$]*)\s*\(/gm;
+  const pattern = /^(?:export\s+)?(?:async\s+)?function\s+([A-Za-z_$][\w$]*)\s*\(/gm;
   let match;
   while ((match = pattern.exec(source))) {
     const name = match[1];
     if (!map.has(name)) {
       const brace = findBodyBrace(source, pattern.lastIndex);
       const end = findMatchingBrace(source, brace);
-      map.set(name, { name, start: match.index, end, source: source.slice(match.index, end) });
+      map.set(name, { name, start: match.index, end, source: source.slice(match.index, end).replace(/^export\s+/, "") });
       // Skip the body so nested/template `function` text is never indexed.
       pattern.lastIndex = end;
     }
@@ -277,7 +293,8 @@ export function indexAppFunctions(source = readAppSource()) {
 function referencedFunctions(body, index) {
   const found = new Set();
   for (const name of index.keys()) {
-    if (new RegExp(`\\b${name}\\s*\\(`).test(body)) found.add(name);
+    // Callback dependencies passed to a view are references without a call.
+    if (new RegExp(`\\b${name}\\b`).test(body)) found.add(name);
   }
   return found;
 }
@@ -290,6 +307,7 @@ function referencedFunctions(body, index) {
 // options.globals    — model imports, browser stubs, and module consts.
 // options.state      — the mocked module-scope `state` object.
 export function createAppRenderHarness({ functions, exclude = [], globals = {}, state }) {
+  globals = { renderScheduledTaskControl, scheduleActions: { sync() {}, reset() {} }, ...globals };
   const index = indexAppFunctions();
   const excluded = new Set(exclude);
   const wanted = [];
@@ -311,7 +329,8 @@ export function createAppRenderHarness({ functions, exclude = [], globals = {}, 
 
   const code = wanted.map((name) => index.get(name).source).join("\n\n");
   const hostGlobal = globalThis;
-  const target = { state, ...globals };
+  const target = { state, ...taskStatusVocabulary, ...workflowGateView, ...taskResultsView, ...workflowReworkView, ...workflowSaveModel, ...proposalModelChoiceModel, ...memoryWorkspaceView, ...memorySettingsActions,
+    ...memoryWorkspaceActions, renderConversationWorkflowLinks, renderConversationWorkflowPicker, renderSessionWorkflowHistory, ...globals };
   const sandbox = new Proxy(target, {
     has: () => true,
     get(current, key) {
@@ -348,6 +367,8 @@ export function createStudioState(overrides = {}) {
       taskProgressExpanded: false,
       taskProgressTouched: false,
       taskContextExpanded: false,
+      taskRailCollapsed: true,
+      taskRailVisibilityTouched: false,
     },
     planner: {
       activeProposal: null,

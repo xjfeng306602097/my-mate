@@ -4,13 +4,13 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "prebuild": "npm --prefix ../../packages/shared-types run build",
+    "prebuild": "npm --prefix ../../packages/execution-runtime run build && npm --prefix ../../packages/shared-types run build",
     "build": "tsc -p tsconfig.json && node scripts/copy-build-assets.mjs",
     "start": "node --experimental-sqlite dist/src/server.js",
     "dev": "node --experimental-sqlite --import tsx src/server.ts",
-    "precheck": "npm --prefix ../../packages/shared-types run build",
+    "precheck": "npm --prefix ../../packages/execution-runtime run build && npm --prefix ../../packages/shared-types run build",
     "check": "tsc -p tsconfig.json --noEmit",
-    "pretest": "npm --prefix ../../packages/shared-types run build",
+    "pretest": "npm --prefix ../../packages/execution-runtime run build && npm --prefix ../../packages/shared-types run build",
     "test": "node test/run-all.mjs",
     "storage:baseline": "tsx scripts/storage-hot-path-baseline.ts",
     "storage:export": "tsx src/storage-snapshot-cli.ts export",
@@ -30,11 +30,13 @@
     "storage:relational:shadow": "node --experimental-sqlite --import tsx src/relational-cutover-cli.ts shadow",
     "storage:relational:relational-only": "node --experimental-sqlite --import tsx src/relational-cutover-cli.ts relational-only --domains conversation",
     "storage:relational:rollback-to-json": "node --experimental-sqlite --import tsx src/relational-cutover-cli.ts rollback-to-json",
-    "dag:repair-historical-batch": "node --experimental-sqlite --import tsx scripts/repair-historical-dag-batch.ts"
+    "dag:repair-historical-batch": "node --experimental-sqlite --import tsx scripts/repair-historical-dag-batch.ts",
+    "memory:mcp": "node --import tsx src/memory-mcp-cli.ts"
   },
   "dependencies": {
     "@anthropic-ai/sdk": "^0.104.1",
-    "@modelcontextprotocol/sdk": "^1.27.1",
+    "@modelcontextprotocol/sdk": "^1.32.0",
+    "@my-mate/execution-runtime": "file:../../packages/execution-runtime",
     "@my-mate/shared-types": "file:../../packages/shared-types",
     "ajv": "^8.17.1",
     "ajv-formats": "^3.0.1",
@@ -43,7 +45,7 @@
     "fflate": "^0.8.3",
     "linkedom": "^0.18.12",
     "pdfjs-dist": "5.4.624",
-    "undici": "^6.27.0",
+    "undici": "^6.29.1",
     "ws": "^8.18.3"
   },
   "devDependencies": {
@@ -52,5 +54,6 @@
     "@types/ws": "^8.18.1",
     "tsx": "^4.20.6",
     "typescript": "^5.8.3"
-  }
+  },
+  "license": "MIT"
 }

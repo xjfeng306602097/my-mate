@@ -1,8 +1,9 @@
 # My Mate Bundled Plugins
 
 Bundled capability plugins live one directory below this folder and declare a
-`my-mate.plugin.json` manifest. See
-`docs/48-capability-registry-and-plugin-host.md` for the current contract.
+`my-mate.plugin.json` manifest. The
+[plugin host](../services/control-plane/src/plugin-host.ts) validates the current
+contract and loading boundaries.
 
 Do not add capability-specific branches to the Conversation provider. Register
 new tools and providers through the Capability Registry and execute them through

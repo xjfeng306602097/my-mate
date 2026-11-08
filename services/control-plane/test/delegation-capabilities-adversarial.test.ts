@@ -48,6 +48,39 @@ test("discovery includes core tools and bundled Skills within independent delega
   assert.doesNotThrow(() => assertDelegationCapabilitySelection(selected, "default"));
 });
 
+test("task-scoped readers can be provisioned without plugins but explicit denies remain authoritative", () => {
+  const parent = fixture();
+  const readers = ["agent_dependency_result_read", "agent_task_context_read", "tool_result_read"];
+  const catalog = listDelegationCapabilities({ workspaceId: "default", parentBinding: parent });
+  for (const reader of readers) assert.ok(catalog.tools.some((tool) => tool.capability_id === reader));
+  const selected = resolveDelegationCapabilities({ workspaceId: "default", parentBinding: parent,
+    templateBinding: parent, selection: { tools: readers, skills: [], plugins: [] } });
+  assert.deepEqual(selected.tool_policy.allowed_tools, readers);
+  assert.doesNotThrow(() => assertDelegationCapabilitySelection(selected, "default"));
+  for (const reader of readers) {
+    const denied = structuredClone(parent);
+    denied.tool_policy.denied_tools.push(reader);
+    assert.throws(() => resolveDelegationCapabilities({ workspaceId: "default", parentBinding: denied,
+      selection: { tools: [reader] } }), { code: "delegation_tool_unavailable" });
+    assert.throws(() => resolveDelegationCapabilities({ workspaceId: "default", parentBinding: parent,
+      templateBinding: denied, selection: { tools: [reader] } }), { code: "delegation_tool_unavailable" });
+  }
+});
+
+test("reusing a Main configuration defaults to a worker role without changing the model or published Agent", () => {
+  const parent = fixture();
+  const before = listAgentDefinitions("default");
+  const options = { workspaceId: "default", parentBinding: parent, templateBinding: parent,
+    selection: { tools: [], skills: [], plugins: [] } };
+  const child = resolveDelegationCapabilities(options);
+  assert.equal(parent.agent_role, "orchestrator");
+  assert.equal(child.agent_role, "worker");
+  assert.equal(child.model, parent.model);
+  assert.equal(child.provider_connection_id, parent.provider_connection_id);
+  assert.equal(resolveDelegationCapabilities({ ...options, role: "orchestrator" }).agent_role, "orchestrator");
+  assert.deepEqual(listAgentDefinitions("default"), before);
+});
+
 test("template policy cannot gain workspace access or denied tools from parent defaults", () => {
   const parent = fixture();
   const template = { ...parent, binding_id: "template-readonly", agent_role: "worker" as const,
@@ -60,6 +93,30 @@ test("template policy cannot gain workspace access or denied tools from parent d
   assert.ok(selected.tool_policy.denied_tools.includes("workspace_list"));
   assert.ok(selected.tool_policy.denied_tools.includes("workspace_run_command"));
   assert.throws(() => resolveDelegationCapabilities({ workspaceId: "default", parentBinding: parent, templateBinding: template, selection: { tools: ["workspace_list"] } }));
+});
+
+test("disabled tools are excluded from discovery and inheritance and reject explicit selection or pinned admission", () => {
+  const parent = fixture();
+  const registry = getCapabilityRegistry();
+  const probe = "disabled_probe";
+  const pluginId = "control-plane.builtin";
+  parent.capability_policy!.delegation_tools!.push(probe);
+  const register = (enabled: boolean) => registry.registerTool({ descriptor: {
+    capability_id: probe, plugin_id: pluginId, name: "Probe", description: "Fixture tool", version: "1.0.0",
+    risk_level: "T0", permission_scopes: [], executor: "control-plane", metadata: {}, enabled,
+  }, input_schema: { type: "object", properties: {}, additionalProperties: false }, handler: () => ({ ok: true }) });
+  register(true);
+  const pinned = resolveDelegationCapabilities({ workspaceId: "default", parentBinding: parent,
+    selection: { tools: [probe], skills: [], plugins: [] } });
+  registry.unregisterPlugin(pluginId);
+  register(false);
+  assert.ok(!listDelegationCapabilities({ workspaceId: "default", parentBinding: parent }).tools.some(tool => tool.capability_id === probe));
+  const inherited = resolveDelegationCapabilities({ workspaceId: "default", parentBinding: parent, selection: { skills: [] } });
+  assert.ok(inherited.tool_policy.allowed_tools.includes("workspace_read_text"));
+  assert.ok(!inherited.tool_policy.allowed_tools.includes(probe));
+  assert.throws(() => resolveDelegationCapabilities({ workspaceId: "default", parentBinding: parent,
+    selection: { tools: [probe], skills: [], plugins: [] } }), { code: "delegation_tool_unavailable" });
+  assert.throws(() => assertDelegationCapabilitySelection(pinned, "default"), { code: "delegation_snapshot_replaced" });
 });
 
 test("explicit empty selection disables capabilities and distinct task identities never share a binding id", () => {
@@ -86,6 +143,31 @@ test("plugin pins are checked by digest even if version and tool names are uncha
   replaced.capability_selection!.plugins[0]!.source_digest = "0".repeat(64);
   assert.throws(() => assertDelegationCapabilitySelection(replaced, "default"));
   assert.throws(() => resolveDelegationCapabilities({ workspaceId: "default", parentBinding: parent, selection: { tools: [], skills: [], plugins: [{ plugin_id: "skills.core", tools: ["workspace_read_text"] }] } }));
+});
+
+test("a non-empty plugin selection must pin every selected plugin tool", () => {
+  const parent = fixture();
+  parent.capability_policy!.delegation_tools = [...(parent.capability_policy!.delegation_tools || []), "web_search", "web_fetch"];
+  for (const plugins of [
+    [{ plugin_id: "skills.core", tools: ["skill_load"] }],
+    [{ plugin_id: "skills.core", tools: ["skill_load"] }, { plugin_id: "web.core", tools: ["web_fetch"] }],
+  ]) {
+    assert.throws(() => resolveDelegationCapabilities({ workspaceId: "default", parentBinding: parent,
+      selection: { tools: ["web_search"], skills: [], plugins } }),
+    (error: unknown) => (error as { code?: string; missing_capabilities?: string[] }).code === "delegation_plugin_pin_required" &&
+      (error as { missing_capabilities?: string[] }).missing_capabilities?.includes("web_search") === true);
+  }
+  for (const plugins of [undefined,
+    [{ plugin_id: "skills.core", tools: ["skill_load"] }, { plugin_id: "web.core", tools: ["web_search"] }],
+  ]) {
+    const selected = resolveDelegationCapabilities({ workspaceId: "default", parentBinding: parent,
+      selection: { tools: ["skill_load", "web_search", "workspace_read_text"], skills: [], plugins } });
+    assert.deepEqual(selected.capability_selection!.plugins.map((plugin) => plugin.plugin_id).sort(), ["skills.core", "web.core"]);
+    assert.doesNotThrow(() => assertDelegationCapabilitySelection(selected, "default"));
+    const replaced = structuredClone(selected);
+    replaced.capability_selection!.plugins.find((plugin) => plugin.plugin_id === "web.core")!.source_digest = "0".repeat(64);
+    assert.throws(() => assertDelegationCapabilitySelection(replaced, "default"), { code: "delegation_snapshot_replaced" });
+  }
 });
 
 test("confirmed DAG retains task-scoped selected tools and Skills without permanent child Agents", async () => {

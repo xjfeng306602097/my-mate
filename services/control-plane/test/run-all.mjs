@@ -6,14 +6,19 @@
 // the Node test runner with bounded concurrency, then reruns perf-sensitive
 // files serially so timing assertions are not measured under parallel CPU
 // contention.
-import { readdirSync } from "node:fs";
+import { mkdtempSync, readdirSync, rmSync } from "node:fs";
 import { spawn } from "node:child_process";
+import os from "node:os";
+import path from "node:path";
 
 // Files containing wall-clock performance assertions (release evidence).
 // They must run without parallel CPU contention to stay meaningful.
-const SERIAL_FILES = new Set(["memory-m9.test.ts", "task-checkpoint.test.ts", "agent-dag-restart-process.test.ts"]);
+const SERIAL_FILES = new Set(["memory-m9.test.ts", "task-checkpoint.test.ts", "agent-dag-restart-process.test.ts", "agent-dag-long-task-e2e.test.ts"]);
 const PARALLEL_CONCURRENCY = process.platform === "win32" ? 4 : 8;
 const failedFiles = [];
+// Fixture MCP drivers must never acquire or resume the user's real desktop
+// mutex. Set this before any child imports the process-wide McpHost singleton.
+const desktopControlRoot = mkdtempSync(path.join(os.tmpdir(), "my-mate-test-desktop-control-"));
 
 const testDir = new URL(".", import.meta.url);
 const packageRoot = new URL("..", testDir);
@@ -36,6 +41,7 @@ function runNode(args) {
     const child = spawn(process.execPath, args, {
       stdio: "inherit",
       cwd: packageRoot,
+      env: { ...process.env, MY_MATE_DESKTOP_CONTROL_DIR: path.join(desktopControlRoot, path.basename(args.at(-1))) },
     });
     child.on("exit", (code) => resolve(code ?? 1));
     child.on("error", () => resolve(1));
@@ -83,5 +89,7 @@ if (failedFiles.length) {
 }
 
 const exitCode = parallelExit !== 0 || serialExit !== 0 ? 1 : 0;
+if (!path.resolve(desktopControlRoot).startsWith(path.resolve(os.tmpdir()) + path.sep)) throw new Error("Invalid test desktop cleanup boundary.");
+rmSync(desktopControlRoot, { recursive: true, force: true, maxRetries: 3, retryDelay: 100 });
 console.log(`Control Plane test runner summary: total_files=${files.length} failed_files=${failedFiles.length} exit_code=${exitCode}`);
 process.exit(exitCode);

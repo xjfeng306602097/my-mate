@@ -5,6 +5,7 @@ import path from "node:path";
 import test from "node:test";
 import {
   createConversationAction,
+  completeConversationAction,
   getConversationAction,
   listConversationActions,
   markConversationActionPendingApproval,
@@ -18,6 +19,7 @@ import {
   completionContractForReply,
   clearResolvedInvalidArgumentFailures,
   generateProviderConversationReply,
+  isNonBlockingObservationFailure,
   recordInvalidToolArgumentFailures,
   streamProviderConversationReply,
 } from "../src/conversation-provider.js";
@@ -25,12 +27,13 @@ import { listSessionMessages } from "../src/session-message-store.js";
 import { createSession, getSession, saveSession } from "../src/session-store.js";
 import { registerWorkspaceBinding } from "../src/workspace-binding-store.js";
 import { getCapabilityPluginHost } from "../src/plugin-host.js";
+import { getCapabilityRegistry } from "../src/capability-registry.js";
 import { getSkillHost } from "../src/skill-host.js";
 import { listSkillEvaluations, updateSkillWorkspaceProfile } from "../src/skill-platform-store.js";
 import { listUserSchedules } from "../src/user-schedule-store.js";
 import { listAgentRuns } from "../src/agent-runtime-store.js";
 import { recordProviderConnectionVerification, upsertProviderConnection } from "../src/provider-connection-store.js";
-import { postJson, resetTestRoot, startTestServer } from "./helpers.js";
+import { postJson, providerInstructionText, resetTestRoot, startTestServer } from "./helpers.js";
 
 test("repeated invalid tool arguments trip the fast fuse on the second identical failure", () => {
   const call: ConversationToolCall = { id: "call-1", name: "workspace_read_text", arguments: { path: "" } };
@@ -47,7 +50,89 @@ test("repeated invalid tool arguments trip the fast fuse on the second identical
   assert.equal(recordInvalidToolArgumentFailures([{ ...call, id: "call-3", arguments: { path: "src/index.ts" } }], [failure("call-3")], counts), false);
 });
 
-test("a successful retry clears the prior invalid-arguments failure from completion evidence", () => {
+test("provisioning sibling successes cannot resolve a different task's invalid arguments", () => {
+  const failure: ConversationToolResult = { tool_call_id: "summary", tool_name: "agent_provision", action_id: "failed", is_error: true,
+    content: { ok: false, code: "invalid_arguments" } };
+  const success: ConversationToolResult = { tool_call_id: "city", tool_name: "agent_provision", action_id: "created", is_error: false, content: { ok: true } };
+  const calls: ConversationToolCall[] = [
+    { id: "city", name: "agent_provision", arguments: { idempotency_key: "city" } },
+    { id: "summary", name: "agent_provision", arguments: { idempotency_key: "summary", role: "invalid" } },
+  ];
+  const current = [success, failure];
+  const previous: ConversationToolResult[] = [];
+  const keys = new Map<string, string>();
+  clearResolvedInvalidArgumentFailures(previous, calls, current, keys);
+  assert.deepEqual(current, [success, failure]);
+  previous.push(failure);
+  clearResolvedInvalidArgumentFailures(previous, calls, [success], keys);
+  assert.deepEqual(previous, [failure]);
+  clearResolvedInvalidArgumentFailures(previous, [{ id: "corrected", name: "agent_provision", arguments: { idempotency_key: "summary", role: "worker" } }],
+    [{ ...success, tool_call_id: "corrected" }], keys);
+  assert.deepEqual(previous, []);
+});
+
+test("corrected malformed JSON resolves only an earlier pre-dispatch failure of the same tool", () => {
+  const malformed: ConversationToolCall = { id: "malformed", name: "workspace_apply_operations", arguments: { _invalid_json: '{"idempotency_key":"ui",' } };
+  const corrected: ConversationToolCall = { id: "corrected", name: malformed.name, arguments: { idempotency_key: "ui-fixed", operations: [{ kind: "write", path: "docs/ui-spec.md", content: "complete" }] } };
+  const failure: ConversationToolResult = { tool_call_id: malformed.id, tool_name: malformed.name, action_id: "malformed-action", is_error: true, content: { ok: false, code: "invalid_arguments" } };
+  const success: ConversationToolResult = { tool_call_id: corrected.id, tool_name: corrected.name, action_id: "write-receipt", is_error: false, content: { ok: true } };
+  const previous = [failure];
+  const signatures = new Map<string, string>();
+  clearResolvedInvalidArgumentFailures([], [malformed], previous, signatures);
+  clearResolvedInvalidArgumentFailures(previous, [{ ...corrected, name: "workspace_read_text" }], [{ ...success, tool_name: "workspace_read_text" }], signatures);
+  assert.deepEqual(previous, [failure]);
+  clearResolvedInvalidArgumentFailures(previous, [corrected], [success], signatures);
+  assert.deepEqual(previous, []);
+  const current = [failure, success];
+  clearResolvedInvalidArgumentFailures([], [malformed, corrected], current);
+  assert.deepEqual(current, [success]);
+  assert.equal(completionContractForReply({ text: "Created and checked docs/ui-spec.md.", finishReason: "stop", continuationLimitReached: false, toolRoundLimitReached: false, toolResults: [...previous, success] }).status, "satisfied");
+});
+
+for (const mode of ["generate", "stream"] as const) {
+test(`${mode} preserves every failed tool receipt in a five-call provisioning batch and lets the model correct it`, async () => {
+  resetTestRoot();
+  getCapabilityPluginHost().resetForTests();
+  getCapabilityRegistry().clear();
+  getCapabilityPluginHost().discover();
+  const connection = upsertProviderConnection({ connection_id: "batch-receipts", name: "Batch fixture", agent_runtime: "codex", protocol: "openai-compatible",
+    base_url: "https://fixture.invalid", models: ["fixture"], default_model: "fixture", api_key: "test-key", status: "active" });
+  recordProviderConnectionVerification(connection.connection_id, { status: "verified", tested_at: new Date().toISOString(), duration_ms: 1, model: "fixture", detail: "fixture" });
+  const session = createSession({ initial_message: "Prepare four researchers and one synthesis Agent.", provider_connection_id: connection.connection_id, model: "fixture" });
+  let round = 0;
+  const reply = await (mode === "stream" ? streamProviderConversationReply : generateProviderConversationReply)({ session,
+    messages: listSessionMessages(session.session_id), allowedToolNames: ["agent_provision"], onDelta: () => {},
+    fetchImpl: async (_url, init) => {
+      const request = JSON.parse(String(init?.body));
+      for (let index = 0; index < request.messages.length; index++) {
+        const message = request.messages[index];
+        if (!message.tool_calls?.length) continue;
+        const receipts: string[] = [];
+        for (let next = index + 1; request.messages[next]?.role === "tool"; next++) receipts.push(request.messages[next].tool_call_id);
+        assert.deepEqual(receipts.sort(), message.tool_calls.map((call: { id: string }) => call.id).sort());
+      }
+      round++;
+      const calls = round === 1 ? ["Beijing", "Shanghai", "Guangzhou", "Shenzhen", "summary"].map(name => ({ id: name, type: "function",
+        function: { name: "agent_provision", arguments: JSON.stringify({ name, objective: "Analyze supplied population data", idempotency_key: name, role: name === "summary" ? "invalid" : "worker" }) } }))
+        : round === 2 ? [{ id: "corrected-summary", type: "function", function: { name: "agent_provision", arguments: '{"idempotency_key":"summary","role":"worker"}' } }] : [];
+      const content = calls.length ? null : "All five task Agents are prepared.";
+      if (mode === "stream") return new Response([
+        `data: ${JSON.stringify({ model: "fixture", choices: [{ delta: { content, ...(calls.length ? { tool_calls: calls.map((call, index) => ({ index, ...call })) } : {}) }, finish_reason: null }] })}\n\n`,
+        `data: ${JSON.stringify({ model: "fixture", choices: [{ delta: {}, finish_reason: calls.length ? "tool_calls" : "stop" }] })}\n\n`,
+        "data: [DONE]\n\n",
+      ].join(""), { headers: { "content-type": "text/event-stream" } });
+      return Response.json({ model: "fixture", choices: [{ message: { role: "assistant", content, ...(calls.length ? { tool_calls: calls } : {}) }, finish_reason: calls.length ? "tool_calls" : "stop" }] });
+    },
+    toolExecutor: async ({ call }) => ({ tool_call_id: call.id, tool_name: call.name, action_id: call.id, is_error: call.id === "summary",
+      content: call.id === "summary" ? { ok: false, code: "invalid_arguments", message: "Unsupported role" } : { ok: true, agent_id: `agent-${call.id}` } }),
+  });
+  assert.equal(round, 3);
+  assert.equal(reply.evidence.completion_contract.status, "satisfied");
+  assert.deepEqual(reply.evidence.completion_contract.failed_action_ids, []);
+});
+}
+
+test("a proposal-shaped reply without a durable reviewable proposal cannot clear a schema failure", () => {
   const failedCall: ConversationToolCall = { id: "dag-propose-invalid", name: "dag_propose", arguments: { title: "Plan", objective: "Plan work" } };
   const retryCall: ConversationToolCall = { ...failedCall, id: "dag-propose-retry" };
   const previous: ConversationToolResult[] = [{
@@ -60,14 +145,15 @@ test("a successful retry clears the prior invalid-arguments failure from complet
   };
   clearResolvedInvalidArgumentFailures(previous, [failedCall, retryCall], [success]);
   const contract = completionContractForReply({ text: "Proposal is ready for review.", finishReason: "stop", continuationLimitReached: false, toolRoundLimitReached: false, toolResults: [...previous, success] });
-  assert.equal(contract.status, "satisfied");
-  assert.deepEqual(contract.failed_action_ids, []);
+  assert.equal(contract.status, "incomplete");
+  assert.deepEqual(contract.failed_action_ids, ["invalid-action"]);
 });
 
-test("a corrected DAG proposal clears prior role validation failures", () => {
+for (const code of ["proposal_agent_role_mismatch", "dag_definition_rework_invalid", "dag_definition_cycle", "agent_capability_gap", "idempotency_key_conflict"]) {
+test(`an unverified proposal receipt cannot erase prior validation failures: ${code}`, () => {
   const failed: ConversationToolResult = {
     tool_call_id: "proposal-invalid-role", tool_name: "dag_propose", action_id: "role-action", is_error: true,
-    content: { ok: false, code: "proposal_agent_role_mismatch", message: "role mismatch" },
+    content: { ok: false, code, message: "validation failure" },
   };
   const success: ConversationToolResult = {
     tool_call_id: "proposal-corrected", tool_name: "dag_propose", action_id: "proposal-action", is_error: false,
@@ -76,9 +162,11 @@ test("a corrected DAG proposal clears prior role validation failures", () => {
   const previous = [failed];
   clearResolvedInvalidArgumentFailures(previous, [], [success]);
   const contract = completionContractForReply({ text: "Proposal is ready for review.", finishReason: "stop", continuationLimitReached: false, toolRoundLimitReached: false, toolResults: [...previous, success] });
-  assert.equal(contract.status, "satisfied");
-  assert.deepEqual(contract.failed_action_ids, []);
+  assert.deepEqual(previous, [failed]);
+  assert.notEqual(contract.status, "satisfied");
+  assert.deepEqual(contract.failed_action_ids, ["role-action"]);
 });
+}
 
 for (const streaming of [false, true]) {
   test(`total token budget includes final output and stops tool dispatch (${streaming ? "stream" : "non-stream"})`, async () => {
@@ -139,10 +227,19 @@ test("tool repetition policy canonicalizes argument key order", () => {
 });
 
 test("completion contract resolves only an authorization-blocked Workspace write followed by a later successful write", () => {
+  resetTestRoot();
+  const session = createSession({ title: "Persistent write completion evidence" });
+  const persisted = (toolCallId: string, file: string) => createConversationAction({
+    workspaceId: session.workspace_id || "default", sessionId: session.session_id, toolCallId,
+    toolName: "workspace_apply_operations", arguments: { operations: [{ kind: "write", path: file, content: "result" }] }, riskLevel: "T2",
+  });
+  const blockedAction = persisted("write-before-authorization", "result.txt");
+  const successfulAction = persisted("write-after-authorization", "result.txt");
+  const differentAction = persisted("different-write", "other.txt");
   const authorizationFailure: ConversationToolResult = {
     tool_call_id: "write-before-authorization",
     tool_name: "workspace_apply_operations",
-    action_id: "action-before-authorization",
+    action_id: blockedAction.action_id,
     is_error: true,
     content: {
       ok: false,
@@ -153,11 +250,15 @@ test("completion contract resolves only an authorization-blocked Workspace write
   const success: ConversationToolResult = {
     tool_call_id: "write-after-authorization",
     tool_name: "workspace_apply_operations",
-    action_id: "action-after-authorization",
+    action_id: successfulAction.action_id,
     is_error: false,
     content: { ok: true, transaction_id: "txn_authorized", operations: [{ path: "result.txt" }] },
   };
+  completeConversationAction({ action: blockedAction, result: authorizationFailure.content, failed: true });
+  completeConversationAction({ action: successfulAction, result: success.content });
+  completeConversationAction({ action: differentAction, result: { ok: true } });
   const resolved = completionContractForReply({
+    session,
     text: "The Workspace change is ready for review.",
     finishReason: "stop",
     continuationLimitReached: false,
@@ -168,6 +269,7 @@ test("completion contract resolves only an authorization-blocked Workspace write
   assert.deepEqual(resolved.failed_action_ids, [authorizationFailure.action_id]);
 
   const unresolved = completionContractForReply({
+    session,
     text: "The Workspace change is ready for review.",
     finishReason: "stop",
     continuationLimitReached: false,
@@ -177,6 +279,7 @@ test("completion contract resolves only an authorization-blocked Workspace write
   assert.equal(unresolved.status, "blocked");
 
   const unrelatedSuccess = completionContractForReply({
+    session,
     text: "The Workspace change is ready for review.",
     finishReason: "stop",
     continuationLimitReached: false,
@@ -184,6 +287,18 @@ test("completion contract resolves only an authorization-blocked Workspace write
     toolResults: [authorizationFailure, { ...success, tool_name: "workspace_read_text" }],
   });
   assert.equal(unrelatedSuccess.status, "blocked");
+  const differentWrite = completionContractForReply({
+    session, text: "The Workspace change is ready for review.", finishReason: "stop",
+    continuationLimitReached: false, toolRoundLimitReached: false,
+    toolResults: [authorizationFailure, { ...success, action_id: differentAction.action_id }],
+  });
+  assert.equal(differentWrite.status, "blocked");
+  const missingEvidence = completionContractForReply({
+    text: "The Workspace change is ready for review.", finishReason: "stop",
+    continuationLimitReached: false, toolRoundLimitReached: false,
+    toolResults: [authorizationFailure, success],
+  });
+  assert.equal(missingEvidence.status, "blocked");
 });
 
 test("completion contract rejects DAG state claims without a successful server action", () => {
@@ -214,7 +329,20 @@ test("completion contract rejects DAG state claims without a successful server a
   assert.equal(supported.status, "satisfied");
 });
 
-test("completion contract rejects progress-only research narration without a durable Agent run", () => {
+test("DAG record references and negated mutations do not fabricate orchestration transitions", () => {
+  const base = { finishReason: "stop" as const, continuationLimitReached: false, toolRoundLimitReached: false, toolResults: [] };
+  for (const text of [
+    "我无法完成复核：subagent_list 当前不可调用。本会话既有 DAG agent_dag_dadb5c21-d3a4-4d22-ad32-5b88c119427a 的两个任务状态均为 completed。",
+    "The existing DAG agent_dag_123 has two completed tasks. I cannot read model_route without subagent_list.",
+    "文件已生成，未创建 DAG、未委派子 Agent、未联网。",
+    "I have not created a DAG. The workflow has not been started.",
+  ]) assert.equal(completionContractForReply({ ...base, text }).status, "satisfied", text);
+  for (const text of ["I have not created a file, but created a DAG.", "未创建文件，但已启动 DAG。", "The workflow is now running."]) {
+    assert.equal(completionContractForReply({ ...base, text }).status, "incomplete", text);
+  }
+});
+
+test("terminal replies are not rejected by a prose-quality heuristic", () => {
   const unsupported = completionContractForReply({
     text: "竞品调研正在进行，请稍等。",
     finishReason: "stop",
@@ -222,8 +350,7 @@ test("completion contract rejects progress-only research narration without a dur
     toolRoundLimitReached: false,
     toolResults: [],
   });
-  assert.equal(unsupported.status, "incomplete");
-  assert.match(unsupported.reason, /pending work/u);
+  assert.equal(unsupported.status, "satisfied");
 
   const completed = completionContractForReply({
     text: "竞品调研结论：方案 A 的工作流能力最完整，方案 B 的本地执行成本更低。",
@@ -235,7 +362,7 @@ test("completion contract rejects progress-only research narration without a dur
   assert.equal(completed.status, "satisfied");
 });
 
-test("completion contract accepts a final tools-disabled answer at the tool ceiling but rejects further-work narration", () => {
+test("explicit tool budget exhaustion remains incomplete even when terminal prose claims completion", () => {
   const toolResult: ConversationToolResult = {
     tool_call_id: "final-tool-ceiling-search",
     tool_name: "web_search",
@@ -250,7 +377,7 @@ test("completion contract accepts a final tools-disabled answer at the tool ceil
     toolRoundLimitReached: true,
     toolResults: [toolResult],
   });
-  assert.equal(finalized.status, "satisfied");
+  assert.equal(finalized.status, "incomplete");
 
   const unfinished = completionContractForReply({
     text: "Let me search again before I can report the result.",
@@ -260,7 +387,6 @@ test("completion contract accepts a final tools-disabled answer at the tool ceil
     toolResults: [toolResult],
   });
   assert.equal(unfinished.status, "incomplete");
-  assert.match(unfinished.reason, /pending work/u);
 
   const attemptedExtraTool = completionContractForReply({
     text: "Research is complete.",
@@ -270,7 +396,9 @@ test("completion contract accepts a final tools-disabled answer at the tool ceil
     toolResults: [toolResult],
   });
   assert.equal(attemptedExtraTool.status, "incomplete");
-  assert.match(attemptedExtraTool.reason, /terminal final answer/u);
+  assert.equal(finalized.auto_resume_eligible, false);
+  assert.equal(unfinished.auto_resume_eligible, false);
+  assert.equal(attemptedExtraTool.auto_resume_eligible, false);
 });
 
 test("completion contract treats an ordinary Provider clarification as a completed chat turn", () => {
@@ -552,6 +680,7 @@ test("Provider failure marks an automatically activated Skill invocation as fail
         usage: { input_tokens: 1, output_tokens: 1 },
       }), { status: 200, headers: { "content-type": "application/json" } });
     }
+    assert.match(providerInstructionText(body), /Active Skill: artifact-spreadsheet/);
     return new Response(JSON.stringify({ error: "provider unavailable" }), {
       status: 503,
       headers: { "content-type": "application/json" },
@@ -587,6 +716,8 @@ test("Provider failure marks an automatically activated Skill invocation as fail
     );
     const invocation = getSkillHost().listInvocations("default", session.session_id)
       .find((item) => item.skill_id === "artifact-spreadsheet");
+    assert.ok(invocation);
+    assert.equal(invocation.activation_source, "intent");
     assert.equal(invocation?.status, "failed");
     assert.equal(invocation?.verification_status, "failed");
     assert.equal(listSkillEvaluations("default", "artifact-spreadsheet")[0]?.verdict, "failed");
@@ -863,7 +994,7 @@ test("Conversation Provider caps persisted actions inside a batched tool round",
   }
 });
 
-test("a missing optional Workspace path is observational evidence, not an unresolved completion failure", async () => {
+test("a missing optional Workspace path can complete with successful inspection evidence", async () => {
   resetTestRoot();
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "my-mate-observation-"));
   let round = 0;
@@ -874,7 +1005,10 @@ test("a missing optional Workspace path is observational evidence, not an unreso
     return new Response(JSON.stringify(round === 1 ? {
       model: "glm-5.2",
       stop_reason: "tool_use",
-      content: [{ type: "tool_use", id: "missing_optional_path", name: "workspace_list", input: { path: "web" } }],
+      content: [
+        { type: "tool_use", id: "inspect_workspace_root", name: "workspace_list", input: { path: "." } },
+        { type: "tool_use", id: "missing_optional_path", name: "workspace_list", input: { path: "web" } },
+      ],
       usage: { input_tokens: 4, output_tokens: 2 },
     } : {
       model: "glm-5.2",
@@ -886,15 +1020,56 @@ test("a missing optional Workspace path is observational evidence, not an unreso
   const server = await startTestServer({ doctor: { fetchImpl: providerFetch }, conversation: { fetchImpl: providerFetch } });
   try {
     await registerVerifiedConnection({ baseUrl: server.baseUrl, connectionId: "observation-provider", protocol: "anthropic-messages", provider: "anthropic-compatible", model: "glm-5.2" });
-    const session = createSession({ title: "Observe optional path", provider_connection_id: "observation-provider", model: "glm-5.2" });
+    const session = createSession({ title: "Observe optional path", initial_message: "Inspect the Workspace root and report whether the optional web directory exists.", provider_connection_id: "observation-provider", model: "glm-5.2" });
     registerWorkspaceBinding({ workspaceId: "default", sessionId: session.session_id, desktopInstanceId: "observation-test", capabilityId: "observation-capability", rootPath: root, access: "snapshot-read", scope: "session" });
-    const reply = await generateProviderConversationReply({ session, messages: [], fetchImpl: providerFetch });
+    const reply = await generateProviderConversationReply({ session, messages: listSessionMessages(session.session_id), fetchImpl: providerFetch });
     assert.equal(reply.evidence.completion_contract.status, "satisfied");
     assert.equal(reply.evidence.completion_contract.failed_action_ids.length, 1);
-    assert.equal(listConversationActions(session.session_id)[0]?.error_code, "workspace_path_not_found");
+    const actions = listConversationActions(session.session_id);
+    assert.equal(actions.length, 2);
+    assert.ok(actions.some((action) => action.status === "succeeded" && action.arguments.path === "."));
+    assert.ok(actions.some((action) => action.error_code === "workspace_path_not_found" && action.arguments.path === "web"));
   } finally {
     await server.close();
     fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("optional Workspace absence never bypasses required reads, authorization or terminal evidence", () => {
+  const failure: ConversationToolResult = {
+    tool_call_id: "missing-path", tool_name: "workspace_list", action_id: "missing-path-action", is_error: true,
+    content: { ok: false, code: "workspace_path_not_found", message: "Workspace path does not exist." },
+  };
+  const inspected: ConversationToolResult = {
+    tool_call_id: "root", tool_name: "workspace_list", action_id: "root-action", is_error: false,
+    content: { ok: true, path: ".", entries: [] },
+  };
+  const base: Parameters<typeof completionContractForReply>[0] = {
+    text: "The Workspace inspection is complete; the optional web directory is absent.",
+    userRequest: "Inspect the Workspace root and report whether the optional web directory exists.",
+    finishReason: "stop", continuationLimitReached: false, toolRoundLimitReached: false,
+    toolResults: [inspected, failure],
+  };
+  assert.equal(isNonBlockingObservationFailure("workspace_list", "workspace_path_not_found"), true);
+  assert.equal(completionContractForReply(base).status, "satisfied");
+  assert.deepEqual(completionContractForReply(base).failed_action_ids, [failure.action_id]);
+  assert.equal(completionContractForReply({ ...base, toolResults: [failure] }).status, "incomplete");
+  assert.equal(completionContractForReply({ ...base, requiredToolName: "workspace_list" }).status, "incomplete");
+  for (const toolName of ["workspace_read_text", "workspace_search", "agent_task_context_read", "agent_dependency_result_read", "skill_resource_read"]) {
+    assert.equal(isNonBlockingObservationFailure(toolName, "workspace_path_not_found"), false, toolName);
+    assert.equal(completionContractForReply({ ...base, toolResults: [inspected, { ...failure, tool_name: toolName }] }).status, "incomplete", toolName);
+  }
+  for (const code of ["workspace_scope_denied", "workspace_path_sensitive", "agent_capability_gap", "capability_permission_denied", "invalid_arguments"]) {
+    assert.equal(isNonBlockingObservationFailure("workspace_list", code), false, code);
+    assert.notEqual(completionContractForReply({ ...base, toolResults: [inspected, { ...failure, content: { ok: false, code } }] }).status, "satisfied", code);
+  }
+  for (const overrides of [
+    { finishReason: "length" as const },
+    { finishReason: "unknown" as const },
+    { continuationLimitReached: true },
+    { budgetLimitReason: "total_tokens" as const },
+  ]) {
+    assert.equal(completionContractForReply({ ...base, ...overrides }).status, "incomplete", JSON.stringify(overrides));
   }
 });
 
@@ -996,6 +1171,7 @@ test("Anthropic Conversation Agent executes a clock tool and automatically resum
     const reply = await generateProviderConversationReply({
       session,
       messages: listSessionMessages(sessionId),
+      allowedToolNames: ["system_clock_read"],
       fetchImpl: providerFetch,
       onToolProgress: (event) => {
         progress.push(event.status);
@@ -1008,6 +1184,7 @@ test("Anthropic Conversation Agent executes a clock tool and automatically resum
     assert.deepEqual(progress, ["running", "succeeded"]);
     assert.equal(conversationRequests.length, 2);
     assert.ok(Array.isArray(conversationRequests[0]?.tools));
+    assert.equal(conversationRequests[0]?.tools.some((tool: { name: string }) => tool.name === "workspace_list"), false);
     const followUpMessages = conversationRequests[1]?.messages as Array<Record<string, any>>;
     const resultBlock = followUpMessages.flatMap((message) => Array.isArray(message.content) ? message.content : [])
       .find((block) => block.type === "tool_result");
@@ -1017,6 +1194,7 @@ test("Anthropic Conversation Agent executes a clock tool and automatically resum
       .find((block) => block.tool_use_id === "tool_workspace_1");
     assert.match(String(unavailableBlock?.content || ""), /tool_not_allowed/);
     assert.equal(listConversationActions(sessionId)[0]?.status, "succeeded");
+    assert.deepEqual(listConversationActions(sessionId).map((action) => action.tool_name), ["system_clock_read"]);
 
     responseMode = "approval_claim";
     await assert.rejects(
@@ -1039,7 +1217,7 @@ test("Anthropic Conversation Agent executes a clock tool and automatically resum
     assert.equal(limitedReply.evidence.tool_round_limit_reached, true);
     assert.equal(listConversationActions(sessionId).filter((action) => action.tool_call_id.startsWith("loop_")).length, 3);
     assert.equal(conversationRequests.at(-1)?.tools, undefined);
-    assert.match(String(conversationRequests.at(-1)?.system || ""), /tool budget is exhausted/i);
+    assert.match(String(conversationRequests.at(-1)?.system || ""), /Execution is paused.*explicit tool budget/i);
 
     updateSkillWorkspaceProfile("default", { auto_activation: false });
     responseMode = "desktop_retry";
@@ -1386,7 +1564,7 @@ test("OpenAI-compatible tool continuation retries a rejected wire format without
   }
 });
 
-test("tool-backed Conversation Agent repairs a progress-only stop into a complete final answer", async () => {
+test("tool-backed Conversation Agent stops naturally without a semantic repair turn", async () => {
   resetTestRoot();
   const conversationRequests: Array<Record<string, any>> = [];
   let conversationRound = 0;
@@ -1406,7 +1584,7 @@ test("tool-backed Conversation Agent repairs a progress-only stop into a complet
     conversationRound += 1;
     if (conversationRound === 1) {
       return new Response([
-        'data: {"model":"gpt-test","choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_host_research","type":"function","function":{"name":"system_host_info","arguments":"{}"}}]},"finish_reason":"tool_calls"}]}\n\n',
+        'data: {"model":"gpt-test","choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_clock","type":"function","function":{"name":"system_clock_read","arguments":"{}"}}]},"finish_reason":"tool_calls"}]}\n\n',
         "data: [DONE]\n\n",
       ].join(""), { status: 200, headers: { "content-type": "text/event-stream" } });
     }
@@ -1434,7 +1612,7 @@ test("tool-backed Conversation Agent repairs a progress-only stop into a complet
       model: "gpt-test",
     });
     const created = await postJson(`${server.baseUrl}/api/sessions`, {
-      initial_message: "Recommend an open-source multi-Agent DAG framework.",
+      initial_message: "Read the current UTC clock.",
       provider_connection_id: "semantic-finalization-provider",
       model: "gpt-test",
       defer_conversation_reply: true,
@@ -1448,13 +1626,12 @@ test("tool-backed Conversation Agent repairs a progress-only stop into a complet
       fetchImpl: providerFetch,
       onDelta: () => {},
     });
-    assert.match(reply.text, /LangGraph、AutoGen 和 CrewAI/u);
+    assert.equal(reply.text, "搜索结果找到了一些信息，让我再搜集一些更多框架的信息。");
     assert.equal(reply.evidence.tool_rounds, 1);
-    assert.equal(reply.evidence.semantic_repair_rounds, 1);
-    assert.equal(reply.evidence.continuation_rounds, 1);
-    assert.equal(conversationRequests.length, 3);
-    assert.match(String(conversationRequests[2]?.messages?.at(-1)?.content || ""), /complete, self-contained final answer/i);
-    assert.equal(Array.isArray(conversationRequests[2]?.tools), false);
+    assert.equal(reply.evidence.semantic_repair_rounds, 0);
+    assert.equal(reply.evidence.continuation_rounds, 0);
+    assert.equal(conversationRequests.length, 2);
+    assert.equal(reply.evidence.completion_contract.status, "satisfied", JSON.stringify(reply.evidence.completion_contract));
   } finally {
     await server.close();
   }
@@ -1536,7 +1713,7 @@ test("OpenAI streaming Conversation Agent finalizes without tools when its tool 
     assert.equal(conversationRequests.length, 4);
     assert.ok(Array.isArray(conversationRequests[2]?.tools));
     assert.equal(conversationRequests[3]?.tools, undefined);
-    assert.match(String(conversationRequests[3]?.messages?.[0]?.content || ""), /tool budget is exhausted/i);
+    assert.match(String(conversationRequests[3]?.messages?.[0]?.content || ""), /Execution is paused.*explicit tool budget/i);
   } finally {
     await server.close();
   }

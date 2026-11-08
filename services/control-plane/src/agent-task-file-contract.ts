@@ -1,14 +1,97 @@
+import path from "node:path";
 import { expectedContractArtifacts } from "./dag-state-contract.js";
 import { normalizeWorkspacePathScope, workspacePathAllowed } from "./workspace-scope-policy.js";
 import type { AgentBindingSnapshot, AgentTaskRecord } from "./types.js";
+import { detectConversationFileDeliverableIntent, explicitlyForbidsFileCreation } from "./conversation-file-deliverable-intent.js";
+import { dependencySelections } from "./agent-dependency-contract.js";
 
 const TECHNOLOGY_NAMES = new Set(["chart.js", "d3.js", "express.js", "next.js", "node.js", "nuxt.js", "react.js", "three.js", "vue.js"]);
 export const WORKSPACE_FILE_DESTINATION = /(?:\b(?:workspace|disk|filesystem)\b|工作区|工作目录|磁盘|落盘)/iu;
 
+export function hasWorkspaceFileDestination(value: string): boolean {
+  const destinations = value.replace(/不(?:访问|读取|使用)(?:本地)?(?:工作区|工作目录|磁盘)/gu, " ");
+  return destinations.split(/[。！？;；\n]|\.(?=\s|$)/u).some((clause) => WORKSPACE_FILE_DESTINATION.test(clause) &&
+    !/\bno\s+(?:(?:local|physical)\s+)?(?:workspace|disk|filesystem)\s+(?:writes?|access)\b/iu.test(clause) &&
+    !/(?:\b(?:do\s+not|don['’]t|never|without)\b|不要|无需|禁止|不得|不必|不需要|不(?:读写|写(?:入|到|成)?|保存|落盘|创建|生成|导出))/iu.test(clause));
+}
+
+export interface AgentToolCeiling {
+  tools: Iterable<string>;
+  strict?: boolean;
+}
+
+export const TASK_SCOPED_READERS = new Set(["agent_dependency_result_read", "agent_task_context_read", "tool_result_read"]);
+
+export function delegationToolAuthority(binding: Pick<AgentBindingSnapshot, "tool_policy" | "capability_policy">): Set<string> {
+  const explicitDelegation = binding.capability_policy?.delegation_tools !== undefined;
+  if (!explicitDelegation && binding.tool_policy.allowed_tools.length === 0) return new Set();
+  const tools = binding.capability_policy?.delegation_tools ?? binding.tool_policy.allowed_tools;
+  const denied = new Set(binding.tool_policy.denied_tools);
+  return new Set([...tools, ...TASK_SCOPED_READERS].filter((tool) => !denied.has(tool)));
+}
+
+export function effectiveToolIntersection(input: {
+  requestedTools: Iterable<string>;
+  bindingAllowedTools: Iterable<string>;
+  deniedTools?: Iterable<string>;
+  parentCeilings?: AgentToolCeiling[];
+  availableToolNames?: Iterable<string>;
+  bindingEmptyIsUnrestricted?: boolean;
+}): string[] {
+  const bindingTools = [...new Set(input.bindingAllowedTools)];
+  const deniedTools = new Set(input.deniedTools || []);
+  const availableTools = input.availableToolNames ? new Set(input.availableToolNames) : null;
+  const parentCeilings = (input.parentCeilings || []).map((ceiling) => ({ tools: new Set(ceiling.tools), strict: ceiling.strict }));
+  return [...new Set(input.requestedTools)].filter((tool) => {
+    if (deniedTools.has(tool) || (availableTools && !availableTools.has(tool))) return false;
+    if (!bindingTools.includes(tool) && !(input.bindingEmptyIsUnrestricted === true && bindingTools.length === 0)) return false;
+    return parentCeilings.every((ceiling) => {
+      return (!ceiling.strict && ceiling.tools.size === 0) || ceiling.tools.has(tool);
+    });
+  });
+}
+
+export function effectiveAgentTaskTools(input: {
+  binding: Pick<AgentBindingSnapshot, "tool_policy" | "capability_policy" | "capability_selection">;
+  orchestratorBinding?: AgentBindingSnapshot;
+  parentTasks?: AgentTaskRecord[];
+  allowedTools?: string[];
+  availableToolNames?: Iterable<string>;
+}): string[] {
+  const parents = [
+    ...(input.orchestratorBinding ? [{ binding: input.orchestratorBinding, tools: [...delegationToolAuthority(input.orchestratorBinding)], orchestrator: true }] : []),
+    ...(input.parentTasks || []).map((task) => ({ binding: task.binding_snapshot, tools: task.permission_ceiling.allowed_tools })),
+  ];
+  return effectiveToolIntersection({
+    requestedTools: input.allowedTools ?? input.binding.tool_policy.allowed_tools,
+    bindingAllowedTools: !input.binding.capability_selection && input.binding.tool_policy.allowed_tools.length === 0
+      ? [] : [...input.binding.tool_policy.allowed_tools, ...TASK_SCOPED_READERS],
+    bindingEmptyIsUnrestricted: !input.binding.capability_selection,
+    deniedTools: [...input.binding.tool_policy.denied_tools, ...parents.flatMap((parent) => parent.binding.tool_policy.denied_tools)],
+    parentCeilings: parents.map((parent) => {
+      const tools = "orchestrator" in parent ? parent.tools : parent.binding.capability_policy?.delegation_tools ?? parent.tools;
+      const strict = parent.binding.capability_policy?.delegation_tools !== undefined || parent.binding.capability_selection !== undefined;
+      return { tools: tools.length || strict ? [...tools, ...TASK_SCOPED_READERS] : [], strict };
+    }),
+    availableToolNames: input.availableToolNames,
+  });
+}
+
 export function explicitDagArtifactPaths(value: string): string[] {
-  const matches = [...value.matchAll(/(?:^|[\s`"'（(【\[])([\p{L}\p{N}_.:\\/-]+\.(?:md|html?|css|jsx?|tsx?|json|ya?ml|pdf|pptx?|docx?|xlsx?|csv|png|jpe?g|svg|txt))(?![\p{L}\p{N}_-])/giu)];
-  return [...new Set(matches.map((match) => String(match[1] || "").replaceAll("\\", "/").replace(/^\.\//u, "").trim())
+  const localText = value.replace(/https?:\/\/[^\s<>`"'，。；！？）)\]]+/giu, " ");
+  const matches = [...localText.matchAll(/(?:^|[\s`"'（(【\[、，；])([\p{L}\p{N}_.:\\/-]+\.(?:md|html?|css|jsx?|tsx?|json|ya?ml|pdf|pptx?|docx?|xlsx?|csv|png|jpe?g|svg|txt))(?![\p{L}\p{N}_-])/giu)];
+  return [...new Set(matches.flatMap((match) => {
+    const matchedArtifact = String(match[1] || "");
+    if (/^[`"']/u.test(match[0])) return [matchedArtifact];
+    const artifact = matchedArtifact.replace(/^(?:生成|创建|导出)(?:唯一|最终|一份|一个)?可下载(?=[a-z0-9_.-]+[/.])/iu, "")
+      .replace(/^.*?(?:摘要到|记录到|写入|写到|并写|保存到)(?=[a-z0-9_.-]+[\\/])/iu, "");
+    return artifact.replace(/(\.(?:md|html?|css|jsx?|tsx?|json|ya?ml|pdf|pptx?|docx?|xlsx?|csv|png|jpe?g|svg|txt))(?:以及|和|及|与|、)(?=[\p{L}\p{N}_.:\\/-]+\.(?:md|html?|css|jsx?|tsx?|json|ya?ml|pdf|pptx?|docx?|xlsx?|csv|png|jpe?g|svg|txt))/giu, "$1 ").split(" ");
+  }).map((artifact) => artifact.replaceAll("\\", "/").replace(/^\.\//u, "").trim())
     .filter((artifact) => artifact && !TECHNOLOGY_NAMES.has(artifact.toLowerCase())))];
+}
+
+export function explicitContractArtifactFiles(output: Record<string, unknown>): string[] {
+  return expectedContractArtifacts(output).filter((value) => /[/\\]/u.test(value) || Boolean(path.extname(value.trim())));
 }
 
 /** Infer only explicit file mutations in instructions, never quoted examples. */
@@ -18,13 +101,15 @@ export function inferExplicitWorkspaceFileDeliverables(values: string[]): string
     const text = value.replace(/```[\s\S]*?```|~~~[\s\S]*?~~~/gu, "")
       .replace(/<(?<tag>my-mate-untrusted-source|untrusted_text)>[\s\S]*?<\/\k<tag>>/giu, "");
     for (const clause of text.split(/[。！？;；\n]|\.(?=\s|$)/u)) {
-      if (/^\s*>/u.test(clause) || /(?:\b(?:example|sample|quoted|do\s+not|don['’]t|never|without)\b|示例|举例|引用|不要|无需|禁止|不得|不必|不需要|不(?:写入|保存|落盘|创建|生成|导出))/iu.test(clause)) continue;
-      const action = /(?:\b(?:write|save|create|generate|export|persist)\b|写入|写到|写成|保存|落盘|创建|生成|导出)/iu.exec(clause);
+      if (/^\s*>/u.test(clause) || /(?:\b(?:example|sample|quoted|do\s+not|don['’]t|never|without)\b|示例|举例|引用|不要|无需|禁止|不得|不必|不需要|不(?:读写|写(?:入|到|成)?|保存|落盘|创建|生成|导出))/iu.test(clause)) continue;
+      const action = /(?:\b(?:write|save|create|generate|export|persist)\b|写入|写到|写成|写(?=[a-z0-9_.-]+[\\/])|保存|落盘|创建|生成|导出|记录(?=[^。！？;；\n]{0,160}(?:到|至)[a-z0-9_.-]+[\\/]))/iu.exec(clause);
       if (!action || /(?:\b(?:verify|validate|check|review)\b|检查|验证|审阅)/iu.test(clause.slice(0, action.index))) continue;
       const outputs = clause.slice(action.index + action[0].length).split(/\b(?:from|using|based\s+on|about|(?:summary|review|analysis|overview|description)\s+of)\b|依据|基于|根据/iu)[0]!;
       const explicitWorkspace = WORKSPACE_FILE_DESTINATION.test(clause);
-      const normalizedOutputs = outputs.replaceAll("\\", "/");
-      result.push(...explicitDagArtifactPaths(outputs).filter((file) => {
+      const prefix = clause.slice(0, action.index);
+      const destination = explicitWorkspace && !/\b(?:read|from|using)\b|读取|依据|基于|根据/iu.test(prefix) ? prefix : "";
+      const normalizedOutputs = `${destination} ${outputs}`.replaceAll("\\", "/");
+      result.push(...explicitDagArtifactPaths(normalizedOutputs).filter((file) => {
         const suffix = normalizedOutputs.slice(normalizedOutputs.indexOf(file) + file.length);
         if (/^[\s`"'”’）)\]]*的\s*(?:摘要|总结|概述|评审|审阅|分析|说明)/u.test(suffix)) return false;
         return explicitWorkspace || !/\.(?:pdf|pptx?|docx?|xlsx?|png|jpe?g|svg)$/iu.test(file);
@@ -44,39 +129,67 @@ export class AgentTaskFileCapabilityError extends Error {
   }
 }
 
+export function requiredTextDownloadExtension(output: Record<string, unknown>, instructions: string[]): string | null {
+  const declared = output.required_download_extension;
+  if (typeof declared === "string" && ["md", "markdown", "txt"].includes(declared)) return declared;
+  if (!instructions.some(hasWorkspaceFileDestination)
+    && instructions.some((instruction) => /\btext_file_create\b/u.test(instruction))) {
+    const files = [...expectedContractArtifacts(output), ...instructions.flatMap(explicitDagArtifactPaths)];
+    const extension = files.map((file) => path.extname(file).slice(1).toLowerCase())
+      .find((value) => ["md", "markdown", "txt"].includes(value));
+    if (extension) return extension;
+  }
+  for (const instruction of instructions) {
+    for (const originalClause of instruction.split(/[。！？;；\n]/u)) {
+      // Source-code exports and warnings against fabricated links are not
+      // requests for a separately downloadable document.
+      const clause = originalClause
+        .replace(/导出\s*(?:(?:可测试的|命名的|默认的)\s*)?(?:createServer\b|函数|模块|接口|方法|类|API\b)/giu, " ")
+        .replace(/\bexport\s+(?:(?:default|async)\s+)?(?:function|class|const|let|var)\b/giu, " ")
+        .replace(/(?:不是|并非)\s*(?:文件)?下载(?:请求|任务)?/gu, " ")
+        .replace(/(?:不(?:得|要|必)?|禁止|无需)\s*(?:虚构|伪造|创建|生成|提供|要求)\s*(?:任何)?\s*(?:可)?下载(?:的)?(?:链接|附件|文件|文档)/gu, " ");
+      if (!/(?:\b(?:download(?:able)?|export)\b|下载|导出)/iu.test(clause)
+        || /(?:\b(?:do\s+not|don't|without|never)\b|不要|无需|不需要)/iu.test(clause)
+        || explicitlyForbidsFileCreation(clause)) continue;
+      const exportObject = clause.match(/(?:\bexport\b|导出)([^。！？;；\n,，]*)/iu)?.[1] || "";
+      if (!/(?:\bdownload(?:able)?\b|下载)/iu.test(clause)
+        && !/(?:\b(?:markdown|text|md|txt|file|document|report)\b|文本|文件|文档|报告|\.(?:md|txt)(?=\b|$))/iu.test(exportObject)) continue;
+      const intent = detectConversationFileDeliverableIntent(clause);
+      if (intent?.outputFormat === "text" && ["md", "markdown", "txt"].includes(intent.requestedExtension || "")) return intent.requestedExtension;
+    }
+  }
+  return null;
+}
+
 export function prepareAgentTaskFileContract(input: {
   name: string; objective: string; binding: AgentBindingSnapshot; orchestratorBinding: AgentBindingSnapshot;
   parentTasks?: AgentTaskRecord[]; allowedTools?: string[]; expectedOutput?: Record<string, unknown>;
   acceptanceCriteria?: string[]; verificationSteps?: string[];
 }) {
   const parent = input.parentTasks?.at(-1);
-  const bindingTools = input.binding.tool_policy.allowed_tools;
-  const parentBindings = [input.orchestratorBinding, ...(input.parentTasks || []).map((task) => task.binding_snapshot)];
-  const parentToolCeilings = parentBindings.map((binding, index) => {
-    const delegated = binding.capability_policy?.delegation_tools;
-    const tools = delegated ?? (index === 0 ? binding.tool_policy.allowed_tools : input.parentTasks![index - 1]!.permission_ceiling.allowed_tools);
-    // Old snapshots used an empty list as unrestricted. An explicit delegation
-    // ceiling (including []) always has literal, fail-closed semantics.
-    return { tools, strict: delegated !== undefined || binding.capability_selection !== undefined };
-  });
-  const deniedTools = new Set([...input.binding.tool_policy.denied_tools, ...input.orchestratorBinding.tool_policy.denied_tools,
-    ...(input.parentTasks || []).flatMap((task) => task.binding_snapshot.tool_policy.denied_tools)]);
-  const allowed = input.allowedTools === undefined ? bindingTools : [...new Set(input.allowedTools)];
-  const effectiveTools = allowed.filter((tool) => !deniedTools.has(tool)
-    && ((!input.binding.capability_selection && !bindingTools.length) || bindingTools.includes(tool))
-    && parentToolCeilings.every(({ tools, strict }) => (!strict && !tools.length) || tools.includes(tool)));
+  const effectiveTools = effectiveAgentTaskTools(input);
   const requestsWrite = effectiveTools.some((tool) => tool === "workspace_apply_operations" || tool === "workspace_run_command");
   const workspaceWrite = requestsWrite && input.binding.workspace_policy.write
     && (parent?.permission_ceiling.workspace_write ?? input.orchestratorBinding.workspace_policy.write);
   const bindingScope = normalizeWorkspacePathScope(input.binding.workspace_policy, { read: input.binding.workspace_policy.read, write: requestsWrite && input.binding.workspace_policy.write });
   // Binding capability policy is an Agent default, not a user deliverable.
   // Only explicit task criteria may add file requirements.
-  const files = inferExplicitWorkspaceFileDeliverables([
+  const instructions = [
     input.name,
     input.objective,
     ...(input.acceptanceCriteria || []),
     ...(input.verificationSteps || []),
-  ]);
+  ];
+  const downloadExtension = requiredTextDownloadExtension(input.expectedOutput || {}, instructions);
+  const requiredSources = dependencySelections(input.expectedOutput?.required_source_inclusions);
+  if (requiredSources.length && (!effectiveTools.includes("agent_dependency_result_read") || !effectiveTools.includes("text_file_create"))) {
+    throw new AgentTaskFileCapabilityError(input.name, ["full-source text deliverable"], ["agent_dependency_result_read and text_file_create are required for full-source verification"]);
+  }
+  const files = inferExplicitWorkspaceFileDeliverables(instructions)
+    .filter((file) => !downloadExtension || file.includes("/") || instructions.some(hasWorkspaceFileDestination));
+  if (downloadExtension && !effectiveTools.includes("text_file_create")) {
+    throw new AgentTaskFileCapabilityError(input.name, [`downloadable .${downloadExtension} file`], ["text_file_create is required within the Agent and parent tool permissions"]);
+  }
   if (files.length) {
     const scopes = [normalizeWorkspacePathScope(input.orchestratorBinding.workspace_policy, input.orchestratorBinding.workspace_policy),
       ...(input.parentTasks || []).map((task) => normalizeWorkspacePathScope(task.permission_ceiling, { read: task.permission_ceiling.workspace_read, write: task.permission_ceiling.workspace_write })), bindingScope];
@@ -89,6 +202,7 @@ export function prepareAgentTaskFileContract(input: {
     }
     if (gaps.length) throw new AgentTaskFileCapabilityError(input.name, files, gaps);
   }
-  const expectedOutput = files.length ? { ...(input.expectedOutput || {}), expected_artifacts: [...new Set([...expectedContractArtifacts(input.expectedOutput), ...files])] } : input.expectedOutput || {};
+  const expectedOutput: Record<string, unknown> = { ...(input.expectedOutput || {}), ...(downloadExtension ? { required_download_extension: downloadExtension } : {}),
+    ...(files.length ? { expected_artifacts: [...new Set([...expectedContractArtifacts(input.expectedOutput), ...files])] } : {}) };
   return { effectiveTools, workspaceWrite, bindingScope, expectedOutput };
 }

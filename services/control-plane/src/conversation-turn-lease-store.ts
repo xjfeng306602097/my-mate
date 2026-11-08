@@ -2,6 +2,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { randomUUID } from "node:crypto";
+import { EventEmitter } from "node:events";
 import { CONVERSATION_TURN_LEASES_DIR } from "./config.js";
 import { isConversationCompatibilityWriteDisabled } from "./relational/compatibility-write-gate.js";
 import { nowIso } from "./utils.js";
@@ -115,7 +116,10 @@ function observedTtlMs(lease: ConversationTurnLease): number {
 }
 
 function active(lease: ConversationTurnLease | null, legacyNow = Date.now()): boolean {
-  if (!lease || lease.status !== "active") return false;
+  if (!lease || lease.status !== "active") {
+    if (lease) heartbeatObservations.delete(lease.lease_id);
+    return false;
+  }
   if (lease.schema_version === 1) return Date.parse(lease.expires_at) > legacyNow;
   const nowNs = process.hrtime.bigint();
   const heartbeat = observedHeartbeat(lease);
@@ -126,7 +130,9 @@ function active(lease: ConversationTurnLease | null, legacyNow = Date.now()): bo
   }
   const elapsedMs = Number(nowNs - observed.observed_at_ns) / 1_000_000;
   if (elapsedMs < observedTtlMs(lease)) return true;
-  heartbeatObservations.delete(lease.lease_id);
+  // Keep the expired observation until a heartbeat changes or the lease is
+  // released; deleting it makes the next reader treat this same stale lease
+  // as newly observed and alive for another TTL.
   return false;
 }
 
@@ -326,6 +332,31 @@ export function renewConversationTurnLease(lease: ConversationTurnLease, ttlMs?:
   return renewed;
 }
 
+const cancellationEvents = new EventEmitter();
+
+/** Local wakeup follows durable cancellation; other processes still poll the lease. */
+export function subscribeConversationTurnCancellation(lease: ConversationTurnLease, listener: (current: ConversationTurnLease) => void): () => void {
+  const receive = (current: ConversationTurnLease) => {
+    if (current.workspace_id === lease.workspace_id && current.session_id === lease.session_id
+      && current.fencing_token === lease.fencing_token && current.cancel_requested_at) listener(current);
+  };
+  cancellationEvents.on(lease.lease_id, receive);
+  try {
+    const current = getConversationTurnLease(lease.workspace_id, lease.session_id);
+    if (current?.lease_id === lease.lease_id) receive(current);
+  } catch (error) { cancellationEvents.off(lease.lease_id, receive); throw error; }
+  // Cancellation latency must not scale with the 30-minute ownership TTL.
+  // Reads only; durable heartbeat writes retain their existing cadence.
+  const poll = setInterval(() => {
+    try {
+      const current = getConversationTurnLease(lease.workspace_id, lease.session_id);
+      if (current?.lease_id === lease.lease_id) receive(current);
+    } catch { /* The ownership heartbeat still fences unavailable leases. */ }
+  }, 1_000);
+  poll.unref();
+  return () => { clearInterval(poll); cancellationEvents.off(lease.lease_id, receive); };
+}
+
 export function requestConversationTurnCancellation(input: {
   workspaceId: string;
   sessionId: string;
@@ -334,7 +365,7 @@ export function requestConversationTurnCancellation(input: {
 }): ConversationTurnLease | null {
   const relationalCurrent = readPrimaryConversationTurnLease(input.sessionId);
   if (relationalCurrent !== undefined) {
-    if (!isConversationTurnLeaseActive(relationalCurrent)) return null;
+    if (relationalCurrent?.workspace_id !== input.workspaceId || !isConversationTurnLeaseActive(relationalCurrent)) return null;
     if (input.requestId?.trim() && relationalCurrent!.request_id !== input.requestId.trim()) return null;
     const requested: ConversationTurnLease = {
       ...relationalCurrent!,
@@ -343,6 +374,7 @@ export function requestConversationTurnCancellation(input: {
     };
     if (!updatePrimaryConversationTurnLease(requested)) return null;
     if (!isConversationCompatibilityWriteDisabled()) writeLease(leasePath(requested.workspace_id, requested.session_id), requested);
+    cancellationEvents.emit(requested.lease_id, requested);
     return requested;
   }
   const filePath = leasePath(input.workspaceId, input.sessionId);
@@ -355,6 +387,7 @@ export function requestConversationTurnCancellation(input: {
     cancel_reason: input.reason.trim().slice(0, 2_000) || "Conversation interruption requested.",
   };
   writeLease(filePath, requested);
+  cancellationEvents.emit(requested.lease_id, requested);
   return requested;
 }
 

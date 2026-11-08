@@ -28,6 +28,7 @@ import type { PlannerInvocationOptions, PlannerProvider } from "./provider.js";
 import { buildPlannerNodeContract } from "./node-contract.js";
 import { narrowToolsToExplicitPermissionIntent } from "../permission-intent.js";
 import { resolveExplicitDagIntentTopology } from "../dag-intent-topology.js";
+import { withoutNegatedReviewRequests } from "../orchestration-signals.js";
 
 const STOP_WORDS = new Set([
   "a",
@@ -738,7 +739,8 @@ const EXPLICIT_AGENT_ROLES: ExplicitAgentRole[] = [
 ];
 
 function explicitAgentRoles(intent: string): ExplicitAgentRole[] {
-  return EXPLICIT_AGENT_ROLES.filter((role) => role.intentPatterns.some((pattern) => pattern.test(intent)));
+  return EXPLICIT_AGENT_ROLES.filter((role) => role.intentPatterns.some((pattern) =>
+    pattern.test(role.id === "review" ? withoutNegatedReviewRequests(intent) : intent)));
 }
 
 function agentMatchesExplicitRole(agent: PlannerAgentRecord, role: ExplicitAgentRole): boolean {

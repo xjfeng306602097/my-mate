@@ -1,5 +1,7 @@
 import type {
+  AgentDagRecord,
   SessionRecord,
+  TaskCheckpointRecord,
   TaskExecutionRoutePreference,
   TaskExecutionRoutePreferenceInput,
 } from "./types.js";
@@ -78,12 +80,16 @@ export function setTaskExecutionRoutePreference(
   return preference;
 }
 
-export function taskExecutionRouteLocked(session: SessionRecord): boolean {
+export function taskExecutionRouteLocked(
+  session: SessionRecord,
+  execution: { dagStatus?: AgentDagRecord["status"]; checkpointStatus?: TaskCheckpointRecord["status"] } = {},
+): boolean {
   return Boolean(
-    session.confirmed_proposal_id ||
-    session.latest_run_id ||
     session.active_run_ids.length ||
-    ["running", "failed", "cancelled"].includes(session.status),
+    ["running", "waiting_human", "failed", "cancelled"].includes(session.status) ||
+    ["running", "waiting_human", "paused", "failed", "cancelled"].includes(execution.dagStatus || "") ||
+    ["in_progress", "resumable", "waiting_human", "failed"].includes(execution.checkpointStatus || "") ||
+    (session.status !== "completed" && (session.confirmed_proposal_id || session.latest_run_id)),
   );
 }
 

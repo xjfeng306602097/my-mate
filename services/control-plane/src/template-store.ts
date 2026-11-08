@@ -18,6 +18,7 @@ import { validateWorkflowTemplate } from "./validators.js";
 import {
   createAgentBindingSnapshot,
   getAgentDefinition,
+  getAgentVersion,
   normalizeAgentBindingSnapshot,
   rebindAgentBindingSnapshot,
 } from "./agent-runtime-store.js";
@@ -707,9 +708,12 @@ export function createNextTemplateVersion(
 }
 
 const EXPORT_REDACTED_KEY = /(?:secret|password|credential|api[_-]?key|private[_-]?key|authorization|cookie|provider_connection|connection_revision|workspace_id|workspace_scope|host_path|runtime_credential|(?:^|[_-])(?:access|refresh)?[_-]?token$)/iu;
+const EXPORT_LOCAL_KEYS = new Set(["__proto__", "constructor", "prototype", "promoted_from", "source_objective", "source_message_id", "planner_context"]);
+// Only metadata consumed by the definition or by portable discovery belongs in the bundle.
+const PORTABLE_METADATA_KEYS = ["state_schema", "initial_state", "model_hints", "domain", "tags"] as const;
 
 function sanitizeExportValue(value: unknown, key?: string): unknown {
-  if (key && EXPORT_REDACTED_KEY.test(key)) return undefined;
+  if (key && (EXPORT_REDACTED_KEY.test(key) || EXPORT_LOCAL_KEYS.has(key))) return undefined;
   if (Array.isArray(value)) return value.map((item) => sanitizeExportValue(item));
   if (isPlainObject(value)) {
     const output: Record<string, unknown> = {};
@@ -722,9 +726,27 @@ function sanitizeExportValue(value: unknown, key?: string): unknown {
   return value;
 }
 
-function portableNodes(template: WorkflowTemplateRecord): WorkflowTemplateRecord["nodes"] {
+function portableMetadata(metadata: Record<string, unknown> | undefined): Record<string, unknown> {
+  return Object.fromEntries(PORTABLE_METADATA_KEYS.flatMap((key) => {
+    if (!metadata || !Object.hasOwn(metadata, key)) return [];
+    const value = sanitizeExportValue(metadata[key]);
+    return value === undefined ? [] : [[key, value]];
+  }));
+}
+
+function portableNodes(template: WorkflowTemplateRecord, resolveWorkspaceBindings = false): WorkflowTemplateRecord["nodes"] {
   return template.nodes.map((node) => {
     const { agent_profile: _legacyAgentProfile, openclaw_agent_id: _legacyOpenClaw, ...portableNode } = node as WorkflowTemplateRecord["nodes"][number] & { agent_profile?: string | null; openclaw_agent_id?: string | null };
+    const config = (sanitizeExportValue(node.config) || {}) as Record<string, unknown>;
+    // Keep the reviewer role without taking its source Agent or model connection along.
+    if (resolveWorkspaceBindings && node.type === "agent_task" && config.agent_role !== "reviewer") {
+      const agent = node.agent_id && !node.agent_binding_snapshot?.agent_role
+        ? getAgentDefinition(node.agent_id, template.workspace_scope) : null;
+      const version = node.agent_version ?? agent?.published_version ?? agent?.latest_version;
+      const agentRole = node.agent_binding_snapshot?.agent_role ?? (node.agent_id && version
+        ? getAgentVersion(node.agent_id, version, template.workspace_scope)?.role : null);
+      if (agentRole === "reviewer") config.agent_role = "reviewer";
+    }
     return {
       ...portableNode,
       // Agent bindings and provider connections are Workspace-local. A consumer
@@ -732,7 +754,7 @@ function portableNodes(template: WorkflowTemplateRecord): WorkflowTemplateRecord
       agent_id: null,
       agent_version: null,
       agent_binding_snapshot: null,
-      config: (sanitizeExportValue(node.config) || {}) as Record<string, unknown>,
+      config,
     };
   });
 }
@@ -752,9 +774,9 @@ function exportTemplateFromRecord(template: WorkflowTemplateRecord): WorkflowTem
       description: template.description,
       input_schema: (sanitizeExportValue(template.input_schema) || {}) as Record<string, unknown>,
       policy: (sanitizeExportValue(template.policy) || {}) as WorkflowTemplateRecord["policy"],
-      nodes: portableNodes(template),
-      edges: template.edges.map((edge) => ({ ...edge })),
-      metadata: (sanitizeExportValue(template.metadata) || {}) as Record<string, unknown>,
+      nodes: portableNodes(template, true),
+      edges: template.edges.map((edge) => sanitizeExportValue(edge) as typeof edge),
+      metadata: portableMetadata(template.metadata),
     },
   };
 }
@@ -817,7 +839,7 @@ export function importTemplate(input: ImportTemplateRequest | unknown): Workflow
   const name = typeof body.name === "string" && body.name.trim() ? body.name.trim() : parsed.payload.name;
   const description = typeof body.description === "string" ? body.description : parsed.payload.description;
   const metadata = {
-    ...parsed.payload.metadata,
+    ...portableMetadata(parsed.payload.metadata),
     ...(isPlainObject(body.metadata) ? body.metadata : {}),
     import_source: parsed.source
       ? { ...parsed.source, exported_at: parsed.exportedAt }

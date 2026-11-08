@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { resolveAgentCapabilities } from "../src/agent-capability-resolver.js";
 import { buildProposalAgentRequirements } from "../src/dag-proposal-store.js";
-import { getPublishedAgentVersion, upsertAgentDefinition } from "../src/agent-runtime-store.js";
+import { createAgentBindingSnapshot, getPublishedAgentVersion, upsertAgentDefinition } from "../src/agent-runtime-store.js";
 import {
   answerMissionInterviewQuestion,
   evaluateInterviewPolicy,
@@ -134,8 +134,8 @@ test("Execution Shape separates temporary delegation from a durable DAG and pres
 
   const delegatedRevision = synchronizeMissionEvolution({ missionSpec: missionSpec({ sourceBrief: "Run two research agents in parallel and summarize their findings." }) }).revision;
   const delegated = evaluateExecutionShapePolicy({ revision: delegatedRevision, interviewDecision: skipInterview(delegatedRevision), autonomyMode: "assisted" });
-  assert.equal(delegated.recommended_shape, "delegated");
-  assert.equal(delegated.selected_shape, "delegated");
+  assert.equal(delegated.recommended_shape, "durable_dag");
+  assert.equal(delegated.selected_shape, null);
 
   const dagRevision = synchronizeMissionEvolution({ missionSpec: missionSpec({ sourceBrief: "Build a long-running multi-agent workflow with checkpoints, reviewer acceptance, and recovery." }) }).revision;
   const dag = synchronizeExecutionShapeDecision({ revision: dagRevision, interviewDecision: skipInterview(dagRevision), autonomyMode: "assisted" });
@@ -153,7 +153,7 @@ test("Execution Shape separates temporary delegation from a durable DAG and pres
   assert.equal(listExecutionShapeDecisions("session-p0").length, 2);
 });
 
-test("Execution Shape exposes a dynamic Proposal source without confirming or launching it", () => {
+test("Execution Shape keeps unassigned multi-step work direct and exposes an explicit Proposal", () => {
   const eligibleRevision = synchronizeMissionEvolution({
     missionSpec: missionSpec({
       sessionId: "session-workflow-suggestion",
@@ -166,10 +166,10 @@ test("Execution Shape exposes a dynamic Proposal source without confirming or la
     interviewDecision: skipInterview(eligibleRevision),
     autonomyMode: "assisted",
   });
-  assert.equal(suggested.recommended_shape, "durable_dag");
-  assert.equal(suggested.selected_shape, null);
-  assert.equal(suggested.proposal_source, "dynamic");
-  assert.equal(suggested.selection_status, "recommended");
+  assert.equal(suggested.recommended_shape, "direct");
+  assert.equal(suggested.selected_shape, "direct");
+  assert.equal(suggested.proposal_source, null);
+  assert.equal(suggested.selection_status, "automatic");
 
   const explicitRevision = synchronizeMissionEvolution({
     missionSpec: missionSpec({
@@ -239,9 +239,29 @@ test("Agent Capability Resolver binds only a ready Agent and exposes real capabi
   const dynamicSkill = resolveAgentCapabilities({ workspaceId: "default", missionId: "session-p0", sessionId: "session-p0", missionRevisionId: "revision-dynamic-skill", requirements: [{ ...requirement, requirement_id: "coding-node", required_skills: ["coding-agent"] }], availableToolNames: ["workspace_read_text"] });
   assert.equal(dynamicSkill.status, "ready", JSON.stringify({ candidates: dynamicSkill.candidates, gaps: dynamicSkill.gaps }, null, 2));
 
-  const blocked = resolveAgentCapabilities({ workspaceId: "default", missionId: "session-p0", sessionId: "session-p0", missionRevisionId: "revision-2", requirements: [{ ...requirement, requirement_id: "pdf-node", required_skills: ["artifact-pdf"] }], availableToolNames: ["workspace_read_text"] });
+  const bundledArtifact = resolveAgentCapabilities({ workspaceId: "default", missionId: "session-p0", sessionId: "session-p0", missionRevisionId: "revision-bundled-artifact", requirements: [{ ...requirement, requirement_id: "document-node", required_skills: ["artifact-document"] }], availableToolNames: ["workspace_read_text", "workspace_list", "document_create"] });
+  assert.equal(bundledArtifact.status, "blocked", JSON.stringify({ candidates: bundledArtifact.candidates, gaps: bundledArtifact.gaps }, null, 2));
+  assert.ok(bundledArtifact.gaps.some((gap) => gap.kind === "tool" && gap.value === "document_create"));
+
+  upsertAgentDefinition({
+    agentId: "document-specialist",
+    name: "Document Specialist",
+    createdBy: "test",
+    version: {
+      role: "specialist",
+      model_policy: { deployment_id: null, provider_connection_id: connection.connection_id, model: "p0-model", allow_runtime_override: false },
+      tool_policy: { allowed_tools: ["workspace_read_text", "workspace_list", "document_create"], denied_tools: [], max_tool_rounds: 8 },
+      workspace_policy: { read: true, write: false, allowed_project_ids: [] },
+      metadata: { capability_tags: ["spreadsheet"] },
+    },
+  });
+  const repairedArtifact = resolveAgentCapabilities({ workspaceId: "default", missionId: "session-p0", sessionId: "session-p0", missionRevisionId: "revision-artifact-repaired", requirements: [{ ...requirement, requirement_id: "document-repaired", preferred_agent_id: "document-specialist", required_skills: ["artifact-document"] }], availableToolNames: ["workspace_read_text", "workspace_list", "document_create"] });
+  assert.equal(repairedArtifact.status, "ready", JSON.stringify(repairedArtifact.gaps));
+  assert.equal(repairedArtifact.selected_bindings["document-repaired"]?.agent_id, "document-specialist");
+
+  const blocked = resolveAgentCapabilities({ workspaceId: "default", missionId: "session-p0", sessionId: "session-p0", missionRevisionId: "revision-2", requirements: [{ ...requirement, requirement_id: "unknown-skill-node", required_skills: ["skill-not-installed"] }], availableToolNames: ["workspace_read_text"] });
   assert.equal(blocked.status, "blocked");
-  assert.ok(blocked.gaps.some((gap) => gap.kind === "skill" && gap.value === "artifact-pdf"));
+  assert.ok(blocked.gaps.some((gap) => gap.kind === "skill" && gap.value === "skill-not-installed"));
 
   const roleBlocked = resolveAgentCapabilities({
     workspaceId: "default",
@@ -290,6 +310,49 @@ test("Agent Capability Resolver binds only a ready Agent and exposes real capabi
   assert.equal(pinnedBlocked.status, "blocked");
   assert.equal(pinnedBlocked.selected_bindings["pinned-v1-node"], null);
   assert.ok(pinnedBlocked.gaps.some((gap) => gap.kind === "tool" && gap.value === "workspace_run_command"));
+});
+
+for (const scenario of [
+  { name: "enabled web tools satisfy research without a metadata label", ready: true },
+  { name: "a missing Agent tool still blocks research", ready: false, allowedTools: ["web_search"] },
+  { name: "a node whitelist cannot borrow another tool from the Agent", ready: false, requiredTools: ["web_search"] },
+  { name: "an Agent denial still blocks research", ready: false, deniedTools: ["web_fetch"] },
+  { name: "a disabled registry tool still blocks research", ready: false, availableTools: ["web_search"] },
+  { name: "the Main Agent delegation ceiling still blocks research", ready: false, parentTools: ["web_search"] },
+  { name: "an unknown specialist label is not inferred from web tools", ready: false, tag: "industry_expert" },
+  { name: "a published specialist label remains supported", ready: true, tag: "industry_expert", declaredTags: ["industry_expert"] },
+]) test(`Agent operational capabilities: ${scenario.name}`, () => {
+  resetTestRoot();
+  const connection = upsertProviderConnection({ connection_id: "research-provider", name: "Research Provider", agent_runtime: "glm", provider: "glm",
+    protocol: "openai-compatible", base_url: "https://provider.example", models: ["research-model"], default_model: "research-model", api_key: "test-secret",
+    credential_source: "managed", credential_env: "GLM_API_KEY", status: "active", metadata: {} });
+  recordProviderConnectionVerification(connection.connection_id, { status: "verified", tested_at: new Date().toISOString(), detail: "test", duration_ms: 1, model: "research-model" });
+  const tools = ["web_search", "web_fetch"];
+  upsertAgentDefinition({ agentId: "general-research-worker", name: "General worker", createdBy: "test", version: {
+    role: "worker", model_policy: { deployment_id: null, provider_connection_id: connection.connection_id, model: "research-model", allow_runtime_override: false },
+    tool_policy: { allowed_tools: scenario.allowedTools || tools, denied_tools: scenario.deniedTools || [], max_tool_rounds: 8 },
+    workspace_policy: { read: false, write: false, allowed_project_ids: [] }, metadata: { capability_tags: scenario.declaredTags || [] },
+  } });
+  const binding = createAgentBindingSnapshot({ agentId: "general-research-worker", agentVersion: 1 });
+  const requirement: AgentRequirement = { requirement_id: "research", node_id: "research", preferred_agent_id: "general-research-worker",
+    preferred_agent_version: 1, role: "worker", capability_tags: [scenario.tag || "web_research"], required_skills: [],
+    required_tools: scenario.requiredTools || tools, required_tools_explicit: true,
+    model_constraints: { provider_connection_id: null, model: null, minimum_context_window: null }, memory_policy: {},
+    permission_policy: { workspace_read: false, workspace_write: false, autonomy_ceiling: null }, isolation_requirement: "auto", input_contract: {}, output_contract: {} };
+  const plan = resolveAgentCapabilities({ workspaceId: "default", missionId: "research-mission", sessionId: "research-session", missionRevisionId: "r1",
+    requirements: [requirement], availableToolNames: scenario.availableTools || tools,
+    ...(scenario.parentTools ? { orchestratorBinding: { ...binding, tool_policy: { ...binding.tool_policy, allowed_tools: scenario.parentTools } } } : {}),
+  });
+  assert.equal(plan.status, scenario.ready ? "ready" : "blocked", JSON.stringify(plan.gaps));
+  const candidate = plan.candidates.research!.find(item => item.agent_id === "general-research-worker")!;
+  assert.equal(candidate.readiness, scenario.ready ? "ready" : "blocked");
+  if (scenario.ready) {
+    assert.ok(candidate.matched_capabilities.includes(scenario.tag || "web_research"));
+    assert.equal(plan.gaps.length, 0);
+  } else {
+    assert.equal(plan.selected_bindings.research, null);
+    assert.ok(plan.gaps.some(gap => gap.blocking));
+  }
 });
 
 test("DAG proposal derives Workspace permissions only from declared Workspace tools", () => {

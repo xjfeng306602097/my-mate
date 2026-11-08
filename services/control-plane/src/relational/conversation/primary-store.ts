@@ -13,6 +13,7 @@ import type { ConversationTurnLease } from "../../conversation-turn-lease-store.
 import type { ConversationRequestReceipt } from "../../conversation-request-receipt-store.js";
 import type { ConversationCodingTransaction, CodingOperationLedgerEntry } from "../../conversation-coding-workspace.js";
 import type { SessionBulkArchiveOperation, SessionBulkArchiveResult } from "../../session-bulk-operation-store.js";
+import { activeWorkflowRuntimeTransactionDatabase } from "../workflow/transaction-scope.js";
 
 type SqlRow = Record<string, unknown>;
 
@@ -95,6 +96,8 @@ function assertSchemaAndCutover(database: RelationalDatabase): boolean {
  * present, malformed schema/evidence is an explicit error, never a fallback.
  */
 export function withConversationRelationalPrimary<T>(operation: (database: RelationalDatabase) => T, options: { readonly write?: boolean } = {}): T | undefined {
+  const scoped = activeWorkflowRuntimeTransactionDatabase(databasePath());
+  if (scoped) return assertSchemaAndCutover(scoped) ? operation(scoped) : undefined;
   if (getJsonStorageBackendKind() !== "sqlite") return undefined;
   const target = databasePath();
   if (!fs.existsSync(target)) return undefined;
@@ -255,22 +258,34 @@ export function listPrimarySessionMessages(sessionId: string): SessionMessageRec
     .all(sessionId).map(readMessageRow));
 }
 
+export function listPrimarySessionUserMessageSources(sessionId: string): Pick<SessionMessageRecord, "message_id" | "created_at">[] | undefined {
+  return withConversationRelationalPrimary(database => database.prepare("SELECT message_id, created_at FROM session_messages WHERE session_id = ? AND role = 'user' ORDER BY created_at ASC, message_id ASC")
+    .all(sessionId).map(value => {
+      const source = value as SqlRow;
+      return { message_id: String(source.message_id), created_at: String(source.created_at) };
+    }));
+}
+
 export function listRecentPrimarySessionMessages(sessionId: string, limit: number): SessionMessageRecord[] | undefined {
-  return withConversationRelationalPrimary((database) => database.prepare("SELECT message_id, session_id, metadata_json FROM session_messages WHERE session_id = ? ORDER BY message_id DESC LIMIT ?")
+  return withConversationRelationalPrimary((database) => database.prepare("SELECT message_id, session_id, metadata_json FROM session_messages WHERE session_id = ? ORDER BY created_at DESC, message_id DESC LIMIT ?")
     .all(sessionId, limit).map(readMessageRow));
 }
 
 export function listPrimarySessionMessagesDescending(sessionId: string): SessionMessageRecord[] | undefined {
-  return withConversationRelationalPrimary((database) => database.prepare("SELECT message_id, session_id, metadata_json FROM session_messages WHERE session_id = ? ORDER BY message_id DESC")
+  return withConversationRelationalPrimary((database) => database.prepare("SELECT message_id, session_id, metadata_json FROM session_messages WHERE session_id = ? ORDER BY created_at DESC, message_id DESC")
     .all(sessionId).map(readMessageRow));
 }
 
 export function listPrimarySessionMessagePage(sessionId: string, beforeMessageId: string, limit: number): SessionMessageRecord[] | undefined {
   return withConversationRelationalPrimary((database) => {
+    const cursor = beforeMessageId
+      ? row(database.prepare("SELECT created_at FROM session_messages WHERE session_id = ? AND message_id = ?").get(sessionId, beforeMessageId))
+      : null;
+    if (beforeMessageId && !cursor) return [];
     const statement = beforeMessageId
-      ? database.prepare("SELECT message_id, session_id, metadata_json FROM session_messages WHERE session_id = ? AND message_id < ? ORDER BY message_id DESC LIMIT ?")
-      : database.prepare("SELECT message_id, session_id, metadata_json FROM session_messages WHERE session_id = ? ORDER BY message_id DESC LIMIT ?");
-    const values = beforeMessageId ? statement.all(sessionId, beforeMessageId, limit) : statement.all(sessionId, limit);
+      ? database.prepare("SELECT message_id, session_id, metadata_json FROM session_messages WHERE session_id = ? AND (created_at, message_id) < (?, ?) ORDER BY created_at DESC, message_id DESC LIMIT ?")
+      : database.prepare("SELECT message_id, session_id, metadata_json FROM session_messages WHERE session_id = ? ORDER BY created_at DESC, message_id DESC LIMIT ?");
+    const values = beforeMessageId ? statement.all(sessionId, cursor!.created_at, beforeMessageId, limit) : statement.all(sessionId, limit);
     return values.map(readMessageRow);
   });
 }

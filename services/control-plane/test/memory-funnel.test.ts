@@ -31,8 +31,8 @@ test("Memory funnel classifies a fixed corpus and records use only from recommen
   });
   const pending = createMemoryCandidate({
     proposed_memory: {
-      scope_kind: "user",
-      scope_id: "funnel-owner",
+      scope_kind: "workspace",
+      scope_id: "default",
       kind: "decision",
       content: "We decided to use TypeScript.",
     },

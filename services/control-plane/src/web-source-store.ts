@@ -5,9 +5,10 @@ import { getJsonStorageBackend } from "./storage-backend.js";
 import { ensureDir, nowIso } from "./utils.js";
 import { getSession } from "./session-store.js";
 import { appendConversationEvent } from "./conversation-event-store.js";
+import { unavailableWebPage } from "./web-page-status.js";
 import type { ConversationActionRecord, SessionRecord } from "./types.js";
 
-export type WebSourceKind = "search_result" | "page" | "document" | "browser_snapshot";
+export type WebSourceKind = "search_result" | "native_search" | "page" | "document" | "browser_snapshot";
 export type WebSourceUsability = "usable" | "login_or_challenge" | "empty" | "snippet_only";
 
 export interface WebSourceRecord {
@@ -111,13 +112,14 @@ function sourcePayload(action: ConversationActionRecord, session: SessionRecord)
     if (!item || typeof item !== "object") return [];
     const value = item as Record<string, unknown>; const url = String(value.url || "").trim(); if (!url) return [];
     const title = text(value.title, 500); const snippet = text(value.description ?? value.snippet, 1_000); const body = `${title}\n${snippet}`;
-    return [{ ...base, kind: "search_result" as const, url, canonical_url: canonicalUrl(url), title, snippet, provider: typeof result.provider === "string" ? result.provider : null, query: typeof result.query === "string" ? result.query : null, rank: Number.isFinite(Number(value.position ?? index + 1)) ? Number(value.position ?? index + 1) : index + 1, content_digest: digestOf(body), content_bytes: Buffer.byteLength(body) , usability: "snippet_only" as const }];
+    return [{ ...base, kind: result.native_search === true ? "native_search" as const : "search_result" as const, url, canonical_url: canonicalUrl(url), title, snippet, provider: typeof result.provider === "string" ? result.provider : null, query: typeof result.query === "string" ? result.query : null, rank: Number.isFinite(Number(value.position ?? index + 1)) ? Number(value.position ?? index + 1) : index + 1, content_digest: digestOf(body), content_bytes: Buffer.byteLength(body) , usability: "snippet_only" as const }];
   });
   if ((action.tool_name === "web_fetch" || action.tool_name === "browser_snapshot") && result.ok !== false) {
     const url = String(result.url || action.arguments.url || "").trim(); if (!url) return [];
     const title = text(result.title, 500); const content = text(result.content ?? result.text, 100_000); const snippet = content.slice(0, 1_000);
-    const challenge = /(?:captcha|verify (?:you are )?human|access denied|登录|验证码|安全检查|checking your browser)/iu.test(`${title}\n${content}`);
-    const usability: WebSourceUsability = challenge ? "login_or_challenge" : content.length >= 120 ? "usable" : "empty";
+    const unavailable = unavailableWebPage(title, content);
+    const challenge = unavailable === "challenge" || /(?:captcha|verify (?:you are )?human|access denied|登录|验证码|安全检查|checking your browser)/iu.test(`${title}\n${content}`);
+    const usability: WebSourceUsability = challenge ? "login_or_challenge" : unavailable === "not_found" ? "empty" : content.length >= 120 ? "usable" : "empty";
     const kind: WebSourceKind = action.tool_name === "browser_snapshot" ? "browser_snapshot" : /pdf|spreadsheet|excel|csv/iu.test(String(result.content_type || result.format || "")) ? "document" : "page";
     return [{ ...base, kind, url, canonical_url: canonicalUrl(url), title, snippet, provider: null, query: null, rank: null, content_digest: digestOf(content || `${title}\n${snippet}`), content_bytes: Buffer.byteLength(content), usability }];
   }
@@ -152,24 +154,71 @@ export function annotateWebResult(result: Record<string, unknown>, sources: WebS
 }
 export function rootSessionFor(session: SessionRecord): string { return rootSessionId(session); }
 
+function cleanCitationUrl(value: string): string {
+  return value
+    .replaceAll('\\"', '"')
+    .replaceAll('\\\\', '\\')
+    .replace(/^[\s"'`]+/u, "")
+    .replace(/[\s"'`,.;:!?}\]>]+$/u, "");
+}
+
+function citationUrlTokens(textValue: string): Array<{ value: string; start: number; end: number }> {
+  return [...textValue.matchAll(/https?:\/\/[^\s<>"'`\\]+/giu)].flatMap((match) => {
+    const raw = match[0] || "";
+    const value = cleanCitationUrl(raw);
+    if (!value) return [];
+    const offset = match.index ?? 0;
+    const start = offset + raw.indexOf(value);
+    return [{ value, start, end: start + value.length }];
+  });
+}
+
+function structuredCitationRefs(textValue: string): Array<{ label: string; start: number; end: number }> {
+  const refs: Array<{ label: string; start: number; end: number }> = [];
+  const pattern = /(?:["'`]?)(?:source_ref|source_label)(?:["'`]?)\s*[:=]\s*["'`]?\s*(S\d+)\b/giu;
+  for (const match of textValue.matchAll(pattern)) {
+    const label = String(match[1]).toUpperCase();
+    const offset = match.index ?? 0;
+    const valueStart = offset + match[0].lastIndexOf(match[1]!);
+    refs.push({ label, start: valueStart, end: valueStart + match[1]!.length });
+  }
+  return refs;
+}
+
 export function resolveWebCitations(session: SessionRecord, content: Record<string, unknown>): Record<string, unknown> {
   if (typeof content.text !== "string") return content;
   const textValue = content.text;
   const sources = listWebSources(rootSessionId(session));
   const byLabel = new Map(sources.map((source) => [source.label.toUpperCase(), source]));
+  const byCanonicalUrl = new Map(sources.map((source) => [source.canonical_url, source]));
   const citations: Array<Record<string, unknown>> = [];
+  const citationKeys = new Set<string>();
   const unknown: string[] = [];
+  const addCitation = (source: WebSourceRecord, start: number, end: number, kind: "label" | "url" | "structured_ref"): void => {
+    const key = `${source.source_id}:${start}:${end}`;
+    if (citationKeys.has(key)) return;
+    citationKeys.add(key);
+    citations.push({ label: source.label, source_id: source.source_id, url: source.url, title: source.title, start, end, kind });
+  };
   const pattern = /(?:\[|［)(S\d+)(?:\]|］)/giu;
   for (const match of textValue.matchAll(pattern)) {
     const label = String(match[1]).toUpperCase();
     const source = byLabel.get(label);
     const start = match.index ?? 0;
     if (!source) { unknown.push(label); continue; }
-    citations.push({ label, source_id: source.source_id, url: source.url, title: source.title, start, end: start + match[0].length });
+    addCitation(source, start, start + match[0].length, "label");
   }
-  const urls = [...textValue.matchAll(/https?:\/\/[^\s)\]>]+/giu)].map((match) => match[0]);
+  for (const ref of structuredCitationRefs(textValue)) {
+    const source = byLabel.get(ref.label);
+    if (source) addCitation(source, ref.start, ref.end, "structured_ref");
+  }
+  const urlTokens = citationUrlTokens(textValue);
+  for (const token of urlTokens) {
+    const source = byCanonicalUrl.get(canonicalUrl(token.value));
+    if (source) addCitation(source, token.start, token.end, "url");
+  }
   const registeredUrls = new Set(sources.map((source) => source.canonical_url));
-  const unregisteredUrls = urls.filter((url) => !registeredUrls.has(canonicalUrl(url)));
+  const unregisteredUrls = urlTokens.map((token) => token.value).filter((url) => !registeredUrls.has(canonicalUrl(url)));
   if (!sources.length && !citations.length && !unknown.length && !unregisteredUrls.length) return content;
   return { ...content, citations, citation_check: { cited: citations.length, unknown_labels: [...new Set(unknown)], unregistered_urls: [...new Set(unregisteredUrls)], usable_sources_available: sources.filter((source) => source.usability === "usable").length } };
 }

@@ -1,0 +1,39 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content">
+  <meta name="theme-color" content="#f5f7f4">
+  <title>My Mate · 手机会话</title>
+  <link rel="icon" href="/icon.svg" type="image/svg+xml">
+  <link rel="manifest" href="/manifest.webmanifest">
+  <link rel="stylesheet" href="/mobile.css">
+  <script type="module" src="/mobile.js"></script>
+</head>
+<body>
+  <header class="topbar"><button id="back" class="icon-button" aria-label="返回会话列表" hidden>←</button><a class="brand" href="/">my mate<span>手机会话</span></a><span id="connection" role="status">正在连接</span><button id="logout" class="quiet" hidden>断开配对</button></header>
+  <main>
+    <section id="link" class="pairing" hidden>
+      <div class="mark" aria-hidden="true">m.</div><p class="eyebrow">连接你的电脑</p><h1>在手机上接着聊</h1>
+      <p class="muted">在电脑端打开 My Mate 的 Settings → Phone access，点击 Show pairing QR。</p>
+      <button id="scan-start" class="primary" type="button">扫描配对二维码</button>
+      <button id="scan-cancel" class="quiet" type="button" hidden>取消扫码</button>
+      <button id="link-retry" class="quiet" type="button" hidden>重新连接</button>
+      <button id="link-forget" class="quiet" type="button" hidden>连接其他电脑</button>
+      <video id="scan-camera" playsinline muted hidden aria-label="二维码扫描取景器"></video>
+      <p id="link-message" class="muted" role="status"></p>
+      <button id="link-manual" class="quiet" type="button">手动填写地址</button>
+    </section>
+    <section id="pairing" class="pairing" hidden>
+      <div class="mark" aria-hidden="true">m.</div><p class="eyebrow">连接你的电脑</p><h1>工作在电脑上继续。<br>你可以随时接着聊。</h1>
+      <p class="muted">在电脑端打开 Settings → Phone access，生成一次性配对码。</p>
+      <form id="pair-form"><label for="device-name">这台设备的名称</label><input id="device-name" value="我的手机" maxlength="80" autocomplete="nickname" required><label for="pair-code">配对码</label><input id="pair-code" placeholder="输入电脑上显示的 12 位配对码" maxlength="24" autocomplete="one-time-code" autocapitalize="characters" spellcheck="false" required><button class="primary" type="submit">连接电脑</button></form>
+      <p class="muted small">模型和工具在电脑上运行。电脑需要保持开机、联网，并运行 My Mate。</p>
+    </section>
+    <section id="sessions" hidden><div class="page-heading"><div><p class="eyebrow">接着上次的工作</p><h1>你的会话</h1></div><button id="refresh" class="quiet">刷新</button></div><form id="search-form" class="search"><input id="search" type="search" placeholder="搜索会话" aria-label="搜索会话"><button class="quiet" type="submit">搜索</button></form><div id="session-list" class="session-list"></div><p class="muted small">显示最近 100 条匹配会话，更多会话可通过搜索找到。</p></section>
+    <section id="chat" hidden><div class="chat-heading"><div><h1 id="chat-title"></h1><p id="task-status" role="status">正在读取会话</p></div><button id="approvals-button" class="quiet">待处理 <span id="approval-count">0</span></button></div><button id="older" class="quiet older" hidden>加载更早的消息</button><div id="messages" aria-label="会话消息"></div><article id="live" class="message assistant" hidden><span class="message-author">My Mate · 正在执行</span><div id="live-text"></div></article><div id="retry-box" class="notice" hidden><p>尚未确认这条消息是否送达。可先查看最新记录，再用原请求编号重试。</p><button id="retry" class="quiet">用原编号重试</button></div><div class="chat-spacer"></div><form id="composer" class="composer"><label class="sr-only" for="draft">给电脑上的会话发消息</label><textarea id="draft" rows="2" placeholder="给这条会话补充一句…"></textarea><div class="composer-actions"><span id="composer-hint">任务在电脑上执行</span><button id="resume" type="button" class="quiet" hidden>继续任务</button><button id="stop" type="button" class="danger" hidden>停止</button><button id="send" type="submit" class="primary">发送 ↑</button></div></form></section>
+    <p id="error" class="error" role="alert" hidden></p>
+  </main>
+  <dialog id="approvals"><div class="dialog-heading"><div><p class="eyebrow">核对后再决定</p><h2>待处理操作</h2></div><button id="close-approvals" class="icon-button" aria-label="关闭待处理操作">×</button></div><p class="muted small">每次选择只对当前展示的这一个动作生效。</p><div id="approval-list"></div><button id="refresh-approvals" class="quiet">刷新待处理操作</button></dialog>
+</body>
+</html>

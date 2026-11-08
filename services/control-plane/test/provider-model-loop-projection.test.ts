@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { canFallbackAfterConversationEvidence, completionContractForReply, compactToolResultContent, generateProviderConversationReply, streamProviderConversationReply } from "../src/conversation-provider.js";
 import { completeConversationAction, createConversationAction } from "../src/conversation-action-store.js";
+import { executeConversationTool } from "../src/conversation-tools.js";
 import { createSession } from "../src/session-store.js";
 import { resetTestRoot } from "./helpers.js";
 import { createAgentBindingSnapshot } from "../src/agent-runtime-store.js";
@@ -9,7 +10,8 @@ import { getProviderConnection, recordProviderConnectionVerification, upsertProv
 import { normalizeModelRequirement } from "../src/provider-model-resolution.js";
 import { recordProviderCircuitFailure } from "../src/provider-circuit-breaker.js";
 
-test("model discovery remains a read-only observation across fallback and completion", () => {
+test("model discovery failures remain audited without blocking a normal terminal explanation", async () => {
+  resetTestRoot();
   const result = { tool_call_id: "model-search", tool_name: "provider_model_search", action_id: "model-search-action", is_error: true,
     content: { ok: false, code: "invalid_arguments", message: "Use an exact model ID." } };
   assert.equal(canFallbackAfterConversationEvidence({ visibleText: "", toolResults: [result] }), true);
@@ -19,7 +21,25 @@ test("model discovery remains a read-only observation across fallback and comple
     finishReason: "stop", continuationLimitReached: false, toolRoundLimitReached: false, toolResults: [result],
   });
   assert.equal(contract.status, "satisfied");
+  assert.match(contract.evidence_warnings!.join(" "), /provider_model_search: invalid_arguments/u);
   assert.deepEqual(contract.failed_action_ids, [result.action_id]);
+  const session = createSession({ initial_message: "Find the exact fixture-unconfigured-model before starting the task." });
+  const unavailable = await executeConversationTool({ session, call: { id: "valid-model-search", name: "provider_model_search",
+    arguments: { query: "fixture-unconfigured-model", match_mode: "exact" } } });
+  assert.equal(unavailable.is_error, false);
+  assert.equal(unavailable.content.ok, true);
+  assert.deepEqual(unavailable.content.candidates, []);
+  assert.equal(canFallbackAfterConversationEvidence({ visibleText: "", toolResults: [unavailable] }), true);
+  const verifiedAbsence = completionContractForReply({
+    text: "The requested model is unavailable. Configure and verify its Provider before starting the task.",
+    finishReason: "stop", continuationLimitReached: false, toolRoundLimitReached: false, toolResults: [unavailable],
+  });
+  assert.equal(verifiedAbsence.status, "satisfied");
+  assert.deepEqual(verifiedAbsence.successful_action_ids, [unavailable.action_id]);
+  assert.equal(completionContractForReply({
+    text: "The requested model is unavailable.", finishReason: "stop", continuationLimitReached: false,
+    toolRoundLimitReached: false, requiredToolName: "provider_model_search", toolResults: [result],
+  }).status, "incomplete");
 });
 
 test("large model discovery results retain an actionable candidate and verified paging locator", () => {

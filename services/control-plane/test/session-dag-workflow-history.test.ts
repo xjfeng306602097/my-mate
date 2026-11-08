@@ -1,8 +1,9 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { addAgentDagTask, createAgentDag, saveAgentDag } from "../src/agent-orchestration-store.js";
-import { createAgentBindingSnapshot, upsertAgentDefinition } from "../src/agent-runtime-store.js";
+import { addAgentDagTask, createAgentDag, saveAgentDag, saveAgentTask } from "../src/agent-orchestration-store.js";
+import { createAgentBindingSnapshot, createAgentRun, upsertAgentDefinition } from "../src/agent-runtime-store.js";
+import { createConversationAction, markConversationActionPendingApproval } from "../src/conversation-action-store.js";
 import { recordProviderConnectionVerification, upsertProviderConnection } from "../src/provider-connection-store.js";
 import { createSession, saveSession } from "../src/session-store.js";
 import { getJson, resetTestRoot, startTestServer } from "./helpers.js";
@@ -48,6 +49,44 @@ function configureBinding() {
   });
   return { connection, binding: createAgentBindingSnapshot({ agentId: "workflow-history-agent" }) };
 }
+
+test("the main task exposes its active delegated command approval without unrelated task approvals", async () => {
+  resetTestRoot();
+  const { binding } = configureBinding();
+  const parent = createSession({ title: "Main development task" });
+  const child = createSession({ title: "Delegated development task" });
+  const unrelated = createSession({ title: "Unrelated development task" });
+  child.metadata = { ...child.metadata, parent_session_id: parent.session_id };
+  saveSession(child);
+  const dag = createAgentDag({ workspaceId: "default", sessionId: parent.session_id,
+    idempotencyKey: "delegated-approval-dag", title: "Development", objective: "Build in a sandbox", orchestratorBinding: binding, createdBy: "test" });
+  const { task, node } = addAgentDagTask({ dag, name: "Frontend", objective: "Build frontend", binding, idempotencyKey: "delegated-approval-task" });
+  const run = createAgentRun({ workspaceId: "default", kind: "workflow_node", bindingSnapshot: binding,
+    sessionId: child.session_id, workflowRunId: dag.dag_id, nodeRunId: node.node_id });
+  task.assigned_agent_run_id = run.agent_run_id;
+  saveAgentTask(task);
+  dag.status = "ready";
+  saveAgentDag(dag);
+  dag.status = "running";
+  saveAgentDag(dag);
+  dag.status = "paused";
+  saveAgentDag(dag);
+  const pending = [child, unrelated].map(session => markConversationActionPendingApproval(createConversationAction({
+    workspaceId: "default", sessionId: session.session_id, toolCallId: `network-${session.session_id}`,
+    toolName: "workspace_run_command", arguments: { command: "npm", args: ["ci"], network: "public" }, riskLevel: "T2", executor: "runtime-worker",
+  }), { type: "capability.approve", capability_id: "workspace_run_command", executor: "worker", risk_level: "T2",
+    arguments: { command: "npm", args: ["ci"], network: "public" } }));
+  const server = await startTestServer();
+  try {
+    for (const suffix of ["", "?include=summary"]) {
+      const response = await getJson(`${server.baseUrl}/api/sessions/${parent.session_id}${suffix}`);
+      assert.equal(response.status, 200);
+      assert.deepEqual(response.body.pending_approvals.map((approval: { approval_id: string }) => approval.approval_id), [pending[0].approval_id]);
+      assert.equal(response.body.pending_approvals[0].session_id, child.session_id);
+      assert.equal(response.body.pending_approvals[0].desktop_required, true);
+    }
+  } finally { await server.close(); }
+});
 
 test("Session summary preserves every same-name root DAG and prioritizes the active workflow", async () => {
   resetTestRoot();
@@ -146,7 +185,8 @@ test("Session summary preserves every same-name root DAG and prioritizes the act
     const batchedListResponse = await fetch(`${server.baseUrl}/api/sessions/${session.session_id}/workflow-runs?limit=20`);
     assert.equal(batchedListResponse.status, 200);
     const storageMetrics = batchedListResponse.headers.get("x-my-mate-storage-query") || "";
-    assert.match(storageMetrics, /paged_lists=1(?:;|$)/u);
+    assert.match(storageMetrics, /backend=file-json(?:;|$)/u);
+    assert.match(storageMetrics, /full_lists=[1-9]\d*(?:;|$)/u);
 
     const listResponse = await getJson(`${server.baseUrl}/api/sessions/${session.session_id}/workflow-runs?limit=1`);
     assert.equal(listResponse.status, 200);

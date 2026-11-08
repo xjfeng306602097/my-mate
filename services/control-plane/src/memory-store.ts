@@ -1,7 +1,10 @@
+import { memoryPrincipalId, ownsUserMemory } from "./memory-identity.js";
 import { randomUUID } from "node:crypto";
+import { equivalentMemoryContent, memoryDuplicateKey } from "./memory-equivalence.js";
+import { mergeMemorySources } from "./memory-provenance.js";
 import path from "node:path";
 import { MEMORIES_DIR, MEMORY_CANDIDATES_DIR } from "./config.js";
-import { getActivePrincipalId, getActiveWorkspaceId, hasPermission } from "./request-security.js";
+import { getActiveWorkspaceId, hasPermission } from "./request-security.js";
 import { getJsonStorageBackend } from "./storage-backend.js";
 import { appendMemoryRetrievalJournal } from "./memory-retrieval-index.js";
 import { syncMemoryKnowledgeProvider } from "./memory-knowledge-provider.js";
@@ -44,7 +47,12 @@ import {
   writePrimaryMemoryTransaction,
 } from "./relational/memory/primary-store.js";
 
-const MEMORY_KINDS = new Set<MemoryKind>(["preference", "fact", "convention", "decision", "lesson"]);
+const MEMORY_KINDS = new Set<MemoryKind>(["preference", "fact", "convention", "decision", "lesson", "feedback", "reference"]);
+
+/** Canonical kind check shared by HTTP filters, so new kinds are accepted everywhere at once. */
+export function isMemoryKind(value: string): value is MemoryKind {
+  return MEMORY_KINDS.has(value as MemoryKind);
+}
 const MEMORY_SCOPE_KINDS = new Set<MemoryScopeKind>(["user", "workspace", "project", "agent"]);
 const MEMORY_SENSITIVITIES = new Set<MemorySensitivity>(["normal", "private", "restricted"]);
 const MEMORY_SOURCE_ORIGINS = new Set<MemorySourceOrigin>([
@@ -76,6 +84,7 @@ export class MemoryStoreError extends Error {
 }
 
 export interface MemoryProposalInput {
+  expected_version?: unknown;
   scope_kind?: unknown;
   scope_id?: unknown;
   kind?: unknown;
@@ -105,7 +114,7 @@ function workspaceId(): string {
 }
 
 function actorId(fallback = "system"): string {
-  return getActivePrincipalId() || fallback;
+  return memoryPrincipalId() || fallback;
 }
 
 function workspaceDir(root: string, targetWorkspaceId = workspaceId()): string {
@@ -190,6 +199,7 @@ function normalizeSource(value: unknown, fallbackOrigin: MemorySourceOrigin): Me
     ? value as Record<string, unknown>
     : {};
   const rawMessageIds = source.message_ids;
+  if (source.references !== undefined && !Array.isArray(source.references)) throw new MemoryStoreError("memory_invalid", "Memory source references must be an array.");
   return {
     origin: enumValue(source.origin, "source.origin", MEMORY_SOURCE_ORIGINS, fallbackOrigin),
     session_id: optionalText(source.session_id, "source.session_id", 160),
@@ -199,7 +209,33 @@ function normalizeSource(value: unknown, fallbackOrigin: MemorySourceOrigin): Me
     action_id: optionalText(source.action_id, "source.action_id", 160),
     provider_id: optionalText(source.provider_id, "source.provider_id", 160),
     note: optionalText(source.note, "source.note", 500),
+    ...(Array.isArray(source.references) ? { references: source.references.slice(0, 20).map(value => {
+      if (!value || typeof value !== "object" || Array.isArray(value)) throw new MemoryStoreError("memory_invalid", "Memory source reference must be an object.");
+      const reference = value as Record<string, unknown>;
+      const title = optionalText(reference.title, "source.reference.title", 160);
+      return { session_id: requiredText(reference.session_id, "source.reference.session_id", 160),
+        message_ids: Array.isArray(reference.message_ids) ? [...new Set(reference.message_ids.map(id => requiredText(id, "source.reference.message_id", 160)))].slice(-5) : [],
+        observed_at: optionalDate(reference.observed_at, "source.reference.observed_at") || nowIso(),
+        title: title && SECRET_PATTERNS.some(pattern => pattern.test(title)) ? null : title };
+    }) } : {}),
+    ...(source.references_truncated === true ? { references_truncated: true } : {}),
   };
+}
+
+/** Add evidence without rewriting the user's chosen wording or ownership. */
+export function observeEquivalentMemory(record: MemoryRecord, incoming: MemorySource, observedBy: string): MemoryRecord | null {
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    const current = getMemory(record.memory_id);
+    if (!current || current.status !== "active" || current.scope_kind !== record.scope_kind || current.scope_id !== record.scope_id
+      || !equivalentMemoryContent(current.content, record.content, current.kind)) return null;
+    const source = mergeMemorySources(current.source, incoming, current.created_at);
+    if (source === current.source) return current;
+    try { return updateMemory(current.memory_id, { source, expected_version: current.version }, observedBy); }
+    catch (error) {
+      if (!(error instanceof MemoryStoreError) || !["memory_conflict", "memory_version_conflict"].includes(error.code) || attempt === 1) throw error;
+    }
+  }
+  return null;
 }
 
 function normalizeProposal(
@@ -215,7 +251,7 @@ function normalizeProposal(
   if ((scopeKind === "project" || scopeKind === "agent") && !requestedScopeId) {
     throw new MemoryStoreError("memory_invalid", `scope_id is required for ${scopeKind} memory.`);
   }
-  const principalId = getActivePrincipalId();
+  const principalId = memoryPrincipalId();
   if (
     scopeKind === "user" &&
     principalId &&
@@ -503,6 +539,7 @@ export function updateMemory(
 ): MemoryRecord | null {
   const existing = getMemory(memoryId);
   if (!existing) return null;
+  assertMemoryVersion(existing, input.expected_version);
   if (existing.status === "deleted") {
     throw new MemoryStoreError("memory_deleted", "Deleted memory cannot be updated.", 409);
   }
@@ -544,9 +581,40 @@ export function updateMemory(
   return updated;
 }
 
-export function deleteMemory(memoryId: string, deletedBy = actorId("user")): MemoryRecord | null {
+function assertMemoryVersion(record: MemoryRecord, expected: unknown): void {
+  if (expected === undefined) return;
+  if (!Number.isInteger(expected) || Number(expected) < 1) throw new MemoryStoreError("memory_invalid", "expected_version must be a positive integer.");
+  if (record.version !== expected) throw new MemoryStoreError("memory_version_conflict", "Memory changed since it was read. Refresh it before applying this change.", 409);
+}
+
+/** Keep duplicate survivors and deletion targets in the same SQLite CAS. */
+export function deleteMemoriesForCleanup(targets: readonly MemoryRecord[], kept: readonly MemoryRecord[], deletedBy: string): MemoryRecord[] {
+  const expected = [...targets, ...kept];
+  for (const record of expected) {
+    const current = getMemory(record.memory_id);
+    if (!current) throw new MemoryStoreError("memory_not_found", "Memory changed since cleanup preview.", 409);
+    assertMemoryVersion(current, record.version);
+  }
+  const timestamp = nowIso();
+  const records = targets.map(record => ({ ...record, status: "deleted" as const, version: record.version + 1, updated_by: deletedBy, updated_at: timestamp }));
+  if (!records.length) return [];
+  const principal = memoryPrincipalId() || "";
+  const key = (record: MemoryRecord) => memoryDuplicateKey(record, record.scope_kind === "user" && ownsUserMemory(record.scope_id, principal) ? principal : record.scope_id);
+  const survivorUpdates = kept.flatMap(record => {
+    const source = targets.filter(target => key(target) === key(record)).reduce((source, target) => mergeMemorySources(source, target.source, record.created_at, target.created_at), record.source);
+    return source === record.source ? [] : [{ ...record, source, version: record.version + 1, updated_by: deletedBy, updated_at: timestamp }];
+  });
+  return saveMemoryMutation([...records, ...survivorUpdates], [...records.map(record => ({ event_type: "memory_deleted" as const, workspace_id: record.workspace_id,
+    actor: deletedBy, memory_id: record.memory_id, version: record.version, data: { content_sha256: memoryContentDigest(record.content), reason: "memory_cleanup" } })),
+    ...survivorUpdates.map(record => ({ event_type: "memory_updated" as const, workspace_id: record.workspace_id, actor: deletedBy, memory_id: record.memory_id,
+      version: record.version, data: { content_sha256: memoryContentDigest(record.content), reason: "memory_cleanup_sources_merged" } }))],
+  expected.map(record => ({ memory_id: record.memory_id, workspace_id: record.workspace_id, version: record.version }))).filter(record => record.status === "deleted");
+}
+
+export function deleteMemory(memoryId: string, deletedBy = actorId("user"), expectedVersion?: unknown): MemoryRecord | null {
   const existing = getMemory(memoryId);
   if (!existing) return null;
+  assertMemoryVersion(existing, expectedVersion);
   if (existing.status === "deleted") return existing;
   const deletedRecord: MemoryRecord = {
     ...existing,
@@ -568,9 +636,10 @@ export function deleteMemory(memoryId: string, deletedBy = actorId("user")): Mem
   return deleted;
 }
 
-export function restoreMemory(memoryId: string, restoredBy = actorId("user")): MemoryRecord | null {
+export function restoreMemory(memoryId: string, restoredBy = actorId("user"), expectedVersion?: unknown): MemoryRecord | null {
   const existing = getMemory(memoryId);
   if (!existing) return null;
+  assertMemoryVersion(existing, expectedVersion);
   if (existing.status === "active") return existing;
   const restoredRecord: MemoryRecord = {
     ...existing,
@@ -850,4 +919,61 @@ export function rejectMemoryCandidate(
   }, true);
   recordMemoryCandidateDecision("rejected");
   return resolved;
+}
+
+/** Validate consolidated/proposed memory text with the same limits and secret screen as every write. */
+export function assertMemoryContentAcceptable(value: unknown, maxLength = 4_000): string {
+  const content = requiredText(value, "content", maxLength);
+  ensureNoSecrets(content);
+  return content;
+}
+
+/**
+ * Apply a reviewed consolidation plan in one SQLite CAS: surviving records may
+ * gain merged content/provenance, retired records become superseded/expired.
+ * Every referenced record must still be active at its planned version.
+ */
+export function applyMemoryConsolidation(input: {
+  survivors: readonly { memory_id: string; version: number; content?: string; absorbs?: readonly string[] }[];
+  retire: readonly { memory_id: string; version: number; status: "superseded" | "expired"; superseded_by?: string }[];
+}, actor: string): { updated: MemoryRecord[]; retired: MemoryRecord[] } {
+  const ids = [...input.survivors, ...input.retire].map((item) => item.memory_id);
+  if (new Set(ids).size !== ids.length) throw new MemoryStoreError("memory_invalid", "A memory may appear only once in a consolidation plan.", 409);
+  const load = (item: { memory_id: string; version: number }): MemoryRecord => {
+    const current = getMemory(item.memory_id);
+    if (!current) throw new MemoryStoreError("memory_not_found", "Memory changed since consolidation preview.", 409);
+    assertMemoryVersion(current, item.version);
+    if (current.status !== "active") throw new MemoryStoreError("memory_invalid", "Only active memories can be consolidated.", 409);
+    return current;
+  };
+  const retireCurrent = new Map(input.retire.map((item) => [item.memory_id, load(item)]));
+  const survivorCurrent = input.survivors.map((item) => ({ item, current: load(item) }));
+  const timestamp = nowIso();
+  const retired = input.retire.map((item) => ({ ...retireCurrent.get(item.memory_id)!, status: item.status,
+    version: item.version + 1, updated_by: actor, updated_at: timestamp }));
+  const updated: MemoryRecord[] = [];
+  for (const { item, current } of survivorCurrent) {
+    const content = item.content === undefined ? current.content : assertMemoryContentAcceptable(item.content);
+    const source = (item.absorbs || []).reduce((merged, id) => {
+      const absorbed = retireCurrent.get(id);
+      return absorbed ? mergeMemorySources(merged, absorbed.source, current.created_at, absorbed.created_at) : merged;
+    }, current.source);
+    if (content === current.content && source === current.source) continue;
+    updated.push({ ...current, content, source, version: current.version + 1, updated_by: actor, updated_at: timestamp });
+  }
+  const supersededBy = new Map(input.retire.map((item) => [item.memory_id, item.superseded_by ?? null]));
+  const events = [
+    ...retired.map((record) => record.status === "expired"
+      ? { event_type: "memory_expired" as const, workspace_id: record.workspace_id, actor, memory_id: record.memory_id, version: record.version,
+        data: { content_sha256: memoryContentDigest(record.content), reason: "memory_consolidation" } }
+      : { event_type: "memory_superseded" as const, workspace_id: record.workspace_id, actor, memory_id: record.memory_id, version: record.version,
+        data: { content_sha256: memoryContentDigest(record.content), superseded_by_memory_id: supersededBy.get(record.memory_id) ?? null, reason: "memory_consolidation" } }),
+    ...updated.map((record) => ({ event_type: "memory_updated" as const, workspace_id: record.workspace_id, actor, memory_id: record.memory_id, version: record.version,
+      data: { content_sha256: memoryContentDigest(record.content), reason: "memory_consolidation" } })),
+  ];
+  const expected = [...retireCurrent.values(), ...survivorCurrent.map(({ current }) => current)]
+    .map((record) => ({ memory_id: record.memory_id, workspace_id: record.workspace_id, version: record.version }));
+  if (!retired.length && !updated.length) return { updated: [], retired: [] };
+  const saved = saveMemoryMutation([...retired, ...updated], events, expected);
+  return { updated: saved.filter((record) => record.status === "active"), retired: saved.filter((record) => record.status !== "active") };
 }

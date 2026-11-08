@@ -1,8 +1,12 @@
 import { randomUUID } from "node:crypto";
+import { appendAuditEvent } from "./audit-store.js";
 import { prepareAgentTaskFileContract } from "./agent-task-file-contract.js";
+import { assertDependencySelectionScope, dependencySelections, inheritedDependencySelections } from "./agent-dependency-contract.js";
+import { taskOutputTokenBudget, taskToolRoundBudget } from "./agent-task-execution-policy.js";
 import path from "node:path";
 import {
   AGENT_DAG_GATES_DIR,
+  AGENT_DAG_STATE_EDITS_DIR,
   AGENT_DAGS_DIR,
   AGENT_MESSAGES_DIR,
   AGENT_RESULTS_DIR,
@@ -23,6 +27,7 @@ import type {
   AgentDagRecord,
   AgentDagRetryPlan,
   AgentDagStateMapping,
+  AgentDagStateEditRecord,
   AgentHumanGateConfig,
   AgentMessageEnvelope,
   AgentMessageType,
@@ -37,6 +42,8 @@ import type {
 import { isPlainObject, nowIso, slugify } from "./utils.js";
 import { getAgentRun, getAgentVersion, getPublishedAgentVersion, listAgentDefinitions, listAgentRuns, normalizeAgentBindingSnapshot, saveAgentRun } from "./agent-runtime-store.js";
 import { getLatestTaskCheckpoint } from "./task-checkpoint-store.js";
+import { getConversationTurnLease, isConversationTurnLeaseActive } from "./conversation-turn-lease-store.js";
+import { listConversationActions } from "./conversation-action-store.js";
 import { appendAgentDagEvent } from "./agent-dag-event-store.js";
 import { reconcileDispatchedAgentDagBudgetReservations } from "./agent-dag-budget-store.js";
 import {
@@ -49,6 +56,8 @@ import {
   requestAgentDagCancellation,
 } from "./agent-dag-lease-store.js";
 import { reviewerOutputContract } from "./agent-reviewer-contract.js";
+import { runtimeNodeStatePath } from "./dag-definition-runtime-adapter.js";
+import { isConsumableAgentResult } from "./agent-result-contract.js";
 import { agentRolesCompatible } from "./agent-role-policy.js";
 import {
   AGENT_DAG_LIFECYCLE,
@@ -60,6 +69,7 @@ import { assertSchemaValid, validateAgentDag, validateAgentTask } from "./valida
 import { normalizeWorkspacePathScope } from "./workspace-scope-policy.js";
 import { listAllPrimaryAgentDags, listPrimaryAgentDagGates, listPrimaryAgentDags, listPrimaryAgentMessages, listPrimaryAgentResults, listPrimaryAgentTasks, readPrimaryAgentDag, readPrimaryAgentDagGate, readPrimaryAgentTask, updatePrimaryAgentResultVerification, withWorkflowRuntimeRelationalTransaction, writePrimaryAgentDag, writePrimaryAgentDagAndTask, writePrimaryAgentDagGate, writePrimaryAgentMessage, writePrimaryAgentResult, writePrimaryAgentTask } from "./relational/workflow/primary-store.js";
 import { listPrimaryAgentTeams, readPrimaryAgentTeam, writePrimaryAgentTeam } from "./relational/registry/primary-store.js";
+import { readPrimaryStateEdit } from "./relational/workflow/legacy-primary-store.js";
 
 const storage = () => getJsonStorageBackend();
 const target = (dir: string, id: string) => path.join(dir, `${encodeURIComponent(id)}.json`);
@@ -72,6 +82,31 @@ function write<T>(file: string, value: T): T { storage().writeJson(file, value);
 function read<T>(file: string): T | null { return storage().exists(file) ? storage().readJson<T>(file) : null; }
 function autonomyRank(mode: AgentAutonomyMode): number { return mode === "review_first" ? 0 : mode === "assisted" ? 1 : 2; }
 function lowerAutonomy(left: AgentAutonomyMode, right: AgentAutonomyMode): AgentAutonomyMode { return autonomyRank(left) <= autonomyRank(right) ? left : right; }
+
+type TerminalEvidence = {
+  agent_run_id: string;
+  node_id: string;
+  execution_generation: number;
+};
+
+function matchesTerminalEvidence(input: {
+  task: AgentTaskRecord;
+  nodeId: string;
+  evidence?: TerminalEvidence;
+}): boolean {
+  const evidence = input.evidence;
+  if (!evidence || input.task.assigned_agent_run_id !== evidence.agent_run_id || input.task.node_id !== input.nodeId) return false;
+  const run = getAgentRun(evidence.agent_run_id);
+  return Boolean(
+    run &&
+    run.workspace_id === input.task.workspace_id &&
+    run.workflow_run_id === input.task.dag_id &&
+    run.node_run_id === input.nodeId &&
+    ["completed", "failed", "cancelled"].includes(run.status) &&
+    Boolean(run.finished_at) &&
+    Number(run.metadata.execution_generation || 0) === evidence.execution_generation,
+  );
+}
 
 function isReattachableRuntimeWorkerReceipt(dag: AgentDagRecord, node: AgentDagNode, run: ReturnType<typeof listAgentRuns>[number]): boolean {
   const generation = Number(node.metadata.execution_generation || 0);
@@ -93,6 +128,9 @@ function isReattachableInProcessCheckpoint(node: AgentDagNode, run: ReturnType<t
   // receipt-review work instead of being replayed by this process.
   if (run.metadata.execution_boundary !== "control-plane-in-process" || !run.session_id) return false;
   if (Number(run.metadata.execution_generation || 0) !== Number(node.metadata.execution_generation || 0)) return false;
+  if (listConversationActions(run.session_id).some((action) =>
+    (action.status === "running" || action.status === "unknown") && action.recovery_policy?.side_effects !== "none",
+  )) return false;
   const checkpoint = getLatestTaskCheckpoint(run.session_id, workspaceId);
   return checkpoint?.status === "in_progress" || checkpoint?.status === "resumable" || checkpoint?.status === "completed";
 }
@@ -143,6 +181,7 @@ function normalizeDagEdge(edge: AgentDagEdge): AgentDagEdge {
 function normalizeDagRecord(dag: AgentDagRecord): AgentDagRecord {
   const normalized: AgentDagRecord = {
     ...dag,
+    policy: normalizeAgentTeamPolicy(dag.policy),
     workspace_binding_id:
       typeof dag.workspace_binding_id === "string" && dag.workspace_binding_id.trim()
         ? dag.workspace_binding_id.trim()
@@ -159,6 +198,9 @@ function normalizeDagRecord(dag: AgentDagRecord): AgentDagRecord {
       tool_rounds: Math.max(0, Number(dag.budget_usage?.tool_rounds || 0)),
       runtime_seconds: Math.max(0, Number(dag.budget_usage?.runtime_seconds || 0)),
       tokens: Math.max(0, Number(dag.budget_usage?.tokens || 0)),
+      ...(typeof dag.budget_usage?.node_tokens === "number" ? { node_tokens: Math.max(0, dag.budget_usage.node_tokens) } : {}),
+      ...(typeof dag.budget_usage?.coordination_tokens === "number" ? { coordination_tokens: Math.max(0, dag.budget_usage.coordination_tokens) } : {}),
+      ...(typeof dag.budget_usage?.aggregation_tokens === "number" ? { aggregation_tokens: Math.max(0, dag.budget_usage.aggregation_tokens) } : {}),
       estimated_cost_usd: Math.max(0, Number(dag.budget_usage?.estimated_cost_usd || 0)),
       cost_status: dag.budget_usage?.cost_status === "complete" || dag.budget_usage?.cost_status === "partial" || dag.budget_usage?.cost_status === "unavailable"
         ? dag.budget_usage.cost_status
@@ -218,15 +260,70 @@ export function assertAgentDagGraphAcyclic(dag: Pick<AgentDagRecord, "nodes" | "
   }
 }
 
+export function assertAgentDagReworkPolicies(dag: Pick<AgentDagRecord, "nodes" | "edges">): void {
+  const byId = new Map(dag.nodes.map(node => [node.node_id, node]));
+  const ancestors = (nodeId: string) => {
+    const result = new Set<string>();
+    const pending = [nodeId];
+    while (pending.length) {
+      const current = pending.pop()!;
+      const dependencies = [...(byId.get(current)?.depends_on || []), ...dag.edges.filter(edge => edge.to_node_id === current).map(edge => edge.from_node_id)];
+      for (const dependency of dependencies) if (!result.has(dependency)) { result.add(dependency); pending.push(dependency); }
+    }
+    return result;
+  };
+  for (const node of dag.nodes) {
+    const policy = node.rework;
+    if (!policy) continue;
+    const returnNode = byId.get(policy.return_to_node_id);
+    const returnAncestors = ancestors(policy.return_to_node_id);
+    if (!["agent_task", "reviewer", "review_loop", "human_gate"].includes(node.kind)
+      || !returnNode || !["agent_task", "reviewer", "review_loop"].includes(returnNode.kind)
+      || returnNode.node_id !== node.node_id && !ancestors(node.node_id).has(returnNode.node_id)
+      || policy.allowed_target_node_ids.some(target => !returnAncestors.has(target) || !["agent_task", "subworkflow"].includes(byId.get(target)?.kind || ""))
+      || Boolean(policy.target_node_ids_path) !== Boolean(policy.allowed_target_node_ids.length)) {
+      throw Object.assign(new Error(`Node ${node.node_id} has a business rework policy outside its execution scope.`), { code: "agent_dag_rework_invalid" });
+    }
+  }
+}
+
 export const DEFAULT_AGENT_TEAM_POLICY: AgentTeamRecord["policy"] = {
   max_concurrency: 3,
   max_delegation_depth: 1,
   max_total_agent_runs: 24,
   max_total_tool_rounds: 256,
   max_runtime_seconds: 7_200,
+  max_cost_usd: null,
+  cost_action: "confirm",
   require_reviewer: false,
   cancel_children_on_parent_cancel: true,
 };
+
+function normalizeAgentTeamPolicy(value: Partial<AgentTeamRecord["policy"]> | null | undefined): AgentTeamRecord["policy"] {
+  const source = { ...DEFAULT_AGENT_TEAM_POLICY, ...(value || {}) };
+  const maxCost = source.max_cost_usd == null || !Number.isFinite(Number(source.max_cost_usd))
+    ? null
+    : Math.max(0, Number(source.max_cost_usd));
+  return {
+    ...source,
+    max_concurrency: Math.max(1, Math.min(32, Math.floor(Number(source.max_concurrency) || DEFAULT_AGENT_TEAM_POLICY.max_concurrency))),
+    max_delegation_depth: Math.max(0, Math.min(8, Math.floor(Number(source.max_delegation_depth) || 0))),
+    max_total_agent_runs: Math.max(1, Math.min(1_000, Math.floor(Number(source.max_total_agent_runs) || DEFAULT_AGENT_TEAM_POLICY.max_total_agent_runs))),
+    max_total_tool_rounds: Math.max(1, Math.min(100_000, Math.floor(Number(source.max_total_tool_rounds) || DEFAULT_AGENT_TEAM_POLICY.max_total_tool_rounds))),
+    max_runtime_seconds: Math.max(60, Math.min(604_800, Math.floor(Number(source.max_runtime_seconds) || DEFAULT_AGENT_TEAM_POLICY.max_runtime_seconds))),
+    max_total_tokens: source.max_total_tokens == null
+      ? undefined
+      : Math.max(1, Math.min(10_000_000, Math.floor(Number(source.max_total_tokens) || 1))),
+    max_cost_usd: maxCost,
+    cost_action: source.cost_action === "downgrade" || source.cost_action === "stop" ? source.cost_action : "confirm",
+    require_reviewer: source.require_reviewer === true,
+    cancel_children_on_parent_cancel: source.cancel_children_on_parent_cancel !== false,
+  };
+}
+
+function normalizeAgentTeamRecord(team: AgentTeamRecord): AgentTeamRecord {
+  return { ...team, policy: normalizeAgentTeamPolicy(team.policy) };
+}
 
 function normalizeMember(value: AgentTeamMember): AgentTeamMember {
   const roles: AgentRole[] = ["orchestrator", "supervisor", "worker", "reviewer", "specialist"];
@@ -276,12 +373,7 @@ export function upsertAgentTeam(input: {
   if (unique(input.reviewerMemberIds).length !== reviewerIds.length) {
     throw Object.assign(new Error("Every declared reviewer must reference a reviewer Team member."), { code: "agent_team_reviewer_invalid" });
   }
-  const policy = { ...DEFAULT_AGENT_TEAM_POLICY, ...(input.policy || {}) };
-  policy.max_concurrency = Math.max(1, Math.min(32, Math.floor(policy.max_concurrency)));
-  policy.max_delegation_depth = Math.max(0, Math.min(8, Math.floor(policy.max_delegation_depth)));
-  policy.max_total_agent_runs = Math.max(1, Math.min(1_000, Math.floor(policy.max_total_agent_runs)));
-  policy.max_total_tool_rounds = Math.max(1, Math.min(100_000, Math.floor(policy.max_total_tool_rounds)));
-  policy.max_runtime_seconds = Math.max(60, Math.min(604_800, Math.floor(policy.max_runtime_seconds)));
+  const policy = normalizeAgentTeamPolicy(input.policy);
   const timestamp = nowIso();
   const record: AgentTeamRecord = {
     team_id: teamId,
@@ -303,9 +395,10 @@ export function upsertAgentTeam(input: {
 
 export function listAgentTeams(workspaceId: string): AgentTeamRecord[] {
   const primary = listPrimaryAgentTeams(workspaceId);
-  if (primary) return primary as unknown as AgentTeamRecord[];
+  if (primary) return (primary as unknown as AgentTeamRecord[]).map(normalizeAgentTeamRecord);
   return storage().listJsonFiles(path.join(AGENT_TEAMS_DIR, encodeURIComponent(workspaceId)))
     .map((file) => storage().readJson<AgentTeamRecord>(file))
+    .map(normalizeAgentTeamRecord)
     .sort((a, b) => a.name.localeCompare(b.name));
 }
 
@@ -343,7 +436,11 @@ export function ensureDefaultExecutionPolicy(
     metadata: { bundled: true, auto_created: true },
   });
 }
-export function getAgentTeam(workspaceId: string, teamId: string): AgentTeamRecord | null { const primary = readPrimaryAgentTeam(teamId); return primary === undefined ? read(scopedTarget(AGENT_TEAMS_DIR, workspaceId, teamId)) : primary as unknown as AgentTeamRecord | null; }
+export function getAgentTeam(workspaceId: string, teamId: string): AgentTeamRecord | null {
+  const primary = readPrimaryAgentTeam(teamId);
+  const team = primary === undefined ? read<AgentTeamRecord>(scopedTarget(AGENT_TEAMS_DIR, workspaceId, teamId)) : (primary as unknown as AgentTeamRecord | null);
+  return team ? normalizeAgentTeamRecord(team) : null;
+}
 
 export function createAgentDag(input: {
   workspaceId: string;
@@ -367,7 +464,7 @@ export function createAgentDag(input: {
   if (duplicate) return duplicate;
   const team = input.teamId ? getAgentTeam(input.workspaceId, input.teamId) : null;
   const depth = Math.max(0, Math.floor(input.delegationDepth || 0));
-  const policy = { ...(team?.policy || DEFAULT_AGENT_TEAM_POLICY), ...(input.policy || {}) };
+  const policy = normalizeAgentTeamPolicy({ ...(team?.policy || DEFAULT_AGENT_TEAM_POLICY), ...(input.policy || {}) });
   if (depth > policy.max_delegation_depth) throw Object.assign(new Error("Maximum Agent delegation depth exceeded."), { code: "agent_delegation_depth_exceeded" });
   const timestamp = nowIso();
   const dag: AgentDagRecord = {
@@ -404,8 +501,11 @@ export function createAgentDag(input: {
 export function saveAgentDag(dag: AgentDagRecord, options: {
   recovery?: boolean;
   fork?: boolean;
+  terminalEvidence?: TerminalEvidence[];
   /** Narrow historical repair: requeue one completed Reviewer without replaying its completed targets. */
   historicalReviewRepair?: boolean;
+  historicalConditionRepair?: boolean;
+  stateEditId?: string;
   fence?: { lease_id: string; fencing_token: number };
 } = {}): AgentDagRecord {
   const normalized = normalizeDagRecord(dag);
@@ -468,11 +568,46 @@ export function saveAgentDag(dag: AgentDagRecord, options: {
       Boolean(options.fence && assertAgentDagLeaseFence({ workspace_id: normalized.workspace_id, dag_id: normalized.dag_id, ...options.fence })) &&
       previous.status === "completed" && normalized.status === "ready" &&
       repairedNode?.role === "reviewer" && previousNodes.get(repairedNode.node_id)?.status === "completed" && repairedNode.status === "queued";
-    if (!historicalReviewRepair) assertLifecycleTransition(AGENT_DAG_LIFECYCLE, previous.status, normalized.status, options);
+    const historicalConditionRepair = options.historicalConditionRepair === true &&
+      Boolean(options.fence && assertAgentDagLeaseFence({ workspace_id: normalized.workspace_id, dag_id: normalized.dag_id, ...options.fence })) &&
+      normalized.status === "paused" && repairedNode?.status === "queued" &&
+      planSkippedHumanApprovalEndRepair(previous)?.node_id === repairedNode.node_id;
+    const primaryEdit = options.stateEditId ? readPrimaryStateEdit<AgentDagStateEditRecord>(normalized.workspace_id, options.stateEditId) : null;
+    const edit = primaryEdit === undefined && options.stateEditId
+      ? read<AgentDagStateEditRecord>(scopedTarget(AGENT_DAG_STATE_EDITS_DIR, normalized.workspace_id, options.stateEditId)) : primaryEdit;
+    const reviewedStateEdit = Boolean(options.fence && edit && ["pending", "approved"].includes(edit.status) &&
+      edit.workspace_id === normalized.workspace_id && edit.dag_id === normalized.dag_id &&
+      edit.expected_state_revision === previous.state_revision && normalized.state_revision === previous.state_revision + 1 &&
+      JSON.stringify(previous.state) === JSON.stringify(edit.before_state) && JSON.stringify(normalized.state) === JSON.stringify(edit.proposed_state) &&
+      previous.status === "completed" && normalized.status === "ready" &&
+      changedNodeIds.every(id => edit.affected_nodes.includes(id) && normalized.nodes.find(node => node.node_id === id)?.status === "queued"));
+    if (!historicalReviewRepair && !historicalConditionRepair && !reviewedStateEdit) assertLifecycleTransition(AGENT_DAG_LIFECYCLE, previous.status, normalized.status, options);
     for (const node of normalized.nodes) {
       const previousNode = previousNodes.get(node.node_id);
       const repairedReviewer = historicalReviewRepair && previousNode?.role === "reviewer" && previousNode.status === "completed" && node.status === "queued";
-      if (previousNode && !repairedReviewer && !(options.fork && previousNode.status === "queued" && node.status === "completed")) {
+      const reworkGate = typeof node.metadata.rework_gate_id === "string" ? getAgentDagGate(normalized.workspace_id, node.metadata.rework_gate_id) : null;
+      const businessReworkPause = Boolean(options.fence && node.rework && previousNode?.status === "completed" && node.status === "blocked"
+        && reworkGate?.status === "pending" && reworkGate.category === "business_rework"
+        && reworkGate.dag_id === normalized.dag_id && reworkGate.node_id === node.node_id && reworkGate.task_id === node.task_id);
+      const task = getAgentTask(normalized.workspace_id, node.task_id);
+      const terminalEvidenceRepair = Boolean(
+        options.recovery &&
+        previousNode &&
+        !["completed", "skipped", "failed", "cancelled"].includes(previousNode.status) &&
+        ["completed", "skipped", "failed", "cancelled"].includes(node.status) &&
+        matchesTerminalEvidence({
+          task: task || {
+            task_id: node.task_id,
+            workspace_id: normalized.workspace_id,
+            dag_id: normalized.dag_id,
+            node_id: node.node_id,
+            assigned_agent_run_id: null,
+          } as AgentTaskRecord,
+          nodeId: node.node_id,
+          evidence: options.terminalEvidence?.find((item) => item.node_id === node.node_id),
+        }),
+      );
+      if (previousNode && !businessReworkPause && !repairedReviewer && !terminalEvidenceRepair && !(options.fork && previousNode.status === "queued" && node.status === "completed")) {
         assertLifecycleTransition(AGENT_TASK_LIFECYCLE, previousNode.status, node.status, options);
       }
     }
@@ -515,6 +650,7 @@ export function saveAgentDag(dag: AgentDagRecord, options: {
     }
   }
   assertAgentDagGraphAcyclic(normalized);
+  assertAgentDagReworkPolicies(normalized);
   writePrimaryAgentDag(normalized);
   for (const node of normalized.nodes) {
     const task = getAgentTask(normalized.workspace_id, node.task_id)
@@ -589,6 +725,9 @@ export function addAgentDagTask(input: {
   loop?: AgentDagLoopConfig | null;
   retryPolicy?: RetryPolicy;
   requiresUpstreamEvidence?: boolean;
+  partialResultPolicy?: "allow" | "forbid";
+  purpose?: "work" | "synthesis" | "verification" | "integration";
+  finalAggregate?: boolean;
 }): { dag: AgentDagRecord; task: AgentTaskRecord; node: AgentDagNode } {
   const existing = input.dag.nodes.find((node) => {
     const task = getAgentTask(input.dag.workspace_id, node.task_id);
@@ -633,11 +772,28 @@ export function addAgentDagTask(input: {
     verificationSteps: input.verificationSteps,
   });
   const { effectiveTools, bindingScope: bindingWorkspaceScope } = fileContract;
+  const selections = [...dependencySelections(fileContract.expectedOutput.required_source_inclusions),
+    ...inheritedDependencySelections(input.context?.context_inheritance)];
+  assertDependencySelectionScope(selections, dependencies.flatMap((nodeId) => {
+    const dependency = input.dag.nodes.find((node) => node.node_id === nodeId)!;
+    return [nodeId, ...(dependency.definition_node_id ? [dependency.definition_node_id] : [])];
+  }));
+  if (selections.length && !effectiveTools.includes("agent_dependency_result_read")) {
+    throw Object.assign(new Error("Selected dependency context requires dependency reader permission."), { code: "agent_capability_gap" });
+  }
   const requestedAutonomy = input.requestedAutonomy || "assisted";
   const autonomy = lowerAutonomy(lowerAutonomy(requestedAutonomy, input.binding.autonomy_ceiling), parentTask?.permission_ceiling.autonomy_mode || input.dag.orchestrator_binding.autonomy_ceiling);
   const timestamp = nowIso();
   const previousDagStatus = input.dag.status;
   const nodeId = `node_${randomUUID()}`;
+  const executionPurpose = input.purpose || (role === "reviewer" || kind === "reviewer" ? "verification" : "work");
+  const explicitToolRounds = Number.isInteger(input.maxToolRounds) && Number(input.maxToolRounds) > 0
+    ? Number(input.maxToolRounds)
+    : null;
+  const bindingToolRounds = input.binding.tool_policy.max_tool_rounds || 32;
+  const defaultToolRounds = taskToolRoundBudget({ kind, role, metadata: { execution_purpose: executionPurpose, final_aggregate: input.finalAggregate === true } });
+  const slicedToolBudget = explicitToolRounds === null && kind === "agent_task" && role !== "reviewer" && !input.loop;
+  const outputTokenBudget = taskOutputTokenBudget({ kind, role, metadata: { execution_purpose: executionPurpose, final_aggregate: input.finalAggregate === true } });
   const task: AgentTaskRecord = {
     task_id: `agent_task_${randomUUID()}`,
     workspace_id: input.dag.workspace_id,
@@ -668,7 +824,12 @@ export function addAgentDagTask(input: {
       write_globs: bindingWorkspaceScope.write_globs,
       deny_globs: bindingWorkspaceScope.deny_globs,
     },
-    budget: { max_tool_rounds: Math.max(1, Math.min(input.maxToolRounds || input.binding.tool_policy.max_tool_rounds || 32, input.dag.policy.max_total_tool_rounds)), max_runtime_seconds: Math.max(30, Math.min(input.maxRuntimeSeconds || input.binding.runtime_policy.timeout_seconds, input.dag.policy.max_runtime_seconds)), max_output_tokens: null },
+    budget: {
+      max_tool_rounds: Math.max(1, Math.min(explicitToolRounds ?? (slicedToolBudget ? bindingToolRounds : Math.min(bindingToolRounds, defaultToolRounds)), input.dag.policy.max_total_tool_rounds)),
+      ...(slicedToolBudget ? { tool_round_slice: defaultToolRounds } : {}),
+      max_runtime_seconds: Math.max(30, Math.min(input.maxRuntimeSeconds || input.binding.runtime_policy.timeout_seconds, input.dag.policy.max_runtime_seconds)),
+      max_output_tokens: outputTokenBudget,
+    },
     assigned_agent_run_id: null,
     idempotency_key: input.idempotencyKey,
     created_at: timestamp,
@@ -707,6 +868,12 @@ export function addAgentDagTask(input: {
       entry_policy: {
         requires_upstream_evidence: requiresUpstreamEvidence,
       },
+      execution_purpose: executionPurpose,
+      max_output_tokens: outputTokenBudget,
+      ...(input.finalAggregate ? { final_aggregate: true } : {}),
+      ...(input.partialResultPolicy || role === "reviewer" || kind === "reviewer"
+        ? { partial_result_policy: input.partialResultPolicy || "forbid" }
+        : {}),
     },
   };
   input.dag.nodes.push(node);
@@ -740,7 +907,7 @@ function normalizeAgentTask(task: AgentTaskRecord): AgentTaskRecord {
   assertSchemaValid(validateAgentTask, normalized, "AgentTask");
   return normalized;
 }
-export function saveAgentTask(task: AgentTaskRecord, options: { recovery?: boolean; fork?: boolean; historicalReviewRepair?: { lease_id: string; fencing_token: number } } = {}): AgentTaskRecord {
+export function saveAgentTask(task: AgentTaskRecord, options: { recovery?: boolean; fork?: boolean; terminalEvidence?: TerminalEvidence; historicalReviewRepair?: { lease_id: string; fencing_token: number }; businessReworkGate?: { gate_id: string; lease_id: string; fencing_token: number } } = {}): AgentTaskRecord {
   task.updated_at = nowIso();
   const normalized = normalizeAgentTask(task);
   const targetFile = scopedTarget(AGENT_TASKS_DIR, normalized.workspace_id, normalized.task_id);
@@ -748,10 +915,17 @@ export function saveAgentTask(task: AgentTaskRecord, options: { recovery?: boole
   const previousRaw = relationalPrevious === undefined ? read<AgentTaskRecord>(targetFile) : relationalPrevious;
   if (previousRaw) {
     const previous = normalizeAgentTask(previousRaw);
+    const reworkAuthority = options.businessReworkGate;
+    const reworkGate = reworkAuthority ? getAgentDagGate(normalized.workspace_id, reworkAuthority.gate_id) : null;
+    const businessReworkPause = Boolean(reworkAuthority && previous.status === "completed" && normalized.status === "blocked"
+      && reworkGate?.status === "pending" && reworkGate.category === "business_rework"
+      && reworkGate.dag_id === normalized.dag_id && reworkGate.node_id === normalized.node_id && reworkGate.task_id === normalized.task_id
+      && assertAgentDagLeaseFence({ workspace_id: normalized.workspace_id, dag_id: normalized.dag_id,
+        lease_id: reworkAuthority.lease_id, fencing_token: reworkAuthority.fencing_token }));
     // A stale Runner may finish after a newer attempt has already completed
     // the mirrored task. Preserve the durable successful task instead of
     // applying a late failed/cancelled write from the old Runner.
-    if (["completed", "skipped"].includes(previous.status) &&
+    if (!businessReworkPause && ["completed", "skipped"].includes(previous.status) &&
       ["failed", "cancelled", "blocked"].includes(normalized.status)) {
       return previous;
     }
@@ -759,7 +933,13 @@ export function saveAgentTask(task: AgentTaskRecord, options: { recovery?: boole
     const repairDag = repairFence ? getAgentDag(normalized.workspace_id, normalized.dag_id) : null;
     const repairNode = repairDag?.nodes.find((node) => node.task_id === normalized.task_id) || null;
     const historicalReviewRepair = Boolean(repairFence && repairDag?.status === "completed" && repairNode?.role === "reviewer" && repairNode.status === "completed" && assertAgentDagLeaseFence({ workspace_id: normalized.workspace_id, dag_id: normalized.dag_id, ...repairFence }));
-    if (!(options.fork && previous.status === "queued" && normalized.status === "completed") &&
+    const terminalEvidenceRepair = Boolean(
+      options.recovery &&
+      !["completed", "skipped", "failed", "cancelled"].includes(previous.status) &&
+      ["completed", "skipped", "failed", "cancelled"].includes(normalized.status) &&
+      matchesTerminalEvidence({ task: normalized, nodeId: normalized.node_id, evidence: options.terminalEvidence }),
+    );
+    if (!businessReworkPause && !terminalEvidenceRepair && !(options.fork && previous.status === "queued" && normalized.status === "completed") &&
       !(historicalReviewRepair && previous.status === "completed" && normalized.status === "queued")) {
       assertLifecycleTransition(AGENT_TASK_LIFECYCLE, previous.status, normalized.status, options);
     }
@@ -848,7 +1028,8 @@ export function resolveAgentDagGate(input: {
       code: "agent_dag_dispatch_receipt_decision_invalid",
     });
   }
-  if (gate.gate_type === "input") {
+  // Declining an input request must not require supplying the requested data.
+  if (gate.gate_type === "input" && input.approved) {
     const schema = isPlainObject(gate.input_schema) ? gate.input_schema : {};
     const response = input.response || {};
     if (schema.type === "object" && !isPlainObject(response)) {
@@ -1059,7 +1240,7 @@ export function pauseAgentDag(
     run.status = "waiting_human";
     run.error_code = "agent_dag_paused";
     run.error_message = reason.slice(0, 2_000);
-    run.finished_at = null;
+    run.finished_at = timestamp;
     run.metadata = {
       ...run.metadata,
       interruption: { kind: "manual_pause", reason: reason.slice(0, 2_000), paused_at: timestamp },
@@ -1072,12 +1253,58 @@ export function pauseAgentDag(
   return saveAgentDag(dag, { recovery: true, fence: options.fence });
 }
 
-export function resumeAgentDag(workspaceId: string, dagId: string, reason: string): AgentDagRecord {
+export interface AgentDagBudgetExtension {
+  max_total_agent_runs?: number;
+  max_total_tool_rounds?: number;
+  max_runtime_seconds?: number;
+  max_total_tokens?: number;
+  max_cost_usd?: number;
+}
+
+function applyAgentDagBudgetExtension(dag: AgentDagRecord, extension: AgentDagBudgetExtension | undefined): void {
+  if (!extension || !Object.keys(extension).length) return;
+  const fields = ["max_total_agent_runs", "max_total_tool_rounds", "max_runtime_seconds", "max_total_tokens", "max_cost_usd"] as const;
+  const changes: Record<string, { before: number | null; after: number }> = {};
+  for (const field of fields) {
+    if (extension[field] === undefined) continue;
+    const value = Number(extension[field]);
+    const before = dag.policy[field] == null ? null : Number(dag.policy[field]);
+    if (!Number.isFinite(value) || value <= 0 || (before !== null && value <= before)) {
+      throw Object.assign(new Error(`Budget extension ${field} must be a finite value greater than the current ceiling.`), {
+        code: "agent_dag_budget_extension_must_increase",
+        field,
+        current_limit: before,
+        requested_limit: extension[field],
+      });
+    }
+    (dag.policy as Record<string, unknown>)[field] = field === "max_cost_usd" ? value : Math.floor(value);
+    changes[field] = { before, after: Number((dag.policy as Record<string, unknown>)[field]) };
+  }
+  if (!Object.keys(changes).length) return;
+  const control = dag.state._control && typeof dag.state._control === "object" && !Array.isArray(dag.state._control)
+    ? dag.state._control as Record<string, unknown>
+    : {};
+  const history = Array.isArray(control.budget_extensions) ? control.budget_extensions : [];
+  dag.state = {
+    ...dag.state,
+    _control: {
+      ...control,
+      budget_extensions: [...history, { changes, recorded_at: nowIso(), source: "resume" }].slice(-32),
+    },
+  };
+}
+
+export function resumeAgentDag(workspaceId: string, dagId: string, reason: string, budgetExtension?: AgentDagBudgetExtension): AgentDagRecord {
   const dag = getAgentDag(workspaceId, dagId);
   if (!dag) throw Object.assign(new Error("Agent DAG not found."), { code: "agent_dag_not_found" });
-  if (dag.status !== "paused") {
-    throw Object.assign(new Error("Only a paused Agent DAG can be resumed."), { code: "agent_dag_not_resumable" });
+  const budgetBlocked = dag.status === "waiting_human" && dag.blocking_reason?.code === "budget_exhausted";
+  if (dag.status !== "paused" && !budgetBlocked) {
+    throw Object.assign(new Error("Only a paused Agent DAG or a budget-exhausted DAG can be resumed."), { code: "agent_dag_not_resumable" });
   }
+  if (budgetBlocked && (!budgetExtension || !Object.keys(budgetExtension).length)) {
+    throw Object.assign(new Error("A budget extension is required before resuming a budget-exhausted DAG."), { code: "agent_dag_budget_extension_required" });
+  }
+  applyAgentDagBudgetExtension(dag, budgetExtension);
   const timestamp = nowIso();
   for (const node of dag.nodes.filter((item) => item.status === "queued")) {
     const task = getAgentTask(workspaceId, node.task_id);
@@ -1094,6 +1321,7 @@ export function resumeAgentDag(workspaceId: string, dagId: string, reason: strin
     saveAgentTask(task, { recovery: true });
   }
   dag.status = "ready";
+  dag.blocking_reason = null;
   dag.revision += 1;
   dag.updated_at = timestamp;
   return saveAgentDag(dag, { recovery: true });
@@ -1199,6 +1427,11 @@ export function retryAgentDag(workspaceId: string, dagId: string, reason: string
     delete metadata.skipped_reason;
     delete metadata.skipped_at;
     delete metadata.retry_not_before;
+    if (dependencyRecovery) {
+      delete metadata.route_failure;
+      delete metadata.route_source_node_ids;
+      delete metadata.route_event_ids;
+    }
     node.metadata = {
       ...metadata,
       next_execution_origin: revisionNodeIds.has(node.node_id) ? "revision" : "retry",
@@ -1221,6 +1454,64 @@ export function retryAgentDag(workspaceId: string, dagId: string, reason: string
   dag.revision += 1;
   dag.updated_at = timestamp;
   return saveAgentDag(dag, { recovery: true });
+}
+
+export function planSkippedHumanApprovalEndRepair(dag: AgentDagRecord): {
+  node_id: string; gate_id: string; condition_path: string; runtime_path: string;
+} | null {
+  if (dag.status !== "completed" || listAgentDagGates(dag.workspace_id, dag.dag_id).some(gate => gate.status === "pending")) return null;
+  const candidates = dag.nodes.filter(node => node.kind === "end" && node.status === "skipped" && node.metadata.skipped_reason === "condition_false");
+  if (candidates.length !== 1) return null;
+  const node = candidates[0]!;
+  if (dag.nodes.some(candidate => candidate.node_id !== node.node_id && candidate.status !== "completed") ||
+    node.condition?.operator !== "equals" || node.condition.value !== "approved") return null;
+  const runtimePath = runtimeNodeStatePath(dag, node.condition.path);
+  if (runtimePath === node.condition.path) return null;
+  const match = /^nodes\.([^.]+)\.output\.decision$/u.exec(runtimePath);
+  const human = match && dag.nodes.find(candidate => candidate.node_id === match[1] && candidate.kind === "human_gate" && node.depends_on.includes(candidate.node_id));
+  if (!human || typeof human.metadata.gate_id !== "string") return null;
+  const gate = getAgentDagGate(dag.workspace_id, human.metadata.gate_id);
+  if (!gate || gate.node_id !== human.node_id || gate.dag_id !== dag.dag_id || gate.status !== "approved" || !gate.resolved_by) return null;
+  const readState = (statePath: string) => statePath.replace(/^\$\.?/u, "").split(".").reduce<unknown>((current, key) => isPlainObject(current) ? current[key] : undefined, dag.state);
+  if (readState(node.condition.path) !== undefined || readState(runtimePath) !== "approved") return null;
+  return { node_id: node.node_id, gate_id: gate.gate_id, condition_path: node.condition.path, runtime_path: runtimePath };
+}
+
+export function repairSkippedHumanApprovalEnd(input: { workspaceId: string; dagId: string; actor: string }): AgentDagRecord {
+  const initial = getAgentDag(input.workspaceId, input.dagId);
+  if (!initial || !planSkippedHumanApprovalEndRepair(initial)) throw new Error("No uniquely proven skipped human-approval End is eligible for repair.");
+  const lease = acquireAgentDagLease({ workspaceId: input.workspaceId, dagId: input.dagId, ownerId: input.actor });
+  if (!lease) throw new Error("The DAG still has an active execution lease.");
+  try {
+    const apply = () => runJsonStorageTransaction(() => {
+      if (!assertAgentDagLeaseFence(lease)) throw new Error("The repair lease was fenced.");
+      const dag = getAgentDag(input.workspaceId, input.dagId);
+      const plan = dag && planSkippedHumanApprovalEndRepair(dag);
+      if (!dag || !plan) throw new Error("No uniquely proven skipped human-approval End is eligible for repair.");
+      const node = dag.nodes.find(candidate => candidate.node_id === plan.node_id)!;
+      const task = getAgentTask(input.workspaceId, node.task_id);
+      if (!task || task.status !== "skipped" || node.metadata.completed_result_id) throw new Error("The End task does not match the historical skipped state.");
+      task.status = "queued";
+      task.assigned_agent_run_id = null;
+      saveAgentTask(task, { recovery: true });
+      node.status = "queued";
+      node.metadata = { ...node.metadata, skipped_reason: null, skipped_at: null,
+        historical_condition_repair: { ...plan, previous_status: "skipped", actor: input.actor, at: nowIso() } };
+      dag.status = "paused";
+      dag.revision += 1;
+      dag.updated_at = nowIso();
+      const repaired = saveAgentDag(dag, { recovery: true, historicalConditionRepair: true, fence: lease });
+      appendAgentMessage({ workspaceId: dag.workspace_id, dagId: dag.dag_id, taskId: task.task_id, messageType: "task.progress",
+        correlationId: task.task_id, idempotencyKey: `human-end-condition-repair:${dag.dag_id}:${node.node_id}`,
+        payload: { state: "paused_for_explicit_resume", repair: plan, actor: input.actor }, artifactRefs: [] });
+      return repaired;
+    });
+    const repaired = withWorkflowRuntimeRelationalTransaction(apply) ?? apply();
+    appendAuditEvent({ workspaceId: input.workspaceId, principalId: input.actor, action: "agent_dag.historical_human_end_repair.prepared",
+      method: "CLI", path: "/internal/agent-dag-human-end-repair", resourceType: "agent_dag", resourceId: input.dagId,
+      outcome: "allowed", statusCode: 200, metadata: { requires_explicit_resume: true } });
+    return repaired;
+  } finally { releaseAgentDagLease(lease); }
 }
 
 function agentDagNodeRequiresModel(node: AgentDagNode): boolean {
@@ -1277,6 +1568,7 @@ export function getAgentDagRetryPlan(workspaceId: string, dagId: string): AgentD
   let budgetBlocked = false;
 
   for (const reviewerNode of rejectedReviewers) {
+    if (reviewerNode.rework) continue;
     const reviewerTask = getAgentTask(workspaceId, reviewerNode.task_id);
     const reviewedNodes = reviewedTaskIdsForRetry(reviewerTask).flatMap((taskId) => {
       const reviewedTask = getAgentTask(workspaceId, taskId);
@@ -1302,7 +1594,7 @@ export function getAgentDagRetryPlan(workspaceId: string, dagId: string): AgentD
     const completedAttempts = reviewedNodes.length
       ? Math.max(...reviewedNodes.map(({ node }) => runs.filter((run) => run.node_run_id === node.node_id).length))
       : Number.POSITIVE_INFINITY;
-    const maxAutoReworkRounds = Math.max(0, Math.min(3, Number(reviewerNode.metadata.max_auto_rework_rounds ?? 1)));
+    const maxAutoReworkRounds = Math.max(0, Math.min(3, Number(reviewerNode.metadata.max_auto_rework_rounds ?? 0)));
     const requiredRuns = reworkNodes.length + 1;
     const withinDagBudget = dag.budget_usage.agent_runs + requiredRuns <= dag.policy.max_total_agent_runs;
     const canRevise = Boolean(
@@ -1328,10 +1620,15 @@ export function getAgentDagRetryPlan(workspaceId: string, dagId: string): AgentD
   while (discoveredDownstream) {
     discoveredDownstream = false;
     for (const node of dag.nodes) {
+      const routeSourceIds = unique(node.metadata.route_source_node_ids);
+      const failedRouteRecovery = node.metadata.skipped_reason === "upstream_route_not_selected"
+        && node.metadata.route_failure === true && routeSourceIds.length > 0
+        && routeSourceIds.every((sourceId) => node.depends_on.includes(sourceId) && recoveryNodeIds.has(sourceId)
+          && dag.nodes.some((source) => source.node_id === sourceId && ["failed", "blocked", "skipped"].includes(source.status)));
       if (
         recoveryNodeIds.has(node.node_id) ||
         node.status !== "skipped" ||
-        node.metadata.skipped_reason !== "dependency_not_satisfied" ||
+        (node.metadata.skipped_reason !== "dependency_not_satisfied" && !failedRouteRecovery) ||
         !node.depends_on.some((dependency) => recoveryNodeIds.has(dependency))
       ) continue;
       recoveryNodeIds.add(node.node_id);
@@ -1370,7 +1667,10 @@ export function recoverInterruptedAgentDags(workspaceId?: string): AgentDagRecor
     : listAllAgentDags().map((dag) => dag.workspace_id);
   const recovered: AgentDagRecord[] = [];
   for (const currentWorkspaceId of [...new Set(workspaceIds)]) {
-    for (const dag of listAgentDags(currentWorkspaceId).filter((item) => item.status === "running")) {
+    const activeWorkflowIds = new Set(listAgentRuns(currentWorkspaceId).filter((run) => run.status === "running" && run.node_run_id).map((run) => run.workflow_run_id));
+    for (const dag of listAgentDags(currentWorkspaceId).filter((item) => item.status === "running" ||
+      ["completed", "failed", "cancelled"].includes(item.status) && activeWorkflowIds.has(item.dag_id) ||
+      item.status === "waiting_human" && item.nodes.some((node) => node.status === "running" || node.status === "accepted"))) {
       const lease = getAgentDagLease(currentWorkspaceId, dag.dag_id);
       if (lease && Date.parse(lease.expires_at) > Date.now() && lease.status === "active") continue;
       reclaimExpiredAgentDagLease(currentWorkspaceId, dag.dag_id);
@@ -1382,8 +1682,32 @@ export function recoverInterruptedAgentDags(workspaceId?: string): AgentDagRecor
       if (!recoveryLease) continue;
       try {
         const timestamp = nowIso();
+        if (["completed", "failed", "cancelled"].includes(dag.status)) {
+          let reconciled = false;
+          for (const run of listAgentRuns(currentWorkspaceId).filter((candidate) => candidate.workflow_run_id === dag.dag_id && candidate.status === "running")) {
+            const node = dag.nodes.find((candidate) => candidate.node_id === run.node_run_id);
+            const task = node ? getAgentTask(currentWorkspaceId, node.task_id) : null;
+            if (!node || !task || node.status !== task.status || !["completed", "failed"].includes(node.status)
+              || Number(run.metadata.execution_generation || 0) !== Number(node.metadata.execution_generation || 0)
+              || task.assigned_agent_run_id !== run.agent_run_id
+              || run.session_id && isConversationTurnLeaseActive(getConversationTurnLease(currentWorkspaceId, run.session_id))) continue;
+            const receipt = listAgentResults(task.task_id).find((result) => result.agent_run_id === run.agent_run_id && result.status === node.status
+              && (result.status !== "completed" || result.verification.status === "verified"));
+            if (!receipt) continue;
+            run.status = receipt.status === "completed" ? "completed" : "failed";
+            run.finished_at = receipt.created_at;
+            run.error_code = receipt.error_code;
+            if (run.status === "completed") run.error_message = null;
+            run.metadata = { ...run.metadata, lifecycle_reconciliation: { result_id: receipt.result_id, reconciled_at: timestamp } };
+            saveAgentRun(run, { recovery: true });
+            reconciled = true;
+          }
+          if (reconciled) recovered.push(dag);
+          continue;
+        }
         let changed = false;
         let waitingForReceiptReview = false;
+        const terminalEvidence: TerminalEvidence[] = [];
         const receiptRecovery = reconcileDispatchedAgentDagBudgetReservations({
           workspaceId: currentWorkspaceId,
           dagId: dag.dag_id,
@@ -1423,7 +1747,15 @@ export function recoverInterruptedAgentDags(workspaceId?: string): AgentDagRecor
             changed = true;
             continue;
           }
-          const terminalRun = nodeRuns.find((candidate) => candidate.status === "failed" || candidate.status === "cancelled" || candidate.status === "completed");
+          const terminalRun = nodeRuns.find((candidate) => {
+            if (candidate.status === "failed" || candidate.status === "cancelled") return true;
+            if (candidate.status !== "completed") return false;
+            const result = listAgentResults(task.task_id).find((item) => item.agent_run_id === candidate.agent_run_id);
+            return result?.status === "completed" && result.verification.status !== "rejected" &&
+              isPlainObject(result.verification.evidence.completion_contract) &&
+              result.verification.evidence.completion_contract.satisfied === true &&
+              (task.status === "completed" || node.status === "completed" || node.metadata.completed_result_id === result.result_id);
+          });
           const checkpoint = terminalRun?.session_id ? getLatestTaskCheckpoint(terminalRun.session_id, currentWorkspaceId) : null;
           const terminalStatus = checkpoint?.status === "failed"
             ? checkpoint.status
@@ -1438,9 +1770,15 @@ export function recoverInterruptedAgentDags(workspaceId?: string): AgentDagRecor
             // Only a current-generation run or checkpoint establishes an
             // automatic terminal state. A task terminal state without that
             // evidence is handled as an ambiguous receipt below.
+            const evidence: TerminalEvidence = {
+              agent_run_id: terminalRun!.agent_run_id,
+              node_id: node.node_id,
+              execution_generation: generation,
+            };
+            terminalEvidence.push(evidence);
             if (task.status !== terminalStatus) {
               task.status = terminalStatus;
-              saveAgentTask(task, { recovery: true });
+              saveAgentTask(task, { recovery: true, terminalEvidence: evidence });
             }
             node.status = terminalStatus;
             node.metadata = { ...node.metadata, reconciled_after_restart: true, reconciled_at: timestamp };
@@ -1561,6 +1899,7 @@ export function recoverInterruptedAgentDags(workspaceId?: string): AgentDagRecor
         dag.updated_at = timestamp;
         recovered.push(saveAgentDag(dag, {
           recovery: true,
+          terminalEvidence,
           fence: { lease_id: recoveryLease.lease_id, fencing_token: recoveryLease.fencing_token },
         }));
       } finally {
@@ -1600,7 +1939,7 @@ export function planAggregationFailureRecovery(workspaceId?: string): Aggregatio
       const upstreamComplete = node.depends_on.every((dependencyId) => {
         const dependency = dag.nodes.find((candidate) => candidate.node_id === dependencyId);
         const result = dependency ? listAgentResults(dependency.task_id).at(-1) : null;
-        return dependency?.status === "completed" && result?.status === "completed";
+        return dependency?.status === "completed" && isConsumableAgentResult(result, node);
       });
       if (!upstreamComplete) return false;
       const result = task ? listAgentResults(task.task_id).at(-1) : null;
@@ -1665,7 +2004,7 @@ export function repairAggregationFailureDags(input: { workspaceId?: string; dagI
             const result = pinnedResultId
               ? results.find((item) => item.result_id === pinnedResultId)
               : results.at(-1);
-            if (!result || result.status !== "completed" || (existing && !pinnedResultId)) return false;
+            if (!result || !isConsumableAgentResult(result, node) || (existing && !pinnedResultId)) return false;
             if (!existing) bindings[dependencyId] = {
               result_id: result.result_id,
               state_revision: result.state_revision ?? null,

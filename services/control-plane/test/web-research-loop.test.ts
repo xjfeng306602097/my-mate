@@ -3,6 +3,7 @@ import test from "node:test";
 import { strToU8, zipSync } from "fflate";
 
 import { getCapabilityRegistry } from "../src/capability-registry.js";
+import { projectConversationCapabilities } from "../src/conversation-capability-projection.js";
 import { listConversationActions } from "../src/conversation-action-store.js";
 import { generateProviderConversationReply } from "../src/conversation-provider.js";
 import { createConversationWebTurnState, executeConversationTool } from "../src/conversation-tools.js";
@@ -32,6 +33,73 @@ function webResponse(url: string, contentType: string, body: string | Uint8Array
     body: typeof body === "string" ? new TextEncoder().encode(body) : body,
   });
 }
+
+test("Web research keeps tools after search and fetched pages until the model finishes", async () => {
+  resetTestRoot();
+  const host = getCapabilityPluginHost();
+  const registry = getCapabilityRegistry();
+  host.resetForTests();
+  registry.clear();
+  const requests: Array<Record<string, any>> = [];
+  const webRequests: string[] = [];
+  const sourceUrl = "https://weather.example/guangzhou";
+  const query = "联网研究广州今天的天气，分别核实逐小时变化与预警，并给出活动建议";
+  setWebRequestForTests(async input => {
+    const url = String(input.url);
+    webRequests.push(url);
+    if (url.includes("so.com")) return await webResponse(url, "text/html",
+      `<ul class="result"><li class="res-list"><h3 class="res-title"><a href="${sourceUrl}" data-mdurl="${sourceUrl}">广州7天天气预报</a></h3><p class="res-desc">5天前发布</p></li></ul>`);
+    return await webResponse(url, "text/html", `<main><h1>Guangzhou weather</h1><p>Today: 28°C, cloudy. Updated 2026-10-10.</p></main>`);
+  });
+  try {
+    host.discover();
+    const connection = upsertProviderConnection({ connection_id: "normal-web-loop", name: "Normal Web loop", agent_runtime: "glm",
+      provider: "glm", protocol: "openai-compatible", base_url: "https://provider.example/v1", models: ["normal-web-model"],
+      default_model: "normal-web-model", api_key: "fixture-key", max_tool_rounds: 8, status: "active" });
+    recordProviderConnectionVerification(connection.connection_id, { status: "verified", tested_at: new Date().toISOString(),
+      detail: "fixture", duration_ms: 1, model: "normal-web-model" });
+    const session = createSession({ initial_message: query, provider_connection_id: connection.connection_id, model: "normal-web-model" });
+    const projection = projectConversationCapabilities({ message: query, mode: "direct", requiresDag: false });
+    assert.equal(projection.finalization_mode, "agent_loop");
+    assert.equal(projection.max_tool_rounds, undefined);
+    const calls = [
+      { name: "web_search", arguments: { query: "广州天气", limit: 3 } },
+      { name: "web_fetch", arguments: { url: sourceUrl } },
+      { name: "web_fetch", arguments: { url: `${sourceUrl}/hourly` } },
+      { name: "web_fetch", arguments: { url: `${sourceUrl}/warnings` } },
+    ];
+    const reply = await generateProviderConversationReply({ session, messages: listSessionMessages(session.session_id),
+      allowedToolNames: projection.allowed_tool_names!, capabilityProjection: projection,
+      fetchImpl: async (_url, init) => {
+        const body = JSON.parse(String(init?.body || "{}"));
+        requests.push(body);
+        assert.ok(body.tools?.some((tool: Record<string, any>) => tool.function?.name === "web_fetch"));
+        if (requests.length === 2) {
+          const searchResult = body.messages.find((message: Record<string, any>) => message.role === "tool");
+          const content = JSON.parse(searchResult.content);
+          assert.equal(content.results[0].url, sourceUrl);
+          assert.equal(content.attempts, undefined);
+        }
+        const call = calls[requests.length - 1];
+        return Response.json({ model: "normal-web-model", choices: [{ message: call
+          ? { role: "assistant", content: null, tool_calls: [{ id: `web-step-${requests.length}`, type: "function",
+            function: { name: call.name, arguments: JSON.stringify(call.arguments) } }] }
+          : { role: "assistant", content: `广州今天28°C，多云，适合散步。来源：${sourceUrl}` }, finish_reason: call ? "tool_calls" : "stop" }] });
+      },
+    });
+    assert.equal(requests.length, 5);
+    assert.equal(webRequests.length, 4);
+    assert.equal(reply.evidence.tool_rounds, 4);
+    assert.equal(reply.evidence.tool_round_limit_reached, false);
+    assert.equal(reply.evidence.semantic_repair_rounds, 0);
+    assert.equal(reply.evidence.completion_contract.status, "satisfied");
+    assert.doesNotMatch(String(requests[0].messages[0]?.content || ""), /Skill catalog|Automatic routing means|DOCX\/PDF\/PPTX\/XLSX/u);
+  } finally {
+    setWebRequestForTests(null);
+    host.resetForTests();
+    registry.clear();
+  }
+});
 
 // Integration test: the real Provider loop drives the real Web tool executor;
 // no HTTP server, Desktop application, or GUI is started.
@@ -135,6 +203,52 @@ test("web research loop follows an extracted official workbook link to document 
     assert.match(JSON.stringify(providerRequests[1]?.messages || []), new RegExp(workbookUrl.replace(/[.?]/gu, "\\$&"), "u"));
     assert.equal(reply.evidence.completion_contract.status, "satisfied");
     assert.match(reply.text, /101\.2 cm/u);
+  } finally {
+    setWebRequestForTests(null);
+    host.resetForTests();
+    registry.clear();
+  }
+});
+
+test("Provider checkpoint continuation reuses durable web evidence without another network read", async () => {
+  resetTestRoot();
+  const host = getCapabilityPluginHost();
+  const registry = getCapabilityRegistry();
+  host.resetForTests();
+  registry.clear();
+  let webRequests = 0;
+  setWebRequestForTests(async (input) => {
+    webRequests += 1;
+    return await webResponse(String(input.url), "text/html", `<html><body><main>${"Official verified population bulletin: 2484万人. ".repeat(25)}</main></body></html>`);
+  });
+  try {
+    host.discover();
+    const connection = upsertProviderConnection({ connection_id: "web-resume-loop", name: "Web resume", agent_runtime: "glm", provider: "glm", protocol: "openai-compatible",
+      base_url: "https://fixture.invalid/v1", api_key: "fixture-key", models: ["web-resume-model"], default_model: "web-resume-model", status: "active" });
+    recordProviderConnectionVerification(connection.connection_id, { status: "verified", tested_at: new Date().toISOString(), detail: "fixture", duration_ms: 1, model: "web-resume-model" });
+    const session = createSession({ initial_message: "Read and report population", provider_connection_id: connection.connection_id, model: "web-resume-model" });
+    const controller = new AbortController();
+    const call = { id: "read-once", name: "web_fetch", arguments: { url: "https://example.com/population" } };
+    const response = (id: string | null) => Response.json({ model: "web-resume-model", choices: [{ message: id
+      ? { role: "assistant", content: null, tool_calls: [{ id, type: "function", function: { name: call.name, arguments: JSON.stringify(call.arguments) } }] }
+      : { role: "assistant", content: "Population is 2484万人 according to https://example.com/population." }, finish_reason: id ? "tool_calls" : "stop" }], usage: { prompt_tokens: 10, completion_tokens: 10 } });
+    let initialRounds = 0;
+    await assert.rejects(generateProviderConversationReply({ session, messages: listSessionMessages(session.session_id), allowedToolNames: ["web_fetch"], signal: controller.signal,
+      fetchImpl: async () => {
+        initialRounds += 1;
+        if (initialRounds === 1) return response(call.id);
+        controller.abort(new Error("Simulated provider interruption"));
+        throw controller.signal.reason;
+      } }), /Simulated provider interruption/);
+    const saved = listConversationActions(session.session_id).find((action) => action.tool_name === "web_fetch")!;
+    assert.equal(saved.status, "succeeded");
+    let resumedRounds = 0;
+    const resumed = await generateProviderConversationReply({ session, messages: listSessionMessages(session.session_id), allowedToolNames: ["web_fetch"],
+      resumeToolHistory: [{ role: "assistant", content: "", toolCalls: [call] }, { role: "tool_results", results: [{ tool_call_id: call.id, tool_name: call.name, action_id: saved.action_id, is_error: false, content: saved.result! }] }],
+      fetchImpl: async () => response(++resumedRounds === 1 ? "read-cached" : null) });
+    assert.equal(resumed.evidence.completion_contract.status, "satisfied");
+    assert.equal(webRequests, 1);
+    assert.equal(listConversationActions(session.session_id).filter((action) => action.tool_name === "web_fetch").at(-1)?.result?.cache_hit, true);
   } finally {
     setWebRequestForTests(null);
     host.resetForTests();

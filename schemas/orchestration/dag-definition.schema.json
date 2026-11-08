@@ -96,6 +96,18 @@
       "required": ["mode", "until", "max_iterations", "max_tokens", "max_cost_usd", "max_runtime_seconds", "max_tool_rounds", "concurrency", "no_progress_limit", "repeated_tool_call_limit", "side_effect_policy", "on_limit"],
       "additionalProperties": false
     },
+    "rework": {
+      "type": "object",
+      "properties": {
+        "when": { "$ref": "#/$defs/condition" },
+        "allowed_target_node_ids": { "type": "array", "items": { "type": "string", "minLength": 1 }, "uniqueItems": true },
+        "target_node_ids_path": { "type": ["string", "null"] },
+        "return_to_node_id": { "type": "string", "minLength": 1 },
+        "max_rounds": { "type": "integer", "minimum": 1, "maximum": 100 }
+      },
+      "required": ["when", "allowed_target_node_ids", "target_node_ids_path", "return_to_node_id", "max_rounds"],
+      "additionalProperties": false
+    },
     "node": {
       "type": "object",
       "properties": {
@@ -113,6 +125,7 @@
         "state_output": { "type": "array", "items": { "$ref": "#/$defs/stateMapping" } },
         "human_gate": { "oneOf": [{ "$ref": "#/$defs/humanGate" }, { "type": "null" }] },
         "loop": { "oneOf": [{ "$ref": "#/$defs/loop" }, { "type": "null" }] },
+        "rework": { "oneOf": [{ "$ref": "#/$defs/rework" }, { "type": "null" }] },
         "retry_policy": {
           "type": "object",
           "properties": {

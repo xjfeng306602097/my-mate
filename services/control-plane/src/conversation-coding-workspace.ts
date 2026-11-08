@@ -4,6 +4,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
+import { workspaceCommandArguments } from "@my-mate/shared-types/harness-contract";
 import {
   CONVERSATION_CODING_WORKSPACES_DIR,
   EXECUTION_ALLOW_UNRESTRICTED_EGRESS,
@@ -11,29 +12,39 @@ import {
   RUNTIME_DOCKER_BIN,
   RUNTIME_WORKER_IMAGE,
 } from "./config.js";
+import { prepareExecutionNetwork } from "./execution-network.js";
 import { buildExecutionPermissionContract, dockerExecutionSecurityArgs } from "./execution-permission-contract.js";
 import {
   finalizeSandboxWorkspace,
   getRuntimeWorkspaceChangeSet,
   inspectSandboxWorkspace,
   prepareSandboxWorkspace,
+  readSandboxBaselineFile,
   prepareSandboxWorkspaceAsync,
   refreshSandboxChangeSet,
   type RuntimeWorkspaceChangeSet,
 } from "./runtime/workspace-change-set.js";
 import { getJsonStorageBackend } from "./storage-backend.js";
+import { unifiedDiff } from "./workspace-unified-diff.js";
+import { parseCommandDiagnostics } from "./workspace-diagnostics.js";
 import type { SessionRecord, WorkspaceBindingRecord } from "./types.js";
 import { ensureDir, nowIso, writeJsonAtomic } from "./utils.js";
 import { readPrimaryConversationCodingTransaction, writePrimaryConversationCodingTransaction } from "./relational/conversation/primary-store.js";
 import { getActiveSessionWorkspaceBinding } from "./workspace-binding-store.js";
 import {
   normalizeWorkspacePathScope,
+  isSensitiveWorkspacePath,
+  isWorkspaceConfigurationTemplate,
+  matchesWorkspaceGlob,
   workspacePathAllowed,
   workspacePathCanTraverse,
   type WorkspacePathScope,
 } from "./workspace-scope-policy.js";
 import { resolveForWrite, writeFileGuarded } from "./workspace-path-guard.js";
-import { runDockerContainer, type DockerExec } from "./docker-container-lifecycle.js";
+import { isDockerUnavailableError, runDockerContainer, type DockerExec } from "./docker-container-lifecycle.js";
+import { boundedExecutionOutput, captureDockerOutput } from "./execution-output.js";
+import type { ProcessOutput } from "@my-mate/execution-runtime/process-output";
+import { dockerSandboxCommand } from "./execution-native-sandbox.js";
 
 const execFileAsync = promisify(execFile);
 const MAX_BATCH_OPERATIONS = 200;
@@ -47,8 +58,6 @@ const MAX_INLINE_COMMAND_OUTPUT_BYTES = 8 * 1024;
 const MAX_OPERATION_LEDGER_ENTRIES = 50;
 const MAX_IDEMPOTENCY_INDEX_ENTRIES = 200;
 const MAX_PATH_CLAIMS = 5_000;
-const SENSITIVE_SEGMENTS = new Set([".git", ".ssh", ".aws", ".azure", ".gnupg", "credentials", "secrets"]);
-const SENSITIVE_NAMES = /^(?:\.env(?:\..+)?|\.npmrc|\.netrc|\.pypirc|id_(?:rsa|dsa|ecdsa|ed25519)|.*\.(?:pem|p12|pfx|key|keystore|kdbx))$/iu;
 const DEFAULT_SEARCH_IGNORED_DIRECTORIES = new Set([
   ".git",
   ".next",
@@ -161,7 +170,7 @@ function compactLedgerResult(
     const bytes = Buffer.byteLength(value, "utf8");
     if (bytes <= MAX_INLINE_COMMAND_OUTPUT_BYTES) continue;
     const artifact = outputArtifactPath(transaction, field);
-    ensureDir(path.dirname(artifact.absolute));
+    fs.mkdirSync(path.dirname(artifact.absolute), { recursive: true });
     fs.writeFileSync(artifact.absolute, value, "utf8");
     compact[field] = Buffer.from(value, "utf8").subarray(-MAX_INLINE_COMMAND_OUTPUT_BYTES).toString("utf8");
     compact[`${field}_excerpt`] = compact[field];
@@ -182,6 +191,7 @@ function hydrateLedgerResult(transaction: ConversationCodingTransaction, result:
       ? String((reference as Record<string, unknown>).relative_path || "")
       : "";
     if (!relative) continue;
+    if ((reference as Record<string, unknown>).store === "process-output-v1") continue;
     const absolute = path.resolve(sessionRoot(transaction.session_id), ...relative.split("/"));
     const relation = path.relative(sessionRoot(transaction.session_id), absolute);
     if (!relation.startsWith("..") && !path.isAbsolute(relation) && fs.existsSync(absolute)) {
@@ -312,8 +322,8 @@ function relativePath(value: unknown): string {
   if (segments.some((segment) => !segment || segment === "." || segment === "..")) {
     throw new ConversationCodingError("workspace_path_invalid", "Workspace path traversal is not allowed.");
   }
-  if (segments.some((segment) => SENSITIVE_SEGMENTS.has(segment.toLowerCase()) || SENSITIVE_NAMES.test(segment))) {
-    throw new ConversationCodingError("workspace_path_sensitive", "Sensitive Workspace paths are not available to Conversation Agent.");
+  if (isSensitiveWorkspacePath(normalized)) {
+    throw new ConversationCodingError("workspace_path_sensitive", `Sensitive Workspace path ${normalized} is not available to Conversation Agent.`);
   }
   return segments.join("/");
 }
@@ -356,6 +366,14 @@ function synchronizeTransaction(transaction: ConversationCodingTransaction): Con
 export function getConversationCodingTransaction(sessionId: string): ConversationCodingTransaction | null {
   const transaction = readTransaction(sessionId);
   return transaction ? synchronizeTransaction(transaction) : null;
+}
+
+function currentTransaction(transaction: ConversationCodingTransaction): ConversationCodingTransaction {
+  const current = readTransaction(transaction.session_id);
+  if (!current || current.transaction_id !== transaction.transaction_id || current.sandbox_root !== transaction.sandbox_root) {
+    throw new ConversationCodingError("workspace_transaction_changed", "The Workspace transaction changed while this operation was in progress; reconcile its recorded effects before retrying.");
+  }
+  return current;
 }
 
 /** Resolve a recovered Workspace side effect after an operator confirms its outcome. */
@@ -536,6 +554,51 @@ export function conversationWorkspaceRoot(sessionId: string, binding: WorkspaceB
   return binding.root_path;
 }
 
+function nearestLineHint(content: string, oldText: string): string {
+  const probe = oldText.split(/\r?\n/u).map((line) => line.trim()).find((line) => line.length >= 4);
+  if (!probe) return "";
+  const lines = content.split(/\r?\n/u);
+  const index = lines.findIndex((line) => line.trim() === probe) >= 0
+    ? lines.findIndex((line) => line.trim() === probe)
+    : lines.findIndex((line) => line.includes(probe));
+  return index >= 0
+    ? ` The first non-empty old_text line appears near line ${index + 1} with different surrounding text or indentation; re-read that range with workspace_read_text start_line and copy it exactly.`
+    : " Re-read the file with workspace_read_text and copy old_text exactly.";
+}
+
+/**
+ * Literal replacement. Uses split/join (never String.replace with a string
+ * pattern), so `$&`, `$1` and `$$` in new_text are written verbatim. When the
+ * file uses CRLF and old_text uses LF, both sides adopt the file's line
+ * endings instead of failing the edit.
+ */
+export function applyTextReplacement(
+  content: string,
+  operation: { path: string; old_text: string; new_text: string; replace_all?: boolean },
+): string {
+  let oldText = operation.old_text;
+  let newText = operation.new_text;
+  let matches = content.split(oldText).length - 1;
+  if (matches === 0 && content.includes("\r\n") && oldText.includes("\n") && !oldText.includes("\r\n")) {
+    const crlfOld = oldText.replace(/\n/gu, "\r\n");
+    const crlfMatches = content.split(crlfOld).length - 1;
+    if (crlfMatches > 0) {
+      oldText = crlfOld;
+      newText = newText.replace(/\r?\n/gu, "\r\n");
+      matches = crlfMatches;
+    }
+  }
+  if (matches === 0) {
+    throw new ConversationCodingError("workspace_replace_not_found", `old_text was not found in ${operation.path}.${nearestLineHint(content, oldText)}`);
+  }
+  if (!operation.replace_all && matches !== 1) {
+    throw new ConversationCodingError("workspace_replace_ambiguous", `old_text occurs ${matches} times in ${operation.path}; use replace_all or include more surrounding lines.`);
+  }
+  if (operation.replace_all) return content.split(oldText).join(newText);
+  const at = content.indexOf(oldText);
+  return content.slice(0, at) + newText + content.slice(at + oldText.length);
+}
+
 function expectedHash(target: string, expected: string | null | undefined): void {
   if (!expected) return;
   const actual = fs.existsSync(target) && fs.statSync(target).isFile() ? sha256File(target) : null;
@@ -612,7 +675,10 @@ function validateWorkspaceApplyRequest(input: WorkspaceApplyInput): {
 
 function assertWorkspaceWriteAllowed(relativePath: string, scopes: WorkspacePathScope[]): void {
   if (workspacePathAllowed(relativePath, "write", scopes)) return;
-  throw new ConversationCodingError("workspace_scope_denied", `Agent Workspace write access is not allowed for ${relativePath}.`);
+  const template = isWorkspaceConfigurationTemplate(path.posix.basename(relativePath));
+  const deniedBy = scopes.flatMap((scope) => scope.deny_globs || []).filter((glob) => matchesWorkspaceGlob(relativePath, glob));
+  throw new ConversationCodingError("workspace_scope_denied", `Agent Workspace write access is not allowed for ${relativePath}.${template
+    ? ` This configuration template is excluded by the frozen path policy${deniedBy.length ? ` (${[...new Set(deniedBy)].join(", ")})` : ""}. Do not retry unchanged. Use an allowed non-secret env.example if the filename is optional, or request an explicit scope change; template support does not override a frozen deny.` : ""}`);
 }
 
 function rollback(undo: Array<() => void>): void {
@@ -686,12 +752,7 @@ function applyConversationWorkspaceOperationsInTransaction(
         if (existed && !fs.statSync(operation.absolute).isFile()) throw new ConversationCodingError("workspace_path_conflict", `${operation.path} is not a file.`);
         const before = existed ? fs.readFileSync(operation.absolute) : null;
         let content = operation.kind === "write" ? operation.content : before?.toString("utf8") || "";
-        if (operation.kind === "replace") {
-          const matches = content.split(operation.old_text).length - 1;
-          if (matches === 0) throw new ConversationCodingError("workspace_replace_not_found", `old_text was not found in ${operation.path}.`);
-          if (!operation.replace_all && matches !== 1) throw new ConversationCodingError("workspace_replace_ambiguous", `old_text occurs ${matches} times in ${operation.path}; use replace_all or a more specific match.`);
-          content = operation.replace_all ? content.split(operation.old_text).join(operation.new_text) : content.replace(operation.old_text, operation.new_text);
-        }
+        if (operation.kind === "replace") content = applyTextReplacement(content, operation);
         writeFileGuarded(transaction.sandbox_root, operation.path, content);
         undo.push(() => before ? fs.writeFileSync(operation.absolute, before) : fs.rmSync(operation.absolute, { force: true }));
       } else if (operation.kind === "delete") {
@@ -750,7 +811,7 @@ export function applyConversationWorkspaceOperations(input: WorkspaceApplyInput)
 export async function applyConversationWorkspaceOperationsAsync(input: WorkspaceApplyInput): Promise<Record<string, unknown>> {
   const request = validateWorkspaceApplyRequest(input);
   const transaction = await ensureConversationCodingTransactionAsync(input.session);
-  return applyConversationWorkspaceOperationsInTransaction(input, transaction, request.key, request.operations);
+  return applyConversationWorkspaceOperationsInTransaction(input, currentTransaction(transaction), request.key, request.operations);
 }
 
 export async function searchConversationWorkspace(input: {
@@ -792,6 +853,9 @@ export async function searchConversationWorkspace(input: {
   }
   const start = requestedPath !== "." ? targetPath(root, requestedPath).absolute : root;
   const query = input.query.trim().toLowerCase();
+  if (!(await fs.promises.stat(start)).isDirectory()) {
+    throw new ConversationCodingError("invalid_arguments", "Workspace search path must be a directory; use workspace_read_text to inspect a single file.");
+  }
   if (!query || query.length > 500) throw new ConversationCodingError("invalid_arguments", "A bounded search query is required.");
   const maxResults = Math.min(MAX_SEARCH_RESULTS, Math.max(1, input.maxResults || 100));
   const maxFiles = Math.min(MAX_SEARCH_FILES, Math.max(1, input.limits?.maxFiles || MAX_SEARCH_FILES));
@@ -881,6 +945,114 @@ export function conversationWorkspaceStatus(session: SessionRecord, workspaceSco
     changes,
     operation_ledger: workspaceScopes ? [] : transaction.operation_ledger,
   };
+}
+
+const MAX_DIFF_RESPONSE_CHARS = 96 * 1024;
+
+function sandboxText(file: string): string | null {
+  if (!fs.existsSync(file)) return "";
+  const stat = fs.lstatSync(file);
+  if (!stat.isFile() || stat.isSymbolicLink() || stat.size > MAX_WRITE_BYTES) return null;
+  const buffer = fs.readFileSync(file);
+  if (buffer.includes(0)) return null;
+  try { return new TextDecoder("utf-8", { fatal: true }).decode(buffer); } catch { return null; }
+}
+
+/**
+ * Unified diff of the coding transaction against the baseline captured when
+ * the sandbox was prepared. Lets the model review its own edits before it
+ * claims completion without re-reading whole files.
+ */
+export function conversationWorkspaceDiff(
+  session: SessionRecord,
+  args: Record<string, unknown>,
+  workspaceScopes?: WorkspacePathScope[],
+): Record<string, unknown> {
+  const transaction = getConversationCodingTransaction(conversationWorkspaceSessionId(session));
+  if (!transaction || !fs.existsSync(transaction.sandbox_root)) return { ok: true, transaction: null, files: [], truncated: false };
+  const scopes = workspaceScopes || [normalizeWorkspacePathScope(null, { read: true, write: true })];
+  const onlyPath = typeof args.path === "string" && args.path.trim() && args.path.trim() !== "."
+    ? args.path.trim().replaceAll("\\", "/").replace(/^\.\//u, "").replace(/\/+$/u, "")
+    : null;
+  const contextLines = typeof args.context_lines === "number" ? args.context_lines : 3;
+  const preview = inspectSandboxWorkspace(transaction.sandbox_root);
+  const changes = (preview?.changes || [])
+    .filter((change) => workspacePathAllowed(change.relative_path, "read", scopes))
+    .filter((change) => !onlyPath || change.relative_path === onlyPath || change.relative_path.startsWith(`${onlyPath}/`));
+  let budget = MAX_DIFF_RESPONSE_CHARS;
+  let truncated = false;
+  const files = changes.map((change) => {
+    const base = { path: change.relative_path, kind: change.kind, before_sha256: change.before_sha256, after_sha256: change.after_sha256 };
+    const before = change.kind === "added" ? "" : readSandboxBaselineFile(transaction.sandbox_root, change.relative_path)?.text_content;
+    const after = change.kind === "deleted" ? "" : sandboxText(path.join(transaction.sandbox_root, ...change.relative_path.split("/")));
+    if (typeof before !== "string" || typeof after !== "string") return { ...base, diff_status: "binary_or_too_large" };
+    const diff = unifiedDiff(before, after, { path: change.relative_path, contextLines });
+    if (budget <= 0 || diff.text.length > budget) {
+      truncated = true;
+      return { ...base, diff_status: "omitted_response_budget", added_lines: diff.added_lines, deleted_lines: diff.deleted_lines };
+    }
+    budget -= diff.text.length;
+    return { ...base, diff_status: diff.hunks ? "available" : "mode_only", added_lines: diff.added_lines, deleted_lines: diff.deleted_lines, unified_diff: diff.text };
+  });
+  return {
+    ok: true,
+    transaction: { transaction_id: transaction.transaction_id, status: transaction.status },
+    files,
+    truncated,
+    ...(truncated ? { hint: "Some diffs exceeded the response budget. Call workspace_diff again with path set to one file." } : {}),
+  };
+}
+
+function readableSandbox(session: SessionRecord): ConversationCodingTransaction | null {
+  const owner = conversationWorkspaceSessionId(session);
+  const transaction = getConversationCodingTransaction(owner);
+  const binding = getActiveSessionWorkspaceBinding(owner);
+  return transaction && transaction.status === "active" && transaction.workspace_id === session.workspace_id
+    && binding?.status === "active" && binding.binding_id === transaction.workspace_binding_id
+    && binding.root_path === transaction.source_root ? transaction : null;
+}
+
+export function conversationSandboxFiles(session: SessionRecord, scopes: WorkspacePathScope[] = []): Array<{ relative_path: string; size_bytes: number; updated_at: string; transaction_id: string }> {
+  const transaction = readableSandbox(session);
+  if (!transaction) return [];
+  const paths = new Set(Object.keys(transaction.path_claims));
+  for (const entry of transaction.operation_ledger) {
+    if (entry.status !== "succeeded" || !Array.isArray(entry.result?.changed_paths)) continue;
+    for (const value of entry.result.changed_paths) if (typeof value === "string") paths.add(value);
+  }
+  return [...paths].sort().flatMap((relative) => {
+    try {
+      if (!workspacePathAllowed(relative, "read", scopes)) return [];
+      const file = targetPath(transaction.sandbox_root, relative);
+      const stat = fs.lstatSync(file.absolute);
+      if (!stat.isFile() || stat.isSymbolicLink()) return [];
+      return [{ relative_path: file.relative, size_bytes: stat.size, updated_at: transaction.updated_at, transaction_id: transaction.transaction_id }];
+    } catch { return []; }
+  });
+}
+
+export function readConversationSandboxFile(session: SessionRecord, relative: string, transactionId: string, scopes: WorkspacePathScope[] = []): { content: Buffer; sha256: string } {
+  const transaction = readableSandbox(session);
+  if (!transaction || transaction.transaction_id !== transactionId) {
+    throw new ConversationCodingError("workspace_transaction_changed", "The authorized sandbox snapshot is no longer available. Refresh the file list.");
+  }
+  const file = targetPath(transaction.sandbox_root, relative);
+  if (!workspacePathAllowed(file.relative, "read", scopes)) throw new ConversationCodingError("workspace_scope_denied", "This generated file is outside the frozen read permissions.");
+  const preview = inspectSandboxWorkspace(transaction.sandbox_root);
+  const change = preview?.changes.find((item) => item.relative_path === file.relative);
+  const expectedSha256 = change?.after_sha256 || transaction.path_claims[file.relative]?.last_sha256;
+  if (!expectedSha256 || preview?.blocked_reason) {
+    throw new ConversationCodingError("workspace_file_unavailable", "This path is not a readable generated sandbox file.");
+  }
+  const stat = fs.lstatSync(file.absolute);
+  if (!stat.isFile() || stat.isSymbolicLink() || stat.size > MAX_WRITE_BYTES) {
+    throw new ConversationCodingError("workspace_file_unavailable", "This file is not available for a bounded sandbox preview.");
+  }
+  const content = fs.readFileSync(file.absolute);
+  if (content.length > MAX_WRITE_BYTES) throw new ConversationCodingError("workspace_file_unavailable", "This file is not available for a bounded sandbox preview.");
+  const sha256 = createHash("sha256").update(content).digest("hex");
+  if (sha256 !== expectedSha256) throw new ConversationCodingError("workspace_content_conflict", "The sandbox file changed during preview. Refresh and try again.");
+  return { content, sha256 };
 }
 
 function dockerCommandError(message: string, detail: Record<string, unknown>): Error {
@@ -983,16 +1155,10 @@ function isUnrestrictedCommandScope(scopes: WorkspacePathScope[]): boolean {
 function workspaceCommandFailureCode(error: unknown): string {
   const detail = error && typeof error === "object" ? error as Record<string, unknown> : {};
   const code = String(detail.code || "");
-  const diagnostic = [detail.stderr, detail.stdout, detail.message]
-    .map((part) => String(part || ""))
-    .join("\n");
   if (code === "workspace_runtime_interrupted") return code;
   if (code === "workspace_command_oom") return code;
-  if (
-    code === "ENOENT" ||
-    /cannot connect|failed to connect to the docker api|daemon is not running|docker engine|dockerdesktoplinuxengine|docker_engine|(?:named\s+)?pipe[\s\S]{0,160}(?:cannot find|not found|does not exist)/iu.test(diagnostic)
-  ) return "workspace_command_docker_unavailable";
-  if (code === "ETIMEDOUT" || detail.killed === true || /timed?\s*out|timeout/iu.test(diagnostic)) {
+  if (isDockerUnavailableError(error)) return "workspace_command_docker_unavailable";
+  if (code === "ETIMEDOUT" || code === "workspace_command_timeout" || detail.killed === true) {
     return "workspace_command_timeout";
   }
   if (typeof detail.code === "number" && detail.code !== 0) return "workspace_command_exit_nonzero";
@@ -1026,24 +1192,13 @@ export async function runConversationWorkspaceCommand(input: {
   }
   const cwd = relativeCwd === "." ? "/workspace" : `/workspace/${relativeCwd}`;
   const timeoutSeconds = Math.min(900, Math.max(1, input.timeoutSeconds || 120));
-  const contract = buildExecutionPermissionContract({
-    // The conversation authorization path has already admitted `public`.
-    network: input.network === "public" ? "public" : "none",
-    production: process.env.NODE_ENV === "production",
-    allowUnrestrictedEgress: EXECUTION_ALLOW_UNRESTRICTED_EGRESS,
-    unrestrictedReason: EXECUTION_UNRESTRICTED_EGRESS_REASON,
-    workspaceAccess: "scoped_write",
-    temporaryFilesystem: "/tmp:rw,noexec,nosuid,size=512m",
-    cacheWritable: true,
-    resources: { memory: "2g", cpus: "2", pids: "512" },
-  });
   const environment = Object.entries(input.env || {});
   for (const [name, value] of environment) {
-    if (!/^[A-Z_][A-Z0-9_]{0,63}$/u.test(name) || value.length > 4_000) {
+    if (!/^[A-Za-z_][A-Za-z0-9_]{0,63}$/u.test(name) || value.length > 4_000) {
       throw new ConversationCodingError("invalid_arguments", "Command environment contains an invalid entry.");
     }
   }
-  const transaction = await ensureConversationCodingTransactionAsync(input.session);
+  const transaction = currentTransaction(await ensureConversationCodingTransactionAsync(input.session));
   const prior = successfulIdempotentResult(transaction, key);
   if (prior) return prior;
   const dependencyCache = path.join(path.dirname(transaction.sandbox_root), "dependency-cache", "npm");
@@ -1052,16 +1207,6 @@ export async function runConversationWorkspaceCommand(input: {
     ? null
     : prepareScopedCommandWorkspace(transaction.sandbox_root, scopes);
   const commandWorkspaceRoot = scopedWorkspace?.root || transaction.sandbox_root;
-  const dockerArgs = [
-    "run", "--rm", "--label", "my-mate.runtime=conversation-command", ...dockerExecutionSecurityArgs(contract), "--workdir", cwd,
-    "--mount", `type=bind,source=${commandWorkspaceRoot},target=/workspace`,
-    "--mount", `type=bind,source=${dependencyCache},target=/home/node/.npm`,
-    "--env", "HOME=/home/node",
-  ];
-  for (const [name, value] of environment) {
-    dockerArgs.push("--env", `${name}=${value}`);
-  }
-  dockerArgs.push("--entrypoint", input.command, RUNTIME_WORKER_IMAGE, ...(input.args || []));
   const operationToken = `${transaction.transaction_id}:${key}`;
   appendLedgerEntry(transaction, {
     idempotency_key: key,
@@ -1076,43 +1221,74 @@ export async function runConversationWorkspaceCommand(input: {
   activeOperationKeys.add(operationToken);
   const executeDocker = input.execDocker || input.execDockerControl || execFileAsync as DockerExec;
   const started = Date.now();
+  let result: Record<string, unknown>;
+  let contract: ReturnType<typeof buildExecutionPermissionContract> | null = null;
   try {
-    const dockerOptions = {
-      timeout: timeoutSeconds * 1_000,
-      windowsHide: true,
-      maxBuffer: MAX_COMMAND_OUTPUT_BYTES,
-      env: { ...process.env },
-      encoding: "utf8",
-    };
-    const output = input.execDocker
-      ? await executeDocker(RUNTIME_DOCKER_BIN, dockerArgs, dockerOptions)
-      : await runDockerContainer({
-          executable: RUNTIME_DOCKER_BIN,
-          args: dockerArgs,
-          options: dockerOptions,
-          timeoutMs: timeoutSeconds * 1_000,
-          namePrefix: "my-mate-command",
-          execute: executeDocker,
-          signal: input.signal,
-          classifyExit: (state, logs) => {
-            const exitCode = Number.isFinite(state.ExitCode) ? Number(state.ExitCode) : 1;
-            if (state.OOMKilled) {
-              return dockerCommandError("The isolated Workspace command exceeded its container memory limit.", {
-                code: "workspace_command_oom", stdout: logs.stdout, stderr: logs.stderr,
-              });
-            }
-            if (exitCode === 137 || exitCode === 143) {
-              return dockerCommandError("The isolated Workspace container was stopped before the command completed.", {
-                code: "workspace_runtime_interrupted", stdout: logs.stdout, stderr: logs.stderr,
-              });
-            }
-            return exitCode !== 0
-              ? dockerCommandError(`The isolated Workspace command exited with code ${exitCode}.`, {
-                  code: exitCode, stdout: logs.stdout, stderr: logs.stderr || state.Error || "",
-                })
-              : null;
-          },
-        });
+    const network = await prepareExecutionNetwork({ network: input.network === "public" ? "public" : "none", execute: executeDocker, signal: input.signal });
+    let output: ProcessOutput;
+    try {
+      const launch = dockerSandboxCommand(input.command, workspaceCommandArguments(input.command, input.args));
+      contract = buildExecutionPermissionContract({
+        // The conversation authorization path has already admitted `public`.
+        ...network.permission,
+        production: process.env.NODE_ENV === "production",
+        allowUnrestrictedEgress: EXECUTION_ALLOW_UNRESTRICTED_EGRESS,
+        unrestrictedReason: EXECUTION_UNRESTRICTED_EGRESS_REASON,
+        workspaceAccess: "scoped_write",
+        nativeSandbox: launch.policy,
+        temporaryFilesystem: "/tmp:rw,noexec,nosuid,size=512m",
+        cacheWritable: true,
+        resources: { memory: "2g", cpus: "2", pids: "512" },
+      });
+      const dockerArgs = [
+        "run", "--rm", "--label", "my-mate.runtime=conversation-command", ...dockerExecutionSecurityArgs(contract), ...network.dockerArgs, "--workdir", cwd,
+        "--mount", `type=bind,source=${commandWorkspaceRoot},target=/workspace`,
+        "--mount", `type=bind,source=${dependencyCache},target=/home/node/.npm`,
+        "--env", "HOME=/home/node",
+        "--env", "NODE_ENV=development",
+      ];
+      for (const [name, value] of environment) {
+        dockerArgs.push("--env", `${name}=${value}`);
+      }
+      dockerArgs.push("--entrypoint", launch.entrypoint, RUNTIME_WORKER_IMAGE, ...launch.args);
+      const dockerOptions = {
+        timeout: timeoutSeconds * 1_000,
+        windowsHide: true,
+        maxBuffer: MAX_COMMAND_OUTPUT_BYTES,
+        env: { ...process.env },
+        encoding: "utf8",
+      };
+      output = input.execDocker
+        ? await executeDocker(RUNTIME_DOCKER_BIN, dockerArgs, dockerOptions)
+        : await runDockerContainer({
+            executable: RUNTIME_DOCKER_BIN,
+            args: dockerArgs,
+            options: dockerOptions,
+            timeoutMs: timeoutSeconds * 1_000,
+            namePrefix: "my-mate-command",
+            execute: executeDocker,
+            signal: input.signal,
+            collectLogs: input.execDockerControl ? undefined : (name, options) => captureDockerOutput(input.session.session_id, name, options),
+            classifyExit: (state, logs) => {
+              const exitCode = Number.isFinite(state.ExitCode) ? Number(state.ExitCode) : 1;
+              if (state.OOMKilled) {
+                return dockerCommandError("The isolated Workspace command exceeded its container memory limit.", {
+                  code: "workspace_command_oom", ...logs,
+                });
+              }
+              if (exitCode === 137 || exitCode === 143) {
+                return dockerCommandError("The isolated Workspace container was stopped before the command completed.", {
+                  code: "workspace_runtime_interrupted", ...logs,
+                });
+              }
+              return exitCode !== 0
+                ? dockerCommandError(`The isolated Workspace command exited with code ${exitCode}.`, {
+                    code: exitCode, ...logs, stderr: logs.stderr || state.Error || "",
+                  })
+                : null;
+            },
+          });
+    } finally { await network.cleanup(); }
     const changes = scopedWorkspace ? commandWorkspaceChanges(scopedWorkspace.root, scopedWorkspace.before) : [];
     const deniedChanges = changes.filter((change) => !workspacePathAllowed(change.path, "write", scopes));
     if (deniedChanges.length) {
@@ -1122,24 +1298,37 @@ export async function runConversationWorkspaceCommand(input: {
       });
     }
     if (scopedWorkspace) mergeScopedCommandChanges(scopedWorkspace.root, transaction.sandbox_root, changes);
-    const result = { ok: true, transaction_id: transaction.transaction_id, command: input.command, exit_code: 0, stdout: output.stdout.slice(-MAX_COMMAND_OUTPUT_BYTES), stderr: output.stderr.slice(-MAX_COMMAND_OUTPUT_BYTES), duration_ms: Date.now() - started, network: input.network === "public" ? "public" : "disabled", effective_execution_contract: contract, changed_paths: changes.map((change) => change.path), idempotent_replay: false };
-    appendLedgerEntry(transaction, { idempotency_key: key, kind: "command", status: "succeeded", summary: `${input.command} completed successfully.`, result, created_at: nowIso() });
-    transaction.updated_at = nowIso();
-    saveTransaction(transaction);
-    activeOperationKeys.delete(operationToken);
-    if (scopedWorkspace) fs.rmSync(scopedWorkspace.root, { recursive: true, force: true });
-    return result;
+    output = boundedExecutionOutput(input.session.session_id, output);
+    result = { ok: true, transaction_id: transaction.transaction_id, command: input.command, exit_code: 0, ...output, ...parseCommandDiagnostics(output), duration_ms: Date.now() - started, network: input.network === "public" ? "public" : "disabled", effective_execution_contract: contract, changed_paths: changes.map((change) => change.path), idempotent_replay: false };
   } catch (error) {
-    const detail = error && typeof error === "object" ? error as Record<string, unknown> : {};
+    let failure = error;
+    let output: ProcessOutput = { stdout: "", stderr: "" };
+    const captured = error && typeof error === "object" ? error as Record<string, unknown> : {};
+    try {
+      output = boundedExecutionOutput(input.session.session_id, { stdout: String(captured.stdout || ""), stderr: String(captured.stderr || ""), ...(captured.stdout_ref ? { stdout_ref: captured.stdout_ref as ProcessOutput["stdout_ref"] } : {}), ...(captured.stderr_ref ? { stderr_ref: captured.stderr_ref as ProcessOutput["stderr_ref"] } : {}) });
+    } catch (storageError) {
+      // Output storage can fail too. Still finalize the receipt and release the
+      // operation key; a disk failure must not strand this command as running.
+      failure = storageError;
+    }
+    const detail = failure && typeof failure === "object" ? failure as Record<string, unknown> : {};
     const message = String(detail.message || "Sandbox command failed.");
-    const errorCode = detail.code === "workspace_scope_denied" ? "workspace_scope_denied" : workspaceCommandFailureCode(error);
-    const result = { ok: false, error_code: errorCode, transaction_id: transaction.transaction_id, command: input.command, exit_code: typeof detail.code === "number" ? detail.code : null, stdout: String(detail.stdout || "").slice(-MAX_COMMAND_OUTPUT_BYTES), stderr: String(detail.stderr || "").slice(-MAX_COMMAND_OUTPUT_BYTES), duration_ms: Date.now() - started, network: input.network === "public" ? "public" : "disabled", effective_execution_contract: contract, error: message, idempotent_replay: false };
-    appendLedgerEntry(transaction, { idempotency_key: key, kind: "command", status: "failed", summary: message, result, created_at: nowIso() });
-    transaction.updated_at = nowIso();
-    saveTransaction(transaction);
-    activeOperationKeys.delete(operationToken);
-    if (scopedWorkspace) fs.rmSync(scopedWorkspace.root, { recursive: true, force: true });
+    const errorCode = detail.code === "workspace_scope_denied" ? "workspace_scope_denied" : workspaceCommandFailureCode(failure);
+    result = { ok: false, error_code: errorCode, transaction_id: transaction.transaction_id, command: input.command, exit_code: typeof detail.code === "number" ? detail.code : null, ...output, ...parseCommandDiagnostics(output), duration_ms: Date.now() - started, network: input.network === "public" ? "public" : "disabled", effective_execution_contract: contract, error: message, idempotent_replay: false };
+  }
+  try {
+    if (scopedWorkspace) {
+      try { fs.rmSync(scopedWorkspace.root, { recursive: true, force: true, maxRetries: 3, retryDelay: 100 }); }
+      catch { result.cleanup_warning = "The temporary scoped Workspace could not be removed; the command receipt is preserved."; }
+    }
+    const current = currentTransaction(transaction);
+    appendLedgerEntry(current, { idempotency_key: key, kind: "command", status: result.ok === true ? "succeeded" : "failed",
+      summary: result.ok === true ? `${input.command} completed successfully.` : String(result.error), result, created_at: nowIso() });
+    current.updated_at = nowIso();
+    saveTransaction(current);
     return result;
+  } finally {
+    activeOperationKeys.delete(operationToken);
   }
 }
 

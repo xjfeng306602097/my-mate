@@ -57,6 +57,7 @@ function dependencies(
     getLatestTaskCheckpoint: () => ({ checkpoint_id: "checkpoint-1" }),
     getTaskCheckpointSessionAggregate: () => ({ total: 1 }),
     sessionExists: () => true,
+    listSessionActionPage: (_sessionId, options) => ({ items: [{ action_id: "tool-1", limit: options.limit }], hasMore: false, nextBeforeActionId: "tool-1" }),
     listSessionMessagePage: () => ({
       items: [{ message_id: "m1", reasoning: "hidden" }],
       hasMore: true,
@@ -103,6 +104,32 @@ test("Session query routes select full, compact, and task-tree projections", asy
     assert.equal(compact.items[0].projection, "compact");
     assert.equal(taskTree.items[0].projection, "task_tree");
     assert.equal(taskTree.filters.projection, "task_tree");
+  } finally {
+    await server.close();
+  }
+});
+
+test("Session tool history uses bounded cursor pages without a full workspace projection", async () => {
+  const calls: Array<{ beforeActionId: string; limit: number }> = [];
+  const server = await startRouteServer(dependencies({
+    sessionExists: (sessionId) => sessionId === "session-1",
+    listSessionActionPage: (_sessionId, options) => {
+      calls.push(options);
+      return { items: [{ action_id: "tool-1" }], hasMore: true, nextBeforeActionId: "tool-1" };
+    },
+    buildCachedSessionWorkspaceDetailResponse: () => { throw new Error("Tool history must not materialize the workspace"); },
+  }));
+  try {
+    const response = await fetch(`${server.baseUrl}/api/sessions/session-1/conversation-actions?limit=900&before=tool-2`);
+    const page = await response.json();
+    assert.equal(response.status, 200);
+    assert.deepEqual(calls[0], { beforeActionId: "tool-2", limit: 200 });
+    assert.equal(page.has_more, true);
+    assert.equal(page.next_before_action_id, "tool-1");
+    await fetch(`${server.baseUrl}/api/sessions/session-1/conversation-actions?limit=0.5`);
+    assert.equal(calls[1]?.limit, 1);
+    assert.equal((await fetch(`${server.baseUrl}/api/sessions/missing/conversation-actions`)).status, 404);
+    assert.equal(calls.length, 2);
   } finally {
     await server.close();
   }
@@ -156,6 +183,42 @@ test("Session message routes retain recent-window and cursor pagination contract
     assert.equal(cursor.truncated, true);
     assert.equal(cursor.has_more, true);
     assert.equal(cursor.next_before_message_id, "m0");
+  } finally {
+    await server.close();
+  }
+});
+
+test("filtered recent windows probe older persisted messages instead of reporting the history exhausted", async () => {
+  const probes: Array<{ beforeMessageId: string; limit: number }> = [];
+  const server = await startRouteServer(dependencies({
+    buildSessionThreadMessages: () => [{ message_id: "visible-2" }, { message_id: "visible-3" }],
+    listSessionMessagePage: (_sessionId, options) => {
+      probes.push(options);
+      return { items: [{ message_id: "visible-1" }], hasMore: false, nextBeforeMessageId: "visible-1" };
+    },
+  }));
+  try {
+    const page = await fetch(`${server.baseUrl}/api/sessions/session-1/messages?limit=2`).then(response => response.json());
+    assert.equal(page.has_more, true);
+    assert.equal(page.truncated, true);
+    assert.equal(page.total, null);
+    assert.equal(page.next_before_message_id, "visible-2");
+    assert.deepEqual(probes, [{ beforeMessageId: "visible-2", limit: 1 }]);
+  } finally {
+    await server.close();
+  }
+});
+
+test("an exhausted recent window reports its true count", async () => {
+  const server = await startRouteServer(dependencies({
+    buildSessionThreadMessages: () => [{ message_id: "oldest" }],
+    listSessionMessagePage: () => ({ items: [], hasMore: false, nextBeforeMessageId: null }),
+  }));
+  try {
+    const page = await fetch(`${server.baseUrl}/api/sessions/session-1/messages?limit=2`).then(response => response.json());
+    assert.equal(page.has_more, false);
+    assert.equal(page.total, 1);
+    assert.equal(page.next_before_message_id, "oldest");
   } finally {
     await server.close();
   }

@@ -36,3 +36,11 @@ test("deliverable metadata can coexist with shorthand output fields", () => {
   assert.doesNotThrow(() => assertContractValue({ summary: "complete" }, contract, "Worker output"));
   assert.throws(() => assertContractValue({ summary: 42 }, contract, "Worker output"));
 });
+
+test("narrative deliverable labels require neither artifacts nor matching JSON fields", () => {
+  const contract = { deliverable_labels: ["clock_verification", "loop_checks"] };
+  assert.equal(normalizeContractSchema(contract), null);
+  assert.deepEqual(expectedContractArtifacts(contract), []);
+  assert.doesNotThrow(() => assertContractValue({ text: "Verified clock and three loop checks." }, contract, "Worker output"));
+  assert.throws(() => assertContractValue({ text: "Incomplete" }, { ...contract, summary: "string" }, "Worker output"));
+});

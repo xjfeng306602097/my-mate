@@ -14,6 +14,8 @@ import { inspectHermesSkill } from "../src/skill-hermes-compat.js";
 import { scanSkillPackage } from "../src/skill-marketplace.js";
 import { getSkillLockfile, getSkillWorkspaceProfile, listSkillEvaluations, skillObservability, syncSkillLockfile, updateSkillWorkspaceProfile } from "../src/skill-platform-store.js";
 import { runSkillScript } from "../src/skill-script-runner.js";
+import { readOutputPage, type OutputReference } from "@my-mate/execution-runtime/process-output";
+import { executionOutputDirectory } from "../src/execution-output.js";
 import { getConversationCodingTransaction } from "../src/conversation-coding-workspace.js";
 import { registerWorkspaceBinding } from "../src/workspace-binding-store.js";
 import { getJson, postJson, putJson, resetTestRoot, startTestServer, TEST_ROOT } from "./helpers.js";
@@ -298,6 +300,35 @@ test("M15 reports Docker unavailability without running Skill code in Control Pl
     }),
     (error: unknown) => (error as { code?: string }).code === "skill_script_docker_unavailable",
   );
+});
+
+test("failed Skill scripts preserve large output references without inline private output", async () => {
+  resetTestRoot();
+  const source = path.join(TEST_ROOT, "large-failed-skill-source");
+  writeTestSkill(source, "1.0.0", "# Output failure\n", { id: "large-failed-script", scripts: [
+    { id: "run", runtime: "node", entrypoint: "run.mjs", workspace_access: "read" },
+  ] });
+  fs.writeFileSync(path.join(source, "run.mjs"), "process.exit(7);\n");
+  const host = getSkillHost(); host.install("default", source); grantSkillScopes("large-failed-script");
+  const session = createSession({ title: "Output receipt" });
+  host.load({ workspaceId: "default", session, skillId: "large-failed-script", actionId: null });
+  const root = path.join(TEST_ROOT, "large-failed-skill-workspace"); fs.mkdirSync(root, { recursive: true });
+  registerWorkspaceBinding({ workspaceId: "default", sessionId: session.session_id, desktopInstanceId: "fixture", capabilityId: "large-failed-skill", rootPath: root, access: "snapshot-read", scope: "session" });
+  const raw = "private-output|".repeat(3000);
+  const result = await runSkillScript({ session, skillId: "large-failed-script", scriptId: "run", arguments: {}, idempotencyKey: "large-failed" }, {
+    execDocker: async (_binary, args) => {
+      if (args[0] === "inspect") return { stdout: JSON.stringify({ Running: false, ExitCode: 7 }), stderr: "" };
+      if (args[0] === "logs") return { stdout: "", stderr: raw };
+      return { stdout: "", stderr: "" };
+    },
+  });
+  assert.equal(result.ok, false);
+  assert.equal(result.error_code, "skill_script_execution_failed");
+  assert.equal(JSON.stringify(result).includes("private-output|"), false);
+  const reference = result.stderr_ref as OutputReference;
+  assert.equal(reference.bytes, Buffer.byteLength(raw));
+  const first = readOutputPage(executionOutputDirectory(session.session_id), reference, 1);
+  assert.equal(first.content, raw.slice(0, first.next_byte_offset));
 });
 
 test("Skill runner surfaces an unconfirmed Docker cleanup", async () => {

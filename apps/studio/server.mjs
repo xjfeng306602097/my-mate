@@ -90,6 +90,10 @@ async function proxyApi(req, res) {
     const responseBody = Buffer.from(await upstream.arrayBuffer());
     res.end(responseBody);
   } catch (error) {
+    if (res.headersSent || res.destroyed) {
+      res.destroy();
+      return;
+    }
     sendJson(res, 502, {
       code: "gateway_proxy_failed",
       message: error instanceof Error ? error.message : "Gateway proxy failed.",

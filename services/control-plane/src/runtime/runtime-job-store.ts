@@ -29,6 +29,11 @@ export type RuntimeJobStatus =
   | "cancelled";
 
 export interface RuntimeJobRecord {
+  tool_bridge_requests?: Record<string, {
+    digest: string;
+    status: "pending" | "completed";
+    result?: Omit<import("../runtime-protocol.js").RuntimeWorkerToolResult, "images">;
+  }>;
   job_id: string;
   run_id: string;
   node_run_id: string;
@@ -211,10 +216,6 @@ export function applyRuntimeDispatchResultToJobRecord(
   record: RuntimeJobRecord,
   result: RuntimeDispatchResult,
 ): RuntimeJobRecord {
-  // A Worker can finish before the dispatcher's ACK continuation resumes. In
-  // that case the terminal event has already advanced this record to a
-  // terminal status; never downgrade it back to `accepted` when the delayed
-  // dispatch result is applied.
   if (!["completed", "failed", "cancelled"].includes(record.status)) {
     record.status = result.status;
   }

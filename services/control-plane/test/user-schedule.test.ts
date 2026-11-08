@@ -16,7 +16,13 @@ import {
   scheduledConversationToolNames,
 } from "../src/conversation-tools.js";
 import { createSession } from "../src/session-store.js";
+import { ensureWorkspace, upsertWorkspaceMember } from "../src/workspace-store.js";
 import { getJson, postJson, resetTestRoot, startTestServer } from "./helpers.js";
+
+function authorizeOwner(workspaceId: string, owner: string): void {
+  ensureWorkspace({ workspaceId, name: workspaceId, createdBy: owner });
+  upsertWorkspaceMember({ workspaceId, principal: { principal_id: owner, display_name: owner, principal_type: "user" }, role: "operator" });
+}
 
 test("timezone-aware cron and interval schedules calculate bounded next runs", () => {
   assert.equal(
@@ -122,6 +128,7 @@ test("due schedules execute through Conversation without a Desktop approval chan
   });
   schedule.next_run_at = "2026-07-17T07:00:00.000Z";
   saveUserSchedule(schedule);
+  authorizeOwner(schedule.workspace_id, schedule.created_by);
   const runner = new UserScheduleRunner({
     now: () => clock,
     turnHandler: async (input) => {
@@ -144,7 +151,9 @@ test("due schedules execute through Conversation without a Desktop approval chan
     },
   });
 
-  const runs = await runner.runDue();
+  await runner.runDue();
+  await runner.idle(); runner.stop();
+  const runs = listUserScheduleRuns("default", schedule.schedule_id);
   assert.equal(runs.length, 1);
   assert.equal(runs[0]?.status, "waiting_human");
   assert.equal(listUserScheduleRuns("default", schedule.schedule_id).length, 1);
@@ -169,18 +178,22 @@ test("background schedules create Sessions in the persisted Workspace", async ()
   });
   schedule.next_run_at = "2026-07-17T07:00:00.000Z";
   saveUserSchedule(schedule);
+  authorizeOwner(schedule.workspace_id, schedule.created_by);
   const runner = new UserScheduleRunner({
     now: () => new Date("2026-07-17T08:00:00.000Z"),
     turnHandler: async (input) => {
       const session = getSession(input.sessionId)!;
       assert.equal(session.workspace_id, workspaceId);
+      session.status = "completed";
+      saveSession(session, { recovery: true });
       return {
         session,
         assistantMessage: createSessionMessage({ session_id: session.session_id, role: "orchestrator", kind: "text", content: { text: "Workspace confirmed." } }),
       };
     },
   });
-  const [run] = await runner.runDue();
+  await runner.runDue(); await runner.idle(); runner.stop();
+  const [run] = listUserScheduleRuns(workspaceId, schedule.schedule_id);
   assert.equal(run?.status, "completed");
   const sessionId = run?.session_id;
   assert.ok(sessionId);
@@ -190,6 +203,7 @@ test("background schedules create Sessions in the persisted Workspace", async ()
 test("a real clock-driven scan fires a due one-time schedule without runNow", async () => {
   resetTestRoot();
   let modelTurns = 0;
+  authorizeOwner("default", "timer-test");
   const schedule = createUserSchedule({
     workspaceId: "default",
     name: "Clock driven review",
@@ -203,6 +217,8 @@ test("a real clock-driven scan fires a due one-time schedule without runNow", as
     turnHandler: async (input) => {
       modelTurns += 1;
       const session = getSession(input.sessionId)!;
+      session.status = "completed";
+      saveSession(session, { recovery: true });
       const assistantMessage = createSessionMessage({
         session_id: session.session_id,
         role: "orchestrator",
@@ -227,6 +243,7 @@ test("a real clock-driven scan fires a due one-time schedule without runNow", as
     }, 25);
   });
   assert.equal(fired, true);
+  await runner.idle(); runner.stop();
   assert.equal(modelTurns, 1);
   assert.equal(listUserScheduleRuns("default", schedule.schedule_id)[0]?.status, "completed");
 });

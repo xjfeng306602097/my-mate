@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { automaticSearchProviderOrder, hasUsableSearchResults, searchWeb, setWebRequestForTests, type WebSearchResult } from "../src/web-capabilities.js";
+import { WebNetworkError } from "../src/web-network.js";
 
 // docs/146 U-29 (sessions vkmdo4 and bat45r): from a mainland network Bing
 // answered every research query with pages that matched one word (the city)
@@ -32,6 +33,27 @@ const bingPage = (items: WebSearchResult[]) => html(items.map((item) => `<li cla
 const so360Page = (items: Array<WebSearchResult & { mdurl?: string | null }>) => html(`<ul class="result">${items.map((item) =>
   `<li class="res-list"><h3 class="res-title"><a href="https://www.so.com/link?m=abc" ${item.mdurl === null ? "" : `data-mdurl="${item.mdurl || item.url}"`}>${item.title}</a></h3><p class="res-desc">${item.description}</p></li>`).join("")}</ul>`);
 
+test("search engines share one deadline and retain timeout receipts before the outer tool expires", async (context) => {
+  await withAutomaticSearch(async () => {
+    process.env.BRAVE_SEARCH_API_KEY = "isolated-test-key";
+    let nowMs = 100_000;
+    context.mock.method(Date, "now", () => nowMs);
+    const timeouts: number[] = [];
+    setWebRequestForTests(async (input) => {
+      const timeoutMs = input.timeout_ms!;
+      timeouts.push(timeoutMs);
+      nowMs += timeoutMs;
+      throw new WebNetworkError("web_request_timeout", "Fixture network deadline reached.");
+    });
+    const found = await searchWeb("四姑娘山 11月 天气", 6);
+    assert.deepEqual(timeouts, [8_000, 8_000, 8_000, 1_000]);
+    assert.equal(nowMs, 125_000);
+    assert.equal(found.ok, false);
+    assert.equal(found.code, "web_search_unavailable");
+    assert.ok((found.attempts as Array<{ code: string }>).every(attempt => attempt.code === "web_request_timeout"));
+  })();
+});
+
 test("pages that match only the city, or nothing, are not search results", () => {
   const salary = "上海 程序员 薪资 2025 报告";
   assert.equal(hasUsableSearchResults(salary, [result("上海市_百度百科"), result("上海市人民政府"), result("上海旅游必去十大景点游玩攻略")]), false);
@@ -48,6 +70,37 @@ test("pages that match only the city, or nothing, are not search results", () =>
     result("上海市_百度百科", "上海，简称沪，是中国的直辖市……图书馆、阅读、亲子活动"),
   ]), false);
 });
+
+test("search receipts retain measured network phases without fabricating absent measurements", withAutomaticSearch(async () => {
+  const timings = { elapsed_ms: 90, dns_ms: 20, connect_ms: 10, tls_ms: 15, first_byte_ms: 50, download_ms: 20, request_count: 1 };
+  setWebRequestForTests(async input => ({ url: String(input.url), network_timings: timings,
+    ...so360Page([result("广州天气预报", "官方来源", "https://weather.example/guangzhou")]) }));
+  const found = await searchWeb("广州天气", 3);
+  const attempts = found.attempts as Array<{ elapsed_ms: number; network_timings?: typeof timings }>;
+  assert.deepEqual(attempts[0].network_timings, timings);
+  assert.ok(attempts[0].elapsed_ms >= 0);
+  setWebRequestForTests(async input => ({ url: String(input.url),
+    ...so360Page([result("广州天气预报", "官方来源", "https://weather.example/guangzhou")]) }));
+  const unmeasured = await searchWeb("广州天气", 3);
+  assert.equal((unmeasured.attempts as Array<Record<string, unknown>>)[0].network_timings, undefined);
+}));
+
+test("a search engine Fake-IP verification outage falls through without bypassing private address blocks", withAutomaticSearch(async () => {
+  const requested: string[] = [];
+  setWebRequestForTests(async input => {
+    const url = String(input.url);
+    requested.push(new URL(url).hostname);
+    if (url.includes("so.com")) throw new WebNetworkError("web_fake_ip_resolution_failed", "Trusted DNS verification failed");
+    return { url, ...bingPage([result("广州天气预报", "官方来源", "https://weather.example/guangzhou")]) };
+  });
+  const found = await searchWeb("广州天气", 3);
+  assert.equal(found.ok, true);
+  assert.equal(found.provider, "bing");
+  assert.deepEqual(requested, ["www.so.com", "www.bing.com"]);
+  assert.equal((found.attempts as Array<{ code?: string }>)[0].code, "web_fake_ip_resolution_failed");
+  setWebRequestForTests(async () => { throw new WebNetworkError("web_url_private_blocked", "Private address blocked"); });
+  await assert.rejects(searchWeb("广州天气", 3), (error: unknown) => error instanceof WebNetworkError && error.code === "web_url_private_blocked");
+}));
 
 test("on-topic results and English sources for a Chinese question still count", () => {
   assert.equal(hasUsableSearchResults("广州 程序员 薪资 5-10年经验", [
@@ -81,7 +134,7 @@ test("360 Search results use their real destination and skip 360's own cards", w
   assert.match((found.results as WebSearchResult[])[0]!.description, /1-3年工资/u);
 }));
 
-test("an off-topic engine falls through to the next one, and a degraded engine moves last", withAutomaticSearch(async () => {
+test("failed engines fall through and the successful engine is reused within its query language", withAutomaticSearch(async () => {
   const requested: string[] = [];
   setWebRequestForTests(async (input) => {
     const url = String(input.url);
@@ -98,8 +151,17 @@ test("an off-topic engine falls through to the next one, and a degraded engine m
   ]);
   await searchWeb("上海 程序员 薪资 北京", 5);
   await searchWeb("上海 程序员 薪资 广州", 5);
-  assert.deepEqual(automaticSearchProviderOrder("上海 程序员 薪资"), ["duckduckgo", "so360", "bing"]);
-  assert.deepEqual(automaticSearchProviderOrder("official data"), ["duckduckgo", "bing", "so360"]);
+  assert.deepEqual(requested.slice(3), ["html.duckduckgo.com", "html.duckduckgo.com"]);
+  assert.deepEqual(automaticSearchProviderOrder("上海 程序员 薪资"), ["duckduckgo", "bing", "so360"]);
+  assert.deepEqual(automaticSearchProviderOrder("official data"), ["bing", "duckduckgo", "so360"]);
+}));
+
+test("repeated unrelated results still move a degraded engine behind healthy alternatives", withAutomaticSearch(async () => {
+  process.env.MY_MATE_WEB_SEARCH_PROVIDER = "bing";
+  setWebRequestForTests(async input => ({ url: String(input.url), ...bingPage([result("Unrelated city encyclopedia")]) }));
+  for (let i = 0; i < 3; i++) await searchWeb("official release metadata", 3);
+  process.env.MY_MATE_WEB_SEARCH_PROVIDER = "auto";
+  assert.deepEqual(automaticSearchProviderOrder("official data"), ["duckduckgo", "so360", "bing"]);
 }));
 
 test("when every engine is off-topic the Agent is told search is degraded", withAutomaticSearch(async () => {
@@ -109,8 +171,26 @@ test("when every engine is off-topic the Agent is told search is degraded", with
     return { url, ...(url.includes("so.com") ? so360Page([{ ...result("上海市_百度百科"), mdurl: "https://baike.baidu.com/item/上海市" }]) : bingPage([result("上海市人民政府")])) };
   });
   const found = await searchWeb("上海 程序员 薪资 2025 报告", 5);
-  assert.equal(found.search_status, "no_results");
+  assert.equal(found.search_status, "unavailable");
+  assert.equal(found.ok, false);
+  assert.equal(found.code, "web_search_unavailable");
   assert.deepEqual(found.results, []);
   assert.match(String(found.message), /search is degraded right now/u);
   assert.match(String(found.message), /web_fetch/u);
 }));
+
+test("a valid empty search remains no_results and permits a different query", withAutomaticSearch(async () => {
+  setWebRequestForTests(async input => ({ url: String(input.url), ...html("") }));
+  const found = await searchWeb("广州 天气", 5);
+  assert.equal(found.ok, true);
+  assert.equal(found.search_status, "no_results");
+  assert.equal(found.code, undefined);
+}));
+
+
+test("separate off-topic titles cannot pool keywords to pass restaurant research relevance", () => {
+  assert.equal(hasUsableSearchResults("广州 米其林 餐厅 名单 星级", [
+    result("广州旅游入口"), result("米其林轮胎官网"), result("全球餐厅预订首页"),
+  ]), false);
+  assert.equal(hasUsableSearchResults("广州 米其林 餐厅 名单 星级", [result("广州米其林餐厅名单与星级")]), true);
+});

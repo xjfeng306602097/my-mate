@@ -7,6 +7,7 @@ import { DATA_DIR, SERVICE_ROOT } from "./config.js";
 import { shouldSuppressCompatibilityMutation } from "./relational/compatibility-write-gate.js";
 import { recordStorageQueryObservation } from "./storage-query-metrics.js";
 import { activeWorkflowRuntimeTransactionDatabase } from "./relational/workflow/transaction-scope.js";
+import { withWorkflowRuntimeRelationalTransaction } from "./relational/workflow/primary-store.js";
 
 const WINDOWS_RENAME_RETRY_CODES = new Set(["EACCES", "EBUSY", "EPERM"]);
 const RENAME_RETRY_DELAYS_MS = [5, 10, 20, 40, 80];
@@ -1552,6 +1553,12 @@ export function getJsonStorageBackendHealth(): {
 
 export function runJsonStorageTransaction<T>(callback: () => T): T {
   const backend = getJsonStorageBackend();
+  if (!activeWorkflowRuntimeTransactionDatabase()) {
+    const committed = withWorkflowRuntimeRelationalTransaction(() => ({
+      value: backend.transaction ? backend.transaction(callback) : callback(),
+    }));
+    if (committed !== undefined) return committed.value;
+  }
   return backend.transaction ? backend.transaction(callback) : callback();
 }
 

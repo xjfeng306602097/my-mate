@@ -1,0 +1,7 @@
+{
+  "name": "@my-mate/remote-android-assets",
+  "version": "0.1.0",
+  "private": true,
+  "dependencies": { "jsqr": "1.4.0" },
+  "license": "MIT"
+}

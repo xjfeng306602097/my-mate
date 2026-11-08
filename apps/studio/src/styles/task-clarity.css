@@ -9,6 +9,22 @@
  * stays closed until the user opens it.
  */
 
+.conversation-completion-notice.info {
+  border-top-color: var(--border);
+  color: var(--muted);
+}
+
+.conversation-completion-diagnostics > summary {
+  cursor: pointer;
+  font-size: 12px;
+}
+
+.conversation-completion-diagnostics > small {
+  display: block;
+  margin-top: 4px;
+  color: var(--muted);
+}
+
 /* Header: one-line title (full title on hover), tighter padding. */
 .task-shell-active .workspace > header.topbar {
   padding: 10px 24px 8px;
@@ -181,7 +197,7 @@
   min-height: 0;
 }
 
-.task-shell-active .task-conversation-header-actions .task-activity-header-entry {
+.task-shell-active .task-conversation-header-actions .task-activity-header-entry:not(.task-files-header-entry) {
   display: none;
 }
 
@@ -738,4 +754,28 @@
 
 .workspace-change-updating strong {
   font-size: 13px;
+}
+
+/* Workflows the person saved from finished tasks, shown directly in the execution menu. */
+.task-route-section-title {
+  margin: 0;
+  padding: 3px 8px;
+  font-weight: 700;
+  text-transform: uppercase;
+}
+
+.task-execution-options-popover .task-route-saved-workflows {
+  display: grid;
+  gap: 2px;
+  max-height: clamp(140px, 34vh, 300px);
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  scrollbar-gutter: stable;
+}
+
+.task-execution-options-popover .task-route-saved-workflows .task-route-section-title {
+  position: sticky;
+  z-index: 1;
+  top: 0;
+  background: #ffffff;
 }

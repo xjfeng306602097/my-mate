@@ -5,6 +5,7 @@ import { getConversationAction } from "./conversation-action-store.js";
 import { conversationWorkspaceSessionId, finalizeConversationCodingTransaction, getConversationCodingTransaction } from "./conversation-coding-workspace.js";
 import { streamProviderConversationReply, type ConversationProviderEvidence } from "./conversation-provider.js";
 import { listSessionMessages } from "./session-message-store.js";
+import { listSessionAttachments } from "./session-attachment-store.js";
 import { getRuntimeWorkspaceChangeSet, inspectSandboxWorkspace } from "./runtime/workspace-change-set.js";
 import { getActiveSessionWorkspaceBinding } from "./workspace-binding-store.js";
 import type { SessionRecord } from "./types.js";
@@ -21,6 +22,28 @@ export interface VerifiedWorkspaceFile {
   content: string;
   spreadsheet: null;
   workspace: { transaction_id: string; relative_path: string; sha256: string };
+}
+
+export interface VerifiedTextArtifact {
+  name: string;
+  content: string;
+  spreadsheet: null;
+  artifact_id: string;
+}
+
+export function verifiedTextArtifact(session: SessionRecord, request: FileRequest, evidence: ConversationProviderEvidence): VerifiedTextArtifact | null {
+  if (request.outputFormat !== "text" || evidence.completion_contract.status !== "satisfied") return null;
+  for (const actionId of evidence.completion_contract.successful_action_ids) {
+    const action = getConversationAction(session.session_id, actionId);
+    if (action?.status !== "succeeded" || action.tool_name !== "text_file_create" || action.result?.ok !== true ||
+      action.result.output_name !== request.outputName) continue;
+    const artifact = listSessionAttachments(session.session_id).find((item) => item.attachment_id === action.result?.artifact_id);
+    const content = artifact?.metadata?.generated_text_content;
+    if (artifact?.kind !== "generated_output" || artifact.name !== request.outputName || typeof content !== "string" || !content.trim() ||
+      artifact.metadata?.artifact_action_id !== actionId || createHash("sha256").update(content, "utf8").digest("hex") !== action.result.sha256) continue;
+    return { name: artifact.name, content, spreadsheet: null, artifact_id: artifact.attachment_id };
+  }
+  return null;
 }
 
 /** Accept only the requested text file backed by this reply's successful write receipt. */
@@ -113,7 +136,7 @@ export async function generateConversationFile<TFile>(input: {
   fetchImpl?: typeof fetch;
   responseContract: (attempt: number) => string;
   parseFile: (text: string) => TFile | null;
-}): Promise<{ file: TFile | VerifiedWorkspaceFile | null; evidence: ConversationProviderEvidence; semanticRepairRounds: number; failureReason?: string }> {
+}): Promise<{ file: TFile | VerifiedWorkspaceFile | VerifiedTextArtifact | null; evidence: ConversationProviderEvidence; semanticRepairRounds: number; failureReason?: string }> {
     let lastReply: Awaited<ReturnType<typeof streamProviderConversationReply>> | null = null;
     let lastError: unknown = null;
     const maxAttempts = 3;
@@ -165,7 +188,7 @@ export async function generateConversationFile<TFile>(input: {
           failureReason: lastReply.evidence.completion_contract.reason,
         };
       }
-      const file = verifiedWorkspaceFile(input.session, input.request, lastReply.evidence) || input.parseFile(lastReply.text);
+      const file = verifiedTextArtifact(input.session, input.request, lastReply.evidence) || verifiedWorkspaceFile(input.session, input.request, lastReply.evidence) || input.parseFile(lastReply.text);
       if (file) {
         return {
           file,

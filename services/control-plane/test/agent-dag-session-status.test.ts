@@ -117,3 +117,18 @@ test("sessionHasUnfinishedAgentDag detects any unfinished DAG among multiple act
   assert.equal(getAgentDag("default", second.dag_id)?.status, "failed");
   assert.equal(sessionHasUnfinishedAgentDag(session), true);
 });
+
+test("completed nodes cannot settle the current Task before its Main delivery is published", () => {
+  resetTestRoot();
+  configureProvider();
+  const binding = createAgentBindingSnapshot({ agentId: "default-agent" });
+  const session = createSession({ title: "Await Main delivery", provider_connection_id: "session-status-provider", model: "orchestration-model" });
+  const dag = makeDag(session, binding, "await-main", "completed");
+  session.metadata = { ...session.metadata, latest_agent_dag_id: dag.dag_id };
+  assert.equal(sessionHasUnfinishedAgentDag(session), true);
+  session.metadata = { ...session.metadata, latest_aggregated_agent_dag_id: dag.dag_id,
+    latest_agent_dag_aggregation_status: "completed", latest_agent_dag_aggregation_state_revision: dag.state_revision };
+  assert.equal(sessionHasUnfinishedAgentDag(session), false);
+  session.metadata.latest_agent_dag_aggregation_state_revision = dag.state_revision - 1;
+  assert.equal(sessionHasUnfinishedAgentDag(session), true);
+});

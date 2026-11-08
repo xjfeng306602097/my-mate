@@ -6,9 +6,12 @@ import { CONTEXT_COMPACTION_LEASES_DIR } from "./config.js";
 import type { SessionMessageRecord, SessionRecord } from "./types.js";
 import { maintainMemoryTiers } from "./memory-tier-store.js";
 import { listAllMemories } from "./memory-store.js";
+import { TURN_CONTEXT_HEADER } from "./context-turn-header.js";
+
+export { TURN_CONTEXT_HEADER };
 
 export type ContextWorkingSetMessage =
-  | { role: "user"; content: string }
+  | { role: "user"; content: string; origin?: "control_plane"; turnContext?: true }
   | { role: "assistant"; content: string; reasoningContent?: string };
 
 export interface ContextSegment {
@@ -17,10 +20,66 @@ export interface ContextSegment {
   priority: number;
   required?: boolean;
   max_token_share?: number;
+  /**
+   * "turn" marks content that changes between turns (world state, recall,
+   * clocks, per-turn contracts). Under the cache-stable layout it is moved out
+   * of the system prefix and delivered next to the latest user message, so
+   * tools + system + earlier history stay byte-identical across turns.
+   */
+  placement?: "stable" | "turn";
+}
+
+export type PromptCacheLayout = "split" | "legacy";
+
+/** `MY_MATE_PROMPT_CACHE_LAYOUT=legacy` restores the single system block. */
+export function promptCacheLayout(): PromptCacheLayout {
+  return process.env.MY_MATE_PROMPT_CACHE_LAYOUT?.trim().toLowerCase() === "legacy" ? "legacy" : "split";
+}
+
+
+type HistoryMessage = { role: string; origin?: string; turnContext?: boolean };
+
+function insertBeforeLatestUser<T extends HistoryMessage>(history: T[], message: T): T[] {
+  let index = -1;
+  for (let cursor = history.length - 1; cursor >= 0; cursor -= 1) {
+    const item = history[cursor]!;
+    if (item.role === "user" && (!item.origin || item.origin === "user") && !item.turnContext) { index = cursor; break; }
+  }
+  return index < 0 ? [...history, message] : [...history.slice(0, index), message, ...history.slice(index)];
+}
+
+/**
+ * Place turn context immediately before the latest real user message. Earlier
+ * turns never carry it, so their bytes stay identical in later requests.
+ */
+export function withTurnContext<T extends HistoryMessage>(
+  history: T[],
+  turnContext: string | null,
+  make: (content: string) => T,
+): T[] {
+  return turnContext ? insertBeforeLatestUser(history, make(`${TURN_CONTEXT_HEADER}\n\n${turnContext}`)) : history;
+}
+
+/**
+ * Turn context is required instruction state, not conversation. History
+ * compaction must neither count it as a message nor summarize it away, so
+ * callers pin it out first and restore it afterwards.
+ */
+export function pinTurnContext<T extends HistoryMessage>(history: T[]): { history: T[]; pinned: T | null } {
+  const pinned = history.find((message) => message.turnContext === true) || null;
+  return { history: pinned ? history.filter((message) => message !== pinned) : history, pinned };
+}
+
+export function restoreTurnContext<T extends HistoryMessage>(history: T[], pinned: T | null): T[] {
+  return pinned && !history.includes(pinned) ? insertBeforeLatestUser(history, pinned) : history;
 }
 
 export interface ContextAssemblyResult {
+  /** Stable prefix under the split layout; every rendered segment under legacy. */
   system: string;
+  /** Rendered turn-placed segments (split layout only), already inserted into history. */
+  turn_context: string | null;
+  layout: PromptCacheLayout;
   history: ContextWorkingSetMessage[];
   query: string;
   metrics: {
@@ -31,6 +90,7 @@ export interface ContextAssemblyResult {
     history_tokens: number;
     included_segments: string[];
     omitted_segments: string[];
+    turn_context_tokens: number;
   };
 }
 
@@ -142,7 +202,8 @@ export class DefaultContextEngine implements ContextEngine {
     let available = Math.max(0, input.maxInputTokens - input.reservedTokens);
     const included: string[] = [];
     const omitted: string[] = [];
-    const rendered: string[] = [];
+    const rendered: Array<{ content: string; placement: "stable" | "turn" }> = [];
+    const layout = promptCacheLayout();
     const populated = input.segments
       .filter((segment): segment is ContextSegment & { content: string } => !!segment.content?.trim())
       .sort((left, right) => Number(right.required) - Number(left.required) || right.priority - left.priority);
@@ -163,15 +224,21 @@ export class DefaultContextEngine implements ContextEngine {
         omitted.push(segment.id);
         continue;
       }
-      rendered.push(content);
+      rendered.push({ content, placement: segment.placement === "turn" && layout === "split" ? "turn" : "stable" });
       included.push(segment.id);
       available -= input.estimateTokens(content);
     }
-    const history = input.selectHistory(available);
-    const historyTokens = history.reduce((total, message) => total + input.estimateTokens(message.content) + 8, 0);
-    const system = rendered.join("\n\n");
+    // Budgeting above is layout-independent; only placement differs. Stable
+    // segments keep their priority order so the prefix is deterministic.
+    const system = rendered.filter((item) => item.placement === "stable").map((item) => item.content).join("\n\n");
+    const turnContext = rendered.filter((item) => item.placement === "turn").map((item) => item.content).join("\n\n") || null;
+    const selected = input.selectHistory(available);
+    const historyTokens = selected.reduce((total, message) => total + input.estimateTokens(message.content) + 8, 0);
+    const history = withTurnContext(selected, turnContext, (content) => ({ role: "user" as const, origin: "control_plane" as const, turnContext: true as const, content }));
     return {
       system,
+      turn_context: turnContext,
+      layout,
       history,
       query,
       metrics: {
@@ -179,6 +246,7 @@ export class DefaultContextEngine implements ContextEngine {
         max_input_tokens: input.maxInputTokens,
         reserved_tokens: input.reservedTokens,
         system_tokens: input.estimateTokens(system),
+        turn_context_tokens: turnContext ? input.estimateTokens(turnContext) : 0,
         history_tokens: historyTokens,
         included_segments: included,
         omitted_segments: omitted,

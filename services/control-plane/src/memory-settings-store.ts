@@ -7,6 +7,12 @@ import { nowIso } from "./utils.js";
 import { getProviderConnection, hasVerifiedProviderModel } from "./provider-connection-store.js";
 import { readPrimaryMemorySettings, writePrimaryMemorySettings } from "./relational/memory/primary-store.js";
 
+const captureGenerations = new Map<string, number>();
+
+export function memoryCaptureGeneration(workspaceId: string): number {
+  return captureGenerations.get(workspaceId) || 0;
+}
+
 export class MemorySettingsError extends Error {
   constructor(readonly code: string, message: string) {
     super(message);
@@ -53,15 +59,19 @@ export function defaultMemorySettings(workspaceId = getActiveWorkspaceId() || "d
   return {
     schema_version: 1,
     workspace_id: workspaceId,
+    enabled: true,
     background_review: {
       enabled: true,
       min_user_characters: 24,
       max_candidates_per_review: 3,
     },
+    automatic_capture: {
+      sensitive_topics: "exclude",
+    },
     automatic_recall: {
       enabled: true,
-      max_results: 4,
-      character_budget: 4_000,
+      max_results: 3,
+      character_budget: 2_000,
       cache_ttl_seconds: 60,
     },
     intelligence: {
@@ -106,7 +116,11 @@ export function defaultMemorySettings(workspaceId = getActiveWorkspaceId() || "d
 
 function normalizeSettings(input: unknown, current: MemorySettings): MemorySettings {
   const value = objectValue(input);
+  if (value.enabled !== undefined && typeof value.enabled !== "boolean") {
+    throw new MemorySettingsError("memory_settings_invalid", "Memory enabled must be a boolean.");
+  }
   const background = objectValue(value.background_review);
+  const capture = objectValue(value.automatic_capture);
   const recall = objectValue(value.automatic_recall);
   const intelligence = objectValue(value.intelligence);
   const scope = objectValue(value.scope_policy);
@@ -125,6 +139,10 @@ function normalizeSettings(input: unknown, current: MemorySettings): MemorySetti
   if (!new Set(["deterministic", "hybrid"]).has(String(extractionMode))) {
     throw new MemorySettingsError("memory_settings_invalid", "Unsupported memory extraction mode.");
   }
+  const sensitiveTopics = capture.sensitive_topics ?? current.automatic_capture.sensitive_topics;
+  if (sensitiveTopics !== "exclude" && sensitiveTopics !== "allow") {
+    throw new MemorySettingsError("memory_settings_invalid", "Sensitive topic capture must be exclude or allow.");
+  }
   const dimensionsValue = embedding.dimensions === undefined
     ? current.embedding.dimensions
     : embedding.dimensions;
@@ -134,6 +152,7 @@ function normalizeSettings(input: unknown, current: MemorySettings): MemorySetti
   const next: MemorySettings = {
     schema_version: 1,
     workspace_id: current.workspace_id,
+    enabled: typeof value.enabled === "boolean" ? value.enabled : current.enabled,
     background_review: {
       enabled: typeof background.enabled === "boolean" ? background.enabled : current.background_review.enabled,
       min_user_characters: boundedInteger(
@@ -148,6 +167,9 @@ function normalizeSettings(input: unknown, current: MemorySettings): MemorySetti
         1,
         20,
       ),
+    },
+    automatic_capture: {
+      sensitive_topics: sensitiveTopics,
     },
     automatic_recall: {
       enabled: typeof recall.enabled === "boolean" ? recall.enabled : current.automatic_recall.enabled,
@@ -272,10 +294,10 @@ function normalizeSettings(input: unknown, current: MemorySettings): MemorySetti
     updated_by: getActivePrincipalId() || "system",
     updated_at: nowIso(),
   };
-  if (next.embedding.provider !== "disabled" && !next.embedding.provider_connection_id) {
+  if (next.enabled && next.embedding.provider !== "disabled" && !next.embedding.provider_connection_id) {
     throw new MemorySettingsError("memory_settings_invalid", "Embedding requires a Provider Connection.");
   }
-  if (next.intelligence.provider_connection_id) {
+  if (next.enabled && next.intelligence.provider_connection_id) {
     const connection = getProviderConnection(next.intelligence.provider_connection_id);
     if (!connection || connection.status !== "active" || !hasVerifiedProviderModel(connection) || !connection.base_url) {
       throw new MemorySettingsError(
@@ -284,7 +306,7 @@ function normalizeSettings(input: unknown, current: MemorySettings): MemorySetti
       );
     }
   }
-  if (next.embedding.provider !== "disabled") {
+  if (next.enabled && next.embedding.provider !== "disabled") {
     const connection = getProviderConnection(next.embedding.provider_connection_id!);
     if (!connection || connection.status !== "active" || !connection.base_url) {
       throw new MemorySettingsError(
@@ -293,7 +315,7 @@ function normalizeSettings(input: unknown, current: MemorySettings): MemorySetti
       );
     }
   }
-  if (next.knowledge_graph.provider === "mempalace" && !next.knowledge_graph.palace_path) {
+  if (next.enabled && next.knowledge_graph.provider === "mempalace" && !next.knowledge_graph.palace_path) {
     throw new MemorySettingsError("memory_settings_invalid", "MemPalace requires a palace path.");
   }
   return next;
@@ -304,7 +326,7 @@ export function getMemorySettings(workspaceId = getActiveWorkspaceId() || "defau
   if (relational !== undefined) {
     if (!relational || relational.workspace_id !== workspaceId) return defaultMemorySettings(workspaceId);
     const defaults = defaultMemorySettings(workspaceId);
-    return { ...defaults, ...relational, background_review: { ...defaults.background_review, ...(relational.background_review || {}) }, automatic_recall: { ...defaults.automatic_recall, ...(relational.automatic_recall || {}) }, intelligence: { ...defaults.intelligence, ...(relational.intelligence || {}) }, scope_policy: { ...defaults.scope_policy, ...(relational.scope_policy || {}) }, retention: { ...defaults.retention, ...(relational.retention || {}) }, embedding: { ...defaults.embedding, ...(relational.embedding || {}) }, knowledge_graph: { ...defaults.knowledge_graph, ...(relational.knowledge_graph || {}) } };
+    return { ...defaults, ...relational, background_review: { ...defaults.background_review, ...(relational.background_review || {}) }, automatic_capture: { ...defaults.automatic_capture, ...(relational.automatic_capture || {}) }, automatic_recall: { ...defaults.automatic_recall, ...(relational.automatic_recall || {}) }, intelligence: { ...defaults.intelligence, ...(relational.intelligence || {}) }, scope_policy: { ...defaults.scope_policy, ...(relational.scope_policy || {}) }, retention: { ...defaults.retention, ...(relational.retention || {}) }, embedding: { ...defaults.embedding, ...(relational.embedding || {}) }, knowledge_graph: { ...defaults.knowledge_graph, ...(relational.knowledge_graph || {}) } };
   }
   const storage = getJsonStorageBackend();
   const file = settingsPath(workspaceId);
@@ -316,6 +338,7 @@ export function getMemorySettings(workspaceId = getActiveWorkspaceId() || "defau
     ...defaults,
     ...record,
     background_review: { ...defaults.background_review, ...(record.background_review || {}) },
+    automatic_capture: { ...defaults.automatic_capture, ...(record.automatic_capture || {}) },
     automatic_recall: { ...defaults.automatic_recall, ...(record.automatic_recall || {}) },
     intelligence: { ...defaults.intelligence, ...(record.intelligence || {}) },
     scope_policy: { ...defaults.scope_policy, ...(record.scope_policy || {}) },
@@ -329,6 +352,7 @@ export function updateMemorySettings(input: unknown): MemorySettings {
   const workspaceId = getActiveWorkspaceId() || "default";
   const next = normalizeSettings(input, getMemorySettings(workspaceId));
   writePrimaryMemorySettings(next);
+  if (!next.enabled) captureGenerations.set(workspaceId, memoryCaptureGeneration(workspaceId) + 1);
   getJsonStorageBackend().writeJson(settingsPath(workspaceId), next);
   return next;
 }

@@ -9,3 +9,6 @@
 *.webp binary
 *.jar binary
 *.keystore binary
+
+# Local technical notes are not part of source distribution.
+/docs/** export-ignore

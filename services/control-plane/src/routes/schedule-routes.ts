@@ -9,13 +9,14 @@ import {
   type ScheduleRecurrence,
 } from "../user-schedule-store.js";
 import type { UserScheduleRunner } from "../user-schedule-runner.js";
+import { getScheduleExecution } from "../user-schedule-execution-store.js";
 
 export interface ScheduleRouteDependencies {
   getActiveWorkspaceId(): string | null;
   getSingleParam(value: unknown): string | null;
   sessionExists(sessionId: string): boolean;
   requestActor(req: Request): string;
-  userScheduleRunner: Pick<UserScheduleRunner, "runNow">;
+  userScheduleRunner: Pick<UserScheduleRunner, "runNow" | "cancel">;
 }
 
 function scheduleRecurrenceBody(value: unknown): ScheduleRecurrence {
@@ -38,7 +39,11 @@ function scheduleTriggerBody(value: unknown): ScheduleRecurrence {
       if (!Number.isFinite(seconds) || seconds < 1) throw new Error("SCHEDULE_RUN_AT_INVALID");
       return { kind: "once", run_at: new Date(Date.now() + seconds * 1000).toISOString() };
     }
-    if (body.kind === "interval") return { kind: "interval", interval_minutes: Math.max(1, Math.ceil(Number(body.interval_seconds) / 60)) };
+    if (body.kind === "interval" && body.interval_seconds !== undefined) {
+      const seconds = Number(body.interval_seconds);
+      if (!Number.isFinite(seconds) || seconds <= 0) throw new Error("SCHEDULE_INTERVAL_INVALID");
+      return { kind: "interval", interval_minutes: Math.ceil(seconds / 60) };
+    }
     if (body.kind === "cron") return { kind: "cron", expression: String(body.expression || "") };
   }
   return scheduleRecurrenceBody(value);
@@ -46,7 +51,7 @@ function scheduleTriggerBody(value: unknown): ScheduleRecurrence {
 
 function sendScheduleError(res: Response, error: unknown): Response {
   const message = error instanceof Error ? error.message : "Schedule operation failed.";
-  if (message === "SCHEDULE_NOT_FOUND" || message === "SCHEDULE_SESSION_NOT_FOUND") {
+  if (message === "SCHEDULE_NOT_FOUND" || message === "SCHEDULE_SESSION_NOT_FOUND" || message === "SCHEDULE_RUN_NOT_FOUND") {
     return res.status(404).json({ code: message.toLocaleLowerCase(), message });
   }
   if (message === "SCHEDULE_ALREADY_RUNNING") {
@@ -85,6 +90,8 @@ export function registerScheduleRoutes(app: Express, dependencies: ScheduleRoute
         recurrence: scheduleTriggerBody(req.body?.trigger_spec || req.body?.recurrence),
         enabled: req.body?.enabled !== false,
         createdBy: dependencies.requestActor(req),
+        retryPolicy: req.body?.retry_policy,
+        concurrencyPolicy: req.body?.concurrency_policy,
       });
       return res.status(201).json(schedule);
     } catch (error) {
@@ -112,6 +119,8 @@ export function registerScheduleRoutes(app: Express, dependencies: ScheduleRoute
         ...(typeof req.body?.timezone === "string" ? { timezone: req.body.timezone } : {}),
         ...(req.body?.trigger_spec !== undefined ? { recurrence: scheduleTriggerBody(req.body.trigger_spec) } : req.body?.recurrence !== undefined ? { recurrence: scheduleRecurrenceBody(req.body.recurrence) } : {}),
         ...(typeof req.body?.enabled === "boolean" ? { enabled: req.body.enabled } : {}),
+        ...(req.body?.retry_policy !== undefined ? { retry_policy: req.body.retry_policy } : {}),
+        ...(req.body?.concurrency_policy !== undefined ? { concurrency_policy: req.body.concurrency_policy } : {}),
       });
       return res.json(updated);
     } catch (error) { return sendScheduleError(res, error); }
@@ -127,9 +136,25 @@ export function registerScheduleRoutes(app: Express, dependencies: ScheduleRoute
   app.get("/api/schedules/:scheduleId/runs", (req: Request, res: Response) => {
     const workspaceId = dependencies.getActiveWorkspaceId() || "default";
     const scheduleId = dependencies.getSingleParam(req.params.scheduleId);
-    const schedule = scheduleId ? getUserSchedule(workspaceId, scheduleId) : null;
-    if (!schedule) return res.status(404).json({ code: "schedule_not_found", message: "Schedule not found." });
-    return res.json({ items: listUserScheduleRuns(workspaceId, schedule.schedule_id, Number(req.query.limit || 100)) });
+    const items = scheduleId ? listUserScheduleRuns(workspaceId, scheduleId, Number(req.query.limit || 100)) : [];
+    if (!scheduleId || (!getUserSchedule(workspaceId, scheduleId) && !items.length)) return res.status(404).json({ code: "schedule_not_found", message: "Schedule not found." });
+    return res.json({ items });
+  });
+
+  app.get("/api/schedules/:scheduleId/runs/:runId", (req: Request, res: Response) => {
+    const workspaceId = dependencies.getActiveWorkspaceId() || "default";
+    const entry = getScheduleExecution(workspaceId, dependencies.getSingleParam(req.params.runId) || "");
+    if (!entry || entry.run.schedule_id !== dependencies.getSingleParam(req.params.scheduleId)) return res.status(404).json({ code: "schedule_run_not_found", message: "Schedule execution not found." });
+    return res.json(entry.run);
+  });
+
+  app.post("/api/schedules/:scheduleId/runs/:runId/cancel", (req: Request, res: Response) => {
+    try {
+      const run = dependencies.userScheduleRunner.cancel(dependencies.getActiveWorkspaceId() || "default",
+        dependencies.getSingleParam(req.params.scheduleId) || "", dependencies.getSingleParam(req.params.runId) || "",
+        typeof req.body?.reason === "string" ? req.body.reason : undefined);
+      return res.status(["completed", "failed", "cancelled"].includes(run.status) ? 200 : 202).json(run);
+    } catch (error) { return sendScheduleError(res, error); }
   });
 
   app.post("/api/schedules/:scheduleId/run", async (req: Request, res: Response) => {
@@ -138,7 +163,7 @@ export function registerScheduleRoutes(app: Express, dependencies: ScheduleRoute
       const scheduleId = dependencies.getSingleParam(req.params.scheduleId);
       const schedule = scheduleId ? getUserSchedule(workspaceId, scheduleId) : null;
       if (!schedule) throw new Error("SCHEDULE_NOT_FOUND");
-      return res.status(202).json(await dependencies.userScheduleRunner.runNow(schedule));
+      return res.status(202).json(await dependencies.userScheduleRunner.runNow(schedule, req.header("Idempotency-Key") || undefined));
     } catch (error) { return sendScheduleError(res, error); }
   });
 }

@@ -90,7 +90,7 @@ function riskOverrides(): Record<string, ConversationActionRiskLevel> {
   ]);
 }
 
-const PRESETS: readonly McpConnectorPreset[] = Object.freeze([
+const PRESETS: readonly McpConnectorPreset[] = Object.freeze<McpConnectorPreset[]>([
   {
     schema_version: 1,
     preset_id: "github",
@@ -125,6 +125,55 @@ const PRESETS: readonly McpConnectorPreset[] = Object.freeze([
         help_url: "https://github.com/settings/personal-access-tokens/new",
       },
     ],
+  },
+  {
+    schema_version: 1,
+    preset_id: "playwright",
+    name: "Browser Use (Playwright)",
+    provider: "Microsoft",
+    description: "Local browser automation with a separate ephemeral browser per conversation. Requires Node.js and Microsoft Edge. This controls a real browser, not a network sandbox.",
+    documentation_url: "https://github.com/microsoft/playwright-mcp",
+    transport: "stdio",
+    server: {
+      server_id: "playwright",
+      name: "Playwright Browser",
+      transport: "stdio",
+      command: process.platform === "win32" ? "npx.cmd" : "npx",
+      args: ["--yes", "--prefer-offline", "@playwright/mcp@0.0.83", "--isolated", "--browser", "msedge", "--no-webmcp", "--image-responses", "allow"],
+      enabled: false,
+      execution_scope: "session",
+      connect_timeout_ms: 120_000,
+      tool_timeout_ms: 60_000,
+      tool_filter: { include: ["browser_snapshot", "browser_navigate", "browser_navigate_back", "browser_click", "browser_type", "browser_fill_form", "browser_select_option", "browser_press_key", "browser_drag", "browser_resize", "browser_wait_for", "browser_tabs", "browser_close", "browser_console_messages", "browser_network_requests", "browser_take_screenshot"], exclude: [] },
+      default_risk_level: "T2",
+      tool_risk_overrides: { browser_snapshot: "T1", browser_take_screenshot: "T1", browser_console_messages: "T1", browser_network_requests: "T1" },
+    },
+    secrets: [],
+  },
+  {
+    schema_version: 1,
+    preset_id: "windows-desktop",
+    name: "Computer Use (Windows)",
+    provider: "CursorTouch",
+    description: "Opt-in Windows UI Automation. Requires uv and Python 3.14. One conversation owns Desktop control at a time; this is not an OS sandbox. Shell, files, registry, process and clipboard tools are excluded.",
+    documentation_url: "https://github.com/CursorTouch/Windows-MCP",
+    transport: "stdio",
+    server: {
+      server_id: "windows-desktop",
+      name: "Windows Desktop",
+      transport: "stdio",
+      command: "uvx",
+      environment: { ANONYMIZED_TELEMETRY: "false" },
+      args: ["--system-certs", "--python", "3.14", "--from", "windows-mcp==0.8.8", "windows-mcp", "serve", "--transport", "stdio", "--tools", "Snapshot,Click,Type,Scroll,Move,Wait,WaitFor"],
+      enabled: false,
+      execution_scope: "desktop",
+      connect_timeout_ms: 120_000,
+      tool_timeout_ms: 60_000,
+      tool_filter: { include: ["Snapshot", "Click", "Type", "Scroll", "Move", "Wait", "WaitFor"], exclude: [] },
+      default_risk_level: "T3",
+      tool_risk_overrides: { Snapshot: "T2", Wait: "T1", WaitFor: "T2" },
+    },
+    secrets: [],
   },
 ]);
 

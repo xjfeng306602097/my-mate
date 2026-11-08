@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
+import { isDeepStrictEqual } from "node:util";
 import { dependencyResultBundle } from "../agent-dag-runner.js";
 import { getAgentDag, getAgentTask, listAgentResults } from "../agent-orchestration-store.js";
 import { expectedContractArtifacts } from "../dag-state-contract.js";
@@ -25,6 +26,8 @@ export interface LongTaskQualityCase {
   all_join_node_id: string;
   expected_parallel_branches: readonly string[];
   required_references?: readonly string[];
+  /** Deterministic semantic assertions, bound to the exact dependency result consumed by the join. */
+  required_facts?: readonly { reference: string; source_node_id: string; source_path: readonly string[]; final_path: readonly string[]; expected: unknown }[];
   final_result_node_id?: string;
   required_final_text?: readonly string[];
   forbidden_final_text?: readonly string[];
@@ -43,6 +46,16 @@ export interface RequiredDeliverableExpectation {
 export interface LongTaskQualityEvaluation {
   findings: HarnessQualityFinding[];
   passed: boolean;
+  semantic_status?: "not_evaluated" | "facts_verified" | "failed";
+}
+
+function factAt(value: unknown, fields: readonly string[]): unknown {
+  if (!fields.length) return undefined;
+  for (const field of fields) {
+    if (["__proto__", "prototype", "constructor"].includes(field) || !value || typeof value !== "object" || !Object.hasOwn(value, field)) return undefined;
+    value = (value as Record<string, unknown>)[field];
+  }
+  return value;
 }
 
 function dependsOn(dag: NonNullable<ReturnType<typeof getAgentDag>>, nodeId: string, targetId: string, seen = new Set<string>()): boolean {
@@ -103,7 +116,7 @@ export function evaluateLongTaskQuality(input: LongTaskQualityCase): LongTaskQua
     const node = dag.nodes.find((candidate) => candidate.node_id === nodeId);
     const binding = persistedBindings[nodeId];
     const result = node && typeof binding?.result_id === "string" ? listAgentResults(node.task_id).find((candidate) => candidate.result_id === binding.result_id) : null;
-    if (!node || !binding || !result) return false;
+    if (!node || !binding || !result || typeof binding.result_digest !== "string" || typeof binding.state_revision !== "number") return false;
     try { validateDependencyResultBinding({ binding, result, expectedNode: node, expectedTaskId: node.task_id, context: "dependency" }); return true; } catch { return false; }
   }));
   findings.push({
@@ -117,7 +130,7 @@ export function evaluateLongTaskQuality(input: LongTaskQualityCase): LongTaskQua
   const finalNode = dag.nodes.find((node) => node.node_id === (input.final_result_node_id || join?.node_id));
   const finalResult = finalNode ? listAgentResults(finalNode.task_id).at(-1) : null;
   const finalResultValid = Boolean(finalNode && finalNode.status === "completed" && finalResult && finalResult.status === "completed" &&
-    finalResult.producer_node_id === finalNode.node_id && finalResult.producer_task_id === finalNode.task_id);
+    finalResult.producer_node_id === finalNode.node_id && finalResult.producer_task_id === finalNode.task_id && finalResult.verification.status === "verified");
   const finalText = finalResultValid && finalResult ? resultText(finalResult) : "";
   findings.push({
     id: "final_result",
@@ -129,6 +142,23 @@ export function evaluateLongTaskQuality(input: LongTaskQualityCase): LongTaskQua
     passed: canonicalText.includes(reference) && finalText.includes(reference),
     detail: `reference=${reference}; upstream=${canonicalText.includes(reference)}; final=${finalText.includes(reference)}`,
   });
+  const factFindings = (input.required_facts || []).map(fact => {
+    const sourceNode = dag.nodes.find(node => node.node_id === fact.source_node_id);
+    const binding = persistedBindings[fact.source_node_id];
+    const source = sourceNode && binding ? listAgentResults(sourceNode.task_id).find(result => result.result_id === binding.result_id) : undefined;
+    let sourceBound = false;
+    try { if (source && binding && sourceNode) { validateDependencyResultBinding({ binding, result: source, expectedNode: sourceNode, expectedTaskId: sourceNode.task_id, context: "dependency" }); sourceBound = true; } } catch { /* emitted as a failed fact assertion */ }
+    const sourceValue = factAt(source?.typed_output ?? source?.output, fact.source_path);
+    const finalValue = factAt(finalResult?.typed_output ?? finalResult?.output, fact.final_path);
+    return {
+      id: `fact:${fact.reference}`,
+      passed: sourceBound && bindingValid && finalResultValid && fact.expected !== undefined && source?.verification.status === "verified" &&
+        source.evidence_refs?.includes(fact.reference) === true && finalResult?.evidence_refs?.includes(fact.reference) === true &&
+        isDeepStrictEqual(sourceValue, fact.expected) && isDeepStrictEqual(finalValue, fact.expected),
+      detail: `source=${fact.source_node_id}; reference=${fact.reference}; pinned_result=${source?.result_id || "missing"}`,
+    };
+  });
+  findings.push(...factFindings);
   for (const expected of input.required_final_text || []) findings.push({
     id: `final_required:${expected}`,
     passed: finalText.includes(expected),
@@ -163,8 +193,8 @@ export function evaluateLongTaskQuality(input: LongTaskQualityCase): LongTaskQua
       ...(input.required_deliverables?.[node.node_id] || []),
     ].map(normalizeDeliverable);
     return expected.map((expectedArtifact) => {
-      const artifact = result?.artifact_refs.find((candidate) => candidate.name === expectedArtifact.path ||
-        candidate.metadata?.workspace_relative_path === expectedArtifact.path || candidate.metadata?.published_relative_path === expectedArtifact.path);
+      const artifact = result?.artifact_refs.find((candidate) =>
+        (candidate.metadata?.published_relative_path || candidate.metadata?.workspace_relative_path) === expectedArtifact.path);
       const publishedPath = artifact?.metadata?.published_relative_path || artifact?.metadata?.workspace_relative_path;
       const filePath = artifact ? resolvePublishedArtifactPath({ sessionId: dag.session_id, publishedRelativePath: publishedPath }) : null;
       let content: Buffer | null = null;
@@ -174,7 +204,7 @@ export function evaluateLongTaskQuality(input: LongTaskQualityCase): LongTaskQua
           content = stat.isFile() && stat.size <= MAX_DELIVERABLE_BYTES ? fs.readFileSync(filePath) : null;
         }
       } catch { content = null; }
-      const resultValid = Boolean(result && result.status === "completed" && result.producer_node_id === node.node_id && result.producer_task_id === node.task_id);
+      const resultValid = Boolean(result && result.status === "completed" && result.verification.status === "verified" && result.producer_node_id === node.node_id && result.producer_task_id === node.task_id);
       const hashMatches = Boolean(content && artifact && typeof artifact.sha256 === "string" && /^[a-f0-9]{64}$/iu.test(artifact.sha256) && artifact.sha256 === sha256(content) &&
         (!expectedArtifact.sha256 || expectedArtifact.sha256 === artifact.sha256));
       const sizeMatches = Boolean(content && artifact && typeof artifact.size_bytes === "number" && artifact.size_bytes === content.byteLength &&
@@ -192,7 +222,7 @@ export function evaluateLongTaskQuality(input: LongTaskQualityCase): LongTaskQua
   });
   findings.push(...deliverableFindings);
   findings.push({ id: "dag.completed", passed: dag.status === "completed", detail: `status=${dag.status}` });
-  return { findings, passed: findings.every((finding) => finding.passed) };
+  return { findings, passed: findings.every((finding) => finding.passed), semantic_status: !factFindings.length ? "not_evaluated" : factFindings.every(finding => finding.passed) ? "facts_verified" : "failed" };
 }
 
 export interface MemoryRetrievalQualityCase {

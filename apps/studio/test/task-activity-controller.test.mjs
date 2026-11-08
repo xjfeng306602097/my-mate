@@ -60,6 +60,20 @@ test("Timeline loading skips Agent event scans when bounded Workflow summaries e
   assert.equal(harness.detail.timeline_summary.has_more, false);
 });
 
+test("showing more activities does not collapse the log or fetch Agent data", () => {
+  const harness = createControllerHarness();
+  harness.controller.setTimelineExpanded(true);
+  assert.notEqual(harness.ui.taskTimelineShowAll, true);
+  harness.controller.toggleTimelineItems();
+  assert.equal(harness.ui.taskTimelineExpanded, true);
+  assert.equal(harness.ui.taskTimelineShowAll, true);
+  harness.controller.toggleTimelineItems();
+  assert.equal(harness.ui.taskTimelineExpanded, true);
+  assert.equal(harness.ui.taskTimelineShowAll, false);
+  assert.equal(harness.renders, 2);
+  assert.deepEqual(harness.calls, []);
+});
+
 test("Timeline controller merges paged Agent events and retains the opaque cursor", async () => {
   const harness = createControllerHarness({
     request: async (url) => {

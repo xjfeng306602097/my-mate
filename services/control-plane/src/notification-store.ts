@@ -117,6 +117,17 @@ export function updateNotificationState(
   return record;
 }
 
+/** Reuse an attention notice when a task enters that state again. */
+export function reopenNotification(workspaceId: string, notificationId: string): NotificationRecord | null {
+  const record = getNotification(workspaceId, notificationId);
+  if (!record || !record.dismissed_at) return record;
+  record.read_at = null;
+  record.dismissed_at = null;
+  writePrimaryNotification(record);
+  getJsonStorageBackend().writeJson(storedNotificationPath(workspaceId, notificationId), record);
+  return record;
+}
+
 export function getNotificationProjectionCursor(
   workspaceId: string,
   projection: string,

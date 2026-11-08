@@ -874,11 +874,14 @@ export class DockerWorkerProvisioner implements NodeProvisioner {
         firewallReady: networkPolicy.mode === "firewall_allowlist" ? Boolean(baseLease.metadata.firewall_rules_confirmed_at) : undefined,
         egressAllowlist: networkPolicy.egressAllowlist,
         workspaceAccess: "scoped_write",
+        nativeSandbox: "landlock",
         temporaryFilesystem: `/tmp:rw,noexec,nosuid,size=${this.options.tmpfsSize || RUNTIME_WORKER_TMPFS_SIZE}`,
         cacheWritable: true,
         resources: { memory: `${Math.floor(memoryMb)}m`, cpus: String(cpus), pids: String(Math.floor(pids)) },
       });
       saveWorkerLeaseRecord(baseLease);
+      // A template/job cannot turn off the image's required native policy.
+      args.push("-e", "MY_MATE_NATIVE_SANDBOX=landlock");
       args.push(image);
 
       const result = await run(this.options.dockerBin || RUNTIME_DOCKER_BIN, args, 60000);

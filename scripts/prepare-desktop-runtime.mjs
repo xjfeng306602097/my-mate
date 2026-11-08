@@ -38,6 +38,13 @@ if (!resolvedRuntimeRoot.startsWith(path.resolve(repoRoot) + path.sep)) {
 fs.rmSync(resolvedRuntimeRoot, { recursive: true, force: true });
 fs.mkdirSync(resolvedRuntimeRoot, { recursive: true });
 
+for (const fileName of ["LICENSE", "THIRD_PARTY_NOTICES.md"]) {
+  copyFile(path.join(repoRoot, fileName), path.join(runtimeRoot, fileName));
+}
+for (const entry of ["package.json", "package-lock.json", "tsconfig.json", "src", "dist", "native"]) {
+  copy(path.join(repoRoot, "packages", "execution-runtime", entry), path.join(runtimeRoot, "packages", "execution-runtime", entry));
+}
+
 copyFile(
   path.join(repoRoot, "packages", "shared-types", "package.json"),
   path.join(runtimeRoot, "packages", "shared-types", "package.json"),
@@ -79,6 +86,7 @@ for (const fileName of ["package.json", "package-lock.json", "server.mjs", "inde
   copyFile(path.join(studioSourceRoot, fileName), path.join(packagedStudioRoot, fileName));
 }
 copy(path.join(studioSourceRoot, "src"), path.join(packagedStudioRoot, "src"));
+copy(path.join(studioSourceRoot, "mobile"), path.join(packagedStudioRoot, "mobile"));
 
 copy(path.join(repoRoot, "schemas"), path.join(runtimeRoot, "schemas"));
 copy(path.join(repoRoot, "openapi"), path.join(runtimeRoot, "openapi"));

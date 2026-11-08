@@ -42,6 +42,17 @@ test("Agent result previews show text, not Markdown syntax", () => {
   assert.equal(preview, "对比结论 维度 · Notion AI · 飞书 计费 · 每席位 · 按租户 Starter：每席位每月 ¥39； 情景分析");
 });
 
+test("an attention section can omit the repeated status while retaining real decision controls", () => {
+  const html = renderNextStepSection({
+    guidance: { statusLabel: "Needs your decision", tone: "warn" },
+    body: '<button data-action="confirm-dag-proposal">Review plan</button>',
+    open: true, label: "Needs your attention", showStatus: false,
+  }, escape);
+  assert.match(html, /Needs your attention/);
+  assert.doesNotMatch(html, /class="badge/);
+  assert.match(html, /data-action="confirm-dag-proposal"/);
+});
+
 test("a workflow step's own gate is answered on the step, not in the Inbox", () => {
   const guidance = deriveTaskGuidance({
     session: { session_id: "t", status: "waiting_human" },

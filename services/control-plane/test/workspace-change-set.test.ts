@@ -132,7 +132,7 @@ test("async sandbox snapshots exclude transient directories and yield during lar
   resetTestRoot();
   const { root, sandbox } = makeWorkspace();
   try {
-    for (const directory of [".codex-tmp", ".tmp", "tmp", "output", "release"]) {
+    for (const directory of [".codex-tmp", ".tmp", ".venv", "tmp", "output", "release"]) {
       fs.mkdirSync(path.join(root, directory), { recursive: true });
       fs.writeFileSync(path.join(root, directory, "excluded.txt"), `${directory}\n`, "utf8");
     }
@@ -152,7 +152,7 @@ test("async sandbox snapshots exclude transient directories and yield during lar
     await prepared;
 
     assert.equal(immediateRan, true);
-    for (const directory of [".codex-tmp", ".tmp", "tmp", "output", "release"]) {
+    for (const directory of [".codex-tmp", ".tmp", ".venv", "tmp", "output", "release"]) {
       assert.equal(fs.existsSync(path.join(sandbox, directory)), false);
     }
     assert.equal(fs.readFileSync(path.join(sandbox, "src", "many-files", "file-63.txt"), "utf8"), "63\n");
@@ -192,6 +192,27 @@ test("Workspace inspection includes Task-generated dist outputs without copying 
       sandboxRoot: sandbox,
     });
     assert.deepEqual(changeSet?.changes.map((change) => change.relative_path), ["dist/README.md", "dist/index.html"]);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+    fs.rmSync(path.dirname(sandbox), { recursive: true, force: true });
+  }
+});
+
+test("Python virtual environments are not deliverables while source symlinks still block publication", () => {
+  resetTestRoot();
+  const { root, sandbox } = makeWorkspace();
+  try {
+    prepareSandboxWorkspace({ sourceRoot: root, sandboxRoot: sandbox });
+    const libraries = path.join(sandbox, "backend", ".venv", "lib");
+    fs.mkdirSync(libraries, { recursive: true });
+    fs.writeFileSync(path.join(libraries, "dependency.py"), "dependency = True\n");
+    fs.symlinkSync(libraries, path.join(sandbox, "backend", ".venv", "lib64"), "junction");
+    fs.writeFileSync(path.join(sandbox, "backend", "app.py"), "application = True\n");
+    const preview = inspectSandboxWorkspace(sandbox);
+    assert.equal(preview?.blocked_reason, null);
+    assert.deepEqual(preview?.changes.map(change => change.relative_path), ["backend/app.py"]);
+    fs.symlinkSync(path.join(root, "src"), path.join(sandbox, "linked-source"), "junction");
+    assert.match(inspectSandboxWorkspace(sandbox)?.blocked_reason || "", /unsupported symbolic links: linked-source/u);
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
     fs.rmSync(path.dirname(sandbox), { recursive: true, force: true });

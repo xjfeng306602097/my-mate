@@ -1,0 +1,53 @@
+{
+  "schema_version": 1,
+  "id": "desktop.cleanup",
+  "name": "Windows File Cleanup",
+  "version": "1.0.0",
+  "description": "Inspect and explicitly approve bounded cleanup of old Windows temporary files and diagnostic reports.",
+  "runtime": "desktop",
+  "enabled_by_default": true,
+  "capabilities": [
+    {
+      "id": "desktop_cleanup_scan",
+      "kind": "tool",
+      "name": "Inspect local Windows cleanup candidates",
+      "description": "Scan host Windows temporary files, crash dumps and error reports, not the conversation Workspace. Returns measured candidates and a frozen session-owned cleanup plan. Defaults to files older than 7 days; files newer than 24 hours, links and sensitive paths are never eligible. Scan may be partial: report truncated counts as lower bounds. An optional target_path must stay within these fixed cleanup directories. Never infer all C-drive usage from this scan. Use desktop_cleanup_execute with the plan_id only when the user requests cleanup; Desktop confirmation is always required. Does not support updates, WinSxS, Windows.old, hibernation, pagefiles, restore points or arbitrary shell commands. 本机 C盘 磁盘空间占用 垃圾文件 临时文件 缓存 清理 删除 扫描",
+      "risk_level": "T1",
+      "permission_scopes": ["desktop.cleanup.inspect"],
+      "executor": "desktop",
+      "timeout_ms": 30000,
+      "execution_policy": { "side_effects": "none", "max_attempts": 1 },
+      "progress_label": "Inspecting local cleanup candidates",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "categories": { "type": "array", "minItems": 1, "maxItems": 5, "uniqueItems": true, "items": { "type": "string", "enum": ["user_temp", "windows_temp", "user_crash_dumps", "windows_crash_dumps", "error_reports"] } },
+          "target_path": { "type": "string", "minLength": 1, "maxLength": 1024 },
+          "min_age_hours": { "type": "integer", "minimum": 24, "maximum": 8760, "default": 168 }
+        },
+        "additionalProperties": false
+      }
+    },
+    {
+      "id": "desktop_cleanup_execute",
+      "kind": "tool",
+      "name": "Delete explicitly approved cleanup candidates",
+      "description": "Permanently delete only the unchanged old files in this Session's unexpired desktop_cleanup_scan plan, after mandatory native Desktop confirmation of the exact scope and count. No arbitrary paths, commands, directory deletion or administrator elevation. Revalidates every file; reports deleted, skipped and failed items separately. Replays a completed plan receipt without deleting again. Changed or interrupted plans require a fresh scan. Do not claim disk free space increased from deleted bytes alone; verify with system_storage_info. 清理 删除 本机 临时文件 垃圾文件",
+      "risk_level": "T3",
+      "permission_scopes": ["desktop.cleanup.delete"],
+      "executor": "desktop",
+      "timeout_ms": 120000,
+      "execution_policy": { "side_effects": "external_mutation", "max_attempts": 1, "idempotency_required": true },
+      "progress_label": "Awaiting confirmation for local file cleanup",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "plan_id": { "type": "string", "pattern": "^cleanup_[a-f0-9-]{36}$" },
+          "idempotency_key": { "type": "string", "minLength": 1, "maxLength": 160 }
+        },
+        "required": ["plan_id", "idempotency_key"],
+        "additionalProperties": false
+      }
+    }
+  ]
+}

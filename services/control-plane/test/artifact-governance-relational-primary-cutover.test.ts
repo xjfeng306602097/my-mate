@@ -15,9 +15,9 @@ import { createArtifactRecord, listArtifacts, saveArtifact } from "../src/artifa
 import { createApprovalRecord, getApproval, saveApproval } from "../src/approval-store.js";
 import { appendAuditEvent, listAuditEvents, verifyWorkspaceAuditChain } from "../src/audit-store.js";
 import { closeBrowserPreview, getBrowserPreview, registerBrowserPreview } from "../src/browser-preview-store.js";
-import { createNotification, getNotification, updateNotificationState } from "../src/notification-store.js";
+import { createNotification, getNotification, reopenNotification, updateNotificationState } from "../src/notification-store.js";
 import { getRuntimeWorkspaceChangeSet, rejectRuntimeWorkspaceChangeSet, type RuntimeWorkspaceChangeSet } from "../src/runtime/workspace-change-set.js";
-import { getUserSchedule, listUserScheduleRuns, saveUserSchedule, saveUserScheduleRun, type UserScheduleRecord, type UserScheduleRunRecord } from "../src/user-schedule-store.js";
+import { deleteUserSchedule, findLegacyUserScheduleRun, getUserSchedule, listUserScheduleRuns, saveUserSchedule, saveUserScheduleRun, type UserScheduleRecord, type UserScheduleRunRecord } from "../src/user-schedule-store.js";
 import { runRelationalCutover } from "../src/relational-cutover.js";
 import { isArtifactGovernanceRelationalPrimaryAdapterActive } from "../src/relational/artifact-governance/primary-store.js";
 
@@ -67,9 +67,18 @@ test("artifact-governance relational-primary survives compatibility mirror delet
       assert.equal(getNotification("default", records.notification.notification_id)?.title, "Done");
       assert.equal(getUserSchedule("default", records.schedule.schedule_id)?.name, "Daily");
       assert.equal(listUserScheduleRuns("default", records.schedule.schedule_id)[0]?.run_id, records.scheduleRun.run_id);
+      assert.equal(findLegacyUserScheduleRun("default", records.schedule.schedule_id, records.scheduleRun.scheduled_for)?.run_id, records.scheduleRun.run_id);
+      assert.equal(findLegacyUserScheduleRun("default", records.schedule.schedule_id, "missing"), null);
+      assert.equal(deleteUserSchedule("default", records.schedule.schedule_id), true);
+      assert.equal(getUserSchedule("default", records.schedule.schedule_id), null);
+      assert.equal(deleteUserSchedule("default", records.schedule.schedule_id), false);
+      assert.equal(listUserScheduleRuns("default", records.schedule.schedule_id)[0]?.run_id, records.scheduleRun.run_id);
       assert.equal(getRuntimeWorkspaceChangeSet(records.changeSet.change_set_id)?.changes[0]?.relative_path, "report.md");
       assert.equal(closeBrowserPreview("session-primary", records.preview.preview_session_id)?.status, "closed");
       assert.ok(updateNotificationState("default", records.notification.notification_id, "read")?.read_at);
+      updateNotificationState("default", records.notification.notification_id, "dismiss");
+      assert.equal(reopenNotification("default", records.notification.notification_id)?.dismissed_at, null);
+      assert.equal(getNotification("default", records.notification.notification_id)?.read_at, null);
       assert.equal(rejectRuntimeWorkspaceChangeSet({ changeSetId: records.changeSet.change_set_id, actor: "tester" }).status, "rejected");
       assert.equal(storage.exists(path.join(BROWSER_PREVIEWS_DIR, "session-primary", `${records.preview.preview_session_id}.json`)), true);
       assert.equal(storage.exists(path.join(RUNTIME_WORKSPACE_CHANGE_SETS_DIR, `${records.changeSet.change_set_id}.json`)), true);

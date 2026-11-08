@@ -124,6 +124,104 @@ cleanup, and removal of all containers and both networks. The provisioner
 smoke proves that the worker reaches the Manager WebSocket through the pinned
 namespace and that release removes both worker and keeper.
 
+## Scheduled execution
+
+Schedule triggers and manual `POST /api/schedules/:scheduleId/run` requests
+durably admit work before model execution. HTTP 202 returns a run ID and its
+current state; it does not mean the task has finished. Retry a lost request
+with the same `Idempotency-Key`, then inspect the schedule's `/runs` history.
+Triggers coalesced by the concurrency policy keep that same receipt even after
+the shared run finishes. A different key represents a new trigger.
+
+The execution queue shares the Control Plane SQLite file even when the
+compatibility store uses file-json. It provides atomic occurrence admission,
+leases, stale-owner fencing, and a default of three concurrent executions
+(`MY_MATE_SCHEDULE_CONCURRENCY`, bounded to 1–8). Keep this SQLite file in
+profile backups; JSON-only compatibility exports do not capture in-flight work.
+Existing history remains readable. Missed timer slots coalesce into one
+invocation; interval timing keeps its original cadence and advances past the
+admission time rather than drifting with execution duration.
+
+`concurrency_policy.mode` is `skip_if_running` or `queue_one`; waiting for
+approval or recovery still counts as outstanding work. The optional
+`max_runtime_seconds` is 1–86400, default 1800. The signal interrupts the turn;
+a non-cooperative tool retains its worker slot until it stops, while the run
+shows recovery is required. Stale owners cannot overwrite newer results.
+
+`retry_policy` accepts `max_attempts` (1–5, default 1) and `backoff_seconds`
+(0–3600, default 30). Automatic retries cover recognized transient failures
+before dispatch. Once a turn may have produced side effects, interruption
+retains its original session for checkpoint recovery instead of replaying
+the prompt. The existing conversation/DAG recovery path continues that task.
+
+Execution rechecks the owner's workspace membership, the submitter's current
+permissions, the captured permission ceiling, and pinned model verification.
+Legacy schedules without an active owner membership fail closed and need an
+authorized owner. No Desktop capability channel is granted to a background
+schedule. Notifications use stable IDs and a durable acknowledgment so retries
+do not duplicate alerts. Completion follows the saved session/checkpoint state;
+a returned conversation turn alone is insufficient.
+
+Scheduled conversations retain their accepted permission and tool ceiling when
+continued through HTTP, checkpoint recovery, automatic continuation, or a Runtime
+Worker dispatcher. Each continuation rechecks current owner membership and the
+captured permission grant. Provider/model overrides cannot replace the accepted
+schedule binding, and continuation never grants a Desktop capability channel.
+An authenticated legacy schedule/session/run lineage can be imported into the
+execution ledger while preserving its IDs and saved Provider selection; missing
+or mismatched lineage is rejected.
+
+Recoverable checkpoints remain open even when the session reports a failed turn.
+Starting or settling a continuation immediately refreshes the schedule history,
+its latest assistant evidence, AgentRun and notification state; the periodic scan
+remains the restart and missed-event fallback. HTTP cancellation first persists
+its lease marker, then wakes an execution in the same process without waiting for
+the lease heartbeat. Other processes read cancellation once per second, separately
+from the ownership heartbeat, so a long lease does not delay a stop request.
+
+Pausing or deleting a schedule stops future triggers. Accepted executions retain
+their frozen instruction, model and permission ceiling, and can still continue
+after trigger deletion while current owner authorization remains valid. Read an
+execution at `GET /api/schedules/:scheduleId/runs/:runId`; history also remains
+available after deletion. Deleted triggers cannot accept new manual invocations.
+
+`POST /api/schedules/:scheduleId/runs/:runId/cancel` is idempotent. Queued work
+is cancelled without dispatch. Running work returns 202 with `cancel_requested_at`
+until its actual execution exits; the slot and same-schedule ordering stay held.
+Waiting or recoverable work can be abandoned: its checkpoint is superseded and
+pending approvals/questions are closed. Terminal executions are returned unchanged.
+Cancellation preserves receipts and does not undo completed or uncertain effects.
+A previously terminal conversation keeps its historical outcome; the execution
+receipt and superseded checkpoint record the abandonment. Studio exposes these
+controls in schedule history and on the scheduled task header.
+
+An expired scheduling heartbeat does not release capacity while the original
+conversation still holds an active turn lease. Live scheduled continuations in
+the observing phase also count toward new queue admissions. Once the turn releases
+its lease, a stale queue owner is fenced and dispatched work remains recoverable;
+the prompt is not replayed automatically. Repeated liveness checks cannot make an
+unchanged expired conversation heartbeat become active again.
+
+Human reply wakeups carry a fresh opaque revision on every submission. A worker
+acknowledges only the revision it read, so processing an older batch cannot remove
+a newer wakeup. Tokens are never reused after deletion and reinsertion. Existing
+SQLite outbox rows are upgraded in place without dropping pending work.
+
+Studio tracks the visible schedule history or scheduled task until it settles,
+with a 1–5 second polling interval and slower retries during network failures.
+Cancellation returns its durable receipt immediately; it does not keep unrelated
+controls busy while execution drains. Hidden pages, closed views and workspace
+switches abort obsolete status reads. Late responses cannot repopulate another
+workspace; returning to the view reads current state again.
+
+Downloaded PDF/XLSX text extraction runs in a disposable Node subprocess. PDF.js
+loads native canvas code whose faults in Windows worker threads can terminate the
+host. A process boundary contains those faults. Parsing keeps the 2 MiB input,
+16 MiB expanded workbook, 100,000 character output and 10-second time bounds, with
+a 128 MiB V8 old-generation heap limit. These are extraction limits, not an OS
+sandbox or a cap on native RSS. Parser output is accepted only after clean exit;
+diagnostics are discarded because they may contain untrusted document content.
+
 ## Verification
 
 The Control Plane test suite covers:
@@ -143,3 +241,5 @@ provider harnesses, fixtures, and schemas from Desktop staging.
 ## Known Limitations and Deferred Work
 
 Execution boundary convergence and the remaining storage cutovers are tracked separately.
+
+Conversation automatic resume and Worker/DAG dispatch use `conversation-turn-coordinator`; artifact and Provider transport domains have separate modules. Command/Skill large output uses the shared execution-runtime capture and authorized `tool_result_read` stream pages. Production Command, Skill and Workspace Service processes require the Linux Landlock helper inside Docker. See [security and execution boundaries](../../SECURITY.md#execution-and-service-boundaries) and the [execution package](../../packages/execution-runtime/README.md) for limits.

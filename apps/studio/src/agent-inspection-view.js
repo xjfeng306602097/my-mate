@@ -5,6 +5,7 @@ import {
   visibleAgentResultEntries,
 } from "./agent-conversation-presenter.js";
 import { isAgentDelegationRunning } from "./agent-run-status-model.js";
+import { renderWorkflowGate } from "./workflow-gate-view.js";
 import {
   agentStepInspectionPresentation,
   effectiveAgentDelegationForInspection,
@@ -153,7 +154,7 @@ function resultView(result, { escapeHtml, renderMarkdown, title = "Result" } = {
   return `<section class="agent-readable-result" data-conversation-search-item>
     <header><strong>${escapeHtml(title)}</strong><span class="badge success">Returned</span></header>
     <div class="agent-readable-result-body" data-conversation-search-text>${result.structured
-      ? readableValue(result.structured, escapeHtml)
+      ? `${result.narrative ? renderMarkdown(result.narrative) : ""}${readableValue(result.structured, escapeHtml)}`
       : `<div class="conversation-markdown">${renderMarkdown(result.text)}</div>`}</div>
   </section>`;
 }
@@ -173,8 +174,10 @@ function conversationPresentationView(presentation, { escapeHtml, formatWorkspac
     ? `<article class="agent-conversation-entry assignment" data-conversation-search-item><header><strong>Task assigned</strong><span>Orchestrator</span></header><p data-conversation-search-text>${escapeHtml(presentation.assignment)}</p></article>`
     : "";
   const conversation = (presentation.conversation || []).map((entry) => `<article class="agent-conversation-entry ${entry.role}" data-conversation-search-item>
-    <header><strong>${entry.role === "user" ? "You" : escapeHtml(agentName || "Agent")}</strong><span>${entry.role === "user" ? "Instruction" : entry.source === "event" ? (live ? "Live update" : "Work update") : entry.source === "progress" ? "Progress" : "Update"}${entry.created_at ? ` / ${escapeHtml(formatWorkspaceTimestamp(entry.created_at))}` : ""}</span></header>
-    ${entry.role === "agent" ? `<div class="conversation-markdown" data-conversation-search-text>${renderMarkdown(entry.text)}</div>` : `<p data-conversation-search-text>${escapeHtml(entry.text)}</p>`}
+    <header><strong>${entry.role === "user" ? "You" : escapeHtml(agentName || "Agent")}</strong><span>${entry.role === "user" ? "Instruction" : entry.final ? "Final reply" : entry.source === "event" ? (live ? "Live update" : "Work update") : entry.source === "progress" ? "Progress" : "Update"}${entry.created_at ? ` / ${escapeHtml(formatWorkspaceTimestamp(entry.created_at))}` : ""}</span></header>
+    ${entry.role === "agent" ? `<div class="conversation-markdown" data-conversation-search-text>${entry.structured
+      ? `${entry.narrative ? renderMarkdown(entry.narrative) : ""}${readableValue(entry.structured, escapeHtml)}`
+      : renderMarkdown(entry.text)}</div>` : `<p data-conversation-search-text>${escapeHtml(entry.text)}</p>`}
   </article>`).join("");
   return `<div class="agent-conversation-thread">${assignment}${conversation}</div>`;
 }
@@ -195,6 +198,7 @@ export function createAgentInspectionView(dependencies = {}) {
   const renderTurnTimeline = dependencies.renderConversationTurnTimelineBlock || defaultTurnTimeline;
   const isActionLoading = dependencies.isActionLoading || (() => false);
   const getPlanning = dependencies.getPlanning || (() => false);
+  const getGateDrafts = dependencies.getGateDrafts || (() => ({}));
 
   function streamState(inspectionState = {}) {
     return {
@@ -242,7 +246,7 @@ export function createAgentInspectionView(dependencies = {}) {
       : "";
     const reviewer = String(item.role || item.agent_role || "").toLowerCase() === "reviewer";
     const latestSummary = String(options.suppressText || item.latest_summary || "").trim();
-    const narrativeEvents = reviewer
+    const narrativeEvents = reviewer || options.suppressNarrative
       ? []
       : buildEventConversation(rawEvents)
         .filter((entry) => entry.source === "event")
@@ -293,10 +297,12 @@ export function createAgentInspectionView(dependencies = {}) {
     const acceptance = item?.acceptance_result || {};
     const acceptanceStatus = String(acceptance.status || "pending");
     const evidence = acceptance.evidence && typeof acceptance.evidence === "object" ? acceptance.evidence : {};
+    const executionContractOnly = acceptanceStatus === "verified" && evidence.verification_scope === "execution_contract" && evidence.independent_review === false;
     const hasEvidence = Object.keys(evidence).length > 0;
     if (!item?.latest_result_id && !deliverables.length && !changedFiles.length && !acceptanceCriteria.length) return "";
     return `<section class="agent-step-receipt">
-      <header><span><small>Step receipt</small><strong>${escapeHtml(item.latest_result_id ? "Result registered" : "Expected result")}</strong></span><span class="badge ${acceptanceStatus === "verified" ? "success" : acceptanceStatus === "rejected" ? "danger" : "warn"}">${escapeHtml(acceptanceStatus)}</span></header>
+      <header><span><small>Step receipt</small><strong>${escapeHtml(item.latest_result_id ? "Result registered" : "Expected result")}</strong></span><span class="badge ${acceptanceStatus === "verified" ? "success" : acceptanceStatus === "rejected" ? "danger" : "warn"}">${escapeHtml(executionContractOnly ? "Execution contract checked" : acceptanceStatus)}</span></header>
+      ${executionContractOnly ? '<p class="muted">Execution requirements passed; facts have not been independently reviewed.</p>' : ""}
       ${deliverables.length ? `<div class="agent-step-receipt-group"><small>Deliverables</small><ul>${deliverables.map((entry) => `<li>${escapeHtml(entry)}</li>`).join("")}</ul></div>` : ""}
       ${changedFiles.length ? `<div class="agent-step-receipt-group"><small>Changed files</small><div class="agent-step-file-list">${changedFiles.map((file) => file.change_set_id ? `<button type="button" data-action="open-workspace-diff-preview" data-change-set-id="${escapeHtml(file.change_set_id)}" data-path="${escapeHtml(file.relative_path || "")}"><code>${escapeHtml(file.relative_path || "Changed file")}</code><span>${escapeHtml(`${file.kind || "modified"} / +${Number(file.added_lines || 0)} -${Number(file.deleted_lines || 0)}`)}</span></button>` : `<span><code>${escapeHtml(file.relative_path || "Changed file")}</code><small>${escapeHtml(file.kind || "modified")}</small></span>`).join("")}</div></div>` : ""}
       ${acceptanceCriteria.length ? `<details class="agent-step-acceptance"><summary>Acceptance and verification</summary><div><small>Acceptance criteria</small><ul>${acceptanceCriteria.map((criterion) => `<li>${escapeHtml(criterion)}</li>`).join("")}</ul>${verificationSteps.length ? `<small>Verification steps</small><ul>${verificationSteps.map((step) => `<li>${escapeHtml(step)}</li>`).join("")}</ul>` : ""}${hasEvidence ? `<small>Recorded evidence</small>${readableValue(evidence, escapeHtml)}` : ""}</div></details>` : ""}
@@ -322,17 +328,11 @@ export function createAgentInspectionView(dependencies = {}) {
       : inspectionState.status === "loading" || (inspectionState.status === "idle" && item.inspection_loaded === false)
         ? '<div class="agent-live-empty" role="status"><strong>Loading Agent history...</strong><p>Conversation, tools, and lifecycle events are loading in the background.</p></div>'
         : "";
-    const conversationPresentation = {
-      ...presentation,
-      conversation: (presentation.conversation || []).filter((entry) =>
-        !(presentation.result?.text && entry.role === "agent" && entry.text === presentation.result.text),
-      ),
-    };
-    return `${stateMessage}<section class="agent-conversation-transcript" data-agent-conversation-transcript><header><strong>Agent updates</strong><small>What this Agent has reported during the run</small></header>${renderConversationPresentation(conversationPresentation, {
+    return `${stateMessage}<section class="agent-conversation-transcript" data-agent-conversation-transcript><header><strong>Conversation</strong></header>${renderConversationPresentation(presentation, {
       agentName: item.agent_name,
       live: !["completed", "failed", "cancelled", "blocked"].includes(String(item.status || "")),
     })}</section>
-      <section class="agent-conversation-process"><header><strong>Execution record</strong><small>Progress and tools for this Agent</small></header>${renderActivityPanel(item, { suppressText: presentation.result?.text })}</section>
+      <section class="agent-conversation-process"><header><strong>Execution record</strong><small>Progress and tools for this Agent</small></header>${renderActivityPanel(item, { suppressText: presentation.result?.text, suppressNarrative: true })}</section>
       ${(timeline.turns || []).map((turn) => renderTurnTimeline(turn)).join("")}
       ${!presentation.assignment && !presentation.conversation?.length && !presentation.result ? `<div class="agent-live-empty"><strong>${escapeHtml(inspection.label)}</strong><p>${escapeHtml(inspection.detail)}</p></div>` : ""}`;
   }
@@ -345,6 +345,11 @@ export function createAgentInspectionView(dependencies = {}) {
     const resolving = isActionLoading("resolve-task-agent-dag-gate", gate.gate_id);
     const dagId = gate.dag_id || detail?.agent_dag?.dag_id || "";
     const isDispatchReceipt = gate.category === "dispatch_receipt";
+    if (gate.gate_type === "input" && !gate.category && Object.keys(gate.input_schema?.properties || {}).length) {
+      return renderWorkflowGate(gate, { ...detail.agent_dag, dag_id: dagId }, {
+        escapeHtml, saving: resolving || getPlanning(), drafts: getGateDrafts(), taskControls: true,
+      });
+    }
     return `<details class="agent-step-acceptance task-agent-gate-control" data-task-agent-gate-id="${escapeHtml(gate.gate_id)}">
       <summary><span>${escapeHtml(presentation.title)}</span><span class="badge warn">${escapeHtml(presentation.badge)}</span></summary>
       <div><p>${escapeHtml(isDispatchReceipt ? presentation.detail : gate.prompt || presentation.detail)}</p><small>${escapeHtml(`${gate.gate_type || "approval"}${gate.category ? ` / ${gate.category}` : ""}`)}</small>${gate.gate_type === "input" && !isDispatchReceipt ? `<label class="agent-gate-input"><span>Response</span><textarea rows="2" data-task-gate-response="${escapeHtml(gate.gate_id)}" placeholder="Add a response (optional)"></textarea></label>` : ""}<div class="agent-gate-actions">${isDispatchReceipt ? `<button class="secondary danger-action" type="button" data-action="resolve-task-agent-dag-gate" data-dag-id="${escapeHtml(dagId)}" data-gate-id="${escapeHtml(gate.gate_id)}" data-decision="abandon" ${resolving || getPlanning() ? "disabled" : ""}>${resolving ? "Abandoning..." : "Abandon previous attempt"}</button>` : `<button class="secondary danger-action" type="button" data-action="resolve-task-agent-dag-gate" data-dag-id="${escapeHtml(dagId)}" data-gate-id="${escapeHtml(gate.gate_id)}" data-decision="stop" ${resolving || getPlanning() ? "disabled" : ""}>Reject</button><button class="primary" type="button" data-action="resolve-task-agent-dag-gate" data-dag-id="${escapeHtml(dagId)}" data-gate-id="${escapeHtml(gate.gate_id)}" data-decision="continue" ${resolving || getPlanning() ? "disabled" : ""}>${escapeHtml(resolving ? "Submitting..." : gate.gate_type === "input" ? "Submit" : continueLabel === "Continue" ? "Approve" : continueLabel)}</button>`}</div></div>
@@ -357,7 +362,7 @@ export function createAgentInspectionView(dependencies = {}) {
       : "";
     return `<div class="agent-summary-panel">
       <section><small>Objective</small><p>${escapeHtml(item.objective || item.node_name || "No objective provided.")}</p></section>
-      <section><small>${["completed", "succeeded"].includes(String(item.status || "").toLowerCase()) ? "Final summary" : "Current summary"}</small><div class="conversation-markdown">${renderMarkdown(item.latest_summary || resultPreview(presentation))}</div></section>
+      <section><small>${["completed", "succeeded"].includes(String(item.status || "").toLowerCase()) ? "Final summary" : "Current summary"}</small><div class="conversation-markdown">${presentation.result?.structured ? readableValue(presentation.result.structured, escapeHtml) : renderMarkdown(item.latest_summary || resultPreview(presentation))}</div></section>
       ${blocker ? `<section class="agent-summary-blocker"><small>Blocker</small><p>${escapeHtml(blocker)}</p></section>` : ""}
       ${renderPendingGate(detail, item.node_id)}
       <div class="agent-summary-facts"><span><small>Status</small>${renderRunState(item.status)}</span><span><small>Outputs</small><strong>${escapeHtml(String((item.artifacts || []).length))}</strong></span><span><small>Conversation</small><strong>${escapeHtml(String((item.messages || []).length))}</strong></span></div>
@@ -384,7 +389,7 @@ export function createAgentInspectionView(dependencies = {}) {
       messages: Array.isArray(item.messages) ? item.messages : [],
       objective: item.objective,
       latestSummary: item.latest_summary,
-      latestResult: item.latest_result,
+      latestResult: item.latest_result || item.result_output,
       events: item.events,
     });
     const selectedTab = ["conversation", "outputs"].includes(inspectionState.tab) ? inspectionState.tab : "conversation";
@@ -416,7 +421,7 @@ export function createAgentInspectionView(dependencies = {}) {
       messages: Array.isArray(item.messages) ? item.messages : [],
       objective: item.objective,
       latestSummary: item.latest_summary,
-      latestResult: item.latest_result,
+      latestResult: item.latest_result || item.result_output,
       events: item.events,
     });
     const conversation = drawer.querySelector("[data-agent-conversation-panel]");
@@ -424,7 +429,7 @@ export function createAgentInspectionView(dependencies = {}) {
     const runState = drawer.querySelector("[data-agent-delegation-status]");
     const footerState = drawer.querySelector("[data-agent-delegation-footer-state]");
     const footerActions = drawer.querySelector("[data-agent-delegation-footer-actions]");
-    const streamState = drawer.querySelector("[data-agent-event-stream-state]");
+    const streamStateElement = drawer.querySelector("[data-agent-event-stream-state]");
     if (conversation && inspectionState.tab === "conversation") conversation.innerHTML = renderConversationPanel(item, presentation, inspectionState);
     if (outputs) outputs.innerHTML = renderOutputsPanel(item, presentation);
     if (runState) runState.outerHTML = renderRunState(item.status);
@@ -434,11 +439,11 @@ export function createAgentInspectionView(dependencies = {}) {
       if (isAgentDelegationRunning(item.status)) drawer.setAttribute("aria-busy", "true");
       else drawer.removeAttribute("aria-busy");
     }
-    if (streamState) {
+    if (streamStateElement) {
       const stream = streamState(inspectionState);
-      streamState.textContent = streamLabel(stream);
-      streamState.className = `agent-event-stream-state ${stream.status}`;
-      streamState.title = stream.error || "Agent activity stream";
+      streamStateElement.textContent = streamLabel(stream);
+      streamStateElement.className = `agent-event-stream-state ${stream.status}`;
+      streamStateElement.title = stream.error || "Agent activity stream";
     }
   }
 

@@ -1,4 +1,4 @@
-const { app, BrowserWindow, dialog, ipcMain, Notification, safeStorage, session, shell, WebContentsView } = require("electron");
+const { app, BrowserWindow, dialog, ipcMain, Notification, safeStorage, session, shell, WebContentsView, Tray, Menu, nativeImage } = require("electron");
 const fs = require("node:fs");
 const path = require("node:path");
 const { createHash, randomBytes, randomUUID } = require("node:crypto");
@@ -17,7 +17,11 @@ const { injectStudioBearerAuthorization } = require("../src/studio-request-auth.
 const { WorkspacePreviewHost } = require("../src/workspace-preview.cjs");
 const { PreviewSurfaceHost } = require("../src/preview-surface-host.cjs");
 const { autoUpdater } = require("electron-updater");
-const { BrowserCapabilityHost } = require("../src/browser-capability.cjs");
+const { BrowserCapabilityHost, findBrowserExecutable } = require("../src/browser-capability.cjs");
+const { stopBrowserProfileProcesses } = require("../src/browser-profile-process.cjs");
+const { BrowserWorkspaceData } = require("../src/browser-workspace-data.cjs");
+const { createBrowserWorkspaceActions } = require("../src/browser-workspace-actions.cjs");
+const { WindowsCleanupHost } = require("../src/windows-cleanup-capability.cjs");
 const { createCapabilityApprovalPresentation } = require("../src/capability-approval-presentation.cjs");
 const {
   applicationExecutableLabel,
@@ -31,8 +35,14 @@ const {
 } = require("../src/workspace-capability.cjs");
 const { createWorkspaceReferenceIndex } = require("../src/workspace-reference-index.cjs");
 const { showStartupRecovery } = require("../src/startup-recovery.cjs");
+const { RemoteAccessHost } = require("../src/remote-access-host.cjs");
+const { createRemoteBackground } = require("../src/remote-background.cjs");
+const { DesktopPhoneLink } = require("../src/phone-link.cjs");
+const { loadIdentity, signalingOrigin } = require("../src/phone-link-auth.cjs");
 
 const DESKTOP_ENDPOINTS = desktopLoopbackEndpoints(process.env);
+const phoneLinkEnrollmentKey = process.env.MY_MATE_PHONE_ENROLLMENT_KEY;
+delete process.env.MY_MATE_PHONE_ENROLLMENT_KEY;
 const STUDIO_URL = desktopStudioUrl(process.env, DESKTOP_ENDPOINTS);
 const STUDIO_ORIGIN = new URL(STUDIO_URL).origin;
 const repoRoot = app.isPackaged
@@ -45,6 +55,8 @@ let supervisor = null;
 let runtimeProvisioner = null;
 let mainWindow = null;
 let browserCapabilityHost = null;
+let windowsCleanupHost = null;
+const pendingDesktopCapabilities = new Map();
 let previewSurfaceHost = null;
 let notificationHost = null;
 let studioCredentialVault = null;
@@ -64,9 +76,18 @@ let quitting = false;
 let shutdownComplete = false;
 let shutdownPromise = null;
 let desktopServicesReady = false;
+let remoteAccessHost = null;
+let remoteTray = null;
+let desktopPhoneLink = null;
+let phoneLinkWindow = null;
 let pendingWindowReveal = false;
 const pendingStudioDialogs = new Map();
 const execFileAsync = promisify(execFile);
+if (process.env.MY_MATE_DESKTOP_USER_DATA_DIR) {
+  const desktopUserDataDir = path.resolve(process.env.MY_MATE_DESKTOP_USER_DATA_DIR);
+  fs.mkdirSync(desktopUserDataDir, { recursive: true });
+  app.setPath("userData", desktopUserDataDir);
+}
 const hasSingleInstanceLock = app.requestSingleInstanceLock();
 
 // Test-only: expose the Desktop renderer to the local CDP E2E drivers. The
@@ -251,6 +272,76 @@ function desktopIdentityPath() {
 
 function desktopNotificationStatePath() {
   return path.join(app.getPath("userData"), "desktop-notifications.json");
+}
+
+// The browser mode preference decides which browser a Task gets when the model
+// calls browser_navigate without an explicit mode. It is a user setting, not a
+// capability: the model can still ask for another mode explicitly.
+const BROWSER_MODES = new Set(["isolated", "chrome", "edge"]);
+let browserDefaultMode = "isolated";
+
+// Refusals the user caused or must act on. Everything else is a transport
+// failure the model needs to see but the user does not need a banner for.
+const USER_VISIBLE_BROWSER_FAILURES = new Set([
+  "browser_action_denied",
+  "browser_paused_for_user",
+  "browser_session_limit",
+  "browser_tab_limit",
+  "browser_url_blocked",
+  "browser_url_private",
+  "browser_fake_ip_requires_safe_transport",
+  "browser_not_installed",
+  "browser_launch_timeout",
+]);
+
+function browserSettingsPath() {
+  return path.join(app.getPath("userData"), "browser-settings.json");
+}
+
+async function restoreBrowserSettings() {
+  try {
+    const parsed = JSON.parse(await fs.promises.readFile(browserSettingsPath(), "utf8"));
+    if (BROWSER_MODES.has(parsed?.default_mode)) browserDefaultMode = parsed.default_mode;
+  } catch {
+    // First run, or a damaged file: the isolated default is the safe choice.
+  }
+  return browserDefaultMode;
+}
+
+async function setBrowserDefaultMode(mode) {
+  const value = typeof mode === "string" ? mode.trim() : "";
+  if (!BROWSER_MODES.has(value)) {
+    const error = new Error("Choose isolated, chrome, or edge as the default browser mode.");
+    error.code = "browser_mode_invalid";
+    throw error;
+  }
+  browserDefaultMode = value;
+  await fs.promises.mkdir(path.dirname(browserSettingsPath()), { recursive: true });
+  await fs.promises.writeFile(browserSettingsPath(), `${JSON.stringify({ default_mode: value }, null, 2)}\n`, "utf8");
+  return { default_mode: browserDefaultMode, modes: [...BROWSER_MODES] };
+}
+
+function sendBrowserEvent(payload) {
+  if (!mainWindow || mainWindow.isDestroyed()) return;
+  mainWindow.webContents.send("my-mate:browser:event", payload);
+}
+
+// Studio renders live browser state from this push instead of polling, so a
+// takeover the user starts (or a session the Task opens) appears immediately.
+function notifyBrowserSessions(taskId, extra = {}) {
+  const owner = typeof taskId === "string" ? taskId.trim() : "";
+  if (!owner) return;
+  for (const browser of browserCapabilityHost?.sessions.values() || []) {
+    if (browser.ownerSessionId !== owner || browser.sharedPreview) continue;
+    browserCapabilityHost.workspaceData?.remember(owner, browser.id, { kind: "browser", mode: browser.mode, tabs: browser.tabs.map(tab => ({ url: tab.webContents?.getURL?.() || tab.url })), active_index: browser.tabs.findIndex(tab => tab.id === browser.activeTabId), zoom: browser.webContents?.getZoomFactor?.() || 1 });
+  }
+  sendBrowserEvent({
+    type: "sessions",
+    task_id: owner,
+    sessions: browserCapabilityHost?.listSessions(owner) || [],
+    default_mode: browserDefaultMode,
+    ...extra,
+  });
 }
 
 function openNotificationInbox(item) {
@@ -537,7 +628,18 @@ async function desktopControlPlaneRequest(pathname, options = {}) {
   return body;
 }
 
+let previewReconcilePromise = null;
 async function reconcileDesktopPreviews() {
+  if (previewReconcilePromise) return await previewReconcilePromise;
+  previewReconcilePromise = performDesktopPreviewReconcile();
+  try {
+    return await previewReconcilePromise;
+  } finally {
+    previewReconcilePromise = null;
+  }
+}
+
+async function performDesktopPreviewReconcile() {
   if (!desktopInstanceId || !desktopRuntimeId) return;
   const result = await desktopControlPlaneRequest("/api/internal/desktop/browser-previews/reconcile", {
     method: "POST",
@@ -545,6 +647,7 @@ async function reconcileDesktopPreviews() {
       desktop_instance_id: desktopInstanceId,
       desktop_runtime_id: desktopRuntimeId,
       live_preview_session_ids: previewSurfaceHost?.livePreviewSessionIds?.() || [],
+      browser_sessions: [...(browserCapabilityHost?.sessions.values() || [])].map(browser => ({ ...browserCapabilityHost.sessionSummary(browser), ...(browser.sharedPreview?.getState() || (browser.embedded ? browserCapabilityHost.surfaceState(browser) : {})), paused: browser.paused === true })),
     }),
   });
   if (workspaceGrant?.capabilityId && Array.isArray(result?.close_preview_session_ids)) {
@@ -556,10 +659,10 @@ async function reconcileDesktopPreviews() {
 }
 
 // Claims origin-only Workspace service Previews the Control Plane has registered
-// but not yet mounted. Each pending Preview is matched to the active Workspace
+// but not yet registered locally. Each pending Preview is matched to the active Workspace
 // grant via its capability digest, surfaced through the embedded preview host
-// (which registers it locally), then attested as mounted so the next reconcile
-// heartbeat does not re-offer it.
+// (which registers it locally), then bound to this runtime. Visibility is
+// reported separately when Studio actually mounts the surface.
 async function mountPendingServicePreviews(pendingPreviews) {
   if (!previewSurfaceHost || !workspaceGrant?.capabilityId) return;
   const capabilityDigest = createHash("sha256").update(workspaceGrant.capabilityId).digest("hex");
@@ -577,18 +680,18 @@ async function mountPendingServicePreviews(pendingPreviews) {
       stateRevision: Number(preview.state_revision) || 1,
     });
     try {
+      const allowedOrigins = Array.isArray(preview.allowed_origins)
+        ? preview.allowed_origins.filter((value) => typeof value === "string" && value.trim())
+        : [];
       const surface = await previewSurfaceHost.create({
         previewSessionId,
         taskId: ownerSessionId,
         workspaceCapabilityId: workspaceGrant.capabilityId,
         allowedOrigin,
+        ...(allowedOrigins.length ? { allowedOrigins } : {}),
         url: allowedOrigin,
       });
-      await queuePreviewStateWrite({
-        preview_session_id: previewSessionId,
-        status: surface?.status || "ready",
-        mounted: true,
-      }).catch(() => undefined);
+      await queuePreviewStateWrite(surface).catch(() => undefined);
     } catch {
       // A single service Preview that cannot be surfaced must not abort the
       // remaining reconcile batch. The Control Plane will re-offer it on the
@@ -619,6 +722,7 @@ function queuePreviewStateWrite(state) {
           console_warning_count: state.console_warnings,
           network_failure_count: state.network_failures,
           viewport: state.viewport,
+          runtime_state: { ...state, paused: browserCapabilityHost?.sessions.get(previewSessionId)?.paused === true },
         }),
       },
     );
@@ -630,6 +734,25 @@ function queuePreviewStateWrite(state) {
     if (previewStateWriteQueues.get(previewSessionId) === write) previewStateWriteQueues.delete(previewSessionId);
   }).catch(() => undefined);
   return write;
+}
+
+function runBrowserSurfaceOperation(event, request, operation, extra) {
+  requireWorkspace(event, { capabilityId: request?.workspaceCapabilityId });
+  const browser = browserCapabilityHost?.sessions.get(request?.previewSessionId);
+  if (browser?.embedded) {
+    if (operation === "openExternal") {
+      browserCapabilityHost.requireSession(request.taskId, request.previewSessionId);
+      const url = new URL(browser.tabs.find(tab => tab.id === browser.activeTabId).webContents.getURL());
+      if (!["http:", "https:"].includes(url.protocol) || url.username || url.password) throw new Error("Only HTTP and HTTPS browser pages can be opened externally.");
+      return shell.openExternal(url.href);
+    }
+    if (operation === "mount") {
+      for (const surface of previewSurfaceHost.surfaces.values()) if (surface.mounted) previewSurfaceHost.unmount({ previewSessionId: surface.previewSessionId, taskId: surface.taskId, workspaceCapabilityId: surface.workspaceCapabilityId });
+    }
+    return browserCapabilityHost.surfaceOperation(request || {}, operation === "history" ? extra : operation);
+  }
+  if (operation === "mount") for (const item of browserCapabilityHost?.sessions.values() || []) if (item.embedded && item.mounted) browserCapabilityHost.unmountSurface(item);
+  return previewSurfaceHost[operation](request || {}, extra);
 }
 
 function queuePreviewClose(preview, closeReason) {
@@ -657,6 +780,19 @@ async function reportDesktopConversationAction(sessionId, actionId, result) {
 }
 
 async function executeDesktopCapability(request) {
+  const key = `${request?.sessionId || ""}\0${request?.actionId || ""}`;
+  const pending = pendingDesktopCapabilities.get(key);
+  if (pending) return await pending;
+  const execution = performDesktopCapability(request);
+  pendingDesktopCapabilities.set(key, execution);
+  try {
+    return await execution;
+  } finally {
+    pendingDesktopCapabilities.delete(key);
+  }
+}
+
+async function performDesktopCapability(request) {
   const sessionId = typeof request?.sessionId === "string" ? request.sessionId.trim() : "";
   const actionId = typeof request?.actionId === "string" ? request.actionId.trim() : "";
   const capabilityId = typeof request?.capabilityId === "string" ? request.capabilityId.trim() : "";
@@ -665,7 +801,35 @@ async function executeDesktopCapability(request) {
     throw new Error("A valid Session, Action, capability, and executor are required.");
   }
   let report;
+  let screenshotImage;
   try {
+    if (executor === "desktop" && ["desktop_cleanup_scan", "desktop_cleanup_execute"].includes(capabilityId)) {
+      const actionPath = `/api/internal/desktop/sessions/${encodeURIComponent(sessionId)}/conversation-actions/${encodeURIComponent(actionId)}`;
+      const action = await desktopControlPlaneRequest(actionPath);
+      if (action.tool_name !== capabilityId || capabilityId === "desktop_cleanup_execute" && (action.status !== "pending_approval" || action.risk_level !== "T3")) {
+        throw Object.assign(new Error("Cleanup must match an active, persisted Desktop action."), { code: "desktop_cleanup_action_invalid" });
+      }
+      windowsCleanupHost ||= new WindowsCleanupHost({
+        planDirectory: path.join(app.getPath("userData"), "cleanup-plans"),
+        confirm: async (options) => {
+          revealMainWindow();
+          const confirmation = await showStudioMessageBox(mainWindow, {
+            ...options, type: "warning", buttons: ["Delete inspected files", "Cancel"], defaultId: 1, cancelId: 1, noLink: true,
+          });
+          return confirmation.response === 0;
+        },
+        assertActive: async (current) => {
+          const active = await desktopControlPlaneRequest(`/api/internal/desktop/sessions/${encodeURIComponent(current.sessionId)}/conversation-actions/${encodeURIComponent(current.actionId)}`, { signal: AbortSignal.timeout(5000) });
+          if (active.tool_name !== "desktop_cleanup_execute" || active.status !== "pending_approval" || active.arguments.plan_id !== current.arguments.plan_id) {
+            throw Object.assign(new Error("Cleanup action changed while awaiting confirmation."), { code: "desktop_cleanup_action_invalid" });
+          }
+        },
+      });
+      const result = await windowsCleanupHost.execute({ sessionId, actionId, capabilityId, arguments: action.arguments });
+      report = { status: "succeeded", capability_id: capabilityId, result };
+      await reportDesktopConversationAction(sessionId, actionId, report);
+      return report;
+    }
     if (executor !== "browser" || !browserCapabilityHost) {
       const error = new Error(`Desktop executor ${executor || "unknown"} does not host ${capabilityId}.`);
       error.code = "desktop_capability_unsupported";
@@ -685,22 +849,40 @@ async function executeDesktopCapability(request) {
       riskLevel: request?.riskLevel,
       arguments: request?.arguments,
     });
+    if (capabilityId === "browser_screenshot") screenshotImage = browserCapabilityHost.readScreenshotEvidence(browserOwnerSessionId, result);
     report = {
       status: "succeeded",
       capability_id: capabilityId,
       result,
     };
+    // Every browser tool can create, close, pause, or retarget a session; push
+    // the fresh summary so the Studio strip follows the Task live.
+    notifyBrowserSessions(browserOwnerSessionId, { action: capabilityId, active_browser_session_id: result.browser_session_id });
+    void reconcileDesktopPreviews().catch(() => undefined);
   } catch (error) {
+    const code = typeof error?.code === "string" ? error.code : "desktop_capability_failed";
+    // Only policy refusals are user-relevant; transport failures are already
+    // reported to the model and would otherwise spam the conversation.
+    if (USER_VISIBLE_BROWSER_FAILURES.has(code)) {
+      sendBrowserEvent({
+        type: "error",
+        task_id: sessionId,
+        capability_id: capabilityId,
+        code,
+        message: error instanceof Error ? error.message : "The browser action was refused.",
+      });
+    }
+    if (executor === "browser" && browserCapabilityHost) notifyBrowserSessions(sessionId);
     report = {
       status: "failed",
       capability_id: capabilityId,
-      code: typeof error?.code === "string" ? error.code : "desktop_capability_failed",
+      code,
       result: {
         message: error instanceof Error ? error.message : "Desktop capability failed.",
       },
     };
   }
-  await reportDesktopConversationAction(sessionId, actionId, report);
+  await reportDesktopConversationAction(sessionId, actionId, { ...report, ...(screenshotImage ? { screenshot_image: screenshotImage } : {}) });
   return report;
 }
 
@@ -1095,7 +1277,87 @@ async function bindSessionToWorkspaceProject(project, sessionId, options = {}) {
   return response;
 }
 
+function syncRemoteBackground() {
+  if (remoteAccessHost?.status().enabled && remoteAccessHost.store.state.phoneLinkEnabled) desktopPhoneLink?.start();
+  else desktopPhoneLink?.stop();
+  if (remoteAccessHost?.status().enabled && !remoteTray) {
+    remoteTray = createRemoteBackground({ app, Tray, Menu, nativeImage, reveal: revealMainWindow,
+      disable: async () => {
+        try { await remoteAccessHost.configure({ enabled: false, publicOrigin: remoteAccessHost.status().publicOrigin }); syncRemoteBackground(); }
+        catch (error) { appendStartupLog("phone-access-disable-failed", error); }
+      } });
+  } else if (!remoteAccessHost?.status().enabled && remoteTray) {
+    remoteTray.destroy(); remoteTray = null; revealMainWindow();
+  }
+}
+
+async function preparePhoneLink() {
+  const url = process.env.MY_MATE_PHONE_SIGNAL_URL;
+  const enrollmentKey = phoneLinkEnrollmentKey;
+  if (!url || !enrollmentKey) return;
+  const origin = signalingOrigin(url, !app.isPackaged && process.env.MY_MATE_PHONE_LOCAL_TEST === "1");
+  if (enrollmentKey.length < 32 || !safeStorage.isEncryptionAvailable()) throw new Error("Phone link requires an enrollment key and system credential storage.");
+  const identity = loadIdentity(path.join(app.getPath("userData"), "phone-link-identity.bin"),
+    value => safeStorage.encryptString(value), value => safeStorage.decryptString(value));
+  const window = new BrowserWindow({ show: false, webPreferences: { sandbox: true, contextIsolation: true, nodeIntegration: false,
+    backgroundThrottling: false, partition: "my-mate-phone-link", preload: path.join(__dirname, "phone-link-preload.cjs") } });
+  phoneLinkWindow = window;
+  window.webContents.setWindowOpenHandler(() => ({ action: "deny" }));
+  window.webContents.on("will-navigate", event => event.preventDefault());
+  window.webContents.session.setPermissionRequestHandler((_contents, _permission, callback) => callback(false));
+  window.webContents.on("render-process-gone", () => { desktopPhoneLink?.stop(); desktopPhoneLink = null; });
+  try { await window.loadFile(path.join(__dirname, "phone-link.html")); }
+  catch (error) { window.destroy(); phoneLinkWindow = null; throw error; }
+  desktopPhoneLink = new DesktopPhoneLink({ remote: remoteAccessHost, identity, origin, enrollmentKey,
+    emit: message => { if (!window.isDestroyed()) window.webContents.send("my-mate:phone-link:out", message); },
+    confirm: async name => {
+      if (!mainWindow || mainWindow.isDestroyed() || quitting) return false;
+      revealMainWindow();
+      const result = await dialog.showMessageBox(mainWindow, { type: "question", title: "连接手机",
+        message: `允许「${name}」访问这台电脑的 My Mate 会话吗？`,
+        detail: "仅在你刚用手机扫描本机的二维码时确认。你可以随时撤销这台设备。",
+        buttons: ["拒绝", "允许连接"], defaultId: 0, cancelId: 0 });
+      return result.response === 1;
+    },
+  });
+}
+
 function registerIpcHandlers() {
+  ipcMain.on("my-mate:phone-link:in", (event, message) => {
+    const contents = phoneLinkWindow?.webContents;
+    if (!desktopPhoneLink || !contents || event.sender !== contents || event.senderFrame !== contents.mainFrame || !message) return;
+    if (message.type === "answer") desktopPhoneLink.answer(message.attempt, message.sdp);
+    if (message.type === "close") desktopPhoneLink.closePeer(message.attempt);
+    if (message.type === "frame") void desktopPhoneLink.frame(message.attempt, message.frame).catch(() => desktopPhoneLink?.closePeer(message.attempt));
+  });
+  ipcMain.handle("my-mate:remote:control", async (event, request) => {
+    assertTrustedSender(event);
+    if (!remoteAccessHost) throw new Error("Phone access is unavailable. Check the Desktop startup log.");
+    if (request?.action === "configure") {
+      await remoteAccessHost.configure({ enabled: request.enabled, publicOrigin: request.publicOrigin });
+      syncRemoteBackground();
+    } else if (request?.action === "qr") {
+      const link = desktopPhoneLink;
+      if (!link) throw new Error("This Desktop installation is not enrolled in the phone connection service.");
+      if (!remoteAccessHost.status().enabled) await remoteAccessHost.configure({ enabled: true, publicOrigin: remoteAccessHost.status().publicOrigin });
+      remoteAccessHost.store.state.phoneLinkEnabled = true;
+      remoteAccessHost.store.save();
+      syncRemoteBackground();
+      const deadline = Date.now() + 8000;
+      while (!link.ready && link.enabled && Date.now() < deadline) await new Promise(resolve => setTimeout(resolve, 200));
+      const invite = link.issue();
+      const qr = require("qrcode-generator")(0, "M");
+      qr.addData(invite.text);
+      qr.make();
+      return { ...remoteAccessHost.status(), phoneLinkAvailable: true, qr: qr.createDataURL(4, 16), expiresAt: invite.expiresAt };
+    } else if (request?.action === "pair") return { ...remoteAccessHost.issuePairing(), phoneLinkAvailable: Boolean(desktopPhoneLink) };
+    else if (request?.action === "revoke") remoteAccessHost.revoke(String(request.deviceId || ""));
+    else if (request?.action === "startup") {
+      if (!app.isPackaged || typeof request.enabled !== "boolean") throw new Error("Start at login is available in the installed Desktop app.");
+      app.setLoginItemSettings({ openAtLogin: request.enabled });
+    } else if (request?.action !== "status") throw new Error("Unknown phone access action.");
+    return { ...remoteAccessHost.status(), phoneLinkAvailable: Boolean(desktopPhoneLink), startupAvailable: app.isPackaged, openAtLogin: app.isPackaged && app.getLoginItemSettings().openAtLogin };
+  });
   ipcMain.handle("my-mate:dialog:respond", (event, response) => {
     assertTrustedSender(event);
     const requestId = typeof response?.requestId === "string" ? response.requestId : "";
@@ -1162,9 +1424,21 @@ function registerIpcHandlers() {
     assertTrustedSender(event);
     return await executeDesktopCapability(request);
   });
+  ipcMain.handle("my-mate:capability:focus-pending", (event, request) => {
+    assertTrustedSender(event);
+    const key = `${String(request?.sessionId || "")}\0${String(request?.actionId || "")}`;
+    if (!pendingDesktopCapabilities.has(key)) return { pending: false };
+    return { pending: revealMainWindow() };
+  });
   ipcMain.handle("my-mate:capability:approve", async (event, request) => {
     assertTrustedSender(event);
     return await approveDesktopCapability(request);
+  });
+  ipcMain.handle("my-mate:mcp:control", async (event, request) => {
+    assertTrustedSender(event);
+    const action = request?.action;
+    if (!["status", "pause", "resume"].includes(action)) throw new Error("Invalid Desktop controller action.");
+    return await desktopControlPlaneRequest("/api/internal/desktop/control", { method: "POST", body: JSON.stringify({ action }) });
   });
   ipcMain.handle("my-mate:mcp:configure", async (event, request) => {
     assertTrustedSender(event);
@@ -1484,60 +1758,70 @@ function registerIpcHandlers() {
   });
   ipcMain.handle("my-mate:preview:mount", (event, request) => {
     requireWorkspace(event, { capabilityId: request?.workspaceCapabilityId });
-    return previewSurfaceHost.mount(request || {});
+    return runBrowserSurfaceOperation(event, request, "mount");
   });
   ipcMain.handle("my-mate:preview:unmount", (event, request) => {
     requireWorkspace(event, { capabilityId: request?.workspaceCapabilityId });
-    return previewSurfaceHost.unmount(request || {});
+    return runBrowserSurfaceOperation(event, request, "unmount");
   });
   ipcMain.handle("my-mate:preview:bounds", (event, request) => {
     requireWorkspace(event, { capabilityId: request?.workspaceCapabilityId });
-    return previewSurfaceHost.setBounds(request || {});
+    return runBrowserSurfaceOperation(event, request, "setBounds");
   });
   ipcMain.handle("my-mate:preview:state", (event, request) => {
     requireWorkspace(event, { capabilityId: request?.workspaceCapabilityId });
-    return previewSurfaceHost.state(request || {});
+    return runBrowserSurfaceOperation(event, request, "state");
+  });
+  for (const [channel, operation] of [["new-tab", "newTab"], ["switch-tab", "switchTab"], ["close-tab", "closeTab"], ["reopen-tab", "reopenTab"], ["zoom", "setZoom"]]) {
+    ipcMain.handle(`my-mate:preview:${channel}`, async (event, request) => {
+      requireWorkspace(event, { capabilityId: request?.workspaceCapabilityId });
+      return await runBrowserSurfaceOperation(event, request, operation);
+    });
+  }
+  ipcMain.handle("my-mate:preview:navigate", async (event, request) => {
+    requireWorkspace(event, { capabilityId: request?.workspaceCapabilityId });
+    return await runBrowserSurfaceOperation(event, request, "navigate");
   });
   ipcMain.handle("my-mate:preview:reload", async (event, request) => {
     requireWorkspace(event, { capabilityId: request?.workspaceCapabilityId });
-    return await previewSurfaceHost.reload(request || {});
+    return await runBrowserSurfaceOperation(event, request, "reload");
   });
   ipcMain.handle("my-mate:preview:back", async (event, request) => {
     requireWorkspace(event, { capabilityId: request?.workspaceCapabilityId });
-    return await previewSurfaceHost.history(request || {}, "back");
+    return await runBrowserSurfaceOperation(event, request, "history", "back");
   });
   ipcMain.handle("my-mate:preview:forward", async (event, request) => {
     requireWorkspace(event, { capabilityId: request?.workspaceCapabilityId });
-    return await previewSurfaceHost.history(request || {}, "forward");
+    return await runBrowserSurfaceOperation(event, request, "history", "forward");
   });
   ipcMain.handle("my-mate:preview:viewport", (event, request) => {
     requireWorkspace(event, { capabilityId: request?.workspaceCapabilityId });
-    return previewSurfaceHost.setViewport(request || {});
+    return runBrowserSurfaceOperation(event, request, "setViewport");
   });
   ipcMain.handle("my-mate:preview:console", (event, request) => {
     requireWorkspace(event, { capabilityId: request?.workspaceCapabilityId });
-    return previewSurfaceHost.consoleEntries(request || {});
+    return runBrowserSurfaceOperation(event, request, "consoleEntries");
   });
   ipcMain.handle("my-mate:preview:network-failures", (event, request) => {
     requireWorkspace(event, { capabilityId: request?.workspaceCapabilityId });
-    return previewSurfaceHost.networkFailures(request || {});
+    return runBrowserSurfaceOperation(event, request, "networkFailures");
   });
   ipcMain.handle("my-mate:preview:screenshot", async (event, request) => {
     requireWorkspace(event, { capabilityId: request?.workspaceCapabilityId });
-    return await previewSurfaceHost.captureScreenshot(request || {});
+    return await runBrowserSurfaceOperation(event, request, "captureScreenshot");
   });
   ipcMain.handle("my-mate:preview:devtools", (event, request) => {
     requireWorkspace(event, { capabilityId: request?.workspaceCapabilityId });
-    return previewSurfaceHost.openDevTools(request || {});
+    return runBrowserSurfaceOperation(event, request, "openDevTools");
   });
   ipcMain.handle("my-mate:preview:open-external", async (event, request) => {
     requireWorkspace(event, { capabilityId: request?.workspaceCapabilityId });
-    return await previewSurfaceHost.openExternal(request || {});
+    return await runBrowserSurfaceOperation(event, request, "openExternal");
   });
   ipcMain.handle("my-mate:preview:close", async (event, request) => {
     requireWorkspace(event, { capabilityId: request?.workspaceCapabilityId });
     try {
-      return await previewSurfaceHost.close(request || {});
+      return await runBrowserSurfaceOperation(event, request, "close");
     } catch (error) {
       if (error?.code !== "preview_session_not_found") throw error;
       const taskId = typeof request?.taskId === "string" ? request.taskId.trim() : "";
@@ -1555,7 +1839,126 @@ function registerIpcHandlers() {
     const taskId = typeof request?.taskId === "string" ? request.taskId.trim() : "";
     if (!taskId) throw new Error("A Task is required to close its Preview.");
     await previewSurfaceHost.closeTask(taskId, request.workspaceCapabilityId);
+    // A finished task must not leave hidden isolated browsers or browser
+    // evidence sessions alive after its Preview surface is gone.
+    await browserCapabilityHost?.closeOwner(taskId).catch(() => undefined);
     return { ok: true, task_id: taskId };
+  });
+  ipcMain.handle("my-mate:preview:allow-origin", async (event, request) => {
+    requireWorkspace(event, { capabilityId: request?.workspaceCapabilityId });
+    let origin;
+    try {
+      origin = new URL(String(request?.origin || "").trim()).origin;
+    } catch {
+      const error = new Error("A valid Preview origin is required.");
+      error.code = "preview_origin_invalid";
+      throw error;
+    }
+    if (!["http:", "https:"].includes(new URL(origin).protocol)) {
+      const error = new Error("Only HTTP and HTTPS Preview origins can be allowed.");
+      error.code = "preview_origin_invalid";
+      throw error;
+    }
+    const response = await showStudioMessageBox(mainWindow, {
+      type: "warning",
+      title: "Allow Preview origin",
+      message: `Allow this task's Preview to navigate to ${origin}?`,
+      detail: "The task will be able to read and interact with pages on this origin. Only add origins you trust.",
+      buttons: ["Allow", "Cancel"],
+      defaultId: 1,
+      cancelId: 1,
+      noLink: true,
+    });
+    if (response.response !== 0) {
+      const error = new Error("Preview origin was not allowed.");
+      error.code = "preview_origin_denied";
+      throw error;
+    }
+    return previewSurfaceHost.addAllowedOrigin({ ...request, origin });
+  });
+
+  // --- Browser session control -------------------------------------------
+  // The Studio session strip is task-scoped: every control resolves the same
+  // Task id the capability host uses as the browser owner, so one Task can
+  // never inspect or take over another Task's browser.
+  const browserControlRequest = (event, request) => {
+    requireWorkspace(event, { capabilityId: request?.workspaceCapabilityId });
+    const taskId = typeof request?.taskId === "string" ? request.taskId.trim() : "";
+    if (!taskId) {
+      const error = new Error("A Task is required to control its browser.");
+      error.code = "browser_task_required";
+      throw error;
+    }
+    if (!browserCapabilityHost) {
+      const error = new Error("The browser host is not available.");
+      error.code = "browser_host_unavailable";
+      throw error;
+    }
+    return taskId;
+  };
+  const requireBrowserSessionId = (request) => {
+    const value = typeof request?.browserSessionId === "string" ? request.browserSessionId.trim() : "";
+    if (!value) {
+      const error = new Error("A browser session id is required.");
+      error.code = "browser_session_required";
+      throw error;
+    }
+    return value;
+  };
+  ipcMain.handle("my-mate:browser:workspace-data", async (event, request) => {
+    const taskId = browserControlRequest(event, request);
+    return browserCapabilityHost.manageWorkspace(taskId, request.workspaceCapabilityId, request.action || "status", request.origin);
+  });
+  ipcMain.handle("my-mate:browser:sessions", (event, request) => {
+    const taskId = browserControlRequest(event, request);
+    return {
+      task_id: taskId,
+      sessions: browserCapabilityHost.listSessions(taskId),
+      recovery_count: browserCapabilityHost.workspaceData.recovery(taskId).length,
+      default_mode: browserDefaultMode,
+      modes: [...BROWSER_MODES],
+    };
+  });
+  ipcMain.handle("my-mate:browser:pause", async (event, request) => {
+    const taskId = browserControlRequest(event, request);
+    const session = await browserCapabilityHost.pauseSession(taskId, requireBrowserSessionId(request));
+    notifyBrowserSessions(taskId, { action: "paused", browser_session_id: session.browser_session_id });
+    return session;
+  });
+  ipcMain.handle("my-mate:browser:resume", async (event, request) => {
+    const taskId = browserControlRequest(event, request);
+    const session = await browserCapabilityHost.resumeSession(taskId, requireBrowserSessionId(request));
+    notifyBrowserSessions(taskId, { action: "resumed", browser_session_id: session.browser_session_id });
+    return session;
+  });
+  ipcMain.handle("my-mate:browser:close", async (event, request) => {
+    const taskId = browserControlRequest(event, request);
+    const result = await browserCapabilityHost.closeSession(taskId, requireBrowserSessionId(request));
+    notifyBrowserSessions(taskId, { action: "closed", browser_session_id: result.browser_session_id });
+    return result;
+  });
+  ipcMain.handle("my-mate:browser:revoke-site", (event, request) => {
+    const taskId = browserControlRequest(event, request);
+    const session = browserCapabilityHost.revokeSite(taskId, requireBrowserSessionId(request), request?.origin);
+    notifyBrowserSessions(taskId, { action: "site-revoked", browser_session_id: session.browser_session_id });
+    return session;
+  });
+  ipcMain.handle("my-mate:browser:preferences", (event) => {
+    assertTrustedSender(event);
+    return { default_mode: browserDefaultMode, modes: [...BROWSER_MODES] };
+  });
+  ipcMain.handle("my-mate:browser:set-default-mode", async (event, request) => {
+    assertTrustedSender(event);
+    const preferences = await setBrowserDefaultMode(request?.mode);
+    if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send("my-mate:browser:event", { type: "preferences", ...preferences });
+    return preferences;
+  });
+  // "Open externally" from a blocked Preview navigation reuses the Preview
+  // allowlist, so a blocked page still becomes reachable after an explicit
+  // user action rather than silently doing nothing.
+  ipcMain.handle("my-mate:preview:open-blocked", async (event, request) => {
+    requireWorkspace(event, { capabilityId: request?.workspaceCapabilityId });
+    return await previewSurfaceHost.openExternal({ ...request, url: request?.url });
   });
 }
 
@@ -1637,9 +2040,16 @@ function createMainWindow({ startup = false } = {}) {
     window.show();
     window.focus();
   });
+  window.on("close", (event) => {
+    if (!quitting && remoteTray && remoteAccessHost?.status().enabled) {
+      event.preventDefault();
+      window.hide();
+    }
+  });
   window.on("closed", () => {
     settlePendingStudioDialogs();
     mainWindow = null;
+    if (process.platform !== "darwin" && phoneLinkWindow && !phoneLinkWindow.isDestroyed() && !quitting) app.quit();
   });
   if (startup) {
     void window.loadFile(path.join(__dirname, "startup.html"));
@@ -1654,6 +2064,7 @@ app.whenReady().then(async () => {
   appendStartupLog("app-ready");
   await restoreDesktopIdentity();
   appendStartupLog("identity-ready");
+  await restoreBrowserSettings();
   studioCredentialVault = new StudioCredentialVault({
     userDataPath: app.getPath("userData"),
     safeStorage,
@@ -1664,14 +2075,36 @@ app.whenReady().then(async () => {
   });
   await loadStudioBearerCredential();
   const providerSecretKey = process.env.MY_MATE_PROVIDER_SECRET_KEY || await serviceSecretVault.readOrCreate();
+  const browserWorkspaceData = new BrowserWorkspaceData({ userDataPath: app.getPath("userData"), session, safeStorage, dialog: { showOpenDialog: options => dialog.showOpenDialog(mainWindow, options) }, onChange: taskId => notifyBrowserSessions(taskId), stopExternalProfile: (profile, mode) => stopBrowserProfileProcesses(profile, findBrowserExecutable(mode)) });
+  await browserWorkspaceData.clearEphemeral();
   browserCapabilityHost = new BrowserCapabilityHost({
+    workspaceData: browserWorkspaceData,
     app,
     BrowserWindow,
+    WebContentsView,
     session,
     dialog: { showMessageBox: (...args) => showStudioMessageBox(...args) },
     getParentWindow: () => mainWindow,
+    ensureLocalPreview: reconcileDesktopPreviews,
+    defaultBrowserMode: () => browserDefaultMode,
+    onSurfaceEscape: (browser) => sendBrowserEvent({ type: "exit-fullscreen", task_id: browser.ownerSessionId }),
+    onSessionChange: (browser, extra) => {
+      notifyBrowserSessions(browser?.ownerSessionId || "", extra);
+      if (browser?.sharedPreview) void queuePreviewStateWrite(browser.sharedPreview.getState()).catch(() => undefined);
+    },
   });
+  browserCapabilityHost.startMaintenance();
+  try {
+    const pruned = browserCapabilityHost.pruneEvidence();
+    if (pruned.removed) appendStartupLog(`browser-evidence-pruned:${pruned.removed}`);
+  } catch {
+    // Evidence cleanup must never block startup.
+  }
+  setInterval(() => {
+    try { browserCapabilityHost?.pruneEvidence(); } catch {}
+  }, 24 * 60 * 60_000).unref?.();
   previewSurfaceHost = new PreviewSurfaceHost({
+    workspaceData: browserWorkspaceData,
     WebContentsView,
     session,
     shell,
@@ -1688,9 +2121,13 @@ app.whenReady().then(async () => {
     onEvent: (payload) => {
       if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send("my-mate:preview:event", payload);
       const state = payload?.state;
-      if (state?.preview_session_id) void queuePreviewStateWrite(state).catch(() => undefined);
+      if (state?.preview_session_id) {
+        void queuePreviewStateWrite(state).catch(() => undefined);
+        notifyBrowserSessions(state.task_id);
+      }
     },
   });
+  browserCapabilityHost.manageWorkspace = createBrowserWorkspaceActions({ data: browserWorkspaceData, host: browserCapabilityHost, previews: previewSurfaceHost, dialog: { showMessageBox: (...args) => showStudioMessageBox(...args) } });
   supervisor = new ServiceSupervisor({
     repoRoot,
     desktopBridgeToken,
@@ -1719,6 +2156,25 @@ app.whenReady().then(async () => {
   if (pendingWindowReveal) revealMainWindow();
   try {
     await supervisor.startAll();
+    try {
+      remoteAccessHost = new RemoteAccessHost({
+        storeFile: path.join(app.getPath("userData"), "remote-access.json"),
+        port: DESKTOP_ENDPOINTS.controlPlanePort <= 65532 ? DESKTOP_ENDPOINTS.controlPlanePort + 3 : DESKTOP_ENDPOINTS.controlPlanePort - 1,
+        gatewayBaseUrl: DESKTOP_ENDPOINTS.gatewayBaseUrl,
+        controlPlaneBaseUrl: DESKTOP_ENDPOINTS.controlPlaneBaseUrl,
+        bridgeToken: desktopBridgeToken,
+        getBearerToken: () => studioBearerToken,
+        assetsRoot: path.join(repoRoot, "apps", "studio", "mobile"),
+        onRevoke: id => desktopPhoneLink?.revoke(id),
+        onDesktopAction: async (payload) => {
+          if (payload.action_type !== "capability.execute") return;
+          await executeDesktopCapability({ sessionId: payload.action_session_id || payload.session_id,
+            actionId: payload.action_id, capabilityId: payload.capability_id, executor: payload.executor, arguments: payload.arguments || {} });
+        },
+      });
+      try { await preparePhoneLink(); } catch (error) { appendStartupLog("phone-link-startup-failed", error); }
+      if (remoteAccessHost.status().enabled) { await remoteAccessHost.start(); syncRemoteBackground(); }
+    } catch (error) { appendStartupLog("phone-access-startup-failed", error); }
     await reconcileWorkspaceProjects();
     await reconcileDesktopPreviews();
     previewHeartbeatTimer = setInterval(() => {
@@ -1768,16 +2224,27 @@ app.on("before-quit", (event) => {
   event.preventDefault();
   quitting = true;
   if (shutdownPromise) return;
-  shutdownPromise = Promise.race([
-    (async () => {
-      await previewSurfaceHost?.closeAll();
-      await workspacePreviewHost.closeAll();
-      await browserCapabilityHost?.closeAll({ terminateUserBrowsers: true });
-    })(),
-    new Promise((resolve) => setTimeout(resolve, 3_000)),
-  ]).finally(() => {
-    if (previewHeartbeatTimer) clearInterval(previewHeartbeatTimer);
-    previewHeartbeatTimer = null;
+  if (previewHeartbeatTimer) clearInterval(previewHeartbeatTimer);
+  previewHeartbeatTimer = null;
+  shutdownPromise = (async () => {
+      desktopPhoneLink?.stop();
+      try { await remoteAccessHost?.stop(); }
+      catch (error) { appendStartupLog("phone-access-shutdown-failed", error); }
+      remoteTray?.destroy();
+      remoteTray = null;
+      if (browserCapabilityHost?.workspaceData) {
+        browserCapabilityHost.workspaceData.suspended = true;
+      }
+      for (const close of [
+        () => previewSurfaceHost?.closeAll(),
+        () => workspacePreviewHost.closeAll(),
+        () => browserCapabilityHost?.closeAll({ terminateUserBrowsers: true }),
+      ]) {
+        try { await close(); }
+        catch (error) { appendStartupLog("browser-shutdown-close-failed", error); }
+      }
+      await browserCapabilityHost?.workspaceData?.clearEphemeral();
+  })().catch((error) => appendStartupLog("browser-shutdown-cleanup-failed", error)).finally(() => {
     notificationHost?.stop();
     supervisor?.stopAll();
     shutdownComplete = true;

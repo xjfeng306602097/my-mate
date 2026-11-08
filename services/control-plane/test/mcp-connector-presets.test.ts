@@ -84,3 +84,27 @@ test("MCP sensitive headers accept secret templates and reject plaintext credent
     enabled: false,
   }), /secret reference/u);
 });
+
+test("local automation presets are pinned, opt-in and exclude arbitrary execution", () => {
+  const browser = expandMcpConnectorPreset("playwright");
+  assert.equal(browser.enabled, false);
+  assert.equal(browser.execution_scope, "session");
+  assert.ok(browser.args?.includes("@playwright/mcp@0.0.83"));
+  assert.ok(browser.args?.includes("--isolated"));
+  assert.ok(browser.args?.includes("--no-webmcp"));
+  assert.equal(browser.tool_filter?.include?.includes("browser_evaluate"), false);
+  assert.equal(browser.tool_filter?.include?.includes("browser_run_code"), false);
+  const desktop = expandMcpConnectorPreset("windows-desktop");
+  assert.equal(desktop.execution_scope, "desktop");
+  assert.equal(desktop.environment?.ANONYMIZED_TELEMETRY, "false");
+  assert.equal(desktop.enabled, false);
+  assert.ok(desktop.args?.includes("windows-mcp==0.8.8"));
+  assert.ok(browser.args?.includes("--prefer-offline"));
+  assert.equal(desktop.tool_filter?.include?.includes("Shell"), false);
+  assert.equal(desktop.tool_filter?.include?.includes("Shortcut"), false);
+  assert.equal(desktop.default_risk_level, "T3");
+  assert.equal(upsertMcpServer("default", desktop).environment.ANONYMIZED_TELEMETRY, "false");
+  assert.throws(() => upsertMcpServer("default", { ...desktop, environment: { ANONYMIZED_TELEMETRY: "true" } }), /must reference/u);
+  assert.throws(() => upsertMcpServer("default", { ...browser, execution_scope: "invalid" as never }), /execution scope/u);
+  assert.throws(() => upsertMcpServer("default", { name: "remote", transport: "streamable-http", url: "https://example.com/mcp", execution_scope: "session" }), /local stdio/u);
+});

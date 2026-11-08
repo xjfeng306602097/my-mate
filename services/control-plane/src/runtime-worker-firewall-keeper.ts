@@ -37,11 +37,11 @@ async function defaultResolver(host: string): Promise<Array<{ address: string; f
 
 /** Resolves every destination before the namespace exists, so it never needs DNS access. */
 export async function resolveRuntimeWorkerFirewallTargets(input: {
-  manager: { host: string; port: number };
+  manager?: { host: string; port: number };
   allowlist: string[];
   resolveHost?: RuntimeWorkerFirewallResolver;
 }): Promise<RuntimeWorkerFirewallTarget[]> {
-  const endpoints = [input.manager, ...input.allowlist.map(endpoint)];
+  const endpoints = [...(input.manager ? [input.manager] : []), ...input.allowlist.map(endpoint)];
   const resolveHost = input.resolveHost || defaultResolver;
   const targets: RuntimeWorkerFirewallTarget[] = [];
   for (const destination of endpoints) {

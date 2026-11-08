@@ -29,6 +29,12 @@ test("web fetch reads PDF table text and XLSX cells without Docker or document e
       assert.match(String(result.content), /103\.3/u);
       assert.equal(result.truncated, false);
       if (format === "xlsx") {
+        const focused = await fetchWeb({ url: `https://example.org/table.${format}`, format: "text", max_chars: 5, find: "103.3" });
+        assert.equal(String(focused.content).includes("103.3"), false);
+        assert.equal(focused.find_match, true);
+        assert.match(String(focused.find_excerpt), /103\.3/u);
+        assert.equal(focused.find_source_truncated, false);
+        assert.equal(focused.find_representation, "text");
         assert.match(String(result.content), /D2: 7 \[cached formula value\]/u);
         assert.doesNotMatch(String(result.content), /127\.0\.0\.1|WEBSERVICE/u);
       }
@@ -42,6 +48,19 @@ test("document parser rejects malformed PDF and oversized expanded workbooks", a
   try {
     for (const format of ["pdf", "xlsx"]) await assert.rejects(fetchWeb({ url: `https://example.org/bad.${format}`, format: "text", max_chars: 10000 }), (error: unknown) => (error as {code?: string}).code === "web_document_unreadable");
   } finally { setWebRequestForTests(null); }
+});
+
+test("repeated PDF parser startup and teardown does not crash its host", async () => {
+  const { extractWebDocument } = await import("../src/web-document-reader.js");
+  // Repeated native-module lifetimes reproduced a Windows access violation in
+  // the former worker-thread parser, including without malformed input.
+  for (let i = 0; i < 6; i++) {
+    const [valid] = await Promise.all([
+      extractWebDocument(pdfFixture(), "pdf"),
+      assert.rejects(extractWebDocument(Buffer.from("%PDF-invalid"), "pdf"), { code: "web_document_unreadable" }),
+    ]);
+    assert.match(valid.content, /103\.3/u);
+  }
 });
 
 test("web text retains real attachment URLs and distinguishes a link index from a table", async () => {
@@ -112,7 +131,9 @@ test("numeric-only search overlap does not pass as source evidence", async () =>
   setWebRequestForTests(async () => ({ url: "https://www.bing.com/search", status: 200, headers: { "content-type": "text/html" }, body: Buffer.from('<li class="b_algo"><h2><a href="https://example.org/4">4 - Wikipedia</a></h2><div class="b_caption"><p>4 is the natural number following 3.</p></div></li>') }));
   try {
     const result = await searchWeb("4岁男孩 官方身高百分位表", 3);
-    assert.equal(result.search_status, "no_results");
+    assert.equal(result.search_status, "unavailable");
+    assert.equal(result.ok, false);
+    assert.equal(result.code, "web_search_unavailable");
     assert.deepEqual(result.results, []);
     assert.equal((result.attempts as Array<{ status: string }>)[0].status, "unrelated_results");
   } finally { setWebRequestForTests(null); if (prior === undefined) delete process.env.MY_MATE_WEB_SEARCH_PROVIDER; else process.env.MY_MATE_WEB_SEARCH_PROVIDER = prior; }

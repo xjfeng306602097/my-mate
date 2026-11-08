@@ -66,6 +66,7 @@ export type EventType =
   | "node.progress"
   | "node.completed"
   | "node.completion.incomplete"
+  | "node.execution.slice_completed"
   | "node.completion.retry_scheduled"
   | "node.completion.limit_reached"
   | "node.failed"
@@ -666,6 +667,7 @@ export interface SessionWorkspaceDetailResponse {
   workspace_change_set?: SessionWorkspaceChangeSetProjection | null;
   workspace_change_sets?: SessionWorkspaceChangeSetProjection[];
   workspace_files?: SessionWorkspaceFileProjection[];
+  workspace_sandbox_files?: Array<{ relative_path: string; size_bytes: number; updated_at: string; transaction_id: string }>;
   conversation_summary?: SessionConversationSummary;
   pending_approvals?: ApprovalRecord[];
   pending_human_inputs?: HumanInputRecord[];
@@ -693,7 +695,19 @@ export interface TaskGuideStepProjection {
   blocked_reason?: string;
 }
 
+export interface BrowserPreviewRuntimeState {
+  url: string;
+  active_tab_id: string;
+  tabs: { tab_id: string; url: string; title: string; active: boolean }[];
+  paused: boolean;
+  control_owner: "user" | "agent";
+  storage_scope: "task";
+  login_retention: "persistent_task_profile";
+  error: string | null;
+}
+
 export interface BrowserPreviewSessionRecord {
+  runtime_state?: BrowserPreviewRuntimeState;
   preview_session_id: string;
   workspace_id: string;
   session_id: string;
@@ -724,6 +738,7 @@ export interface BrowserPreviewSessionRecord {
 }
 
 export interface BrowserPreviewSessionProjection {
+  runtime_state?: BrowserPreviewRuntimeState;
   preview_session_id: string;
   session_id: string;
   allowed_origin: string;
@@ -753,6 +768,7 @@ export interface BrowserDebugSummaryProjection {
 export type WorkspaceServiceStatus = "starting" | "running" | "stopped" | "crashed" | "error";
 
 export interface WorkspaceServiceRecord {
+  network_keeper?: string;
   service_id: string;
   session_id: string;
   workspace_id: string;
@@ -943,7 +959,7 @@ export interface AutopilotControllerRecord {
 }
 
 export type MemoryScopeKind = "user" | "workspace" | "project" | "agent";
-export type MemoryKind = "preference" | "fact" | "convention" | "decision" | "lesson";
+export type MemoryKind = "preference" | "fact" | "convention" | "decision" | "lesson" | "feedback" | "reference";
 export type MemorySensitivity = "normal" | "private" | "restricted";
 export type MemoryStatus = "active" | "superseded" | "expired" | "deleted";
 export type MemorySourceOrigin =
@@ -953,6 +969,13 @@ export type MemorySourceOrigin =
   | "imported"
   | "system";
 
+export interface MemorySourceReference {
+  session_id: string;
+  message_ids: string[];
+  observed_at: string;
+  title: string | null;
+}
+
 export interface MemorySource {
   origin: MemorySourceOrigin;
   session_id: string | null;
@@ -960,6 +983,8 @@ export interface MemorySource {
   action_id: string | null;
   provider_id: string | null;
   note: string | null;
+  references?: MemorySourceReference[];
+  references_truncated?: boolean;
 }
 
 export interface MemoryRecord {
@@ -1089,10 +1114,15 @@ export interface CoreMemorySnapshot {
 export interface MemorySettings {
   schema_version: 1;
   workspace_id: string;
+  enabled: boolean;
   background_review: {
     enabled: boolean;
     min_user_characters: number;
     max_candidates_per_review: number;
+  };
+  automatic_capture: {
+    /** "exclude" (default) keeps health, religion, politics, orientation/gender identity, ethnicity and account details out of automatic capture. */
+    sensitive_topics: "exclude" | "allow";
   };
   automatic_recall: {
     enabled: boolean;
@@ -1231,6 +1261,7 @@ export interface MemoryIntelligenceProposal {
   confidence: number;
   importance: number;
   sensitivity: MemorySensitivity;
+  sensitive_topic?: boolean;
   tags: string[];
   rationale: string;
 }
@@ -1410,6 +1441,8 @@ export interface TurnMemoryContextEntry {
   sensitivity: Exclude<MemorySensitivity, "restricted">;
   content: string;
   content_digest: string;
+  /** Last update of the source memory; optional for snapshots stored before freshness labels. */
+  updated_at?: string;
 }
 
 export interface TurnMemoryContextSnapshot {
@@ -1818,6 +1851,11 @@ export interface TaskCheckpointTransition {
 }
 
 export interface TaskCheckpointProviderState {
+  /**
+   * Thinking-model reasoning from the interrupted Provider round. Some
+   * OpenAI-compatible gateways require this value on the next continuation.
+   */
+  reasoning_content?: string;
   finish_reason: "stop" | "length" | "tool_calls" | "content_filter" | "unknown" | null;
   continuation_rounds: number;
   continuation_limit_reached: boolean;
@@ -1841,6 +1879,7 @@ export interface TaskCheckpointProviderState {
     auto_resume_eligible?: boolean;
     /** A satisfied turn whose reply asks the user a question; the Task waits for their answer. */
     awaiting_user_reply?: boolean;
+    evidence_warnings?: string[];
   };
 }
 
@@ -1872,6 +1911,7 @@ export interface TaskCheckpointRouteProfile {
       | "workspace_change"
       | "artifact_generation"
       | "schedule_operation"
+      | "synthesis"
       | "general_direct"
       | "orchestration";
     confidence: "high" | "medium" | "low";
@@ -1899,10 +1939,15 @@ export interface LongTaskRuntimeState {
   cumulative_estimated_input_tokens: number;
   input_token_accounting: "reported" | "estimated" | "mixed" | "unavailable";
   cumulative_output_tokens: number;
+  output_token_accounting?: "reported" | "estimated" | "mixed" | "unavailable";
+  cumulative_cache_read_tokens?: number | null;
+  cumulative_cache_write_tokens?: number | null;
+  cumulative_reasoning_tokens?: number | null;
   cumulative_total_tokens: number;
   cumulative_tool_rounds?: number;
   max_compaction_count?: number;
   last_accounted_provider_message_id?: string | null;
+  accounted_provider_attempt_ids?: string[];
   max_wall_time_ms: number;
   max_turn_attempts: number;
   max_total_tokens: number;
@@ -2435,6 +2480,8 @@ export interface AgentVersionRecord {
     enabled: boolean;
     automatic_recall: boolean;
     write_mode: "disabled" | "review" | "automatic";
+    /** read_only blocks every memory write tool for sessions bound to this Agent. Absent means read_write. */
+    access?: "read_write" | "read_only";
   };
   context_policy: {
     compression_enabled: boolean;
@@ -2486,6 +2533,10 @@ export interface AgentTeamRecord {
     max_total_agent_runs: number;
     max_total_tool_rounds: number;
     max_runtime_seconds: number;
+    /** Optional ceilings are kept optional for legacy Team/DAG records. */
+    max_total_tokens?: number;
+    max_cost_usd?: number | null;
+    cost_action?: "downgrade" | "confirm" | "stop";
     require_reviewer: boolean;
     cancel_children_on_parent_cancel: boolean;
   };
@@ -2556,6 +2607,7 @@ export interface AgentDagRouteDecision {
 }
 
 export type AgentDagEventType =
+  | "node.rework.scheduled"
   | "node.input.captured"
   | "node.started"
   | "node.output.captured"
@@ -2571,6 +2623,7 @@ export type AgentDagEventType =
   | "node.dispatch_receipt_abandoned"
   | "node.completed"
   | "node.completion.incomplete"
+  | "node.execution.slice_completed"
   | "node.completion.retry_scheduled"
   | "node.completion.limit_reached"
   | "node.failed"
@@ -2716,6 +2769,14 @@ export interface AgentDagLoopConfig {
   side_effect_policy: "require_idempotency";
   on_limit: "human_gate";
 }
+
+export interface AgentDagReworkConfig {
+  when: AgentDagCondition;
+  allowed_target_node_ids: string[];
+  target_node_ids_path: string | null;
+  return_to_node_id: string;
+  max_rounds: number;
+}
 export interface AgentTaskRecord {
   task_id: string;
   workspace_id: string;
@@ -2743,6 +2804,7 @@ export interface AgentTaskRecord {
   };
   budget: {
     max_tool_rounds: number;
+    tool_round_slice?: number;
     max_runtime_seconds: number;
     max_output_tokens: number | null;
   };
@@ -2761,7 +2823,7 @@ export interface AgentResultRecord {
   producer_node_id?: string | null;
   producer_task_id?: string | null;
   producer_result_id?: string | null;
-  status: "completed" | "blocked" | "failed" | "cancelled";
+  status: "completed" | "partial" | "blocked" | "failed" | "cancelled";
   summary: string;
   output: Record<string, unknown>;
   /** Canonical structured output for typed dependency consumers. */
@@ -2796,6 +2858,9 @@ export interface AgentDependencyTruncation {
   /** Stable page references for retrieving the omitted payload. */
   evidence_page_refs?: string[];
   evidence_page_count?: number;
+  duplicate_of?: { field: "summary" | "typed_output"; path: string[] };
+  text_paths?: Array<{ path: string[]; size_bytes: number }>;
+  text_paths_complete?: boolean;
 }
 
 export interface AgentDependencyResult {
@@ -2813,6 +2878,7 @@ export interface AgentDependencyResult {
   summary: string | AgentDependencyTruncation;
   typed_output: Record<string, unknown> | AgentDependencyTruncation;
   artifact_refs: AgentArtifactReference[];
+  artifact_refs_manifest?: AgentDependencyTruncation & { artifact_count: number };
   evidence_refs: string[];
   sources?: Array<{ label: string; source_id: string; kind: string; url: string; title: string; retrieved_at: string; usability: string }>;
   evidence_refs_truncated?: boolean;
@@ -2840,6 +2906,8 @@ export interface AgentDependencyResultBundle {
   dag_id: string;
   state_revision: number;
   generated_at: string;
+  /** Prompt-facing projection mode. Complete source remains available through the reader. */
+  input_mode?: "complete" | "manifest";
   dependencies: Array<{
     node_id: string;
     node_name: string | null;
@@ -2897,6 +2965,7 @@ export interface AgentMessageEnvelope {
 }
 
 export interface AgentDagNode {
+  rework?: AgentDagReworkConfig | null;
   node_id: string;
   name: string;
   task_id: string;
@@ -2958,6 +3027,12 @@ export interface AgentDagRecord {
     tool_rounds: number;
     runtime_seconds: number;
     tokens: number;
+    /** Provider tokens spent by executable DAG nodes. */
+    node_tokens?: number;
+    /** Provider tokens spent on exceptional Main Agent coordination. */
+    coordination_tokens?: number;
+    /** Provider tokens spent on final reducer/aggregation. */
+    aggregation_tokens?: number;
     estimated_cost_usd: number;
     cost_status: "complete" | "partial" | "unavailable" | "legacy_aggregate";
   };
@@ -3237,9 +3312,35 @@ export interface SessionMessageRecord {
 }
 
 export type ConversationActionRiskLevel = "T0" | "T1" | "T2" | "T3";
-export type ConversationActionStatus = "running" | "unknown" | "succeeded" | "failed" | "pending_approval";
+export type ConversationActionStatus = "running" | "unknown" | "succeeded" | "failed" | "pending_approval" | "waiting_input";
 
 export interface ConversationActionRecord {
+  human_review_job?: {
+    gate_id: string;
+    intent: "discuss" | "continue" | "defer";
+    state: "queued" | "running" | "waiting" | "applied" | "failed";
+    baseline: string;
+    expected_revision: number;
+    context: import("@my-mate/shared-types/identity").RequestAuthContext;
+    decision?: Record<string, unknown>;
+    reply?: string;
+    error?: string;
+    resume_dispatched?: boolean;
+  };
+  human_input?: {
+    issue_id: string;
+    revision: number;
+    question: string;
+    state: "waiting" | "queued" | "consumed" | "deferred" | "superseded";
+    error?: string;
+    response?: { intent: "discuss" | "continue" | "defer"; text: string; idempotency_key: string; received_at: string };
+  };
+  human_continuation?: {
+    history: unknown[];
+    route: { connection_id: string; model: string };
+    source_message_ids: string[];
+    completed_reply?: import("./conversation-provider.js").ConversationProviderReply;
+  };
   action_id: string;
   workspace_id: string;
   session_id: string;
@@ -3263,6 +3364,13 @@ export interface ConversationActionRecord {
   } | null;
   result: Record<string, unknown> | null;
   error_code: string | null;
+  recovery_policy?: {
+    side_effects: "none" | "external_mutation" | "unknown";
+    max_attempts: number;
+    retryable_error_codes: string[];
+    replay: "checkpoint_read" | "idempotent_result" | "reconcile";
+  };
+  idempotency_source_action_id?: string | null;
   /** A reconciled failure may be retried with the same idempotency key. */
   retryable?: boolean;
   created_at: string;
@@ -4774,6 +4882,7 @@ export interface DagDefinitionAgentSelector {
 }
 
 export interface DagDefinitionNode {
+  rework?: AgentDagReworkConfig | null;
   model_requirement?: ModelRequirement | null;
   node_id: string;
   name: string;

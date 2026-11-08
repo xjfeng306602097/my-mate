@@ -42,7 +42,7 @@ import {
   parseAgentStructuredResult,
   visibleAgentResultEntries,
 } from "../src/agent-conversation-presenter.js";
-import { agentActivityStopNote, recoveryGateGroups, renderRecoveryGateGroupMarkup, renderAutomaticRetryNote, renderRecoveryGateMarkup } from "../src/task-recovery-view.js";
+import { agentActivityStopNote, recoveryGateGroups, renderRecoveryGateGroupMarkup, renderAutomaticRetryNote, renderRecoveryGateMarkup, renderTaskDagControl } from "../src/task-recovery-view.js";
 import { taskNeedsUserAction } from "../src/task-panel-view.js";
 
 function railDetail(overrides = {}) {
@@ -66,6 +66,22 @@ function railDetail(overrides = {}) {
     ...overrides,
   };
 }
+
+test("legacy authorized default Agent exposes explicit sandbox authorization refresh", () => {
+  const state = createStudioState();
+  state.desktop = { available: true, workspace: { name: "Test project", rootPath: "C:/test" }, projects: [],
+    projectDraft: { name: "", description: "", outputRelativePath: "outputs" }, loading: false };
+  state.selectedSessionId = "legacy-session";
+  state.workspaceDetail = { session: { session_id: "legacy-session", metadata: { agent_binding_snapshot: {
+    agent_id: "default-agent", tool_policy: { allowed_tools: ["workspace_read_text"] },
+  } } }, workspace_binding: { access: "sandbox-write" } };
+  const harness = createAppRenderHarness({ functions: ["renderDesktopWorkspaceBrowser"], state });
+  assert.match(harness.fns.renderDesktopWorkspaceBrowser(), /Refresh sandbox authorization/);
+  state.workspaceDetail.session.metadata.agent_binding_snapshot.tool_policy.allowed_tools.push("workspace_apply_operations");
+  assert.doesNotMatch(harness.fns.renderDesktopWorkspaceBrowser(), /authorize-desktop-workspace-write/);
+  state.workspaceDetail.workspace_binding.access = "snapshot-read";
+  assert.match(harness.fns.renderDesktopWorkspaceBrowser(), /Allow sandbox edits/);
+});
 
 const RAIL_UI = {
   taskRailCollapsed: false,
@@ -97,6 +113,7 @@ function createRailHarness(stateOverrides = {}) {
     ],
     globals: {
       renderRecoveryGateMarkup,
+      renderTaskDagControl,
       recoveryGateGroups,
       renderRecoveryGateGroupMarkup,
       agentActivityStopNote,
@@ -123,7 +140,7 @@ function createRailHarness(stateOverrides = {}) {
       clampTaskRailWidth,
       TASK_RAIL_MIN_WIDTH,
       TASK_RAIL_MAX_WIDTH,
-      TASK_RAIL_TAB_LABELS: { task: "Workflow", outputs: "Outputs", workspace: "Workspace", preview: "Preview" },
+      TASK_RAIL_TAB_LABELS: { task: "Overview", outputs: "Outputs", workspace: "Workspace", preview: "Preview" },
       TASK_WORKBENCH_WORKSPACE_LABELS: { explorer: "Explorer", changes: "Changes" },
       taskWorkbenchModel,
       buildTaskExecutionRouteModel,
@@ -180,10 +197,11 @@ test("DAG tasks render Workflow, Outputs, and Workspace without an unavailable P
   const tabs = [...html.matchAll(/data-action="select-task-rail-tab" data-tab="(\w+)">(\w+)</g)].map(
     (match) => [match[1], match[2]],
   );
-  assert.deepEqual(tabs, [["task", "Workflow"], ["outputs", "Outputs"], ["workspace", "Workspace"]]);
+  assert.deepEqual(tabs, [["task", "Overview"], ["outputs", "Outputs"], ["workspace", "Workspace"]]);
   assert.match(html, /aria-label="Task activity"/);
   assert.match(html, /<strong>Task activity<\/strong>/);
-  assert.match(html, /Assigned tasks, workflow, and outputs/);
+  assert.match(html, /data-task-activity-layout="compact"/);
+  assert.doesNotMatch(html, /Assigned tasks, workflow, and outputs/);
 });
 
 test("a direct generated-file review does not invent a Workflow tab", () => {
@@ -290,16 +308,107 @@ test("manual collapse remains authoritative when a task needs recovery", () => {
 test("Task activity starts compact while work is running and reveals the DAG on demand", () => {
   const { renderTaskWorkspaceRail } = createRailHarness();
   const html = renderTaskWorkspaceRail(railDetail());
-  assert.match(html, /aria-selected="true" class="selected" data-action="select-task-rail-tab" data-tab="task"/);
+  assert.match(html, /aria-selected="true"[^>]*tabindex="0"[^>]*data-action="select-task-rail-tab" data-tab="task"/);
   assert.match(html, /<section class="task-guide-rail task-workflow-rail"/);
   assert.match(html, /<h3>Progress<\/h3>/);
   assert.match(html, /<details class="task-workflow-details" data-task-guide-group="[^"]*" >/);
-  assert.match(html, /<summary>Workflow details/);
+  assert.match(html, /<summary>All steps/);
   assert.match(html, /class="task-workflow-map"/);
-  assert.match(html, /<h3>Recent activity<\/h3>/);
+  assert.match(html, /<h3>Activity log<\/h3>/);
   assert.ok(!html.includes("task-context-panel"));
   assert.ok(!html.includes("task-output-rail"));
   assert.ok(!html.includes("task-preview-surface"));
+});
+
+test("compact activity surfaces running work and one accessible progress count before disclosure", () => {
+  const { renderTaskWorkspaceRail } = createRailHarness();
+  const html = renderTaskWorkspaceRail(railDetail());
+  assert.match(html, /role="progressbar" aria-label="Workflow steps completed" aria-valuemin="0" aria-valuemax="2" aria-valuenow="1"/);
+  assert.match(html, /aria-label="Currently running steps"[\s\S]*Draft brief/);
+  assert.equal((html.match(/1 of 2 steps done/g) || []).length, 1);
+  assert.ok(html.indexOf('aria-label="Currently running steps"') < html.indexOf('class="task-workflow-details"'));
+  assert.doesNotMatch(html, /Agent work, decisions, and outputs\. Open/);
+});
+
+test("Task activity offers a reading view without losing accessible section navigation", () => {
+  const { state, renderTaskWorkspaceRail } = createRailHarness();
+  const normal = renderTaskWorkspaceRail(railDetail());
+  assert.match(normal, /data-task-activity-expanded="false"/);
+  assert.match(normal, /data-action="expand-task-activity"[^>]*aria-pressed="false"/);
+  assert.match(normal, /id="task-activity-tab-task"[^>]*aria-controls="task-activity-content" tabindex="0"/);
+  assert.match(normal, /id="task-activity-content" role="tabpanel" aria-labelledby="task-activity-tab-task"/);
+  state.ui.taskRailExpanded = true;
+  const expanded = renderTaskWorkspaceRail(railDetail());
+  assert.match(expanded, /data-task-activity-expanded="true"/);
+  assert.match(expanded, /aria-label="Restore Task activity size"[^>]*aria-pressed="true"/);
+  assert.match(expanded, /aria-label="Minimize Task activity"/);
+  assert.match(expanded, /task keeps running/);
+});
+
+test("reviewing a plan opens its details in the reading view", () => {
+  const state = createStudioState({ ui: { taskRailCollapsed: true, taskRailExpanded: false } });
+  const { fns } = createAppRenderHarness({ functions: ["openTaskPlanRail"], state });
+  fns.openTaskPlanRail();
+  assert.equal(state.ui.taskRailTab, "task");
+  assert.equal(state.ui.taskRailCollapsed, false);
+  assert.equal(state.ui.taskRailExpanded, true);
+  assert.equal(state.ui.taskPlanExpanded, true);
+});
+
+test("floating activity stays above the composer and follows the visible viewport", () => {
+  const properties = {};
+  const composer = { getBoundingClientRect: () => ({ top: 740 }) };
+  const grid = { querySelector: () => composer, getBoundingClientRect: () => ({ top: 180, right: 1440, bottom: 900, width: 1200 }) };
+  const rail = { closest: () => grid, style: { setProperty: (name, value) => { properties[name] = value; } } };
+  const window = { innerWidth: 1440, innerHeight: 900, visualViewport: { offsetTop: 0, height: 900 } };
+  const { fns } = createAppRenderHarness({ functions: ["syncTaskActivityLayout"], globals: { document: { querySelector: () => rail }, window } });
+  fns.syncTaskActivityLayout();
+  assert.equal(properties["--task-activity-top"], "192px");
+  assert.equal(properties["--task-activity-available-height"], "536px");
+  assert.equal(properties["--task-activity-max-width"], "1168px");
+  window.visualViewport.height = 600;
+  fns.syncTaskActivityLayout();
+  assert.equal(properties["--task-activity-available-height"], "388px");
+  composer.getBoundingClientRect = () => ({ top: 480 });
+  fns.syncTaskActivityLayout();
+  assert.equal(properties["--task-activity-available-height"], "276px");
+});
+
+test("minimizing activity only changes its visibility and preserves composer focus and selection", () => {
+  let focused = "";
+  let selected = null;
+  const input = { matches: () => true, closest: () => null, selectionStart: 3, selectionEnd: 7, focus: () => { focused = "composer"; }, setSelectionRange: (...range) => { selected = range; } };
+  const document = { activeElement: input, querySelector: () => input };
+  const state = createStudioState({ ui: { taskRailCollapsed: false }, workspaceDetail: { session: { status: "running" } } });
+  const { fns } = createAppRenderHarness({ functions: ["minimizeTaskActivityRail"], exclude: ["renderTaskWorkspaceSurface"], state, globals: { document, renderTaskWorkspaceSurface: () => {} } });
+  fns.minimizeTaskActivityRail();
+  assert.equal(state.ui.taskRailCollapsed, true);
+  assert.equal(state.workspaceDetail.session.status, "running");
+  assert.equal(focused, "composer");
+  assert.deepEqual(selected, [3, 7]);
+  document.activeElement = { closest: () => ({}) };
+  document.querySelector = () => ({ focus: () => { focused = "trigger"; } });
+  fns.minimizeTaskActivityRail();
+  assert.equal(focused, "trigger");
+});
+
+test("no activity layout layer reserves conversation padding", () => {
+  for (const file of ["styles.css", "styles/desktop-theme.css", "styles/task-activity.css"]) {
+    const styles = readFileSync(new URL(`../src/${file}`, import.meta.url), "utf8");
+    assert.doesNotMatch(styles, /\.task-workspace-grid:not\(\.task-rail-collapsed\)\s*>\s*\.desktop-center\s*\{[^}]*padding-right:/);
+  }
+});
+
+test("pending plan details never display a previous workflow's completed progress", () => {
+  const { state, renderTaskWorkspaceRail } = createRailHarness();
+  state.planner.activeProposal = { proposal_id: "new-plan", status: "review_ready" };
+  const html = renderTaskWorkspaceRail(railDetail());
+  assert.match(html, /<summary>Plan details/);
+  assert.doesNotMatch(html, /role="progressbar"|Currently running steps|of 0 steps done|1 of 2 steps done/);
+  assert.match(html, /data-action="confirm-dag-proposal"/);
+  assert.doesNotMatch(html, /class="task-workflow-details"[^>]*\bopen/);
+  state.ui.taskPlanExpanded = true;
+  assert.match(renderTaskWorkspaceRail(railDetail()), /class="task-workflow-details"[^>]*\bopen/);
 });
 
 test("Task Activity disclosures retain an explicit foreground hit-test layer", () => {
@@ -394,6 +503,7 @@ test("Workflow rail exposes verification when the completed current DAG has unve
 test("receipt review opens the current Workflow rail", () => {
   let rendered = false;
   let timelineLoaded = false;
+  let focused = false;
   const state = createStudioState({
     selectedSessionId: "session-receipt",
     workspaceDetail: { session: { session_id: "session-receipt" } },
@@ -410,6 +520,7 @@ test("receipt review opens the current Workflow rail", () => {
       },
       renderTaskWorkspaceSurface: () => { rendered = true; },
       taskActivityController: { loadTimelineDetails: () => { timelineLoaded = true; } },
+      document: { querySelector: () => ({ focus: () => { focused = true; } }) },
     },
     state,
   });
@@ -419,6 +530,7 @@ test("receipt review opens the current Workflow rail", () => {
   assert.equal(state.ui.taskRailVisibilityTouched, true);
   assert.equal(rendered, true);
   assert.equal(timelineLoaded, true);
+  assert.equal(focused, true);
 });
 
 test("task refresh preserves activity scroll without applying it to another session", () => {
@@ -443,6 +555,26 @@ test("task refresh preserves activity scroll without applying it to another sess
   frames.forEach((fn) => fn());
   fns.restoreTaskWorkspaceScroll(snapshot);
   assert.equal(activity.scrollTop, 12);
+});
+
+test("task refresh restores activity tab focus only in the same session without stealing focus", () => {
+  const state = createStudioState({ activeNav: "orchestrator", workspaceDetail: { session: { session_id: "focus-session" } } });
+  let focuses = 0;
+  const tab = { id: "task-activity-tab-outputs", closest: () => ({}), checkVisibility: () => true, focus: () => { focuses += 1; } };
+  const document = { activeElement: tab, body: {}, querySelector: () => null, getElementById: () => tab };
+  const { fns } = createAppRenderHarness({
+    functions: ["captureTaskWorkspaceScroll", "restoreTaskWorkspaceScroll"], state,
+    globals: { document, TASK_CONVERSATION_PIN_THRESHOLD_PX: 80, window: { requestAnimationFrame: () => {}, matchMedia: () => ({ matches: false }) } },
+  });
+  const snapshot = fns.captureTaskWorkspaceScroll();
+  fns.restoreTaskWorkspaceScroll(snapshot);
+  assert.equal(focuses, 0);
+  document.activeElement = document.body;
+  fns.restoreTaskWorkspaceScroll(snapshot);
+  assert.equal(focuses, 1);
+  state.workspaceDetail.session.session_id = "another-session";
+  fns.restoreTaskWorkspaceScroll(snapshot);
+  assert.equal(focuses, 1);
 });
 
 test("Workflow disclosure retains the user's selection across refreshed task renders", () => {
@@ -496,7 +628,7 @@ test("a pending workspace change set defaults to the Outputs tab", () => {
     ],
     workspace_change_set: { status: "pending", change_set_id: "cs-1", changes: [{}] },
   }));
-  assert.match(html, /aria-selected="true" class="selected" data-action="select-task-rail-tab" data-tab="outputs"/);
+  assert.match(html, /aria-selected="true"[^>]*tabindex="0"[^>]*data-action="select-task-rail-tab" data-tab="outputs"/);
   assert.match(html, /<section class="task-output-rail"/);
   assert.match(html, /Awaiting change review/);
   assert.match(html, /data-action="open-workspace-diff-preview"/);
@@ -554,9 +686,9 @@ test("Preview tab renders the rail mount slot and toolbar", () => {
   const html = renderTaskWorkspaceRail(railDetail({ browser_sessions: [{ status: "ready" }] }));
   assert.match(html, /<section class="task-preview-surface /);
   assert.ok(!html.includes("is-expanded"));
-  assert.match(html, /class="task-preview-toolbar"/);
+  assert.match(html, /class="browser-toolbar"/);
   assert.match(html, /data-task-preview-slot/);
-  assert.match(html, /data-action="task-preview-expand"/);
+  assert.match(html, /data-action="browser-menu-toggle"/);
 });
 
 test("an expanded Preview replaces the rail slot with a placeholder (single mount slot)", () => {
@@ -574,7 +706,7 @@ test("user-selected tab wins over the model default", () => {
     ui: { taskRailTab: "outputs", taskRailUserSelected: true },
   });
   const html = renderTaskWorkspaceRail(railDetail());
-  assert.match(html, /aria-selected="true" class="selected" data-action="select-task-rail-tab" data-tab="outputs"/);
+  assert.match(html, /aria-selected="true"[^>]*tabindex="0"[^>]*data-action="select-task-rail-tab" data-tab="outputs"/);
 });
 
 test("Workspace tab keeps Explorer and Changes without a duplicate Processes view", () => {
@@ -594,10 +726,12 @@ test("Workspace tab keeps Explorer and Changes without a duplicate Processes vie
 
 test("app.js source contract: rail tabs, Preview docking, and pin threshold stay wired", () => {
   const source = readAppSource();
+  const browserSource = readFileSync(new URL("../src/browser-workspace.js", import.meta.url), "utf8");
+  assert.match(source, /createBrowserWorkspace\(/);
   // renderTaskWorkspaceRail wires only the task surfaces that actually exist.
   const railStart = source.indexOf("const TASK_RAIL_TAB_LABELS");
   const railEnd = source.indexOf("function taskRailIsCollapsed", railStart);
-  const rail = source.slice(railStart, railEnd);
+  const rail = source.slice(railStart, railEnd) + "\n" + browserSource;
   assert.match(rail, /taskWorkspaceRailTabs\(detail\)/);
   assert.match(rail, /taskWorkspaceDefaultRailTab\(detail\)/);
   assert.match(rail, /taskWorkbenchModel\.setActiveSession/);
@@ -609,12 +743,11 @@ test("app.js source contract: rail tabs, Preview docking, and pin threshold stay
   assert.match(rail, /renderTaskPreviewSurface\("rail"\)/);
   assert.match(rail, /renderTaskNextStep\(detail\)\}\$\{renderTaskGuideRail\(detail\).*taskActivityView\.renderTaskActivityTimeline\(detail, state\.ui\)/);
   assert.ok(!rail.includes('"task",\n    ...modelTabs'));
-  // Preview opened from Outputs no longer forces the expanded center surface.
-  const openStart = source.indexOf("async function previewDesktopWorkspaceSite");
-  const openEnd = source.indexOf("const PREVIEW_BLOCKING_OVERLAY_SELECTOR", openStart);
-  const opener = source.slice(openStart, openEnd);
-  assert.ok(!opener.includes("expanded = true"));
-  assert.match(opener, /state\.browserPreview\.expanded = taskRailIsCollapsed\(\)/);
+  // Preview opened from Outputs opens the independent browser panel.
+  const openStart = browserSource.indexOf("async function previewDesktopWorkspaceSite");
+  const openEnd = browserSource.indexOf("function ", openStart + "async function previewDesktopWorkspaceSite".length);
+  const opener = browserSource.slice(openStart, openEnd);
+  assert.match(opener, /state\.browserPreview\.expanded = true/);
   // Selecting the Preview tab docks in the rail instead of forcing expansion.
   assert.ok(
     !source.includes('if (state.ui.taskRailTab === "preview" && activeTaskPreview()) state.browserPreview.expanded = true;'),
@@ -627,7 +760,7 @@ test("app.js source contract: rail tabs, Preview docking, and pin threshold stay
   // Scroll pin threshold is shared between streaming and snapshot restore.
   assert.match(source, /chatPinnedToBottom: distanceFromChatBottom <= TASK_CONVERSATION_PIN_THRESHOLD_PX/);
   // Debug console truncation is signposted.
-  assert.match(source, /仅显示最近 40 条/);
+  assert.match(browserSource, /仅显示最近 40 条/);
   // Partial task refreshes keep the top-level execution activity trigger.
   const refreshStart = source.indexOf("function renderTaskWorkspaceSurface");
   const refreshEnd = source.indexOf("function render()", refreshStart);

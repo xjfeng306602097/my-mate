@@ -357,7 +357,7 @@ test("runtime worker server runs a RuntimeWorkerJob over HTTP", async () => {
   }
 });
 
-test("runtime worker command harness executes configured backend and writes output artifact", async () => {
+test("runtime worker native command without terminal evidence fails and preserves output artifact", async () => {
   const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), "my-mate-command-harness-"));
   const scriptPath = path.join(tempRoot, "backend.mjs");
   fs.writeFileSync(
@@ -389,11 +389,12 @@ test("runtime worker command harness executes configured backend and writes outp
 
     assert.deepEqual(
       result.events.map((event) => event.kind),
-      ["worker.accepted", "worker.progress", "worker.handoff", "worker.completed"],
+      ["worker.accepted", "worker.progress", "worker.failed"],
     );
-    const completed = result.events[3];
-    assert.ok(completed && "report" in completed);
-    assert.match(completed.report.progress.message, /backend received \d+ chars/);
+    const failed = result.events[2];
+    assert.ok(failed && "report" in failed);
+    assert.equal(failed.report.terminal_outcome, "incomplete");
+    assert.match(failed.report.progress.message, /backend received \d+ chars/);
     const artifactPath = path.join(
       tempRoot,
       "artifacts",
@@ -407,8 +408,8 @@ test("runtime worker command harness executes configured backend and writes outp
       "command harness should persist the complete job envelope",
     );
     const textEvidence = result.evidence.find((item) => item.kind === "model_text");
-    assert.equal(textEvidence?.source?.provider, "codex");
-    assert.equal(textEvidence?.source?.synthetic, true);
+    assert.equal(textEvidence, undefined);
+    assert.equal(result.evidence.find((item) => item.kind === "degraded")?.source?.provider, "codex");
     assert.equal(result.evidence.find((item) => item.kind === "usage")?.usage?.availability, "unavailable");
   } finally {
     if (previousWorkspace === undefined) {

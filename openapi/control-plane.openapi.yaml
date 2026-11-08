@@ -269,7 +269,7 @@ components:
         sequence: { type: integer, minimum: 1 }
         type:
           type: string
-          enum: [node.input.captured, node.started, node.output.captured, route.evaluated, fanout.materialized, node.waiting_human, node.completed, node.completion.incomplete, node.completion.retry_scheduled, node.completion.limit_reached, node.failed, node.skipped, checkpoint.saved, loop.iteration.completed, loop.iteration.scheduled, loop.limit.reached, loop.decision.applied, state.edit.proposed, state.edit.applied, state.edit.rejected, dag.forked, runtime.patch.applied, run.paused, run.resumed, run.failed, run.cancelled, run.completed]
+          enum: [node.input.captured, node.started, node.output.captured, route.evaluated, fanout.materialized, node.waiting_human, node.completed, node.completion.incomplete, node.execution.slice_completed, node.completion.retry_scheduled, node.completion.limit_reached, node.failed, node.skipped, checkpoint.saved, loop.iteration.completed, loop.iteration.scheduled, loop.limit.reached, loop.decision.applied, state.edit.proposed, state.edit.applied, state.edit.rejected, dag.forked, runtime.patch.applied, run.paused, run.resumed, run.failed, run.cancelled, run.completed]
         node_id: { type: string }
         state_revision: { type: integer, minimum: 0 }
         payload: { type: object, additionalProperties: true }
@@ -351,6 +351,29 @@ components:
         status: { type: string, enum: [active, disabled] }
       required: [team_id, workspace_id, name, description, orchestrator_member_id, reviewer_member_ids, members, policy, status]
       additionalProperties: true
+    AgentDagTiming:
+      type: object
+      properties:
+        measurement: { type: string, const: agent_run_and_gate_spans_not_provider_latency }
+        scope: { type: string, const: dag_including_final_delivery }
+        coverage: { type: string, enum: [complete, partial, unavailable] }
+        observed_at: { type: string, format: date-time }
+        elapsed_ms: { type: [number, "null"], minimum: 0 }
+        execution_span_ms: { type: [number, "null"], minimum: 0 }
+        gate_wait_ms: { type: [number, "null"], minimum: 0 }
+        execution_gate_overlap_ms: { type: [number, "null"], minimum: 0 }
+        unattributed_ms: { type: [number, "null"], minimum: 0 }
+        phases:
+          type: object
+          properties:
+            node_ms: { type: [number, "null"], minimum: 0 }
+            coordination_ms: { type: [number, "null"], minimum: 0 }
+            aggregation_ms: { type: [number, "null"], minimum: 0 }
+          required: [node_ms, coordination_ms, aggregation_ms]
+        active_runs: { type: integer, minimum: 0 }
+        pending_gates: { type: integer, minimum: 0 }
+        incomplete_records: { type: integer, minimum: 0 }
+      required: [measurement, scope, coverage, observed_at, elapsed_ms, execution_span_ms, gate_wait_ms, execution_gate_overlap_ms, unattributed_ms, phases, active_runs, pending_gates, incomplete_records]
     AgentDag:
       type: object
       properties:
@@ -378,6 +401,9 @@ components:
             tool_rounds: { type: integer, minimum: 0 }
             runtime_seconds: { type: integer, minimum: 0 }
             tokens: { type: integer, minimum: 0 }
+            node_tokens: { type: integer, minimum: 0 }
+            coordination_tokens: { type: integer, minimum: 0 }
+            aggregation_tokens: { type: integer, minimum: 0 }
             estimated_cost_usd: { type: number, minimum: 0 }
             cost_status: { type: string, enum: [complete, partial, unavailable, legacy_aggregate] }
           required: [agent_runs, tool_rounds, runtime_seconds, tokens, estimated_cost_usd, cost_status]
@@ -385,6 +411,22 @@ components:
         revision: { type: integer, minimum: 1 }
       required: [schema_version, dag_id, workspace_id, session_id, team_id, title, objective, status, orchestrator_binding, parent_dag_id, delegation_depth, nodes, edges, state_schema, state, state_revision, policy, budget_usage, revision]
       additionalProperties: true
+    AgentDagBudgetExtension:
+      type: object
+      description: Explicitly increases one or more durable DAG budget ceilings during a resumable budget pause. Route and model bindings are never changed by this request.
+      properties:
+        max_total_agent_runs: { type: integer, minimum: 1 }
+        max_total_tool_rounds: { type: integer, minimum: 1 }
+        max_runtime_seconds: { type: integer, minimum: 1 }
+        max_total_tokens: { type: integer, minimum: 1 }
+        max_cost_usd: { type: number, exclusiveMinimum: 0 }
+      additionalProperties: false
+    AgentDagResumeRequest:
+      type: object
+      properties:
+        reason: { type: string, maxLength: 2000 }
+        budget: { $ref: "#/components/schemas/AgentDagBudgetExtension" }
+      additionalProperties: false
     AgentDagCondition:
       type: object
       properties:
@@ -410,6 +452,16 @@ components:
         on_limit: { type: string, const: human_gate }
       required: [mode, until, max_iterations, max_tokens, max_cost_usd, max_runtime_seconds, max_tool_rounds, concurrency, no_progress_limit, repeated_tool_call_limit, side_effect_policy, on_limit]
       additionalProperties: false
+    AgentDagReworkConfig:
+      type: object
+      properties:
+        when: { $ref: "#/components/schemas/AgentDagCondition" }
+        allowed_target_node_ids: { type: array, items: { type: string, minLength: 1 }, uniqueItems: true }
+        target_node_ids_path: { type: [string, "null"] }
+        return_to_node_id: { type: string, minLength: 1 }
+        max_rounds: { type: integer, minimum: 1, maximum: 100 }
+      required: [when, allowed_target_node_ids, target_node_ids_path, return_to_node_id, max_rounds]
+      additionalProperties: false
     AgentDagNode:
       type: object
       properties:
@@ -431,6 +483,10 @@ components:
         state_input: { type: object, additionalProperties: { type: string } }
         state_output: { type: array, items: { type: object, additionalProperties: true } }
         human_gate: { type: [object, "null"], additionalProperties: true }
+        rework:
+          anyOf:
+            - $ref: "#/components/schemas/AgentDagReworkConfig"
+            - type: "null"
         loop:
           anyOf:
             - $ref: "#/components/schemas/AgentDagLoopConfig"
@@ -562,7 +618,7 @@ components:
         enabled: { type: boolean }
         next_run_at: { type: [string, "null"], format: date-time }
         last_run_at: { type: [string, "null"], format: date-time }
-        last_run_status: { type: [string, "null"], enum: [running, completed, waiting_human, failed, null] }
+        last_run_status: { type: [string, "null"], enum: [queued, running, completed, waiting_human, failed, recovery_required, cancelled, null] }
         created_by: { type: string }
         created_at: { type: string, format: date-time }
         updated_at: { type: string, format: date-time }
@@ -581,6 +637,16 @@ components:
         timezone: { type: string }
         recurrence: { $ref: "#/components/schemas/ScheduleRecurrence" }
         enabled: { type: boolean }
+        retry_policy:
+          type: object
+          properties:
+            max_attempts: { type: integer, minimum: 1, maximum: 5 }
+            backoff_seconds: { type: integer, minimum: 0, maximum: 3600 }
+        concurrency_policy:
+          type: object
+          properties:
+            mode: { type: string, enum: [skip_if_running, queue_one] }
+            max_runtime_seconds: { type: integer, minimum: 1, maximum: 86400 }
       required: [name, prompt, timezone, recurrence]
     UserScheduleRun:
       type: object
@@ -589,13 +655,18 @@ components:
         schedule_id: { type: string }
         workspace_id: { type: string }
         scheduled_for: { type: string, format: date-time }
-        status: { type: string, enum: [running, completed, waiting_human, failed] }
+        status: { type: string, enum: [queued, running, completed, waiting_human, failed, recovery_required, cancelled] }
         session_id: { type: [string, "null"] }
         assistant_message_id: { type: [string, "null"] }
         error_code: { type: [string, "null"] }
         error_message: { type: [string, "null"] }
-        started_at: { type: string, format: date-time }
+        started_at: { type: [string, "null"], format: date-time }
         finished_at: { type: [string, "null"], format: date-time }
+        queued_at: { type: string, format: date-time }
+        attempt: { type: integer, minimum: 0 }
+        next_attempt_at: { type: [string, "null"], format: date-time }
+        cancel_requested_at: { type: [string, "null"], format: date-time }
+        cancel_reason: { type: [string, "null"] }
       required: [run_id, schedule_id, workspace_id, scheduled_for, status, session_id, assistant_message_id, error_code, error_message, started_at, finished_at]
     Notification:
       type: object
@@ -701,7 +772,7 @@ components:
       enum: [user, workspace, project, agent]
     MemoryKind:
       type: string
-      enum: [preference, fact, convention, decision, lesson]
+      enum: [preference, fact, convention, decision, lesson, feedback, reference]
     MemorySensitivity:
       type: string
       enum: [normal, private, restricted]
@@ -723,6 +794,18 @@ components:
         action_id: { type: [string, "null"] }
         provider_id: { type: [string, "null"] }
         note: { type: [string, "null"] }
+        references:
+          type: array
+          maxItems: 20
+          items:
+            type: object
+            properties:
+              session_id: { type: string, maxLength: 160 }
+              message_ids: { type: array, maxItems: 5, items: { type: string, maxLength: 160 } }
+              observed_at: { type: string, format: date-time }
+              title: { type: [string, "null"], maxLength: 160 }
+            required: [session_id, message_ids, observed_at, title]
+        references_truncated: { type: boolean }
       required: [origin, session_id, message_ids, action_id, provider_id, note]
     MemoryProposal:
       type: object
@@ -795,7 +878,11 @@ components:
         - type: object
           required: [content]
     UpdateMemoryRequest:
-      $ref: "#/components/schemas/MemoryWriteFields"
+      allOf:
+        - $ref: "#/components/schemas/MemoryWriteFields"
+        - type: object
+          properties:
+            expected_version: { type: integer, minimum: 1, description: "Optional compare-and-swap precondition; a stale version returns 409." }
       minProperties: 1
     MemoryCandidateStatus:
       type: string
@@ -907,6 +994,7 @@ components:
       properties:
         schema_version: { type: integer, const: 1 }
         workspace_id: { type: string }
+        enabled: { type: boolean, description: "Workspace master switch for capturing and using Memory. Disabling preserves saved records and detailed settings." }
         background_review:
           type: object
           properties:
@@ -914,6 +1002,10 @@ components:
             min_user_characters: { type: integer, minimum: 1, maximum: 10000 }
             max_candidates_per_review: { type: integer, minimum: 1, maximum: 20 }
           required: [enabled, min_user_characters, max_candidates_per_review]
+        automatic_capture:
+          type: object
+          properties:
+            sensitive_topics: { type: string, enum: [exclude, allow], description: "Whether automatic capture may store memories about health, religion, politics, orientation/gender identity, ethnicity or account details. Default exclude." }
         automatic_recall:
           type: object
           properties:
@@ -969,7 +1061,7 @@ components:
           required: [provider, palace_path, python_bin, sync_canonical]
         updated_by: { type: string }
         updated_at: { type: string, format: date-time }
-      required: [schema_version, workspace_id, background_review, automatic_recall, intelligence, scope_policy, retention, embedding, knowledge_graph, updated_by, updated_at]
+      required: [schema_version, workspace_id, enabled, background_review, automatic_recall, intelligence, scope_policy, retention, embedding, knowledge_graph, updated_by, updated_at]
     MemoryObservability:
       type: object
       properties:
@@ -1679,6 +1771,7 @@ components:
     TaskCheckpointProviderState:
       type: object
       properties:
+        reasoning_content: { type: string, description: "Reasoning emitted by a thinking-model Provider before an interrupted continuation." }
         finish_reason: { type: [string, "null"], enum: [stop, length, tool_calls, content_filter, unknown, null] }
         continuation_rounds: { type: integer, minimum: 0 }
         continuation_limit_reached: { type: boolean }
@@ -1776,10 +1869,15 @@ components:
         cumulative_estimated_input_tokens: { type: integer, minimum: 0 }
         input_token_accounting: { type: string, enum: [reported, estimated, mixed, unavailable] }
         cumulative_output_tokens: { type: integer, minimum: 0 }
+        output_token_accounting: { type: string, enum: [reported, estimated, mixed, unavailable] }
         cumulative_total_tokens: { type: integer, minimum: 0 }
         cumulative_tool_rounds: { type: integer, minimum: 0 }
         max_compaction_count: { type: integer, minimum: 0 }
         last_accounted_provider_message_id: { type: [string, "null"] }
+        accounted_provider_attempt_ids:
+          type: array
+          uniqueItems: true
+          items: { type: string }
         max_wall_time_ms: { type: integer, minimum: 60000 }
         max_turn_attempts: { type: integer, minimum: 1 }
         max_total_tokens: { type: integer, minimum: 16384 }
@@ -4759,6 +4857,10 @@ components:
     DagDefinitionNode:
       type: object
       properties:
+        rework:
+          anyOf:
+            - $ref: "#/components/schemas/AgentDagReworkConfig"
+            - type: "null"
         model_requirement:
           anyOf:
             - $ref: "#/components/schemas/ModelRequirement"
@@ -5960,6 +6062,57 @@ paths:
           content:
             application/json:
               schema: { $ref: "#/components/schemas/Error" }
+  /api/sessions/{sessionId}/workspace-sandbox-file:
+    get:
+      operationId: getSessionSandboxFile
+      tags: [Sessions]
+      description: Read a verified generated file from an active authorized sandbox before workflow acceptance; never applies changes to the project.
+      parameters:
+        - in: path
+          name: sessionId
+          required: true
+          schema: { type: string }
+        - in: query
+          name: path
+          required: true
+          schema: { type: string }
+        - in: query
+          name: transaction_id
+          required: true
+          schema: { type: string }
+        - in: query
+          name: download
+          schema: { type: string, enum: ["1"] }
+      responses:
+        "200":
+          description: Bounded UTF-8 preview or attachment download, hash-checked against the current sandbox change snapshot.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  workspace_snapshot: { type: boolean, const: true }
+                  sandbox_preview: { type: boolean, const: true }
+                  content: { type: string }
+                  sha256: { type: string }
+                  preview_kind: { type: string, enum: [markdown, text] }
+                  download_uri: { type: string }
+                  artifact:
+                    type: object
+                    properties:
+                      name: { type: string }
+                      size_bytes: { type: integer, minimum: 0 }
+                      created_at: { type: string }
+                    required: [name, size_bytes]
+                required: [workspace_snapshot, sandbox_preview, content, sha256, preview_kind, download_uri, artifact]
+            application/octet-stream:
+              schema: { type: string, format: binary }
+        "404":
+          description: Session not found.
+        "409":
+          description: Sandbox changed, binding revoked, path denied, unsafe file, or no generated content available.
+        "415":
+          description: Binary file; use attachment download instead of a text preview.
   /api/sessions/{sessionId}/workspace-binding:
     get:
       operationId: getSessionWorkspaceBinding
@@ -6218,6 +6371,89 @@ paths:
             application/json:
               schema:
                 type: object
+
+  /api/templates/promote:
+    post:
+      operationId: postTemplatesPromote
+      tags: [Templates]
+      summary: Promote a completed confirmed DAG into a draft template
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [dag_id]
+              properties:
+                dag_id:
+                  type: string
+                  minLength: 1
+                name:
+                  type: string
+                description:
+                  type: string
+                template_id:
+                  type: string
+      responses:
+        "201":
+          description: Draft template created from the verified process
+          content:
+            application/json:
+              schema:
+                type: object
+        "400":
+          description: Missing DAG id
+        "404":
+          description: DAG not found
+        "409":
+          description: DAG is not promotable or template id already exists
+        "422":
+          description: Invalid template promotion
+
+  /api/templates/{templateId}/reuse-stats:
+    get:
+      operationId: getTemplatesByTemplateIdReuseStats
+      tags: [Templates]
+      summary: Count outcomes of confirmed runs created from a template
+      parameters:
+        - in: path
+          name: templateId
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Template reuse statistics
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [template_id, total_runs, completed, failed, cancelled, in_progress, success_rate, last_run_at]
+                properties:
+                  template_id:
+                    type: string
+                  total_runs:
+                    type: integer
+                    minimum: 0
+                  completed:
+                    type: integer
+                    minimum: 0
+                  failed:
+                    type: integer
+                    minimum: 0
+                  cancelled:
+                    type: integer
+                    minimum: 0
+                  in_progress:
+                    type: integer
+                    minimum: 0
+                  success_rate:
+                    type: [number, "null"]
+                    description: Completed divided by finished runs; null when none have finished
+                  last_run_at:
+                    type: [string, "null"]
+        "404":
+          description: Template not found
 
   /api/templates/import:
     post:
@@ -7272,6 +7508,7 @@ paths:
                 type: object
                 properties:
                   dag: { $ref: "#/components/schemas/AgentDag" }
+                  timing: { $ref: "#/components/schemas/AgentDagTiming" }
                   tasks: { type: array, items: { $ref: "#/components/schemas/AgentTask" } }
                   messages: { type: array, items: { $ref: "#/components/schemas/AgentMessage" } }
                   gates: { type: array, items: { $ref: "#/components/schemas/AgentDagGate" } }
@@ -7588,13 +7825,10 @@ paths:
           required: true
           schema: { type: string }
       requestBody:
+        required: false
         content:
           application/json:
-            schema:
-              type: object
-              properties:
-                reason: { type: string }
-              additionalProperties: false
+            schema: { $ref: "#/components/schemas/AgentDagResumeRequest" }
       responses:
         "202": { description: Agent DAG resume accepted }
 
@@ -7654,6 +7888,10 @@ paths:
               type: object
               properties:
                 approved: { type: boolean }
+                resume:
+                  type: boolean
+                  default: false
+                  description: Explicitly continue after resolving this Gate even when its automatic resume is disabled. Pending Gates and execution permissions still apply.
                 response: { type: object, additionalProperties: true }
               required: [approved]
       responses:
@@ -9154,6 +9392,46 @@ paths:
             application/json:
               schema: { $ref: "#/components/schemas/Error" }
 
+  /api/sessions/{sessionId}/checkpoints/{checkpointId}/review:
+    post:
+      operationId: reviewRuntimeWorkerCheckpoint
+      tags: [Memory]
+      summary: Bind a human review to a stopped Worker job and current checkpoint
+      parameters:
+        - in: path
+          name: sessionId
+          required: true
+          schema: { type: string }
+        - in: path
+          name: checkpointId
+          required: true
+          schema: { type: string }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [job_id, checkpoint_version, tool_call_ids, decision]
+              properties:
+                job_id: { type: string }
+                checkpoint_version: { type: integer }
+                tool_call_ids:
+                  type: array
+                  items: { type: string }
+                decision: { type: string, enum: [continue, stop] }
+      responses:
+        "200":
+          description: Review recorded; continue permits a single read-only resume
+        "400":
+          description: Invalid review identity or decision
+        "403":
+          description: Human review authority required
+        "404":
+          description: Session or checkpoint not found
+        "409":
+          description: Review is stale, incomplete, or the Conversation is active
+
   /api/sessions/{sessionId}/checkpoints/{checkpointId}/resume:
     post:
       operationId: resumeTaskCheckpoint
@@ -9184,6 +9462,97 @@ paths:
           content:
             application/json:
               schema: { $ref: "#/components/schemas/Error" }
+
+  /api/memory-tools:
+    get:
+      operationId: listMemoryManagementTools
+      tags: [Memory]
+      summary: Discover enabled Memory management schemas and local stdio MCP configuration
+      description: Requires memory.read. Tool schemas come from the bundled capability registry and are filtered by the current identity permissions. Connection credentials are placeholders only.
+      responses:
+        "200":
+          description: Tool definitions and MCP connection template
+          content:
+            application/json:
+              schema: { type: object, additionalProperties: true }
+  /api/memory-tools/memory_consolidate/preview:
+    post:
+      operationId: memoryConsolidatePreview
+      tags: [Memory]
+      summary: Preview a Memory consolidation plan
+      description: Requires memory.read. Reads one scope (scope_kind, scope_id) plus a bounded digest of the caller recent messages and returns a reviewable plan and plan_token. Never mutates memory. Falls back to deterministic duplicate/expiry rules without a configured model.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { type: object, additionalProperties: true }
+      responses:
+        "200":
+          description: Plan preview or apply receipt
+          content:
+            application/json:
+              schema: { type: object, additionalProperties: true }
+        "400":
+          description: Invalid arguments
+        "403":
+          description: Insufficient permission
+        "409":
+          description: Consolidation plan changed
+  /api/memory-tools/memory_consolidate/apply:
+    post:
+      operationId: memoryConsolidateApply
+      tags: [Memory]
+      summary: Apply a previewed Memory consolidation plan
+      description: Requires memory.read and memory.write. Applies only an unchanged plan (plan and plan_token from preview) atomically; rejects with 409 memory_consolidation_plan_changed when any referenced memory version changed. propose_new items become pending candidates.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { type: object, additionalProperties: true }
+      responses:
+        "200":
+          description: Plan preview or apply receipt
+          content:
+            application/json:
+              schema: { type: object, additionalProperties: true }
+        "400":
+          description: Invalid arguments
+        "403":
+          description: Insufficient permission
+        "409":
+          description: Consolidation plan changed
+  /api/memory-tools/{toolName}:
+    post:
+      operationId: callMemoryManagementTool
+      tags: [Memory]
+      summary: Manage canonical Memory through the authenticated Gateway
+      description: Requires memory.read and memory.write for mutations. Input must match the discovered tool schema. Search and management respect Workspace and user privacy. Cleanup defaults to preview; apply requires its unchanged plan token and performs recoverable soft deletions. Partial receipts report any already-completed deletions.
+      parameters:
+        - in: path
+          name: toolName
+          required: true
+          schema:
+            type: string
+            enum: [memory_search, memory_get, memory_remember, memory_update, memory_forget, memory_restore, memory_cleanup]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { type: object, additionalProperties: true }
+      responses:
+        "200":
+          description: Tool outcome; inspect ok and outcome, including partial cleanup
+          content:
+            application/json:
+              schema: { type: object, additionalProperties: true }
+        "400":
+          description: Arguments do not match the discovered schema
+        "403":
+          description: Insufficient permission
+        "404":
+          description: Tool or scoped memory unavailable
+        "409":
+          description: Memory version or cleanup plan changed
 
   /api/memories:
     get:
@@ -9291,7 +9660,7 @@ paths:
               schema:
                 $ref: "#/components/schemas/MemoryRecord"
         "409":
-          description: Deleted memory cannot be updated
+          description: Memory was deleted or its expected version changed
           content:
             application/json:
               schema:
@@ -9300,6 +9669,14 @@ paths:
       operationId: deleteMemory
       tags: [Memory]
       summary: Soft-delete a durable memory
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                expected_version: { type: integer, minimum: 1 }
       responses:
         "200":
           description: Deleted memory record
@@ -9313,6 +9690,14 @@ paths:
       operationId: restoreMemory
       tags: [Memory]
       summary: Restore a soft-deleted or expired canonical memory
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                expected_version: { type: integer, minimum: 1 }
       parameters:
         - in: path
           name: memoryId
@@ -10547,7 +10932,7 @@ paths:
     delete:
       operationId: deleteSchedulesByScheduleId
       tags: [Schedules]
-      summary: Delete a Workspace schedule while retaining run history
+      summary: Delete a trigger while retaining accepted executions and run history
       parameters:
         - in: path
           name: scheduleId
@@ -10588,19 +10973,83 @@ paths:
     post:
       operationId: postSchedulesByScheduleIdRun
       tags: [Schedules]
-      summary: Run a schedule immediately through the normal Conversation boundary
+      summary: Accept a durable schedule invocation for background Conversation execution
       parameters:
         - in: path
           name: scheduleId
           required: true
           schema: { type: string }
+        - in: header
+          name: Idempotency-Key
+          required: false
+          description: Reuse the same key when retrying this invocation request
+          schema: { type: string, minLength: 1, maxLength: 200 }
       responses:
         "202":
-          description: Completed or paused schedule run
+          description: Durably accepted invocation; use the run history to observe execution
           content:
             application/json:
               schema: { $ref: "#/components/schemas/UserScheduleRun" }
-        "409": { description: Schedule is already running }
+        "400": { description: Invalid schedule or idempotency key }
+        "404": { description: Schedule not found }
+
+  /api/schedules/{scheduleId}/runs/{runId}:
+    get:
+      operationId: getSchedulesByScheduleIdRunsByRunId
+      tags: [Schedules]
+      summary: Read an accepted execution, including after trigger deletion
+      parameters:
+        - in: path
+          name: scheduleId
+          required: true
+          schema: { type: string }
+        - in: path
+          name: runId
+          required: true
+          schema: { type: string }
+      responses:
+        "200":
+          description: Durable execution receipt
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/UserScheduleRun" }
+        "404": { description: Execution not found in this Workspace }
+
+  /api/schedules/{scheduleId}/runs/{runId}/cancel:
+    post:
+      operationId: postSchedulesByScheduleIdRunsByRunIdCancel
+      tags: [Schedules]
+      summary: Cancel queued work or abandon an accepted execution
+      description: Idempotent. Executing work retains capacity until it actually stops. Waiting or recoverable work closes its continuation and pending approvals. This does not undo completed side effects. Terminal executions are returned unchanged.
+      parameters:
+        - in: path
+          name: scheduleId
+          required: true
+          schema: { type: string }
+        - in: path
+          name: runId
+          required: true
+          schema: { type: string }
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                reason: { type: string, maxLength: 2000 }
+      responses:
+        "200":
+          description: Cancelled or already terminal
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/UserScheduleRun" }
+        "202":
+          description: Cancellation persisted; execution is still stopping
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/UserScheduleRun" }
+        "404": { description: Execution not found in this Workspace }
 
   /api/notifications:
     get:
@@ -11235,6 +11684,34 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/Error"
+  /api/internal/desktop/control:
+    post:
+      operationId: postInternalDesktopControl
+      tags: [InternalOps]
+      summary: Inspect or change this user's desktop control ownership
+      description: Requires the trusted Desktop bridge bearer token. Pause confirms driver shutdown before returning; resume is an explicit user operation.
+      x-contract-scope: internal
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [action]
+              properties:
+                action: { type: string, enum: [status, pause, resume] }
+      responses:
+        "200":
+          description: Current cross-process ownership and pause status
+          content:
+            application/json:
+              schema: { type: object, additionalProperties: true }
+        "4XX":
+          description: Invalid action, unauthorized caller, or ownership could not be confirmed
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
   /api/internal/desktop/health:
     get:
       operationId: getInternalDesktopHealth
@@ -11846,6 +12323,115 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/Error"
+  /api/sessions/{sessionId}/human-interactions:
+    get:
+      operationId: listSessionHumanInteractions
+      tags: [Sessions, HumanInputs]
+      summary: Read pending Agent questions and workflow business reviews
+      description: Projects the authoritative question Action or workflow Gate. Internal tool history and request credentials are never returned. Includes current child Agents owned by this session.
+      parameters:
+        - in: path
+          name: sessionId
+          required: true
+          schema: { type: string }
+      responses:
+        "200":
+          description: Pending questions and discussions, including saved revision and processing state
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [requests]
+                properties:
+                  requests:
+                    type: array
+                    items: { type: object, additionalProperties: true }
+        "404":
+          description: Session not found in the selected workspace
+  /api/sessions/{sessionId}/human-interactions/{requestId}/respond:
+    post:
+      operationId: respondToSessionHumanInteraction
+      tags: [Sessions, HumanInputs]
+      summary: Save a versioned human reply or business discussion
+      description: Requires gate.resolve. Discussion never dispatches work or authorizes tools. Answers are persisted before event-driven continuation. Models and routes remain frozen. Queued means saved for processing, not proof that an Agent has started. Reuse the same idempotency key and payload when retrying a submission.
+      parameters:
+        - in: path
+          name: sessionId
+          required: true
+          schema: { type: string }
+        - in: path
+          name: requestId
+          required: true
+          schema: { type: string }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [intent, text, expected_revision, idempotency_key]
+              properties:
+                intent: { type: string, enum: [discuss, continue, defer] }
+                text: { type: string, maxLength: 32000 }
+                expected_revision: { type: integer, minimum: 0 }
+                idempotency_key: { type: string, minLength: 1, maxLength: 200 }
+      responses:
+        "200":
+          description: Reply saved, deferred, or an idempotent replay of the same submission
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [state, request]
+                properties:
+                  state: { type: string }
+                  request: { type: object, additionalProperties: true }
+        "400":
+          description: Invalid response envelope
+        "403":
+          description: Human input permission or workspace access denied
+        "404":
+          description: Question not owned by this session in the selected workspace
+        "409":
+          description: Stale revision, busy Agent, superseded worker, or conflicting reply key
+  /api/sessions/{sessionId}/conversation-actions:
+    parameters:
+      - in: path
+        name: sessionId
+        required: true
+        schema: { type: string }
+    get:
+      operationId: getSessionsBySessionIdConversationActions
+      tags: [Sessions]
+      summary: Read redacted paged tool execution history
+      x-contract-scope: public
+      parameters:
+        - in: query
+          name: limit
+          schema: { type: integer, minimum: 1, maximum: 200, default: 100 }
+        - in: query
+          name: before
+          schema: { type: string }
+      responses:
+        "200":
+          description: Chronological tool receipts, with a cursor for earlier actions
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items, has_more, next_before_action_id]
+                properties:
+                  items:
+                    type: array
+                    items: { type: object, additionalProperties: true }
+                  has_more: { type: boolean }
+                  next_before_action_id: { type: string, nullable: true }
+        "404":
+          description: Session not found
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
   /api/sessions/{sessionId}/messages:
     parameters:
       - in: path
@@ -12370,6 +12956,141 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/Error"
+  /api/internal/desktop/sessions/{sessionId}/conversation-actions/{actionId}:
+    parameters:
+      - in: path
+        name: sessionId
+        required: true
+        schema: { type: string }
+      - in: path
+        name: actionId
+        required: true
+        schema: { type: string }
+    get:
+      operationId: getInternalDesktopSessionsBySessionIdConversationActionsByActionId
+      tags: [InternalOps]
+      summary: Read trusted arguments for an active Desktop capability action
+      description: Requires the private Desktop bridge bearer token. Terminal actions and disabled or non-Desktop capabilities are rejected.
+      x-contract-scope: internal
+      responses:
+        "200":
+          description: Active action with persisted arguments and registered risk level
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [action_id, tool_name, status, risk_level, arguments]
+                properties:
+                  action_id: { type: string }
+                  tool_name: { type: string }
+                  status: { type: string, enum: [running, pending_approval] }
+                  risk_level: { type: string, enum: [T0, T1, T2, T3] }
+                  arguments: { type: object, additionalProperties: true }
+        "4XX":
+          description: Unauthorized, unavailable capability, or inactive action
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+  /api/internal/desktop/remote/sessions/{sessionId}/state:
+    parameters:
+      - { in: path, name: sessionId, required: true, schema: { type: string } }
+      - { in: header, name: x-my-mate-workspace-id, required: true, schema: { type: string } }
+    get:
+      operationId: getInternalDesktopRemoteSessionState
+      tags: [InternalOps]
+      summary: Read the PC-selected model and conversation event watermark
+      description: Requires the private Desktop bridge bearer. The paired-device host separately checks the current principal and mission.edit permission. Read this watermark before paged history, then attach after it to avoid replaying the entire chat.
+      x-contract-scope: internal
+      responses:
+        "200":
+          description: Session state in the requested workspace
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [title, latest_sequence, provider_connection_id, model, checkpoint_status]
+                properties:
+                  title: { type: string }
+                  latest_sequence: { type: integer, minimum: 0 }
+                  provider_connection_id: { type: [string, "null"] }
+                  model: { type: [string, "null"] }
+                  checkpoint_status: { type: [string, "null"] }
+        "4XX":
+          description: Unauthorized or session not in this workspace
+  /api/internal/desktop/remote/sessions/{sessionId}/approvals:
+    parameters:
+      - { in: path, name: sessionId, required: true, schema: { type: string } }
+      - { in: header, name: x-my-mate-workspace-id, required: true, schema: { type: string } }
+    get:
+      operationId: getInternalDesktopRemoteSessionApprovals
+      tags: [InternalOps]
+      summary: List pending actions with short-lived approval proofs
+      description: Requires the private Desktop bridge bearer. Desktop-only actions remain read-only. Eligible worker/MCP actions include a proof bound to their arguments, executor, risk, active turn and version. Sensitive arguments are redacted for display.
+      x-contract-scope: internal
+      responses:
+        "200":
+          description: Current pending actions
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items]
+                properties:
+                  items:
+                    type: array
+                    items:
+                      type: object
+                      required: [action_id, tool_name, risk_level, arguments, desktop_required]
+                      properties:
+                        action_id: { type: string }
+                        tool_name: { type: string }
+                        risk_level: { type: string, enum: [T0, T1, T2, T3] }
+                        arguments: { type: object, additionalProperties: true }
+                        desktop_required: { type: boolean }
+                        proof: { type: string }
+                        expires_at: { type: string, format: date-time }
+        "4XX":
+          description: Unauthorized or session not in this workspace
+  /api/internal/desktop/remote/sessions/{sessionId}/approvals/{actionId}:
+    parameters:
+      - { in: path, name: sessionId, required: true, schema: { type: string } }
+      - { in: path, name: actionId, required: true, schema: { type: string } }
+      - { in: header, name: x-my-mate-workspace-id, required: true, schema: { type: string } }
+    post:
+      operationId: postInternalDesktopRemoteSessionApprovalDecision
+      tags: [InternalOps]
+      summary: Consume one paired-device approval for the current action
+      description: The trusted Desktop host validates the device cookie, CSRF, origin and current gate.resolve permission before using this bridge. The Control Plane verifies the proof and live uncancelled lease, consumes the action once, and records the real user and device. Stale, changed and already resolved actions are rejected.
+      x-contract-scope: internal
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [decision, proof, expires_at, device_id, principal_id, request_id]
+              properties:
+                decision: { type: string, enum: [approve, reject] }
+                proof: { type: string }
+                expires_at: { type: string, format: date-time }
+                device_id: { type: string, maxLength: 100 }
+                device_name: { type: string, maxLength: 80 }
+                principal_id: { type: string, maxLength: 200 }
+                request_id: { type: string, maxLength: 160 }
+      responses:
+        "200":
+          description: Action resolved once
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [action_id, status]
+                properties:
+                  action_id: { type: string }
+                  status: { type: string, enum: [approved, rejected] }
+        "4XX":
+          description: Unauthorized, invalid request, expired proof or action conflict
   /api/internal/desktop/sessions/{sessionId}/conversation-actions/{actionId}/result:
     parameters:
       - in: path

@@ -185,6 +185,7 @@ export function listPrimaryApprovals(status?: string): ApprovalRecord[] | undefi
 function readPreview(value: unknown): BrowserPreviewSessionRecord {
   const source = row(value); if (!source) throw new Error("BROWSER_PREVIEW_RELATIONAL_ROW_INVALID");
   return {
+    runtime_state: parseJson<{ runtime_state?: BrowserPreviewSessionRecord["runtime_state"] }>(source.metadata_json, {}).runtime_state,
     preview_session_id: String(source.preview_session_id), workspace_id: String(source.workspace_id), session_id: String(source.session_id), owner_session_id: source.owner_session_id == null ? undefined : String(source.owner_session_id),
     allowed_origin: String(source.allowed_origin), entry_relative_path: source.entry_relative_path == null ? "" : String(source.entry_relative_path), root_relative_path: source.root_relative_path == null ? "" : String(source.root_relative_path),
     workspace_binding_id: source.workspace_binding_id == null ? "" : String(source.workspace_binding_id), preview_root_fingerprint: source.preview_root_fingerprint == null ? "" : String(source.preview_root_fingerprint),
@@ -199,8 +200,8 @@ function readPreview(value: unknown): BrowserPreviewSessionRecord {
 export function writePrimaryBrowserPreview(record: BrowserPreviewSessionRecord): boolean {
   return withArtifactGovernanceRelationalPrimary((database) => {
     database.prepare(`INSERT INTO relational_browser_previews(preview_session_id,workspace_id,session_id,owner_session_id,allowed_origin,entry_relative_path,root_relative_path,workspace_binding_id,preview_root_fingerprint,desktop_instance_id,desktop_runtime_id,workspace_capability_digest,status,lifecycle_status,mount_status,state_revision,last_heartbeat_at,close_reason,console_error_count,console_warning_count,network_failure_count,viewport,created_at,updated_at,closed_at,metadata_json)
-      VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(preview_session_id) DO UPDATE SET owner_session_id=excluded.owner_session_id,allowed_origin=excluded.allowed_origin,entry_relative_path=excluded.entry_relative_path,root_relative_path=excluded.root_relative_path,workspace_binding_id=excluded.workspace_binding_id,preview_root_fingerprint=excluded.preview_root_fingerprint,desktop_instance_id=excluded.desktop_instance_id,desktop_runtime_id=excluded.desktop_runtime_id,workspace_capability_digest=excluded.workspace_capability_digest,status=excluded.status,lifecycle_status=excluded.lifecycle_status,mount_status=excluded.mount_status,state_revision=excluded.state_revision,last_heartbeat_at=excluded.last_heartbeat_at,close_reason=excluded.close_reason,console_error_count=excluded.console_error_count,console_warning_count=excluded.console_warning_count,network_failure_count=excluded.network_failure_count,viewport=excluded.viewport,updated_at=excluded.updated_at,closed_at=excluded.closed_at`)
-      .run(record.preview_session_id, record.workspace_id, record.session_id, record.owner_session_id || null, record.allowed_origin, record.entry_relative_path || null, record.root_relative_path || null, record.workspace_binding_id || null, record.preview_root_fingerprint || null, record.desktop_instance_id || null, record.desktop_runtime_id || null, record.workspace_capability_digest, record.status, record.lifecycle_status || null, record.mount_status || null, record.state_revision || 0, record.last_heartbeat_at || null, record.close_reason || null, record.console_error_count || 0, record.console_warning_count || 0, record.network_failure_count || 0, record.viewport || null, record.created_at, record.updated_at, record.closed_at || null, "{}");
+      VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(preview_session_id) DO UPDATE SET owner_session_id=excluded.owner_session_id,allowed_origin=excluded.allowed_origin,entry_relative_path=excluded.entry_relative_path,root_relative_path=excluded.root_relative_path,workspace_binding_id=excluded.workspace_binding_id,preview_root_fingerprint=excluded.preview_root_fingerprint,desktop_instance_id=excluded.desktop_instance_id,desktop_runtime_id=excluded.desktop_runtime_id,workspace_capability_digest=excluded.workspace_capability_digest,status=excluded.status,lifecycle_status=excluded.lifecycle_status,mount_status=excluded.mount_status,state_revision=excluded.state_revision,last_heartbeat_at=excluded.last_heartbeat_at,close_reason=excluded.close_reason,console_error_count=excluded.console_error_count,console_warning_count=excluded.console_warning_count,network_failure_count=excluded.network_failure_count,viewport=excluded.viewport,updated_at=excluded.updated_at,closed_at=excluded.closed_at,metadata_json=excluded.metadata_json`)
+      .run(record.preview_session_id, record.workspace_id, record.session_id, record.owner_session_id || null, record.allowed_origin, record.entry_relative_path || null, record.root_relative_path || null, record.workspace_binding_id || null, record.preview_root_fingerprint || null, record.desktop_instance_id || null, record.desktop_runtime_id || null, record.workspace_capability_digest, record.status, record.lifecycle_status || null, record.mount_status || null, record.state_revision || 0, record.last_heartbeat_at || null, record.close_reason || null, record.console_error_count || 0, record.console_warning_count || 0, record.network_failure_count || 0, record.viewport || null, record.created_at, record.updated_at, record.closed_at || null, JSON.stringify({ runtime_state: record.runtime_state }));
     return true;
   }) === true;
 }
@@ -271,7 +272,7 @@ export function writePrimarySchedule(record: UserScheduleRecord): boolean {
 }
 
 export function readPrimarySchedule(workspaceId: string, scheduleId: string): UserScheduleRecord | null | undefined {
-  return withArtifactGovernanceRelationalPrimary((database) => { const value = database.prepare("SELECT * FROM relational_schedules WHERE workspace_id=? AND schedule_id=?").get(workspaceId, scheduleId); return value ? readSchedule(value) : null; });
+  return withArtifactGovernanceRelationalPrimary((database) => { const value = database.prepare("SELECT * FROM relational_schedules WHERE workspace_id=? AND schedule_id=? AND deleted_at IS NULL").get(workspaceId, scheduleId); return value ? readSchedule(value) : null; });
 }
 
 export function listPrimarySchedules(workspaceId?: string, dueBefore?: string, limit?: number): UserScheduleRecord[] | undefined {
@@ -300,6 +301,14 @@ export function writePrimaryScheduleRun(record: UserScheduleRunRecord): boolean 
 
 export function listPrimaryScheduleRuns(workspaceId: string, scheduleId: string, limit: number): UserScheduleRunRecord[] | undefined {
   return withArtifactGovernanceRelationalPrimary((database) => database.prepare("SELECT * FROM relational_schedule_runs WHERE workspace_id=? AND schedule_id=? ORDER BY started_at DESC,run_id DESC LIMIT ?").all(workspaceId, scheduleId, limit).map(readScheduleRun));
+}
+
+export function findPrimaryScheduleRun(workspaceId: string, scheduleId: string, scheduledFor: string): UserScheduleRunRecord | null | undefined {
+  return withArtifactGovernanceRelationalPrimary(database => {
+    const value = database.prepare("SELECT * FROM relational_schedule_runs WHERE workspace_id=? AND schedule_id=? AND scheduled_for=?")
+      .get(workspaceId, scheduleId, scheduledFor);
+    return value ? readScheduleRun(value) : null;
+  });
 }
 
 function readNotification(value: unknown): NotificationRecord {

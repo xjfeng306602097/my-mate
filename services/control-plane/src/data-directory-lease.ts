@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { randomUUID } from "node:crypto";
+import { execFileSync } from "node:child_process";
 
 const LOCK_DIRECTORY_NAME = ".control-plane.lock";
 const OWNER_FILE_NAME = "owner.json";
@@ -50,15 +51,20 @@ function isProcessAlive(pid: number): boolean {
   }
 }
 
-function isReusedCurrentProcessPid(owner: LeaseOwner): boolean {
-  if (owner.pid !== process.pid) return false;
+function isReusedProcessPid(owner: LeaseOwner): boolean {
   const ownerStartedAt = Date.parse(owner.started_at);
   if (!Number.isFinite(ownerStartedAt)) return false;
 
-  // Windows can reuse a recently exited Control Plane PID. The new process
-  // must not treat an older lease bearing its own recycled PID as live.
-  const currentProcessStartedAt = Date.now() - (process.uptime() * 1_000);
-  return ownerStartedAt < currentProcessStartedAt;
+  if (owner.pid === process.pid) return ownerStartedAt < Date.now() - (process.uptime() * 1_000);
+  if (process.platform !== "win32") return false;
+  try {
+    const startedAt = execFileSync("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command",
+      "(Get-Process -Id $env:MY_MATE_LEASE_OWNER_PID -ErrorAction Stop).StartTime.ToUniversalTime().ToString('O')"], {
+      windowsHide: true, timeout: 5_000, encoding: "utf8", stdio: ["ignore", "pipe", "ignore"],
+      env: { ...process.env, MY_MATE_LEASE_OWNER_PID: String(owner.pid) },
+    });
+    return ownerStartedAt < Date.parse(startedAt.trim());
+  } catch { return false; }
 }
 
 export function acquireDataDirectoryLease(dataDir: string, port: number): DataDirectoryLease {
@@ -98,7 +104,7 @@ export function acquireDataDirectoryLease(dataDir: string, port: number): DataDi
       if (code !== "EEXIST") throw error;
 
       const existingOwner = readOwner(ownerPath);
-      if (!existingOwner || (isProcessAlive(existingOwner.pid) && !isReusedCurrentProcessPid(existingOwner))) {
+      if (!existingOwner || (isProcessAlive(existingOwner.pid) && !isReusedProcessPid(existingOwner))) {
         const detail = existingOwner
           ? `pid=${existingOwner.pid}, port=${existingOwner.port}, started_at=${existingOwner.started_at}`
           : "owner metadata is not yet available";

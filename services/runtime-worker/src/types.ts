@@ -1,4 +1,10 @@
 export type {
+  RuntimeWorkerToolCall,
+  RuntimeWorkerToolResult,
+  RuntimeWorkerToolExecutor,
+  RuntimeWorkerToolBridgeManifest,
+  WorkerToolRequestMessage,
+  WorkerToolResultMessage,
   ExecutionArtifactRecord,
   EstimatedMoneyAmount,
   HarnessClient,

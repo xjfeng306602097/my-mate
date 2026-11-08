@@ -216,6 +216,39 @@ test("Task route projects a pinned published Workflow and locks after confirmati
   assert.equal(taskExecutionRouteLabel(model), "Workflow: Software Delivery v3");
 });
 
+test("completed Workflow history allows choosing the next turn without changing historical IDs", () => {
+  const detail = {
+    session: {
+      status: "completed", active_run_ids: [],
+      confirmed_proposal_id: "historical-proposal", latest_run_id: "historical-run",
+      metadata: { task_execution_route: { mode: "workflow", source: "user" } },
+    },
+    agent_dag: { dag_id: "historical-dag", status: "completed" },
+    task_checkpoint: { status: "completed" },
+  };
+  assert.equal(buildTaskExecutionRouteModel({ detail }).canChange, true);
+  assert.equal(detail.session.confirmed_proposal_id, "historical-proposal");
+  assert.equal(detail.session.latest_run_id, "historical-run");
+  for (const status of ["running", "waiting_human", "failed", "cancelled"]) {
+    assert.equal(buildTaskExecutionRouteModel({ detail: {
+      ...detail, session: { ...detail.session, status },
+    } }).locked, true, status);
+  }
+  for (const status of ["running", "waiting_human", "paused", "failed", "cancelled"]) {
+    assert.equal(buildTaskExecutionRouteModel({ detail: {
+      ...detail, agent_dag: { ...detail.agent_dag, status },
+    } }).locked, true, status);
+  }
+  for (const status of ["in_progress", "resumable", "waiting_human", "failed"]) {
+    assert.equal(buildTaskExecutionRouteModel({ detail: {
+      ...detail, task_checkpoint: { status },
+    } }).locked, true, status);
+  }
+  assert.equal(buildTaskExecutionRouteModel({ detail: {
+    ...detail, session: { ...detail.session, active_run_ids: ["still-active-run"] },
+  } }).locked, true);
+});
+
 test("workflow commands select auto, direct, and a published Workflow", () => {
   assert.deepEqual(parseWorkflowCommand("/single", workflows), { kind: "select", mode: "direct", templateId: null });
   assert.deepEqual(parseWorkflowCommand("/auto", workflows), { kind: "select", mode: "auto", templateId: null });

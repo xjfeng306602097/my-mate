@@ -11,6 +11,9 @@ const ajv = new Ajv({ allErrors: true, strict: false, allowUnionTypes: true });
 const CONTRACT_METADATA_KEYS = new Set([
   "expected_artifacts",
   "expected_outputs",
+  "deliverable_labels",
+  "required_download_extension",
+  "required_source_inclusions",
 ]);
 
 function shorthandType(value: string): string | null {
@@ -42,10 +45,6 @@ function normalizeSchemaValue(value: unknown): Record<string, unknown> {
 function executableContractValue(value: unknown): unknown {
   if (!value || typeof value !== "object" || Array.isArray(value)) return value;
   const record = value as Record<string, unknown>;
-  const keys = Object.keys(record);
-  const explicitSchema = keys.includes("type") || keys.includes("$schema") || keys.includes("$ref") ||
-    (keys.includes("properties") && !!record.properties && typeof record.properties === "object");
-  if (explicitSchema) return record;
   return Object.fromEntries(Object.entries(record).filter(([key]) => !CONTRACT_METADATA_KEYS.has(key)));
 }
 

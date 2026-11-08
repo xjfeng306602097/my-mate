@@ -19,6 +19,7 @@ import {
 } from "../src/provider-connection-store.js";
 import { createSessionMessage, listSessionMessages } from "../src/session-message-store.js";
 import { createSession, saveSession } from "../src/session-store.js";
+import { upsertAgentDefinition } from "../src/agent-runtime-store.js";
 import { runWithRequestContext } from "../src/request-security.js";
 import type { AgentBindingSnapshot, SessionRecord } from "../src/types.js";
 import { getJson, resetTestRoot, startTestServer } from "./helpers.js";
@@ -69,7 +70,11 @@ function configureIntelligence(): string {
 }
 
 function sessionWithTurn(text: string, autonomyMode = "assisted"): SessionRecord {
-  const session = createSession({ title: "M7 memory intelligence", created_by: "m7-owner" });
+  upsertAgentDefinition({ agentId: "m7-agent", name: "M7 Agent", createdBy: "test", version: {
+    role: "orchestrator",
+    model_policy: { deployment_id: null, provider_connection_id: "m7-intelligence", model: "memory-test", allow_runtime_override: false },
+  } });
+  const session = createSession({ title: "M7 memory intelligence", created_by: "m7-owner", agent_id: "m7-agent", provider_connection_id: "m7-intelligence", model: "memory-test" });
   session.metadata = {
     ...session.metadata,
     autonomy_mode: autonomyMode,
@@ -111,6 +116,38 @@ function proposal(operation: string, overrides: Record<string, unknown> = {}) {
     ...overrides,
   };
 }
+
+test("M7 checkpoint summaries cannot turn assistant self-reports into user facts", async () => {
+  resetTestRoot();
+  configureIntelligence();
+  const session = sessionWithTurn("请创建多 Agent 工作流。");
+  const assistant = createSessionMessage({ session_id: session.session_id, role: "orchestrator", kind: "text", content: { text: "我在当前会话没有 dag_propose 工具。" } });
+  const review = await runBackgroundMemoryReview(session.session_id, {
+    trigger: "checkpoint",
+    triggerId: "assistant-capability-report",
+    sourceMessageId: assistant.message_id,
+    sourceText: "我在当前会话没有 dag_propose 工具。",
+  });
+  assert.equal(review.status, "skipped");
+  assert.equal(review.reason, "filtered");
+  assert.deepEqual(review.candidate_ids, []);
+  assert.deepEqual(review.committed_memory_ids, []);
+});
+
+test("M7 memory extraction sends user statements without assistant self-reports", async () => {
+  resetTestRoot();
+  configureIntelligence();
+  const session = sessionWithTurn("以后请默认用 Markdown 交付报告。");
+  createSessionMessage({ session_id: session.session_id, role: "orchestrator", kind: "text", content: { text: "我在当前会话没有 dag_propose 工具。" } });
+  let requestBody = "";
+  const result = await extractModelMemoryProposals({ session, fetchImpl: async (input, init) => {
+    requestBody = String(init?.body || "");
+    return modelFetch([])(input, init);
+  } });
+  assert.ok(result);
+  assert.match(requestBody, /以后请默认用 Markdown 交付报告/);
+  assert.doesNotMatch(requestBody, /我在当前会话没有 dag_propose/);
+});
 
 test("M7 deterministic Intent Router passes its multilingual quality gate", () => {
   resetTestRoot();
@@ -206,9 +243,9 @@ test("M7 model Intent Router owns semantic intents but cannot select protected s
   assert.equal(protectedResult, deterministic, "the semantic model cannot promote a turn into a protected transition");
 
   const statusDeterministic = routeConversationIntent("What is the current task status?");
-  assert.ok(statusDeterministic.confidence >= 0.8);
+  assert.ok(statusDeterministic.confidence >= 0.9);
   const modeledStatus = await refineConversationIntent(session, statusDeterministic, { fetchImpl: validFetch });
-  assert.equal(modeledStatus.source, "model", "high-confidence ordinary intents still use semantic routing");
+  assert.equal(modeledStatus, statusDeterministic, "high-confidence status reads stay on the durable deterministic route");
 
   const actionable = routeConversationIntent("请帮我分析这份研报并整理成结论");
   assert.equal(actionable.intent, "capture_goal");
@@ -220,8 +257,8 @@ test("M7 model Intent Router owns semantic intents but cannot select protected s
   });
   assert.equal(failed, deterministic);
   const metrics = getMemoryObservability();
-  assert.equal(metrics.intent_model_attempts, 5);
-  assert.equal(metrics.intent_model_successes, 2);
+  assert.equal(metrics.intent_model_attempts, 4);
+  assert.equal(metrics.intent_model_successes, 1);
   assert.equal(metrics.intent_model_fallbacks, 3);
 });
 
@@ -308,6 +345,7 @@ test("M7 governed update, supersede, delete, and ignore mutations preserve canon
   const ignoreReview = await runBackgroundMemoryReview(ignoreSession.session_id, {
     fetchImpl: modelFetch([proposal("ignore", { content: "", confidence: 0.2 })]),
   });
+  // Hybrid mode no longer needs a regex hit: the model ran and its "ignore" is the filter.
   assert.equal(ignoreReview.extractor, "model");
   assert.equal(ignoreReview.candidate_ids.length, 0);
   assert.equal(ignoreReview.committed_memory_ids.length, 0);
@@ -316,6 +354,7 @@ test("M7 governed update, supersede, delete, and ignore mutations preserve canon
 
 test("M7 automatic recall enforces user and Agent scope plus character budget", async () => {
   resetTestRoot();
+  configureIntelligence();
   updateMemorySettings({
     automatic_recall: { enabled: true, max_results: 20, character_budget: 500 },
     scope_policy: { agent_memory_enabled: true },

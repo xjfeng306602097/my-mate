@@ -147,6 +147,33 @@ test("long-task quality evaluator fails closed for terminal result ownership and
   }
 });
 
+test("quality requires verified final results and an exact published path rather than a matching artifact name", () => {
+  for (const mutation of ["verification", "path_alias"] as const) {
+    const { dag, join, write } = setupDag();
+    const original = listAgentResults(mutation === "verification" ? join.task.task_id : write.task.task_id).at(-1)!;
+    saveAgentResult({ ...original, generated_at: undefined, agent_run_id: `mutated-${mutation}`, verification: { ...original.verification, status: mutation === "verification" ? "unverified" : "verified" }, artifact_refs: mutation === "path_alias" ? original.artifact_refs.map(artifact => ({ ...artifact, metadata: { ...artifact.metadata, published_relative_path: "outputs/other.md", workspace_relative_path: "outputs/other.md" } })) : original.artifact_refs });
+    const result = evaluateLongTaskQuality({ workspace_id: "default", dag_id: dag.dag_id, required_roles: [], all_join_node_id: join.node.node_id, expected_parallel_branches: [dag.nodes[0]!.node_id, write.node.node_id] });
+    assert.equal(result.passed, false, mutation);
+  }
+});
+
+test("fact assertions reject copied references with changed values and report unevaluated semantics explicitly", () => {
+  const { dag, join, research, write } = setupDag();
+  const source = listAgentResults(research.task.task_id).at(-1)!;
+  const final = listAgentResults(join.task.task_id).at(-1)!;
+  const updated = saveAgentResult({ ...source, generated_at: undefined, agent_run_id: "fact-source", output: { price: 10 }, typed_output: { price: 10 }, evidence_refs: ["C-17"] });
+  (join.node.metadata.dependency_result_bindings as Record<string, Record<string, unknown>>)[research.node.node_id] = { result_id: updated.result_id, result_digest: dependencyResultDigest(updated), state_revision: updated.state_revision, producer_node_id: research.node.node_id, producer_task_id: research.task.task_id };
+  saveAgentDag(dag);
+  const input = { workspace_id: "default", dag_id: dag.dag_id, required_roles: [], all_join_node_id: join.node.node_id, expected_parallel_branches: [research.node.node_id, write.node.node_id], required_facts: [{ reference: "C-17", source_node_id: research.node.node_id, source_path: ["price"], final_path: ["price"], expected: 10 }] };
+  for (const price of [20, 10]) {
+    saveAgentResult({ ...final, generated_at: undefined, agent_run_id: `fact-final-${price}`, output: { price }, typed_output: { price }, evidence_refs: ["C-17"] });
+    const result = evaluateLongTaskQuality(input);
+    assert.equal(result.passed, price === 10, JSON.stringify(result));
+    assert.equal(result.semantic_status, price === 10 ? "facts_verified" : "failed");
+  }
+  assert.equal(evaluateLongTaskQuality({ ...input, required_facts: [] }).semantic_status, "not_evaluated");
+});
+
 test("long-task quality evaluator rejects a queued final node even when a result exists", () => {
   const { dag, write, join, pendingFinal } = setupDag({ leaveFinalQueued: true });
   assert.ok(pendingFinal);

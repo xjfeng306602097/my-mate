@@ -1,3 +1,4 @@
+import { memoryPrincipalId } from "./memory-identity.js";
 import path from "node:path";
 import { MEMORY_ONBOARDING_DIR } from "./config.js";
 import {
@@ -5,21 +6,21 @@ import {
   serializeMemoryOnboarding,
 } from "./memory-encryption.js";
 import { createMemory, createMemoryCandidate } from "./memory-store.js";
-import { getActivePrincipalId, getActiveWorkspaceId } from "./request-security.js";
+import { getActiveWorkspaceId } from "./request-security.js";
 import { getJsonStorageBackend } from "./storage-backend.js";
 import type { MemoryKind, MemoryOnboardingRecord, MemorySensitivity } from "./types.js";
 import { nowIso } from "./utils.js";
 import { readPrimaryMemoryOnboarding, writePrimaryMemoryOnboarding } from "./relational/memory/primary-store.js";
 
 type DraftEntry = MemoryOnboardingRecord["draft_entries"][number];
-const KINDS = new Set<MemoryKind>(["preference", "fact", "convention", "decision", "lesson"]);
+const KINDS = new Set<MemoryKind>(["preference", "fact", "convention", "decision", "lesson", "feedback", "reference"]);
 const SCOPES = new Set<DraftEntry["scope_kind"]>(["user", "workspace", "project"]);
 const SENSITIVITIES = new Set<Exclude<MemorySensitivity, "restricted">>(["normal", "private"]);
 
 function identity(): { workspaceId: string; principalId: string } {
   return {
     workspaceId: getActiveWorkspaceId() || "default",
-    principalId: getActivePrincipalId() || "development-user",
+    principalId: memoryPrincipalId() || "development-user",
   };
 }
 

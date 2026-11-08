@@ -9,6 +9,37 @@ import { normalizeTerminalOutcome } from "@my-mate/shared-types/runtime-protocol
 
 const testDir = path.dirname(fileURLToPath(import.meta.url));
 
+test("Claude usage keeps stream snapshots and full messages on stable receipt IDs and final totals separate", () => {
+  const adapter = createProviderAdapterSession("claude-sdk")!;
+  const events = [
+    ...adapter.ingest({ type: "stream_event", event: { type: "message_start", message: { id: "message-one", usage: { input_tokens: 10, cache_read_input_tokens: 5, cache_creation_input_tokens: 2 } } } }),
+    ...adapter.ingest({ type: "stream_event", event: { type: "message_delta", usage: { output_tokens: 3 } } }),
+    ...adapter.ingest({ type: "assistant", message: { id: "message-one", content: [], usage: { input_tokens: 10, output_tokens: 3, cache_read_input_tokens: 5, cache_creation_input_tokens: 2 } } }),
+    ...adapter.ingest({ type: "assistant", message: { id: "message-two", content: [], usage: { input_tokens: 20, output_tokens: 4 } } }),
+    ...adapter.ingest({ type: "result", subtype: "success", usage: { input_tokens: 30, output_tokens: 7, cache_read_input_tokens: 5, cache_creation_input_tokens: 2 } }),
+  ].filter((event) => event.kind === "usage");
+  assert.equal(events.length, 5);
+  const payloads = events.map((event) => event.inline_payload as { usage_receipt_id: string; usage_scope: string; input_tokens_include_cache: boolean });
+  assert.deepEqual(payloads.map((payload) => payload.usage_receipt_id), ["message-one", "message-one", "message-one", "message-two", "result"]);
+  assert.deepEqual(payloads.map((payload) => payload.usage_scope), ["message", "message", "message", "message", "job"]);
+  assert.ok(payloads.every((payload) => payload.input_tokens_include_cache === false));
+  assert.equal(events[1]?.usage?.input_tokens, 10);
+  assert.equal(events[1]?.usage?.output_tokens, 3);
+  assert.equal(events[1]?.usage?.cache_read_tokens, 5);
+});
+
+test("Codex distinguishes incremental turns from cumulative thread usage", () => {
+  const adapter = createProviderAdapterSession("codex")!;
+  const events = [
+    ...adapter.ingest({ method: "turn/completed", params: { turn: { id: "turn-one", status: "completed", usage: { input_tokens: 10, output_tokens: 3 } } } }),
+    ...adapter.ingest({ method: "turn/completed", params: { turn: { id: "turn-two", status: "completed", usage: { input_tokens: 20, output_tokens: 5 } } } }),
+    ...adapter.ingest({ method: "thread/tokenUsage/updated", params: { turnId: "turn-two", tokenUsage: { total: { inputTokens: 30, outputTokens: 8, totalTokens: 38 }, last: { inputTokens: 20, outputTokens: 5 } } } }),
+  ].filter((event) => event.kind === "usage");
+  assert.deepEqual(events.map((event) => (event.inline_payload as { usage_scope: string }).usage_scope), ["message", "message", "job"]);
+  assert.deepEqual(events.map((event) => (event.inline_payload as { usage_receipt_id: string }).usage_receipt_id), ["turn-one", "turn-two", "turn-two"]);
+  assert.equal(events.at(-1)?.usage?.total_tokens, 38);
+});
+
 function parseFixture(runtime: RuntimeAgentRuntime): {
   events: HarnessEvidenceEvent[];
   output: string | null;

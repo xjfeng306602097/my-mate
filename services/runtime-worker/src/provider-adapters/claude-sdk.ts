@@ -9,6 +9,9 @@ export class ClaudeSdkProviderSession extends BaseProviderSession {
   private readonly toolInputs = new Map<number, string>();
   private readonly toolIds = new Map<number, string>();
   private readonly toolNames = new Map<number, string>();
+  private messageReceiptId: string | null = null;
+  private messageUsage: Record<string, unknown> = {};
+  private messageSequence = 0;
 
   constructor(model?: string | null, provider = "claude-sdk") {
     super(provider, model);
@@ -26,7 +29,8 @@ export class ClaudeSdkProviderSession extends BaseProviderSession {
       const events = blocks.flatMap((block) => this.completeBlock(asRecord(block) || {}));
       if (type === "assistant" && asRecord(message.usage)) {
         const usage = normalizeUsage(message.usage);
-        events.push(this.emit("usage", "Claude provider usage reported.", { usage, payload: usage }));
+        const receiptId = asString(message.id) || this.messageReceiptId || asString(record.uuid) || `message:${++this.messageSequence}`;
+        events.push(this.emit("usage", "Claude provider usage reported.", { usage, payload: { ...usage, usage_scope: "message", usage_receipt_id: receiptId, input_tokens_include_cache: false } }));
       }
       return events;
     }
@@ -51,7 +55,7 @@ export class ClaudeSdkProviderSession extends BaseProviderSession {
         providerCostUsd: record.total_cost_usd,
       });
       if (usage.availability !== "unavailable") {
-        events.push(this.emit("usage", "Claude provider usage reported.", { usage, payload: usage }));
+        events.push(this.emit("usage", "Claude provider usage reported.", { usage, payload: { ...usage, usage_scope: "job", usage_receipt_id: "result", input_tokens_include_cache: false } }));
       }
       if (record.is_error === true || record.subtype === "error") {
         events.push(this.emit("error", asString(record.result) || "Claude provider error.", { payload: record }));
@@ -105,9 +109,14 @@ export class ClaudeSdkProviderSession extends BaseProviderSession {
     if (type === "message_start") {
       const message = asRecord(event.message);
       this.model = asString(message?.model) || this.model;
+      this.messageReceiptId = asString(message?.id) || `message:${++this.messageSequence}`;
+      this.messageUsage = asRecord(message?.usage) || {};
+      const usage = normalizeUsage(this.messageUsage);
       return [this.emit("model_turn", "Claude model turn started.", {
         payload: { phase: "started" },
-      })];
+      }), ...(usage.availability === "unavailable" ? [] : [this.emit("usage", "Claude provider usage reported.", {
+        usage, payload: { ...usage, usage_scope: "message", usage_receipt_id: this.messageReceiptId, input_tokens_include_cache: false },
+      })])];
     }
     if (type === "content_block_start") {
       const block = asRecord(event.content_block) || {};
@@ -159,9 +168,10 @@ export class ClaudeSdkProviderSession extends BaseProviderSession {
       return [];
     }
     if (type === "message_delta") {
-      const usage = normalizeUsage(event.usage);
+      this.messageUsage = { ...this.messageUsage, ...(asRecord(event.usage) || {}) };
+      const usage = normalizeUsage(this.messageUsage);
       return usage.availability === "unavailable" ? [] : [
-        this.emit("usage", "Claude provider usage reported.", { usage, payload: usage }),
+        this.emit("usage", "Claude provider usage reported.", { usage, payload: { ...usage, usage_scope: "message", usage_receipt_id: this.messageReceiptId || `message:${this.messageSequence}`, input_tokens_include_cache: false } }),
       ];
     }
     if (type === "error") {

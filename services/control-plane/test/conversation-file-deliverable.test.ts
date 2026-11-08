@@ -4,12 +4,24 @@ import { strFromU8, strToU8, unzipSync, zipSync } from "fflate";
 
 import { ArtifactWorkerError } from "../src/artifact-worker-runner.js";
 import { guardConversationArtifactClaims } from "../src/app.js";
-import { detectConversationFileDeliverableIntent } from "../src/conversation-file-deliverable-intent.js";
+import { detectConversationFileDeliverableIntent, requestedOutputFileName } from "../src/conversation-file-deliverable-intent.js";
 import { listConversationActions } from "../src/conversation-action-store.js";
 import { createSessionAttachment } from "../src/session-attachment-store.js";
 import { createSession, getSession, saveSession } from "../src/session-store.js";
 import { listUserSchedules } from "../src/user-schedule-store.js";
-import { getJson, postJson, resetTestRoot, startTestServer } from "./helpers.js";
+import { enqueueScheduleExecution, saveScheduleExecution } from "../src/user-schedule-execution-store.js";
+import { getJson, postJson, resetTestRoot, startTestServer, providerInstructionText } from "./helpers.js";
+
+test("file revisions select the requested output name instead of the source name", () => {
+  for (const request of [
+    "请读取上一轮实际生成的 single-agent-report.md 内容，在原方案基础上补充2条隐私边界，生成新的 single-agent-report-v2.md 可下载文件。",
+    "Read source.md, add privacy checks and write result.md. Base the result on source.md.",
+  ]) {
+    const expected = request.startsWith("Read") ? "result.md" : "single-agent-report-v2.md";
+    assert.equal(requestedOutputFileName(request), expected);
+    assert.equal(detectConversationFileDeliverableIntent(request)?.requestedOutputName, expected);
+  }
+});
 
 test("artifact claim guard accepts a real generated artifact owned by another Agent session", () => {
   resetTestRoot();
@@ -40,7 +52,7 @@ test("a follow-up document request uses the Session topic instead of a connectiv
     if (Number(body.max_tokens) === 1) {
       return new Response(JSON.stringify({ model: "glm-5.2", content: [{ type: "text", text: "OK" }], usage: {} }), { status: 200, headers: { "content-type": "application/json" } });
     }
-    const outputName = /Output file name:\s*([^\n]+)/u.exec(String(body.system || ""))?.[1]?.trim() || "sales-analysis.docx";
+    const outputName = /Output file name:\s*([^\n]+)/u.exec(providerInstructionText((body || {}) as Record<string, unknown>))?.[1]?.trim() || "sales-analysis.docx";
     return new Response(JSON.stringify({ model: "glm-5.2", content: [{ type: "text", text: `<my-mate-file name="${outputName}"># Sales analysis</my-mate-file>` }], usage: {} }), { status: 200, headers: { "content-type": "application/json" } });
   };
   const server = await startTestServer({
@@ -98,7 +110,7 @@ test("a polite request tail does not become the generated filename", async () =>
   const docx = Buffer.from(zipSync({ "[Content_Types].xml": strToU8("<Types/>"), "word/document.xml": strToU8("<document/>") }));
   const providerFetch: typeof fetch = async (_url, init) => {
     const body = JSON.parse(String(init?.body || "{}")) as Record<string, unknown>;
-    const outputName = /Output file name:\s*([^\n]+)/u.exec(String(body.system || ""))?.[1]?.trim() || "topic.docx";
+    const outputName = /Output file name:\s*([^\n]+)/u.exec(providerInstructionText((body || {}) as Record<string, unknown>))?.[1]?.trim() || "topic.docx";
     return new Response(JSON.stringify({ model: "glm-5.2", content: [{ type: "text", text: `<my-mate-file name="${outputName}"># Solar terms</my-mate-file>` }], usage: {} }), { status: 200, headers: { "content-type": "application/json" } });
   };
   const server = await startTestServer({
@@ -131,6 +143,85 @@ test("long pasted report content with incidental conversion language stays on an
   assert.equal(detectConversationFileDeliverableIntent(report), null);
 });
 
+test("explicit Markdown conversion is a downloadable text deliverable, while an ordinary report is not", () => {
+  const markdown = detectConversationFileDeliverableIntent("帮我转成 Markdown 吧");
+  assert.equal(markdown?.operation, "transform");
+  assert.equal(markdown?.outputFormat, "text");
+  assert.equal(markdown?.requestedExtension, "md");
+  assert.equal(detectConversationFileDeliverableIntent("导出一份调研报告")?.requestedExtension, "md");
+  assert.equal(detectConversationFileDeliverableIntent("帮我生成一份调研报告"), null);
+  assert.equal(detectConversationFileDeliverableIntent("请把调研结果汇总成一份报告"), null);
+  assert.equal(detectConversationFileDeliverableIntent("帮我生成一份 DOCX 报告")?.requestedExtension, "docx");
+  assert.equal(detectConversationFileDeliverableIntent("请输出 PDF")?.requestedExtension, "pdf");
+  assert.equal(detectConversationFileDeliverableIntent("汇总成简短 Markdown 答案。不要创建文件。输出 JSON 对象。"), null);
+  assert.equal(detectConversationFileDeliverableIntent("Return a Markdown answer; do not create a file."), null);
+  assert.equal(detectConversationFileDeliverableIntent("No web lookup or files are required. Let both workers reply naturally, not JSON. Do not create a Reviewer or a separate synthesis child. Give one short combined Markdown answer."), null);
+  assert.equal(detectConversationFileDeliverableIntent("Do not create a Reviewer. Export a Markdown report file.")?.requestedExtension, "md");
+  assert.equal(detectConversationFileDeliverableIntent("不要创建文件。另请导出一份 Markdown 报告")?.requestedExtension, "md");
+});
+
+test("Markdown conversion without an attachment creates a real downloadable file", async () => {
+  resetTestRoot();
+  const providerFetch: typeof fetch = async (_url, init) => {
+    const body = JSON.parse(String(init?.body || "{}")) as Record<string, unknown>;
+    if (Number(body.max_tokens) === 1) {
+      return new Response(JSON.stringify({ model: "glm-5.2", content: [{ type: "text", text: "OK" }], usage: {} }), { status: 200, headers: { "content-type": "application/json" } });
+    }
+    const outputName = /Output file name:\s*([^\n]+)/u.exec(providerInstructionText((body || {}) as Record<string, unknown>))?.[1]?.trim() || "report.md";
+    return new Response(JSON.stringify({
+      model: "glm-5.2",
+      content: [{ type: "text", text: `<my-mate-file name="${outputName}"># 四城人口调研报告\n\n这是 Markdown 文件内容。</my-mate-file>` }],
+      usage: {},
+    }), { status: 200, headers: { "content-type": "application/json" } });
+  };
+  const server = await startTestServer({
+    doctor: { fetchImpl: providerFetch },
+    conversation: { fetchImpl: providerFetch },
+  });
+  try {
+    await postJson(`${server.baseUrl}/api/registry/provider-connections`, {
+      connection_id: "markdown-conversion-glm",
+      name: "Markdown Conversion GLM",
+      agent_runtime: "glm",
+      provider: "anthropic-compatible",
+      protocol: "anthropic-messages",
+      base_url: "https://provider.example",
+      models: ["glm-5.2"],
+      default_model: "glm-5.2",
+      credential_source: "managed",
+      credential_env: "GLM_API_KEY",
+      api_key: "markdown-conversion-secret",
+      status: "active",
+      metadata: {},
+    });
+    await postJson(`${server.baseUrl}/api/registry/provider-connections/markdown-conversion-glm/test`, {});
+    const created = await postJson(`${server.baseUrl}/api/sessions`, {
+      initial_message: "四城人口年龄结构调研报告",
+      provider_connection_id: "markdown-conversion-glm",
+      model: "glm-5.2",
+      defer_conversation_reply: true,
+    });
+    const sessionId = String(created.body.session.session_id);
+    const turn = await postJson(`${server.baseUrl}/api/sessions/${sessionId}/messages`, {
+      content: "帮我转成 Markdown 吧",
+      provider_connection_id: "markdown-conversion-glm",
+      model: "glm-5.2",
+    });
+    assert.equal(turn.status, 201, JSON.stringify(turn.body));
+    const detail = await getJson(`${server.baseUrl}/api/sessions/${sessionId}`);
+    const artifact = (detail.body.messages as Array<Record<string, any>>).find(
+      (message) => message.kind === "artifact_card" && String(message.content?.name || "").toLowerCase().endsWith(".md"),
+    );
+    assert.ok(artifact, "Markdown conversion must persist an artifact card");
+    assert.match(String(artifact?.content?.storage_uri || ""), /\/download$/u);
+    const download = await fetch(`${server.baseUrl}${artifact?.content?.storage_uri}`);
+    assert.equal(download.status, 200);
+    assert.equal(await download.text(), "# 四城人口调研报告\n\n这是 Markdown 文件内容。");
+  } finally {
+    await server.close();
+  }
+});
+
 test("unknown artifact extensions are not treated as supported Worker output", () => {
   const request = "请生成研报.bin";
   const intent = detectConversationFileDeliverableIntent(request);
@@ -159,7 +250,7 @@ test("attachment translation repairs acknowledgement-only replies and returns a 
         headers: { "content-type": "application/json" },
       });
     }
-    const system = String(body.system || "");
+    const system = providerInstructionText((body || {}) as Record<string, unknown>);
     const wantsFrench = /Target language: French\./u.test(system);
     const modifiesChinese = /Modify the complete source file guide-zh\.md/u.test(system);
     const modifiesFrench = /Modify the complete source file guide-fr\.md/u.test(system);
@@ -269,7 +360,7 @@ test("attachment translation repairs acknowledgement-only replies and returns a 
     });
     assert.equal(turn.status, 201);
     assert.equal(conversationCalls, 3);
-    assert.match(String(providerRequests.at(-1)?.system || ""), /semantic repair round 2/i);
+    assert.match(providerInstructionText((providerRequests.at(-1) || {}) as Record<string, unknown>), /semantic repair round 2/i);
 
     const detail = await getJson(`${server.baseUrl}/api/sessions/${sessionId}`);
     assert.equal(detail.body.session.status, "completed");
@@ -323,8 +414,8 @@ test("attachment translation repairs acknowledgement-only replies and returns a 
     });
     assert.equal(frenchTurn.status, 201);
     assert.equal(conversationCalls, 4);
-    assert.match(String(providerRequests.at(-1)?.system || ""), /Transform the complete source file guide-zh\.md/);
-    assert.match(String(providerRequests.at(-1)?.system || ""), /File: guide-zh\.md/);
+    assert.match(providerInstructionText((providerRequests.at(-1) || {}) as Record<string, unknown>), /Transform the complete source file guide-zh\.md/);
+    assert.match(providerInstructionText((providerRequests.at(-1) || {}) as Record<string, unknown>), /File: guide-zh\.md/);
 
     const frenchDetail = await getJson(`${server.baseUrl}/api/sessions/${sessionId}`);
     const frenchMessages = frenchDetail.body.messages as Array<Record<string, any>>;
@@ -364,10 +455,10 @@ test("attachment translation repairs acknowledgement-only replies and returns a 
     });
     assert.equal(modificationTurn.status, 201);
     assert.equal(conversationCalls, 5);
-    assert.match(String(providerRequests.at(-1)?.system || ""), /Modify the complete source file guide-zh\.md/);
-    assert.match(String(providerRequests.at(-1)?.system || ""), /Output file name: guide-zh\.md/);
-    assert.doesNotMatch(String(providerRequests.at(-1)?.system || ""), /Modify the complete source file guide-fr\.md/);
-    assert.doesNotMatch(String(providerRequests.at(-1)?.system || ""), /Target language:/);
+    assert.match(providerInstructionText((providerRequests.at(-1) || {}) as Record<string, unknown>), /Modify the complete source file guide-zh\.md/);
+    assert.match(providerInstructionText((providerRequests.at(-1) || {}) as Record<string, unknown>), /Output file name: guide-zh\.md/);
+    assert.doesNotMatch(providerInstructionText((providerRequests.at(-1) || {}) as Record<string, unknown>), /Modify the complete source file guide-fr\.md/);
+    assert.doesNotMatch(providerInstructionText((providerRequests.at(-1) || {}) as Record<string, unknown>), /Target language:/);
 
     const modifiedDetail = await getJson(`${server.baseUrl}/api/sessions/${sessionId}`);
     const modifiedMessages = modifiedDetail.body.messages as Array<Record<string, any>>;
@@ -408,8 +499,8 @@ test("attachment translation repairs acknowledgement-only replies and returns a 
     });
     assert.equal(explicitTargetTurn.status, 201);
     assert.equal(conversationCalls, 6);
-    assert.match(String(providerRequests.at(-1)?.system || ""), /Modify the complete source file guide-zh\.md/);
-    assert.doesNotMatch(String(providerRequests.at(-1)?.system || ""), /Modify the complete source file guide-fr\.md/);
+    assert.match(providerInstructionText((providerRequests.at(-1) || {}) as Record<string, unknown>), /Modify the complete source file guide-zh\.md/);
+    assert.doesNotMatch(providerInstructionText((providerRequests.at(-1) || {}) as Record<string, unknown>), /Modify the complete source file guide-fr\.md/);
 
     const explicitDetail = await getJson(`${server.baseUrl}/api/sessions/${sessionId}`);
     const explicitMessages = explicitDetail.body.messages as Array<Record<string, any>>;
@@ -434,8 +525,8 @@ test("attachment translation repairs acknowledgement-only replies and returns a 
     });
     assert.equal(frenchTocTurn.status, 201);
     assert.equal(conversationCalls, 7);
-    assert.match(String(providerRequests.at(-1)?.system || ""), /Modify the complete source file guide-fr\.md/);
-    assert.doesNotMatch(String(providerRequests.at(-1)?.system || ""), /Modify the complete source file guide-zh\.md/);
+    assert.match(providerInstructionText((providerRequests.at(-1) || {}) as Record<string, unknown>), /Modify the complete source file guide-fr\.md/);
+    assert.doesNotMatch(providerInstructionText((providerRequests.at(-1) || {}) as Record<string, unknown>), /Modify the complete source file guide-zh\.md/);
 
     const frenchTocDetail = await getJson(`${server.baseUrl}/api/sessions/${sessionId}`);
     const frenchTocMessages = frenchTocDetail.body.messages as Array<Record<string, any>>;
@@ -477,7 +568,7 @@ test("ambiguous file targets use a structured model decision and inject only the
         usage: { input_tokens: 1, output_tokens: 1 },
       }), { status: 200, headers: { "content-type": "application/json" } });
     }
-    const system = String(body.system || "");
+    const system = providerInstructionText((body || {}) as Record<string, unknown>);
     providerSystems.push(system);
     if (system.includes("SOURCE_FILE_SELECTION")) {
       return new Response(JSON.stringify({
@@ -597,7 +688,7 @@ test("file language falls back to structured model intent when wording is outsid
         usage: { input_tokens: 1, output_tokens: 1 },
       }), { status: 200, headers: { "content-type": "application/json" } });
     }
-    const system = String(body.system || "");
+    const system = providerInstructionText((body || {}) as Record<string, unknown>);
     providerSystems.push(system);
     if (system.includes("FILE_OPERATION_CLASSIFICATION")) {
       return new Response(JSON.stringify({
@@ -718,7 +809,7 @@ test("web URLs are not misclassified as file extensions before the conversation 
         usage: { input_tokens: 1, output_tokens: 1 },
       }), { status: 200, headers: { "content-type": "application/json" } });
     }
-    providerSystems.push(String(body.system || ""));
+    providerSystems.push(providerInstructionText((body || {}) as Record<string, unknown>));
     return new Response(JSON.stringify({
       model: "glm-5.2",
       stop_reason: "end_turn",
@@ -767,7 +858,10 @@ test("web URLs are not misclassified as file extensions before the conversation 
       model: "glm-5.2",
     });
     assert.equal(turn.status, 201);
-    assert.ok(providerSystems.length > 1, "An unfinished Provider response should use the bounded semantic continuation path.");
+    assert.equal(providerSystems.length, 1, "A normal stop must not trigger a hidden semantic retry or file classification.");
+    const detail = await getJson(`${server.baseUrl}/api/sessions/${sessionId}`);
+    const reply = [...detail.body.messages].reverse().find((message: { content?: Record<string, unknown> }) => message.content?.response_source === "provider");
+    assert.ok(reply?.content.completion_contract.evidence_warnings?.length, "missing retrieved facts must remain visible as evidence limitations");
     assert.equal(providerSystems.every((system) => !/FILE_OPERATION_CLASSIFICATION|SOURCE_FILE_SELECTION/u.test(system)), true);
   } finally {
     await server.close();
@@ -868,6 +962,9 @@ test("deferred Excel requests create a one-time schedule before file generation"
   let conversationRound = 0;
   const providerFetch: typeof fetch = async (_url, init) => {
     const body = JSON.parse(String(init?.body || "{}")) as Record<string, unknown>;
+    if (JSON.stringify(body).includes("INTENT_ROUTER_V1")) {
+      return new Response(JSON.stringify({ model: "glm-5.2", stop_reason: "end_turn", content: [{ type: "text", text: JSON.stringify({ intent: "capture_goal", confidence: 1, directive_text: "5 minutes later, create an Excel document listing vegetables for the twelve solar terms." }) }] }), { status: 200, headers: { "content-type": "application/json" } });
+    }
     if (Number(body.max_tokens) === 1) {
       return new Response(JSON.stringify({ model: "glm-5.2", stop_reason: "end_turn", content: [{ type: "text", text: "OK" }] }), { status: 200, headers: { "content-type": "application/json" } });
     }
@@ -1010,11 +1107,14 @@ test("deferred Excel requests fall back to a one-time schedule when the model on
     });
     const scheduledInvocationSessionId = String(scheduledInvocationCreated.body.session.session_id);
     const scheduledInvocationSession = getSession(scheduledInvocationSessionId)!;
+    const parentSchedule = listUserSchedules("default")[0]!;
+    const parentExecution = enqueueScheduleExecution({ schedule: parentSchedule, scheduledFor: new Date().toISOString(), occurrenceKey: "fixture:scheduled-followup", context: null });
+    saveScheduleExecution(parentExecution, { phase: "observing", dispatched: true, run: { ...parentExecution.run, session_id: scheduledInvocationSessionId, status: "running" } });
     scheduledInvocationSession.metadata = {
       ...(scheduledInvocationSession.metadata || {}),
       schedule_invocation: true,
-      schedule_id: "schedule_parent",
-      schedule_run_id: "schedule_run_parent",
+      schedule_id: parentSchedule.schedule_id,
+      schedule_run_id: parentExecution.run.run_id,
     };
     saveSession(scheduledInvocationSession);
     const scheduledInvocationTurn = await postJson(`${server.baseUrl}/api/sessions/${scheduledInvocationSessionId}/messages`, {
@@ -1228,7 +1328,7 @@ test("document-to-Excel requests create a real XLSX artifact instead of stopping
     });
     assert.equal(turn.status, 201);
     assert.equal(conversationCalls, 1);
-    assert.match(String(providerRequests[0]?.system || ""), /server will create the XLSX binary/i);
+    assert.match(providerInstructionText((providerRequests[0] || {}) as Record<string, unknown>), /server will create the XLSX binary/i);
     assert.doesNotMatch(JSON.stringify(turn.body), /\u6211\u73b0\u5728\u5f00\u59cb\u751f\u6210/u);
 
     const detail = await getJson(`${server.baseUrl}/api/sessions/${sessionId}`);
@@ -1354,8 +1454,8 @@ test("new Excel requests without attachments create a real XLSX artifact", async
     });
     assert.equal(turn.status, 201);
     assert.equal(providerRequests.length, 1);
-    assert.match(String(providerRequests[0]?.system || ""), /Create a complete new file/i);
-    assert.match(String(providerRequests[0]?.system || ""), /server will create the XLSX binary/i);
+    assert.match(providerInstructionText((providerRequests[0] || {}) as Record<string, unknown>), /Create a complete new file/i);
+    assert.match(providerInstructionText((providerRequests[0] || {}) as Record<string, unknown>), /server will create the XLSX binary/i);
 
     const detail = await getJson(`${server.baseUrl}/api/sessions/${sessionId}`);
     assert.equal(detail.body.session.status, "completed");
@@ -1436,7 +1536,7 @@ test("one natural-language turn generates both Excel and PDF artifacts before co
         usage: { input_tokens: 1, output_tokens: 1 },
       }), { status: 200, headers: { "content-type": "application/json" } });
     }
-    const system = String(body.system || "");
+    const system = providerInstructionText((body || {}) as Record<string, unknown>);
     generationSystems.push(system);
     const isSpreadsheet = /Output file name: 二十四节气和对应要吃的时蔬\.xlsx/u.test(system);
     const outputName = /Output file name:\s*([^\n]+)/u.exec(system)?.[1]?.trim() || "二十四节气和对应要吃的时蔬.pdf";
@@ -1644,7 +1744,7 @@ test("a completeness follow-up resumes only the missing artifact and keeps the T
         usage: { input_tokens: 1, output_tokens: 1 },
       }), { status: 200, headers: { "content-type": "application/json" } });
     }
-    const system = String(body.system || "");
+    const system = providerInstructionText((body || {}) as Record<string, unknown>);
     const isFileGeneration = /Output file name:/u.test(system);
     const isSpreadsheet = /Output file name: 二十四节气和对应要吃的时蔬\.xlsx/u.test(system);
     if (isSpreadsheet) spreadsheetGenerations += 1;
@@ -1997,7 +2097,7 @@ test("handwritten PDF payloads are rejected and repaired before the Artifact Wor
       }), { status: 200, headers: { "content-type": "application/json" } });
     }
     generationCalls += 1;
-    generationSystems.push(String(body.system || ""));
+    generationSystems.push(providerInstructionText((body || {}) as Record<string, unknown>));
     const text = generationCalls === 1
       ? [
           '<my-mate-file name="solar-terms.pdf">',
@@ -2294,7 +2394,7 @@ test("artifact progress promises remain incomplete when no verified output exist
         usage: { input_tokens: 1, output_tokens: 1 },
       }), { status: 200, headers: { "content-type": "application/json" } });
     }
-    const system = JSON.stringify(body.system || "");
+    const system = JSON.stringify(providerInstructionText(body as Record<string, unknown>));
     const text = system.includes("FILE_OPERATION_CLASSIFICATION")
       ? '{"operation":"none","output_format":"worker","target_language_code":null,"requested_output_name":null,"confidence":0.99,"reason":"question only"}'
       : "请稍等，正在生成 PDF 文件。";
@@ -2460,7 +2560,7 @@ test("new code files are generated without requiring a source attachment", async
         usage: { input_tokens: 1, output_tokens: 1 },
       }), { status: 200, headers: { "content-type": "application/json" } });
     }
-    generationSystem = String(body.system || "");
+    generationSystem = providerInstructionText((body || {}) as Record<string, unknown>);
     const text = '<my-mate-file name="Main.java">public class Main { public static void main(String[] args) {} }\n</my-mate-file>';
     return new Response([
       'event: message_start\ndata: {"type":"message_start","message":{"model":"glm-5.2","usage":{"input_tokens":20}}}\n\n',

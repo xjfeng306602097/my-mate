@@ -9,7 +9,19 @@ Thumbs.db
 # Local assistant/tool state
 .codex-logs/
 .codex-tmp/
+.codex-patch.txt
 .claude/*.local.json
+.playwright/
+.playwright-mcp/
+.auth/
+playwright-report/
+test-results/
+blob-report/
+storage-state.json
+storageState.json
+Cookies
+Login Data
+Local State
 
 # Environment and secrets
 .env
@@ -20,6 +32,20 @@ Thumbs.db
 **/.npmrc
 !.npmrc.example
 !**/.npmrc.example
+.ssh/
+id_rsa
+id_ed25519
+*.pem
+*.key
+*.p12
+*.pfx
+*.jks
+*.keystore
+# Public React Native development key only; production signing keys stay local.
+!apps/mobile/android/app/debug.keystore
+control-plane-provider-key.json
+studio-bearer-token.json
+*.har
 
 # Dependencies
 node_modules/
@@ -34,6 +60,7 @@ yarn-debug.log*
 yarn-error.log*
 
 # Temporary workspace output
+/docs/
 tmp/
 tmp-*
 .tmp-*
@@ -43,6 +70,16 @@ tmp-*
 output/
 docs/evidence/
 apps/studio/docs/evidence/
+docs/reviews/
+docs/verification-evidence-index.json
+
+# Local research checkouts and retired standalone demos
+research/
+prototypes/
+Claude outputs/
+apps/studio/scripts/uiux-review/
+pelican-bike.html
+pelican-bicycle.html
 services/control-plane/full-test-output.txt
 services/control-plane/_debug-*.ts
 
@@ -86,9 +123,18 @@ apps/desktop/runtime/
 apps/desktop/release/
 
 # Local runtime persistence
+*.db
+*.db-shm
+*.db-wal
+*.db-journal
+*.sqlite
+*.sqlite-shm
+*.sqlite-wal
+*.sqlite-journal
 *.sqlite3
 *.sqlite3-shm
 *.sqlite3-wal
+*.sqlite3-journal
 services/execution-adapter/data/
 services/execution-adapter/dist/
 # Runtime records are always ignored by default. Tracked seed records are

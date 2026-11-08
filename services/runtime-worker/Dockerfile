@@ -6,6 +6,12 @@ ARG MY_MATE_NPM_REGISTRY
 ARG MY_MATE_NPM_LOGLEVEL
 
 WORKDIR /app
+RUN apk add --no-cache build-base linux-headers
+COPY packages/execution-runtime ./packages/execution-runtime
+RUN --mount=type=cache,id=my-mate-runtime-worker-npm,target=/root/.npm \
+    npm --prefix packages/execution-runtime ci --no-audit --no-fund --registry="${MY_MATE_NPM_REGISTRY}" \
+    && npm --prefix packages/execution-runtime run build \
+    && cc -static -O2 -Wall -Wextra -Werror packages/execution-runtime/native/landlock-run.c -o /my-mate-sandbox
 
 COPY openapi/control-plane.openapi.yaml ./openapi/control-plane.openapi.yaml
 COPY packages/shared-types ./packages/shared-types
@@ -32,6 +38,7 @@ ARG MY_MATE_BUILD_DATE=unknown
 ARG MY_MATE_BUILD_SOURCE=unknown
 
 LABEL io.my-mate.runtime-worker="true" \
+      org.opencontainers.image.licenses="MIT" \
       io.my-mate.runtime-protocol="my_mate_runtime_v1" \
       io.my-mate.runtime-worker.version="${MY_MATE_RUNTIME_WORKER_VERSION}" \
       org.opencontainers.image.title="My Mate Runtime Worker" \
@@ -48,6 +55,7 @@ ENV MY_MATE_RUNTIME_WORKER_IMAGE=${MY_MATE_RUNTIME_WORKER_IMAGE}
 ENV MY_MATE_BUILD_REVISION=${MY_MATE_BUILD_REVISION}
 ENV MY_MATE_BUILD_DATE=${MY_MATE_BUILD_DATE}
 ENV MY_MATE_BUILD_SOURCE=${MY_MATE_BUILD_SOURCE}
+ENV MY_MATE_NATIVE_SANDBOX=landlock
 ENV PATH="/app/services/runtime-worker/node_modules/.bin:${PATH}"
 
 WORKDIR /app/services/runtime-worker
@@ -55,7 +63,7 @@ WORKDIR /app/services/runtime-worker
 # Used only by the privileged, short-lived network-namespace enforcer. The
 # Worker itself continues to run as `node` with all capabilities dropped.
 USER root
-RUN apk add --no-cache iptables
+RUN apk add --no-cache iptables python3 py3-pip
 COPY services/runtime-worker/egress-enforcer.sh /usr/local/bin/runtime-worker-egress-enforcer
 COPY services/runtime-worker/egress-enforcer-check.sh /usr/local/bin/runtime-worker-egress-enforcer-check
 RUN chmod 0755 /usr/local/bin/runtime-worker-egress-enforcer /usr/local/bin/runtime-worker-egress-enforcer-check
@@ -64,6 +72,10 @@ COPY --from=build /app/services/runtime-worker/package.json ./package.json
 COPY --from=build /app/services/runtime-worker/node_modules ./node_modules
 COPY --from=build /app/services/runtime-worker/dist ./dist
 COPY --from=build /app/packages/shared-types /app/packages/shared-types
+COPY --from=build /app/packages/execution-runtime/package.json /app/packages/execution-runtime/package.json
+COPY --from=build /app/packages/execution-runtime/dist /app/packages/execution-runtime/dist
+COPY --from=build /my-mate-sandbox /usr/local/bin/my-mate-sandbox
+COPY LICENSE THIRD_PARTY_NOTICES.md /app/
 
 RUN mkdir -p /workspace && chown -R node:node /app /workspace
 

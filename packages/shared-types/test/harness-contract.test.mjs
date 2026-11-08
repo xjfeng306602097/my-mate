@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { isSensitiveWorkspacePath, normalizeWorkspacePathScope, workspacePathAllowed } from "../dist/workspace-path-scope.js";
 import {
   CONVERSATION_TURN_PROTOCOL_VERSION,
   RUNTIME_PROTOCOL_VERSION,
@@ -7,15 +8,39 @@ import {
 import {
   HARNESS_CONTRACT_FIXTURE,
   HARNESS_CONTRACT_VERSION,
+  workspaceCommandArguments,
   conversationTurnMessageIdempotencyKey,
   validateHarnessContractFixture,
 } from "../dist/harness-contract.js";
+
+test("workspace shell execution fails fast without rewriting scripts or direct executable arguments", () => {
+  assert.deepEqual(workspaceCommandArguments("sh", ["-c", "false; echo done"]), ["-ec", "false; echo done"]);
+  assert.deepEqual(workspaceCommandArguments("bash", ["-lc", "false | cat"]), ["-o", "pipefail", "-elc", "false | cat"]);
+  assert.deepEqual(workspaceCommandArguments("sh", ["-ec", "echo done"]), ["-ec", "echo done"]);
+  assert.deepEqual(workspaceCommandArguments("node", ["-c", "script.js"]), ["-c", "script.js"]);
+});
 
 test("harness contract fixture is valid and negotiates the shared protocols", () => {
   assert.deepEqual(validateHarnessContractFixture(), []);
   assert.equal(HARNESS_CONTRACT_FIXTURE.contract_version, HARNESS_CONTRACT_VERSION);
   assert.equal(HARNESS_CONTRACT_FIXTURE.protocol.runtime, RUNTIME_PROTOCOL_VERSION);
   assert.equal(HARNESS_CONTRACT_FIXTURE.protocol.conversation_turn, CONVERSATION_TURN_PROTOCOL_VERSION);
+});
+
+test("Workspace template defaults never override explicit Agent denies or real-secret protection", () => {
+  const scope = normalizeWorkspacePathScope(null, { read: true, write: true });
+  for (const name of [".env.example", ".env.sample", ".env.template", ".env.dist", ".env.production.example"]) {
+    const relative = `frontend/${name}`;
+    assert.equal(isSensitiveWorkspacePath(relative), false);
+    assert.equal(workspacePathAllowed(relative, "read", [scope]), true);
+    assert.equal(workspacePathAllowed(relative, "write", [scope]), true);
+    assert.equal(workspacePathAllowed(relative, "write", [{ ...scope, deny_globs: ["**/.env.*"] }]), false);
+  }
+  for (const relative of [".env", "frontend/.env.local", "frontend/.env.production", "secrets/.env.example", ".ssh/id_rsa", "frontend/key.pem"]) {
+    assert.equal(isSensitiveWorkspacePath(relative), true);
+    assert.equal(workspacePathAllowed(relative, "read", [scope]), false);
+    assert.equal(workspacePathAllowed(relative, "write", [scope]), false);
+  }
 });
 
 test("turn message idempotency keys are stable and sequence is monotonic", () => {

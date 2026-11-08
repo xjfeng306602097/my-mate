@@ -10,7 +10,41 @@ concurrency:
   group: ci-${{ github.ref }}
   cancel-in-progress: true
 
+permissions:
+  contents: read
+
 jobs:
+  secrets:
+    name: Source and Git history secret scan
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Reject private files in the source tree
+        run: node scripts/check-source-hygiene.mjs
+      - name: Install pinned Gitleaks CLI
+        shell: bash
+        run: |
+          curl --fail --location --retry 3 --max-time 120 \
+            https://github.com/gitleaks/gitleaks/releases/download/v8.30.1/gitleaks_8.30.1_linux_x64.tar.gz \
+            --output "$RUNNER_TEMP/gitleaks.tar.gz"
+          echo "551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb  $RUNNER_TEMP/gitleaks.tar.gz" | sha256sum --check
+          mkdir "$RUNNER_TEMP/gitleaks-bin"
+          tar -xzf "$RUNNER_TEMP/gitleaks.tar.gz" -C "$RUNNER_TEMP/gitleaks-bin" gitleaks
+          echo "$RUNNER_TEMP/gitleaks-bin" >> "$GITHUB_PATH"
+      - name: Scan history and distributed source
+        shell: bash
+        run: |
+          gitleaks git . --log-opts="--all" --redact --no-banner
+          mkdir "$RUNNER_TEMP/my-mate-source"
+          git archive HEAD | tar -x -C "$RUNNER_TEMP/my-mate-source"
+          gitleaks dir "$RUNNER_TEMP/my-mate-source" --config "$GITHUB_WORKSPACE/.gitleaks.toml" --redact --no-banner
+
   quality-gate:
     name: Repository contracts and quality gate
     runs-on: ubuntu-latest
@@ -24,6 +58,7 @@ jobs:
           node-version: 22.12.0
           cache: npm
           cache-dependency-path: |
+            packages/execution-runtime/package-lock.json
             packages/shared-types/package-lock.json
             services/runtime-worker/package-lock.json
             services/control-plane/package-lock.json
@@ -34,6 +69,7 @@ jobs:
             apps/desktop/package-lock.json
       - name: Install workspace dependencies
         run: |
+          npm ci --prefix packages/execution-runtime
           npm ci --prefix packages/shared-types
           npm ci --prefix services/runtime-worker
           npm ci --prefix services/control-plane
@@ -42,6 +78,13 @@ jobs:
           npm ci --prefix apps/mobile
           npm ci --prefix apps/studio
           npm ci --prefix apps/desktop
+      - name: Audit supported Alpha runtime dependencies
+        shell: bash
+        run: |
+          # Mobile SDK upgrades and binary acceptance are tracked separately in SECURITY.md.
+          for module in packages/shared-types services/runtime-worker services/control-plane services/api-gateway apps/cli apps/studio apps/desktop; do
+            npm audit --prefix "$module" --omit=dev --audit-level=high
+          done
       - name: Run static checks
         run: |
           npm run check:node
@@ -72,10 +115,12 @@ jobs:
       fail-fast: false
       matrix:
         include:
+          - { module: packages/execution-runtime, os: ubuntu-latest }
           - { module: packages/shared-types, os: ubuntu-latest }
           - { module: services/runtime-worker, os: ubuntu-latest }
           - { module: services/control-plane, os: ubuntu-latest }
           - { module: services/api-gateway, os: ubuntu-latest }
+          - { module: services/phone-link, os: ubuntu-latest }
           - { module: apps/cli, os: ubuntu-latest }
           - { module: apps/mobile, os: ubuntu-latest }
           - { module: apps/studio, os: ubuntu-latest }
@@ -87,14 +132,16 @@ jobs:
           node-version: 22.12.0
           cache: npm
           cache-dependency-path: |
+            packages/execution-runtime/package-lock.json
             packages/shared-types/package-lock.json
             services/control-plane/package-lock.json
             ${{ matrix.module }}/package-lock.json
       - name: Install shared contracts and module
         shell: bash
         run: |
+          npm ci --prefix packages/execution-runtime
           npm ci --prefix packages/shared-types
-          if [ '${{ matrix.module }}' != 'packages/shared-types' ]; then
+          if [ '${{ matrix.module }}' != 'packages/shared-types' ] && [ '${{ matrix.module }}' != 'packages/execution-runtime' ]; then
             npm ci --prefix '${{ matrix.module }}'
           fi
           # Gateway integration tests start a real Control Plane from its source.
@@ -118,6 +165,7 @@ jobs:
           node-version: 22.12.0
           cache: npm
           cache-dependency-path: |
+            packages/execution-runtime/package-lock.json
             packages/shared-types/package-lock.json
             services/runtime-worker/package-lock.json
             services/control-plane/package-lock.json
@@ -128,6 +176,7 @@ jobs:
             apps/desktop/package-lock.json
       - name: Install workspace dependencies
         run: |
+          npm ci --prefix packages/execution-runtime
           npm ci --prefix packages/shared-types
           npm ci --prefix services/runtime-worker
           npm ci --prefix services/control-plane
@@ -139,8 +188,10 @@ jobs:
       - name: Run verification and generate report
         run: npm run verification
       - name: Upload verification report
+        if: always()
         uses: actions/upload-artifact@v4
         with:
           name: verification-report-${{ github.sha }}
           path: output/verification/
+          if-no-files-found: error
           retention-days: 30

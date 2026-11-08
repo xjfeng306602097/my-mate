@@ -4,6 +4,43 @@ import { pendingAgentDagGateForStep } from "./task-workspace-model.js";
 
 const UNREAD_TOPOLOGY_PREFIX = "Unsupported explicit topology statement: ";
 
+export function conversationEvidenceWarningPresentation(contract) {
+  const warnings = [...new Set((contract?.evidence_warnings || []).filter(warning => typeof warning === "string" && warning.trim()))];
+  if (contract?.status !== "satisfied" || !warnings.length) return null;
+  // Receipt warnings describe failed attempts; the provider records missing
+  // final evidence separately. Tool success counts cannot establish verification.
+  const attemptsOnly = warnings.every(warning => /^\w+: [\w.-]+\. The failed receipt is retained; it does not verify the requested facts\.$/u.test(warning));
+  return {
+    status: "completed", tone: attemptsOnly ? "info" : "warn",
+    title: attemptsOnly ? "回复已生成，部分工具尝试失败" : "部分信息尚未核实",
+    detail: attemptsOnly ? "具体失败原因可展开工具记录查看。" : "现有来源不足以核实部分信息，请结合回复中的说明和来源确认，或稍后重试。",
+    successful: (contract.successful_action_ids || []).length,
+    failed: (contract.failed_action_ids || []).length,
+    warnings,
+  };
+}
+
+export function renderConversationCompletionMarkup(presentation, escapeHtml, isActionLoading) {
+  if (!presentation) return "";
+  const evidence = [
+    presentation.successful ? `${presentation.successful} completed step${presentation.successful === 1 ? "" : "s"}` : "",
+    presentation.failed ? `${presentation.failed} failed step${presentation.failed === 1 ? "" : "s"}` : "",
+  ].filter(Boolean).join(" / ");
+  const diagnostics = presentation.warnings
+    ? `<details class="conversation-completion-diagnostics"><summary>查看执行详情</summary><small>${escapeHtml(`工具调用：${presentation.successful} 次成功，${presentation.failed} 次失败`)}</small>${presentation.warnings.map(warning => `<small>${escapeHtml(warning)}</small>`).join("")}</details>`
+    : evidence ? `<small class="conversation-completion-evidence">${escapeHtml(evidence)}; progress is saved</small>` : "";
+  return `<aside class="conversation-completion-notice ${escapeHtml(presentation.tone)}" role="status">
+    <span class="status-dot ${escapeHtml(presentation.tone)}"></span>
+    <span><strong>${escapeHtml(presentation.title)}</strong><small>${escapeHtml(presentation.detail)}</small>${diagnostics}${presentation.resumeDagId ? `<button type="button" class="secondary conversation-completion-action" data-action="resume-task-agents" data-dag-id="${escapeHtml(presentation.resumeDagId)}" ${isActionLoading("task-agent-dag-resume", presentation.resumeDagId) ? "disabled" : ""}>Resume Agents</button>` : ""}${presentation.summaryDagId ? `<button type="button" class="secondary conversation-completion-action" data-action="retry-task-summary" data-dag-id="${escapeHtml(presentation.summaryDagId)}" ${isActionLoading("task-agent-dag-summary", presentation.summaryDagId) ? "disabled" : ""}>Retry final summary</button>` : ""}</span>
+  </aside>`;
+}
+
+export function renderTaskDagControl(dag, saving, escapeHtml) {
+  if (!["running", "paused"].includes(dag?.status)) return "";
+  const paused = dag.status === "paused";
+  return `<button type="button" class="secondary compact-button" data-action="${paused ? "resume" : "pause"}-agent-dag" data-dag-id="${escapeHtml(dag.dag_id)}" ${saving ? "disabled" : ""}>${paused ? "Resume Agents" : "Pause Agents"}</button>`;
+}
+
 /** Buttons for a recovery gate, from the choices the gate itself offers. */
 export function renderRecoveryGateMarkup(step, dagId, escapeHtml) {
   const choices = Array.isArray(step?.gate_choices) ? step.gate_choices : [];

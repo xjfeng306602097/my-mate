@@ -1,9 +1,0 @@
-{
-  "name": "task-board-prototype",
-  "version": "0.1.0",
-  "private": true,
-  "description": "My Mate 任务看板设计原型 v1（纯静态，零依赖）",
-  "scripts": {
-    "dev": "node server.mjs"
-  }
-}

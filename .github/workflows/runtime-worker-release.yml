@@ -25,6 +25,7 @@ jobs:
           node-version: 22.12.0
           cache: npm
           cache-dependency-path: |
+            packages/execution-runtime/package-lock.json
             packages/shared-types/package-lock.json
             services/runtime-worker/package-lock.json
             services/control-plane/package-lock.json
@@ -32,6 +33,7 @@ jobs:
             apps/cli/package-lock.json
       - name: Install release-gate dependencies
         run: |
+          npm ci --prefix packages/execution-runtime
           npm ci --prefix packages/shared-types
           npm ci --prefix services/runtime-worker
           npm ci --prefix services/control-plane

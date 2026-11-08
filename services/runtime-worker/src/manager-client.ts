@@ -32,6 +32,8 @@ import {
   type WorkerEvidence,
   type WorkerEvent,
   type WorkerToManagerMessage,
+  type RuntimeWorkerToolCall,
+  type RuntimeWorkerToolResult,
 } from "./types.js";
 
 export interface RuntimeWorkerManagerClientOptions {
@@ -97,6 +99,12 @@ export class RuntimeWorkerManagerClient {
   private readonly outboundQueue: WorkerToManagerMessage[] = [];
   private readonly maxOutboundQueue = 4096;
   private messageChain: Promise<void> = Promise.resolve();
+  private readonly pendingTools = new Map<string, { jobId: string; bridgeId: string; resolve: (result: RuntimeWorkerToolResult) => void; reject: (error: Error) => void }>();
+
+  private rejectPendingTools(reason: string): void {
+    for (const pending of this.pendingTools.values()) pending.reject(new Error(reason));
+    this.pendingTools.clear();
+  }
 
   constructor(private readonly options: RuntimeWorkerManagerClientOptions) {}
 
@@ -107,6 +115,8 @@ export class RuntimeWorkerManagerClient {
 
   stop(): void {
     this.stopping = true;
+    this.activeAbortController?.abort("Worker transport stopped.");
+    this.rejectPendingTools("Worker tool bridge stopped; outstanding outcomes require review.");
     this.registered = false;
     this.stopHeartbeat();
     if (this.reconnectTimer) {
@@ -129,6 +139,8 @@ export class RuntimeWorkerManagerClient {
       this.messageChain = this.messageChain.then(task, task);
     });
     socket.on("close", () => {
+      if (this.pendingTools.size) this.activeAbortController?.abort("Worker tool bridge disconnected with an unknown action outcome.");
+      this.rejectPendingTools("Worker tool bridge disconnected; outstanding outcomes require review.");
       this.registered = false;
       this.stopHeartbeat();
       if (!this.stopping) {
@@ -178,6 +190,15 @@ export class RuntimeWorkerManagerClient {
       return;
     }
     const message = parsed as ManagerToWorkerMessage;
+    if (message.kind === "worker.tool_result") {
+      const pending = this.pendingTools.get(message.call_id);
+      if (pending && message.worker_id === this.options.workerId && message.job_id === this.activeJobId &&
+        message.job_id === pending.jobId && message.bridge_id === pending.bridgeId && !this.activeAbortController?.signal.aborted) {
+        this.pendingTools.delete(message.call_id);
+        pending.resolve(message.result);
+      }
+      return;
+    }
     if (message.kind === "worker.registered") {
       this.registered = true;
       this.heartbeatIntervalMs = Math.max(1000, message.heartbeat_interval_ms);
@@ -329,6 +350,7 @@ export class RuntimeWorkerManagerClient {
       const result = await runRuntimeWorkerJob(job, {
         workerId: this.options.workerId,
         signal: this.activeAbortController.signal,
+        executeTool: (call, signal) => this.executeTool(job, call, signal),
         emitEvidence: async (evidence) => {
           lastEvidenceSequence = evidence.sequence || lastEvidenceSequence;
           await this.sendEvidence(evidence);
@@ -423,6 +445,7 @@ export class RuntimeWorkerManagerClient {
       await this.sendEvidence(errorEvidence);
       await this.sendEvent(event);
     } finally {
+      this.rejectPendingTools("Worker job ended; outstanding tool results were invalidated.");
       this.activeHumanGate = null;
       this.activeJobId = null;
       this.activeAbortController = null;
@@ -437,6 +460,7 @@ export class RuntimeWorkerManagerClient {
     }
     if (message.action === "cancel") {
       this.activeAbortController?.abort(message.reason || "cancelled by manager");
+      this.rejectPendingTools("Worker job cancelled; outstanding tool results were invalidated.");
       this.activeHumanGate?.reject(new Error(message.reason || "cancelled by manager"));
       this.sendControlAck(message, "applied", null);
       return;
@@ -456,6 +480,35 @@ export class RuntimeWorkerManagerClient {
       return;
     }
     this.sendControlAck(message, "rejected", "Pause is not supported by the active harness.");
+  }
+
+  private async executeTool(job: RuntimeWorkerJob, call: RuntimeWorkerToolCall, signal: AbortSignal): Promise<RuntimeWorkerToolResult> {
+    signal.throwIfAborted();
+    const manifest = job.tool_bridge;
+    if (!manifest || !this.registered || this.socket?.readyState !== WebSocket.OPEN || this.activeJobId !== job.job_id) {
+      throw new Error("Authenticated Worker conversation tool bridge is unavailable.");
+    }
+    if (this.pendingTools.has(call.call_id)) throw new Error("Worker tool call is already pending.");
+    const result = new Promise<RuntimeWorkerToolResult>((resolve, reject) => {
+      this.pendingTools.set(call.call_id, { jobId: job.job_id, bridgeId: manifest.bridge_id, resolve, reject });
+    });
+    const abort = () => {
+      this.activeAbortController?.abort("Worker tool request interrupted; review its outcome before continuing.");
+      this.pendingTools.get(call.call_id)?.reject(new Error("Worker tool request cancelled; its outcome may require review."));
+      this.pendingTools.delete(call.call_id);
+    };
+    signal.addEventListener("abort", abort, { once: true });
+    const timeout = setTimeout(abort, 180_000);
+    try {
+      // Requests are intentionally never spooled or queued for reconnect.
+      this.socket.send(JSON.stringify({ ...createRuntimeMessageBase(), kind: "worker.tool_request", worker_id: this.options.workerId,
+        job_id: job.job_id, run_id: job.run_id, node_run_id: job.node_run_id, bridge_id: manifest.bridge_id,
+        session_id: manifest.session_id, workspace_id: manifest.workspace_id, ...call }));
+    } catch {
+      abort();
+    }
+    try { return await result; }
+    finally { clearTimeout(timeout); signal.removeEventListener("abort", abort); this.pendingTools.delete(call.call_id); }
   }
 
   private sendControlAck(

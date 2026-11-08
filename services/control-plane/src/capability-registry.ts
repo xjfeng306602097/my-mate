@@ -7,6 +7,7 @@ const require = createRequire(import.meta.url);
 type AjvLike = { compile(schema: AnySchema): ValidateFunction };
 type AjvConstructor = new (options?: { allErrors?: boolean; strict?: boolean }) => AjvLike;
 const Ajv = require("ajv").default as AjvConstructor;
+const Ajv2020 = require("ajv/dist/2020.js").default as AjvConstructor;
 
 export const CAPABILITY_KINDS = [
   "tool",
@@ -28,7 +29,7 @@ export const CAPABILITY_EXECUTORS = [
 export type CapabilityKind = (typeof CAPABILITY_KINDS)[number];
 export type CapabilityExecutor = (typeof CAPABILITY_EXECUTORS)[number];
 
-export type ToolSideEffects = "none" | "external_mutation";
+export type ToolSideEffects = "none" | "external_mutation" | "unknown";
 
 export interface ToolExecutionPolicy {
   timeout_ms: number;
@@ -86,6 +87,7 @@ export interface CapabilityToolExecutionContext {
   action_id: string | null;
   idempotency_key: string | null;
   attempt: number;
+  signal?: AbortSignal;
 }
 
 export type CapabilityToolHandler = (
@@ -151,6 +153,16 @@ const DEFAULT_RETRYABLE_ERROR_CODES = [
 ];
 
 const CORE_TOOL_EXECUTION_POLICIES = new Map<string, ToolExecutionPolicy>([
+  ["text_file_create", {
+    timeout_ms: 30_000,
+    max_attempts: 1,
+    initial_backoff_ms: 250,
+    max_backoff_ms: 5_000,
+    retryable_error_codes: [],
+    circuit_breaker: { failure_threshold: 3, reset_timeout_ms: 30_000 },
+    side_effects: "external_mutation",
+    idempotency_required: true,
+  }],
   ["workspace_apply_operations", {
     timeout_ms: 120_000,
     max_attempts: 1,
@@ -172,6 +184,19 @@ const CORE_TOOL_EXECUTION_POLICIES = new Map<string, ToolExecutionPolicy>([
     idempotency_required: true,
   }],
 ]);
+
+const CHECKPOINT_REUSABLE_READ_ONLY_TOOLS = new Set([
+  "agent_task_context_read", "agent_dependency_result_read", "agent_team_list", "workflow_recommend",
+  "workspace_list", "workspace_read_text", "workspace_search", "workspace_status", "workspace_diff", "workspace_git",
+  "system_clock_read", "system_host_info", "system_hardware_info", "system_storage_info",
+  "system_recycle_bin_inspect", "schedule_list", "web_search", "web_fetch",
+  "memory_search", "memory_get", "session_recall",
+]);
+
+export function isCheckpointReusableReadOnlyTool(toolName: string, workspaceId?: string): boolean {
+  const policy = getCapabilityRegistry().toolExecutionPolicy(toolName, workspaceId);
+  return CHECKPOINT_REUSABLE_READ_ONLY_TOOLS.has(toolName) && (!policy || policy.side_effects === "none");
+}
 
 function assertIdentifier(value: string, label: string): void {
   if (!CAPABILITY_ID_PATTERN.test(value)) {
@@ -201,7 +226,11 @@ function boundedInteger(value: unknown, fallback: number, minimum: number, maxim
 
 function normalizeExecutionPolicy(input: CapabilityToolRegistration): ToolExecutionPolicy {
   const configured = input.execution_policy || {};
-  const sideEffects = configured.side_effects === "external_mutation" ? "external_mutation" : "none";
+  const sideEffects = configured.side_effects === "none" || configured.side_effects === "external_mutation"
+    ? configured.side_effects
+    : configured.side_effects !== "unknown" && input.descriptor.risk_level === "T0" && input.descriptor.executor === "control-plane"
+      ? "none"
+      : "unknown";
   const timeoutMs = boundedInteger(
     configured.timeout_ms ?? input.timeout_ms,
     DEFAULT_TOOL_TIMEOUT_MS,
@@ -211,7 +240,7 @@ function normalizeExecutionPolicy(input: CapabilityToolRegistration): ToolExecut
   const initialBackoffMs = boundedInteger(configured.initial_backoff_ms, 250, 0, 30_000);
   return {
     timeout_ms: timeoutMs,
-    max_attempts: boundedInteger(configured.max_attempts, sideEffects === "none" ? 2 : 1, 1, 10),
+    max_attempts: sideEffects === "none" ? boundedInteger(configured.max_attempts, 2, 1, 10) : 1,
     initial_backoff_ms: initialBackoffMs,
     max_backoff_ms: boundedInteger(configured.max_backoff_ms, 5_000, initialBackoffMs, 120_000),
     retryable_error_codes: [...new Set(
@@ -299,6 +328,7 @@ export function assertCapabilityExecutionAuthorized(descriptor: CapabilityDescri
 
 export class CapabilityRegistry {
   private readonly ajv = new Ajv({ allErrors: true, strict: false });
+  private readonly ajv2020 = new Ajv2020({ allErrors: true, strict: false });
   private readonly tools = new Map<string, RegisteredTool>();
   private readonly capabilities = new Map<string, CapabilityDescriptor>();
   private readonly reservedCapabilityIds = new Set<string>();
@@ -446,7 +476,8 @@ export class CapabilityRegistry {
     }
     const executionPolicy = normalizeExecutionPolicy(input);
     const inputSchema = toolInputSchema(input.input_schema, executionPolicy);
-    const validate = this.ajv.compile(inputSchema as AnySchema);
+    const validator = inputSchema.$schema === "https://json-schema.org/draft/2020-12/schema" ? this.ajv2020 : this.ajv;
+    const validate = validator.compile(inputSchema as AnySchema);
     const descriptor: CapabilityDescriptor = {
       ...input.descriptor,
       capability_id: capabilityId,
@@ -580,7 +611,12 @@ export class CapabilityRegistry {
     session: SessionRecord;
     arguments: Record<string, unknown>;
     actionId?: string | null;
+    signal?: AbortSignal;
   }): Promise<Record<string, unknown>> {
+    const assertExecutionActive = () => {
+      input.signal?.throwIfAborted();
+    };
+    assertExecutionActive();
     const tool = this.tools.get(input.toolName);
     if (!tool || !tool.descriptor.enabled) {
       throw new Error(`Capability tool ${input.toolName} is not registered.`);
@@ -600,7 +636,12 @@ export class CapabilityRegistry {
     }
     this.validateToolArguments(input.toolName, input.arguments, input.session.workspace_id || "default");
     const workspaceId = input.session.workspace_id || "default";
-    const circuitKey = `${workspaceId}\0${input.toolName}`;
+    // A failed source must not pause unrelated origins or sibling research.
+    let webScope = "";
+    if (input.toolName === "web_fetch") {
+      try { webScope = new URL(String(input.arguments.url)).origin; } catch { webScope = input.session.session_id; }
+    } else if (input.toolName === "web_search") webScope = input.session.session_id;
+    const circuitKey = `${workspaceId}\0${input.toolName}\0${webScope}`;
     const circuit = this.circuitStates.get(circuitKey);
     if (circuit && circuit.openUntil > Date.now()) {
       throw new CapabilityToolError(
@@ -616,6 +657,7 @@ export class CapabilityRegistry {
       : null;
     let lastError: unknown = null;
     for (let attempt = 1; attempt <= policy.max_attempts; attempt += 1) {
+      assertExecutionActive();
       let timer: NodeJS.Timeout | null = null;
       try {
         const result = await Promise.race([
@@ -626,6 +668,7 @@ export class CapabilityRegistry {
             action_id: input.actionId || null,
             idempotency_key: idempotencyKey,
             attempt,
+            signal: input.signal,
           })),
           new Promise<never>((_resolve, reject) => {
             timer = setTimeout(
@@ -643,9 +686,11 @@ export class CapabilityRegistry {
             `Capability tool ${input.toolName} returned an invalid result.`,
           );
         }
-        this.circuitStates.delete(circuitKey);
+        assertExecutionActive();
+        if (result.ok !== false && result.isError !== true) this.circuitStates.delete(circuitKey);
         return result;
       } catch (error) {
+        assertExecutionActive();
         lastError = error;
         const code = executionErrorCode(error);
         const retryable = policy.retryable_error_codes.includes(code);

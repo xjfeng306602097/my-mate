@@ -107,7 +107,7 @@ test("Advanced pages drop the Mission rail, the Sync Missions header, and the Go
   assert.match(source, /<summary><span>Change governance<\/span>[\s\S]{0,200}renderGovernancePanel\(true\)/u);
   assert.match(source, /<summary><span>Team and security<\/span>/u);
   assert.match(source, /<summary><span>Legacy Skill Registry<\/span>/u);
-  assert.match(source, /<summary>Memory diagnostics<\/summary>/u);
+  assert.match(read("src/memory-workspace-view.js"), /<summary>Diagnostics and history<\/summary>/u);
 });
 
 function testDataHarness(overrides = {}) {
@@ -197,10 +197,10 @@ test("E2E scripts that create records refuse the everyday Desktop unless told ot
   assert.match(read("scripts/desktop-conversation-resilience-e2e.mjs"), /name: "Desktop resilience local Agent",[\s\S]{0,200}metadata: \{ test_fixture: "desktop-conversation-resilience-e2e" \}/u);
 });
 
-test("Settings layout fixes load in both themes, before the calm layer", () => {
+test("Settings layout fixes load before the calm foundation and award experience layer", () => {
   const html = read("index.html");
   const links = [...html.matchAll(/href="\/src\/([^"?]+)\?/gu)].map((match) => match[1]);
-  assert.deepEqual(links.slice(-2), ["styles/settings-surfaces.css", "styles/theme-calm.css"]);
+  assert.deepEqual(links.slice(-3), ["styles/settings-surfaces.css", "styles/theme-calm.css", "styles/award-ui.css"]);
   const css = read("src/styles/settings-surfaces.css");
   assert.match(css, /input:where\(\[type="checkbox"\], \[type="radio"\]\) \{\s*width: auto;/u, "checkboxes are no longer 100% wide");
   assert.match(css, /\.memory-filter-row select \{\s*width: auto;/u);

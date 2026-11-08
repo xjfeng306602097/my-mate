@@ -20,12 +20,15 @@ import { ensureRegistrySchema, REGISTRY_SCHEMA_SQL } from "../relational/registr
 import {
   installWorkflowRuntimePrimaryExtensionSchema,
   installWorkflowAgentResultVerificationSchema,
+  installWorkflowAgentResultPartialSchema,
   installWorkflowAuthorityClaimSchema,
   installWorkflowAgentDagBudgetReservationSchema,
   WORKFLOW_AGENT_RESULT_VERIFICATION_SCHEMA_SQL,
+  WORKFLOW_AGENT_RESULT_PARTIAL_SCHEMA_DESCRIPTOR,
   WORKFLOW_AGENT_DAG_BUDGET_RESERVATION_SCHEMA_SQL,
   WORKFLOW_AGENT_DAG_BUDGET_RESERVATION_SCHEMA_V1_SQL,
   WORKFLOW_AGENT_DAG_DISPATCH_BINDING_SCHEMA_DESCRIPTOR,
+  WORKFLOW_AGENT_DAG_BUDGET_COST_SCHEMA_DESCRIPTOR,
   WORKFLOW_AUTHORITY_CLAIM_SCHEMA_SQL,
   installWorkflowRuntimeSchema,
   repairWorkflowInternalDagPlaceholderMarkers,
@@ -96,6 +99,12 @@ export const ALL_DOMAIN_SCHEMA_REGISTRATIONS: readonly RegisteredSchemaMigration
   }),
   registration("conversation:0025", CONVERSATION_INBOX_SCHEMA_SQL, (database) => {
     database.exec(CONVERSATION_INBOX_SCHEMA_SQL);
+  }),
+  registration("workflow:0026", WORKFLOW_AGENT_RESULT_PARTIAL_SCHEMA_DESCRIPTOR, (database) => {
+    installWorkflowAgentResultPartialSchema(database);
+  }),
+  registration("workflow:0027", WORKFLOW_AGENT_DAG_BUDGET_COST_SCHEMA_DESCRIPTOR, (database) => {
+    installWorkflowAgentDagBudgetReservationSchema(database);
   }),
 ];
 

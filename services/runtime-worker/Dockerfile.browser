@@ -1,0 +1,8 @@
+ARG MY_MATE_RUNTIME_WORKER_BASE=my-mate-runtime-worker:0.1.0
+FROM ${MY_MATE_RUNTIME_WORKER_BASE}
+USER root
+RUN apk add --no-cache chromium
+ENV CHROME_BIN=/usr/bin/chromium
+ENV PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH=/usr/bin/chromium
+ENV E2E_CHROMIUM_EXECUTABLE_PATH=/usr/bin/chromium
+USER node

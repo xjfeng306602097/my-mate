@@ -93,3 +93,39 @@ test("workflow 0018 marks the original retained-event DAG parent shape", () => {
     fs.rmSync(root, { recursive: true, force: true });
   }
 });
+
+test("workflow 0026 upgrades existing Agent results and accepts partial handoffs", () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "my-mate-agent-result-partial-schema-"));
+  const database = openRelationalDatabase(path.join(root, "control-plane.sqlite3"));
+  try {
+    applySchemaMigrations(database, { appVersion: "test" });
+    const beforePartial = ALL_DOMAIN_SCHEMA_REGISTRATIONS.filter((migration) => migration.id !== "workflow:0026");
+    applyRegisteredSchemaMigrations(database, beforePartial, { appVersion: "test" });
+    const timestamp = "2026-10-01T00:00:00.000Z";
+    database.prepare(`INSERT INTO relational_workflow_runs(workflow_run_id,workspace_id,status,revision,created_at,updated_at,metadata_json)
+      VALUES ('legacy-workflow','default','ready',1,?,?, '{}')`).run(timestamp, timestamp);
+    database.prepare(`INSERT INTO relational_agent_dags(dag_id,workflow_run_id,workspace_id,status,revision,state_json,created_at,updated_at)
+      VALUES ('legacy-dag','legacy-workflow','default','ready',1,'{}',?,?)`).run(timestamp, timestamp);
+    database.prepare(`INSERT INTO relational_agent_dag_nodes(dag_id,node_id,ordinal,status,input_json,created_at,updated_at)
+      VALUES ('legacy-dag','legacy-node',0,'completed','{}',?,?)`).run(timestamp, timestamp);
+    database.prepare(`INSERT INTO relational_agent_tasks(task_id,workspace_id,dag_id,dag_run_id,node_id,parent_task_id,depth,status,title,objective,assigned_agent_run_id,idempotency_key,record_json,created_at,updated_at)
+      VALUES ('legacy-task','default','legacy-dag',NULL,'legacy-node',NULL,0,'completed','Legacy','Legacy',NULL,'legacy-task','{}',?,?)`).run(timestamp, timestamp);
+    database.prepare(`INSERT INTO relational_agent_runs(agent_run_id,workflow_run_id,dag_id,node_id,workspace_id,attempt,kind,status,metadata_json,created_at)
+      VALUES ('legacy-run','legacy-workflow','legacy-dag','legacy-node','default',1,'workflow_node','completed','{}',?)`).run(timestamp);
+    database.prepare(`INSERT INTO relational_agent_results(
+      result_id, task_id, agent_run_id, status, summary, output_json, artifact_refs_json, verification_json, error_code, created_at
+    ) VALUES ('legacy-result', 'legacy-task', 'legacy-run', 'completed', 'legacy', '{}', '[]', '{}', NULL, ?)`).run(timestamp);
+
+    applyAllDomainSchemaMigrations(database, { appVersion: "test" });
+    assert.equal((database.prepare("SELECT status FROM relational_agent_results WHERE result_id='legacy-result'").get() as { status: string }).status, "completed");
+    database.prepare(`INSERT INTO relational_agent_runs(agent_run_id,workflow_run_id,dag_id,node_id,workspace_id,attempt,kind,status,metadata_json,created_at)
+      VALUES ('legacy-run-partial','legacy-workflow','legacy-dag','legacy-node','default',2,'workflow_node','completed','{}',?)`).run("2026-10-01T00:00:01.000Z");
+    database.prepare(`INSERT INTO relational_agent_results(
+      result_id, task_id, agent_run_id, status, summary, output_json, artifact_refs_json, verification_json, error_code, created_at
+    ) VALUES ('partial-result', 'legacy-task', 'legacy-run-partial', 'partial', 'partial', '{}', '[]', '{}', NULL, ?)`).run("2026-10-01T00:00:01.000Z");
+    assert.equal((database.prepare("SELECT status FROM relational_agent_results WHERE result_id='partial-result'").get() as { status: string }).status, "partial");
+  } finally {
+    database.close();
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});

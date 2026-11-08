@@ -3,12 +3,14 @@ import {
   getAgentVersion,
   getPublishedAgentVersion,
   listAgentDefinitions,
+  resolveSessionAgentBinding,
 } from "./agent-runtime-store.js";
 import {
   orchestrationFactId,
   saveAgentCapabilityPlan,
 } from "./orchestration-fact-store.js";
 import { listSkills } from "./registry-store.js";
+import { getSkillHost } from "./skill-host.js";
 import type {
   AgentCapabilityCandidate,
   AgentCapabilityGap,
@@ -16,11 +18,16 @@ import type {
   AgentRequirement,
   AgentVersionRecord,
   ModelRequirement,
+  AgentBindingSnapshot,
+  AgentTaskRecord,
 } from "./types.js";
 import { normalizeModelRequirement, resolveAgentRoute } from "./provider-model-resolution.js";
 import { nowIso } from "./utils.js";
 import { agentRolesCompatible } from "./agent-role-policy.js";
 import { isAgentAvailableForRealTask } from "./test-fixture-policy.js";
+import { effectiveAgentTaskTools } from "./agent-task-file-contract.js";
+import { getSession } from "./session-store.js";
+import { getCapabilityRegistry } from "./capability-registry.js";
 
 function strings(value: unknown): string[] {
   if (!Array.isArray(value)) return [];
@@ -29,6 +36,29 @@ function strings(value: unknown): string[] {
 
 function normalized(values: string[]): string[] {
   return strings(values).map((value) => value.toLocaleLowerCase());
+}
+
+function availableSkillIds(workspaceId: string): string[] {
+  return [
+    ...listSkills("active").map((skill) => skill.skill_id),
+    ...getSkillHost().listPackages(workspaceId)
+      .filter((skill) => skill.status === "ready" && skill.enabled)
+      .map((skill) => skill.skill_id),
+  ];
+}
+
+export function requiredSkillTools(workspaceId: string, skillIds: string[]): string[] {
+  const requested = new Set(skillIds.map((skillId) => skillId.toLocaleLowerCase()));
+  if (!requested.size) return [];
+  const tools = [
+    ...listSkills("active").map((skill) => ({ skillId: skill.skill_id, allowedTools: skill.allowed_tools })),
+    ...getSkillHost().listPackages(workspaceId)
+      .filter((skill) => skill.status === "ready" && skill.enabled)
+      .map((skill) => ({ skillId: skill.skill_id, allowedTools: skill.allowed_tools })),
+  ];
+  return [...new Set(tools
+    .filter((skill) => requested.has(skill.skillId.toLocaleLowerCase()))
+    .flatMap((skill) => skill.allowedTools))];
 }
 
 function agentCapabilities(
@@ -51,7 +81,12 @@ function candidateFor(input: {
   version: AgentVersionRecord;
   availableToolNames?: Iterable<string>;
   defaultRoute?: { provider_connection_id: string; model: string } | null;
+  orchestratorBinding?: AgentBindingSnapshot;
+  parentTasks?: AgentTaskRecord[];
 }): AgentCapabilityCandidate {
+  const candidateRole = input.requirement.node_id && input.version.role === "orchestrator"
+    && (input.requirement.role === "worker" || input.requirement.role === "specialist")
+    ? input.requirement.role : input.version.role;
   const modelRequirement = normalizeModelRequirement(input.requirement.model_requirement, input.requirement.model_constraints.model);
   const effectiveRequirement: ModelRequirement | null = modelRequirement ? {
     ...modelRequirement,
@@ -62,21 +97,34 @@ function candidateFor(input: {
     minimum_context_window: input.requirement.model_constraints.minimum_context_window,
     minimum_output_tokens: null, required_capabilities: [], fallback: "forbid",
   } : null;
-  const requiredTools = input.requirement.required_tools_explicit === false
-    ? input.version.tool_policy.allowed_tools : input.requirement.required_tools;
+  const effectiveTools = effectiveAgentTaskTools({
+    binding: input.version,
+    allowedTools: input.requirement.required_tools_explicit === true ? input.requirement.required_tools : undefined,
+    orchestratorBinding: input.orchestratorBinding,
+    parentTasks: input.parentTasks,
+    availableToolNames: input.availableToolNames,
+  });
+  const requiredTools = [...new Set([
+    ...(input.requirement.required_tools_explicit === false
+      ? effectiveTools
+      : input.requirement.required_tools),
+    ...requiredSkillTools(input.version.workspace_id, input.requirement.required_skills),
+  ])];
   const route = effectiveRequirement ? resolveAgentRoute({
     workspaceId: input.version.workspace_id, modelPolicy: input.version.model_policy,
     requirement: effectiveRequirement, defaultRoute: input.defaultRoute, requiredTools,
   }) : null;
-  const readiness = evaluateAgentVersionReadiness(input.version, {
+  const readiness = evaluateAgentVersionReadiness({ ...input.version, tool_policy: { ...input.version.tool_policy, allowed_tools: effectiveTools } }, {
     workspaceId: input.version.workspace_id,
     availableToolNames: input.availableToolNames,
     modelRequirement: effectiveRequirement,
     defaultRoute: input.defaultRoute,
     requiredTools,
   });
-  const availableCapabilities = normalized(agentCapabilities(input.definitionMetadata, input.version));
-  const requiredCapabilities = normalized(input.requirement.capability_tags);
+  const availableCapabilities = normalized([
+    ...agentCapabilities(input.definitionMetadata, { ...input.version, role: candidateRole }),
+    ...(effectiveTools.includes("web_search") && effectiveTools.includes("web_fetch") ? ["web_research"] : []),
+  ]);
   const matchedCapabilities = input.requirement.capability_tags.filter((capability) =>
     availableCapabilities.includes(capability.toLocaleLowerCase()),
   );
@@ -87,16 +135,16 @@ function candidateFor(input: {
   const availableSkills = new Set([
     ...input.version.skill_policy.locked_skills.map((skill) => skill.skill_id.toLocaleLowerCase()),
     ...(input.version.skill_policy.dynamic_activation
-      ? listSkills("active")
-        .map((skill) => skill.skill_id.toLocaleLowerCase())
+      ? availableSkillIds(input.version.workspace_id)
+        .map((skillId) => skillId.toLocaleLowerCase())
         .filter((skillId) => !deniedSkills.has(skillId))
       : []),
   ]);
-  const availableTools = new Set(input.version.tool_policy.allowed_tools.map((tool) => tool.toLocaleLowerCase()));
+  const availableTools = new Set(effectiveTools.map((tool) => tool.toLocaleLowerCase()));
   const missingSkills = input.requirement.required_skills.filter(
     (skill) => !availableSkills.has(skill.toLocaleLowerCase()),
   );
-  const missingTools = input.requirement.required_tools.filter(
+  const missingTools = requiredTools.filter(
     (tool) => !availableTools.has(tool.toLocaleLowerCase()),
   );
   const issues = [...readiness.issues];
@@ -116,7 +164,7 @@ function candidateFor(input: {
   ) {
     issues.push(`Required ${input.requirement.isolation_requirement} isolation is unavailable.`);
   }
-  const roleMatches = agentRolesCompatible(input.requirement.role, input.version.role);
+  const roleMatches = agentRolesCompatible(input.requirement.role, candidateRole);
   const score = Math.max(
     0,
     100
@@ -131,7 +179,7 @@ function candidateFor(input: {
     agent_id: input.agentId,
     agent_version: input.version.version,
     agent_name: input.agentName,
-    role: input.version.role,
+    role: candidateRole,
     score,
     readiness:
       readiness.state === "ready" &&
@@ -150,7 +198,7 @@ function candidateFor(input: {
   };
 }
 
-function gapsFor(requirement: AgentRequirement, candidates: AgentCapabilityCandidate[]): AgentCapabilityGap[] {
+function gapsFor(requirement: AgentRequirement, candidates: AgentCapabilityCandidate[], availableTools: Set<string>): AgentCapabilityGap[] {
   const best = candidates[0] || null;
   if (!best) {
     const pinnedAgent = requirement.preferred_agent_id
@@ -180,7 +228,10 @@ function gapsFor(requirement: AgentRequirement, candidates: AgentCapabilityCandi
   }
   for (const value of best.missing_capabilities) gaps.push({ gap_id: orchestrationFactId("capability_gap"), requirement_id: requirement.requirement_id, kind: "capability", value, blocking: true, resolution_hint: "Bind a better matching Agent or revise the node requirement." });
   for (const value of best.missing_skills) gaps.push({ gap_id: orchestrationFactId("capability_gap"), requirement_id: requirement.requirement_id, kind: "skill", value, blocking: true, resolution_hint: "Install and enable the Skill before execution." });
-  for (const value of best.missing_tools) gaps.push({ gap_id: orchestrationFactId("capability_gap"), requirement_id: requirement.requirement_id, kind: "tool", value, blocking: true, resolution_hint: "Enable the Tool through the Capability Registry." });
+  for (const value of best.missing_tools) gaps.push({ gap_id: orchestrationFactId("capability_gap"), requirement_id: requirement.requirement_id, kind: "tool", value, blocking: true,
+    resolution_hint: availableTools.has(value)
+      ? "The Tool is enabled. Review the Agent, Main Agent delegation policy, and node tool whitelist; revise the Proposal after an explicit policy update."
+      : "Enable the Tool through the Capability Registry." });
   for (const issue of best.issues) {
     const kind: AgentCapabilityGap["kind"] = /provider|model|credential/iu.test(issue)
       ? "provider"
@@ -202,11 +253,17 @@ export function resolveAgentCapabilities(input: {
   requirements: AgentRequirement[];
   availableToolNames?: Iterable<string>;
   defaultRoute?: { provider_connection_id: string; model: string } | null;
+  orchestratorBinding?: AgentBindingSnapshot;
+  parentTasks?: AgentTaskRecord[];
   /** Gaps the caller found in the plan itself, such as a step's own tool list. */
   additionalGaps?: AgentCapabilityGap[];
   createdAt?: string;
 }): AgentCapabilityPlanRecord {
   const workspaceId = input.workspaceId || "default";
+  const availableToolNames = new Set(input.availableToolNames || getCapabilityRegistry().availableToolNames(workspaceId));
+  const session = getSession(input.sessionId);
+  const orchestratorBinding = input.orchestratorBinding || (session?.workspace_id === workspaceId && session.metadata.agent_binding_snapshot
+    ? resolveSessionAgentBinding(session) : undefined);
   const definitions = listAgentDefinitions(workspaceId).filter((definition) => definition.status === "active" && isAgentAvailableForRealTask(definition) && (definition.metadata.task_scoped !== true || definition.metadata.task_session_id === input.sessionId));
   const candidates: AgentCapabilityPlanRecord["candidates"] = {};
   const selectedBindings: AgentCapabilityPlanRecord["selected_bindings"] = {};
@@ -219,7 +276,7 @@ export function resolveAgentCapabilities(input: {
           ? getAgentVersion(definition.agent_id, requirement.preferred_agent_version, workspaceId)
           : getPublishedAgentVersion(definition.agent_id, workspaceId);
         return version
-          ? candidateFor({ requirement, agentId: definition.agent_id, agentName: definition.name, definitionMetadata: definition.metadata, version, availableToolNames: input.availableToolNames, defaultRoute: input.defaultRoute })
+          ? candidateFor({ requirement, agentId: definition.agent_id, agentName: definition.name, definitionMetadata: definition.metadata, version, availableToolNames, defaultRoute: input.defaultRoute, orchestratorBinding, parentTasks: input.parentTasks })
           : null;
       })
       .filter((candidate): candidate is AgentCapabilityCandidate => !!candidate)
@@ -229,7 +286,7 @@ export function resolveAgentCapabilities(input: {
     selectedBindings[requirement.requirement_id] = selected
       ? { agent_id: selected.agent_id, agent_version: selected.agent_version, ...(selected.resolved_route ? { resolved_route: selected.resolved_route } : {}) }
       : null;
-    if (!selected) gaps.push(...gapsFor(requirement, ranked));
+    if (!selected) gaps.push(...gapsFor(requirement, ranked, availableToolNames));
   }
   gaps.push(...(input.additionalGaps || []));
   const timestamp = input.createdAt || nowIso();

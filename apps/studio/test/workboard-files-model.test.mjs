@@ -5,6 +5,7 @@ import {
   filterWorkboardFileDeliverables,
   mergeArtifactWorkspaceItems,
   mergeWorkspaceChangeSetHistory,
+  sessionArtifactReference,
 } from "../src/workboard-files-model.js";
 
 const files = Array.from({ length: 24 }, (_, index) => ({
@@ -12,6 +13,14 @@ const files = Array.from({ length: 24 }, (_, index) => ({
   detail: index % 2 ? "Modified" : "Generated output",
   mimeType: "text/typescript",
 }));
+
+test("session artifacts retain their owner from a local download route", () => {
+  assert.deepEqual(sessionArtifactReference("/api/sessions/child/artifacts/report/download"), { sessionId: "child", artifactId: "report" });
+  assert.deepEqual(sessionArtifactReference("/api/sessions/child%20session/artifacts/report%20file/download?version=1"), { sessionId: "child session", artifactId: "report file" });
+  for (const uri of [undefined, "", "workspace:report.md", "/api/download/report", "/api/runs/run/artifacts/report/download", "https://example.com/api/sessions/child/artifacts/report/download", "//example.com/api/sessions/child/artifacts/report/download", "/api/sessions/%ZZ/artifacts/report/download"]) {
+    assert.equal(sessionArtifactReference(uri), null);
+  }
+});
 
 test("Workboard files are capped at ten rows and page bounds are clamped", () => {
   assert.deepEqual(buildWorkboardPage(files, "", 1).items.map((item) => item.title), files.slice(0, 10).map((item) => item.title));

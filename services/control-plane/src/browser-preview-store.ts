@@ -23,6 +23,27 @@ function bounded(value: unknown, limit: number): string {
   return typeof value === "string" ? value.trim().slice(0, limit) : "";
 }
 
+function publicPageUrl(value: unknown): string {
+  try {
+    const url = new URL(String(value || ""));
+    if (!["http:", "https:"].includes(url.protocol)) return "";
+    url.username = ""; url.password = ""; url.search = ""; url.hash = "";
+    return url.href.slice(0, 2000);
+  } catch { return ""; }
+}
+
+export function publicBrowserRuntimeState(runtime: Record<string, unknown>): NonNullable<BrowserPreviewSessionRecord["runtime_state"]> {
+  const activeTabId = bounded(runtime.active_tab_id, 160);
+  return {
+    url: publicPageUrl(runtime.url), active_tab_id: activeTabId,
+    tabs: (Array.isArray(runtime.tabs) ? runtime.tabs : []).slice(0, 12).filter((tab) => tab && typeof tab === "object").map((tab) => ({
+      tab_id: bounded(tab.tab_id, 160), url: publicPageUrl(tab.url), title: bounded(tab.title, 200), active: tab.tab_id === activeTabId,
+    })),
+    paused: runtime.paused === true, control_owner: runtime.paused === true ? "user" : "agent",
+    storage_scope: "task", login_retention: "persistent_task_profile", error: bounded(runtime.error, 240) || null,
+  };
+}
+
 function normalizeOrigin(value: string): string {
   const parsed = new URL(value);
   if (!["http:", "https:"].includes(parsed.protocol) || parsed.username || parsed.password) throw new Error("BROWSER_PREVIEW_ORIGIN_INVALID");
@@ -114,7 +135,7 @@ export function registerBrowserPreview(input: {
  * Registers an origin-only Preview for an agent-started Workspace service. A
  * service Preview has no static entry file: the Desktop navigates its embedded
  * surface directly to `allowed_origin`. The record is created unmounted so the
- * Desktop's next reconcile heartbeat can pick it up and mount it.
+ * Desktop's next reconcile heartbeat or browser operation can claim it.
  */
 export function registerServicePreview(input: {
   workspaceId: string;
@@ -184,7 +205,6 @@ export function listBrowserPreviews(sessionId: string): BrowserPreviewSessionRec
   if (relational !== undefined) return relational;
   const storage = getJsonStorageBackend();
   const directory = sessionDir(sessionId);
-  if (!storage.exists(directory)) return [];
   return storage.listJsonFiles(directory)
     .map((file) => storage.readJson<BrowserPreviewSessionRecord>(file))
     .sort((left, right) => right.updated_at.localeCompare(left.updated_at));
@@ -194,7 +214,6 @@ export function listAllBrowserPreviews(): BrowserPreviewSessionRecord[] {
   const relational = listPrimaryBrowserPreviews();
   if (relational !== undefined) return relational;
   const storage = getJsonStorageBackend();
-  if (!storage.exists(BROWSER_PREVIEWS_DIR)) return [];
   return storage.listDirs(BROWSER_PREVIEWS_DIR)
     .flatMap((directory) => storage.listJsonFiles(directory))
     .map((file) => storage.readJson<BrowserPreviewSessionRecord>(file));
@@ -254,8 +273,8 @@ export function closeBrowserPreviewsForBinding(bindingId: string): BrowserPrevie
 /**
  * Lists origin-only Workspace service Previews that a Desktop has not yet
  * claimed. A service Preview is identified by an empty `entry_relative_path`
- * (there is no static entry file) and remains `unmounted` until the Desktop's
- * reconcile heartbeat creates its embedded surface and attests the mount.
+ * (there is no static entry file) and has no runtime until the Desktop creates
+ * its embedded surface. A claimed surface can remain hidden until Studio mounts it.
  */
 export function listPendingServicePreviews(desktopInstanceId: string): BrowserPreviewSessionRecord[] {
   const instanceId = bounded(desktopInstanceId, 160);
@@ -264,7 +283,7 @@ export function listPendingServicePreviews(desktopInstanceId: string): BrowserPr
     .filter((preview) =>
       preview.desktop_instance_id === instanceId &&
       preview.entry_relative_path === "" &&
-      preview.mount_status === "unmounted" &&
+      !preview.desktop_runtime_id &&
       ACTIVE_PREVIEW_STATUSES.has(preview.status),
     );
 }
@@ -323,6 +342,7 @@ export function reconcileBrowserPreviews(input: {
 }
 
 export function updateBrowserPreviewState(input: {
+  runtimeState?: Record<string, unknown>;
   sessionId: string;
   previewSessionId: string;
   status?: BrowserPreviewSessionRecord["status"];
@@ -353,7 +373,7 @@ export function updateBrowserPreviewState(input: {
   if (typeof input.mounted === "boolean") record.mount_status = input.mounted ? "mounted" : "unmounted";
   if (typeof input.desktopRuntimeId === "string" && !record.desktop_runtime_id) {
     // First claim of an origin-only service Preview binds it to the Desktop
-    // runtime that mounted it, after which it participates in the normal
+    // runtime that registered it, after which it participates in the normal
     // runtime-replacement and heartbeat lifecycle.
     record.desktop_runtime_id = input.desktopRuntimeId.trim();
   }
@@ -361,6 +381,9 @@ export function updateBrowserPreviewState(input: {
   if (Number.isFinite(input.consoleWarningCount)) record.console_warning_count = Math.max(0, Math.floor(Number(input.consoleWarningCount)));
   if (Number.isFinite(input.networkFailureCount)) record.network_failure_count = Math.max(0, Math.floor(Number(input.networkFailureCount)));
   if (input.viewport === "desktop" || input.viewport === "mobile") record.viewport = input.viewport;
+  if (input.runtimeState) {
+    record.runtime_state = publicBrowserRuntimeState(input.runtimeState);
+  }
   record.state_revision = revision + 1;
   record.updated_at = nowIso();
   record.last_heartbeat_at = record.updated_at;
@@ -370,6 +393,7 @@ export function updateBrowserPreviewState(input: {
 
 export function publicBrowserPreview(record: BrowserPreviewSessionRecord): BrowserPreviewSessionProjection {
   return {
+    ...(record.runtime_state ? { runtime_state: record.runtime_state } : {}),
     preview_session_id: record.preview_session_id,
     session_id: record.session_id,
     allowed_origin: record.allowed_origin,

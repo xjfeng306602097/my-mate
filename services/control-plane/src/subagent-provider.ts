@@ -6,7 +6,9 @@ import {
   getAgentTask,
   listAgentDags,
   listAgentMessages,
+  listAgentDagGates,
   listAgentTasks,
+  listAgentResults,
   saveAgentTask,
 } from "./agent-orchestration-store.js";
 import { getCapabilityRegistry } from "./capability-registry.js";
@@ -24,6 +26,7 @@ import type {
 import { runJsonStorageTransaction } from "./storage-backend.js";
 import { getSession } from "./session-store.js";
 import { nowIso } from "./utils.js";
+import { pendingAgentTaskInstructions, type AgentTaskInstruction } from "./agent-task-instruction-store.js";
 
 export interface SubagentTaskSpec {
   name: string;
@@ -55,7 +58,7 @@ interface SubagentSpawnBase {
 
 export interface SubagentBatchSpec {
   tasks: SubagentTaskSpec[];
-  synthesis: SubagentTaskSpec;
+  synthesis?: SubagentTaskSpec;
 }
 
 export type SubagentSpawnInput = SubagentSpawnBase & (
@@ -90,6 +93,7 @@ export interface SubagentFollowupInput {
 export interface SubagentInterruptInput {
   workspaceId: string;
   dagId: string;
+  taskId?: string;
   mode?: "pause" | "cancel";
   reason: string;
 }
@@ -107,8 +111,12 @@ export interface SubagentSummary extends SubagentHandle {
   agent_id: string;
   agent_version: number;
   agent_name: string;
+  model_route: Pick<AgentBindingSnapshot, "provider_connection_id" | "model" | "connection_revision"> & { source: "frozen_binding_snapshot" };
   role: AgentRole;
   updated_at: string;
+  final_reply: string | null;
+  result_ref: { result_id: string; node_id: string; read_tool: "dag_status"; result_field: "summary" } | null;
+  usage: unknown;
 }
 
 export interface SubagentCapabilitiesInput {
@@ -151,6 +159,8 @@ interface AgentDagRunnerControl {
   pause(input: { workspaceId: string; dagId: string; reason: string }): AgentDagRecord;
   resume(input: { workspaceId: string; dagId: string; reason: string }): AgentDagRecord;
   cancel(input: { workspaceId: string; dagId: string; reason: string }): AgentDagRecord;
+  interruptTask?(input: { workspaceId: string; dagId: string; taskId: string; mode: "pause" | "cancel"; reason: string }): AgentDagRecord;
+  resumeTask?(input: { workspaceId: string; dagId: string; taskId: string; reason: string }): AgentDagRecord;
 }
 
 function assertNonEmpty(value: string, label: string): string {
@@ -255,7 +265,7 @@ export class AgentDagSubagentProvider implements SubagentProvider {
           context: task.context,
           idempotencyKey: `${idempotencyKey}:task:${index + 1}`,
         }));
-        const synthesisTask = addAgentDagTask({
+        const synthesisTask = input.batch.synthesis ? addAgentDagTask({
           dag,
           name: input.batch.synthesis.name,
           objective: input.batch.synthesis.objective,
@@ -265,6 +275,10 @@ export class AgentDagSubagentProvider implements SubagentProvider {
           context: {
             ...(input.batch.synthesis.context || {}),
             upstream_task_ids: addedTasks.map((item) => item.task.task_id),
+            ...((input.batch.synthesis.role || input.batch.synthesis.binding.agent_role) === "reviewer"
+              && !Object.hasOwn(input.batch.synthesis.context || {}, "review_task_ids")
+              && !Object.hasOwn(input.batch.synthesis.context || {}, "review_task_id")
+              ? { review_task_ids: addedTasks.map((item) => item.task.task_id) } : {}),
           },
           requestedAutonomy: input.batch.synthesis.requestedAutonomy,
           allowedTools: input.batch.synthesis.allowedTools,
@@ -276,13 +290,15 @@ export class AgentDagSubagentProvider implements SubagentProvider {
           idempotencyKey: `${idempotencyKey}:synthesis`,
           joinPolicy: "all",
           requiresUpstreamEvidence: true,
-        });
+          purpose: "synthesis",
+          finalAggregate: true,
+        }) : null;
         return { dag, addedTasks, synthesisTask };
       });
       const taskHandles = created.addedTasks.map((item) => handleFor(created.dag, item.task));
-      const synthesisHandle = handleFor(created.dag, created.synthesisTask.task);
+      const synthesisHandle = created.synthesisTask ? handleFor(created.dag, created.synthesisTask.task) : null;
       return {
-        ...synthesisHandle,
+        ...(synthesisHandle || taskHandles[0]!),
         task_handles: taskHandles,
         synthesis_handle: synthesisHandle,
       };
@@ -351,62 +367,64 @@ export class AgentDagSubagentProvider implements SubagentProvider {
     const dag = getAgentDag(input.workspaceId, assertNonEmpty(input.dagId, "dagId"));
     if (!dag) throw Object.assign(new Error("Agent DAG not found."), { code: "agent_dag_not_found" });
     const { task } = taskNode(dag, assertNonEmpty(input.taskId, "taskId"));
-    if (["completed", "failed", "cancelled"].includes(dag.status) || ["completed", "failed", "cancelled"].includes(task.status)) {
+    if (["completed", "cancelled"].includes(dag.status) || ["completed", "cancelled", "skipped"].includes(task.status)) {
       throw Object.assign(new Error("A terminal Subagent task cannot receive a follow-up."), { code: "subagent_task_terminal" });
     }
-    if (dag.status === "waiting_human") {
+    if (listAgentDagGates(input.workspaceId, dag.dag_id).some((gate) => gate.node_id === task.node_id && gate.status === "pending")) {
       throw Object.assign(new Error("Resolve the Agent DAG Human Gate before sending a follow-up."), { code: "subagent_waiting_human" });
     }
-    const instruction = assertNonEmpty(input.instruction, "instruction").slice(0, 32_000);
+    const instruction = assertNonEmpty(input.instruction, "instruction");
+    if (instruction.length > 32_000) throw Object.assign(new Error("Subagent instruction exceeds 32000 characters."), { code: "subagent_instruction_too_large" });
     const idempotencyKey = assertNonEmpty(input.idempotencyKey, "idempotencyKey");
     const messageIdempotencyKey = `subagent.followup:${idempotencyKey}`;
     if (listAgentMessages(input.workspaceId, dag.dag_id).some((message) => message.idempotency_key === messageIdempotencyKey)) {
       return handleFor(dag, task);
     }
+    if (pendingAgentTaskInstructions(task).length >= 32) throw Object.assign(new Error("Subagent instruction queue is full."), { code: "subagent_instruction_queue_full" });
     let currentDag = dag;
-    if (currentDag.status === "running" || task.status === "running") {
-      currentDag = this.runner.pause({
+    runJsonStorageTransaction(() => {
+      Object.assign(task, getAgentTask(input.workspaceId, task.task_id));
+      if (listAgentMessages(input.workspaceId, dag.dag_id).some((message) => message.idempotency_key === messageIdempotencyKey)) return;
+      if (["completed", "cancelled", "skipped"].includes(task.status)) throw Object.assign(new Error("A terminal Subagent task cannot receive a follow-up."), { code: "subagent_task_terminal" });
+      if (pendingAgentTaskInstructions(task).length >= 32) throw Object.assign(new Error("Subagent instruction queue is full."), { code: "subagent_instruction_queue_full" });
+      if (task.status === "blocked" || task.status === "failed") {
+        if (!this.runner.resumeTask) throw Object.assign(new Error("Task recovery is unavailable."), { code: "subagent_task_recovery_unavailable" });
+        currentDag = this.runner.resumeTask({ workspaceId: input.workspaceId, dagId: dag.dag_id, taskId: task.task_id, reason: input.reason?.trim() || "Subagent follow-up recovery." });
+        Object.assign(task, getAgentTask(input.workspaceId, task.task_id));
+      }
+      const receivedAt = nowIso();
+      const queued: AgentTaskInstruction = { instruction, received_at: receivedAt, idempotency_key: idempotencyKey };
+      task.context = {
+        ...task.context,
+        pending_followups: [...(Array.isArray(task.context.pending_followups) ? task.context.pending_followups : []), queued],
+        latest_followup: queued,
+      };
+      saveAgentTask(task, { recovery: true });
+      appendAgentMessage({
         workspaceId: input.workspaceId,
         dagId: currentDag.dag_id,
-        reason: input.reason?.trim() || "Paused to apply a Subagent follow-up.",
+        taskId: task.task_id,
+        messageType: "task.steer",
+        correlationId: task.task_id,
+        idempotencyKey: messageIdempotencyKey,
+        payload: { instruction, received_at: receivedAt },
+        artifactRefs: [],
       });
-    }
-    task.status = "queued";
-    task.assigned_agent_run_id = null;
-    task.context = {
-      ...task.context,
-      latest_followup: {
-        instruction,
-        received_at: nowIso(),
-      },
-    };
-    saveAgentTask(task, { recovery: true });
-    appendAgentMessage({
-      workspaceId: input.workspaceId,
-      dagId: currentDag.dag_id,
-      taskId: task.task_id,
-      messageType: "task.steer",
-      correlationId: task.task_id,
-      idempotencyKey: messageIdempotencyKey,
-      payload: { instruction },
-      artifactRefs: [],
     });
-    // The DAG remains the only execution state. Resume and let the existing
-    // Runner acquire its lease and continue the queued frontier.
-    if (currentDag.status === "paused") {
-      currentDag = this.runner.resume({
-        workspaceId: input.workspaceId,
-        dagId: currentDag.dag_id,
-        reason: "Subagent follow-up accepted.",
-      });
-    }
-    void this.runner.run({ workspaceId: input.workspaceId, dagId: currentDag.dag_id }).catch(() => {});
+    if (currentDag.status !== "paused") void this.runner.run({ workspaceId: input.workspaceId, dagId: currentDag.dag_id })
+      .catch((error) => console.error(`Subagent follow-up execution failed for ${currentDag.dag_id}/${task.task_id}:`, error));
     return handleFor(currentDag, task);
   }
 
   async interrupt(input: SubagentInterruptInput): Promise<SubagentHandle> {
     const dag = getAgentDag(input.workspaceId, assertNonEmpty(input.dagId, "dagId"));
     if (!dag) throw Object.assign(new Error("Agent DAG not found."), { code: "agent_dag_not_found" });
+    if (input.taskId) {
+      const { task } = taskNode(dag, input.taskId);
+      if (!this.runner.interruptTask) throw Object.assign(new Error("Task interruption is unavailable."), { code: "subagent_task_interrupt_unavailable" });
+      const interrupted = this.runner.interruptTask({ workspaceId: input.workspaceId, dagId: dag.dag_id, taskId: task.task_id, mode: input.mode || "pause", reason: assertNonEmpty(input.reason, "reason") });
+      return handleFor(interrupted, getAgentTask(input.workspaceId, task.task_id)!);
+    }
     const target = dag.nodes.find((node) => node.status === "running" || node.status === "accepted") || dag.nodes[0];
     if (!target) throw Object.assign(new Error("Agent DAG has no Subagent task."), { code: "subagent_task_not_found" });
     const reason = assertNonEmpty(input.reason, "reason");
@@ -427,6 +445,8 @@ export class AgentDagSubagentProvider implements SubagentProvider {
       .map((task) => {
         const node = dag.nodes.find((candidate) => candidate.task_id === task.task_id);
         const handle = handleFor(dag, task);
+        const result = listAgentResults(task.task_id).filter(candidate => candidate.agent_run_id === handle.agent_run_id).at(-1);
+        const run = handle.agent_run_id ? getAgentRun(handle.agent_run_id) : null;
         return {
           ...handle,
           title: task.title,
@@ -436,6 +456,11 @@ export class AgentDagSubagentProvider implements SubagentProvider {
           agent_name: task.binding_snapshot.agent_name,
           role: node?.role || task.binding_snapshot.agent_role,
           updated_at: task.updated_at,
+          final_reply: result?.summary || null,
+          model_route: { provider_connection_id: task.binding_snapshot.provider_connection_id, model: task.binding_snapshot.model,
+            connection_revision: task.binding_snapshot.connection_revision, source: "frozen_binding_snapshot" },
+          result_ref: result ? { result_id: result.result_id, node_id: task.node_id, read_tool: "dag_status", result_field: "summary" } : null,
+          usage: run?.metadata?.usage_summary || null,
         } satisfies SubagentSummary;
       }))
       .sort((left, right) => right.updated_at.localeCompare(left.updated_at));

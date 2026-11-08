@@ -293,6 +293,7 @@ test("Session creation freezes core Memory from its explicit Workspace without a
     scope_kind: "workspace",
     scope_id: "background-workspace",
     content: "Background Workspace owns this frozen core convention.",
+    kind: "convention",
   }));
   const session = createSession({
     workspace_id: "background-workspace",

@@ -13,13 +13,25 @@ export const DEFAULT_WORKSPACE_DENY_GLOBS = [
   ".azure/**",
   ".gnupg/**",
   "**/.env",
-  "**/.env.*",
   "**/*.pem",
   "**/*.p12",
   "**/*.pfx",
   "**/*.key",
   "**/*.keystore",
 ];
+
+const SENSITIVE_SEGMENTS = new Set([".git", ".ssh", ".aws", ".azure", ".gnupg", "credentials", "secrets"]);
+const SENSITIVE_NAMES = /^(?:\.env(?:\..+)?|\.npmrc|\.netrc|\.pypirc|id_(?:rsa|dsa|ecdsa|ed25519)|.*\.(?:pem|p12|pfx|key|keystore|kdbx))$/iu;
+
+export function isWorkspaceConfigurationTemplate(value: string): boolean {
+  return /^\.env(?:\.[\w-]+)*\.(?:example|sample|template|dist)$/iu.test(value);
+}
+
+export function isSensitiveWorkspacePath(value: string): boolean {
+  const segments = value.replaceAll("\\", "/").split("/");
+  return segments.some((segment, index) => SENSITIVE_SEGMENTS.has(segment.toLowerCase()) || (SENSITIVE_NAMES.test(segment)
+    && !(index === segments.length - 1 && isWorkspaceConfigurationTemplate(segment))));
+}
 
 function unique(items: string[]): string[] {
   return [...new Set(items)];
@@ -91,6 +103,7 @@ function literalPrefix(glob: string): string {
 export function workspacePathCanTraverse(relativePath: string, scopes: WorkspacePathScope[], access: WorkspacePathAccess = "read"): boolean {
   if (relativePath === ".") return true;
   const candidate = normalizeWorkspaceRelativePath(relativePath).toLowerCase();
+  if (isSensitiveWorkspacePath(candidate)) return false;
   return scopes.every((scope) => {
     const normalized = normalizeWorkspacePathScope(scope, { read: true, write: true });
     if (normalized.deny_globs.some((glob) => matchesWorkspaceGlob(candidate, glob) || literalPrefix(glob) === candidate)) return false;
@@ -104,6 +117,7 @@ export function workspacePathCanTraverse(relativePath: string, scopes: Workspace
 
 export function workspacePathAllowed(relativePath: string, access: WorkspacePathAccess, scopes: WorkspacePathScope[]): boolean {
   const candidate = normalizeWorkspaceRelativePath(relativePath);
+  if (isSensitiveWorkspacePath(candidate)) return false;
   return scopes.every((scope) => {
     const normalized = normalizeWorkspacePathScope(scope, { read: true, write: true });
     if (normalized.deny_globs.some((glob) => matchesWorkspaceGlob(candidate, glob))) return false;

@@ -1,4 +1,5 @@
-import { getActivePrincipalId, getActiveWorkspaceId } from "./request-security.js";
+import { memoryPrincipalId } from "./memory-identity.js";
+import { getActiveWorkspaceId } from "./request-security.js";
 import {
   createMemory,
   deleteMemory,
@@ -123,7 +124,7 @@ export function importMemories(input: unknown, options: { dryRun?: boolean; stra
   }
   const entries = parsePayload(input);
   const workspaceId = getActiveWorkspaceId() || "default";
-  const principalId = getActivePrincipalId() || "dev-user";
+  const principalId = memoryPrincipalId() || "dev-user";
   const result: MemoryImportResult = {
     dry_run: options.dryRun === true,
     strategy,

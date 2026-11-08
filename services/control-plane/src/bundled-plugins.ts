@@ -2,6 +2,7 @@ import type { CapabilityPluginModule } from "./plugin-host.js";
 import { fetchWeb, searchWeb } from "./web-capabilities.js";
 import { memoryCorePlugin } from "./memory-capabilities.js";
 import { skillsCorePlugin } from "./skill-capabilities.js";
+import { rootSessionFor } from "./web-source-store.js";
 
 const webCorePlugin: CapabilityPluginModule = {
   register(context) {
@@ -11,12 +12,13 @@ const webCorePlugin: CapabilityPluginModule = {
         blockedDomains: Array.isArray(args.blocked_domains) ? args.blocked_domains.filter((value): value is string => typeof value === "string") : [],
       });
     });
-    context.registerTool("web_fetch", async ({ arguments: args }) => {
+    context.registerTool("web_fetch", async ({ arguments: args, session }) => {
       return await fetchWeb({
         url: String(args.url || "").trim(),
         max_chars: Number(args.max_chars || 30_000),
         format: args.format === "html" ? "html" : "text",
         find: typeof args.find === "string" ? args.find : undefined,
+        cache_scope: JSON.stringify([session.workspace_id || "default", rootSessionFor(session)]),
       });
     });
   },

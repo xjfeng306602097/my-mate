@@ -187,7 +187,7 @@ test(`real Agent DAG process restart recovers a partial parallel join (${backend
   assert.match(recoveryResult.output, /RECOVERED:true/);
 
   const finalDag = getAgentDag("default", dag.dag_id)!;
-  assert.equal(finalDag.status, "completed", restartDiagnostic(dag.dag_id));
+  assert.equal(finalDag.status, "completed", `${recoveryResult.output}\n${restartDiagnostic(dag.dag_id)}`);
   assert.equal(finalDag.nodes.find((node) => node.node_id === fast.node.node_id)?.status, "completed");
   assert.equal(finalDag.nodes.find((node) => node.node_id === slow.node.node_id)?.status, "completed");
   const summaryNode = finalDag.nodes.find((node) => node.node_id === summary.node.node_id)!;

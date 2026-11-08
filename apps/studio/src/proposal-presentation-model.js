@@ -88,3 +88,53 @@ export function proposalAssignmentRoute(assignment = {}) {
     model: String(route.model || assignment.model || ""),
   };
 }
+
+export function workflowAgentOptions(definitions, versions, readinessRecords) {
+  const versionsByAgent = new Map();
+  for (const version of versions) {
+    const existing = versionsByAgent.get(version.agent_id);
+    if (!existing || version.version > existing.version) versionsByAgent.set(version.agent_id, version);
+  }
+  return definitions.filter((definition) => definition.status === "active")
+    .map((definition) => {
+      const version = versions.find((item) => item.agent_id === definition.agent_id && item.version === (definition.published_version || definition.latest_version))
+        || versionsByAgent.get(definition.agent_id) || null;
+      const readiness = readinessRecords.find((item) => item.agent_id === definition.agent_id && item.agent_version === (version?.version || definition.published_version || definition.latest_version)) || null;
+      return { definition, version, readiness };
+    })
+    .sort((left, right) => (left.definition.name || left.definition.agent_id).localeCompare(right.definition.name || right.definition.agent_id));
+}
+
+export function workflowAgentBindingSummary(options, agentId) {
+  const option = options.find((item) => item.definition.agent_id === agentId);
+  if (!option) return null;
+  const { definition, version } = option;
+  const memory = version?.memory_policy || {};
+  return {
+    name: definition.name || definition.agent_id,
+    role: version?.role || "worker",
+    version: version?.version || "draft",
+    skills: version?.skill_policy?.locked_skills || [],
+    tools: version?.tool_policy?.allowed_tools || [],
+    memoryEnabled: memory.enabled !== false,
+    recallEnabled: memory.automatic_recall !== false,
+    model: version?.model_policy?.model || "Inherited routing",
+  };
+}
+
+export function proposalAgentAssignmentPresentation(proposal, draft, agentOptions) {
+  const assignment = (proposal?.assignments || []).find((item) => item?.node_id === draft.key && item?.agent_id === draft.agentId) || null;
+  const taskScopedAssignment = assignment?.metadata?.task_scoped === true;
+  return {
+    taskScopedAssignment,
+    knownAgent: agentOptions.some(({ definition }) => definition.agent_id === draft.agentId) || taskScopedAssignment,
+    bindingSummary: workflowAgentBindingSummary(agentOptions, draft.agentId) || (taskScopedAssignment ? {
+      name: assignment.node_name || draft.agentId,
+      role: assignment.metadata?.role || "worker",
+      version: "task-scoped",
+      skills: assignment.allowed_skills || [],
+      tools: assignment.allowed_tools || [],
+      model: assignment.model || assignment.resolved_route?.model || "Pinned task route",
+    } : null),
+  };
+}

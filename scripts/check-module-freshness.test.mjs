@@ -59,7 +59,7 @@ test("regeneration cannot mask missing documentation or unresolved peer dependen
 test("an existing README must state limitations and a malformed graph fails", (t) => {
   const { root, directory, run } = fixture(t);
   fs.writeFileSync(path.join(directory, "README.md"), "# Example\n");
-  fs.writeFileSync(path.join(root, "docs", "architecture", "module-dependency-graph.json"), "{broken");
+  fs.writeFileSync(path.join(root, "scripts", "module-dependency-graph.json"), "{broken");
   const invalid = run();
   assert.equal(invalid.status, 1);
   assert.match(invalid.stderr, /Known Limitations and Deferred Work/);

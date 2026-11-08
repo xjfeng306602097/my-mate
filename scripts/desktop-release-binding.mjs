@@ -13,16 +13,39 @@ export function git(repoRoot, args) {
   return execFileSync("git", args, { cwd: repoRoot, encoding: "utf8", windowsHide: true }).trim();
 }
 
-export function sourceBinding(repoRoot) {
+export function assertPublicSourcePaths(files) {
+  const localDirectories = new Set([".my-mate", ".ssh", ".auth", ".playwright", ".playwright-mcp", "playwright-report", "test-results", "blob-report", "__pycache__"]);
+  const rejected = files.filter((file) => {
+    if (file === "apps/mobile/android/app/debug.keystore") return false;
+    const segments = file.toLowerCase().split("/");
+    const name = segments.at(-1);
+    return segments[0] === "docs" || segments.some((part) => localDirectories.has(part)) ||
+      (/^\.env(?:\.|$)/iu.test(name) && !/\.example$/iu.test(name)) || name === ".npmrc" ||
+      /^(?:id_rsa|id_ed25519|control-plane-provider-key\.json|studio-bearer-token\.json|storagestate\.json|storage-state\.json|cookies|login data|local state)$/iu.test(name) ||
+      /\.(?:pem|key|p12|pfx|jks|keystore|har|py[co]|(?:db|sqlite3?)(?:-shm|-wal|-journal)?)$/iu.test(name);
+  });
+  if (rejected.length) throw new Error(`Private or local-only files cannot be distributed:\n${rejected.join("\n")}`);
+}
+
+export function maintainedSourcePaths(repoRoot) {
   const listed = (args) => execFileSync("git", args, { cwd: repoRoot, encoding: "buffer", windowsHide: true })
     .toString("utf8").split("\0").filter(Boolean);
   const maintained = (relative) => {
     const segments = relative.split("/");
-    return !segments.some((segment) => segment === "node_modules" || ignoredUntrackedRoots.has(segment)) &&
+    return segments[0] !== "docs" && !segments.some((segment) => segment === "node_modules" || ignoredUntrackedRoots.has(segment)) &&
       !relative.startsWith("apps/desktop/runtime/") && !relative.startsWith("apps/desktop/release/");
   };
-  const tracked = [...new Set([...listed(["ls-files", "-z"]), ...listed(["ls-files", "--others", "--exclude-standard", "-z"])])]
+  const files = [...new Set([...listed(["ls-files", "-z"]), ...listed(["ls-files", "--others", "--exclude-standard", "-z"])])]
+    // Git reports an untracked nested repository as a directory, not files.
+    // Its external checkout is not part of this repository's source binding.
+    .filter(relative => !relative.endsWith("/"))
     .filter(maintained).sort();
+  assertPublicSourcePaths(files);
+  return files;
+}
+
+export function sourceBinding(repoRoot) {
+  const tracked = maintainedSourcePaths(repoRoot);
   const tree = createHash("sha256");
   for (const relative of tracked) {
     const source = path.join(repoRoot, ...relative.split("/"));

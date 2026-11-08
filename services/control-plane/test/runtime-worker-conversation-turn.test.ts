@@ -1,22 +1,31 @@
 import assert from "node:assert/strict";
 import path from "node:path";
+import fs from "node:fs";
 import test from "node:test";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { RuntimeWorkerConversationTurnDispatcher } from "../src/runtime-worker-conversation-turn.js";
+import { RuntimeWorkerConversationTurnDispatcher, recordRuntimeWorkerReviewDisposition } from "../src/runtime-worker-conversation-turn.js";
 import type { WorkerEvidence, WorkerEvent, RuntimeWorkerJob } from "../src/runtime-protocol.js";
 import type { WorkerRuntimeDispatcher } from "../src/worker-runtime-dispatcher.js";
 import { createSession, getSession, saveSession } from "../src/session-store.js";
 import { recordProviderConnectionVerification, upsertProviderConnection } from "../src/provider-connection-store.js";
 import { upsertAgentDefinition } from "../src/agent-runtime-store.js";
-import { beginTaskCheckpoint, getLatestTaskCheckpoint, transitionTaskCheckpoint, updateTaskCheckpointRouteProfile } from "../src/task-checkpoint-store.js";
+import { beginTaskCheckpoint, getLatestTaskCheckpoint, getTaskCheckpointSessionAggregate, transitionTaskCheckpoint, updateTaskCheckpointRouteProfile } from "../src/task-checkpoint-store.js";
 import { createSessionMessage, listSessionMessages } from "../src/session-message-store.js";
 import { createConversationAction, completeConversationAction } from "../src/conversation-action-store.js";
 import { AgentTaskFileCapabilityError } from "../src/agent-task-file-contract.js";
-import { saveWorkerEvidence } from "../src/runtime/worker-evidence-store.js";
+import { listWorkerEvidence, saveWorkerEvidence } from "../src/runtime/worker-evidence-store.js";
 import { getRuntimeJobRecord, saveRuntimeJobRecord } from "../src/runtime/runtime-job-store.js";
 import { resetTestRoot } from "./helpers.js";
 import { completionContractForReply } from "../src/conversation-provider.js";
-import { projectConversationCapabilities } from "../src/conversation-capability-projection.js";
+import { projectConversationCapabilities, projectConversationCompletionContext } from "../src/conversation-capability-projection.js";
+import { accountWorkerCheckpoint, projectWorkerUsage, workerUsageEvidence } from "../src/runtime-worker-conversation-accounting.js";
+import { resetLongTaskBudgetClocksForTest } from "../src/long-task-budget-clock.js";
+import { createAgentBindingSnapshot } from "../src/agent-runtime-store.js";
+import { addAgentDagTask, createAgentDag, saveAgentTask } from "../src/agent-orchestration-store.js";
+import { taskContextPrompt, readAgentTaskContext } from "../src/agent-task-context.js";
+import { frozenWorkerTaskContext, workerTaskContextReadSatisfied } from "../src/runtime-worker-task-context.js";
+import { registerWorkspaceBinding } from "../src/workspace-binding-store.js";
+import { updateBrowserRuntimeState } from "../src/browser-runtime-state.js";
 
 const agentResultModuleUrl = pathToFileURL(path.resolve(
   path.dirname(fileURLToPath(import.meta.url)),
@@ -147,11 +156,445 @@ function mockDispatcher(options: {
   return dispatcher;
 }
 
+function usageEvidence(job: RuntimeWorkerJob, sequence: number, input: number | null, output: number | null, receiptId = "result", scope = "job"): WorkerEvidence {
+  return {
+    ...evidence(job, "usage", "native usage", sequence, { usage_scope: scope, usage_receipt_id: receiptId }),
+    source: { synthetic: false, provider: "glm", model: "worker-conversation-model", native_event_id: `native-usage-${sequence}` },
+    usage: {
+      availability: input !== null && output !== null ? "available" : "partial",
+      input_tokens: input, output_tokens: output, total_tokens: input !== null && output !== null ? input + output : null,
+      cache_read_tokens: null, cache_write_tokens: null, reasoning_tokens: null, duration_ms: null, turn_count: null,
+      provider_reported_cost: null, estimated_cost: null,
+    },
+  };
+}
+
+async function completeWorker(mock: ReturnType<typeof mockDispatcher>, job: RuntimeWorkerJob, output: string): Promise<void> {
+  await mock.emitEvidence(evidence(job, "model_text", output, 100, { text: output }));
+  await mock.emitEvent({ ...eventBase(job, "worker.completed", 101), kind: "worker.completed", report: { status: "completed", progress: { message: output } } } as WorkerEvent);
+}
+
+test("native turns discover the restored task browser without exposing another task or stale heartbeat", async () => {
+  const session = setupSession();
+  const root = path.join(process.env.MY_MATE_DATA_DIR!, "native-browser-context");
+  fs.mkdirSync(root, { recursive: true });
+  assert.ok(session.workspace_id);
+  registerWorkspaceBinding({ workspaceId: session.workspace_id, sessionId: session.session_id,
+    desktopInstanceId: "native-browser-desktop", capabilityId: "native-browser-capability", rootPath: root, access: "snapshot-read", scope: "session" });
+  updateBrowserRuntimeState("native-browser-desktop", "native-browser-runtime", [
+    { owner_task_id: session.session_id, browser_session_id: "browser-restored-current", mode: "chrome", paused: false, url: "https://example.com/restored?token=secret" },
+    { owner_task_id: "foreign-task", browser_session_id: "foreign-browser" },
+  ]);
+  const mock = mockDispatcher();
+  const dispatcher = new RuntimeWorkerConversationTurnDispatcher(mock as unknown as WorkerRuntimeDispatcher);
+  const turn = dispatcher.dispatch({ sessionId: session.session_id, content: "Continue on my restored page", allowedToolNames: ["browser_snapshot"], onDelta: () => {} });
+  while (!mock.jobs.length) await new Promise(resolve => setImmediate(resolve));
+  const intent = mock.jobs[0]!.envelope.intent;
+  assert.match(intent, /browser-restored-current/);
+  assert.match(intent, /https:\/\/example.com\/restored/);
+  assert.doesNotMatch(intent, /foreign-browser|token=secret/);
+  await completeWorker(mock, mock.jobs[0]!, "Restored page identified.");
+  await turn;
+  updateBrowserRuntimeState("native-browser-desktop", "native-browser-runtime", [
+    { owner_task_id: session.session_id, browser_session_id: "stale-browser" },
+  ], Date.now() - 60_000);
+  const next = dispatcher.dispatch({ sessionId: session.session_id, content: "Check browser again", allowedToolNames: ["browser_snapshot"], onDelta: () => {} });
+  while (mock.jobs.length < 2) await new Promise(resolve => setImmediate(resolve));
+  assert.match(mock.jobs[1]!.envelope.intent, /desktop_heartbeat_timeout/);
+  assert.doesNotMatch(mock.jobs[1]!.envelope.intent, /stale-browser/);
+  await completeWorker(mock, mock.jobs[1]!, "Browser state expired.");
+  await next;
+});
+
+function setupFrozenTaskSession() {
+  const session = setupSession();
+  const binding = createAgentBindingSnapshot({ agentId: "worker-conversation-agent" });
+  const dag = createAgentDag({ workspaceId: "default", sessionId: session.session_id, idempotencyKey: "worker-context", title: "Context", objective: "Read frozen inputs", orchestratorBinding: binding, createdBy: "test" });
+  const { task } = addAgentDagTask({ dag, name: "Reader", objective: "Read frozen inputs", binding, idempotencyKey: "context-task" });
+  task.assigned_agent_run_id = "worker-context-run";
+  saveAgentTask(task, { recovery: true });
+  const prompt = taskContextPrompt(dag, task, { requirements: "required context|".repeat(3000) }, { goal: "Verify requirements" });
+  session.metadata = { ...session.metadata, subagent: true, agent_task_id: task.task_id, agent_dag_id: dag.dag_id, parent_agent_run_id: task.assigned_agent_run_id };
+  saveSession(session);
+  return { session, task, prompt };
+}
+
+test("Worker frozen context requires a granted, verified read live and in recovery", async () => {
+  const { session, prompt } = setupFrozenTaskSession();
+  const context = frozenWorkerTaskContext(session, ["agent_task_context_read"])!;
+  assert.ok(prompt.length < 1600);
+  assert.ok(String(context.serialized).length > 16_384);
+  assert.throws(() => frozenWorkerTaskContext(session, []), (error: unknown) => (error as { code: string }).code === "agent_task_context_reader_unavailable");
+  assert.throws(() => frozenWorkerTaskContext({ ...session, metadata: { ...session.metadata, parent_agent_run_id: "another-run" } }, ["agent_task_context_read"]), (error: unknown) => (error as { code: string }).code === "agent_task_context_scope_invalid");
+  const mock = mockDispatcher();
+  const dispatcher = new RuntimeWorkerConversationTurnDispatcher(mock as unknown as WorkerRuntimeDispatcher);
+  const turn = dispatcher.dispatch({ sessionId: session.session_id, content: prompt, allowedToolNames: ["agent_task_context_read"], onDelta: () => {} });
+  while (mock.jobs.length === 0) await new Promise((resolve) => setImmediate(resolve));
+  const job = mock.jobs[0]!;
+  assert.ok(String(job.envelope.input_payload.conversation_content).length < 1600);
+  assert.deepEqual(job.envelope.input_payload.task_context_snapshot, context);
+  await completeWorker(mock, job, "All inputs were considered.");
+  assert.equal((await turn).providerEvidence?.completion_contract?.status, "incomplete");
+  assert.equal(getLatestTaskCheckpoint(session.session_id, session.workspace_id)?.status, "resumable");
+  assert.equal(getLatestTaskCheckpoint(session.session_id, session.workspace_id)?.auto_resume_eligible, false);
+
+  const resumed = dispatcher.dispatch({ sessionId: session.session_id, content: "Continue", allowedToolNames: ["agent_task_context_read"], onDelta: () => {} });
+  while (mock.jobs.length < 2) await new Promise((resolve) => setImmediate(resolve));
+  const next = mock.jobs[1]!;
+  const args = { context_ref: String(context.context_ref), offset: 0, max_chars: 16_000 };
+  const page = { ok: true, ...readAgentTaskContext(session, args) };
+  assert.equal(workerTaskContextReadSatisfied(context, [{ tool_name: "agent_task_context_read", input: args, result: { ...page, content: "fabricated" }, is_error: false }]), false);
+  for (const text of ["null", "[]", "1", "invalid JSON"]) {
+    assert.equal(workerTaskContextReadSatisfied(context, [{ tool_name: "agent_task_context_read", input: args, result: { content: [{ type: "text", text }] }, is_error: false }]), false);
+  }
+  await mock.emitEvidence(evidence(next, "tool_call", "context read", 1, { id: "context-read", name: "agent_task_context_read", input: args }));
+  await mock.emitEvidence(evidence(next, "tool_result", "context page", 2, { id: "context-read", name: "agent_task_context_read", result: page }));
+  await completeWorker(mock, next, "Verified the required frozen input page.");
+  assert.equal((await resumed).providerEvidence?.completion_contract?.status, "satisfied");
+
+  const recoveredSession = setupFrozenTaskSession().session;
+  const recoveryMock = mockDispatcher();
+  const recoveryDispatcher = new RuntimeWorkerConversationTurnDispatcher(recoveryMock as unknown as WorkerRuntimeDispatcher);
+  const abort = new AbortController();
+  const interrupted = recoveryDispatcher.dispatch({ sessionId: recoveredSession.session_id, content: "Read frozen inputs", allowedToolNames: ["agent_task_context_read"], signal: abort.signal, onDelta: () => {} });
+  while (!recoveryMock.jobs.length) await new Promise((resolve) => setImmediate(resolve));
+  const recoveryJob = recoveryMock.jobs[0]!;
+  await recoveryMock.emitEvidence(evidence(recoveryJob, "model_text", "Unread completion", 1, { text: "Unread completion" }));
+  abort.abort();
+  await assert.rejects(interrupted);
+  saveRuntimeJobRecord({ ...getRuntimeJobRecord(recoveryJob.run_id, recoveryJob.job_id)!, status: "completed", finished_at: new Date().toISOString() });
+  const result = await recoveryDispatcher.dispatch({ sessionId: recoveredSession.session_id, content: "Continue", allowedToolNames: ["agent_task_context_read"], onDelta: () => {} });
+  assert.equal(result.providerEvidence?.completion_contract?.status, "incomplete");
+  assert.equal(recoveryMock.jobs.length, 1);
+});
+
+test("Worker native incomplete without the mandatory context read cannot auto-resume", async () => {
+  const { session, prompt } = setupFrozenTaskSession();
+  const mock = mockDispatcher();
+  const dispatcher = new RuntimeWorkerConversationTurnDispatcher(mock as unknown as WorkerRuntimeDispatcher);
+  const turn = dispatcher.dispatch({ sessionId: session.session_id, content: prompt, allowedToolNames: ["agent_task_context_read"], onDelta: () => {} });
+  const rejection = assert.rejects(turn, (error: unknown) => {
+    const failure = error as { partial_evidence: { completion_contract: { status: string; auto_resume_eligible: boolean } } };
+    assert.equal(failure.partial_evidence.completion_contract.status, "incomplete");
+    assert.equal(failure.partial_evidence.completion_contract.auto_resume_eligible, false);
+    return true;
+  });
+  while (!mock.jobs.length) await new Promise((resolve) => setImmediate(resolve));
+  const job = mock.jobs[0]!;
+  await mock.emitEvent({ ...eventBase(job, "worker.failed", 1), kind: "worker.failed", report: { status: "failed", terminal_outcome: "incomplete", error: { code: "agent_terminal_incomplete", message: "Frozen context was not read." } } } as unknown as WorkerEvent);
+  await rejection;
+  const checkpoint = getLatestTaskCheckpoint(session.session_id, session.workspace_id)!;
+  assert.equal(checkpoint.status, "resumable");
+  assert.equal(checkpoint.auto_resume_eligible, false);
+});
+
+test("Worker settles native failures with their code and partial authoritative evidence", async () => {
+  const session = setupSession();
+  const mock = mockDispatcher();
+  const dispatcher = new RuntimeWorkerConversationTurnDispatcher(mock as unknown as WorkerRuntimeDispatcher);
+  const turn = dispatcher.dispatch({ sessionId: session.session_id, content: "Fail explicitly", onDelta: () => {} });
+  const rejection = assert.rejects(turn, (error: unknown) => {
+    const failure = error as { code: string; partial_evidence: { completion_contract: { status: string }; usage: { input_tokens: number } } };
+    assert.equal(failure.code, "native_auth_failed");
+    assert.equal(failure.partial_evidence.completion_contract.status, "blocked");
+    assert.equal(failure.partial_evidence.usage.input_tokens, 12);
+    return true;
+  });
+  while (!mock.jobs.length) await new Promise((resolve) => setImmediate(resolve));
+  const job = mock.jobs[0]!;
+  const receipt = usageEvidence(job, 1, 12, 3);
+  receipt.usage!.cache_read_tokens = 5;
+  receipt.usage!.cache_write_tokens = 0;
+  receipt.usage!.reasoning_tokens = 2;
+  await mock.emitEvidence(receipt);
+  await mock.emitEvent({ ...eventBase(job, "worker.failed", 2), kind: "worker.failed", report: { status: "failed", terminal_outcome: "failed", error: { code: "native_auth_failed", message: "Denied" } } } as unknown as WorkerEvent);
+  await rejection;
+  const checkpoint = getLatestTaskCheckpoint(session.session_id, session.workspace_id)!;
+  assert.equal(checkpoint.status, "failed");
+  assert.equal(checkpoint.long_task_runtime.cumulative_total_tokens, 15);
+  assert.equal(checkpoint.long_task_runtime.cumulative_cache_read_tokens, 5);
+  assert.equal(checkpoint.long_task_runtime.cumulative_cache_write_tokens, 0);
+  assert.equal(checkpoint.long_task_runtime.cumulative_reasoning_tokens, 2);
+});
+
+test("Worker usage combines message receipts without double counting job snapshots or inventing unknown zero", () => {
+  const job = { job_id: "usage-job" } as RuntimeWorkerJob;
+  const projected = projectWorkerUsage([
+    usageEvidence(job, 1, 10, null, "message-one", "message"),
+    usageEvidence(job, 2, 10, 3, "message-one", "message"),
+    usageEvidence(job, 3, 20, 5, "message-two", "message"),
+    usageEvidence(job, 4, 30, 8),
+    usageEvidence(job, 4, 30, 8),
+  ]);
+  assert.equal(projected.usage.input_tokens, 30);
+  assert.equal(projected.usage.output_tokens, 8);
+  assert.equal(projected.totalTokens, 38);
+  assert.equal(projected.usage.input_token_accounting, "reported");
+  const unknown = projectWorkerUsage([usageEvidence(job, 5, null, null)]);
+  assert.equal(unknown.usage.input_tokens, null);
+  assert.equal(unknown.usage.output_tokens, null);
+  assert.equal(unknown.totalTokens, null);
+  assert.equal(unknown.usage.input_token_accounting, "unavailable");
+  const cached = usageEvidence(job, 8, 10, 3);
+  cached.inline_payload = { usage_scope: "job", input_tokens_include_cache: false };
+  cached.usage!.cache_read_tokens = 5;
+  cached.usage!.cache_write_tokens = 2;
+  assert.equal(projectWorkerUsage([cached]).usage.input_tokens, 17);
+  assert.equal(projectWorkerUsage([cached]).totalTokens, 20);
+});
+
+test("Worker reported input does not disguise estimated output and the same job corrects it once", () => {
+  const session = setupSession();
+  const user = createSessionMessage({ session_id: session.session_id, role: "user", kind: "text", content: { text: "Account output provenance" } });
+  let checkpoint = beginTaskCheckpoint({ session, sourceUserMessageId: user.message_id });
+  const job = {
+    run_id: "output-accounting-run",
+    job_id: "output-accounting-job",
+    envelope: { input_payload: { runtime_worker_accounting_baseline: structuredClone(checkpoint.long_task_runtime) } },
+  } as unknown as RuntimeWorkerJob;
+  const partial = usageEvidence(job, 1, 100, null);
+  const text = evidence(job, "model_text", "output", 2, { text: "x".repeat(400) });
+  const estimated = workerUsageEvidence(job, [partial, text]);
+  assert.equal(estimated.input_token_accounting, "reported");
+  assert.equal(estimated.output_tokens, 100);
+  assert.equal(estimated.output_token_accounting, "estimated");
+  checkpoint = accountWorkerCheckpoint(checkpoint, job, [partial, text], 0);
+  assert.equal(checkpoint.long_task_runtime.cumulative_total_tokens, 200);
+  assert.equal(checkpoint.long_task_runtime.output_token_accounting, "estimated");
+  assert.equal(getTaskCheckpointSessionAggregate(session.session_id)?.output_token_accounting, "estimated");
+  const reported = usageEvidence(job, 3, 100, 7);
+  const recoveredJob = structuredClone(job);
+  checkpoint = accountWorkerCheckpoint(checkpoint, recoveredJob, [partial, text, reported], 0, true);
+  checkpoint = accountWorkerCheckpoint(checkpoint, recoveredJob, [partial, text, reported, reported], 0, true);
+  assert.equal(checkpoint.long_task_runtime.cumulative_input_tokens, 100);
+  assert.equal(checkpoint.long_task_runtime.cumulative_output_tokens, 7);
+  assert.equal(checkpoint.long_task_runtime.cumulative_total_tokens, 107);
+  assert.equal(checkpoint.long_task_runtime.input_token_accounting, "reported");
+  assert.equal(checkpoint.long_task_runtime.output_token_accounting, "reported");
+  assert.equal(getTaskCheckpointSessionAggregate(session.session_id)?.output_token_accounting, "reported");
+  const zero = usageEvidence(job, 4, 100, 0);
+  assert.equal(workerUsageEvidence(job, [zero, text]).output_tokens, 0);
+  assert.equal(workerUsageEvidence(job, [zero, text]).output_token_accounting, "reported");
+});
+
+test("Worker partial output receipts retain their reported lower bound until the missing receipt arrives", () => {
+  const job = { job_id: "partial-output-job", envelope: { input_payload: {} } } as unknown as RuntimeWorkerJob;
+  const first = usageEvidence(job, 1, 10, 80, "message-one", "message");
+  const second = usageEvidence(job, 2, 20, null, "message-two", "message");
+  const partial = workerUsageEvidence(job, [first, second, first]);
+  assert.equal(partial.input_token_accounting, "reported");
+  assert.equal(partial.output_tokens, 80);
+  assert.equal(partial.output_token_accounting, "mixed");
+  const completed = usageEvidence(job, 3, 20, 5, "message-two", "message");
+  const reported = workerUsageEvidence(job, [first, second, completed, completed]);
+  assert.equal(reported.output_tokens, 85);
+  assert.equal(reported.output_token_accounting, "reported");
+  assert.equal(projectWorkerUsage([]).usage.output_token_accounting, "unavailable");
+});
+
+test("Worker cost coverage requires every message receipt unless a job bill covers them", () => {
+  const job = { job_id: "cost-coverage-job" } as RuntimeWorkerJob;
+  const first = usageEvidence(job, 1, 10, 3, "message-one", "message");
+  first.usage!.provider_reported_cost = { currency: "USD", amount_decimal: "0.10" };
+  const second = usageEvidence(job, 2, 20, 5, "message-two", "message");
+  const partial = projectWorkerUsage([first, second]);
+  assert.deepEqual(partial.costs, { USD: "0.10" });
+  assert.equal(partial.costStatus, "partial");
+  assert.equal(partial.totalTokens, 38);
+  second.usage!.provider_reported_cost = { currency: "USD", amount_decimal: "0.20" };
+  const complete = projectWorkerUsage([first, second, second]);
+  assert.deepEqual(complete.costs, { USD: "0.30" });
+  assert.equal(complete.costStatus, "complete");
+  const bill = usageEvidence(job, 3, 30, 8);
+  bill.usage!.provider_reported_cost = { currency: "USD", amount_decimal: "0.25" };
+  assert.deepEqual(projectWorkerUsage([first, second, bill, bill]).costs, { USD: "0.25" });
+  assert.equal(projectWorkerUsage([first, second, bill]).costStatus, "complete");
+  assert.equal(projectWorkerUsage([]).costStatus, "unavailable");
+});
+
+test("Worker checkpoint cost gaps survive later fully priced jobs and replay", () => {
+  const session = setupSession();
+  const user = createSessionMessage({ session_id: session.session_id, role: "user", kind: "text", content: { text: "Account usage" } });
+  let checkpoint = beginTaskCheckpoint({ session, sourceUserMessageId: user.message_id });
+  for (const [index, expectedStatus] of ["unavailable", "partial", "partial"].entries()) {
+    const job = {
+      run_id: `cost-history-run-${index}`,
+      job_id: `cost-history-job-${index}`,
+      envelope: { input_payload: { runtime_worker_accounting_baseline: structuredClone(checkpoint.long_task_runtime) } },
+    } as unknown as RuntimeWorkerJob;
+    const receipt = usageEvidence(job, 1, 10, 3);
+    if (index > 0) receipt.usage!.provider_reported_cost = { currency: "USD", amount_decimal: "0.10" };
+    checkpoint = accountWorkerCheckpoint(checkpoint, job, [receipt], 0, true);
+    checkpoint = accountWorkerCheckpoint(checkpoint, job, [receipt, receipt], 0, true);
+    assert.equal(checkpoint.long_task_runtime.cost_status, expectedStatus);
+    assert.equal(checkpoint.long_task_runtime.cumulative_total_tokens, (index + 1) * 13);
+  }
+  assert.deepEqual(checkpoint.long_task_runtime.cumulative_costs, { USD: "0.20" });
+});
+
+test("Worker checkpoint does not mark a partially billed job complete", () => {
+  const session = setupSession();
+  const user = createSessionMessage({ session_id: session.session_id, role: "user", kind: "text", content: { text: "Account partial bill" } });
+  const checkpoint = beginTaskCheckpoint({ session, sourceUserMessageId: user.message_id });
+  const job = {
+    run_id: "partial-cost-run",
+    job_id: "partial-cost-job",
+    envelope: { input_payload: { runtime_worker_accounting_baseline: structuredClone(checkpoint.long_task_runtime) } },
+  } as unknown as RuntimeWorkerJob;
+  const first = usageEvidence(job, 1, 10, 3, "message-one", "message");
+  first.usage!.provider_reported_cost = { currency: "USD", amount_decimal: "0.10" };
+  const second = usageEvidence(job, 2, 20, 5, "message-two", "message");
+  const accounted = accountWorkerCheckpoint(checkpoint, job, [first, second], 0, true);
+  assert.equal(accounted.long_task_runtime.cumulative_total_tokens, 38);
+  assert.deepEqual(accounted.long_task_runtime.cumulative_costs, { USD: "0.10" });
+  assert.equal(accounted.long_task_runtime.cost_status, "partial");
+});
+
+test("Worker turn-attempt and wall-time exhaustion block continuation without dispatch", async () => {
+  const session = setupSession();
+  session.metadata = { ...session.metadata, long_task_budget: { max_turn_attempts: 1 } };
+  saveSession(session);
+  const mock = mockDispatcher();
+  const dispatcher = new RuntimeWorkerConversationTurnDispatcher(mock as unknown as WorkerRuntimeDispatcher);
+  const turn = dispatcher.dispatch({ sessionId: session.session_id, content: "Finish the required work", onDelta: () => {} });
+  while (!mock.jobs.length) await new Promise((resolve) => setImmediate(resolve));
+  await completeWorker(mock, mock.jobs[0]!, "I will continue working on this task.");
+  await turn;
+  assert.equal(getLatestTaskCheckpoint(session.session_id, session.workspace_id)?.long_task_runtime.exhausted_reason, "turn_attempts");
+  await assert.rejects(dispatcher.dispatch({ sessionId: session.session_id, content: "Continue", onDelta: () => {} }), (error: unknown) => (error as { code: string }).code === "long_task_budget_exhausted");
+  assert.equal(mock.jobs.length, 1);
+
+  const wallSession = setupSession();
+  wallSession.metadata = { ...wallSession.metadata, long_task_budget: { max_wall_time_ms: 60_000 } };
+  saveSession(wallSession);
+  const wallMock = mockDispatcher();
+  const wallDispatcher = new RuntimeWorkerConversationTurnDispatcher(wallMock as unknown as WorkerRuntimeDispatcher);
+  const controller = new AbortController();
+  const wallTurn = wallDispatcher.dispatch({ sessionId: wallSession.session_id, content: "Resume active work", signal: controller.signal, onDelta: () => {} });
+  while (!wallMock.jobs.length) await new Promise((resolve) => setImmediate(resolve));
+  controller.abort();
+  await assert.rejects(wallTurn);
+  const job = wallMock.jobs[0]!;
+  const receipt = getRuntimeJobRecord(job.run_id, job.job_id)!;
+  receipt.job.envelope.input_payload.runtime_worker_clock_started_at = new Date(Date.now() - 65_000).toISOString();
+  saveRuntimeJobRecord(receipt);
+  resetLongTaskBudgetClocksForTest();
+  await assert.rejects(wallDispatcher.dispatch({ sessionId: wallSession.session_id, content: "Continue", automaticResume: true, onDelta: () => {} }), (error: unknown) => (error as { code: string }).code === "long_task_budget_exhausted");
+  assert.equal(wallMock.jobs.length, 1);
+  assert.equal(getLatestTaskCheckpoint(wallSession.session_id, wallSession.workspace_id)?.long_task_runtime.exhausted_reason, "wall_time");
+});
+
+test("Worker authoritative completion and accounting survive Continue and active-job restart", async () => {
+  const session = setupSession();
+  session.metadata = { ...session.metadata, long_task_budget: { max_wall_time_ms: 60_000, max_turn_attempts: 3, max_total_tokens: 16_384 } };
+  saveSession(session);
+  const mock = mockDispatcher();
+  const dispatcher = new RuntimeWorkerConversationTurnDispatcher(mock as unknown as WorkerRuntimeDispatcher);
+  const request = "What is the stock price of AAPL today?";
+  const completionContext = { ...projectConversationCompletionContext({ message: request, mode: "direct", requiresDag: false, callerAllowedToolNames: ["Read"] }), requires_web_evidence: true };
+  const first = dispatcher.dispatch({ sessionId: session.session_id, content: request, completionContext, allowedToolNames: ["Read"], onDelta: () => {} });
+  while (mock.jobs.length === 0) await new Promise((resolve) => setImmediate(resolve));
+  const firstJob = mock.jobs[0]!;
+  await mock.emitEvidence(usageEvidence(firstJob, 1, 50, 7));
+  await mock.emitEvidence(usageEvidence(firstJob, 1, 50, 7));
+  await mock.emitEvidence(evidence(firstJob, "tool_call", "Read", 2, { id: "read-once", name: "Read" }));
+  await mock.emitEvidence(evidence(firstJob, "tool_result", "Read finished", 3, { id: "read-once", name: "Read", result: "file", is_error: false }));
+  await completeWorker(mock, firstJob, "The AAPL stock price today is 250 USD.");
+  const firstResult = await first;
+  const firstCheckpoint = getLatestTaskCheckpoint(session.session_id, session.workspace_id)!;
+  assert.equal(firstCheckpoint.status, "resumable");
+  assert.equal(firstResult.providerEvidence?.completion_contract.status, "incomplete");
+  assert.deepEqual(firstResult.providerEvidence?.completion_contract, firstCheckpoint.provider_state?.completion_contract);
+  assert.deepEqual(firstResult.providerEvidence?.completion_contract, firstResult.assistantMessage.content.completion_contract);
+  assert.equal(firstResult.toolRoundsUsed, 1);
+  assert.equal(firstCheckpoint.long_task_runtime.cumulative_total_tokens, 57);
+  assert.equal(firstCheckpoint.long_task_runtime.cumulative_tool_rounds, 1);
+  const controller = new AbortController();
+  const second = dispatcher.dispatch({ sessionId: session.session_id, content: "Continue", allowedToolNames: ["Read"], signal: controller.signal, onDelta: () => {} });
+  while (mock.jobs.length < 2) await new Promise((resolve) => setImmediate(resolve));
+  const secondJob = mock.jobs[1]!;
+  assert.equal(secondJob.envelope.input_payload.accumulated_tool_rounds, 1);
+  assert.equal((secondJob.envelope.input_payload.execution_budget as { remaining_total_tokens: number }).remaining_total_tokens, 16_384 - 57);
+  await mock.emitEvidence(usageEvidence(secondJob, 1, 30, 4));
+  await new Promise((resolve) => setTimeout(resolve, 25));
+  const detached = assert.rejects(second, (error: unknown) => (error as { code: string }).code === "agent_dag_lease_lost");
+  controller.abort(Object.assign(new Error("owner lost"), { code: "agent_dag_lease_lost" }));
+  await detached;
+  const interrupted = getLatestTaskCheckpoint(session.session_id, session.workspace_id)!;
+  assert.equal(interrupted.long_task_runtime.cumulative_total_tokens, 91);
+  assert.ok(interrupted.long_task_runtime.elapsed_ms >= 25);
+  resetLongTaskBudgetClocksForTest();
+  const observer = new RuntimeWorkerConversationTurnDispatcher(mock as unknown as WorkerRuntimeDispatcher);
+  const recovered = observer.dispatch({ sessionId: session.session_id, content: "Continue", automaticResume: true, allowedToolNames: ["Read"], onDelta: () => {} });
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(mock.jobs.length, 2);
+  await completeWorker(mock, secondJob, "The AAPL stock price today is 250 USD.");
+  const final = await recovered;
+  const checkpoint = getLatestTaskCheckpoint(session.session_id, session.workspace_id)!;
+  assert.equal(final.providerEvidence?.usage.input_tokens, 30);
+  assert.equal(checkpoint.long_task_runtime.cumulative_total_tokens, 91);
+  assert.equal(checkpoint.long_task_runtime.cumulative_tool_rounds, 1);
+  assert.ok(checkpoint.long_task_runtime.elapsed_ms >= interrupted.long_task_runtime.elapsed_ms);
+  assert.equal(checkpoint.source_user_message_id, firstCheckpoint.source_user_message_id);
+});
+
+test("Worker side-effect review is pinned, single use, and admits only read-only continuation", async () => {
+  const session = setupSession();
+  const mock = mockDispatcher();
+  const dispatcher = new RuntimeWorkerConversationTurnDispatcher(mock as unknown as WorkerRuntimeDispatcher);
+  const turn = dispatcher.dispatch({ sessionId: session.session_id, content: "Write a note", allowedToolNames: ["Write", "Read"], onDelta: () => {} });
+  while (mock.jobs.length === 0) await new Promise((resolve) => setImmediate(resolve));
+  const job = mock.jobs[0]!;
+  await mock.emitEvidence(evidence(job, "tool_call", "Write", 1, { id: "write-reviewed", name: "Write" }));
+  await mock.emitEvidence(evidence(job, "tool_result", "Write failed", 2, { id: "write-reviewed", name: "Write", result: "write failed", is_error: true, requires_review: true }));
+  await completeWorker(mock, job, "The note still needs work.");
+  const result = await turn;
+  assert.equal(result.providerEvidence?.completion_contract.status, "blocked");
+  const checkpoint = getLatestTaskCheckpoint(session.session_id, session.workspace_id)!;
+  const review = { sessionId: session.session_id, checkpointId: checkpoint.checkpoint_id, checkpointVersion: checkpoint.version, jobId: job.job_id, toolCallIds: ["write-reviewed"], decision: "continue" as const, reviewedBy: "fixture-reviewer" };
+  await assert.rejects(dispatcher.dispatch({ sessionId: session.session_id, content: "Continue", onDelta: () => {} }), (error: unknown) => (error as { code: string }).code === "runtime_worker_recovery_requires_review");
+  assert.throws(() => recordRuntimeWorkerReviewDisposition({ ...review, checkpointVersion: checkpoint.version - 1 }), (error: unknown) => (error as { code: string }).code === "runtime_worker_review_stale");
+  assert.throws(() => recordRuntimeWorkerReviewDisposition({ ...review, toolCallIds: [] }), (error: unknown) => (error as { code: string }).code === "runtime_worker_review_incomplete");
+  recordRuntimeWorkerReviewDisposition(review);
+  const resumed = dispatcher.dispatch({ sessionId: session.session_id, content: "Continue from reviewed effects", allowedToolNames: ["Write", "Read"], onDelta: () => {} });
+  while (mock.jobs.length < 2) await new Promise((resolve) => setImmediate(resolve));
+  const nextJob = mock.jobs[1]!;
+  assert.deepEqual(nextJob.harness.allowed_tools, ["Read"]);
+  assert.equal((nextJob.envelope.input_payload.completed_tool_results as Array<{ reviewed: boolean }>)[0]?.reviewed, true);
+  assert.equal(getSession(session.session_id)?.metadata?.runtime_worker_review_disposition, null);
+  assert.throws(() => recordRuntimeWorkerReviewDisposition(review), (error: unknown) => (error as { code: string }).code === "runtime_worker_review_stale");
+  await completeWorker(mock, nextJob, "The reviewed write remains unresolved.");
+  await resumed;
+  assert.equal(mock.jobs.length, 2);
+});
+
+test("Worker native token exhaustion cancels once and cannot dispatch again", async () => {
+  const session = setupSession();
+  session.metadata = { ...session.metadata, long_task_budget: { max_total_tokens: 16_384 } };
+  saveSession(session);
+  const mock = mockDispatcher();
+  const dispatcher = new RuntimeWorkerConversationTurnDispatcher(mock as unknown as WorkerRuntimeDispatcher);
+  const turn = dispatcher.dispatch({ sessionId: session.session_id, content: "Analyze", onDelta: () => {} });
+  while (mock.jobs.length === 0) await new Promise((resolve) => setImmediate(resolve));
+  const job = mock.jobs[0]!;
+  const rejection = assert.rejects(turn, (error: unknown) => (error as { code: string }).code === "long_task_budget_exhausted");
+  await mock.emitEvidence(usageEvidence(job, 1, 16_000, 400));
+  await rejection;
+  const checkpoint = getLatestTaskCheckpoint(session.session_id, session.workspace_id)!;
+  assert.equal(checkpoint.status, "failed");
+  assert.equal(checkpoint.reason, "budget_limit");
+  assert.equal(checkpoint.long_task_runtime.cumulative_total_tokens, 16_400);
+  assert.equal(checkpoint.long_task_runtime.exhausted_reason, "total_tokens");
+  assert.equal(mock.cancelled.length, 1);
+  await assert.rejects(dispatcher.dispatch({ sessionId: session.session_id, content: "Continue", automaticResume: true, onDelta: () => {} }), (error: unknown) => (error as { code: string }).code === "long_task_budget_exhausted");
+  assert.equal(mock.jobs.length, 1);
+});
+
 test("Runtime Worker advertises inline dependency input without lazy reads or Desktop capability", () => {
   const dispatcher = new RuntimeWorkerConversationTurnDispatcher(mockDispatcher() as unknown as WorkerRuntimeDispatcher);
   assert.equal(dispatcher.capabilities.dependency_result_inline, true);
   assert.equal(dispatcher.capabilities.dependency_result_reader, false);
-  assert.equal(dispatcher.capabilities.desktop_capability, false);
+  assert.equal(dispatcher.capabilities.desktop_capability, true);
 });
 
 test("Runtime Worker conversation streams evidence and resolves from handoff", async () => {
@@ -161,19 +604,20 @@ test("Runtime Worker conversation streams evidence and resolves from handoff", a
   const deltas: string[] = [];
   const reasoning: string[] = [];
   const tools: string[] = [];
+  const toolDetails: Array<{ arguments?: unknown; result?: unknown }> = [];
   const turn = dispatcher.dispatch({
     sessionId: session.session_id,
     content: "Inspect the repository",
     onDelta: (value) => { deltas.push(value); },
     onReasoningDelta: (value) => { reasoning.push(value); },
-    onToolProgress: (value) => { tools.push(`${value.status}:${value.tool_name}`); },
+    onToolProgress: (value) => { tools.push(`${value.status}:${value.tool_name}`); toolDetails.push(value); },
   });
   while (mock.jobs.length === 0) await new Promise((resolve) => setImmediate(resolve));
   const job = mock.jobs[0]!;
   await mock.emitEvidence(evidence(job, "model_text", "partial", 1, { text: "partial" }));
   await mock.emitEvidence(evidence(job, "thinking", "reasoning", 2, { text: "reasoning" }));
-  await mock.emitEvidence(evidence(job, "tool_call", "read_file", 3, { id: "tool-1", name: "read_file" }));
-  await mock.emitEvidence(evidence(job, "tool_result", "read_file complete", 4, { id: "tool-1", name: "read_file", is_error: false }));
+  await mock.emitEvidence(evidence(job, "tool_call", "read_file", 3, { id: "tool-1", name: "read_file", input: { path: "README.md", authorization: "private" } }));
+  await mock.emitEvidence(evidence(job, "tool_result", "read_file complete", 4, { id: "tool-1", name: "read_file", result: { text: "hello", api_key: "private" }, is_error: false }));
   await mock.emitEvent({
     ...eventBase(job, "worker.handoff", 5),
     kind: "worker.handoff",
@@ -190,6 +634,8 @@ test("Runtime Worker conversation streams evidence and resolves from handoff", a
   assert.deepEqual(deltas, ["partial"]);
   assert.deepEqual(reasoning, ["reasoning"]);
   assert.deepEqual(tools, ["running:read_file", "succeeded:read_file"]);
+  assert.deepEqual(toolDetails[0]?.arguments, { path: "README.md", authorization: "[redacted]" });
+  assert.deepEqual(toolDetails[1]?.result, { text: "hello", api_key: "[redacted]" });
   assert.equal(result.assistantMessage.content?.text, "Finished repository inspection");
   const checkpoint = getLatestTaskCheckpoint(session.session_id, session.workspace_id);
   assert.equal(dispatcher.capabilities.checkpoint, true);
@@ -198,7 +644,7 @@ test("Runtime Worker conversation streams evidence and resolves from handoff", a
   assert.equal(listSessionMessages(session.session_id).filter((message) => message.role === "user").length, 1);
 });
 
-test("Runtime Worker fixes current-fact completion context across live and durable recovery", async () => {
+test("Runtime Worker preserves explicit verified-fact requirements across live and durable recovery", async () => {
   const request = "What is the stock price of AAPL today?";
   const output = "The AAPL stock price today is 250 USD.";
   const direct = completionContractForReply({
@@ -215,7 +661,8 @@ test("Runtime Worker fixes current-fact completion context across live and durab
     const mock = mockDispatcher();
     const dispatcher = new RuntimeWorkerConversationTurnDispatcher(mock as unknown as WorkerRuntimeDispatcher);
     const controller = new AbortController();
-    const turn = dispatcher.dispatch({ sessionId: session.session_id, content: request, signal: controller.signal, onDelta: () => {} });
+    const completionContext = { ...projectConversationCompletionContext({ message: request, mode: "direct", requiresDag: false }), requires_web_evidence: true };
+    const turn = dispatcher.dispatch({ sessionId: session.session_id, content: request, completionContext, signal: controller.signal, onDelta: () => {} });
     while (mock.jobs.length === 0) await new Promise((resolve) => setImmediate(resolve));
     const job = mock.jobs[0]!;
     if (!recover) {
@@ -235,6 +682,48 @@ test("Runtime Worker fixes current-fact completion context across live and durab
   assert.equal(direct.status, "incomplete");
   assert.deepEqual(live, direct);
   assert.deepEqual(recovery, direct);
+});
+
+test("Runtime Worker ends ordinary source-limited turns with audited warnings live and after recovery", async () => {
+  for (const recover of [false, true]) {
+    for (const failedRead of [false, true]) {
+      const session = setupSession();
+      const mock = mockDispatcher();
+      const dispatcher = new RuntimeWorkerConversationTurnDispatcher(mock as unknown as WorkerRuntimeDispatcher);
+      const controller = new AbortController();
+      const request = "What is the stock price of AAPL today?";
+      const output = "I could not retrieve a current source, so I cannot verify today's price.";
+      const turn = dispatcher.dispatch({ sessionId: session.session_id, content: request, signal: controller.signal, onDelta: () => {} });
+      while (mock.jobs.length === 0) await new Promise((resolve) => setImmediate(resolve));
+      const job = mock.jobs[0]!;
+      if (failedRead) {
+        await mock.emitEvidence(evidence(job, "tool_call", "web_fetch", 1, { id: "source-read", name: "web_fetch" }));
+        await mock.emitEvidence(evidence(job, "tool_result", "Source unavailable", 2, { id: "source-read", name: "web_fetch", result: { ok: false, code: "web_dns_failed" }, is_error: true }));
+      }
+      let result;
+      if (recover) {
+        controller.abort();
+        await assert.rejects(turn, /Runtime Worker worker.cancelled/);
+        saveWorkerEvidence(evidence(job, "model_text", output, 3, { text: output }));
+        const receipt = getRuntimeJobRecord(job.run_id, job.job_id)!;
+        saveRuntimeJobRecord({ ...receipt, status: "completed", finished_at: new Date().toISOString() });
+        result = await dispatcher.dispatch({ sessionId: session.session_id, content: "Continue", onDelta: () => {} });
+      } else {
+        await completeWorker(mock, job, output);
+        result = await turn;
+      }
+      const checkpoint = getLatestTaskCheckpoint(session.session_id, session.workspace_id)!;
+      const contract = result.providerEvidence!.completion_contract;
+      assert.equal(contract.status, "satisfied");
+      assert.ok(contract.evidence_warnings?.length);
+      assert.deepEqual(contract.failed_action_ids, failedRead ? ["source-read"] : []);
+      assert.deepEqual(result.assistantMessage.content.completion_contract, contract);
+      assert.deepEqual(checkpoint.provider_state?.completion_contract, contract);
+      assert.equal(checkpoint.status, "completed");
+      assert.equal(checkpoint.next_action, null);
+      assert.equal(mock.jobs.length, 1);
+    }
+  }
 });
 
 test("Runtime Worker preserves carried capability blockers live and after recovery", async () => {
@@ -454,6 +943,7 @@ test("Runtime Worker normalizes native Claude tool results identically live and 
   const direct = completionContractForReply({
     text: output,
     userRequest: "Use web_fetch",
+    capabilityProjection: projectConversationCapabilities({ message: "Use web_fetch", mode: "direct", requiresDag: false }),
     finishReason: "stop",
     continuationLimitReached: false,
     toolRoundLimitReached: false,
@@ -510,7 +1000,7 @@ test("Runtime Worker normalizes native Claude tool results identically live and 
   assert.deepEqual(direct.failed_action_ids, ["fetch-1"]);
 });
 
-test("Runtime Worker resolves only a later authorized write with a new action ID", async () => {
+test("Runtime Worker live and recovery resolve only a durable same-target authorized write", async () => {
   const output = "The file was written.";
   const direct = completionContractForReply({
     text: output,
@@ -535,8 +1025,9 @@ test("Runtime Worker resolves only a later authorized write with a new action ID
       },
     ],
   });
-  const run = async (recover: boolean) => {
+  const run = async (recover: boolean, target?: "same" | "other") => {
     const session = setupSession();
+    const persisted = target ? [true, false].map(failed => completeConversationAction({ action: createConversationAction({ workspaceId: "default", sessionId: session.session_id, toolCallId: failed ? "write-first" : "write-retry", toolName: "workspace_apply_operations", arguments: { operations: [{ kind: "write", path: !failed && target === "other" ? "other.txt" : "note.txt", content: "done" }] }, riskLevel: "T1" }), result: failed ? { ok: false, code: "workspace_write_not_authorized" } : { ok: true }, errorCode: failed ? "workspace_write_not_authorized" : null })) : null;
     const mock = mockDispatcher();
     const dispatcher = new RuntimeWorkerConversationTurnDispatcher(mock as unknown as WorkerRuntimeDispatcher);
     const controller = new AbortController();
@@ -555,6 +1046,7 @@ test("Runtime Worker resolves only a later authorized write with a new action ID
       await mock.emitEvidence(evidence(job, "tool_result", "workspace_apply_operations result", sequence + 1, {
         id,
         is_error: isError,
+        action_id: persisted ? persisted[isError ? 0 : 1]!.action_id : id,
         result,
       }));
     }
@@ -574,16 +1066,16 @@ test("Runtime Worker resolves only a later authorized write with a new action ID
     saveRuntimeJobRecord({ ...record, status: "completed", finished_at: new Date().toISOString() });
     return (await dispatcher.dispatch({ sessionId: session.session_id, content: "Continue", onDelta: () => {} })).assistantMessage.content.completion_contract;
   };
-  const live = await run(false);
-  const recovery = await run(true);
-  assert.deepEqual(direct, {
-    status: "satisfied",
-    reason: "The Provider returned a terminal response and no unresolved execution boundary remains.",
-    successful_action_ids: ["write-retry"],
-    failed_action_ids: ["write-first"],
-  });
-  assert.deepEqual(live, direct);
-  assert.deepEqual(recovery, direct);
+  assert.equal(direct.status, "blocked", "missing target evidence cannot be replaced by a later success");
+  for (const target of [undefined, "same", "other"] as const) {
+    const live = await run(false, target);
+    const recovery = await run(true, target);
+    assert.ok(live && typeof live === "object" && "status" in live);
+    assert.ok(recovery && typeof recovery === "object" && "status" in recovery);
+    assert.equal(live.status, target === "same" ? "satisfied" : "blocked");
+    assert.equal(recovery.status, live.status);
+    if (!target) assert.deepEqual(live, direct);
+  }
 });
 
 test("Runtime Worker conversation removes its abort listener after completion", async () => {
@@ -628,8 +1120,9 @@ test("Runtime Worker conversation rejects terminal failures and cancels on abort
   } as WorkerEvent);
   await turnRejection;
   const checkpoint = getLatestTaskCheckpoint(session.session_id, session.workspace_id);
-  assert.equal(checkpoint?.status, "resumable");
-  assert.equal(checkpoint?.reason, "manual_interrupt");
+  assert.equal(checkpoint?.status, "waiting_human");
+  assert.equal(checkpoint?.reason, "waiting_approval");
+  assert.equal(checkpoint?.auto_resume_eligible, false);
   await assert.rejects(
     dispatcher.dispatch({ sessionId: session.session_id, content: "Automatic replay", automaticResume: true, allowedToolNames: ["workspace_write"], onDelta: () => {} }),
     (error: unknown) => (error as { code?: string }).code === "runtime_worker_recovery_requires_review",
@@ -871,6 +1364,82 @@ test("Runtime Worker conversation recovers a completed handoff without another W
   const result = await recovery.dispatch({ sessionId: session.session_id, content: "Recover handoff", onDelta: () => {} });
   assert.equal(recoveryMock.jobs.length, 0);
   assert.equal(result.assistantMessage.content?.text, "durable handoff output");
+});
+
+test("Runtime Worker reuses the persisted reply across live terminal replay and completion recovery", async () => {
+  for (const recover of [false, true]) {
+    const session = setupSession();
+    const mock = mockDispatcher();
+    const controller = new AbortController();
+    let toolNotifications = 0;
+    const onToolProgress = () => { toolNotifications += 1; };
+    const turn = new RuntimeWorkerConversationTurnDispatcher(mock as unknown as WorkerRuntimeDispatcher).dispatch({
+      sessionId: session.session_id,
+      content: "Finish the worker task",
+      allowedToolNames: ["Write"],
+      signal: controller.signal,
+      onDelta: () => {},
+      onToolProgress,
+    });
+    while (!mock.jobs.length) await new Promise((resolve) => setImmediate(resolve));
+    const job = mock.jobs[0]!;
+    const receipt = usageEvidence(job, 1, 50, 7);
+    receipt.usage!.cache_read_tokens = 5;
+    receipt.usage!.cache_write_tokens = 0;
+    receipt.usage!.provider_reported_cost = { currency: "USD", amount_decimal: "0.10" };
+    await mock.emitEvidence(receipt);
+    await mock.emitEvidence(receipt);
+    await mock.emitEvidence(evidence(job, "tool_call", "Write", 2, { id: "write-once", name: "Write", input: { path: "fixture-output.txt" } }));
+    await mock.emitEvidence(evidence(job, "tool_result", "Write finished", 3, { id: "write-once", name: "Write", result: { ok: true, path: "fixture-output.txt" }, is_error: false }));
+    const output = "The task is complete.";
+    await mock.emitEvidence(evidence(job, "model_text", output, 4, { text: output }));
+    const reply = createSessionMessage({
+      session_id: session.session_id,
+      role: "orchestrator",
+      kind: "text",
+      content: { text: output, runtime_worker_job_id: job.job_id },
+    });
+    const unfinished = getLatestTaskCheckpoint(session.session_id, session.workspace_id)!;
+    assert.equal(unfinished.status, "in_progress");
+    assert.equal(unfinished.source_assistant_message_id, null);
+    const toolEvidence = listWorkerEvidence(job.run_id, job.node_run_id).filter((item) => item.kind === "tool_call" || item.kind === "tool_result");
+    const terminal = { ...eventBase(job, "worker.completed", 5), kind: "worker.completed", report: { status: "completed", progress: { message: output } } } as WorkerEvent;
+    let result;
+    if (recover) {
+      controller.abort();
+      await assert.rejects(turn, /Runtime Worker worker.cancelled/);
+      transitionTaskCheckpoint(getLatestTaskCheckpoint(session.session_id, session.workspace_id)!, {
+        status: "in_progress", reason: "server_restart",
+      });
+      saveRuntimeJobRecord({ ...getRuntimeJobRecord(job.run_id, job.job_id)!, status: "completed", finished_at: new Date().toISOString() });
+      const recoveryMock = mockDispatcher();
+      result = await new RuntimeWorkerConversationTurnDispatcher(recoveryMock as unknown as WorkerRuntimeDispatcher).dispatch({
+        sessionId: session.session_id, content: "Continue", automaticResume: true,
+        allowedToolNames: ["Write"], onDelta: () => {}, onToolProgress,
+      });
+      assert.equal(recoveryMock.jobs.length, 0);
+    } else {
+      await mock.emitEvent(terminal);
+      await mock.emitEvent(terminal);
+      result = await turn;
+    }
+    const completed = getLatestTaskCheckpoint(session.session_id, session.workspace_id)!;
+    const replies = listSessionMessages(session.session_id).filter((message) => message.role === "orchestrator" && message.content.runtime_worker_job_id === job.job_id);
+    assert.equal(mock.jobs.length, 1);
+    assert.equal(toolNotifications, 2);
+    assert.deepEqual(listWorkerEvidence(job.run_id, job.node_run_id).filter((item) => item.kind === "tool_call" || item.kind === "tool_result"), toolEvidence);
+    assert.deepEqual(replies.map((message) => message.message_id), [reply.message_id]);
+    assert.equal(result.assistantMessage.message_id, reply.message_id);
+    assert.deepEqual(result.assistantMessage.content, reply.content);
+    assert.equal(completed.checkpoint_id, unfinished.checkpoint_id);
+    assert.equal(completed.status, "completed");
+    assert.equal(completed.source_assistant_message_id, reply.message_id);
+    assert.equal(completed.long_task_runtime.cumulative_total_tokens, 57);
+    assert.equal(completed.long_task_runtime.cumulative_cache_read_tokens, 5);
+    assert.equal(completed.long_task_runtime.cumulative_tool_rounds, 1);
+    assert.deepEqual(completed.long_task_runtime.cumulative_costs, { USD: "0.10" });
+    assert.equal(completed.long_task_runtime.cost_status, "complete");
+  }
 });
 
 test("Runtime Worker completion recovery retains the in-progress receipt checkpoint", async () => {

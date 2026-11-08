@@ -17,8 +17,20 @@ test("clean-checkout docs defer generated evidence while strict audits require i
   assert.equal(sourceCheck.status, 0);
   assert.match(sourceCheck.stdout, /1 generated evidence target/);
   assert.equal(run("--require-artifacts").status, 1);
+  fs.writeFileSync(doc, "[runtime manifest](../apps/desktop/runtime/runtime-manifest.json)\n[release](../apps/desktop/release/release-artifacts.json)\n");
+  assert.equal(run().status, 0);
+  assert.equal(run("--require-artifacts").status, 1);
   for (const link of ["missing-source.md", "../output-copy/missing.json", "../output/../../escape.json"]) {
     fs.writeFileSync(doc, `[broken](${link})\n`);
     assert.equal(run().status, 1, link);
   }
+  fs.writeFileSync(doc, "A valid document.\n");
+  fs.writeFileSync(path.join(root, "README.md"), "[setup](missing-setup.md)\n");
+  assert.equal(run().status, 1, "the public root README must have valid source links too");
+  fs.writeFileSync(path.join(root, "README.md"), "[guide](docs/review.md)\n");
+  assert.equal(run().status, 0);
+  fs.writeFileSync(path.join(root, "README.md"), "# Public source checkout\n");
+  fs.unlinkSync(doc);
+  fs.rmdirSync(path.join(root, "docs"));
+  assert.equal(run().status, 0, "public checkouts do not require local-only docs");
 });

@@ -446,11 +446,15 @@ test("review-ready DAG proposals remain visible when capability gaps block confi
     title: "Execution plan needs validation",
     detail: "The plan will be revalidated before it can start.",
   });
+  assert.equal(dagProposalReviewPresentation({ status: "draft", metadata: {
+    intent_conformance: { status: "failed" }, intent_conformance_evaluator_version: "unread-topology-warning-v4",
+    capability_plan_status: "ready", capability_gap_count: 0,
+  } }).canConfirm, true);
   assert.deepEqual(dagProposalReviewPresentation({
     status: "draft",
     metadata: {
       intent_conformance: { status: "failed" },
-      intent_conformance_evaluator_version: "unread-topology-warning-v4",
+      intent_conformance_evaluator_version: "parallel-phase-overview-v6",
     },
   }), {
     visible: true,
@@ -464,10 +468,12 @@ test("review-ready DAG proposals remain visible when capability gaps block confi
 });
 
 test("conversation stays pinned based on its position before a large stream update", () => {
-  assert.equal(shouldStickConversationToLatest(0, false), true);
-  assert.equal(shouldStickConversationToLatest(80, false), true);
-  assert.equal(shouldStickConversationToLatest(180, false), false);
-  assert.equal(shouldStickConversationToLatest(180, true), true);
+  assert.equal(shouldStickConversationToLatest(0), true);
+  assert.equal(shouldStickConversationToLatest(1.5), true);
+  assert.equal(shouldStickConversationToLatest(3), false);
+  assert.equal(shouldStickConversationToLatest(60), false);
+  assert.equal(shouldStickConversationToLatest(180), false);
+  assert.equal(shouldStickConversationToLatest(Number.POSITIVE_INFINITY), false);
 });
 
 test("fresh task details replace stale planning state in the sidebar inventory", () => {
@@ -628,10 +634,12 @@ test("every durable DAG assignment is inspectable before and during its Agent co
   );
 });
 
-test("task detail rail width stays within desktop and center-surface bounds", () => {
+test("floating activity width is constrained by the viewport, not a reserved conversation column", () => {
   assert.equal(clampTaskRailWidth(200), 320);
-  assert.equal(clampTaskRailWidth(900), 420);
-  assert.equal(clampTaskRailWidth(520, 1000), 350);
+  assert.equal(clampTaskRailWidth(900), 640);
+  assert.equal(clampTaskRailWidth(undefined), 420);
+  assert.equal(clampTaskRailWidth(520, 1000), 520);
+  assert.equal(clampTaskRailWidth(640, 560), 528);
   assert.equal(clampTaskRailWidth(420, 1400), 420);
 });
 
@@ -1141,6 +1149,16 @@ test("a new review-ready Proposal takes precedence over an older active or confi
     activeProposalId: "proposal-old",
     confirmedProposalId: "proposal-old",
   }), "proposal-old");
+});
+
+test("a newly confirmed Proposal outranks an older failed review draft after regeneration", () => {
+  assert.equal(preferredDagProposalId([
+    { proposal_id: "proposal-current", status: "confirmed" },
+    { proposal_id: "proposal-failed", status: "review_ready" },
+  ], {
+    activeProposalId: "proposal-current",
+    confirmedProposalId: "proposal-current",
+  }), "proposal-current");
 });
 
 test("identical replies from different Turns remain separately visible", () => {

@@ -5,8 +5,10 @@
 
 import test from "node:test";
 import assert from "node:assert/strict";
+import { conversationMessageContent, conversationMessageIdentity, mergeConversationMessages } from "../src/task-workspace-model.js";
 
-import { createAppRenderHarness, createStudioState, readAppSource } from "./helpers/app-render-harness.mjs";
+import { createAppRenderHarness as createRenderHarness, createStudioState, readAppSource } from "./helpers/app-render-harness.mjs";
+import { conversationEvidenceWarningPresentation, renderConversationCompletionMarkup } from "../src/task-recovery-view.js";
 import {
   buildConversationTurnTimeline,
   conversationTimelineCopy,
@@ -16,6 +18,13 @@ import {
 import { formatWorkspaceBytes } from "../src/workspace-change-diff-model.js";
 import { agentFieldLabel, visibleAgentResultEntries } from "../src/agent-conversation-presenter.js";
 import { delegatedAgentLiveness } from "../src/agent-dag-liveness-model.js";
+
+function createAppRenderHarness(options) {
+  return createRenderHarness({ ...options,
+    functions: [...options.functions, "isActionLoading"], globals: {
+    conversationEvidenceWarningPresentation, renderConversationCompletionMarkup, ...options.globals,
+  } });
+}
 
 function action(input = {}) {
   return {
@@ -36,7 +45,7 @@ function action(input = {}) {
 function createTimelineHarness(stateOverrides = {}) {
   const state = createStudioState(stateOverrides);
   const harness = createAppRenderHarness({
-    functions: ["renderConversationTurnTimelineBlock", "renderConversationMessageTurns"],
+    functions: ["renderConversationTurnTimelineBlock", "renderConversationMessageTurns", "renderConversationOrphanTurns"],
     globals: {
       buildConversationTurnTimeline,
       conversationTimelineCopy,
@@ -65,6 +74,19 @@ test("historical turns render collapsed behind the step-count headline", () => {
   assert.match(html, /<summary>[\s\S]*?3 个步骤/);
   // Completed historical turns must NOT start expanded.
   assert.ok(!/data-conversation-turn-key="turn:req-1"\s+open>/.test(html));
+});
+
+test("a verified planning correction is a recovered history entry, not a task failure warning", () => {
+  const { renderConversationTurnTimelineBlock } = createTimelineHarness();
+  const timeline = buildConversationTurnTimeline({ conversationActions: [
+    action({ action_id: "bad-plan", tool_name: "dag_propose", status: "failed", error_code: "invalid_arguments" }),
+    action({ action_id: "good-plan", tool_name: "dag_propose", created_at: "2026-04-28T10:00:03.000Z" }),
+  ], messages: [{ message_id: "ready", role: "orchestrator", content: { action_ids: ["bad-plan", "good-plan"],
+    completion_contract: { status: "satisfied", failed_action_ids: [], successful_action_ids: ["good-plan"] } } }] });
+  const html = renderConversationTurnTimelineBlock(timeline.turns[0]);
+  assert.match(html, /2 个步骤 · 1 已恢复/);
+  assert.doesNotMatch(html.match(/<summary>[\s\S]*?<\/summary>/u)?.[0] || "", /失败|警告/);
+  assert.match(html, /invalid_arguments/);
 });
 
 test("user expansion state survives re-render (the 40ms refresh contract)", () => {
@@ -138,11 +160,64 @@ test("live waterfall turns render the chronological execution rail", () => {
   const html = renderConversationTurnTimelineBlock(timeline.liveTurn, { live: true, waterfall: true });
 
   assert.match(html, /conversation-turn-timeline info is-live waterfall/);
+  assert.doesNotMatch(html, /data-conversation-turn-key="live:req-waterfall-ui"\s+open>/);
   assert.match(html, /<small>运行中<\/small>/);
   assert.ok(html.indexOf("Viewed package.json") < html.indexOf("npm test"));
   assert.ok(html.indexOf("npm test") < html.indexOf("Viewed test output"));
   assert.equal((html.match(/conversation-turn-step /g) || []).length, 3);
   assert.match(html, /conversation-turn-step info is-running/);
+});
+
+test("live tools keep escaped query and command arguments inside the collapsed timeline", () => {
+  const { renderConversationTurnTimelineBlock } = createTimelineHarness();
+  const stream = { requestId: "visible-tools", waterfall: true, toolProgress: [
+    { actionId: "search", toolName: "web_search", status: "running", arguments: { query: "广州天气 <script>" }, createdAt: "2026-10-10T10:00:00Z" },
+    { actionId: "command", toolName: "workspace_run_command", status: "succeeded", arguments: { command: "node", args: ["--version"] }, result: { stdout: "v24.0.0" } },
+  ] };
+  const live = buildConversationTurnTimeline({ stream }).liveTurn;
+  const html = renderConversationTurnTimelineBlock(live, { live: true, waterfall: true });
+  assert.doesNotMatch(html, /data-conversation-turn-key="live:visible-tools"\s+open>/);
+  assert.match(html, /conversation-turn-step-preview[\s\S]*?广州天气 &lt;script&gt;/);
+  assert.doesNotMatch(html, /<script>/);
+  assert.match(html, /node &quot;--version&quot;/);
+  assert.match(html, /conversation-turn-step-result">v24.0.0/);
+  assert.ok(html.indexOf("conversation-turn-step-preview") < html.indexOf("conversation-turn-step-detail"));
+  assert.equal(live.steps[0].detail.response, null);
+  assert.equal(live.steps[0].key, "action:search");
+  const collapsed = createTimelineHarness({ ui: { conversationTurnExpanded: { "live:visible-tools": false } } });
+  assert.doesNotMatch(collapsed.renderConversationTurnTimelineBlock(live, { live: true, waterfall: true }), /data-conversation-turn-key="live:visible-tools"\s+open>/);
+});
+
+test("earlier tool pages merge without dropping current receipts", async () => {
+  const state = createStudioState({ workspaceDetail: { session: { session_id: "task-tools" },
+    conversation_actions: [{ action_id: "new", tool_name: "web_search", status: "succeeded" }],
+    conversation_action_summary: { has_more: true, next_before_action_id: "new", loading: false } } });
+  let requested = "";
+  const { fns } = createAppRenderHarness({ functions: ["loadEarlierConversationActions"],
+    exclude: ["getWorkspaceSessionId", "request", "renderTaskWorkspaceSurface", "cacheSessionWorkspace"], state,
+    globals: { getWorkspaceSessionId: (detail) => detail?.session?.session_id, renderTaskWorkspaceSurface() {}, cacheSessionWorkspace() {},
+      request: async (url) => { requested = url; return { items: [{ action_id: "old", status: "succeeded" }, { action_id: "new", status: "running" }], has_more: false, next_before_action_id: "old" }; } } });
+  await fns.loadEarlierConversationActions();
+  assert.match(requested, /conversation-actions\?limit=100&before=new$/);
+  assert.equal(state.workspaceDetail.conversation_actions.length, 2);
+  assert.equal(state.workspaceDetail.conversation_actions.find((entry) => entry.action_id === "new").status, "succeeded");
+  assert.equal(state.workspaceDetail.conversation_action_summary.has_more, false);
+});
+
+test("deduplicated provider replies retain their tool timeline under the visible message identity", () => {
+  const { fns } = createAppRenderHarness({ functions: ["getVisibleOrchestratorMessages"], state: createStudioState(),
+    globals: { conversationMessageIdentity, mergeConversationMessages } });
+  const messages = [
+    { message_id: "user", role: "user", content: { text: "Search pi" } },
+    { message_id: "provider", role: "orchestrator", kind: "text", content: { text: "Done", response_source: "provider", action_ids: ["search"] } },
+    { message_id: "saved-copy", role: "orchestrator", kind: "text", content: { text: "Done" } },
+  ];
+  const visible = fns.getVisibleOrchestratorMessages(messages);
+  assert.equal(visible.length, 2);
+  const timeline = buildConversationTurnTimeline({ messages: visible,
+    conversationActions: [action({ action_id: "search", tool_name: "web_search", arguments: { query: "pi" } })] });
+  assert.equal(timeline.turnsByMessageId[visible[1].message_id].length, 1);
+  assert.match(readAppSource(), /const showOptimisticUser[\s\S]*?conversationTimelineProjection\(\{\s*messages: visible,/);
 });
 
 test("live timeline cache does not rebuild for text-only stream deltas", () => {
@@ -254,6 +329,84 @@ test("incomplete Provider replies render a durable interrupted status with saved
   assert.match(html, /3 completed steps; progress is saved/);
 });
 
+test("Web infrastructure failures are not presented as interrupted model responses", () => {
+  const state = createStudioState({ workspaceDetail: { session: { session_id: "weather" }, conversation_actions: [
+    { action_id: "dns", tool_name: "web_search", status: "failed", error_code: "web_fake_ip_resolution_failed" },
+    { action_id: "search", tool_name: "web_search", status: "failed", error_code: "web_search_unavailable" },
+  ] } });
+  const { fns } = createAppRenderHarness({ functions: ["conversationCompletionPresentation"], state });
+  for (const reason of [
+    "Web lookup is unavailable (web_search_unavailable). Required Web evidence was not retrieved.",
+    "The Provider returned 2 unresolved tool action failure(s); the task is not complete until they are resolved. Required Web evidence is still insufficient.",
+  ]) {
+    const source = { session_id: "weather", completionContract: { status: "incomplete", reason,
+      auto_resume_eligible: false, successful_action_ids: [], failed_action_ids: ["dns", "search"] } };
+    const presentation = fns.conversationCompletionPresentation(source);
+    assert.equal(presentation.title, "Web lookup unavailable");
+    assert.equal(presentation.tone, "warn");
+    assert.equal(presentation.failed, 2);
+    assert.match(presentation.detail, /live facts remain unverified/u);
+    assert.doesNotMatch(presentation.detail, /The Provider returned/u);
+    if (reason.startsWith("The Provider")) {
+      assert.equal(fns.conversationCompletionPresentation({ ...source, session_id: "other" }).title, "Model response interrupted");
+      state.workspaceDetail.conversation_actions[1].tool_name = "workspace_write_text";
+      assert.equal(fns.conversationCompletionPresentation(source).title, "Model response interrupted");
+    }
+  }
+});
+
+test("missing evidence keeps a clear warning with diagnostics collapsed and no forced resume", () => {
+  const { fns } = createAppRenderHarness({ functions: ["conversationCompletionPresentation", "renderConversationCompletionNotice"],
+    globals: { escapeHtml: value => String(value) }, state: createStudioState() });
+  const source = { completionContract: { status: "satisfied", reason: "Normal stop", successful_action_ids: [],
+    failed_action_ids: ["web-failure"], evidence_warnings: ["Source unavailable; requested facts remain unverified."] } };
+  const presentation = fns.conversationCompletionPresentation(source);
+  assert.equal(presentation.status, "completed");
+  assert.equal(presentation.failed, 1);
+  const html = fns.renderConversationCompletionNotice(source);
+  assert.match(html, /部分信息尚未核实/u);
+  assert.match(html, /<details class="conversation-completion-diagnostics"><summary>查看执行详情<\/summary>/u);
+  assert.ok(html.indexOf("Source unavailable") > html.indexOf("<details"));
+  assert.doesNotMatch(html, /progress is saved|completed steps|failed steps/u);
+  assert.doesNotMatch(html, /Model response interrupted|Response paused|Action required|data-action=/u);
+});
+
+test("the reported weather session presents failed attempts separately from final evidence limitations", () => {
+  const { fns } = createAppRenderHarness({ functions: ["conversationCompletionPresentation", "renderConversationCompletionNotice"],
+    globals: { escapeHtml: value => String(value) }, state: createStudioState() });
+  const searchWarning = "web_search: web_search_unavailable. The failed receipt is retained; it does not verify the requested facts.";
+  const fetchWarning = "web_fetch: web_dns_failed. The failed receipt is retained; it does not verify the requested facts.";
+  const contract = { status: "satisfied", successful_action_ids: ["t1", "s1", "t2", "t3", "fetch", "read"],
+    failed_action_ids: ["search", "dns"], evidence_warnings: [searchWarning, searchWarning, fetchWarning] };
+  const source = { content: { completion_contract: contract } };
+  const presentation = fns.conversationCompletionPresentation(source);
+  assert.equal(presentation.tone, "info");
+  assert.equal(presentation.title, "回复已生成，部分工具尝试失败");
+  const html = fns.renderConversationCompletionNotice(source);
+  const visible = html.slice(0, html.indexOf("<details"));
+  assert.doesNotMatch(visible, /web_search_unavailable|web_dns_failed|source limitations|尚未核实|6|2/u);
+  assert.equal(html.split(searchWarning).length - 1, 1);
+  assert.match(html, /工具调用：6 次成功，2 次失败/u);
+  assert.equal(contract.evidence_warnings.length, 3, "the durable receipts remain unchanged");
+
+  contract.evidence_warnings.push("The requested Web facts or source document were not retrieved as sufficient evidence. This completed turn is not a verified business result.");
+  assert.equal(fns.conversationCompletionPresentation(source).tone, "warn");
+  assert.equal(fns.conversationCompletionPresentation(source).title, "部分信息尚未核实");
+});
+
+test("streaming tool updates respect the user's disclosure choice in every execution state", () => {
+  const { state, renderConversationTurnTimelineBlock } = createTimelineHarness();
+  const stream = { requestId: "disclosure", waterfall: true, toolProgress: [] };
+  for (const status of ["running", "failed", "succeeded"]) {
+    stream.toolProgress = [{ actionId: "fetch", toolName: "web_fetch", status, arguments: { url: "https://weather.example" } }];
+    const turn = buildConversationTurnTimeline({ stream }).liveTurn;
+    assert.doesNotMatch(renderConversationTurnTimelineBlock(turn, { live: true, waterfall: true }), /data-conversation-turn-key="live:disclosure"\s+open>/u);
+    state.ui.conversationTurnExpanded[turn.key] = true;
+    assert.match(renderConversationTurnTimelineBlock(turn, { live: true, waterfall: true }), /data-conversation-turn-key="live:disclosure"\s+open>/u);
+    state.ui.conversationTurnExpanded[turn.key] = false;
+  }
+});
+
 test("blocked Provider replies use an action-required presentation", () => {
   const harness = createAppRenderHarness({
     functions: ["conversationCompletionPresentation"],
@@ -349,6 +502,18 @@ test("a final summary that failed its check is shown as a draft with Retry final
   assert.doesNotMatch(html, /resume-task-agents/);
   state.actionLoading = { "task-agent-dag-summary:agent_dag_17d7": true };
   assert.match(fns.renderConversationCompletionNotice(draft), /disabled>Retry final summary/);
+  state.workspaceDetail.agent_dag.aggregation = { status: "completed" };
+  assert.equal(fns.conversationCompletionPresentation(draft).title, "Final summary recovered");
+  assert.doesNotMatch(fns.renderConversationCompletionNotice(draft), /retry-task-summary/);
+  delete state.workspaceDetail.agent_dag.aggregation;
+  state.workspaceDetail.agent_dag.state_revision = 26;
+  state.workspaceDetail.session.metadata = { latest_aggregated_agent_dag_id: "agent_dag_17d7", latest_agent_dag_aggregation_status: "completed", latest_agent_dag_aggregation_state_revision: 26 };
+  assert.doesNotMatch(fns.renderConversationCompletionNotice(draft), /retry-task-summary/);
+  state.workspaceDetail.agent_dag.state_revision = 27;
+  assert.match(fns.renderConversationCompletionNotice(draft), /retry-task-summary/);
+  state.workspaceDetail.agent_dag.state_revision = 26;
+  state.workspaceDetail.agent_dag.dag_id = "another-workflow";
+  assert.match(fns.renderConversationCompletionNotice(draft), /retry-task-summary/);
 });
 
 test("turns waiting on the user default to collapsed", () => {
@@ -483,6 +648,43 @@ test("renderConversationMessageTurns attaches claimed turns to their orchestrato
   assert.equal(unclaimed, "");
 });
 
+test("orphan history is dated and rendered at its chronological anchor, outside the current stream", () => {
+  const { renderConversationOrphanTurns } = createTimelineHarness();
+  const timeline = buildConversationTurnTimeline({
+    conversationActions: [action({ action_id: "old-step", turn_request_id: "old-turn" })],
+    messages: [{ message_id: "new-user", role: "user", created_at: "2026-04-28T11:00:00Z", content: { text: "Show the preview" } }],
+    stream: { requestId: "new-turn", toolProgress: [] },
+  });
+  const historical = renderConversationOrphanTurns(timeline, "new-user");
+  assert.match(historical, /历史工具调用/);
+  assert.ok(historical.includes(new Date("2026-04-28T10:00:00.000Z").toLocaleString()));
+  assert.match(historical, /data-conversation-turn-key="turn:old-turn"/);
+  assert.equal(renderConversationOrphanTurns(timeline), "");
+});
+
+test("the chat feed keeps orphan tools before the new user message and live response", () => {
+  const stream = { sessionId: "session", requestId: "new-turn", userText: "Show the preview", text: "Working", toolProgress: [] };
+  const state = createStudioState({ workspaceDetail: { session: { session_id: "session" },
+    conversation_actions: [action({ action_id: "old-step", turn_request_id: "old-turn" })] }, conversationStream: stream });
+  const { fns } = createAppRenderHarness({ functions: ["renderOrchestratorConversation"], state,
+    exclude: ["renderSubAgentTaskConversation", "renderAgentActivityMessage", "renderAgentDagFinalDelivery", "renderConversationChangeReceipt", "renderMarkdown"],
+    globals: { buildConversationTurnTimeline, conversationMessageContent, conversationMessageIdentity, mergeConversationMessages,
+      conversationTimelineCopy, conversationTurnHeadline, conversationTurnStatusLabel, formatWorkspaceBytes,
+      agentFieldLabel, visibleAgentResultEntries, EMPTY_CONVERSATION_MESSAGES: [], EMPTY_CONVERSATION_ACTIONS: [],
+      conversationActionTurnIndexCache: new WeakMap(), conversationHistoryTimelineCache: new WeakMap(), conversationLiveTimelineCache: new WeakMap(),
+      renderAgentDagFinalDelivery: (_message, text) => text, renderConversationChangeReceipt: () => "",
+      renderWebCitationPanel: () => "", renderMarkdown: text => text || "" } });
+  const messages = [{ message_id: "new-user", role: "user", created_at: "2026-04-28T11:00:00Z", content: { text: stream.userText } }];
+  for (const visibleMessages of [messages, []]) {
+    const html = fns.renderOrchestratorConversation(visibleMessages);
+    const historical = html.indexOf('data-conversation-turn-key="turn:old-turn"');
+    const user = html.indexOf(visibleMessages.length ? 'data-conversation-message-id="new-user"' : 'orchestrator-message user pending');
+    const live = html.indexOf('data-conversation-stream-id="new-turn"');
+    assert.ok(historical >= 0 && historical < user && user < live, "history stays before both persisted and optimistic new messages");
+    assert.equal(html.split('data-conversation-turn-key="turn:old-turn"').length - 1, 1);
+  }
+});
+
 test("app.js source contract: live refresh, toggle delegation, and orphan wiring stay intact", () => {
   const source = readAppSource();
   // The 40ms stream refresh must re-render the timeline through the state.ui-
@@ -505,10 +707,10 @@ test("app.js source contract: live refresh, toggle delegation, and orphan wiring
   assert.match(source, /state\.ui\.agentActivityExpanded\[agentActivity\.dataset\.agentActivityKey\] = agentActivity\.open;/);
   assert.match(source, /state\.ui\.taskGuideGroupsExpanded\[guideGroup\.dataset\.taskGuideGroup\] = guideGroup\.open;/);
 
-  // Historical feed wiring: claimed turns under their message, orphan turns at
-  // the feed end, live turn inside the streaming article.
+  // Historical feed wiring: claimed turns under their message, orphan turns
+  // at their chronological anchor, live turn inside the streaming article.
   assert.match(source, /renderConversationMessageTurns\(message, turnTimeline\)/);
-  assert.match(source, /turnTimeline\.orphanTurns\.map\(\(turn\) => renderConversationTurnTimelineBlock\(turn\)\)\.join\(""\)/);
+  assert.match(source, /const precedingTurns = renderConversationOrphanTurns\(turnTimeline, message\.message_id\)/);
   assert.match(source, /renderConversationTurnTimelineBlock\(turnTimeline\.liveTurn, \{ live: true, waterfall: true \}\)/);
   assert.match(source, /conversationStreamHasDurableReply\(stream, state\.workspaceDetail\?\.messages\)/);
   assert.match(source, /const refreshRequestId = completedRequestId \|\| \(/);
@@ -549,4 +751,39 @@ test("active conversations expose Stop & save and turn it into a resumable inter
   const runControls = source.slice(runControlsStart, runControlsEnd);
   assert.match(runControls, /Cancel permanently/);
   assert.match(runControls, /Use Stop in the active Task conversation/);
+});
+
+test("browser screenshots render as a bounded image gallery on their step", () => {
+  const harness = createTimelineHarness({
+    ui: { conversationStepExpanded: { "action:shot-1": true } },
+  });
+  const evidence = Array.from({ length: 6 }, (_value, index) => ({
+    attachment_id: `att-${index + 1}`,
+    mime_type: "image/png",
+    download_url: `http://127.0.0.1:4900/api/sessions/s1/attachments/att-${index + 1}/download`,
+  }));
+  const timeline = buildConversationTurnTimeline({ conversationActions: [
+    action({
+      action_id: "shot-1",
+      tool_name: "browser_screenshot",
+      arguments: { session: "browser-1", include_snapshot: true },
+      result: { url: "https://shop.example/cart", image_evidence: [...evidence, { attachment_id: "broken" }, null] },
+    }),
+  ] });
+  const html = harness.renderConversationTurnTimelineBlock(timeline.turns[0]);
+  const gallery = html.match(/<div class="conversation-step-images">([\s\S]*?)<\/div>/u)?.[1] || "";
+  assert.ok(gallery, "the step renders a screenshot gallery");
+  const sources = [...gallery.matchAll(/<img src="([^"]+)"/gu)].map((match) => match[1]);
+  assert.equal(sources.length, 4, "only the newest four screenshots travel to the timeline");
+  assert.equal(sources[0], "http://127.0.0.1:4900/api/sessions/s1/attachments/att-3/download");
+  assert.equal(sources[3], "http://127.0.0.1:4900/api/sessions/s1/attachments/att-6/download");
+  assert.match(gallery, /loading="lazy" decoding="async"/u);
+  assert.match(html, /<strong>截图证据<\/strong>/u);
+
+  const plain = createTimelineHarness();
+  const plainTimeline = buildConversationTurnTimeline({ conversationActions: [
+    action({ action_id: "shot-2", tool_name: "browser_snapshot", result: { url: "https://shop.example/cart", text: "Cart" } }),
+  ] });
+  const plainHtml = plain.renderConversationTurnTimelineBlock(plainTimeline.turns[0]);
+  assert.doesNotMatch(plainHtml, /conversation-step-images/u, "steps without attachments keep the plain detail");
 });

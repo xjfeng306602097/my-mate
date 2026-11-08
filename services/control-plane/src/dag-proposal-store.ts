@@ -6,6 +6,8 @@ import { synchronizeMissionEvolution } from "./mission-evolution.js";
 import { getSession } from "./session-store.js";
 import { normalizeModelRequirement } from "./provider-model-resolution.js";
 import { saveAgentCapabilityPlan } from "./orchestration-fact-store.js";
+import { requiredTextDownloadExtension } from "./agent-task-file-contract.js";
+import { requiresTaskWebEvidence, WEB_EVIDENCE_TOOLS } from "./agent-task-web-contract.js";
 import type {
   AgentCapabilityGap,
   AgentCapabilityPlanRecord,
@@ -114,7 +116,11 @@ export function buildProposalAgentRequirements(input: {
     .map((node) => {
       const assignment = assignments.get(node.node_id);
       const modelRequirement = normalizeModelRequirement(node.model_requirement ?? assignment?.model_requirement, assignment?.model);
-      const workspaceTools = node.allowed_tools.filter((tool) => tool.toLocaleLowerCase().startsWith("workspace_"));
+      const requiredTools = node.allowed_tools.filter((tool) =>
+        !(node.depends_on.length > 0 && tool.toLocaleLowerCase() === "agent_dependency_result_read"));
+      const requiredDownloadExtension = requiredTextDownloadExtension(node.output_contract, [node.name, node.objective, ...(node.acceptance_criteria || []), ...(node.verification_steps || [])]);
+      if (requiredDownloadExtension && !requiredTools.includes("text_file_create")) requiredTools.push("text_file_create");
+      const workspaceTools = requiredTools.filter((tool) => tool.toLocaleLowerCase().startsWith("workspace_"));
       const workspaceWrite = workspaceTools.some((tool) => /write|apply|patch|delete|move|rename|run_command/iu.test(tool));
       const requestedIsolation = typeof node.metadata.isolation_requirement === "string"
         ? node.metadata.isolation_requirement
@@ -130,7 +136,7 @@ export function buildProposalAgentRequirements(input: {
           typeof node.metadata.required_role === "string" ? node.metadata.required_role.trim() : "",
         ].filter(Boolean))],
         required_skills: node.allowed_skills,
-        required_tools: node.allowed_tools,
+        required_tools: requiredTools,
         required_tools_explicit: node.metadata.allowed_tools_explicit !== false,
         ...(modelRequirement ? { model_requirement: modelRequirement } : {}),
         model_constraints: {
@@ -155,7 +161,23 @@ export function buildProposalAgentRequirements(input: {
     });
 }
 
-const WEB_EVIDENCE_TOOLS = new Set(["web_search", "web_fetch", "browser_navigate", "browser_snapshot"]);
+
+function proposalFileCapabilityGaps(definition: NonNullable<DagProposalRecord["dag_definition"]>): AgentCapabilityGap[] {
+  return definition.nodes
+    .filter((node) => node.agent_selector)
+    .flatMap((node) => {
+      const extension = requiredTextDownloadExtension(node.output_contract, [node.name, node.objective, ...(node.acceptance_criteria || []), ...(node.verification_steps || [])]);
+      if (!extension || node.metadata.allowed_tools_explicit === false || node.allowed_tools.includes("text_file_create")) return [];
+      return [{
+        gap_id: `capability_gap_file_tool_${node.node_id}`,
+        requirement_id: `${definition.definition_id}:${node.node_id}`,
+        kind: "tool" as const,
+        value: `Node ${node.name} requires text_file_create for its downloadable .${extension} output, but its explicit tool contract does not include it.`,
+        blocking: true,
+        resolution_hint: "Add text_file_create to the final node's Agent and parent tool permissions, or remove the downloadable file requirement.",
+      }];
+    });
+}
 
 /**
  * A step that must bring back live web evidence while its own tool list
@@ -165,8 +187,14 @@ const WEB_EVIDENCE_TOOLS = new Set(["web_search", "web_fetch", "browser_navigate
 export function proposalWebToolGaps(definition: NonNullable<DagProposalRecord["dag_definition"]>): AgentCapabilityGap[] {
   return definition.nodes
     .filter((node) => !!node.agent_selector
-      && (node.metadata.evidence_mode === "live_verified" || node.metadata.requires_live_verification === true)
       && node.metadata.allowed_tools_explicit === true
+      && requiresTaskWebEvidence({
+        objective: [node.name, node.objective, ...(node.acceptance_criteria || [])].join("\n"),
+        evidenceMode: node.metadata.evidence_mode,
+        requiresLiveVerification: node.metadata.requires_live_verification === true,
+        requestedTools: node.allowed_tools,
+        isJoinAggregator: node.kind === "agent_task" && node.join_policy === "all" && node.depends_on.length > 0,
+      })
       && !node.allowed_tools.some((tool) => WEB_EVIDENCE_TOOLS.has(tool)))
     .map((node) => ({
       gap_id: `capability_gap_web_tools_${node.node_id}`,
@@ -215,12 +243,14 @@ export function createDagProposal(input: {
   let capabilityGapCount = 0;
   let resolvedPlan: AgentCapabilityPlanRecord | null = null;
   const capabilityWarnings: string[] = [];
-  if (input.missionSpecContract && input.dagDefinition) {
-    const evolution = synchronizeMissionEvolution({
-      missionSpec: input.missionSpecContract,
-      sourceMessageId: input.sourceMessageId,
-      createdAt: timestamp,
-    });
+  if (input.dagDefinition) {
+    const missionRevisionId = input.missionSpecContract
+      ? synchronizeMissionEvolution({
+          missionSpec: input.missionSpecContract,
+          sourceMessageId: input.sourceMessageId,
+          createdAt: timestamp,
+        }).revision.revision_id
+      : `proposal:${input.dagDefinition.definition_id}`;
     const requirements = buildProposalAgentRequirements({
       definition: input.dagDefinition,
       assignments: input.assignments || [],
@@ -230,9 +260,9 @@ export function createDagProposal(input: {
       ...proposalRoutingContext(input.sessionId),
       missionId: input.missionId,
       sessionId: input.sessionId,
-      missionRevisionId: evolution.revision.revision_id,
+      missionRevisionId,
       requirements,
-      additionalGaps: proposalWebToolGaps(input.dagDefinition),
+      additionalGaps: [...proposalWebToolGaps(input.dagDefinition), ...proposalFileCapabilityGaps(input.dagDefinition)],
       createdAt: timestamp,
     });
     resolvedPlan = capabilityPlan;
@@ -282,6 +312,7 @@ export function createDagProposal(input: {
       capability_plan_id: capabilityPlanId,
       capability_plan_status: capabilityPlanStatus,
       capability_gap_count: capabilityGapCount,
+      capability_gaps: resolvedPlan?.gaps || [],
     },
   });
 }
@@ -292,28 +323,30 @@ export function refreshDagProposalCapabilityPlan(input: {
   availableToolNames?: Iterable<string>;
   createdAt?: string;
 }): { proposal: DagProposalRecord; plan: AgentCapabilityPlanRecord | null } {
-  if (!input.proposal.mission_spec_contract || !input.proposal.dag_definition) {
+  if (!input.proposal.dag_definition) {
     return { proposal: input.proposal, plan: null };
   }
   const timestamp = input.createdAt || nowIso();
-  const evolution = synchronizeMissionEvolution({
-    missionSpec: input.proposal.mission_spec_contract,
-    sourceMessageId: input.proposal.source_message_id,
-    createdAt: timestamp,
-  });
+  const missionRevisionId = input.proposal.mission_spec_contract
+    ? synchronizeMissionEvolution({
+        missionSpec: input.proposal.mission_spec_contract,
+        sourceMessageId: input.proposal.source_message_id,
+        createdAt: timestamp,
+      }).revision.revision_id
+    : `proposal:${input.proposal.dag_definition.definition_id}`;
   const plan = resolveAgentCapabilities({
     ...proposalRoutingContext(input.proposal.session_id),
     ...(input.workspaceId ? { workspaceId: input.workspaceId } : {}),
     missionId: input.proposal.mission_id,
     sessionId: input.proposal.session_id,
-    missionRevisionId: evolution.revision.revision_id,
+    missionRevisionId,
     requirements: buildProposalAgentRequirements({
       definition: input.proposal.dag_definition,
       assignments: input.proposal.assignments,
       workspaceId: proposalRoutingContext(input.proposal.session_id).workspaceId,
     }),
     availableToolNames: input.availableToolNames,
-    additionalGaps: proposalWebToolGaps(input.proposal.dag_definition),
+    additionalGaps: [...proposalWebToolGaps(input.proposal.dag_definition), ...proposalFileCapabilityGaps(input.proposal.dag_definition)],
     createdAt: timestamp,
   });
   for (const assignment of input.proposal.assignments) {
@@ -351,6 +384,7 @@ export function refreshDagProposalCapabilityPlan(input: {
       capability_plan_id: plan.plan_id,
       capability_plan_status: plan.status,
       capability_gap_count: plan.gaps.length,
+      capability_gaps: plan.gaps,
     },
   })) || input.proposal;
   return { proposal, plan };
@@ -379,6 +413,10 @@ export function updateDagProposal(
   const next = updater(current);
   next.updated_at = nowIso();
   return saveDagProposal(next);
+}
+
+export function isEditableDagProposal(proposal: DagProposalRecord): boolean {
+  return ["draft", "review_ready"].includes(proposal.status) && !proposal.compiled_agent_dag_id;
 }
 
 export function listSessionDagProposals(sessionId: string): DagProposalRecord[] {

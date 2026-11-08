@@ -1,5 +1,6 @@
 import type {
   AgentDagGateRecord,
+  AgentDagRecord,
   TaskAttentionCategory,
   TaskAttentionProjection,
   TaskCheckpointRecord,
@@ -8,6 +9,7 @@ import type {
 type AttentionInput = {
   sessionStatus?: string | null;
   dagStatus?: string | null;
+  dagBlockingReason?: AgentDagRecord["blocking_reason"];
   checkpoint?: Pick<
     TaskCheckpointRecord,
     "status" | "reason" | "next_action" | "last_error_code" | "last_error_message" | "provider_state"
@@ -54,6 +56,11 @@ function gateCategory(gate: AgentDagGateRecord): TaskAttentionCategory {
 function checkpointCategory(checkpoint: NonNullable<AttentionInput["checkpoint"]>): TaskAttentionCategory {
   const reason = checkpoint.reason;
   const errorCode = text(checkpoint.last_error_code)?.toLowerCase() || "";
+  if ([
+    "conversation_required_tool_unsatisfied",
+    "conversation_required_tool_not_allowed",
+    "conversation_dag_proposal_required",
+  ].includes(errorCode)) return "approval";
   if (reason === "workspace_interrupted" || errorCode.includes("workspace_runtime")) return "workspace_runtime";
   if (
     reason === "completion_contract_incomplete" ||
@@ -68,6 +75,11 @@ function checkpointCategory(checkpoint: NonNullable<AttentionInput["checkpoint"]
 }
 
 export function projectTaskAttention(input: AttentionInput): TaskAttentionProjection {
+  if (input.dagStatus === "waiting_human" && input.dagBlockingReason?.code === "budget_exhausted") {
+    return state("waiting", "loop_limit", "budget_exhausted", true,
+      text(input.dagBlockingReason.required_action) || "Increase the DAG budget, then resume from saved results.",
+      "execution");
+  }
   const pendingGate = (input.gates || []).find((gate) => gate.status === "pending");
   if (pendingGate) {
     const category = gateCategory(pendingGate);
@@ -142,6 +154,25 @@ export function projectTaskAttention(input: AttentionInput): TaskAttentionProjec
     const nextAction = text(checkpoint.next_action) ||
       (checkpoint.status === "resumable" ? "Continue from the saved checkpoint." : "Review the saved task state.");
     return state("waiting", category, checkpoint.reason, true, nextAction, "checkpoint");
+  }
+
+  // Compatibility projection for checkpoints written by builds that treated
+  // a missing planning tool/DAG proposal as terminal failure. The workflow
+  // never started, so the user needs a review decision rather than a retry of
+  // a Provider execution.
+  if (checkpoint?.status === "failed" && [
+    "conversation_required_tool_unsatisfied",
+    "conversation_required_tool_not_allowed",
+    "conversation_dag_proposal_required",
+  ].includes(text(checkpoint.last_error_code)?.toLowerCase() || "")) {
+    return state(
+      "waiting",
+      "approval",
+      "planning_contract",
+      true,
+      text(checkpoint.next_action) || "Review the planning blocker and retry or switch the selected model.",
+      "checkpoint",
+    );
   }
 
   const failed = [input.sessionStatus, input.dagStatus].some((status) => ["failed", "cancelled"].includes(String(status || "").toLowerCase()));

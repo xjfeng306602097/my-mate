@@ -116,10 +116,40 @@ test("relational primary persists Reviewer verification across a fresh read for 
       created.push({ taskId: added.task.task_id, resultId: result.result_id, scenario });
     }
 
+    const partialTask = orchestration.addAgentDagTask({
+      dag,
+      name: "partial",
+      objective: "partial",
+      binding,
+      idempotencyKey: "agent-result-primary-partial",
+    });
+    const partialRun = runtime.createAgentRun({
+      workspaceId: "default",
+      kind: "workflow_node",
+      bindingSnapshot: binding,
+      workflowRunId: dag.dag_id,
+      nodeRunId: partialTask.node.node_id,
+      metadata: { partial_handoff: true, provider_invocation: false, budgeted: false },
+    });
+    const partial = orchestration.saveAgentResult({
+      task_id: partialTask.task.task_id,
+      agent_run_id: partialRun.agent_run_id,
+      producer_node_id: partialTask.node.node_id,
+      producer_task_id: partialTask.task.task_id,
+      status: "partial",
+      summary: "partial handoff",
+      output: { partial: true },
+      artifact_refs: [],
+      verification: { status: "verified", reviewer_agent_run_id: null, evidence: { partial_handoff: true } },
+      error_code: null,
+    });
+    assert.equal(partial.status, "partial");
+
     // Remove every compatibility mirror, then replace the SQLite backend to
     // emulate a process restart before performing the next read.
     const backend = storage.getJsonStorageBackend();
     for (const item of created) backend.removeJson(path.join(config.AGENT_RESULTS_DIR, encodeURIComponent(item.taskId), `${encodeURIComponent(item.resultId)}.json`));
+    backend.removeJson(path.join(config.AGENT_RESULTS_DIR, encodeURIComponent(partial.task_id), `${encodeURIComponent(partial.result_id)}.json`));
     backend.dispose?.();
     storage.setJsonStorageBackend(storage.createJsonStorageBackend("sqlite"));
 
@@ -133,6 +163,11 @@ test("relational primary persists Reviewer verification across a fresh read for 
       assert.equal(fresh[0]?.verification.evidence.result_id, `review-${item.scenario.name}`);
       assert.equal((fresh[0]?.verification.evidence.dependency_protocol as { schema_version?: number } | undefined)?.schema_version, 1);
     }
+    const freshPartial = orchestration.listAgentResults(partial.task_id);
+    assert.equal(freshPartial.length, 1);
+    assert.equal(freshPartial[0]?.result_id, partial.result_id);
+    assert.equal(freshPartial[0]?.status, "partial");
+    assert.deepEqual(freshPartial[0]?.output, { partial: true });
   } finally {
     storage.getJsonStorageBackend().dispose?.();
     fs.rmSync(testRoot, { recursive: true, force: true });

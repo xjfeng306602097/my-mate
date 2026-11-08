@@ -135,6 +135,18 @@ test("Docker lifecycle does not report completion when force removal fails", asy
   );
 });
 
+test("Docker lifecycle preserves a missing daemon before creation instead of replacing it with cleanup failure", async () => {
+  const calls: string[] = [];
+  const unavailable = Object.assign(new Error("Docker daemon unavailable"), { code: 1,
+    stderr: "failed to connect to the docker API at npipe:////./pipe/dockerDesktopLinuxEngine" });
+  await assert.rejects(() => runDockerContainer({ executable: "docker-test", args: ["run", "--rm", "image"],
+    timeoutMs: 1_000, namePrefix: "my-mate-test", options: {}, execute: async (_executable, args) => {
+      calls.push(args[0]!);
+      throw unavailable;
+    } }), error => error === unavailable);
+  assert.deepEqual(calls, ["create"]);
+});
+
 test("Docker lifecycle never starts a container when create times out and still recovers its name", async () => {
   const calls: string[][] = [];
   await assert.rejects(
@@ -154,4 +166,31 @@ test("Docker lifecycle never starts a container when create times out and still 
   );
   assert.equal(calls.some((args) => args[0] === "start"), false);
   assert.equal(calls.filter((args) => args[0] === "rm").length, 3);
+});
+
+test("Docker lifecycle still cleans up ambiguous create failures mentioning the Docker engine", async () => {
+  for (const failure of [new Error("Docker engine returned an unexpected response"),
+    Object.assign(new Error("failed to connect to the docker API: request timed out"), { code: "ETIMEDOUT", killed: true })]) {
+    const calls: string[] = [];
+    await assert.rejects(() => runDockerContainer({ executable: "docker-test", args: ["run", "--rm", "image"],
+      timeoutMs: 1_000, namePrefix: "my-mate-test", options: {}, execute: async (_executable, args) => {
+        calls.push(args[0]!);
+        if (args[0] === "create") throw failure;
+        return { stdout: "", stderr: "" };
+      } }), error => error === failure);
+    assert.deepEqual(calls, ["create", "rm"]);
+  }
+});
+
+test("Docker lifecycle retains cleanup and the primary cause if the daemon disappears after creation", async () => {
+  const calls: string[] = [];
+  const failure = new Error("Cannot connect to the Docker daemon");
+  await assert.rejects(() => runDockerContainer({ executable: "docker-test", args: ["run", "--rm", "image"],
+    timeoutMs: 1_000, namePrefix: "my-mate-test", options: {}, execute: async (_executable, args) => {
+      calls.push(args[0]!);
+      if (args[0] !== "create") throw failure;
+      return { stdout: "", stderr: "" };
+    } }), (error: unknown) => error instanceof AggregateError && error.cause === failure
+      && (error as AggregateError & { code: string }).code === "docker_container_cleanup_failed");
+  assert.deepEqual(calls, ["create", "start", "rm"]);
 });

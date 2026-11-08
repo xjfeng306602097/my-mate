@@ -130,6 +130,11 @@ export function runWithRequestContext<T>(context: RequestAuthContext, callback: 
   return requestContext.run(context, callback);
 }
 
+/** Background dispatch establishes its own identity instead of inheriting a request. */
+export function runWithoutRequestContext<T>(callback: () => T): T {
+  return requestContext.exit(callback);
+}
+
 export function runWithSystemWorkspaceContext<T>(workspaceId: string, callback: () => T): T {
   return runWithRequestContext(developmentContext(workspaceId), callback);
 }
@@ -159,6 +164,7 @@ export function requiredPermission(req: Request): WorkspacePermission {
     return "memory.manage";
   }
   if (path.startsWith("/memory-backups")) return method === "GET" ? "memory.read" : "memory.manage";
+  if (path === "/memory-tools" || path.startsWith("/memory-tools/")) return "memory.read";
   if (path === "/memory-operations") return "memory.read";
   if (path.startsWith("/memory-collections") || path.startsWith("/memory-conflicts") || path.startsWith("/memory-external-sources")) {
     return method === "GET" ? "memory.read" : "memory.manage";
@@ -205,6 +211,7 @@ export function requiredPermission(req: Request): WorkspacePermission {
   if (path.startsWith("/approvals") || path.startsWith("/human-inputs")) {
     return "gate.resolve";
   }
+  if (/^\/sessions\/[^/]+\/human-interactions\/[^/]+\/respond$/u.test(path)) return "gate.resolve";
   if (/^\/runs\/[^/]+\/(scorecards|evaluations|replays|replay-plans)/.test(path)) {
     return "run.evaluate";
   }

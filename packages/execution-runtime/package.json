@@ -1,0 +1,31 @@
+{
+  "name": "@my-mate/execution-runtime",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "exports": {
+    "./process-output": {
+      "types": "./dist/process-output.d.ts",
+      "import": "./dist/process-output.js"
+    },
+    "./native-sandbox": {
+      "types": "./dist/native-sandbox.d.ts",
+      "import": "./dist/native-sandbox.js"
+    }
+  },
+  "files": [
+    "dist",
+    "native"
+  ],
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "check": "tsc -p tsconfig.json --noEmit",
+    "pretest": "npm run build",
+    "test": "node --test test/*.test.mjs"
+  },
+  "devDependencies": {
+    "@types/node": "20.19.11",
+    "typescript": "5.9.3"
+  },
+  "license": "MIT"
+}

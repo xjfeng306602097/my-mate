@@ -1,6 +1,6 @@
 import { generateProviderConversationReply } from "./conversation-provider.js";
 import { parseModelIntentRoute } from "./conversation-intent-router.js";
-import { hasCountedAgentAssignmentRequest } from "./orchestration-signals.js";
+import { hasCountedAgentAssignmentRequest, hasExplicitAgentFanOutRequest, hasFocusedAgentDelegationRequest } from "./orchestration-signals.js";
 import { recordIntentModel } from "./memory-observability.js";
 import { getMemorySettings } from "./memory-settings-store.js";
 import { listSessionMessages } from "./session-message-store.js";
@@ -24,12 +24,12 @@ export async function refineConversationIntent(
   // the DAG planner anchored to an older session goal.
   if (
     deterministic.intent === "capture_goal" &&
-    hasCountedAgentAssignmentRequest(deterministic.directive_text)
+    (hasCountedAgentAssignmentRequest(deterministic.directive_text) || hasExplicitAgentFanOutRequest(deterministic.directive_text) || hasFocusedAgentDelegationRequest(deterministic.directive_text))
   ) {
     return deterministic;
   }
   const settings = getMemorySettings(session.workspace_id || "default");
-  if (!settings.intelligence.intent_model_enabled || HARD_STATE_INTENTS.has(deterministic.intent)) {
+  if (!settings.intelligence.intent_model_enabled || HARD_STATE_INTENTS.has(deterministic.intent) || deterministic.confidence >= 0.85) {
     return deterministic;
   }
   const intelligenceSession: SessionRecord = settings.intelligence.provider_connection_id
@@ -64,6 +64,11 @@ export async function refineConversationIntent(
     if (!routed) throw new Error("Intent model returned an invalid contract.");
     if (HARD_STATE_INTENTS.has(routed.intent)) {
       throw new Error("Intent model attempted to select a protected state transition.");
+    }
+    // Status is a read from durable Control Plane state. A semantic model must
+    // not turn a high-confidence status request into a provider answer.
+    if (deterministic.intent === "ask_status" && deterministic.confidence >= 0.9) {
+      return deterministic;
     }
     // The semantic model may clarify an ambiguous short message, but it must
     // not downgrade a high-confidence actionable brief into a read-only

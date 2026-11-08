@@ -263,12 +263,12 @@ test("M8 proactive recommendation alerts never persist Private Memory plaintext"
   const session = createSession({
     title: "Nebula customer plan",
     initial_message: "Prepare the Nebula customer plan.",
-    created_by: "m8-owner",
+    created_by: "dev-user",
   });
   const secretContent = "Nebula customer private renewal concession is seven percent.";
   createMemory({
     scope_kind: "user",
-    scope_id: "m8-owner",
+    scope_id: "dev-user",
     content: secretContent,
     sensitivity: "private",
     tags: ["nebula-private"],

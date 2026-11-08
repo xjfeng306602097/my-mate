@@ -4,6 +4,7 @@ const desktopApi = Object.freeze({
   getHostInfo: () => ipcRenderer.invoke("my-mate:host:info"),
   getServiceStatus: () => ipcRenderer.invoke("my-mate:services:status"),
   restartServices: () => ipcRenderer.invoke("my-mate:services:restart"),
+  remote: Object.freeze({ control: (request) => ipcRenderer.invoke("my-mate:remote:control", request) }),
   getServiceLogs: (request) => ipcRenderer.invoke("my-mate:services:logs", request),
   credentials: Object.freeze({
     getStudioBearerStatus: () => ipcRenderer.invoke("my-mate:credentials:get-studio-bearer-status"),
@@ -30,6 +31,7 @@ const desktopApi = Object.freeze({
   }),
   capability: Object.freeze({
     execute: (request) => ipcRenderer.invoke("my-mate:capability:execute", request),
+    focusPending: (request) => ipcRenderer.invoke("my-mate:capability:focus-pending", request),
     approve: (request) => ipcRenderer.invoke("my-mate:capability:approve", request),
   }),
   runtime: Object.freeze({
@@ -38,6 +40,7 @@ const desktopApi = Object.freeze({
   }),
   mcp: Object.freeze({
     configure: (request) => ipcRenderer.invoke("my-mate:mcp:configure", request),
+    control: (request) => ipcRenderer.invoke("my-mate:mcp:control", request),
   }),
   workspace: Object.freeze({
     get: () => ipcRenderer.invoke("my-mate:workspace:get"),
@@ -61,6 +64,12 @@ const desktopApi = Object.freeze({
     unmount: (request) => ipcRenderer.invoke("my-mate:preview:unmount", request),
     setBounds: (request) => ipcRenderer.invoke("my-mate:preview:bounds", request),
     state: (request) => ipcRenderer.invoke("my-mate:preview:state", request),
+    newTab: (request) => ipcRenderer.invoke("my-mate:preview:new-tab", request),
+    switchTab: (request) => ipcRenderer.invoke("my-mate:preview:switch-tab", request),
+    closeTab: (request) => ipcRenderer.invoke("my-mate:preview:close-tab", request),
+    reopenTab: (request) => ipcRenderer.invoke("my-mate:preview:reopen-tab", request),
+    setZoom: (request) => ipcRenderer.invoke("my-mate:preview:zoom", request),
+    navigate: (request) => ipcRenderer.invoke("my-mate:preview:navigate", request),
     reload: (request) => ipcRenderer.invoke("my-mate:preview:reload", request),
     back: (request) => ipcRenderer.invoke("my-mate:preview:back", request),
     forward: (request) => ipcRenderer.invoke("my-mate:preview:forward", request),
@@ -72,11 +81,29 @@ const desktopApi = Object.freeze({
     openExternal: (request) => ipcRenderer.invoke("my-mate:preview:open-external", request),
     close: (request) => ipcRenderer.invoke("my-mate:preview:close", request),
     closeTask: (request) => ipcRenderer.invoke("my-mate:preview:close-task", request),
+    allowOrigin: (request) => ipcRenderer.invoke("my-mate:preview:allow-origin", request),
+    openBlocked: (request) => ipcRenderer.invoke("my-mate:preview:open-blocked", request),
     onEvent: (callback) => {
       if (typeof callback !== "function") return () => {};
       const listener = (_event, payload) => callback(payload);
       ipcRenderer.on("my-mate:preview:event", listener);
       return () => ipcRenderer.removeListener("my-mate:preview:event", listener);
+    },
+  }),
+  browser: Object.freeze({
+    workspaceData: (request) => ipcRenderer.invoke("my-mate:browser:workspace-data", request),
+    sessions: (request) => ipcRenderer.invoke("my-mate:browser:sessions", request),
+    pause: (request) => ipcRenderer.invoke("my-mate:browser:pause", request),
+    resume: (request) => ipcRenderer.invoke("my-mate:browser:resume", request),
+    close: (request) => ipcRenderer.invoke("my-mate:browser:close", request),
+    revokeSite: (request) => ipcRenderer.invoke("my-mate:browser:revoke-site", request),
+    preferences: () => ipcRenderer.invoke("my-mate:browser:preferences"),
+    setDefaultMode: (request) => ipcRenderer.invoke("my-mate:browser:set-default-mode", request),
+    onEvent: (callback) => {
+      if (typeof callback !== "function") return () => {};
+      const listener = (_event, payload) => callback(payload);
+      ipcRenderer.on("my-mate:browser:event", listener);
+      return () => ipcRenderer.removeListener("my-mate:browser:event", listener);
     },
   }),
 });

@@ -77,12 +77,27 @@ test("Task activity keeps same-name DAG runs as separate Workflow entries with t
   const { renderTaskActivityTimeline } = createWorkflowHarness();
   const html = renderTaskActivityTimeline(workflowDetail());
 
-  assert.match(html, /data-filter="workflows">Workflows<span>2<\/span>/);
-  assert.doesNotMatch(html, /data-filter="agents"/);
+  assert.match(html, /<option value="workflows" >Workflows · 2<\/option>/);
+  assert.doesNotMatch(html, /<option value="agents"/);
   assert.match(html, /data-action="open-task-workflow-detail" data-dag-id="dag-running"/);
   assert.match(html, /data-action="open-task-workflow-detail" data-dag-id="dag-completed"/);
   assert.ok(html.indexOf('data-dag-id="dag-running"') < html.indexOf('data-dag-id="dag-completed"'));
   assert.equal((html.match(/<strong>Release workflow<\/strong>/g) || []).length, 2);
+});
+
+test("opening Activity log shows recent items while full history stays available on demand", () => {
+  const items = Array.from({ length: 12 }, (_, index) => ({
+    title: `Activity ${index + 1}`, group: "conversation", summary: "Recorded result", tone: "neutral",
+  }));
+  const view = createTaskActivityView({ buildTaskTimeline: () => items });
+  const recent = view.renderTaskActivityTimeline({}, { taskTimelineExpanded: true });
+  assert.match(recent, /aria-label="Task activity" open/);
+  assert.equal((recent.match(/class="task-activity-item /g) || []).length, 6);
+  assert.match(recent, /Show all 12 activities/);
+  const all = view.renderTaskActivityTimeline({}, { taskTimelineExpanded: true, taskTimelineShowAll: true });
+  assert.equal((all.match(/class="task-activity-item /g) || []).length, 12);
+  assert.match(all, /Show recent activity/);
+  assert.equal(items.length, 12);
 });
 
 test("Task activity prefers bounded Workflow Run summaries over raw DAG compatibility records", () => {
@@ -216,7 +231,7 @@ test("Workflow drawer includes child DAG nodes without mixing same-name node att
 test("Task activity filter and lazy-detail source contracts remain wired", () => {
   const appSource = readFileSync(new URL("../src/app.js", import.meta.url), "utf8");
   const controllerSource = readFileSync(new URL("../src/task-activity-controller.js", import.meta.url), "utf8");
-  assert.match(appSource, /taskActivityController\.selectTimelineFilter\(button\.dataset\.filter/);
+  assert.match(appSource, /field === "taskActivity\.filter"[\s\S]*?taskActivityController\.selectTimelineFilter\(value\)/);
   assert.match(controllerSource, /\/api\/sessions\/\$\{encodeURIComponent\(sessionId\)\}\/workflow-runs\/\$\{encodeURIComponent\(dagId\)\}/);
   assert.match(controllerSource, /if \(workflowDags\.length \|\| \(detail\.workflow_runs \|\| \[\]\)\.length\)/);
   assert.doesNotMatch(controllerSource, /agent-dags\/\$\{encodeURIComponent/);

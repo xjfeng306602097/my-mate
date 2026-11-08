@@ -18,16 +18,17 @@ jobs:
     runs-on: windows-latest
     timeout-minutes: 45
     env:
-      CSC_LINK: ${{ secrets.WINDOWS_CSC_LINK }}
-      CSC_KEY_PASSWORD: ${{ secrets.WINDOWS_CSC_KEY_PASSWORD }}
       MY_MATE_REQUIRE_DESKTOP_SIGNING: ${{ github.ref_type == 'tag' && 'true' || 'false' }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: actions/setup-node@v4
         with:
           node-version: 22.12.0
           cache: npm
           cache-dependency-path: |
+            packages/execution-runtime/package-lock.json
             packages/shared-types/package-lock.json
             services/control-plane/package-lock.json
             services/api-gateway/package-lock.json
@@ -36,6 +37,7 @@ jobs:
       - name: Install Desktop build dependencies
         shell: pwsh
         run: |
+          npm ci --prefix packages/execution-runtime
           npm ci --prefix packages/shared-types
           npm ci --prefix services/control-plane
           npm ci --prefix services/api-gateway
@@ -79,6 +81,9 @@ jobs:
           path: output/desktop-workflow-e2e/**
           if-no-files-found: warn
       - name: Build signed Windows installer
+        env:
+          CSC_LINK: ${{ secrets.WINDOWS_CSC_LINK }}
+          CSC_KEY_PASSWORD: ${{ secrets.WINDOWS_CSC_KEY_PASSWORD }}
         run: npm run desktop:dist
       - name: Generate SHA-256 manifest
         run: npm run desktop:hash

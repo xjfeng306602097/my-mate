@@ -1,15 +1,18 @@
+import { memoryPrincipalId, ownsUserMemory } from "./memory-identity.js";
 import { createHash } from "node:crypto";
 import { getMemorySettings } from "./memory-settings-store.js";
-import { getCoreMemorySnapshot } from "./memory-snapshot-store.js";
+import { activeCoreMemoryEntries, getCoreMemorySnapshot } from "./memory-snapshot-store.js";
+import { memoryContentKey, memoryRecallQuery, memoryRelevanceScorer, usableMemory } from "./memory-content-policy.js";
 import { recordAutomaticMemoryRecall } from "./memory-observability.js";
 import { searchMemoryRetrievalCached } from "./memory-retrieval-index.js";
-import { getActivePrincipalId, getRequestAuthContext } from "./request-security.js";
+import { getRequestAuthContext } from "./request-security.js";
 import { getTaskWorkspace } from "./task-workspace-store.js";
 import { listSharedMemoryViews } from "./memory-sharing-store.js";
 import type { SessionMessageRecord, SessionRecord, TurnMemoryContextEntry } from "./types.js";
+import { memoryAgeField } from "./memory-age.js";
 import { resolveBoundSessionAgentId } from "./session-agent-id.js";
-import { getContextEngine } from "./context-engine.js";
 import { memoryWorkingSetScore, recordMemoryAccesses } from "./memory-tier-store.js";
+import { listRecommendationFeedback } from "./memory-activation-store.js";
 
 export interface AutomaticMemoryRecallContext {
   text: string | null;
@@ -45,8 +48,8 @@ export async function buildAutomaticMemoryRecallContext(
 ): Promise<AutomaticMemoryRecallContext> {
   const workspaceId = session.workspace_id || "default";
   const settings = getMemorySettings(workspaceId);
-  if (!settings.automatic_recall.enabled) return noAutomaticRecall("not_requested");
-  const query = getContextEngine().ingest(session, messages, messageText);
+  if (!settings.enabled || !settings.automatic_recall.enabled) return noAutomaticRecall("not_requested");
+  const query = memoryRecallQuery(messages, session.current_goal || session.title, messageText);
   if (!query) return noAutomaticRecall("empty");
   const startedAt = Date.now();
   try {
@@ -66,18 +69,19 @@ export async function buildAutomaticMemoryRecallContext(
     if (requestContext.selected_workspace.workspace_id !== workspaceId) throw new Error("WORKSPACE_SCOPE_MISMATCH");
     // Explicit development/system contexts retain local Session ownership;
     // authenticated user/service contexts always supply their own principal.
-    const principalId = getActivePrincipalId() || session.created_by;
+    const principalId = memoryPrincipalId(session)!;
     const taskWorkspace = getTaskWorkspace(session.session_id);
     const agentId = resolveBoundSessionAgentId(session);
-    const snapshotIds = new Set([
-      ...(getCoreMemorySnapshot(session.session_id, workspaceId)?.entries || []),
-      ...(getCoreMemorySnapshot(session.session_id, workspaceId)?.project_entries || []),
-    ].map((entry) => entry.memory_id));
+    const snapshot = getCoreMemorySnapshot(session.session_id, workspaceId);
+    const coreEntries = snapshot ? activeCoreMemoryEntries(snapshot) : [];
+    const snapshotIds = new Set(coreEntries.map((entry) => entry.memory_id));
     const cached = await searchMemoryRetrievalCached(
       { query, workspaceId, principalId, agentId: agentId || undefined, limit: 20 },
       settings.automatic_recall.cache_ttl_seconds,
     );
     const result = cached.result;
+    const dismissed = listRecommendationFeedback(session.session_id, workspaceId)
+      .filter((item) => item.action === "not_relevant" || item.action === "dismiss_for_session");
     const queryTerms = searchTerms(query);
     const sharedHits = listSharedMemoryViews(workspaceId).flatMap((item) => {
       const memory = item.projected_memory;
@@ -89,10 +93,14 @@ export async function buildAutomaticMemoryRecallContext(
       const score = Number((matches / Math.max(1, queryTerms.size)).toFixed(8));
       return [{ memory, evidence: { fused_score: score } }];
     });
+    const scoreContent = memoryRelevanceScorer(query);
     const visible = [...result.hits, ...sharedHits]
+      .filter(({ memory }) => usableMemory(memory) && !snapshotIds.has(memory.memory_id))
+      .filter(({ memory }) => !dismissed.some((item) => item.memory_id === memory.memory_id && item.memory_version === memory.version))
+      .filter((hit) => scoreContent(hit.memory.content) > 0 || ("matched_by" in hit.evidence && Array.isArray(hit.evidence.matched_by) && hit.evidence.matched_by.includes("embedding") && "semantic_score" in hit.evidence && Number(hit.evidence.semantic_score) >= 0.78))
       .filter(({ memory }) => {
         if (memory.scope_kind === "workspace") return memory.scope_id === workspaceId;
-        if (memory.scope_kind === "user") return memory.scope_id === principalId;
+        if (memory.scope_kind === "user") return ownsUserMemory(memory.scope_id, principalId);
         if (memory.scope_kind === "project") return !!taskWorkspace && memory.scope_id === taskWorkspace.project_id;
         return settings.scope_policy.agent_memory_enabled && !!agentId && memory.scope_id === agentId;
       })
@@ -105,15 +113,18 @@ export async function buildAutomaticMemoryRecallContext(
         }),
       }))
       .sort((left, right) => right.workingSet.score - left.workingSet.score
-        || Number(snapshotIds.has(right.memory.memory_id)) - Number(snapshotIds.has(left.memory.memory_id))
-        || right.memory.updated_at.localeCompare(left.memory.updated_at))
-      .slice(0, settings.automatic_recall.max_results);
+        || right.memory.updated_at.localeCompare(left.memory.updated_at));
     const lines: string[] = [];
     const entries: TurnMemoryContextEntry[] = [];
     let characters = 0;
+    const seen = new Set(coreEntries.map((entry) => memoryContentKey(entry.content)));
     for (const hit of visible) {
-      const line = `- [memory_id=${hit.memory.memory_id}; ${hit.memory.scope_kind}/${hit.memory.kind}; score=${hit.evidence.fused_score}] ${hit.memory.content}`;
+      if (entries.length >= settings.automatic_recall.max_results) break;
+      const key = memoryContentKey(hit.memory.content);
+      if (seen.has(key)) continue;
+      const line = `- [memory_id=${hit.memory.memory_id}; ${hit.memory.scope_kind}/${hit.memory.kind}; score=${hit.evidence.fused_score}${memoryAgeField(hit.memory.updated_at, { relative: true })}] ${hit.memory.content}`;
       if (characters + line.length > settings.automatic_recall.character_budget) continue;
+      seen.add(key);
       lines.push(line);
       entries.push({
         memory_id: hit.memory.memory_id,
@@ -125,6 +136,7 @@ export async function buildAutomaticMemoryRecallContext(
         sensitivity: hit.memory.sensitivity as TurnMemoryContextEntry["sensitivity"],
         content: hit.memory.content,
         content_digest: createHash("sha256").update(hit.memory.content, "utf8").digest("hex"),
+        updated_at: hit.memory.updated_at,
       });
       characters += line.length;
     }

@@ -1,14 +1,29 @@
 import { isGeneratedFileChangeSet, mergeArtifactWorkspaceItems, mergeWorkspaceChangeSetHistory } from "./workboard-files-model.js";
 import { missionSpecContractOf, missionSpecOf } from "./mission-projection-model.js";
 import { taskOutputKeys } from "./task-workspace-model.js";
-import { userTaskStatus } from "./task-status-vocabulary.js";
+import { isTaskConversationAfterCompletedDag, taskDagStatus, userTaskStatus } from "./task-status-vocabulary.js";
 
-const ACTIVE_RUN_STATUSES = new Set(["queued", "running", "provisioning", "dispatching"]);
+const ACTIVE_RUN_STATUSES = new Set(["queued", "running", "in_progress", "provisioning", "dispatching"]);
 const TERMINAL_SUCCESS_STATUSES = new Set(["completed", "succeeded", "success"]);
 const TERMINAL_FAILURE_STATUSES = new Set(["failed", "cancelled", "timed_out", "timeout"]);
 
 function normalizedStatus(value, fallback = "idle") {
   return typeof value === "string" && value.trim() ? value.trim().toLowerCase() : fallback;
+}
+
+export function cleanupRescanRequest(detail) {
+  const contract = detail?.task_checkpoint?.provider_state?.completion_contract;
+  const actions = Array.isArray(detail?.conversation_actions) ? detail.conversation_actions : [];
+  const failures = (contract?.failed_action_ids || []).map((actionId) => actions.find((action) => action.action_id === actionId));
+  if (contract?.status !== "blocked" || !failures.length || !failures.every((action) =>
+    action?.tool_name === "desktop_cleanup_execute" && action.executor === "desktop" && action.risk_level === "T3" && action.status === "failed" &&
+    ["desktop_cleanup_denied", "cleanup_plan_expired", "cleanup_plan_missing", "cleanup_plan_interrupted", "cleanup_plan_busy", "desktop_capability_timeout", "desktop_cleanup_action_invalid", "tool_execution_failed"].includes(action.error_code))) return null;
+  if (actions.some((action) => action.tool_name === "desktop_cleanup_execute" && ["running", "pending_approval"].includes(action.status))) return null;
+  const planId = failures.at(-1)?.arguments?.plan_id;
+  const scan = [...actions].reverse().find((action) => action.tool_name === "desktop_cleanup_scan" &&
+    action.status === "succeeded" && action.result?.desktop_attested === true && action.result.plan_id === planId);
+  if (!scan) return null;
+  return `请重新扫描 Windows 清理候选。调用 desktop_cleanup_scan，沿用上次扫描参数 ${JSON.stringify(scan.arguments || {})}。旧的确认已失效，这次仅扫描并展示新计划，不调用 desktop_cleanup_execute，不删除任何文件；等我明确选择后再弹出原生确认。`;
 }
 
 function latestTransitionFailure(messages) {
@@ -44,7 +59,9 @@ function resultCount(detail) {
     changeSetId: changeSet.change_set_id,
   }));
   const artifactResults = returnedOutputs.length ? returnedOutputs : artifacts;
-  const primary = mergeArtifactWorkspaceItems(artifactResults, workspaceChanges, detail);
+  const sandboxFiles = (detail?.workspace_sandbox_files || []).map((file) => ({ title: file.relative_path, relativePath: file.relative_path }));
+  const sandboxPaths = new Set(sandboxFiles.map((file) => file.relativePath));
+  const primary = mergeArtifactWorkspaceItems(artifactResults, workspaceChanges.filter((file) => !sandboxPaths.has(file.relativePath)), detail).concat(sandboxFiles);
   const primaryKeys = new Set(primary.flatMap(taskOutputKeys));
   return primary.length + agentDagArtifacts.filter((artifact) => !taskOutputKeys(artifact).some((key) => primaryKeys.has(key))).length;
 }
@@ -91,6 +108,8 @@ function executionNodes(detail) {
 }
 
 function effectiveExecutionStatus(detail, fallbackStatus) {
+  const dagStatus = taskDagStatus(detail);
+  if (dagStatus === "paused" || ACTIVE_RUN_STATUSES.has(dagStatus)) return dagStatus;
   const nodes = executionNodes(detail);
   if (!nodes.length) return fallbackStatus;
   const statuses = nodes.map((node) => normalizedStatus(node?.status, "queued"));
@@ -106,6 +125,14 @@ function hasPendingCurrentStepGate(detail) {
   const dagId = String(detail?.agent_dag?.dag_id || "");
   return Boolean(dagId) && (Array.isArray(detail?.agent_dag_gates) ? detail.agent_dag_gates : []).some((gate) =>
     gate?.status === "pending" && String(gate.dag_id || "") === dagId && gate.category !== "dispatch_receipt");
+}
+
+function isPlanningContractFailure(checkpoint) {
+  return checkpoint?.status === "failed" && [
+    "conversation_required_tool_unsatisfied",
+    "conversation_required_tool_not_allowed",
+    "conversation_dag_proposal_required",
+  ].includes(String(checkpoint.last_error_code || "").toLowerCase());
 }
 
 export function hasPendingDispatchReceiptGate(detail) {
@@ -145,7 +172,7 @@ function reviewerRejectionDetail(node) {
 
 function currentDagAcceptancePending(detail) {
   const dag = detail?.agent_dag;
-  if (normalizedStatus(dag?.status, "") !== "completed") return null;
+  if (normalizedStatus(dag?.status, "") !== "completed" || isTaskConversationAfterCompletedDag(detail)) return null;
   const contract = missionSpecContractOf(detail)?.executionContract;
   if (normalizedStatus(contract?.status, "") !== "awaiting_acceptance") return null;
   const dagId = String(dag?.dag_id || "");
@@ -183,8 +210,12 @@ function deriveTaskGuidanceBase(detail, options = {}) {
       detail?.workspace_state?.run_status ||
       session?.workspace_state?.run_status,
   );
-  const runStatus = effectiveExecutionStatus(detail, reportedRunStatus);
+  const conversationAfterCompletedDag = isTaskConversationAfterCompletedDag(detail);
+  const runStatus = conversationAfterCompletedDag
+    ? normalizedStatus(detail.task_checkpoint.status)
+    : effectiveExecutionStatus(detail, reportedRunStatus);
   const sessionStatus = normalizedStatus(session?.status, "draft");
+  const activeDag = ACTIVE_RUN_STATUSES.has(taskDagStatus(detail));
   const results = resultCount(detail);
   const transitionFailure = latestTransitionFailure(detail?.messages);
   const signals = buildSignals(runStatus, decisionCount, results);
@@ -195,7 +226,8 @@ function deriveTaskGuidanceBase(detail, options = {}) {
   const checkpointContract = detail?.task_checkpoint?.provider_state?.completion_contract || null;
   const checkpointStatus = normalizedStatus(detail?.task_checkpoint?.status, "");
   const checkpointFailed = checkpointStatus === "failed" || checkpointStatus === "error";
-  const hasActiveTurn = ACTIVE_RUN_STATUSES.has(runStatus) || ACTIVE_RUN_STATUSES.has(sessionStatus);
+  const hasActiveTurn = options.activeConversation === true || ACTIVE_RUN_STATUSES.has(runStatus) ||
+    (!conversationAfterCompletedDag && ACTIVE_RUN_STATUSES.has(sessionStatus));
   const pendingDispatchReceipt = hasPendingDispatchReceiptGate(detail);
   const acceptancePending = currentDagAcceptancePending(detail);
   const directSteps = Array.isArray(detail?.task_guide) ? detail.task_guide : [];
@@ -209,6 +241,26 @@ function deriveTaskGuidanceBase(detail, options = {}) {
     reportedRunStatus === "idle" &&
     directSteps.length > 0 &&
     directSteps.every((step) => ["completed", "skipped"].includes(normalizedStatus(step?.status)));
+
+  if (taskDagStatus(detail) === "paused") {
+    return {
+      phase: "paused", tone: "warn", statusLabel: "Paused",
+      title: "Execution is paused",
+      detail: detail?.agent_dag?.blocking_reason?.message || "Completed Agent results are saved. Review the current workflow before resuming Agents.",
+      primaryAction: "view-task-progress", primaryLabel: "Review pause",
+      signals: signals.map((signal, index) => index === 0 ? { ...signal, value: "Paused", tone: "warn" } : signal),
+    };
+  }
+
+  if (taskDagStatus(detail) === "waiting_human" && !hasPendingCurrentStepGate(detail) && detail?.agent_dag?.blocking_reason?.code === "budget_exhausted") {
+    return {
+      phase: "decision", tone: "warn", statusLabel: "Waiting for you",
+      title: "Workflow budget reached",
+      detail: detail.agent_dag.blocking_reason.message || "The workflow exhausted its budget. Completed Agent results are saved.",
+      primaryAction: "view-task-progress", primaryLabel: "Review budget",
+      decisionKind: "budget_limit", signals,
+    };
+  }
 
   if (pendingDispatchReceipt) {
     return {
@@ -255,9 +307,30 @@ function deriveTaskGuidanceBase(detail, options = {}) {
     return {
       phase: "decision", tone: "warn", statusLabel: "Waiting for you",
       title: "A workflow step needs your decision",
-      detail: detail.agent_dag.blocking_reason?.message || "Review the stopped workflow step to continue. Completed Agent results are saved.",
+      detail: detail.agent_dag_gates.find((gate) => gate.status === "pending" && gate.dag_id === detail.agent_dag.dag_id && gate.category !== "dispatch_receipt")?.prompt ||
+        detail.agent_dag.blocking_reason?.message || "Review the stopped workflow step to continue. Completed Agent results are saved.",
       primaryAction: "review-task-gate", primaryLabel: "Review decision",
       decisionKind: "runtime_decision", signals,
+    };
+  }
+
+  // Compatibility projection for historical checkpoints written before
+  // planning-contract failures became a human decision boundary.
+  if (isPlanningContractFailure(detail?.task_checkpoint) && !hasActiveTurn) {
+    return {
+      phase: "decision",
+      tone: "warn",
+      statusLabel: "Needs your decision",
+      title: "Workflow planning needs your decision",
+      detail: detail.task_checkpoint.next_action ||
+        detail.task_checkpoint.detail ||
+        "The selected model did not create the required reviewable workflow plan. Review the blocker, then retry or switch models.",
+      primaryAction: "review-task-conversation",
+      primaryLabel: "Review blocker",
+      decisionKind: "planning_contract",
+      signals: signals.map((signal, index) => index === 0
+        ? { ...signal, value: "Needs your decision", tone: "warn" }
+        : signal),
     };
   }
 
@@ -281,9 +354,9 @@ function deriveTaskGuidanceBase(detail, options = {}) {
     };
   }
 
-  if (checkpointStatus === "resumable" && !detail?.agent_dag && !decisionCount &&
-    !ACTIVE_RUN_STATUSES.has(runStatus) && !TERMINAL_SUCCESS_STATUSES.has(runStatus) &&
-    !TERMINAL_SUCCESS_STATUSES.has(sessionStatus) && !TERMINAL_FAILURE_STATUSES.has(runStatus) &&
+  if (checkpointStatus === "resumable" && (!detail?.agent_dag || conversationAfterCompletedDag) && !decisionCount &&
+    !hasActiveTurn && !TERMINAL_SUCCESS_STATUSES.has(runStatus) &&
+    (conversationAfterCompletedDag || !TERMINAL_SUCCESS_STATUSES.has(sessionStatus)) && !TERMINAL_FAILURE_STATUSES.has(runStatus) &&
     !TERMINAL_FAILURE_STATUSES.has(sessionStatus)) {
     const timedOut = detail.task_checkpoint.last_error_code === "conversation_provider_timeout";
     return {
@@ -299,7 +372,7 @@ function deriveTaskGuidanceBase(detail, options = {}) {
   // Durable terminal execution state is authoritative. Stale decision cards
   // from an earlier Proposal or Gate must not make a failed DAG look as if it
   // is still awaiting confirmation.
-  if (TERMINAL_FAILURE_STATUSES.has(runStatus) || TERMINAL_FAILURE_STATUSES.has(sessionStatus)) {
+  if (TERMINAL_FAILURE_STATUSES.has(runStatus) || (!activeDag && TERMINAL_FAILURE_STATUSES.has(sessionStatus))) {
     const retryableDag = detail?.agent_dag_retry?.retryable === true;
     return {
       phase: "recovery",
@@ -386,7 +459,25 @@ function deriveTaskGuidanceBase(detail, options = {}) {
     };
   }
 
-  if (!decisionCount && checkpointStatus === "waiting_human" && normalizedStatus(checkpointContract?.status, "") === "blocked") {
+  if (!detail.agent_dag && !detail.latest_run && !detail.workspace_state?.latest_proposal_id && !decisionCount) {
+    const cleanupPending = detail.conversation_actions?.find((action) => action.tool_name === "desktop_cleanup_execute" && action.status === "pending_approval");
+    if (cleanupPending) return {
+      phase: "decision", tone: "warn", statusLabel: "Waiting for you",
+      title: "Review the Desktop cleanup confirmation",
+      detail: "Choose Delete inspected files or Cancel in the native Desktop window. This page cannot approve deletion. Expired confirmation requests are cancelled automatically.",
+      primaryAction: "focus-cleanup-confirmation", primaryLabel: "Show confirmation",
+      decisionKind: "cleanup_confirmation", signals,
+    };
+    if (!hasActiveTurn && checkpointStatus === "waiting_human" && cleanupRescanRequest(detail)) return {
+      phase: "decision", tone: "warn", statusLabel: "Waiting for you",
+      title: "Cleanup needs a new review",
+      detail: "The previous cleanup request is no longer awaiting approval. Prepare a read-only rescan, then send it to review a new plan. Deletion still requires a new native confirmation.",
+      primaryAction: "prepare-cleanup-rescan", primaryLabel: "Rescan cleanup",
+      decisionKind: "cleanup_recovery", signals,
+    };
+  }
+
+  if (!activeDag && !decisionCount && checkpointStatus === "waiting_human" && normalizedStatus(checkpointContract?.status, "") === "blocked") {
     return {
       phase: "decision",
       tone: "warn",
@@ -402,7 +493,7 @@ function deriveTaskGuidanceBase(detail, options = {}) {
   if (
     decisionCount ||
     runStatus === "waiting_human" ||
-    ["blocked", "waiting_human", "waiting_input", "awaiting_approval"].includes(sessionStatus)
+    (!activeDag && !conversationAfterCompletedDag && ["blocked", "waiting_human", "waiting_input", "awaiting_approval"].includes(sessionStatus))
   ) {
     return {
       phase: "decision",
@@ -442,7 +533,9 @@ function deriveTaskGuidanceBase(detail, options = {}) {
   }
 
   if (!hasActiveTurn && (TERMINAL_SUCCESS_STATUSES.has(runStatus) || TERMINAL_SUCCESS_STATUSES.has(sessionStatus) || directCheckpointCompleted)) {
-    const qualityNeedsCheck = quality?.state === "unchecked";
+    const qualityCheckAvailable = Boolean(detail?.selected_run_id || detail?.latest_run?.run_id);
+    const qualityNeedsCheck = quality?.state === "unchecked" && qualityCheckAvailable;
+    const reviewConversationResult = quality?.state === "unchecked" && !qualityCheckAvailable && !results;
     const qualityNeedsReview = quality?.state === "review" || quality?.state === "partial";
     const qualityExplicitlyTrusted = quality?.state === "trusted";
     // Execution completion is the task state. Quality evidence controls the
@@ -469,6 +562,8 @@ function deriveTaskGuidanceBase(detail, options = {}) {
         ? "check-task-quality"
         : qualityNeedsReview
           ? "review-task-evidence"
+          : reviewConversationResult
+            ? "review-task-conversation"
           : results
             ? "review-task-results"
             : "review-task-evidence",
@@ -476,6 +571,8 @@ function deriveTaskGuidanceBase(detail, options = {}) {
         ? "Check quality"
         : qualityNeedsReview
           ? "Review quality"
+          : reviewConversationResult
+            ? "Review response"
           : results
             ? "Review results"
             : "Review evidence",

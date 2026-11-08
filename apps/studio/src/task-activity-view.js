@@ -105,13 +105,13 @@ export function createTaskActivityView(dependencies = {}) {
     const filter = normalizeTaskActivityFilter(ui.taskTimelineFilter);
     const counts = timelineFilters(items);
     const filtered = filterTimeline(items, filter);
-    const visible = ui.taskTimelineExpanded ? filtered : filtered.slice(0, 8);
+    const visible = ui.taskTimelineShowAll ? filtered : filtered.slice(0, 6);
     return `<details class="task-activity-panel" data-workspace-focus="task-activity" aria-label="Task activity" ${ui.taskTimelineExpanded ? "open" : ""}>
-    <summary class="task-activity-heading"><div><span class="task-start-kicker">Activity</span><h3>Recent activity</h3><p>Agent work, decisions, and outputs. Open for the full timeline.</p></div><span class="badge neutral">${escapeHtml(String(items.length))}</span></summary>
-    <div class="task-activity-filters" role="tablist" aria-label="Filter task activity">
-      ${Object.entries(DEFAULT_LABELS).filter(([id]) => id === "all" || id === filter || Number(counts[id] || 0) > 0).map(([id, label]) => `<button id="task-activity-tab-${id}" type="button" role="tab" aria-controls="task-activity-panel" tabindex="${filter === id ? "0" : "-1"}" aria-selected="${filter === id}" class="${filter === id ? "selected" : ""}" data-action="set-task-timeline-filter" data-filter="${id}">${escapeHtml(label)}<span>${escapeHtml(String(counts[id] || 0))}</span></button>`).join("")}
-    </div>
-    <div id="task-activity-panel" class="task-activity-list" role="tabpanel" aria-labelledby="task-activity-tab-${filter}">
+    <summary class="task-activity-heading" id="task-activity-log-heading"><h3>Activity log</h3><span class="task-activity-count">${escapeHtml(String(items.length))}</span><span class="task-activity-chevron" aria-hidden="true"></span></summary>
+    <div class="task-activity-filters"><label><span>Show</span><select id="task-activity-filter" data-field="taskActivity.filter" aria-label="Filter task activity" aria-controls="task-activity-panel">
+      ${Object.entries(DEFAULT_LABELS).filter(([id]) => id === "all" || id === filter || Number(counts[id] || 0) > 0).map(([id, label]) => `<option value="${id}" ${filter === id ? "selected" : ""}>${escapeHtml(id === "all" ? "All activity" : label)} · ${escapeHtml(String(counts[id] || 0))}</option>`).join("")}
+    </select></label></div>
+    <div id="task-activity-panel" class="task-activity-list" role="region" aria-label="Task activity results">
       ${timeline.loading ? '<div class="agent-live-empty" role="status"><strong>Loading Timeline...</strong></div>' : ""}
       ${timeline.error ? `<div class="alert danger inline-alert" role="alert">${escapeHtml(timeline.error)}</div>` : ""}
       ${visible.map((item) => {
@@ -120,11 +120,11 @@ export function createTaskActivityView(dependencies = {}) {
         return `<${tag} class="task-activity-item ${escapeHtml(item.tone)}" ${action} ${action ? 'type="button"' : ""}>
           <span class="task-activity-marker"><span class="status-dot ${escapeHtml(item.tone)} ${item.status === "running" ? "agent-running-indicator" : ""}"></span></span>
           <span class="task-activity-copy"><strong>${escapeHtml(item.title)}</strong><small>${escapeHtml(item.summary)}</small></span>
-          <span class="task-activity-meta"><span>${escapeHtml(DEFAULT_LABELS[item.group] || item.group)}</span><time>${escapeHtml(formatWorkspaceTimestamp(item.timestamp))}</time></span>
+          <span class="task-activity-meta"><span>${escapeHtml(DEFAULT_LABELS[item.group] || item.group)}</span><time datetime="${escapeHtml(item.timestamp || "")}">${escapeHtml(formatWorkspaceTimestamp(item.timestamp))}</time></span>
         </${tag}>`;
       }).join("") || '<div class="task-activity-empty">No activity matches this filter.</div>'}
     </div>
-    ${filtered.length > 8 ? `<button class="task-activity-toggle" type="button" data-action="toggle-task-timeline">${ui.taskTimelineExpanded ? "Show recent activity" : `Show all ${filtered.length}`}</button>` : ""}
+    ${filtered.length > 6 ? `<button class="task-activity-toggle" id="task-activity-show-all" type="button" data-action="toggle-task-timeline">${ui.taskTimelineShowAll ? "Show recent activity" : `Show all ${filtered.length} activities`}</button>` : ""}
     ${timeline.has_more ? '<button class="task-activity-toggle" type="button" data-action="load-more-task-timeline">Load more activity</button>' : ""}
   </details>`;
   }

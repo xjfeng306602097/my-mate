@@ -129,6 +129,46 @@ test("Chrome and Edge candidates use dedicated installed browser executables", (
   assert.equal(browserExecutableCandidates("edge").some((value) => value.endsWith("msedge.exe")), true);
 });
 
+test("browser operation claims a pending service Preview before the next heartbeat", async () => {
+  const userData = fs.mkdtempSync(path.join(os.tmpdir(), "my-mate-preview-claim-"));
+  let releaseClaim;
+  const claimReady = new Promise((resolve) => { releaseClaim = resolve; });
+  let captured = false;
+  const host = new BrowserCapabilityHost({
+    app: { getPath: () => userData },
+    ensureLocalPreview: async () => {
+      await claimReady;
+      host.registerLocalPreview({
+        previewSessionId: "preview_pending01",
+        ownerSessionId: "session-local",
+        allowedOrigin: "http://127.0.0.1:4321",
+        webContents: {
+          getURL: () => "http://127.0.0.1:4321/",
+          capturePage: async () => { captured = true; return { toPNG: () => Buffer.from("png") }; },
+          executeJavaScript: async () => ({ title: "Preview" }),
+        },
+      });
+    },
+  });
+  try {
+    const screenshot = host.execute({
+      sessionId: "session-local", capabilityId: "browser_screenshot",
+      arguments: { preview_session_id: "preview_pending01" },
+    });
+    assert.equal(captured, false);
+    releaseClaim();
+    assert.equal((await screenshot).ok, true);
+    assert.equal(captured, true);
+    await assert.rejects(host.execute({
+      sessionId: "session-other", capabilityId: "browser_screenshot",
+      arguments: { preview_session_id: "preview_pending01" },
+    }), (error) => error.code === "browser_session_not_found");
+  } finally {
+    await host.closeAll();
+    fs.rmSync(userData, { recursive: true, force: true });
+  }
+});
+
 test("registered local Preview uses the same task-owned WebContents without relaxing public URL policy", async () => {
   const userData = fs.mkdtempSync(path.join(os.tmpdir(), "my-mate-browser-preview-"));
   let currentUrl = "http://127.0.0.1:4321/nonce/";
@@ -184,6 +224,10 @@ test("registered local Preview uses the same task-owned WebContents without rela
     assert.equal(viewport, "mobile");
     const screenshot = await host.execute({ sessionId: "session-local", capabilityId: "browser_screenshot", arguments: { browser_session_id: "preview_12345678" } });
     assert.match(screenshot.evidence_reference, /^desktop-browser:\/\//u);
+    assert.equal(Buffer.from(host.readScreenshotEvidence("session-local", screenshot).data, "base64").toString(), "png");
+    assert.throws(() => host.readScreenshotEvidence("another-session", screenshot), error => error.code === "browser_screenshot_invalid");
+    assert.throws(() => host.readScreenshotEvidence("session-local", { ...screenshot, evidence_reference: "desktop-browser://session-local/../foreign.png" }), error => error.code === "browser_screenshot_invalid");
+    assert.throws(() => host.readScreenshotEvidence("session-local", { ...screenshot, sha256: "invalid" }), error => error.code === "browser_screenshot_invalid");
     await host.execute({ sessionId: "session-local", capabilityId: "browser_close", arguments: { browser_session_id: "preview_12345678" } });
     assert.equal(closed, true);
   } finally {

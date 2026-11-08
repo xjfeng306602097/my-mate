@@ -1,4 +1,9 @@
 import { createHash } from "node:crypto";
+import { execFile } from "node:child_process";
+import { promisify } from "node:util";
+import { existsSync, mkdirSync, writeFileSync } from "node:fs";
+import path from "node:path";
+import * as tls from "node:tls";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import {
   StdioClientTransport,
@@ -9,7 +14,7 @@ import type { Tool } from "@modelcontextprotocol/sdk/types.js";
 import { assertCapabilityExecutionAuthorized, CapabilityToolError, getCapabilityRegistry } from "./capability-registry.js";
 import { grantCapabilityScopes } from "./capability-grant-store.js";
 import { capabilityGrantSubject } from "./capability-registry.js";
-import { SERVICE_ROOT } from "./config.js";
+import { DATA_DIR, SERVICE_ROOT } from "./config.js";
 import { getMcpServerSecrets } from "./mcp-secret-store.js";
 import {
   getMcpServer,
@@ -21,6 +26,9 @@ import {
 import type { ConversationActionRiskLevel } from "./types.js";
 import { nowIso } from "./utils.js";
 import { createPinnedPublicFetch } from "./web-network.js";
+import { storeToolImageEvidence } from "./conversation-image-evidence.js";
+import { DesktopControl, type DesktopControlStatus } from "./desktop-control.js";
+import { DesktopDriverTransport } from "./desktop-driver-transport.js";
 
 interface ActiveMcpConnection {
   record: McpServerRecord;
@@ -28,6 +36,7 @@ interface ActiveMcpConnection {
   transport: StdioClientTransport | StreamableHTTPClientTransport;
   pluginId: string;
   toolNames: Map<string, string>;
+  toolSchemas: Map<string, string>;
   closeNetwork?: () => Promise<void>;
 }
 
@@ -142,6 +151,30 @@ function resolveTemplates(record: McpServerRecord, values: Record<string, string
   return resolved;
 }
 
+export function mcpProcessEnvironment(record: McpServerRecord): Record<string, string> {
+  const environment = getDefaultEnvironment();
+  for (const name of ["NODE_EXTRA_CA_CERTS", "SSL_CERT_FILE", "SSL_CERT_DIR"]) {
+    if (process.env[name]) environment[name] = process.env[name]!;
+  }
+  const usesNpx = /(?:^|[/\\])npx(?:\.cmd)?$/iu.test(record.command || "");
+  if (usesNpx) {
+    environment.npm_config_prefer_offline = process.env.npm_config_prefer_offline || process.env.NPM_CONFIG_PREFER_OFFLINE || "true";
+  }
+  const resolved = { ...environment, ...resolveTemplates(record, record.environment) };
+  const getCertificates = (tls as unknown as { getCACertificates?: (type: string) => string[] }).getCACertificates;
+  if (usesNpx && process.platform === "win32" && !resolved.NODE_EXTRA_CA_CERTS && getCertificates) {
+    const certificates = getCertificates("system").join("\n");
+    if (certificates) {
+      const directory = path.join(DATA_DIR, "_runtime", "mcp-trust");
+      mkdirSync(directory, { recursive: true });
+      const filename = path.join(directory, `system-${shortHash(certificates)}.pem`);
+      if (!existsSync(filename)) writeFileSync(filename, certificates, { mode: 0o600 });
+      resolved.NODE_EXTRA_CA_CERTS = filename;
+    }
+  }
+  return resolved;
+}
+
 function boundedJson(value: unknown): Record<string, unknown> | null {
   if (!value || typeof value !== "object" || Array.isArray(value)) return null;
   try {
@@ -152,7 +185,7 @@ function boundedJson(value: unknown): Record<string, unknown> | null {
   }
 }
 
-function normalizeToolResult(record: McpServerRecord, toolName: string, result: Awaited<ReturnType<Client["callTool"]>>): Record<string, unknown> {
+function normalizeToolResult(record: McpServerRecord, toolName: string, result: Awaited<ReturnType<Client["callTool"]>>, sessionId?: string): Record<string, unknown> {
   if ("toolResult" in result) {
     return {
       ok: true,
@@ -165,6 +198,7 @@ function normalizeToolResult(record: McpServerRecord, toolName: string, result: 
   const textParts: string[] = [];
   const resources: Array<Record<string, unknown>> = [];
   const links: Array<Record<string, unknown>> = [];
+  const images: Array<Record<string, unknown>> = [];
   let omittedBinaryBlocks = 0;
   let totalChars = 0;
   const appendText = (text: string) => {
@@ -182,6 +216,14 @@ function normalizeToolResult(record: McpServerRecord, toolName: string, result: 
       totalChars += text.length;
     } else if (block.type === "resource_link") {
       links.push({ uri: block.uri, name: block.name, description: block.description || null, mime_type: block.mimeType || null });
+    } else if (block.type === "image" && sessionId && images.length < 4 && ["image/png", "image/jpeg", "image/webp"].includes(block.mimeType) && block.data.length <= 8 * 1024 * 1024 && /^[A-Za-z0-9+/]+={0,2}$/u.test(block.data)) {
+      try {
+        images.push(storeToolImageEvidence({ sessionId, data: block.data, mimeType: block.mimeType, source: "mcp",
+          label: `Screenshot from ${record.server_id}: ${toolName}`,
+          metadata: { mcp_server_id: record.server_id, mcp_tool_name: toolName } }));
+      } catch {
+        omittedBinaryBlocks += 1;
+      }
     } else {
       omittedBinaryBlocks += 1;
     }
@@ -201,6 +243,7 @@ function normalizeToolResult(record: McpServerRecord, toolName: string, result: 
     content: message,
     resources,
     resource_links: links,
+    image_evidence: images,
     structured_content: structured,
     omitted_binary_blocks: omittedBinaryBlocks,
     truncated: totalChars >= MAX_MCP_RESULT_CHARS,
@@ -210,6 +253,22 @@ function normalizeToolResult(record: McpServerRecord, toolName: string, result: 
 
 export class McpHost {
   private readonly connections = new Map<string, ActiveMcpConnection>();
+  private readonly sessionClients = new Map<string, Promise<Client>>();
+  private readonly sessionTransports = new Map<string, StdioClientTransport>();
+  private readonly releasingSessions = new Map<string, Promise<void>>();
+  private desktopOwner: { workspaceId: string; serverId: string; sessionId: string } | null = null;
+
+  private readonly desktopControl: DesktopControl;
+  private desktopAbort: AbortController | null = null;
+  private desktopInFlight: Promise<void> | null = null;
+
+  constructor(options: { desktopControlDirectory?: string } = {}) {
+    this.desktopControl = new DesktopControl({ directory: options.desktopControlDirectory });
+  }
+
+  controlDesktop(action: "status" | "pause" | "resume"): Promise<DesktopControlStatus> {
+    return this.desktopControl.control(action);
+  }
 
   async initialize(workspaceId?: string): Promise<void> {
     await Promise.allSettled(
@@ -235,13 +294,7 @@ export class McpHost {
     try {
       let transport: StdioClientTransport | StreamableHTTPClientTransport;
       if (record.transport === "stdio") {
-        transport = new StdioClientTransport({
-          command: record.command || "",
-          args: record.args,
-          cwd: SERVICE_ROOT,
-          env: { ...getDefaultEnvironment(), ...resolveTemplates(record, record.environment) },
-          stderr: "ignore",
-        });
+        transport = this.stdioTransport(record);
       } else {
         const pinned = await createPinnedPublicFetch(record.url || "");
         closeNetwork = pinned.close;
@@ -274,6 +327,7 @@ export class McpHost {
         transport,
         pluginId: pluginIdFor(record.workspace_id, record.server_id),
         toolNames: new Map(),
+        toolSchemas: new Map(tools.map((tool) => [tool.name, JSON.stringify(tool.inputSchema)])),
         closeNetwork,
       };
       this.registerTools(connection, tools);
@@ -357,6 +411,7 @@ export class McpHost {
               url: connection.record.url,
               headers: connection.record.headers,
               environment: connection.record.environment,
+              execution_scope: connection.record.execution_scope || "workspace",
               tool_filter: connection.record.tool_filter,
               default_risk_level: connection.record.default_risk_level,
               tool_risk_overrides: connection.record.tool_risk_overrides,
@@ -374,33 +429,155 @@ export class McpHost {
           retryable_error_codes: ["mcp_server_unavailable", "mcp_tool_call_failed", "capability_tool_timeout"],
         },
         progress_label: `Running ${connection.record.name}: ${tool.title || tool.name}`,
-        handler: async ({ arguments: args }) => await this.callTool(connection.record.workspace_id, connection.record.server_id, tool.name, args),
+        handler: async ({ arguments: args, session, signal }) => await this.callTool(connection.record.workspace_id, connection.record.server_id, tool.name, args, { sessionId: session.session_id, signal }),
       });
       connection.toolNames.set(capabilityId, tool.name);
     }
   }
 
-  async callTool(workspaceId: string, serverId: string, toolName: string, args: Record<string, unknown>): Promise<Record<string, unknown>> {
+  async callTool(workspaceId: string, serverId: string, toolName: string, args: Record<string, unknown>, context: { sessionId?: string; signal?: AbortSignal } = {}): Promise<Record<string, unknown>> {
     const connection = this.connections.get(connectionKey(workspaceId, serverId));
     if (!connection) throw new CapabilityToolError("mcp_server_unavailable", `MCP server ${serverId} is not connected.`);
     const capabilityId = [...connection.toolNames.entries()].find(([, name]) => name === toolName)?.[0];
     const descriptor = capabilityId ? getCapabilityRegistry().getCapability(capabilityId) : null;
     if (!descriptor) throw new CapabilityToolError("mcp_tool_unregistered", `MCP tool ${toolName} is not registered.`);
     assertCapabilityExecutionAuthorized(descriptor, workspaceId);
+    const scope = connection.record.execution_scope || "workspace";
+    if (scope !== "workspace" && !context.sessionId) throw new CapabilityToolError("mcp_session_required", "Automation requires an owning conversation.");
+    if (context.sessionId && this.releasingSessions.has(context.sessionId)) throw new CapabilityToolError("mcp_session_releasing", "Automation is still releasing this conversation's resources.");
+    context.signal?.throwIfAborted();
+    let finishDesktop: (() => void) | undefined;
+    let newOwner = false;
+    if (scope === "desktop") {
+      if (this.desktopOwner && (this.desktopOwner.workspaceId !== workspaceId || this.desktopOwner.serverId !== serverId || this.desktopOwner.sessionId !== context.sessionId)) {
+        throw new CapabilityToolError("desktop_control_busy", "Another conversation owns Desktop control. Take control in automation settings to stop it before switching tasks.");
+      }
+      if (this.desktopInFlight) throw new CapabilityToolError("desktop_action_in_progress", "A Desktop action is still running. Wait for its result before acting again.");
+      if (!this.desktopOwner) {
+        const status = await this.desktopControl.control("status");
+        if (status.paused) throw new CapabilityToolError("desktop_paused_for_user", "Desktop is paused for you. Resume Computer Use in automation settings before the model can act.");
+        if (toolName !== "Snapshot") throw new CapabilityToolError("desktop_snapshot_required", "Inspect Desktop with Snapshot before interacting.");
+        if (this.desktopInFlight || this.desktopOwner) throw new CapabilityToolError("desktop_control_busy", "Another Desktop request acquired control.");
+        this.desktopOwner = { workspaceId, serverId, sessionId: context.sessionId! };
+        this.desktopAbort = new AbortController();
+        newOwner = true;
+      }
+      this.desktopInFlight = new Promise<void>(resolve => { finishDesktop = resolve; });
+    }
+    let clientReady = false;
     try {
-      const result = await connection.client.callTool(
+      if (newOwner) await this.desktopControl.acquire(async () => {
+        const owner = this.desktopOwner;
+        if (owner) await this.releaseSession(owner.sessionId, true, true);
+      });
+      if (scope === "desktop") this.desktopControl.assertActive();
+      if (context.sessionId && this.releasingSessions.has(context.sessionId)) throw new CapabilityToolError("mcp_session_releasing", "Automation was released during startup.");
+      const client = scope !== "workspace" ? await this.sessionClient(connection, context.sessionId!) : connection.client;
+      clientReady = true;
+      const signal = scope === "desktop" && this.desktopAbort
+        ? AbortSignal.any([this.desktopAbort.signal, ...(context.signal ? [context.signal] : [])]) : context.signal;
+      signal?.throwIfAborted();
+      if (scope === "desktop") this.desktopControl.assertActive();
+      const result = await client.callTool(
         { name: toolName, arguments: args },
         undefined,
-        { timeout: connection.record.tool_timeout_ms, maxTotalTimeout: connection.record.tool_timeout_ms },
+        { timeout: connection.record.tool_timeout_ms, maxTotalTimeout: connection.record.tool_timeout_ms, signal },
       );
-      return normalizeToolResult(connection.record, toolName, result);
+      return normalizeToolResult(connection.record, toolName, result, context.sessionId);
     } catch (error) {
       if (error instanceof CapabilityToolError) throw error;
-      throw new CapabilityToolError(
-        "mcp_tool_call_failed",
-        `MCP tool ${toolName} failed: ${error instanceof Error ? error.message : "unknown error"}`,
-      );
+      const code = (error as { code?: unknown }).code;
+      throw new CapabilityToolError(typeof code === "string" && code.startsWith("desktop_") ? code : "mcp_tool_call_failed",
+        `MCP tool ${toolName} failed: ${error instanceof Error ? error.message : "unknown error"}`);
+    } finally {
+      if (finishDesktop) {
+        this.desktopInFlight = null;
+        finishDesktop();
+        if (!clientReady) await this.releaseDesktopSession(context.sessionId!);
+      }
     }
+  }
+
+  private async sessionClient(connection: ActiveMcpConnection, sessionId: string): Promise<Client> {
+    const key = `${connectionKey(connection.record.workspace_id, connection.record.server_id)}\0${sessionId}`;
+    let pending = this.sessionClients.get(key);
+    if (!pending) {
+      pending = (async () => {
+        const client = new Client({ name: "my-mate-mcp-session", version: "0.1.0" }, { capabilities: {}, enforceStrictCapabilities: true });
+        const transport = this.stdioTransport(connection.record);
+        this.sessionTransports.set(key, transport);
+        try {
+          await client.connect(transport, { timeout: connection.record.connect_timeout_ms });
+          const version = client.getServerVersion();
+          if (version?.name !== connection.record.server_version?.name || version?.version !== connection.record.server_version?.version) throw new CapabilityToolError("mcp_tool_schema_changed", "MCP server identity changed; reconnect and review its permissions.");
+          const schemas = new Map<string, string>();
+          let cursor: string | undefined;
+          do {
+            const page = await client.listTools(cursor ? { cursor } : undefined, { timeout: connection.record.connect_timeout_ms });
+            for (const tool of page.tools) if (shouldRegisterTool(connection.record, tool.name)) schemas.set(tool.name, JSON.stringify(tool.inputSchema));
+            cursor = page.nextCursor;
+          } while (cursor && schemas.size < 1_000);
+          if (schemas.size !== connection.toolNames.size || [...schemas].some(([name, schema]) => connection.toolSchemas.get(name) !== schema)) throw new CapabilityToolError("mcp_tool_schema_changed", "MCP tools changed; reconnect and review their permissions.");
+          if (this.connections.get(connectionKey(connection.record.workspace_id, connection.record.server_id)) !== connection || this.sessionClients.get(key) !== pending || this.releasingSessions.has(sessionId)) throw new Error("MCP connector was released during session startup.");
+          return client;
+        } catch (error) {
+          await client.close().catch(() => undefined);
+          if (this.sessionClients.get(key) === pending) this.sessionClients.delete(key);
+          if (this.sessionTransports.get(key) === transport) this.sessionTransports.delete(key);
+          throw error;
+        }
+      })();
+      this.sessionClients.set(key, pending);
+    }
+    return await pending;
+  }
+
+  private stdioTransport(record: McpServerRecord): StdioClientTransport {
+    const input = { command: record.command || "", args: record.args, cwd: SERVICE_ROOT, env: mcpProcessEnvironment(record) };
+    return record.execution_scope === "desktop"
+      ? new DesktopDriverTransport({ ...input, pauseFile: this.desktopControl.pauseMarkerPath })
+      : new StdioClientTransport({ ...input, stderr: "ignore" });
+  }
+
+  releaseDesktopSession(sessionId: string): Promise<void> {
+    return this.desktopOwner?.sessionId === sessionId ? this.releaseSession(sessionId, true) : Promise.resolve();
+  }
+
+  releaseSession(sessionId: string, desktopOnly = false, interruptDesktop = false): Promise<void> {
+    const previous = this.releasingSessions.get(sessionId);
+    const owner = this.desktopOwner?.sessionId === sessionId ? this.desktopOwner : null;
+    const desktopKey = owner ? `${connectionKey(owner.workspaceId, owner.serverId)}\0${sessionId}` : null;
+    const selected = [...this.sessionClients.entries()].filter(([key]) => key.endsWith(`\0${sessionId}`) && (!desktopOnly || key === desktopKey));
+    if (owner) this.desktopAbort?.abort(new Error("Desktop control was released."));
+    const stopClients = selected.map(async ([key, pending]) => {
+      const transport = this.sessionTransports.get(key);
+      if (interruptDesktop && owner && key === desktopKey && transport?.pid) {
+        const pid = transport.pid;
+        // SDK close gives an in-flight driver two seconds to keep acting.
+        // Human takeover stops the Windows driver's subprocess tree first.
+        if (process.platform === "win32") {
+          await promisify(execFile)("taskkill.exe", ["/PID", String(pid), "/T", "/F"], { windowsHide: true }).catch(error => {
+            try { process.kill(pid, 0); } catch { return; }
+            throw error;
+          });
+        } else { try { process.kill(pid, "SIGKILL"); } catch (error) { if ((error as NodeJS.ErrnoException).code !== "ESRCH") throw error; } }
+      }
+      const client = await pending.catch(() => null);
+      await client?.close();
+      if (this.sessionClients.get(key) === pending) this.sessionClients.delete(key);
+      if (this.sessionTransports.get(key) === transport) this.sessionTransports.delete(key);
+    });
+    const release = Promise.all([...(previous ? [previous] : []), ...(owner && this.desktopInFlight ? [this.desktopInFlight] : []), ...stopClients]).then(() => {
+      if (owner && this.desktopOwner === owner) {
+        this.desktopOwner = null;
+        this.desktopAbort = null;
+        this.desktopControl.release();
+      }
+    }).finally(() => {
+      if (this.releasingSessions.get(sessionId) === release) this.releasingSessions.delete(sessionId);
+    });
+    this.releasingSessions.set(sessionId, release);
+    return release;
   }
 
   async disconnect(serverId: string, options: { preserveStatus?: boolean; workspaceId?: string } = {}): Promise<void> {
@@ -409,12 +586,21 @@ export class McpHost {
     if (!workspaceId) return;
     const key = connectionKey(workspaceId, serverId);
     const connection = this.connections.get(key);
+    const desktopOwner = this.desktopOwner?.workspaceId === workspaceId && this.desktopOwner.serverId === serverId ? this.desktopOwner : null;
+    if (desktopOwner) await this.releaseDesktopSession(desktopOwner.sessionId);
+    const sessionClients = [...this.sessionClients.entries()].filter(([sessionKey]) => sessionKey.startsWith(`${key}\0`));
+    for (const [sessionKey] of sessionClients) {
+      this.sessionClients.delete(sessionKey);
+      this.sessionTransports.delete(sessionKey);
+    }
     getCapabilityRegistry().unregisterPlugin(pluginIdFor(workspaceId, serverId));
     if (connection) {
       this.connections.delete(key);
+      await Promise.allSettled(sessionClients.map(async ([, pending]) => (await pending).close()));
       await connection.client.close().catch(() => undefined);
       await connection.closeNetwork?.().catch(() => undefined);
     }
+    if (desktopOwner && this.desktopOwner === desktopOwner) this.desktopOwner = null;
     if (record && !options.preserveStatus) {
       saveMcpServer({
         ...record,

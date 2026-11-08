@@ -1,4 +1,6 @@
-import { query } from "@anthropic-ai/claude-agent-sdk";
+import { createSdkMcpServer, query, tool } from "@anthropic-ai/claude-agent-sdk";
+import { z } from "zod";
+import { Ajv } from "ajv";
 import { getProviderDescriptor } from "@my-mate/shared-types/provider-descriptor";
 import { buildAgentHarnessResult } from "./agent-result.js";
 import { ClaudeSdkProviderSession } from "../provider-adapters/claude-sdk.js";
@@ -8,6 +10,10 @@ import { artifactOutputPrompt } from "../artifact-collector.js";
 import { assertBudgetAvailable, consumeToolRound, readToolRoundBudget } from "./tool-budget.js";
 import { effectReceipt } from "../provider-adapters/effect-receipt.js";
 import { checkpointEvidence } from "./checkpoint-evidence.js";
+import { createTaskContextReader, taskContextToolName } from "./task-context.js";
+import { createConversationTools } from "./conversation-tools.js";
+import { spawn } from "node:child_process";
+import { nativeSandboxInvocation } from "@my-mate/execution-runtime/native-sandbox";
 
 type ClaudeQuery = (params: Parameters<typeof query>[0]) => AsyncIterable<unknown>;
 let claudeQuery: ClaudeQuery = query;
@@ -71,7 +77,7 @@ function providerEnv(job: RuntimeWorkerJob, model: string): NodeJS.ProcessEnv {
 
 export function createClaudeAgentSdkHarness(): HarnessClient {
   return {
-    async execute(job, emit, signal) {
+    async execute(job, emit, signal, context) {
       const budget = readToolRoundBudget(job);
       assertBudgetAvailable(budget);
       const configuredEnv = { ...process.env, ...job.provision.env };
@@ -82,6 +88,11 @@ export function createClaudeAgentSdkHarness(): HarnessClient {
       const env = providerEnv(job, model);
       const adapter = new ClaudeSdkProviderSession(model, job.harness.agent_runtime);
       const tools = allowedTools(job);
+      const contextReader = createTaskContextReader(job, emit);
+      const conversationTools = createConversationTools(job, emit, signal, context);
+      const conversationToolNames = new Set(conversationTools?.definitions.map(tool => `mcp__conversation__${tool.name}`) || []);
+      const contextTool = `mcp__task_context__${taskContextToolName}`;
+      const contextNativeIds = new Set<string>();
       const abortController = new AbortController();
       const timeoutMs = Math.max(5_000, Number(env.MY_MATE_AGENT_SDK_TIMEOUT_MS) || 120_000);
       let timedOut = false;
@@ -109,18 +120,59 @@ export function createClaudeAgentSdkHarness(): HarnessClient {
           ? configuredMaxTurns
           : Math.max(1, Math.min(configuredMaxTurns, budget.remaining));
         const stream = claudeQuery({
-          prompt: promptFrom(job),
+          prompt: [promptFrom(job), contextReader?.prompt].filter(Boolean).join("\n\n"),
           options: {
             model,
             settingSources: [],
             cwd: env.MY_MATE_WORKSPACE || process.cwd(),
             tools,
-            allowedTools: tools,
+            allowedTools: [...tools, ...(contextReader ? [contextTool] : []), ...conversationToolNames],
+            mcpServers: {
+              ...(conversationTools ? { conversation: createSdkMcpServer({ name: "conversation", tools: conversationTools.definitions.map(definition => {
+                const validate = new Ajv({ strict: false, allErrors: true }).compile(definition.input_schema);
+                const objectSchema = z.fromJSONSchema({ type: "object", properties: definition.input_schema.properties || {},
+                  required: definition.input_schema.required || [], additionalProperties: definition.input_schema.additionalProperties ?? true } as Parameters<typeof z.fromJSONSchema>[0]) as z.ZodObject<z.ZodRawShape>;
+                return tool(definition.name, definition.description, objectSchema.shape, async (args, extra) => {
+                  if (!validate(args)) return { content: [{ type: "text" as const, text: `Invalid tool arguments: ${JSON.stringify(validate.errors)}` }], isError: true };
+                  if (!consumeToolRound(budget)) {
+                    budgetExceeded = true;
+                    return { content: [{ type: "text" as const, text: "Runtime Worker tool-round budget exhausted before execution." }], isError: true };
+                  }
+                  const requestId = (extra as { requestId?: string | number } | undefined)?.requestId;
+                  try {
+                    const result = await conversationTools.execute(definition.name, args, requestId === undefined ? undefined : `${job.tool_bridge!.bridge_id}:mcp:${requestId}`);
+                    return { content: [
+                      { type: "text" as const, text: JSON.stringify(result.content) },
+                      ...(result.images || []).map(image => ({ type: "image" as const, data: image.data, mimeType: image.mime_type })),
+                    ], isError: result.is_error };
+                  } catch (error) {
+                    // MCP can convert handler exceptions into a tool error.
+                    // Abort the provider too so it cannot retry an uncertain
+                    // Desktop mutation under a newly generated call identity.
+                    abortController.abort();
+                    rejectInterruption(error instanceof Error ? error : new Error(String(error)));
+                    throw error;
+                  }
+                });
+              }) }) } : {}),
+              ...(contextReader ? { task_context: createSdkMcpServer({ name: "task_context", tools: [tool(taskContextToolName,
+              "Read a bounded page of this job's verified frozen task inputs.",
+              { context_ref: z.string(), offset: z.number().int().min(0).optional(), max_chars: z.number().int().min(1).max(16_000).optional() },
+              async (args) => {
+                if (!consumeToolRound(budget)) {
+                  budgetExceeded = true;
+                  return { content: [{ type: "text" as const, text: "Runtime Worker tool-round budget exhausted." }], isError: true };
+                }
+                const result = await contextReader.read(args);
+                return { content: [{ type: "text" as const, text: JSON.stringify(result) }], isError: result.ok !== true };
+              })] }) } : {}),
+            },
             permissionMode: "bypassPermissions",
             allowDangerouslySkipPermissions: true,
             // `maxTurns` limits conversational turns, not tool rounds. The
             // SDK permission callback is the pre-execution admission point.
             canUseTool: async (toolName, input, options) => {
+              if (contextReader && toolName === contextTool || conversationToolNames.has(toolName)) return { behavior: "allow" as const, updatedInput: input, toolUseID: options.toolUseID };
               if (!consumeToolRound(budget)) {
                 budgetExceeded = true;
                 return {
@@ -139,6 +191,15 @@ export function createClaudeAgentSdkHarness(): HarnessClient {
             maxTurns,
             abortController,
             env,
+            ...(env.MY_MATE_NATIVE_SANDBOX && env.MY_MATE_NATIVE_SANDBOX !== "none" || process.env.MY_MATE_NATIVE_SANDBOX === "landlock" ? {
+              spawnClaudeCodeProcess: (options: { command: string; args: string[]; cwd?: string; env: NodeJS.ProcessEnv; signal: AbortSignal }) => {
+                const cwd = options.cwd || process.cwd();
+                const invocation = nativeSandboxInvocation(options.command, options.args, { cwd, env: options.env });
+                const child = spawn(invocation.executable, invocation.args, { cwd, env: options.env, signal: options.signal, windowsHide: true, stdio: ["pipe", "pipe", "pipe"] });
+                child.stderr.on("data", (chunk: Buffer) => { stderrTail = `${stderrTail}${chunk.toString("utf8")}`.slice(-4000); });
+                return child;
+              },
+            } : {}),
             stderr: (chunk: string) => {
               stderrTail = `${stderrTail}${chunk}`.slice(-4000);
             },
@@ -151,6 +212,9 @@ export function createClaudeAgentSdkHarness(): HarnessClient {
           if (next.done) break;
           const message = next.value;
           for (const event of adapter.ingest(message)) {
+            const payload = event.inline_payload as { id?: string; name?: string } | undefined;
+            if (event.kind === "tool_call" && payload?.name && (payload.name === contextTool || conversationToolNames.has(payload.name)) && payload.id) contextNativeIds.add(payload.id);
+            if ((event.kind === "tool_call" || event.kind === "tool_result") && payload?.id && contextNativeIds.has(payload.id)) continue;
             if (event.kind === "error") providerError = event.summary;
             await emit(event);
             const checkpoint = checkpointEvidence(event);
@@ -171,13 +235,12 @@ export function createClaudeAgentSdkHarness(): HarnessClient {
         if (providerError) throw new Error(providerError);
         const output = adapter.getOutputText();
         const terminalOutcome = adapter.getTerminalOutcome();
-        if (!terminalOutcome) throw new Error("Claude Agent SDK ended before a terminal result.");
         if (!output && terminalOutcome === "completed") throw new Error("Claude Agent SDK completed without model text.");
         return buildAgentHarnessResult({
           job,
           output: output || "",
           backend: job.harness.agent_runtime === "glm" ? "glm-claude-agent-sdk" : "claude-agent-sdk",
-          terminalOutcome: terminalOutcome === "completed" ? "completed" : terminalOutcome === "cancelled" ? "cancelled" : "failed",
+          terminalOutcome: terminalOutcome === "completed" && contextReader && !contextReader.wasRead() ? "incomplete" : terminalOutcome || "incomplete",
           terminalMessage: `Claude Agent SDK turn ${terminalOutcome}.`,
         });
       } finally {

@@ -1,6 +1,5 @@
 // Parse downloaded bytes only, off the Control Plane event loop. No document
 // scripts, macros, external links, fonts or workbook formulas are executed.
-import { parentPort, workerData } from "node:worker_threads";
 import { unzipSync } from "fflate";
 import { DOMParser } from "linkedom";
 
@@ -59,10 +58,13 @@ async function pdf(bytes) {
   } finally { await task.destroy(); }
 }
 
-try {
-  const bytes = new Uint8Array(workerData.bytes);
-  const result = workerData.format === "pdf" ? await pdf(bytes) : spreadsheet(bytes);
-  parentPort.postMessage({ ok: true, ...result });
-} catch {
-  parentPort.postMessage({ ok: false });
-}
+process.once("message", async ({ bytes: input, format }) => {
+  try {
+    const bytes = new Uint8Array(input);
+    const result = format === "pdf" ? await pdf(bytes) : spreadsheet(bytes);
+    process.send({ ok: true, ...result });
+  } catch {
+    process.send({ ok: false });
+  // Let Node finish dispatching the first IPC message before closing its channel.
+  } finally { setImmediate(() => process.disconnect()); }
+});

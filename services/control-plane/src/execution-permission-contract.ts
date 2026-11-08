@@ -13,6 +13,7 @@ export interface ExecutionPermissionContract {
     workspaceAccess: ExecutionWorkspaceAccess;
     temporaryFilesystem: string;
     cacheWritable: boolean;
+    nativeSandbox: "docker" | "landlock";
   };
   capabilities: { dropAll: true; noNewPrivileges: true };
   resources: { memory: string; cpus: string; pids: string };
@@ -29,8 +30,11 @@ export function buildExecutionPermissionContract(input: {
   workspaceAccess: ExecutionWorkspaceAccess;
   temporaryFilesystem: string;
   cacheWritable?: boolean;
+  nativeSandbox?: "docker" | "landlock";
   resources: { memory: string; cpus: string; pids: string };
 }): ExecutionPermissionContract {
+  // Public access can be granted through a confirmed allowlist namespace.
+  if (input.network === "public" && input.firewallReady) return buildExecutionPermissionContract({ ...input, network: "firewall_allowlist" });
   const egressAllowlist = [...new Set(input.egressAllowlist || [])].sort();
   if (input.network === "firewall_allowlist" && (!input.firewallReady || !egressAllowlist.length)) {
     throw new Error("firewall_allowlist requires confirmed firewall rules and a non-empty destination allowlist.");
@@ -52,7 +56,7 @@ export function buildExecutionPermissionContract(input: {
       enforcement: effective === "none" ? "network_none" : effective === "firewall_allowlist" ? "network_namespace_firewall" : "docker_network_unrestricted",
       egressAllowlist: effective === "firewall_allowlist" ? egressAllowlist : [],
     },
-    filesystem: { rootReadOnly: true, workspaceAccess: input.workspaceAccess, temporaryFilesystem: input.temporaryFilesystem, cacheWritable: input.cacheWritable === true },
+    filesystem: { rootReadOnly: true, workspaceAccess: input.workspaceAccess, temporaryFilesystem: input.temporaryFilesystem, cacheWritable: input.cacheWritable === true, nativeSandbox: input.nativeSandbox || "docker" },
     capabilities: { dropAll: true, noNewPrivileges: true },
     resources: input.resources,
   };

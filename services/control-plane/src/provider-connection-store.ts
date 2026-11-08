@@ -1,4 +1,5 @@
 import path from "node:path";
+import { validateNativeWebSearchSetting } from "./provider-native-web-search.js";
 import { createHash } from "node:crypto";
 import { getProviderDescriptor, providerCredentialEnvNames } from "@my-mate/shared-types/provider-descriptor";
 import { PROVIDER_CONNECTIONS_DIR } from "./config.js";
@@ -168,10 +169,15 @@ function normalizeVerification(
 
 function modelVerifications(record: ProviderConnectionRecord): ProviderConnectionVerification[] {
   const byModel = new Map<string, ProviderConnectionVerification>();
-  // The legacy latest probe remains authoritative for its model, including failures.
+  // The latest model probe remains authoritative for its model, including
+  // failures. A model-less verification is a connection-level assertion and
+  // is used only when no model-specific result exists.
   for (const candidate of [...(record.model_verifications || []), record.verification]) {
     const verification = normalizeVerification(candidate);
-    if (verification?.model && record.models.includes(verification.model)) {
+    if (!verification) continue;
+    if (verification.model === null) {
+      byModel.set("__connection__", verification);
+    } else if (record.models.includes(verification.model)) {
       byModel.set(verification.model, verification);
     }
   }
@@ -182,7 +188,10 @@ export function providerModelVerification(
   record: ProviderConnectionRecord,
   model: string | null | undefined,
 ): ProviderConnectionVerification | null {
-  return modelVerifications(record).find((item) => item.model === model) || null;
+  const verifications = modelVerifications(record);
+  return verifications.find((item) => item.model === model)
+    || verifications.find((item) => item.model === null)
+    || null;
 }
 
 export function hasVerifiedProviderModel(record: ProviderConnectionRecord): boolean {
@@ -452,10 +461,11 @@ export function upsertProviderConnection(input: UpsertProviderConnectionRequest)
     created_at: current?.created_at || timestamp,
     updated_at: timestamp,
   };
+  validateNativeWebSearchSetting(record);
   if (current && canRetainVerification(current, record, Boolean(input.api_key?.trim()))) {
-    record.verification = current.verification?.model && record.models.includes(current.verification.model)
+    record.verification = current.verification && (!current.verification.model || record.models.includes(current.verification.model))
       ? current.verification : null;
-    record.model_verifications = modelVerifications(current).filter((item) => record.models.includes(item.model!));
+    record.model_verifications = modelVerifications(current).filter((item) => !item.model || record.models.includes(item.model));
   } else {
     record.model_verifications = [];
   }
@@ -510,6 +520,7 @@ export function providerModelConfigurationRevision(connection: ProviderConnectio
     context_compression_enabled: connection.context_compression_enabled,
     context_compression_threshold_percent: connection.context_compression_threshold_percent,
     openai_tool_schema_dialect: connection.metadata.openai_tool_schema_dialect ?? null,
+    native_web_search: connection.metadata.native_web_search === true,
     context_compression_model: connection.metadata.context_compression_model ?? null,
   })).digest("hex");
 }

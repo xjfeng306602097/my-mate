@@ -2,27 +2,59 @@ import type { AgentBindingSnapshot } from "./types.js";
 
 export const WEB_EVIDENCE_TOOLS = new Set(["web_search", "web_fetch", "browser_navigate", "browser_snapshot"]);
 
+export function requestsSimulatedEvidence(objective: string): boolean {
+  const request = objective
+    .replace(/\b(?:do\s+not|don't|never|without)\s+(?:use\s+)?(?:simulat(?:e|ed|ion)|hypothetical)\b/giu, "")
+    .replace(/(?:不要|不需要|无需|禁止|不得|不能|不)(?:使用|提供|生成)?(?:模拟|假设)/gu, "");
+  return /\b(?:simulate|simulated|simulation|hypothetical)\b|模拟|(?:假设|假想)(?:场景|情景|案例)/iu.test(request);
+}
+
+/** A question about this runtime's tools is answered from configuration, not public Web evidence. */
+export function isConversationWebCapabilityQuestion(message: string): boolean {
+  return /\b(?:web[_\s](?:search|fetch)|native\s+(?:search|browsing)|search\s+(?:tool|capability))\b|(?:搜索|联网|浏览).{0,12}(?:能力|工具|方式|机制)|(?:原生|自带|内置).{0,12}(?:搜索|联网|浏览)|(?:联网|搜索|浏览)(?:吗|么|[?？]|$)/iu.test(message)
+    && /\b(?:you|your|this\s+(?:chat|session|conversation|agent)|current\s+(?:session|conversation))\b|(?:你|本会话|这个会话|当前.{0,8}会话|我们.{0,8}(?:agent|模型|会话))/iu.test(message)
+    && /[?？]|\b(?:is|are|does|do|how|what|which|explain)\b|(?:是否|是不是|是用|怎么|如何|哪|解释|吗)/iu.test(message)
+    && !/https?:\/\/|\b(?:search\s+(?:for|the\s+web)|look\s+up|fetch\s+https?|research|browse\s+the)\b|(?:请|帮我|再|去).{0,8}(?:查一下|查询|搜索|检索|抓取|访问)|(?:查一下|查询一下|搜索一下|联网查|网上查)|(?:今天|今日|当前).{0,12}(?:天气|气温|汇率)|\btoday.{0,12}(?:weather|forecast|price)\b/iu.test(message);
+}
+
+export function prefersOfflineWebEvidence(objective: string): boolean {
+  if (/(?:不(?:要|得|能|允许)?|无需|禁止)\s*(?:(?:写文件|读写文件|(?:执行|运行)?命令|操作浏览器|安装依赖|提交\s*git)\s*(?:、|及|和|或)\s*)*(?:联网|(?:访问\s*)?(?:公网|外网))/iu.test(objective)) return true;
+  if (/(?:不要求|不需要|无需|不必)\s*(?:(?:可下载|下载)?(?:附件|文件)\s*(?:或|和|及|与|、)\s*)?(?:联网|网页|web)\s*(?:证据|核验|验证)/iu.test(objective)) return true;
+  return /(?:supplied|provided|attached|given)\s+(?:notes?|inputs?|material|sources?)|(?:do\s+not|don't|no\s+need\s+to)\s+(?:browse|search|fetch|use\s+(?:the\s+)?(?:web|internet))|without\s+(?:brows(?:ing|e)|(?:using\s+)?(?:the\s+)?(?:web|internet))|\b(?:no\s+(?:web\s+)?browsing|offline)\b|(?:已有|提供的|给定的)(?:输入|资料|笔记|来源)|(?:不要|无需|不必|不用|不需要|不得|不能|禁止|不)\s*(?:再次|再|重复)?\s*(?:浏览|搜索|查询|抓取|联网|访问(?:网页|网站|网络|互联网))|离线/iu.test(objective);
+}
+
 /** Keep dispatch preflight and completion verification on the same evidence contract. */
 export function requiresTaskWebEvidence(input: {
   objective: string; evidenceMode?: unknown; requiresLiveVerification?: boolean;
   requestedTools?: string[]; isJoinAggregator?: boolean;
 }): boolean {
-  if (input.evidenceMode === "simulated" || /(?:simulate|simulated|simulation|模拟|假设)/iu.test(input.objective)) return false;
-  const forced = input.evidenceMode === "live_verified" || input.requiresLiveVerification === true
-    || (input.requestedTools || []).some((tool) => WEB_EVIDENCE_TOOLS.has(tool));
+  if (input.evidenceMode === "simulated") return false;
+  const requestedWebTools = (input.requestedTools || []).some((tool) => WEB_EVIDENCE_TOOLS.has(tool));
+  const researchWithSourceExpectation = /\b(?:research|investigate|survey)\b|(?:调研|研究|调查)/iu.test(input.objective)
+    && /\b(?:public|official|citable|verifiable|source|sources|citation|citations)\b|(?:公开|官方|可核查|可验证|来源|引用)/iu.test(input.objective);
+  const externalSourceVerification = /https?:\/\/|\b(?:weather|exchange\s+rate|web\s+(?:source|page|evidence)|official\s+(?:source|data))\b|(?:天气|汇率|网页|官方(?:来源|数据)|验证来源)/iu.test(input.objective);
+  if (!requestedWebTools && !researchWithSourceExpectation && !externalSourceVerification && prefersOfflineWebEvidence(input.objective)
+    && (/\bsystem_clock_read\b/u.test(input.objective) || input.isJoinAggregator && /\bclock(?:_[a-z0-9]+)*\b|时钟/iu.test(input.objective))) return false;
+  const forced = input.evidenceMode === "live_verified" || input.requiresLiveVerification === true;
   if (forced) return true;
+  const toolFreeAnalysis = /(?:不|未)(?:调用|使用)\s*(?:任何)?\s*工具|\b(?:without|no)\s+(?:using\s+)?(?:any\s+)?tools?\b/iu.test(input.objective);
+  if (toolFreeAnalysis && !requestedWebTools && !researchWithSourceExpectation && !externalSourceVerification) return false;
+  if (input.evidenceMode === undefined && requestsSimulatedEvidence(input.objective)) return false;
+  if (isConversationWebCapabilityQuestion(input.objective)) return false;
   if (input.isJoinAggregator) return false;
   // A task that explicitly works from supplied notes is an offline transform,
   // even when its prose says "sources". Keep the Web contract for live/public
   // research while allowing retries that were deliberately corrected to avoid
   // browsing.
-  if (/(?:supplied|provided|attached|given)\s+(?:notes?|inputs?|material|sources?)|do\s+not\s+(?:browse|search|fetch|use\s+the\s+web)|without\s+brows(?:ing|e)|(?:已有|提供的|给定的)(?:输入|资料|笔记|来源)|不要(?:浏览|搜索|抓取|联网)|无需(?:浏览|搜索|联网)|离线/iu.test(input.objective)) return false;
-  const researchWithSourceExpectation = /\b(?:research|investigate|survey)\b|(?:调研|研究|调查)/iu.test(input.objective)
-    && /\b(?:public|official|citable|verifiable|source|sources|citation|citations)\b|(?:公开|官方|可核查|可验证|来源|引用)/iu.test(input.objective);
+  if (prefersOfflineWebEvidence(input.objective)) return false;
+  const lookupObjective = input.objective
+    .replace(/(?:搜索|检索|浏览)(?:当前|本地|项目|前端|后端)?(?:硬编码|假数据|代码|源码|源代码|仓库|工作区|文件|目录)/gu, "")
+    .replace(/(?:在|对)?(?:当前|本地|项目)?(?:代码|源码|源代码|仓库|工作区|文件|目录)(?:中|里|内|的)?(?:搜索|检索|浏览)/gu, "")
+    .replace(/\b(?:search|browse)(?:\s+(?:for|through|in|the|a|all|local|current|project))*\s+(?:hard[-\s]?coded|mock\s+data|source\s+code|code\b|repositor(?:y|ies)\b|repo\b|workspace\b|files?\b|director(?:y|ies)\b)/giu, "");
   return researchWithSourceExpectation
-    || /\b(?:latest|current|today|weather|live|online|search|browse)\b/iu.test(input.objective)
-    || /\bweb\s+(?:search|fetch|page|pages|source|sources|evidence)\b/iu.test(input.objective)
-    || /(?:权威|实时|今天|今日|搜索|检索|联网|网页|最新|天气)/u.test(input.objective);
+    || /\b(?:latest|current|today|weather|live|online|search|browse)\b/iu.test(lookupObjective)
+    || /\bweb\s+(?:search|fetch|page|pages|source|sources|evidence)\b/iu.test(lookupObjective)
+    || /(?:权威|实时|今天|今日|搜索|检索|联网|网页|最新|天气)/u.test(lookupObjective);
 }
 
 export function taskWebCapabilityGap(input: {
@@ -34,5 +66,7 @@ export function taskWebCapabilityGap(input: {
   const available = new Set(input.availableTools);
   // Search snippets alone cannot satisfy the runner's readable-source contract.
   if (input.effectiveTools.some((tool) => tool !== "web_search" && WEB_EVIDENCE_TOOLS.has(tool) && available.has(tool))) return null;
-  return `Task ${input.name} requires Web evidence, but Agent ${input.binding.agent_id} has no effective Web tool after Agent, parent and task restrictions. Select an Agent with web_search and web_fetch, or fix its tool policy before dispatching. No task has been started.`;
+  const synthesisHint = input.isJoinAggregator
+    ? " If this node only combines upstream evidence and independent live verification was not requested, use evidence_mode=mixed and requires_live_verification=false, keeping depends_on, requires_upstream_evidence=true and agent_dependency_result_read. Keep live_verified on the research nodes. Otherwise retain the live requirement and provide Web access." : "";
+  return `Task ${input.name} requires Web evidence, but Agent ${input.binding.agent_id} has no effective Web tool after Agent, parent and task restrictions. Select an Agent with web_search and web_fetch, or fix its tool policy before dispatching.${synthesisHint} No task has been started.`;
 }

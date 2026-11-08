@@ -193,6 +193,26 @@ test("conversation Model and DAG execution remain separate flat controls", () =>
   assert.match(source, /input\[data-field='taskRoute\.query'\][\s\S]*filterTaskExecutionRouteChoices\(event\.target\)/u);
 });
 
+test("non-actionable activity has no empty Next step disclosure and retains its controls", () => {
+  const { renderTaskNextStep } = createAppRenderHarness({
+    functions: ["renderTaskNextStep"],
+    exclude: ["buildTaskExperience", "renderTaskGuidance", "renderGeneratedDecisionQueue"],
+    globals: {
+      renderTaskGuidance: () => '<section data-task-guidance><button data-action="task-autopilot-pause">Pause</button></section>',
+      renderGeneratedDecisionQueue: () => "",
+      taskNeedsUserAction,
+      renderNextStepSection,
+    },
+  }).fns;
+  const html = renderTaskNextStep({}, { guidance: { phase: "running" } });
+  assert.match(html, /<section class="task-activity-state">/);
+  assert.match(html, /data-action="task-autopilot-pause"/);
+  assert.doesNotMatch(html, /data-task-panel-section="next"/);
+  const guidance = functionSource("renderTaskGuidance");
+  assert.match(guidance, /!options\.inPanel && guidance\.stage && hasWorkflow/);
+  assert.match(guidance, /!options\.inPanel && signals\.length/);
+});
+
 test("conversation header exposes Task activity beside its local controls", () => {
   const entry = functionSource("renderTaskActivityHeaderEntry");
   const conversation = functionSource("renderTaskConversationRail");
@@ -274,6 +294,9 @@ test("conversation usage lives in the collapsible left sidebar instead of the co
   assert.match(sidebarUsage, /<strong>Conversation usage<\/strong>/u);
   assert.match(sidebarUsage, /<strong>Tokens<\/strong>/u);
   assert.match(sidebarUsage, /<strong>Run details<\/strong>/u);
+  assert.match(sidebarUsage, /state\.ui\.conversationUsageExpanded \? "open"/u);
+  assert.match(source, /if \(event\.target\.isConnected\) state\.ui\.conversationUsageExpanded = event\.target\.open/u);
+  assert.match(source, /if \(usageBody\) usageBody\.scrollTop = usageScrollTop/u);
   assert.match(workspaceTree, /\$\{renderSidebarConversationUsage\(\)\}/u);
   assert.match(orchestratorSidebar, /\$\{renderSidebarConversationUsage\(\)\}/u);
   assert.doesNotMatch(conversation, /renderSidebarConversationUsage/u);
@@ -341,7 +364,7 @@ test("Escape closes the topmost command palette before a Task rail or underlying
   const paletteEscape = keydownHandler.indexOf('key === "Escape" && state.commandPaletteOpen');
   const dialogEscape = keydownHandler.indexOf('state.ui.dialog && key === "Escape"');
   const artifactEscape = keydownHandler.indexOf('key === "Escape" && state.artifactPreview.open');
-  const railEscape = keydownHandler.indexOf('key === "Escape" && state.activeNav === "orchestrator" && !taskRailIsCollapsed()');
+  const railEscape = keydownHandler.indexOf('key === "Escape" && state.activeNav === "orchestrator" && taskRailIsVisible()');
 
   assert.ok(paletteEscape >= 0, "command palette Escape handling is present");
   assert.ok(dialogEscape > paletteEscape, "command palette closes before the underlying dialog");

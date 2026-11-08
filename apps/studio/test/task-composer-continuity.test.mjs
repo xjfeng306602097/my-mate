@@ -1,8 +1,10 @@
 import { synchronizeQueue } from "../src/conversation-queue-client.js";
+import { renderConversationDiagnostics } from "../src/conversation-diagnostics-view.js";
 import assert from "node:assert/strict";
 import test from "node:test";
 
 import { createWorkspaceMentionComposer } from "../src/workspace-mention-model.js";
+import { upsertTaskInventoryMission } from "../src/task-workspace-model.js";
 import { createAppRenderHarness, createStudioState, indexAppFunctions } from "./helpers/app-render-harness.mjs";
 
 const names = [...indexAppFunctions().keys()];
@@ -14,7 +16,10 @@ function continuityHarness(functions, state, globals = {}) {
     exclude: names.filter((name) => !keep.has(name)),
     state,
     globals: {
+      rememberWorkspaceFile() {},
+      emptyArtifactPreview: () => ({ open: false }),
       synchronizeQueue,
+      renderConversationDiagnostics,
       taskComposerContinuityByScope: new Map(),
       conversationQueueDrainingSessions: new Set(),
       conversationQueueRecoveryAttempts: new Map(),
@@ -75,6 +80,42 @@ test("task switches restore each session's draft, pending files, references, and
   assert.deepEqual(Array.from(state.workspaceMentions.composer.parts, (part) => part.relativePath), ["a.md"]);
   assert.deepEqual(Array.from(state.conversationQueue, (item) => item.content), ["A queued"]);
   assert.equal(state.conversationQueueSessionId, "task-a");
+});
+
+test("switching away from a running task clears its composer lock without cancelling its request", () => {
+  for (const nextSessionId of ["", "task-b"]) {
+    const stream = { sessionId: "task-a", requestId: "request-a", completed: false };
+    const state = createStudioState({
+      selectedSessionId: "task-a",
+      workspaceDetail: { session: { session_id: "task-a" } },
+      planning: true,
+      conversationStream: stream,
+      artifactPreview: {},
+    });
+    let detached = 0;
+    const harness = continuityHarness(["prepareWorkspaceSessionChange"], state, {
+      saveTaskComposerContinuity() {},
+      restoreTaskComposerContinuity() {},
+      detachConversationSocketFromWorkspace() { detached += 1; },
+      closeConversationSocket() { assert.fail("Switching tasks must not cancel the background turn"); },
+    });
+    harness.fns.prepareWorkspaceSessionChange(nextSessionId);
+    assert.equal(state.planning, false);
+    assert.equal(state.conversationStream, null);
+    assert.equal(stream.completed, false);
+    assert.equal(detached, 1);
+  }
+});
+
+test("refreshing the selected task does not clear its active composer lock", () => {
+  const stream = { sessionId: "task-a", requestId: "request-a", completed: false };
+  const state = createStudioState({ selectedSessionId: "task-a", planning: true, conversationStream: stream });
+  const harness = continuityHarness(["prepareWorkspaceSessionChange"], state, {
+    detachConversationSocketFromWorkspace() { assert.fail("Same-task refresh must not detach its stream"); },
+  });
+  harness.fns.prepareWorkspaceSessionChange("task-a");
+  assert.equal(state.planning, true);
+  assert.equal(state.conversationStream, stream);
 });
 
 function serverQueueHarness(queue, control) {
@@ -163,6 +204,56 @@ test("a background active receipt does not consume its replayed completed event"
     ["task-a", "request-a", "terminal"],
   ]);
   assert.deepEqual(drains, ["task-a"]);
+});
+
+test("a terminal event adopts the durable reply instead of keeping a duplicate live turn", async () => {
+  const state = createStudioState({
+    selectedSessionId: "task-a",
+    workspaceDetail: {
+      session: { session_id: "task-a" },
+      messages: [{ message_id: "user-1", role: "user", kind: "text", content: { text: "今天是星期几" } }],
+    },
+    conversationStream: {
+      requestId: "request-a",
+      sessionId: "task-a",
+      text: "今天是星期三。",
+      completed: false,
+      toolProgress: [{ actionId: "clock-1", toolName: "system_clock_read", status: "running" }],
+    },
+    planning: true,
+  });
+  const rendered = [];
+  const harness = continuityHarness(["handleConversationSocketEvent", "mergeTerminalConversationMessage"], state, {
+    conversationSocketSessionId: "task-a",
+    conversationSocketRequests: new Map([["request-a", { sessionId: "task-a", started: true, resolve() {} }]]),
+    conversationReceiptRequests: new Map(),
+    conversationReceiptKey: (sessionId, requestId) => `${sessionId}:${requestId}`,
+    isCurrentConversationRequestEvent: () => true,
+    getConversationEventSequence: () => 0,
+    setConversationEventSequence() {},
+    mergeWorkspaceMessages: (current = [], incoming = []) => [...current, ...incoming],
+    scheduleConversationWorkspaceRefresh() {},
+    renderTaskWorkspaceSurface: () => rendered.push(true),
+    settleQueuedConversationRequest() {},
+  });
+
+  await harness.fns.handleConversationSocketEvent({ data: JSON.stringify({
+    type: "conversation.completed",
+    session_id: "task-a",
+    request_id: "request-a",
+    session: { session_id: "task-a", status: "completed", workspace_state: { stage: "completed" } },
+    assistant_message: {
+      message_id: "assistant-1",
+      role: "orchestrator",
+      kind: "text",
+      content: { text: "今天是星期三。", response_source: "deterministic_fallback" },
+    },
+  }) }, "task-a");
+
+  assert.equal(state.conversationStream, null);
+  assert.equal(state.workspaceDetail.session.status, "completed");
+  assert.deepEqual(state.workspaceDetail.messages.map((message) => message.message_id), ["user-1", "assistant-1"]);
+  assert.equal(rendered.length, 1);
 });
 
 test("queue reconciliation preserves and submits messages appended while confirmation is pending", async () => {
@@ -407,6 +498,94 @@ test("a rejected new-task creation restores the request input and clears only it
   assert.ok(renders > 0);
 });
 
+test("new tasks start the turn before loading expensive workspace inventories", async () => {
+  const state = createStudioState({
+    missions: [], workspaceMissions: [], sessions: [], workspaceSessions: [],
+    selectedSessionId: null,
+    planner: { intent: "What time is it?", executionRouteMode: "auto", templateLocked: false, templateId: "" },
+    product: { autonomyMode: "assisted" },
+    desktop: { available: false },
+    pendingConversationFiles: [],
+    workspaceMentions: { composer: createWorkspaceMentionComposer() },
+  });
+  const events = [];
+  const inventory = async () => { events.push("inventory"); };
+  const harness = continuityHarness([
+    "sendOrchestratorMessage", "ownsTaskWorkspaceSelection", "ownsTaskConversationRequest",
+    "ownsNewTaskConversationRequest", "taskComposerScopeKey", "saveTaskComposerContinuity",
+    "conversationQueueStorageKey", "readPersistedConversationQueue", "persistConversationQueue",
+    "syncTaskInventoryMission",
+  ], state, {
+    upsertTaskInventoryMission,
+    crypto: { randomUUID: () => "first-turn" },
+    render() {},
+    renderDesktopWorkspaceTreeSurface() {},
+    activeConversationForSelectedSession: () => null,
+    conversationQueueForSession: () => [],
+    planningBlocksTaskComposerSend: () => false,
+    parseWorkflowCommand: () => null,
+    getSelectedConversationTarget: () => ({ connection: { connection_id: "conn" }, model: "model" }),
+    taskExecutionRouteRequest: () => ({ mode: "auto" }),
+    workspaceMentionFiles: () => [],
+    moveNewTaskComposerContinuityToSession() {},
+    request: async () => ({ session: { session_id: "created-task" }, messages: [], conversation_deferred: true }),
+    sendConversationSocketTurn: async (_sessionId, input) => {
+      events.push("turn");
+      assert.equal(input.resume_latest_user, true);
+      assert.equal(state.workspaceDetail.session.session_id, "created-task");
+    },
+    loadMissions: inventory,
+    loadSessions: inventory,
+    loadWorkspaceTaskInventory: inventory,
+    loadSessionWorkspace: inventory,
+    loadInbox: inventory,
+  });
+
+  await harness.fns.sendOrchestratorMessage();
+  assert.equal(events[0], "turn");
+  assert.equal(events.filter((event) => event === "inventory").length, 5);
+});
+
+test("a new saved-workflow task prepares one local proposal without a redundant model planning turn", async () => {
+  const state = createStudioState({
+    missions: [], workspaceMissions: [], sessions: [], workspaceSessions: [], selectedSessionId: null,
+    planner: { intent: "New order and matching versions", executionRouteMode: "template", templateLocked: true, templateId: "saved-workflow", inputsText: "{}" },
+    product: { autonomyMode: "assisted" }, desktop: { available: false }, pendingConversationFiles: [],
+    workspaceMentions: { composer: createWorkspaceMentionComposer() },
+  });
+  const requests = [];
+  let modelTurns = 0;
+  let prepared = null;
+  const inventory = async () => {};
+  const harness = continuityHarness([
+    "sendOrchestratorMessage", "ownsTaskWorkspaceSelection", "ownsTaskConversationRequest", "ownsNewTaskConversationRequest",
+    "taskComposerScopeKey", "saveTaskComposerContinuity", "conversationQueueStorageKey", "readPersistedConversationQueue", "persistConversationQueue", "syncTaskInventoryMission",
+  ], state, {
+    upsertTaskInventoryMission, crypto: { randomUUID: () => "saved-template-request" }, render() {}, renderDesktopWorkspaceTreeSurface() {},
+    activeConversationForSelectedSession: () => null, conversationQueueForSession: () => [], planningBlocksTaskComposerSend: () => false,
+    parseWorkflowCommand: () => null, getSelectedConversationTarget: () => ({ connection: { connection_id: "conn" }, model: "model" }),
+    taskExecutionRouteRequest: () => ({ mode: "template", template_id: "saved-workflow" }), workspaceMentionFiles: () => [],
+    moveNewTaskComposerContinuityToSession() {}, parseJsonObject: () => ({ ok: true, value: {} }),
+    applyDurableProposalToPlanner: proposal => { prepared = proposal; },
+    request: async (url, options) => {
+      requests.push({ url, body: JSON.parse(options.body) });
+      if (url === "/api/sessions") return { session: { session_id: "template-task" }, messages: [], conversation_deferred: true };
+      if (url === "/api/sessions/template-task/dag-proposals") return { proposal: { proposal_id: "new-reviewable-plan", status: "review_ready" } };
+      throw new Error(`Unexpected mutation: ${url}`);
+    },
+    sendConversationSocketTurn: async () => { modelTurns += 1; },
+    loadMissions: inventory, loadSessions: inventory, loadWorkspaceTaskInventory: inventory, loadSessionWorkspace: inventory, loadInbox: inventory,
+  });
+  await harness.fns.sendOrchestratorMessage();
+  assert.deepEqual(requests.map(request => request.url), ["/api/sessions", "/api/sessions/template-task/dag-proposals"]);
+  assert.equal(requests[1].body.inputs.goal, "New order and matching versions");
+  assert.equal(prepared.proposal_id, "new-reviewable-plan");
+  assert.equal(modelTurns, 0);
+  assert.equal(state.planning, false);
+  assert.equal(state.conversationStream, null);
+  assert.equal(state.planner.error, null);
+});
+
 test("conversation usage preserves a durable running checkpoint while the local stream reconnects", () => {
   const detail = {
     session: { session_id: "task-a" },
@@ -416,7 +595,8 @@ test("conversation usage preserves a durable running checkpoint while the local 
   let status = "";
   const harness = continuityHarness(["renderSidebarConversationUsage"], state, {
     getTaskConversationTarget: () => null,
-    buildConversationUsageModel: () => ({ combinedTotalTokens: null, activeContextTokens: null, main: {}, dag: {}, contextPercent: null }),
+    buildConversationUsageModel: () => ({ combinedTotalTokens: null, activeContextTokens: null, main: {}, dag: {}, contextPercent: null,
+      timing: { elapsedMs: null, waitingCategory: null } }),
     taskAttentionPresentation: (_waitState, runtimeStatus) => {
       status = runtimeStatus;
       return { tone: "info", label: runtimeStatus };

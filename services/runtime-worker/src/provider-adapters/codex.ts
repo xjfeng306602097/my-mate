@@ -231,7 +231,8 @@ export class CodexProviderSession extends BaseProviderSession {
           durationMs: payload.duration_ms ?? payload.durationMs,
           turnCount: payload.num_turns ?? payload.turn_count ?? 1,
         });
-        events.push(this.emit("usage", "Codex provider usage reported.", { usage, payload: usage }));
+        const receiptId = asString(turn?.id) || asString(payload.turn_id) || asString(payload.turnId) || "turn";
+        events.push(this.emit("usage", "Codex provider usage reported.", { usage, payload: { ...usage, usage_scope: "message", usage_receipt_id: receiptId } }));
       }
       const status = asString(turn?.status) || asString(payload.status) || "incomplete";
       this.terminalOutcome = normalizeTerminalOutcome(status) || "incomplete";
@@ -247,7 +248,7 @@ export class CodexProviderSession extends BaseProviderSession {
       const usageValue = tokenUsage?.total || tokenUsage?.last || tokenUsage;
       const usage = normalizeUsage(usageValue);
       return usage.availability === "unavailable" ? [] : [
-        this.emit("usage", "Codex provider usage reported.", { usage, payload: usage }),
+        this.emit("usage", "Codex provider usage reported.", { usage, payload: { ...usage, usage_scope: tokenUsage?.total ? "job" : "message", usage_receipt_id: asString(payload.turnId) || asString(payload.turn_id) || "turn" } }),
       ];
     }
 

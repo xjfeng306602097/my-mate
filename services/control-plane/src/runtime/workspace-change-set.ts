@@ -10,6 +10,7 @@ import {
 import { getJsonStorageBackend } from "../storage-backend.js";
 import { listPrimaryChangeSets, readPrimaryChangeSet, writePrimaryChangeSet } from "../relational/artifact-governance/primary-store.js";
 import { ensureDir, nowIso, writeJsonAtomic } from "../utils.js";
+import { isWorkspaceConfigurationTemplate } from "../workspace-scope-policy.js";
 
 const MAX_FILES = 50_000;
 const MAX_FILE_BYTES = 32 * 1024 * 1024;
@@ -29,6 +30,7 @@ const EXCLUDED_NAMES = new Set([
   ".next",
   ".nuxt",
   ".turbo",
+  ".venv",
   ".vite",
   "build",
   "coverage",
@@ -183,7 +185,7 @@ function isBlockedName(name: string, options: { allowDist?: boolean } = {}): boo
   if (lower === "dist" && options.allowDist !== true) return true;
   if (BLOCKED_FILE_NAMES.has(lower)) return true;
   if (lower === ".env") return true;
-  if (lower.startsWith(".env.") && !/[.](example|sample|template|dist)$/u.test(lower)) return true;
+  if (lower.startsWith(".env.") && !isWorkspaceConfigurationTemplate(lower)) return true;
   if (/^id_(rsa|dsa|ecdsa|ed25519)(?:\..+)?$/u.test(lower) && !lower.endsWith(".pub")) return true;
   if (/[.](kdbx|p12|pem|pfx)$/u.test(lower)) return true;
   return false;
@@ -665,6 +667,13 @@ export function ensureSandboxWorkspace(input: {
     return baseline;
   }
   return prepareSandboxWorkspace({ sourceRoot, sandboxRoot });
+}
+
+/** Baseline text captured when the sandbox was prepared; the source of truth for model-facing diffs. */
+export function readSandboxBaselineFile(sandboxRootInput: string, relativePath: string): WorkspaceFileSnapshot | null {
+  const baselineFile = baselinePath(path.resolve(sandboxRootInput));
+  if (!getJsonStorageBackend().exists(baselineFile)) return null;
+  return readJson<WorkspaceBaseline>(baselineFile).files[relativePath] ?? null;
 }
 
 export function inspectSandboxWorkspace(sandboxRootInput: string): WorkspaceChangePreview | null {

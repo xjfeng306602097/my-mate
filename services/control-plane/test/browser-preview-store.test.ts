@@ -15,8 +15,49 @@ import {
   updateBrowserPreviewState,
 } from "../src/browser-preview-store.js";
 import { resetTestRoot } from "./helpers.js";
+import { createJsonStorageBackend, setJsonStorageBackend } from "../src/storage-backend.js";
 
 const PREVIEW_ROOT_FINGERPRINT = "a".repeat(64);
+
+test("shared browser runtime persists bounded tabs and takeover without credentials", () => {
+  resetTestRoot();
+  const preview = registerBrowserPreview({ workspaceId: "default", sessionId: "session-shared", previewSessionId: "preview_shared-runtime", allowedOrigin: "https://example.com", workspaceBindingId: "wsbind_shared", previewRootFingerprint: PREVIEW_ROOT_FINGERPRINT, workspaceCapabilityId: "workspace-capability" });
+  updateBrowserPreviewState({ sessionId: preview.session_id, previewSessionId: preview.preview_session_id, runtimeState: {
+    url: "https://user:secret@example.com/board?token=hidden#private", active_tab_id: "tab-two", paused: true, tabs: [{ tab_id: "tab-two", title: "Board", url: "https://example.com/board?token=hidden" }], error: null,
+  } });
+  const state = publicBrowserPreview(getBrowserPreview(preview.session_id, preview.preview_session_id)!).runtime_state!;
+  assert.equal(state.url, "https://example.com/board");
+  assert.equal(state.tabs[0].url, state.url);
+  assert.equal(state.tabs[0].active, true);
+  assert.equal(state.control_owner, "user");
+  assert.equal(state.login_retention, "persistent_task_profile");
+  assert.doesNotMatch(JSON.stringify(state), /secret|hidden|private/);
+});
+
+test("SQLite service previews remain discoverable for Desktop reconcile and session projection", () => {
+  resetTestRoot();
+  const backend = createJsonStorageBackend("sqlite");
+  setJsonStorageBackend(backend);
+  try {
+    const preview = registerServicePreview({
+      workspaceId: "default",
+      sessionId: "session-sqlite-preview",
+      allowedOrigin: "http://127.0.0.1:5173",
+      workspaceBindingId: "wsbind_sqlite_preview",
+      rootFingerprint: PREVIEW_ROOT_FINGERPRINT,
+      capabilityDigest: createHash("sha256").update("sqlite-preview-capability").digest("hex"),
+      desktopInstanceId: "desktop-sqlite-preview",
+    });
+    assert.equal(listBrowserPreviews(preview.session_id)[0]?.preview_session_id, preview.preview_session_id);
+    assert.equal(listPendingServicePreviews("desktop-sqlite-preview")[0]?.preview_session_id, preview.preview_session_id);
+    assert.equal(listBrowserPreviews("session-without-previews").length, 0);
+    closeBrowserPreview(preview.session_id, preview.preview_session_id);
+    assert.equal(listPendingServicePreviews("desktop-sqlite-preview").length, 0);
+  } finally {
+    backend.dispose?.();
+    resetTestRoot();
+  }
+});
 
 test("registered browser previews persist task ownership without exposing capability or source paths", () => {
   resetTestRoot();
@@ -285,14 +326,15 @@ test("origin-only service Previews mount via pending reconciliation without a st
   const otherDesktop = listPendingServicePreviews("desktop-other");
   assert.equal(otherDesktop.length, 0);
 
-  // Marking the service Preview mounted removes it from the pending set and
+  // Claiming a hidden service Preview removes it from the pending set and
   // binds it to the claiming Desktop runtime.
   updateBrowserPreviewState({
     sessionId: "session-service",
     previewSessionId: preview.preview_session_id,
-    mounted: true,
+    mounted: false,
     desktopRuntimeId: "runtime-service",
   });
   assert.equal(listPendingServicePreviews("desktop-service").length, 0);
   assert.equal(getBrowserPreview("session-service", preview.preview_session_id)?.desktop_runtime_id, "runtime-service");
+  assert.equal(getBrowserPreview("session-service", preview.preview_session_id)?.mount_status, "unmounted");
 });

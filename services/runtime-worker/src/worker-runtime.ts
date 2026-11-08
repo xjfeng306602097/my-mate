@@ -9,6 +9,7 @@ import {
   type RuntimeWorkerJob,
   type WorkerEvidence,
   type WorkerEvent,
+  type RuntimeWorkerToolExecutor,
 } from "./types.js";
 import { materializeWorkspaceContext } from "./workspace-context.js";
 import {
@@ -135,6 +136,7 @@ export async function runRuntimeWorkerJob(
     workerId?: string;
     signal?: AbortSignal;
     emitEvidence?: (evidence: WorkerEvidence) => Promise<void> | void;
+    executeTool?: RuntimeWorkerToolExecutor;
   },
 ): Promise<RuntimeWorkerRunResult> {
   const workerId = options?.workerId || "runtime-worker-local";
@@ -184,7 +186,7 @@ export async function runRuntimeWorkerJob(
   let result: HarnessResult;
   let deliverables: ExecutionArtifactRecord[];
   try {
-    result = await harness.execute(job, emitEvidence, signal);
+    result = await harness.execute(job, emitEvidence, signal, options?.executeTool ? { executeTool: options.executeTool } : undefined);
     deliverables = collectArtifactOutputs(job);
     if (scopedWorkspace) commitScopedWorkspace(job, scopedWorkspace);
   } catch (error) {

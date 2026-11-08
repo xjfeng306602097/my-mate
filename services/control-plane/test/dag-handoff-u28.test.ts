@@ -84,25 +84,36 @@ test("the Main Agent synthesis is not held to Web-evidence rules read from its o
     text: "## 汇总\n\n4 岁男童身高：P3 97.6 cm、P50 104.9 cm、P97 112.2 cm（WS/T 423-2022 表 A.3）。",
     userRequest: assembledPrompt, finishReason: "stop" as const, continuationLimitReached: false, toolRoundLimitReached: false, toolResults: [],
   };
-  assert.equal(completionContractForReply({ ...input, session: ordinary }).status, "incomplete", "ordinary turns keep the official-table rule");
+  const ordinaryReply = completionContractForReply({ ...input, session: ordinary });
+  assert.equal(ordinaryReply.status, "satisfied", "ordinary Agent loops finish naturally without a hidden quality retry");
+  assert.ok(ordinaryReply.evidence_warnings?.length, "unretrieved source evidence remains disclosed, not verified");
+  assert.equal(completionContractForReply({ ...input, session: ordinary, requiresWebEvidence: true }).status, "incomplete",
+    "an explicitly frozen evidence requirement remains enforceable");
   assert.equal(completionContractForReply({ ...input, session: reducer }).status, "satisfied");
   assert.equal(completionContractForReply({ ...input, session: reducer, requiresWebEvidence: true, userRequest: "今天的天气 URL" }).status, "satisfied");
 });
 
-test("a rejected final summary is shown as a draft in the conversation, with the reason as the error", async () => {
+test("a transport-truncated fallback summary is shown as a draft when no final result exists", async () => {
   resetTestRoot();
   const connection = configureDelegation("u28-draft-provider");
   const session = createSession({ title: "Height research", provider_connection_id: connection.connection_id, model: "deepseek-flash", agent_id: "default-agent" });
-  createSessionMessage({ session_id: session.session_id, role: "user", kind: "text", content: { text: "Research the height distribution of 4-year-old boys." } });
+  createSessionMessage({ session_id: session.session_id, role: "user", kind: "text", content: {
+    text: "修订四岁男童身高研究提案，先等待界面批准，不要执行。",
+  } });
   const draft = "Draft summary: both sources put the median near 105 cm. Let me check the remaining figures.";
   let synthesisRequests = 0;
+  const synthesisUserInputs: string[] = [];
   const fetchImpl: typeof fetch = async (_url, init) => {
     const body = JSON.parse(String(init?.body || "{}"));
-    if (/Act as the Main Agent completing a multi-Agent task/u.test(JSON.stringify(body.messages || []))) synthesisRequests += 1;
-    const frame = { model: "deepseek-flash", choices: [{ delta: { content: draft }, finish_reason: "stop" }], usage: { prompt_tokens: 10, completion_tokens: 10 } };
+    if (/Act as the Main Agent completing a multi-Agent task/u.test(JSON.stringify(body.messages || []))) {
+      synthesisRequests += 1;
+      synthesisUserInputs.push(body.messages.filter((message: { role: string }) => message.role === "user")
+        .map((message: { content: unknown }) => String(message.content || "")).join("\n\n"));
+    }
+    const frame = { model: "deepseek-flash", choices: [{ delta: { content: draft }, finish_reason: "length" }], usage: { prompt_tokens: 10, completion_tokens: 10 } };
     return body.stream === true
       ? new Response(`data: ${JSON.stringify(frame)}\n\ndata: [DONE]\n\n`, { headers: { "content-type": "text/event-stream" } })
-      : Response.json({ model: "deepseek-flash", choices: [{ message: { role: "assistant", content: draft }, finish_reason: "stop" }] });
+      : Response.json({ model: "deepseek-flash", choices: [{ message: { role: "assistant", content: draft }, finish_reason: "length" }] });
   };
   const server = await startTestServer({ conversation: { fetchImpl } });
   // Keep the DAG from running; its nodes are completed by hand below.
@@ -112,6 +123,10 @@ test("a rejected final summary is shown as a draft in the conversation, with the
     assert.equal(dispatched.is_error, false, JSON.stringify(dispatched.content));
     const dagId = String(dispatched.content.dag_id);
     const dag = getAgentDag("default", dagId)!;
+    for (const node of dag.nodes) {
+      delete node.metadata.final_aggregate;
+      node.metadata.execution_purpose = "work";
+    }
     dag.status = "running";
     for (const node of dag.nodes) {
       node.status = "running";
@@ -135,6 +150,8 @@ test("a rejected final summary is shown as a draft in the conversation, with the
     saveAgentDag(dag);
 
     const failed = await postJson(`${server.baseUrl}/api/agent-dags/${dagId}/aggregate`, {});
+    assert.match(synthesisUserInputs[0]!, /DAG status: completed/u,
+      "the current user turn must request delivery, rather than repeat the historical planning request");
     assert.equal(failed.status, 502, JSON.stringify(failed.body));
     assert.ok(synthesisRequests >= 1);
     const errorMessage = String(failed.body.aggregation.error_message || "");

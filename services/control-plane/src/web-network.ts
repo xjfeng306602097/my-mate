@@ -13,6 +13,8 @@ const USER_AGENT = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36
 const TRUSTED_DOH_URLS = [
   "https://dns.google/resolve",
   "https://cloudflare-dns.com/dns-query",
+  "https://dns.alidns.com/resolve",
+  "https://doh.pub/dns-query",
 ];
 const BLOCKED_HOST_SUFFIXES = [".localhost", ".local", ".lan", ".internal", ".home", ".test"];
 const SENSITIVE_REDIRECT_HEADERS = ["authorization", "cookie", "proxy-authorization", "x-api-key"];
@@ -57,9 +59,25 @@ for (const [network, prefix] of [
 ] as const) blockedAddresses.addSubnet(network, prefix, "ipv6");
 
 export class WebNetworkError extends CapabilityToolError {
-  constructor(readonly code: string, message: string) {
+  constructor(readonly code: string, message: string, readonly network_timings?: WebNetworkTimings) {
     super(code, message);
   }
+}
+
+/** Older receipts wrapped a page-size limit as a host transport failure. */
+export function normalizeWebFailureCode(code: unknown, message: unknown): string {
+  return code === "web_request_failed" && /^Web request to .+ failed: Web response exceeds \d+ bytes\.$/u.test(String(message || ""))
+    ? "web_response_too_large" : String(code || "");
+}
+
+export interface WebNetworkTimings {
+  elapsed_ms: number;
+  dns_ms: number;
+  request_count: number;
+  connect_ms: number;
+  tls_ms: number;
+  first_byte_ms: number;
+  download_ms: number;
 }
 
 export interface SafeWebResponse {
@@ -67,6 +85,7 @@ export interface SafeWebResponse {
   status: number;
   headers: Record<string, string>;
   body: Uint8Array;
+  network_timings?: WebNetworkTimings;
 }
 
 interface ResolvedAddress {
@@ -97,6 +116,8 @@ function fakeIpAddress(address: string, family: number): boolean {
 export interface ResolvePublicWebUrlOptions {
   lookupImpl?: (hostname: string) => Promise<ResolvedAddress[]>;
   dohFetchImpl?: typeof fetch;
+  timeoutMs?: number;
+  signal?: AbortSignal;
 }
 
 async function systemLookup(hostname: string): Promise<ResolvedAddress[]> {
@@ -104,7 +125,10 @@ async function systemLookup(hostname: string): Promise<ResolvedAddress[]> {
   return items.map((item) => ({ address: item.address, family: item.family as 4 | 6 }));
 }
 
-async function trustedPublicDnsLookup(hostname: string, fetchImpl: typeof fetch): Promise<ResolvedAddress[]> {
+async function trustedPublicDnsLookup(hostname: string, fetchImpl: typeof fetch, signal?: AbortSignal): Promise<ResolvedAddress[]> {
+  installSystemCaCertificates();
+  const controller = new AbortController();
+  const requestSignal = AbortSignal.any([controller.signal, AbortSignal.timeout(10_000), ...(signal ? [signal] : [])]);
   const resolveType = async (baseUrl: string, type: "A" | "AAAA"): Promise<ResolvedAddress[]> => {
     const url = new URL(baseUrl);
     url.searchParams.set("name", hostname);
@@ -112,7 +136,7 @@ async function trustedPublicDnsLookup(hostname: string, fetchImpl: typeof fetch)
     const response = await fetchImpl(url, {
       headers: { accept: "application/dns-json" },
       redirect: "error",
-      signal: AbortSignal.timeout(10_000),
+      signal: requestSignal,
     });
     if (!response.ok) throw new Error(`Trusted DNS resolver returned HTTP ${response.status}.`);
     const body = await response.json() as {
@@ -130,16 +154,10 @@ async function trustedPublicDnsLookup(hostname: string, fetchImpl: typeof fetch)
     });
   };
   const attempts = TRUSTED_DOH_URLS.map(async (baseUrl) => {
-    const settled = await Promise.allSettled([
-      resolveType(baseUrl, "A"),
-      resolveType(baseUrl, "AAAA"),
-    ]);
-    const addresses = settled.flatMap((result) => result.status === "fulfilled" ? result.value : []);
+    const ipv4 = await resolveType(baseUrl, "A");
+    const addresses = ipv4.length ? ipv4 : await resolveType(baseUrl, "AAAA");
     if (addresses.length) return addresses;
-    const failure = settled.find((result): result is PromiseRejectedResult => result.status === "rejected");
-    throw failure?.reason instanceof Error
-      ? failure.reason
-      : new Error("Trusted DNS resolver returned no addresses.");
+    throw new Error("Trusted DNS resolver returned no addresses.");
   });
   let addresses: ResolvedAddress[];
   try {
@@ -148,6 +166,8 @@ async function trustedPublicDnsLookup(hostname: string, fetchImpl: typeof fetch)
     throw error instanceof AggregateError && error.errors[0] instanceof Error
       ? error.errors[0]
       : error;
+  } finally {
+    controller.abort();
   }
   const unique = [...new Map(addresses.map((item) => [`${item.family}:${item.address}`, item])).values()];
   return unique;
@@ -182,6 +202,30 @@ export async function resolvePublicWebUrl(value: string | URL, options: ResolveP
   url: URL;
   addresses: ResolvedAddress[];
 }> {
+  const timeoutMs = Math.min(10_000, Math.max(1, options.timeoutMs ?? 10_000));
+  const controller = new AbortController();
+  const signal = options.signal ? AbortSignal.any([options.signal, controller.signal]) : controller.signal;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      resolvePublicWebUrlAddresses(value, { ...options, signal }),
+      new Promise<never>((_resolve, reject) => {
+        timer = setTimeout(() => {
+          reject(new WebNetworkError("web_dns_timeout", `Public DNS verification timed out after ${timeoutMs} ms.`));
+          controller.abort();
+        }, timeoutMs);
+      }),
+    ]);
+  } finally {
+    if (timer) clearTimeout(timer);
+    controller.abort();
+  }
+}
+
+async function resolvePublicWebUrlAddresses(value: string | URL, options: ResolvePublicWebUrlOptions): Promise<{
+  url: URL;
+  addresses: ResolvedAddress[];
+}> {
   let url: URL;
   try {
     url = value instanceof URL ? new URL(value) : new URL(value);
@@ -208,6 +252,7 @@ export async function resolvePublicWebUrl(value: string | URL, options: ResolveP
         );
       });
   if (!resolved.length) throw new WebNetworkError("web_dns_empty", `DNS returned no addresses for ${hostname}.`);
+  options.signal?.throwIfAborted();
   let addresses = resolved.map((item) => ({ address: item.address, family: item.family as 4 | 6 }));
   if (
     literalFamily === 0 &&
@@ -215,7 +260,7 @@ export async function resolvePublicWebUrl(value: string | URL, options: ResolveP
     addresses.every((item) => fakeIpAddress(item.address, item.family))
   ) {
     try {
-      resolved = await trustedPublicDnsLookup(hostname, options.dohFetchImpl || fetch);
+      resolved = await trustedPublicDnsLookup(hostname, options.dohFetchImpl || fetch, options.signal);
       addresses = resolved.map((item) => ({ address: item.address, family: item.family as 4 | 6 }));
     } catch (error) {
       throw new WebNetworkError(
@@ -272,9 +317,12 @@ function pinnedNodeRequest(input: {
   headers: Headers;
   body?: string;
   timeoutMs: number;
+  signal: AbortSignal;
   maximumBytes: number;
+  timings: WebNetworkTimings;
 }): Promise<Response> {
   installSystemCaCertificates();
+  const started = performance.now();
   return new Promise<Response>((resolve, reject) => {
     let settled = false;
     const finishReject = (error: unknown) => {
@@ -284,6 +332,7 @@ function pinnedNodeRequest(input: {
     };
     const requestOptions = {
       method: input.method,
+      signal: input.signal,
       headers: Object.fromEntries(input.headers.entries()),
       lookup: ((
         _hostname: string,
@@ -308,6 +357,8 @@ function pinnedNodeRequest(input: {
       autoSelectFamilyAttemptTimeout: 250,
     } as Parameters<typeof httpsRequest>[1];
     const request = (input.url.protocol === "https:" ? httpsRequest : httpRequest)(input.url, requestOptions, (response) => {
+      const headersReceived = performance.now();
+      input.timings.first_byte_ms += headersReceived - started;
       const chunks: Uint8Array[] = [];
       let total = 0;
       response.on("data", (chunk: Buffer) => {
@@ -321,6 +372,7 @@ function pinnedNodeRequest(input: {
       });
       response.on("end", () => {
         if (settled) return;
+        input.timings.download_ms += performance.now() - headersReceived;
         settled = true;
         const headers = new Headers();
         for (const [name, value] of Object.entries(response.headers)) {
@@ -333,6 +385,16 @@ function pinnedNodeRequest(input: {
         }));
       });
       response.on("error", finishReject);
+    });
+    request.on("socket", socket => {
+      let connectedAt = started;
+      socket.once("connect", () => {
+        connectedAt = performance.now();
+        input.timings.connect_ms += connectedAt - started;
+      });
+      socket.once("secureConnect", () => {
+        input.timings.tls_ms += performance.now() - connectedAt;
+      });
     });
     request.setTimeout(input.timeoutMs, () => {
       request.destroy(Object.assign(new Error(`Web request timed out after ${input.timeoutMs} ms.`), { name: "TimeoutError" }));
@@ -432,6 +494,8 @@ export async function safeWebRequest(input: {
   timeout_ms?: number;
   max_bytes?: number;
 }): Promise<SafeWebResponse> {
+  const started = performance.now();
+  const timings: WebNetworkTimings = { elapsed_ms: 0, dns_ms: 0, request_count: 0, connect_ms: 0, tls_ms: 0, first_byte_ms: 0, download_ms: 0 };
   let current = input.url instanceof URL ? new URL(input.url) : new URL(input.url);
   let method = input.method || "GET";
   let body = input.body;
@@ -442,12 +506,27 @@ export async function safeWebRequest(input: {
   if (!headers.has("pragma")) headers.set("pragma", "no-cache");
   headers.set("accept-encoding", "identity");
   const timeoutMs = Math.min(60_000, Math.max(1_000, Math.floor(input.timeout_ms || DEFAULT_TIMEOUT_MS)));
+  const deadlineSignal = AbortSignal.timeout(timeoutMs);
+  const deadline = Date.now() + timeoutMs;
   const maximumBytes = Math.min(10 * 1024 * 1024, Math.max(1_024, Math.floor(input.max_bytes || DEFAULT_MAX_BYTES)));
 
   for (let redirectCount = 0; redirectCount <= MAX_REDIRECTS; redirectCount += 1) {
-    const resolved = await resolvePublicWebUrl(current);
+    if (deadlineSignal.aborted || Date.now() >= deadline) throw new WebNetworkError("web_request_timeout", `Web request timed out after ${timeoutMs} ms.`);
+    const dnsStarted = performance.now();
+    let resolved: Awaited<ReturnType<typeof resolvePublicWebUrl>>;
+    try {
+      resolved = await resolvePublicWebUrl(current, { timeoutMs: Math.max(1, deadline - Date.now()), signal: deadlineSignal });
+    } catch (error) {
+      timings.elapsed_ms = performance.now() - started;
+      if (error instanceof WebNetworkError) throw new WebNetworkError(error.code, error.message, timings);
+      throw error;
+    } finally {
+      timings.dns_ms += performance.now() - dnsStarted;
+    }
     let response: Response;
     try {
+      deadlineSignal.throwIfAborted();
+      timings.request_count += 1;
       response = await pinnedNodeRequest({
         url: resolved.url,
         addresses: resolved.addresses,
@@ -455,9 +534,13 @@ export async function safeWebRequest(input: {
         headers,
         body: method === "GET" ? undefined : body,
         timeoutMs,
+        signal: deadlineSignal,
         maximumBytes,
+        timings,
       });
     } catch (error) {
+      timings.elapsed_ms = performance.now() - started;
+      if (error instanceof WebNetworkError) throw new WebNetworkError(error.code, error.message, timings);
       const timedOut = error instanceof Error && ["AbortError", "TimeoutError"].includes(error.name);
       const errorCode = nestedErrorCode(error);
       const tlsTrustFailed = TLS_TRUST_ERROR_CODES.has(errorCode);
@@ -468,6 +551,7 @@ export async function safeWebRequest(input: {
           : tlsTrustFailed
             ? `Web request to ${resolved.url.hostname} could not verify its TLS certificate (${errorCode}). Configure the trusted system certificate chain instead of disabling TLS verification.`
           : `Web request to ${resolved.url.hostname} failed: ${error instanceof Error ? error.message : "unknown error"}`,
+        timings,
       );
     }
 
@@ -512,6 +596,7 @@ export async function safeWebRequest(input: {
       status: response.status,
       headers: responseHeaders(response),
       body: responseBody,
+      network_timings: { ...timings, elapsed_ms: performance.now() - started },
     };
   }
   throw new WebNetworkError("web_redirect_limit", `Web request exceeded ${MAX_REDIRECTS} redirects.`);

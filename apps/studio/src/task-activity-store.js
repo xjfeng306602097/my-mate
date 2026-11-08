@@ -27,6 +27,7 @@ export function selectTaskActivityFilter(ui = {}, filter = "all") {
     ...ui,
     taskTimelineFilter: normalizeTaskActivityFilter(filter),
     taskTimelineExpanded: true,
+    taskTimelineShowAll: false,
   };
 }
 

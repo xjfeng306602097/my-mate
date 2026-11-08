@@ -2,9 +2,29 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import test from "node:test";
 
-import { createAppRenderHarness, createStudioState } from "./helpers/app-render-harness.mjs";
+import { createAppRenderHarness, createStudioState, indexAppFunctions } from "./helpers/app-render-harness.mjs";
 
 const source = fs.readFileSync(new URL("../src/app.js", import.meta.url), "utf8");
+
+test("terminal workspace refresh closes its stream before opening another connection", () => {
+  for (const status of ["completed", "failed", "cancelled"]) {
+    let closeCount = 0;
+    const state = createStudioState({ selectedSessionId: "terminal", workspaceDetail: { session: { session_id: "terminal", status } } });
+    const harness = createAppRenderHarness({
+      functions: ["openSessionStream", "canonicalWorkspaceTerminalStatus"],
+      exclude: ["closeSessionStream", "getWorkspaceSessionId", "getWorkspaceSelectedRunId"],
+      globals: {
+        closeSessionStream() { closeCount += 1; },
+        getWorkspaceSessionId: (detail) => detail?.session?.session_id,
+        getWorkspaceSelectedRunId: () => "",
+        EventSource: class { constructor() { throw new Error("Terminal task opened a stream"); } },
+      }, state,
+    });
+    harness.fns.openSessionStream("terminal");
+    assert.equal(closeCount, 1, status);
+    assert.equal(state.streamStatus, "closed");
+  }
+});
 
 test("new task composer is not blocked by a background task planning", () => {
   const planningGuard = source.match(/function planningBlocksTaskComposerSend\(\) \{[\s\S]*?\n\}/u)?.[0] || "";
@@ -48,6 +68,33 @@ test("switching tasks detaches the visible conversation socket without cancellin
   assert.doesNotMatch(switchBlock, /closeConversationSocket\(/u);
   assert.match(source, /const conversationSocketsBySession = new Map\(\)/u);
   assert.match(source, /pending = \{ resolve, reject, started: false, sessionId \}/u);
+});
+
+test("reattaching a background socket requests its active snapshot without restarting the turn", async () => {
+  const socket = { readyState: 1 };
+  const replayRequests = [];
+  const state = createStudioState({ conversationSocketStatus: "idle", conversationSocketError: "old error" });
+  const harness = createAppRenderHarness({
+    functions: ["openConversationSocket"],
+    exclude: [...indexAppFunctions().keys()].filter(name => name !== "openConversationSocket"),
+    state,
+    globals: {
+      WebSocket: class { static OPEN = 1; constructor() { assert.fail("An existing live socket must be reused"); } },
+      conversationSocketsBySession: new Map([["task-a", socket]]),
+      conversationSocket: null,
+      conversationSocketSessionId: "",
+      getConversationEventSequence: () => 42,
+      requestConversationReplay: (sessionId, sequence) => { replayRequests.push({ sessionId, sequence }); },
+    },
+  });
+  assert.equal(await harness.fns.openConversationSocket("task-a", { background: true }), socket);
+  assert.deepEqual(replayRequests, []);
+  assert.equal(await harness.fns.openConversationSocket("task-a"), socket);
+  assert.deepEqual(replayRequests, [{ sessionId: "task-a", sequence: 42 }]);
+  assert.equal(state.conversationSocketStatus, "open");
+  assert.equal(state.conversationSocketError, null);
+  assert.equal(await harness.fns.openConversationSocket("task-a"), socket);
+  assert.equal(replayRequests.length, 1);
 });
 
 test("events from a background task resolve its request without mutating the active task", () => {

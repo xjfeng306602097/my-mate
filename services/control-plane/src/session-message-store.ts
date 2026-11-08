@@ -22,6 +22,7 @@ import {
   listPrimarySessionMessagePage,
   listPrimarySessionMessages,
   listPrimarySessionMessagesDescending,
+  listPrimarySessionUserMessageSources,
   listRecentPrimarySessionMessages,
   writePrimarySessionMessage,
 } from "./relational/conversation/primary-store.js";
@@ -47,6 +48,7 @@ function normalizeSessionMessage(message: SessionMessageRecord): SessionMessageR
       completion_contract: normalizePersistedCompletionContract(
         contract as PersistedConversationCompletionContract,
         content.finish_reason,
+        message.session_id,
       ),
     },
   };
@@ -122,18 +124,18 @@ export function createSessionMessage(input: {
   return saveSessionMessage(message);
 }
 
-export function listSessionMessages(sessionId: string): SessionMessageRecord[] {
+function readSessionMessages(sessionId: string): SessionMessageRecord[] {
   if (!getSession(sessionId)) return [];
   const relationalMessages = listPrimarySessionMessages(sessionId);
   if (relationalMessages !== undefined) {
-    return relationalMessages.map(normalizeSessionMessage);
+    return relationalMessages;
   }
   const dirPath = sessionMessageDir(sessionId);
   const storage = getJsonStorageBackend();
   const files = storage.listJsonFiles(dirPath);
 
   const messages = files.map((filePath) =>
-    normalizeSessionMessage(storage.readJson<SessionMessageRecord>(filePath)),
+    storage.readJson<SessionMessageRecord>(filePath),
   );
 
   messages.sort((a, b) => {
@@ -143,6 +145,18 @@ export function listSessionMessages(sessionId: string): SessionMessageRecord[] {
     return a.created_at.localeCompare(b.created_at);
   });
   return messages;
+}
+
+export function listSessionMessages(sessionId: string): SessionMessageRecord[] {
+  return readSessionMessages(sessionId).map(normalizeSessionMessage);
+}
+
+export function listSessionUserMessageSources(sessionId: string): Pick<SessionMessageRecord, "message_id" | "created_at">[] {
+  const primary = listPrimarySessionUserMessageSources(sessionId);
+  if (primary !== undefined) return primary;
+  return readSessionMessages(sessionId).filter(message => message.role === "user").map(message => ({
+    message_id: message.message_id, created_at: message.created_at,
+  }));
 }
 
 export function listRecentSessionMessages(sessionId: string, limit = 250): SessionMessageRecord[] {
@@ -156,21 +170,13 @@ export function listRecentSessionMessages(sessionId: string, limit = 250): Sessi
     });
     return relationalMessages.map(normalizeSessionMessage);
   }
-  const storage = getJsonStorageBackend();
-  const messages = storage
-    .listJsonFilesPage(sessionMessageDir(sessionId), { descending: true, limit: boundedLimit })
-    .map((filePath) => normalizeSessionMessage(storage.readJson<SessionMessageRecord>(filePath)));
-  messages.sort((left, right) => {
-    if (left.created_at === right.created_at) return left.message_id.localeCompare(right.message_id);
-    return left.created_at.localeCompare(right.created_at);
-  });
-  return messages;
+  return listSessionMessages(sessionId).slice(-boundedLimit);
 }
 
 export function findLatestSessionMessage(
   sessionId: string,
   predicate: (message: SessionMessageRecord) => boolean,
-  pageSize = 100,
+  _pageSize = 100,
 ): SessionMessageRecord | null {
   if (!getSession(sessionId)) return null;
   const relationalMessages = listPrimarySessionMessagesDescending(sessionId);
@@ -181,22 +187,10 @@ export function findLatestSessionMessage(
     }
     return null;
   }
-  const storage = getJsonStorageBackend();
-  const boundedPageSize = Math.max(1, Math.min(500, Math.floor(pageSize)));
-  let afterName = "";
-  while (true) {
-    const files = storage.listJsonFilesPage(sessionMessageDir(sessionId), {
-      afterName,
-      descending: true,
-      limit: boundedPageSize,
-    });
-    for (const filePath of files) {
-      const message = normalizeSessionMessage(storage.readJson<SessionMessageRecord>(filePath));
-      if (predicate(message)) return message;
-    }
-    if (files.length < boundedPageSize) return null;
-    afterName = path.basename(files.at(-1)!);
+  for (const message of listSessionMessages(sessionId).reverse()) {
+    if (predicate(message)) return message;
   }
+  return null;
 }
 
 /**
@@ -208,7 +202,7 @@ export function findLatestSessionMessagesByKey<Key extends string>(
   sessionId: string,
   keys: Iterable<Key>,
   keyForMessage: (message: SessionMessageRecord) => Key | null,
-  pageSize = 100,
+  _pageSize = 100,
 ): Map<Key, SessionMessageRecord> {
   const pending = new Set(keys);
   const found = new Map<Key, SessionMessageRecord>();
@@ -225,25 +219,12 @@ export function findLatestSessionMessagesByKey<Key extends string>(
     }
     return found;
   }
-  const storage = getJsonStorageBackend();
-  const boundedPageSize = Math.max(1, Math.min(500, Math.floor(pageSize)));
-  let afterName = "";
-  while (pending.size) {
-    const files = storage.listJsonFilesPage(sessionMessageDir(sessionId), {
-      afterName,
-      descending: true,
-      limit: boundedPageSize,
-    });
-    for (const filePath of files) {
-      const message = normalizeSessionMessage(storage.readJson<SessionMessageRecord>(filePath));
-      const key = keyForMessage(message);
-      if (!key || !pending.has(key)) continue;
-      found.set(key, message);
-      pending.delete(key);
-      if (!pending.size) break;
-    }
-    if (files.length < boundedPageSize) break;
-    afterName = path.basename(files.at(-1)!);
+  for (const message of listSessionMessages(sessionId).reverse()) {
+    const key = keyForMessage(message);
+    if (!key || !pending.has(key)) continue;
+    found.set(key, message);
+    pending.delete(key);
+    if (!pending.size) break;
   }
   return found;
 }
@@ -267,21 +248,14 @@ export function listSessionMessagePage(
       nextBeforeMessageId: items[0]?.message_id || null,
     };
   }
-  const storage = getJsonStorageBackend();
-  const page = storage.listJsonFilesPage(sessionMessageDir(sessionId), {
-    afterName: beforeMessageId ? `${beforeMessageId}.json` : "",
-    descending: true,
-    limit: limit + 1,
-  });
-  const items = page.slice(0, limit)
-    .map((filePath) => normalizeSessionMessage(storage.readJson<SessionMessageRecord>(filePath)))
-    .sort((left, right) => {
-      if (left.created_at === right.created_at) return left.message_id.localeCompare(right.message_id);
-      return left.created_at.localeCompare(right.created_at);
-    });
+  const messages = listSessionMessages(sessionId);
+  const end = beforeMessageId ? messages.findIndex((message) => message.message_id === beforeMessageId) : messages.length;
+  if (end < 0) return { items: [], hasMore: false, nextBeforeMessageId: null };
+  const start = Math.max(0, end - limit);
+  const items = messages.slice(start, end);
   return {
     items,
-    hasMore: page.length > limit,
+    hasMore: start > 0,
     nextBeforeMessageId: items[0]?.message_id || null,
   };
 }

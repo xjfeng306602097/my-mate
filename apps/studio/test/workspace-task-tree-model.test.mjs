@@ -5,6 +5,7 @@ import {
   reassignSessionProjectMetadata,
 } from "../src/workspace-task-tree-model.js";
 import { createAppRenderHarness, createStudioState, indexAppFunctions } from "./helpers/app-render-harness.mjs";
+import { upsertTaskInventoryMission } from "../src/task-workspace-model.js";
 
 const projects = [
   { projectId: "local-a", registeredProjectId: "project-a", name: "Alpha", rootPath: "C:/alpha" },
@@ -77,19 +78,20 @@ test("patches only Project metadata after a durable task reassignment", () => {
   assert.notEqual(updated, session);
 });
 
-test("task creation refresh waits for the workspace binding before inventory load", async () => {
-  const source = await (await import("node:fs/promises")).readFile(new URL("../src/app.js", import.meta.url), "utf8");
-  assert.match(
-    source,
-    /workspaceRefreshPromise = workspaceBindingPromise\s*\.then\(refreshWorkspaceInventory, refreshWorkspaceInventory\)/u,
-  );
-});
-
-test("new task entry does not start its turn before Desktop binding completes", async () => {
+test("new task stays listed while binding and model work are pending and after a background failure", async () => {
   const events = [];
   let resolveBinding;
+  let rejectTurn;
+  let turnStarted = false;
   const binding = new Promise((resolve) => { resolveBinding = resolve; });
+  const turn = new Promise((resolve, reject) => { rejectTurn = reject; });
+  const createdSession = { session_id: "new-task", title: "Create the assigned task", metadata: {} };
+  const backgroundSession = { session_id: "existing-task", status: "running", metadata: { local_project_id: "project-a" } };
   const state = createStudioState({
+    missions: [backgroundSession],
+    workspaceMissions: [backgroundSession],
+    sessions: [backgroundSession],
+    workspaceSessions: [backgroundSession],
     selectedSessionId: "",
     planner: {
       intent: "Create the assigned task",
@@ -115,13 +117,19 @@ test("new task entry does not start its turn before Desktop binding completes", 
     "moveNewTaskComposerContinuityToSession",
     "readPersistedConversationQueue",
     "conversationQueueStorageKey",
+    "syncTaskInventoryMission",
+    "applyTaskProjectReassignment",
+    "patchWorkspaceDetailProject",
   ];
   const excluded = [...indexAppFunctions().keys()].filter((name) => !extracted.includes(name));
   const harness = createAppRenderHarness({
-    functions: ["sendOrchestratorMessage"],
+    functions: ["sendOrchestratorMessage", "applyTaskProjectReassignment"],
     exclude: excluded,
     globals: {
       workspaceSelectionGeneration: 0,
+      sessionWorkspaceCache: new Map(),
+      upsertTaskInventoryMission,
+      reassignSessionProjectMetadata,
       taskComposerContinuityByScope: new Map(),
       ownsTaskWorkspaceSelection: (sessionId, generation) =>
         state.selectedSessionId === sessionId && generation === 0,
@@ -135,18 +143,21 @@ test("new task entry does not start its turn before Desktop binding completes", 
       workspaceMentionFiles: () => [],
       taskExecutionRouteRequest: () => ({ mode: "auto" }),
       request: async (path) => path === "/api/sessions"
-        ? { session: { session_id: "new-task" }, conversation_deferred: true }
+        ? { session: createdSession, conversation_deferred: true }
         : { items: [] },
       ensureDesktopWorkspaceBinding: () => binding,
       sendConversationSocketTurn: async (sessionId) => {
         events.push(["turn", sessionId]);
+        turnStarted = true;
+        await turn;
       },
       loadMissions: async () => {},
       loadSessions: async () => {},
-      loadWorkspaceTaskInventory: async () => {},
+      loadWorkspaceTaskInventory: async () => { events.push(["inventory"]); },
       loadSessionWorkspace: async () => {},
       loadInbox: async () => {},
       render: () => {},
+      renderDesktopWorkspaceTreeSurface: () => { events.push(["sidebar"]); },
       renderTaskWorkspaceSurface: () => {},
       conversationSocketAuth: () => ({}),
       crypto: { randomUUID: () => "request-id" },
@@ -159,10 +170,60 @@ test("new task entry does not start its turn before Desktop binding completes", 
     await Promise.resolve();
   }
   assert.equal(harness.state.selectedSessionId, "new-task");
-  assert.deepEqual(events, []);
+  for (const inventory of [state.missions, state.workspaceMissions, state.sessions, state.workspaceSessions]) {
+    assert.equal(inventory[0].session_id, "new-task", "Created tasks must be visible before workspace authorization or the model completes");
+    assert.equal(inventory[1], backgroundSession);
+  }
+  assert.deepEqual(events, [["sidebar"]]);
   harness.state.selectedSessionId = "existing-task";
+  harness.fns.applyTaskProjectReassignment("new-task", { task_workspace: {
+    project: { project_id: "project-b" }, task_workspace_id: "task-workspace-b", output_relative_path: "deliverables",
+  } });
   resolveBinding();
+  for (let attempt = 0; attempt < 8 && !turnStarted; attempt += 1) await Promise.resolve();
+  assert.equal(turnStarted, true);
+  const grouped = groupWorkspaceTasks({ projects, sessions: state.workspaceSessions, missions: state.workspaceMissions });
+  assert.deepEqual(grouped.groups[1].tasks.map(task => task.session_id), ["new-task"]);
+  assert.equal(grouped.unassigned.length, 0);
+  rejectTurn(new Error("Provider unavailable"));
   await send;
-  assert.deepEqual(events, [["turn", "new-task"]]);
+  assert.deepEqual(events, [["sidebar"], ["turn", "new-task"]]);
+  assert.equal(state.workspaceSessions[0].metadata.local_project_id, "project-b");
+  assert.equal(state.workspaceMissions[0].session_id, "new-task");
+  assert.equal(state.planner.error, null);
   assert.equal(harness.state.selectedSessionId, "existing-task");
+});
+
+for (const refreshFails of [false, true]) test(`Desktop authorization publishes its project before catalog refresh (fails: ${refreshFails})`, async () => {
+  const session = { session_id: "new-task", metadata: { retained: true } };
+  const detail = { session };
+  const cache = new Map([["new-task:default", { detail }]]);
+  const taskWorkspace = { project: { project_id: "project-b" }, task_workspace_id: "task-workspace-b", output_relative_path: "deliverables" };
+  const binding = { status: "active", access: "snapshot-read", display_name: "Beta" };
+  const authorizations = [];
+  let refreshes = 0;
+  const state = createStudioState({
+    activeNav: "orchestrator", sessions: [session], workspaceSessions: [session], workspaceDetail: detail,
+    security: { workspaceId: "default" }, desktop: { workspace: { capabilityId: "current-project" } },
+  });
+  const functions = ["ensureDesktopWorkspaceBinding", "applyTaskProjectReassignment", "patchWorkspaceDetailProject"];
+  const harness = createAppRenderHarness({ functions,
+    exclude: [...indexAppFunctions().keys()].filter(name => !functions.includes(name)), state, globals: {
+      sessionWorkspaceCache: cache, reassignSessionProjectMetadata, request: async () => ({ binding: null }),
+      renderDesktopWorkspaceTreeSurface: () => { refreshes += 1; },
+      desktopHost: { workspace: {
+        authorize: async input => { authorizations.push(input); return { binding, task_workspace: taskWorkspace }; },
+        ...(refreshFails ? { projects: async () => { throw new Error("Project catalog unavailable"); } } : {}),
+      } },
+    } });
+  const authorize = harness.fns.ensureDesktopWorkspaceBinding("new-task", "snapshot-read", false, { capabilityId: "original-project" });
+  if (refreshFails) await assert.rejects(authorize, /Project catalog unavailable/);
+  else assert.equal(await authorize, binding);
+  assert.equal(authorizations[0].capabilityId, "original-project");
+  for (const item of [state.sessions[0], state.workspaceSessions[0], state.workspaceDetail.session, cache.get("new-task:default").detail.session]) {
+    assert.equal(item.metadata.local_project_id, "project-b");
+    assert.equal(item.metadata.retained, true);
+  }
+  assert.equal(state.workspaceDetail.workspace_binding, binding);
+  assert.equal(refreshes, 1);
 });

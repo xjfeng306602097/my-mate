@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { getProviderConnection, providerModelVerification, recordProviderConnectionVerification, upsertProviderConnection } from "../src/provider-connection-store.js";
-import { createSession } from "../src/session-store.js";
+import { createSession, getSession, saveSession } from "../src/session-store.js";
+import { ensureWorkspace, upsertWorkspaceMember } from "../src/workspace-store.js";
 import { createAgentBindingSnapshot, evaluateAgentVersionReadiness, getPublishedAgentVersion, listAgentDefinitions, listAgentRuns, migrateLegacyAgentRegistry, repairAgentProviderBindings, resolveSessionAgentBinding, upsertAgentDefinition } from "../src/agent-runtime-store.js";
 import { createUserSchedule, saveUserSchedule } from "../src/user-schedule-store.js";
 import { UserScheduleRunner } from "../src/user-schedule-runner.js";
@@ -182,7 +183,7 @@ test("parallel Agent models retain independent verification and readiness matche
   assert.deepEqual(changedCredential.model_verifications, []);
 });
 
-test("Agent publishing rejects a legacy verification without a bound model", () => {
+test("connection-level verification allows declared models without a model-specific probe", () => {
   resetTestRoot();
   const connection = upsertProviderConnection({
     connection_id: "legacy-model-less-verification",
@@ -207,11 +208,15 @@ test("Agent publishing rejects a legacy verification without a bound model", () 
     model: null,
   });
 
-  assert.throws(() => upsertAgentDefinition({
+  const agent = upsertAgentDefinition({
     name: "Legacy Model-less Agent",
     createdBy: "test",
     version: { model_policy: { deployment_id: null, provider_connection_id: connection.connection_id, model: "legacy-model", allow_runtime_override: false } },
-  }), (error: unknown) => (error as { code?: string }).code === "agent_provider_unverified");
+  });
+  assert.equal(agent.version.model_policy.model, "legacy-model");
+  assert.doesNotThrow(() => createAgentBindingSnapshot({ agentId: agent.definition.agent_id }));
+  const renamed = upsertProviderConnection({ ...getProviderConnection(connection.connection_id)!, name: "Renamed connection" });
+  assert.equal(providerModelVerification(renamed, "legacy-model")?.status, "verified");
 });
 
 test("saving unchanged Provider routing settings preserves verification for Agent readiness", () => {
@@ -410,10 +415,39 @@ test("an explicit Session model selection overrides only its legacy pinned defau
   assert.equal(binding.agent_id, "default-agent");
   assert.equal(binding.provider_connection_id, selectedConnection.connection_id);
   assert.equal(binding.model, "session-selected-model");
+  assert.equal(binding.model_routing_policy?.routing_mode, "pinned");
+  assert.deepEqual(binding.model_routing_policy?.fallback_models, []);
+  assert.equal(binding.model_routing_policy?.allow_model_escalation, false);
   assert.equal(
     (session.metadata.agent_binding_snapshot as { provider_connection_id?: string })?.provider_connection_id,
     selectedConnection.connection_id,
   );
+
+  const legacyBinding = {
+    ...binding,
+    tool_policy: { ...binding.tool_policy, allowed_tools: ["delegate_batch"], denied_tools: ["web_search", "web_fetch"] },
+    workspace_policy: { ...binding.workspace_policy, write: false, deny_globs: ["secrets/**"] },
+    model_routing_policy: {
+      ...binding.model_routing_policy!,
+      routing_mode: "preferred" as const,
+      fallback_models: [],
+      allow_model_escalation: true,
+    },
+    snapshot_digest: "legacy-preferred-session-route",
+  };
+  const legacySession = saveSession({
+    ...session,
+    metadata: { ...session.metadata, agent_binding_snapshot: legacyBinding },
+  });
+  const rebound = resolveSessionAgentBinding(legacySession);
+  assert.equal(rebound.model, "session-selected-model");
+  assert.equal(rebound.provider_connection_id, selectedConnection.connection_id);
+  assert.equal(rebound.model_routing_policy?.routing_mode, "pinned");
+  assert.deepEqual(rebound.model_routing_policy?.fallback_models, []);
+  assert.equal(rebound.model_routing_policy?.allow_model_escalation, false);
+  assert.deepEqual(rebound.tool_policy, legacyBinding.tool_policy);
+  assert.equal(rebound.workspace_policy.write, false);
+  assert.ok(rebound.workspace_policy.deny_globs?.includes("secrets/**"));
 });
 
 test("an authorized DAG binding override replaces a pinned Worker Provider and model", () => {
@@ -800,6 +834,8 @@ test("versioned Agent and AgentRun APIs expose the unified registry surface", as
 test("Scheduled Task executes from its pinned Agent snapshot and records a Schedule AgentRun", async () => {
   resetTestRoot();
   const connection = configure();
+  ensureWorkspace({ workspaceId: "default", name: "Default", createdBy: "agent-v2-test" });
+  upsertWorkspaceMember({ workspaceId: "default", principal: { principal_id: "agent-v2-test", display_name: "Agent V2", principal_type: "user" }, role: "operator" });
   const now = new Date("2026-07-18T00:00:00.000Z");
   const schedule = createUserSchedule({
     workspaceId: "default",
@@ -819,12 +855,15 @@ test("Scheduled Task executes from its pinned Agent snapshot and records a Sched
     now: () => now,
     turnHandler: async (input) => {
       assert.equal(input.providerConnectionId, undefined);
-      const session = createSession({ title: "Pinned agent schedule" });
+      const session = getSession(input.sessionId)!;
+      session.status = "completed";
+      saveSession(session, { recovery: true });
       const message = createSessionMessage({ session_id: session.session_id, role: "orchestrator", kind: "text", content: { text: "pinned result" } });
       return { session, assistantMessage: message };
     },
   });
   await runner.runDue();
+  await runner.idle(); runner.stop();
   const runs = listAgentRuns("default");
   assert.equal(runs.some((run) => run.kind === "schedule" && run.binding_snapshot.model === "glm-5.2" && run.status === "completed"), true);
 });

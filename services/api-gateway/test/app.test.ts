@@ -97,6 +97,19 @@ async function startUpstreamServer() {
     lastEventId?: string | undefined;
   }> = [];
 
+  app.post("/api/approvals/:approvalId/reconcile", (req, res) => {
+    requests.push({ method: req.method, path: req.path, body: req.body,
+      gatewayHeader: req.header("x-my-mate-gateway"), authContext: req.header("x-my-mate-auth-context"),
+      workspaceId: req.header("x-my-mate-workspace-id") });
+    res.json({ status: "resolved", outcome: req.body.outcome });
+  });
+  app.all(/^\/api\/sessions\/[^/]+\/human-interactions(?:\/[^/]+\/respond)?$/u, (req, res) => {
+    requests.push({ method: req.method, path: req.path, body: req.body,
+      gatewayHeader: req.header("x-my-mate-gateway"), authContext: req.header("x-my-mate-auth-context"),
+      workspaceId: req.header("x-my-mate-workspace-id") });
+    res.json(req.method === "GET" ? { requests: [] } : { state: "queued" });
+  });
+
   app.all(/^\/api\/(?:memory-settings|memory-observability|memory-effectiveness|memory-onboarding(?:\/.*)?|memory-maintenance|memory-operations|memory-keys(?:\/.*)?|memory-integrity(?:\/.*)?|memory-retention(?:\/.*)?|memory-backups(?:\/.*)?|memory-collections(?:\/.*)?|memory-shares(?:\/.*)?|memory-conflicts(?:\/.*)?|memory-external-sources(?:\/.*)?|memory-intelligence\/evaluation|memories(?:\/.*)?|memory-candidates(?:\/.*)?|sessions\/[^/]+\/memory-(?:review|reviews|recommendations(?:\/.*)?|overlay(?:\/.*)?|contexts(?:\/.*)?))$/u, (req, res) => {
     requests.push({
       method: req.method,
@@ -116,8 +129,10 @@ async function startUpstreamServer() {
       path: req.path,
       body: req.body,
       gatewayHeader: req.header("x-my-mate-gateway"),
+      idempotencyKey: req.header("idempotency-key"),
     });
-    res.status(req.method === "POST" && req.path === "/api/schedules" ? 201 : 200).json({
+    const accepted = req.method === "POST" && /^\/api\/schedules\/[^/]+\/run$/u.test(req.path);
+    res.status(accepted ? 202 : req.method === "POST" && req.path === "/api/schedules" ? 201 : 200).json({
       ok: true,
       method: req.method,
       path: req.path,
@@ -851,6 +866,17 @@ async function startUpstreamServer() {
         },
       ],
     });
+  });
+
+  app.get("/api/sessions/sess_gateway_test/workspace-sandbox-file", (req, res) => {
+    res.setHeader("cache-control", "no-store");
+    res.setHeader("x-content-type-options", "nosniff");
+    if (req.query.download === "1") {
+      res.setHeader("content-disposition", 'attachment; filename="README.md"');
+      return res.type("application/octet-stream").send(Buffer.from([0x23, 0x20, 0x00, 0xff]));
+    }
+    return res.json({ sandbox_preview: true, path: req.query.path, transaction_id: req.query.transaction_id,
+      gateway: req.header("x-my-mate-gateway"), content: "# Ready for review" });
   });
 
   app.get("/api/sessions/sess_gateway_test/task-workspace", (req, res) => {
@@ -2473,6 +2499,16 @@ test("proxies bulk session archive with its idempotency key", async () => {
   }
 });
 
+test("schedule admission preserves the idempotency key through the Gateway", async () => {
+  const upstream = await startUpstreamServer();
+  const server = await startTestServer({ controlPlaneBaseUrl: upstream.baseUrl });
+  try {
+    const response = await postJson(`${server.baseUrl}/api/schedules/schedule_gateway_test/run`, {}, { "idempotency-key": "schedule-request" });
+    assert.equal(response.status, 202);
+    assert.equal(upstream.requests.at(-1)?.idempotencyKey, "schedule-request");
+  } finally { await server.close(); await upstream.close(); }
+});
+
 test("proxies OC-02 recovery scan and failed-node replay routes", async () => {
   const upstream = await startUpstreamServer();
   const server = await startTestServer({ controlPlaneBaseUrl: upstream.baseUrl });
@@ -2974,16 +3010,20 @@ test("proxies schedule lifecycle and in-app notification routes", async () => {
     }));
     responses.push(await patchJson(`${server.baseUrl}/api/schedules/${scheduleId}`, { enabled: false }));
     responses.push(await getJson(`${server.baseUrl}/api/schedules/${scheduleId}/runs`));
+    responses.push(await getJson(`${server.baseUrl}/api/schedules/${scheduleId}/runs/run_gateway`));
+    responses.push(await postJson(`${server.baseUrl}/api/schedules/${scheduleId}/runs/run_gateway/cancel`, {}));
     responses.push(await postJson(`${server.baseUrl}/api/schedules/${scheduleId}/run`, {}));
     responses.push(await getJson(`${server.baseUrl}/api/notifications?status=active`));
     responses.push(await postJson(`${server.baseUrl}/api/notifications/${notificationId}/read`, {}));
     responses.push(await postJson(`${server.baseUrl}/api/notifications/${notificationId}/dismiss`, {}));
     assert.equal(responses.every((response) => response.status >= 200 && response.status < 300), true);
-    assert.deepEqual(upstream.requests.slice(-8).map((request) => `${request.method} ${request.path}`), [
+    assert.deepEqual(upstream.requests.slice(-10).map((request) => `${request.method} ${request.path}`), [
       "GET /api/schedules",
       "POST /api/schedules",
       `PATCH /api/schedules/${scheduleId}`,
       `GET /api/schedules/${scheduleId}/runs`,
+      `GET /api/schedules/${scheduleId}/runs/run_gateway`,
+      `POST /api/schedules/${scheduleId}/runs/run_gateway/cancel`,
       `POST /api/schedules/${scheduleId}/run`,
       "GET /api/notifications",
       `POST /api/notifications/${notificationId}/read`,
@@ -3314,6 +3354,47 @@ test("proxies Task checkpoint list, latest, and explicit resume routes", async (
   }
 });
 
+test("exposes scoped Human Loop reads and responses without opening arbitrary interaction actions", async () => {
+  const upstream = await startUpstreamServer();
+  const server = await startTestServer({ controlPlaneBaseUrl: upstream.baseUrl });
+  try {
+    const endpoint = `${server.baseUrl}/api/sessions/human_session/human-interactions`;
+    assert.equal((await getJson(endpoint)).status, 200);
+    const payload = { intent: "discuss", text: "Only adjust the frontend; discuss first.", expected_revision: 1, idempotency_key: "human-gateway-test" };
+    assert.equal((await postJson(`${endpoint}/human_gate/respond`, payload)).status, 200);
+    assert.deepEqual(upstream.requests.at(-1)?.body, payload);
+    assert.equal(upstream.requests.at(-1)?.gatewayHeader, "api-gateway");
+    assert.ok(upstream.requests.at(-1)?.authContext);
+    const count = upstream.requests.length;
+    assert.equal((await postJson(`${endpoint}/human_gate/approve`, payload)).status, 404);
+    assert.equal((await postJson(endpoint, payload)).status, 404);
+    assert.equal(upstream.requests.length, count);
+  } finally {
+    await server.close();
+    await upstream.close();
+  }
+});
+
+test("exposes explicit unknown-outcome reconciliation without opening arbitrary approval actions", async () => {
+  const upstream = await startUpstreamServer();
+  const server = await startTestServer({ controlPlaneBaseUrl: upstream.baseUrl });
+  try {
+    const payload = { outcome: "retry", response: { comment: "Verified command was never dispatched." } };
+    const response = await postJson(`${server.baseUrl}/api/approvals/reconcile_conversation_action/reconcile`, payload);
+    assert.equal(response.status, 200);
+    assert.equal(response.body.outcome, "retry");
+    assert.deepEqual(upstream.requests.at(-1)?.body, payload);
+    assert.equal(upstream.requests.at(-1)?.gatewayHeader, "api-gateway");
+    assert.ok(upstream.requests.at(-1)?.authContext);
+    const denied = await postJson(`${server.baseUrl}/api/approvals/action/force-success`, {});
+    assert.equal(denied.status, 404);
+    assert.equal(upstream.requests.length, 1);
+  } finally {
+    await server.close();
+    await upstream.close();
+  }
+});
+
 test("keeps Task checkpoint resume acceptance alive beyond the default proxy timeout", async () => {
   const upstream = await startUpstreamServer();
   const server = await startTestServer({
@@ -3332,6 +3413,29 @@ test("keeps Task checkpoint resume acceptance alive beyond the default proxy tim
     await server.close();
     await upstream.close();
   }
+});
+
+test("proxies sandbox preview and binary download with transaction query and security headers", async () => {
+  const upstream = await startUpstreamServer();
+  const server = await startTestServer({ controlPlaneBaseUrl: upstream.baseUrl });
+  try {
+    const url = `${server.baseUrl}/api/sessions/sess_gateway_test/workspace-sandbox-file?path=backend%2FREADME.md&transaction_id=codingtx_gateway`;
+    const preview = await fetch(url);
+    assert.equal(preview.status, 200);
+    const detail = await preview.json();
+    assert.equal(detail.path, "backend/README.md");
+    assert.equal(detail.transaction_id, "codingtx_gateway");
+    assert.equal(detail.sandbox_preview, true);
+    assert.equal(detail.gateway, "api-gateway");
+    assert.equal(preview.headers.get("cache-control"), "no-store");
+    assert.equal(preview.headers.get("x-content-type-options"), "nosniff");
+    const download = await fetch(`${url}&download=1`);
+    assert.equal(download.status, 200);
+    assert.match(download.headers.get("content-disposition") || "", /README\.md/u);
+    assert.deepEqual([...new Uint8Array(await download.arrayBuffer())], [0x23, 0x20, 0x00, 0xff]);
+    const write = await fetch(url, { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}" });
+    assert.equal(write.status, 404);
+  } finally { await server.close(); await upstream.close(); }
 });
 
 test("proxies generated Session artifact downloads", async () => {
@@ -3648,6 +3752,31 @@ test("gateway smoke covers planner preview strict block and explicit warn overri
   }
 });
 
+test("the desktop gateway saves and transfers a completed workflow through the real Control Plane", async () => {
+  const helpers = await loadControlPlaneTestHelpers();
+  const fixture = await import(new URL("../../control-plane/test/helpers/completed-dag-fixture.ts", import.meta.url).href);
+  const { saveDagProposal } = await import(new URL("../../control-plane/src/dag-proposal-store.ts", import.meta.url).href);
+  const { dag, proposal } = fixture.seedCompletedDag();
+  saveDagProposal({ ...proposal, status: "confirmed", compiled_agent_dag_id: dag.dag_id });
+  const internalAuthSecret = "gateway-workflow-transfer-fixture";
+  const controlPlane = await helpers.startTestServer({ security: { internalAuthSecret, allowDevelopmentIdentity: false } });
+  const gateway = await startTestServer({ controlPlaneBaseUrl: controlPlane.baseUrl, internalAuthSecret });
+  try {
+    const saved = await postJson(`${gateway.baseUrl}/api/templates/promote`, { dag_id: dag.dag_id });
+    assert.equal(saved.status, 201, JSON.stringify(saved.body));
+    const exported = await getJson(`${gateway.baseUrl}/api/templates/${saved.body.template_id}/export`);
+    assert.equal(exported.status, 200);
+    assert.equal(exported.body.template.metadata.promoted_from, undefined);
+    const imported = await postJson(`${gateway.baseUrl}/api/templates/import`, { template: exported.body });
+    assert.equal(imported.status, 201);
+    assert.equal(imported.body.status, "draft");
+    assert.notEqual(imported.body.template_id, saved.body.template_id);
+  } finally {
+    await gateway.close();
+    await controlPlane.close();
+  }
+});
+
 test("proxies session Memory review funnels through the real Control Plane", async () => {
   const controlPlaneHelpers = await loadControlPlaneTestHelpers();
   const internalAuthSecret = "gateway-control-plane-memory-secret";
@@ -3670,6 +3799,26 @@ test("proxies session Memory review funnels through the real Control Plane", asy
   } finally {
     await gateway.close();
     await controlPlane.close();
+  }
+});
+
+test("proxies read-only tool history and rejects mutation routes", async () => {
+  const helpers = await loadControlPlaneTestHelpers();
+  helpers.resetTestRoot();
+  const session = helpers.createSession({ title: "Tool history", created_by: "dev-user" });
+  const internalAuthSecret = "gateway-tool-history-test-secret";
+  const upstream = await helpers.startTestServer({ security: { internalAuthSecret, allowDevelopmentIdentity: false } });
+  const gateway = await startTestServer({ controlPlaneBaseUrl: upstream.baseUrl, internalAuthSecret });
+  try {
+    const response = await getJson(`${gateway.baseUrl}/api/sessions/${session.session_id}/conversation-actions?limit=1`);
+    assert.equal(response.status, 200);
+    assert.deepEqual(response.body.items, []);
+    assert.equal(response.body.has_more, false);
+    assert.equal((await postJson(`${gateway.baseUrl}/api/sessions/${session.session_id}/conversation-actions`, {})).status, 404);
+    assert.equal((await getJson(`${gateway.baseUrl}/api/sessions/missing/conversation-actions`)).status, 404);
+  } finally {
+    await gateway.close();
+    await upstream.close();
   }
 });
 

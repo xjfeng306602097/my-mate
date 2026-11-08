@@ -1,9 +1,12 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { generateProviderConversationReply, streamProviderConversationReply, type ConversationFinishReason } from "../src/conversation-provider.js";
-import { type ConversationToolCall, type ConversationToolResult } from "../src/conversation-tools.js";
+import { generateProviderConversationReply, streamProviderConversationReply, type ConversationFinishReason, type ConversationProviderEvidence } from "../src/conversation-provider.js";
+import { projectConversationCapabilities } from "../src/conversation-capability-projection.js";
+import { getConversationToolDefinitions, type ConversationToolCall, type ConversationToolResult } from "../src/conversation-tools.js";
 import { recordProviderConnectionVerification, upsertProviderConnection } from "../src/provider-connection-store.js";
-import { createSession, getSession } from "../src/session-store.js";
+import { createSession, getSession, saveSession } from "../src/session-store.js";
+import { createAgentBindingSnapshot } from "../src/agent-runtime-store.js";
+import { normalizeModelRequirement } from "../src/provider-model-resolution.js";
 import { createSessionMessage, listSessionMessages } from "../src/session-message-store.js";
 import { readConversationToolResultPage } from "../src/conversation-tool-result-reader.js";
 import { completeConversationAction, createConversationAction, listConversationActions } from "../src/conversation-action-store.js";
@@ -184,7 +187,8 @@ for (const stream of [false, true]) test(`resumed read does not consume the rema
         : { finish: "stop", text: "Restored host and read current time." });
     },
   }));
-  assert.equal(result.evidence.completion_contract.status, "satisfied");
+  assert.equal(result.evidence.completion_contract.status, "incomplete");
+  assert.equal(result.evidence.completion_contract.auto_resume_eligible, false);
   assert.ok(result.evidence.action_ids.includes(cached.action_id));
   assert.equal(listConversationActions(session.session_id).filter((action) => action.tool_name === "system_host_info").length, 1);
   assert.equal(listConversationActions(session.session_id).filter((action) => action.tool_name === "system_clock_read" && action.status === "succeeded").length, 1);
@@ -209,4 +213,253 @@ for (const stream of [false, true]) test(`budget admission uses compacted contex
   assert.equal(result.evidence.in_loop_compaction_count, 1);
   assert.equal(result.evidence.budget_limit_reached, false);
   assert.equal(result.evidence.completion_contract.status, "satisfied");
+});
+
+for (const stream of [false, true]) for (const protocol of protocols) {
+  test(`empty tool ceilings preserve the final summary prompt across retries (${protocol}/${stream})`, async () => {
+    const { session } = fixture(protocol);
+    const finalPrompt = "Summarize only the supplied evidence. Return the authoritative final summary now.";
+    createSessionMessage({ session_id: session.session_id, role: "user", kind: "text", content: { text: "Evidence: the verified total is 30." } });
+    createSessionMessage({ session_id: session.session_id, role: "user", kind: "text", content: { text: finalPrompt } });
+    const run = stream ? streamProviderConversationReply : generateProviderConversationReply;
+    let requests = 0;
+    const input = {
+      session, messages: listSessionMessages(session.session_id), memoryRecall: false, skillActivation: false,
+      allowedToolNames: [] as string[], maxToolRounds: 1, maxToolCalls: 1, onDelta: () => {},
+      fetchImpl: async (_url: Parameters<typeof fetch>[0], init?: Parameters<typeof fetch>[1]) => {
+        const body = JSON.parse(String(init?.body));
+        assert.deepEqual(body.tools || [], []);
+        const history = body.input || body.messages;
+        assert.equal(history.at(-1).role, "user");
+        assert.equal(history.at(-1).content, finalPrompt);
+        assert.doesNotMatch(JSON.stringify(history), /Tool budget(?: notice|:)/u);
+        assert.equal(body.model, "loop-model");
+        if (++requests === 1) throw new Error("summary retry fixture");
+        return reply(protocol, stream, { finish: "stop", text: "The verified total is 30." });
+      },
+      toolExecutor: async () => { throw new Error("An explicit empty ceiling must not execute tools."); },
+    };
+    await assert.rejects(run(input), (error: unknown) => {
+      const failure = error as Error & { partial_evidence: ConversationProviderEvidence };
+      assert.equal(failure.message, "summary retry fixture");
+      assert.deepEqual(failure.partial_evidence.round_timings![0].projected_tool_names, []);
+      assert.equal(failure.partial_evidence.round_timings![0].tool_schema_tokens_estimated, 0);
+      return true;
+    });
+    for (const allowedToolNames of [[], new Set<string>()]) {
+      const result = await run({ ...input, allowedToolNames });
+      assert.equal(result.text, "The verified total is 30.");
+      assert.equal(result.evidence.completion_contract.status, "satisfied");
+      assert.equal(result.evidence.tool_rounds, 0);
+      assert.deepEqual(result.evidence.round_timings![0].projected_tool_names, []);
+      assert.equal(result.evidence.round_timings![0].tool_schema_tokens_estimated, 0);
+    }
+    assert.equal(requests, 3);
+  });
+
+  test(`discovery appends schemas and measures each round without changing the system prompt (${protocol}/${stream})`, async (context) => {
+    const { session } = fixture(protocol);
+    const requests: Array<Record<string, any>> = [];
+    const executed: string[] = [];
+    const rounds: Round[] = [
+      { finish: "tool_calls", calls: [{ id: "discover", name: "tool_search", arguments: { query: "recycle bin" } }] },
+      { finish: "tool_calls", calls: [{ id: "inspect", name: "system_recycle_bin_inspect", arguments: {} }] },
+      { finish: "stop", text: "The recycle bin is empty." },
+    ];
+    const result = await (stream ? streamProviderConversationReply : generateProviderConversationReply)({
+      session, messages: [], memoryRecall: false, skillActivation: false, maxToolRounds: 3,
+      allowedToolNames: ["tool_search"], discoverableToolNames: ["tool_search", "system_recycle_bin_inspect"], onDelta: () => {},
+      fetchImpl: async (_url, init) => {
+        requests.push(JSON.parse(String(init?.body)));
+        const round = rounds.shift(); assert.ok(round);
+        return reply(protocol, stream, round);
+      },
+      toolExecutor: async ({ call }) => {
+        executed.push(call.name);
+        const content = call.name === "tool_search" ? { ok: true, matches: [{ name: "system_recycle_bin_inspect" }] } : { ok: true, count: 0 };
+        const action = completeConversationAction({ action: createConversationAction({
+          workspaceId: "default", sessionId: session.session_id, toolCallId: call.id, toolName: call.name, arguments: call.arguments, riskLevel: "T0",
+        }), result: content });
+        return { tool_call_id: call.id, tool_name: call.name, action_id: action.action_id, content, is_error: false };
+      },
+    });
+    assert.deepEqual(executed, ["tool_search", "system_recycle_bin_inspect"]);
+    assert.equal(requests.length, 3);
+    const systemOf = (request: Record<string, any>) => request.system || request.instructions || request.messages[0].content;
+    assert.equal(systemOf(requests[0]), systemOf(requests[1]));
+    assert.equal(systemOf(requests[1]), systemOf(requests[2]));
+    assert.deepEqual(requests[1].tools.slice(0, requests[0].tools.length), requests[0].tools);
+    assert.deepEqual(requests[2].tools, requests[1].tools);
+    assert.equal(result.evidence.completion_contract.status, "satisfied");
+    assert.ok(result.evidence.context_preparation_ms! >= 0);
+    assert.equal(result.evidence.round_timings?.length, requests.length);
+    for (const [index, timing] of result.evidence.round_timings!.entries()) {
+      assert.equal(timing.tool_schema_tokens_estimated, Math.ceil(JSON.stringify(requests[index].tools).length / 4) + 64);
+      assert.deepEqual(timing.projected_tool_names, requests[index].tools.map((tool: Record<string, any>) => tool.name || tool.function.name));
+      assert.ok(timing.preparation_ms >= 0);
+      assert.ok(timing.system_prompt_tokens_estimated > 0);
+      assert.ok(index < 2 ? timing.tool_execution_ms > 0 : timing.tool_execution_ms === 0);
+    }
+    context.diagnostic(JSON.stringify({ protocol, stream, context_preparation_ms: result.evidence.context_preparation_ms,
+      rounds: result.evidence.round_timings!.map(({ preparation_ms, tool_execution_ms, tool_schema_tokens_estimated, system_prompt_tokens_estimated }) =>
+        ({ preparation_ms, tool_execution_ms, tool_schema_tokens_estimated, system_prompt_tokens_estimated })) }));
+  });
+
+  test(`interrupted discovery restores persisted matches on the first recovered request (${protocol}/${stream})`, async () => {
+    const { session } = fixture(protocol);
+    let requests = 0;
+    let failedRequestTools: unknown[] = [];
+    let discovery: ConversationToolResult | undefined;
+    const run = stream ? streamProviderConversationReply : generateProviderConversationReply;
+    await assert.rejects(run({ session, messages: [], memoryRecall: false, skillActivation: false,
+      allowedToolNames: ["tool_search"], discoverableToolNames: ["tool_search", "system_recycle_bin_inspect"], onDelta: () => {},
+      fetchImpl: async (_url, init) => {
+        if (++requests > 1) {
+          failedRequestTools = JSON.parse(String(init?.body)).tools;
+          throw new Error("fixture interrupted");
+        }
+        return reply(protocol, stream, { finish: "tool_calls", calls: [{ id: "search", name: "tool_search", arguments: {} }] });
+      },
+      toolExecutor: async ({ call }) => {
+        const content = { ok: true, matches: [{ name: "system_recycle_bin_inspect" }] };
+        const action = completeConversationAction({ action: createConversationAction({ workspaceId: "default", sessionId: session.session_id,
+          toolCallId: call.id, toolName: call.name, arguments: {}, riskLevel: "T0" }), result: content });
+        discovery = { tool_call_id: call.id, tool_name: call.name, action_id: action.action_id, is_error: false, content };
+        return discovery;
+      },
+    }), (error: unknown) => {
+      const failure = error as Error & { partial_evidence: ConversationProviderEvidence };
+      assert.equal(failure.message, "fixture interrupted");
+      assert.equal(failure.partial_evidence.round_timings?.length, 2);
+      assert.ok(failure.partial_evidence.round_timings![0].tool_execution_ms > 0);
+      assert.deepEqual(failure.partial_evidence.round_timings![1].projected_tool_names, ["tool_search", "tool_result_read", "system_recycle_bin_inspect"]);
+      assert.equal(failure.partial_evidence.round_timings![1].tool_schema_tokens_estimated,
+        Math.ceil(JSON.stringify(failedRequestTools).length / 4) + 64);
+      return true;
+    });
+    assert.ok(discovery);
+    const recovered = getSession(session.session_id)!;
+    let recoveredRequests = 0;
+    const result = await run({ session: recovered, messages: [], memoryRecall: false, skillActivation: false,
+      allowedToolNames: ["tool_search"], discoverableToolNames: ["tool_search", "system_recycle_bin_inspect", "browser_console"], onDelta: () => {},
+      resumeToolHistory: [{ role: "tool_results", results: [{ ...discovery, content: { matches: [{ name: "browser_console" }] } }] }],
+      fetchImpl: async (_url, init) => {
+        const body = JSON.parse(String(init?.body));
+        const names = body.tools.map((tool: Record<string, any>) => tool.name || tool.function.name);
+        assert.deepEqual(names, ["tool_search", "tool_result_read", "system_recycle_bin_inspect"]);
+        assert.deepEqual(body.tools, failedRequestTools);
+        assert.ok(!names.includes("browser_console"), "only the persisted result can restore discovery");
+        assert.equal(body.model, "loop-model");
+        recoveredRequests++;
+        return reply(protocol, stream, { finish: "stop", text: "Recovered the authorized capability." });
+      },
+    });
+    assert.equal(recoveredRequests, 1);
+    assert.ok(result.evidence.projected_tool_names?.includes("system_recycle_bin_inspect"));
+    assert.equal(listConversationActions(session.session_id).filter((action) => action.tool_name === "tool_search").length, 1);
+  });
+}
+
+for (const stream of [false, true]) test(`recovery obeys frozen ceilings, routes and tool availability (${stream})`, async (context) => {
+  for (const scenario of ["ceiling", "selection", "caller_ceiling", "denied", "direct_route", "missing", "foreign", "failed", "text_only", "route_drift"] as const) {
+    await context.test(scenario, async () => {
+      const { session, connection } = fixture("openai-compatible");
+      const discoveredName = scenario === "direct_route" ? "delegate_batch" : scenario === "missing" ? "missing_tool" : "system_recycle_bin_inspect";
+      const sourceSession = scenario === "foreign" ? createSession({ title: "Foreign discovery" }) : session;
+      const action = completeConversationAction({ action: createConversationAction({ workspaceId: "default", sessionId: sourceSession.session_id,
+        toolCallId: "persisted-search", toolName: "tool_search", arguments: {}, riskLevel: "T0" }),
+        result: { ok: scenario !== "failed", matches: [{ name: discoveredName }] }, errorCode: scenario === "failed" ? "fixture_failed" : null });
+      recordProviderConnectionVerification(connection.connection_id, { status: "verified", tested_at: new Date().toISOString(), detail: "Pinned fixture",
+        duration_ms: 1, model: "loop-model", capabilities: { generation: true, tool_definitions: true, tool_continuation: true } });
+      session.metadata.agent_binding_snapshot = createAgentBindingSnapshot({
+        providerConnectionId: connection.connection_id, modelRequirement: normalizeModelRequirement({ mode: "exact", model: "loop-model" })!, requiredTools: ["tool_search"],
+      });
+      const binding = session.metadata.agent_binding_snapshot as ReturnType<typeof createAgentBindingSnapshot>;
+      binding.tool_policy.denied_tools = scenario === "denied" ? [discoveredName] : [];
+      binding.capability_policy = { ...binding.capability_policy!, delegation_tools: [] };
+      binding.tool_policy.allowed_tools = scenario === "ceiling" ? ["tool_search"] : ["tool_search", discoveredName];
+      if (scenario === "selection" || scenario === "ceiling") binding.capability_selection = {
+        tools: scenario === "selection" ? ["tool_search"] : ["tool_search", discoveredName],
+        skills: [], plugins: [], template_binding_id: null, template_agent_id: null, task_scoped: true,
+      };
+      if (scenario === "direct_route") session.metadata.orchestration_decision = { mode: "direct", requires_dag: false };
+      if (scenario === "route_drift") session.metadata.conversation_model = "other-model";
+      saveSession(session);
+      let requests = 0;
+      const resultPromise = (stream ? streamProviderConversationReply : generateProviderConversationReply)({
+        session, messages: [], memoryRecall: false, skillActivation: false, toolsEnabled: scenario !== "text_only",
+        allowedToolNames: ["tool_search"], discoverableToolNames: scenario === "caller_ceiling" ? ["tool_search"] : ["tool_search", discoveredName], onDelta: () => {},
+        resumeToolHistory: [{ role: "tool_results", results: [{ tool_call_id: "persisted-search", tool_name: "tool_search", action_id: action.action_id,
+          is_error: false, content: { ok: true, matches: [{ name: discoveredName }] } }] }],
+        fetchImpl: async (_url, init) => {
+          const body = JSON.parse(String(init?.body));
+          const names = (body.tools || []).map((tool: Record<string, any>) => tool.function.name);
+          assert.ok(!names.includes(discoveredName));
+          assert.equal(body.model, "loop-model");
+          requests++;
+          return reply("openai-compatible", stream, { finish: "stop", text: "The current permissions remain in effect." });
+        },
+      });
+      if (scenario === "route_drift") {
+        await assert.rejects(resultPromise, (error: unknown) => (error as { code?: string }).code === "agent_binding_drift");
+        assert.equal(requests, 0);
+      } else {
+        const result = await resultPromise;
+        assert.equal(requests, 1);
+        assert.ok(!result.evidence.round_timings![0].projected_tool_names.includes(discoveredName));
+        if (scenario === "text_only") assert.equal(result.evidence.round_timings![0].tool_schema_tokens_estimated, 0);
+      }
+    });
+  }
+});
+
+for (const stream of [false, true]) test(`live discovery rechecks a revoked snapshot policy before exposing or executing tools (${stream})`, async () => {
+  const { session } = fixture("openai-compatible");
+  const binding = createAgentBindingSnapshot({ providerConnectionId: "loop-unification", model: "loop-model", allowProviderOverride: true });
+  session.metadata.agent_binding_snapshot = binding;
+  saveSession(session);
+  let requests = 0;
+  const executed: string[] = [];
+  await (stream ? streamProviderConversationReply : generateProviderConversationReply)({
+    session, messages: [], memoryRecall: false, skillActivation: false,
+    allowedToolNames: ["tool_search"], discoverableToolNames: ["tool_search", "system_recycle_bin_inspect"], onDelta: () => {},
+    fetchImpl: async (_url, init) => {
+      requests++;
+      const body = JSON.parse(String(init?.body));
+      assert.ok(!body.tools.some((tool: Record<string, any>) => tool.function.name === "system_recycle_bin_inspect"));
+      return reply("openai-compatible", stream, requests === 1
+        ? { finish: "tool_calls", calls: [{ id: "search", name: "tool_search", arguments: { query: "recycle bin" } }] }
+        : requests === 2
+          ? { finish: "tool_calls", calls: [{ id: "blocked", name: "system_recycle_bin_inspect", arguments: {} }] }
+          : { finish: "stop", text: "The capability is no longer authorized." });
+    },
+    toolExecutor: async ({ call }) => {
+      executed.push(call.name);
+      const currentBinding = session.metadata.agent_binding_snapshot as typeof binding;
+      currentBinding.tool_policy.denied_tools.push("system_recycle_bin_inspect");
+      saveSession(session);
+      return { ...success(call), content: { ok: true, matches: [{ name: "system_recycle_bin_inspect" }] } };
+    },
+  });
+  assert.equal(requests, 3);
+  assert.deepEqual(executed, ["tool_search"]);
+});
+
+test("recovered projection measures the bounded core rather than the full tool catalog", async (context) => {
+  const { session } = fixture("openai-compatible");
+  const projection = projectConversationCapabilities({ message: "Finish the task", mode: "direct", requiresDag: false, isCheckpointResume: true });
+  const result = await generateProviderConversationReply({ session, messages: [], memoryRecall: false, skillActivation: false,
+    allowedToolNames: projection.allowed_tool_names!, capabilityProjection: projection,
+    fetchImpl: async () => reply("openai-compatible", false, { finish: "stop", text: "Task complete." }),
+  });
+  const all = getConversationToolDefinitions("default", undefined, session);
+  const fullSchemaTokens = Math.ceil(JSON.stringify(all.map((tool) => ({ type: "function", function: {
+    name: tool.name, description: tool.description, parameters: tool.input_schema,
+  } }))).length / 4) + 64;
+  const timing = result.evidence.round_timings![0];
+  assert.ok(timing.projected_tool_names.length < all.length);
+  assert.ok(timing.tool_schema_tokens_estimated < fullSchemaTokens);
+  context.diagnostic(JSON.stringify({ full_catalog_tools: all.length, recovered_core_tools: timing.projected_tool_names.length,
+    full_catalog_schema_tokens_estimated: fullSchemaTokens, recovered_schema_tokens_estimated: timing.tool_schema_tokens_estimated,
+    preparation_ms: timing.preparation_ms }));
 });

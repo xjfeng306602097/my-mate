@@ -23,12 +23,13 @@ import {
   createConversationAction,
 } from "../src/conversation-action-store.js";
 import { recordProviderConnectionVerification, upsertProviderConnection } from "../src/provider-connection-store.js";
-import { createSession, getSession } from "../src/session-store.js";
+import { createSession, getSession, saveSession } from "../src/session-store.js";
+import { beginTaskCheckpoint, getLatestTaskCheckpoint, transitionTaskCheckpoint } from "../src/task-checkpoint-store.js";
 import { createSessionMessage } from "../src/session-message-store.js";
 import { createSessionAttachment } from "../src/session-attachment-store.js";
 import { getActiveSessionWorkspaceBinding, registerWorkspaceBinding } from "../src/workspace-binding-store.js";
-import { applyConversationWorkspaceOperations } from "../src/conversation-coding-workspace.js";
-import { getJson, resetTestRoot, startTestServer } from "./helpers.js";
+import { applyConversationWorkspaceOperations, conversationSandboxFiles, getConversationCodingTransaction } from "../src/conversation-coding-workspace.js";
+import { getJson, postJson, resetTestRoot, startTestServer } from "./helpers.js";
 
 const GATE_CATEGORY = "workspace_authorization";
 const RUNTIME_GATE_CATEGORY = "workspace_runtime";
@@ -154,6 +155,53 @@ function pendingRuntimeGates(dagId: string) {
   return listAgentDagGates("default", dagId).filter((gate) => gate.status === "pending" && gate.category === RUNTIME_GATE_CATEGORY);
 }
 
+test("pausing a DAG cancels its Desktop approval waiter before a child can resume", { timeout: 5_000 }, async () => {
+  resetTestRoot();
+  const { dag, session } = createWorkspaceDagFixture();
+  bindWorkspace(session.session_id, "sandbox-write");
+  let approvalStarted!: () => void;
+  const started = new Promise<void>(resolve => { approvalStarted = resolve; });
+  let approvalSettled!: () => void;
+  const settled = new Promise<void>(resolve => { approvalSettled = resolve; });
+  let approvalSignal: AbortSignal | undefined;
+  let turns = 0;
+  const success = successTurnHandler();
+  const runner = new AgentDagRunner({
+    desktopCapabilityHandler: async (request, signal) => {
+      assert.equal(request.notification_session_id, session.session_id);
+      approvalSignal = signal;
+      approvalStarted();
+      assert.ok(signal, "A background approval must receive the child execution signal");
+      await new Promise<void>((resolve, reject) => {
+        const cancel = () => { approvalSettled(); reject(signal.reason); };
+        signal.addEventListener("abort", cancel, { once: true });
+        if (signal.aborted) cancel();
+      });
+    },
+    turnHandler: async input => {
+      turns += 1;
+      await input.onDesktopCapability!({ session_id: input.sessionId, action_id: "install-dependencies", type: "capability.approve",
+        capability_id: "workspace_run_command", executor: "worker", risk_level: "T2", arguments: { command: "npm", args: ["install"], network: "public" } });
+      return success.handler(input);
+    },
+  });
+  const running = runner.run({ workspaceId: "default", dagId: dag.dag_id });
+  try {
+    await started;
+    runner.pause({ workspaceId: "default", dagId: dag.dag_id, reason: "Apply user-approved template authority" });
+    await settled;
+    await running;
+    assert.equal(approvalSignal?.aborted, true);
+    assert.equal(getAgentDag("default", dag.dag_id)?.status, "paused");
+    assert.equal(turns, 1);
+    assert.equal(success.calls(), 0);
+  } finally {
+    if (getAgentDag("default", dag.dag_id)?.status === "running") {
+      runner.pause({ workspaceId: "default", dagId: dag.dag_id, reason: "Test cleanup" });
+    }
+  }
+});
+
 test("pre-flight holds a write-ready frontier behind a resolvable workspace_authorization Gate", async () => {
   resetTestRoot();
   const { dag, node, session } = createWorkspaceDagFixture();
@@ -179,7 +227,7 @@ test("pre-flight holds a write-ready frontier behind a resolvable workspace_auth
   bindWorkspace(session.session_id, "sandbox-write");
   resolveAgentDagGate({ workspaceId: "default", gateId: gates[0]!.gate_id, approved: true, resolvedBy: "test" });
   const resumed = await runner.run({ workspaceId: "default", dagId: dag.dag_id });
-  assert.equal(resumed.status, "completed");
+  assert.equal(resumed.status, "completed", JSON.stringify(getAgentDag("default", dag.dag_id)!.nodes.map(item => ({ status: item.status, metadata: item.metadata }))));
   assert.equal(turn.calls(), 1);
   assert.equal(getAgentTask("default", node.task_id)!.status, "completed");
 });
@@ -434,15 +482,30 @@ test("a blocked authorization node auto-requeues when sandbox-write becomes acti
   assert.equal(getAgentTask("default", node.task_id)!.status, "completed");
 });
 
-test("Docker unavailability creates one actionable runtime Gate without repeating successful writes", async () => {
+for (const explicitEdges of [false, true]) test(`Docker unavailability preserves writes and queued handoffs (explicit edges: ${explicitEdges})`, async () => {
   resetTestRoot();
   const { dag, node } = createWorkspaceDagFixture();
+  const consumer = explicitEdges ? addAgentDagTask({ dag, name: "Next Agent", objective: "Use the verified deliverable.",
+    binding: getAgentTask("default", node.task_id)!.binding_snapshot, dependsOn: [node.node_id], idempotencyKey: "runtime-handoff" }) : null;
+  if (consumer) {
+    dag.edges = [{ edge_id: "runtime-handoff", from_node_id: node.node_id, from_port: "success",
+      to_node_id: consumer.node.node_id, to_port: "input", condition: null, label: null, priority: 0, metadata: {} }];
+    saveAgentDag(dag);
+  }
   let calls = 0;
+  let consumerCalls = 0;
   let successfulWriteCount = 0;
+  const childSessions = new Set<string>();
   const runner = new AgentDagRunner({
     turnHandler: async (input: TurnInput) => {
-      calls += 1;
       const child = getSession(input.sessionId)!;
+      if (child.metadata.agent_task_id === consumer?.task.task_id) {
+        consumerCalls += 1;
+        return { session: child, assistantMessage: createSessionMessage({ session_id: child.session_id, role: "orchestrator",
+          kind: "text", content: { text: "The verified deliverable was consumed." } }) };
+      }
+      calls += 1;
+      childSessions.add(input.sessionId);
       if (calls === 1) {
         const write = createConversationAction({
           workspaceId: "default",
@@ -484,6 +547,11 @@ test("Docker unavailability creates one actionable runtime Gate without repeatin
       assert.match(String(input.content), /Persisted Workspace recovery checkpoint/);
       assert.match(String(input.content), /architecture-write-v1/);
       assert.match(String(input.content), /Do not repeat successful actions/);
+      const verification = createConversationAction({ workspaceId: "default", sessionId: child.session_id,
+        toolCallId: "verify-after-runtime-restored", toolName: "workspace_run_command",
+        arguments: { command: "node", args: ["--check", "outputs/ARCHITECTURE.md"] },
+        idempotencyKey: "architecture-verify-v2", riskLevel: "T2" });
+      completeConversationAction({ action: verification, result: { ok: true, exit_code: 0 } });
       return {
         session: child,
         assistantMessage: createSessionMessage({ session_id: child.session_id, role: "orchestrator", kind: "text", content: { text: '{"result":"verified"}' } }),
@@ -507,6 +575,10 @@ test("Docker unavailability creates one actionable runtime Gate without repeatin
   const blockedNode = getAgentDag("default", dag.dag_id)!.nodes.find((candidate) => candidate.node_id === node.node_id)!;
   assert.equal(blockedNode.status, "blocked");
   assert.equal(blockedNode.metadata.error_code, "workspace_command_docker_unavailable");
+  if (consumer) {
+    assert.equal(getAgentDag("default", dag.dag_id)!.nodes.find(candidate => candidate.node_id === consumer.node.node_id)!.status, "queued");
+    assert.equal(consumerCalls, 0);
+  }
 
   const stillBlocked = await runner.run({ workspaceId: "default", dagId: dag.dag_id });
   assert.equal(stillBlocked.status, "waiting_human");
@@ -515,10 +587,177 @@ test("Docker unavailability creates one actionable runtime Gate without repeatin
 
   resolveAgentDagGate({ workspaceId: "default", gateId: runtimeGates[0]!.gate_id, approved: true, resolvedBy: "test" });
   const resumed = await runner.run({ workspaceId: "default", dagId: dag.dag_id });
-  assert.equal(resumed.status, "completed");
+  assert.equal(resumed.status, "completed", JSON.stringify(getAgentDag("default", dag.dag_id)!.nodes.map(item => ({ status: item.status, metadata: item.metadata }))));
   assert.equal(calls, 2);
+  assert.equal(childSessions.size, 1, "runtime recovery must reuse the original child conversation");
   assert.equal(successfulWriteCount, 1, "the successful Workspace write must not be repeated after recovery");
   assert.equal(getAgentTask("default", node.task_id)!.status, "completed");
+  assert.equal(consumerCalls, consumer ? 1 : 0);
+});
+
+test("approved runtime Gate wakes the active pool without waiting for a sibling or dispatching twice", async () => {
+  resetTestRoot();
+  const { dag, node } = createWorkspaceDagFixture();
+  const sibling = addAgentDagTask({ dag, name: "Slow sibling", objective: "Independent work",
+    binding: getAgentTask("default", node.task_id)!.binding_snapshot, idempotencyKey: "slow-sibling" });
+  const task = getAgentTask("default", node.task_id)!;
+  const gate = createAgentDagGate({ dag, node, task, config: { gate_type: "approval", category: RUNTIME_GATE_CATEGORY,
+    prompt: "Restore runtime", input_schema: {}, auto_resume: true } });
+  node.status = "blocked";
+  node.metadata.workspace_runtime_gate_id = gate.gate_id;
+  task.status = "blocked";
+  saveAgentTask(task, { recovery: true });
+  saveAgentDag(dag, { recovery: true });
+  let releaseSibling!: () => void;
+  const siblingPending = new Promise<void>((resolve) => { releaseSibling = resolve; });
+  let siblingStarted!: () => void;
+  const started = new Promise<void>((resolve) => { siblingStarted = resolve; });
+  let writerStarted!: () => void;
+  const writer = new Promise<void>((resolve) => { writerStarted = resolve; });
+  let writerCalls = 0;
+  const runner = new AgentDagRunner({ turnHandler: async (input) => {
+    const child = getSession(input.sessionId)!;
+    if (child.metadata.agent_task_id === sibling.task.task_id) {
+      siblingStarted();
+      await siblingPending;
+    } else {
+      writerCalls += 1;
+      writerStarted();
+    }
+    return { session: child, assistantMessage: createSessionMessage({ session_id: child.session_id,
+      role: "orchestrator", kind: "text", content: { text: "Work complete." } }) };
+  } });
+  const running = runner.run({ workspaceId: "default", dagId: dag.dag_id });
+  try {
+    await started;
+    resolveAgentDagGate({ workspaceId: "default", gateId: gate.gate_id, approved: true, resolvedBy: "test" });
+    await Promise.all(Array.from({ length: 5 }, () => runner.run({ workspaceId: "default", dagId: dag.dag_id })));
+    await Promise.race([writer, new Promise((_, reject) => setTimeout(() => reject(new Error("Runtime recovery waited for the unrelated sibling")), 2000))]);
+    assert.equal(writerCalls, 1);
+  } finally {
+    releaseSibling();
+    await running;
+  }
+  assert.equal(getAgentDag("default", dag.dag_id)!.status, "completed");
+});
+
+test("standalone checkpoint resume cannot bypass DAG ownership or its pending Gate", async () => {
+  resetTestRoot();
+  const { dag, session } = createWorkspaceDagFixture();
+  const child = createSession({ title: "DAG child", created_by: "test" });
+  child.metadata = { ...child.metadata, subagent: true, agent_dag_id: dag.dag_id, parent_session_id: session.session_id };
+  saveSession(child);
+  const message = createSessionMessage({ session_id: child.session_id, role: "user", kind: "text", content: { text: "Work" } });
+  const checkpoint = transitionTaskCheckpoint(beginTaskCheckpoint({ session: child, sourceUserMessageId: message.message_id }),
+    { status: "resumable", reason: "workspace_interrupted" });
+  const server = await startTestServer({ conversation: { fetchImpl: async () => { throw new Error("No Provider call is authorized"); } } });
+  try {
+    await server.app.locals.recoverConversationCheckpoints(undefined, child.session_id);
+    assert.equal(getLatestTaskCheckpoint(child.session_id)!.version, checkpoint.version, "standalone recovery must not mutate a DAG-owned checkpoint");
+    const response = await postJson(`${server.baseUrl}/api/sessions/${child.session_id}/checkpoints/${checkpoint.checkpoint_id}/resume`, {});
+    assert.equal(response.status, 409);
+    assert.equal(response.body.code, "agent_dag_recovery_owned");
+    assert.equal(response.body.dag_id, dag.dag_id);
+    assert.equal(getLatestTaskCheckpoint(child.session_id)!.status, "resumable");
+  } finally { await server.close(); }
+});
+
+test("a runtime-blocked child is re-admitted in the same pool and resumes its waiting checkpoint once", async () => {
+  resetTestRoot();
+  const { dag, node } = createWorkspaceDagFixture();
+  const sibling = addAgentDagTask({ dag, name: "Independent sibling", objective: "Independent work",
+    binding: getAgentTask("default", node.task_id)!.binding_snapshot, idempotencyKey: "runtime-sibling" });
+  let releaseSibling!: () => void;
+  const pending = new Promise<void>((resolve) => { releaseSibling = resolve; });
+  let recovered!: () => void;
+  const resumed = new Promise<void>((resolve) => { recovered = resolve; });
+  const childIds = new Set<string>();
+  let calls = 0;
+  const runner = new AgentDagRunner({ turnHandler: async (input) => {
+    const child = getSession(input.sessionId)!;
+    if (child.metadata.agent_task_id === sibling.task.task_id) {
+      await pending;
+    } else {
+      calls += 1;
+      childIds.add(input.sessionId);
+      if (calls === 1) {
+        const message = createSessionMessage({ session_id: input.sessionId, role: "user", kind: "text", content: { text: input.content } });
+        transitionTaskCheckpoint(beginTaskCheckpoint({ session: child, sourceUserMessageId: message.message_id }),
+          { status: "waiting_human", reason: "workspace_interrupted" });
+        const command = createConversationAction({ workspaceId: "default", sessionId: input.sessionId, toolName: "workspace_run_command",
+          toolCallId: "blocked-runtime", idempotencyKey: "runtime-first", arguments: { command: "node", args: ["--version"] }, riskLevel: "T2" });
+        completeConversationAction({ action: command, result: { ok: false, code: "workspace_command_docker_unavailable" }, errorCode: "workspace_command_docker_unavailable" });
+        return { session: child, assistantMessage: createSessionMessage({ session_id: input.sessionId, role: "orchestrator", kind: "text", content: { text: "Runtime unavailable" } }),
+          providerEvidence: { completion_contract: { status: "incomplete", reason: "workspace_command_docker_unavailable" } } as never };
+      }
+      assert.equal(input.resumeLatestUser, true);
+      const checkpoint = getLatestTaskCheckpoint(input.sessionId)!;
+      assert.equal(checkpoint.status, "resumable");
+      beginTaskCheckpoint({ session: child, sourceUserMessageId: checkpoint.source_user_message_id, resumeFrom: checkpoint });
+      const command = createConversationAction({ workspaceId: "default", sessionId: input.sessionId, toolName: "workspace_run_command",
+        toolCallId: "restored-runtime", idempotencyKey: "runtime-second", arguments: { command: "node", args: ["--version"] }, riskLevel: "T2" });
+      completeConversationAction({ action: command, result: { ok: true, exit_code: 0 } });
+      recovered();
+    }
+    return { session: child, assistantMessage: createSessionMessage({ session_id: input.sessionId, role: "orchestrator", kind: "text", content: { text: "Complete" } }) };
+  } });
+  const execution = runner.run({ workspaceId: "default", dagId: dag.dag_id });
+  try {
+    let gate = pendingRuntimeGates(dag.dag_id)[0];
+    for (let attempt = 0; !gate && attempt < 100; attempt += 1) {
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      gate = pendingRuntimeGates(dag.dag_id)[0];
+    }
+    assert.ok(gate);
+    resolveAgentDagGate({ workspaceId: "default", gateId: gate.gate_id, approved: true, resolvedBy: "test" });
+    await Promise.all(Array.from({ length: 3 }, () => runner.run({ workspaceId: "default", dagId: dag.dag_id })));
+    await Promise.race([resumed, new Promise((_, reject) => setTimeout(() => reject(new Error("Recovered child was not re-admitted")), 2000))]);
+    assert.equal(childIds.size, 1);
+    assert.equal(calls, 2);
+  } finally { releaseSibling(); await execution; }
+  assert.equal(getAgentDag("default", dag.dag_id)!.status, "completed");
+});
+
+test("Session Output lists and previews real sandbox files while the workflow waits for human acceptance", async () => {
+  resetTestRoot();
+  const { dag, node, session } = createWorkspaceDagFixture();
+  const binding = bindWorkspace(session.session_id, "sandbox-write");
+  applyConversationWorkspaceOperations({ session, idempotencyKey: "review-ready-files", operations: [
+    { kind: "write", path: "frontend/index.html", content: "<h1>Ready for acceptance</h1>" },
+    { kind: "write", path: "backend/README.md", content: "# Backend ready\n" },
+  ] });
+  dag.status = "running";
+  saveAgentDag(dag);
+  node.status = "blocked";
+  dag.status = "waiting_human";
+  const task = getAgentTask("default", node.task_id)!;
+  task.status = "blocked";
+  saveAgentTask(task, { recovery: true });
+  const gate = createAgentDagGate({ dag, node, task, config: { gate_type: "approval", prompt: "Business acceptance", input_schema: {}, auto_resume: false } });
+  saveAgentDag(dag, { recovery: true });
+  const server = await startTestServer();
+  try {
+    const detail = await getJson(`${server.baseUrl}/api/sessions/${session.session_id}`);
+    assert.equal(detail.status, 200);
+    assert.equal(detail.body.workspace_change_set, null);
+    assert.equal(conversationSandboxFiles(getSession(session.session_id)!).length, 2, "sandbox files still exist after projection");
+    assert.equal(detail.body.workspace_sandbox_files.length, 2, JSON.stringify({ workspace_id: detail.body.session.workspace_id,
+      owner: detail.body.session.metadata?.coding_workspace_owner_session_id, status: getConversationCodingTransaction(session.session_id)?.status }));
+    const transactionId = detail.body.workspace_sandbox_files[0].transaction_id;
+    const uri = `${server.baseUrl}/api/sessions/${session.session_id}/workspace-sandbox-file?path=backend%2FREADME.md&transaction_id=${transactionId}`;
+    const preview = await getJson(uri);
+    assert.equal(preview.status, 200);
+    assert.equal(preview.body.content, "# Backend ready\n");
+    assert.equal(preview.body.sandbox_preview, true);
+    const download = await fetch(`${uri}&download=1`);
+    assert.equal(await download.text(), "# Backend ready\n");
+    assert.match(download.headers.get("content-disposition")!, /^attachment;/);
+    assert.equal(fs.existsSync(path.join(binding.root_path, "backend/README.md")), false);
+    assert.equal(listAgentDagGates("default", dag.dag_id).find(item => item.gate_id === gate.gate_id)!.status, "pending");
+  } finally {
+    await server.close();
+    fs.rmSync(binding.root_path, { recursive: true, force: true });
+  }
 });
 
 test("legacy completion-limit blocks caused by Docker unavailability migrate fail-closed to a runtime Gate", async () => {

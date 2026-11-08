@@ -373,6 +373,7 @@ export interface RuntimeWorkerJob<TEnvelope = Record<string, unknown>> {
   /** The worker is an explicit execution boundary, never an inferred one. */
   execution_boundary?: "runtime-worker";
   turn_contract?: RuntimeTurnContract;
+  tool_bridge?: RuntimeWorkerToolBridgeManifest;
   trace_context: {
     run_id: string;
     node_run_id: string;
@@ -497,7 +498,52 @@ export interface HarnessClient {
     job: RuntimeWorkerJob,
     emit: (event: HarnessEvidenceEvent) => Promise<void>,
     signal: AbortSignal,
+    context?: { executeTool: RuntimeWorkerToolExecutor },
   ): Promise<HarnessResult>;
+}
+
+export interface RuntimeWorkerToolCall {
+  call_id: string;
+  tool_name: string;
+  arguments: Record<string, unknown>;
+}
+
+export interface RuntimeWorkerToolResult {
+  content: Record<string, unknown>;
+  is_error: boolean;
+  action_id?: string;
+  /** Transient, bounded screenshot bytes. Never persist in Worker evidence. */
+  images?: Array<{ data: string; mime_type: string; attachment_id: string }>;
+}
+
+export type RuntimeWorkerToolExecutor = (call: RuntimeWorkerToolCall, signal: AbortSignal) => Promise<RuntimeWorkerToolResult>;
+
+/** A scoped routing identity, never a Desktop credential. Authority stays in CP. */
+export interface RuntimeWorkerToolBridgeManifest {
+  bridge_id: string;
+  session_id: string;
+  workspace_id: string;
+  tools: Array<{ name: string; description: string; input_schema: Record<string, unknown> }>;
+}
+
+export interface WorkerToolRequestMessage extends RuntimeSocketMessageBase, RuntimeWorkerToolCall {
+  kind: "worker.tool_request";
+  worker_id: string;
+  job_id: string;
+  run_id: string;
+  node_run_id: string;
+  bridge_id: string;
+  session_id: string;
+  workspace_id: string;
+}
+
+export interface WorkerToolResultMessage extends RuntimeSocketMessageBase {
+  kind: "worker.tool_result";
+  worker_id: string;
+  job_id: string;
+  bridge_id: string;
+  call_id: string;
+  result: RuntimeWorkerToolResult;
 }
 
 export interface WorkerEventBase {
@@ -617,6 +663,7 @@ export interface WorkerMessageAckMessage extends RuntimeSocketMessageBase {
 }
 
 export type WorkerToManagerMessage =
+  | WorkerToolRequestMessage
   | WorkerRegisterMessage
   | WorkerHeartbeatMessage
   | JobAckMessage
@@ -673,6 +720,7 @@ export interface ProtocolErrorMessage extends RuntimeSocketMessageBase {
 }
 
 export type ManagerToWorkerMessage<TEnvelope = Record<string, unknown>> =
+  | WorkerToolResultMessage
   | WorkerRegisteredMessage
   | JobDispatchMessage<TEnvelope>
   | JobControlMessage

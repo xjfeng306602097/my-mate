@@ -5,6 +5,7 @@ import test from "node:test";
 import { fileURLToPath } from "node:url";
 import { createAppRenderHarness, createStudioState } from "./helpers/app-render-harness.mjs";
 import { agentDagGateResolutionPayload } from "../src/task-workspace-model.js";
+import { renderWorkflowGate } from "../src/workflow-gate-view.js";
 
 const testRoot = path.dirname(fileURLToPath(import.meta.url));
 const appSource = fs.readFileSync(path.join(testRoot, "..", "src", "app.js"), "utf8");
@@ -76,9 +77,45 @@ test("task gate submit sends a dispatch receipt abandon decision without wrappin
     body: {
       approved: true,
       response: { source: "task_agent_drawer", approval: true, decision: "abandon" },
+      resume: true,
     },
   }]);
   assert.equal(state.notice, "Abandon request submitted. My Mate will try to resume the workflow.");
+});
+
+test("task input gates submit declared fields, reject blank input, and preserve the draft", async () => {
+  const requests = [];
+  const field = { dataset: { gateId: "gate-time", gateField: "maintenance_window" }, value: "" };
+  const gate = { gate_id: "gate-time", gate_type: "input", input_schema: { type: "object",
+    properties: { maintenance_window: { type: "string", minLength: 1, pattern: "\\S" } }, required: ["maintenance_window"] } };
+  const state = createStudioState({ selectedSessionId: "session-time", workspaceDetail: {
+    session: { session_id: "session-time" }, agent_dag_gates: [gate],
+  } });
+  const harness = createAppRenderHarness({ functions: ["resolveTaskAgentDagGate"],
+    exclude: ["isActionLoading", "setActionLoading", "render", "request", "loadSessionWorkspace", "loadSessions", "loadInbox"],
+    globals: { agentDagGateResolutionPayload, CSS: { escape: value => value },
+      document: { querySelectorAll: selector => selector.startsWith("[data-gate-id=") ? [field] : [] },
+      isActionLoading: () => false, setActionLoading: () => {}, render: () => {},
+      request: async (_url, options) => { requests.push(JSON.parse(options.body)); },
+      loadSessionWorkspace: async () => {}, loadSessions: async () => {}, loadInbox: async () => {},
+    }, state });
+  await harness.fns.resolveTaskAgentDagGate("dag-time", "gate-time");
+  assert.equal(requests.length, 0);
+  assert.match(state.error, /required/u);
+  field.value = "   ";
+  await harness.fns.resolveTaskAgentDagGate("dag-time", "gate-time");
+  assert.equal(requests.length, 0);
+  assert.equal(state.agentOrchestration.gateDrafts[gate.gate_id].fields.maintenance_window, "   ");
+  field.value = "2026年11月8日 22:10–22:25（北京时间）";
+  const html = renderWorkflowGate(gate, { dag_id: "dag-time", nodes: [] }, {
+    escapeHtml: value => String(value ?? ""), taskControls: true,
+    drafts: { [gate.gate_id]: { fields: { maintenance_window: field.value } } },
+  });
+  assert.match(html, /data-gate-field="maintenance_window"/u);
+  assert.match(html, /data-action="resolve-task-agent-dag-gate"/u);
+  assert.ok(html.includes(field.value));
+  await harness.fns.resolveTaskAgentDagGate("dag-time", "gate-time");
+  assert.deepEqual(requests, [{ approved: true, response: { maintenance_window: field.value }, resume: true }]);
 });
 
 test("full DAG view gives a dispatch receipt one explicit abandon action", () => {
@@ -127,7 +164,8 @@ test("full DAG view gives a dispatch receipt one explicit abandon action", () =>
 
   const html = harness.fns.renderAgentRuns();
   assert.match(html, /Previous attempt needs review/);
-  assert.match(html, /no verifiable result\. Abandon it to let My Mate try to resume the workflow\./);
+  assert.match(html, /outcome is unknown/);
+  assert.match(html, /do not repeat an external action blindly/);
   assert.match(html, /data-decision="abandon"/);
   assert.match(html, /Abandon previous attempt/);
   assert.doesNotMatch(html, /data-agent-gate-response="gate-receipt"/);
@@ -136,13 +174,13 @@ test("full DAG view gives a dispatch receipt one explicit abandon action", () =>
 
 test("full DAG submit keeps the explicit abandon decision above any stale response field", async () => {
   const requests = [];
-  const state = createStudioState({ agentOrchestration: { detail: null, saving: false, error: null } });
+  const state = createStudioState({ agentOrchestration: { detail: { gates: [{ gate_id: "gate-receipt", gate_type: "input", category: "dispatch_receipt" }] }, saving: false, error: null } });
   const harness = createAppRenderHarness({
     functions: ["resolveAgentDagGateFromStudio"],
     exclude: ["render", "request", "refreshAgentOrchestration"],
     globals: {
       CSS: { escape: (value) => value },
-      document: { querySelector: () => ({ value: '{"decision":"continue"}' }) },
+      document: { querySelectorAll: () => [{ dataset: { agentGateResponse: "gate-receipt" }, value: '{"decision":"continue"}' }] },
       render: () => {},
       request: async (url, options) => { requests.push({ url, body: JSON.parse(options.body) }); },
       refreshAgentOrchestration: async () => {},
@@ -154,6 +192,6 @@ test("full DAG submit keeps the explicit abandon decision above any stale respon
 
   assert.deepEqual(requests, [{
     url: "/api/agent-dags/dag-receipt/gates/gate-receipt/resolve",
-    body: { approved: true, response: { decision: "abandon" } },
+    body: { approved: true, response: { decision: "abandon" }, resume: true },
   }]);
 });

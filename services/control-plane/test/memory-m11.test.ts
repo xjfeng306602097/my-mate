@@ -36,7 +36,7 @@ test("M11 projects controlled Team Memory into target snapshots and routes sugge
   seedWorkspaces();
   const setup = workspace("alpha", () => {
     const collection = createMemoryCollection({ name: "Release Team", kind: "team", member_workspace_ids: ["beta"] });
-    const memory = createMemory({ content: "Orion release reviews require rollback and verification evidence.", tags: ["orion", "release"] });
+    const memory = createMemory({ kind: "convention", content: "Orion release reviews require rollback and verification evidence.", tags: ["orion", "release"] });
     const share = createMemoryShare({
       collection_id: collection.collection_id,
       memory_id: memory.memory_id,

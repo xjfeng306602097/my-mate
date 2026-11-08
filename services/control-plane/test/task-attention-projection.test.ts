@@ -43,6 +43,21 @@ test("task attention does not invent a user wait for active execution", () => {
   assert.equal(result.actionable, false);
 });
 
+test("DAG budget pause outranks a historical plan approval checkpoint", () => {
+  const result = projectTaskAttention({
+    sessionStatus: "waiting_human", dagStatus: "waiting_human",
+    dagBlockingReason: { code: "budget_exhausted", message: "Token budget exhausted.",
+      required_action: "Increase the DAG budget or remove unfinished work, then resume.", retryable: true, resume_token: "dag:6:10", details: {} },
+    checkpoint: { status: "waiting_human", reason: "waiting_approval", next_action: "Approve the plan to start.",
+      last_error_code: null, last_error_message: null, provider_state: null },
+  });
+  assert.equal(result.source, "execution");
+  assert.equal(result.reason, "budget_exhausted");
+  assert.equal(result.category, "loop_limit");
+  assert.match(result.next_action || "", /Increase the DAG budget/);
+  assert.doesNotMatch(result.next_action || "", /approve/i);
+});
+
 test("task attention classifies a resumable completion contract as verification", () => {
   const result = projectTaskAttention({
     checkpoint: {

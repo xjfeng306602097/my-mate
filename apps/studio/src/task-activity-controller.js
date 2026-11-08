@@ -130,9 +130,9 @@ export function createTaskActivityController(dependencies) {
     renderInspection();
   }
 
-  function toggleTimelineExpanded() {
+  function toggleTimelineItems() {
     const ui = getUi();
-    setUi(setTaskActivityExpanded(ui, ui?.taskTimelineExpanded !== true));
+    setUi({ ...ui, taskTimelineExpanded: true, taskTimelineShowAll: ui?.taskTimelineShowAll !== true });
     renderInspection();
   }
 
@@ -146,6 +146,6 @@ export function createTaskActivityController(dependencies) {
     openWorkflowInspection,
     selectTimelineFilter,
     setTimelineExpanded,
-    toggleTimelineExpanded,
+    toggleTimelineItems,
   };
 }

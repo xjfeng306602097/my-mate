@@ -25,6 +25,17 @@ export function filterWorkboardFileDeliverables(items) {
   ));
 }
 
+export function sessionArtifactReference(uri) {
+  if (!String(uri || "").startsWith("/api/")) return null;
+  try {
+    const pathname = new URL(uri, "http://studio.local").pathname;
+    const match = /^\/api\/sessions\/([^/]+)\/artifacts\/([^/]+)\/download$/u.exec(pathname);
+    return match ? { sessionId: decodeURIComponent(match[1]), artifactId: decodeURIComponent(match[2]) } : null;
+  } catch {
+    return null;
+  }
+}
+
 export function isGeneratedFileChangeSet(changeSet) {
   if (changeSet?.origin === "artifact") return true;
   return changeSet?.origin === "conversation" && changeSet.changes?.length > 0 &&

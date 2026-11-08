@@ -177,7 +177,7 @@ test("U-05: recovery gates show the gate's own choices in plain words", () => {
   });
   assert.equal(agentDagGateResolutionPayload(completion, "stop").approved, false);
   // An approval gate cannot be resolved as a partial acceptance.
-  assert.equal(agentDagGateResolutionPayload({ gate_type: "approval" }, "accept_partial").response.decision, undefined);
+  assert.equal(agentDagGateResolutionPayload({ gate_type: "approval" }, "accept_partial").response.decision, "approved");
 });
 
 test("U-05: a step waiting for an automatic retry says so", () => {

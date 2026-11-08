@@ -1,8 +1,9 @@
 import assert from "node:assert/strict";
 import fs from "node:fs";
+import http from "node:http";
 import os from "node:os";
 import path from "node:path";
-import test from "node:test";
+import test, { afterEach } from "node:test";
 import { RUNTIME_WORKER_IMAGE } from "../src/config.js";
 import { getBrowserPreview } from "../src/browser-preview-store.js";
 import { listPendingServicePreviews } from "../src/browser-preview-store.js";
@@ -13,6 +14,7 @@ import {
   startWorkspaceService,
   stopWorkspaceService,
   workspaceServiceStatus,
+  reconcileWorkspaceServiceNetworks,
 } from "../src/workspace-service-runner.js";
 import { resetTestRoot } from "./helpers.js";
 
@@ -21,14 +23,38 @@ interface DockerCall {
   args: string[];
 }
 
-function dockerMock(initialState: { Running: boolean; ExitCode?: number }) {
+const serviceServers = new Set<http.Server>();
+afterEach(async () => {
+  await Promise.all([...serviceServers].map((server) => new Promise<void>((resolve, reject) => {
+    server.closeAllConnections();
+    server.close((error) => error ? reject(error) : resolve());
+  })));
+  serviceServers.clear();
+});
+
+function dockerMock(initialState: { Running: boolean; ExitCode?: number }, options: { readyOnInspect?: number; exitOnInspect?: number } = {}) {
   const calls: DockerCall[] = [];
   const state = { ...initialState };
+  let hostPort = 0;
+  let inspections = 0;
+  let server: http.Server | undefined;
   const execDocker = async (_bin: string, args: string[]) => {
     const command = args[0];
     calls.push({ command, args });
-    if (command === "run") return { stdout: "container-id-123", stderr: "" };
-    if (command === "inspect") return { stdout: JSON.stringify(state), stderr: "" };
+    if (command === "run") {
+      if (args.includes("-p")) hostPort = Number(args[args.indexOf("-p") + 1].split(":")[1]);
+      return { stdout: "container-id-123", stderr: "" };
+    }
+    if (command === "inspect") {
+      inspections += 1;
+      if (options.exitOnInspect && inspections >= options.exitOnInspect) state.Running = false;
+      if (hostPort && state.Running && !server && inspections >= (options.readyOnInspect || 1)) {
+        server = http.createServer((_request, response) => response.end("ready"));
+        serviceServers.add(server);
+        await new Promise<void>((resolve) => server!.listen(hostPort, "127.0.0.1", resolve));
+      }
+      return { stdout: JSON.stringify(state), stderr: "" };
+    }
     if (command === "logs") return { stdout: "service stdout", stderr: "service stderr" };
     if (command === "rm") return { stdout: "", stderr: "" };
     return { stdout: "", stderr: "" };
@@ -53,6 +79,30 @@ function fixture() {
   return { root, session };
 }
 
+test("restricted Service shares a confirmed namespace, publishes only on the keeper, and releases both on stop", async () => {
+  const { session } = fixture(); const { execDocker, calls } = dockerMock({ Running: true });
+  const oldProfile = process.env.MY_MATE_EXECUTION_PROFILE, oldAllowlist = process.env.MY_MATE_EXECUTION_EGRESS_ALLOWLIST;
+  process.env.MY_MATE_EXECUTION_PROFILE = "restricted"; process.env.MY_MATE_EXECUTION_EGRESS_ALLOWLIST = "203.0.113.10:443";
+  try {
+    const result = await startWorkspaceService({ session, idempotencyKey: "restricted", command: "node", args: ["server.js"], port: 3000, execDocker });
+    const launches = calls.filter(call => call.command === "run");
+    assert.equal(launches.length, 2);
+    const keeper = launches[0]!.args[launches[0]!.args.indexOf("--name") + 1]!;
+    assert.ok(launches[0]!.args.includes("-p")); assert.ok(!launches[1]!.args.includes("-p"));
+    assert.ok(launches[1]!.args.includes(`container:${keeper}`));
+    assert.ok(!launches[1]!.args.includes("NET_ADMIN")); assert.ok(launches[1]!.args.includes("--read-only"));
+    assert.equal(getWorkspaceService(String(result.service_id))?.network_keeper, keeper);
+    reconcileWorkspaceServiceNetworks([keeper]);
+    assert.equal(getWorkspaceService(String(result.service_id))?.status, "crashed");
+    assert.equal(getBrowserPreview(session.session_id, String(result.preview_session_id))?.status, "closed");
+    await stopWorkspaceService({ session, serviceId: String(result.service_id), execDocker });
+    assert.ok(calls.some(call => call.command === "rm" && call.args.at(-1) === keeper));
+  } finally {
+    if (oldProfile === undefined) delete process.env.MY_MATE_EXECUTION_PROFILE; else process.env.MY_MATE_EXECUTION_PROFILE = oldProfile;
+    if (oldAllowlist === undefined) delete process.env.MY_MATE_EXECUTION_EGRESS_ALLOWLIST; else process.env.MY_MATE_EXECUTION_EGRESS_ALLOWLIST = oldAllowlist;
+  }
+});
+
 test("workspace_start_service runs a detached loopback container and registers an origin-only preview", async () => {
   const { session } = fixture();
   const { execDocker, calls } = dockerMock({ Running: true });
@@ -62,7 +112,7 @@ test("workspace_start_service runs a detached loopback container and registers a
     command: "node",
     args: ["server.js", "--port", "3000"],
     port: 3000,
-    env: { PORT: "3000" },
+    env: { PORT: "3000", npm_config_include: "dev" },
     execDocker,
   });
   assert.equal(result.ok, true);
@@ -82,11 +132,87 @@ test("workspace_start_service runs a detached loopback container and registers a
   assert.equal(runCall.args[runCall.args.indexOf("--entrypoint") + 1], "node");
   assert.ok(runCall.args.includes("server.js"));
   assert.ok(runCall.args.includes(RUNTIME_WORKER_IMAGE));
+  assert.ok(runCall.args.includes("npm_config_include=dev"));
 
   const record = getWorkspaceService(String(result.service_id));
   assert.equal(record?.status, "running");
   assert.equal(record?.session_id, session.session_id);
   assert.equal(listPendingServicePreviews("desktop-service-test").length, 1);
+});
+
+test("workspace_start_service waits for HTTP on the published port and accepts container-absolute cwd", async () => {
+  const { session } = fixture();
+  const { execDocker, calls } = dockerMock({ Running: true }, { readyOnInspect: 2 });
+  const result = await startWorkspaceService({
+    session, idempotencyKey: "delayed-http", command: "node", port: 3000, cwd: "/workspace/frontend", execDocker,
+  });
+  assert.equal(calls.filter((call) => call.command === "inspect").length, 2);
+  const runArgs = calls.find((call) => call.command === "run")!.args;
+  assert.equal(runArgs[runArgs.indexOf("--workdir") + 1], "/workspace/frontend");
+  assert.equal((await fetch(String(result.url))).status, 200);
+});
+
+test("service readiness releases the response without waiting for body cancellation", async () => {
+  const { session } = fixture();
+  const { execDocker } = dockerMock({ Running: true });
+  const originalFetch = globalThis.fetch;
+  let requestSignal: AbortSignal | null | undefined;
+  let releaseBody!: () => void;
+  const bodyCancellation = new Promise<void>((resolve) => { releaseBody = resolve; });
+  globalThis.fetch = async (_url, init) => {
+    requestSignal = init?.signal;
+    return new Response(new ReadableStream({ cancel: () => bodyCancellation }));
+  };
+  const operation = startWorkspaceService({ session, idempotencyKey: "stalled-response-body", command: "node", port: 3000, execDocker });
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    const result = await Promise.race([
+      operation,
+      new Promise<never>((_resolve, reject) => { timer = setTimeout(() => reject(new Error("Readiness waited for response body cancellation.")), 1_500); }),
+    ]);
+    assert.equal(result.status, "running");
+    assert.equal(requestSignal?.aborted, true, "the readiness request must release its response body");
+  } finally {
+    clearTimeout(timer);
+    releaseBody();
+    globalThis.fetch = originalFetch;
+    await operation.catch(() => {});
+  }
+});
+
+test("a process that exits after Running cannot publish or replace a Preview", async () => {
+  const { session } = fixture();
+  const previous = await startWorkspaceService({
+    session, idempotencyKey: "previous", command: "node", port: 3000, cwd: "/workspace",
+    execDocker: dockerMock({ Running: true }).execDocker,
+  });
+  const failing = dockerMock({ Running: true, ExitCode: 1 }, { readyOnInspect: 3, exitOnInspect: 2 });
+  await assert.rejects(startWorkspaceService({
+    session, idempotencyKey: "running-then-crash", command: "node", port: 3001, execDocker: failing.execDocker,
+  }), (error: Error & { code?: string }) => error.code === "workspace_service_start_failed");
+  assert.equal(listAllWorkspaceServices().length, 1);
+  assert.equal(getBrowserPreview(session.session_id, String(previous.preview_session_id))?.status, "ready");
+  assert.ok(failing.calls.some((call) => call.command === "rm"));
+});
+
+test("workspace_start_service rejects cwd outside the workspace before dispatch", async () => {
+  const { session } = fixture();
+  const { execDocker, calls } = dockerMock({ Running: true });
+  for (const cwd of ["../outside", "/workspace/../outside", "/etc"]) {
+    await assert.rejects(startWorkspaceService({
+      session, idempotencyKey: "invalid-cwd", command: "node", port: 3000, cwd, execDocker,
+    }), /cwd must stay inside/u);
+  }
+  assert.equal(calls.length, 0);
+});
+
+test("workspace_start_service rejects invalid environment names before dispatch", async () => {
+  const { session } = fixture();
+  const { execDocker, calls } = dockerMock({ Running: true });
+  await assert.rejects(startWorkspaceService({
+    session, idempotencyKey: "invalid-env", command: "node", port: 3000, env: { "BAD-NAME": "no" }, execDocker,
+  }), /Service environment contains an invalid entry/u);
+  assert.equal(calls.length, 0);
 });
 
 test("workspace_start_service collects logs and removes the container when it exits before ready", async () => {
@@ -211,6 +337,7 @@ test("workspace_service_status reports liveness and marks a vanished container c
   };
   assert.equal(crashed.services[0].status, "crashed");
   assert.equal(getWorkspaceService(serviceId)?.status, "crashed");
+  assert.equal(getBrowserPreview(session.session_id, String(start.preview_session_id))?.status, "closed");
 });
 
 test("service stop and status reject foreign-session service ids", async () => {

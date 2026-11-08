@@ -1,5 +1,5 @@
 import type { Express, Request, Response } from "express";
-import { getConversationToolDefinitions } from "../conversation-tools.js";
+import { getConversationCapabilityToolNames } from "../conversation-tools.js";
 import {
   getDagProposal,
   listSessionDagProposals,
@@ -7,6 +7,7 @@ import {
   updateDagProposal,
 } from "../dag-proposal-store.js";
 import { normalizeDagDefinition, upgradeLegacyDagProposal } from "../orchestration-protocol.js";
+import { modelRequirementForAssignmentEdit } from "../proposal-model-choice.js";
 import { getSession, saveSession } from "../session-store.js";
 import { assertTaskExecutionRouteAllowsOrchestration } from "../task-execution-route.js";
 import type {
@@ -191,7 +192,7 @@ export function registerProposalReviewRoutes(
     const refreshed = refreshDagProposalCapabilityPlan({
       proposal,
       workspaceId: session.workspace_id || "default",
-      availableToolNames: getConversationToolDefinitions(session.workspace_id || "default").map((tool) => tool.name),
+      availableToolNames: getConversationCapabilityToolNames(session.workspace_id || "default"),
     });
     return res.json({ proposal: refreshed.proposal, capability_plan: refreshed.plan });
   });
@@ -255,8 +256,14 @@ export function registerProposalReviewRoutes(
               return { description: value };
             }
           };
+          const modelRequirement = modelRequirementForAssignmentEdit({
+            node,
+            incoming: assignment,
+            previous: current.assignments.find((item) => item.node_id === node.node_id),
+          });
           return {
             ...node,
+            ...(modelRequirement ? { model_requirement: modelRequirement } : {}),
             agent_selector: node.agent_selector ? {
               ...node.agent_selector,
               agent_id: assignment.agent_id,
@@ -285,7 +292,7 @@ export function registerProposalReviewRoutes(
     const refreshed = refreshDagProposalCapabilityPlan({
       proposal,
       workspaceId: session.workspace_id || "default",
-      availableToolNames: getConversationToolDefinitions(session.workspace_id || "default").map((tool) => tool.name),
+      availableToolNames: getConversationCapabilityToolNames(session.workspace_id || "default"),
     });
     return res.json({ proposal: refreshed.proposal, capability_plan: refreshed.plan });
   });

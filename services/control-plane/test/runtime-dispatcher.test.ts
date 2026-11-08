@@ -116,6 +116,7 @@ test("WorkerRuntimeDispatcher maps pause to a labelled recoverable cancellation"
   const workerHub = {
     setEventHandler() {},
     setStaleHandler() {},
+    invalidateJobToolBridge() {},
     sendControl(input: Record<string, unknown>) {
       controls.push(input);
       return true;
@@ -166,6 +167,7 @@ test("WorkerRuntimeDispatcher cleans up an accepted job when cancellation contro
   const workerHub = {
     setEventHandler() {},
     setStaleHandler() {},
+    invalidateJobToolBridge() {},
     sendControl() { return false; },
   } as unknown as RuntimeWorkerHub;
   const provisioner: NodeProvisioner = {
@@ -232,6 +234,7 @@ test("WorkerRuntimeDispatcher replays a delivered cancellation after a late disp
   const workerHub = {
     setEventHandler() {},
     setStaleHandler() {},
+    invalidateJobToolBridge() {},
     sendControl(input: Record<string, unknown>) { controls.push(input); return true; },
     async dispatchJob() {
       dispatchStarted();
@@ -302,6 +305,7 @@ test("WorkerRuntimeDispatcher keeps a terminal release when an older cancellatio
   const workerHub = {
     setEventHandler() {},
     setStaleHandler() {},
+    invalidateJobToolBridge() {},
     setTerminalEventHandler(handler: (event: unknown) => Promise<void>) { terminalHandler = handler; },
     sendControl() { return false; },
   } as unknown as RuntimeWorkerHub;
@@ -421,6 +425,7 @@ test("WorkerRuntimeDispatcher executes low-risk local jobs without provisioning 
   const workerHub = {
     setEventHandler() {},
     setStaleHandler() {},
+    invalidateJobToolBridge() {},
   } as unknown as RuntimeWorkerHub;
   const provisioner: NodeProvisioner = {
     kind: "test-provisioner",
@@ -450,6 +455,7 @@ test("WorkerRuntimeDispatcher rejects finite-budget opaque harnesses before leas
   const workerHub = {
     setEventHandler() {},
     setStaleHandler() {},
+    invalidateJobToolBridge() {},
   } as unknown as RuntimeWorkerHub;
   const provisioner: NodeProvisioner = {
     kind: "test-provisioner",
@@ -481,6 +487,7 @@ test("WorkerRuntimeDispatcher keeps finite-budget Claude SDK jobs on a Worker on
   const workerHub = {
     setEventHandler() {},
     setStaleHandler() {},
+    invalidateJobToolBridge() {},
   } as unknown as RuntimeWorkerHub;
   const provisioner: NodeProvisioner = {
     kind: "test-provisioner",
@@ -718,6 +725,7 @@ test("DockerWorkerProvisioner builds an isolated worker container and filters se
         workspaceAccess: "scoped_write",
         temporaryFilesystem: "/tmp:rw,noexec,nosuid,size=512m",
         cacheWritable: true,
+        nativeSandbox: "landlock",
       },
       capabilities: { dropAll: true, noNewPrivileges: true },
       resources: { memory: "768m", cpus: "1.5", pids: "128" },
@@ -1456,6 +1464,7 @@ test("WorkerRuntimeDispatcher releases provisioned workers when capability or AC
   const workerHub = {
     setEventHandler() {},
     setStaleHandler() {},
+    invalidateJobToolBridge() {},
     async dispatchJob() {
       dispatchCalls += 1;
       return {
@@ -1567,6 +1576,7 @@ test("WorkerRuntimeDispatcher commits the lease before a fast terminal worker ev
   const workerHub = {
     setEventHandler() {},
     setStaleHandler() {},
+    invalidateJobToolBridge() {},
     setTerminalEventHandler(handler: (event: unknown) => Promise<void>) {
       terminalHandler = handler;
     },
@@ -1704,6 +1714,7 @@ test("WorkerRuntimeDispatcher resumes a persisted native human gate on its activ
   const workerHub = {
     setEventHandler() {},
     setStaleHandler() {},
+    invalidateJobToolBridge() {},
     sendControl(input: Record<string, unknown>) {
       controls.push(input);
       return true;

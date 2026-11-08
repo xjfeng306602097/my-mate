@@ -17,6 +17,11 @@ const runtimeRoot = path.join(repoRoot, "apps", "desktop", "runtime");
 const runtimeManifestPath = path.join(runtimeRoot, "runtime-manifest.json");
 const required = [
   "runtime-manifest.json",
+  "LICENSE",
+  "THIRD_PARTY_NOTICES.md",
+  "packages/execution-runtime/package.json",
+  "packages/execution-runtime/dist/process-output.js",
+  "packages/execution-runtime/dist/native-sandbox.js",
   "services/control-plane/dist/src/server.js",
   "services/control-plane/dist/src/db/migrations/0001-system.sql",
   "services/api-gateway/dist/src/server.js",

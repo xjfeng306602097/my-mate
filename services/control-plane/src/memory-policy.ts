@@ -44,7 +44,18 @@ export function latestUserMemoryEvidence(sessionId: string): {
 }
 
 const REMEMBER_INTENT = /(?:\b(?:remember|memorize|save this|keep (?:this|that) in mind|do not forget|don't forget)\b|记住|帮我记|请记|记下来|保存.{0,8}记忆|以后.{0,12}(?:都|请|要)|下次.{0,12}记得)/iu;
-const FORGET_INTENT = /(?:\b(?:forget|remove|delete|clear)\b.{0,24}\bmemor(?:y|ies)\b|\bdo not remember\b|\bdon't remember\b|忘记|别记|不要记|删除.{0,12}记忆|清除.{0,12}记忆)/iu;
+const FORGET_INTENT = /(?:\b(?:forget|remove|delete|clear)\b.{0,24}(?:\bmemor(?:y|ies)\b|记忆)|\bdo not remember\b|\bdon't remember\b|忘记|忘掉|别记|不要记|(?:删除|删掉|清除).{0,24}(?:记忆|memor(?:y|ies))|(?:记忆|memor(?:y|ies)).{0,24}(?:删除|删掉|清除))/iu;
+const NEGATED_FORGET_INTENT = /\b(?:do not|don't|never)\s+(?:delete|remove|clear|forget)\b|(?:不要|别|不用|无需|不需要|不想|不希望|不能|不可以|不)[^。！？!?\n，,]{0,48}(?:删除|删掉|移除|清除|忘记|忘掉)/iu;
+
+export function explicitMemoryManagement(session: SessionRecord, operation: "update" | "restore" | "cleanup" | "consolidate"): boolean {
+  const text = latestUserMemoryEvidence(session.session_id).text;
+  if (/(?:不要|别|无需|不用|不需要|不想|不希望|不能|不可以|不)[^。！？!?\n，,]{0,48}(?:修改|更新|更正|编辑|恢复|清理|清洗|去重|整理|合并)|\b(?:do not|don't|never)\s+(?:update|edit|restore|clean|deduplicate|consolidate|merge)/iu.test(text)) return false;
+  const verb = operation === "update" ? /修改|更新|更正|编辑|改成|\b(?:update|edit|correct|replace)\b/iu
+    : operation === "restore" ? /恢复|还原|撤销删除|\b(?:restore|undelete)\b/iu
+    : operation === "consolidate" ? /整理|合并|归并|巩固|\b(?:consolidate|merge|tidy|organi[sz]e)\b/iu
+    : /清理|清洗|去重|删除.{0,12}(?:重复|过期)|\b(?:clean(?:up)?|deduplicate|remove duplicates)\b/iu;
+  return /记忆|memory|memories/iu.test(text) && verb.test(text);
+}
 
 export function resolveMemorySourceOrigin(
   session: SessionRecord,
@@ -52,8 +63,8 @@ export function resolveMemorySourceOrigin(
 ): { origin: "explicit_user" | "inferred"; messageId: string | null } {
   const evidence = latestUserMemoryEvidence(session.session_id);
   const explicit = operation === "delete"
-    ? FORGET_INTENT.test(evidence.text)
-    : REMEMBER_INTENT.test(evidence.text);
+    ? FORGET_INTENT.test(evidence.text) && !NEGATED_FORGET_INTENT.test(evidence.text)
+    : operation === "update" ? explicitMemoryManagement(session, "update") : REMEMBER_INTENT.test(evidence.text);
   return {
     origin: explicit ? "explicit_user" : "inferred",
     messageId: evidence.messageId,

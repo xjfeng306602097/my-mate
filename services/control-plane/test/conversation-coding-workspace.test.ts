@@ -5,10 +5,14 @@ import { createRequire, syncBuiltinESMExports } from "node:module";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
+import { executionOutputDirectory } from "../src/execution-output.js";
 import {
   applyConversationWorkspaceOperations,
   applyConversationWorkspaceOperationsAsync,
   conversationWorkspaceStatus,
+  conversationSandboxFiles,
+  readConversationSandboxFile,
+  ConversationCodingError,
   finalizeConversationCodingTransaction,
   getConversationCodingTransaction,
   reconcileConversationWorkspaceOperation,
@@ -24,9 +28,9 @@ import {
   getJsonStorageBackend,
   setJsonStorageBackend,
 } from "../src/storage-backend.js";
-import { executeConversationTool } from "../src/conversation-tools.js";
-import { generateProviderConversationReply } from "../src/conversation-provider.js";
-import { completeConversationAction, createConversationAction, getConversationAction, listConversationActions, reconcileConversationAction, saveConversationAction } from "../src/conversation-action-store.js";
+import { executeConversationTool, getConversationToolDefinitions } from "../src/conversation-tools.js";
+import { generateProviderConversationReply, terminalWorkspaceInterruption } from "../src/conversation-provider.js";
+import { completeConversationAction, createConversationAction, getConversationAction, listConversationActions, markConversationActionApproved, markConversationActionPendingApproval, reconcileConversationAction, saveConversationAction } from "../src/conversation-action-store.js";
 import { createSession, getSession, saveSession } from "../src/session-store.js";
 import { createSessionMessage } from "../src/session-message-store.js";
 import { beginTaskCheckpoint, getLatestTaskCheckpoint, transitionTaskCheckpoint } from "../src/task-checkpoint-store.js";
@@ -53,6 +57,37 @@ function fixture() {
   });
   return { root, session };
 }
+
+test("output storage failures finalize the command receipt and release its retry key", async () => {
+  const { root, session } = fixture();
+  const output = executionOutputDirectory(session.session_id);
+  try {
+    fs.mkdirSync(path.dirname(output), { recursive: true });
+    fs.writeFileSync(output, "not a directory");
+    const failed = await runConversationWorkspaceCommand({ session, idempotencyKey: "output-disk-failure", command: "node", args: ["-e", "process.exit(1)"], execDocker: async () => {
+      throw Object.assign(new Error("command failed"), { code: 1, stdout: "x".repeat(32 * 1024), stderr: "failure" });
+    } });
+    assert.equal(failed.ok, false);
+    assert.equal(getConversationCodingTransaction(session.session_id)!.operation_ledger.at(-1)?.status, "failed");
+    fs.unlinkSync(output);
+    const retried = await runConversationWorkspaceCommand({ session, idempotencyKey: "output-disk-failure", command: "node", args: ["-e", "process.exit(1)"], execDocker: async () => ({ stdout: "recovered", stderr: "" }) });
+    assert.equal(retried.ok, true);
+    assert.equal(retried.idempotent_replay, false);
+  } finally {
+    if (fs.existsSync(output) && fs.statSync(output).isFile()) fs.unlinkSync(output);
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("Workspace search reports a single-file path as correctable arguments, not an unknown execution failure", async () => {
+  const { root, session } = fixture();
+  try {
+    await assert.rejects(searchConversationWorkspace({ session, path: "src/edit.ts", query: "value" }),
+      error => error instanceof ConversationCodingError && error.code === "invalid_arguments");
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
 
 test("Workspace search skips generated dependency trees and stops at its global scan limit", async () => {
   const { root, session } = fixture();
@@ -298,6 +333,36 @@ test("An empty Workspace operation path is rejected before it creates a coding t
   }
 });
 
+test("Workspace configuration templates share the read/write policy while real secrets remain protected", async () => {
+  const { root, session } = fixture();
+  try {
+    const written = applyConversationWorkspaceOperations({ session, idempotencyKey: "frontend-bootstrap", operations: [
+      { kind: "write", path: "frontend/package.json", content: "{}\n" },
+      { kind: "write", path: "frontend/.env.example", content: "VITE_API_BASE_URL=http://localhost:3000\n" },
+      { kind: "write", path: "frontend/.gitignore", content: ".env.local\n" },
+    ] });
+    assert.equal(written.ok, true);
+    const read = await executeConversationTool({ session, call: { id: "read-template", name: "workspace_read_text",
+      arguments: { path: "frontend/.env.example" } } });
+    assert.equal(read.is_error, false);
+    assert.match(String(read.content.content), /VITE_API_BASE_URL/u);
+    const listed = await executeConversationTool({ session, call: { id: "list-templates", name: "workspace_list",
+      arguments: { path: "frontend" } } });
+    assert.equal(listed.is_error, false);
+    assert.ok((listed.content.entries as { path: string }[]).some(entry => entry.path === "frontend/.env.example"));
+    for (const sensitive of ["frontend/.env", "frontend/.env.local", "frontend/.env.production", "secrets/.env.example", "frontend/key.pem"]) {
+      assert.throws(() => applyConversationWorkspaceOperations({ session, idempotencyKey: `deny-${sensitive}`, operations: [
+        { kind: "write", path: "frontend/should-not-exist.ts", content: "never\n" },
+        { kind: "write", path: sensitive, content: "never\n" },
+      ] }), (error: unknown) => (error as { code?: string }).code === "workspace_path_sensitive" && String(error).includes(sensitive));
+    }
+    const transaction = getConversationCodingTransaction(session.session_id)!;
+    assert.equal(fs.existsSync(path.join(transaction.sandbox_root, "frontend/should-not-exist.ts")), false);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
 test("Conversation coding batch rolls back earlier operations when a later operation fails", () => {
   const { root, session } = fixture();
   try {
@@ -370,6 +435,87 @@ test("failed Workspace operation idempotency keys can be retried and are replace
   }
 });
 
+test("Workspace command tools disclose their real persistence and permission boundaries", () => {
+  const tool = getConversationToolDefinitions().find(item => item.name === "workspace_run_command");
+  assert.ok(tool);
+  assert.match(tool.description, /fresh, non-root container/u);
+  assert.match(tool.description, /\/tmp is disposable and noexec/u);
+  assert.match(tool.description, /inside your writable Workspace scope/u);
+  assert.match(tool.description, /public requires Desktop approval/u);
+});
+
+test("sandbox files are readable before finalization without applying project changes", async () => {
+  const { root, session } = fixture();
+  try {
+    applyConversationWorkspaceOperations({ session, idempotencyKey: "sandbox-preview", operations: [
+      { kind: "write", path: "frontend/index.html", content: "<h1>Ready for review</h1>" },
+      { kind: "write", path: "backend/server.py", content: "print('ready')\n" },
+    ] });
+    const files = conversationSandboxFiles(session);
+    assert.deepEqual(files.map((file) => file.relative_path), ["backend/server.py", "frontend/index.html"]);
+    const file = readConversationSandboxFile(session, "frontend/index.html", files[0]!.transaction_id);
+    assert.equal(file.content.toString(), "<h1>Ready for review</h1>");
+    assert.equal(fs.existsSync(path.join(root, "frontend/index.html")), false);
+    assert.equal(getConversationCodingTransaction(session.session_id)!.status, "active");
+    assert.throws(() => readConversationSandboxFile(session, "../remove.txt", files[0]!.transaction_id));
+    assert.throws(() => readConversationSandboxFile(session, "remove.txt", files[0]!.transaction_id), /not a readable generated/);
+    assert.throws(() => readConversationSandboxFile(session, ".env", files[0]!.transaction_id));
+    assert.throws(() => readConversationSandboxFile(session, "backend/server.py", "stale-transaction"), /no longer available/);
+    const scopes = [{ read_globs: ["frontend/**"], write_globs: [], deny_globs: [] }];
+    assert.deepEqual(conversationSandboxFiles(session, scopes).map((file) => file.relative_path), ["frontend/index.html"]);
+    assert.throws(() => readConversationSandboxFile(session, "backend/server.py", files[0]!.transaction_id, scopes), /frozen read/);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("sandbox preview includes verified same-content writes without exposing untouched source files", () => {
+  const { root, session } = fixture();
+  try {
+    const original = fs.readFileSync(path.join(root, "src/edit.ts"), "utf8");
+    applyConversationWorkspaceOperations({ session, idempotencyKey: "same-content-preview",
+      operations: [{ kind: "write", path: "src/edit.ts", content: original }] });
+    const transaction = getConversationCodingTransaction(session.session_id)!;
+    assert.deepEqual(conversationSandboxFiles(session).map((file) => file.relative_path), ["src/edit.ts"]);
+    assert.equal(readConversationSandboxFile(session, "src/edit.ts", transaction.transaction_id).content.toString(), original);
+    assert.throws(() => readConversationSandboxFile(session, "remove.txt", transaction.transaction_id), /not a readable generated/);
+    assert.equal(fs.readFileSync(path.join(root, "src/edit.ts"), "utf8"), original);
+  } finally { fs.rmSync(root, { recursive: true, force: true }); }
+});
+
+test("frozen template deny is disclosed without broadening permission or creating part of a batch", () => {
+  const { root, session } = fixture();
+  try {
+    const workspaceScopes = [{ read_globs: ["**/*"], write_globs: ["**/*"], deny_globs: ["**/.env.*"] }];
+    assert.throws(() => applyConversationWorkspaceOperations({ session, idempotencyKey: "denied-template",
+      workspaceScopes, operations: [
+        { kind: "write", path: "backend/service.py", content: "print('ready')" },
+        { kind: "write", path: "backend/.env.example", content: "PORT=8000" },
+      ] }), (error: unknown) => error instanceof ConversationCodingError && error.code === "workspace_scope_denied"
+        && /frozen path policy.*\*\*\/\.env\.\*/u.test(error.message) && /env.example/u.test(error.message));
+    assert.equal(getConversationCodingTransaction(session.session_id), null);
+    applyConversationWorkspaceOperations({ session, idempotencyKey: "allowed-template", workspaceScopes,
+      operations: [{ kind: "write", path: "backend/env.example", content: "PORT=8000" }] });
+    assert.equal(readConversationSandboxFile(session, "backend/env.example", getConversationCodingTransaction(session.session_id)!.transaction_id).content.toString(), "PORT=8000");
+  } finally { fs.rmSync(root, { recursive: true, force: true }); }
+});
+
+test("shell command receipts retain nonzero test status instead of running a trailing success echo", async () => {
+  const { root, session } = fixture();
+  try {
+    let effectiveArgs: string[] = [];
+    const result = await runConversationWorkspaceCommand({ session, command: "sh", args: ["-c", "missing-test; echo EXIT=$?"],
+      idempotencyKey: "failed-shell-test", execDocker: async (_command, args) => {
+        effectiveArgs = args;
+        throw Object.assign(new Error("missing-test: not found"), { code: 127, stdout: "", stderr: "missing-test: not found" });
+      } });
+    assert.equal(effectiveArgs.at(-2), "-ec");
+    assert.equal(result.ok, false);
+    assert.equal(result.exit_code, 127);
+    assert.equal(result.error_code, "workspace_command_exit_nonzero");
+  } finally { fs.rmSync(root, { recursive: true, force: true }); }
+});
+
 test("Conversation sandbox commands are network-isolated and idempotent", async () => {
   const { root, session } = fixture();
   try {
@@ -404,6 +550,7 @@ test("Conversation sandbox commands are network-isolated and idempotent", async 
     assert.ok(capturedArgs.includes("--read-only"));
     assert.ok(capturedArgs.includes("--tmpfs"));
     assert.ok(capturedArgs.includes("--mount"));
+    assert.ok(capturedArgs.includes("NODE_ENV=development"));
     assert.equal(getConversationCodingTransaction(session.session_id)?.operation_ledger.length, 1);
 
     const publicResult = await runConversationWorkspaceCommand({
@@ -411,13 +558,184 @@ test("Conversation sandbox commands are network-isolated and idempotent", async 
       idempotencyKey: "test-command-public",
       command: "node",
       network: "public",
+      env: { NODE_ENV: "production", npm_config_include: "dev" },
       execDocker: execute,
     });
     assert.equal(publicResult.ok, true);
     assert.equal((publicResult.effective_execution_contract as { network: { effective: string; enforcement: string } }).network.effective, "public_unrestricted");
     assert.equal((publicResult.effective_execution_contract as { network: { enforcement: string } }).network.enforcement, "docker_network_unrestricted");
     assert.equal(capturedArgs[capturedArgs.indexOf("--network") + 1], "bridge");
+    const nodeEnvironments = capturedArgs.filter(value => value.startsWith("NODE_ENV="));
+    assert.deepEqual(nodeEnvironments, ["NODE_ENV=development", "NODE_ENV=production"]);
+    assert.ok(capturedArgs.includes("npm_config_include=dev"));
+    await assert.rejects(runConversationWorkspaceCommand({
+      session, idempotencyKey: "invalid-env-name", command: "node", env: { "BAD-NAME": "not allowed" }, execDocker: execute,
+    }), /Command environment contains an invalid entry/u);
+    assert.equal(calls, 2);
   } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+for (const backend of ["file", "sqlite"] as const) {
+  for (const fails of [false, true]) {
+    test(`concurrent ${backend} Workspace command ${fails ? "failure" : "success"} preserves newer receipts and path ownership`, async () => {
+      const { root } = fixture();
+      const previousBackend = getJsonStorageBackend();
+      const previousSqlitePath = process.env.MY_MATE_SQLITE_PATH;
+      process.env.MY_MATE_SQLITE_PATH = path.join(root, "concurrent.sqlite3");
+      const storage = createJsonStorageBackend(backend);
+      setJsonStorageBackend(storage);
+      const session = createSession({ initial_message: "Parallel branch commands", created_by: "test" });
+      registerWorkspaceBinding({
+        workspaceId: session.workspace_id || "default", sessionId: session.session_id, desktopInstanceId: "parallel-command-test",
+        capabilityId: "parallel-command-test", rootPath: root, access: "sandbox-write", scope: "session",
+      });
+      let release!: () => void;
+      let started!: () => void;
+      const pending = new Promise<void>(resolve => { release = resolve; });
+      const dispatched = new Promise<void>(resolve => { started = resolve; });
+      try {
+        const slow = runConversationWorkspaceCommand({
+          session, idempotencyKey: "slow", command: "node",
+          execDocker: async () => {
+            started();
+            await pending;
+            if (fails) throw Object.assign(new Error("Build failed"), { code: 1, stderr: "Build failed" });
+            return { stdout: "Slow done", stderr: "" };
+          },
+        });
+        await dispatched;
+        await runConversationWorkspaceCommand({
+          session, idempotencyKey: "fast", command: "node",
+          execDocker: async () => ({ stdout: "Fast done", stderr: "" }),
+        });
+        applyConversationWorkspaceOperations({
+          session, idempotencyKey: "new-file", operations: [{ kind: "write", path: "new-file.txt", content: "Preserve me" }],
+        });
+        release();
+        assert.equal((await slow).ok, !fails);
+        const transaction = getConversationCodingTransaction(session.session_id)!;
+        assert.equal(transaction.idempotency_index.fast?.status, "succeeded");
+        assert.equal(transaction.idempotency_index["new-file"]?.status, "succeeded");
+        assert.equal(transaction.idempotency_index.slow?.status, fails ? "failed" : "succeeded");
+        assert.ok(transaction.path_claims["new-file.txt"]);
+        let replayed = false;
+        const replay = await runConversationWorkspaceCommand({
+          session, idempotencyKey: "fast", command: "node",
+          execDocker: async () => { replayed = true; return { stdout: "", stderr: "" }; },
+        });
+        assert.equal(replay.idempotent_replay, true);
+        assert.equal(replayed, false);
+      } finally {
+        release();
+        setJsonStorageBackend(previousBackend);
+        storage.dispose?.();
+        if (previousSqlitePath === undefined) delete process.env.MY_MATE_SQLITE_PATH;
+        else process.env.MY_MATE_SQLITE_PATH = previousSqlitePath;
+        fs.rmSync(root, { recursive: true, force: true });
+      }
+    });
+  }
+}
+
+test("Invalid command cwd is rejected before execution, including container-absolute paths and traversal", async () => {
+  const { root, session } = fixture();
+  let executed = false;
+  try {
+    for (const cwd of ["/workspace", "../outside", "C:\\outside"]) {
+      await assert.rejects(runConversationWorkspaceCommand({ session, idempotencyKey: "invalid-command-cwd", command: "python3", cwd,
+        execDocker: async () => { executed = true; return { stdout: "", stderr: "" }; } }),
+      error => error instanceof ConversationCodingError && error.code === "workspace_path_invalid");
+    }
+    assert.equal(executed, false);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("Command test timeouts are ordinary exit feedback; only an actual process timeout interrupts the loop", async () => {
+  const { root, session } = fixture();
+  try {
+    for (const detail of [
+      { code: 1, stdout: "Error: timeout document.readyState === 'complete'", stderr: "AssertionError: 1", expected: "workspace_command_exit_nonzero" },
+      { code: 1, stdout: "", stderr: "Test timed out waiting for #auth-form", expected: "workspace_command_exit_nonzero" },
+      { code: "ETIMEDOUT", stdout: "", stderr: "", expected: "workspace_command_timeout" },
+      { code: 1, killed: true, stdout: "", stderr: "", expected: "workspace_command_timeout" },
+    ]) {
+      const result = await runConversationWorkspaceCommand({
+        session, idempotencyKey: `command-timeout-${detail.expected}-${String(detail.killed)}-${detail.stdout.length}-${detail.stderr.length}`, command: "python3",
+        execDocker: async () => { throw Object.assign(new Error("Command failed"), detail); },
+      });
+      assert.equal(result.ok, false);
+      assert.equal(result.error_code, detail.expected);
+      assert.equal(result.stdout, detail.stdout);
+      assert.equal(result.stderr, detail.stderr);
+      const interruption = terminalWorkspaceInterruption([{ tool_call_id: "command", tool_name: "workspace_run_command", action_id: "command", is_error: true,
+        content: { ...result, code: result.error_code } }]);
+      assert.equal(Boolean(interruption), detail.expected === "workspace_command_timeout");
+    }
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("Workspace commands retain large failure receipts and remain retryable", async () => {
+  const { root, session } = fixture();
+  try {
+    const stderr = "test failure\n".repeat(2000);
+    const failed = await runConversationWorkspaceCommand({
+      session, idempotencyKey: "large-failure", command: "npm", args: ["test"],
+      execDocker: async () => { throw Object.assign(new Error("Tests failed"), { code: 1, stdout: "", stderr }); },
+    });
+    assert.equal(failed.ok, false);
+    assert.equal(failed.error_code, "workspace_command_exit_nonzero");
+    assert.ok(stderr.endsWith(String(failed.stderr)));
+    assert.ok(Buffer.byteLength(String(failed.stderr)) <= 8192);
+    const failureRef = failed.stderr_ref as { relative_path: string; sha256: string };
+    assert.equal(fs.readFileSync(path.join(executionOutputDirectory(session.session_id), failureRef.relative_path), "utf8"), stderr);
+    assert.equal(createHash("sha256").update(stderr).digest("hex"), failureRef.sha256);
+    const transaction = getConversationCodingTransaction(session.session_id)!;
+    assert.equal(transaction.operation_ledger.at(-1)?.status, "failed");
+    assert.ok(transaction.operation_ledger.at(-1)?.result.stderr_ref);
+    const retried = await runConversationWorkspaceCommand({
+      session, idempotencyKey: "large-failure", command: "npm", args: ["test"],
+      execDocker: async () => ({ stdout: "Tests passed", stderr: "" }),
+    });
+    assert.equal(retried.ok, true);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("SQLite Workspace command output artifacts exist on the real filesystem", async () => {
+  const { root } = fixture();
+  const previousBackend = getJsonStorageBackend();
+  const previousSqlitePath = process.env.MY_MATE_SQLITE_PATH;
+  process.env.MY_MATE_SQLITE_PATH = path.join(root, "large-output.sqlite3");
+  const storage = createJsonStorageBackend("sqlite");
+  setJsonStorageBackend(storage);
+  try {
+    const session = createSession({ initial_message: "Capture actual test logs", created_by: "test" });
+    registerWorkspaceBinding({ workspaceId: session.workspace_id || "default", sessionId: session.session_id,
+      desktopInstanceId: "large-output-test", capabilityId: "large-output-test", rootPath: root, access: "sandbox-write", scope: "session" });
+    const output = "test output\n".repeat(2000);
+    const result = await runConversationWorkspaceCommand({ session, idempotencyKey: "large-sqlite-output", command: "node",
+      execDocker: async () => { throw Object.assign(new Error("Tests failed"), { code: 1, stdout: output, stderr: output }); } });
+    assert.equal(result.error_code, "workspace_command_exit_nonzero");
+    const transaction = getConversationCodingTransaction(session.session_id)!;
+    const receipt = transaction.operation_ledger.at(-1)!;
+    assert.equal(receipt.status, "failed");
+    for (const field of ["stdout", "stderr"]) {
+      const reference = receipt.result[`${field}_ref`] as { relative_path: string };
+      const filename = path.join(executionOutputDirectory(session.session_id), reference.relative_path);
+      assert.equal(fs.readFileSync(filename, "utf8"), output);
+    }
+  } finally {
+    setJsonStorageBackend(previousBackend);
+    storage.dispose?.();
+    if (previousSqlitePath === undefined) delete process.env.MY_MATE_SQLITE_PATH;
+    else process.env.MY_MATE_SQLITE_PATH = previousSqlitePath;
     fs.rmSync(root, { recursive: true, force: true });
   }
 });
@@ -451,7 +769,7 @@ test("Conversation coding ledger is bounded while its idempotency index preserve
   }
 });
 
-test("Large command output is stored outside the transaction record and restored for idempotent replay", async () => {
+test("Large command output retains its complete reference and bounded preview across idempotent replay", async () => {
   const { root, session } = fixture();
   try {
     const stdout = "command-output\n".repeat(2_000);
@@ -469,10 +787,11 @@ test("Large command output is stored outside the transaction record and restored
     const transaction = getConversationCodingTransaction(session.session_id)!;
     const persisted = transaction.operation_ledger.at(-1)!.result;
     const reference = persisted.stdout_ref as { relative_path: string; bytes: number };
-    assert.equal(first.stdout, stdout);
+    assert.ok(stdout.endsWith(String(first.stdout)));
+    assert.ok(Buffer.byteLength(String(first.stdout)) <= 8192);
     assert.ok(String(persisted.stdout).length < stdout.length);
     assert.equal(reference.bytes, Buffer.byteLength(stdout, "utf8"));
-    assert.equal(fs.existsSync(path.join(path.dirname(path.dirname(transaction.sandbox_root)), ...reference.relative_path.split("/"))), true);
+    assert.equal(fs.readFileSync(path.join(executionOutputDirectory(session.session_id), reference.relative_path), "utf8"), stdout);
 
     const replay = await runConversationWorkspaceCommand({
       session,
@@ -480,7 +799,8 @@ test("Large command output is stored outside the transaction record and restored
       command: "node",
       execDocker: execute,
     });
-    assert.equal(replay.stdout, stdout);
+    assert.equal(replay.stdout, first.stdout);
+    assert.deepEqual(replay.stdout_ref, first.stdout_ref);
     assert.equal(replay.idempotent_replay, true);
     assert.equal(calls, 1);
   } finally {
@@ -714,6 +1034,14 @@ test("Conversation command failures preserve classification and fail the persist
     assert.equal(unavailable.ok, false);
     assert.equal(unavailable.error_code, "workspace_command_docker_unavailable");
 
+    const disconnected = await runConversationWorkspaceCommand({ session, idempotencyKey: "docker-daemon-disconnected",
+      command: "node", args: ["--version"], execDockerControl: async () => {
+        throw Object.assign(new Error("Docker command failed"), { code: 1,
+          stderr: "failed to connect to the docker API at npipe:////./pipe/dockerDesktopLinuxEngine" });
+      } });
+    assert.equal(disconnected.error_code, "workspace_command_docker_unavailable");
+    assert.match(String(disconnected.stderr), /dockerDesktopLinuxEngine/u);
+
     const failed = await executeConversationTool({
       session,
       call: {
@@ -916,6 +1244,42 @@ test("Conversation coding authorization follows Review First and network escalat
     assert.equal(publicNetwork.is_error, true);
     assert.equal(publicNetwork.content.code, "desktop_approval_unavailable");
     assert.equal(getConversationCodingTransaction(session.session_id), null);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("a real resumed tool loop owns an abandoned pending approval but still waits for fresh attestation", async () => {
+  const { root, session } = fixture();
+  try {
+    const args = { idempotency_key: "recover-pending-command", command: "npm", args: ["install"], network: "public" };
+    const action = createConversationAction({ workspaceId: session.workspace_id || "default", sessionId: session.session_id,
+      toolCallId: "before-restart", toolName: "workspace_run_command", arguments: args, idempotencyKey: args.idempotency_key,
+      riskLevel: "T2", executor: "runtime-worker" });
+    completeConversationAction({ action, result: { ok: true } });
+    markConversationActionPendingApproval(action, { type: "capability.approve", capability_id: action.tool_name,
+      executor: "worker", risk_level: "T2", arguments: args });
+    let attested = false;
+    let executions = 0;
+    const result = await executeConversationTool({
+      session, call: { id: "after-restart", name: action.tool_name, arguments: args },
+      onDesktopCapability: async request => {
+        assert.equal(request.action_id, action.action_id);
+        assert.equal(executions, 0);
+        assert.equal(getConversationAction(session.session_id, action.action_id)?.status, "pending_approval");
+        markConversationActionApproved(getConversationAction(session.session_id, action.action_id)!);
+        attested = true;
+      },
+      runWorkspaceCommand: async () => {
+        assert.equal(attested, true);
+        executions += 1;
+        return { ok: true, exit_code: 0, stdout: "Installed", stderr: "" };
+      },
+    });
+    assert.equal(result.is_error, false, JSON.stringify(result.content));
+    assert.equal(result.action_id, action.action_id);
+    assert.equal(executions, 1);
+    assert.equal(listConversationActions(session.session_id).length, 1);
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }
@@ -1218,6 +1582,12 @@ test("Session workspace action projection redacts credentials while preserving c
     assert.equal(projected.result.stdout, "tests passed");
     assert.equal(projected.result.api_key, "[redacted]");
     assert.doesNotMatch(JSON.stringify(workspace.conversation_actions), /private-(?:value|token|key)/u);
+    const pageResponse = await fetch(`${server.baseUrl}/api/sessions/${session.session_id}/conversation-actions?limit=1`);
+    const page = await pageResponse.json() as Record<string, any>;
+    assert.equal(pageResponse.status, 200);
+    assert.equal(page.items[0].action_id, action.action_id);
+    assert.doesNotMatch(JSON.stringify(page.items), /private-(?:value|token|key)/u);
+    assert.equal(page.has_more, false);
   } finally {
     await server.close();
     fs.rmSync(root, { recursive: true, force: true });

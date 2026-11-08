@@ -122,6 +122,7 @@ export function materializeAttentionNotifications(
   for (const notification of listNotifications(workspaceId, "all")) {
     if (
       ATTENTION_KINDS.has(notification.kind) &&
+      notification.resource_type !== "schedule_run" &&
       !notification.dismissed_at &&
       !activeAttentionIds.has(notification.notification_id)
     ) {
@@ -162,7 +163,7 @@ export function materializeAttentionNotifications(
   for (const session of completedSessions) {
     nextCursorAt = session.updated_at;
     nextCursorId = session.session_id;
-    if (session.archived || session.hidden) continue;
+    if (session.archived || session.hidden || session.metadata?.schedule_invocation === true) continue;
     createNotification({
       notificationId: `notification:task-completed:${session.session_id}`,
       workspace_id: workspaceId,
@@ -184,7 +185,8 @@ export function materializeAttentionNotifications(
         (item.workspace_id || "default") === workspaceId &&
         item.status === "completed" &&
         !item.archived &&
-        !item.hidden
+        !item.hidden &&
+        item.metadata?.schedule_invocation !== true
       )
       .map((item) => item.session_id),
   );

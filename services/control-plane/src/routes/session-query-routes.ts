@@ -53,6 +53,11 @@ export interface SessionQueryRouteDependencies<
     options: { persistedMessageLimit: number },
   ): TMessage[];
   stripMessageReasoningContent(message: TMessage): unknown;
+  listSessionActionPage(sessionId: string, options: { beforeActionId: string; limit: number }): {
+    items: unknown[];
+    hasMore: boolean;
+    nextBeforeActionId: string | null;
+  };
 }
 
 /**
@@ -189,12 +194,26 @@ export function registerSessionQueryRoutes<
       persistedMessageLimit: limit + 1,
     });
     const items = limit >= allMessages.length ? allMessages : allMessages.slice(-limit);
+    const nextBeforeMessageId = items[0]?.message_id || null;
+    const hasMore = items.length < allMessages.length || Boolean(nextBeforeMessageId &&
+      dependencies.listSessionMessagePage(sessionId, { beforeMessageId: nextBeforeMessageId, limit: 1 }).items.length);
     return res.json({
       items,
-      total: items.length === allMessages.length ? items.length : null,
-      truncated: items.length < allMessages.length,
-      has_more: items.length < allMessages.length,
-      next_before_message_id: items[0]?.message_id || null,
+      total: hasMore ? null : items.length,
+      truncated: hasMore,
+      has_more: hasMore,
+      next_before_message_id: nextBeforeMessageId,
     });
+  });
+
+  app.get("/api/sessions/:sessionId/conversation-actions", (req: Request, res: Response) => {
+    const sessionId = dependencies.getSingleParam(req.params.sessionId);
+    if (!sessionId || !dependencies.sessionExists(sessionId)) {
+      return res.status(404).json({ code: "not_found", message: "Session not found." });
+    }
+    const requestedLimit = Number(req.query.limit);
+    const limit = Number.isFinite(requestedLimit) && requestedLimit > 0 ? Math.max(1, Math.min(200, Math.floor(requestedLimit))) : 100;
+    const page = dependencies.listSessionActionPage(sessionId, { beforeActionId: dependencies.getSingleParam(req.query.before) || "", limit });
+    return res.json({ items: page.items, has_more: page.hasMore, next_before_action_id: page.nextBeforeActionId });
   });
 }

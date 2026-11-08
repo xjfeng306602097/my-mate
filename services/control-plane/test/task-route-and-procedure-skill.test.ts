@@ -3,6 +3,8 @@ import test from "node:test";
 import { getSkillHost } from "../src/skill-host.js";
 import { getSkill } from "../src/registry-store.js";
 import { getSession, saveSession } from "../src/session-store.js";
+import { taskExecutionRouteLocked } from "../src/task-execution-route.js";
+import { beginTaskCheckpoint, transitionTaskCheckpoint } from "../src/task-checkpoint-store.js";
 import {
   cleanupTestArtifacts,
   getJson,
@@ -78,6 +80,52 @@ test("ordinary direct turn completion allows switching the execution route for t
     });
     assert.equal(updated.status, 200, JSON.stringify(updated.body));
     assert.equal(updated.body.execution_route.mode, "auto");
+  } finally {
+    await server.close();
+    cleanupTestArtifacts({ sessionId });
+  }
+});
+
+test("completed Workflow history does not pin the next turn's execution strategy", async () => {
+  resetTestRoot();
+  const server = await startTestServer();
+  let sessionId = "";
+  try {
+    const created = await postJson(`${server.baseUrl}/api/sessions`, { title: "Completed Workflow" });
+    sessionId = created.body.session.session_id;
+    const session = getSession(sessionId)!;
+    session.status = "completed";
+    session.confirmed_proposal_id = "historical-proposal";
+    session.latest_run_id = "historical-run";
+    saveSession(session);
+    const updated = await putJson(`${server.baseUrl}/api/sessions/${sessionId}/execution-route`, {
+      mode: "direct", source: "user",
+    });
+    assert.equal(updated.status, 200, JSON.stringify(updated.body));
+    const persisted = getSession(sessionId)!;
+    assert.equal(persisted.confirmed_proposal_id, "historical-proposal");
+    assert.equal(persisted.latest_run_id, "historical-run");
+    const checkpoint = beginTaskCheckpoint({ session: persisted, sourceUserMessageId: "new-followup" });
+    transitionTaskCheckpoint(checkpoint, { status: "resumable", reason: "manual_interrupt" });
+    const blocked = await putJson(`${server.baseUrl}/api/sessions/${sessionId}/execution-route`, {
+      mode: "workflow", source: "user",
+    });
+    assert.equal(blocked.status, 409);
+    assert.equal(blocked.body.code, "execution_route_locked");
+    assert.equal((getSession(sessionId)!.metadata.task_execution_route as { mode: string }).mode, "direct");
+    for (const status of ["running", "waiting_human", "failed", "cancelled"] as const) {
+      persisted.status = status;
+      assert.equal(taskExecutionRouteLocked(persisted), true, status);
+    }
+    persisted.status = "completed";
+    for (const dagStatus of ["running", "waiting_human", "paused", "failed", "cancelled"] as const) {
+      assert.equal(taskExecutionRouteLocked(persisted, { dagStatus }), true, dagStatus);
+    }
+    for (const checkpointStatus of ["in_progress", "resumable", "waiting_human", "failed"] as const) {
+      assert.equal(taskExecutionRouteLocked(persisted, { checkpointStatus }), true, checkpointStatus);
+    }
+    persisted.active_run_ids = ["still-active-run"];
+    assert.equal(taskExecutionRouteLocked(persisted), true);
   } finally {
     await server.close();
     cleanupTestArtifacts({ sessionId });

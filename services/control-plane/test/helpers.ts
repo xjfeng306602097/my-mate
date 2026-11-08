@@ -499,6 +499,7 @@ export async function startTestServer(input?: {
         app,
         close: () =>
           new Promise<void>((done, reject) => {
+            app.locals.stopUserSchedules?.();
             server.close((error) => {
               if (error) {
                 reject(error);
@@ -618,3 +619,6 @@ export function streamingProviderFetch(fetchImpl: typeof fetch): typeof fetch {
     return response;
   };
 }
+
+
+export { providerInstructionText } from "./provider-instruction-text.js";

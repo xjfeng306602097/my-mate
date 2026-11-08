@@ -84,3 +84,14 @@ test("message refreshes are monotonic when a stale response arrives late", () =>
   const refreshed = mergeWorkspaceMessages(existing, [updated]);
   assert.equal(refreshed.at(-1).content.text, "updated message 9");
 });
+
+test("explicitly paged history survives refreshes beyond 500 messages without losing either end", () => {
+  const history = Array.from({ length: 520 }, (_, index) => ({ message_id: `message-${String(index).padStart(4, "0")}` }));
+  const merged = mergeWorkspaceMessages(history.slice(0, 20), history.slice(20));
+  assert.equal(merged.length, 520);
+  const refreshed = mergeWorkspaceMessages(merged, [history.at(-1), { message_id: "message-0520" }]);
+  assert.equal(refreshed.length, 521);
+  assert.equal(refreshed[0].message_id, "message-0000");
+  assert.equal(refreshed.at(-1).message_id, "message-0520");
+  assert.equal(mergeWorkspaceMessages(history, [], 20).length, 20);
+});

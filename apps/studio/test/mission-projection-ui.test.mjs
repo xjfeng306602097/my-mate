@@ -46,6 +46,9 @@ test("Workspace snapshots retain a canonical Mission projection for stream updat
   assert.match(snapshot, /const missionProjection = readMissionProjection\(snapshot\)/u);
   assert.match(snapshot, /mission_projection:\s*\n\s*missionProjection/u);
   assert.match(signature, /const missionProjection = readMissionProjection\(detail\)/u);
+  assert.match(snapshot, /workspace_sandbox_files:\s*\n\s*snapshot\.workspace_sandbox_files === undefined && preserveSessionState/u);
+  assert.match(snapshot, /state\.workspaceDetail\?\.workspace_sandbox_files \|\| \[\]/u);
+  assert.match(signature, /workspace_sandbox_files: detail\.workspace_sandbox_files \|\| \[\]/u);
 });
 
 test("Studio app delegates legacy Mission reads to the projection model", () => {

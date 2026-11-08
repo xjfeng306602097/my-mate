@@ -32,16 +32,142 @@ class FakeWebContents extends EventEmitter {
   isDestroyed() { return this.closed; }
   close() { this.closed = true; }
   openDevTools(options) { this.devTools = options; }
+  setZoomFactor(value) { this.zoomFactor = value; }
+  getZoomFactor() { return this.zoomFactor || 1; }
   async capturePage() { return { toPNG: () => Buffer.from("png") }; }
 }
 
 class FakeView {
-  constructor() { this.webContents = new FakeWebContents(); }
+  constructor(options) { this.options = options; this.webContents = new FakeWebContents(); }
   setBounds(bounds) { this.bounds = bounds; }
   setVisible(visible) { this.visible = visible; }
 }
 
-function fixture() {
+test("reopening reserves closed history without losing a tab closed during the load", async () => {
+  for (const fails of [false, true]) {
+    const { host, evidenceRoot } = fixture();
+    try {
+      const created = await host.create({ taskId: "session-reopen", workspaceCapabilityId: "workspace-cap-1", url: "http://127.0.0.1:4321/" });
+      const request = { previewSessionId: created.preview_session_id, taskId: "session-reopen", workspaceCapabilityId: "workspace-cap-1" };
+      const second = await host.newTab({ ...request, url: "http://127.0.0.1:4321/second" });
+      const third = await host.newTab({ ...request, url: "http://127.0.0.1:4321/third" });
+      await host.closeTab({ ...request, tabId: second.active_tab_id });
+      const newTab = host.newTab.bind(host);
+      let release;
+      host.newTab = async input => {
+        await new Promise(resolve => { release = resolve; });
+        if (fails) throw new Error("Tab load failed");
+        return newTab(input);
+      };
+      const reopening = host.reopenTab(request);
+      await host.closeTab({ ...request, tabId: third.active_tab_id });
+      release();
+      if (fails) await assert.rejects(reopening, /Tab load failed/);
+      else await reopening;
+      assert.deepEqual(host.requireOwned(request).closedTabs, [
+        ...(fails ? ["http://127.0.0.1:4321/second"] : []), "http://127.0.0.1:4321/third",
+      ]);
+    } finally { await host.closeAll(); fs.rmSync(evidenceRoot, { recursive: true, force: true }); }
+  }
+});
+
+test("menu posters are bounded and stay in memory without writing screenshot evidence", async () => {
+  const { host, evidenceRoot } = fixture();
+  try {
+    const created = await host.create({ taskId: "session-poster", workspaceCapabilityId: "workspace-cap-1", url: "http://127.0.0.1:4321/" });
+    const request = { previewSessionId: created.preview_session_id, taskId: "session-poster", workspaceCapabilityId: "workspace-cap-1", displayOnly: true };
+    const poster = await host.captureScreenshot(request);
+    assert.equal(poster.poster_url, `data:image/png;base64,${Buffer.from("png").toString("base64")}`);
+    assert.deepEqual(fs.readdirSync(evidenceRoot), []);
+    await assert.rejects(host.captureScreenshot({ ...request, taskId: "session-other" }), error => error.code === "preview_session_not_found");
+  } finally { await host.closeAll(); fs.rmSync(evidenceRoot, { recursive: true, force: true }); }
+});
+
+test("shared browser tabs retain the selected page and use one task-scoped login profile", async () => {
+  const { host, contentView, registrations, evidenceRoot } = fixture();
+  try {
+    const created = await host.create({ taskId: "session-tabs", workspaceCapabilityId: "workspace-cap-1", url: "http://127.0.0.1:4321/" });
+    const request = { previewSessionId: created.preview_session_id, taskId: "session-tabs", workspaceCapabilityId: "workspace-cap-1" };
+    const first = host.requireOwned(request).webContents;
+    await host.navigate({ ...request, url: "http://127.0.0.1:4321/board" });
+    host.mount({ ...request, bounds: { x: 0, y: 0, width: 640, height: 480 } });
+    const second = await host.newTab({ ...request, url: "http://127.0.0.1:4321/settings" });
+    assert.equal(second.tabs.length, 2);
+    assert.equal(contentView.children.length, 1);
+    assert.equal(host.requireOwned(request).webContents.getURL(), "http://127.0.0.1:4321/settings");
+    const root = host.requireOwned(request);
+    assert.match(root.partition, /^persist:my-mate-task-/u);
+    assert.equal(new Set(root.tabs.map(tab => tab.view.options.webPreferences.partition)).size, 1);
+    host.switchTab({ ...request, tabId: created.active_tab_id });
+    assert.equal(root.webContents, first, "the visible page and automation use the same WebContents");
+    assert.equal(first.getURL(), "http://127.0.0.1:4321/board");
+    host.unmount(request);
+    host.mount({ ...request, bounds: { x: 0, y: 0, width: 640, height: 480 } });
+    assert.equal(first.getURL(), "http://127.0.0.1:4321/board", "switching chats must not reload the page");
+    assert.equal(registrations[0].getTabs().length, 2);
+    const { BrowserCapabilityHost } = require("../src/browser-capability.cjs");
+    const modelHost = new BrowserCapabilityHost({ BrowserWindow: class {}, session: {}, app: {} });
+    modelHost.registerLocalPreview(registrations[0]);
+    const modelRequest = { sessionId: "session-tabs", arguments: { preview_session_id: created.preview_session_id } };
+    const modelTabs = await modelHost.execute({ ...modelRequest, capabilityId: "browser_tabs" });
+    assert.equal(modelTabs.items.length, 2);
+    await modelHost.execute({ ...modelRequest, capabilityId: "browser_switch_tab", arguments: { ...modelRequest.arguments, tab_id: second.active_tab_id } });
+    assert.equal(host.requireOwned(request).webContents, contentView.children[0].webContents, "the model controls the visible native tab");
+    assert.equal(host.state(request).active_tab_id, second.active_tab_id);
+    host.openDevTools(request);
+    assert.equal(root.webContents.devTools.mode, "detach");
+    host.setZoom({ ...request, zoomFactor: 1.2 });
+    assert.equal(root.webContents.getZoomFactor(), 1.2);
+    host.switchTab({ ...request, tabId: created.active_tab_id });
+    assert.equal(host.state(request).zoom_factor, first.getZoomFactor(), "toolbar reads the selected WebContents; Chromium shares zoom by origin");
+    assert.equal(modelHost.requireSession("session-tabs", created.preview_session_id).webContents, contentView.children[0].webContents, "user tab changes select the model's exact WebContents");
+    await host.closeTab({ ...request, tabId: second.active_tab_id });
+    assert.equal(host.state(request).tabs.length, 1);
+    assert.equal(host.state(request).can_reopen_tab, true);
+    const reopened = await host.reopenTab(request);
+    assert.equal(reopened.tabs.length, 2);
+    assert.equal(root.webContents.getURL(), "http://127.0.0.1:4321/settings");
+    assert.equal(reopened.can_reopen_tab, false);
+    await assert.rejects(host.newTab({ ...request, url: "https://unapproved.example/" }), { code: "preview_navigation_blocked" });
+    assert.throws(() => host.switchTab({ ...request, taskId: "session-other", tabId: created.active_tab_id }), { code: "preview_session_not_found" });
+  } finally { await host.closeAll(); fs.rmSync(evidenceRoot, { recursive: true, force: true }); }
+});
+
+test("shared profile request filters retain each preview group's own origin grant", async () => {
+  const { host, partition, evidenceRoot } = fixture();
+  try {
+    const base = { taskId: "session-grants", workspaceCapabilityId: "workspace-cap-1", allowedOrigin: "http://127.0.0.1:4321" };
+    const first = await host.create({ ...base, url: base.allowedOrigin + "/one", allowedOrigins: [base.allowedOrigin] });
+    const second = await host.create({ ...base, url: base.allowedOrigin + "/two", allowedOrigins: [base.allowedOrigin, "https://allowed.example"] });
+    const request = id => ({ ...base, previewSessionId: id });
+    host.requireOwned(request(first.preview_session_id)).webContents.id = 100;
+    host.requireOwned(request(second.preview_session_id)).webContents.id = 200;
+    const check = id => new Promise(resolve => partition.beforeRequest({ webContentsId: id, url: "https://allowed.example/script.js" }, resolve));
+    assert.equal((await check(100)).cancel, true);
+    assert.equal((await check(200)).cancel, false);
+    await host.close(request(second.preview_session_id));
+    assert.equal((await check(100)).cancel, true);
+  } finally { await host.closeAll(); fs.rmSync(evidenceRoot, { recursive: true, force: true }); }
+});
+
+test("conversation link navigation keeps its full path within the task-owned preview origin", async () => {
+  const { host, evidenceRoot } = fixture();
+  try {
+    const created = await host.create({ taskId: "session-1", workspaceCapabilityId: "workspace-cap-1", url: "http://127.0.0.1:4321/" });
+    const request = { previewSessionId: created.preview_session_id, taskId: "session-1", workspaceCapabilityId: "workspace-cap-1" };
+    const url = "http://127.0.0.1:4321/board?view=week#today";
+    await host.navigate({ ...request, url });
+    assert.equal(host.requireOwned(request).webContents.getURL(), url);
+    await assert.rejects(host.navigate({ ...request, url: "http://127.0.0.1:4322/" }), { code: "preview_navigation_blocked" });
+    await assert.rejects(host.navigate({ ...request, taskId: "session-2", url }), { code: "preview_session_not_found" });
+    assert.equal(host.requireOwned(request).webContents.getURL(), url);
+  } finally {
+    await host.closeAll();
+    fs.rmSync(evidenceRoot, { recursive: true, force: true });
+  }
+});
+
+function fixture(options = {}) {
   const partition = {
     webRequest: {
       onBeforeRequest: (_filter, handler) => { partition.beforeRequest = handler; },
@@ -61,10 +187,11 @@ function fixture() {
   const host = new PreviewSurfaceHost({
     WebContentsView: FakeView,
     session: { fromPartition: () => partition },
-    getParentWindow: () => ({ isDestroyed: () => false, contentView }),
-    shell: { openExternal: async () => undefined },
+    getParentWindow: () => ({ isDestroyed: () => false, contentView, webContents: { getZoomFactor: () => options.zoomFactor ?? 1 } }),
+    shell: { openExternal: async (url) => options.openExternal?.(url) },
     evidenceRoot,
     onRegister: (value) => registrations.push(value),
+    onEvent: (payload) => options.onEvent?.(payload),
   });
   return { host, partition, contentView, registrations, evidenceRoot };
 }
@@ -122,6 +249,27 @@ test("PreviewSurfaceHost enforces task ownership, registered origin, bounds, and
     const closed = await host.close({ previewSessionId: created.preview_session_id, taskId: "session-1", workspaceCapabilityId: "workspace-cap-1" });
     assert.equal(closed.closed, true);
     assert.equal(contentView.children.length, 0);
+  } finally {
+    await host.closeAll();
+    fs.rmSync(evidenceRoot, { recursive: true, force: true });
+  }
+});
+
+test("PreviewSurfaceHost maps Studio CSS bounds to native bounds at the current page zoom", async () => {
+  const options = { zoomFactor: 1.25 };
+  const { host, contentView, evidenceRoot } = fixture(options);
+  try {
+    const created = await host.create({ taskId: "session-zoom", workspaceCapabilityId: "workspace-cap-zoom", url: "http://127.0.0.1:4321/" });
+    const request = { previewSessionId: created.preview_session_id, taskId: "session-zoom", workspaceCapabilityId: "workspace-cap-zoom", bounds: { x: 120, y: 240, width: 640, height: 480 } };
+    host.mount(request);
+    assert.deepEqual(contentView.children[0].bounds, { x: 150, y: 300, width: 800, height: 600 });
+    host.setViewport({ ...request, mode: "mobile" });
+    assert.deepEqual(contentView.children[0].bounds, { x: 355, y: 300, width: 390, height: 600 });
+    options.zoomFactor = 1 / 1.2;
+    host.setBounds(request);
+    assert.deepEqual(contentView.children[0].bounds, { x: 171, y: 200, width: 390, height: 400 });
+    host.setViewport({ ...request, mode: "desktop" });
+    assert.deepEqual(contentView.children[0].bounds, { x: 100, y: 200, width: 533, height: 400 });
   } finally {
     await host.closeAll();
     fs.rmSync(evidenceRoot, { recursive: true, force: true });
@@ -275,6 +423,145 @@ test("PreviewSurfaceHost does not reuse a same-origin Preview for a different HT
       workspaceCapabilityId: "workspace-cap-html",
       url: "http://127.0.0.1:4321/nonce/landing.html",
     })?.preview_session_id, first.preview_session_id);
+  } finally {
+    await host.closeAll();
+    fs.rmSync(evidenceRoot, { recursive: true, force: true });
+  }
+});
+
+test("PreviewSurfaceHost admits every registered origin and blocks the rest", async () => {
+  const { host, partition, evidenceRoot } = fixture();
+  try {
+    const created = await host.create({
+      taskId: "session-multi",
+      workspaceCapabilityId: "workspace-cap-multi",
+      url: "http://127.0.0.1:4321/",
+      allowedOrigins: ["http://127.0.0.1:4321", "http://127.0.0.1:4322"],
+    });
+    const request = { previewSessionId: created.preview_session_id, taskId: "session-multi", workspaceCapabilityId: "workspace-cap-multi" };
+    assert.equal(created.allowed_origin, "http://127.0.0.1:4321");
+    assert.deepEqual(created.allowed_origins, ["http://127.0.0.1:4321", "http://127.0.0.1:4322"]);
+
+    const allowed = await new Promise((resolve) => partition.beforeRequest({ url: "http://127.0.0.1:4322/api.js" }, resolve));
+    const blocked = await new Promise((resolve) => partition.beforeRequest({ url: "http://127.0.0.1:4323/api.js" }, resolve));
+    assert.equal(allowed.cancel, false);
+    assert.equal(blocked.cancel, true);
+
+    await host.navigate({ ...request, url: "http://127.0.0.1:4322/frame" });
+    assert.equal(host.requireOwned(request).webContents.getURL(), "http://127.0.0.1:4322/frame");
+    await assert.rejects(host.navigate({ ...request, url: "http://127.0.0.1:4323/frame" }), { code: "preview_navigation_blocked" });
+
+    const surface = host.surfaces.get(created.preview_session_id);
+    let prevented = false;
+    surface.webContents.emit("will-navigate", { preventDefault: () => { prevented = true; } }, "http://127.0.0.1:4323/escape");
+    assert.equal(prevented, true);
+    prevented = false;
+    surface.webContents.emit("will-navigate", { preventDefault: () => { prevented = true; } }, "http://127.0.0.1:4322/inside");
+    assert.equal(prevented, false);
+
+    const expanded = host.addAllowedOrigin({ ...request, origin: "http://127.0.0.1:4323" });
+    assert.deepEqual(expanded.allowed_origins, ["http://127.0.0.1:4321", "http://127.0.0.1:4322", "http://127.0.0.1:4323"]);
+    const nowAllowed = await new Promise((resolve) => partition.beforeRequest({ url: "http://127.0.0.1:4323/api.js" }, resolve));
+    assert.equal(nowAllowed.cancel, false);
+    await host.navigate({ ...request, url: "http://127.0.0.1:4323/frame" });
+    assert.equal(host.requireOwned(request).webContents.getURL(), "http://127.0.0.1:4323/frame");
+    assert.throws(() => host.addAllowedOrigin({ ...request, origin: "file:///etc/passwd" }), { code: "preview_origin_invalid" });
+    assert.throws(() => host.addAllowedOrigin({ ...request, origin: "http://user:pass@127.0.0.1:4323" }), { code: "preview_origin_invalid" });
+  } finally {
+    await host.closeAll();
+    fs.rmSync(evidenceRoot, { recursive: true, force: true });
+  }
+});
+
+test("PreviewSurfaceHost refuses a Preview URL outside its registered origin allowlist", async () => {
+  const { host, evidenceRoot } = fixture();
+  try {
+    await assert.rejects(
+      () => host.create({
+        taskId: "session-allowlist",
+        workspaceCapabilityId: "workspace-cap-allowlist",
+        url: "http://127.0.0.1:4999/nonce/",
+        allowedOrigins: ["http://127.0.0.1:4321", "http://127.0.0.1:4322"],
+      }),
+      { code: "preview_navigation_blocked" },
+    );
+    assert.equal(host.surfaces.size, 0);
+  } finally {
+    await host.closeAll();
+    fs.rmSync(evidenceRoot, { recursive: true, force: true });
+  }
+});
+
+test("PreviewSurfaceHost only reuses a surface with an identical origin allowlist", async () => {
+  const { host, evidenceRoot } = fixture();
+  try {
+    const first = await host.create({
+      taskId: "session-reuse",
+      workspaceCapabilityId: "workspace-cap-reuse",
+      url: "http://127.0.0.1:4321/entry.html",
+      allowedOrigins: ["http://127.0.0.1:4321"],
+    });
+    const same = await host.create({
+      taskId: "session-reuse",
+      workspaceCapabilityId: "workspace-cap-reuse",
+      url: "http://127.0.0.1:4321/entry.html",
+      allowedOrigins: ["http://127.0.0.1:4321"],
+    });
+    assert.equal(same.reused, true);
+    assert.equal(same.preview_session_id, first.preview_session_id);
+    const different = await host.create({
+      taskId: "session-reuse",
+      workspaceCapabilityId: "workspace-cap-reuse",
+      url: "http://127.0.0.1:4321/entry.html",
+      allowedOrigins: ["http://127.0.0.1:4321", "http://127.0.0.1:4322"],
+    });
+    assert.equal(different.reused, false);
+    assert.notEqual(different.preview_session_id, first.preview_session_id);
+  } finally {
+    await host.closeAll();
+    fs.rmSync(evidenceRoot, { recursive: true, force: true });
+  }
+});
+
+test("a blocked Preview navigation is reported and can be allowed or opened externally", async () => {
+  const opened = [];
+  const events = [];
+  const { host, evidenceRoot } = fixture({
+    openExternal: (url) => opened.push(url),
+    onEvent: (payload) => events.push(payload),
+  });
+  const request = { taskId: "session-1", workspaceCapabilityId: "workspace-cap-1" };
+  try {
+    const created = await host.create({ ...request, url: "http://127.0.0.1:4321/" });
+    const owned = { ...request, previewSessionId: created.preview_session_id };
+    const surface = host.requireOwned(owned);
+    assert.equal(host.state(owned).blocked_navigation, null);
+
+    let prevented = false;
+    surface.webContents.emit("will-navigate", { preventDefault() { prevented = true; } }, "https://elsewhere.example/docs?token=1");
+    assert.equal(prevented, true, "the Preview must not navigate outside its allowlist");
+    const state = host.state(owned);
+    assert.equal(state.blocked_navigation.origin, "https://elsewhere.example");
+    assert.equal(state.blocked_navigation.url, "https://elsewhere.example/docs");
+    assert.equal(events.at(-1).state.blocked_navigation.url, "https://elsewhere.example/docs", "the Studio is told immediately");
+
+    const external = await host.openExternal({ ...owned, url: "https://elsewhere.example/docs?token=1" });
+    assert.deepEqual(opened, ["https://elsewhere.example/docs?token=1"]);
+    assert.equal(external.blocked_navigation, null, "opening the link clears the notice");
+
+    surface.webContents.emit("will-navigate", { preventDefault() {} }, "https://elsewhere.example/other");
+    assert.equal(host.state(owned).blocked_navigation.origin, "https://elsewhere.example");
+    host.addAllowedOrigin({ ...owned, origin: "https://elsewhere.example" });
+    assert.equal(host.state(owned).blocked_navigation, null, "allowing the origin resolves the blocked link");
+
+    await assert.rejects(
+      () => host.openExternal({ ...owned, url: "file:///C:/Windows/System32/drivers/etc/hosts" }),
+      (error) => error?.code === "preview_url_invalid",
+    );
+    await assert.rejects(
+      () => host.openExternal({ ...owned, url: "https://user:secret@elsewhere.example/" }),
+      (error) => error?.code === "preview_url_invalid",
+    );
   } finally {
     await host.closeAll();
     fs.rmSync(evidenceRoot, { recursive: true, force: true });

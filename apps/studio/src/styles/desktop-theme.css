@@ -235,13 +235,7 @@ button, input, textarea, select { font-family: var(--font-sans); }
 .setup-modal-header, .workspace-modal-header, .setup-modal-footer, .workspace-modal-footer { border-color: var(--color-border); }
 .setup-mark, .setup-tab.active .setup-step { background: var(--color-primary); }
 .setup-tab.active { border-color: #c8d9fa; color: var(--color-primary); background: var(--color-primary-soft); }
-@media (min-width: 1151px) {
-  .task-workspace-grid:not(.task-rail-collapsed) > .desktop-center {
-    padding-right: min(var(--task-rail-width, 318px), calc(100% - 24px));
-  }
-}
 @media (max-width: 1150px) {
-  .task-workspace-grid:not(.task-rail-collapsed) > .desktop-center { padding-right: 0; }
   .task-workspace-rail { width: min(var(--task-rail-width, 318px), calc(100% - 24px)); box-shadow: -12px 0 36px rgb(23 32 51 / 12%); }
   .studio-navigation-shell .topbar { padding: 18px 20px; }
   .topbar h2 { font-size: 21px; }

@@ -3,7 +3,7 @@ import path from "node:path";
 
 const roots = ["packages", "services", "apps"];
 const requiredReadmeHeading = /(?:^|\n)#{1,3}\s+Known Limitations and Deferred Work\s*(?:\n|$)/u;
-const graphPath = path.resolve("docs/architecture/module-dependency-graph.json");
+const graphPath = path.resolve("scripts/module-dependency-graph.json");
 
 function moduleRecords() {
   const records = [];
@@ -56,18 +56,18 @@ if (fs.existsSync(graphPath)) {
   try {
     const committedGraph = JSON.parse(fs.readFileSync(graphPath, "utf8"));
     if (JSON.stringify(committedGraph) !== JSON.stringify(expectedGraph)) {
-      problems.push("docs/architecture/module-dependency-graph.json is stale; regenerate it with node scripts/check-module-freshness.mjs --write");
+      problems.push("scripts/module-dependency-graph.json is stale; regenerate it with node scripts/check-module-freshness.mjs --write");
     }
   } catch (error) {
-    problems.push(`docs/architecture/module-dependency-graph.json is invalid: ${error.message}`);
+    problems.push(`scripts/module-dependency-graph.json is invalid: ${error.message}`);
   }
 } else {
-  problems.push("docs/architecture/module-dependency-graph.json is missing; generate it with node scripts/check-module-freshness.mjs --write");
+  problems.push("scripts/module-dependency-graph.json is missing; generate it with node scripts/check-module-freshness.mjs --write");
 }
 if (process.argv.includes("--write")) {
   fs.mkdirSync(path.dirname(graphPath), { recursive: true });
   fs.writeFileSync(graphPath, `${JSON.stringify(expectedGraph, null, 2)}\n`, "utf8");
-  report.problems = problems.filter((problem) => !problem.startsWith("docs/architecture/module-dependency-graph.json"));
+  report.problems = problems.filter((problem) => !problem.startsWith("scripts/module-dependency-graph.json"));
 }
 process.stdout.write(`${JSON.stringify(report, null, 2)}\n`);
 if (report.problems.length) {

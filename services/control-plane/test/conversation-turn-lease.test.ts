@@ -8,6 +8,7 @@ import { createApp } from "../src/app.js";
 import { CONVERSATION_TURN_LEASES_DIR } from "../src/config.js";
 import {
   acquireConversationTurnLease,
+  isConversationTurnLeaseActive,
   assertConversationTurnLeaseFence,
   DEFAULT_CONVERSATION_TURN_LEASE_TTL_MS,
   releaseConversationTurnLease,
@@ -96,6 +97,17 @@ test("Conversation Turn Lease fences an expired owner with a monotonic token", a
   assert.ok(second.fencing_token > first.fencing_token);
   assert.equal(assertConversationTurnLeaseFence(first), false);
   assert.equal(assertConversationTurnLeaseFence(second), true);
+});
+
+test("an expired unchanged heartbeat stays expired across repeated liveness checks", async () => {
+  resetTestRoot();
+  const lease = acquireConversationTurnLease({ workspaceId: "default", sessionId: "stable-expiry", ttlMs: 1_000 })!;
+  assert.equal(isConversationTurnLeaseActive(lease), true);
+  await new Promise(resolve => setTimeout(resolve, 1_050));
+  for (let i = 0; i < 4; i++) assert.equal(isConversationTurnLeaseActive(lease), false);
+  const next = acquireConversationTurnLease({ workspaceId: "default", sessionId: lease.session_id })!;
+  assert.ok(next.fencing_token > lease.fencing_token);
+  releaseConversationTurnLease(next);
 });
 
 test("Conversation Turn Lease only reclaims a dead same-host owner and monotonically fences it", async () => {
@@ -314,10 +326,10 @@ test("HTTP conversation interrupt durably marks the active owner lease", async (
   }
 });
 
-test("HTTP conversation messages abort when another process requests durable cancellation", async () => {
+test("HTTP conversation cancellation wakes local execution with the default long lease", async () => {
   resetTestRoot();
   const previousTtl = process.env.MY_MATE_CONVERSATION_TURN_LEASE_TTL_MS;
-  process.env.MY_MATE_CONVERSATION_TURN_LEASE_TTL_MS = "3000";
+  delete process.env.MY_MATE_CONVERSATION_TURN_LEASE_TTL_MS;
   let providerStarted!: () => void;
   const started = new Promise<void>((resolve) => { providerStarted = resolve; });
   let providerAborted = false;

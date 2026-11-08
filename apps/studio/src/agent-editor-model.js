@@ -110,7 +110,6 @@ export const DEFAULT_WORKSPACE_DENY_GLOBS = Object.freeze([
   ".azure/**",
   ".gnupg/**",
   "**/.env",
-  "**/.env.*",
   "**/*.pem",
   "**/*.p12",
   "**/*.pfx",

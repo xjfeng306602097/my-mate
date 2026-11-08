@@ -7,5 +7,5 @@ export function renderTaskFilesEntry(fileCount, open) {
 export function renderWorkspaceSnapshotAction(item, escapeHtml) {
   if (!item.canPreviewWorkspaceText || item.artifactId) return "";
   const label = /\.html?$/i.test(item.relativePath || "") ? "View source" : "Preview";
-  return `<button class="task-result-preview-action" type="button" data-action="open-workspace-file-preview" data-change-set-id="${escapeHtml(item.changeSetId)}" data-path="${escapeHtml(item.relativePath)}" aria-label="${label} ${escapeHtml(item.title)}">${label}</button>`;
+  return `<button class="task-result-preview-action" type="button" data-action="open-workspace-file-preview" data-change-set-id="${escapeHtml(item.changeSetId)}"${item.transactionId ? ` data-transaction-id="${escapeHtml(item.transactionId)}"` : ""} data-path="${escapeHtml(item.relativePath)}" aria-label="${label} ${escapeHtml(item.title)}">${label}</button>`;
 }

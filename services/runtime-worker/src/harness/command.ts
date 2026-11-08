@@ -1,4 +1,8 @@
 import { spawn } from "node:child_process";
+import { stopHarnessProcess } from "./process-tree.js";
+import { ProcessOutputCapture, type ProcessOutput } from "@my-mate/execution-runtime/process-output";
+import { nativeSandboxInvocation } from "@my-mate/execution-runtime/native-sandbox";
+import { workspaceCommandArguments } from "@my-mate/shared-types/harness-contract";
 import fs from "node:fs";
 import path from "node:path";
 import type {
@@ -12,7 +16,7 @@ import type { LocalHarnessResult } from "./local.js";
 import { completedToolResultsPrompt, workspaceContextPrompt } from "../workspace-context.js";
 import { artifactOutputPrompt } from "../artifact-collector.js";
 
-const MAX_CAPTURE_BYTES = 4 * 1024 * 1024;
+const MAX_NATIVE_LINE_BYTES = 1024 * 1024;
 const SENSITIVE_ENV_NAME = /(?:KEY|SECRET|TOKEN|PASSWORD|_AUTH|_PAT|DATABASE_URL)/iu;
 const SAFE_BASE_ENV_NAMES = new Set([
   "PATH", "HOME", "USERPROFILE", "TEMP", "TMP", "TMPDIR", "LANG", "LC_ALL",
@@ -134,64 +138,93 @@ async function executeCommand(input: {
   command: string;
   cwd: string;
   prompt: string;
+  outputDirectory: string;
   env: NodeJS.ProcessEnv;
   signal?: AbortSignal;
   onStdoutLine?: (line: string) => Promise<void> | void;
-}): Promise<{ stdout: string; stderr: string }> {
+}): Promise<ProcessOutput> {
+  input.signal?.throwIfAborted();
   return await new Promise((resolve, reject) => {
     const [executable, ...args] = parseCommandLine(input.command);
-    const child = spawn(executable, args, {
+    const invocation = nativeSandboxInvocation(executable, workspaceCommandArguments(executable, args), { cwd: input.cwd, env: input.env });
+    const child = spawn(invocation.executable, invocation.args, {
       cwd: input.cwd,
       env: input.env,
       shell: false,
       windowsHide: true,
-      signal: input.signal,
       stdio: ["pipe", "pipe", "pipe"],
     });
-    const stdoutChunks: Buffer[] = [];
-    const stderrChunks: Buffer[] = [];
-    let capturedBytes = 0;
+    const outputCapture = new ProcessOutputCapture(input.outputDirectory);
     let stdoutLineBuffer = "";
     let lineProcessing = Promise.resolve();
+    let childError: Error | null = null;
+    let captureError: Error | null = null;
+    let stopping: Promise<void> | null = null;
+    const stop = () => stopping ||= stopHarnessProcess(child).catch(error => {
+      childError = error instanceof Error ? error : new Error(String(error));
+      reject(childError);
+    });
+    const abort = () => {
+      childError = input.signal?.reason instanceof Error ? input.signal.reason : new Error("Harness command was aborted.");
+      void stop();
+    };
+    input.signal?.addEventListener("abort", abort, { once: true });
+    if (input.signal?.aborted) abort();
 
-    const capture = (target: Buffer[], chunk: Buffer) => {
-      capturedBytes += chunk.length;
-      if (capturedBytes > MAX_CAPTURE_BYTES) {
-        child.kill();
-        reject(new Error(`Harness output exceeded ${MAX_CAPTURE_BYTES} bytes.`));
-        return;
-      }
-      target.push(chunk);
+    const capture = (stream: "stdout" | "stderr", chunk: Buffer) => {
+      if (captureError) return;
+      try { outputCapture.append(stream, chunk); }
+      catch (error) { captureError = error instanceof Error ? error : new Error(String(error)); void stop(); }
     };
 
     child.stdout.on("data", (chunk: Buffer) => {
-      capture(stdoutChunks, chunk);
+      capture("stdout", chunk);
       if (!input.onStdoutLine) return;
       stdoutLineBuffer += chunk.toString("utf-8");
+      if (Buffer.byteLength(stdoutLineBuffer) > MAX_NATIVE_LINE_BYTES) {
+        captureError = new Error("A native protocol line exceeded the one-MiB decoding limit; raw output was not treated as a complete response.");
+        void stop(); return;
+      }
       const lines = stdoutLineBuffer.split(/\r?\n/);
       stdoutLineBuffer = lines.pop() || "";
-      for (const line of lines) {
-        if (!line.trim()) continue;
-        lineProcessing = lineProcessing.then(() => input.onStdoutLine?.(line));
-      }
+      child.stdout.pause();
+      lineProcessing = lineProcessing.then(async () => {
+        for (const line of lines) if (line.trim()) await input.onStdoutLine?.(line);
+      }).catch(error => { childError = error instanceof Error ? error : new Error(String(error)); void stop(); })
+        .finally(() => { child.stdout.resume(); });
     });
-    child.stderr.on("data", (chunk: Buffer) => capture(stderrChunks, chunk));
-    child.once("error", reject);
+    child.stderr.on("data", (chunk: Buffer) => capture("stderr", chunk));
+    child.once("error", (error) => {
+      childError = error instanceof Error ? error : new Error(String(error));
+    });
     child.once("close", (code, signal) => {
+      input.signal?.removeEventListener("abort", abort);
       if (input.onStdoutLine && stdoutLineBuffer.trim()) {
         const line = stdoutLineBuffer;
         lineProcessing = lineProcessing.then(() => input.onStdoutLine?.(line));
       }
-      void lineProcessing.then(() => {
-      const stdout = Buffer.concat(stdoutChunks).toString("utf-8").trim();
-      const stderr = Buffer.concat(stderrChunks).toString("utf-8").trim();
-      if (code !== 0) {
-        const detail = stderr || stdout || `terminated by ${signal || "unknown signal"}`;
-        reject(new Error(`Harness command exited with code ${code}: ${detail.slice(-2000)}`));
+      void lineProcessing.then(async () => {
+      await stopping;
+      if (childError) {
+        outputCapture.close();
+        reject(childError);
         return;
       }
-      resolve({ stdout, stderr });
-      }, reject);
+      if (captureError) {
+        outputCapture.close();
+        reject(captureError);
+        return;
+      }
+      const captured = outputCapture.finish();
+      const stdout = captured.stdout.trim();
+      const stderr = captured.stderr.trim();
+      if (code !== 0) {
+        const detail = stderr || stdout || `terminated by ${signal || "unknown signal"}`;
+        reject(Object.assign(new Error(`Harness command exited with code ${code}: ${detail.slice(-2000)}`), { ...captured, code }));
+        return;
+      }
+      resolve({ ...captured, stdout, stderr });
+      }, error => { outputCapture.close(); reject(error); }).catch(error => { outputCapture.close(); reject(error); });
     });
     child.stdin.end(input.prompt);
   });
@@ -206,9 +239,10 @@ export async function runCommandHarness(
     afterStdout?: () => Promise<void> | void;
     selectOutput?: (rawOutput: string) => string | null;
     selectTerminalOutcome?: () => TerminalOutcome | null;
+    terminalPolicy?: "native_event" | "exit_code";
   },
 ): Promise<LocalHarnessResult> {
-  const workspace = process.env.MY_MATE_WORKSPACE || "/workspace";
+  const workspace = job.provision.env.MY_MATE_WORKSPACE || process.env.MY_MATE_WORKSPACE || "/workspace";
   const jobDir = path.join(workspace, ".my-mate", "jobs");
   const artifactDir = path.join(workspace, "artifacts", job.run_id, job.node_run_id);
   const jobPath = path.join(jobDir, `${safePathSegment(job.job_id)}.json`);
@@ -222,6 +256,7 @@ export async function runCommandHarness(
     command,
     cwd: workspace,
     prompt: buildPrompt(job),
+    outputDirectory: artifactDir,
     signal: options?.signal,
     onStdoutLine: options?.onStdoutLine,
     env: buildHarnessEnvironment(process.env, job.provision.env, {
@@ -239,7 +274,8 @@ export async function runCommandHarness(
   const rawOutput = result.stdout || result.stderr;
   const output = options?.selectOutput?.(rawOutput) || rawOutput ||
     `${job.node_name} completed without textual output.`;
-  const terminalOutcome = options?.selectTerminalOutcome?.() || "completed";
+  const terminalPolicy = options?.terminalPolicy || (options?.selectTerminalOutcome ? "native_event" : "exit_code");
+  const terminalOutcome = options?.selectTerminalOutcome?.() ?? (terminalPolicy === "exit_code" ? "completed" : "incomplete");
   const reportStatus = terminalOutcome === "incomplete" ? "failed" : terminalOutcome;
   const artifactPath = path.join(artifactDir, "harness-output.txt");
   fs.writeFileSync(artifactPath, `${output}\n`, "utf-8");
@@ -251,6 +287,15 @@ export async function runCommandHarness(
     mime_type: "text/plain",
     size_bytes: Buffer.byteLength(`${output}\n`, "utf-8"),
   };
+  const outputReferences = Object.fromEntries((["stdout", "stderr"] as const).flatMap(stream => {
+    const reference = result[`${stream}_ref`];
+    return reference ? [[stream, { ...reference, storage_uri: `workspace://artifacts/${job.run_id}/${job.node_run_id}/${reference.relative_path}` }]] : [];
+  }));
+  const artifacts: ExecutionArtifactRecord[] = [artifact, ...Object.entries(outputReferences).map(([stream, reference]) => ({
+    artifact_id: `artifact_${job.node_run_id}_${job.dispatch_sequence}_${stream}`,
+    type: "process_output", name: `${job.node_name}.${stream}.txt`, storage_uri: reference.storage_uri,
+    mime_type: "text/plain", size_bytes: reference.bytes,
+  }))];
   const rawRef = buildRawRef(job, command);
   const reports: NormalizedExecutionReport[] = [
     {
@@ -278,7 +323,7 @@ export async function runCommandHarness(
       node_run_id: job.node_run_id,
       status: reportStatus,
       progress: { percent: 100, message: output.slice(0, 500) },
-      artifacts: [artifact],
+      artifacts,
       error: terminalOutcome === "completed"
         ? null
         : { code: `agent_terminal_${terminalOutcome}`, message: `Agent harness terminal outcome: ${terminalOutcome}.` },
@@ -295,7 +340,7 @@ export async function runCommandHarness(
     node_run_id: job.node_run_id,
     node_id: job.node_id,
     port: "success",
-    content: { summary: output.slice(0, 2000), artifacts: [artifact] },
+    content: { output, summary: output.slice(0, 2000), artifacts, ...(Object.keys(outputReferences).length ? { output_is_preview: true, process_output: outputReferences } : {}) },
     content_ref: artifact.storage_uri,
     summary: `${job.node_name} completed through ${job.harness.agent_runtime}.`,
     created_at: completedAt,

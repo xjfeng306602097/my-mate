@@ -82,6 +82,7 @@ test("opt-in live provider completes the workspace tool and usage scenario", { s
     assert.notEqual(usage.availability, "unavailable", `${provider} usage was unavailable.`);
     console.log(`LIVE_ACCEPTANCE_EVIDENCE ${JSON.stringify({
       scenario: "workspace_tool_usage",
+      actual_models: [...new Set(native.map(item => item.source?.model).filter(Boolean))],
       output_verified: true,
       native_evidence_count: native.length,
       tool_call_count: toolCalls.length,

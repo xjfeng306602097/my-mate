@@ -1,0 +1,716 @@
+{
+  "objective": "需要从零开发一个 团队任务看板系统，支持用户注册登录后，创建任务卡片，并在「待办 / 进行中 / 已完成」三列之间拖拽流转。\n要求前后端分离，前端调用后端 REST API，数据持久化到数据库\n整个开发流程你需要结合DAG流程来做，设计agent(deepseek-v4-pro)进行前端的UXUI设计，架构agent(gpt-6.1-sol)的后端实现设计，然后两个节点可以同时并发执行，设计完成后转交给前端agent(deepseek-flash), 架构完成后转交给后端agent(deepseek-flash)，当前端和后端都完成之后，然后交给review agent(gpt-6.1-sol)来专门review成果是否正确，如果review不通过，则打回给对应的agent重做，如果通过，则返回给human node(人工审核节点，判断是否开发完成)，如果不通过，则打回结果给review,然后让review安排调整，如果通过，则直接走testing认为通过",
+  "definition": {
+    "schema_version": 1,
+    "definition_id": "dag_definition_kanban-dag-proposal-20261016-v2",
+    "revision": 1,
+    "source": {
+      "kind": "model",
+      "template_id": null,
+      "message_id": null
+    },
+    "title": "团队任务看板：并行设计开发、定向返工与人工验收",
+    "objective": "从零开发可运行的团队任务看板：用户注册登录、创建任务卡片，在待办/进行中/已完成三列间拖拽流转，前后端分离，前端通过 REST API 调用后端，数据库持久化。完整流程为七个节点：两个并行设计节点、两个分别承接设计的开发节点、一个 Review 节点、一个人工审核节点、一个 Testing 验收收尾节点。“两个节点可以同时并发执行”只指初始设计层，不代表全图只能有两个执行节点。Review 失败定向返工，人工拒绝返回 Review 安排调整，人工批准后进入 Testing 完成状态。交付实际工作区源代码、测试证据及会话内说明；不要求下载文件或报告文件。",
+    "nodes": [
+      {
+        "node_id": "ux_design",
+        "model_requirement": {
+          "mode": "exact",
+          "model": "deepseek-v4-pro",
+          "provider_connection_id": "deepseek",
+          "required_capabilities": [
+            "generation",
+            "tool_definitions",
+            "tool_continuation"
+          ],
+          "minimum_context_window": null,
+          "minimum_output_tokens": null,
+          "fallback": "forbid"
+        },
+        "name": "UX/UI 设计",
+        "kind": "agent_task",
+        "objective": "为团队任务看板设计 UX/UI。默认 React+TypeScript+Vite，后端 Express+TypeScript、Prisma+SQLite；首版为已登录成员共享单团队看板，不含团队邀请或多租户管理。输出注册/登录、任务创建、三列看板、拖拽、加载/空/错误/保存中状态、移动端布局和键盘可用性说明及组件规格。共同 REST 约定：/api/auth/register、/api/auth/login POST {email,password} 返回 {token,user}；GET /api/auth/me；GET /api/tasks 返回 {tasks}；POST /api/tasks {title,description?} 返回 {task}；PATCH /api/tasks/:id {status?,position?,title?,description?} 返回 {task}。Task={id,title,description,status,position,createdAt,updatedAt,createdBy}；status=todo|in_progress|done，Authorization Bearer token，错误 {error:{code,message}}。交接前端可直接实现的设计，不编造已执行测试。",
+        "agent_selector": {
+          "agent_id": "default-agent",
+          "agent_version": null,
+          "role": "worker",
+          "capability_tags": []
+        },
+        "depends_on": [],
+        "join_policy": "all",
+        "join_quorum": null,
+        "condition": null,
+        "state_input": {},
+        "state_output": [],
+        "human_gate": null,
+        "loop": null,
+        "rework": null,
+        "retry_policy": {
+          "max_attempts": 1,
+          "backoff_seconds": 0
+        },
+        "allowed_tools": [
+          "workspace_status",
+          "workspace_list",
+          "workspace_read_text",
+          "workspace_search"
+        ],
+        "allowed_skills": [],
+        "input_contract": {},
+        "output_contract": {
+          "deliverable_labels": [
+            "页面与组件设计说明",
+            "交互及状态规格"
+          ]
+        },
+        "acceptance_criteria": [
+          "包含三列拖拽交互和失败回滚提示设计",
+          "给出前端可执行的页面与组件规格；遵守共同 API 契约"
+        ],
+        "verification_steps": [],
+        "autonomy_mode": "assisted",
+        "max_tool_rounds": null,
+        "max_runtime_seconds": null,
+        "reviewer_node_id": null,
+        "metadata": {
+          "requested_model": "deepseek-v4-pro",
+          "allowed_tools_explicit": true,
+          "requires_upstream_evidence": false,
+          "evidence_mode": "mixed",
+          "requires_live_verification": false,
+          "outcome_path": null
+        }
+      },
+      {
+        "node_id": "backend_architecture",
+        "model_requirement": {
+          "mode": "exact",
+          "model": "gpt-6.1-sol",
+          "provider_connection_id": "quya-api",
+          "required_capabilities": [
+            "generation",
+            "tool_definitions",
+            "tool_continuation"
+          ],
+          "minimum_context_window": null,
+          "minimum_output_tokens": null,
+          "fallback": "forbid"
+        },
+        "name": "后端架构设计",
+        "kind": "agent_task",
+        "objective": "设计团队任务看板后端，默认 Express+TypeScript、Prisma+SQLite，前端 React+TypeScript+Vite。首版为已登录成员共享单团队看板。输出数据库模型、迁移、模块划分、认证授权、校验、安全和测试方案。必须遵守已预置共同接口，避免与并行 UX 分支失配：POST /api/auth/register、/api/auth/login {email,password} 返回 {token,user}；GET /api/auth/me；GET /api/tasks 返回 {tasks}；POST /api/tasks {title,description?} 返回 {task}；PATCH /api/tasks/:id {status?,position?,title?,description?} 返回 {task}。Task={id,title,description,status,position,createdAt,updatedAt,createdBy}，status=todo|in_progress|done；Bearer token，错误 {error:{code,message}}。补充字段类型、HTTP 状态、position 排序和事务语义，不破坏共同接口。要求密码安全哈希、JWT 密钥环境变量、未登录拒绝访问任务、唯一邮箱和输入校验。工作区边界 client/ 给前端，server/、数据库迁移及根级启动配置给后端；禁止同时写对方目录。",
+        "agent_selector": {
+          "agent_id": "default-agent",
+          "agent_version": null,
+          "role": "worker",
+          "capability_tags": []
+        },
+        "depends_on": [],
+        "join_policy": "all",
+        "join_quorum": null,
+        "condition": null,
+        "state_input": {},
+        "state_output": [],
+        "human_gate": null,
+        "loop": null,
+        "rework": null,
+        "retry_policy": {
+          "max_attempts": 1,
+          "backoff_seconds": 0
+        },
+        "allowed_tools": [
+          "workspace_status",
+          "workspace_list",
+          "workspace_read_text",
+          "workspace_search"
+        ],
+        "allowed_skills": [],
+        "input_contract": {},
+        "output_contract": {
+          "deliverable_labels": [
+            "后端架构与接口契约",
+            "数据库与测试方案"
+          ]
+        },
+        "acceptance_criteria": [
+          "API 契约、数据库结构、安全策略和拖拽持久化方案完整",
+          "定义可在后端独立落地的测试及迁移方案"
+        ],
+        "verification_steps": [],
+        "autonomy_mode": "assisted",
+        "max_tool_rounds": null,
+        "max_runtime_seconds": null,
+        "reviewer_node_id": null,
+        "metadata": {
+          "requested_model": "gpt-6.1-sol",
+          "allowed_tools_explicit": true,
+          "requires_upstream_evidence": false,
+          "evidence_mode": "mixed",
+          "requires_live_verification": false,
+          "outcome_path": null
+        }
+      },
+      {
+        "node_id": "frontend_implementation",
+        "model_requirement": {
+          "mode": "exact",
+          "model": "deepseek-flash",
+          "provider_connection_id": "deepseek",
+          "required_capabilities": [
+            "generation",
+            "tool_definitions",
+            "tool_continuation"
+          ],
+          "minimum_context_window": null,
+          "minimum_output_tokens": null,
+          "fallback": "forbid"
+        },
+        "name": "前端实现",
+        "kind": "agent_task",
+        "objective": "读取 UX 设计并在真实工作区 client/ 实现 React+TypeScript+Vite 前端；仅修改 client/，不得覆盖 server/ 或根级配置。实现注册登录、登录态、创建卡片、三列拖拽和列内排序，调用 REST API，保存失败恢复或重新拉取并提示，刷新后重新从后端读取。共同接口：POST /api/auth/register、/api/auth/login {email,password}->{token,user}；GET /api/auth/me；GET /api/tasks->{tasks}；POST /api/tasks {title,description?}->{task}；PATCH /api/tasks/:id {status?,position?,title?,description?}->{task}；Task={id,title,description,status,position,createdAt,updatedAt,createdBy}，status=todo|in_progress|done，Bearer token，错误 {error:{code,message}}。用 VITE_API_BASE_URL 配置 API，不将 mock 当作联调成功。完成真实代码、前端构建和针对关键交互的自动化测试；记录实际命令、结果和限制。返工时读取 Review 及人工意见，只修复分配给本节点的问题并回归。",
+        "agent_selector": {
+          "agent_id": "default-agent",
+          "agent_version": null,
+          "role": "worker",
+          "capability_tags": []
+        },
+        "depends_on": [
+          "ux_design"
+        ],
+        "join_policy": "all",
+        "join_quorum": null,
+        "condition": null,
+        "state_input": {},
+        "state_output": [],
+        "human_gate": null,
+        "loop": null,
+        "rework": null,
+        "retry_policy": {
+          "max_attempts": 1,
+          "backoff_seconds": 0
+        },
+        "allowed_tools": [
+          "agent_dependency_result_read",
+          "agent_task_context_read",
+          "workspace_status",
+          "workspace_list",
+          "workspace_read_text",
+          "workspace_search",
+          "workspace_apply_operations",
+          "workspace_run_command"
+        ],
+        "allowed_skills": [],
+        "input_contract": {},
+        "output_contract": {
+          "deliverable_labels": [
+            "前端源码位置与变更说明",
+            "前端测试和构建证据"
+          ]
+        },
+        "acceptance_criteria": [
+          "真实前端源代码可构建，核心交互具备自动化测试证据",
+          "认证和看板使用真实 REST API，不以本地假数据代替持久化"
+        ],
+        "verification_steps": [
+          "执行前端测试与生产构建，记录命令、退出码及关键输出"
+        ],
+        "autonomy_mode": "assisted",
+        "max_tool_rounds": null,
+        "max_runtime_seconds": null,
+        "reviewer_node_id": null,
+        "metadata": {
+          "requested_model": "deepseek-flash",
+          "allowed_tools_explicit": true,
+          "requires_upstream_evidence": true,
+          "evidence_mode": "mixed",
+          "requires_live_verification": false,
+          "outcome_path": null
+        }
+      },
+      {
+        "node_id": "backend_implementation",
+        "model_requirement": {
+          "mode": "exact",
+          "model": "deepseek-flash",
+          "provider_connection_id": "deepseek",
+          "required_capabilities": [
+            "generation",
+            "tool_definitions",
+            "tool_continuation"
+          ],
+          "minimum_context_window": null,
+          "minimum_output_tokens": null,
+          "fallback": "forbid"
+        },
+        "name": "后端实现",
+        "kind": "agent_task",
+        "objective": "读取后端架构，在真实工作区 server/ 实现 Express+TypeScript、Prisma+SQLite 的 REST API、迁移、认证、校验和任务持久化。负责 server/、根级启动配置和运行说明，禁止修改 client/。首版为已登录成员共享单团队看板。严格遵守架构及共同接口：POST /api/auth/register、/api/auth/login {email,password}->{token,user}；GET /api/auth/me；GET /api/tasks->{tasks}；POST /api/tasks {title,description?}->{task}；PATCH /api/tasks/:id {status?,position?,title?,description?}->{task}；status=todo|in_progress|done；Bearer token；错误 {error:{code,message}}。安全哈希密码，JWT 密钥用环境变量；任务端点需要登录；拖拽状态和排序存入数据库，重启后不丢失。提供配置示例、数据库初始化和前后端启动步骤。执行 API 自动化测试、类型/构建检查和持久化回归，记录真实证据。返工只处理 Review 指派问题及相关回归。",
+        "agent_selector": {
+          "agent_id": "default-agent",
+          "agent_version": null,
+          "role": "worker",
+          "capability_tags": []
+        },
+        "depends_on": [
+          "backend_architecture"
+        ],
+        "join_policy": "all",
+        "join_quorum": null,
+        "condition": null,
+        "state_input": {},
+        "state_output": [],
+        "human_gate": null,
+        "loop": null,
+        "rework": null,
+        "retry_policy": {
+          "max_attempts": 1,
+          "backoff_seconds": 0
+        },
+        "allowed_tools": [
+          "agent_dependency_result_read",
+          "agent_task_context_read",
+          "workspace_status",
+          "workspace_list",
+          "workspace_read_text",
+          "workspace_search",
+          "workspace_apply_operations",
+          "workspace_run_command"
+        ],
+        "allowed_skills": [],
+        "input_contract": {},
+        "output_contract": {
+          "deliverable_labels": [
+            "后端源码和启动说明位置",
+            "API 与持久化测试证据"
+          ]
+        },
+        "acceptance_criteria": [
+          "真实后端代码、迁移与启动说明已写入工作区",
+          "注册登录、未授权访问、任务创建、跨列和排序更新、数据库持久化有测试证据"
+        ],
+        "verification_steps": [
+          "执行后端测试和构建，记录命令及退出码",
+          "使用隔离测试数据库验证跨状态更新和持久化，避免破坏开发数据"
+        ],
+        "autonomy_mode": "assisted",
+        "max_tool_rounds": null,
+        "max_runtime_seconds": null,
+        "reviewer_node_id": null,
+        "metadata": {
+          "requested_model": "deepseek-flash",
+          "allowed_tools_explicit": true,
+          "requires_upstream_evidence": true,
+          "evidence_mode": "mixed",
+          "requires_live_verification": false,
+          "outcome_path": null
+        }
+      },
+      {
+        "node_id": "review",
+        "model_requirement": {
+          "mode": "exact",
+          "model": "gpt-6.1-sol",
+          "provider_connection_id": "quya-api",
+          "required_capabilities": [
+            "generation",
+            "tool_definitions",
+            "tool_continuation"
+          ],
+          "minimum_context_window": null,
+          "minimum_output_tokens": null,
+          "fallback": "forbid"
+        },
+        "name": "Review：核查与定向返工",
+        "kind": "agent_task",
+        "objective": "作为用户指定的代码和业务 Review，读取前后端实际成果、代码、测试证据及重入时的人工拒绝意见，核查需求和接口是否一致。运行可用的构建、测试与前后端集成检查：注册登录、鉴权、任务创建、跨三列拖拽、列内排序、刷新及服务重启后的数据库持久化、安全和错误恢复。不得将未运行的检查说成通过；环境阻塞须明确列出。不要自行代替开发节点修复代码。发现问题输出 decision=revise、issues 和 revision_node_ids，仅选择 frontend_implementation、backend_implementation 中真正需返工者；否则 decision=passed、revision_node_ids=[]，提供足以人工复核的运行步骤与证据。人工拒绝返回本节点时必须读取其意见并重新判定和分配，不能忽略拒绝直接宣称通过。",
+        "agent_selector": {
+          "agent_id": "default-agent",
+          "agent_version": null,
+          "role": "worker",
+          "capability_tags": []
+        },
+        "depends_on": [
+          "frontend_implementation",
+          "backend_implementation"
+        ],
+        "join_policy": "all",
+        "join_quorum": null,
+        "condition": null,
+        "state_input": {},
+        "state_output": [],
+        "human_gate": null,
+        "loop": null,
+        "rework": {
+          "when": {
+            "path": "output.decision",
+            "operator": "equals",
+            "value": "revise"
+          },
+          "allowed_target_node_ids": [
+            "frontend_implementation",
+            "backend_implementation"
+          ],
+          "target_node_ids_path": "output.revision_node_ids",
+          "return_to_node_id": "review",
+          "max_rounds": 5
+        },
+        "retry_policy": {
+          "max_attempts": 1,
+          "backoff_seconds": 0
+        },
+        "allowed_tools": [
+          "agent_dependency_result_read",
+          "agent_task_context_read",
+          "workspace_status",
+          "workspace_list",
+          "workspace_read_text",
+          "workspace_search",
+          "workspace_run_command"
+        ],
+        "allowed_skills": [],
+        "input_contract": {},
+        "output_contract": {
+          "type": "object",
+          "properties": {
+            "decision": {
+              "type": "string",
+              "enum": [
+                "passed",
+                "revise"
+              ]
+            },
+            "revision_node_ids": {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "enum": [
+                  "frontend_implementation",
+                  "backend_implementation"
+                ]
+              },
+              "uniqueItems": true
+            },
+            "issues": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            "evidence": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            "summary": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "decision",
+            "revision_node_ids",
+            "issues",
+            "evidence",
+            "summary"
+          ]
+        },
+        "acceptance_criteria": [
+          "只有真实证据支持且无阻塞缺陷时才能 passed",
+          "返工对象与问题一一对应，复查改动和人工意见"
+        ],
+        "verification_steps": [],
+        "autonomy_mode": "assisted",
+        "max_tool_rounds": null,
+        "max_runtime_seconds": null,
+        "reviewer_node_id": null,
+        "metadata": {
+          "requested_model": "gpt-6.1-sol",
+          "allowed_tools_explicit": true,
+          "requires_upstream_evidence": true,
+          "execution_purpose": "verification",
+          "evidence_mode": "mixed",
+          "requires_live_verification": false,
+          "outcome_path": "output.decision"
+        }
+      },
+      {
+        "node_id": "human_acceptance",
+        "name": "人工审核：是否开发完成",
+        "kind": "human_gate",
+        "objective": "仅在 Review 通过后，由真实用户根据运行方式、测试证据和实际体验判断是否开发完成；批准进入 Testing 收尾，拒绝携带意见回到 Review 安排调整。",
+        "agent_selector": null,
+        "depends_on": [
+          "review"
+        ],
+        "join_policy": "all",
+        "join_quorum": null,
+        "condition": null,
+        "state_input": {},
+        "state_output": [],
+        "human_gate": {
+          "gate_type": "approval",
+          "prompt": "请检查团队看板的运行方式、Review 结论和测试证据。是否确认开发完成？若拒绝，请填写具体问题；意见将返回 Review 安排定向修改，之后会重新请求人工审核。",
+          "input_schema": {
+            "type": "object",
+            "properties": {
+              "decision": {
+                "type": "string",
+                "enum": [
+                  "approved",
+                  "rejected"
+                ]
+              },
+              "comments": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "decision",
+              "comments"
+            ]
+          },
+          "auto_resume": true,
+          "editable_paths": []
+        },
+        "loop": null,
+        "rework": {
+          "when": {
+            "path": "output.decision",
+            "operator": "equals",
+            "value": "rejected"
+          },
+          "allowed_target_node_ids": [],
+          "target_node_ids_path": null,
+          "return_to_node_id": "review",
+          "max_rounds": 5
+        },
+        "retry_policy": {
+          "max_attempts": 1,
+          "backoff_seconds": 0
+        },
+        "allowed_tools": [
+          "agent_capabilities",
+          "agent_list",
+          "agent_provision",
+          "agent_team_list",
+          "dag_cancel",
+          "dag_propose",
+          "dag_run",
+          "dag_status",
+          "delegate_batch",
+          "delegate_task",
+          "memory_search",
+          "provider_model_search",
+          "skill_load",
+          "system_clock_read",
+          "task_checklist_update",
+          "tool_result_read",
+          "tool_search",
+          "web_fetch",
+          "web_search",
+          "workflow_recommend",
+          "workspace_list",
+          "workspace_read_text",
+          "workspace_search",
+          "workspace_status",
+          "subagent_followup",
+          "subagent_interrupt",
+          "subagent_list",
+          "text_file_create",
+          "workspace_apply_operations",
+          "workspace_run_command",
+          "agent_dependency_result_read",
+          "agent_task_context_read"
+        ],
+        "allowed_skills": [],
+        "input_contract": {},
+        "output_contract": {},
+        "acceptance_criteria": [],
+        "verification_steps": [],
+        "autonomy_mode": "assisted",
+        "max_tool_rounds": null,
+        "max_runtime_seconds": null,
+        "reviewer_node_id": null,
+        "metadata": {
+          "allowed_tools_explicit": true,
+          "artifact_route_filtered": true,
+          "requires_upstream_evidence": true,
+          "evidence_mode": "mixed",
+          "requires_live_verification": false,
+          "outcome_path": "output.decision"
+        }
+      },
+      {
+        "node_id": "testing_passed",
+        "model_requirement": {
+          "mode": "exact",
+          "model": "gpt-6.1-sol",
+          "provider_connection_id": "quya-api",
+          "required_capabilities": [
+            "generation",
+            "tool_definitions",
+            "tool_continuation"
+          ],
+          "minimum_context_window": null,
+          "minimum_output_tokens": null,
+          "fallback": "forbid"
+        },
+        "name": "Testing：人工通过后验收完成",
+        "kind": "agent_task",
+        "objective": "仅在 Review 通过且真实人工批准后，将既有自动化测试证据和人工验收汇总为 Testing 验收完成。读取最终代码和运行说明，返回会话内交付结论、源码路径、启动步骤、已执行测试和已知限制。人工批准不等于新增自动化测试证据，不得伪造测试。此节点不新增业务需求、不创建报告或下载文件、不重复进行独立审核。若证据不完整如实说明，不能宣称全部测试通过。",
+        "agent_selector": {
+          "agent_id": "default-agent",
+          "agent_version": null,
+          "role": "worker",
+          "capability_tags": []
+        },
+        "depends_on": [
+          "review",
+          "human_acceptance"
+        ],
+        "join_policy": "all",
+        "join_quorum": null,
+        "condition": null,
+        "state_input": {},
+        "state_output": [],
+        "human_gate": null,
+        "loop": null,
+        "rework": null,
+        "retry_policy": {
+          "max_attempts": 1,
+          "backoff_seconds": 0
+        },
+        "allowed_tools": [
+          "agent_dependency_result_read",
+          "agent_task_context_read",
+          "workspace_status",
+          "workspace_list",
+          "workspace_read_text",
+          "workspace_search"
+        ],
+        "allowed_skills": [],
+        "input_contract": {},
+        "output_contract": {
+          "deliverable_labels": [
+            "Testing 验收结论",
+            "源码路径、启动步骤与测试证据"
+          ]
+        },
+        "acceptance_criteria": [
+          "确认 Review 通过和人工批准均有真实证据",
+          "交付说明引用实际源码、启动说明及已执行测试，不产生额外下载文件要求"
+        ],
+        "verification_steps": [],
+        "autonomy_mode": "assisted",
+        "max_tool_rounds": null,
+        "max_runtime_seconds": null,
+        "reviewer_node_id": null,
+        "metadata": {
+          "requested_model": "gpt-6.1-sol",
+          "allowed_tools_explicit": true,
+          "requires_upstream_evidence": true,
+          "execution_purpose": "integration",
+          "evidence_mode": "mixed",
+          "requires_live_verification": false,
+          "outcome_path": null
+        }
+      }
+    ],
+    "edges": [
+      {
+        "edge_id": "edge_1_review_human_acceptance",
+        "from_node_id": "review",
+        "from_port": "passed",
+        "to_node_id": "human_acceptance",
+        "to_port": "input",
+        "condition": null,
+        "label": null,
+        "priority": 0,
+        "metadata": {}
+      },
+      {
+        "edge_id": "edge_2_human_acceptance_testing_passed",
+        "from_node_id": "human_acceptance",
+        "from_port": "approved",
+        "to_node_id": "testing_passed",
+        "to_port": "input",
+        "condition": null,
+        "label": null,
+        "priority": 1,
+        "metadata": {}
+      },
+      {
+        "edge_id": "depends_on:ux_design:frontend_implementation",
+        "from_node_id": "ux_design",
+        "to_node_id": "frontend_implementation",
+        "from_port": "success",
+        "to_port": "input",
+        "condition": null,
+        "label": null,
+        "priority": 0,
+        "metadata": {
+          "derived_from": "depends_on"
+        }
+      },
+      {
+        "edge_id": "depends_on:backend_architecture:backend_implementation",
+        "from_node_id": "backend_architecture",
+        "to_node_id": "backend_implementation",
+        "from_port": "success",
+        "to_port": "input",
+        "condition": null,
+        "label": null,
+        "priority": 0,
+        "metadata": {
+          "derived_from": "depends_on"
+        }
+      },
+      {
+        "edge_id": "depends_on:frontend_implementation:review",
+        "from_node_id": "frontend_implementation",
+        "to_node_id": "review",
+        "from_port": "success",
+        "to_port": "input",
+        "condition": null,
+        "label": null,
+        "priority": 0,
+        "metadata": {
+          "derived_from": "depends_on"
+        }
+      },
+      {
+        "edge_id": "depends_on:backend_implementation:review",
+        "from_node_id": "backend_implementation",
+        "to_node_id": "review",
+        "from_port": "success",
+        "to_port": "input",
+        "condition": null,
+        "label": null,
+        "priority": 0,
+        "metadata": {
+          "derived_from": "depends_on"
+        }
+      },
+      {
+        "edge_id": "depends_on:review:testing_passed",
+        "from_node_id": "review",
+        "to_node_id": "testing_passed",
+        "from_port": "success",
+        "to_port": "input",
+        "condition": null,
+        "label": null,
+        "priority": 0,
+        "metadata": {
+          "derived_from": "depends_on"
+        }
+      }
+    ],
+    "state_schema": {},
+    "initial_state": {},
+    "policy": {},
+    "metadata": {
+      "team_id": null
+    },
+    "created_at": "2026-10-16T15:41:40.301Z"
+  }
+}

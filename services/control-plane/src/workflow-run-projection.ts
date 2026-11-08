@@ -261,6 +261,7 @@ export function projectWorkflowRunSummary(input: ProjectWorkflowRunInput): Workf
     current_blocker: status === "waiting_human" || status === "failed" ? currentBlocker : null,
     wait_state: projectTaskAttention({
       dagStatus: status,
+      dagBlockingReason: rootDag.blocking_reason,
       gates,
       pendingWorkspaceChange: pendingChangeSet,
       fallbackNextAction: nextAction,

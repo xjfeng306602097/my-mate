@@ -12,7 +12,8 @@
         "binding_snapshot": { "$ref": "../agent/agent-binding-snapshot.schema.json" },
         "role": { "enum": ["orchestrator", "supervisor", "worker", "reviewer", "specialist"] },
         "status": { "enum": ["queued", "accepted", "running", "blocked", "completed", "skipped", "failed", "cancelled"] },
-        "depends_on": { "type": "array", "items": { "type": "string" }, "uniqueItems": true }
+        "depends_on": { "type": "array", "items": { "type": "string" }, "uniqueItems": true },
+        "rework": { "oneOf": [{ "$ref": "dag-definition.schema.json#/$defs/rework" }, { "type": "null" }] }
       },
       "required": ["node_id", "task_id", "binding_snapshot", "role", "status", "depends_on"],
       "additionalProperties": true

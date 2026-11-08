@@ -178,8 +178,10 @@ export function buildDagLayout(nodeInputs, edgeInputs, rawOptions = {}) {
   }
 
   const positionedNodes = [];
+  const columnHeight = column => column.reduce((height, node) => height + node.height, 0) + Math.max(0, column.length - 1) * options.rowGap;
+  const tallestColumn = Math.max(0, ...[...columns.values()].map(columnHeight));
   for (const columnIndex of orderedColumnIndexes) {
-    let nextY = options.paddingY;
+    let nextY = options.paddingY + (options.centerColumns ? (tallestColumn - columnHeight(columns.get(columnIndex))) / 2 : 0);
     columns.get(columnIndex).forEach((node, row) => {
       positionedNodes.push({
         id: node.id,

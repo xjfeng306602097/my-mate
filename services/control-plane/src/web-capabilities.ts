@@ -1,6 +1,7 @@
 import { parseHTML } from "linkedom";
-import { safeWebRequest, WebNetworkError } from "./web-network.js";
+import { safeWebRequest, WebNetworkError, type SafeWebResponse, type WebNetworkTimings } from "./web-network.js";
 import { extractWebDocument } from "./web-document-reader.js";
+import { unavailableWebPage } from "./web-page-status.js";
 
 type WebRequest = typeof safeWebRequest;
 let webRequest: WebRequest = safeWebRequest;
@@ -8,6 +9,9 @@ let webRequest: WebRequest = safeWebRequest;
 export function setWebRequestForTests(request: WebRequest | null): void {
   webRequest = request || safeWebRequest;
   providerHealth.clear();
+  providerCooldowns.clear();
+  preferredSearchProviders.clear();
+  sharedWebPages.clear();
 }
 
 export interface WebSearchResult {
@@ -20,7 +24,7 @@ export interface WebSearchResult {
 interface WebSearchProvider {
   id: string;
   available(): boolean;
-  search(query: string, limit: number): Promise<WebSearchResult[]>;
+  search(query: string, limit: number, timeoutMs: number, onResponse?: (response: SafeWebResponse) => void): Promise<WebSearchResult[]>;
 }
 
 function decodeBody(body: Uint8Array): string {
@@ -78,7 +82,7 @@ const NUMERIC_ENCYCLOPEDIA_FALLBACK = /^\s*\d+\s*(?:$|[-–—|]\s*(?:wikipedia|
  * pages about one word of it (the city in "上海 程序员 薪资 2025 报告"
  * returns the Shanghai encyclopedia page) or about nothing in it (a
  * cigarette shop for a salary query). Those are not results (docs/146 U-29,
- * sessions vkmdo4 and bat45r). The result titles together must name enough
+ * sessions vkmdo4 and bat45r). At least one result title must name enough
  * of the query: one word for a one- or two-word query, otherwise at least two
  * and about a third of its words. A page whose only overlap is in the
  * snippet does not count, because encyclopedia and portal snippets mention
@@ -89,9 +93,9 @@ const NUMERIC_ENCYCLOPEDIA_FALLBACK = /^\s*\d+\s*(?:$|[-–—|]\s*(?:wikipedia|
 export function hasUsableSearchResults(query: string, results: WebSearchResult[]): boolean {
   const words = queryWords(query);
   if (!words.length) return true;
-  const inTitles = new Set(words.filter((word) => results.some((result) => textHasWord(result.title.toLowerCase(), word))));
   const needed = words.length >= 3 ? Math.max(2, Math.ceil(words.length * 0.35)) : 1;
-  if (inTitles.size >= needed) return true;
+  // Unrelated pages cannot pool separate keywords into one apparent match.
+  if (results.some((result) => words.filter((word) => textHasWord(result.title.toLowerCase(), word)).length >= needed)) return true;
   const anyOverlap = results.some((result) => words.some((word) => textHasWord(`${result.title} ${result.description}`.toLowerCase(), word)));
   if (anyOverlap || !CJK.test(query)) return false;
   const otherScript = results.filter((result) =>
@@ -104,14 +108,16 @@ export function hasUsableSearchResults(query: string, results: WebSearchResult[]
 const duckDuckGoProvider: WebSearchProvider = {
   id: "duckduckgo",
   available: () => true,
-  async search(query, limit) {
+  async search(query, limit, timeoutMs, onResponse) {
     const response = await webRequest({
       url: `https://html.duckduckgo.com/html/?q=${encodeURIComponent(query)}`,
+      timeout_ms: timeoutMs,
       headers: { accept: "text/html,application/xhtml+xml" },
       max_bytes: 1_500_000,
     });
+    onResponse?.(response);
     if (response.status < 200 || response.status >= 300) {
-      throw new WebNetworkError("web_search_http_error", `DuckDuckGo returned HTTP ${response.status}.`);
+      throw new WebNetworkError("web_search_http_error", `DuckDuckGo returned HTTP ${response.status}.`, response.network_timings);
     }
     assertSearchPage(decodeBody(response.body));
     const { document } = parseHTML(decodeBody(response.body));
@@ -134,14 +140,16 @@ const duckDuckGoProvider: WebSearchProvider = {
 const bingProvider: WebSearchProvider = {
   id: "bing",
   available: () => true,
-  async search(query, limit) {
+  async search(query, limit, timeoutMs, onResponse) {
     const response = await webRequest({
       url: `https://www.bing.com/search?q=${encodeURIComponent(query)}&count=${limit}`,
+      timeout_ms: timeoutMs,
       headers: { accept: "text/html,application/xhtml+xml" },
       max_bytes: 1_500_000,
     });
+    onResponse?.(response);
     if (response.status < 200 || response.status >= 300) {
-      throw new WebNetworkError("web_search_http_error", `Bing returned HTTP ${response.status}.`);
+      throw new WebNetworkError("web_search_http_error", `Bing returned HTTP ${response.status}.`, response.network_timings);
     }
     assertSearchPage(decodeBody(response.body));
     const { document } = parseHTML(decodeBody(response.body));
@@ -175,14 +183,16 @@ const SO360_OWN_HOSTS = /(?:^|\.)(?:so\.com|360\.cn|360\.com)$/iu;
 const so360Provider: WebSearchProvider = {
   id: "so360",
   available: () => true,
-  async search(query, limit) {
+  async search(query, limit, timeoutMs, onResponse) {
     const response = await webRequest({
       url: `https://www.so.com/s?q=${encodeURIComponent(query)}`,
+      timeout_ms: timeoutMs,
       headers: { accept: "text/html,application/xhtml+xml" },
       max_bytes: 1_500_000,
     });
+    onResponse?.(response);
     if (response.status < 200 || response.status >= 300) {
-      throw new WebNetworkError("web_search_http_error", `360 Search returned HTTP ${response.status}.`);
+      throw new WebNetworkError("web_search_http_error", `360 Search returned HTTP ${response.status}.`, response.network_timings);
     }
     assertSearchPage(decodeBody(response.body));
     const { document } = parseHTML(decodeBody(response.body));
@@ -206,17 +216,19 @@ const so360Provider: WebSearchProvider = {
 const braveProvider: WebSearchProvider = {
   id: "brave",
   available: () => Boolean(process.env.BRAVE_SEARCH_API_KEY?.trim()),
-  async search(query, limit) {
+  async search(query, limit, timeoutMs, onResponse) {
     const response = await webRequest({
       url: `https://api.search.brave.com/res/v1/web/search?q=${encodeURIComponent(query)}&count=${limit}`,
+      timeout_ms: timeoutMs,
       headers: {
         accept: "application/json",
         "x-subscription-token": process.env.BRAVE_SEARCH_API_KEY || "",
       },
       max_bytes: 1_500_000,
     });
+    onResponse?.(response);
     if (response.status < 200 || response.status >= 300) {
-      throw new WebNetworkError("web_search_http_error", `Brave Search returned HTTP ${response.status}.`);
+      throw new WebNetworkError("web_search_http_error", `Brave Search returned HTTP ${response.status}.`, response.network_timings);
     }
     const parsed = JSON.parse(decodeBody(response.body)) as { web?: { results?: unknown[] } };
     return (parsed.web?.results || []).flatMap((item, index) => {
@@ -238,9 +250,10 @@ const braveProvider: WebSearchProvider = {
 const tavilyProvider: WebSearchProvider = {
   id: "tavily",
   available: () => Boolean(process.env.TAVILY_API_KEY?.trim()),
-  async search(query, limit) {
+  async search(query, limit, timeoutMs, onResponse) {
     const response = await webRequest({
       url: "https://api.tavily.com/search",
+      timeout_ms: timeoutMs,
       method: "POST",
       headers: { "content-type": "application/json", accept: "application/json" },
       body: JSON.stringify({
@@ -253,8 +266,9 @@ const tavilyProvider: WebSearchProvider = {
       }),
       max_bytes: 1_500_000,
     });
+    onResponse?.(response);
     if (response.status < 200 || response.status >= 300) {
-      throw new WebNetworkError("web_search_http_error", `Tavily returned HTTP ${response.status}.`);
+      throw new WebNetworkError("web_search_http_error", `Tavily returned HTTP ${response.status}.`, response.network_timings);
     }
     const parsed = JSON.parse(decodeBody(response.body)) as { results?: unknown[] };
     return (parsed.results || []).flatMap((item, index) => {
@@ -292,6 +306,8 @@ function configuredSearchProvider(): WebSearchProvider | null {
 const DEGRADED_AFTER = 3;
 const DEGRADED_FOR_MS = 10 * 60_000;
 const providerHealth = new Map<string, { failures: number; degradedUntil: number }>();
+const providerCooldowns = new Map<string, { until: number; code: string }>();
+const preferredSearchProviders = new Map<boolean, string>();
 
 function recordProviderOutcome(providerId: string, usable: boolean, nowMs = Date.now()): void {
   if (usable) {
@@ -303,18 +319,21 @@ function recordProviderOutcome(providerId: string, usable: boolean, nowMs = Date
 }
 
 function providerDegraded(providerId: string, nowMs = Date.now()): boolean {
-  return (providerHealth.get(providerId)?.degradedUntil || 0) > nowMs;
+  return (providerHealth.get(providerId)?.degradedUntil || 0) > nowMs || (providerCooldowns.get(providerId)?.until || 0) > nowMs;
 }
 
 /**
  * Automatic order: a configured search API first, then the keyless engines.
  * Chinese queries go to 360 before Bing and DuckDuckGo; other queries keep
- * Bing and DuckDuckGo first. Degraded engines move to the end.
+ * Bing and DuckDuckGo first. Reuse the last healthy engine for this language;
+ * degraded engines move to the end.
  */
 export function automaticSearchProviderOrder(query: string, nowMs = Date.now()): string[] {
   const keyed = [braveProvider, tavilyProvider].filter((provider) => provider.available()).map((provider) => provider.id);
   const keyless = CJK.test(query) ? ["so360", "bing", "duckduckgo"] : ["bing", "duckduckgo", "so360"];
   const healthy = keyless.filter((id) => !providerDegraded(id, nowMs));
+  const preferred = preferredSearchProviders.get(CJK.test(query));
+  if (preferred && healthy.includes(preferred)) healthy.unshift(...healthy.splice(healthy.indexOf(preferred), 1));
   const degraded = keyless.filter((id) => providerDegraded(id, nowMs));
   return [...keyed.slice(0, 1), ...healthy, ...degraded];
 }
@@ -324,29 +343,51 @@ export async function searchWeb(query: string, limit: number, filters?: { allowe
   const candidates = configured
     ? [configured]
     : automaticSearchProviderOrder(query).map((id) => searchProviders.get(id)!);
-  const attempts: Array<{ provider: string; status: string; code?: string; result_count?: number }> = [];
+  const attempts: Array<{ provider: string; status: string; code?: string; result_count?: number; elapsed_ms: number; network_timings?: WebNetworkTimings; skipped?: boolean; retry_after_ms?: number }> = [];
+  const deadline = Date.now() + 25_000;
   for (const candidate of candidates) {
+    const cooldown = providerCooldowns.get(candidate.id);
+    if (cooldown && cooldown.until > Date.now()) {
+      attempts.push({ provider: candidate.id, status: "unavailable", code: cooldown.code, elapsed_ms: 0, skipped: true, retry_after_ms: cooldown.until - Date.now() });
+      continue;
+    }
+    const remainingMs = deadline - Date.now();
+    if (remainingMs < 1_000) break;
+    const attemptStarted = performance.now();
+    let networkTimings: WebNetworkTimings | undefined;
     try {
-      const results = await candidate.search(query, limit);
+      const results = await candidate.search(query, limit, Math.min(8_000, remainingMs), response => { networkTimings = response.network_timings; });
       const allowed = new Set((filters?.allowedDomains || []).map((domain) => domain.toLowerCase().replace(/^\*\./u, "")));
       const blocked = new Set((filters?.blockedDomains || []).map((domain) => domain.toLowerCase().replace(/^\*\./u, "")));
       const filtered = results.filter((item) => { try { const host = new URL(item.url).hostname.toLowerCase(); return (!allowed.size || [...allowed].some((domain) => host === domain || host.endsWith(`.${domain}`))) && ![...blocked].some((domain) => host === domain || host.endsWith(`.${domain}`)); } catch { return false; } });
       const overlap = hasUsableSearchResults(query, filtered);
-      attempts.push({ provider: candidate.id, status: !filtered.length ? "no_results" : overlap ? "results" : "unrelated_results", result_count: filtered.length });
+      attempts.push({ provider: candidate.id, status: !filtered.length ? "no_results" : overlap ? "results" : "unrelated_results", result_count: filtered.length,
+        elapsed_ms: performance.now() - attemptStarted, ...(networkTimings ? { network_timings: networkTimings } : {}) });
       recordProviderOutcome(candidate.id, filtered.length > 0 && overlap);
-      if (filtered.length && overlap) return { ok: true, provider: candidate.id, query, results: filtered, result_count: filtered.length, search_status: "results", attempts, untrusted_content: true, ...(filters?.allowedDomains?.length ? { allowed_domains: filters.allowedDomains } : {}), ...(filters?.blockedDomains?.length ? { blocked_domains: filters.blockedDomains } : {}) };
+      if (filtered.length && overlap) {
+        providerCooldowns.delete(candidate.id);
+        if (!configured) preferredSearchProviders.set(CJK.test(query), candidate.id);
+        return { ok: true, provider: candidate.id, query, results: filtered, result_count: filtered.length, search_status: "results", attempts, untrusted_content: true, ...(filters?.allowedDomains?.length ? { allowed_domains: filters.allowedDomains } : {}), ...(filters?.blockedDomains?.length ? { blocked_domains: filters.blockedDomains } : {}) };
+      }
     } catch (error) {
       // Policy failures cannot be bypassed by trying a different engine.
       const code = error instanceof WebNetworkError ? error.code : "web_search_response_invalid";
-      if (/^web_(?:url_|fake_ip_|tls_)/u.test(code)) throw error;
-      attempts.push({ provider: candidate.id, status: "unavailable", code });
+      if (/^web_(?:url_|tls_)/u.test(code)) throw error;
+      if (["web_search_challenge", "web_redirect_limit", "web_request_timeout", "web_response_timeout", "web_request_failed", "web_response_read_failed",
+        "web_dns_failed", "web_dns_empty", "web_dns_timeout", "web_fake_ip_resolution_failed"].includes(code) ||
+        code === "web_search_http_error" && /HTTP (?:40[12348]|429|5\d{2})\b/u.test(String((error as Error).message))) {
+        providerCooldowns.set(candidate.id, { until: Date.now() + 60_000, code });
+      }
+      const failureTimings = error instanceof WebNetworkError ? error.network_timings || networkTimings : networkTimings;
+      attempts.push({ provider: candidate.id, status: "unavailable", code, elapsed_ms: performance.now() - attemptStarted,
+        ...(failureTimings ? { network_timings: failureTimings } : {}) });
       recordProviderOutcome(candidate.id, false);
     }
   }
-  const unavailable = attempts.every((attempt) => attempt.status === "unavailable");
   // Every engine failed or answered off-topic: rewording the query rarely
   // helps, so say so instead of letting the Agent spend its budget on it.
   const degraded = attempts.length > 0 && attempts.every((attempt) => attempt.status !== "no_results");
+  const unavailable = degraded || attempts.every((attempt) => attempt.status === "unavailable");
   return {
     ok: !unavailable,
     provider: candidates[0]!.id,
@@ -363,7 +404,26 @@ export async function searchWeb(query: string, limit: number, filters?: { allowe
   };
 }
 
-function extractedHtml(html: string, sourceUrl: string): {
+export function findWebEvidence(content: string, find?: string, contextChars = 240): Record<string, unknown> {
+  const needle = find?.trim().slice(0, 200);
+  if (!needle) return {};
+  let index = content.toLocaleLowerCase().indexOf(needle.toLocaleLowerCase());
+  let length = needle.length;
+  let layoutMatch = false;
+  if (index < 0) {
+    // A label such as "Requires: Python" becomes "## Requires\n\nPython" in readable HTML.
+    const words = needle.split(/:\s+|\s+/u).filter(Boolean);
+    if (words.length > 1) {
+      const match = new RegExp(words.map(word => word.replace(/[.*+?^${}()|[\]\\]/gu, "\\$&")).join("[\\s#:]{1,16}"), "iu").exec(content);
+      if (match) { index = match.index; length = match[0].length; layoutMatch = true; }
+    }
+  }
+  return { find: needle, find_match: index >= 0, find_offset: index, find_source_chars: content.length,
+    find_match_kind: index >= 0 ? layoutMatch ? "layout_normalized" : "literal" : null,
+    find_excerpt: index >= 0 ? content.slice(Math.max(0, index - contextChars), index + length + contextChars) : null };
+}
+
+export function extractedHtml(html: string, sourceUrl: string): {
   title: string;
   description: string;
   content: string;
@@ -395,7 +455,11 @@ function extractedHtml(html: string, sourceUrl: string): {
     anchor.textContent = `${text || "Link"} (${url})`;
   }
   const lines: string[] = [];
-  for (const node of [...root.querySelectorAll("h1,h2,h3,h4,h5,h6,p,li,pre,blockquote,tr")]) {
+  const blocks = new Set([...root.querySelectorAll("h1,h2,h3,h4,h5,h6,p,li,pre,blockquote,tr")]);
+  for (const node of blocks) {
+    let ancestor = node.parentElement;
+    while (ancestor && ancestor !== root && !blocks.has(ancestor)) ancestor = ancestor.parentElement;
+    if (ancestor && blocks.has(ancestor)) continue;
     const text = normalizedText(node.textContent || "");
     if (!text) continue;
     const tag = node.tagName.toLowerCase();
@@ -418,7 +482,7 @@ function extractedHtml(html: string, sourceUrl: string): {
   };
 }
 
-export async function fetchWeb(input: {
+async function readWeb(input: {
   url: string;
   max_chars: number;
   format: "text" | "html";
@@ -436,7 +500,7 @@ export async function fetchWeb(input: {
         : response.status >= 500
           ? "web_fetch_server_error"
           : "web_fetch_http_error";
-    throw new WebNetworkError(code, `Web page returned HTTP ${response.status}.`);
+    throw new WebNetworkError(code, `Web page returned HTTP ${response.status}.`, response.network_timings);
   }
   const contentType = (response.headers["content-type"] || "application/octet-stream").toLowerCase();
   const binaryFormat = contentType.includes("application/pdf") ? "pdf"
@@ -445,10 +509,12 @@ export async function fetchWeb(input: {
     const extracted = await extractWebDocument(response.body, binaryFormat);
     return {
       ok: true, url: response.url, status: response.status, fetched_at: new Date().toISOString(),
+      ...(response.network_timings ? { network_timings: response.network_timings } : {}),
       content_type: contentType, format: "text", evidence_kind: "document", document_format: binaryFormat,
       content: extracted.content.slice(0, input.max_chars), truncated: extracted.truncated || extracted.content.length > input.max_chars,
       ...(extracted.pages !== undefined ? { pages: extracted.pages } : {}),
       ...(extracted.rows !== undefined ? { rows: extracted.rows } : {}), untrusted_content: true,
+      ...findWebEvidence(extracted.content, input.find), ...(input.find?.trim() ? { find_source_truncated: extracted.truncated === true, find_representation: "text" } : {}),
     };
   }
   const textual = contentType.startsWith("text/") || /(?:json|xml|javascript|xhtml|yaml)/u.test(contentType);
@@ -462,13 +528,22 @@ export async function fetchWeb(input: {
   const extracted = contentType.includes("html") || contentType.includes("xhtml")
     ? extractedHtml(raw, response.url)
     : { title: new URL(response.url).hostname, description: "", content: raw };
+  if (contentType.includes("html") || contentType.includes("xhtml")) {
+    const unavailable = unavailableWebPage(extracted.title, extracted.content);
+    if (unavailable) throw new WebNetworkError(unavailable === "challenge" ? "web_fetch_challenge" : "web_fetch_not_found",
+      `Web page returned HTTP ${response.status} with ${unavailable === "challenge" ? "a verification or access challenge" : "a missing-page error"} instead of source content. Use another authorized source.`, response.network_timings);
+  }
   const selected = input.format === "html" && contentType.includes("html") ? raw : extracted.content;
+  if (!extracted.content.trim()) {
+    throw new WebNetworkError("web_fetch_empty_content", `Web page returned HTTP ${response.status} without readable source content. Try another source.`, response.network_timings);
+  }
   const truncated = selected.length > input.max_chars;
   const output = {
     ok: true,
     url: response.url,
     status: response.status,
     fetched_at: new Date().toISOString(),
+    ...(response.network_timings ? { network_timings: response.network_timings } : {}),
     content_type: contentType,
     title: extracted.title,
     description: extracted.description,
@@ -478,9 +553,78 @@ export async function fetchWeb(input: {
     truncated,
     untrusted_content: true,
   };
-  if (input.find?.trim()) {
-    const needle = input.find.trim().slice(0, 200); const index = output.content.toLocaleLowerCase().indexOf(needle.toLocaleLowerCase());
-    return { ...output, find: needle, find_match: index >= 0, find_offset: index, find_excerpt: index >= 0 ? output.content.slice(Math.max(0, index - 240), index + needle.length + 240) : null };
+  return { ...output, ...findWebEvidence(selected, input.find), ...(input.find?.trim() ? { find_source_truncated: false, find_representation: input.format } : {}) };
+}
+
+const MAX_CACHED_PAGE_CHARS = 2 * 1024 * 1024;
+const MAX_SHARED_PAGE_BYTES = 16 * 1024 * 1024;
+const sharedWebPages = new Map<string, { expires: number; bytes: number; result: Promise<Record<string, unknown>> }>();
+
+function trimSharedWebPages(): void {
+  // Redirect aliases share one entry. The 64-entry ceiling keeps this scan small.
+  const bytes = () => [...new Set(sharedWebPages.values())].reduce((sum, entry) => sum + entry.bytes, 0);
+  while (sharedWebPages.size > 64 || bytes() > MAX_SHARED_PAGE_BYTES) sharedWebPages.delete(sharedWebPages.keys().next().value!);
+}
+
+export async function fetchWeb(input: {
+  url: string;
+  max_chars: number;
+  format: "text" | "html";
+  find?: string;
+  cache_scope?: string;
+}): Promise<Record<string, unknown>> {
+  if (!input.cache_scope) return readWeb(input);
+  const target = new URL(input.url);
+  target.hash = "";
+  const cacheKey = (url: string) => JSON.stringify([input.cache_scope, input.format, url]);
+  const key = cacheKey(target.toString());
+  const now = Date.now();
+  for (const [entryKey, entry] of sharedWebPages) if (entry.expires <= now) sharedWebPages.delete(entryKey);
+  let entry = sharedWebPages.get(key);
+  if (!entry && target.protocol === "https:" && !target.port) {
+    const plainUrl = new URL(target);
+    plainUrl.protocol = "http:";
+    const plainEntry = sharedWebPages.get(cacheKey(plainUrl.toString()));
+    if (plainEntry) {
+      try {
+        const plainResult = await plainEntry.result;
+        if (plainResult.url === target.toString()) entry = plainEntry;
+      } catch {}
+    }
   }
-  return output;
+  entry ||= sharedWebPages.get(key);
+  const cacheHit = Boolean(entry);
+  if (!entry) {
+    while (sharedWebPages.size >= 64) sharedWebPages.delete(sharedWebPages.keys().next().value!);
+    entry = { expires: now + 60_000, bytes: 0, result: readWeb({ ...input, max_chars: MAX_CACHED_PAGE_CHARS, find: undefined }) };
+    sharedWebPages.set(key, entry);
+  }
+  let result: Record<string, unknown>;
+  try {
+    result = structuredClone(await entry.result);
+    entry.bytes = (String(result.content || "").length + JSON.stringify({ ...result, content: undefined }).length) * 2;
+    trimSharedWebPages();
+  } catch (error) {
+    if (sharedWebPages.get(key) === entry) sharedWebPages.delete(key);
+    throw error;
+  }
+  const finalUrl = new URL(String(result.url));
+  finalUrl.hash = "";
+  const finalKey = cacheKey(finalUrl.toString());
+  if (sharedWebPages.get(key) === entry && !sharedWebPages.has(finalKey)) {
+    while (sharedWebPages.size >= 64) sharedWebPages.delete(sharedWebPages.keys().next().value!);
+    sharedWebPages.set(finalKey, entry);
+  }
+  const content = String(result.content || "");
+  const sourceTruncated = result.truncated === true;
+  result.content = content.slice(0, input.max_chars);
+  result.truncated = result.truncated === true || content.length > input.max_chars;
+  if (cacheHit) {
+    result.cache_hit = true;
+    result.cache_scope = "task";
+    result.source_network_timings = result.network_timings;
+    delete result.network_timings;
+  }
+  Object.assign(result, findWebEvidence(content, input.find), input.find?.trim() ? { find_source_truncated: sourceTruncated, find_representation: result.format } : {});
+  return result;
 }

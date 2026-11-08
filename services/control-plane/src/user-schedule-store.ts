@@ -3,11 +3,15 @@ import path from "node:path";
 import cronParser from "cron-parser";
 import { USER_SCHEDULES_DIR, USER_SCHEDULE_RUNS_DIR } from "./config.js";
 import { getJsonStorageBackend } from "./storage-backend.js";
-import { deletePrimarySchedule, listPrimaryScheduleRuns, listPrimarySchedules, readPrimarySchedule, writePrimarySchedule, writePrimaryScheduleRun } from "./relational/artifact-governance/primary-store.js";
-import { nowIso } from "./utils.js";
+import { deletePrimarySchedule, findPrimaryScheduleRun, listPrimaryScheduleRuns, listPrimarySchedules, readPrimarySchedule, writePrimarySchedule, writePrimaryScheduleRun } from "./relational/artifact-governance/primary-store.js";
+import { isPlainObject, nowIso } from "./utils.js";
 import { createAgentBindingSnapshot, normalizeAgentBindingSnapshot, rebindAgentBindingSnapshot } from "./agent-runtime-store.js";
 import type { AgentBindingSnapshot } from "./types.js";
 import type { AutonomyMode } from "@my-mate/shared-types/domain-lifecycle";
+import { getRequestAuthContext } from "./request-security.js";
+import type { RequestAuthContext } from "@my-mate/shared-types/identity";
+import { getWorkspaceMember, reconcileMembership } from "./workspace-store.js";
+import { listScheduleExecutions } from "./user-schedule-execution-store.js";
 
 export type ScheduleAutonomyMode = AutonomyMode;
 export type ScheduleRecurrence =
@@ -19,6 +23,22 @@ export type TriggerSpec =
   | { kind: "once_at"; run_at: string; timezone: string }
   | { kind: "interval"; interval_seconds: number }
   | { kind: "cron"; expression: string; timezone: string };
+
+function schedulePolicies(retry: unknown, concurrency: unknown, current?: UserScheduleRecord): Pick<UserScheduleRecord, "retry_policy" | "concurrency_policy"> {
+  const integer = (value: unknown, fallback: number, min: number, max: number) => {
+    if (value === undefined) return fallback;
+    if (!Number.isSafeInteger(value) || Number(value) < min || Number(value) > max) throw new Error("SCHEDULE_POLICY_INVALID");
+    return Number(value);
+  };
+  if (retry !== undefined && !isPlainObject(retry) || concurrency !== undefined && !isPlainObject(concurrency)) throw new Error("SCHEDULE_POLICY_INVALID");
+  const r = isPlainObject(retry) ? retry : {};
+  const c = isPlainObject(concurrency) ? concurrency : {};
+  const mode = c.mode ?? current?.concurrency_policy.mode ?? "skip_if_running";
+  if (mode !== "skip_if_running" && mode !== "queue_one") throw new Error("SCHEDULE_POLICY_INVALID");
+  return { retry_policy: { max_attempts: integer(r.max_attempts, current?.retry_policy.max_attempts ?? 1, 1, 5),
+    backoff_seconds: integer(r.backoff_seconds, current?.retry_policy.backoff_seconds ?? 30, 0, 3_600) },
+    concurrency_policy: { mode, max_runtime_seconds: integer(c.max_runtime_seconds, current?.concurrency_policy.max_runtime_seconds ?? 1_800, 1, 86_400) } };
+}
 
 export interface UserScheduleRecord {
   schema_version: 2;
@@ -43,7 +63,7 @@ export interface UserScheduleRecord {
   updated_at: string;
   trigger_spec: TriggerSpec;
   agent_binding_snapshot: AgentBindingSnapshot | null;
-  permission_snapshot: { autonomy_mode: ScheduleAutonomyMode; preauthorized_tools: string[]; captured_at: string };
+  permission_snapshot: { autonomy_mode: ScheduleAutonomyMode; preauthorized_tools: string[]; captured_at: string; request_context?: RequestAuthContext };
   source_session_id: string | null;
   source_message_id: string | null;
   retry_policy: { max_attempts: number; backoff_seconds: number };
@@ -55,12 +75,18 @@ export interface UserScheduleRunRecord {
   schedule_id: string;
   workspace_id: string;
   scheduled_for: string;
-  status: "running" | "completed" | "waiting_human" | "failed";
+  status: "queued" | "running" | "completed" | "waiting_human" | "failed" | "recovery_required" | "cancelled";
   session_id: string | null;
   assistant_message_id: string | null;
   error_code: string | null;
   error_message: string | null;
-  started_at: string;
+  queued_at?: string;
+  attempt?: number;
+  agent_run_id?: string;
+  next_attempt_at?: string | null;
+  cancel_requested_at?: string | null;
+  cancel_reason?: string | null;
+  started_at: string | null;
   finished_at: string | null;
 }
 
@@ -97,8 +123,7 @@ function normalizeSchedule(record: UserScheduleRecord): UserScheduleRecord {
     permission_snapshot: record.permission_snapshot || { autonomy_mode: autonomy, preauthorized_tools: [], captured_at: timestamp },
     source_session_id: record.source_session_id || null,
     source_message_id: record.source_message_id || null,
-    retry_policy: record.retry_policy || { max_attempts: 1, backoff_seconds: 30 },
-    concurrency_policy: record.concurrency_policy || { mode: "skip_if_running", max_runtime_seconds: 1800 },
+    ...schedulePolicies(record.retry_policy, record.concurrency_policy),
   };
 }
 
@@ -186,8 +211,18 @@ export function createUserSchedule(input: {
   recurrence: ScheduleRecurrence;
   enabled?: boolean;
   createdBy: string;
+  retryPolicy?: unknown;
+  concurrencyPolicy?: unknown;
   now?: Date;
 }): UserScheduleRecord {
+  const context = getRequestAuthContext();
+  if (context && context.selected_workspace.workspace_id !== input.workspaceId) throw new Error("SCHEDULE_WORKSPACE_SCOPE_INVALID");
+  if (context?.principal.principal_type === "development" && context.auth_method === "development"
+    && !getWorkspaceMember(input.workspaceId, context.principal.principal_id)) {
+    // Explicit local development identity is authoritative at creation time.
+    // Materialize it once so later membership revocation still blocks dispatch.
+    reconcileMembership(context.selected_workspace, context.principal);
+  }
   const timestamp = (input.now || new Date()).toISOString();
   const timezone = assertTimeZone(input.timezone);
   const recurrence = validateScheduleRecurrence(input.recurrence, timezone);
@@ -230,16 +265,16 @@ export function createUserSchedule(input: {
     next_run_at: nextRunAt,
     last_run_at: null,
     last_run_status: null,
-    created_by: input.createdBy,
+    created_by: context?.principal.principal_id || input.createdBy,
     created_at: timestamp,
     updated_at: timestamp,
     trigger_spec: triggerFromRecurrence(recurrence, timezone),
     agent_binding_snapshot: agentBindingSnapshot,
-    permission_snapshot: { autonomy_mode: input.autonomyMode === "review_first" || input.autonomyMode === "autopilot" ? input.autonomyMode : "assisted", preauthorized_tools: [], captured_at: timestamp },
+    permission_snapshot: { autonomy_mode: input.autonomyMode === "review_first" || input.autonomyMode === "autopilot" ? input.autonomyMode : "assisted", preauthorized_tools: [], captured_at: timestamp,
+      ...(context ? { request_context: { ...context, memberships: [context.selected_workspace] } } : {}) },
     source_session_id: null,
     source_message_id: null,
-    retry_policy: { max_attempts: 1, backoff_seconds: 30 },
-    concurrency_policy: { mode: "skip_if_running", max_runtime_seconds: 1800 },
+    ...schedulePolicies(input.retryPolicy, input.concurrencyPolicy),
   };
   return saveUserSchedule(schedule);
 }
@@ -251,8 +286,9 @@ export function saveUserSchedule(schedule: UserScheduleRecord): UserScheduleReco
 }
 
 export function getUserSchedule(workspaceId: string, scheduleId: string): UserScheduleRecord | null {
+  if (!/^[A-Za-z0-9_-]+$/u.test(scheduleId)) return null;
   const relational = readPrimarySchedule(workspaceId, scheduleId);
-  if (relational !== undefined) return relational;
+  if (relational !== undefined) return relational ? normalizeSchedule(relational) : null;
   const storage = getJsonStorageBackend();
   const file = schedulePath(workspaceId, scheduleId);
   return storage.exists(file) ? normalizeSchedule(storage.readJson<UserScheduleRecord>(file)) : null;
@@ -260,7 +296,7 @@ export function getUserSchedule(workspaceId: string, scheduleId: string): UserSc
 
 export function listUserSchedules(workspaceId: string): UserScheduleRecord[] {
   const relational = listPrimarySchedules(workspaceId);
-  if (relational !== undefined) return relational.sort((left, right) => left.created_at.localeCompare(right.created_at));
+  if (relational !== undefined) return relational.map(normalizeSchedule).sort((left, right) => left.created_at.localeCompare(right.created_at));
   const storage = getJsonStorageBackend();
   return storage.listJsonFiles(scheduleDir(workspaceId))
     .map((file) => normalizeSchedule(storage.readJson<UserScheduleRecord>(file)))
@@ -269,7 +305,7 @@ export function listUserSchedules(workspaceId: string): UserScheduleRecord[] {
 
 export function updateUserSchedule(
   current: UserScheduleRecord,
-  patch: Partial<Pick<UserScheduleRecord, "name" | "prompt" | "task_mode" | "session_id" | "task_title" | "autonomy_mode" | "provider_connection_id" | "model" | "timezone" | "recurrence" | "enabled">>,
+  patch: Partial<Pick<UserScheduleRecord, "name" | "prompt" | "task_mode" | "session_id" | "task_title" | "autonomy_mode" | "provider_connection_id" | "model" | "timezone" | "recurrence" | "enabled" | "retry_policy" | "concurrency_policy">>,
   now = new Date(),
 ): UserScheduleRecord {
   const timezone = assertTimeZone(patch.timezone ?? current.timezone);
@@ -297,6 +333,7 @@ export function updateUserSchedule(
     updated_at: now.toISOString(),
     schema_version: 2,
     trigger_spec: triggerFromRecurrence(recurrence, timezone),
+    ...schedulePolicies(patch.retry_policy, patch.concurrency_policy, current),
   };
   return saveUserSchedule(next);
 }
@@ -324,6 +361,7 @@ export function rebindUserScheduleProviderConnection(
 }
 
 export function deleteUserSchedule(workspaceId: string, scheduleId: string): boolean {
+  if (!/^[A-Za-z0-9_-]+$/u.test(scheduleId)) return false;
   const relational = deletePrimarySchedule(workspaceId, scheduleId);
   if (relational !== undefined) {
     const storage = getJsonStorageBackend();
@@ -375,11 +413,21 @@ export function saveUserScheduleRun(record: UserScheduleRunRecord): UserSchedule
 
 export function listUserScheduleRuns(workspaceId: string, scheduleId: string, limit = 100): UserScheduleRunRecord[] {
   const boundedLimit = Math.max(1, Math.min(500, limit));
-  const relational = listPrimaryScheduleRuns(workspaceId, scheduleId, boundedLimit);
-  if (relational !== undefined) return relational;
-  const storage = getJsonStorageBackend();
-  return storage.listJsonFiles(scheduleRunDir(workspaceId, scheduleId))
-    .map((file) => storage.readJson<UserScheduleRunRecord>(file))
-    .sort((left, right) => right.started_at.localeCompare(left.started_at))
+  const legacy = listLegacyUserScheduleRuns(workspaceId, scheduleId, boundedLimit);
+  const current = listScheduleExecutions({ workspaceId, scheduleId }).map(entry => entry.run);
+  return [...new Map([...legacy, ...current].map(run => [run.run_id, run])).values()]
+    .sort((left, right) => String(right.queued_at || right.started_at).localeCompare(String(left.queued_at || left.started_at)))
     .slice(0, boundedLimit);
+}
+
+export function listLegacyUserScheduleRuns(workspaceId: string, scheduleId: string, limit = 100): UserScheduleRunRecord[] {
+  if (!/^[A-Za-z0-9_-]+$/u.test(scheduleId)) return [];
+  return listPrimaryScheduleRuns(workspaceId, scheduleId, limit) ?? getJsonStorageBackend().listJsonFiles(scheduleRunDir(workspaceId, scheduleId))
+    .map(file => getJsonStorageBackend().readJson<UserScheduleRunRecord>(file))
+    .filter(run => run.workspace_id === workspaceId && run.schedule_id === scheduleId);
+}
+
+export function findLegacyUserScheduleRun(workspaceId: string, scheduleId: string, scheduledFor: string): UserScheduleRunRecord | null {
+  const relational = findPrimaryScheduleRun(workspaceId, scheduleId, scheduledFor);
+  return relational !== undefined ? relational : listLegacyUserScheduleRuns(workspaceId, scheduleId).find(run => run.scheduled_for === scheduledFor) || null;
 }

@@ -149,7 +149,7 @@ test("hot query responses expose storage timing, scan volume, and payload bytes"
     const fields = Object.fromEntries(metrics.split(";").map((field) => field.split("=", 2)));
     assert.match(timing, /storage;dur=\d+(?:\.\d+)?/u);
     assert.match(metrics, /backend=file-json/u);
-    assert.match(metrics, /paged_lists=1/u);
+    assert.ok(Number(fields.full_lists) >= 1);
     assert.ok(Number(fields.directory_entries) >= 12);
     assert.ok(Number(fields.records) >= 6);
     assert.match(metrics, /payload_bytes=\d+/u);

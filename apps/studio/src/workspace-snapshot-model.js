@@ -59,7 +59,7 @@ export function mergeWorkspaceSessionForActiveTurn(currentSession, incomingSessi
   };
 }
 
-export function mergeWorkspaceMessages(currentMessages = [], incomingMessages = [], limit = 500) {
+export function mergeWorkspaceMessages(currentMessages = [], incomingMessages = [], limit = Infinity) {
   const current = Array.isArray(currentMessages) ? currentMessages : [];
   const incoming = Array.isArray(incomingMessages) ? incomingMessages : [];
   const byId = new Map();

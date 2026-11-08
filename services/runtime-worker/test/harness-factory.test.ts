@@ -63,6 +63,7 @@ test("worker capabilities do not flatten harness-scoped controls", () => {
     "handoff",
     "evidence",
     "control.cancel",
+    "conversation.tools",
     "browser",
   ]);
   assert.deepEqual(getMissingWorkerCapabilities([], "local", env), []);

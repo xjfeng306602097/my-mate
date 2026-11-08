@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import type { AgentDagNode, AgentResultRecord } from "./types.js";
 
-export type DependencyResultFieldName = "summary" | "typed_output";
+export type DependencyResultFieldName = "summary" | "typed_output" | "artifact_refs";
 
 export function dependencyResultDigest(result: AgentResultRecord): string {
   const payload = {
@@ -62,6 +62,43 @@ export function dependencyResultFieldDigest(value: unknown): string {
 
 export function dependencyResultContentDigest(summary: unknown, typedOutput: unknown): string {
   return dependencyResultFieldDigest({ summary, typed_output: typedOutput });
+}
+
+export function dependencySummaryDuplicatePath(summary: unknown, typedOutput: unknown): string[] | null {
+  if (typeof summary !== "string" || !typedOutput || typeof typedOutput !== "object" || Array.isArray(typedOutput)) return null;
+  const output = typedOutput as Record<string, unknown>;
+  if (output.text === summary) return ["text"];
+  try {
+    const parsed = JSON.parse(summary);
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null;
+    const comparable = Object.prototype.hasOwnProperty.call(parsed, "session_id")
+      ? output : Object.fromEntries(Object.entries(output).filter(([key]) => key !== "session_id"));
+    return canonicalDependencyJson(parsed) === canonicalDependencyJson(comparable) ? [] : null;
+  } catch {
+    return null;
+  }
+}
+
+export function dependencyTextPaths(value: unknown): { text_paths: Array<{ path: string[]; size_bytes: number }>; text_paths_complete: boolean } {
+  const paths: Array<{ path: string[]; size_bytes: number }> = [];
+  let visited = 0;
+  let complete = true;
+  function visit(current: unknown, path: string[]): void {
+    if (visited >= 256 || paths.length >= 16 || path.length > 16) { complete = false; return; }
+    visited += 1;
+    if (typeof current === "string") {
+      if (path.length) paths.push({ path, size_bytes: Buffer.byteLength(current, "utf8") });
+      return;
+    }
+    if (!current || typeof current !== "object") return;
+    for (const key of Object.keys(current)) {
+      if (!key || key.length > 200 || ["__proto__", "prototype", "constructor"].includes(key)) { complete = false; continue; }
+      if (visited >= 256 || paths.length >= 16) { complete = false; break; }
+      visit((current as Record<string, unknown>)[key], [...path, key]);
+    }
+  }
+  visit(value, []);
+  return { text_paths: paths, text_paths_complete: complete };
 }
 
 const STABLE_PAGE_ENCODED_BYTES = 16 * 1024;

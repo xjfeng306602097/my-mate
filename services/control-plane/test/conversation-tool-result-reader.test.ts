@@ -11,8 +11,27 @@ import { createSession } from "../src/session-store.js";
 import { createJsonStorageBackend, setJsonStorageBackend } from "../src/storage-backend.js";
 import { resetTestRoot } from "./helpers.js";
 import { dependencyResultFieldDigest } from "../src/dependency-result-content.js";
+import { boundedExecutionOutput } from "../src/execution-output.js";
+import { readConversationToolResultPage } from "../src/conversation-tool-result-reader.js";
 
 const MAX_PROVIDER_TOOL_CONTENT_BYTES = 20 * 1024;
+
+test("stored process output is digest-verified, stream-specific and Session-authorized", () => {
+  resetTestRoot();
+  const session = createSession({ title: "Spilled output" });
+  const foreign = createSession({ title: "Foreign" });
+  const output = boundedExecutionOutput(session.session_id, { stdout: "full output 中🙂\n".repeat(2000), stderr: "small error" });
+  assert.ok(output.stdout_ref);
+  const action = persistedResult(session.session_id, { ok: true, ...output });
+  const input = { session, actionId: action.action_id, digest: `sha256:${output.stdout_ref.sha256}`, stream: "stdout", page: 1 };
+  const first = readConversationToolResultPage(input);
+  let restored = "";
+  for (let page = 1; page <= Number(first.page_count); page++) restored += readConversationToolResultPage({ ...input, page }).content;
+  assert.equal(restored, "full output 中🙂\n".repeat(2000));
+  assert.throws(() => readConversationToolResultPage({ ...input, session: foreign }), { code: "tool_result_not_authorized" });
+  assert.throws(() => readConversationToolResultPage({ ...input, stream: "stderr" }), { code: "tool_result_not_authorized" });
+  assert.throws(() => readConversationToolResultPage({ ...input, digest: `sha256:${"0".repeat(64)}` }), { code: "tool_result_digest_mismatch" });
+});
 
 function restartFixture(mode: "write" | "read", dataDir: string, payload?: string) {
   const child = spawnSync(process.execPath, ["--experimental-sqlite", "--import", "tsx", "test/fixtures/conversation-tool-result-restart-worker.ts", mode, ...(payload ? [payload] : [])], {
@@ -31,6 +50,28 @@ test("tool result pagination survives a real process restart and remains session
   const read = restartFixture("read", dataDir, JSON.stringify(locator));
   assert.equal(read.recovered, true);
   assert.equal(read.cross_session_denied, true);
+});
+
+test("large command results retain their completion receipt, both streams and a full-result locator", async () => {
+  resetTestRoot();
+  const session = createSession({ title: "Command receipt" });
+  const result = { ok: false, exit_code: 1, duration_ms: 42, command: "sh", network: "disabled",
+    error_code: "workspace_command_exit_nonzero", error: "Tests failed", idempotent_replay: false,
+    stdout: "source output\n".repeat(4_000) + "PASS 20/20\n",
+    stderr: "diagnostic\n".repeat(4_000) + "FAIL: missing export\n" };
+  const action = persistedResult(session.session_id, result);
+  const original = JSON.stringify(result);
+  const projected = compactToolResultContent(result, "workspace_run_command", { actionId: action.action_id, sessionId: session.session_id });
+  assert.equal(projected.exit_code, 1);
+  assert.equal(projected.duration_ms, 42);
+  assert.equal(projected.error_code, result.error_code);
+  assert.equal(projected.stdout_truncated, true);
+  assert.equal(projected.stderr_truncated, true);
+  assert.match(String(projected.stdout), /PASS 20\/20/u);
+  assert.match(String(projected.stderr), /FAIL: missing export/u);
+  assert.equal((projected.result_locator as Record<string, unknown>).action_id, action.action_id);
+  assert.ok(Buffer.byteLength(JSON.stringify(projected), "utf8") <= MAX_PROVIDER_TOOL_CONTENT_BYTES);
+  assert.equal(JSON.stringify(result), original);
 });
 
 test("serialized escaping cannot bypass the hard cap or inject a result locator", () => {
@@ -65,6 +106,56 @@ function persistedResult(sessionId: string, content: Record<string, unknown>) {
     result: content,
   });
 }
+
+test("parallel child returns are capped per reply, not per batch or child execution", () => {
+  const longReply = `# Findings\n${"多语言😀".repeat(7000)}\nFULL_REPLY_TAIL`;
+  const content = { ok: true, tasks: [
+    { task_id: "one", final_reply: longReply, result_ref: { result_id: "full-one" } },
+    { task_id: "two", final_reply: longReply, result_ref: { result_id: "full-two" } },
+    { task_id: "short", final_reply: "Short natural reply" },
+  ], context: { items: [{ text: "Read the clock", result: { utc: "2026-10-10T00:00:00Z" } }], complete: true } };
+  const projected = compactToolResultContent(content, "subagent_list");
+  const tasks = projected.tasks as Array<Record<string, unknown>>;
+  for (const task of tasks.slice(0, 2)) {
+    assert.ok(Buffer.byteLength(String(task.final_reply), "utf8") <= 50 * 1024);
+    assert.equal(task.final_reply_truncated, true);
+    assert.equal(task.final_reply_original_bytes, Buffer.byteLength(longReply, "utf8"));
+    assert.doesNotMatch(String(task.final_reply), /\uFFFD/);
+    assert.ok(task.result_ref);
+  }
+  assert.ok(Buffer.byteLength(JSON.stringify(projected), "utf8") > 50 * 1024);
+  assert.equal(tasks[2]!.final_reply, "Short natural reply");
+  assert.equal(tasks[2]!.final_reply_truncated, false);
+  assert.deepEqual(projected.context, content.context);
+  assert.equal(projected.context_truncated, undefined);
+  assert.match(content.tasks[0]!.final_reply, /FULL_REPLY_TAIL/);
+});
+
+test("large public child context is bounded for the model while full context stays authorized and paged", async () => {
+  resetTestRoot();
+  const session = createSession({ title: "Public context pagination" });
+  const content = { ok: true, tasks: [{ task_id: "one", final_reply: "Useful final reply" }],
+    context: { items: [{ text: `HEAD\n${"原文😀".repeat(9000)}\nCONTEXT_TAIL` }], complete: true } };
+  const action = persistedResult(session.session_id, content);
+  const projection = compactToolResultContent(content, "subagent_list", { sessionId: session.session_id, actionId: action.action_id });
+  assert.equal(projection.context_truncated, true);
+  assert.ok(Buffer.byteLength(String(projection.context_excerpt), "utf8") <= 50 * 1024);
+  const locator = projection.result_locator as Record<string, unknown>;
+  assert.equal(locator.action_id, action.action_id);
+  let recovered = "";
+  for (let page = 1; page <= 100; page += 1) {
+    const read = await executeConversationTool({ session, call: { id: `public-${page}`, name: "tool_result_read",
+      arguments: { action_id: locator.action_id, digest: locator.digest, page, page_bytes: 4096 } } });
+    assert.equal(read.is_error, false, JSON.stringify(read.content));
+    recovered += String(read.content.content || "");
+    if (page === read.content.page_count) break;
+  }
+  assert.deepEqual(JSON.parse(recovered), content);
+  const foreign = createSession({ title: "Foreign reader" });
+  const denied = await executeConversationTool({ session: foreign, call: { id: "foreign", name: "tool_result_read",
+    arguments: { action_id: locator.action_id, digest: locator.digest, page: 1 } } });
+  assert.equal(denied.content.code, "tool_result_not_authorized");
+});
 
 test("compacted tool output has a UTF-8 hard limit and a persisted Action locator", () => {
   resetTestRoot();

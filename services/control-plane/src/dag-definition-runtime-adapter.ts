@@ -1,4 +1,4 @@
-import type { AgentDagNode, DagDefinitionNode, DagDefinitionNodeKind } from "./types.js";
+import type { AgentDagNode, AgentDagRecord, DagDefinitionNode, DagDefinitionNodeKind } from "./types.js";
 
 export interface RuntimeNodeDefinitionIdentity {
   definition_node_id: string;
@@ -52,4 +52,13 @@ export function runtimeNodeDefinitionIdentity(
     definition_node_id: definitionNodeId,
     definition_node_kind: definitionNodeKind,
   };
+}
+
+export function runtimeNodeStatePath(dag: Pick<AgentDagRecord, "nodes">, statePath: string): string {
+  const parts = statePath.trim().replace(/^\$\.?/u, "").split(".");
+  if (!["nodes", "gates"].includes(parts[0] || "") || !parts[1] || dag.nodes.some(node => node.node_id === parts[1])) return statePath;
+  const matches = dag.nodes.filter(node => runtimeNodeDefinitionIdentity(node).definition_node_id === parts[1]);
+  if (matches.length !== 1) return statePath;
+  parts[1] = matches[0]!.node_id;
+  return parts.join(".");
 }

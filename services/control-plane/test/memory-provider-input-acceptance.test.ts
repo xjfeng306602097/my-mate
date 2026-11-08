@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { providerInstructionText } from "./provider-instruction-text.js";
 import fs from "node:fs";
 import path from "node:path";
 import test from "node:test";
@@ -127,7 +128,7 @@ test("approved Memory is recalled into a new Session's Provider request without 
     messages: [userMessage],
     toolsEnabled: false,
     fetchImpl: async (_url, init) => {
-      providerSystem = String((JSON.parse(String(init?.body || "{}")) as { system?: unknown }).system || "");
+      providerSystem = providerInstructionText(JSON.parse(String(init?.body || "{}")) as Record<string, unknown>);
       return new Response([
         'data: {"type":"message_start","message":{"model":"memory-input-model","usage":{"input_tokens":1}}}\n\n',
         'data: {"type":"content_block_delta","delta":{"type":"text_delta","text":"fixed mock Provider reply"}}\n\n',
@@ -171,8 +172,8 @@ test("Provider requests recheck caller identity for frozen core and reused overl
   const coreText = "Frozen owner private Vega acceptance convention.";
   const overlayText = "Overlay owner private Vega acceptance preference.";
   const workspaceText = "Workspace Vega acceptance reference.";
-  store.createMemory({ scope_kind: "user", scope_id: owner, sensitivity: "private", content: coreText });
-  store.createMemory({ content: workspaceText });
+  store.createMemory({ kind: "preference", scope_kind: "user", scope_id: owner, sensitivity: "private", content: coreText });
+  store.createMemory({ kind: "convention", content: workspaceText });
   const connection = upsertProviderConnection({
     connection_id: "frozen-memory-identity", name: "Frozen Memory Identity",
     agent_runtime: "glm", provider: "anthropic-compatible", protocol: "anthropic-messages",
@@ -192,7 +193,7 @@ test("Provider requests recheck caller identity for frozen core and reused overl
     const reply = await streamProviderConversationReply({
       session, messages: [message], toolsEnabled: false, onDelta: () => {},
       fetchImpl: async (_url, init) => {
-        system = String((JSON.parse(String(init?.body || "{}")) as { system?: unknown }).system || "");
+        system = providerInstructionText(JSON.parse(String(init?.body || "{}")) as Record<string, unknown>);
         return new Response([
           'data: {"type":"message_start","message":{"model":"memory-input-model","usage":{"input_tokens":1}}}\n\n',
           'data: {"type":"content_block_delta","delta":{"type":"text_delta","text":"Reference received."}}\n\n',
@@ -230,7 +231,10 @@ test("Provider requests recheck caller identity for frozen core and reused overl
   assert.ok(foreignContext);
   assert.ok(foreignContext.entries.every((entry) => entry.scope_kind !== "user" || entry.scope_id === "different-memory-reader"));
 
-  // Background/local callers explicitly establish a trusted workspace context.
+  // The local development identity does not inherit another user's private data
+  // merely because that user authored the session.
   const local = await runWithSystemWorkspaceContext("default", capture);
-  assert.ok(local.system.includes(coreText));
+  assert.ok(!local.system.includes(coreText));
+  assert.ok(!local.system.includes(overlayText));
+  assert.ok(local.system.includes(workspaceText));
 });

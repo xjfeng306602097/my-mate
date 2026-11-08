@@ -1,0 +1,67 @@
+{
+  "schema_version": 1,
+  "roots": [
+    "packages",
+    "services",
+    "apps"
+  ],
+  "modules": [
+    {
+      "path": "apps/cli",
+      "name": "@my-mate/cli",
+      "internal_dependencies": [
+        "@my-mate/shared-types"
+      ]
+    },
+    {
+      "path": "apps/desktop",
+      "name": "@my-mate/desktop",
+      "internal_dependencies": []
+    },
+    {
+      "path": "apps/mobile",
+      "name": "@my-mate/mobile",
+      "internal_dependencies": [
+        "@my-mate/shared-types"
+      ]
+    },
+    {
+      "path": "apps/studio",
+      "name": "@my-mate/studio",
+      "internal_dependencies": []
+    },
+    {
+      "path": "packages/execution-runtime",
+      "name": "@my-mate/execution-runtime",
+      "internal_dependencies": []
+    },
+    {
+      "path": "packages/shared-types",
+      "name": "@my-mate/shared-types",
+      "internal_dependencies": []
+    },
+    {
+      "path": "services/api-gateway",
+      "name": "@my-mate/api-gateway",
+      "internal_dependencies": [
+        "@my-mate/shared-types"
+      ]
+    },
+    {
+      "path": "services/control-plane",
+      "name": "@my-mate/control-plane",
+      "internal_dependencies": [
+        "@my-mate/execution-runtime",
+        "@my-mate/shared-types"
+      ]
+    },
+    {
+      "path": "services/runtime-worker",
+      "name": "@my-mate/runtime-worker",
+      "internal_dependencies": [
+        "@my-mate/execution-runtime",
+        "@my-mate/shared-types"
+      ]
+    }
+  ]
+}

@@ -20,3 +20,17 @@ export function taskComposerWorkflowSearchValue(template = {}) {
   const stepCount = template.nodes?.length || template.node_count || 0;
   return `${name} ${template.template_id} v${template.version} ${stepCount} steps`.toLocaleLowerCase();
 }
+
+/** A workflow the person saved from a finished task (as opposed to one that shipped or was authored in the editor). */
+export function isUserSavedWorkflow(template = {}) {
+  const origin = template?.metadata?.promoted_from;
+  return Boolean(origin) && typeof origin === "object" && !Array.isArray(origin) && typeof origin.dag_id === "string" && origin.dag_id !== "";
+}
+
+/** Saved workflows first, everything else stays under Advanced. Order inside each group is the caller's. */
+export function groupWorkflowChoices(workflows = []) {
+  const saved = [];
+  const other = [];
+  for (const template of Array.isArray(workflows) ? workflows : []) (isUserSavedWorkflow(template) ? saved : other).push(template);
+  return { saved, other };
+}

@@ -878,6 +878,26 @@ export type paths = {
         readonly patch?: never;
         readonly trace?: never;
     };
+    readonly "/api/internal/desktop/control": {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path?: never;
+            readonly cookie?: never;
+        };
+        readonly get?: never;
+        readonly put?: never;
+        /**
+         * Inspect or change this user's desktop control ownership
+         * @description Requires the trusted Desktop bridge bearer token. Pause confirms driver shutdown before returning; resume is an explicit user operation.
+         */
+        readonly post: operations["postInternalDesktopControl"];
+        readonly delete?: never;
+        readonly options?: never;
+        readonly head?: never;
+        readonly patch?: never;
+        readonly trace?: never;
+    };
     readonly "/api/internal/desktop/health": {
         readonly parameters: {
             readonly query?: never;
@@ -968,6 +988,79 @@ export type paths = {
         readonly patch?: never;
         readonly trace?: never;
     };
+    readonly "/api/internal/desktop/remote/sessions/{sessionId}/approvals": {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header: {
+                readonly "x-my-mate-workspace-id": string;
+            };
+            readonly path: {
+                readonly sessionId: string;
+            };
+            readonly cookie?: never;
+        };
+        /**
+         * List pending actions with short-lived approval proofs
+         * @description Requires the private Desktop bridge bearer. Desktop-only actions remain read-only. Eligible worker/MCP actions include a proof bound to their arguments, executor, risk, active turn and version. Sensitive arguments are redacted for display.
+         */
+        readonly get: operations["getInternalDesktopRemoteSessionApprovals"];
+        readonly put?: never;
+        readonly post?: never;
+        readonly delete?: never;
+        readonly options?: never;
+        readonly head?: never;
+        readonly patch?: never;
+        readonly trace?: never;
+    };
+    readonly "/api/internal/desktop/remote/sessions/{sessionId}/approvals/{actionId}": {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header: {
+                readonly "x-my-mate-workspace-id": string;
+            };
+            readonly path: {
+                readonly actionId: string;
+                readonly sessionId: string;
+            };
+            readonly cookie?: never;
+        };
+        readonly get?: never;
+        readonly put?: never;
+        /**
+         * Consume one paired-device approval for the current action
+         * @description The trusted Desktop host validates the device cookie, CSRF, origin and current gate.resolve permission before using this bridge. The Control Plane verifies the proof and live uncancelled lease, consumes the action once, and records the real user and device. Stale, changed and already resolved actions are rejected.
+         */
+        readonly post: operations["postInternalDesktopRemoteSessionApprovalDecision"];
+        readonly delete?: never;
+        readonly options?: never;
+        readonly head?: never;
+        readonly patch?: never;
+        readonly trace?: never;
+    };
+    readonly "/api/internal/desktop/remote/sessions/{sessionId}/state": {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header: {
+                readonly "x-my-mate-workspace-id": string;
+            };
+            readonly path: {
+                readonly sessionId: string;
+            };
+            readonly cookie?: never;
+        };
+        /**
+         * Read the PC-selected model and conversation event watermark
+         * @description Requires the private Desktop bridge bearer. The paired-device host separately checks the current principal and mission.edit permission. Read this watermark before paged history, then attach after it to avoid replaying the entire chat.
+         */
+        readonly get: operations["getInternalDesktopRemoteSessionState"];
+        readonly put?: never;
+        readonly post?: never;
+        readonly delete?: never;
+        readonly options?: never;
+        readonly head?: never;
+        readonly patch?: never;
+        readonly trace?: never;
+    };
     readonly "/api/internal/desktop/sessions/{sessionId}/browser-preview-owner": {
         readonly parameters: {
             readonly query?: never;
@@ -1040,6 +1133,29 @@ export type paths = {
         readonly put?: never;
         /** Post Api Internal Desktop Sessions SessionId Browser Previews PreviewId Close */
         readonly post: operations["postInternalDesktopSessionsBySessionIdBrowserPreviewsByPreviewIdClose"];
+        readonly delete?: never;
+        readonly options?: never;
+        readonly head?: never;
+        readonly patch?: never;
+        readonly trace?: never;
+    };
+    readonly "/api/internal/desktop/sessions/{sessionId}/conversation-actions/{actionId}": {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path: {
+                readonly actionId: string;
+                readonly sessionId: string;
+            };
+            readonly cookie?: never;
+        };
+        /**
+         * Read trusted arguments for an active Desktop capability action
+         * @description Requires the private Desktop bridge bearer token. Terminal actions and disabled or non-Desktop capabilities are rejected.
+         */
+        readonly get: operations["getInternalDesktopSessionsBySessionIdConversationActionsByActionId"];
+        readonly put?: never;
+        readonly post?: never;
         readonly delete?: never;
         readonly options?: never;
         readonly head?: never;
@@ -1874,6 +1990,86 @@ export type paths = {
         readonly get?: never;
         readonly put?: never;
         readonly post: operations["suggestSharedMemoryChange"];
+        readonly delete?: never;
+        readonly options?: never;
+        readonly head?: never;
+        readonly patch?: never;
+        readonly trace?: never;
+    };
+    readonly "/api/memory-tools": {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path?: never;
+            readonly cookie?: never;
+        };
+        /**
+         * Discover enabled Memory management schemas and local stdio MCP configuration
+         * @description Requires memory.read. Tool schemas come from the bundled capability registry and are filtered by the current identity permissions. Connection credentials are placeholders only.
+         */
+        readonly get: operations["listMemoryManagementTools"];
+        readonly put?: never;
+        readonly post?: never;
+        readonly delete?: never;
+        readonly options?: never;
+        readonly head?: never;
+        readonly patch?: never;
+        readonly trace?: never;
+    };
+    readonly "/api/memory-tools/{toolName}": {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path?: never;
+            readonly cookie?: never;
+        };
+        readonly get?: never;
+        readonly put?: never;
+        /**
+         * Manage canonical Memory through the authenticated Gateway
+         * @description Requires memory.read and memory.write for mutations. Input must match the discovered tool schema. Search and management respect Workspace and user privacy. Cleanup defaults to preview; apply requires its unchanged plan token and performs recoverable soft deletions. Partial receipts report any already-completed deletions.
+         */
+        readonly post: operations["callMemoryManagementTool"];
+        readonly delete?: never;
+        readonly options?: never;
+        readonly head?: never;
+        readonly patch?: never;
+        readonly trace?: never;
+    };
+    readonly "/api/memory-tools/memory_consolidate/apply": {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path?: never;
+            readonly cookie?: never;
+        };
+        readonly get?: never;
+        readonly put?: never;
+        /**
+         * Apply a previewed Memory consolidation plan
+         * @description Requires memory.read and memory.write. Applies only an unchanged plan (plan and plan_token from preview) atomically; rejects with 409 memory_consolidation_plan_changed when any referenced memory version changed. propose_new items become pending candidates.
+         */
+        readonly post: operations["memoryConsolidateApply"];
+        readonly delete?: never;
+        readonly options?: never;
+        readonly head?: never;
+        readonly patch?: never;
+        readonly trace?: never;
+    };
+    readonly "/api/memory-tools/memory_consolidate/preview": {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path?: never;
+            readonly cookie?: never;
+        };
+        readonly get?: never;
+        readonly put?: never;
+        /**
+         * Preview a Memory consolidation plan
+         * @description Requires memory.read. Reads one scope (scope_kind, scope_id) plus a bounded digest of the caller recent messages and returns a reviewable plan and plan_token. Never mutates memory. Falls back to deterministic duplicate/expiry rules without a configured model.
+         */
+        readonly post: operations["memoryConsolidatePreview"];
         readonly delete?: never;
         readonly options?: never;
         readonly head?: never;
@@ -3322,7 +3518,7 @@ export type paths = {
         readonly get?: never;
         readonly put?: never;
         readonly post?: never;
-        /** Delete a Workspace schedule while retaining run history */
+        /** Delete a trigger while retaining accepted executions and run history */
         readonly delete: operations["deleteSchedulesByScheduleId"];
         readonly options?: never;
         readonly head?: never;
@@ -3339,7 +3535,7 @@ export type paths = {
         };
         readonly get?: never;
         readonly put?: never;
-        /** Run a schedule immediately through the normal Conversation boundary */
+        /** Accept a durable schedule invocation for background Conversation execution */
         readonly post: operations["postSchedulesByScheduleIdRun"];
         readonly delete?: never;
         readonly options?: never;
@@ -3358,6 +3554,43 @@ export type paths = {
         readonly get: operations["getSchedulesByScheduleIdRuns"];
         readonly put?: never;
         readonly post?: never;
+        readonly delete?: never;
+        readonly options?: never;
+        readonly head?: never;
+        readonly patch?: never;
+        readonly trace?: never;
+    };
+    readonly "/api/schedules/{scheduleId}/runs/{runId}": {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path?: never;
+            readonly cookie?: never;
+        };
+        /** Read an accepted execution, including after trigger deletion */
+        readonly get: operations["getSchedulesByScheduleIdRunsByRunId"];
+        readonly put?: never;
+        readonly post?: never;
+        readonly delete?: never;
+        readonly options?: never;
+        readonly head?: never;
+        readonly patch?: never;
+        readonly trace?: never;
+    };
+    readonly "/api/schedules/{scheduleId}/runs/{runId}/cancel": {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path?: never;
+            readonly cookie?: never;
+        };
+        readonly get?: never;
+        readonly put?: never;
+        /**
+         * Cancel queued work or abandon an accepted execution
+         * @description Idempotent. Executing work retains capacity until it actually stops. Waiting or recoverable work closes its continuation and pending approvals. This does not undo completed side effects. Terminal executions are returned unchanged.
+         */
+        readonly post: operations["postSchedulesByScheduleIdRunsByRunIdCancel"];
         readonly delete?: never;
         readonly options?: never;
         readonly head?: never;
@@ -3644,6 +3877,23 @@ export type paths = {
         readonly patch?: never;
         readonly trace?: never;
     };
+    readonly "/api/sessions/{sessionId}/checkpoints/{checkpointId}/review": {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path?: never;
+            readonly cookie?: never;
+        };
+        readonly get?: never;
+        readonly put?: never;
+        /** Bind a human review to a stopped Worker job and current checkpoint */
+        readonly post: operations["reviewRuntimeWorkerCheckpoint"];
+        readonly delete?: never;
+        readonly options?: never;
+        readonly head?: never;
+        readonly patch?: never;
+        readonly trace?: never;
+    };
     readonly "/api/sessions/{sessionId}/checkpoints/latest": {
         readonly parameters: {
             readonly query?: never;
@@ -3672,6 +3922,25 @@ export type paths = {
         };
         /** Get Api Sessions SessionId Compare */
         readonly get: operations["getSessionsBySessionIdCompare"];
+        readonly put?: never;
+        readonly post?: never;
+        readonly delete?: never;
+        readonly options?: never;
+        readonly head?: never;
+        readonly patch?: never;
+        readonly trace?: never;
+    };
+    readonly "/api/sessions/{sessionId}/conversation-actions": {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path: {
+                readonly sessionId: string;
+            };
+            readonly cookie?: never;
+        };
+        /** Read redacted paged tool execution history */
+        readonly get: operations["getSessionsBySessionIdConversationActions"];
         readonly put?: never;
         readonly post?: never;
         readonly delete?: never;
@@ -3870,6 +4139,46 @@ export type paths = {
         readonly put?: never;
         /** Post Api Sessions SessionId Hide */
         readonly post: operations["postSessionsBySessionIdHide"];
+        readonly delete?: never;
+        readonly options?: never;
+        readonly head?: never;
+        readonly patch?: never;
+        readonly trace?: never;
+    };
+    readonly "/api/sessions/{sessionId}/human-interactions": {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path?: never;
+            readonly cookie?: never;
+        };
+        /**
+         * Read pending Agent questions and workflow business reviews
+         * @description Projects the authoritative question Action or workflow Gate. Internal tool history and request credentials are never returned. Includes current child Agents owned by this session.
+         */
+        readonly get: operations["listSessionHumanInteractions"];
+        readonly put?: never;
+        readonly post?: never;
+        readonly delete?: never;
+        readonly options?: never;
+        readonly head?: never;
+        readonly patch?: never;
+        readonly trace?: never;
+    };
+    readonly "/api/sessions/{sessionId}/human-interactions/{requestId}/respond": {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path?: never;
+            readonly cookie?: never;
+        };
+        readonly get?: never;
+        readonly put?: never;
+        /**
+         * Save a versioned human reply or business discussion
+         * @description Requires gate.resolve. Discussion never dispatches work or authorizes tools. Answers are persisted before event-driven continuation. Models and routes remain frozen. Queued means saved for processing, not proof that an Agent has started. Reuse the same idempotency key and payload when retrying a submission.
+         */
+        readonly post: operations["respondToSessionHumanInteraction"];
         readonly delete?: never;
         readonly options?: never;
         readonly head?: never;
@@ -4381,6 +4690,23 @@ export type paths = {
             readonly cookie?: never;
         };
         readonly get: operations["getSessionWorkspaceBinding"];
+        readonly put?: never;
+        readonly post?: never;
+        readonly delete?: never;
+        readonly options?: never;
+        readonly head?: never;
+        readonly patch?: never;
+        readonly trace?: never;
+    };
+    readonly "/api/sessions/{sessionId}/workspace-sandbox-file": {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path?: never;
+            readonly cookie?: never;
+        };
+        /** @description Read a verified generated file from an active authorized sandbox before workflow acceptance; never applies changes to the project. */
+        readonly get: operations["getSessionSandboxFile"];
         readonly put?: never;
         readonly post?: never;
         readonly delete?: never;
@@ -4918,6 +5244,23 @@ export type paths = {
         readonly patch?: never;
         readonly trace?: never;
     };
+    readonly "/api/templates/{templateId}/reuse-stats": {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path?: never;
+            readonly cookie?: never;
+        };
+        /** Count outcomes of confirmed runs created from a template */
+        readonly get: operations["getTemplatesByTemplateIdReuseStats"];
+        readonly put?: never;
+        readonly post?: never;
+        readonly delete?: never;
+        readonly options?: never;
+        readonly head?: never;
+        readonly patch?: never;
+        readonly trace?: never;
+    };
     readonly "/api/templates/{templateId}/test": {
         readonly parameters: {
             readonly query?: never;
@@ -4963,6 +5306,23 @@ export type paths = {
         readonly put?: never;
         /** Import a portable Workflow Template as a draft */
         readonly post: operations["postTemplatesImport"];
+        readonly delete?: never;
+        readonly options?: never;
+        readonly head?: never;
+        readonly patch?: never;
+        readonly trace?: never;
+    };
+    readonly "/api/templates/promote": {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path?: never;
+            readonly cookie?: never;
+        };
+        readonly get?: never;
+        readonly put?: never;
+        /** Promote a completed confirmed DAG into a draft template */
+        readonly post: operations["postTemplatesPromote"];
         readonly delete?: never;
         readonly options?: never;
         readonly head?: never;
@@ -5134,9 +5494,12 @@ export type components = {
         readonly AgentDag: {
             readonly budget_usage: {
                 readonly agent_runs: number;
+                readonly aggregation_tokens?: number;
+                readonly coordination_tokens?: number;
                 /** @enum {string} */
                 readonly cost_status: "complete" | "partial" | "unavailable" | "legacy_aggregate";
                 readonly estimated_cost_usd: number;
+                readonly node_tokens?: number;
                 readonly runtime_seconds: number;
                 readonly tokens: number;
                 readonly tool_rounds: number;
@@ -5169,6 +5532,14 @@ export type components = {
         } & {
             readonly [key: string]: unknown;
         };
+        /** @description Explicitly increases one or more durable DAG budget ceilings during a resumable budget pause. Route and model bindings are never changed by this request. */
+        readonly AgentDagBudgetExtension: {
+            readonly max_cost_usd?: number;
+            readonly max_runtime_seconds?: number;
+            readonly max_total_agent_runs?: number;
+            readonly max_total_tokens?: number;
+            readonly max_total_tool_rounds?: number;
+        };
         readonly AgentDagCondition: {
             /** @enum {string} */
             readonly operator: "exists" | "truthy" | "equals" | "not_equals" | "contains";
@@ -5188,7 +5559,7 @@ export type components = {
             readonly sequence: number;
             readonly state_revision: number;
             /** @enum {string} */
-            readonly type: "node.input.captured" | "node.started" | "node.output.captured" | "route.evaluated" | "fanout.materialized" | "node.waiting_human" | "node.completed" | "node.completion.incomplete" | "node.completion.retry_scheduled" | "node.completion.limit_reached" | "node.failed" | "node.skipped" | "checkpoint.saved" | "loop.iteration.completed" | "loop.iteration.scheduled" | "loop.limit.reached" | "loop.decision.applied" | "state.edit.proposed" | "state.edit.applied" | "state.edit.rejected" | "dag.forked" | "runtime.patch.applied" | "run.paused" | "run.resumed" | "run.failed" | "run.cancelled" | "run.completed";
+            readonly type: "node.input.captured" | "node.started" | "node.output.captured" | "route.evaluated" | "fanout.materialized" | "node.waiting_human" | "node.completed" | "node.completion.incomplete" | "node.execution.slice_completed" | "node.completion.retry_scheduled" | "node.completion.limit_reached" | "node.failed" | "node.skipped" | "checkpoint.saved" | "loop.iteration.completed" | "loop.iteration.scheduled" | "loop.limit.reached" | "loop.decision.applied" | "state.edit.proposed" | "state.edit.applied" | "state.edit.rejected" | "dag.forked" | "runtime.patch.applied" | "run.paused" | "run.resumed" | "run.failed" | "run.cancelled" | "run.completed";
             readonly workspace_id: string;
         };
         readonly AgentDagEvidenceValue: {
@@ -5273,6 +5644,7 @@ export type components = {
                 readonly [key: string]: unknown;
             };
             readonly reviewer_node_id: string | null;
+            readonly rework?: components["schemas"]["AgentDagReworkConfig"] | null;
             readonly role: components["schemas"]["AgentRole"];
             readonly state_input: {
                 readonly [key: string]: string;
@@ -5283,6 +5655,17 @@ export type components = {
             readonly status: components["schemas"]["AgentTaskStatus"];
             readonly task_id: string;
             readonly verification_steps?: readonly string[];
+        };
+        readonly AgentDagResumeRequest: {
+            readonly budget?: components["schemas"]["AgentDagBudgetExtension"];
+            readonly reason?: string;
+        };
+        readonly AgentDagReworkConfig: {
+            readonly allowed_target_node_ids: readonly string[];
+            readonly max_rounds: number;
+            readonly return_to_node_id: string;
+            readonly target_node_ids_path: string | null;
+            readonly when: components["schemas"]["AgentDagCondition"];
         };
         readonly AgentDagStateEdit: {
             readonly affected_nodes: readonly string[];
@@ -5321,6 +5704,29 @@ export type components = {
         };
         /** @enum {string} */
         readonly AgentDagStatus: "draft" | "ready" | "running" | "waiting_human" | "paused" | "completed" | "failed" | "cancelled";
+        readonly AgentDagTiming: {
+            readonly active_runs: number;
+            /** @enum {string} */
+            readonly coverage: "complete" | "partial" | "unavailable";
+            readonly elapsed_ms: number | null;
+            readonly execution_gate_overlap_ms: number | null;
+            readonly execution_span_ms: number | null;
+            readonly gate_wait_ms: number | null;
+            readonly incomplete_records: number;
+            /** @constant */
+            readonly measurement: "agent_run_and_gate_spans_not_provider_latency";
+            /** Format: date-time */
+            readonly observed_at: string;
+            readonly pending_gates: number;
+            readonly phases: {
+                readonly aggregation_ms: number | null;
+                readonly coordination_ms: number | null;
+                readonly node_ms: number | null;
+            };
+            /** @constant */
+            readonly scope: "dag_including_final_delivery";
+            readonly unattributed_ms: number | null;
+        };
         readonly AgentDefinition: {
             readonly agent_id: string;
             /** Format: date-time */
@@ -5886,6 +6292,7 @@ export type components = {
                 readonly max_attempts: number;
             };
             readonly reviewer_node_id: string | null;
+            readonly rework?: components["schemas"]["AgentDagReworkConfig"] | null;
             readonly state_input: {
                 readonly [key: string]: string;
             };
@@ -6508,6 +6915,7 @@ export type components = {
             readonly items: readonly components["schemas"]["LocalProject"][];
         };
         readonly LongTaskRuntimeState: {
+            readonly accounted_provider_attempt_ids?: readonly string[];
             /** @enum {string} */
             readonly cost_status: "unavailable" | "partial" | "complete";
             readonly cumulative_costs: {
@@ -6530,6 +6938,8 @@ export type components = {
             readonly max_total_tokens: number;
             readonly max_turn_attempts: number;
             readonly max_wall_time_ms: number;
+            /** @enum {string} */
+            readonly output_token_accounting?: "reported" | "estimated" | "mixed" | "unavailable";
             readonly resume_attempts: number;
             /** @constant */
             readonly schema_version: 1;
@@ -6829,7 +7239,7 @@ export type components = {
             readonly workspace_id: string;
         };
         /** @enum {string} */
-        readonly MemoryKind: "preference" | "fact" | "convention" | "decision" | "lesson";
+        readonly MemoryKind: "preference" | "fact" | "convention" | "decision" | "lesson" | "feedback" | "reference";
         readonly MemoryKnowledgeProviderStatus: {
             /** @constant */
             readonly canonical_source: "my_mate_memory_records";
@@ -7199,6 +7609,13 @@ export type components = {
         /** @enum {string} */
         readonly MemorySensitivity: "normal" | "private" | "restricted";
         readonly MemorySettings: {
+            readonly automatic_capture?: {
+                /**
+                 * @description Whether automatic capture may store memories about health, religion, politics, orientation/gender identity, ethnicity or account details. Default exclude.
+                 * @enum {string}
+                 */
+                readonly sensitive_topics?: "exclude" | "allow";
+            };
             readonly automatic_recall: {
                 readonly cache_ttl_seconds: number;
                 readonly character_budget: number;
@@ -7217,6 +7634,8 @@ export type components = {
                 readonly provider: "disabled" | "openai-compatible";
                 readonly provider_connection_id: string | null;
             };
+            /** @description Workspace master switch for capturing and using Memory. Disabling preserves saved records and detailed settings. */
+            readonly enabled: boolean;
             readonly intelligence: {
                 /** @enum {string} */
                 readonly extraction_mode: "deterministic" | "hybrid";
@@ -7286,6 +7705,14 @@ export type components = {
             readonly note: string | null;
             readonly origin: components["schemas"]["MemorySourceOrigin"];
             readonly provider_id: string | null;
+            readonly references?: readonly {
+                readonly message_ids: readonly string[];
+                /** Format: date-time */
+                readonly observed_at: string;
+                readonly session_id: string;
+                readonly title: string | null;
+            }[];
+            readonly references_truncated?: boolean;
             readonly session_id: string | null;
         };
         /** @enum {string} */
@@ -8636,6 +9063,8 @@ export type components = {
             readonly finish_reason: "stop" | "length" | "tool_calls" | "content_filter" | "unknown" | null;
             readonly in_loop_compaction_count: number;
             readonly pruned_tool_result_count: number;
+            /** @description Reasoning emitted by a thinking-model Provider before an interrupted continuation. */
+            readonly reasoning_content?: string;
             readonly repeated_tool_call_limit_reached: boolean;
             readonly tool_round_limit_reached: boolean;
             readonly tool_rounds: number;
@@ -8809,7 +9238,10 @@ export type components = {
             readonly protected_actions?: readonly components["schemas"]["GovernanceProtectedAction"][];
             readonly required_approvals?: number;
         };
-        readonly UpdateMemoryRequest: components["schemas"]["MemoryWriteFields"];
+        readonly UpdateMemoryRequest: components["schemas"]["MemoryWriteFields"] & {
+            /** @description Optional compare-and-swap precondition; a stale version returns 409. */
+            readonly expected_version?: number;
+        };
         readonly UpdateWorkspaceMemberRequest: {
             readonly display_name?: string;
             /** @enum {string} */
@@ -8908,7 +9340,7 @@ export type components = {
             /** Format: date-time */
             readonly last_run_at: string | null;
             /** @enum {string|null} */
-            readonly last_run_status: "running" | "completed" | "waiting_human" | "failed" | null;
+            readonly last_run_status: "queued" | "running" | "completed" | "waiting_human" | "failed" | "recovery_required" | "cancelled" | null;
             readonly model: string | null;
             readonly name: string;
             /** Format: date-time */
@@ -8929,12 +9361,21 @@ export type components = {
         readonly UserScheduleRequest: {
             /** @enum {string} */
             readonly autonomy_mode?: "review_first" | "assisted" | "autopilot";
+            readonly concurrency_policy?: {
+                readonly max_runtime_seconds?: number;
+                /** @enum {string} */
+                readonly mode?: "skip_if_running" | "queue_one";
+            };
             readonly enabled?: boolean;
             readonly model?: string | null;
             readonly name: string;
             readonly prompt: string;
             readonly provider_connection_id?: string | null;
             readonly recurrence: components["schemas"]["ScheduleRecurrence"];
+            readonly retry_policy?: {
+                readonly backoff_seconds?: number;
+                readonly max_attempts?: number;
+            };
             readonly session_id?: string | null;
             /** @enum {string} */
             readonly task_mode?: "new_task" | "resume_task";
@@ -8943,19 +9384,27 @@ export type components = {
         };
         readonly UserScheduleRun: {
             readonly assistant_message_id: string | null;
+            readonly attempt?: number;
+            readonly cancel_reason?: string | null;
+            /** Format: date-time */
+            readonly cancel_requested_at?: string | null;
             readonly error_code: string | null;
             readonly error_message: string | null;
             /** Format: date-time */
             readonly finished_at: string | null;
+            /** Format: date-time */
+            readonly next_attempt_at?: string | null;
+            /** Format: date-time */
+            readonly queued_at?: string;
             readonly run_id: string;
             readonly schedule_id: string;
             /** Format: date-time */
             readonly scheduled_for: string;
             readonly session_id: string | null;
             /** Format: date-time */
-            readonly started_at: string;
+            readonly started_at: string | null;
             /** @enum {string} */
-            readonly status: "running" | "completed" | "waiting_human" | "failed";
+            readonly status: "queued" | "running" | "completed" | "waiting_human" | "failed" | "recovery_required" | "cancelled";
             readonly workspace_id: string;
         };
         readonly WorkerEvidenceSource: {
@@ -9038,14 +9487,18 @@ export type components = {
 };
 export type SchemaAgentBindingSnapshot = components['schemas']['AgentBindingSnapshot'];
 export type SchemaAgentDag = components['schemas']['AgentDag'];
+export type SchemaAgentDagBudgetExtension = components['schemas']['AgentDagBudgetExtension'];
 export type SchemaAgentDagCondition = components['schemas']['AgentDagCondition'];
 export type SchemaAgentDagEvent = components['schemas']['AgentDagEvent'];
 export type SchemaAgentDagEvidenceValue = components['schemas']['AgentDagEvidenceValue'];
 export type SchemaAgentDagGate = components['schemas']['AgentDagGate'];
 export type SchemaAgentDagLoopConfig = components['schemas']['AgentDagLoopConfig'];
 export type SchemaAgentDagNode = components['schemas']['AgentDagNode'];
+export type SchemaAgentDagResumeRequest = components['schemas']['AgentDagResumeRequest'];
+export type SchemaAgentDagReworkConfig = components['schemas']['AgentDagReworkConfig'];
 export type SchemaAgentDagStateEdit = components['schemas']['AgentDagStateEdit'];
 export type SchemaAgentDagStatus = components['schemas']['AgentDagStatus'];
+export type SchemaAgentDagTiming = components['schemas']['AgentDagTiming'];
 export type SchemaAgentDefinition = components['schemas']['AgentDefinition'];
 export type SchemaAgentMessage = components['schemas']['AgentMessage'];
 export type SchemaAgentRole = components['schemas']['AgentRole'];
@@ -9431,6 +9884,7 @@ export interface operations {
                         readonly gates: readonly components["schemas"]["AgentDagGate"][];
                         readonly messages: readonly components["schemas"]["AgentMessage"][];
                         readonly tasks: readonly components["schemas"]["AgentTask"][];
+                        readonly timing?: components["schemas"]["AgentDagTiming"];
                     };
                 };
             };
@@ -9634,6 +10088,11 @@ export interface operations {
                     readonly response?: {
                         readonly [key: string]: unknown;
                     };
+                    /**
+                     * @description Explicitly continue after resolving this Gate even when its automatic resume is disabled. Pending Gates and execution permissions still apply.
+                     * @default false
+                     */
+                    readonly resume?: boolean;
                 };
             };
         };
@@ -9747,9 +10206,7 @@ export interface operations {
         };
         readonly requestBody?: {
             readonly content: {
-                readonly "application/json": {
-                    readonly reason?: string;
-                };
+                readonly "application/json": components["schemas"]["AgentDagResumeRequest"];
             };
         };
         readonly responses: {
@@ -11000,6 +11457,44 @@ export interface operations {
             };
         };
     };
+    readonly postInternalDesktopControl: {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path?: never;
+            readonly cookie?: never;
+        };
+        readonly requestBody: {
+            readonly content: {
+                readonly "application/json": {
+                    /** @enum {string} */
+                    readonly action: "status" | "pause" | "resume";
+                };
+            };
+        };
+        readonly responses: {
+            /** @description Invalid action, unauthorized caller, or ownership could not be confirmed */
+            readonly "4XX": {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": components["schemas"]["Error"];
+                };
+            };
+            /** @description Current cross-process ownership and pause status */
+            readonly 200: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": {
+                        readonly [key: string]: unknown;
+                    };
+                };
+            };
+        };
+    };
     readonly getInternalDesktopHealth: {
         readonly parameters: {
             readonly query?: never;
@@ -11160,6 +11655,138 @@ export interface operations {
             };
         };
     };
+    readonly getInternalDesktopRemoteSessionApprovals: {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header: {
+                readonly "x-my-mate-workspace-id": string;
+            };
+            readonly path: {
+                readonly sessionId: string;
+            };
+            readonly cookie?: never;
+        };
+        readonly requestBody?: never;
+        readonly responses: {
+            /** @description Unauthorized or session not in this workspace */
+            readonly "4XX": {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Current pending actions */
+            readonly 200: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": {
+                        readonly items: readonly {
+                            readonly action_id: string;
+                            readonly arguments: {
+                                readonly [key: string]: unknown;
+                            };
+                            readonly desktop_required: boolean;
+                            /** Format: date-time */
+                            readonly expires_at?: string;
+                            readonly proof?: string;
+                            /** @enum {string} */
+                            readonly risk_level: "T0" | "T1" | "T2" | "T3";
+                            readonly tool_name: string;
+                        }[];
+                    };
+                };
+            };
+        };
+    };
+    readonly postInternalDesktopRemoteSessionApprovalDecision: {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header: {
+                readonly "x-my-mate-workspace-id": string;
+            };
+            readonly path: {
+                readonly actionId: string;
+                readonly sessionId: string;
+            };
+            readonly cookie?: never;
+        };
+        readonly requestBody: {
+            readonly content: {
+                readonly "application/json": {
+                    /** @enum {string} */
+                    readonly decision: "approve" | "reject";
+                    readonly device_id: string;
+                    readonly device_name?: string;
+                    /** Format: date-time */
+                    readonly expires_at: string;
+                    readonly principal_id: string;
+                    readonly proof: string;
+                    readonly request_id: string;
+                };
+            };
+        };
+        readonly responses: {
+            /** @description Unauthorized, invalid request, expired proof or action conflict */
+            readonly "4XX": {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Action resolved once */
+            readonly 200: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": {
+                        readonly action_id: string;
+                        /** @enum {string} */
+                        readonly status: "approved" | "rejected";
+                    };
+                };
+            };
+        };
+    };
+    readonly getInternalDesktopRemoteSessionState: {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header: {
+                readonly "x-my-mate-workspace-id": string;
+            };
+            readonly path: {
+                readonly sessionId: string;
+            };
+            readonly cookie?: never;
+        };
+        readonly requestBody?: never;
+        readonly responses: {
+            /** @description Unauthorized or session not in this workspace */
+            readonly "4XX": {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Session state in the requested workspace */
+            readonly 200: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": {
+                        readonly checkpoint_status: string | null;
+                        readonly latest_sequence: number;
+                        readonly model: string | null;
+                        readonly provider_connection_id: string | null;
+                        readonly title: string;
+                    };
+                };
+            };
+        };
+    };
     readonly getInternalDesktopSessionsBySessionIdBrowserPreviewOwner: {
         readonly parameters: {
             readonly query?: never;
@@ -11289,6 +11916,48 @@ export interface operations {
                 content: {
                     readonly "application/json": {
                         readonly [key: string]: unknown;
+                    };
+                };
+            };
+        };
+    };
+    readonly getInternalDesktopSessionsBySessionIdConversationActionsByActionId: {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path: {
+                readonly actionId: string;
+                readonly sessionId: string;
+            };
+            readonly cookie?: never;
+        };
+        readonly requestBody?: never;
+        readonly responses: {
+            /** @description Unauthorized, unavailable capability, or inactive action */
+            readonly "4XX": {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": components["schemas"]["Error"];
+                };
+            };
+            /** @description Active action with persisted arguments and registered risk level */
+            readonly 200: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": {
+                        readonly action_id: string;
+                        readonly arguments: {
+                            readonly [key: string]: unknown;
+                        };
+                        /** @enum {string} */
+                        readonly risk_level: "T0" | "T1" | "T2" | "T3";
+                        /** @enum {string} */
+                        readonly status: "running" | "pending_approval";
+                        readonly tool_name: string;
                     };
                 };
             };
@@ -11587,7 +12256,13 @@ export interface operations {
             };
             readonly cookie?: never;
         };
-        readonly requestBody?: never;
+        readonly requestBody?: {
+            readonly content: {
+                readonly "application/json": {
+                    readonly expected_version?: number;
+                };
+            };
+        };
         readonly responses: {
             /** @description Deleted memory record */
             readonly 200: {
@@ -11624,7 +12299,7 @@ export interface operations {
                     readonly "application/json": components["schemas"]["MemoryRecord"];
                 };
             };
-            /** @description Deleted memory cannot be updated */
+            /** @description Memory was deleted or its expected version changed */
             readonly 409: {
                 headers: {
                     readonly [name: string]: unknown;
@@ -11672,7 +12347,13 @@ export interface operations {
             };
             readonly cookie?: never;
         };
-        readonly requestBody?: never;
+        readonly requestBody?: {
+            readonly content: {
+                readonly "application/json": {
+                    readonly expected_version?: number;
+                };
+            };
+        };
         readonly responses: {
             /** @description Restored memory */
             readonly 200: {
@@ -12784,6 +13465,184 @@ export interface operations {
                 content: {
                     readonly "application/json": components["schemas"]["MemoryConflictRecord"];
                 };
+            };
+        };
+    };
+    readonly listMemoryManagementTools: {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path?: never;
+            readonly cookie?: never;
+        };
+        readonly requestBody?: never;
+        readonly responses: {
+            /** @description Tool definitions and MCP connection template */
+            readonly 200: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": {
+                        readonly [key: string]: unknown;
+                    };
+                };
+            };
+        };
+    };
+    readonly callMemoryManagementTool: {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path: {
+                readonly toolName: "memory_search" | "memory_get" | "memory_remember" | "memory_update" | "memory_forget" | "memory_restore" | "memory_cleanup";
+            };
+            readonly cookie?: never;
+        };
+        readonly requestBody: {
+            readonly content: {
+                readonly "application/json": {
+                    readonly [key: string]: unknown;
+                };
+            };
+        };
+        readonly responses: {
+            /** @description Tool outcome; inspect ok and outcome, including partial cleanup */
+            readonly 200: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": {
+                        readonly [key: string]: unknown;
+                    };
+                };
+            };
+            /** @description Arguments do not match the discovered schema */
+            readonly 400: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Insufficient permission */
+            readonly 403: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Tool or scoped memory unavailable */
+            readonly 404: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Memory version or cleanup plan changed */
+            readonly 409: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    readonly memoryConsolidateApply: {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path?: never;
+            readonly cookie?: never;
+        };
+        readonly requestBody: {
+            readonly content: {
+                readonly "application/json": {
+                    readonly [key: string]: unknown;
+                };
+            };
+        };
+        readonly responses: {
+            /** @description Plan preview or apply receipt */
+            readonly 200: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": {
+                        readonly [key: string]: unknown;
+                    };
+                };
+            };
+            /** @description Invalid arguments */
+            readonly 400: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Insufficient permission */
+            readonly 403: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Consolidation plan changed */
+            readonly 409: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    readonly memoryConsolidatePreview: {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path?: never;
+            readonly cookie?: never;
+        };
+        readonly requestBody: {
+            readonly content: {
+                readonly "application/json": {
+                    readonly [key: string]: unknown;
+                };
+            };
+        };
+        readonly responses: {
+            /** @description Plan preview or apply receipt */
+            readonly 200: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": {
+                        readonly [key: string]: unknown;
+                    };
+                };
+            };
+            /** @description Invalid arguments */
+            readonly 400: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Insufficient permission */
+            readonly 403: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Consolidation plan changed */
+            readonly 409: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content?: never;
             };
         };
     };
@@ -15552,7 +16411,10 @@ export interface operations {
     readonly postSchedulesByScheduleIdRun: {
         readonly parameters: {
             readonly query?: never;
-            readonly header?: never;
+            readonly header?: {
+                /** @description Reuse the same key when retrying this invocation request */
+                readonly "Idempotency-Key"?: string;
+            };
             readonly path: {
                 readonly scheduleId: string;
             };
@@ -15560,7 +16422,7 @@ export interface operations {
         };
         readonly requestBody?: never;
         readonly responses: {
-            /** @description Completed or paused schedule run */
+            /** @description Durably accepted invocation; use the run history to observe execution */
             readonly 202: {
                 headers: {
                     readonly [name: string]: unknown;
@@ -15569,8 +16431,15 @@ export interface operations {
                     readonly "application/json": components["schemas"]["UserScheduleRun"];
                 };
             };
-            /** @description Schedule is already running */
-            readonly 409: {
+            /** @description Invalid schedule or idempotency key */
+            readonly 400: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Schedule not found */
+            readonly 404: {
                 headers: {
                     readonly [name: string]: unknown;
                 };
@@ -15601,6 +16470,81 @@ export interface operations {
                         readonly items: readonly components["schemas"]["UserScheduleRun"][];
                     };
                 };
+            };
+        };
+    };
+    readonly getSchedulesByScheduleIdRunsByRunId: {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path: {
+                readonly runId: string;
+                readonly scheduleId: string;
+            };
+            readonly cookie?: never;
+        };
+        readonly requestBody?: never;
+        readonly responses: {
+            /** @description Durable execution receipt */
+            readonly 200: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": components["schemas"]["UserScheduleRun"];
+                };
+            };
+            /** @description Execution not found in this Workspace */
+            readonly 404: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    readonly postSchedulesByScheduleIdRunsByRunIdCancel: {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path: {
+                readonly runId: string;
+                readonly scheduleId: string;
+            };
+            readonly cookie?: never;
+        };
+        readonly requestBody?: {
+            readonly content: {
+                readonly "application/json": {
+                    readonly reason?: string;
+                };
+            };
+        };
+        readonly responses: {
+            /** @description Cancelled or already terminal */
+            readonly 200: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": components["schemas"]["UserScheduleRun"];
+                };
+            };
+            /** @description Cancellation persisted; execution is still stopping */
+            readonly 202: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": components["schemas"]["UserScheduleRun"];
+                };
+            };
+            /** @description Execution not found in this Workspace */
+            readonly 404: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content?: never;
             };
         };
     };
@@ -16211,6 +17155,65 @@ export interface operations {
             };
         };
     };
+    readonly reviewRuntimeWorkerCheckpoint: {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path: {
+                readonly checkpointId: string;
+                readonly sessionId: string;
+            };
+            readonly cookie?: never;
+        };
+        readonly requestBody: {
+            readonly content: {
+                readonly "application/json": {
+                    readonly checkpoint_version: number;
+                    /** @enum {string} */
+                    readonly decision: "continue" | "stop";
+                    readonly job_id: string;
+                    readonly tool_call_ids: readonly string[];
+                };
+            };
+        };
+        readonly responses: {
+            /** @description Review recorded; continue permits a single read-only resume */
+            readonly 200: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Invalid review identity or decision */
+            readonly 400: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Human review authority required */
+            readonly 403: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Session or checkpoint not found */
+            readonly 404: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Review is stale, incomplete, or the Conversation is active */
+            readonly 409: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
     readonly getLatestTaskCheckpoint: {
         readonly parameters: {
             readonly query?: never;
@@ -16271,6 +17274,46 @@ export interface operations {
                     readonly "application/json": {
                         readonly [key: string]: unknown;
                     };
+                };
+            };
+        };
+    };
+    readonly getSessionsBySessionIdConversationActions: {
+        readonly parameters: {
+            readonly query?: {
+                readonly before?: string;
+                readonly limit?: number;
+            };
+            readonly header?: never;
+            readonly path: {
+                readonly sessionId: string;
+            };
+            readonly cookie?: never;
+        };
+        readonly requestBody?: never;
+        readonly responses: {
+            /** @description Chronological tool receipts, with a cursor for earlier actions */
+            readonly 200: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": {
+                        readonly has_more: boolean;
+                        readonly items: readonly {
+                            readonly [key: string]: unknown;
+                        }[];
+                        readonly next_before_action_id: string | null;
+                    };
+                };
+            };
+            /** @description Session not found */
+            readonly 404: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": components["schemas"]["Error"];
                 };
             };
         };
@@ -16671,6 +17714,105 @@ export interface operations {
                         readonly [key: string]: unknown;
                     };
                 };
+            };
+        };
+    };
+    readonly listSessionHumanInteractions: {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path: {
+                readonly sessionId: string;
+            };
+            readonly cookie?: never;
+        };
+        readonly requestBody?: never;
+        readonly responses: {
+            /** @description Pending questions and discussions, including saved revision and processing state */
+            readonly 200: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": {
+                        readonly requests: readonly {
+                            readonly [key: string]: unknown;
+                        }[];
+                    };
+                };
+            };
+            /** @description Session not found in the selected workspace */
+            readonly 404: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    readonly respondToSessionHumanInteraction: {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path: {
+                readonly requestId: string;
+                readonly sessionId: string;
+            };
+            readonly cookie?: never;
+        };
+        readonly requestBody: {
+            readonly content: {
+                readonly "application/json": {
+                    readonly expected_revision: number;
+                    readonly idempotency_key: string;
+                    /** @enum {string} */
+                    readonly intent: "discuss" | "continue" | "defer";
+                    readonly text: string;
+                };
+            };
+        };
+        readonly responses: {
+            /** @description Reply saved, deferred, or an idempotent replay of the same submission */
+            readonly 200: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": {
+                        readonly request: {
+                            readonly [key: string]: unknown;
+                        };
+                        readonly state: string;
+                    };
+                };
+            };
+            /** @description Invalid response envelope */
+            readonly 400: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Human input permission or workspace access denied */
+            readonly 403: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Question not owned by this session in the selected workspace */
+            readonly 404: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Stale revision, busy Agent, superseded worker, or conflicting reply key */
+            readonly 409: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content?: never;
             };
         };
     };
@@ -17606,6 +18748,69 @@ export interface operations {
             };
         };
     };
+    readonly getSessionSandboxFile: {
+        readonly parameters: {
+            readonly query: {
+                readonly download?: "1";
+                readonly path: string;
+                readonly transaction_id: string;
+            };
+            readonly header?: never;
+            readonly path: {
+                readonly sessionId: string;
+            };
+            readonly cookie?: never;
+        };
+        readonly requestBody?: never;
+        readonly responses: {
+            /** @description Bounded UTF-8 preview or attachment download, hash-checked against the current sandbox change snapshot. */
+            readonly 200: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": {
+                        readonly artifact: {
+                            readonly created_at?: string;
+                            readonly name: string;
+                            readonly size_bytes: number;
+                        };
+                        readonly content: string;
+                        readonly download_uri: string;
+                        /** @enum {string} */
+                        readonly preview_kind: "markdown" | "text";
+                        /** @constant */
+                        readonly sandbox_preview: true;
+                        readonly sha256: string;
+                        /** @constant */
+                        readonly workspace_snapshot: true;
+                    };
+                    readonly "application/octet-stream": string;
+                };
+            };
+            /** @description Session not found. */
+            readonly 404: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Sandbox changed, binding revoked, path denied, unsafe file, or no generated content available. */
+            readonly 409: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Binary file; use attachment download instead of a text preview. */
+            readonly 415: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
     readonly postSessionsBulkArchive: {
         readonly parameters: {
             readonly query?: never;
@@ -18431,6 +19636,45 @@ export interface operations {
             };
         };
     };
+    readonly getTemplatesByTemplateIdReuseStats: {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path: {
+                readonly templateId: string;
+            };
+            readonly cookie?: never;
+        };
+        readonly requestBody?: never;
+        readonly responses: {
+            /** @description Template reuse statistics */
+            readonly 200: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": {
+                        readonly cancelled: number;
+                        readonly completed: number;
+                        readonly failed: number;
+                        readonly in_progress: number;
+                        readonly last_run_at: string | null;
+                        /** @description Completed divided by finished runs; null when none have finished */
+                        readonly success_rate: number | null;
+                        readonly template_id: string;
+                        readonly total_runs: number;
+                    };
+                };
+            };
+            /** @description Template not found */
+            readonly 404: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
     readonly postTemplatesByTemplateIdTest: {
         readonly parameters: {
             readonly query?: never;
@@ -18549,6 +19793,63 @@ export interface operations {
                 content?: never;
             };
             /** @description Invalid template export */
+            readonly 422: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    readonly postTemplatesPromote: {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path?: never;
+            readonly cookie?: never;
+        };
+        readonly requestBody: {
+            readonly content: {
+                readonly "application/json": {
+                    readonly dag_id: string;
+                    readonly description?: string;
+                    readonly name?: string;
+                    readonly template_id?: string;
+                };
+            };
+        };
+        readonly responses: {
+            /** @description Draft template created from the verified process */
+            readonly 201: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": Record<string, never>;
+                };
+            };
+            /** @description Missing DAG id */
+            readonly 400: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description DAG not found */
+            readonly 404: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description DAG is not promotable or template id already exists */
+            readonly 409: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Invalid template promotion */
             readonly 422: {
                 headers: {
                     readonly [name: string]: unknown;

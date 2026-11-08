@@ -9,6 +9,15 @@ export function claimedOrchestrationRecordIds(text: string): string[] {
     .map((match) => match[0]);
 }
 
+export function hasOrchestrationMutationClaim(text: string): boolean {
+  return text.replace(/[*_`]/gu, "")
+    .split(/[，,。;；\n]|\.(?=\s|$)|(?:但是|但)|\bbut\b/iu)
+    .some((clause) => [...clause.matchAll(/(?:已(?:创建|生成|确认|启动|开始|运行)[\s\S]{0,80}?(?:dag|proposal|工作流)|(?:dag|proposal|workflow)[\s\S]{0,80}?已(?:创建|生成|确认|启动|开始|运行)|(?:created|generated|confirmed|started|launched|running)[\s\S]{0,80}?(?:dag|proposal|workflow)|(?:dag|proposal|workflow)[\s\S]{0,80}?(?:has been|is now|is currently)\s+(?:created|generated|confirmed|started|launched|running))/giu)]
+      .some((claim) => !/(?:未|没有|并未|不曾|并非|不是)(?:曾经|已经)?\s*$|\b(?:not|never|no|without|isn['’]t|wasn['’]t)(?:\s+(?:been|being|currently))?\s*$/iu
+        .test(clause.slice(0, claim.index))
+        && !/(?:未|没有|并未|不曾)(?:曾经|已经)?(?:创建|生成|确认|启动|开始|运行)\s*(?:dag|proposal|工作流)|\b(?:not|never|without)\s+(?:created|generated|confirmed|started|launched|running)\s+(?:a\s+|the\s+)?(?:dag|proposal|workflow)/iu.test(claim[0])));
+}
+
 export function guardConversationOrchestrationClaims(sessionId: string, text: string): {
   text: string;
   rejected: boolean;
@@ -28,7 +37,7 @@ export function guardConversationOrchestrationClaims(sessionId: string, text: st
     // Accept shortened UUIDs only when they identify one DAG in this session.
     return dags.filter((dag) => dag.dag_id.startsWith(id)).length !== 1;
   });
-  const claimsCurrentOrchestration = /(?:已(?:创建|生成|确认|启动|开始|运行)[\s\S]{0,80}(?:dag|proposal|工作流)|(?:dag|proposal|workflow)[\s\S]{0,80}已(?:创建|生成|确认|启动|开始|运行)|(?:created|generated|confirmed|started|launched|running)[\s\S]{0,80}(?:dag|proposal|workflow)|(?:dag|proposal|workflow)[\s\S]{0,80}(?:has been|is now|is currently)\s+(?:created|generated|confirmed|started|launched|running))/iu.test(text);
+  const claimsCurrentOrchestration = hasOrchestrationMutationClaim(text);
   const hasDurableOrchestration = proposals.length > 0 || dags.length > 0;
   if (!invalidIds.length && (!claimsCurrentOrchestration || hasDurableOrchestration)) {
     return { text, rejected: false, invalidIds: [] };

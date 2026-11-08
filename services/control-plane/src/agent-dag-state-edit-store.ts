@@ -2,7 +2,7 @@ import { createHash, randomUUID } from "node:crypto";
 import path from "node:path";
 import { AGENT_DAGS_DIR, AGENT_DAG_STATE_EDITS_DIR } from "./config.js";
 import { appendAgentDagEvent } from "./agent-dag-event-store.js";
-import { addAgentDagTask, createAgentDag, getAgentDag, getAgentTask, listAgentDagGates, listAgentResults, resolveAgentDagGate, saveAgentDag, saveAgentResult, saveAgentTask } from "./agent-orchestration-store.js";
+import { addAgentDagTask, createAgentDag, getAgentDag, getAgentTask, invalidateDependencyResultBindingsForRevision, listAgentDagGates, listAgentResults, resolveAgentDagGate, saveAgentDag, saveAgentResult, saveAgentTask } from "./agent-orchestration-store.js";
 import { createAgentRun, saveAgentRun } from "./agent-runtime-store.js";
 import type {
   AgentDagRecord,
@@ -10,7 +10,8 @@ import type {
   AgentDagStateEditResumeStrategy,
   AgentDagStateEditStatus,
 } from "./types.js";
-import { getJsonStorageBackend } from "./storage-backend.js";
+import { getJsonStorageBackend, runJsonStorageTransaction } from "./storage-backend.js";
+import { acquireAgentDagLease, releaseAgentDagLease } from "./agent-dag-lease-store.js";
 import { nowIso } from "./utils.js";
 import { listPrimaryStateEdits, readPrimaryStateEdit, writePrimaryStateEdit } from "./relational/workflow/legacy-primary-store.js";
 import { dependencyResultDigest, validateDependencyResultBinding } from "./dependency-result-content.js";
@@ -208,9 +209,21 @@ export function applyAgentDagStateEdit(input: { workspaceId: string; editId: str
   const edit = getAgentDagStateEdit(input.workspaceId, input.editId);
   if (!edit) throw Object.assign(new Error("State edit not found."), { code: "agent_dag_state_edit_not_found" });
   if (edit.status === "applied") return edit;
+  const lease = acquireAgentDagLease({ workspaceId: input.workspaceId, dagId: edit.dag_id, ownerId: `state-edit:${process.pid}:${randomUUID()}` });
+  if (!lease) throw Object.assign(new Error("The DAG is owned by another executor; pause it before applying a state edit."), { code: "agent_dag_state_edit_lease_unavailable" });
+  try {
+    return runJsonStorageTransaction(() => applyStateEdit(input, { lease_id: lease.lease_id, fencing_token: lease.fencing_token }));
+  } finally { releaseAgentDagLease(lease); }
+}
+
+function applyStateEdit(input: { workspaceId: string; editId: string; appliedBy: string }, fence: { lease_id: string; fencing_token: number }): AgentDagStateEditRecord {
+  const edit = getAgentDagStateEdit(input.workspaceId, input.editId);
+  if (!edit) throw Object.assign(new Error("State edit not found."), { code: "agent_dag_state_edit_not_found" });
+  if (edit.status === "applied") return edit;
   if (edit.status !== "pending" && edit.status !== "approved") throw Object.assign(new Error("State edit is not awaiting approval."), { code: "agent_dag_state_edit_not_pending" });
   const dag = getAgentDag(edit.workspace_id, edit.dag_id);
   if (!dag) throw Object.assign(new Error("Agent DAG not found."), { code: "agent_dag_not_found" });
+  if (dag.status === "cancelled" && edit.resume_strategy !== "fork") throw Object.assign(new Error("A cancelled DAG cannot be revised; fork it to continue."), { code: "agent_dag_state_edit_cancelled" });
   if (dag.state_revision !== edit.expected_state_revision || digest(dag.state) !== edit.before_digest) throw Object.assign(new Error("The DAG changed after this edit was proposed."), { code: "agent_dag_state_revision_conflict" });
   let forkedDag: AgentDagRecord | null = null;
   if (edit.resume_strategy === "fork") {
@@ -249,16 +262,26 @@ export function applyAgentDagStateEdit(input: { workspaceId: string; editId: str
     }
     if (["completed", "failed", "skipped", "blocked"].includes(node.status)) {
       node.status = "queued";
-      node.metadata = { ...node.metadata, next_execution_origin: "revision", state_edit_id: edit.edit_id, invalidated_at: nowIso() };
+      node.metadata = { ...node.metadata, next_execution_origin: "revision", state_edit_id: edit.edit_id, invalidated_at: nowIso(),
+        completed_result_id: null, completion_attempts: 0, completion_resume_run_id: null,
+        completion_limit_gate_id: null, completion_runtime_consumed_seconds: 0,
+        completion_no_progress_count: 0, completion_last_progress_key: null, transport_interruption_count: 0,
+        controlled_loop: null, loop_limit_gate_id: null, loop_decision_result_id: null,
+        loop_stopped: null, loop_decision_gate_id: null,
+        tool_budget_consumed_rounds: 0, tool_budget_resume_run_id: null,
+        gate_id: null, gate_status: null, gate_response: null, rework_gate_id: null,
+        error_code: null, error_message: null, retry_not_before: null };
       if (task) {
         task.status = "queued";
         task.assigned_agent_run_id = null;
+        task.context = { ...task.context, completion_feedback: null, controlled_loop_feedback: null, controlled_loop_decision: null };
         saveAgentTask(task, { recovery: true });
       }
     }
   }
+  invalidateDependencyResultBindingsForRevision(dag, affected);
   if (dag.status !== "cancelled") dag.status = "ready";
-  saveAgentDag(dag, { recovery: true });
+  saveAgentDag(dag, { recovery: true, stateEditId: edit.edit_id, fence });
   edit.status = "applied";
   edit.reviewed_at = edit.reviewed_at || nowIso();
   edit.reviewed_by = edit.reviewed_by || input.appliedBy;

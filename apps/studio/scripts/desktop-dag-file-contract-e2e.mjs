@@ -11,18 +11,29 @@ import { CdpWebSocket } from "./cdp-websocket.mjs";
 const root = path.resolve(import.meta.dirname, "../../..");
 const selectionScenario = process.env.MY_MATE_DAG_CAPABILITY_SELECTION_E2E === "1"
   ? await import("./desktop-delegated-capability-scenario.mjs") : null;
-const suite = selectionScenario ? "desktop-delegated-capability-e2e" : "desktop-dag-file-contract-e2e";
+const proposalScenario = process.env.MY_MATE_DAG_PROPOSAL_RECOVERY_E2E === "1"
+  ? await import("./desktop-delegation-proposal-recovery-scenario.mjs") : null;
+const scenario = proposalScenario || selectionScenario;
+const suite = proposalScenario ? "desktop-delegation-proposal-recovery-e2e" : selectionScenario ? "desktop-delegated-capability-e2e" : "desktop-dag-file-contract-e2e";
 const stamp = new Date().toISOString().replace(/[:.]/gu, "-");
 const output = path.join(root, "output", suite, stamp);
 const profile = path.join(root, "tmp", suite, stamp, "profile");
 const workspace = path.join(root, "tmp", suite, stamp, "workspace");
-const portBase = Number(process.env.MY_MATE_DAG_FILE_PORT_BASE || (selectionScenario ? 24460 : 20460));
+const portBase = Number(process.env.MY_MATE_DAG_FILE_PORT_BASE || (proposalScenario ? 25460 : selectionScenario ? 24460 : 20460));
 const gateway = "http://127.0.0.1:" + (portBase + 1);
 const studio = "http://127.0.0.1:" + (portBase + 2);
-const model = "dag-file-contract-fixture";
+const model = proposalScenario ? "deepseek-v4-pro" : "dag-file-contract-fixture";
+const models = proposalScenario?.models || [model];
 const connectionId = "dag-file-contract-fixture-provider";
 const sourceA = "SOURCE_A_RECEIPT_731";
 const sourceB = "SOURCE_B_RECEIPT_947";
+const fourCityScenario = process.env.MY_MATE_DAG_FOUR_CITY_E2E === "1";
+const cityNotes = [
+  { name: "Guangzhou", label: "广州", value: "100", receipt: "CITY_RECEIPT_GUANGZHOU_731" },
+  { name: "Shenzhen", label: "深圳", value: "120", receipt: "CITY_RECEIPT_SHENZHEN_947" },
+  { name: "Shanghai", label: "上海", value: "140", receipt: "CITY_RECEIPT_SHANGHAI_284" },
+  { name: "Beijing", label: "北京", value: "160", receipt: "CITY_RECEIPT_BEIJING_516" },
+];
 const markdown = `# Salary report\n\nDAG_FILE_PREVIEW_VERIFIED\n\nA: 100 units (${sourceA}). B: 120 units (${sourceB}).\n`;
 const delay = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 const evidence = { scope: "Real source Electron input, local deterministic Provider, isolated profile and services", profile, workspace, port_base: portBase, steps: [], screenshots: [], provider_calls: [], ok: false };
@@ -73,7 +84,7 @@ async function capture(name) {
 async function createProvider() {
   provider = http.createServer((request, response) => {
     if (request.method === "GET" && request.url === "/v1/models") {
-      response.writeHead(200, { "content-type": "application/json" }); response.end(JSON.stringify({ object: "list", data: [{ id: model, object: "model" }] })); return;
+      response.writeHead(200, { "content-type": "application/json" }); response.end(JSON.stringify({ object: "list", data: models.map((id) => ({ id, object: "model" })) })); return;
     }
     let body = ""; request.on("data", (chunk) => { body += String(chunk); });
     request.on("end", () => {
@@ -96,16 +107,26 @@ async function createProvider() {
         if (probe) {
           if (!toolResults.length) toolCall = call("my_mate_connection_probe", {}, "probe");
           content = "OK";
-        } else if (selectionScenario) {
-          ({ toolCall, content } = selectionScenario.reply({ messages, tools, user, system, toolResults, child, reducer, call, evidence }));
+        } else if (scenario) {
+          ({ toolCall, content } = scenario.reply({ messages, tools, user, system, toolResults, child, reducer, call, evidence }));
         } else if (reducer) {
           content = "The specialist notes and salary report are complete. salary_report_2025.md is ready to preview and review in Files.";
         } else if (child) {
-          const childFact = user.includes("Notes A") || user.includes("note A=100") ? `A=100 ${sourceA}` : user.includes("Notes B") || user.includes("note B=120") ? `B=120 ${sourceB}` : null;
-          if (!writeGoal && !childFact) throw new Error("Reader request did not identify its assigned A or B fact.");
+          const cityFact = fourCityScenario
+            ? cityNotes.find((entry) => user.includes(entry.name) || user.includes(entry.label))
+            : null;
+          const childFact = fourCityScenario
+            ? cityFact ? `${cityFact.label}=${cityFact.value} ${cityFact.receipt}` : null
+            : user.includes("Notes A") || user.includes("note A=100") ? `A=100 ${sourceA}` : user.includes("Notes B") || user.includes("note B=120") ? `B=120 ${sourceB}` : null;
+          if (!writeGoal && !childFact) throw new Error(fourCityScenario ? "Reader request did not identify its assigned city fact." : "Reader request did not identify its assigned A or B fact.");
           if (writeGoal && !results.includes("salary_report_2025.md")) {
-            if (!user.includes(sourceA) || !user.includes(sourceB)) throw new Error("Writer did not receive both durable child receipts before file generation.");
-            evidence.writer_dependency_input = { contains_source_a: user.includes(sourceA), contains_source_b: user.includes(sourceB) };
+            const requiredReceipts = fourCityScenario ? cityNotes.map((entry) => entry.receipt) : [sourceA, sourceB];
+            if (requiredReceipts.some((receipt) => !user.includes(receipt))) throw new Error("Writer did not receive every durable child receipt before file generation.");
+            evidence.writer_dependency_input = {
+              contains_source_a: user.includes(sourceA),
+              contains_source_b: user.includes(sourceB),
+              ...(fourCityScenario ? Object.fromEntries(cityNotes.map((entry) => [`contains_${entry.name.toLowerCase()}`, user.includes(entry.receipt)])) : {}),
+            };
             toolCall = call("workspace_apply_operations", { idempotency_key: "salary-write", operations: [{ kind: "write", path: "salary_report_2025.md", content: markdown }] }, "salary-write-call");
           } else content = JSON.stringify({ text: writeGoal ? "The salary report has been written to the workspace." : `Supplied note verified: salary ${childFact}.` });
         } else if (requestedCase) {
@@ -113,10 +134,12 @@ async function createProvider() {
           if (!toolResults.some((message) => /agent_capability_gap|dag_id/.test(String(message.content))) || (requestedCase === "role" && roleMismatch && !results.includes("dag_id"))) {
             toolCall = call("delegate_batch", {
               name: "Salary notes and report", objective: "Combine supplied salary notes into a report.", idempotency_key: requestedCase === "role" ? `salary-role-${roleMismatch ? "corrected" : "invalid"}` : `salary-${requestedCase}`,
-              tasks: [
-                { name: "Notes A", objective: "Return the supplied salary note A=100. Do not browse or create files.", agent_id: "salary-notes-reader" },
-                { name: "Notes B", objective: "Return the supplied salary note B=120. Do not browse or create files.", agent_id: "salary-notes-reader" },
-              ],
+              tasks: fourCityScenario
+                ? cityNotes.map((entry) => ({ name: `${entry.name} research`, objective: `Return the supplied ${entry.label} research note ${entry.value}. Do not browse or create files.`, agent_id: "salary-notes-reader" }))
+                : [
+                  { name: "Notes A", objective: "Return the supplied salary note A=100. Do not browse or create files.", agent_id: "salary-notes-reader" },
+                  { name: "Notes B", objective: "Return the supplied salary note B=120. Do not browse or create files.", agent_id: "salary-notes-reader" },
+                ],
               synthesis: { name: "Salary report", objective: "SALARY_WRITER_NODE: 汇总所有上游结果，把最终报告同时写入工作区文件 salary_report_2025.md。", agent_id: requestedCase === "blocked" ? "salary-notes-reader" : "salary-report-writer", ...(requestedCase === "role" ? { role: roleMismatch ? "worker" : "reviewer" } : {}) },
             }, requestedCase === "role" ? `batch-role-${roleMismatch ? "corrected" : "invalid"}` : `batch-${requestedCase}`);
           } else content = results.includes("agent_capability_gap")
@@ -124,14 +147,14 @@ async function createProvider() {
             : "The specialist DAG is running with its authorized Writer. The result will appear when execution finishes.";
         }
         const heldChild = holdChildResponses && child && !writeGoal;
-        evidence.provider_calls.push({ child, held_child: heldChild, reducer, requested_case: requestedCase, tools, tool: toolCall?.function.name || null, tool_args: toolCall ? JSON.parse(toolCall.function.arguments) : null, tool_results: toolResults.map((message) => message.content), user_excerpt: user.slice(0, 450), system_excerpt: system.slice(0, 120) });
+        evidence.provider_calls.push({ requested_model: payload.model, child, held_child: heldChild, reducer, requested_case: requestedCase, tools, tool: toolCall?.function.name || null, tool_args: toolCall ? JSON.parse(toolCall.function.arguments) : null, tool_results: toolResults.map((message) => message.content), user_excerpt: user.slice(0, 450), system_excerpt: system.slice(0, 120) });
         const respond = () => {
         if (!payload.stream) {
           response.writeHead(200, { "content-type": "application/json" });
-          response.end(JSON.stringify({ choices: [{ message: { role: "assistant", content: toolCall ? null : content, ...(toolCall ? { tool_calls: [toolCall] } : {}) }, finish_reason: toolCall ? "tool_calls" : "stop" }], usage: { prompt_tokens: 32, completion_tokens: 24 } })); return;
+          response.end(JSON.stringify({ model: payload.model || model, choices: [{ message: { role: "assistant", content: toolCall ? null : content, ...(toolCall ? { tool_calls: [toolCall] } : {}) }, finish_reason: toolCall ? "tool_calls" : "stop" }], usage: { prompt_tokens: 32, completion_tokens: 24 } })); return;
         }
         response.writeHead(200, { "content-type": "text/event-stream" });
-        for (const chunk of [{ choices: [{ index: 0, delta: toolCall ? { tool_calls: [{ index: 0, ...toolCall }] } : { content }, finish_reason: null }] }, { choices: [{ index: 0, delta: {}, finish_reason: toolCall ? "tool_calls" : "stop" }], usage: { prompt_tokens: 32, completion_tokens: 24 } }]) response.write(`data: ${JSON.stringify({ id: "salary-fixture", object: "chat.completion.chunk", model, ...chunk })}\n\n`);
+        for (const chunk of [{ choices: [{ index: 0, delta: toolCall ? { tool_calls: [{ index: 0, ...toolCall }] } : { content }, finish_reason: null }] }, { choices: [{ index: 0, delta: {}, finish_reason: toolCall ? "tool_calls" : "stop" }], usage: { prompt_tokens: 32, completion_tokens: 24 } }]) response.write(`data: ${JSON.stringify({ id: "salary-fixture", object: "chat.completion.chunk", model: payload.model || model, ...chunk })}\n\n`);
         response.end("data: [DONE]\n\n");
         };
         if (heldChild) heldChildResponses.push(respond); else respond();
@@ -142,7 +165,7 @@ async function createProvider() {
   return `http://127.0.0.1:${provider.address().port}`;
 }
 async function createAgents() {
-  if (selectionScenario) return selectionScenario.createAgents({ gateway, json, connectionId, model });
+  if (scenario) return scenario.createAgents({ gateway, json, connectionId, model });
   for (const agent of [
     { id: "default-agent", role: "orchestrator", write: true, tools: ["delegate_task", "delegate_batch", "agent_list", "workspace_apply_operations", "workspace_read_text", "workspace_list"] },
     { id: "salary-notes-reader", role: "worker", write: false, tools: ["workspace_read_text"] },
@@ -180,15 +203,15 @@ try {
   assert.ok(evidence.desktop.services.every((service) => service.managed && service.status === "ready"));
   await fetch(`${gateway}/api/workspaces`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ workspace_id: "default", name: "Default" }) });
   const providerUrl = await createProvider();
-  await json(`${gateway}/api/registry/provider-connections`, { method: "POST", body: JSON.stringify({ connection_id: connectionId, name: "DAG File Contract E2E", agent_runtime: "kimi", provider: "dag-file-local", protocol: "openai-compatible", base_url: providerUrl, models: [model], default_model: model, max_input_tokens: 65536, max_output_tokens: 4096, max_tool_rounds: 6, api_key: "local-only-fixture-key", status: "active" }) });
+  await json(`${gateway}/api/registry/provider-connections`, { method: "POST", body: JSON.stringify({ connection_id: connectionId, name: "DAG File Contract E2E", agent_runtime: "kimi", provider: "dag-file-local", protocol: "openai-compatible", base_url: providerUrl, models, default_model: model, max_input_tokens: 65536, max_output_tokens: 4096, max_tool_rounds: 6, api_key: "local-only-fixture-key", status: "active" }) });
   const verified = await json(`${gateway}/api/registry/provider-connections/${connectionId}/test`, { method: "POST" }); assert.equal(verified.verification.status, "verified");
   await createAgents();
   await client.send("Page.reload");
   await wait(() => evaluate(`!!document.querySelector('[data-action="select-conversation-model"][data-connection-id="${connectionId}"]')`), "fixture model picker");
   await click(".task-chat-model-picker > summary"); await click(`[data-action="select-conversation-model"][data-connection-id="${connectionId}"][data-model="${model}"]`);
   evidence.authorization_scope = "Sandbox write access is fixture configuration through the Desktop bridge; native authorization dialog is outside this test.";
-  if (selectionScenario) {
-    await selectionScenario.run({ gateway, json, newSession, type, click, wait, evaluate, capture, evidence, workspace });
+  if (scenario) {
+    await scenario.run({ gateway, json, newSession, type, click, wait, evaluate, capture, evidence, workspace });
   } else {
   const blockedSession = await newSession(); evidence.blocked_session_id = blockedSession;
   await type('[aria-label="Message My Mate"]', "Use parallel specialist help on the supplied salary notes. BATCH_CAPABILITY_E2E"); await click('[data-action="orchestrator-send-message"]');

@@ -7,7 +7,12 @@ import {
   recordProviderConnectionVerification,
   upsertProviderConnection,
 } from "../src/provider-connection-store.js";
-import { createSession, getSession } from "../src/session-store.js";
+import { createSession, getSession, saveSession } from "../src/session-store.js";
+import { createAgentBindingSnapshot, getPublishedAgentVersion, upsertAgentDefinition } from "../src/agent-runtime-store.js";
+import { getCapabilityRegistry } from "../src/capability-registry.js";
+import { getCapabilityPluginHost } from "../src/plugin-host.js";
+import { acquireConversationTurnLease, releaseConversationTurnLease } from "../src/conversation-turn-lease-store.js";
+import { createAgentDag } from "../src/agent-orchestration-store.js";
 import { getLocalProject, registerLocalProject } from "../src/local-project-store.js";
 import { runWithSystemWorkspaceContext } from "../src/request-security.js";
 import { getBrowserPreview } from "../src/browser-preview-store.js";
@@ -53,6 +58,71 @@ test("local Project registrations stay isolated by Control Plane Workspace", () 
     fs.rmSync(root, { recursive: true, force: true });
   }
 });
+
+for (const scenario of ["write", "read", "denied", "user", "current-user", "other-gate", "active-turn", "active-dag"] as const) {
+  test(`trusted Desktop grant repairs only idle legacy bootstrap capabilities (${scenario})`, async () => {
+    resetTestRoot();
+    getCapabilityPluginHost().resetForTests();
+    getCapabilityRegistry().clear();
+    getCapabilityPluginHost().discover();
+    const connection = upsertProviderConnection({ connection_id: "workspace-repair", name: "Repair", agent_runtime: "glm",
+      protocol: "openai-compatible", base_url: "https://fixture.invalid", models: ["pro"], default_model: "pro",
+      api_key: "test-secret", status: "active" });
+    recordProviderConnectionVerification(connection.connection_id, { status: "verified", tested_at: new Date().toISOString(),
+      detail: "fixture", duration_ms: 1, model: "pro" });
+    const initial = createAgentBindingSnapshot({ providerConnectionId: connection.connection_id });
+    const version = getPublishedAgentVersion(initial.agent_id)!;
+    const legacy = upsertAgentDefinition({ agentId: initial.agent_id, name: "Legacy", createdBy: scenario === "user" ? "user" : "system", version: {
+      ...version, tool_policy: { ...version.tool_policy,
+        allowed_tools: version.tool_policy.allowed_tools.filter(tool => !["workspace_apply_operations", "workspace_run_command"].includes(tool)),
+        denied_tools: scenario === "denied" ? ["workspace_apply_operations"] : [] },
+      metadata: { ...version.metadata, bootstrap_tool_policy: "registered_v5" },
+    } }).version;
+    const pinned = createAgentBindingSnapshot({ agentId: initial.agent_id, agentVersion: legacy.version });
+    if (scenario === "current-user") upsertAgentDefinition({ agentId: initial.agent_id, name: "User restricted", createdBy: "user", version: {
+      ...legacy, tool_policy: { ...legacy.tool_policy, denied_tools: ["workspace_apply_operations"] },
+    } });
+    const session = createSession({ provider_connection_id: connection.connection_id, model: "pro" });
+    session.metadata.agent_binding_snapshot = pinned;
+    if (scenario === "other-gate") {
+      session.status = "waiting_human";
+      session.metadata.pending_gate = "budget_exhausted";
+      session.metadata.pending_decision = "Budget approval required.";
+    }
+    saveSession(session);
+    const lease = scenario === "active-turn" ? acquireConversationTurnLease({ workspaceId: "default", sessionId: session.session_id, ownerId: "test" }) : null;
+    const dag = scenario === "active-dag" ? createAgentDag({ workspaceId: "default", sessionId: session.session_id,
+      idempotencyKey: "active", title: "Active", objective: "Keep pinned", orchestratorBinding: pinned, createdBy: "test" }) : null;
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "my-mate-explicit-repair-"));
+    const server = await startTestServer({ desktopBridgeToken: "repair-secret" });
+    try {
+      const body = { session_id: session.session_id, desktop_instance_id: "desktop", capability_id: "capability",
+        root_path: root, access: scenario === "read" ? "snapshot-read" : "sandbox-write", scope: "session" };
+      assert.equal((await postJson(`${server.baseUrl}/api/internal/desktop/workspace-bindings`, body)).status, 401);
+      assert.equal((getSession(session.session_id)!.metadata.agent_binding_snapshot as typeof pinned).binding_id, pinned.binding_id);
+      const response = await postJson(`${server.baseUrl}/api/internal/desktop/workspace-bindings`, body, { authorization: "Bearer repair-secret" });
+      assert.equal(response.status, 201, JSON.stringify(response.body));
+      const repaired = getSession(session.session_id)!.metadata.agent_binding_snapshot as typeof pinned;
+      assert.equal(repaired.tool_policy.allowed_tools.includes("workspace_apply_operations"), scenario === "write" || scenario === "other-gate");
+      assert.equal(repaired.provider_connection_id, pinned.provider_connection_id);
+      assert.equal(repaired.model, "pro");
+      assert.deepEqual(repaired.resolved_route, pinned.resolved_route);
+      assert.deepEqual(repaired.workspace_policy, pinned.workspace_policy);
+      assert.equal(createAgentBindingSnapshot({ agentId: initial.agent_id, agentVersion: legacy.version }).tool_policy.allowed_tools.includes("workspace_apply_operations"), false);
+      if (dag) assert.equal(dag.orchestrator_binding.binding_id, pinned.binding_id);
+      if (scenario === "other-gate") {
+        const persisted = getSession(session.session_id)!;
+        assert.equal(persisted.status, "waiting_human");
+        assert.equal(persisted.metadata.pending_gate, "budget_exhausted");
+        assert.equal(persisted.metadata.pending_decision, "Budget approval required.");
+      }
+    } finally {
+      if (lease) releaseConversationTurnLease(lease);
+      await server.close();
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
+}
 
 test("Desktop binding creates the Project in the Session Workspace", async () => {
   resetTestRoot();

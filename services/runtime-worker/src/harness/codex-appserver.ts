@@ -8,6 +8,11 @@ import { completedToolResultsPrompt, workspaceContextPrompt } from "../workspace
 import { artifactOutputPrompt } from "../artifact-collector.js";
 import { assertBudgetAvailable, readToolRoundBudget } from "./tool-budget.js";
 import { checkpointEvidence } from "./checkpoint-evidence.js";
+import { createTaskContextReader, taskContextToolName, taskContextToolSchema } from "./task-context.js";
+import { createConversationTools } from "./conversation-tools.js";
+import { stopHarnessProcess } from "./process-tree.js";
+import { nativeSandboxInvocation } from "@my-mate/execution-runtime/native-sandbox";
+import { codexProviderConfigArgs } from "./codex-provider-config.js";
 
 const MUTABLE_TOOL_PATTERN = /(?:^|[-_.])(write|edit|patch|apply_patch|save|delete|remove|rename|move|shell|terminal|exec|command|bash|powershell|cmd|git)(?:$|[-_.])/i;
 
@@ -29,6 +34,7 @@ class CodexAppServerSession {
     timer: NodeJS.Timeout;
   }> = [];
   private stderr = "";
+  private stopping: Promise<void> | null = null;
   private readonly env: NodeJS.ProcessEnv;
 
   constructor(private readonly job: RuntimeWorkerJob) {
@@ -38,7 +44,7 @@ class CodexAppServerSession {
     }
   }
 
-  async run(emit: Parameters<HarnessClient["execute"]>[1], signal: AbortSignal) {
+  async run(emit: Parameters<HarnessClient["execute"]>[1], signal: AbortSignal, context?: Parameters<HarnessClient["execute"]>[3]) {
     const budget = readToolRoundBudget(this.job);
     assertBudgetAvailable(budget);
     if (budget.remaining !== null) {
@@ -51,9 +57,10 @@ class CodexAppServerSession {
         accumulated_tool_rounds: budget.accumulated,
       });
     }
-    const adapter = new CodexProviderSession(this.job.harness.runtime_agent_ref);
+    const contextReader = createTaskContextReader(this.job, emit);
+    const conversationTools = createConversationTools(this.job, emit, signal, context);
     this.start();
-    const abort = () => { void this.stop(); };
+    const abort = () => { void this.stop().catch(error => this.rejectAll(error instanceof Error ? error : new Error(String(error)))); };
     if (signal.aborted) abort();
     else signal.addEventListener("abort", abort, { once: true });
     try {
@@ -61,15 +68,28 @@ class CodexAppServerSession {
         clientInfo: { name: "my_mate_runtime_worker", title: "My Mate Runtime Worker", version: "0.1.0" },
         capabilities: { experimentalApi: true },
       });
+      let model = this.job.harness.runtime_agent_ref || this.job.harness.provider_connection?.model || null;
+      if (!model) {
+        const catalog = await this.request("model/list", { limit: 100, includeHidden: false });
+        const defaults = Array.isArray(catalog.data) ? catalog.data.filter(item => item && typeof item === "object" && (item as Record<string, unknown>).isDefault === true) : [];
+        const selected = defaults[0] as Record<string, unknown> | undefined;
+        const candidate = selected?.model || selected?.id;
+        if (typeof candidate !== "string" || !candidate.trim()) throw Object.assign(new Error("Codex returned no default model; select a model explicitly for this account."), { code: "codex_default_model_unavailable" });
+        model = candidate;
+      }
+      const adapter = new CodexProviderSession(model);
       const thread = await this.request("thread/start", {
         cwd: this.env.MY_MATE_WORKSPACE || process.cwd(),
-        model: this.job.harness.runtime_agent_ref || null,
+        model,
         approvalPolicy: "never",
         sandbox: this.job.harness.allowed_tools.some((tool) => MUTABLE_TOOL_PATTERN.test(tool))
           ? "workspace-write"
           : "read-only",
         ephemeral: true,
-        dynamicTools: [],
+        dynamicTools: [
+          ...(contextReader ? [{ name: taskContextToolName, description: "Read a bounded page of this job's verified frozen task inputs.", inputSchema: taskContextToolSchema }] : []),
+          ...(conversationTools?.definitions.map(tool => ({ name: tool.name, description: tool.description, inputSchema: tool.input_schema })) || []),
+        ],
       });
       const threadId = typeof thread.threadId === "string"
         ? thread.threadId
@@ -84,6 +104,7 @@ class CodexAppServerSession {
         completedToolResultsPrompt(this.job),
         workspaceContextPrompt(this.job),
         artifactOutputPrompt(this.job),
+        contextReader?.prompt,
       ].filter(Boolean).join("\n\n");
       await this.request("turn/start", {
         threadId,
@@ -96,6 +117,23 @@ class CodexAppServerSession {
       while (!completed && !signal.aborted) {
         const notification = await this.nextNotification();
         const method = String(notification.method || "");
+        if (method === "item/tool/call") {
+          const params = notification.params as { tool?: string; arguments?: Record<string, unknown>; callId?: string };
+          let images: Array<{ data: string; mime_type: string }> = [];
+          const result = params.tool === taskContextToolName && contextReader
+            ? await contextReader.read(params.arguments || {}, params.callId)
+            : conversationTools && typeof params.tool === "string"
+              ? await conversationTools.execute(params.tool, params.arguments || {}, params.callId).then(result => { images = result.images || []; return { ...result.content, ok: !result.is_error }; })
+              : { ok: false, code: "runtime_worker_tool_bridge_unavailable", message: "Tool is not authorized or its bridge is unavailable for this job." };
+          this.process?.stdin?.write(`${JSON.stringify({ jsonrpc: "2.0", id: notification.id, result: { contentItems: [
+            { type: "inputText", text: JSON.stringify(result) },
+            ...images.map(image => ({ type: "inputImage", imageUrl: `data:${image.mime_type};base64,${image.data}` })),
+          ], success: result.ok === true } })}\n`);
+          continue;
+        }
+        const item = (notification.params as { item?: { type?: string; tool?: string } } | undefined)?.item;
+        if ((item?.type === "dynamicToolCall" || item?.type === "dynamic_tool_call") &&
+          (item.tool === taskContextToolName && contextReader || conversationTools?.definitions.some(tool => tool.name === item.tool))) continue;
         for (const event of adapter.ingest(notification)) {
           if (event.kind === "error") providerError = event.summary;
           await emit(event);
@@ -115,7 +153,7 @@ class CodexAppServerSession {
         job: this.job,
         output: output || "",
         backend: "codex-appserver",
-        terminalOutcome,
+        terminalOutcome: terminalOutcome === "completed" && contextReader && !contextReader.wasRead() ? "incomplete" : terminalOutcome,
         terminalMessage: `Codex app-server turn ${terminalOutcome}.`,
       });
     } catch (error) {
@@ -140,8 +178,11 @@ class CodexAppServerSession {
       }
       args = configured;
     }
-    this.process = spawn(binary, args, {
-      cwd: this.env.MY_MATE_WORKSPACE || process.cwd(),
+    args = [...codexProviderConfigArgs(this.job.harness.provider_connection, this.env), ...args];
+    const cwd = this.env.MY_MATE_WORKSPACE || process.cwd();
+    const invocation = nativeSandboxInvocation(binary, args, { cwd, env: this.env });
+    this.process = spawn(invocation.executable, invocation.args, {
+      cwd,
       env: this.env,
       shell:
         process.platform === "win32" &&
@@ -223,6 +264,7 @@ class CodexAppServerSession {
   }
 
   private async stop(): Promise<void> {
+    if (this.stopping) return this.stopping;
     this.rejectAll(new Error("Codex app-server stopped."));
     for (const waiter of this.waiters.splice(0)) {
       clearTimeout(waiter.timer);
@@ -233,22 +275,16 @@ class CodexAppServerSession {
     const child = this.process;
     this.process = null;
     if (!child || child.exitCode !== null) return;
-    child.stdin?.end();
-    child.kill();
-    await new Promise<void>((resolve) => {
-      const timer = setTimeout(resolve, 1_000);
-      child.once("close", () => {
-        clearTimeout(timer);
-        resolve();
-      });
-    });
+    // Stop the Windows tree before closing stdin can make its wrapper exit.
+    this.stopping = stopHarnessProcess(child);
+    await this.stopping;
   }
 }
 
 export function createCodexAppServerHarness(): HarnessClient {
   return {
-    async execute(job, emit, signal) {
-      return await new CodexAppServerSession(job).run(emit, signal);
+    async execute(job, emit, signal, context) {
+      return await new CodexAppServerSession(job).run(emit, signal, context);
     },
   };
 }

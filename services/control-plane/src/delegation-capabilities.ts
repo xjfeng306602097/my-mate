@@ -5,6 +5,7 @@ import { getSkillHost } from "./skill-host.js";
 import { getCapabilityPluginHost } from "./plugin-host.js";
 import { createAgentBindingSnapshot, normalizeAgentBindingSnapshot, saveAgentBindingSnapshot } from "./agent-runtime-store.js";
 import type { AgentBindingSnapshot, DelegationCapabilitySelectionSnapshot, ModelRequirement } from "./types.js";
+import { delegationToolAuthority as authority, TASK_SCOPED_READERS } from "./agent-task-file-contract.js";
 
 export interface DelegationCapabilitySelection {
   tools?: string[];
@@ -20,14 +21,8 @@ export interface DelegationCapabilityCatalog {
 
 const digest = (value: unknown) => createHash("sha256").update(JSON.stringify(value)).digest("hex");
 const strings = (value: unknown): string[] => Array.isArray(value) ? [...new Set(value.filter((item): item is string => typeof item === "string" && Boolean(item.trim())).map((item) => item.trim()))] : [];
+const delegationToolNames = (workspaceId: string): string[] => [...new Set([...getCapabilityRegistry().availableToolNames(workspaceId), ...TASK_SCOPED_READERS])];
 function fail(code: string, message: string, missing: string[] = []): never { throw Object.assign(new Error(message), { code, missing_capabilities: missing }); }
-
-function authority(binding: AgentBindingSnapshot): Set<string> {
-  const policy = binding.capability_policy;
-  const allowed = policy?.delegation_tools === undefined ? binding.tool_policy.allowed_tools : policy.delegation_tools;
-  const denied = new Set(binding.tool_policy.denied_tools || []);
-  return new Set(strings(allowed).filter((tool) => !denied.has(tool)));
-}
 
 function skillSelection(workspaceId: string, ids: string[], available: Set<string>, denied: Set<string>) {
   const skills = getSkillHost().listPackages(workspaceId);
@@ -51,11 +46,11 @@ function skillSelection(workspaceId: string, ids: string[], available: Set<strin
 export function listDelegationCapabilities(input: { workspaceId: string; parentBinding: AgentBindingSnapshot }): DelegationCapabilityCatalog {
   const allowed = authority(input.parentBinding);
   const registry = getCapabilityRegistry();
-  const descriptors = registry.listCapabilities(input.workspaceId).filter((item) => item.kind === "tool" && allowed.has(item.capability_id));
+  const descriptors = registry.listCapabilities(input.workspaceId).filter((item) => item.kind === "tool" && item.enabled && allowed.has(item.capability_id));
   const plugins = getCapabilityPluginHost().listPlugins();
   const pluginMap = new Map(plugins.map((plugin) => [plugin.plugin_id, plugin]));
   const tools = descriptors.map((item) => ({ capability_id: item.capability_id, plugin_id: item.plugin_id, version: item.version, permission_scopes: [...item.permission_scopes], executor: item.executor, risk_level: item.risk_level, source: pluginMap.get(item.plugin_id)?.source || "core" }));
-  for (const name of getCapabilityRegistry().availableToolNames(input.workspaceId)) if (allowed.has(name) && !tools.some((tool) => tool.capability_id === name)) tools.push({ capability_id: name, plugin_id: "control-plane.builtin", version: "builtin", permission_scopes: [], executor: "control-plane", risk_level: "T0", source: "core" });
+  for (const name of delegationToolNames(input.workspaceId)) if (allowed.has(name) && !tools.some((tool) => tool.capability_id === name)) tools.push({ capability_id: name, plugin_id: "control-plane.builtin", version: "builtin", permission_scopes: [], executor: "control-plane", risk_level: "T0", source: "core" });
   const deniedSkills = new Set(input.parentBinding.skill_policy.denied_skills);
   const skills = getSkillHost().listPackages(input.workspaceId).filter((item) => item.status === "ready" && !deniedSkills.has(item.skill_id) && (input.parentBinding.skill_policy.dynamic_activation || input.parentBinding.skill_policy.locked_skills.some((locked) => locked.skill_id === item.skill_id && (!locked.version || locked.version === item.version))) && (item.source === "bundled" || !item.permission_scopes.length || hasCapabilityGrant({ workspace_id: input.workspaceId, subject_kind: "skill", subject_id: item.skill_id, version: item.version, digest: getSkillHost().getPackage(input.workspaceId, item.skill_id)?.packageDigest || "" }, item.permission_scopes))).map((item) => { const pkg = getSkillHost().getPackage(input.workspaceId, item.skill_id); return { skill_id: item.skill_id, version: item.version, package_digest: pkg?.packageDigest || "", required_tools: [...item.allowed_tools], required_capabilities: [...item.required_capabilities], permission_scopes: [...item.permission_scopes] }; });
   const pluginRows = [...new Set(descriptors.map((item) => item.plugin_id))].map((pluginId) => {
@@ -83,13 +78,13 @@ export function resolveDelegationCapabilities(input: {
   const template = input.templateBinding ? normalizeAgentBindingSnapshot(input.templateBinding) : null;
   const allowed = authority(parent);
   if (template) for (const tool of [...allowed]) {
-    if (!template.tool_policy.allowed_tools.includes(tool) || template.tool_policy.denied_tools.includes(tool)) allowed.delete(tool);
+    if ((!template.tool_policy.allowed_tools.includes(tool) && !TASK_SCOPED_READERS.has(tool)) || template.tool_policy.denied_tools.includes(tool)) allowed.delete(tool);
   }
-  const available = new Map(getCapabilityRegistry().listCapabilities(input.workspaceId).filter((item) => item.kind === "tool").map((item) => [item.capability_id, item]));
-  for (const name of getCapabilityRegistry().availableToolNames(input.workspaceId)) {
+  const available = new Map(getCapabilityRegistry().listCapabilities(input.workspaceId).filter((item) => item.kind === "tool" && item.enabled).map((item) => [item.capability_id, item]));
+  for (const name of delegationToolNames(input.workspaceId)) {
     if (!available.has(name)) available.set(name, { capability_id: name, plugin_id: "control-plane.builtin", kind: "tool", name, description: "Core host capability", version: "builtin", risk_level: "T0", permission_scopes: [], executor: "control-plane", enabled: true, execution_policy: null, metadata: {} });
   }
-  const requestedTools = input.selection?.tools === undefined ? [...allowed] : strings(input.selection.tools);
+  const requestedTools = input.selection?.tools === undefined ? [...allowed].filter((tool) => available.has(tool)) : strings(input.selection.tools);
   const pluginRequests = input.selection?.plugins === undefined
     ? [...new Set(requestedTools.map((tool) => available.get(tool)?.plugin_id).filter((pluginId): pluginId is string => Boolean(pluginId) && pluginId !== "control-plane.builtin"))].map((pluginId) => ({ plugin_id: pluginId, tools: requestedTools.filter((tool) => available.get(tool)?.plugin_id === pluginId) }))
     : input.selection.plugins;
@@ -112,6 +107,11 @@ export function resolveDelegationCapabilities(input: {
     const unknown = strings(request.tools).filter((tool) => !descriptorTools.includes(tool));
     if (unknown.length) fail("delegation_plugin_tool_mismatch", `Plugin ${request.plugin_id} does not own selected tools: ${unknown.join(", ")}.`, unknown);
   }
+  const unpinnedTools = selectedTools.filter((tool) => {
+    const pluginId = available.get(tool)?.plugin_id;
+    return pluginId && pluginId !== "control-plane.builtin" && !pluginRequests.some((request) => request.plugin_id === pluginId && strings(request.tools).includes(tool));
+  });
+  if (unpinnedTools.length) fail("delegation_plugin_pin_required", `Plugin tools require an explicit plugin selection: ${unpinnedTools.join(", ")}.`, unpinnedTools);
   const parentSkills = parent.skill_policy.locked_skills.map((skill) => `${skill.skill_id}${skill.version ? `@${skill.version}` : ""}`);
   const templateSkills = template?.skill_policy.locked_skills.map((skill) => `${skill.skill_id}${skill.version ? `@${skill.version}` : ""}`) || parentSkills;
   const skillIds = input.selection?.skills === undefined ? templateSkills : strings(input.selection.skills);
@@ -136,7 +136,7 @@ export function resolveDelegationCapabilities(input: {
   const baseProjects = base.workspace_policy.allowed_project_ids;
   if (parentProjects.length && baseProjects.length && !parentProjects.some((id) => baseProjects.includes(id))) fail("delegation_workspace_scope_empty", "Parent and template workspace scopes have no intersection.");
   const restrictGlobs = (parentGlobs: string[] = [], baseGlobs: string[] = []) => parentGlobs.includes("**/*") ? [...baseGlobs] : baseGlobs.includes("**/*") ? [...parentGlobs] : [...new Set(baseGlobs.filter((glob) => parentGlobs.includes(glob)))];
-  const derived = normalizeAgentBindingSnapshot({ ...base, binding_id: `binding_${randomUUID()}`, binding_mode: "pinned", agent_name: input.name?.trim() || base.agent_name, agent_role: snapshotSelection.task_scoped ? (input.role || "worker") : (template?.agent_role || input.role || parent.agent_role), tool_policy: { ...base.tool_policy, allowed_tools: [...selectedTools].sort(), denied_tools: [...new Set([...parent.tool_policy.denied_tools, ...base.tool_policy.denied_tools])] }, capability_policy: { ...(base.capability_policy || { capability_tags: [], allow_delegation: false, input_contract: {}, output_contract: {}, acceptance_criteria: [], verification_steps: [] }), delegation_tools: [] }, skill_policy: { ...base.skill_policy, locked_skills: selectedSkills.map(({ item }) => ({ skill_id: item.skill_id, version: item.version })), dynamic_activation: false }, workspace_policy: { ...base.workspace_policy, read: parent.workspace_policy.read && base.workspace_policy.read, write: parent.workspace_policy.write && base.workspace_policy.write, allowed_project_ids: parentProjects.length ? baseProjects.filter((id) => parentProjects.includes(id)) : [...baseProjects], read_globs: restrictGlobs(parent.workspace_policy.read_globs, base.workspace_policy.read_globs), write_globs: restrictGlobs(parent.workspace_policy.write_globs, base.workspace_policy.write_globs), deny_globs: [...new Set([...(parent.workspace_policy.deny_globs || []), ...(base.workspace_policy.deny_globs || [])])] }, capability_selection: snapshotSelection });
+  const derived = normalizeAgentBindingSnapshot({ ...base, binding_id: `binding_${randomUUID()}`, binding_mode: "pinned", agent_name: input.name?.trim() || base.agent_name, agent_role: snapshotSelection.task_scoped ? (input.role || "worker") : (template?.agent_role === "orchestrator" ? (input.role || "worker") : (template?.agent_role || input.role || "worker")), tool_policy: { ...base.tool_policy, allowed_tools: [...selectedTools].sort(), denied_tools: [...new Set([...parent.tool_policy.denied_tools, ...base.tool_policy.denied_tools])] }, capability_policy: { ...(base.capability_policy || { capability_tags: [], allow_delegation: false, input_contract: {}, output_contract: {}, acceptance_criteria: [], verification_steps: [] }), delegation_tools: [] }, skill_policy: { ...base.skill_policy, locked_skills: selectedSkills.map(({ item }) => ({ skill_id: item.skill_id, version: item.version })), dynamic_activation: false }, workspace_policy: { ...base.workspace_policy, read: parent.workspace_policy.read && base.workspace_policy.read, write: parent.workspace_policy.write && base.workspace_policy.write, allowed_project_ids: parentProjects.length ? baseProjects.filter((id) => parentProjects.includes(id)) : [...baseProjects], read_globs: restrictGlobs(parent.workspace_policy.read_globs, base.workspace_policy.read_globs), write_globs: restrictGlobs(parent.workspace_policy.write_globs, base.workspace_policy.write_globs), deny_globs: [...new Set([...(parent.workspace_policy.deny_globs || []), ...(base.workspace_policy.deny_globs || [])])] }, capability_selection: snapshotSelection });
   if (input.modelRequirement) {
     const route = createAgentBindingSnapshot({ workspaceId: input.workspaceId, agentId: base.agent_id, agentVersion: base.agent_version,
       modelRequirement: input.modelRequirement, defaultRoute: input.defaultRoute,
@@ -154,7 +154,7 @@ export function assertDelegationCapabilitySelection(binding: AgentBindingSnapsho
   if (!selection) return;
   const catalog = listDelegationCapabilities({ workspaceId, parentBinding: binding });
   const availableTools = new Set(catalog.tools.map((tool) => tool.capability_id));
-  const missingTools = selection.tools.filter((tool) => !availableTools.has(tool) && !getCapabilityRegistry().availableToolNames(workspaceId).includes(tool));
+  const missingTools = selection.tools.filter((tool) => binding.tool_policy.denied_tools.includes(tool) || (!availableTools.has(tool) && !delegationToolNames(workspaceId).includes(tool)));
   if (missingTools.length) fail("delegation_snapshot_replaced", `Pinned delegation tools are no longer available: ${missingTools.join(", ")}.`, missingTools);
   for (const skill of selection.skills) {
     const current = getSkillHost().getPackage(workspaceId, skill.skill_id);

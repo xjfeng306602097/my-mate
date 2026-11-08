@@ -31,6 +31,7 @@ function fixture() {
   execFileSync("git", ["add", "."], { cwd: root });
   execFileSync("git", ["commit", "-m", "fixture"], { cwd: root });
   const binding = sourceBinding(root);
+  for (const file of ["LICENSE", "THIRD_PARTY_NOTICES.md", "packages/execution-runtime/package.json", "packages/execution-runtime/dist/process-output.js", "packages/execution-runtime/dist/native-sandbox.js"]) write(root, `apps/desktop/runtime/${file}`);
   for (const file of ["services/control-plane/dist/src/server.js", "services/control-plane/dist/src/db/migrations/0001-system.sql", "services/api-gateway/dist/src/server.js", "apps/studio/server.mjs", "apps/studio/index.html", "schemas/.keep", "plugins/.keep", "skills/.keep"]) write(root, `apps/desktop/runtime/${file}`);
   write(root, "apps/desktop/runtime/runtime-manifest.json", JSON.stringify({ release_binding: binding, release_binding_digest: bindingDigest(binding) }));
   write(root, "apps/desktop/release/app.exe", "artifact-a");

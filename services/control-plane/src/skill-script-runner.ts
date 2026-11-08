@@ -9,6 +9,9 @@ import {
   RUNTIME_WORKER_IMAGE,
 } from "./config.js";
 import { runDockerContainer, type DockerExec } from "./docker-container-lifecycle.js";
+import { boundedExecutionOutput, captureDockerOutput } from "./execution-output.js";
+import { dockerSandboxCommand } from "./execution-native-sandbox.js";
+import { prepareExecutionNetwork, type PreparedExecutionNetwork } from "./execution-network.js";
 import { buildExecutionPermissionContract, dockerExecutionSecurityArgs } from "./execution-permission-contract.js";
 import { CapabilityToolError } from "./capability-registry.js";
 import { hasCapabilityGrant } from "./capability-grant-store.js";
@@ -62,16 +65,6 @@ export async function runSkillScript(input: {
   if (resolved.script.workspace_access === "write" && binding.access !== "sandbox-write") {
     throw new CapabilityToolError("skill_script_workspace_write_not_authorized", "The Task Workspace is not authorized for sandboxed writes.");
   }
-  // Reject unavailable network permissions before allocating temporary workspaces.
-  const contract = buildExecutionPermissionContract({
-    network: resolved.script.network === "public" ? "public" : "none",
-    production: process.env.NODE_ENV === "production",
-    allowUnrestrictedEgress: EXECUTION_ALLOW_UNRESTRICTED_EGRESS,
-    unrestrictedReason: EXECUTION_UNRESTRICTED_EGRESS_REASON,
-    workspaceAccess: resolved.script.workspace_access === "write" ? "scoped_write" : "readonly",
-    temporaryFilesystem: "/tmp:rw,noexec,nosuid,size=128m",
-    resources: { memory: "512m", cpus: "1", pids: "128" },
-  });
   const scopes = input.workspaceScopes || [normalizeWorkspacePathScope(null, { read: true, write: true })];
   const inputRoot = fs.mkdtempSync(path.join(os.tmpdir(), "my-mate-skill-input-"));
   const inputPath = path.join(inputRoot, "input.json");
@@ -85,35 +78,50 @@ export async function runSkillScript(input: {
     scopes,
     resolved.script.workspace_access === "write",
   );
-  const args = [
-    "run", "--rm", ...dockerExecutionSecurityArgs(contract),
-    "--mount", `type=bind,source=${resolved.packageRoot},target=/skill,readonly`,
-    "--mount", `type=bind,source=${scopedWorkspace.root},target=/workspace${mountMode}`,
-    "--mount", `type=bind,source=${inputPath},target=/input.json,readonly`,
-    "--env", "MY_MATE_SKILL_INPUT_FILE=/input.json",
-    "--env", "MY_MATE_SKILL_WORKSPACE=/workspace",
-    "--env", `MY_MATE_IDEMPOTENCY_KEY=${idempotencyKey}`,
-    "--workdir", "/workspace", "--entrypoint", containerEntrypoint(resolved.script.runtime),
-    RUNTIME_WORKER_IMAGE, `/skill/${resolved.script.entrypoint}`,
-  ];
+  let network: PreparedExecutionNetwork | undefined;
   try {
     const executeDocker = dependencies.execDocker || execFileAsync as DockerExec;
-    const result = await runDockerContainer({
+    network = await prepareExecutionNetwork({ network: resolved.script.network === "public" ? "public" : "none", execute: executeDocker, signal: input.signal });
+    const launch = dockerSandboxCommand(containerEntrypoint(resolved.script.runtime), [`/skill/${resolved.script.entrypoint}`]);
+    const contract = buildExecutionPermissionContract({
+      ...network.permission,
+      production: process.env.NODE_ENV === "production",
+      allowUnrestrictedEgress: EXECUTION_ALLOW_UNRESTRICTED_EGRESS,
+      unrestrictedReason: EXECUTION_UNRESTRICTED_EGRESS_REASON,
+      workspaceAccess: resolved.script.workspace_access === "write" ? "scoped_write" : "readonly",
+      nativeSandbox: launch.policy,
+      temporaryFilesystem: "/tmp:rw,noexec,nosuid,size=128m",
+      resources: { memory: "512m", cpus: "1", pids: "128" },
+    });
+    const args = [
+      "run", "--rm", ...dockerExecutionSecurityArgs(contract), ...network.dockerArgs,
+      "--mount", `type=bind,source=${resolved.packageRoot},target=/skill,readonly`,
+      "--mount", `type=bind,source=${scopedWorkspace.root},target=/workspace${mountMode}`,
+      "--mount", `type=bind,source=${inputPath},target=/input.json,readonly`,
+      "--env", "MY_MATE_SKILL_INPUT_FILE=/input.json",
+      "--env", "MY_MATE_SKILL_WORKSPACE=/workspace",
+      "--env", `MY_MATE_IDEMPOTENCY_KEY=${idempotencyKey}`,
+      "--workdir", "/workspace", "--entrypoint", launch.entrypoint,
+      RUNTIME_WORKER_IMAGE, ...launch.args,
+    ];
+    const captured = await runDockerContainer({
       executable: "docker",
       args,
       timeoutMs: resolved.script.timeout_seconds * 1000,
       namePrefix: "my-mate-skill",
       execute: executeDocker,
       signal: input.signal,
+      collectLogs: dependencies.execDocker ? undefined : (name, options) => captureDockerOutput(input.session.session_id, name, options),
       options: {
         windowsHide: true,
         maxBuffer: 1024 * 1024,
         env: process.env,
       },
     });
+    const result = boundedExecutionOutput(input.session.session_id, captured);
     const stdout = result.stdout.trim();
     let output: unknown = stdout;
-    try { output = stdout ? JSON.parse(stdout) : {}; } catch {}
+    if (!result.stdout_ref) { try { output = stdout ? JSON.parse(stdout) : {}; } catch {} }
     const changes = commandWorkspaceChanges(scopedWorkspace.root, scopedWorkspace.before);
     if (resolved.script.workspace_access === "read" && changes.length) {
       throw new CapabilityToolError(
@@ -140,7 +148,9 @@ export async function runSkillScript(input: {
       effective_execution_contract: contract,
       workspace_access: resolved.script.workspace_access,
       changed_paths: changes.map((change) => change.path),
-      output: output && typeof output === "object" ? output : { text: String(output).slice(0, 100_000) },
+      output: output && typeof output === "object" ? output : { text: String(output), preview: !!result.stdout_ref },
+      ...(result.stdout_ref ? { stdout_ref: result.stdout_ref, read_tool: "tool_result_read" } : {}),
+      ...(result.stderr_ref ? { stderr_ref: result.stderr_ref, stderr_excerpt: result.stderr, read_tool: "tool_result_read" } : {}),
       stderr_present: !!result.stderr.trim(),
     };
   } catch (error) {
@@ -158,6 +168,18 @@ export async function runSkillScript(input: {
         "The Skill script attempted to write through a denied Workspace path.",
       );
     }
+    const detail = error && typeof error === "object" ? error as Record<string, unknown> : {};
+    const output = boundedExecutionOutput(input.session.session_id, {
+      stdout: String(detail.stdout || ""), stderr: String(detail.stderr || ""),
+      ...(detail.stdout_ref ? { stdout_ref: detail.stdout_ref as import("@my-mate/execution-runtime/process-output").OutputReference } : {}),
+      ...(detail.stderr_ref ? { stderr_ref: detail.stderr_ref as import("@my-mate/execution-runtime/process-output").OutputReference } : {}),
+    });
+    if (output.stdout_ref || output.stderr_ref) return {
+      ok: false, error_code: "skill_script_execution_failed", error: "The sandboxed Skill script failed; stored output requires an authorized stream read.",
+      skill_id: input.skillId, script_id: input.scriptId,
+      ...(output.stdout_ref ? { stdout_ref: output.stdout_ref } : {}),
+      ...(output.stderr_ref ? { stderr_ref: output.stderr_ref } : {}), read_tool: "tool_result_read",
+    };
     throw new CapabilityToolError(
       code === "ENOENT" ? "skill_script_docker_unavailable" : "skill_script_execution_failed",
       code === "ENOENT"
@@ -165,7 +187,9 @@ export async function runSkillScript(input: {
         : "The sandboxed Skill script failed without exposing private output.",
     );
   } finally {
-    fs.rmSync(scopedWorkspace.root, { recursive: true, force: true });
-    fs.rmSync(inputRoot, { recursive: true, force: true });
+    try { await network?.cleanup(); } finally {
+      fs.rmSync(scopedWorkspace.root, { recursive: true, force: true });
+      fs.rmSync(inputRoot, { recursive: true, force: true });
+    }
   }
 }

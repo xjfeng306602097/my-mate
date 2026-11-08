@@ -18,6 +18,7 @@ import { saveEvaluation } from "../src/evaluation/evaluation-store.js";
 import { saveScorecard } from "../src/evaluation/scorecard-store.js";
 import { saveRuntimeJobRecord } from "../src/runtime/runtime-job-store.js";
 import { saveWorkerEvidence } from "../src/runtime/worker-evidence-store.js";
+import { beginTaskCheckpoint, transitionTaskCheckpoint } from "../src/task-checkpoint-store.js";
 import { buildDispatchEnvelope } from "../src/adapter-contracts.js";
 import { buildRuntimeWorkerJob } from "../src/runtime-protocol.js";
 import { buildLocalRuntimeWorkerDispatcher } from "../src/local-runtime-worker-dispatcher.js";
@@ -5073,7 +5074,9 @@ test("Provider Connections close the Studio-to-RunPlan path without persisting s
     );
     assert.equal(verified.status, 200);
     assert.equal(verified.body.verification.status, "verified");
+    assert.equal(verified.body.verification.model, null);
     assert.equal(verified.body.connection.verification.status, "verified");
+    assert.equal(verified.body.connection.verification.model, null);
     assert.equal(verified.body.report.model_verified, true);
     assert.deepEqual(verified.body.verification.capabilities, {
       generation: true,
@@ -6840,6 +6843,51 @@ test("missions list returns mission-first items projected from sessions", async 
     cleanupTestArtifacts({
       templateId: "mobile-test-template",
     });
+  }
+});
+
+test("compact and task tree lists project historical planning failures as recoverable", async () => {
+  resetTestRoot();
+  configureEnv();
+  const session = createSession({ title: "Historical planning blocker" });
+  session.status = "failed";
+  saveSession(session);
+  const checkpoint = beginTaskCheckpoint({ session, sourceUserMessageId: "planning-blocker-user" });
+  transitionTaskCheckpoint(checkpoint, {
+    status: "failed",
+    reason: "unrecoverable_error",
+    errorCode: "conversation_dag_proposal_required",
+    errorMessage: "The planning contract was not satisfied.",
+    nextAction: "Review the planning blocker and retry.",
+  });
+  const server = await startTestServer({
+    executionAdapter: createStubExecutionAdapter(),
+  });
+
+  try {
+    const compact = await getJson(`${server.baseUrl}/api/sessions?projection=compact`);
+    assert.equal(compact.status, 200);
+    assert.equal(compact.body.items[0].status, "waiting_human");
+
+    const taskTree = await getJson(`${server.baseUrl}/api/sessions?projection=task_tree`);
+    assert.equal(taskTree.status, 200);
+    assert.equal(taskTree.body.items[0].status, "waiting_human");
+
+    const waiting = await getJson(`${server.baseUrl}/api/sessions?projection=compact&status=waiting_human`);
+    assert.equal(waiting.status, 200);
+    assert.equal(waiting.body.items.length, 1);
+
+    const failed = await getJson(`${server.baseUrl}/api/sessions?projection=compact&status=failed`);
+    assert.equal(failed.status, 200);
+    assert.equal(failed.body.items.length, 0);
+
+    const checkpointResponse = await getJson(`${server.baseUrl}/api/sessions/${session.session_id}/checkpoints/latest`);
+    assert.equal(checkpointResponse.status, 200);
+    assert.equal(checkpointResponse.body.status, "failed");
+    assert.equal(checkpointResponse.body.last_error_code, "conversation_dag_proposal_required");
+  } finally {
+    await server.close();
+    cleanupTestArtifacts({ sessionId: session.session_id });
   }
 });
 

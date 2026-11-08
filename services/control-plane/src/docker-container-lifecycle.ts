@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import type { ProcessOutput } from "@my-mate/execution-runtime/process-output";
 
 export type DockerExec = (
   executable: string,
@@ -11,6 +12,13 @@ interface DockerContainerState {
   ExitCode?: number;
   OOMKilled?: boolean;
   Error?: string;
+}
+
+export function isDockerUnavailableError(error: unknown): boolean {
+  const detail = error && typeof error === "object" ? error as Record<string, unknown> : {};
+  if (detail.killed === true || /^(?:ETIMEDOUT|ABORT_ERR)$/u.test(String(detail.code))) return false;
+  return detail.code === "ENOENT" || /cannot connect to (?:the )?docker|failed to connect to the docker api|(?:docker )?daemon is not running|docker (?:desktop|engine|daemon) (?:is )?(?:not running|unavailable)|(?:named\s+)?pipe[\s\S]{0,160}(?:cannot find|not found|does not exist)/iu
+    .test([detail.stderr, detail.stdout, detail.message].map(part => String(part || "")).join("\n"));
 }
 
 function interrupted(signal: AbortSignal): Error {
@@ -108,8 +116,9 @@ export async function runDockerContainer(input: {
   namePrefix: string;
   execute: DockerExec;
   signal?: AbortSignal;
+  collectLogs?: (name: string, options: Record<string, unknown>) => Promise<ProcessOutput>;
   classifyExit?: (state: DockerContainerState, logs: { stdout: string; stderr: string }) => Error | null;
-}): Promise<{ stdout: string; stderr: string }> {
+}): Promise<ProcessOutput> {
   if (input.signal?.aborted) throw interrupted(input.signal);
   const containerName = `${input.namePrefix}-${randomUUID()}`;
   const { signal: _ignoredSignal, ...baseOptions } = input.options;
@@ -140,14 +149,16 @@ export async function runDockerContainer(input: {
       );
       const state = JSON.parse(inspected.stdout.trim()) as DockerContainerState;
       if (state.Running === false) {
-        const logs = await input.execute(input.executable, ["logs", containerName], executionOptions());
+        const logs = input.collectLogs
+          ? await input.collectLogs(containerName, executionOptions())
+          : await input.execute(input.executable, ["logs", containerName], executionOptions());
         const exitCode = Number.isFinite(state.ExitCode) ? Number(state.ExitCode) : 1;
         const classified = input.classifyExit?.(state, logs);
         if (classified) throw classified;
         if (exitCode !== 0) {
           throw Object.assign(new Error(`Docker container exited with code ${exitCode}.`), {
             code: exitCode,
-            stdout: logs.stdout,
+            ...logs,
             stderr: logs.stderr || state.Error || "",
           });
         }
@@ -158,7 +169,7 @@ export async function runDockerContainer(input: {
     throw Object.assign(new Error("Docker container timed out."), { code: "ETIMEDOUT", killed: true });
   } catch (error) {
     primaryError = error;
-    if (!created && error && typeof error === "object" && "code" in error && String(error.code) === "ENOENT") {
+    if (!created && isDockerUnavailableError(error)) {
       cleanupRequired = false;
     }
     throw error;
@@ -171,6 +182,7 @@ export async function runDockerContainer(input: {
           new AggregateError(
             primaryError ? [primaryError, cleanupError] : [cleanupError],
             "Docker container cleanup could not be confirmed.",
+            { cause: primaryError || cleanupError },
           ),
           {
             code: "docker_container_cleanup_failed",

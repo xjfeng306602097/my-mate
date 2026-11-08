@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
-import { explicitDagArtifactPaths } from "./agent-task-file-contract.js";
+import { isSuccessRoutingPort, isFailureRoutingPort } from "./runtime/edge-condition.js";
+import { explicitDagArtifactPaths, inferExplicitWorkspaceFileDeliverables } from "./agent-task-file-contract.js";
 import {
   addAgentDagTask,
   createAgentDag,
@@ -7,7 +8,7 @@ import {
   removeAgentDagDraft,
   saveAgentDag,
 } from "./agent-orchestration-store.js";
-import { createAgentBindingSnapshot, getAgentDefinition, getAgentVersion } from "./agent-runtime-store.js";
+import { createAgentBindingSnapshot, getAgentDefinition, getAgentVersion, listAgentRuns, normalizeAgentBindingSnapshot } from "./agent-runtime-store.js";
 import { recordLegacyCompatibilityRead, recordLegacyCompatibilityReads } from "./legacy-compatibility-telemetry.js";
 import type {
   AgentAutonomyMode,
@@ -15,6 +16,7 @@ import type {
   AgentDagCondition,
   AgentDagJoinPolicy,
   AgentDagLoopConfig,
+  AgentDagReworkConfig,
   AgentDagStateMapping,
   AgentHumanGateConfig,
   AgentDagRecord,
@@ -32,9 +34,10 @@ import type {
 } from "./types.js";
 import { agentRolesCompatible } from "./agent-role-policy.js";
 import { isPlainObject, nowIso } from "./utils.js";
-import { assertContractValue, compileContractSchema, expectedContractArtifacts } from "./dag-state-contract.js";
+import { assertContractValue, compileContractSchema, expectedContractArtifacts, normalizeContractSchema } from "./dag-state-contract.js";
 import { buildPlannerNodeContract } from "./planner/node-contract.js";
 import { reviewerOutputContract } from "./agent-reviewer-contract.js";
+import { projectMissionInputs } from "./agent-task-context.js";
 import {
   parseExplicitPermissionIntent,
   permissionRestrictionViolations,
@@ -49,7 +52,10 @@ import {
 } from "./dag-intent-topology.js";
 import { applyRuntimeNodeDefinitionIdentity } from "./dag-definition-runtime-adapter.js";
 import { resolveDelegationCapabilities } from "./delegation-capabilities.js";
-import { normalizeModelRequirement } from "./provider-model-resolution.js";
+import { normalizeModelRequirement, searchProviderModels } from "./provider-model-resolution.js";
+import { explicitModelAgentGroups } from "./orchestration-signals.js";
+import { getActiveWorkspaceId } from "./request-security.js";
+import { compareExecutionCosts, estimateDagCost, historicalExecutionUsageSamples } from "./agent-execution-cost.js";
 
 const AGENT_ROLES = new Set<AgentRole>(["orchestrator", "supervisor", "worker", "reviewer", "specialist"]);
 const AUTONOMY_MODES = new Set<AgentAutonomyMode>(["review_first", "assisted", "autopilot"]);
@@ -178,15 +184,22 @@ function numberedDagNodeKinds(value: string): string[] {
 function explicitDagNodeExpectation(value: string): ExplicitDagNodeExpectation | null {
   const numberedKinds = numberedDagNodeKinds(value);
   const includesExplicitEnd = numberedKinds.includes("end");
-  const patterns: Array<{ pattern: RegExp; operator: "exact" | "minimum" }> = [
+  const patterns: Array<{ pattern: RegExp; operator: "exact" | "minimum"; contextual?: boolean }> = [
+    { pattern: /(?:恰好|正好|总共|共计|一共)\s*([一二两三四五六七八九十\d]{1,3})\s*个?\s*(?:可审批|可执行)?\s*(?:(?:agent|worker)\s*)?节点/iu, operator: "exact" },
     { pattern: /(?:至少(?:包含|含|有)?|不少于|最少)\s*([一二两三四五六七八九十\d]{1,3})\s*个?\s*(?:清晰|明确)?\s*(?:agent\s*)?节点/iu, operator: "minimum" },
     { pattern: /\b(?:at\s+least|minimum(?:\s+of)?)\s+(one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|\d{1,2})\s+(?:distinct\s+)?(?:agent\s+)?nodes?\b/iu, operator: "minimum" },
-    { pattern: /(?:以下|包含|使用|必须包含)\s*([一二两三四五六七八九十\d]{1,3})\s*个?\s*(?:agent\s*)?节点/iu, operator: "exact" },
-    { pattern: /([一二两三四五六七八九十\d]{1,3})\s*个\s*(?:agent\s*)?节点/iu, operator: "exact" },
+    { pattern: /(?:以下|包含|使用|必须包含)\s*([一二两三四五六七八九十\d]{1,3})\s*个?\s*(?:(?:agent|worker)\s*)?节点/iu, operator: "exact" },
+    { pattern: /(?<!读取|查看|获取)([一二两三四五六七八九十\d]{1,3})\s*个\s*(?:(?:agent|worker)\s*)?节点(?!\s*(?:(?:全部|均|都)\s*)?(?:完成|结束|执行完|成功|失败|返回|的(?:完整)?(?:成果|结果|输出)))/iu, operator: "exact", contextual: true },
     { pattern: /\b(?:exactly|with|containing)\s+(one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|\d{1,2})\s+(?:agent\s+)?nodes?\b/iu, operator: "exact" },
   ];
+  const isStageReference = (match: RegExpMatchArray): boolean => {
+    const start = match.index || 0;
+    return /(?:这|那|上述|前述|其中|前|后)\s*$/u.test(value.slice(0, start)) ||
+      /(?:节点|\bnodes?)$/iu.test(match[0]) && /^\s*(?:(?:可以|可|应该|应|需要|先|同时|全部|均|都|can|must|should|will|run|execute|in|are)\s*){0,4}(?:并行|并发|同时执行|\bparallel\b|\bconcurrent(?:ly)?\b)/iu.test(value.slice(start + match[0].length));
+  };
   for (const entry of patterns) {
-    const match = value.match(entry.pattern);
+    const match = [...value.matchAll(new RegExp(entry.pattern, "giu"))]
+      .find(candidate => !entry.contextual || !isStageReference(candidate));
     const count = dagCount(match?.[1]);
     if (count !== null && Number.isInteger(count) && count > 0) {
       return {
@@ -200,7 +213,8 @@ function explicitDagNodeExpectation(value: string): ExplicitDagNodeExpectation |
       };
     }
   }
-  const wordMatch = value.match(/\b(?:all\s+)?(one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve)\s+(?:(?:distinct|independent)\s+)?(?:agent\s+)?(?:nodes?|roles?|steps?|branches?|tasks?)\b/iu);
+  const wordMatch = [...value.matchAll(/\b(?:all\s+)?(one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve)\s+(?:(?:distinct|independent)\s+)?(?:agent\s+)?(?:nodes?|roles?|steps?|branches?|tasks?)\b/giu)]
+    .find(candidate => !isStageReference(candidate));
   if (wordMatch?.[1]) {
     return {
       count: DAG_COUNT_WORDS[wordMatch[1].toLowerCase()] || 0,
@@ -239,7 +253,7 @@ export function inferExplicitDagNodeCount(value: string): number | null {
 
 export function requiresExplicitDagIntentConformance(value: string): boolean {
   const objective = String(value || "");
-  return explicitDagNodeCount(objective) !== null ||
+  return explicitModelAgentGroups(objective).length > 0 || explicitDagNodeCount(objective) !== null ||
     explicitDagAgentIds(objective).length > 0 ||
     explicitDagArtifactPaths(objective).length > 0 ||
     parseExplicitPermissionIntent(objective).required ||
@@ -255,7 +269,14 @@ export function evaluateExplicitDagIntentConformance(input: {
   const objective = String(input.objective || "");
   const nodeExpectation = explicitDagNodeExpectation(objective);
   const requestedAgentIds = explicitDagAgentIds(objective);
-  const requiredArtifacts = explicitDagArtifactPaths(objective);
+  const requiredArtifacts = [...new Set(objective.split(/[。！？;；\n]|\.(?=\s|$)/u).flatMap(clause => {
+    // Referenced contracts and existing inputs are evidence to read, not
+    // additional files that every plan must promise to recreate.
+    if (/的(?:契约|规范)/u.test(clause) && !/写|保存|产出|生成|创建|导出|输出/u.test(clause)) return [];
+    return /\bread\b|读取|阅读|参考|依据|根据|基于|按照/iu.test(clause)
+      ? inferExplicitWorkspaceFileDeliverables([clause])
+      : explicitDagArtifactPaths(clause);
+  }))];
   const permissionIntent = parseExplicitPermissionIntent(objective);
   const parallelJoinIntent = parseParallelJoinIntent(objective);
   const branchFanOutControlsCount = nodeExpectation?.source === "branch_count" &&
@@ -288,7 +309,7 @@ export function evaluateExplicitDagIntentConformance(input: {
     declaredArtifactSatisfiesRequired(artifact, declared)
   ));
   for (const artifact of missingArtifacts) {
-    gaps.push(`Required deliverable ${artifact} is missing from every node output contract.`);
+    gaps.push(`Required deliverable ${artifact} is missing from every node output contract. Declare it on the producing node as output_contract.expected_artifacts: ${JSON.stringify([artifact])}; output_name or a filename property is not an artifact declaration.`);
   }
   const permissionViolations = input.definition.nodes.flatMap((node) => {
     const tools = node.allowed_tools.filter((tool) => permissionRestrictionViolations(tool, permissionIntent).length > 0);
@@ -330,6 +351,24 @@ export function evaluateExplicitDagIntentConformance(input: {
     return seen;
   };
   const ancestorSets = new Map(executableNodes.map((node) => [node.node_id, ancestors(node.node_id)]));
+  for (const group of explicitModelAgentGroups(objective)) {
+    const models = new Set([group.model, ...searchProviderModels({ workspaceId: getActiveWorkspaceId() || "default", query: group.model, matchMode: "exact_or_alias" }).candidates.map((candidate) => candidate.model)]);
+    const matching = executableNodes.filter((node) => node.model_requirement?.mode === "exact" && models.has(node.model_requirement.model || "")
+      && (!group.review || /评审|评分|review|judg|scor/iu.test(`${node.name}\n${node.objective}`)));
+    const independent = matching.filter((left) => !matching.some((right) => left !== right && ancestorSets.get(left.node_id)?.has(right.node_id)));
+    if (independent.length < group.count) gaps.push(`Expected ${group.count} independent ${group.model} Agent nodes${group.review ? " for the review panel" : ""}, but found ${independent.length}. One node simulating several viewpoints does not satisfy an Agent count. Declare exact model_requirement on every member.`);
+    if (group.review && independent.some((node) => node.depends_on.length === 0 && !(upstreamByNode.get(node.node_id)?.size))) {
+      gaps.push(`Each ${group.model} review panel member must depend on the research results.`);
+    }
+    if (group.review) {
+      const researchRoots = executableNodes.filter((node) => !(upstreamByNode.get(node.node_id)?.size)
+        && /调研|研究|\bresearch\b/iu.test(`${node.name}\n${node.objective}`));
+      for (const member of independent) {
+        const missing = researchRoots.filter((source) => !ancestorSets.get(member.node_id)?.has(source.node_id));
+        if (missing.length) gaps.push(`Review panel member ${member.node_id} must receive all research results; missing upstream nodes: ${missing.map((node) => node.node_id).join(", ")}.`);
+      }
+    }
+  }
   const hasParallelSteps = executableNodes.some((left, index) => executableNodes.slice(index + 1).some((right) =>
     !ancestorSets.get(left.node_id)?.has(right.node_id) && !ancestorSets.get(right.node_id)?.has(left.node_id)
   ));
@@ -569,6 +608,21 @@ function loopConfig(value: unknown, kind: DagDefinitionNode["kind"]): AgentDagLo
   };
 }
 
+function reworkConfig(value: unknown): AgentDagReworkConfig | null {
+  if (value == null) return null;
+  const item = record(value);
+  const when = condition(item.when);
+  if (!when || !Array.isArray(item.allowed_target_node_ids) || item.allowed_target_node_ids.some((target) => typeof target !== "string" || !target.trim())
+    || typeof item.return_to_node_id !== "string" || !item.return_to_node_id.trim()
+    || !(item.target_node_ids_path == null || typeof item.target_node_ids_path === "string" && item.target_node_ids_path.trim())
+    || !Number.isInteger(item.max_rounds) || Number(item.max_rounds) < 1 || Number(item.max_rounds) > 100) {
+    throw Object.assign(new Error("A rework policy requires a condition, allowed targets, return node and bounded rounds."), { code: "dag_definition_rework_invalid" });
+  }
+  return { when, allowed_target_node_ids: [...new Set(item.allowed_target_node_ids as string[])],
+    target_node_ids_path: typeof item.target_node_ids_path === "string" ? item.target_node_ids_path.trim() : null,
+    return_to_node_id: item.return_to_node_id.trim(), max_rounds: Number(item.max_rounds) };
+}
+
 function role(value: unknown): AgentRole | null {
   return typeof value === "string" && AGENT_ROLES.has(value as AgentRole) ? value as AgentRole : null;
 }
@@ -691,7 +745,9 @@ export function dagDefinitionFromPlannerDraft(input: {
     const nodeId = String(item.id || "").trim();
     const assignment = assignments.get(nodeId);
     const config = record(item.config);
-    const selectedRole = role(record(item.agent_binding_snapshot).agent_role)
+    const declaredReviewer = input.sourceKind === "template" && item.type === "agent_task" && config.agent_role === "reviewer";
+    const selectedRole = (declaredReviewer ? "reviewer" : null)
+      || role(record(item.agent_binding_snapshot).agent_role)
       || role(assignment?.metadata?.agent_role)
       || (assignment?.metadata?.node_type === "reviewer" ? "reviewer" : null);
     const agentId = assignment?.agent_id
@@ -758,6 +814,7 @@ export function dagDefinitionFromPlannerDraft(input: {
       state_output: stateMappings(config.state_output),
       human_gate: kind === "human_gate" ? humanGate(config.human_gate || config, objective) : null,
       loop: loopConfig(config.loop || config, kind),
+      rework: reworkConfig(config.rework),
       retry_policy: retryPolicy(item.retry_policy),
       allowed_tools: narrowToolsToExplicitPermissionIntent(
         input.objective,
@@ -769,10 +826,10 @@ export function dagDefinitionFromPlannerDraft(input: {
       allowed_skills: assignment?.allowed_skills || strings(item.allowed_skills),
       input_contract: Object.keys(configuredInputContract).length || !synthesizeContract ? configuredInputContract : plannerContract.input_contract,
       output_contract: Object.keys(configuredOutputContract).length || !synthesizeContract ? configuredOutputContract : plannerContract.output_contract,
-      acceptance_criteria: strings(config.acceptance_criteria).length || !synthesizeContract
+      acceptance_criteria: strings(config.acceptance_criteria).length || !synthesizeContract || Boolean(configuredObjective)
         ? strings(config.acceptance_criteria)
         : plannerContract.acceptance_criteria,
-      verification_steps: strings(config.verification_steps).length || !synthesizeContract
+      verification_steps: strings(config.verification_steps).length || !synthesizeContract || Boolean(configuredObjective)
         ? strings(config.verification_steps)
         : plannerContract.verification_steps,
       autonomy_mode: autonomy(config.autonomy_mode),
@@ -943,6 +1000,23 @@ export function normalizeDagDefinition(
     priority: Number.isInteger(edge.priority) ? edge.priority : index,
     metadata: record(edge.metadata),
   }));
+  // depends_on remains authoritative even when only some edges were supplied.
+  const connectedPairs = new Set(normalizedEdges.map((edge) => JSON.stringify([edge.from_node_id, edge.to_node_id])));
+  const declaredNodeIds = new Set(value.nodes.map((node) => node.node_id?.trim() || ""));
+  for (const node of value.nodes) {
+    for (const dependency of strings(node.depends_on)) {
+      const target = node.node_id?.trim() || "";
+      if (!declaredNodeIds.has(dependency) || dependency === target) continue;
+      const pair = JSON.stringify([dependency, target]);
+      if (connectedPairs.has(pair)) continue;
+      let edgeId = `depends_on:${dependency}:${target}`;
+      while (normalizedEdges.some((edge) => edge.edge_id === edgeId)) edgeId += ":derived";
+      normalizedEdges.push({ edge_id: edgeId, from_node_id: dependency, to_node_id: target,
+        from_port: "success", to_port: "input", condition: null, label: null, priority: 0,
+        metadata: { derived_from: "depends_on" } });
+      connectedPairs.add(pair);
+    }
+  }
   const incomingDependencies = new Map<string, string[]>();
   for (const edge of normalizedEdges) {
     incomingDependencies.set(edge.to_node_id, [...(incomingDependencies.get(edge.to_node_id) || []), edge.from_node_id]);
@@ -974,7 +1048,7 @@ export function normalizeDagDefinition(
         role: role(node.agent_selector.role),
         capability_tags: strings(node.agent_selector.capability_tags),
       } : null,
-      depends_on: strings([...(node.depends_on || []), ...(incomingDependencies.get(node.node_id) || [])]),
+      depends_on: strings([...(node.depends_on || []), ...(incomingDependencies.get(node.node_id?.trim()) || [])]),
       join_policy: joinPolicy(node.join_policy),
       join_quorum: Number.isInteger(node.join_quorum) && Number(node.join_quorum) > 0 ? Number(node.join_quorum) : null,
       condition: condition(node.condition),
@@ -982,8 +1056,9 @@ export function normalizeDagDefinition(
       state_output: stateMappings(node.state_output),
       human_gate: node.kind === "human_gate" ? humanGate(node.human_gate, node.objective || node.name) : null,
       loop: loopConfig(node.loop, node.kind),
+      rework: reworkConfig(node.rework),
       retry_policy: retryPolicy(node.retry_policy),
-      allowed_tools: strings(node.allowed_tools),
+      allowed_tools: node.kind === "human_gate" ? [] : strings(node.allowed_tools),
       allowed_skills: strings(node.allowed_skills),
       input_contract: normalizedNodeInputContract(node.input_contract, node.state_input),
       output_contract: record(node.output_contract),
@@ -1020,12 +1095,26 @@ export function validateDagDefinition(
   if (ids.some((id) => !id)) throw Object.assign(new Error("Every DAG node requires node_id."), { code: "dag_definition_node_id_missing" });
   if (new Set(ids).size !== ids.length) throw Object.assign(new Error("DAG node ids must be unique."), { code: "dag_definition_node_duplicate" });
   const known = new Set(ids);
+  if (!definition.nodes.some((node) => node.kind !== "end")) {
+    throw Object.assign(new Error("DagDefinition has no executable nodes before End."), { code: "dag_definition_empty" });
+  }
   const edgeIds = new Set<string>();
   for (const edge of definition.edges) {
     if (!edge.edge_id || edgeIds.has(edge.edge_id)) throw Object.assign(new Error("DagDefinition edge ids must be unique."), { code: "dag_definition_edge_duplicate" });
     edgeIds.add(edge.edge_id);
     if (!known.has(edge.from_node_id) || !known.has(edge.to_node_id) || edge.from_node_id === edge.to_node_id) {
       throw Object.assign(new Error(`Edge ${edge.edge_id} has invalid endpoints.`), { code: "dag_definition_edge_invalid" });
+    }
+    const source = definition.nodes.find((node) => node.node_id === edge.from_node_id)!;
+    if (source.kind === "agent_task" && !isSuccessRoutingPort(edge.from_port) && !isFailureRoutingPort(edge.from_port) && !["blocked", "skipped", "cancelled"].includes(edge.from_port)) {
+      const outcomePath = source.metadata?.outcome_path;
+      const paths = [typeof outcomePath === "string" ? outcomePath : "", "outcome", "route", "decision", "verdict"].filter(Boolean);
+      const declared = paths.some((path) => {
+        let schema: unknown = normalizeContractSchema(source.output_contract);
+        for (const key of path.split(".")) schema = isPlainObject(schema) && isPlainObject(schema.properties) ? schema.properties[key] : null;
+        return isPlainObject(schema) && schema.type === "string" && (!Array.isArray(schema.enum) || schema.enum.some((port) => typeof port === "string" && port.trim().toLowerCase() === edge.from_port));
+      });
+      if (!declared) throw Object.assign(new Error(`Edge ${edge.edge_id} uses undeclared route port ${edge.from_port}. Use success for normal dependency flow; custom ports require an outcome/route/decision/verdict string or metadata.outcome_path in the source output contract, with a matching value if an enum is declared.`), { code: "dag_definition_route_port_invalid" });
     }
   }
   for (const node of definition.nodes) {
@@ -1070,6 +1159,46 @@ export function validateDagDefinition(
     visited.add(nodeId);
   };
   for (const nodeId of ids) visit(nodeId);
+  const ancestors = (nodeId: string): Set<string> => {
+    const result = new Set<string>();
+    const pending = [...(byId.get(nodeId)?.depends_on || [])];
+    while (pending.length) {
+      const dependency = pending.pop()!;
+      if (result.has(dependency)) continue;
+      result.add(dependency);
+      pending.push(...(byId.get(dependency)?.depends_on || []));
+    }
+    return result;
+  };
+  for (const node of definition.nodes) {
+    const policy = node.rework;
+    if (!policy) continue;
+    const returnNode = byId.get(policy.return_to_node_id);
+    const returnAncestors = ancestors(policy.return_to_node_id);
+    if (!["agent_task", "reviewer", "review_loop", "human_gate"].includes(node.kind)
+      || !returnNode || !["agent_task", "reviewer", "review_loop"].includes(returnNode.kind)
+      || returnNode.node_id !== node.node_id && !ancestors(node.node_id).has(returnNode.node_id)
+      || policy.allowed_target_node_ids.some((target) => !returnAncestors.has(target) || !["agent_task", "subworkflow"].includes(byId.get(target)?.kind || ""))
+      || Boolean(policy.target_node_ids_path) !== Boolean(policy.allowed_target_node_ids.length)) {
+      const detail = !["agent_task", "reviewer", "review_loop", "human_gate"].includes(node.kind)
+        ? `kind ${node.kind} cannot initiate rework`
+        : !returnNode || !["agent_task", "reviewer", "review_loop"].includes(returnNode.kind)
+          ? `return_to_node_id ${policy.return_to_node_id} must identify an existing agent_task, reviewer or review_loop`
+          : returnNode.node_id !== node.node_id && !ancestors(node.node_id).has(returnNode.node_id)
+            ? `return_to_node_id ${policy.return_to_node_id} must be this node or one of its upstream nodes`
+            : Boolean(policy.target_node_ids_path) !== Boolean(policy.allowed_target_node_ids.length)
+              ? "target_node_ids_path must be set exactly when allowed_target_node_ids is nonempty"
+              : `allowed_target_node_ids must select only upstream agent_task or subworkflow nodes of ${returnNode.node_id}`;
+      throw Object.assign(new Error(`Node ${node.node_id}.rework: ${detail}. Preserve valid node roles, model routes and dependencies.`), { code: "dag_definition_rework_invalid", node_id: node.node_id });
+    }
+  }
+  // Reject unusable contracts before a Proposal is offered for confirmation.
+  compileContractSchema(definition.state_schema, "DagDefinition.state_schema");
+  assertContractValue(definition.initial_state, definition.state_schema, "DagDefinition.initial_state", true);
+  for (const node of definition.nodes) {
+    compileContractSchema(node.input_contract, `Node ${node.node_id} input_contract`);
+    compileContractSchema(node.output_contract, `Node ${node.node_id} output_contract`);
+  }
 }
 
 function topologicalNodes(definition: DagDefinition): DagDefinitionNode[] {
@@ -1126,12 +1255,6 @@ export function compileDagProposalToAgentDag(input: {
       permission_violations: intentConformance.permission_violations,
     });
   }
-  compileContractSchema(definition.state_schema, "DagDefinition.state_schema");
-  assertContractValue(definition.initial_state, definition.state_schema, "DagDefinition.initial_state", true);
-  for (const node of definition.nodes) {
-    compileContractSchema(node.input_contract, `Node ${node.node_id} input_contract`);
-    compileContractSchema(node.output_contract, `Node ${node.node_id} output_contract`);
-  }
   const availableTools = input.availableToolNames ? new Set(input.availableToolNames) : null;
   const executable = topologicalNodes(definition);
   if (!executable.some((node) => node.kind !== "end")) {
@@ -1184,7 +1307,7 @@ export function compileDagProposalToAgentDag(input: {
         ? selectedVersion?.tool_policy.allowed_tools || input.orchestratorBinding.tool_policy.allowed_tools
         : node.allowed_tools),
     }) : null;
-    const binding = requiresAgent && (!selector?.agent_id || capabilitySelection)
+    let binding = requiresAgent && (!selector?.agent_id || capabilitySelection)
       ? resolveDelegationCapabilities({
         workspaceId: input.workspaceId,
         parentBinding: input.orchestratorBinding,
@@ -1207,6 +1330,9 @@ export function compileDagProposalToAgentDag(input: {
         model: input.orchestratorBinding.model,
       } : {}),
     }) : input.orchestratorBinding;
+    if (requiresAgent && binding.agent_role === "orchestrator" && selector?.role !== "orchestrator" && node.kind !== "subworkflow") {
+      binding = normalizeAgentBindingSnapshot({ ...binding, agent_role: selector?.role || (node.kind === "reviewer" ? "reviewer" : "worker") });
+    }
     if (requiresAgent && !modelRequirement && useSessionRoute && (
       binding.provider_connection_id !== input.orchestratorBinding.provider_connection_id ||
       binding.model !== input.orchestratorBinding.model
@@ -1252,7 +1378,8 @@ export function compileDagProposalToAgentDag(input: {
       });
     }
     const kind = binding.agent_role === "reviewer" ? "reviewer" : node.kind;
-    const requiresUpstreamEvidence = kind === "reviewer" || node.metadata.requires_upstream_evidence === true;
+    const entryPolicy = isPlainObject(node.metadata.entry_policy) ? node.metadata.entry_policy : {};
+    const requiresUpstreamEvidence = kind === "reviewer" || node.metadata.requires_upstream_evidence === true || entryPolicy.requires_upstream_evidence === true;
     if (requiresUpstreamEvidence && node.depends_on.length === 0) {
       throw Object.assign(new Error(`Node ${node.node_id} requires upstream execution evidence, but has no dependencies.`), {
         code: "agent_node_entry_evidence_missing",
@@ -1383,12 +1510,19 @@ export function compileDagProposalToAgentDag(input: {
           : binding.capability_policy?.verification_steps || [],
         context: {
           input_contract: node.input_contract,
+          ...(node.metadata.context_inheritance !== undefined ? { context_inheritance: node.metadata.context_inheritance } : {}),
           allowed_skills: node.allowed_skills,
           definition_node_id: node.node_id,
           proposal_id: input.proposal.proposal_id,
-          mission_inputs: isPlainObject(input.proposal.metadata.inputs)
-            ? structuredClone(input.proposal.metadata.inputs)
-            : {},
+          mission_inputs: projectMissionInputs({
+            nodeObjective: node.objective,
+            missionInputs: isPlainObject(input.proposal.metadata.inputs)
+              ? input.proposal.metadata.inputs
+              : {},
+            inputContract: node.input_contract,
+            stateInput: node.state_input,
+            metadata: node.metadata,
+          }),
           ...(reviewedTaskIds.length ? { review_task_ids: reviewedTaskIds } : {}),
           ...(reviewedTaskId ? { review_task_id: reviewedTaskId } : {}),
         },
@@ -1405,6 +1539,14 @@ export function compileDagProposalToAgentDag(input: {
         loop: node.loop,
         retryPolicy: node.retry_policy,
         requiresUpstreamEvidence,
+        purpose: kind === "reviewer" ? "verification"
+          : node.metadata.execution_purpose === "synthesis" || node.metadata.execution_purpose === "integration" || node.metadata.execution_purpose === "verification" || node.metadata.execution_purpose === "work"
+            ? node.metadata.execution_purpose
+            : node.metadata.final_aggregate === true || node.agent_selector?.role === "orchestrator" && node.depends_on.length > 0 ? "synthesis" : "work",
+        finalAggregate: node.metadata.final_aggregate === true,
+        partialResultPolicy: node.metadata.partial_result_policy === "allow" || node.metadata.partial_result_policy === "forbid"
+          ? node.metadata.partial_result_policy
+          : undefined,
         maxToolRounds: node.max_tool_rounds || undefined,
         maxRuntimeSeconds: node.max_runtime_seconds || undefined,
         idempotencyKey: `proposal:${input.proposal.proposal_id}:${node.node_id}`,
@@ -1427,6 +1569,15 @@ export function compileDagProposalToAgentDag(input: {
     for (const { node, kind } of planned) {
       const runtimeNode = dag.nodes.find((item) => item.node_id === runtimeNodeIds.get(node.node_id));
       if (runtimeNode && node.reviewer_node_id) runtimeNode.reviewer_node_id = runtimeNodeIds.get(node.reviewer_node_id) || null;
+      if (runtimeNode && node.rework) runtimeNode.rework = {
+        ...node.rework,
+        allowed_target_node_ids: node.rework.allowed_target_node_ids.map((target) => runtimeNodeIds.get(target)!),
+        return_to_node_id: runtimeNodeIds.get(node.rework.return_to_node_id)!,
+      };
+      if (runtimeNode) runtimeNode.metadata.rework_state_defaults = Object.fromEntries(runtimeNode.state_output.flatMap((mapping) => {
+        const value = mapping.target_path.split(".").reduce<unknown>((current, key) => isPlainObject(current) ? current[key] : undefined, definition.initial_state);
+        return value === undefined ? [] : [[mapping.target_path, value]];
+      }));
       if (kind === "reviewer") {
         for (const dependency of node.depends_on) {
           const reviewedNode = dag.nodes.find((item) => item.node_id === runtimeNodeIds.get(dependency));
@@ -1450,6 +1601,23 @@ export function compileDagProposalToAgentDag(input: {
         metadata: { ...edge.metadata, definition_from_node_id: edge.from_node_id, definition_to_node_id: edge.to_node_id },
       }];
     });
+    const historicalUsageSamples = historicalExecutionUsageSamples(listAgentRuns(input.workspaceId), dag);
+    const costEstimate = estimateDagCost(dag, undefined, { historical_usage_samples: historicalUsageSamples });
+    const costComparison = compareExecutionCosts({
+      objective: dag.objective,
+      binding: input.orchestratorBinding,
+      dag,
+      historical_usage_samples: historicalUsageSamples,
+    });
+    dag.state = {
+      ...dag.state,
+      _control: {
+        ...(isPlainObject(dag.state._control) ? dag.state._control : {}),
+        cost_estimate: costEstimate,
+        cost_comparison: costComparison,
+        cost_estimate_exceeds_ceiling: dag.policy.max_total_tokens != null && costEstimate.total_tokens > dag.policy.max_total_tokens,
+      },
+    };
     dag.revision = Math.max(dag.revision, definition.revision);
     dag.updated_at = nowIso();
     saveAgentDag(dag);

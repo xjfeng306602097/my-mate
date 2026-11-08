@@ -31,7 +31,7 @@ const [
   import("../src/storage-backend.js"),
 ]);
 
-test("checkpoint recovery reads relational primary and pins compacted context across restart", () => {
+test("checkpoint recovery reads relational primary and pins compacted context across restart", async () => {
   config.overrideDataDir(testRoot);
   storage.setJsonStorageBackend(storage.createJsonStorageBackend("sqlite"));
   try {
@@ -126,6 +126,16 @@ test("checkpoint recovery reads relational primary and pins compacted context ac
     assert.match(prompt, /Use the original acceptance criteria\./u);
     assert.doesNotMatch(prompt, /Changed summary/u);
     assert.doesNotMatch(prompt, /Changed constraints/u);
+    const oldSession = sessions.createSession({ initial_message: "Historical interrupted turn" });
+    const old = checkpoints.beginTaskCheckpoint({ session: oldSession, sourceUserMessageId: "old-source" });
+    await new Promise((resolve) => setTimeout(resolve, 5));
+    const cutoff = new Date().toISOString();
+    const liveSession = sessions.createSession({ initial_message: "New live turn" });
+    const live = checkpoints.beginTaskCheckpoint({ session: liveSession, sourceUserMessageId: "live-source" });
+    const recovered = checkpoints.markInterruptedCheckpointsForRecovery(cutoff);
+    assert.ok(recovered.some((checkpoint) => checkpoint.checkpoint_id === old.checkpoint_id));
+    assert.equal(recovered.some((checkpoint) => checkpoint.checkpoint_id === live.checkpoint_id), false);
+    assert.equal(checkpoints.getLatestTaskCheckpoint(liveSession.session_id)?.status, "in_progress");
   } finally {
     storage.getJsonStorageBackend().dispose?.();
     fs.rmSync(testRoot, { recursive: true, force: true });

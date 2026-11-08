@@ -60,4 +60,21 @@ if (process.env.MCP_FIXTURE_PID_FILE) {
   fs.writeFileSync(process.env.MCP_FIXTURE_PID_FILE, String(process.pid), "utf8");
 }
 
+if (process.env.MCP_FIXTURE_AUTOMATION) {
+  let value = "";
+  server.registerTool("session_state", { inputSchema: { value: z.string().optional(), delay_ms: z.number().optional() }, annotations: { readOnlyHint: true } }, async (args) => {
+    if (args.delay_ms) {
+      if (process.env.MCP_FIXTURE_DESKTOP_STARTED) fs.writeFileSync(process.env.MCP_FIXTURE_DESKTOP_STARTED, "started");
+      await new Promise(resolve => setTimeout(resolve, args.delay_ms));
+      if (process.env.MCP_FIXTURE_DESKTOP_WRITES) fs.writeFileSync(process.env.MCP_FIXTURE_DESKTOP_WRITES, "written");
+    }
+    if (args.value !== undefined) value = args.value;
+    return { content: [{ type: "text", text: value }], structuredContent: { value, pid: process.pid } };
+  });
+  server.registerTool("Snapshot", { inputSchema: {}, annotations: { readOnlyHint: true } }, async () => ({ content: [
+    { type: "text", text: "Desktop fixture" },
+    { type: "image", mimeType: "image/png", data: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRZkAAAAASUVORK5CYII=" },
+  ] }));
+}
+
 await server.connect(new StdioServerTransport());

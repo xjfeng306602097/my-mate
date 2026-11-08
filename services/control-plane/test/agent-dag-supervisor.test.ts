@@ -231,6 +231,50 @@ test("supervisor starts ready DAGs in multiple workspaces concurrently without b
   await supervisor.waitForIdle();
 });
 
+test("bounded reconciliation rotates history while dispatching every ready DAG immediately", async () => {
+  const records = [dag("a", "history-1", "completed"), dag("a", "history-2", "failed"),
+    dag("b", "history-3", "waiting_human"), dag("b", "new-work", "ready")];
+  const checked: string[] = [];
+  const executed: string[] = [];
+  const reconciled: string[] = [];
+  const supervisor = new AgentDagSupervisor({
+    listDags: () => records,
+    recoverInterrupted: () => [],
+    maxReconciliationChecksPerTick: 2,
+    needsReconciliation: (record) => { checked.push(record.dag_id); return record.status === "waiting_human"; },
+    run: async ({ dagId }) => { executed.push(dagId); },
+    reconcile: async ({ dagId }) => { reconciled.push(dagId); },
+  });
+  assert.deepEqual(supervisor.superviseOnce().executed, ["new-work"]);
+  await supervisor.waitForIdle();
+  assert.deepEqual(executed, ["new-work"]);
+  assert.deepEqual(checked, ["history-1", "history-2"]);
+  records[3]!.status = "completed";
+  records.reverse(); // Newest-first ordering can change between ticks.
+  supervisor.superviseOnce();
+  await supervisor.waitForIdle();
+  assert.deepEqual(checked, ["history-1", "history-2", "new-work", "history-3"]);
+  assert.ok(reconciled.includes("history-3"));
+  checked.length = 0;
+  supervisor.superviseOnce();
+  assert.deepEqual(checked, ["history-2", "history-1"]);
+});
+
+test("bounded reconciliation removes deleted DAGs and eventually checks new history", () => {
+  let records = [dag("a", "old-1", "completed"), dag("a", "old-2", "completed")];
+  const checked: string[] = [];
+  const supervisor = new AgentDagSupervisor({
+    listDags: () => records, recoverInterrupted: () => [], run: async () => {}, reconcile: async () => {},
+    maxReconciliationChecksPerTick: 1,
+    needsReconciliation: (record) => { checked.push(record.dag_id); return false; },
+  });
+  supervisor.superviseOnce();
+  records = [dag("a", "new", "completed"), records[0]!];
+  supervisor.superviseOnce();
+  supervisor.superviseOnce();
+  assert.deepEqual(checked, ["old-1", "new", "old-1"]);
+});
+
 test("supervisor retries a rejected dispatch on a later tick", async () => {
   let attempts = 0;
   const errors: string[] = [];

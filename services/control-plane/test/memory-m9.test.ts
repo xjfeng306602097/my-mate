@@ -57,7 +57,8 @@ test("M9 freezes exact turn context, consumes next-turn overlays once, and reuse
       prompt: "stable prompt",
     });
     assert.equal(first.reused, false);
-    assert.ok(first.snapshot.entries.some((entry) => entry.memory_id === memory.memory_id && entry.source === "manual_overlay"));
+    assert.equal(first.snapshot.entries.filter((entry) => entry.memory_id === memory.memory_id).length, 1);
+    assert.ok(first.snapshot.entries.some((entry) => entry.memory_id === memory.memory_id && entry.source === "core_snapshot"));
     assert.equal(listMemoryOverlays(session.session_id).find((item) => item.overlay_id === overlay.overlay_id)?.status, "consumed");
 
     const retry = freezeTurnMemoryContext({

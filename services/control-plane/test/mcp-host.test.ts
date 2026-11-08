@@ -2,16 +2,172 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
 import test from "node:test";
+import * as tls from "node:tls";
 import { capabilityGrantSubject, getCapabilityRegistry } from "../src/capability-registry.js";
 import { MCP_SECRETS_DIR } from "../src/config.js";
 import { executeConversationTool, getConversationToolDefinitions, type ConversationDesktopCapabilityRequest } from "../src/conversation-tools.js";
-import { getMcpHost } from "../src/mcp-host.js";
+import { getMcpHost, McpHost, mcpProcessEnvironment } from "../src/mcp-host.js";
+import { DesktopControl } from "../src/desktop-control.js";
 import { hasCapabilityGrant, listCapabilityGrants } from "../src/capability-grant-store.js";
 import { publicMcpServer, upsertMcpServer } from "../src/mcp-server-store.js";
 import { createSession } from "../src/session-store.js";
+import { listSessionAttachments } from "../src/session-attachment-store.js";
 import { getJson, postJson, resetTestRoot, startTestServer, TEST_ROOT } from "./helpers.js";
 
 const fixturePath = path.resolve("test/fixtures/mcp-echo-server.mjs");
+
+test("MCP launch inherits explicit CA trust and uses cached npx packages without forwarding secrets", { concurrency: false }, () => {
+  resetTestRoot();
+  const names = ["NODE_EXTRA_CA_CERTS", "SSL_CERT_FILE", "SSL_CERT_DIR", "MCP_UNRELATED_SECRET", "npm_config_prefer_offline", "NPM_CONFIG_PREFER_OFFLINE"];
+  const original = Object.fromEntries(names.map(name => [name, process.env[name]]));
+  try {
+    process.env.NODE_EXTRA_CA_CERTS = "configured-ca.pem";
+    process.env.SSL_CERT_FILE = "configured-ssl.pem";
+    process.env.MCP_UNRELATED_SECRET = "do-not-forward";
+    delete process.env.npm_config_prefer_offline;
+    delete process.env.NPM_CONFIG_PREFER_OFFLINE;
+    const record = upsertMcpServer("default", { server_id: "cached.browser", name: "Cached browser", transport: "stdio", command: "npx.cmd", args: ["--yes", "@playwright/mcp@0.0.83"], enabled: false });
+    const environment = mcpProcessEnvironment(record);
+    assert.equal(environment.NODE_EXTRA_CA_CERTS, "configured-ca.pem");
+    assert.equal(environment.SSL_CERT_FILE, "configured-ssl.pem");
+    assert.equal(environment.npm_config_prefer_offline, "true");
+    assert.equal(environment.MCP_UNRELATED_SECRET, undefined);
+    assert.equal(environment.NODE_TLS_REJECT_UNAUTHORIZED, undefined);
+    process.env.NPM_CONFIG_PREFER_OFFLINE = "false";
+    assert.equal(mcpProcessEnvironment(record).npm_config_prefer_offline, "false");
+    assert.equal(mcpProcessEnvironment({ ...record, command: process.execPath }).npm_config_prefer_offline, undefined);
+    delete process.env.NODE_EXTRA_CA_CERTS;
+    const getCertificates = (tls as unknown as { getCACertificates?: (type: string) => string[] }).getCACertificates;
+    if (process.platform === "win32" && getCertificates?.("system").length) {
+      const systemEnvironment = mcpProcessEnvironment(record);
+      assert.equal(fs.readFileSync(systemEnvironment.NODE_EXTRA_CA_CERTS, "utf8"), getCertificates("system").join("\n"));
+      assert.equal(systemEnvironment.NODE_TLS_REJECT_UNAUTHORIZED, undefined);
+    }
+  } finally {
+    for (const name of names) {
+      if (original[name] === undefined) delete process.env[name];
+      else process.env[name] = original[name];
+    }
+  }
+});
+
+test("automation isolates conversation processes, preserves image evidence and releases Desktop ownership", { concurrency: false }, async () => {
+  const host = getMcpHost();
+  await host.shutdown();
+  resetTestRoot();
+  const first = createSession({ initial_message: "first", created_by: "test" });
+  const second = createSession({ initial_message: "second", created_by: "test" });
+  const config = { name: "Automation", transport: "stdio" as const, command: process.execPath, args: [fixturePath], environment: { MCP_FIXTURE_AUTOMATION: "${MCP_FIXTURE_AUTOMATION}" }, secrets: { MCP_FIXTURE_AUTOMATION: "1" }, enabled: true };
+  try {
+    upsertMcpServer("default", { ...config, server_id: "automation.browser", execution_scope: "session" });
+    await host.connect("automation.browser", "default");
+    host.grantCurrentToolScopes("automation.browser", "default", "test");
+    await assert.rejects(() => host.callTool("default", "automation.browser", "session_state", {}), /owning conversation/u);
+    const invoke = (sessionId: string, value?: string) => host.callTool("default", "automation.browser", "session_state", value === undefined ? {} : { value }, { sessionId });
+    const [firstResult, secondResult] = await Promise.all([invoke(first.session_id, "private first"), invoke(second.session_id, "private second")]);
+    assert.notEqual((firstResult.structured_content as { pid: number }).pid, (secondResult.structured_content as { pid: number }).pid);
+    assert.equal((await invoke(first.session_id)).content, "private first");
+    assert.equal((await invoke(second.session_id)).content, "private second");
+    await host.releaseSession(first.session_id);
+    assert.equal((await invoke(first.session_id)).content, "");
+    assert.equal((await invoke(second.session_id)).content, "private second");
+    await host.releaseSession(first.session_id);
+    const releasedStartup = assert.rejects(() => invoke(first.session_id), /released during session startup/u);
+    const release = host.releaseSession(first.session_id);
+    await assert.rejects(() => invoke(first.session_id), /still releasing/u);
+    await Promise.all([releasedStartup, release]);
+    assert.equal((await invoke(first.session_id)).content, "");
+    const aborted = new AbortController();
+    aborted.abort();
+    await assert.rejects(() => host.callTool("default", "automation.browser", "session_state", {}, { sessionId: first.session_id, signal: aborted.signal }), /abort/iu);
+
+    upsertMcpServer("default", { ...config, server_id: "automation.desktop", execution_scope: "desktop" });
+    await host.connect("automation.desktop", "default");
+    host.grantCurrentToolScopes("automation.desktop", "default", "test");
+    await assert.rejects(() => host.callTool("default", "automation.desktop", "session_state", {}, { sessionId: first.session_id }), /Snapshot/u);
+    const snapshot = await host.callTool("default", "automation.desktop", "Snapshot", {}, { sessionId: first.session_id });
+    assert.equal((snapshot.image_evidence as unknown[]).length, 1);
+    assert.equal(snapshot.omitted_binary_blocks, 0);
+    assert.equal(JSON.stringify(snapshot).includes("iVBOR"), false);
+    const evidence = listSessionAttachments(first.session_id);
+    assert.equal(evidence.length, 1);
+    assert.equal(evidence[0].mime_type, "image/png");
+    assert.ok(evidence[0].metadata.generated_binary_content_base64);
+    const http = await startTestServer();
+    try {
+      const url = (snapshot.image_evidence as Array<{ download_url: string }>)[0].download_url;
+      const response = await fetch(`${http.baseUrl}${url}`);
+      assert.equal(response.status, 200);
+      assert.equal(response.headers.get("content-type"), "image/png");
+      assert.ok((await response.arrayBuffer()).byteLength > 0);
+    } finally {
+      await http.close();
+    }
+    await assert.rejects(() => host.callTool("default", "automation.desktop", "Snapshot", {}, { sessionId: second.session_id }), /Another conversation/u);
+    await invoke(first.session_id, "browser context retained");
+    await Promise.all([host.releaseDesktopSession(first.session_id), host.releaseDesktopSession(first.session_id)]);
+    assert.equal((await invoke(first.session_id)).content, "browser context retained");
+    assert.equal((await host.callTool("default", "automation.desktop", "Snapshot", {}, { sessionId: second.session_id })).ok, true);
+  } finally {
+    await host.shutdown();
+  }
+});
+
+test("human takeover fences an in-flight desktop action while session browser remains available", { concurrency: false }, async () => {
+  resetTestRoot();
+  const directory = path.join(TEST_ROOT, `desktop-control-${Date.now()}`);
+  const host = new McpHost({ desktopControlDirectory: directory });
+  const user = new DesktopControl({ directory });
+  const first = createSession({ initial_message: "takeover", created_by: "test" });
+  const started = path.join(directory, "action-started");
+  const writes = path.join(directory, "action-written");
+  fs.mkdirSync(directory, { recursive: true });
+  const config = { name: "Automation", transport: "stdio" as const, command: process.execPath, args: [fixturePath],
+    environment: { MCP_FIXTURE_AUTOMATION: "${MCP_FIXTURE_AUTOMATION}", MCP_FIXTURE_DESKTOP_STARTED: "${MCP_FIXTURE_DESKTOP_STARTED}", MCP_FIXTURE_DESKTOP_WRITES: "${MCP_FIXTURE_DESKTOP_WRITES}" },
+    secrets: { MCP_FIXTURE_AUTOMATION: "1", MCP_FIXTURE_DESKTOP_STARTED: started, MCP_FIXTURE_DESKTOP_WRITES: writes }, enabled: true };
+  try {
+    for (const [server_id, execution_scope] of [["takeover.desktop", "desktop"], ["takeover.browser", "session"]] as const) {
+      upsertMcpServer("default", { ...config, server_id, execution_scope });
+      await host.connect(server_id, "default");
+      host.grantCurrentToolScopes(server_id, "default", "test");
+    }
+    await host.callTool("default", "takeover.desktop", "Snapshot", {}, { sessionId: first.session_id });
+    const action = host.callTool("default", "takeover.desktop", "session_state", { value: "blocked", delay_ms: 2_000 }, { sessionId: first.session_id });
+    const rejected = assert.rejects(action);
+    await waitFor(() => fs.existsSync(started));
+    await assert.rejects(host.callTool("default", "takeover.desktop", "Snapshot", {}, { sessionId: first.session_id }), { code: "desktop_action_in_progress" });
+    assert.deepEqual(await user.control("pause"), { paused: true, busy: false });
+    await rejected;
+    assert.equal(fs.existsSync(writes), false, "takeover acknowledgement means the pending desktop driver stopped");
+    await assert.rejects(host.callTool("default", "takeover.desktop", "Snapshot", {}, { sessionId: first.session_id }), { code: "desktop_paused_for_user" });
+    await host.releaseDesktopSession(first.session_id);
+    await assert.rejects(host.callTool("default", "takeover.desktop", "Snapshot", {}, { sessionId: first.session_id }), { code: "desktop_paused_for_user" });
+    assert.equal((await host.callTool("default", "takeover.browser", "session_state", {}, { sessionId: first.session_id })).ok, true);
+    await user.control("resume");
+    await assert.rejects(host.callTool("default", "takeover.desktop", "session_state", {}, { sessionId: first.session_id }), { code: "desktop_snapshot_required" });
+    assert.equal((await host.callTool("default", "takeover.desktop", "Snapshot", {}, { sessionId: first.session_id })).ok, true);
+  } finally {
+    await host.shutdown();
+    await user.control("resume");
+    user.release();
+  }
+});
+
+test("desktop controller mutation requires the authenticated Desktop bridge", { concurrency: false }, async () => {
+  resetTestRoot();
+  const server = await startTestServer({ desktopBridgeToken: "test-desktop-controller-token" });
+  try {
+    assert.equal((await postJson(`${server.baseUrl}/api/internal/desktop/control`, { action: "pause" })).status, 401);
+    const headers = { authorization: "Bearer test-desktop-controller-token" };
+    assert.equal((await postJson(`${server.baseUrl}/api/internal/desktop/control`, { action: "invalid" }, headers)).status, 400);
+    const status = await postJson(`${server.baseUrl}/api/internal/desktop/control`, { action: "status" }, headers);
+    assert.equal(status.status, 200);
+    assert.equal(typeof status.body.paused, "boolean");
+    assert.equal(typeof status.body.busy, "boolean");
+  } finally {
+    await server.close();
+  }
+});
 
 async function waitFor(check: () => boolean, timeoutMs = 5_000): Promise<void> {
   const deadline = Date.now() + timeoutMs;
@@ -279,18 +435,34 @@ test("stdio MCP lifecycle requires the authenticated Desktop bridge", { concurre
     );
     assert.equal(saved.status, 201);
     assert.equal(saved.body.status, "disabled");
+    assert.equal(listCapabilityGrants("default").length, 0);
 
     const publicEnable = await postJson(`${server.baseUrl}/api/registry/mcp-servers/desktop.only/enable`, {});
     assert.equal(publicEnable.status, 403);
 
     const enabled = await postJson(
       `${server.baseUrl}/api/internal/desktop/registry/mcp-servers/desktop.only/enable`,
-      {},
+      { approve_permission_scopes: true },
       { authorization: `Bearer ${desktopBridgeToken}` },
     );
     assert.equal(enabled.status, 200);
     assert.equal(enabled.body.status, "ready");
     assert.equal(getCapabilityRegistry().hasTool("mcp_default_desktop_only_echo"), true);
+    const capability = getCapabilityRegistry().getCapability("mcp_default_desktop_only_echo")!;
+    const subject = capabilityGrantSubject(capability, "default")!;
+    assert.equal(hasCapabilityGrant(subject, capability.permission_scopes), true);
+    const session = createSession({ initial_message: "Desktop authorization smoke", created_by: "test" });
+    const result = await executeConversationTool({ session, call: { id: "native-enabled-echo", name: "mcp_default_desktop_only_echo", arguments: { text: "enabled" } } });
+    assert.equal(result.is_error, false);
+
+    const firstEnable = await postJson(
+      `${server.baseUrl}/api/internal/desktop/registry/mcp-servers`,
+      { ...payload, server_id: "desktop.first", enabled: true, approve_permission_scopes: true },
+      { authorization: `Bearer ${desktopBridgeToken}` },
+    );
+    assert.equal(firstEnable.status, 201);
+    const initialCapability = getCapabilityRegistry().getCapability("mcp_default_desktop_first_echo")!;
+    assert.equal(hasCapabilityGrant(capabilityGrantSubject(initialCapability, "default")!, initialCapability.permission_scopes), true);
   } finally {
     await host.shutdown();
     await server.close();

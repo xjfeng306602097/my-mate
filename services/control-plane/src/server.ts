@@ -22,6 +22,8 @@ import { assertDesktopRuntimeConfiguration } from "./desktop-runtime-guard.js";
 import { RuntimeMemoryMonitor } from "./runtime-memory-monitor.js";
 import { applyRelationalPrimaryStartupMigrations, assertRelationalRuntimeStartupGate } from "./relational-runtime-gate.js";
 import { shouldRunStartupConversationRecovery } from "./startup-recovery-policy.js";
+import { recoverExecutionNetworks } from "./execution-network.js";
+import { reconcileWorkspaceServiceNetworks } from "./workspace-service-runner.js";
 
 export function createControlPlaneRuntimeServer() {
   applyRelationalPrimaryStartupMigrations();
@@ -66,8 +68,8 @@ export function createControlPlaneRuntimeServer() {
     turnHandler: app.locals.streamConversationTurn,
   });
   app.locals.setConversationDesktopCapabilityHandler?.(
-    (request: import("./conversation-tools.js").ConversationDesktopCapabilityRequest) =>
-      conversationHub.requestDesktopCapability(request, `recovery:${request.action_id}`),
+    (request: import("./conversation-tools.js").ConversationDesktopCapabilityRequest, signal?: AbortSignal) =>
+      conversationHub.requestDesktopCapability(request, `recovery:${request.action_id}`, signal),
   );
   conversationHub.attach(server);
   return {
@@ -96,11 +98,16 @@ let recoveryScanRunning = false;
 let memoryMaintenanceWatchdog: NodeJS.Timeout | null = null;
 let memoryMaintenanceRunning = false;
 let userScheduleWatchdog: NodeJS.Timeout | null = null;
+let humanLoopWatchdog: NodeJS.Timeout | null = null;
 let userScheduleScanRunning = false;
 let agentDagSupervisorWatchdog: NodeJS.Timeout | null = null;
 let agentDagSupervisorStartTimer: NodeJS.Timeout | null = null;
 
 async function startControlPlane(): Promise<void> {
+  const executionNetworks = await recoverExecutionNetworks();
+  reconcileWorkspaceServiceNetworks(executionNetworks.removed);
+  if (executionNetworks.failed.length) throw new Error(`Execution namespace recovery failed: ${executionNetworks.failed.join(", ")}`);
+  const conversationRecoveryCutoff = new Date().toISOString();
   await getMcpHost().initialize();
   const evaluationRecovery = recoverPendingEvaluations();
   if (evaluationRecovery.queued || evaluationRecovery.recovered || evaluationRecovery.failed) {
@@ -181,7 +188,7 @@ async function startControlPlane(): Promise<void> {
     const startupConversationRecoveryEnabled = shouldRunStartupConversationRecovery(process.env);
     const startupRecoveryTimer = setTimeout(() => {
       if (startupConversationRecoveryEnabled) {
-        void runtime.app.locals.recoverConversationCheckpoints?.().then((summary: {
+        void runtime.app.locals.recoverConversationCheckpoints?.(conversationRecoveryCutoff).then((summary: {
           recovered?: number;
           results?: unknown[];
         }) => {
@@ -281,6 +288,10 @@ async function startControlPlane(): Promise<void> {
   }
   userScheduleWatchdog = setInterval(runUserScheduleScan, 15_000);
   userScheduleWatchdog.unref();
+  humanLoopWatchdog = setInterval(() => {
+    void runtime.app.locals.recoverHumanLoop?.().catch((error: unknown) => console.error("Human Loop recovery deferred:", error));
+  }, 3_000);
+  humanLoopWatchdog.unref();
 }
 
 void startControlPlane().catch((error) => {
@@ -296,6 +307,8 @@ async function shutdown(): Promise<void> {
   if (recoveryWatchdog) clearInterval(recoveryWatchdog);
   if (memoryMaintenanceWatchdog) clearInterval(memoryMaintenanceWatchdog);
   if (userScheduleWatchdog) clearInterval(userScheduleWatchdog);
+  runtime.app.locals.stopUserSchedules?.();
+  if (humanLoopWatchdog) clearInterval(humanLoopWatchdog);
   if (agentDagSupervisorWatchdog) clearInterval(agentDagSupervisorWatchdog);
   if (agentDagSupervisorStartTimer) clearTimeout(agentDagSupervisorStartTimer);
   runtime.runtimeMemoryMonitor.stop();

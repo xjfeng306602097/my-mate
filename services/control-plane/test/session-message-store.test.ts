@@ -73,18 +73,18 @@ test("app.js projection strips reasoning_content at the session detail and SSE s
 
 test("long-task hot paths keep message accounting incremental and resume iterative", () => {
   const appSource = readFileSync(path.join(here, "..", "src", "app.ts"), "utf8");
-  const runtimeStart = appSource.indexOf("function buildLongTaskRuntimeState(");
-  const runtimeEnd = appSource.indexOf("\nexport function createApp", runtimeStart);
-  assert.ok(runtimeStart >= 0 && runtimeEnd > runtimeStart);
-  const runtimeSource = appSource.slice(runtimeStart, runtimeEnd);
+  const runtimeSource = readFileSync(path.join(here, "..", "src", "conversation-usage-accounting.ts"), "utf8");
+  assert.match(appSource, /import \{ buildLongTaskRuntimeState \} from "\.\/conversation-usage-accounting\.js"/u);
   assert.doesNotMatch(runtimeSource, /listSessionMessages\s*\(/u);
   assert.match(runtimeSource, /prior\?\.cumulative_input_tokens/u);
   assert.match(runtimeSource, /providerTurn\?\.evidence/u);
 
-  const coordinatorStart = appSource.indexOf("async function runSessionConversationTurn(");
-  const coordinatorEnd = appSource.indexOf("\n  async function streamSessionConversationTurn(", coordinatorStart);
-  assert.ok(coordinatorStart >= 0 && coordinatorEnd > coordinatorStart);
-  const coordinatorSource = appSource.slice(coordinatorStart, coordinatorEnd);
+  assert.match(appSource, /createConversationTurnCoordinator\(/u);
+  const coordinatorModule = readFileSync(path.join(here, "..", "src", "conversation-turn-coordinator.ts"), "utf8");
+  const start = coordinatorModule.indexOf("async function runSessionConversationTurn(");
+  const end = coordinatorModule.indexOf("async function ", start + 1);
+  assert.ok(start >= 0 && end > start);
+  const coordinatorSource = coordinatorModule.slice(start, end);
   assert.match(coordinatorSource, /while \(true\)/u);
   assert.match(coordinatorSource, /authoritativeResumeAttempts/u);
   assert.doesNotMatch(coordinatorSource, /return\s+await\s+runSessionConversationTurn\s*\(/u);

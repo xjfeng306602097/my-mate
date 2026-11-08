@@ -57,5 +57,6 @@
   },
   "dependencies": {
     "openapi-fetch": "^0.14.0"
-  }
+  },
+  "license": "MIT"
 }

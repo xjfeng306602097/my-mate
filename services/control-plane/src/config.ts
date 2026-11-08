@@ -313,20 +313,20 @@ export const RUNTIME_DISPATCHER_KIND = (
 export type AgentDagExecutionBoundary = "control-plane-in-process" | "runtime-worker";
 
 /**
- * Keep the historical in-process default until the ConversationTurn Worker
- * bridge is available. Deployments that set runtime-worker fail closed rather
- * than silently returning to this compatibility path.
+ * Production requires the Worker boundary. Local development retains the
+ * compatibility executor; a missing Worker bridge must fail closed.
  */
 export function resolveAgentDagExecutionBoundary(
   value = process.env.MY_MATE_AGENT_DAG_EXECUTION_BOUNDARY,
-  _nodeEnv = process.env.NODE_ENV,
+  nodeEnv = process.env.NODE_ENV,
 ): AgentDagExecutionBoundary {
   const normalized = value?.trim().toLowerCase();
   if (!normalized) {
-    return "control-plane-in-process";
+    return nodeEnv === "production" ? "runtime-worker" : "control-plane-in-process";
   }
   if (normalized === "runtime-worker" || normalized === "worker") return "runtime-worker";
   if (normalized === "control-plane-in-process" || normalized === "in-process") {
+    if (nodeEnv === "production") throw Object.assign(new Error("Production Agent execution requires the runtime-worker boundary."), { code: "agent_dag_execution_boundary_unsafe" });
     return "control-plane-in-process";
   }
   throw Object.assign(

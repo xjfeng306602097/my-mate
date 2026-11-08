@@ -909,21 +909,14 @@ mark.conversation-search-mark.is-current {
 .task-conversation-scroll {
   min-height: 0;
   overflow-y: auto;
-  scrollbar-gutter: stable;
-  scrollbar-width: thin;
-  scrollbar-color: #cbd5e1 transparent;
+  scrollbar-gutter: auto;
+  scrollbar-width: none;
   padding-right: 4px;
 }
 
 .task-conversation-scroll::-webkit-scrollbar {
-  width: 8px;
-}
-
-.task-conversation-scroll::-webkit-scrollbar-thumb {
-  border: 2px solid transparent;
-  border-radius: 8px;
-  background: #cbd5e1;
-  background-clip: padding-box;
+  display: none;
+  width: 0;
 }
 
 .task-conversation-load-earlier {
@@ -1287,8 +1280,20 @@ mark.conversation-search-mark.is-current {
 
 .task-memory-recommendations {
   flex: 0 0 auto;
-  border-top: 1px solid #dbe3ec;
-  background: #f8fafc;
+  color: var(--color-text-muted, #64748b);
+}
+
+.task-memory-disclosure > summary {
+  width: fit-content;
+  padding: 5px 12px;
+  cursor: pointer;
+  font-size: 11px;
+}
+
+.task-memory-disclosure > div {
+  max-height: 220px;
+  overflow: auto;
+  padding: 0 12px 8px;
 }
 
 .task-memory-recommendation {
@@ -8350,14 +8355,6 @@ body.runtime-overlay-active {
 
 .task-workspace-grid > .desktop-center {
   overflow-y: auto;
-}
-
-/* Reserve the drawer footprint so decision actions remain reachable on
-   desktop while keeping the rail itself overlayed. */
-@media (min-width: 1261px) {
-  .task-workspace-grid:not(.task-rail-collapsed) > .desktop-center {
-    padding-right: min(var(--task-rail-width, 420px), calc(100% - 48px));
-  }
 }
 
 .conversation-first-workbench,
@@ -17713,6 +17710,10 @@ button.dashboard-correlation-row:hover {
 }
 
 .memory-settings-grid {
+  min-width: 0;
+  margin: 0;
+  padding: 0;
+  border: 0;
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: 10px 16px;

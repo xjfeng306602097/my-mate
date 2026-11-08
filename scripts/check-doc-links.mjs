@@ -7,7 +7,7 @@ const fix = process.argv.includes("--fix");
 const requireArtifacts = process.argv.includes("--require-artifacts");
 // Generated evidence is delivered as release/CI artifacts, not required source.
 // Strict evidence audits opt in; missing source/document links always fail.
-const artifactRoots = ["output", "tmp", ".tmp", "docs/evidence", "apps/studio/docs/evidence"];
+const artifactRoots = ["output", "tmp", ".tmp", "docs/evidence", "apps/studio/docs/evidence", "apps/desktop/runtime", "apps/desktop/release"];
 const markdownFiles = [];
 
 function walk(directory) {
@@ -37,7 +37,10 @@ function resolveLocal(file, target) {
   return { absolute, replacement: null };
 }
 
-walk(docsRoot);
+for (const entry of fs.readdirSync(root, { withFileTypes: true })) {
+  if (entry.isFile() && entry.name.toLowerCase().endsWith(".md")) markdownFiles.push(path.join(root, entry.name));
+}
+if (fs.existsSync(docsRoot)) walk(docsRoot);
 const failures = [];
 let changed = 0;
 const missingArtifacts = new Set();

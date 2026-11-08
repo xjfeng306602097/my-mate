@@ -35,6 +35,12 @@ export {
   normalizeTerminalOutcome,
 } from "@my-mate/shared-types/runtime-protocol";
 export type {
+  RuntimeWorkerToolCall,
+  RuntimeWorkerToolResult,
+  RuntimeWorkerToolExecutor,
+  RuntimeWorkerToolBridgeManifest,
+  WorkerToolRequestMessage,
+  WorkerToolResultMessage,
   JobAckMessage,
   JobAckStatus,
   JobControlAckMessage,
@@ -371,7 +377,7 @@ export function buildRuntimeWorkerJob(
       tool_progress: true,
       checkpoint: true,
       completion_contract: true,
-      desktop_capability: true,
+      desktop_capability: false,
     },
     trace_context: envelope.trace_context,
     created_at: options?.createdAt || new Date().toISOString(),

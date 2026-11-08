@@ -99,6 +99,23 @@ test("step titles follow the tool-specific summary rules", () => {
     "浏览 https://example.com",
   );
   assert.equal(
+    conversationActionStepTitle(action({ tool_name: "browser_navigate", arguments: { url: "https://shop.example/cart" } })).title,
+    "浏览 https://shop.example/cart",
+  );
+  assert.equal(
+    conversationActionStepTitle(action({ tool_name: "browser_click", arguments: { ref: "@e7" } })).title,
+    "点击 @e7",
+  );
+  assert.equal(
+    conversationActionStepTitle(action({ tool_name: "browser_type", arguments: { ref: "@e9", text: "hunter2" } })).title,
+    "在 @e9 输入",
+    "typed text must never appear in the step title",
+  );
+  assert.equal(
+    conversationActionStepTitle(action({ tool_name: "browser_press", arguments: { key: "Enter" } })).title,
+    "按键 Enter",
+  );
+  assert.equal(
     conversationActionStepTitle(action({ tool_name: "mcp_custom_tool" })).title,
     "mcp_custom_tool",
   );
@@ -196,6 +213,33 @@ test("a later successful retry completes the turn with warnings", () => {
   assert.equal(conversationTurnStatusLabel(timeline.turns[0].status, "en"), "Completed with warnings");
 });
 
+for (const variant of ["verified-repair", "incomplete", "unresolved", "missing-receipt", "other-turn", "runtime-failure"] ) {
+  test(`planning recovery uses the completion receipt without rewriting historical errors: ${variant}`, () => {
+    const failed = action({ action_id: "bad-plan", tool_name: variant === "runtime-failure" ? "workspace_run_command" : "dag_propose",
+      status: "failed", error_code: "invalid_arguments" });
+    const repaired = action({ action_id: "good-plan", tool_name: "dag_propose", created_at: "2026-04-28T10:00:03.000Z",
+      turn_request_id: variant === "other-turn" ? "req-2" : "req-1" });
+    const contract = { status: variant === "incomplete" ? "incomplete" : "satisfied",
+      failed_action_ids: variant === "unresolved" ? [failed.action_id] : [], successful_action_ids: [repaired.action_id] };
+    const timeline = buildConversationTurnTimeline({ conversationActions: [failed, repaired],
+      messages: [{ message_id: "ready", role: "orchestrator", content: { action_ids: [failed.action_id, repaired.action_id],
+        ...(variant !== "missing-receipt" ? { completion_contract: contract } : {}) } }] });
+    const turn = timeline.turns[0];
+    const resolved = variant === "verified-repair";
+    assert.equal(turn.failedCount, resolved ? 0 : 1);
+    assert.equal(turn.recoveredCount || 0, resolved ? 1 : 0);
+    assert.equal(turn.steps[0].failed, true);
+    assert.equal(turn.steps[0].status, "failed");
+    assert.equal(turn.steps[0].detail.error, "invalid_arguments");
+    assert.equal(failed.status, "failed");
+    if (resolved) {
+      assert.equal(turn.status, "completed");
+      assert.equal(turn.tone, "neutral");
+      assert.equal(conversationTurnHeadline(turn), "2 个步骤 · 1 已恢复");
+    }
+  });
+}
+
 test("an in-progress retry takes precedence over an earlier live failure", () => {
   const timeline = buildConversationTurnTimeline({
     stream: {
@@ -232,6 +276,30 @@ test("turns without an orchestrator message are exposed as orphan turns", () => 
   assert.equal(timeline.orphanTurns[0].requestId, "lease-bg-1");
 });
 
+test("a resumed reply citing old actions leaves their timeline under the original reply", () => {
+  const timeline = buildConversationTurnTimeline({
+    conversationActions: [action({ action_id: "original", turn_request_id: "old-turn" }), action({ action_id: "new", turn_request_id: "new-turn" })],
+    messages: [
+      { message_id: "old-reply", role: "orchestrator", content: { action_ids: ["original"] } },
+      { message_id: "new-reply", role: "orchestrator", content: { action_ids: ["original", "new"] } },
+    ],
+  });
+  assert.deepEqual(timeline.turnsByMessageId["old-reply"], ["turn:old-turn"]);
+  assert.deepEqual(timeline.turnsByMessageId["new-reply"], ["turn:new-turn"]);
+  assert.deepEqual(timeline.turns[0].messageIds, ["old-reply"]);
+});
+
+test("unclaimed historical tools precede the next visible message while a new turn runs", () => {
+  const timeline = buildConversationTurnTimeline({
+    conversationActions: [action({ action_id: "historical", turn_request_id: "old-turn" })],
+    messages: [{ message_id: "new-user", role: "user", created_at: "2026-04-28T11:00:00.000Z", content: { text: "Show the preview" } }],
+    stream: { requestId: "new-turn", toolProgress: [] },
+  });
+  assert.equal(timeline.orphanTurns.length, 1);
+  assert.equal(timeline.orphanTurns[0].beforeMessageId, "new-user");
+  assert.equal(timeline.liveTurn.requestId, "new-turn");
+});
+
 test("live turn merges stream progress with persisted actions and dedupes", () => {
   const timeline = buildConversationTurnTimeline({
     conversationActions: [action({ action_id: "a1", turn_request_id: "req-live", status: "succeeded" })],
@@ -253,6 +321,36 @@ test("live turn merges stream progress with persisted actions and dedupes", () =
   const persisted = live.steps.find((step) => step.actionId === "a1");
   assert.equal(persisted.toolName, "workspace_read_text");
   assert.equal(live.status, "running");
+});
+
+test("live receipts override stale persisted details and preserve tool identity on completion", () => {
+  const argumentsValue = { query: "广州天气" };
+  const stream = { requestId: "req-live", waterfall: true, toolProgress: [
+    { actionId: "search", toolName: "web_search", status: "failed", arguments: argumentsValue,
+      result: { message: "Search unavailable" }, errorCode: "web_search_unavailable",
+      createdAt: "2026-10-10T10:00:00Z", completedAt: "2026-10-10T10:00:02Z" },
+  ] };
+  const live = buildConversationTurnTimeline({ stream, conversationActions: [action({ action_id: "search", turn_request_id: "req-live", status: "running" })] }).liveTurn;
+  assert.equal(live.stepCount, 1);
+  assert.equal(live.steps[0].key, "action:search");
+  assert.equal(live.steps[0].title, "检索 广州天气");
+  assert.equal(live.steps[0].durationMs, 2000);
+  assert.equal(live.steps[0].detail.error, "web_search_unavailable");
+  assert.equal(live.steps[0].resultPreview, "Search unavailable");
+});
+
+test("search results show actual count and titles without putting full pages in the visible rail", () => {
+  const timeline = buildConversationTurnTimeline({ conversationActions: [action({ tool_name: "web_search", arguments: { query: "pi" },
+    result: { results: [{ title: "Pi agent", url: "https://example.com" }, { title: "Agent loop" }] } })] });
+  assert.equal(timeline.turns[0].steps[0].resultPreview, "返回 2 条结果 · Pi agent · Agent loop");
+  assert.equal(timeline.turns[0].steps[0].detail.response.results.length, 2);
+});
+
+test("structured clock receipts expose the actual UTC result without opening raw response details", () => {
+  const result = { iso_utc: "2026-10-10T11:58:11.113Z", timezone: "Etc/GMT-8", utc_offset: "+08:00" };
+  const timeline = buildConversationTurnTimeline({ conversationActions: [action({ tool_name: "system_clock_read", result })] });
+  assert.equal(timeline.turns[0].steps[0].resultPreview, result.iso_utc);
+  assert.deepEqual(timeline.turns[0].steps[0].detail.response, result);
 });
 
 test("waterfall live turns preserve stream arrival order instead of moving running steps first", () => {
@@ -299,9 +397,27 @@ test("read-only classification excludes mutating tools", () => {
   assert.equal(isReadOnlyConversationTool("workspace_read_text"), true);
   assert.equal(isReadOnlyConversationTool("workspace_list"), true);
   assert.equal(isReadOnlyConversationTool("web_search"), true);
-  assert.equal(isReadOnlyConversationTool("browser_navigate"), true);
+  assert.equal(isReadOnlyConversationTool("browser_snapshot"), true);
+  assert.equal(isReadOnlyConversationTool("browser_screenshot"), true);
   assert.equal(isReadOnlyConversationTool("workspace_apply_operations"), false);
   assert.equal(isReadOnlyConversationTool("workspace_run_command"), false);
+  for (const mutating of ["browser_navigate", "browser_click", "browser_type", "browser_press", "browser_select", "browser_new_tab"]) {
+    assert.equal(isReadOnlyConversationTool(mutating), false, `${mutating} must stay visible in the timeline`);
+  }
+});
+
+test("browser steps keep typed text out of the collapsed preview", () => {
+  const timeline = buildConversationTurnTimeline({
+    conversationActions: [action({
+      action_id: "type-secret",
+      tool_name: "browser_type",
+      arguments: { ref: "@e4", text: "hunter2" },
+      status: "completed",
+    })],
+  });
+  const step = timeline.turns[0].steps.find((entry) => entry.actionId === "type-secret");
+  assert.equal(step.title, "在 @e4 输入");
+  assert.doesNotMatch(step.preview, /hunter2/u);
 });
 
 test("foldConversationTurnSteps keeps short runs unfolded", () => {

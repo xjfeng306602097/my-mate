@@ -94,20 +94,12 @@ test("Agent turn contract keeps optional checkpoint and Desktop capabilities hon
   assert.doesNotThrow(() => assertAgentTurnDispatcherContract(dispatcher));
 });
 
-test("DAG execution boundary keeps compatibility by default and accepts an explicit Worker requirement", () => {
-  assert.equal(
-    resolveAgentDagExecutionBoundary(undefined, "production"),
-    "control-plane-in-process",
-  );
+test("production defaults to Worker and rejects in-process execution while local development stays compatible", () => {
+  assert.equal(resolveAgentDagExecutionBoundary(undefined, "production"), "runtime-worker");
+  assert.equal(resolveAgentDagExecutionBoundary(undefined, "development"), "control-plane-in-process");
   assert.equal(resolveAgentDagExecutionBoundary("runtime-worker", "production"), "runtime-worker");
-  assert.equal(
-    resolveAgentDagExecutionBoundary("in-process", "production"),
-    "control-plane-in-process",
-  );
-  assert.throws(
-    () => resolveAgentDagExecutionBoundary("not-a-boundary", "production"),
-    (error: unknown) => (error as { code?: string }).code === "agent_dag_execution_boundary_invalid",
-  );
+  assert.throws(() => resolveAgentDagExecutionBoundary("in-process", "production"), { code: "agent_dag_execution_boundary_unsafe" });
+  assert.throws(() => resolveAgentDagExecutionBoundary("not-a-boundary", "production"), { code: "agent_dag_execution_boundary_invalid" });
 });
 
 test("DAG runner fails closed instead of silently falling back when a Worker boundary is required", () => {
@@ -192,6 +184,6 @@ test("Runtime Worker jobs declare the isolated turn execution boundary", () => {
     tool_progress: true,
     checkpoint: true,
     completion_contract: true,
-    desktop_capability: true,
+    desktop_capability: false,
   });
 });

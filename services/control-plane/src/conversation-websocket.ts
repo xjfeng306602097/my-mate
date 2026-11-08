@@ -34,10 +34,12 @@ import {
   type SecurityOptions,
 } from "./request-security.js";
 import { getSession } from "./session-store.js";
-import { getConversationAction } from "./conversation-action-store.js";
-import type { ConversationDesktopCapabilityRequest } from "./conversation-tools.js";
+import { getMcpHost } from "./mcp-host.js";
+import { completeConversationAction, getConversationAction } from "./conversation-action-store.js";
+import { ConversationToolError, type ConversationDesktopCapabilityRequest } from "./conversation-tools.js";
 import { resolveProviderFirstResponseTimeoutMs } from "./conversation-provider.js";
 import { summarizeReasoningProgress } from "./reasoning-progress.js";
+import { publicConversationActionValue } from "./conversation-action-presentation.js";
 import { getLatestTaskCheckpoint } from "./task-checkpoint-store.js";
 import {
   cancelConversationInbox, claimConversationInbox, conversationInboxHeads, conversationRequestDigest,
@@ -66,6 +68,7 @@ interface ConversationSocketOptions {
   /** Optional test/runtime overrides; production uses the bounded defaults. */
   providerFirstResponseTimeoutMs?: number;
   providerWaitHeartbeatMs?: number;
+  desktopCapabilityTimeoutMs?: number;
 }
 
 interface DesktopCapabilityResultCommand {
@@ -83,8 +86,6 @@ interface DesktopCapabilityWaiter {
   payload: Record<string, unknown>;
   resolve: () => void;
   reject: (error: Error) => void;
-  timeout: NodeJS.Timeout;
-  attestationPoll: NodeJS.Timeout;
 }
 
 interface ActiveConversationTurn {
@@ -296,8 +297,6 @@ export class ConversationWebSocketHub {
       }
     }
     for (const [capabilityRequestId, waiter] of this.desktopCapabilityWaiters) {
-      clearTimeout(waiter.timeout);
-      clearInterval(waiter.attestationPoll);
       waiter.reject(new Error("Conversation WebSocket Hub is shutting down."));
       this.desktopCapabilityWaiters.delete(capabilityRequestId);
     }
@@ -576,13 +575,14 @@ export class ConversationWebSocketHub {
   private sendActiveSnapshot(sessionId: string, socket: WebSocket): void {
     const active = this.sessions.get(sessionId)?.activeTurn;
     if (!active) {
-      const terminalEvent = this.sessions.get(sessionId)?.terminalEvent;
+      const terminalEvent = this.durableActiveSnapshot(sessionId) || this.sessions.get(sessionId)?.terminalEvent;
       if (terminalEvent) {
         send(socket, terminalEvent);
       } else {
         send(socket, { type: "conversation.idle", session_id: sessionId });
       }
     } else {
+      this.flushDelta(sessionId, active);
       send(socket, {
         type: "conversation.active",
         session_id: sessionId,
@@ -603,12 +603,40 @@ export class ConversationWebSocketHub {
     }
   }
 
+  private durableActiveSnapshot(sessionId: string): Record<string, unknown> | null {
+    const workspaceId = this.sessions.get(sessionId)?.workspaceId || "default";
+    const lease = getConversationTurnLease(workspaceId, sessionId);
+    if (!isConversationTurnLeaseActive(lease) || !lease) return null;
+    const started = readConversationEventByIdempotencyKey({ workspaceId, sessionId,
+      idempotencyKey: `conversation.active:${lease.lease_id}` });
+    if (!started || started.payload.request_id !== lease.request_id) return null;
+    const snapshot: Record<string, unknown> = { ...started.payload, partial_text: String(started.payload.partial_text || ""),
+      started_at: started.created_at, latest_sequence: started.sequence };
+    const tools = new Map<string, Record<string, unknown>>();
+    let afterSequence = started.sequence;
+    while (true) {
+      const page = listConversationEventPage({ workspaceId, sessionId, afterSequence, limit: 1_000 });
+      for (const event of page.events) {
+        if (event.payload.request_id !== lease.request_id) continue;
+        if (["conversation.completed", "conversation.interrupted", "conversation.error", "conversation.blocked"].includes(event.type)) {
+          return { ...event.payload, sequence: event.sequence };
+        }
+        if (event.type === "conversation.delta") snapshot.partial_text = `${snapshot.partial_text}${String(event.payload.delta || "")}`.slice(-MAX_ACTIVE_TEXT_CHARACTERS);
+        if (event.type === "conversation.tool" && typeof event.payload.action_id === "string") {
+          tools.set(event.payload.action_id, { ...tools.get(event.payload.action_id), ...event.payload });
+        }
+        if (event.type === "conversation.phase") snapshot.phase = { phase: event.payload.phase, summary: event.payload.summary };
+      }
+      snapshot.latest_sequence = page.latest_sequence;
+      if (!page.has_more || page.next_after_sequence <= afterSequence) break;
+      afterSequence = page.next_after_sequence;
+    }
+    return { ...snapshot, tool_progress: [...tools.values()] };
+  }
+
   private resolveDesktopCapability(sessionId: string, command: DesktopCapabilityResultCommand): void {
     const waiter = this.desktopCapabilityWaiters.get(command.capability_request_id);
     if (!waiter || waiter.sessionId !== sessionId || waiter.actionId !== command.action_id) return;
-    clearTimeout(waiter.timeout);
-    clearInterval(waiter.attestationPoll);
-    this.desktopCapabilityWaiters.delete(command.capability_request_id);
     waiter.resolve();
   }
 
@@ -664,16 +692,35 @@ export class ConversationWebSocketHub {
       new Error("Task stopped by the user."),
       { code: "conversation_manual_interrupt" },
     ));
+    void getMcpHost().releaseSession(sessionId).catch(() => undefined);
   }
 
   requestDesktopCapability(
     request: ConversationDesktopCapabilityRequest,
     requestId = "conversation-recovery",
+    signal?: AbortSignal,
   ): Promise<void> {
     const actionSessionId = request.session_id;
     const sessionId = request.notification_session_id || actionSessionId;
     return new Promise<void>((resolve, reject) => {
       const capabilityRequestId = `desktop_${randomUUID()}`;
+      const dispose = () => {
+        clearTimeout(timeout);
+        clearInterval(attestationPoll);
+        signal?.removeEventListener("abort", abort);
+        this.desktopCapabilityWaiters.delete(capabilityRequestId);
+      };
+      const fail = (error: Error) => {
+        const action = getConversationAction(actionSessionId, request.action_id);
+        if (action?.status === "pending_approval") {
+          const code = "code" in error && typeof error.code === "string" ? error.code
+            : action.tool_name === "desktop_cleanup_execute" ? "desktop_cleanup_action_invalid" : "desktop_capability_cancelled";
+          completeConversationAction({ action, errorCode: code, result: { ok: false, code, message: error.message } });
+        }
+        dispose();
+        reject(error);
+      };
+      const abort = () => fail(signal?.reason instanceof Error ? signal.reason : new Error("Desktop action was cancelled."));
       const payload = {
         type: "conversation.desktop_action",
         request_id: requestId,
@@ -691,13 +738,10 @@ export class ConversationWebSocketHub {
         workspace_scope: request.workspace_scope,
       };
       const timeout = setTimeout(() => {
-        const waiter = this.desktopCapabilityWaiters.get(capabilityRequestId);
-        if (waiter) clearInterval(waiter.attestationPoll);
-        this.desktopCapabilityWaiters.delete(capabilityRequestId);
-        reject(Object.assign(new Error("Desktop approval was not received within 10 minutes. Open this Task in My Mate Desktop, approve the pending item, then retry from the saved checkpoint."), {
-          code: "desktop_capability_timeout",
-        }));
-      }, 600_000);
+        fail(new ConversationToolError("desktop_capability_timeout", request.capability_id === "desktop_cleanup_execute"
+          ? "Cleanup confirmation expired. Rescan cleanup to review a new plan; deletion requires a new native confirmation."
+          : "Desktop approval expired. Open this Task in My Mate Desktop and request a new approval before retrying."));
+      }, this.options.desktopCapabilityTimeoutMs ?? 600_000);
       const attestationPoll = setInterval(() => {
         const action = getConversationAction(actionSessionId, request.action_id);
         const approved = action?.status === "running" && action.result?.approved === true && action.result?.desktop_attested === true;
@@ -705,9 +749,6 @@ export class ConversationWebSocketHub {
         if (!approved && !terminal) return;
         const waiter = this.desktopCapabilityWaiters.get(capabilityRequestId);
         if (!waiter) return;
-        clearTimeout(waiter.timeout);
-        clearInterval(waiter.attestationPoll);
-        this.desktopCapabilityWaiters.delete(capabilityRequestId);
         waiter.resolve();
       }, 250);
       this.desktopCapabilityWaiters.set(capabilityRequestId, {
@@ -715,11 +756,11 @@ export class ConversationWebSocketHub {
         actionSessionId,
         actionId: request.action_id,
         payload,
-        resolve,
-        reject,
-        timeout,
-        attestationPoll,
+        resolve: () => { dispose(); resolve(); },
+        reject: fail,
       });
+      signal?.addEventListener("abort", abort, { once: true });
+      if (signal?.aborted) { abort(); return; }
       this.publish(sessionId, payload, `conversation.desktop_action:${capabilityRequestId}`);
     });
   }
@@ -740,7 +781,7 @@ export class ConversationWebSocketHub {
     send(socket, {
       type: "conversation.connected",
       session_id: sessionId,
-      active: Boolean(runtime.activeTurn),
+      active: Boolean(runtime.activeTurn) || isConversationTurnLeaseActive(getConversationTurnLease(runtime.workspaceId, sessionId)),
       latest_sequence: latestConversationEventSequence(sessionId, runtime.workspaceId),
     });
 
@@ -1087,9 +1128,16 @@ export class ConversationWebSocketHub {
                   risk_level: progress.risk_level,
                   status: progress.status,
                   summary: progress.summary,
+                  arguments: publicConversationActionValue(progress.arguments),
+                  result: publicConversationActionValue(progress.result),
+                  error_code: progress.error_code,
+                  created_at: progress.created_at,
+                  completed_at: progress.completed_at,
                 };
-                activeTurn.toolProgress.set(progress.action_id, payload);
-                this.publish(sessionId, payload, `conversation.tool:${progress.action_id}:${progress.status}`);
+                const previousProgress = activeTurn.toolProgress.get(progress.action_id);
+                const mergedPayload = { ...previousProgress, ...Object.fromEntries(Object.entries(payload).filter(([, value]) => value !== undefined)) };
+                activeTurn.toolProgress.set(progress.action_id, mergedPayload);
+                this.publish(sessionId, mergedPayload, `conversation.tool:${progress.action_id}:${progress.status}`);
                 const toolFinished = progress.status === "succeeded" || progress.status === "failed";
                 activeTurn.phase = {
                   phase: toolFinished ? "responding" : "starting",
@@ -1115,7 +1163,7 @@ export class ConversationWebSocketHub {
                   summary: activeTurn.phase.summary,
                 }, `conversation.phase:${command.request_id}:${activeTurn.phaseSequence}:${activeTurn.phase.phase}`);
               },
-              onDesktopCapability: (request) => this.requestDesktopCapability(request, command.request_id),
+              onDesktopCapability: (request, signal) => this.requestDesktopCapability(request, command.request_id, signal || activeTurn.controller.signal),
             }),
           );
           this.flushDelta(sessionId, activeTurn);

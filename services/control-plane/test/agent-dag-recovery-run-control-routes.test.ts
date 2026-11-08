@@ -57,8 +57,9 @@ function createFixtures() {
   const orchestrationChecks: string[] = [];
   const runCalls: string[] = [];
   const summaryCalls: string[] = [];
-  const controlCalls: Array<{ operation: string; reason: string }> = [];
+  const controlCalls: Array<{ operation: string; reason: string; budget?: Record<string, unknown> }> = [];
   let runDagStatus = "ready";
+  let gateStatus = "pending";
   let aggregationMode: "not_terminal" | "running" | "completed" | "failed_then_completed" = "failed_then_completed";
   let aggregationCalls = 0;
   let terminalRepair: { terminal?: boolean; lease_held?: boolean } = { terminal: true };
@@ -114,10 +115,11 @@ function createFixtures() {
       if (requestedId !== dag.dag_id) throw Object.assign(new Error("Agent DAG not found."), { code: "agent_dag_not_found" });
       return { dag: { ...dag, status: runDagStatus }, proposal };
     },
+    listAgentDagGates: () => [{ status: gateStatus }],
     runAgentDag: async ({ dagId }) => { runCalls.push(dagId); },
     cancelAgentDag: ({ reason }) => { controlCalls.push({ operation: "cancel", reason }); return { ...dag, status: "cancelled" }; },
     pauseAgentDag: ({ reason }) => { controlCalls.push({ operation: "pause", reason }); return { ...dag, status: "paused" }; },
-    resumeAgentDag: ({ reason }) => { controlCalls.push({ operation: "resume", reason }); return { ...dag, status: "running" }; },
+    resumeAgentDag: ({ reason, budgetExtension }) => { controlCalls.push({ operation: "resume", reason, ...(budgetExtension ? { budget: budgetExtension as Record<string, unknown> } : {}) }); return { ...dag, status: "running" }; },
     retryAgentDag: ({ reason }) => { controlCalls.push({ operation: "retry", reason }); return { ...dag, status: "ready" }; },
     synthesizeAgentDagOutcome: async (_workspaceId, dagId) => { summaryCalls.push(dagId); },
     sendDomainError: (res, error, fallback) => res.status(fallback.httpStatus).json({
@@ -131,6 +133,7 @@ function createFixtures() {
     controls,
     state: () => ({ audits, forkInputs, orchestrationChecks, runCalls, summaryCalls, controlCalls, terminalRepairCalls, aggregationCalls }),
     setRunDagStatus: (status: string) => { runDagStatus = status; },
+    setGateStatus: (status: string) => { gateStatus = status; },
     setAggregationMode: (mode: "not_terminal" | "running" | "completed" | "failed_then_completed") => {
       aggregationMode = mode;
       aggregationCalls = 0;
@@ -226,6 +229,17 @@ test("run-control routes keep terminal and Human Gate boundaries while preservin
       { operation: "retry", reason: "Retry requested by user." },
     ]);
 
+    const extended = await requestJson(server.baseUrl, "/api/agent-dags/dag-1/resume", {
+      reason: "继续执行",
+      budget: { max_total_tokens: 400_000, max_total_tool_rounds: 400 },
+    });
+    assert.equal(extended.status, 202);
+    assert.deepEqual(fixture.state().controlCalls.at(-1), {
+      operation: "resume",
+      reason: "继续执行",
+      budget: { max_total_tokens: 400_000, max_total_tool_rounds: 400 },
+    });
+
     const missing = await requestJson(server.baseUrl, "/api/agent-dags/missing/run", {});
     assert.equal(missing.status, 409);
     assert.equal(missing.body.code, "agent_dag_run_failed");
@@ -233,6 +247,28 @@ test("run-control routes keep terminal and Human Gate boundaries while preservin
     const unauthorizedCancel = await requestJson(server.baseUrl, "/api/agent-dags/missing/cancel", {});
     assert.equal(unauthorizedCancel.status, 404);
     assert.equal(unauthorizedCancel.body.code, "agent_dag_not_found");
+  } finally {
+    await server.close();
+  }
+});
+
+test("manual run continues a resolved Human Gate without bypassing a pending decision", async () => {
+  const fixture = createFixtures();
+  fixture.setRunDagStatus("waiting_human");
+  const server = await startRouteServer(fixture.recovery, fixture.controls);
+  try {
+    const waiting = await requestJson(server.baseUrl, "/api/agent-dags/dag-1/run", {});
+    assert.equal(waiting.status, 409);
+    assert.deepEqual(fixture.state().runCalls, []);
+    fixture.setGateStatus("approved");
+    const continued = await requestJson(server.baseUrl, "/api/agent-dags/dag-1/run", {});
+    assert.equal(continued.status, 202);
+    await new Promise<void>(resolve => setTimeout(resolve, 0));
+    assert.deepEqual(fixture.state().runCalls, ["dag-1"]);
+    assert.deepEqual(fixture.state().summaryCalls, ["dag-1"]);
+    fixture.setGateStatus("pending");
+    assert.equal((await requestJson(server.baseUrl, "/api/agent-dags/dag-1/run", {})).status, 409);
+    assert.deepEqual(fixture.state().runCalls, ["dag-1"]);
   } finally {
     await server.close();
   }

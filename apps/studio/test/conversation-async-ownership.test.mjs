@@ -61,6 +61,36 @@ function guardedWorkspaceLoader(state, sandbox, calls) {
   };
 }
 
+test("a disconnected send retains its partial response while the socket reconnects", async () => {
+  const state = createStudioState({
+    selectedSessionId: "task-a",
+    workspaceDetail: { session: { session_id: "task-a" } },
+    planner: { intent: "A request", templateLocked: false, executionRouteMode: "auto", templateId: "" },
+    desktop: { available: false },
+    pendingConversationFiles: [],
+  });
+  const harness = handlerHarness("sendOrchestratorMessage", state, {
+    activeConversationForSelectedSession: () => false,
+    conversationQueueForSession: () => [],
+    planningBlocksTaskComposerSend: () => false,
+    parseWorkflowCommand: () => null,
+    saveTaskComposerContinuity() {},
+    taskComposerContinuityByScope: new Map(),
+    taskComposerScopeKey: (sessionId) => `session:${sessionId}`,
+    getSelectedConversationTarget: () => ({ connection: { connection_id: "connection-a" }, model: "model-a" }),
+    workspaceMentionFiles: () => [],
+    sendConversationSocketTurn: async () => {
+      state.conversationStream.text = "Visible partial response";
+      throw Object.assign(new Error("Conversation stream connection closed."), { uncertain: true, started: true });
+    },
+    loadSessionWorkspace: async () => {},
+  });
+  await harness.fns.sendOrchestratorMessage();
+  assert.equal(state.planner.error, "Conversation stream connection closed.");
+  assert.equal(state.conversationStream.text, "Visible partial response");
+  assert.ok(state.conversationStream.requestId);
+});
+
   for (const outcome of ["success", "failure", "cancelled"]) {
   test(`a ${outcome} send from A cannot overwrite a sent B task`, async () => {
     const turn = deferred();

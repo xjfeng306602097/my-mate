@@ -98,9 +98,12 @@ export function buildTaskExecutionRouteModel({ detail = null, planner = {}, temp
           ? "dynamic"
           : "pending");
   const locked = Boolean(
-    detail?.session?.confirmed_proposal_id ||
-    detail?.session?.latest_run_id ||
-    ["running", "completed", "failed", "cancelled"].includes(String(detail?.agent_dag?.status || "")),
+    detail?.session?.active_run_ids?.length ||
+    ["running", "waiting_human", "failed", "cancelled"].includes(String(detail?.session?.status || "")) ||
+    ["running", "waiting_human", "paused", "failed", "cancelled"].includes(String(detail?.agent_dag?.status || "")) ||
+    ["in_progress", "resumable", "waiting_human", "failed"].includes(String(detail?.task_checkpoint?.status || "")) ||
+    (detail?.session?.status !== "completed" &&
+      (detail?.session?.confirmed_proposal_id || detail?.session?.latest_run_id)),
   );
   const recommended = decision?.selection_status === "recommended" ||
     (actualMode === "pending" && decision?.recommended_shape && decision.recommended_shape !== "direct");

@@ -12,7 +12,7 @@ const forbiddenPatterns = [
   { pattern: /@ts-(?:ignore|expect-error)\b/u, message: "TypeScript suppression is not allowed in new code" },
 ];
 const appExportAllowlist = new Set(["filterActionableDagProposals", "checkpointResumeToolHistory", "guardConversationArtifactClaims", "createApp"]);
-const monolithFiles = ["services/control-plane/src/app.ts", "apps/studio/src/app.js", "apps/studio/src/styles.css"];
+const monolithFiles = ["services/control-plane/src/app.ts", "services/control-plane/src/conversation-provider.ts", "apps/studio/src/app.js", "apps/studio/src/styles.css"];
 const appRoutePattern = /^\s*app\.(?:get|post|put|patch|delete|head|options|all)\(/u;
 
 function git(args) {
@@ -131,13 +131,14 @@ function checkMonolithBudget(baseline, changedFiles, revisions) {
   const problems = [];
   for (const file of monolithFiles) {
     if (!changedFiles.has(file)) continue;
+    const snapshots = revisions.map(revision => readRevisionFile(revision, file)).filter(content => content !== null);
+    if (!snapshots.length) continue;
     const limit = baseline.monoliths?.[file];
     if (!limit) problems.push(`${file}: no monolith baseline is configured`);
     else {
       const maximum = limit.bytes + (limit.allowedGrowthBytes ?? 0);
-      for (const revision of revisions) {
-        const content = readRevisionFile(revision, file);
-        if (content !== null && Buffer.byteLength(content) > maximum) {
+      for (const content of snapshots) {
+        if (Buffer.byteLength(content) > maximum) {
           problems.push(`${file}: ${Buffer.byteLength(content)} bytes exceeds migration budget of ${maximum}; move new code into a focused module`);
           break;
         }
@@ -150,14 +151,18 @@ function checkMonolithBudget(baseline, changedFiles, revisions) {
 function check(records, baseline) {
   const problems = [];
   const exemptRoutes = new Set(baseline.migrationExemptions?.controlPlaneAppRouteLines ?? []);
-  // Whole-tree scans must distinguish existing registrations from additions,
-  // just as diff scans already do. Pin the migration snapshot, never HEAD.
+  // Full scans and a first public import use the frozen route inventory,
+  // so source archives do not depend on private development history.
   const existingRoutes = new Map();
-  if (allFiles && baseline.migrationExemptions?.controlPlaneAppRouteRevision) {
-    const revision = baseline.migrationExemptions.controlPlaneAppRouteRevision;
-    const source = readRevisionFile(revision, "services/control-plane/src/app.ts");
-    if (!source) throw new Error(`Unable to read route migration snapshot ${revision}`);
-    for (const line of source.toString("utf8").split(/\r?\n/u)) {
+  if (allFiles || explicitFiles.length > 0 || isInitialImport) {
+    let snapshot = baseline.migrationExemptions?.controlPlaneAppRouteSnapshot;
+    const revision = baseline.migrationExemptions?.controlPlaneAppRouteRevision;
+    if (snapshot === undefined && revision) {
+      const source = readRevisionFile(revision, "services/control-plane/src/app.ts");
+      if (!source) throw new Error(`Unable to read route migration snapshot ${revision}`);
+      snapshot = source.toString("utf8").split(/\r?\n/u);
+    }
+    for (const line of snapshot || []) {
       if (appRoutePattern.test(line)) existingRoutes.set(line.trim(), (existingRoutes.get(line.trim()) || 0) + 1);
     }
   }
@@ -197,6 +202,7 @@ if ((base || head) && (staged || allFiles || explicitFiles.length)) throw new Er
 
 const baseline = loadBaseline(baselinePath);
 const isRevisionRange = Boolean(base && head);
+const isInitialImport = isRevisionRange && base === git(["hash-object", "-t", "tree", "--stdin"]).trim();
 const records = explicitFiles.length ? filesFromArgs(explicitFiles) : allFiles ? filesFromArgs(nullSeparatedPaths(git(["-c", "core.quotepath=false", "ls-files", "-z"]))) : isRevisionRange ? changedLinesFromGit({ base, head }) : staged ? changedLinesFromGit({ staged: true }) : [...changedLinesFromGit({ staged: true }), ...changedLinesFromGit({}), ...untrackedRecords()];
 const changedFiles = explicitFiles.length
   ? new Set(explicitFiles.map((file) => normalizePath(path.relative(repoRoot, path.resolve(file)))).filter(isMaintainedPath))
@@ -208,7 +214,10 @@ const changedFiles = explicitFiles.length
         ? changedFilesFromGit({ staged: true })
         : new Set([...changedFilesFromGit({ staged: true }), ...changedFilesFromGit({}), ...changedFilesFromGit({ includeUntracked: true })]);
 const budgetRevisions = isRevisionRange ? [head] : staged ? ["INDEX"] : explicitFiles.length || allFiles ? [null] : ["INDEX", null];
-const problems = [...check(records, baseline), ...checkMonolithBudget(baseline, changedFiles, budgetRevisions)];
+const localIndexFiles = !isRevisionRange && !staged && !explicitFiles.length && !allFiles
+  ? changedFilesFromGit({ staged: true }) : changedFiles;
+const problems = [...check(records, baseline), ...budgetRevisions.flatMap((revision) =>
+  checkMonolithBudget(baseline, revision === "INDEX" ? localIndexFiles : changedFiles, [revision]))];
 if (problems.length) {
   console.error(`Quality gate failed with ${problems.length} issue(s):`);
   for (const problem of problems) console.error(`- ${problem}`);

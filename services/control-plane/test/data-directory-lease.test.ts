@@ -3,6 +3,8 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
+import { spawn } from "node:child_process";
+import { once } from "node:events";
 
 import { acquireDataDirectoryLease } from "../src/data-directory-lease.js";
 
@@ -43,6 +45,26 @@ test("Control Plane clears a stale lease when Windows reuses its PID", () => {
     assert.equal(lease.owner.port, 4110);
   } finally {
     lease.release();
+    fs.rmSync(dataDir, { recursive: true, force: true });
+  }
+});
+
+test("Control Plane recovers a lease whose PID was reused by another process", { skip: process.platform !== "win32" }, async () => {
+  const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "my-mate-other-reused-pid-"));
+  const lockDir = path.join(dataDir, ".control-plane.lock");
+  const child = spawn(process.execPath, ["-e", "setInterval(()=>{},1000)"], { windowsHide: true, stdio: "ignore" });
+  await once(child, "spawn");
+  fs.mkdirSync(lockDir);
+  try {
+    const owner = { owner_id: "live-owner", pid: child.pid, port: 4010, started_at: new Date().toISOString(), data_dir: path.resolve(dataDir) };
+    fs.writeFileSync(path.join(lockDir, "owner.json"), JSON.stringify(owner));
+    assert.throws(() => acquireDataDirectoryLease(dataDir, 4110), /MY_MATE_DATA_DIR_IN_USE/);
+    fs.writeFileSync(path.join(lockDir, "owner.json"), JSON.stringify({ ...owner, owner_id: "exited-owner", started_at: new Date(Date.now() - 120_000).toISOString() }));
+    const lease = acquireDataDirectoryLease(dataDir, 4110);
+    lease.release();
+    assert.equal(child.exitCode, null, "Recycled PID belongs to a different live process and must not be killed.");
+  } finally {
+    const exited = once(child, "exit"); child.kill(); await exited;
     fs.rmSync(dataDir, { recursive: true, force: true });
   }
 });

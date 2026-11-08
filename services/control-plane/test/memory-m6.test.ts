@@ -63,6 +63,23 @@ test("M6 background review is idempotent and follows assisted/autopilot policy",
   assert.equal(getMemory(autopilot.committed_memory_ids[0]!)?.source.origin, "background_review");
 });
 
+test("background review remains bound to its completed turn after another message arrives", async () => {
+  resetTestRoot();
+  const session = createSession({ title: "Anchored review", created_by: "memory-owner" });
+  const source = createSessionMessage({
+    session_id: session.session_id, role: "user", kind: "text",
+    content: { text: "以后请始终在工程报告中保留验证证据，使用中文并区分事实和假设。" },
+  });
+  createSessionMessage({
+    session_id: session.session_id, role: "user", kind: "text",
+    content: { text: "以后请始终改用英文输出工程报告，不要继续使用中文进行回复。" },
+  });
+  const review = await runBackgroundMemoryReview(session.session_id, { sourceMessageId: source.message_id });
+  assert.deepEqual(review.reviewed_message_ids, [source.message_id]);
+  assert.equal(review.committed_memory_ids.length, 1);
+  assert.match(getMemory(review.committed_memory_ids[0]!)!.content, /使用中文/u);
+});
+
 test("M6 event-driven review extracts checkpoint summaries once per trigger", async () => {
   resetTestRoot();
   const session = createSession({ title: "M6 event review", created_by: "memory-owner" });

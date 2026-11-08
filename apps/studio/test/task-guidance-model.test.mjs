@@ -1,7 +1,8 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 
-import { deriveTaskGuidance, taskGuidanceDirective } from "../src/task-guidance-model.js";
+import { cleanupRescanRequest, deriveTaskGuidance, taskGuidanceDirective } from "../src/task-guidance-model.js";
+import { createAppRenderHarness, createStudioState } from "./helpers/app-render-harness.mjs";
 
 function detail(input = {}) {
   return {
@@ -26,8 +27,116 @@ function detail(input = {}) {
     agent_dag_retry: input.agent_dag_retry || null,
     task_checkpoint: input.task_checkpoint || null,
     task_guide: input.task_guide || [],
+    conversation_actions: input.conversation_actions || [],
   };
 }
+
+test("a cleanup-only blocker prepares a scoped read-only rescan, not a stale approval", () => {
+  const current = detail({ session: { status: "waiting_human" }, task_checkpoint: { status: "waiting_human",
+    provider_state: { completion_contract: { status: "blocked", failed_action_ids: ["busy", "timed-out"] } } },
+    conversation_actions: [
+      { action_id: "scan", tool_name: "desktop_cleanup_scan", status: "succeeded", arguments: { target_path: "C:\\temp\\fixture", categories: ["user_temp"], min_age_hours: 24 }, result: { desktop_attested: true, plan_id: "plan" } },
+      ...["busy", "timed-out"].map((action_id) => ({ action_id, tool_name: "desktop_cleanup_execute", executor: "desktop", risk_level: "T3", status: "failed", error_code: action_id === "busy" ? "cleanup_plan_busy" : "tool_execution_failed", arguments: { plan_id: "plan" } })),
+    ],
+  });
+  const guidance = deriveTaskGuidance(current);
+  assert.equal(guidance.primaryAction, "prepare-cleanup-rescan");
+  assert.equal(guidance.primaryLabel, "Rescan cleanup");
+  const request = cleanupRescanRequest(current);
+  assert.ok(request.includes('"min_age_hours":24'));
+  assert.ok(request.includes('"categories":["user_temp"]'));
+  assert.match(request, /不调用 desktop_cleanup_execute/u);
+  const state = createStudioState({ workspaceDetail: current, planner: { intent: "" } });
+  let saves = 0;
+  const harness = createAppRenderHarness({ functions: ["prepareCleanupRescan"], state,
+    exclude: ["render", "saveTaskComposerContinuity"], globals: { cleanupRescanRequest, deriveTaskGuidance,
+      render: () => {}, saveTaskComposerContinuity: () => { saves += 1; }, document: { querySelector: () => null } } });
+  harness.fns.prepareCleanupRescan();
+  assert.equal(state.planner.intent, request);
+  assert.equal(saves, 1);
+  state.planner.intent = "Existing user draft";
+  harness.fns.prepareCleanupRescan();
+  assert.equal(state.planner.intent, "Existing user draft");
+  assert.match(state.planner.error, /existing draft is preserved/u);
+  assert.equal(saves, 1);
+  assert.notEqual(deriveTaskGuidance({ ...current, pending_approvals: [{}] }).primaryAction, "prepare-cleanup-rescan");
+  assert.notEqual(deriveTaskGuidance({ ...current, agent_dag: { status: "running" } }).primaryAction, "prepare-cleanup-rescan");
+  current.task_checkpoint.provider_state.completion_contract.failed_action_ids.push("other-blocker");
+  assert.equal(cleanupRescanRequest(current), null);
+  assert.notEqual(deriveTaskGuidance(current).primaryAction, "prepare-cleanup-rescan");
+});
+
+test("an active cleanup approval only offers focus, never renderer authorization", () => {
+  const current = detail({ session: { status: "running" }, conversation_actions: [{ tool_name: "desktop_cleanup_execute", status: "pending_approval" }] });
+  assert.equal(deriveTaskGuidance(current).primaryAction, "focus-cleanup-confirmation");
+  assert.equal(deriveTaskGuidance(current).decisionKind, "cleanup_confirmation");
+});
+
+test("durable paused DAG outranks completed checkpoints and stale session or node projections", () => {
+  for (const status of ["waiting_human", "running", "completed", "failed"]) {
+    for (const checkpointStatus of ["completed", "failed"]) {
+      const paused = detail({
+        session: { status, metadata: { latest_orchestrator_intent: "agent_dag_paused" } },
+        agent_dag: { dag_id: "paused-dag", status: "paused" },
+        agent_delegations: [{ status: "completed" }, { status: "queued" }],
+        task_checkpoint: { status: checkpointStatus, provider_state: { completion_contract: { status: "satisfied" } } },
+        latest_run: { status: "completed" },
+      });
+      const guidance = deriveTaskGuidance(paused);
+      assert.equal(guidance.statusKey, "paused");
+      assert.equal(guidance.statusLabel, "Paused");
+      assert.equal(guidance.phase, "paused");
+      assert.equal(guidance.stage.id, "run");
+      assert.equal(guidance.signals[0].value, "Paused");
+      assert.equal(guidance.primaryAction, "view-task-progress");
+    }
+  }
+});
+
+test("compact pause intent gives guidance Paused until an explicit resumed DAG supersedes it", () => {
+  const paused = detail({ session: { status: "running", metadata: { latest_orchestrator_intent: "agent_dag_paused" } },
+    task_checkpoint: { status: "completed" } });
+  assert.equal(deriveTaskGuidance(paused).statusKey, "paused");
+  assert.equal(deriveTaskGuidance({ ...paused, agent_dag: { dag_id: "resumed", status: "running" } }).statusKey, "in_progress");
+});
+
+test("a pending current-step Gate stays actionable when the downstream budget is exhausted", () => {
+  const current = detail({ session: { status: "waiting_human" },
+    agent_dag: { dag_id: "dag", status: "waiting_human", blocking_reason: { code: "budget_exhausted", message: "Budget reached" } },
+    agent_dag_gates: [{ dag_id: "dag", status: "pending", prompt: "Accept the work or describe the changes." }] });
+  const guidance = deriveTaskGuidance(current);
+  assert.equal(guidance.primaryAction, "review-task-gate");
+  assert.equal(guidance.decisionKind, "runtime_decision");
+  assert.equal(guidance.detail, "Accept the work or describe the changes.");
+  assert.equal(current.agent_dag.blocking_reason.code, "budget_exhausted");
+  assert.equal(deriveTaskGuidance({ ...current, agent_dag_gates: [{ dag_id: "other", status: "pending" }] }).decisionKind, "budget_limit");
+  assert.equal(deriveTaskGuidance({ ...current, agent_dag_gates: [{ dag_id: "dag", status: "resolved" }] }).decisionKind, "budget_limit");
+});
+
+test("a DAG budget pause does not ask to approve its already confirmed plan", () => {
+  const current = detail({
+    session: { status: "waiting_human" },
+    agent_dag: { dag_id: "budget-dag", status: "waiting_human", blocking_reason: { code: "budget_exhausted", message: "The DAG exhausted its token budget." } },
+    workspace_state: { latest_proposal_status: "confirmed" },
+    task_checkpoint: { status: "waiting_human", reason: "waiting_approval", next_action: "Approve the plan to start." },
+    agent_delegations: [{ status: "completed" }, { status: "queued" }],
+  });
+  const guidance = deriveTaskGuidance(current);
+  assert.equal(guidance.statusKey, "needs_decision");
+  assert.equal(guidance.title, "Workflow budget reached");
+  assert.equal(guidance.primaryAction, "view-task-progress");
+  assert.equal(guidance.decisionKind, "budget_limit");
+});
+
+test("active DAG outranks old completed or blocked conversation state while real approvals stay actionable", () => {
+  for (const status of ["completed", "failed", "waiting_human"]) {
+    const active = detail({ session: { status }, agent_dag: { dag_id: "active", status: "running" },
+      latest_run: { status: "completed" }, agent_delegations: [{ status: "completed" }],
+      task_checkpoint: { status: "waiting_human", provider_state: { completion_contract: { status: "blocked" } } } });
+    assert.equal(deriveTaskGuidance(active).statusKey, "in_progress");
+    assert.equal(deriveTaskGuidance({ ...active, pending_approvals: [{}] }).statusKey, "needs_decision");
+  }
+});
 
 test("a current DAG authorization gate takes precedence over an old failed main reply and queued summary", () => {
   const current = detail({
@@ -56,6 +165,71 @@ test("a saved conversation resumes through guidance without inventing an Inbox d
   const completed = { ...paused, agent_dag: { dag_id: "completed", status: "completed", nodes: [] } };
   assert.notEqual(deriveTaskGuidance(completed).primaryAction, "resume-task-checkpoint");
   assert.notEqual(deriveTaskGuidance({ ...paused, session: { ...paused.session, status: "cancelled" } }).primaryAction, "resume-task-checkpoint");
+});
+
+test("a new checkpoint owns recovery after a completed DAG without bypassing current execution or review boundaries", () => {
+  const current = detail({
+    session: { session_id: "followup", status: "completed" },
+    agent_dag: { dag_id: "old", session_id: "followup", status: "completed", source_message_id: "old-user", updated_at: "2026-10-09T01:00:00Z" },
+    latest_run: { status: "completed" },
+    agent_delegations: [{ status: "completed" }],
+    mission_spec_contract: { executionContract: { status: "awaiting_acceptance" } },
+    task_checkpoint: { session_id: "followup", status: "resumable", source_user_message_id: "new-user", created_at: "2026-10-09T02:00:00Z" },
+  });
+  for (const last_error_code of ["conversation_manual_interrupt", "conversation_provider_timeout", "conversation_provider_http_error"]) {
+    current.task_checkpoint.last_error_code = last_error_code;
+    assert.equal(deriveTaskGuidance(current).primaryAction, "resume-task-checkpoint");
+    assert.equal(deriveTaskGuidance(structuredClone(current)).statusKey, "paused");
+  }
+  const checkpoint = current.task_checkpoint;
+  for (const overrides of [
+    { source_user_message_id: "old-user" },
+    { created_at: "2026-10-09T00:00:00Z" },
+    { session_id: "foreign" },
+  ]) {
+    assert.notEqual(deriveTaskGuidance({ ...current, task_checkpoint: { ...checkpoint, ...overrides } }).primaryAction, "resume-task-checkpoint");
+  }
+  assert.equal(deriveTaskGuidance(current, { activeConversation: true }).statusKey, "in_progress");
+  for (const status of ["paused", "running", "waiting_human", "failed", "cancelled"]) {
+    assert.notEqual(deriveTaskGuidance({ ...current, agent_dag: { ...current.agent_dag, status } }).primaryAction, "resume-task-checkpoint");
+  }
+  for (const status of ["failed", "cancelled"]) {
+    assert.notEqual(deriveTaskGuidance({ ...current, session: { ...current.session, status } }).primaryAction, "resume-task-checkpoint");
+  }
+  assert.notEqual(deriveTaskGuidance({ ...current, pending_approvals: [{}] }).primaryAction, "resume-task-checkpoint");
+  assert.notEqual(deriveTaskGuidance({ ...current, pending_human_inputs: [{}] }).primaryAction, "resume-task-checkpoint");
+  assert.notEqual(deriveTaskGuidance({ ...current, workspace_change_set: { status: "pending" } }).primaryAction, "resume-task-checkpoint");
+  current.session.status = "waiting_human";
+  checkpoint.status = "in_progress";
+  assert.equal(deriveTaskGuidance(current).statusKey, "in_progress");
+  checkpoint.status = "completed";
+  assert.equal(deriveTaskGuidance(current).statusKey, "completed");
+});
+
+test("historical verification stays intact while a newer interrupted turn owns Continue", () => {
+  const current = detail({
+    session: { session_id: "followup", status: "waiting_human" },
+    agent_dag: { dag_id: "old", session_id: "followup", status: "completed", source_message_id: "old-user", updated_at: "2026-10-09T11:29:57.793Z" },
+    mission_spec_contract: { executionContract: { status: "awaiting_acceptance" } },
+    agent_delegations: [
+      { dag_id: "old", node_id: "gate", status: "completed", acceptance_result: { status: "pending" } },
+      { dag_id: "old", node_id: "reviewer", status: "completed", acceptance_result: { status: "verified" } },
+    ],
+    task_checkpoint: { session_id: "followup", status: "resumable", reason: "manual_interrupt", source_user_message_id: "new-user", created_at: "2026-10-09T11:30:00.671Z" },
+  });
+  const original = structuredClone(current);
+  assert.equal(deriveTaskGuidance(current).primaryAction, "resume-task-checkpoint");
+  assert.deepEqual(current, original);
+  for (const overrides of [
+    { source_user_message_id: "old-user" },
+    { created_at: "2026-10-09T11:29:50Z" },
+    { session_id: "foreign" },
+  ]) {
+    const guidance = deriveTaskGuidance({ ...current, task_checkpoint: { ...current.task_checkpoint, ...overrides } });
+    assert.equal(guidance.phase, "verification");
+    assert.equal(guidance.primaryAction, "view-task-progress");
+  }
+  assert.equal(deriveTaskGuidance({ ...current, agent_dag: { ...current.agent_dag, source_message_id: null } }).primaryAction, "resume-task-checkpoint");
 });
 
 test("checkpoint status takes precedence over stale task-state projections", () => {
@@ -129,6 +303,23 @@ test("checkpoint status takes precedence over stale task-state projections", () 
     const guidance = deriveTaskGuidance(input);
     for (const [key, value] of Object.entries(expected)) assert.equal(guidance[key], value, name);
   }
+});
+
+test("historical planning-contract failure is shown as a recoverable decision", () => {
+  const guidance = deriveTaskGuidance(detail({
+    session: { status: "failed" },
+    task_checkpoint: {
+      status: "failed",
+      last_error_code: "conversation_dag_proposal_required",
+      next_action: "Review the planning blocker and retry or switch models.",
+    },
+  }));
+  assert.equal(guidance.phase, "decision");
+  assert.equal(guidance.statusLabel, "Needs your decision");
+  assert.equal(guidance.tone, "warn");
+  assert.equal(guidance.primaryAction, "review-task-conversation");
+  assert.equal(guidance.primaryLabel, "Review blocker");
+  assert.equal(guidance.decisionKind, "planning_contract");
 });
 
 test("task guidance prioritizes blocking human decisions", () => {
@@ -611,7 +802,7 @@ test("review-first autonomy replaces execution with plan review", () => {
 
 test("unchecked completed results recommend one quality action", () => {
   const guidance = deriveTaskGuidance(
-    detail({ latest_run: { status: "completed" }, artifacts: [{ artifact_id: "artifact-1" }] }),
+    detail({ latest_run: { run_id: "run-quality", status: "completed" }, artifacts: [{ artifact_id: "artifact-1" }] }),
     { quality: { state: "unchecked" } },
   );
   assert.equal(guidance.primaryAction, "check-task-quality");
@@ -620,6 +811,18 @@ test("unchecked completed results recommend one quality action", () => {
   assert.equal(guidance.statusLabel, "Completed");
   assert.equal(guidance.stage.id, "done");
   assert.match(guidance.detail, /does not block delivery/);
+});
+
+test("completed delegated responses without a legacy Run do not offer an unavailable quality check", () => {
+  const current = detail({ session: { status: "completed" }, agent_dag: { dag_id: "delegated", status: "completed" },
+    task_checkpoint: { status: "completed", provider_state: { completion_contract: { status: "satisfied" } } } });
+  const guidance = deriveTaskGuidance(current, { quality: { state: "unchecked" } });
+  assert.equal(guidance.primaryAction, "review-task-conversation");
+  assert.equal(guidance.primaryLabel, "Review response");
+  assert.equal(guidance.statusLabel, "Completed");
+  assert.doesNotMatch(guidance.detail, /quality check is available/iu);
+  current.selected_run_id = "run-quality";
+  assert.equal(deriveTaskGuidance(current, { quality: { state: "unchecked" } }).primaryAction, "check-task-quality");
 });
 
 test("completed results require human quality review only for review or partial evidence", () => {

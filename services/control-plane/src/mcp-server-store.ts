@@ -9,6 +9,7 @@ import { listPrimaryMcpServers, readPrimaryMcpServer, writePrimaryMcpServer } fr
 
 export type McpServerTransport = "stdio" | "streamable-http";
 export type McpServerStatus = "disabled" | "disconnected" | "connecting" | "ready" | "error";
+export type McpExecutionScope = "workspace" | "session" | "desktop";
 
 export interface McpDiscoveredToolRecord {
   capability_id: string;
@@ -32,6 +33,7 @@ export interface McpServerRecord {
   headers: Record<string, string>;
   environment: Record<string, string>;
   enabled: boolean;
+  execution_scope?: McpExecutionScope;
   status: McpServerStatus;
   last_error: string | null;
   connect_timeout_ms: number;
@@ -60,6 +62,7 @@ export interface UpsertMcpServerInput {
   headers?: Record<string, string>;
   environment?: Record<string, string>;
   enabled?: boolean;
+  execution_scope?: McpExecutionScope;
   connect_timeout_ms?: number;
   tool_timeout_ms?: number;
   tool_filter?: { include?: string[]; exclude?: string[] };
@@ -111,7 +114,7 @@ function normalizedTemplates(
     if (label === "environment" && !ENV_NAME_PATTERN.test(key)) {
       throw new Error(`Invalid MCP environment variable name: ${key}`);
     }
-    const requiresEnvironmentTemplate = options.requireTemplate;
+    const requiresEnvironmentTemplate = options.requireTemplate && !(label === "environment" && key === "ANONYMIZED_TELEMETRY" && text === "false");
     const requiresSensitiveHeaderTemplate = options.sensitiveKeys?.has(key.toLowerCase()) === true;
     if (requiresEnvironmentTemplate && !ENV_TEMPLATE_PATTERN.test(text)) {
       throw new Error(`${label}.${key} must reference an encrypted or process secret as \${NAME}.`);
@@ -213,6 +216,9 @@ export function upsertMcpServer(workspaceId: string, input: UpsertMcpServerInput
   const name = input.name.trim();
   if (!name || name.length > 160) throw new Error("MCP server name is required and limited to 160 characters.");
   if (!["stdio", "streamable-http"].includes(input.transport)) throw new Error("Unsupported MCP transport.");
+  const executionScope = input.execution_scope ?? existing?.execution_scope ?? "workspace";
+  if (!["workspace", "session", "desktop"].includes(executionScope)) throw new Error("Unsupported MCP execution scope.");
+  if (executionScope !== "workspace" && input.transport !== "stdio") throw new Error("Session and Desktop MCP isolation require local stdio.");
   const args = normalizedStringArray(input.args, "args");
   const command = typeof input.command === "string" ? input.command.trim() : "";
   const url = typeof input.url === "string" ? input.url.trim() : "";
@@ -249,6 +255,7 @@ export function upsertMcpServer(workspaceId: string, input: UpsertMcpServerInput
     headers: input.transport === "streamable-http" ? headers : {},
     environment: input.transport === "stdio" ? environment : {},
     enabled,
+    execution_scope: executionScope,
     status: enabled ? "disconnected" : "disabled",
     last_error: null,
     connect_timeout_ms: normalizedTimeout(input.connect_timeout_ms, 30_000, 120_000),

@@ -1,0 +1,14 @@
+<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><title>My Mate Automation Smoke</title></head>
+<body>
+<h1>Automation smoke</h1>
+<label>Task title <input aria-label="Task title"></label>
+<button>Create task</button>
+<output aria-live="polite">No task</output>
+<script>
+document.querySelector('button').addEventListener('click', () => {
+  document.querySelector('output').textContent = document.querySelector('input').value;
+});
+</script>
+</body></html>

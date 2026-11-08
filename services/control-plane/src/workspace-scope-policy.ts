@@ -1,5 +1,7 @@
 export {
   DEFAULT_WORKSPACE_DENY_GLOBS,
+  isSensitiveWorkspacePath,
+  isWorkspaceConfigurationTemplate,
   assertWorkspacePathAllowed,
   matchesWorkspaceGlob,
   normalizeWorkspaceGlobs,

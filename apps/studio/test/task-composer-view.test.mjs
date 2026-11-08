@@ -25,6 +25,18 @@ test("composer view renders model and DAG as separate controls", () => {
   assert.match(route, /Workflow 0/);
 });
 
+test("model picker locks only while its own composer is busy", () => {
+  let planning = true;
+  const view = createTaskComposerView({ getPlanner: () => ({ planning }) });
+  const options = { conversationTargets: [
+    { connection: { connection_id: "deepseek", name: "DeepSeek" }, model: "deepseek-flash" },
+    { connection: { connection_id: "deepseek", name: "DeepSeek" }, model: "deepseek-v4-pro" },
+  ] };
+  assert.equal(view.renderConversationModelPicker(options).match(/ disabled/g)?.length, 2);
+  planning = false;
+  assert.doesNotMatch(view.renderConversationModelPicker(options), / disabled/);
+});
+
 test("composer keeps advanced Workflows collapsed and matches the selected route summary", () => {
   const directView = createTaskComposerView({
     getComposer: () => ({ routeMenuOpen: true }),

@@ -28,6 +28,7 @@ const PROXY_RULES: RouteRule[] = [
   { method: "GET", pattern: /^\/api\/templates\/[^/]+$/ },
   { method: "GET", pattern: /^\/api\/templates\/[^/]+\/export$/ },
   { method: "POST", pattern: /^\/api\/templates\/import$/ },
+  { method: "POST", pattern: /^\/api\/templates\/promote$/ },
   { method: "POST", pattern: /^\/api\/templates\/derive-from-shared$/ },
   { method: "GET", pattern: /^\/api\/templates\/[^/]+\/lineage$/ },
   { method: "PUT", pattern: /^\/api\/templates\/[^/]+$/ },
@@ -111,6 +112,8 @@ const PROXY_RULES: RouteRule[] = [
   { method: "PATCH", pattern: /^\/api\/schedules\/[^/]+$/ },
   { method: "DELETE", pattern: /^\/api\/schedules\/[^/]+$/ },
   { method: "GET", pattern: /^\/api\/schedules\/[^/]+\/runs$/ },
+  { method: "GET", pattern: /^\/api\/schedules\/[^/]+\/runs\/[^/]+$/ },
+  { method: "POST", pattern: /^\/api\/schedules\/[^/]+\/runs\/[^/]+\/cancel$/ },
   { method: "POST", pattern: /^\/api\/schedules\/[^/]+\/run$/ },
   { method: "GET", pattern: /^\/api\/notifications$/ },
   { method: "POST", pattern: /^\/api\/notifications\/[^/]+\/(?:read|dismiss)$/ },
@@ -122,6 +125,7 @@ const PROXY_RULES: RouteRule[] = [
   { method: "GET", pattern: /^\/api\/sessions\/[^/]+\/autopilot$/ },
   { method: "GET", pattern: /^\/api\/sessions\/[^/]+\/workspace-binding$/ },
   { method: "GET", pattern: /^\/api\/sessions\/[^/]+\/task-workspace$/ },
+  { method: "GET", pattern: /^\/api\/sessions\/[^/]+\/workspace-sandbox-file$/ },
   { method: "PUT", pattern: /^\/api\/sessions\/[^/]+\/autopilot$/ },
   { method: "POST", pattern: /^\/api\/sessions\/[^/]+\/autopilot\/(?:tick|pause|resume)$/ },
   { method: "POST", pattern: /^\/api\/sessions\/[^/]+\/(?:archive|unarchive|hide|unhide)$/ },
@@ -135,10 +139,15 @@ const PROXY_RULES: RouteRule[] = [
   { method: "GET", pattern: /^\/api\/sessions\/[^/]+\/compare$/ },
   { method: "GET", pattern: /^\/api\/sessions\/[^/]+\/stream$/ },
   { method: "GET", pattern: /^\/api\/sessions\/[^/]+\/messages$/ },
+  { method: "GET", pattern: /^\/api\/sessions\/[^/]+\/conversation-actions$/ },
+  { method: "GET", pattern: /^\/api\/sessions\/[^/]+\/human-interactions$/ },
+  { method: "POST", pattern: /^\/api\/sessions\/[^/]+\/human-interactions\/[^/]+\/respond$/ },
   { method: "POST", pattern: /^\/api\/sessions\/[^/]+\/messages$/ },
   { method: "GET", pattern: /^\/api\/sessions\/[^/]+\/memory-snapshot$/ },
   { method: "GET", pattern: /^\/api\/sessions\/[^/]+\/memory-reviews$/ },
   { method: "POST", pattern: /^\/api\/sessions\/[^/]+\/memory-review$/ },
+  { method: "GET", pattern: /^\/api\/memory-tools$/ },
+  { method: "POST", pattern: /^\/api\/memory-tools\/[^/]+$/ },
   { method: "GET", pattern: /^\/api\/memory-settings$/ },
   { method: "PUT", pattern: /^\/api\/memory-settings$/ },
   { method: "GET", pattern: /^\/api\/memory-observability$/ },
@@ -242,7 +251,7 @@ const PROXY_RULES: RouteRule[] = [
   { method: "GET", pattern: /^\/api\/mobile\/runs\/[^/]+$/ },
   { method: "GET", pattern: /^\/api\/mobile\/runs\/[^/]+\/follow-up$/ },
   { method: "GET", pattern: /^\/api\/approvals$/ },
-  { method: "POST", pattern: /^\/api\/approvals\/[^/]+\/(?:approve|reject)$/ },
+  { method: "POST", pattern: /^\/api\/approvals\/[^/]+\/(?:approve|reject|reconcile)$/ },
   { method: "GET", pattern: /^\/api\/runtime\/workspace-change-sets(?:\/[^/]+)?$/ },
   { method: "POST", pattern: /^\/api\/runtime\/workspace-change-sets\/[^/]+\/(?:apply|reject)$/ },
   { method: "GET", pattern: /^\/api\/human-inputs$/ },
@@ -309,6 +318,7 @@ function copyHeaders(
       /^\/api\/runs\/[^/]+\/reruns$/.test(getOriginalPath(req)) ||
       /^\/api\/runs\/[^/]+\/nodes\/[^/]+\/recovery-replays$/.test(getOriginalPath(req)) ||
       /^\/api\/sessions\/bulk-archive$/.test(getOriginalPath(req))
+      || /^\/api\/schedules\/[^/]+\/run$/.test(getOriginalPath(req))
     )
   ) {
     headers.set("idempotency-key", idempotencyKey);
@@ -378,6 +388,8 @@ async function proxyToControlPlane(
     if (contentDisposition) res.setHeader("content-disposition", contentDisposition);
     const cacheControl = upstream.headers.get("cache-control");
     if (cacheControl) res.setHeader("cache-control", cacheControl);
+    const contentTypeOptions = upstream.headers.get("x-content-type-options");
+    if (contentTypeOptions) res.setHeader("x-content-type-options", contentTypeOptions);
     const serverTiming = upstream.headers.get("server-timing");
     if (serverTiming) res.setHeader("server-timing", serverTiming);
     const projectionCache = upstream.headers.get("x-my-mate-session-projection-cache");

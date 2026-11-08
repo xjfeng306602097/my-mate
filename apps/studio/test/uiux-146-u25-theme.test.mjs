@@ -17,10 +17,10 @@ function runThemeScript(stored, { throws = false } = {}) {
   return attributes["data-ui-theme"];
 }
 
-test("the calm theme loads after every other stylesheet, with its switch in the head", () => {
+test("the calm foundation and award experience layer load last, with their switch in the head", () => {
   const html = read("index.html");
   const links = [...html.matchAll(/href="\/src\/([^"?]+)\?/gu)].map((match) => match[1]);
-  assert.equal(links.at(-1), "styles/theme-calm.css");
+  assert.deepEqual(links.slice(-2), ["styles/theme-calm.css", "styles/award-ui.css"]);
   assert.match(html, /<script src="\/src\/ui-theme\.js\?v=[^"]+"><\/script>\s*<\/head>/u, "a classic script in the head applies the theme before the first paint");
 });
 
@@ -35,4 +35,11 @@ test("the theme is on by default and the previous look is one stored choice away
   assert.match(css, /\.primary \{[^}]*background: var\(--color-ink\)/u);
   assert.match(css, /--shadow-soft:/u);
   assert.doesNotMatch(css, /font-weight:\s*(?:650|700|800|900)/u);
+});
+
+test("light conversation code pairs a readable foreground with its background without changing highlighted code palettes", () => {
+  const css = read("src/styles/theme-calm.css");
+  assert.match(css, /\.conversation-markdown pre \{[^}]*background: var\(--color-surface-sunken\); color: var\(--color-text\)/u);
+  assert.match(css, /\.conversation-markdown pre code \{[^}]*background: transparent; color: inherit/u);
+  assert.match(css, /\.conversation-markdown \.artifact-code-block pre,\s*\.conversation-markdown \.artifact-mermaid-source \{ background: #101828; color: #e4e7ec; \}/u);
 });

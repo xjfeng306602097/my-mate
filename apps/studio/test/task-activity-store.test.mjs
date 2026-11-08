@@ -12,9 +12,10 @@ import {
 } from "../src/task-activity-store.js";
 
 test("Task Activity filter transitions keep the disclosure open and reject unknown filters", () => {
-  const selected = selectTaskActivityFilter({ taskTimelineExpanded: false }, "workflows");
+  const selected = selectTaskActivityFilter({ taskTimelineExpanded: false, taskTimelineShowAll: true }, "workflows");
   assert.equal(selected.taskTimelineFilter, "workflows");
   assert.equal(selected.taskTimelineExpanded, true);
+  assert.equal(selected.taskTimelineShowAll, false);
   assert.equal(normalizeTaskActivityFilter("unknown"), "all");
   assert.equal(setTaskActivityExpanded(selected, false).taskTimelineExpanded, false);
 });

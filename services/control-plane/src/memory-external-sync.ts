@@ -231,7 +231,7 @@ function normalizeItem(value: unknown): MemoryExternalItem {
     throw new MemoryStoreError("memory_external_invalid", "External item must be an object.");
   }
   const raw = value as Record<string, unknown>;
-  const kind = new Set<MemoryKind>(["preference", "fact", "convention", "decision", "lesson"]).has(raw.kind as MemoryKind)
+  const kind = new Set<MemoryKind>(["preference", "fact", "convention", "decision", "lesson", "feedback", "reference"]).has(raw.kind as MemoryKind)
     ? raw.kind as MemoryKind
     : "fact";
   return {

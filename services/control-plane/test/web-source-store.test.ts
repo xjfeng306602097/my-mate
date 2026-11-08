@@ -9,7 +9,7 @@ import {
   registerWebSources,
   resolveWebCitations,
 } from "../src/web-source-store.js";
-import { resetTestRoot } from "./helpers.js";
+import { getJson, resetTestRoot, startTestServer } from "./helpers.js";
 
 function action(sessionId: string, toolName: string, result: Record<string, unknown>, args: Record<string, unknown> = {}) {
   const running = createConversationAction({
@@ -71,6 +71,23 @@ test("registers fetch and browser sources with usability labels and resolves cit
   });
 });
 
+test("resolves structured source references and JSON-escaped registered URLs", () => {
+  resetTestRoot();
+  const session = createSession({ initial_message: "research", created_by: "test" });
+  const fetched = registerWebSources({ session, action: action(session.session_id, "web_fetch", {
+    ok: true, url: "https://example.test/structured", title: "Structured article", content: "Readable structured evidence that is long enough to be usable. ".repeat(4), content_type: "text/html",
+  }, { url: "https://example.test/structured" }) });
+  const source = fetched.sources[0]!;
+  const resolved = resolveWebCitations(session, {
+    text: `{"source_ref":"${source.label}","url":"${source.url}\\",}`,
+  });
+  const checks = resolved.citation_check as Record<string, unknown>;
+  assert.equal(checks.cited, 2);
+  assert.deepEqual(checks.unknown_labels, []);
+  assert.deepEqual(checks.unregistered_urls, []);
+  assert.deepEqual((resolved.citations as Array<Record<string, unknown>>).map((citation) => citation.kind), ["structured_ref", "url"]);
+});
+
 test("child sessions use the root source registry", () => {
   resetTestRoot();
   const parent = createSession({ initial_message: "parent", created_by: "test" });
@@ -82,4 +99,36 @@ test("child sessions use the root source registry", () => {
     ok: true, url: "https://example.test/root", title: "Root", content: "Root evidence content that is sufficiently long. ".repeat(4),
   }, { url: "https://example.test/root" }) });
   assert.equal(listWebSources(parent.session_id)[0]?.label, registered.sources[0]?.label);
+});
+
+test("Web source routes share child evidence with its root and reject unrelated session reads", async () => {
+  resetTestRoot();
+  const parent = createSession({ initial_message: "parent", created_by: "test" });
+  const child = createSession({ initial_message: "child", created_by: "test" });
+  const unrelated = createSession({ initial_message: "unrelated", created_by: "test" });
+  child.metadata = { ...child.metadata, parent_session_id: parent.session_id };
+  saveSession(child);
+  const registered = registerWebSources({ session: child, action: action(child.session_id, "web_fetch", {
+    ok: true, url: "https://example.test/root", title: "Root", content: "Root evidence content that is sufficiently long. ".repeat(4),
+  }, { url: "https://example.test/root" }) });
+  const sourceId = registered.sources[0]!.source_id;
+  const server = await startTestServer();
+  try {
+    for (const session of [parent, child]) {
+      const listed = await getJson(`${server.baseUrl}/api/sessions/${session.session_id}/web-sources?usability=usable`);
+      assert.equal(listed.status, 200);
+      assert.equal(listed.body.root_session_id, parent.session_id);
+      assert.deepEqual(listed.body.sources.map((source: { source_id: string }) => source.source_id), [sourceId]);
+      const read = await getJson(`${server.baseUrl}/api/web-sources/${sourceId}?session_id=${session.session_id}`);
+      assert.equal(read.status, 200);
+      assert.equal(read.body.source.source_id, sourceId);
+    }
+    const filtered = await getJson(`${server.baseUrl}/api/sessions/${child.session_id}/web-sources?usability=empty`);
+    assert.equal(filtered.body.count, 0);
+    assert.equal((await getJson(`${server.baseUrl}/api/web-sources/${sourceId}`)).status, 400);
+    assert.equal((await getJson(`${server.baseUrl}/api/web-sources/${sourceId}?session_id=${unrelated.session_id}`)).status, 404);
+    assert.equal((await getJson(`${server.baseUrl}/api/sessions/missing/web-sources`)).status, 404);
+  } finally {
+    await server.close();
+  }
 });

@@ -9,6 +9,8 @@ export interface AgentDagBudgetVector {
   tool_rounds: number;
   runtime_seconds: number;
   tokens: number;
+  /** Estimated USD for the reserved or consumed work, when pricing is known. */
+  cost_usd?: number;
 }
 
 export interface AgentDagBudgetReservation {
@@ -54,7 +56,7 @@ export interface AgentDagBudgetReservationInput {
   reserved: Partial<AgentDagBudgetVector>;
   /** Consumed counters already persisted on the DAG. */
   usage?: Partial<AgentDagBudgetVector>;
-  limits: AgentDagBudgetVector;
+  limits: Omit<AgentDagBudgetVector, "tokens"> & { tokens?: number };
   ttlMs?: number;
   now?: string;
   reservationId?: string;
@@ -83,13 +85,20 @@ function nonNegative(value: unknown): number {
   return Number.isFinite(parsed) ? Math.max(0, Math.floor(parsed)) : 0;
 }
 
+function nonNegativeMoney(value: unknown): number {
+  const parsed = Number(value);
+  return Number.isFinite(parsed) ? Math.max(0, parsed) : 0;
+}
+
 function vector(value: Partial<AgentDagBudgetVector> | null | undefined): AgentDagBudgetVector {
-  return {
+  const normalized: AgentDagBudgetVector = {
     agent_runs: nonNegative(value?.agent_runs),
     tool_rounds: nonNegative(value?.tool_rounds),
     runtime_seconds: nonNegative(value?.runtime_seconds),
     tokens: nonNegative(value?.tokens),
   };
+  if (value && Object.prototype.hasOwnProperty.call(value, "cost_usd")) normalized.cost_usd = nonNegativeMoney(value.cost_usd);
+  return normalized;
 }
 
 function asRow(value: unknown): Record<string, unknown> {
@@ -141,6 +150,7 @@ function isoNow(value?: string): string {
 
 function rowToReservation(row: Record<string, unknown>): AgentDagBudgetReservation {
   const actualPresent = row.actual_agent_runs !== null && row.actual_agent_runs !== undefined;
+  const reservedCost = nonNegativeMoney(row.reserved_cost_usd);
   return {
     reservation_id: String(row.reservation_id),
     workspace_id: String(row.workspace_id),
@@ -158,12 +168,14 @@ function rowToReservation(row: Record<string, unknown>): AgentDagBudgetReservati
       tool_rounds: nonNegative(row.reserved_tool_rounds),
       runtime_seconds: nonNegative(row.reserved_runtime_seconds),
       tokens: nonNegative(row.reserved_tokens),
+      cost_usd: reservedCost,
     },
     actual: actualPresent ? {
       agent_runs: nonNegative(row.actual_agent_runs),
       tool_rounds: nonNegative(row.actual_tool_rounds),
       runtime_seconds: nonNegative(row.actual_runtime_seconds),
       tokens: nonNegative(row.actual_tokens),
+      cost_usd: nonNegativeMoney(row.actual_cost_usd),
     } : null,
     created_at: String(row.created_at),
     expires_at: String(row.expires_at),
@@ -173,13 +185,21 @@ function rowToReservation(row: Record<string, unknown>): AgentDagBudgetReservati
   };
 }
 
+function sameBudgetVector(left: AgentDagBudgetVector, right: AgentDagBudgetVector): boolean {
+  return left.agent_runs === right.agent_runs
+    && left.tool_rounds === right.tool_rounds
+    && left.runtime_seconds === right.runtime_seconds
+    && left.tokens === right.tokens
+    && nonNegativeMoney(left.cost_usd) === nonNegativeMoney(right.cost_usd);
+}
+
 function sameDispatchBinding(left: AgentDagDispatchBinding, right: AgentDagDispatchBinding): boolean {
   return JSON.stringify(left) === JSON.stringify(right);
 }
 
 function assertSameRequest(existing: AgentDagBudgetReservation, input: AgentDagBudgetReservationInput): void {
   const requested = vector(input.reserved);
-  if (existing.owner_id !== input.ownerId || existing.node_id !== (input.nodeId || null) || existing.execution_generation !== (input.executionGeneration == null ? null : nonNegative(input.executionGeneration)) || Object.keys(existing.reserved).some((key) => existing.reserved[key as keyof AgentDagBudgetVector] !== requested[key as keyof AgentDagBudgetVector])) {
+  if (existing.owner_id !== input.ownerId || existing.node_id !== (input.nodeId || null) || existing.execution_generation !== (input.executionGeneration == null ? null : nonNegative(input.executionGeneration)) || !sameBudgetVector(existing.reserved, requested)) {
     throw Object.assign(new Error("Budget reservation idempotency key was reused with a different request."), { code: "agent_dag_budget_idempotency_conflict" });
   }
 }
@@ -187,16 +207,23 @@ function assertSameRequest(existing: AgentDagBudgetReservation, input: AgentDagB
 function assertSameRequestShape(existing: AgentDagBudgetReservation, input: AgentDagBudgetReservationInput): void {
   const requested = vector(input.reserved);
   if (existing.node_id !== (input.nodeId || null) || existing.execution_generation !== (input.executionGeneration == null ? null : nonNegative(input.executionGeneration)) ||
-    Object.keys(existing.reserved).some((key) => existing.reserved[key as keyof AgentDagBudgetVector] !== requested[key as keyof AgentDagBudgetVector])) {
+    !sameBudgetVector(existing.reserved, requested)) {
     throw Object.assign(new Error("Budget reservation idempotency key was reused with a different request."), { code: "agent_dag_budget_idempotency_conflict" });
   }
 }
 
-function hasDurableAgentRun(database: BudgetDatabase, dagId: string, nodeId: string | null, executionGeneration: number | null): boolean {
-  if (!nodeId || executionGeneration === null) return false;
-  return database.prepare(`SELECT metadata_json FROM relational_agent_runs
-    WHERE workflow_run_id=? AND dag_id=? AND node_id=?`).all(dagId, dagId, nodeId)
-    .some((candidate) => Number(agentRunRuntimeMetadata(asRow(candidate)).execution_generation || 0) === executionGeneration);
+function hasDurableAgentRun(database: BudgetDatabase, dagId: string, nodeId: string | null, executionGeneration: number | null, reservationId?: string): boolean {
+  if (executionGeneration === null) return false;
+  const candidates = nodeId
+    ? database.prepare(`SELECT metadata_json FROM relational_agent_runs
+      WHERE workflow_run_id=? AND dag_id=? AND node_id=?`).all(dagId, dagId, nodeId)
+    : database.prepare(`SELECT metadata_json FROM relational_agent_runs
+      WHERE workflow_run_id=? AND node_id IS NULL`).all(dagId);
+  return candidates.some((candidate) => {
+    const metadata = agentRunRuntimeMetadata(asRow(candidate));
+    return Number(metadata.execution_generation || 0) === executionGeneration &&
+      (nodeId !== null || !reservationId || metadata.budget_reservation_id === reservationId);
+  });
 }
 
 function reclaimInDatabase(database: BudgetDatabase, now: string): number {
@@ -209,7 +236,7 @@ function reclaimInDatabase(database: BudgetDatabase, now: string): number {
     // it does prove that a replacement runner cannot safely replay this
     // reservation after TTL. Keep this ambiguous recovery state fail-closed
     // until a fenced recovery path can reconcile a durable turn receipt.
-    if (hasDurableAgentRun(database, String(record.dag_id), record.node_id == null ? null : String(record.node_id), record.execution_generation == null ? null : nonNegative(record.execution_generation))) continue;
+    if (hasDurableAgentRun(database, String(record.dag_id), record.node_id == null ? null : String(record.node_id), record.execution_generation == null ? null : nonNegative(record.execution_generation), String(record.reservation_id))) continue;
     const result = database.prepare(`UPDATE relational_agent_dag_budget_reservations
       SET status='expired', released_at=?, release_reason='reservation_ttl_expired'
       WHERE reservation_id=? AND status='reserved' AND dispatched_at IS NULL`).run(now, String(record.reservation_id));
@@ -281,9 +308,13 @@ export function reserveAgentDagBudgetInDatabase(database: BudgetDatabase, input:
     } catch {
       throw Object.assign(new Error("DAG budget reservation found invalid durable DAG state."), { code: "agent_dag_budget_state_invalid" });
     }
-    const used = vector(state.budget_usage && typeof state.budget_usage === "object" && !Array.isArray(state.budget_usage)
-      ? state.budget_usage as Partial<AgentDagBudgetVector>
-      : undefined);
+    const budgetUsage = state.budget_usage && typeof state.budget_usage === "object" && !Array.isArray(state.budget_usage)
+      ? state.budget_usage as Partial<AgentDagBudgetVector> & { estimated_cost_usd?: unknown }
+      : undefined;
+    const used = vector(budgetUsage);
+    if (budgetUsage && Object.prototype.hasOwnProperty.call(budgetUsage, "estimated_cost_usd")) {
+      used.cost_usd = nonNegativeMoney(budgetUsage.estimated_cost_usd);
+    }
     const limits = vector(input.limits);
     reconcileDurableDispatches(database, dagId, state, now);
     reclaimInDatabase(database, now);
@@ -292,10 +323,13 @@ export function reserveAgentDagBudgetInDatabase(database: BudgetDatabase, input:
       COALESCE(SUM(CASE WHEN dispatched_at IS NULL THEN reserved_agent_runs ELSE 0 END),0) AS agent_runs,
       COALESCE(SUM(reserved_tool_rounds),0) AS tool_rounds,
       COALESCE(SUM(reserved_runtime_seconds),0) AS runtime_seconds,
-      COALESCE(SUM(reserved_tokens),0) AS tokens
+      COALESCE(SUM(reserved_tokens),0) AS tokens,
+      COALESCE(SUM(reserved_cost_usd),0) AS cost_usd
       FROM relational_agent_dag_budget_reservations WHERE dag_id=? AND status='reserved'`).get(dagId)));
     const exceedsWith = (active: AgentDagBudgetVector): boolean =>
-      (Object.keys(limits) as Array<keyof AgentDagBudgetVector>).some((key) => used[key] + active[key] + requested[key] > limits[key]);
+      (Object.keys(limits) as Array<keyof AgentDagBudgetVector>).some((key) =>
+        !(key === "tokens" && input.limits.tokens == null) &&
+        (used[key] ?? 0) + (active[key] ?? 0) + (requested[key] ?? 0) > (limits[key] ?? 0));
     const existingRow = database.prepare(`SELECT * FROM relational_agent_dag_budget_reservations WHERE dag_id=? AND idempotency_key=?`).get(dagId, idempotencyKey) as Record<string, unknown> | undefined;
     if (existingRow) {
       const existing = rowToReservation(existingRow);
@@ -317,7 +351,8 @@ export function reserveAgentDagBudgetInDatabase(database: BudgetDatabase, input:
       COALESCE(SUM(CASE WHEN dispatched_at IS NULL THEN reserved_agent_runs ELSE 0 END),0) AS agent_runs,
       COALESCE(SUM(reserved_tool_rounds),0) AS tool_rounds,
       COALESCE(SUM(reserved_runtime_seconds),0) AS runtime_seconds,
-      COALESCE(SUM(reserved_tokens),0) AS tokens
+      COALESCE(SUM(reserved_tokens),0) AS tokens,
+      COALESCE(SUM(reserved_cost_usd),0) AS cost_usd
       FROM relational_agent_dag_budget_reservations WHERE dag_id=? AND status='reserved'`).get(dagId));
     const active = vector(activeRow);
     if (exceedsWith(active)) return null;
@@ -327,12 +362,12 @@ export function reserveAgentDagBudgetInDatabase(database: BudgetDatabase, input:
     database.prepare(`INSERT INTO relational_agent_dag_budget_reservations(
       reservation_id,workspace_id,dag_id,owner_id,idempotency_key,node_id,execution_generation,claimed_at,status,
       reserved_agent_runs,reserved_tool_rounds,reserved_runtime_seconds,reserved_tokens,
-      created_at,expires_at
-    ) VALUES(?,?,?,?,?,?,?,?,'reserved',?,?,?,?,?,?)`).run(
+      reserved_cost_usd,created_at,expires_at
+    ) VALUES(?,?,?,?,?,?,?,?,'reserved',?,?,?,?,?,?,?)`).run(
       reservationId, workspaceId, dagId, ownerId, idempotencyKey,
       input.nodeId ? text(input.nodeId, "nodeId") : null,
       input.executionGeneration == null ? null : nonNegative(input.executionGeneration), now,
-      requested.agent_runs, requested.tool_rounds, requested.runtime_seconds, requested.tokens,
+      requested.agent_runs, requested.tool_rounds, requested.runtime_seconds, requested.tokens, requested.cost_usd || 0,
       now, expiresAt,
     );
     return rowToReservation(asRow(database.prepare(`SELECT * FROM relational_agent_dag_budget_reservations WHERE reservation_id=?`).get(reservationId)));
@@ -430,7 +465,14 @@ export function enrichAgentDagBudgetDispatchBindingInDatabase(database: BudgetDa
   });
 }
 
-export function commitAgentDagBudgetReservationInDatabase(database: BudgetDatabase, input: { reservationId: string; ownerId: string; actual?: Partial<AgentDagBudgetVector>; now?: string }): AgentDagBudgetReservation | null {
+export function commitAgentDagBudgetReservationInDatabase(database: BudgetDatabase, input: {
+  reservationId: string;
+  ownerId: string;
+  actual?: Partial<AgentDagBudgetVector>;
+  /** Auxiliary calls may have provider usage but no provider price. */
+  accountingStatus?: "complete" | "partial" | "unavailable";
+  now?: string;
+}): AgentDagBudgetReservation | null {
   installWorkflowAgentDagBudgetReservationSchema(database);
   return database.transaction(() => {
     const now = isoNow(input.now);
@@ -441,7 +483,34 @@ export function commitAgentDagBudgetReservationInDatabase(database: BudgetDataba
     if (existing.status === "committed") return existing;
     if (existing.status !== "reserved" || Date.parse(existing.expires_at) <= Date.parse(now)) return null;
     const actual = vector(input.actual || existing.reserved);
-    database.prepare(`UPDATE relational_agent_dag_budget_reservations SET status='committed', actual_agent_runs=?, actual_tool_rounds=?, actual_runtime_seconds=?, actual_tokens=?, committed_at=? WHERE reservation_id=? AND status='reserved'`).run(actual.agent_runs, actual.tool_rounds, actual.runtime_seconds, actual.tokens, now, existing.reservation_id);
+    if (input.actual && !Object.prototype.hasOwnProperty.call(input.actual, "cost_usd")) {
+      actual.cost_usd = existing.reserved.cost_usd || 0;
+    }
+    database.prepare(`UPDATE relational_agent_dag_budget_reservations SET status='committed', actual_agent_runs=?, actual_tool_rounds=?, actual_runtime_seconds=?, actual_tokens=?, actual_cost_usd=?, committed_at=? WHERE reservation_id=? AND status='reserved'`).run(actual.agent_runs, actual.tool_rounds, actual.runtime_seconds, actual.tokens, actual.cost_usd === undefined ? 0 : actual.cost_usd, now, existing.reservation_id);
+    // Node reservations are projected from AgentRun receipts by the Runner.
+    // Auxiliary Main Agent calls have no graph node, so their committed receipt
+    // must advance the durable shared ledger here, in the same transaction as
+    // the reservation state transition.
+    if (existing.node_id === null) {
+      const dagRow = database.prepare("SELECT state_json FROM relational_agent_dags WHERE dag_id=?").get(existing.dag_id) as Record<string, unknown> | undefined;
+      const state = jsonObject(dagRow?.state_json);
+      const usage = asRow(state.budget_usage);
+      const add = (key: string, value: number) => usage[key] = nonNegative(usage[key]) + nonNegative(value);
+      add("agent_runs", actual.agent_runs);
+      add("tool_rounds", actual.tool_rounds);
+      add("runtime_seconds", actual.runtime_seconds);
+      add("tokens", actual.tokens);
+      const phase = existing.idempotency_key.startsWith("coordination:") ? "coordination_tokens" : "aggregation_tokens";
+      add(phase, actual.tokens);
+      usage.estimated_cost_usd = nonNegativeMoney(usage.estimated_cost_usd) + nonNegativeMoney(actual.cost_usd);
+      const priorTokens = nonNegative(usage.tokens) - nonNegative(actual.tokens);
+      const nextTokens = nonNegative(usage.tokens);
+      if (nextTokens <= 0) usage.cost_status = "unavailable";
+      else if (input.accountingStatus !== "complete" || priorTokens > 0 && usage.cost_status === "partial") usage.cost_status = "partial";
+      else usage.cost_status = "complete";
+      state.budget_usage = usage;
+      database.prepare("UPDATE relational_agent_dags SET state_json=?, updated_at=? WHERE dag_id=?").run(JSON.stringify(state), now, existing.dag_id);
+    }
     return rowToReservation(asRow(database.prepare(`SELECT * FROM relational_agent_dag_budget_reservations WHERE reservation_id=?`).get(existing.reservation_id)));
   });
 }
@@ -509,7 +578,11 @@ export function reconcileDispatchedAgentDagBudgetReservationsInDatabase(
         AND (dispatched_at IS NOT NULL OR dispatch_binding_json IS NOT NULL)`).all(workspaceId, dagId);
     const dagRow = asRow(database.prepare("SELECT state_json FROM relational_agent_dags WHERE workspace_id=? AND dag_id=?").get(workspaceId, dagId));
     const state = jsonObject(dagRow.state_json);
-    const durableUsage = vector(asRow(state.budget_usage));
+    const durableBudgetUsage = asRow(state.budget_usage);
+    const durableUsage = vector(durableBudgetUsage);
+    if (Object.prototype.hasOwnProperty.call(durableBudgetUsage, "estimated_cost_usd")) {
+      durableUsage.cost_usd = nonNegativeMoney(durableBudgetUsage.estimated_cost_usd);
+    }
     const released: string[] = [];
     const unknown: string[] = [];
     const reattach: string[] = [];
@@ -518,10 +591,17 @@ export function reconcileDispatchedAgentDagBudgetReservationsInDatabase(
       const durableRuns = reservation.node_id
         ? database.prepare(`SELECT agent_run_id,status,error_code,metadata_json,started_at,finished_at FROM relational_agent_runs
             WHERE workspace_id=? AND workflow_run_id=? AND dag_id=? AND node_id=?`).all(workspaceId, dagId, dagId, reservation.node_id)
-        : [];
-      const generationRuns = durableRuns.filter((row) =>
-        Number(agentRunRuntimeMetadata(asRow(row)).execution_generation || 0) === reservation.execution_generation,
-      );
+        : reservation.dispatch_binding
+          ? database.prepare(`SELECT agent_run_id,status,error_code,metadata_json,started_at,finished_at FROM relational_agent_runs
+              WHERE workspace_id=? AND workflow_run_id=? AND node_id IS NULL AND agent_run_id=?`).all(workspaceId, dagId, reservation.dispatch_binding.agent_run_id)
+          : [];
+      const generationRuns = durableRuns.filter((row) => {
+        const metadata = agentRunRuntimeMetadata(asRow(row));
+        if (metadata.execution_generation != null) return Number(metadata.execution_generation) === reservation.execution_generation;
+        if (reservation.node_id !== null || !reservation.dispatch_binding || metadata.budget_reservation_id !== reservation.reservation_id) return false;
+        const binding = dispatchBinding(JSON.stringify(metadata.dispatch_binding));
+        return binding !== null && sameDispatchBinding(binding, reservation.dispatch_binding);
+      });
       if (!generationRuns.length) {
         if (reservation.dispatch_binding) {
           unknown.push(reservation.reservation_id);
@@ -537,6 +617,12 @@ export function reconcileDispatchedAgentDagBudgetReservationsInDatabase(
       }
       const terminal = generationRuns.every((row) => ["completed", "failed", "cancelled", "waiting_human"].includes(String(asRow(row).status)));
       const receipts = generationRuns.map((row) => agentRunRuntimeMetadata(asRow(row)).usage_summary).filter((receipt) => receipt && typeof receipt === "object" && !Array.isArray(receipt)) as Record<string, unknown>[];
+      if (reservation.node_id === null && (!terminal || receipts.length !== generationRuns.length || receipts.some((receipt) =>
+        ["tool_rounds", "runtime_seconds", "total_tokens"].some((key) => typeof receipt[key] !== "number" || !Number.isFinite(receipt[key]) || Number(receipt[key]) < 0),
+      ))) {
+        unknown.push(reservation.reservation_id);
+        continue;
+      }
       if (!terminal || receipts.length !== generationRuns.length) {
         // A Runtime Worker can outlive this Control Plane process, so only its
         // accepted dispatch needs an explicit receipt before it may resume.
@@ -560,15 +646,26 @@ export function reconcileDispatchedAgentDagBudgetReservationsInDatabase(
         tool_rounds: total.tool_rounds + nonNegative(receipt.tool_rounds),
         runtime_seconds: total.runtime_seconds + nonNegative(receipt.runtime_seconds),
         tokens: total.tokens + nonNegative(receipt.total_tokens),
-      }), { agent_runs: 0, tool_rounds: 0, runtime_seconds: 0, tokens: 0 });
-      if ((Object.keys(actual) as Array<keyof AgentDagBudgetVector>).some((key) => durableUsage[key] < actual[key])) {
+        cost_usd: nonNegativeMoney(total.cost_usd) + nonNegativeMoney(receipt.estimated_cost_usd),
+      }), { agent_runs: 0, tool_rounds: 0, runtime_seconds: 0, tokens: 0, cost_usd: 0 });
+      const costReceiptComplete = reservation.reserved.cost_usd === 0 || receipts.every((receipt) =>
+        typeof receipt.estimated_cost_usd === "number" && Number.isFinite(receipt.estimated_cost_usd) && receipt.estimated_cost_usd >= 0,
+      );
+      if (!costReceiptComplete) {
+        unknown.push(reservation.reservation_id);
+        continue;
+      }
+      if ((Object.keys(actual) as Array<keyof AgentDagBudgetVector>).some((key) =>
+        key !== "cost_usd" && durableUsage[key] < actual[key] ||
+        key === "cost_usd" && durableUsage.cost_usd !== undefined && durableUsage.cost_usd < actual.cost_usd!
+      )) {
         unknown.push(reservation.reservation_id);
         continue;
       }
       const result = database.prepare(`UPDATE relational_agent_dag_budget_reservations
-        SET status='committed', actual_agent_runs=?, actual_tool_rounds=?, actual_runtime_seconds=?, actual_tokens=?, committed_at=?
+        SET status='committed', actual_agent_runs=?, actual_tool_rounds=?, actual_runtime_seconds=?, actual_tokens=?, actual_cost_usd=?, committed_at=?
         WHERE reservation_id=? AND status='reserved' AND dispatched_at IS NOT NULL`).run(
-        actual.agent_runs, actual.tool_rounds, actual.runtime_seconds, actual.tokens, now, reservation.reservation_id,
+        actual.agent_runs, actual.tool_rounds, actual.runtime_seconds, actual.tokens, actual.cost_usd || 0, now, reservation.reservation_id,
       );
       if (Number((result as { changes?: number | bigint }).changes || 0) === 1) released.push(reservation.reservation_id);
     }
@@ -619,7 +716,7 @@ export function reserveAgentDagBudget(input: AgentDagBudgetReservationInput): Ag
   return withWorkflowRuntimeRelationalPrimary((database) => reserveAgentDagBudgetInDatabase(database, input));
 }
 
-export function commitAgentDagBudgetReservation(input: { reservationId: string; ownerId: string; actual?: Partial<AgentDagBudgetVector>; now?: string }): AgentDagBudgetReservation | null | undefined {
+export function commitAgentDagBudgetReservation(input: { reservationId: string; ownerId: string; actual?: Partial<AgentDagBudgetVector>; accountingStatus?: "complete" | "partial" | "unavailable"; now?: string }): AgentDagBudgetReservation | null | undefined {
   return withWorkflowRuntimeRelationalPrimary((database) => commitAgentDagBudgetReservationInDatabase(database, input));
 }
 

@@ -1,6 +1,8 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { claimedOrchestrationRecordIds } from "../src/conversation-orchestration-claim.js";
+import { claimedOrchestrationRecordIds, guardConversationOrchestrationClaims } from "../src/conversation-orchestration-claim.js";
+import { createSession } from "../src/session-store.js";
+import { resetTestRoot } from "./helpers.js";
 
 test("orchestration tool names are not treated as durable record ids", () => {
   assert.deepEqual(
@@ -20,4 +22,17 @@ test("durable orchestration ids are still extracted for verification", () => {
       "run_20260802T010203Z_001",
     ],
   );
+});
+
+test("artifact success and local negation do not imply orchestration creation", () => {
+  resetTestRoot();
+  const session = createSession({ title: "Direct artifact delivery" });
+  for (const text of [
+    "文件已生成，未创建 DAG、未委派子 Agent、未联网。",
+    "文件已生成但未创建 DAG。", "文件已生成且未创建 DAG。", "Created a file and have not created a DAG.", "Created a file. No DAG was created.",
+    "I have not created a DAG.", "The workflow has not been created.",
+  ]) assert.equal(guardConversationOrchestrationClaims(session.session_id, text).rejected, false, text);
+  for (const text of ["未创建文件，但已创建 DAG。", "I have not created a file, but created a DAG.",
+    "The workflow is now running.", "已创建 DAG 并开始执行。", "Started Agent DAG agent_dag_missing."])
+    assert.equal(guardConversationOrchestrationClaims(session.session_id, text).rejected, true, text);
 });

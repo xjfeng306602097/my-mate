@@ -1,16 +1,21 @@
+import { equivalentMemoryContent } from "./memory-equivalence.js";
+import { memoryPrincipalId, ownsUserMemory } from "./memory-identity.js";
 import { CapabilityToolError } from "./capability-registry.js";
 import type { CapabilityPluginModule } from "./plugin-host.js";
-import { getActivePrincipalId } from "./request-security.js";
+import { executeMemoryConsolidation } from "./memory-consolidation.js";
+import { executeMemoryManagement, managedMemory } from "./memory-management.js";
 import {
   createMemory,
   createMemoryCandidate,
-  findExactMemory,
-  getMemory,
+  listAllMemories,
+  observeEquivalentMemory,
   MemoryStoreError,
   type MemoryProposalInput,
 } from "./memory-store.js";
 import {
   decideMemoryMutation,
+  explicitMemoryManagement,
+  resolveMemoryAutonomyMode,
   deriveMemoryRisk,
   resolveMemorySourceOrigin,
   shouldAutoCommitMemory,
@@ -22,13 +27,18 @@ import type {
   MemoryRecord,
   MemoryScopeKind,
   MemorySensitivity,
+  MemorySource,
   SessionRecord,
 } from "./types.js";
 import { getMemorySettings } from "./memory-settings-store.js";
 import { sessionAgentMemoryPolicy } from "./agent-memory-policy.js";
 import { resolveBoundSessionAgentId } from "./session-agent-id.js";
+import { evaluateMemoryWriteGuard } from "./memory-write-guard.js";
 
 function requireMemoryEnabled(session: SessionRecord): ReturnType<typeof sessionAgentMemoryPolicy> {
+  if (!getMemorySettings(session.workspace_id || "default").enabled) {
+    throw new CapabilityToolError("memory_disabled", "Memory is turned off for this Workspace. Enable it in Settings > Memory.");
+  }
   const policy = sessionAgentMemoryPolicy(session);
   if (!policy.enabled) throw new CapabilityToolError("agent_memory_disabled", "Memory is disabled for this Agent version.");
   return policy;
@@ -39,7 +49,26 @@ function requireMemoryWrite(session: SessionRecord): ReturnType<typeof sessionAg
   if (policy.write_mode === "disabled") {
     throw new CapabilityToolError("agent_memory_write_disabled", "Memory writes are disabled for this Agent version.");
   }
+  if (policy.access === "read_only") {
+    throw new CapabilityToolError("agent_memory_read_only", "This Agent version has read-only memory access.");
+  }
   return policy;
+}
+
+/** Block direct writes after the turn ingested untrusted content unless the user explicitly asked. */
+function untrustedWriteGuard(session: SessionRecord, actionId: string | null, operation: "create" | "mutate") {
+  const guard = evaluateMemoryWriteGuard(session, actionId, operation);
+  if (guard.tainted) {
+    console.warn(`[memory-write-guard] ${guard.blocked ? "gated" : "allowed_explicit"} session=${session.session_id} sources=${guard.sources.join(",")}`);
+  }
+  return guard;
+}
+
+function refuseUntrusted(): never {
+  throw new CapabilityToolError(
+    "memory_write_untrusted_context",
+    "This turn read untrusted content (web, browser, MCP, or recalled sessions), so Memory cannot be changed automatically. Ask the user to confirm the Memory change explicitly.",
+  );
 }
 
 function capabilityError(error: unknown): never {
@@ -76,6 +105,7 @@ function proposalFromArguments(
       action_id: actionId,
       provider_id: null,
       note: typeof args.reason === "string" ? args.reason : null,
+      references: [{ session_id: session.session_id, message_ids: messageId ? [messageId] : [], observed_at: new Date().toISOString(), title: session.title.slice(0, 160) }],
     },
   };
 }
@@ -83,6 +113,8 @@ function proposalFromArguments(
 function publicMemory(record: MemoryRecord) {
   return {
     memory_id: record.memory_id,
+    version: record.version,
+    status: record.status,
     scope_kind: record.scope_kind,
     scope_id: record.scope_id,
     kind: record.kind,
@@ -101,9 +133,10 @@ export const memoryCorePlugin: CapabilityPluginModule = {
   register(context) {
     context.registerTool("memory_search", async ({ session, arguments: args }) => {
       requireMemoryEnabled(session);
+      if (args.status && args.status !== "active") return executeMemoryManagement("memory_search", args, { session });
       const configuredLimit = getMemorySettings(session.workspace_id || "default").automatic_recall.max_results;
       const limit = Math.min(20, Math.max(1, Number(args.limit || configuredLimit)));
-      const principalId = getActivePrincipalId() || session.created_by;
+      const principalId = memoryPrincipalId(session)!;
       const result = await searchMemoryRetrieval({
         query: String(args.query || ""),
         workspaceId: session.workspace_id || "default",
@@ -129,6 +162,9 @@ export const memoryCorePlugin: CapabilityPluginModule = {
     });
 
     context.registerTool("session_recall", ({ session, arguments: args }) => {
+      if (!getMemorySettings(session.workspace_id || "default").enabled) {
+        throw new CapabilityToolError("memory_disabled", "Memory is turned off for this Workspace. Enable it in Settings > Memory.");
+      }
       try {
         const result = recallSessions({
           query: String(args.query || ""),
@@ -155,7 +191,7 @@ export const memoryCorePlugin: CapabilityPluginModule = {
         const evidence = resolveMemorySourceOrigin(session, "create");
         const proposal = proposalFromArguments(session, args, evidence.origin, evidence.messageId, actionId);
         const scopeKind = typeof args.scope_kind === "string" ? args.scope_kind as MemoryScopeKind : "workspace";
-        const principalId = getActivePrincipalId() || session.created_by;
+        const principalId = memoryPrincipalId(session)!;
         const agentId = resolveBoundSessionAgentId(session);
         if (scopeKind === "agent" && (!agentId || !getMemorySettings(session.workspace_id || "default").scope_policy.agent_memory_enabled)) {
           throw new CapabilityToolError("agent_memory_scope_unavailable", "Agent-scoped Memory requires an enabled bound Agent.");
@@ -163,27 +199,26 @@ export const memoryCorePlugin: CapabilityPluginModule = {
         const scopeId = scopeKind === "user"
           ? principalId
           : scopeKind === "workspace"
-            ? session.workspace_id
+            ? session.workspace_id || "default"
             : scopeKind === "agent"
               ? agentId!
             : typeof args.scope_id === "string"
               ? args.scope_id
               : principalId;
         proposal.scope_id = scopeId;
+        const guard = untrustedWriteGuard(session, actionId, "create");
         const kind = typeof args.kind === "string" ? args.kind as MemoryKind : "fact";
-        const duplicate = findExactMemory({
-          content: String(args.content || ""),
-          scopeKind,
-          scopeId,
-          kind,
-        });
+        const duplicate = guard.blocked ? undefined : listAllMemories({ status: "active", scopeKind, kind }).find(memory =>
+          (memory.scope_id === scopeId || scopeKind === "user" && ownsUserMemory(memory.scope_id, scopeId))
+          && memory.sensitivity !== "restricted" && (memory.sensitivity !== "private" || scopeKind === "user")
+          && !memory.valid_from && !memory.valid_until && !memory.expires_at
+          && equivalentMemoryContent(memory.content, String(args.content || ""), kind));
         if (duplicate) {
-          return {
-            ok: true,
-            outcome: "duplicate",
-            memory_id: duplicate.memory_id,
-            message: "Equivalent active memory already exists.",
-          };
+          if (shouldAutoCommitMemory({ operation: "create", kind, sensitivity: duplicate.sensitivity,
+            risk: deriveMemoryRisk({ operation: "create", kind, sensitivity: duplicate.sensitivity, confidence: duplicate.confidence }), mode: resolveMemoryAutonomyMode(session) })) {
+            observeEquivalentMemory(duplicate, proposal.source as MemorySource, "agent:conversation");
+          }
+          return { ok: true, outcome: "duplicate", memory_id: duplicate.memory_id, message: "Equivalent memory already exists; its source evidence was retained when policy permits." };
         }
         const sensitivity = (args.sensitivity || "normal") as MemorySensitivity;
         const confidence = typeof args.confidence === "number"
@@ -200,10 +235,27 @@ export const memoryCorePlugin: CapabilityPluginModule = {
         const decision = decideMemoryMutation({
           session,
           operation: "create",
-          origin: evidence.origin,
+          origin: guard.blocked ? "inferred" : evidence.origin,
           risk,
           sensitivity,
         });
+        if (guard.blocked) {
+          const candidate = createMemoryCandidate({
+            operation: "create",
+            proposed_memory: { ...proposal, source: { ...(proposal.source as MemorySource), origin: "inferred" } },
+            rationale: `Untrusted context (${guard.sources.join(", ")}) was read this turn; staged for review. ${decision.reason}`,
+            risk: decision.risk,
+            autonomy_mode: decision.mode,
+            proposed_by: "agent:conversation",
+          });
+          return {
+            ok: true,
+            outcome: "pending_review",
+            reason: "untrusted_context",
+            candidate_id: candidate.candidate_id,
+            message: "Memory was proposed and is waiting for user review because this turn read untrusted content.",
+          };
+        }
         if (!shouldAutoCommitMemory({ operation: "create", kind, sensitivity, risk, mode: decision.mode })) {
           const candidate = createMemoryCandidate({
             operation: "create",
@@ -237,9 +289,9 @@ export const memoryCorePlugin: CapabilityPluginModule = {
     context.registerTool("memory_forget", ({ session, arguments: args, action_id: actionId }) => {
       try {
         requireMemoryWrite(session);
+        if (untrustedWriteGuard(session, actionId, "mutate").blocked) refuseUntrusted();
         const memoryId = String(args.memory_id || "").trim();
-        const memory = getMemory(memoryId);
-        if (!memory) throw new CapabilityToolError("memory_not_found", "Memory was not found in this Workspace.");
+        const memory = managedMemory(memoryId, { session });
         if (memory.status === "deleted") {
           return { ok: true, outcome: "already_deleted", memory_id: memory.memory_id };
         }
@@ -257,7 +309,9 @@ export const memoryCorePlugin: CapabilityPluginModule = {
           risk,
           sensitivity: memory.sensitivity,
         });
-        // Deletion is destructive and always requires review ("delete 仍审").
+        if (evidence.origin === "explicit_user" && decision.outcome === "commit") {
+          return executeMemoryManagement("memory_forget", args, { session });
+        }
         const candidate = createMemoryCandidate({
           operation: "delete",
           target_memory_id: memory.memory_id,
@@ -287,6 +341,55 @@ export const memoryCorePlugin: CapabilityPluginModule = {
       } catch (error) {
         return capabilityError(error);
       }
+    });
+
+    context.registerTool("memory_get", ({ session, arguments: args }) => {
+      requireMemoryEnabled(session);
+      try { return executeMemoryManagement("memory_get", args, { session }); } catch (error) { return capabilityError(error); }
+    });
+    context.registerTool("memory_update", ({ session, arguments: args, action_id: actionId }) => {
+      try {
+        requireMemoryWrite(session);
+        if (untrustedWriteGuard(session, actionId, "mutate").blocked) refuseUntrusted();
+        const memory = managedMemory(String(args.memory_id), { session });
+        if (args.expected_version !== memory.version) throw new MemoryStoreError("memory_version_conflict", "Memory changed; read the current version before editing.", 409);
+        const evidence = resolveMemorySourceOrigin(session, "update");
+        const decision = decideMemoryMutation({ session, operation: "update", origin: evidence.origin,
+          risk: deriveMemoryRisk({ operation: "update", kind: memory.kind, sensitivity: memory.sensitivity, confidence: memory.confidence }), sensitivity: memory.sensitivity });
+        if (evidence.origin === "explicit_user" && decision.outcome === "commit") return executeMemoryManagement("memory_update", args, { session });
+        const candidate = createMemoryCandidate({ operation: "update", target_memory_id: memory.memory_id,
+          proposed_memory: { ...memory, content: args.content, tags: args.tags ?? memory.tags,
+            source: proposalFromArguments(session, args, evidence.origin, evidence.messageId, actionId).source },
+          rationale: decision.reason, risk: decision.risk, autonomy_mode: decision.mode, proposed_by: "agent:conversation" });
+        return { ok: true, outcome: "pending_review", candidate_id: candidate.candidate_id, policy: decision };
+      } catch (error) { return capabilityError(error); }
+    });
+    for (const toolName of ["memory_restore", "memory_cleanup"] as const) context.registerTool(toolName, ({ session, arguments: args, action_id: actionId }) => {
+      try {
+        requireMemoryEnabled(session);
+        const applying = toolName === "memory_restore" || args.apply === true;
+        if (applying) {
+          requireMemoryWrite(session);
+          if (untrustedWriteGuard(session, actionId, "mutate").blocked) refuseUntrusted();
+          if (resolveMemoryAutonomyMode(session) === "review_first" || !explicitMemoryManagement(session, toolName === "memory_restore" ? "restore" : "cleanup")) {
+            throw new CapabilityToolError("memory_explicit_request_required", "Apply requires an explicit user Memory management request in Assisted or Autopilot mode. Preview or manage these records in Memory instead.");
+          }
+        }
+        return executeMemoryManagement(toolName, args, { session });
+      } catch (error) { return capabilityError(error); }
+    });
+    context.registerTool("memory_consolidate", async ({ session, arguments: args, action_id: actionId }) => {
+      try {
+        requireMemoryEnabled(session);
+        if (args.apply === true) {
+          requireMemoryWrite(session);
+          if (untrustedWriteGuard(session, actionId, "mutate").blocked) refuseUntrusted();
+          if (resolveMemoryAutonomyMode(session) === "review_first" || !explicitMemoryManagement(session, "consolidate")) {
+            throw new CapabilityToolError("memory_explicit_request_required", "Apply requires an explicit user Memory consolidation request in Assisted or Autopilot mode. Preview or manage these records in Memory instead.");
+          }
+        }
+        return await executeMemoryConsolidation(args, { session });
+      } catch (error) { return capabilityError(error); }
     });
   },
 };

@@ -363,7 +363,7 @@ for (const retry of ["different-work", "same-work"] as const) {
     const app = createApp({ conversation: { fetchImpl } });
     configureAgentDagExecutionHandler(async ({ dagId }) => ({ ok: true, dag_id: dagId, queued: true }));
     try {
-      const result = await app.locals.streamConversationTurn({ sessionId: session.session_id, content: "Research these sources in parallel.", onDelta: () => {} });
+      const result = await app.locals.streamConversationTurn({ sessionId: session.session_id, content: "Delegate this research to an agent to investigate these sources in parallel.", onDelta: () => {} });
       const dags = listAgentDags("default", session.session_id);
       assert.equal(dags.length, 1);
       const contract = result.assistantMessage.content.completion_contract as { status: string };

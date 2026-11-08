@@ -1,14 +1,12 @@
 const ACTIVE_PHASES = new Set(["clarify", "prepare", "ready", "running", "briefing", "plan", "execution"]);
 export const TASK_RAIL_MIN_WIDTH = 320;
-export const TASK_RAIL_MAX_WIDTH = 420;
-const TASK_CENTER_MIN_WIDTH = 640;
-const TASK_WORKSPACE_GAP = 10;
-const DAG_INTENT_CONFORMANCE_EVALUATOR_VERSION = "unread-topology-warning-v4";
+export const TASK_RAIL_MAX_WIDTH = 640;
+const DAG_INTENT_CONFORMANCE_EVALUATOR_VERSION = "parallel-phase-overview-v6";
 
 export function clampTaskRailWidth(value, availableWidth = Number.POSITIVE_INFINITY) {
-  const requested = Number.isFinite(Number(value)) ? Math.round(Number(value)) : 380;
+  const requested = Number.isFinite(Number(value)) ? Math.round(Number(value)) : 420;
   const containerLimit = Number.isFinite(Number(availableWidth))
-    ? Math.max(TASK_RAIL_MIN_WIDTH, Math.round(Number(availableWidth)) - TASK_CENTER_MIN_WIDTH - TASK_WORKSPACE_GAP)
+    ? Math.max(TASK_RAIL_MIN_WIDTH, Math.round(Number(availableWidth)) - 32)
     : TASK_RAIL_MAX_WIDTH;
   const maximum = Math.min(TASK_RAIL_MAX_WIDTH, containerLimit);
   return Math.max(TASK_RAIL_MIN_WIDTH, Math.min(maximum, requested));
@@ -16,11 +14,11 @@ export function clampTaskRailWidth(value, availableWidth = Number.POSITIVE_INFIN
 
 // Shared stick-to-bottom threshold for the task conversation. Streaming
 // updates and snapshot scroll restoration must agree on the same distance.
-export const TASK_CONVERSATION_PIN_THRESHOLD_PX = 96;
+export const TASK_CONVERSATION_PIN_THRESHOLD_PX = 2;
 
-export function shouldStickConversationToLatest(distanceBeforeUpdate, earlyStream = false) {
+export function shouldStickConversationToLatest(distanceBeforeUpdate) {
   const distance = Number(distanceBeforeUpdate);
-  return earlyStream || (Number.isFinite(distance) && Math.max(0, distance) <= TASK_CONVERSATION_PIN_THRESHOLD_PX);
+  return Number.isFinite(distance) && Math.max(0, distance) <= TASK_CONVERSATION_PIN_THRESHOLD_PX;
 }
 
 export function upsertTaskInventoryMission(items = [], mission = null) {
@@ -112,15 +110,16 @@ export function dagProposalReviewPresentation(proposal = null) {
   const status = String(proposal?.status || "").toLowerCase();
   const capabilityStatus = String(proposal?.metadata?.capability_plan_status || "").toLowerCase();
   const gapCount = Math.max(0, Number(proposal?.metadata?.capability_gap_count || 0));
+  const providerSetupRequired = proposal?.metadata?.provider_setup_required === true;
   const conformance = proposal?.metadata?.intent_conformance || {};
   const conformanceFailed = String(conformance?.status || "").toLowerCase() === "failed";
   const conformanceIsCurrent = proposal?.metadata?.intent_conformance_evaluator_version ===
     DAG_INTENT_CONFORMANCE_EVALUATOR_VERSION;
   const revalidationRequired = conformanceFailed && !conformanceIsCurrent;
-  const visible = status === "review_ready" || (status === "draft" && conformanceFailed);
+  const visible = status === "review_ready" || (status === "draft" && (conformanceFailed || providerSetupRequired));
   const blocked = visible && (
     gapCount > 0 || capabilityStatus === "partial" || capabilityStatus === "blocked" ||
-    (conformanceFailed && conformanceIsCurrent)
+    (conformanceFailed && conformanceIsCurrent) || providerSetupRequired
   );
   return {
     visible,
@@ -128,12 +127,16 @@ export function dagProposalReviewPresentation(proposal = null) {
     canConfirm: visible && !blocked,
     gapCount,
     regenerationRequired: conformanceFailed && conformanceIsCurrent,
-    title: revalidationRequired
+    title: providerSetupRequired
+      ? "Provider setup required"
+      : revalidationRequired
       ? "Execution plan needs validation"
       : conformanceFailed
       ? "Execution plan needs revision"
       : "Execution plan needs your review",
-    detail: revalidationRequired
+    detail: providerSetupRequired
+      ? String(proposal?.metadata?.provider_setup_error?.message || "Configure and verify the selected Provider/model before execution can start.")
+      : revalidationRequired
       ? "The plan will be revalidated before it can start."
       : conformanceFailed
       ? "Update the execution plan to resolve the current validation issues before it can start."
@@ -307,7 +310,7 @@ export function agentDagGateResolutionPayload(gate = {}, decision = "continue") 
     response: {
       source: "task_agent_drawer",
       approval: approved,
-      ...(gate?.gate_type === "input" ? { decision: normalizedDecision } : {}),
+      decision: gate?.gate_type === "input" ? normalizedDecision : approved ? "approved" : "rejected",
     },
   };
 }
@@ -646,6 +649,10 @@ export function taskProgressPresentation({ dagStatus = "", steps = [], guidance 
 
 export function taskResultPresentation(detail = {}) {
   const dag = detail?.agent_dag || null;
+  const storedDelivery = detail?.session?.metadata?.agent_dag_delivery || detail?.agent_dag_delivery || null;
+  const delivery = dag?.aggregation?.delivery || detail?.agent_dag_aggregation?.delivery ||
+    (storedDelivery && storedDelivery.dag_id === dag?.dag_id ? storedDelivery : null);
+  const coordination = dag?.aggregation?.coordination || detail?.agent_dag_aggregation?.coordination;
   const pendingChangeSet = detail?.workspace_change_set?.status === "pending"
     ? detail.workspace_change_set
     : null;
@@ -656,6 +663,28 @@ export function taskResultPresentation(detail = {}) {
     Object.prototype.hasOwnProperty.call(pendingChangeSet, "can_apply")
     ? Boolean(pendingChangeSet.can_apply)
     : null;
+  if (delivery?.status === "partial" && delivery.partial_accepted === true) {
+    return {
+      status: "partial",
+      label: "Partial delivery accepted",
+      tone: "warn",
+      acceptancePassed: false,
+      canApplyChangeSet: false,
+      partialAccepted: true,
+      verificationStatus: delivery.verification_status || "unverified",
+      detail: "The accepted partial result is delivered with known gaps. Full verification has not passed; Workspace changes cannot be applied.",
+    };
+  }
+  if (coordination?.status === "recovery_required") {
+    return {
+      status: "blocked",
+      label: "Main coordination needs review",
+      tone: "warn",
+      acceptancePassed: false,
+      canApplyChangeSet: false,
+      detail: coordination.reason || "Review the saved Main decision and lifecycle actions before replaying coordination.",
+    };
+  }
   if (pendingChangeSet && canonicalApplyDecision !== null) {
     return {
       status: "awaiting_change_review",
@@ -747,7 +776,8 @@ export function taskResultPresentation(detail = {}) {
     return !controlKinds.has(String(node.kind || node.node_kind || step.kind || "").toLowerCase());
   });
   const allAccepted = allCompleted && acceptanceSteps.every((step) =>
-    ["verified", "accepted", "satisfied"].includes(String(step.acceptance_status || "").toLowerCase())
+    ["verified", "accepted", "satisfied"].includes(String(step.acceptance_status || "").toLowerCase()) &&
+    (detail.agent_delegations || []).find((item) => item.node_id === step.step_id)?.result_status !== "partial"
   );
   if (!allAccepted) {
     return {
@@ -1028,7 +1058,7 @@ export function taskAttentionPresentation(waitState, fallbackStatus = "") {
     recovery: "Task paused",
   };
   if (waitState.actionable === true) {
-    return { label: labels[category] || "Action required", tone: category === "task_failure" ? "danger" : "warn" };
+    return { label: waitState.reason === "budget_exhausted" ? "Workflow budget reached" : labels[category] || "Action required", tone: category === "task_failure" ? "danger" : "warn" };
   }
   return conversationTurnStatusPresentation(waitState.state || fallbackStatus);
 }
@@ -1038,8 +1068,10 @@ export function preferredDagProposalId(items = [], {
   confirmedProposalId = "",
 } = {}) {
   const proposals = Array.isArray(items) ? items : [];
+  // Items are newest first. A confirmed replacement outranks older review drafts.
   const actionable = proposals.find((item) =>
-    item?.status === "review_ready" || item?.status === "draft"
+    item?.status === "review_ready" || item?.status === "draft" ||
+    (item?.status === "confirmed" && item?.proposal_id === confirmedProposalId)
   );
   if (actionable?.proposal_id) return actionable.proposal_id;
   if (activeProposalId && proposals.some((item) => item?.proposal_id === activeProposalId)) {

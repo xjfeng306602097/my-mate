@@ -142,6 +142,23 @@ test("AgentDag detail expands child DAGs and excludes reduce-only runs", async (
   }
 });
 
+test("timing receives auxiliary execution runs without changing graph inspection attempts", async () => {
+  const server = await startRouteServer(dependencies({
+    agentDagTimingProjection(dag, runs, gates) {
+      return { dag_id: dag.dag_id, run_ids: runs.map((run) => run.run_id), gate_ids: gates.map((gate) => gate.gate_id) };
+    },
+  }));
+  try {
+    const body = await fetch(`${server.baseUrl}/api/agent-dags/dag-root`).then((response) => response.json());
+    assert.deepEqual(body.timing.run_ids, ["node-dag-root", "reduce-dag-root", "node-dag-child", "reduce-dag-child"]);
+    assert.deepEqual(body.timing.gate_ids, ["gate-dag-root"]);
+    assert.equal(body.agent_runs.length, 1);
+    assert.equal(body.workflow.agent_runs.length, 2);
+  } finally {
+    await server.close();
+  }
+});
+
 test("AgentDag grid and node evidence preserve not-found boundaries", async () => {
   const server = await startRouteServer(dependencies());
   try {

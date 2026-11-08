@@ -4,7 +4,7 @@ import test from "node:test";
 
 import { createAppRenderHarness, createStudioState, readAppSource } from "./helpers/app-render-harness.mjs";
 import { genericStatusTone } from "../src/lifecycle-status-model.js";
-import { hasPendingDispatchReceiptGate } from "../src/task-guidance-model.js";
+import { deriveTaskGuidance, hasPendingDispatchReceiptGate } from "../src/task-guidance-model.js";
 import { createTaskUserStatusCache, userTaskStatus } from "../src/task-status-vocabulary.js";
 
 function createHarness(stateOverrides = {}) {
@@ -32,6 +32,29 @@ function createHarness(stateOverrides = {}) {
   });
 }
 
+for (const available of [false, true]) test(`partial task refresh updates the sidebar and preserves its scroll (Desktop: ${available})`, () => {
+  const state = createStudioState({ activeNav: "orchestrator", desktop: { available } });
+  const list = { scrollTop: 73 };
+  const selectors = [];
+  const sidebar = { innerHTML: "In progress", outerHTML: "In progress", querySelector: selector => {
+    selectors.push(selector);
+    return list;
+  } };
+  const renderSidebar = () => {
+    list.scrollTop = 0;
+    return '<div class="orchestrator-sidebar">Completed</div>';
+  };
+  const { fns } = createAppRenderHarness({ functions: ["renderDesktopWorkspaceTreeSurface"], exclude: ["renderDesktopWorkspaceTree", "renderOrchestratorSidebarContent"], state, globals: {
+    document: { querySelector: selector => selector === ".orchestrator-sidebar" ? sidebar : null },
+    renderDesktopWorkspaceTree: renderSidebar,
+    renderOrchestratorSidebarContent: renderSidebar,
+  } });
+  assert.equal(fns.renderDesktopWorkspaceTreeSurface(), true);
+  assert.match(available ? sidebar.innerHTML : sidebar.outerHTML, /Completed/u);
+  assert.deepEqual(selectors, [available ? ".workspace-tree-list" : ".template-list", available ? ".workspace-tree-list" : ".template-list"]);
+  assert.equal(list.scrollTop, 73);
+});
+
 test("inventory labels expose a running spinner state for the active conversation", () => {
   const { fns } = createHarness();
   const labels = fns.getTaskInventoryLabels({
@@ -41,6 +64,102 @@ test("inventory labels expose a running spinner state for the active conversatio
   });
   assert.equal(labels.running, true);
   assert.equal(labels.tone, "info");
+});
+
+test("compact paused DAG stays Paused in both inventories without a detail cache after refresh", () => {
+  const { fns } = createHarness({ selectedSessionId: "other-session", workspaceDetail: null, conversationStream: null });
+  const item = { session_id: "paused-dag-session", status: "running",
+    metadata: { latest_orchestrator_intent: "agent_dag_paused" } };
+  assert.equal(fns.getTaskInventoryLabels(item).subtitle, "Paused");
+  assert.equal(fns.getSessionInventoryLabels(item).subtitle, "Paused");
+});
+
+test("P2 paused detail overrides compact proposal-review status without a warmed cache", () => {
+  const workspaceDetail = {
+    session: { session_id: "session-running", status: "waiting_human" },
+    agent_dag: { dag_id: "paused-approved", status: "paused" },
+  };
+  const { fns, state } = createHarness({ workspaceDetail, conversationStream: null });
+  const compact = { session_id: "session-running", status: "waiting_human", updated_at: "2026-10-05T12:00:00Z",
+    metadata: { latest_orchestrator_intent: "dag_proposal_review_ready" } };
+  for (const labels of [fns.getTaskInventoryLabels(compact), fns.getSessionInventoryLabels(compact)]) {
+    assert.equal(labels.subtitle, "Paused");
+    assert.equal(labels.tone, "warn");
+    assert.equal(labels.running, false);
+  }
+  state.conversationStream = { sessionId: compact.session_id, completed: false };
+  assert.equal(fns.getTaskInventoryLabels(compact).running, false);
+  assert.equal(fns.getSessionInventoryLabels({ ...compact, session_id: "unrelated" }).subtitle, "Needs your decision");
+  workspaceDetail.agent_dag.status = "running";
+  assert.equal(fns.getSessionInventoryLabels(compact).subtitle, "In progress");
+});
+
+test("pause intent and resumed execution supersede cached completion even with unchanged timestamps", () => {
+  const cache = createTaskUserStatusCache();
+  const session = { session_id: "cached-task", status: "completed", updated_at: "2026-10-05T01:00:00Z" };
+  cache.remember({ session }, { statusKey: "completed" });
+  for (const updated_at of [undefined, session.updated_at, "2026-10-05T00:00:00Z", "2026-10-05T02:00:00Z"]) {
+    const item = { ...session, updated_at, status: "running", metadata: { latest_orchestrator_intent: "agent_dag_paused" } };
+    assert.equal(cache.keyFor(item, "running", {}), "paused");
+    assert.equal(cache.keyFor({ ...item, metadata: {} }, "running", {}), "in_progress");
+  }
+  const paused = { session: { ...session, status: "waiting_human" }, agent_dag: { dag_id: "paused", status: "paused" } };
+  cache.remember(paused, deriveTaskGuidance(paused));
+  assert.equal(cache.keyFor({ ...session, agent_dag: { status: "running" } }, "running", {}), "in_progress");
+  assert.equal(cache.keyFor({ ...session, agent_dag: { status: "completed" } }, "completed", {}), "completed");
+});
+
+test("raw active status cannot inherit a cached completed conversation or waiting reply", () => {
+  for (const statusKey of ["completed", "waiting_reply"]) {
+    const cache = createTaskUserStatusCache();
+    const session = { session_id: statusKey, updated_at: "2026-10-05T01:00:00Z" };
+    cache.remember({ session }, { statusKey });
+    assert.equal(cache.keyFor({ ...session, status: "running" }, "running", {}), "in_progress");
+    assert.equal(cache.keyFor({ ...session, status: "completed" }, "completed", {}), statusKey);
+  }
+});
+
+test("new turns over a completed DAG keep both inventories consistent through running, pause, reload and completion", () => {
+  const session = { session_id: "session-running", status: "completed", agent_dag_acceptance_pending: true };
+  const workspaceDetail = {
+    session,
+    agent_dag: { dag_id: "old", status: "completed", source_message_id: "old-user", updated_at: "2026-10-09T01:00:00Z" },
+    task_checkpoint: { status: "running", source_user_message_id: "new-user", created_at: "2026-10-09T02:00:00Z" },
+    mission_spec_contract: { executionContract: { status: "awaiting_acceptance" } },
+  };
+  const { fns, state } = createHarness({ workspaceDetail });
+  for (const labels of [fns.getTaskInventoryLabels(session), fns.getSessionInventoryLabels(session)]) {
+    assert.equal(labels.subtitle, "In progress");
+    assert.equal(labels.running, true);
+  }
+  state.conversationStream = null;
+  for (const labels of [fns.getTaskInventoryLabels(session), fns.getSessionInventoryLabels(session)]) {
+    assert.equal(labels.subtitle, "In progress");
+    assert.equal(labels.running, true);
+  }
+  session.status = "running";
+  for (const labels of [fns.getTaskInventoryLabels(session), fns.getSessionInventoryLabels(session)]) {
+    assert.equal(labels.subtitle, "In progress");
+    assert.equal(labels.running, true);
+  }
+  session.status = "completed";
+  workspaceDetail.task_checkpoint.status = "resumable";
+  for (const labels of [fns.getTaskInventoryLabels(session), fns.getSessionInventoryLabels(session)]) {
+    assert.equal(labels.subtitle, "Paused");
+    assert.equal(labels.running, false);
+  }
+  const reloaded = createHarness({ workspaceDetail: structuredClone(workspaceDetail), conversationStream: null });
+  assert.equal(reloaded.fns.getTaskInventoryLabels(session).subtitle, "Paused");
+  workspaceDetail.task_checkpoint.status = "completed";
+  for (const labels of [fns.getTaskInventoryLabels(session), fns.getSessionInventoryLabels(session)]) {
+    assert.equal(labels.subtitle, "Completed");
+    assert.equal(labels.running, false);
+  }
+  state.conversationStream = { sessionId: "other-session", completed: false };
+  assert.equal(fns.getSessionInventoryLabels(session).subtitle, "Completed");
+  assert.equal(fns.getSessionInventoryLabels(session).running, false);
+  session.status = "running";
+  assert.equal(fns.getSessionInventoryLabels(session).subtitle, "In progress");
 });
 
 test("inventory labels stop the spinner and preserve terminal colors after completion", () => {

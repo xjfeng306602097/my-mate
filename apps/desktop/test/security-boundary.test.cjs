@@ -2,10 +2,86 @@ const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const path = require("node:path");
 const test = require("node:test");
+const vm = require("node:vm");
 
 const mainSource = fs.readFileSync(path.join(__dirname, "..", "electron", "main.cjs"), "utf8");
 const preloadSource = fs.readFileSync(path.join(__dirname, "..", "electron", "preload.cjs"), "utf8");
 const startupSource = fs.readFileSync(path.join(__dirname, "..", "electron", "startup.html"), "utf8");
+
+test("quit waits for native browser close and exit-policy cleanup before stopping services", async () => {
+  const source = mainSource.match(/app\.on\("before-quit", \(event\) => \{[\s\S]*?\n\}\);/u)?.[0];
+  assert.ok(source);
+  let beforeQuit, releaseClose;
+  const events = [];
+  const workspaceData = { clearEphemeral: async () => events.push("cleared") };
+  const context = vm.createContext({
+    app: { on: (_name, handler) => { beforeQuit = handler; }, quit: () => events.push("quit") },
+    hasSingleInstanceLock: true, shutdownComplete: false, quitting: false, shutdownPromise: null,
+    remoteAccessHost: null, remoteTray: null,
+    desktopPhoneLink: { stop: () => events.push("phone-stopped") },
+    previewSurfaceHost: { closeAll: async () => {} }, workspacePreviewHost: { closeAll: async () => {} },
+    browserCapabilityHost: { workspaceData, closeAll: () => new Promise(resolve => { releaseClose = resolve; }) },
+    previewHeartbeatTimer: null, clearInterval() {},
+    setTimeout: callback => { callback(); },
+    notificationHost: { stop: () => events.push("notifications-stopped") },
+    supervisor: { stopAll: () => events.push("services-stopped") },
+    appendStartupLog: () => events.push("cleanup-error"),
+  });
+  vm.runInContext(source, context);
+  beforeQuit({ preventDefault() {} });
+  beforeQuit({ preventDefault() {} });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(workspaceData.suspended, true);
+  assert.deepEqual(events, ["phone-stopped"], "even an expired old quit timer cannot bypass native cleanup");
+  releaseClose();
+  await context.shutdownPromise;
+  assert.deepEqual(events, ["phone-stopped", "cleared", "notifications-stopped", "services-stopped", "quit"]);
+});
+
+test("reconnected renderers share one in-flight capability execution per persisted action", async () => {
+  const source = mainSource.match(/async function executeDesktopCapability\(request\) \{[\s\S]*?\n\}/u)?.[0];
+  assert.ok(source);
+  const executions = [];
+  const execute = vm.runInNewContext(`(${source})`, {
+    pendingDesktopCapabilities: new Map(),
+    performDesktopCapability: () => new Promise((resolve, reject) => executions.push({ resolve, reject })),
+  });
+  const request = { sessionId: "session-one", actionId: "action-one" };
+  const original = execute(request);
+  const reconnect = execute({ ...request });
+  const separate = execute({ ...request, sessionId: "session-two" });
+  assert.equal(executions.length, 2);
+  executions[0].resolve("confirmed once");
+  executions[1].resolve("separate session");
+  assert.deepEqual(await Promise.all([original, reconnect, separate]), ["confirmed once", "confirmed once", "separate session"]);
+  const failure = execute(request);
+  executions[2].reject(new Error("cancelled"));
+  await assert.rejects(failure, /cancelled/u);
+  const retry = execute(request);
+  assert.equal(executions.length, 4);
+  executions[3].resolve("new execution");
+  assert.equal(await retry, "new execution");
+});
+
+test("browser tools and the heartbeat await one Preview reconciliation and can retry after failure", async () => {
+  const source = mainSource.match(/async function reconcileDesktopPreviews\(\) \{[\s\S]*?\n\}/u)?.[0];
+  assert.ok(source);
+  const reconciliations = [];
+  const reconcile = vm.runInNewContext(`let previewReconcilePromise = null; (${source})`, {
+    performDesktopPreviewReconcile: () => new Promise((resolve, reject) => reconciliations.push({ resolve, reject })),
+  });
+  const heartbeat = reconcile();
+  const tool = reconcile();
+  assert.equal(reconciliations.length, 1);
+  reconciliations[0].resolve("registered");
+  assert.deepEqual(await Promise.all([heartbeat, tool]), ["registered", "registered"]);
+  const failure = reconcile();
+  reconciliations[1].reject(new Error("Desktop bridge unavailable"));
+  await assert.rejects(failure, /Desktop bridge unavailable/u);
+  const retry = reconcile();
+  reconciliations[2].resolve("recovered");
+  assert.equal(await retry, "recovered");
+});
 
 test("BrowserWindow keeps the Studio renderer sandboxed", () => {
   assert.match(mainSource, /contextIsolation:\s*true/u);
@@ -26,6 +102,19 @@ test("security approvals are native and Studio responses cannot approve them", (
     "native approval must return before a renderer request can be registered",
   );
   assert.match(mainSource, /if \(!pending\) return \{ accepted: false \}/u);
+});
+
+test("cleanup confirmation is revealed, bounded by AbortSignal, and focus cannot answer it", () => {
+  const execute = mainSource.match(/async function performDesktopCapability[\s\S]*?\n\}/u)?.[0] || "";
+  assert.match(execute, /confirm: async \(options\) => \{\s*revealMainWindow\(\)/u);
+  assert.match(execute, /\.\.\.options, type: "warning"/u);
+  assert.match(execute, /signal: AbortSignal\.timeout\(5000\)/u);
+  const focus = mainSource.match(/ipcMain\.handle\("my-mate:capability:focus-pending"[\s\S]*?\n  \}\);/u)?.[0] || "";
+  assert.match(focus, /assertTrustedSender\(event\)/u);
+  assert.match(focus, /pendingDesktopCapabilities\.has\(key\)/u);
+  assert.match(focus, /revealMainWindow\(\)/u);
+  assert.doesNotMatch(focus, /approve|executeDesktopCapability|reportDesktopConversationAction/u);
+  assert.match(preloadSource, /focusPending:/u);
 });
 
 test("Electron injects a restrictive CSP into the privileged Studio origin", () => {
@@ -184,10 +273,32 @@ test("application launch stays named, confirmed, and Desktop-attested", () => {
 });
 
 test("Desktop capability rejection is explicitly confirmed and privately attested", () => {
-  const approvalHandler = mainSource.match(/async function approveDesktopCapability\(request\) \{([\s\S]*?)\n\}\n\nasync function configureMcpServer/u)?.[1] || "";
+  const approvalHandler = mainSource.replaceAll(String.fromCharCode(13), "").match(/async function approveDesktopCapability\(request\) \{([\s\S]*?)\n\}\n\nasync function configureMcpServer/u)?.[1] || "";
   assert.match(approvalHandler, /request\?\.decision === "reject"/u);
   assert.match(approvalHandler, /Reject action/u);
   assert.match(approvalHandler, /Keep waiting/u);
   assert.match(approvalHandler, /status: "failed"/u);
   assert.match(approvalHandler, /reportDesktopConversationAction\(sessionId, actionId, report\)/u);
+});
+
+test("browser session control stays a typed, workspace-scoped bridge", () => {
+  assert.match(preloadSource, /browser: Object\.freeze/u);
+  for (const channel of ["sessions", "pause", "resume", "close", "revoke-site", "preferences", "set-default-mode"]) {
+    assert.ok(preloadSource.includes(`ipcRenderer.invoke("my-mate:browser:${channel}"`), `browser:${channel} must be a named channel`);
+  }
+  assert.match(preloadSource, /my-mate:browser:event/u);
+  assert.match(preloadSource, /openBlocked: \(request\) => ipcRenderer\.invoke\("my-mate:preview:open-blocked"/u);
+
+  // Every task-scoped control resolves the Task through the workspace grant
+  // before it touches a browser, and the preference is a trusted-sender call.
+  for (const channel of ["sessions", "pause", "resume", "close", "revoke-site"]) {
+    const start = mainSource.indexOf(`ipcMain.handle("my-mate:browser:${channel}"`);
+    assert.ok(start > 0, `browser:${channel} must be handled in main`);
+    const handler = mainSource.slice(start, mainSource.indexOf("\n  });", start) + 6);
+    assert.match(handler, /browserControlRequest\(event, request\)/u, `browser:${channel} must require the Task capability`);
+  }
+  assert.match(mainSource, /const browserControlRequest = \(event, request\) => \{\s*requireWorkspace\(event,/u);
+  assert.match(mainSource, /ipcMain\.handle\("my-mate:browser:set-default-mode"[\s\S]*?assertTrustedSender\(event\)/u);
+  assert.match(mainSource, /ipcMain\.handle\("my-mate:preview:open-blocked"[\s\S]*?requireWorkspace\(event/u);
+  assert.doesNotMatch(preloadSource, /openPath|shell\.openExternal/u);
 });

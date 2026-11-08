@@ -17,8 +17,9 @@
   },
   "dependencies": {
     "@highlightjs/cdn-assets": "^11.11.1",
-    "dompurify": "^3.2.6",
+    "dompurify": "^3.4.17",
     "marked": "^15.0.12",
     "mermaid": "11.16.0"
-  }
+  },
+  "license": "MIT"
 }

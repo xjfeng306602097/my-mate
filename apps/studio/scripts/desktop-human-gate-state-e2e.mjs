@@ -80,10 +80,12 @@ async function ensureFixtureOrchestrator() {
     version: { role: "orchestrator", model_policy: { deployment_id: null, provider_connection_id: "human-gate-fixture-provider", model: "human-gate-fixture-model", allow_runtime_override: false }, capability_policy: { capability_tags: [], allow_delegation: false, input_contract: {}, output_contract: {}, acceptance_criteria: [], verification_steps: [] }, tool_policy: { allowed_tools: [], denied_tools: [], max_tool_rounds: 1 }, workspace_policy: { read: false, write: false, allowed_project_ids: [] } },
   }) });
 }
-async function createGateDag(label) {
+async function createGateDag(label, gateConfig = null) {
+  const plan = definition(label);
+  if (gateConfig) plan.nodes[0].human_gate = gateConfig;
   const created = await json(`${gateway}/api/sessions`, { method: "POST", body: JSON.stringify({ title: label, initial_message: "Run the isolated human approval gate fixture.", defer_conversation_reply: true }) });
   const sessionId = created.session.session_id;
-  const proposal = await json(`${gateway}/api/sessions/${encodeURIComponent(sessionId)}/dag-proposals`, { method: "POST", body: JSON.stringify({ source_kind: "manual", dag_definition: definition(label), inputs: { goal: label } }) });
+  const proposal = await json(`${gateway}/api/sessions/${encodeURIComponent(sessionId)}/dag-proposals`, { method: "POST", body: JSON.stringify({ source_kind: "manual", dag_definition: plan, inputs: { goal: label } }) });
   const confirmed = await json(`${gateway}/api/sessions/${encodeURIComponent(sessionId)}/dag-proposals/${encodeURIComponent(proposal.proposal.proposal_id)}/confirm`, { method: "POST", body: JSON.stringify({ confirmed_by: "desktop-human-gate-state-e2e", start: false }) });
   const dagId = confirmed.agent_dag.dag_id;
   await json(`${gateway}/api/agent-dags/${encodeURIComponent(dagId)}/run`, { method: "POST", body: "{}" });
@@ -134,6 +136,63 @@ try {
   const rejectedResult = await wait(async () => { const value = await json(`${gateway}/api/agent-dags/${rejected.dagId}`); return value.gates?.some((gate) => gate.gate_id === rejected.gateId && gate.status === "rejected") ? value : null; }, "rejected gate persistence");
   await openDag(rejected.dagId); await shot("03-rejected-human-gate");
   evidence.state_coverage.push({ state: "human_gate_rejected", dag_id: rejected.dagId, gate_status: rejectedResult.gates.find((gate) => gate.gate_id === rejected.gateId).status, dag_status: rejectedResult.dag.status, screenshot: evidence.screenshots.at(-1) });
+  if (process.env.MY_MATE_HUMAN_GATE_USABILITY === "1") {
+    evidence.usability_checks = [];
+    const record = name => evidence.usability_checks.push({ name, ok: true });
+    await openDag(approved.dagId);
+    const statusText = await evaluate("document.querySelector('.agent-dag-detail-header .badge').textContent");
+    assert.equal(statusText, "Completed"); record("shared_workflow_status");
+    const typed = await createGateDag("Provide review details", { gate_type: "input", prompt: "Provide review details", auto_resume: true, input_schema: { type: "object", properties: { count: { type: "integer", minimum: 1, title: "Review count" }, channel: { type: "string", enum: ["a", "b"], default: "b" }, enabled: { type: "boolean" } }, required: ["count", "channel", "enabled"] } });
+    await openDag(typed.dagId);
+    await wait(() => evaluate("!!document.querySelector('[data-gate-field=\"count\"]')"), "typed review form");
+    await click(`[data-action="resolve-agent-dag-gate"][data-gate-id="${typed.gateId}"][data-approved="true"]`);
+    await wait(() => evaluate("document.body.innerText.includes('Review count is required')"), "required field validation"); record("required_input_validation");
+    await evaluate(`(() => { const input=document.querySelector('[data-gate-field="count"]'); input.value='2'; input.dispatchEvent(new Event('input',{bubbles:true})); window.__uxFetch=window.fetch; window.fetch=(url,...args)=>String(url).includes('/gates/${typed.gateId}/resolve') ? Promise.resolve(new Response(JSON.stringify({message:'UX simulated service failure'}),{status:503,headers:{'content-type':'application/json'}})) : window.__uxFetch(url,...args); })()`);
+    await click(`[data-action="resolve-agent-dag-gate"][data-gate-id="${typed.gateId}"][data-approved="true"]`);
+    await wait(() => evaluate("document.body.innerText.includes('UX simulated service failure')"), "visible service failure");
+    assert.equal(await evaluate("document.querySelector('[data-gate-field=\"count\"]').value"), "2"); record("failed_submit_preserves_draft");
+    await shot("04-typed-form-retains-draft");
+    await evaluate("window.fetch=window.__uxFetch; delete window.__uxFetch");
+    await click(`[data-action="resolve-agent-dag-gate"][data-gate-id="${typed.gateId}"][data-approved="true"]`);
+    const submitted = await wait(async () => { const detail=await json(`${gateway}/api/agent-dags/${typed.dagId}`); return detail.gates.find(gate=>gate.gate_id===typed.gateId && gate.status!=="pending"); }, "typed response persisted");
+    assert.equal(submitted.response.count,2); assert.equal(submitted.response.enabled,false); assert.equal(submitted.response.channel,"b"); record("typed_response_matches_backend");
+    const declined = await createGateDag("Decline requested input", { gate_type: "input", prompt: "You may decline", auto_resume: false, input_schema: { type: "object", properties: { answer: { type: "string" } }, required: ["answer"] } });
+    await openDag(declined.dagId);
+    await click(`[data-action="resolve-agent-dag-gate"][data-gate-id="${declined.gateId}"][data-approved="false"]`);
+    await wait(async()=>{const detail=await json(`${gateway}/api/agent-dags/${declined.dagId}`);return detail.gates.some(gate=>gate.gate_id===declined.gateId && gate.status==="rejected");},"declined input without answer"); record("input_rejection_without_required_answer");
+    for (const width of [980,390]) {
+      await client.send("Emulation.setDeviceMetricsOverride",{width,height:844,deviceScaleFactor:1,mobile:false});
+      await evaluate("window.dispatchEvent(new Event('resize'))");
+      await wait(()=>evaluate("getComputedStyle(document.querySelector('.sidebar')).display==='none'"), "navigation automatically collapsed");
+      assert.ok(await evaluate("document.documentElement.scrollWidth <= innerWidth"));
+      await click('[data-action="toggle-compact-navigation"]');
+      assert.notEqual(await evaluate("getComputedStyle(document.querySelector('.sidebar')).display"),"none");
+      await client.send("Input.dispatchKeyEvent",{type:"keyDown",key:"Escape",windowsVirtualKeyCode:27});
+      await wait(()=>evaluate("getComputedStyle(document.querySelector('.sidebar')).display==='none'"),"Escape closes navigation");
+      assert.equal(await evaluate("document.activeElement.dataset.action"),"toggle-compact-navigation");
+      await shot(`05-compact-${width}`); record(`compact_navigation_${width}`);
+    }
+    await client.send("Emulation.setDeviceMetricsOverride",{width:1280,height:720,deviceScaleFactor:1,mobile:false});
+    await client.send("Page.navigate",{url:`${studio}/?nav=orchestrator`});
+    await wait(()=>evaluate("!!document.querySelector('.task-execution-options > summary')"),"composer execution menu");
+    await wait(()=>evaluate("!!document.querySelector('.task-chat-model-picker > summary')"),"model choices loaded",60000);
+    for (const selector of ['.task-execution-options','.task-chat-model-picker']) {
+      await evaluate(`document.querySelector('${selector} > summary').focus()`);
+      await client.send("Input.dispatchKeyEvent",{type:"keyDown",key:"ArrowDown",windowsVirtualKeyCode:40});
+      assert.ok(await evaluate(`document.querySelector('${selector}').contains(document.activeElement) && document.activeElement.getAttribute('role')==='menuitem'`));
+      await client.send("Input.dispatchKeyEvent",{type:"keyDown",key:"End",windowsVirtualKeyCode:35});
+      await client.send("Input.dispatchKeyEvent",{type:"keyDown",key:"Escape",windowsVirtualKeyCode:27});
+      assert.ok(await evaluate(`document.activeElement===document.querySelector('${selector} > summary') && !document.querySelector('${selector}').open`));
+      record(`keyboard_${selector.slice(1)}`);
+    }
+    await shot("06-composer-1280");
+    await client.send("Emulation.setDeviceMetricsOverride",{width:390,height:844,deviceScaleFactor:1,mobile:false});
+    await client.send("Page.navigate",{url:`${studio}/?nav=settings`});
+    await wait(()=>evaluate("!!document.querySelector('.automation-settings-note > summary')"),"settings details");
+    assert.ok(await evaluate("!document.querySelector('.automation-settings-note').open && document.documentElement.scrollWidth<=innerWidth"));
+    await wait(()=>evaluate("!document.body.innerText.includes('Loading model settings') && !document.body.innerText.includes('Checking configuration')"),"settings loaded");
+    await shot("07-settings-390"); record("settings_progressive_disclosure");
+  }
   evidence.uncovered_states = [{ state: "awaiting_acceptance", reason: "This release candidate has no isolated Electron fixture that produces a completed execution contract with outstanding acceptance; it was not simulated or inferred from DOM state." }, { state: "blocked", reason: "Human-gate rejection persisted as the product's rejected gate/DAG result. No separate backend Blocked projection was observed in this run." }];
   evidence.ok = true;
 } catch (error) {

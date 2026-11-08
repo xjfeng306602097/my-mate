@@ -69,7 +69,7 @@ export class KimiProviderSession extends BaseProviderSession {
         providerCostUsd: record.total_cost_usd,
       });
       if (usage.availability !== "unavailable") {
-        events.push(this.emit("usage", "Kimi provider usage reported.", { usage, payload: usage }));
+        events.push(this.emit("usage", "Kimi provider usage reported.", { usage, payload: { ...usage, usage_scope: "job", usage_receipt_id: "result" } }));
       }
       events.push(this.emit("model_turn", "Kimi model turn completed.", {
         payload: { phase: "completed" },

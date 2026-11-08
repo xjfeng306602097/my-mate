@@ -189,14 +189,15 @@ export function auditPersistedWorkflowLifecycle(
   rootDag: AgentDagRecord,
   options: { sessionDags?: AgentDagRecord[]; allChangeSets?: RuntimeWorkspaceChangeSet[]; now?: string } = {},
 ): WorkflowLifecycleAuditReport {
-  const sessionDags = options.sessionDags || listAgentDags(rootDag.workspace_id, rootDag.session_id);
+  const sessionDags = options.sessionDags || listAgentDags(rootDag.workspace_id);
   const dags = collectWorkflowDags(rootDag, sessionDags);
   const runs = dags.flatMap((dag) => listWorkflowAgentRuns(rootDag.workspace_id, dag.dag_id));
   const runIds = new Set(runs.map((run) => run.agent_run_id));
   const nodeIds = new Set(dags.flatMap((dag) => dag.nodes.map((node) => node.node_id)));
-  const allChangeSets = options.allChangeSets || listRuntimeWorkspaceChangeSetsForSession(rootDag.session_id);
+  const sessionIds = new Set([...dags.map((dag) => dag.session_id), ...runs.flatMap((run) => run.session_id ? [run.session_id] : [])]);
+  const allChangeSets = options.allChangeSets || [...sessionIds].flatMap((sessionId) => listRuntimeWorkspaceChangeSetsForSession(sessionId));
   const changeSets = allChangeSets.filter((changeSet) =>
-    changeSet.session_id === rootDag.session_id && (runIds.has(changeSet.run_id) || nodeIds.has(changeSet.node_run_id))
+    !!changeSet.session_id && sessionIds.has(changeSet.session_id) && (runIds.has(changeSet.run_id) || nodeIds.has(changeSet.node_run_id))
   );
   const checkpoints = rootDag.source_message_id
     ? listTaskCheckpoints(rootDag.session_id).filter((checkpoint) => checkpoint.source_user_message_id === rootDag.source_message_id)
@@ -220,7 +221,7 @@ export function auditAllPersistedWorkflowLifecycles(): WorkflowLifecycleAuditRep
     .filter((dag) => !dag.parent_dag_id)
     .map((rootDag) => auditPersistedWorkflowLifecycle(rootDag, {
       sessionDags: allDags.filter((dag) =>
-        dag.workspace_id === rootDag.workspace_id && dag.session_id === rootDag.session_id
+        dag.workspace_id === rootDag.workspace_id
       ),
       allChangeSets,
     }));

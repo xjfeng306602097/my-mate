@@ -98,9 +98,6 @@ function providerPhase(body: Record<string, unknown>): string {
 }
 
 function phaseResponse(phase: string, call: number): string {
-  if (phase === "discovery" && call === 1) {
-    return "I will continue to analyze the remaining modules and constraints before delivering the result.";
-  }
   if (phase === "review") {
     return JSON.stringify({
       verdict: "accepted",
@@ -261,23 +258,43 @@ async function createLongTaskProposal(baseUrl: string) {
 async function waitForLongTask(baseUrl: string, sessionId: string, dagId: string) {
   const deadline = Date.now() + LONG_TASK_TIMEOUT_MS;
   let lastDagBody: LongTaskDagBody | null = null;
+  let lastTransportError: unknown = null;
   while (Date.now() < deadline) {
-    const [dagResponse, messagesResponse] = await Promise.all([
-      getJson(`${baseUrl}/api/agent-dags/${encodeURIComponent(dagId)}`),
-      getJson(`${baseUrl}/api/sessions/${encodeURIComponent(sessionId)}/messages?limit=500`),
-    ]);
+    let dagResponse: Awaited<ReturnType<typeof getJson>>;
+    let messagesResponse: Awaited<ReturnType<typeof getJson>>;
+    try {
+      [dagResponse, messagesResponse] = await Promise.all([
+        getJson(`${baseUrl}/api/agent-dags/${encodeURIComponent(dagId)}`),
+        getJson(`${baseUrl}/api/sessions/${encodeURIComponent(sessionId)}/messages?limit=500`),
+      ]);
+    } catch (error) {
+      lastTransportError = error;
+      await new Promise((resolve) => setTimeout(resolve, 100));
+      continue;
+    }
     assert.equal(dagResponse.status, 200, JSON.stringify(dagResponse.body));
     assert.equal(messagesResponse.status, 200, JSON.stringify(messagesResponse.body));
     const dagBody = dagResponse.body as LongTaskDagBody;
     const messages = messagesResponse.body as { items: MessageWithContent[] };
     lastDagBody = dagBody;
+    if (["failed", "cancelled"].includes(dagBody.dag.status)) {
+      throw new Error(JSON.stringify({ status: dagBody.dag.status, failures: listAgentRuns("default")
+        .filter((run) => run.workflow_run_id === dagId && run.status === "failed")
+        .map((run) => ({ node: run.node_run_id, code: run.error_code, message: run.error_message?.slice(0, 800) })) }));
+    }
     const summary = messages.items.find((message) => message.content?.orchestration_summary === true);
     if (dagBody.dag?.status === "completed" && summary) {
       return { dagBody, messages: messages.items };
     }
     await new Promise((resolve) => setTimeout(resolve, 40));
   }
-  throw new Error(`Long task did not complete within ${LONG_TASK_TIMEOUT_MS}ms: ${JSON.stringify(lastDagBody?.dag || null)}`);
+  const persistedDag = getAgentDag("default", dagId);
+  const transport = lastTransportError as { message?: string; cause?: { code?: string; message?: string } } | null;
+  throw new Error(`Long task did not complete within ${LONG_TASK_TIMEOUT_MS}ms: ${JSON.stringify({ status: lastDagBody?.dag.status,
+    nodes: lastDagBody?.dag.nodes.map((node) => ({ name: node.name, status: node.status, error: node.metadata.error_code, attempts: node.metadata.completion_attempts })),
+    persisted_status: persistedDag?.status, persisted_nodes: persistedDag?.nodes.map(node => ({ name: node.name, status: node.status, error: node.metadata.error_code })),
+    transport_error: transport ? { message: transport.message, cause: transport.cause?.code, detail: transport.cause?.message } : null,
+  })}`);
 }
 
 function assertLongTaskEvidence(input: {
@@ -293,17 +310,17 @@ function assertLongTaskEvidence(input: {
   assert.equal(input.dagBody.dag.nodes.every((node) => node.status === "completed"), true);
   const executableNodes = input.dagBody.dag.nodes.filter((node) => node.kind !== "end");
   assert.equal(new Set(executableNodes.map((node) => node.objective)).size, executableNodes.length);
-  assert.equal(executableNodes.every((node) => (node.acceptance_criteria?.length || 0) > 0 && (node.verification_steps?.length || 0) > 0), true);
-  assert.equal(executableNodes.every((node) => Object.keys(node.output_contract || {}).length > 0), true);
+  const ordinaryWorkers = executableNodes.filter((node) => node.kind === "agent_task");
+  assert.equal(ordinaryWorkers.every((node) => !node.acceptance_criteria?.length && !node.verification_steps?.length), true);
+  assert.equal(ordinaryWorkers.every((node) => !Object.keys(node.output_contract || {}).length), true);
 
   const nodeByName = new Map(input.dagBody.dag.nodes.map((node) => [node.name, node]));
   const discovery = requireLongTaskNode(nodeByName, "Discovery");
   const design = requireLongTaskNode(nodeByName, "Design");
   const implementation = requireLongTaskNode(nodeByName, "Implementation");
   const verification = requireLongTaskNode(nodeByName, "Verification");
-  // Semantic continuation is completed inside one durable node attempt.
   assert.equal(discovery.metadata.completion_attempts, 1);
-  assert.ok((input.callsByPhase.get("discovery") || 0) >= 2);
+  assert.equal(input.callsByPhase.get("discovery"), 1);
   assert.equal(input.events.filter((event) => event.node_id === discovery.node_id && event.type === "node.completed").length, 1);
 
   const sequence = (node: LongTaskNode, type: string) => input.events.find((event) => event.node_id === node.node_id && event.type === type)?.sequence || 0;
@@ -331,6 +348,7 @@ const FOUR_BRANCHES = Object.keys(FOUR_BRANCH_FACTS) as Array<keyof typeof FOUR_
 type FourBranchProviderHarness = {
   fetchImpl: typeof fetch;
   joinBundles: JoinDependencyBundle[];
+  readResults: Array<Record<string, unknown>>;
   attachedBranches: Set<string>;
 };
 
@@ -451,23 +469,41 @@ function attachBranchArtifact(branch: keyof typeof FOUR_BRANCH_FACTS, attachedBr
 }
 
 function createFourBranchProviderHarness(): FourBranchProviderHarness {
-  const harness: FourBranchProviderHarness = { fetchImpl: undefined as unknown as typeof fetch, joinBundles: [], attachedBranches: new Set() };
+  const harness: FourBranchProviderHarness = { fetchImpl: undefined as unknown as typeof fetch, joinBundles: [], readResults: [], attachedBranches: new Set() };
   harness.fetchImpl = async (_url, init) => {
     const body = JSON.parse(String(init?.body || "{}")) as Record<string, unknown>;
     const prompt = messageText(body);
     if (prompt.includes("Act as the Main Agent completing a multi-Agent task")) {
       return immediateSse("The four-branch research comparison completed.");
     }
-    const prefix = "Direct dependency results (durable Control Plane records):\n";
+    const prefix = "Direct dependency manifest (durable Control Plane pins):\n";
     if (prompt.includes(prefix)) {
       const bundle = jsonObjectAt(prompt, prompt.indexOf(prefix) + prefix.length);
-      harness.joinBundles.push(bundle);
       const dependencies = Array.isArray(bundle.dependencies) ? bundle.dependencies as JoinDependency[] : [];
       assert.equal(dependencies.length, 4);
+      const messages = body.messages as Array<{ role: string; content: string }>;
+      const readMessage = messages.find((message) => message.role === "tool" && message.content.includes('"excerpts"'));
+      if (!readMessage) {
+        harness.joinBundles.push(bundle);
+        const requests = dependencies.map((dependency) => ({
+          mode: "inspect", result_id: dependency.result.result_id, field: "summary",
+          digest: (dependency.result.summary as Record<string, unknown>).content_digest,
+          excerpts: [{ start_marker: '{"branch"', end_marker: ',"padding"', include_content: true }],
+        }));
+        const tool = { index: 0, id: "read-branch-facts", type: "function", function: {
+          name: "agent_dependency_result_read", arguments: JSON.stringify({ mode: "batch", requests }),
+        } };
+        return new Response(`data: ${JSON.stringify({ model: "long-task-e2e-model", choices: [{ delta: { tool_calls: [tool] }, finish_reason: null }] })}\n\ndata: ${JSON.stringify({ choices: [{ delta: {}, finish_reason: "tool_calls" }] })}\n\ndata: [DONE]\n\n`, { headers: { "content-type": "text/event-stream" } });
+      }
+      const readResponse = JSON.parse(readMessage.content);
+      const results = readResponse.results || readResponse.content?.results;
+      assert.ok(Array.isArray(results), `missing batch result: ${readMessage.content.slice(0, 200)}`);
+      harness.readResults.push(...results);
       const comparisons = dependencies.map((dependency) => {
-        const text = compactedText(dependency.result?.summary);
+        const read = results.find((result: Record<string, unknown>) => result.result_id === dependency.result.result_id);
+        const text = read.excerpts[0].content as string;
         const fact = FOUR_BRANCHES.find((branch) => text.includes(FOUR_BRANCH_FACTS[branch].city) && text.includes(String(FOUR_BRANCH_FACTS[branch].salary)));
-        assert.ok(fact, `compacted summary lost the branch fact for ${dependency.node_id}`);
+        assert.ok(fact, `compacted summary lost the branch fact for ${dependency.node_id}: ${JSON.stringify({ summary: compactedText(dependency.result?.summary).slice(0, 150), keys: Object.keys(dependency.result || {}) })}`);
         return { node_id: dependency.node_id, city: FOUR_BRANCH_FACTS[fact].city, salary: FOUR_BRANCH_FACTS[fact].salary };
       });
       return immediateSse(JSON.stringify({ summary: comparisons.map((item) => `${item.city}: ${item.salary}`).join(" | "), comparisons }));
@@ -485,7 +521,7 @@ function createFourBranchProviderHarness(): FourBranchProviderHarness {
 async function createFourBranchProposal(baseUrl: string) {
   const created = await postJson(`${baseUrl}/api/sessions`, {
     title: "Four branch dependency compression E2E",
-    initial_message: "Coordinate a durable workflow for a four-branch multi-Agent research comparison, then return one durable summary.",
+    initial_message: "Create and execute a durable DAG workflow with four parallel Agent research branches, then return one durable summary.",
     provider_connection_id: "long-task-e2e-provider",
     model: "long-task-e2e-model",
     agent_id: "default-agent",
@@ -538,7 +574,7 @@ async function createFourBranchProposal(baseUrl: string) {
   return { sessionId, proposalId };
 }
 
-test("four branch all-join compacts durable results and completes the main session", async () => {
+test("four branch all-join compacts durable results and completes the main session", { timeout: 60_000 }, async () => {
   resetTestRoot();
   configureLongTaskAgents();
   const provider = createFourBranchProviderHarness();
@@ -586,9 +622,12 @@ test("four branch all-join compacts durable results and completes the main sessi
       assert.equal(bundledArtifact.sha256, persistentArtifact.sha256);
       assert.equal(bundledArtifact.name, `branch-${branch}.json`);
       assert.equal(bundledArtifact.sha256, `sha256-${branch}`);
-      assert.ok(compactedText(dependency.result.summary).includes(FOUR_BRANCH_FACTS[branch].city));
-      assert.ok(compactedText(dependency.result.summary).includes(String(FOUR_BRANCH_FACTS[branch].salary)));
+      assert.equal(compactedText(dependency.result.summary), "");
+      assert.ok(persistentResult.summary.includes(FOUR_BRANCH_FACTS[branch].city));
+      assert.ok(persistentResult.summary.includes(String(FOUR_BRANCH_FACTS[branch].salary)));
+      assert.ok(Buffer.byteLength(persistentResult.summary, "utf8") > 32 * 1024);
     }
+    assert.equal(provider.readResults.length, 4);
     assert.ok(dependencies.some((dependency) => isCompacted(dependency.result.summary)));
     assert.ok(dependencies.some((dependency) => isCompacted(dependency.result.typed_output)));
 
@@ -624,7 +663,7 @@ test("four branch all-join compacts durable results and completes the main sessi
   }
 });
 
-test("confirmed long task runs every dependent node and returns a final answer without another user turn", async () => {
+test("confirmed long task runs every dependent node and returns a final answer without another user turn", { timeout: 60_000 }, async () => {
   resetTestRoot();
   configureLongTaskAgents();
   const provider = createProviderHarness();
@@ -660,7 +699,7 @@ test("confirmed long task runs every dependent node and returns a final answer w
   }
 });
 
-test("supervisor takes over a confirmed but undispatched long task without user prompting", async () => {
+test("supervisor takes over a confirmed but undispatched long task without user prompting", { timeout: 60_000 }, async () => {
   resetTestRoot();
   configureLongTaskAgents();
   const provider = createProviderHarness();

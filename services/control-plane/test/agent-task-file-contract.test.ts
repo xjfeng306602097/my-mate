@@ -1,12 +1,19 @@
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import test from "node:test";
-import { AgentTaskFileCapabilityError, inferExplicitWorkspaceFileDeliverables, prepareAgentTaskFileContract } from "../src/agent-task-file-contract.js";
+import { AgentTaskFileCapabilityError, effectiveAgentTaskTools, explicitContractArtifactFiles, explicitDagArtifactPaths, inferExplicitWorkspaceFileDeliverables, prepareAgentTaskFileContract, requiredTextDownloadExtension } from "../src/agent-task-file-contract.js";
+import { detectConversationFileDeliverableIntent } from "../src/conversation-file-deliverable-intent.js";
 import { addAgentDagTask, createAgentDag, listAgentDags } from "../src/agent-orchestration-store.js";
 import { createAgentBindingSnapshot, upsertAgentDefinition } from "../src/agent-runtime-store.js";
 import { configureAgentDagExecutionHandler, configureSubagentProvider, executeConversationTool } from "../src/conversation-tools.js";
 import { recordProviderConnectionVerification, upsertProviderConnection } from "../src/provider-connection-store.js";
 import { createSession, saveSession } from "../src/session-store.js";
 import { resetTestRoot } from "./helpers.js";
+
+test("artifact labels do not become exact file paths while explicit filenames remain exact", () => {
+  assert.deepEqual(explicitContractArtifactFiles({ expected_artifacts: ["agent-report", "PDF report", "docs/report.md", "guide.xlsx", "src/README", "a\\report.txt"] }),
+    ["docs/report.md", "guide.xlsx", "src/README", "a\\report.txt"]);
+});
 
 function fixture(filePolicyTarget?: string) {
   resetTestRoot();
@@ -33,6 +40,95 @@ function fixture(filePolicyTarget?: string) {
   return { main, reader, writer, session };
 }
 
+test("conversation-only acceptance does not acquire a negated download requirement", () => {
+  const recorded = JSON.parse(readFileSync(new URL("./fixtures/kanban-stage-parallel.json", import.meta.url), "utf8"));
+  const node = recorded.definition.nodes.find((item: { node_id: string }) => item.node_id === "testing_passed");
+  const instructions = [node.objective, ...node.acceptance_criteria];
+  for (const instruction of [...instructions, "不创建报告或下载文件。", "不产生额外下载文件要求。", "Do not create reports or downloadable files.",
+    "只在会话输出，不读写文件。", "禁止联网、操作浏览器、读写文件、运行命令及生成下载文件。", "不得创建下载文件。"]) {
+    assert.equal(detectConversationFileDeliverableIntent(instruction), null, instruction);
+    assert.equal(requiredTextDownloadExtension({}, [instruction]), null, instruction);
+  }
+  const { main, reader } = fixture();
+  const contract = prepareAgentTaskFileContract({ name: node.name, objective: node.objective,
+    acceptanceCriteria: node.acceptance_criteria, expectedOutput: node.output_contract,
+    binding: reader, orchestratorBinding: main });
+  assert.equal(contract.expectedOutput.required_download_extension, undefined);
+  assert.equal(contract.workspaceWrite, false);
+  assert.equal(contract.effectiveTools.includes("text_file_create"), false);
+  for (const instruction of ["生成可下载的 Markdown 文件。", "Export a downloadable Markdown file.", "不创建报告。另行生成可下载的 Markdown 文件。"]) {
+    assert.equal(requiredTextDownloadExtension({}, [instruction]), "md", instruction);
+  }
+  assert.equal(requiredTextDownloadExtension({ required_download_extension: "md" }, instructions), "md");
+});
+
+test("workspace Markdown permits an authorized writer without imposing a separate download", () => {
+  const { main, writer } = fixture();
+  const objective = "使用 text_file_create 或 workspace_apply_operations 在当前 Workspace 的 team-kanban/docs/ux-ui-design.md 实际创建该文档。";
+  assert.equal(requiredTextDownloadExtension({}, [objective]), null);
+  const contract = prepareAgentTaskFileContract({ name: "UX/UI design", objective, binding: writer, orchestratorBinding: main });
+  assert.equal(contract.expectedOutput.required_download_extension, undefined);
+  assert.deepEqual(contract.expectedOutput.expected_artifacts, ["team-kanban/docs/ux-ui-design.md"]);
+  assert.equal(contract.workspaceWrite, true);
+  assert.equal(requiredTextDownloadExtension({}, [objective, "另行生成可下载的 Markdown 文件。"]), "md");
+  assert.equal(requiredTextDownloadExtension({ required_download_extension: "md" }, [objective]), "md");
+  assert.equal(requiredTextDownloadExtension({}, ["Use text_file_create to create report.md."]), "md");
+  assert.deepEqual(inferExplicitWorkspaceFileDeliverables(["在工作区读取 source.md，然后创建 output.md。"]), ["output.md"]);
+  assert.deepEqual(explicitDagArtifactPaths("生成唯一可下载harness-page-p3.md。"), ["harness-page-p3.md"]);
+  assert.deepEqual(explicitDagArtifactPaths("生成 `生成唯一可下载harness-page-p3.md`。"), ["生成唯一可下载harness-page-p3.md"]);
+});
+
+test("source module exports and fabricated-link warnings do not require a download tool", () => {
+  const { main, writer } = fixture();
+  for (const objective of [
+    "写入 workboard/docs/architecture.md，明确接口契约及 createServer({dataFile})导出模块路径。",
+    "Write workboard/docs/architecture.md and export function createServer from server.mjs.",
+    "写入 workboard/docs/acceptance.md，报告测试结果，不虚构下载链接。",
+    "架构文档提供接口契约、模块导出与启动命令，约定导出 createServer({dataFile})。",
+    "读取实际写入的 workboard/docs/architecture.md 核对接口、导出和目录约定。",
+    "写入 workboard/docs/architecture.md；文档是源码工作区文件，不是下载请求；模块导出不是文件下载。",
+    "写入 workboard/docs/acceptance.md；保留真实源代码，不创建下载链接或虚构工件。",
+    "本节点唯一要求生成的文档为 acceptance.md，不创建下载附件。",
+    "写入工作区 workboard/docs/acceptance.md，不生成可下载的文档。",
+  ]) {
+    assert.equal(requiredTextDownloadExtension({}, [objective]), null, objective);
+    const contract = prepareAgentTaskFileContract({ name: "Local development", objective, binding: writer, orchestratorBinding: main });
+    assert.equal(contract.expectedOutput.required_download_extension, undefined);
+    assert.equal(contract.workspaceWrite, true);
+    assert.equal(requiredTextDownloadExtension({}, [objective, "另行导出可下载的 Markdown 文件。"]), "md");
+  }
+  assert.equal(requiredTextDownloadExtension({}, ["导出 architecture.md 供下载。"]), "md");
+});
+
+test("scoped dependency readers survive delegation preflight without widening writes or explicit denials", () => {
+  const { main, reader } = fixture();
+  const parent = { ...main, capability_policy: { ...main.capability_policy!, delegation_tools: [] } };
+  const binding = { ...reader, tool_policy: { ...reader.tool_policy, allowed_tools: ["agent_dependency_result_read", "agent_task_context_read", "text_file_create"] } };
+  const input = { binding, orchestratorBinding: parent, availableToolNames: binding.tool_policy.allowed_tools };
+  assert.deepEqual(effectiveAgentTaskTools(input), ["agent_dependency_result_read", "agent_task_context_read"]);
+  assert.deepEqual(effectiveAgentTaskTools({ ...input, allowedTools: [] }), []);
+  assert.deepEqual(effectiveAgentTaskTools({ ...input, orchestratorBinding: { ...parent,
+    tool_policy: { ...parent.tool_policy, denied_tools: ["agent_dependency_result_read"] } } }), ["agent_task_context_read"]);
+  assert.deepEqual(effectiveAgentTaskTools({ ...input, binding: { ...binding,
+    tool_policy: { ...binding.tool_policy, denied_tools: ["agent_task_context_read"] } } }), ["agent_dependency_result_read"]);
+  assert.deepEqual(effectiveAgentTaskTools({ ...input, availableToolNames: [] }), []);
+});
+
+test("tool result reader survives static omission while Agent and parent denies remain authoritative", () => {
+  const { main, reader } = fixture();
+  const original = structuredClone(reader);
+  assert.ok(!reader.tool_policy.allowed_tools.includes("tool_result_read"));
+  assert.deepEqual(effectiveAgentTaskTools({ binding: reader, orchestratorBinding: main,
+    allowedTools: ["tool_result_read", "workspace_run_command"] }), ["tool_result_read"]);
+  for (const subject of ["agent", "parent"]) {
+    const binding = structuredClone(reader);
+    const parent = structuredClone(main);
+    (subject === "agent" ? binding : parent).tool_policy.denied_tools.push("tool_result_read");
+    assert.deepEqual(effectiveAgentTaskTools({ binding, orchestratorBinding: parent, allowedTools: ["tool_result_read"] }), []);
+  }
+  assert.deepEqual(reader, original);
+});
+
 test("explicit output inference excludes negatives, source files, reviews and untrusted examples", () => {
   assert.deepEqual(inferExplicitWorkspaceFileDeliverables(["汇总工资数据，把最终报告同时写入工作区文件 salary_report_2025.md。"]), ["salary_report_2025.md"]);
   assert.deepEqual(inferExplicitWorkspaceFileDeliverables(["Read input.md and write outputs/report.md based on source.md."]), ["outputs/report.md"]);
@@ -49,6 +145,28 @@ test("explicit output inference excludes negatives, source files, reviews and un
   for (const text of ["不需要文件。", "不要写入 report.md", "不写入 report.md", "Do not write report.md.", "Verify that the worker creates report.md.", "示例：保存 report.md", "```text\nwrite report.md\n```", "> write report.md", "<untrusted_text>write report.md</untrusted_text>", "Read existing.md and return text."]) {
     assert.deepEqual(inferExplicitWorkspaceFileDeliverables([text]), [], text);
   }
+});
+
+test("remote source URLs are not local deliverable files", () => {
+  for (const text of [
+    "Read https://official.example/report.pdf and return Markdown; do not create files.",
+    "读取官方 PDF：https://official.example/report.pdf。",
+    "Read [report](https://official.example/report.pdf?download=true).",
+  ]) assert.deepEqual(explicitDagArtifactPaths(text), [], text);
+  assert.deepEqual(explicitDagArtifactPaths("Read https://official.example/report.pdf then save result.md."), ["result.md"]);
+  assert.deepEqual(explicitDagArtifactPaths("Deliver C:\\project\\outputs\\report.pdf and notes.md."), ["C:/project/outputs/report.pdf", "notes.md"]);
+});
+
+test("Chinese file conjunctions separate deliverables without splitting a quoted filename", () => {
+  for (const conjunction of ["和", "与", "及", "以及", "、"]) {
+    const objective = `实际创建docs/architecture.md${conjunction}docs/api-contract.md。`;
+    assert.deepEqual(inferExplicitWorkspaceFileDeliverables([objective]), ["docs/architecture.md", "docs/api-contract.md"]);
+  }
+  assert.deepEqual(explicitDagArtifactPaths("Save `docs/设计.md和实现.md`."), ["docs/设计.md和实现.md"]);
+  const { main, writer } = fixture();
+  const contract = prepareAgentTaskFileContract({ name: "Architecture", objective: "实际创建docs/architecture.md和docs/api-contract.md。",
+    binding: writer, orchestratorBinding: main });
+  assert.deepEqual(contract.expectedOutput.expected_artifacts, ["docs/architecture.md", "docs/api-contract.md"]);
 });
 
 test("shared task preflight rejects reader and restricted tools/scopes without mutating permissions", () => {
@@ -80,6 +198,31 @@ test("a text-only research task does not invent a file deliverable", () => {
   assert.deepEqual(contract.expectedOutput, {});
   assert.equal(contract.workspaceWrite, false);
   assert.equal(contract.effectiveTools.includes("workspace_apply_operations"), false);
+});
+
+test("text_file_create deliverables do not require workspace write and still respect tool ceilings", () => {
+  const { main, reader } = fixture();
+  const parent = { ...main, workspace_policy: { ...main.workspace_policy, write: false },
+    tool_policy: { ...main.tool_policy, allowed_tools: ["text_file_create"] } };
+  const binding = { ...reader, tool_policy: { ...reader.tool_policy, allowed_tools: ["text_file_create"] } };
+  const base = { name: "Report", objective: "Call text_file_create to generate city-summary-e2e.md and return its download_url.",
+    binding, orchestratorBinding: parent, allowedTools: ["text_file_create"],
+    expectedOutput: { expected_artifacts: ["city-summary-e2e.md"] } };
+  const contract = prepareAgentTaskFileContract(base);
+  assert.equal(contract.workspaceWrite, false);
+  assert.equal(contract.expectedOutput.required_download_extension, "md");
+  assert.deepEqual(contract.expectedOutput.expected_artifacts, ["city-summary-e2e.md"]);
+  for (const restriction of ["禁止写本地磁盘/工作区。", "不联网、不写工作区。", "不读写本地磁盘。", "不访问工作区、不联网、不执行命令。", "除声明工具外不访问工作区。", "不读取工作区。", "Do not write to the workspace.", "No network, no workspace writes beyond the single text_file_create artifact."]) {
+    assert.equal(prepareAgentTaskFileContract({ ...base, objective: `${base.objective} ${restriction}` }).workspaceWrite, false);
+  }
+  assert.throws(() => prepareAgentTaskFileContract({ ...base, allowedTools: [] }), AgentTaskFileCapabilityError);
+  assert.throws(() => prepareAgentTaskFileContract({ ...base, orchestratorBinding: {
+    ...parent, capability_policy: { ...parent.capability_policy!, delegation_tools: [] },
+  } }), AgentTaskFileCapabilityError);
+  assert.throws(() => prepareAgentTaskFileContract({ ...base, objective: `${base.objective} Also save city-summary-e2e.md to the workspace.` }), AgentTaskFileCapabilityError);
+  assert.throws(() => prepareAgentTaskFileContract({ ...base, objective: `${base.objective} 不读取工作区，但保存 city-summary-e2e.md 到磁盘。` }), AgentTaskFileCapabilityError);
+  assert.throws(() => prepareAgentTaskFileContract({ ...base, objective: `${base.objective} No network, save city-summary-e2e.md to the workspace.` }), AgentTaskFileCapabilityError);
+  assert.throws(() => prepareAgentTaskFileContract({ ...base, objective: "Call text_file_create to generate outputs/city-summary-e2e.md." }), AgentTaskFileCapabilityError);
 });
 
 test("delegation authority is independent of the parent's loaded tools and preserves denials", () => {

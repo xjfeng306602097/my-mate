@@ -12,7 +12,8 @@ import {
   listAgentResults,
 } from "../src/agent-orchestration-store.js";
 import { createAgentBindingSnapshot, listAgentRuns, upsertAgentDefinition } from "../src/agent-runtime-store.js";
-import { recordProviderConnectionVerification, upsertProviderConnection } from "../src/provider-connection-store.js";
+import { getProviderConnection, recordProviderConnectionVerification, upsertProviderConnection } from "../src/provider-connection-store.js";
+import { getAgentFactory } from "../src/agent-factory.js";
 import { createSession, getSession } from "../src/session-store.js";
 import { createSessionMessage } from "../src/session-message-store.js";
 import { beginTaskCheckpoint, transitionTaskCheckpoint } from "../src/task-checkpoint-store.js";
@@ -141,6 +142,25 @@ test("Agent DAG execution failure precedence is deterministic", () => {
   }), { errorCode: "provider_usage_blocked", disposition: "provider_configuration" });
 });
 
+test("invalid Provider tool schemas fail once instead of repeatedly running the same request", async () => {
+  resetTestRoot();
+  const { main, worker } = configureProviderBlockAgents();
+  const session = createSession({ title: "Invalid tool schema", provider_connection_id: main.provider_connection_id, model: main.model });
+  const dag = createAgentDag({ workspaceId: "default", sessionId: session.session_id, idempotencyKey: "invalid-schema",
+    title: "Invalid schema", objective: "Return useful design work", orchestratorBinding: main, createdBy: "test" });
+  addAgentDagTask({ dag, name: "Designer", objective: "Return useful design work", binding: worker,
+    retryPolicy: { max_attempts: 3, backoff_seconds: 0 }, idempotencyKey: "invalid-schema-worker" });
+  let calls = 0;
+  const runner = new AgentDagRunner({ turnHandler: async () => {
+    calls += 1;
+    throw Object.assign(new Error("Provider rejected tool schema: invalid_regex"), { code: "conversation_provider_tool_schema_invalid" });
+  } });
+  const result = await runner.run({ workspaceId: "default", dagId: dag.dag_id });
+  assert.equal(result.status, "failed");
+  assert.equal(calls, 1);
+  assert.equal(listAgentDagGates("default", dag.dag_id).length, 0);
+});
+
 test("Provider configuration failure blocks the node and waits for repair instead of failing the DAG", async () => {
   resetTestRoot();
   const { main, worker } = configureProviderBlockAgents();
@@ -192,6 +212,72 @@ test("Provider configuration failure blocks the node and waits for repair instea
   assert.equal(listAgentMessages("default", dag.dag_id).at(-1)?.message_type, "task.blocked");
   assert.equal(listAgentDagEvents({ workspaceId: "default", dagId: dag.dag_id }).at(-1)?.type, "node.waiting_human");
 
+});
+
+test("frozen Agent routes reject Provider configuration drift before starting a child turn", async () => {
+  resetTestRoot();
+  const { main, worker } = configureProviderBlockAgents();
+  const binding = createAgentBindingSnapshot({
+    agentId: worker.agent_id,
+    modelRequirement: {
+      mode: "exact",
+      model: worker.model,
+      provider_connection_id: worker.provider_connection_id,
+      required_capabilities: [],
+      minimum_context_window: null,
+      minimum_output_tokens: null,
+      fallback: "forbid",
+    },
+    defaultRoute: { provider_connection_id: main.provider_connection_id, model: main.model },
+  });
+  assert.doesNotThrow(() => getAgentFactory().fromBinding(binding));
+
+  const current = getProviderConnection(worker.provider_connection_id)!;
+  upsertProviderConnection({
+    connection_id: current.connection_id,
+    name: current.name,
+    agent_runtime: current.agent_runtime,
+    provider: current.provider,
+    protocol: current.protocol,
+    base_url: current.base_url,
+    models: current.models,
+    default_model: current.default_model,
+    model_descriptors: current.model_descriptors,
+    max_tool_rounds: current.max_tool_rounds + 1,
+    max_input_tokens: current.max_input_tokens,
+    max_output_tokens: current.max_output_tokens,
+    context_compression_enabled: current.context_compression_enabled,
+    context_compression_threshold_percent: current.context_compression_threshold_percent,
+    max_continuation_rounds: current.max_continuation_rounds,
+    credential_source: "managed",
+    credential_env: current.credential_env,
+    api_key: "test-secret",
+    status: "active",
+    metadata: current.metadata,
+  });
+  recordProviderConnectionVerification(current.connection_id, {
+    status: "verified",
+    tested_at: new Date().toISOString(),
+    detail: "test",
+    duration_ms: 1,
+    model: worker.model,
+  });
+  assert.throws(
+    () => getAgentFactory().fromBinding(binding),
+    (error: unknown) => (error as { code?: string }).code === "agent_binding_drift",
+  );
+
+  const session = createSession({ title: "Frozen route drift", provider_connection_id: main.provider_connection_id, model: main.model });
+  const dag = createAgentDag({ workspaceId: "default", sessionId: session.session_id, idempotencyKey: "frozen-route-drift", title: "Frozen route drift", objective: "Reject route drift before the child turn starts", orchestratorBinding: main, createdBy: "test" });
+  const added = addAgentDagTask({ dag, name: "Drifted worker", objective: "Use the frozen route", binding, retryPolicy: { max_attempts: 1, backoff_seconds: 0 }, idempotencyKey: "frozen-route-drift-worker" });
+  let calls = 0;
+  const result = await new AgentDagRunner({ turnHandler: async () => { calls += 1; throw new Error("must not start"); } }).run({ workspaceId: "default", dagId: dag.dag_id });
+  const persisted = getAgentDag("default", dag.dag_id)!;
+  const task = getAgentTask("default", added.task.task_id)!;
+  assert.equal(calls, 0);
+  assert.equal(result.status, "waiting_human");
+  assert.equal(persisted.nodes[0]?.metadata.error_code, "agent_binding_drift");
+  assert.equal(task.status, "blocked");
 });
 
 test("failed child checkpoint preserves the Provider error ahead of output contract validation", async () => {

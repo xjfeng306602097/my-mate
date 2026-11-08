@@ -15,15 +15,18 @@ import { applyAllDomainSchemaMigrations } from "../src/db/all-domain-schema-regi
 import { createSession, getSession, listSessions, saveSession } from "../src/session-store.js";
 import { createConversationAction, getConversationAction, listConversationActions } from "../src/conversation-action-store.js";
 import { appendConversationEvent, listConversationEvents } from "../src/conversation-event-store.js";
-import { acquireConversationTurnLease, getConversationTurnLease, releaseConversationTurnLease } from "../src/conversation-turn-lease-store.js";
+import { acquireConversationTurnLease, getConversationTurnLease, releaseConversationTurnLease, requestConversationTurnCancellation, subscribeConversationTurnCancellation } from "../src/conversation-turn-lease-store.js";
 import { claimConversationRequestReceipt, completeConversationRequestReceipt, readConversationRequestReceipt } from "../src/conversation-request-receipt-store.js";
 import { isConversationRelationalPrimaryAdapterActive } from "../src/relational/conversation/primary-store.js";
 import {
   createSessionMessage,
   findLatestSessionMessage,
+  findLatestSessionMessagesByKey,
   listSessionMessagePage,
   listSessionMessages,
+  listSessionUserMessageSources,
   listRecentSessionMessages,
+  saveSessionMessage,
 } from "../src/session-message-store.js";
 import { createSessionAttachment, deleteSessionAttachment, listSessionAttachments } from "../src/session-attachment-store.js";
 import { createSessionIntervention, listSessionInterventions } from "../src/session-intervention-store.js";
@@ -87,6 +90,7 @@ test("conversation relational-primary reads the relational source and keeps a JS
     assert.equal(getSession(session.session_id)?.session_id, session.session_id);
     assert.equal(listSessions().some((item) => item.session_id === session.session_id), true);
     assert.deepEqual(listSessionMessages(session.session_id).map((item) => item.message_id), [first.message_id, second.message_id]);
+    assert.deepEqual(listSessionUserMessageSources(session.session_id), [{ message_id: first.message_id, created_at: first.created_at }]);
     assert.deepEqual(listRecentSessionMessages(session.session_id, 1).map((item) => item.message_id), [second.message_id]);
     assert.equal(findLatestSessionMessage(session.session_id, (message) => message.role === "user")?.message_id, first.message_id);
     assert.equal(listSessionMessagePage(session.session_id, { limit: 1 }).items[0]?.message_id, second.message_id);
@@ -98,6 +102,24 @@ test("conversation relational-primary reads the relational source and keeps a JS
     assert.deepEqual(listSessionMessages(session.session_id).map((item) => item.message_id), [first.message_id, second.message_id, third.message_id]);
     assert.equal(storage.exists(path.join(SESSIONS_DIR, `${session.session_id}.json`)), true);
     assert.equal(storage.exists(path.join(SESSION_MESSAGES_DIR, session.session_id, `${third.message_id}.json`)), true);
+    for (const [messageId, createdAt] of [
+      ["dag-delivery-z", "2026-08-18T02:02:00.000Z"],
+      ["dag-delivery-a", "2026-08-18T02:03:00.000Z"],
+    ]) {
+      saveSessionMessage({
+        message_id: messageId!, session_id: session.session_id, role: "orchestrator", kind: "text",
+        content: { text: messageId, orchestration_summary: true, agent_dag_id: "dag-test" },
+        created_at: createdAt!, linked_run_id: null, linked_node_run_id: null,
+      });
+    }
+    assert.deepEqual(listRecentSessionMessages(session.session_id, 2).map((item) => item.message_id), ["dag-delivery-z", "dag-delivery-a"]);
+    assert.equal(findLatestSessionMessage(session.session_id, (message) => message.content.orchestration_summary === true)?.message_id, "dag-delivery-a");
+    assert.equal(findLatestSessionMessagesByKey(session.session_id, ["dag-test"], (message) =>
+      message.content.orchestration_summary === true ? String(message.content.agent_dag_id) : null,
+    ).get("dag-test")?.message_id, "dag-delivery-a");
+    assert.equal(listSessionMessagePage(session.session_id, { limit: 1 }).items[0]?.message_id, "dag-delivery-a");
+    assert.equal(listSessionMessagePage(session.session_id, { beforeMessageId: "dag-delivery-a", limit: 1 }).items[0]?.message_id, "dag-delivery-z");
+    assert.equal(listSessionMessagePage(session.session_id, { beforeMessageId: "dag-delivery-z", limit: 1 }).items[0]?.message_id, third.message_id);
   } finally {
     setJsonStorageBackend(previousBackend);
     restore(previousSqlitePath, "MY_MATE_SQLITE_PATH");
@@ -225,6 +247,16 @@ test("conversation relational-primary keeps Action, Event, and Turn Lease author
     assert.deepEqual(listConversationEvents({ workspaceId, sessionId: session.session_id }).map((item) => item.event_id), [event.event_id]);
     assert.equal(getConversationTurnLease(workspaceId, session.session_id)?.lease_id, lease.lease_id);
     assert.equal(readConversationRequestReceipt({ workspaceId, sessionId: session.session_id, requestId })?.terminal_type, "conversation.completed");
+    let cancellations = 0;
+    const unsubscribe = subscribeConversationTurnCancellation(lease, () => { cancellations++; });
+    assert.equal(requestConversationTurnCancellation({ workspaceId: "another-workspace", sessionId: session.session_id, reason: "invalid scope" }), null);
+    assert.equal(cancellations, 0);
+    assert.ok(requestConversationTurnCancellation({ workspaceId, sessionId: session.session_id, reason: "Stop the original turn." }));
+    assert.equal(cancellations, 1);
+    unsubscribe();
+    const unsubscribeLate = subscribeConversationTurnCancellation(lease, () => { cancellations++; });
+    assert.equal(cancellations, 2, "a cancellation persisted before subscription must still be observed");
+    unsubscribeLate();
     assert.equal(releaseConversationTurnLease(lease), true);
     assert.equal(fs.existsSync(path.join(CONVERSATION_TURN_LEASES_DIR, encodeURIComponent(workspaceId), `${encodeURIComponent(session.session_id)}.json`)), true);
   } finally {

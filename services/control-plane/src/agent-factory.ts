@@ -1,5 +1,5 @@
-import { getProviderConnection, hasVerifiedProviderModel, providerModelVerification } from "./provider-connection-store.js";
-import { createAgentBindingSnapshot, resolveSessionAgentBinding } from "./agent-runtime-store.js";
+import { getProviderConnection, hasVerifiedProviderModel, providerConnectionStatus, providerModelConfigurationRevision, providerModelVerification } from "./provider-connection-store.js";
+import { createAgentBindingSnapshot, normalizeAgentBindingSnapshot, resolveSessionAgentBinding } from "./agent-runtime-store.js";
 import type { AgentBindingSnapshot, AgentRunKind, AgentRunRecord, ProviderConnectionRecord, SessionRecord } from "./types.js";
 import { createAgentRun } from "./agent-runtime-store.js";
 
@@ -20,17 +20,34 @@ export class AgentFactory {
   }
 
   fromBinding(binding: AgentBindingSnapshot): AgentRuntimeContext {
-    const connection = getProviderConnection(binding.provider_connection_id);
+    const normalized = normalizeAgentBindingSnapshot(binding);
+    if (binding.snapshot_digest !== normalized.snapshot_digest) {
+      throw Object.assign(new Error("The Agent binding snapshot failed its integrity check."), { code: "agent_binding_integrity" });
+    }
+    const connection = getProviderConnection(normalized.provider_connection_id);
     if (!connection || connection.status !== "active" || !hasVerifiedProviderModel(connection)) {
       throw Object.assign(new Error("The Agent Provider Connection is unavailable or unverified."), { code: "agent_provider_unavailable" });
     }
-    if (!connection.models.includes(binding.model)) {
-      throw Object.assign(new Error(`Pinned Agent model ${binding.model} is no longer available.`), { code: "agent_binding_drift" });
+    if (!providerConnectionStatus(connection).credential_configured) {
+      throw Object.assign(new Error(`Provider Connection ${connection.connection_id} has no configured credential.`), { code: "agent_provider_credential_missing" });
     }
-    if (providerModelVerification(connection, binding.model)?.status !== "verified") {
-      throw Object.assign(new Error(`Pinned Agent model ${binding.model} is no longer verified.`), { code: "agent_model_unverified" });
+    if (!connection.models.includes(normalized.model)) {
+      throw Object.assign(new Error(`Pinned Agent model ${normalized.model} is no longer available.`), { code: "agent_binding_drift" });
     }
-    return { binding, connection, model: binding.model };
+    if (providerModelVerification(connection, normalized.model)?.status !== "verified") {
+      throw Object.assign(new Error(`Pinned Agent model ${normalized.model} is no longer verified.`), { code: "agent_model_unverified" });
+    }
+    const route = normalized.resolved_route;
+    if (route && (
+      route.provider_connection_id !== normalized.provider_connection_id ||
+      route.model !== normalized.model ||
+      route.model_deployment_id !== normalized.model_deployment_id ||
+      route.connection_revision !== normalized.connection_revision ||
+      providerModelConfigurationRevision(connection, normalized.model) !== route.connection_revision
+    )) {
+      throw Object.assign(new Error("The Agent binding route changed after it was frozen."), { code: "agent_binding_drift" });
+    }
+    return { binding: normalized, connection, model: normalized.model };
   }
 
   startRun(context: AgentRuntimeContext, input: { workspaceId: string; kind: AgentRunKind; sessionId?: string | null; scheduleId?: string | null; scheduleRunId?: string | null; parentAgentRunId?: string | null }): AgentRunRecord {

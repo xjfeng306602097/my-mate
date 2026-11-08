@@ -3,7 +3,40 @@ import path from "node:path";
 import test from "node:test";
 import { recordProviderConnectionVerification, upsertProviderConnection } from "../src/provider-connection-store.js";
 import { listSessionAttachments } from "../src/session-attachment-store.js";
-import { getJson, postJson, resetTestRoot, startTestServer } from "./helpers.js";
+import { getJson, postJson, resetTestRoot, startTestServer, providerInstructionText } from "./helpers.js";
+
+test("file generation reuses its successful text_file_create receipt without another artifact", async () => {
+  resetTestRoot();
+  let providerCalls = 0;
+  const content = "# Receipt report\n\nPersisted once.";
+  const server = await startTestServer({ conversation: { fetchImpl: async (_url, init) => {
+    providerCalls += 1;
+    const body = JSON.parse(String(init?.body || "{}"));
+    const finished = body.messages.some((message: { role: string }) => message.role === "tool");
+    const delta = finished ? { content: "The file is ready." } : { tool_calls: [{ index: 0, id: "create-report", type: "function", function: {
+      name: "text_file_create", arguments: JSON.stringify({ idempotency_key: "report-once", output_name: "report.md", content }),
+    } }] };
+    return new Response(`data: ${JSON.stringify({ model: "receipt-model", choices: [{ delta, finish_reason: finished ? "stop" : "tool_calls" }], usage: { prompt_tokens: 20, completion_tokens: 10 } })}\n\ndata: [DONE]\n\n`, { headers: { "content-type": "text/event-stream" } });
+  } } });
+  try {
+    const provider = upsertProviderConnection({ connection_id: "receipt-provider", name: "Receipt provider", agent_runtime: "codex", provider: "openai-compatible", protocol: "openai-compatible", base_url: "https://provider.example", models: ["receipt-model"], default_model: "receipt-model", credential_source: "managed", credential_env: "OPENAI_API_KEY", api_key: "fixture-key", status: "active", metadata: {} });
+    recordProviderConnectionVerification(provider.connection_id, { status: "verified", tested_at: new Date().toISOString(), model: "receipt-model", detail: "fixture", duration_ms: 0, capabilities: { generation: true, tool_definitions: true, tool_continuation: true } });
+    const created = await postJson(`${server.baseUrl}/api/sessions`, { initial_message: "Receipt regression", provider_connection_id: provider.connection_id, model: "receipt-model", defer_conversation_reply: true });
+    const sessionId = String(created.body.session.session_id);
+    const deltas: string[] = [];
+    await server.app.locals.streamConversationTurn({ sessionId, content: "请生成 report.md 可下载文件。", providerConnectionId: provider.connection_id, model: "receipt-model", onDelta: (value: string) => { deltas.push(value); } });
+    const artifacts = listSessionAttachments(sessionId).filter((item) => item.kind === "generated_output");
+    assert.equal(providerCalls, 2);
+    assert.equal(artifacts.length, 1);
+    assert.equal(artifacts[0]?.name, "report.md");
+    assert.equal(artifacts[0]?.metadata?.generated_text_content, content);
+    assert.match(deltas.join(""), /report\.md/);
+    const detail = await getJson(`${server.baseUrl}/api/sessions/${sessionId}`);
+    assert.equal(detail.body.session.status, "completed");
+  } finally {
+    await server.close();
+  }
+});
 
 for (const secondFormat of ["xlsx", "pdf"] as const) {
   test(`streamed Markdown and ${secondFormat} preserve batch preparation and publication order`, async () => {
@@ -13,7 +46,7 @@ for (const secondFormat of ["xlsx", "pdf"] as const) {
     const workerOutputs: string[] = [];
     const providerFetch: typeof fetch = async (_url, init) => {
       const body = JSON.parse(String(init?.body || "{}")) as Record<string, unknown>;
-      const system = (body.messages as Array<{ role: string; content: string }>).filter((item) => item.role === "system").map((item) => item.content).join("\n");
+      const system = providerInstructionText(body as Record<string, unknown>);
       const outputName = /Output file name:\s*([^\n]+)/u.exec(system)?.[1]?.trim().replace(/\.$/, "");
       assert.ok(outputName, "generation keeps its file contract");
       prepared.push(outputName);

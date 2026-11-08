@@ -45,16 +45,20 @@ test("explicit aliases are discoverable but spelling suggestions cannot bind", (
   assert.equal(resolveAgentRoute({ workspaceId: "default", requirement: { mode: "exact", model: "terra" } }).status, "blocked");
 });
 
-test("per-model probes cannot be substituted by connection-wide verification or tool budgets", () => {
+test("connection-wide verification covers declared models while explicit model failures and tool limits remain authoritative", () => {
   resetTestRoot();
   seed("route-a", ["verified-model", "unverified-model"], { verified: false });
-  recordProviderConnectionVerification("route-a", { status: "verified", tested_at: "2026-09-29T00:00:00.000Z", model: "verified-model", duration_ms: 1, detail: "Fixture", capabilities: { generation: true, tool_definitions: true, tool_continuation: false } });
-  const unavailable = resolveAgentRoute({ workspaceId: "default", requirement: { mode: "exact", model: "unverified-model" } });
-  assert.equal(unavailable.status, "blocked");
-  assert.ok(unavailable.candidates[0]?.reasons.includes("unverified"));
+  recordProviderConnectionVerification("route-a", { status: "verified", tested_at: "2026-09-29T00:00:00.000Z", model: null, duration_ms: 1, detail: "Fixture connection test", capabilities: { generation: true, tool_definitions: true, tool_continuation: false } });
+  const available = resolveAgentRoute({ workspaceId: "default", requirement: { mode: "exact", model: "unverified-model" } });
+  assert.equal(available.status, "resolved");
+  assert.equal(available.route?.model, "unverified-model");
   const noTools = resolveAgentRoute({ workspaceId: "default", requirement: { mode: "exact", model: "verified-model" }, requiredTools: ["web_search"] });
   assert.equal(noTools.status, "blocked");
   assert.ok(noTools.candidates[0]?.reasons.includes("capability_unsupported:tool_continuation"));
+  recordProviderConnectionVerification("route-a", { status: "failed", tested_at: "2026-09-29T00:00:01.000Z", model: "unverified-model", duration_ms: 1, detail: "Explicit model probe failed" });
+  const failedModel = resolveAgentRoute({ workspaceId: "default", requirement: { mode: "exact", model: "unverified-model" } });
+  assert.equal(failedModel.status, "blocked");
+  assert.ok(failedModel.candidates[0]?.reasons.includes("verification_failed"));
 });
 
 test("same-name models require an explicit or task-default connection preference", () => {

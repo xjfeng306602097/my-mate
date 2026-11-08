@@ -2,7 +2,8 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import path from "node:path";
 import { checkpointResumeToolHistory, createApp } from "../src/app.js";
-import { checkpointSuccessfulDagProposalActions } from "../src/conversation-checkpoint-evidence.js";
+import { checkpointSuccessfulDagProposalActions, checkpointSuccessfulWriteActions } from "../src/conversation-checkpoint-evidence.js";
+import { isCheckpointReusableReadOnlyTool } from "../src/capability-registry.js";
 import { completeConversationAction, createConversationAction, getConversationAction, listConversationActions } from "../src/conversation-action-store.js";
 import { listConversationEvents } from "../src/conversation-event-store.js";
 import { recordProviderConnectionVerification, upsertProviderConnection } from "../src/provider-connection-store.js";
@@ -14,6 +15,7 @@ import {
   getTaskCheckpointSessionAggregate,
   listTaskCheckpoints,
   markInterruptedCheckpointsForRecovery,
+  taskCheckpointResumePrompt,
   transitionTaskCheckpoint,
   updateTaskCheckpointContinuation,
   updateTaskCheckpointLongTaskRuntime,
@@ -25,13 +27,44 @@ import {
 } from "../src/long-task-budget-clock.js";
 import { getJson, postJson, resetTestRoot, startTestServer } from "./helpers.js";
 import { streamProviderConversationReply, type ConversationProviderEvidence } from "../src/conversation-provider.js";
+import { buildLongTaskRuntimeState } from "../src/conversation-usage-accounting.js";
 import { TASK_CHECKPOINTS_DIR } from "../src/config.js";
 import { getJsonStorageBackend } from "../src/storage-backend.js";
+import type { SessionMessageRecord } from "../src/types.js";
 
 const LEGACY_CLARIFICATION_REASON =
   "The Provider needs additional user input before it can deliver the requested outcome.";
 const NORMALIZED_CLARIFICATION_REASON =
   "The Provider completed a clarification response; no structured user action is pending.";
+
+test("resumed task prompts use the current caller allocation rather than historical zero capacity", () => {
+  resetTestRoot();
+  const session = createSession({ initial_message: "Perform the assigned checks.", created_by: "checkpoint-user" });
+  const user = createSessionMessage({ session_id: session.session_id, role: "user", kind: "text",
+    content: { text: "Node execution limits: 0 tool rounds remain." } });
+  const checkpoint = beginTaskCheckpoint({ session, sourceUserMessageId: user.message_id });
+  assert.match(taskCheckpointResumePrompt(checkpoint, { remainingToolRounds: 12 }), /current caller allocation: 12 tool rounds remain/u);
+  assert.match(taskCheckpointResumePrompt(checkpoint, { remainingToolRounds: 0 }), /current caller allocation: 0 tool rounds remain/u);
+  assert.doesNotMatch(taskCheckpointResumePrompt(checkpoint), /current caller allocation/u);
+  assert.equal(listSessionMessages(session.session_id)[0]?.content.text, "Node execution limits: 0 tool rounds remain.");
+});
+
+test("delayed startup recovery never marks a newly started live turn as interrupted", async () => {
+  resetTestRoot();
+  const oldSession = createSession({ initial_message: "old interrupted turn" });
+  const oldUser = createSessionMessage({ session_id: oldSession.session_id, role: "user", kind: "text", content: { text: "old turn" } });
+  const old = beginTaskCheckpoint({ session: oldSession, sourceUserMessageId: oldUser.message_id });
+  await new Promise((resolve) => setTimeout(resolve, 5));
+  const cutoff = new Date().toISOString();
+  const liveSession = createSession({ initial_message: "new live turn" });
+  const liveUser = createSessionMessage({ session_id: liveSession.session_id, role: "user", kind: "text", content: { text: "new turn" } });
+  const live = beginTaskCheckpoint({ session: liveSession, sourceUserMessageId: liveUser.message_id });
+  const recovered = markInterruptedCheckpointsForRecovery(cutoff);
+  assert.ok(recovered.some((checkpoint) => checkpoint.checkpoint_id === old.checkpoint_id));
+  assert.equal(recovered.some((checkpoint) => checkpoint.checkpoint_id === live.checkpoint_id), false);
+  assert.equal(getLatestTaskCheckpoint(liveSession.session_id)?.status, "in_progress");
+  assert.equal(getLatestTaskCheckpoint(liveSession.session_id)?.reason, "turn_started");
+});
 
 function seedLegacyClarification(input: { request: string; reply: string }) {
   const session = createSession({ initial_message: input.request, created_by: "checkpoint-user" });
@@ -110,6 +143,30 @@ function seedLegacyClarification(input: { request: string; reply: string }) {
   return { session: waitingSession, userMessage, assistantMessage, checkpoint: waiting };
 }
 
+test("startup completion reconciliation leaves post-cutoff sessions to their live turn", async () => {
+  resetTestRoot();
+  const contract = { status: "satisfied" as const, reason: "Completed", successful_action_ids: [], failed_action_ids: [] };
+  function seedCompletedTurn() {
+    const session = saveSession({ ...createSession({ initial_message: "Read-only verification" }),
+      metadata: { orchestration_decision: { mode: "direct", requires_dag: false }, open_questions: [] } });
+    const user = createSessionMessage({ session_id: session.session_id, role: "user", kind: "text", content: { text: "Verify" } });
+    const assistant = createSessionMessage({ session_id: session.session_id, role: "orchestrator", kind: "text", content: { text: "Verified", completion_contract: contract } });
+    const checkpoint = transitionTaskCheckpoint(beginTaskCheckpoint({ session, sourceUserMessageId: user.message_id }), {
+      status: "completed", reason: "turn_completed", sourceAssistantMessageId: assistant.message_id, completionContract: contract,
+    });
+    return { session, checkpoint };
+  }
+  const historical = seedCompletedTurn();
+  await new Promise((resolve) => setTimeout(resolve, 5));
+  const cutoff = new Date().toISOString();
+  const live = seedCompletedTurn();
+  const app = createApp();
+  await app.locals.recoverConversationCheckpoints(cutoff);
+  assert.equal(getSession(historical.session.session_id)?.status, "completed");
+  assert.equal(getSession(live.session.session_id)?.status, "draft");
+  assert.deepEqual(getLatestTaskCheckpoint(live.session.session_id), live.checkpoint);
+});
+
 test("DeepSeek checkpoint tool history carries reasoning_content on the first resumed request", async () => {
   resetTestRoot();
   const connection = upsertProviderConnection({
@@ -119,8 +176,8 @@ test("DeepSeek checkpoint tool history carries reasoning_content on the first re
     provider: "openai-compatible",
     protocol: "openai-compatible",
     base_url: "https://checkpoint-reasoning.example",
-    models: ["deepseek-checkpoint"],
-    default_model: "deepseek-checkpoint",
+    models: ["deepseek-v4-pro"],
+    default_model: "deepseek-v4-pro",
     credential_source: "managed",
     api_key: "checkpoint-reasoning-secret",
     status: "active",
@@ -131,12 +188,12 @@ test("DeepSeek checkpoint tool history carries reasoning_content on the first re
     tested_at: new Date().toISOString(),
     detail: "test",
     duration_ms: 1,
-    model: "deepseek-checkpoint",
+    model: "deepseek-v4-pro",
   });
   const session = createSession({
     initial_message: "Resume the verified checkpoint.",
     provider_connection_id: connection.connection_id,
-    model: "deepseek-checkpoint",
+    model: "deepseek-v4-pro",
   });
   const userMessage = createSessionMessage({
     session_id: session.session_id,
@@ -158,9 +215,9 @@ test("DeepSeek checkpoint tool history carries reasoning_content on the first re
   let requestBody: Record<string, unknown> | null = null;
   const providerFetch: typeof fetch = async (_url, init) => {
     requestBody = JSON.parse(String(init?.body || "{}")) as Record<string, unknown>;
-    const assistantToolMessage = ((requestBody.messages || []) as Array<Record<string, unknown>>)
-      .find((message) => message.role === "assistant" && Array.isArray(message.tool_calls));
-    if (!assistantToolMessage?.reasoning_content) {
+    const resumedAssistant = ((requestBody.messages || []) as Array<Record<string, unknown>>)
+      .find((message) => message.role === "assistant" && message.reasoning_content === "persisted DeepSeek reasoning");
+    if (!resumedAssistant) {
       return Response.json({
         error: {
           type: "invalid_request_error",
@@ -170,7 +227,7 @@ test("DeepSeek checkpoint tool history carries reasoning_content on the first re
       }, { status: 400 });
     }
     return new Response([
-      'data: {"model":"deepseek-checkpoint","choices":[{"delta":{"content":"Checkpoint resumed."},"finish_reason":"stop"}]}\n\n',
+      'data: {"model":"deepseek-v4-pro","choices":[{"delta":{"content":"Checkpoint resumed."},"finish_reason":"stop"}]}\n\n',
       "data: [DONE]\n\n",
     ].join(""), { status: 200, headers: { "content-type": "text/event-stream" } });
   };
@@ -179,17 +236,68 @@ test("DeepSeek checkpoint tool history carries reasoning_content on the first re
     session,
     messages: [userMessage],
     fetchImpl: providerFetch,
-    resumeToolHistory: checkpointResumeToolHistory([completedAction]),
+    resumeToolHistory: checkpointResumeToolHistory([completedAction], "persisted DeepSeek reasoning"),
     onDelta: () => {},
   });
   const capturedRequest = requestBody as Record<string, unknown> | null;
-  const assistantToolMessage = (((capturedRequest && capturedRequest.messages) || []) as Array<Record<string, unknown>>)
-    .find((message) => message.role === "assistant" && Array.isArray(message.tool_calls));
+  const checkpointEvidence = (((capturedRequest && capturedRequest.messages) || []) as Array<Record<string, unknown>>)
+    .find((message) => message.role === "assistant" && message.reasoning_content === "persisted DeepSeek reasoning");
   assert.equal(reply.text, "Checkpoint resumed.");
-  assert.equal(
-    assistantToolMessage?.reasoning_content,
-    "Restoring completed tool evidence from the persisted checkpoint.",
-  );
+  assert.ok(checkpointEvidence);
+});
+
+test("interrupted Provider reasoning survives checkpoint persistence and relational reload", () => {
+  resetTestRoot();
+  const session = createSession({ initial_message: "Resume thinking work.", created_by: "checkpoint-user" });
+  const userMessage = createSessionMessage({
+    session_id: session.session_id,
+    role: "user",
+    kind: "text",
+    content: { text: "Resume thinking work." },
+  });
+  const started = beginTaskCheckpoint({ session, sourceUserMessageId: userMessage.message_id });
+  const reasoning = "reasoning captured before the Provider connection dropped";
+  const resumable = transitionTaskCheckpoint(started, {
+    status: "resumable",
+    reason: "provider_interrupted",
+    providerEvidence: {
+      response_source: "provider",
+      provider_connection_id: "checkpoint-provider",
+      provider: "openai-compatible",
+      protocol: "openai-compatible",
+      model: "deepseek-v4-pro",
+      requested_model: "deepseek-v4-pro",
+      response_model: "deepseek-v4-pro",
+      usage: { input_tokens: null, output_tokens: null },
+      finish_reason: "tool_calls",
+      continuation_rounds: 0,
+      semantic_repair_rounds: 0,
+      continuation_limit_reached: false,
+      context_compacted: false,
+      compaction_count: 0,
+      in_loop_compaction_count: 0,
+      context_snapshot_id: null,
+      context_pressure_peak_tokens: 0,
+      active_context_tokens: null,
+      pruned_tool_result_count: 0,
+      repeated_tool_call_limit_reached: false,
+      tool_rounds: 1,
+      tool_round_limit_reached: false,
+      action_ids: [],
+      memory_context_id: null,
+      active_skills: [],
+      reasoning_content: reasoning,
+      completion_contract: {
+        status: "incomplete",
+        reason: "Provider interrupted before final response.",
+        successful_action_ids: [],
+        failed_action_ids: [],
+      },
+    },
+  });
+
+  assert.equal(resumable.provider_state?.reasoning_content, reasoning);
+  assert.equal(getLatestTaskCheckpoint(session.session_id)?.provider_state?.reasoning_content, reasoning);
 });
 
 test("a resumed checkpoint carries only its own successful dag proposal as non-replayable evidence", () => {
@@ -250,6 +358,30 @@ test("a resumed checkpoint carries only its own successful dag proposal as non-r
   assert.deepEqual(checkpointResumeToolHistory(recovered).flatMap((message) =>
     message.role === "tool_results" ? message.results.map((result) => result.action_id) : [],
   ), [dagAction.action_id]);
+});
+
+test("checkpoint restores successful Agent provisioning as evidence and refreshes stale Agent catalogs", () => {
+  resetTestRoot();
+  const session = createSession({ initial_message: "Prepare city researchers" });
+  const other = createSession({ initial_message: "Unrelated task" });
+  const receipt = (sessionId: string, ok: boolean) => completeConversationAction({
+    action: createConversationAction({ workspaceId: "default", sessionId, toolCallId: sessionId + String(ok), toolName: "agent_provision",
+      arguments: { idempotency_key: sessionId, name: "Researcher" }, idempotencyKey: sessionId, riskLevel: "T1" }),
+    result: { ok, agent_id: "agent-existing", agent_version: 1 }, ...(ok ? {} : { errorCode: "invalid_arguments" }),
+  });
+  const own = receipt(session.session_id, true);
+  const failed = receipt(session.session_id, false);
+  const foreign = receipt(other.session_id, true);
+  const message = createSessionMessage({ session_id: session.session_id, role: "user", kind: "text", content: { text: "Prepare city researchers" } });
+  const started = beginTaskCheckpoint({ session, sourceUserMessageId: message.message_id });
+  const contract = { status: "incomplete" as const, reason: "Interrupted", successful_action_ids: [own.action_id, failed.action_id, foreign.action_id], failed_action_ids: [] };
+  const saved = transitionTaskCheckpoint(started, { status: "resumable", reason: "provider_interrupted", completionContract: contract,
+    providerEvidence: { action_ids: contract.successful_action_ids, completion_contract: contract } as unknown as ConversationProviderEvidence });
+  assert.deepEqual(checkpointSuccessfulWriteActions(session.session_id, saved).map(action => action.action_id), [own.action_id]);
+  assert.equal(isCheckpointReusableReadOnlyTool("agent_list"), false);
+  const history = checkpointResumeToolHistory(checkpointSuccessfulWriteActions(session.session_id, saved));
+  assert.match(JSON.stringify(history), /agent-existing/);
+  assert.match(JSON.stringify(history), /agent_provision/);
 });
 
 test("checkpoint continuation provenance is durable and legacy records normalize safely", () => {
@@ -725,6 +857,124 @@ test("Long-task wall-time budget freezes while a checkpoint waits and resumes fr
   resetLongTaskBudgetClocksForTest();
 });
 
+test("Runtime rebuild preserves native total-only tokens and bills without recharging replay", () => {
+  resetTestRoot();
+  const session = createSession({ initial_message: "Preserve native usage", created_by: "checkpoint-user" });
+  const user = createSessionMessage({ session_id: session.session_id, role: "user", kind: "text", content: { text: "Preserve native usage" } });
+  let checkpoint = beginTaskCheckpoint({ session, sourceUserMessageId: user.message_id });
+  checkpoint = updateTaskCheckpointLongTaskRuntime(checkpoint, {
+    ...checkpoint.long_task_runtime,
+    cumulative_input_tokens: 100,
+    cumulative_reported_input_tokens: 100,
+    cumulative_output_tokens: 20,
+    cumulative_total_tokens: 150,
+    input_token_accounting: "reported",
+    last_accounted_provider_message_id: "runtime-worker:run:job",
+    cumulative_costs: { USD: "0.10" },
+    cost_status: "complete",
+  });
+  const rebuilt = buildLongTaskRuntimeState(session, checkpoint);
+  assert.equal(rebuilt.cumulative_total_tokens, 150);
+  assert.deepEqual(rebuilt.cumulative_costs, { USD: "0.10" });
+  assert.equal(rebuilt.cost_status, "complete");
+  const evidence = { provider_attempt_id: "new-attempt", usage: {
+    input_tokens: 20, input_tokens_reported: 20, output_tokens: 5,
+  }, tool_rounds: 0, compaction_count: 0 } as ConversationProviderEvidence;
+  checkpoint = updateTaskCheckpointLongTaskRuntime(checkpoint,
+    buildLongTaskRuntimeState(session, checkpoint, { evidence, messageId: "next-receipt" }));
+  assert.equal(checkpoint.long_task_runtime.cumulative_total_tokens, 175);
+  assert.deepEqual(checkpoint.long_task_runtime.cumulative_costs, { USD: "0.10" });
+  assert.equal(checkpoint.long_task_runtime.cost_status, "partial");
+  const replayed = buildLongTaskRuntimeState(session, checkpoint, { evidence, messageId: "visible-replay" });
+  assert.equal(replayed.cumulative_total_tokens, 175);
+  assert.deepEqual(replayed.cumulative_costs, { USD: "0.10" });
+  assert.equal(replayed.cost_status, "partial");
+});
+
+test("Output accounting stays independent of reported input across replay and resume lineage", () => {
+  resetTestRoot();
+  const session = createSession({ initial_message: "Track output sources", created_by: "checkpoint-user" });
+  const user = createSessionMessage({ session_id: session.session_id, role: "user", kind: "text", content: { text: "Track output sources" } });
+  let checkpoint = beginTaskCheckpoint({ session, sourceUserMessageId: user.message_id });
+  const estimated = { provider_attempt_id: "estimated-output", usage: {
+    input_tokens: 100, input_tokens_reported: 100, input_token_accounting: "reported",
+    output_tokens: 50, output_token_accounting: "estimated",
+  }, tool_rounds: 0, compaction_count: 0 } as ConversationProviderEvidence;
+  checkpoint = updateTaskCheckpointLongTaskRuntime(checkpoint,
+    buildLongTaskRuntimeState(session, checkpoint, { evidence: estimated, messageId: "estimated-receipt" }));
+  checkpoint = updateTaskCheckpointLongTaskRuntime(checkpoint,
+    buildLongTaskRuntimeState(session, checkpoint, { evidence: estimated, messageId: "estimated-replay" }));
+  assert.equal(checkpoint.long_task_runtime.input_token_accounting, "reported");
+  assert.equal(checkpoint.long_task_runtime.output_token_accounting, "estimated");
+  assert.equal(checkpoint.long_task_runtime.cumulative_total_tokens, 150);
+  checkpoint = transitionTaskCheckpoint(checkpoint, { status: "resumable", reason: "provider_interrupted" });
+  checkpoint = beginTaskCheckpoint({ session, sourceUserMessageId: user.message_id, resumeFrom: checkpoint });
+  const reported = { ...estimated, provider_attempt_id: "reported-output", usage: {
+    ...estimated.usage, output_tokens: 7, output_token_accounting: "reported",
+  } } as ConversationProviderEvidence;
+  checkpoint = updateTaskCheckpointLongTaskRuntime(checkpoint,
+    buildLongTaskRuntimeState(session, checkpoint, { evidence: reported, messageId: "reported-receipt" }));
+  const aggregate = getTaskCheckpointSessionAggregate(session.session_id)!;
+  assert.equal(checkpoint.long_task_runtime.output_token_accounting, "mixed");
+  assert.equal(aggregate.input_token_accounting, "reported");
+  assert.equal(aggregate.output_token_accounting, "mixed");
+  assert.equal(aggregate.cumulative_output_tokens, 57);
+  assert.equal(aggregate.cumulative_total_tokens, 257);
+});
+
+test("Legacy output counters remain intact without borrowing reported input provenance", () => {
+  resetTestRoot();
+  const session = createSession({ initial_message: "Keep legacy output", created_by: "checkpoint-user" });
+  const user = createSessionMessage({ session_id: session.session_id, role: "user", kind: "text", content: { text: "Keep legacy output" } });
+  let checkpoint = beginTaskCheckpoint({ session, sourceUserMessageId: user.message_id });
+  const legacy = { ...checkpoint.long_task_runtime,
+    cumulative_input_tokens: 100, cumulative_reported_input_tokens: 100,
+    input_token_accounting: "reported" as const, cumulative_output_tokens: 20, cumulative_total_tokens: 120,
+  };
+  delete legacy.output_token_accounting;
+  checkpoint = updateTaskCheckpointLongTaskRuntime(checkpoint, legacy);
+  const rebuilt = buildLongTaskRuntimeState(session, checkpoint);
+  assert.equal(rebuilt.output_token_accounting, "unavailable");
+  assert.equal(rebuilt.cumulative_output_tokens, 20);
+  assert.equal(rebuilt.cumulative_total_tokens, 120);
+  const aggregate = getTaskCheckpointSessionAggregate(session.session_id)!;
+  assert.equal(aggregate.output_token_accounting, "unavailable");
+  assert.equal(aggregate.input_token_accounting, "reported");
+  assert.equal(aggregate.cumulative_output_tokens, 20);
+  assert.equal(aggregate.cumulative_total_tokens, 120);
+});
+
+test("Provider attempt accounting is idempotent across visible messages, recovery, and replay", () => {
+  resetTestRoot();
+  const session = createSession({ initial_message: "Recover cost evidence", created_by: "checkpoint-user" });
+  const user = createSessionMessage({ session_id: session.session_id, role: "user", kind: "text", content: { text: "Recover cost evidence" } });
+  let checkpoint = beginTaskCheckpoint({ session, sourceUserMessageId: user.message_id });
+  const evidence = (attemptId: string) => ({ provider_attempt_id: attemptId,
+    usage: { input_tokens: 120, input_tokens_reported: 100, input_tokens_estimated: 20, output_tokens: 30,
+      cache_read_tokens: 80, cache_write_tokens: 0, reasoning_tokens: 10 },
+    tool_rounds: 2, compaction_count: 1 } as ConversationProviderEvidence);
+  checkpoint = updateTaskCheckpointLongTaskRuntime(checkpoint,
+    buildLongTaskRuntimeState(session, checkpoint, { evidence: evidence("attempt-one"), messageId: "interrupted-one" }));
+  checkpoint = updateTaskCheckpointLongTaskRuntime(checkpoint,
+    buildLongTaskRuntimeState(session, checkpoint, { evidence: evidence("attempt-one"), messageId: "visible-one" }));
+  assert.equal(checkpoint.long_task_runtime.cumulative_total_tokens, 150);
+  checkpoint = transitionTaskCheckpoint(checkpoint, { status: "resumable", reason: "provider_interrupted" });
+  checkpoint = beginTaskCheckpoint({ session, sourceUserMessageId: user.message_id, resumeFrom: checkpoint });
+  checkpoint = updateTaskCheckpointLongTaskRuntime(checkpoint,
+    buildLongTaskRuntimeState(session, checkpoint, { evidence: evidence("attempt-two"), messageId: "visible-two" }));
+  checkpoint = updateTaskCheckpointLongTaskRuntime(checkpoint,
+    buildLongTaskRuntimeState(session, checkpoint, { evidence: evidence("attempt-one"), messageId: "delayed-replay" }));
+  const runtime = getLatestTaskCheckpoint(session.session_id)!.long_task_runtime;
+  assert.equal(runtime.cumulative_total_tokens, 300);
+  assert.equal(runtime.cumulative_reported_input_tokens, 200);
+  assert.equal(runtime.cumulative_estimated_input_tokens, 40);
+  assert.equal(runtime.cumulative_cache_read_tokens, 160);
+  assert.equal(runtime.cumulative_reasoning_tokens, 20);
+  assert.equal(runtime.cumulative_tool_rounds, 4);
+  assert.deepEqual(runtime.accounted_provider_attempt_ids, ["attempt-one", "attempt-two"]);
+  assert.equal(getTaskCheckpointSessionAggregate(session.session_id)?.cumulative_total_tokens, 300);
+});
+
 test("Task checkpoint Session aggregate keeps multi-turn token evidence visible", () => {
   resetTestRoot();
   const session = createSession({ initial_message: "Aggregate a long task", created_by: "checkpoint-user" });
@@ -735,6 +985,7 @@ test("Task checkpoint Session aggregate keeps multi-turn token evidence visible"
     cumulative_input_tokens: 1_100_000,
     cumulative_reported_input_tokens: 1_100_000,
     cumulative_output_tokens: 2_000,
+    output_token_accounting: "reported",
     cumulative_total_tokens: 1_102_000,
     cumulative_tool_rounds: 14,
     max_compaction_count: 2,
@@ -748,6 +999,7 @@ test("Task checkpoint Session aggregate keeps multi-turn token evidence visible"
     cumulative_input_tokens: 250_000,
     cumulative_reported_input_tokens: 250_000,
     cumulative_output_tokens: 1_000,
+    output_token_accounting: "estimated",
     cumulative_total_tokens: 251_000,
     cumulative_tool_rounds: 5,
     max_compaction_count: 3,
@@ -770,6 +1022,7 @@ test("Task checkpoint Session aggregate keeps multi-turn token evidence visible"
   assert.equal(aggregate?.cumulative_reported_input_tokens, 1_350_000);
   assert.equal(aggregate?.cumulative_total_tokens, 1_353_000);
   assert.equal(aggregate?.input_token_accounting, "reported");
+  assert.equal(aggregate?.output_token_accounting, "mixed");
   assert.equal(aggregate?.tool_rounds, 19);
   assert.equal(aggregate?.compaction_count, 3);
   assert.equal(aggregate?.max_turn_attempts, second.long_task_runtime.max_turn_attempts);
@@ -856,7 +1109,8 @@ test("trusted clock lookup bypasses the Provider and completes deterministically
   });
   assert.equal(providerCalls, 0);
   assert.match(deltas.join(""), /^It is \d{2}:\d{2}:\d{2} on \d{4}-\d{2}-\d{2} in /u);
-  assert.equal(result.providerEvidence?.capability_projection?.profile, "clock_lookup");
+  assert.equal((result.assistantMessage.content.capability_projection as { profile: string }).profile, "clock_lookup");
+  assert.equal(result.providerEvidence, undefined);
   assert.equal(getLatestTaskCheckpoint(session.session_id)?.status, "completed");
   assert.equal(listConversationActions(session.session_id).some((action) => action.tool_name === "system_clock_read"), true);
 });
@@ -903,6 +1157,15 @@ test("Control Plane recovery preserves the Desktop capability channel for interr
     }
     streamRound += 1;
     if (streamRound === 1) {
+      return new Response([
+        `data: ${JSON.stringify({ type: "message_start", message: { model: "checkpoint-desktop-model", usage: { input_tokens: 4 } } })}\n\n`,
+        `data: ${JSON.stringify({ type: "content_block_start", index: 0, content_block: { type: "tool_use", id: "recover-discovery", name: "tool_search", input: { query: "desktop_application_open" } } })}\n\n`,
+        `data: ${JSON.stringify({ type: "message_delta", delta: { stop_reason: "tool_use" }, usage: { output_tokens: 3 } })}\n\n`,
+        `data: ${JSON.stringify({ type: "message_stop" })}\n\n`,
+      ].join(""), { status: 200, headers: { "content-type": "text/event-stream" } });
+    }
+    if (streamRound === 2) {
+      assert.ok(JSON.stringify(body.tools).includes("desktop_application_open"));
       return new Response([
         `data: ${JSON.stringify({ type: "message_start", message: { model: "checkpoint-desktop-model", usage: { input_tokens: 4 } } })}\n\n`,
         `data: ${JSON.stringify({ type: "content_block_start", index: 0, content_block: { type: "tool_use", id: "recovered-desktop-open", name: "desktop_application_open", input: { application_name: "Notepad" } } })}\n\n`,
@@ -962,7 +1225,8 @@ test("Control Plane recovery preserves the Desktop capability channel for interr
 
   const recovery = await app.locals.recoverConversationCheckpoints();
 
-  assert.equal(desktopRequests, 1);
+  assert.equal(desktopRequests, 1, JSON.stringify({ recovery, checkpoint: getLatestTaskCheckpoint(session.session_id), streamRound }));
+  assert.equal(streamRound, 3);
   assert.equal(recovery.results.find((item: { checkpoint_id: string }) => item.checkpoint_id === checkpoint.checkpoint_id)?.status, "resumed");
   assert.equal(getLatestTaskCheckpoint(session.session_id)?.status, "completed");
   assert.ok(listSessionMessages(session.session_id).some((message) =>
@@ -1154,18 +1418,26 @@ test("Autopilot and Assisted continue across safe checkpoints while Review First
       if (call === 1) {
         return new Response([
           `data: ${JSON.stringify({ type: "message_start", message: { model: "checkpoint-model", usage: { input_tokens: 4 } } })}\n\n`,
-          `data: ${JSON.stringify({ type: "content_block_start", index: 0, content_block: { type: "tool_use", id: "transient_auth_host", name: "system_host_info", input: {} } })}\n\n`,
+          `data: ${JSON.stringify({ type: "content_block_start", index: 0, content_block: { type: "tool_use", id: "transient_auth_discovery", name: "tool_search", input: { query: "system_host_info" } } })}\n\n`,
           `data: ${JSON.stringify({ type: "message_delta", delta: { stop_reason: "tool_use" }, usage: { output_tokens: 3 } })}\n\n`,
           `data: ${JSON.stringify({ type: "message_stop" })}\n\n`,
         ].join(""), { status: 200, headers: { "content-type": "text/event-stream" } });
       }
       if (call === 2) {
+        return new Response([
+          `data: ${JSON.stringify({ type: "message_start", message: { model: "checkpoint-model", usage: { input_tokens: 4 } } })}\n\n`,
+          `data: ${JSON.stringify({ type: "content_block_start", index: 0, content_block: { type: "tool_use", id: "transient_auth_host", name: "system_host_info", input: {} } })}\n\n`,
+          `data: ${JSON.stringify({ type: "message_delta", delta: { stop_reason: "tool_use" }, usage: { output_tokens: 3 } })}\n\n`,
+          `data: ${JSON.stringify({ type: "message_stop" })}\n\n`,
+        ].join(""), { status: 200, headers: { "content-type": "text/event-stream" } });
+      }
+      if (call === 3) {
         return new Response(JSON.stringify({ error: "temporary upstream authorization failure" }), {
           status: 401,
           headers: { "content-type": "application/json" },
         });
       }
-      if (call === 3) {
+      if (call === 4) {
         assert.match(serializedMessages, /checkpoint_evidence/u);
         assert.match(serializedMessages, /system_host_info/u);
         return new Response([
@@ -1250,6 +1522,24 @@ test("Autopilot and Assisted continue across safe checkpoints while Review First
         ));
         assert.ok(checkpoint.transitions.some((transition) => transition.reason === "automatic_resume"));
         assert.equal(deltas.join(""), "Phase one. Phase two complete.");
+        const replies = listSessionMessages(session.session_id).filter((message) => message.role === "orchestrator" && message.kind === "text");
+        assert.equal(replies.filter((message) => message.content.publish_to_conversation !== false).length, 1);
+        assert.equal(replies[0]?.content.recovery_attempt, true);
+        const projected = app.locals.buildSessionThreadMessages(session.session_id) as SessionMessageRecord[];
+        assert.equal(projected.filter((message) => message.role === "orchestrator" && message.kind === "text").length, 1);
+        assert.equal(projected.filter((message) => message.kind === "orchestrator_turn").length, 1,
+          "a recovery attempt must not reappear via its narrative fallback");
+        const hiddenReply = replies[0]!;
+        saveSessionMessage({ ...hiddenReply, content: Object.fromEntries(Object.entries(hiddenReply.content)
+          .filter(([key]) => !["recovery_attempt", "publish_to_conversation"].includes(key))) });
+        for (const narrative of listSessionMessages(session.session_id).filter((message) =>
+          message.kind === "orchestrator_turn" && message.content.source_assistant_message_id === hiddenReply.message_id)) {
+          const { source_assistant_message_id: _sourceId, ...legacyContent } = narrative.content;
+          saveSessionMessage({ ...narrative, content: legacyContent });
+        }
+        assert.equal(app.locals.buildSessionThreadMessages(session.session_id)
+          .filter((message: SessionMessageRecord) => message.kind === "orchestrator_turn").length, 1,
+          "legacy recovery lineage also suppresses its unlinked narrative fallback");
         assert.ok(checkpoint.route_profile);
         const lineageProfiles = listTaskCheckpoints(session.session_id)
           .map((attempt) => attempt.route_profile)
@@ -1262,6 +1552,7 @@ test("Autopilot and Assisted continue across safe checkpoints while Review First
         assert.equal(checkpoint.status, "resumable");
         assert.equal(checkpoint.resume_attempts, 0);
         assert.equal(deltas.join(""), "Phase one. ");
+        assert.ok(listSessionMessages(session.session_id).some((message) => message.kind === "text" && message.role === "orchestrator" && message.content.publish_to_conversation !== false));
         reviewSessionId = session.session_id;
         reviewCheckpointId = checkpoint.checkpoint_id;
       }
@@ -1463,7 +1754,7 @@ test("Autopilot and Assisted continue across safe checkpoints while Review First
       onPhase: (phase: { phase: string; summary: string }) => { transientAuthPhases.push(phase); },
     });
     const transientAuthCheckpoint = getLatestTaskCheckpoint(transientAuthSession.session_id);
-    assert.equal(calls.get("transient_auth"), 4);
+    assert.equal(calls.get("transient_auth"), 5);
     assert.equal(transientAuthCheckpoint?.status, "completed");
     assert.equal(transientAuthCheckpoint?.resume_attempts, 1);
     assert.ok(listTaskCheckpoints(transientAuthSession.session_id).some((attempt) =>
@@ -1473,6 +1764,22 @@ test("Autopilot and Assisted continue across safe checkpoints while Review First
     assert.equal(transientAuthDeltas.join("").includes("Automatically resuming from the persistent checkpoint"), false);
     assert.ok(transientAuthPhases.some((phase) => phase.phase === "retrying" && /Retrying from the checkpoint/u.test(phase.summary)));
     assert.match(transientAuthDeltas.join(""), /Recovered after the transient provider authorization failure/u);
+    const transientAuthPersistedMessages = listSessionMessages(transientAuthSession.session_id);
+    const transientAuthVisibleMessages = app.locals.buildSessionThreadMessages(transientAuthSession.session_id);
+    assert.ok(transientAuthPersistedMessages.some((message: SessionMessageRecord) =>
+      message.content.recovery_attempt === true &&
+      message.content.publish_to_conversation === false,
+    ));
+    assert.equal(
+      transientAuthVisibleMessages.some((message: SessionMessageRecord) => message.content.recovery_attempt === true),
+      false,
+      "automatic recovery attempts stay out of the normal conversation projection",
+    );
+    assert.equal(
+      transientAuthVisibleMessages.filter((message: SessionMessageRecord) => message.role === "orchestrator" && message.kind === "text").length,
+      1,
+      "the recovered turn publishes one visible assistant reply",
+    );
     const recoveredSession = getSession(transientAuthSession.session_id);
     assert.equal(
       (recoveredSession?.metadata.conversation_loop_context_snapshot as Record<string, unknown> | undefined)?.reason,
@@ -1509,6 +1816,17 @@ test("Autopilot and Assisted continue across safe checkpoints while Review First
     assert.equal(timedOutCheckpoint?.status, "resumable");
     assert.equal(timedOutCheckpoint?.last_error_code, "conversation_provider_timeout");
     assert.equal(timedOutCheckpoint?.resume_attempts, 0);
+    assert.ok((timedOutCheckpoint?.long_task_runtime.cumulative_input_tokens || 0) > 0);
+    assert.equal(
+      timedOutCheckpoint?.long_task_runtime.cumulative_total_tokens,
+      timedOutCheckpoint?.long_task_runtime.cumulative_input_tokens,
+    );
+    assert.equal(timedOutCheckpoint?.long_task_runtime.input_token_accounting, "estimated");
+    const timedOutUsageMessage = listSessionMessages(timedOutSession.session_id).find((message) => message.content.usage);
+    assert.ok(timedOutUsageMessage);
+    assert.equal(timedOutCheckpoint?.long_task_runtime.cumulative_input_tokens,
+      (timedOutUsageMessage.content.usage as { input_tokens: number }).input_tokens,
+      "interrupted evidence and its visible reply must account for one Provider attempt");
     assert.equal(getSession(timedOutSession.session_id)?.status, "waiting_human");
     assert.equal(timeoutPhases.some((phase) => phase.phase === "retrying"), false);
     assert.match(timeoutDeltas.join(""), /did not return a response within 90 seconds/u);

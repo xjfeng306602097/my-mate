@@ -215,7 +215,10 @@
   .conversation-markdown tr:last-child td { border-bottom: 0; }
   .conversation-markdown th + th, .conversation-markdown td + td { border-left: 1px solid var(--color-border-subtle); }
   .conversation-markdown code { border-radius: 6px; background: var(--color-surface-muted); }
-  .conversation-markdown pre { border: 1px solid var(--color-border-subtle); border-radius: 12px; background: var(--color-surface-sunken); }
+  .conversation-markdown pre { border: 1px solid var(--color-border-subtle); border-radius: 12px; background: var(--color-surface-sunken); color: var(--color-text); }
+  .conversation-markdown pre code { border-radius: 0; background: transparent; color: inherit; }
+  .conversation-markdown .artifact-code-block pre,
+  .conversation-markdown .artifact-mermaid-source { background: #101828; color: #e4e7ec; }
   .conversation-change-receipt-button {
     border: 1px solid var(--color-border);
     border-radius: 14px;

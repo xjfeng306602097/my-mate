@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
-  "express_route_unique_count": 329,
-  "openapi_operation_unique_count": 329,
+  "express_route_unique_count": 347,
+  "openapi_operation_unique_count": 347,
   "express_only_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
   "openapi_only_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
   "policy": "All registered Express routes are represented in the OpenAPI contract. Any route addition, removal, or OpenAPI drift changes the hashes and fails CI until explicitly reviewed. Internal routes are marked with x-contract-scope: internal."

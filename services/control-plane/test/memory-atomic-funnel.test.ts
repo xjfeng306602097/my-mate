@@ -58,6 +58,45 @@ test("canonical Memory mutation commits fact/version/source/event atomically", (
   }
 });
 
+test("cleanup fences the retained survivor and rolls back the whole SQLite deletion batch", () => {
+  const survivor = store.createMemory({ content: "cleanup atomic survivor" });
+  const first = store.createMemory({ content: "cleanup atomic first" });
+  const second = store.createMemory({ content: "cleanup atomic second" });
+  const db = new RelationalDatabase(process.env.MY_MATE_SQLITE_PATH!);
+  db.exec(`CREATE TRIGGER reject_cleanup_second BEFORE UPDATE ON memories
+    WHEN NEW.memory_id='${second.memory_id}' AND NEW.status='deleted'
+    BEGIN SELECT RAISE(ABORT, 'synthetic cleanup failure'); END;`);
+  try {
+    assert.throws(() => store.deleteMemoriesForCleanup([first, second], [survivor], "cleanup-test"), /synthetic cleanup failure/);
+    assert.equal(store.getMemory(first.memory_id)?.status, "active");
+    assert.equal(store.getMemory(second.memory_id)?.version, 1);
+    store.updateMemory(survivor.memory_id, { content: "cleanup survivor changed" });
+    assert.throws(() => store.deleteMemoriesForCleanup([first], [survivor], "cleanup-test"), /changed/i);
+    assert.equal(store.getMemory(first.memory_id)?.status, "active");
+  } finally { db.exec("DROP TRIGGER reject_cleanup_second"); db.close(); }
+});
+
+test("cleanup rolls back deletions when preserving the survivor's source evidence fails", () => {
+  const survivor = store.createMemory({ content: "I prefer English answers.", kind: "preference",
+    source: { origin: "background_review", session_id: "cleanup-source-one", message_ids: ["first"] } });
+  const duplicate = store.createMemory({ content: "I like responses in English.", kind: "preference",
+    source: { origin: "background_review", session_id: "cleanup-source-two", message_ids: ["second"] } });
+  const db = new RelationalDatabase(process.env.MY_MATE_SQLITE_PATH!);
+  db.exec(`CREATE TRIGGER reject_cleanup_source BEFORE UPDATE ON memories
+    WHEN NEW.memory_id='${survivor.memory_id}'
+    BEGIN SELECT RAISE(ABORT, 'synthetic source preservation failure'); END;`);
+  try {
+    assert.throws(() => store.deleteMemoriesForCleanup([duplicate], [survivor], "cleanup-test"), /synthetic source preservation failure/);
+    assert.equal(store.getMemory(duplicate.memory_id)?.status, "active");
+    assert.equal(store.getMemory(duplicate.memory_id)?.version, 1);
+    assert.deepEqual(store.getMemory(survivor.memory_id)?.source, survivor.source);
+    db.exec("DROP TRIGGER reject_cleanup_source");
+    store.deleteMemoriesForCleanup([duplicate], [survivor], "cleanup-test");
+    assert.equal(store.getMemory(survivor.memory_id)?.source.references?.length, 2);
+    assert.equal(store.getMemory(duplicate.memory_id)?.status, "deleted");
+  } finally { db.exec("DROP TRIGGER IF EXISTS reject_cleanup_source"); db.close(); }
+});
+
 test("canonical transaction rolls back all rows when lifecycle evidence fails", () => {
   const record = {
     ...store.createMemory({ content: "transaction rollback seed", kind: "fact" }),

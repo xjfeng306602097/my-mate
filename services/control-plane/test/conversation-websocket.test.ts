@@ -5,15 +5,20 @@ import WebSocket from "ws";
 import { createApp } from "../src/app.js";
 import {
   createConversationAction,
+  getConversationAction,
   markConversationActionApproved,
   markConversationActionPendingApproval,
 } from "../src/conversation-action-store.js";
 import { appendConversationEvent } from "../src/conversation-event-store.js";
 import { ConversationWebSocketHub } from "../src/conversation-websocket.js";
+import { executeConversationTool } from "../src/conversation-tools.js";
+import { getCapabilityPluginHost } from "../src/plugin-host.js";
+import { getCapabilityRegistry } from "../src/capability-registry.js";
 import type { ConversationProviderEvidence } from "../src/conversation-provider.js";
 import { recordProviderConnectionVerification, upsertProviderConnection } from "../src/provider-connection-store.js";
 import { createSessionMessage } from "../src/session-message-store.js";
 import { createSession, getSession } from "../src/session-store.js";
+import { acquireConversationTurnLease, getConversationTurnLease, releaseConversationTurnLease } from "../src/conversation-turn-lease-store.js";
 import { getJson, postJson, resetTestRoot, withSyntheticProviderToolProbe } from "./helpers.js";
 
 async function listen(server: http.Server): Promise<number> {
@@ -29,6 +34,69 @@ async function listen(server: http.Server): Promise<number> {
 async function close(server: http.Server): Promise<void> {
   await new Promise<void>((resolve, reject) => server.close((error) => error ? reject(error) : resolve()));
 }
+
+test("Desktop cleanup timeout remains typed, terminates approval and does not leave a live waiter", async () => {
+  resetTestRoot();
+  const app = createApp();
+  getCapabilityPluginHost().resetForTests();
+  getCapabilityRegistry().clear();
+  getCapabilityPluginHost().discover();
+  const hub = new ConversationWebSocketHub({ security: app.locals.conversationSecurity, turnHandler: app.locals.streamConversationTurn, desktopCapabilityTimeoutMs: 25 });
+  const session = createSession({ initial_message: "cleanup timeout" });
+  try {
+    const result = await executeConversationTool({ session, call: { id: "cleanup-timeout", name: "desktop_cleanup_execute",
+      arguments: { plan_id: "cleanup_aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee", idempotency_key: "timeout" } },
+      onDesktopCapability: (request) => hub.requestDesktopCapability(request),
+    });
+    assert.equal(result.is_error, true);
+    assert.equal(result.content.code, "desktop_capability_timeout");
+    assert.match(String(result.content.message), /Rescan cleanup/u);
+    assert.equal(getConversationAction(session.session_id, result.action_id)?.status, "failed");
+    assert.equal(getConversationAction(session.session_id, result.action_id)?.error_code, "desktop_capability_timeout");
+  } finally { hub.close(); }
+});
+
+test("Stop aborts a pending cleanup action immediately and removes its timeout", async () => {
+  resetTestRoot();
+  const app = createApp();
+  const hub = new ConversationWebSocketHub({ security: app.locals.conversationSecurity, turnHandler: app.locals.streamConversationTurn, desktopCapabilityTimeoutMs: 50 });
+  const session = createSession({ initial_message: "stop cleanup" });
+  const action = markConversationActionPendingApproval(createConversationAction({ sessionId: session.session_id, workspaceId: "default",
+    toolCallId: "stop-cleanup", toolName: "desktop_cleanup_execute", executor: "desktop", riskLevel: "T3", arguments: {} }));
+  const controller = new AbortController();
+  try {
+    const pending = hub.requestDesktopCapability({ session_id: session.session_id, action_id: action.action_id, type: "capability.execute", capability_id: action.tool_name, executor: "desktop", risk_level: "T3", arguments: {} }, "stop-cleanup", controller.signal);
+    controller.abort(new Error("Stopped by user"));
+    await assert.rejects(pending, /Stopped by user/u);
+    assert.equal(getConversationAction(session.session_id, action.action_id)?.status, "failed");
+    await new Promise((resolve) => setTimeout(resolve, 80));
+    assert.equal(getConversationAction(session.session_id, action.action_id)?.error_code, "desktop_cleanup_action_invalid");
+  } finally { hub.close(); }
+});
+
+for (const alreadyAborted of [false, true]) test(`DAG pause retires a pending network approval with signal already aborted=${alreadyAborted}`, async () => {
+  resetTestRoot();
+  const app = createApp();
+  const hub = new ConversationWebSocketHub({ security: app.locals.conversationSecurity, turnHandler: app.locals.streamConversationTurn, desktopCapabilityTimeoutMs: 50 });
+  const session = createSession({ initial_message: "Install development dependencies" });
+  const action = markConversationActionPendingApproval(createConversationAction({ sessionId: session.session_id, workspaceId: "default",
+    toolCallId: "install-dependencies", toolName: "workspace_run_command", executor: "runtime-worker", riskLevel: "T2",
+    arguments: { command: "npm", args: ["install"], network: "public" } }));
+  const controller = new AbortController();
+  const reason = Object.assign(new Error("DAG paused for authorized permission maintenance"), { code: "agent_dag_manual_pause" });
+  if (alreadyAborted) controller.abort(reason);
+  try {
+    const waiting = hub.requestDesktopCapability({ session_id: session.session_id, action_id: action.action_id,
+      type: "capability.approve", capability_id: action.tool_name, executor: "worker", risk_level: "T2", arguments: action.arguments },
+      "dag-network-approval", controller.signal);
+    if (!alreadyAborted) controller.abort(reason);
+    await assert.rejects(waiting, error => error === reason);
+    assert.equal(getConversationAction(session.session_id, action.action_id)?.status, "failed");
+    await new Promise(resolve => setTimeout(resolve, 80));
+    assert.equal(getConversationAction(session.session_id, action.action_id)?.error_code, "agent_dag_manual_pause");
+    assert.equal(getConversationAction(session.session_id, action.action_id)?.result?.desktop_attested, undefined);
+  } finally { hub.close(); }
+});
 
 test("conversation WebSocket replays a durable request receipt instead of starting a duplicate turn", async () => {
   resetTestRoot();
@@ -134,6 +202,66 @@ test("conversation WebSocket replays a durable request receipt instead of starti
     });
     assert.equal(executions, 1);
   } finally {
+    socket.close();
+    hub.close();
+    await close(server);
+  }
+});
+
+test("active snapshots flush buffered deltas before publishing their sequence watermark", async () => {
+  resetTestRoot();
+  const app = createApp();
+  const session = createSession({ created_by: "stream-snapshot-test" });
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => { release = resolve; });
+  const server = http.createServer(app);
+  const hub = new ConversationWebSocketHub({
+    security: app.locals.conversationSecurity,
+    turnHandler: async (input) => {
+      const userMessage = createSessionMessage({ session_id: session.session_id, role: "user", kind: "text", content: { text: "test" } });
+      await input.onStarted?.({ userMessage, providerConnectionId: null, model: null, checkpointId: "snapshot-checkpoint" });
+      await input.onDelta("Buffered partial");
+      await input.onToolProgress?.({ action_id: "snapshot-tool", tool_call_id: "call", tool_name: "web_search", risk_level: "T0", status: "running", summary: "Searching",
+        arguments: { query: "广州天气", api_key: "do-not-publish", url: "https://user:pass@example.com/?access_token=private" }, created_at: "2026-10-10T10:00:00Z" });
+      await gate;
+      return { session, assistantMessage: createSessionMessage({ session_id: session.session_id, role: "orchestrator", kind: "text", content: { text: "Buffered partial" } }) };
+    },
+  });
+  hub.attach(server);
+  const port = await listen(server);
+  const socket = new WebSocket(`ws://127.0.0.1:${port}/api/sessions/${session.session_id}/conversation`);
+  const events: Array<Record<string, unknown>> = [];
+  try {
+    socket.on("message", (raw) => {
+      const event = JSON.parse(raw.toString());
+      events.push(event);
+      if (event.type === "conversation.started") socket.send(JSON.stringify({ type: "conversation.attach" }));
+    });
+    await new Promise<void>((resolve, reject) => { socket.once("open", resolve); socket.once("error", reject); });
+    const snapshot = new Promise<Record<string, unknown>>((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error("Active snapshot was not returned")), 2_000);
+      socket.on("message", (raw) => {
+        const event = JSON.parse(raw.toString());
+        if (event.type === "conversation.active") { clearTimeout(timer); resolve(event); }
+      });
+    });
+    socket.send(JSON.stringify({ type: "conversation.send", request_id: "snapshot-turn", content: "test" }));
+    const active = await snapshot;
+    const delta = events.find((event) => event.type === "conversation.delta");
+    assert.ok(delta, "The buffered delta must be published before the active snapshot");
+    assert.equal(delta.delta, "Buffered partial");
+    assert.equal(active.partial_text, delta.delta);
+    const progress = (active.tool_progress as Array<Record<string, any>>)[0]!;
+    assert.equal(progress.status, "running");
+    assert.equal(progress.arguments.query, "广州天气");
+    assert.equal(progress.arguments.api_key, "[redacted]");
+    assert.equal(progress.arguments.url, "https://[redacted]@example.com/?access_token=[redacted]");
+    assert.equal(progress.created_at, "2026-10-10T10:00:00Z");
+    assert.ok(Number(active.latest_sequence) >= Number(delta.sequence));
+    await new Promise((resolve) => setTimeout(resolve, 75));
+    assert.equal(events.filter((event) => event.type === "conversation.delta").length, 1);
+  } finally {
+    release();
     socket.close();
     hub.close();
     await close(server);
@@ -267,6 +395,11 @@ test("conversation WebSocket streams Provider deltas and persists the completed 
         events.filter((event) => event.type === "conversation.tool" && event.tool_name === "tool_search").map((event) => event.status),
         ["running", "succeeded"],
       );
+      const searchProgress = events.filter((event) => event.type === "conversation.tool" && event.tool_name === "tool_search");
+      assert.deepEqual(searchProgress[0]!.arguments, { query: "open desktop application" });
+      assert.equal(searchProgress[0]!.result, null);
+      assert.ok(searchProgress[1]!.result);
+      assert.ok(searchProgress[1]!.completed_at);
       const phases = events.filter((event) => event.type === "conversation.phase");
       assert.deepEqual(phases.slice(0, 3).map((event) => event.phase), ["accepted", "understanding", "responding"]);
       const providerWait = phases.find((event) => event.phase === "waiting_provider");
@@ -395,6 +528,14 @@ test("conversation WebSocket publishes interrupted instead of completed for an i
     }
     streamRound += 1;
     if (streamRound === 1) {
+      assert.ok(body.tools.some((tool: Record<string, any>) => tool.function?.name === "tool_search"));
+      return new Response([
+        `data: ${JSON.stringify({ model: "deepseek-test", choices: [{ delta: { tool_calls: [{ index: 0, id: "call_ws_incomplete_search", type: "function", function: { name: "tool_search", arguments: JSON.stringify({ query: "system_host_info" }) } }] }, finish_reason: "tool_calls" }] })}\n\n`,
+        "data: [DONE]\n\n",
+      ].join(""), { status: 200, headers: { "content-type": "text/event-stream" } });
+    }
+    if (streamRound === 2) {
+      assert.ok(body.tools.some((tool: Record<string, any>) => tool.function?.name === "system_host_info"));
       return new Response([
         'data: {"model":"deepseek-test","choices":[{"delta":{"content":"I checked the available runtime. ","tool_calls":[{"index":0,"id":"call_ws_incomplete","type":"function","function":{"name":"system_host_info","arguments":"{}"}}]},"finish_reason":"tool_calls"}]}\n\n',
         "data: [DONE]\n\n",
@@ -475,9 +616,9 @@ test("conversation WebSocket publishes interrupted instead of completed for an i
       }));
       assert.equal(detail.body.task_checkpoint.reason, "provider_interrupted");
       assert.equal(detail.body.session.status, "waiting_human");
-      assert.equal(detail.body.conversation_actions.length, 1);
-      assert.equal(detail.body.conversation_actions[0]?.tool_name, "system_host_info");
-      assert.equal(detail.body.conversation_actions[0]?.status, "succeeded");
+      assert.equal(detail.body.conversation_actions.length, 2);
+      assert.equal(detail.body.conversation_actions.find((action: Record<string, any>) => action.tool_name === "tool_search")?.status, "succeeded");
+      assert.equal(detail.body.conversation_actions.find((action: Record<string, any>) => action.tool_name === "system_host_info")?.status, "succeeded");
     } finally {
       socket.close();
     }
@@ -1083,6 +1224,77 @@ test("conversation WebSocket resumes from persisted Desktop attestation without 
     ]);
   } finally {
     hub.close();
+  }
+});
+
+test("background Main handoff reattaches its persisted stream and Stop targets the owning lease", async () => {
+  resetTestRoot();
+  const app = createApp();
+  const server = http.createServer(app);
+  let executions = 0;
+  const hub = new ConversationWebSocketHub({ security: app.locals.conversationSecurity,
+    turnHandler: async () => { executions += 1; throw new Error("Reattachment must not start another turn."); } });
+  hub.attach(server);
+  const port = await listen(server);
+  const session = createSession({ initial_message: "background Main handoff" });
+  const requestId = "dag-delivery:test:1";
+  const lease = acquireConversationTurnLease({ workspaceId: "default", sessionId: session.session_id,
+    ownerId: "background-main-test", requestId });
+  assert.ok(lease);
+  const publish = (payload: Record<string, unknown>, idempotencyKey?: string) => appendConversationEvent({
+    workspaceId: "default", sessionId: session.session_id, type: String(payload.type),
+    payload: { ...payload, request_id: requestId, session_id: session.session_id }, idempotencyKey });
+  publish({ type: "conversation.active", partial_text: "", model: "main-pro" }, `conversation.active:${lease.lease_id}`);
+  publish({ type: "conversation.tool", action_id: "children", tool_name: "dag_status", status: "running" });
+  publish({ type: "conversation.tool", action_id: "children", status: "completed", summary: "Read child replies" });
+  for (let index = 0; index < 1_005; index += 1) publish({ type: "conversation.delta", delta: "x" });
+  const cursor = publish({ type: "conversation.phase", phase: "responding", summary: "Main is integrating" }).sequence;
+  const socket = new WebSocket(`ws://127.0.0.1:${port}/api/sessions/${session.session_id}/conversation`);
+  const events: Array<Record<string, any>> = [];
+  const next = (type: string) => new Promise<Record<string, any>>((resolve, reject) => {
+    const timeout = setTimeout(() => { socket.off("message", listener); reject(new Error(`Missing ${type}`)); }, 4_000);
+    const listener = (data: WebSocket.RawData) => {
+      const event = JSON.parse(data.toString());
+      events.push(event);
+      if (event.type !== type) return;
+      clearTimeout(timeout);
+      socket.off("message", listener);
+      resolve(event);
+    };
+    socket.on("message", listener);
+  });
+  try {
+    const connected = next("conversation.connected");
+    assert.equal((await connected).active, true);
+    const snapshot = next("conversation.active");
+    socket.send(JSON.stringify({ type: "conversation.attach", after_sequence: cursor }));
+    const active = await snapshot;
+    assert.equal(active.partial_text, "x".repeat(1_005));
+    assert.equal(active.request_id, requestId);
+    assert.equal(active.model, "main-pro");
+    assert.equal(active.phase.summary, "Main is integrating");
+    assert.equal(active.tool_progress.length, 1);
+    assert.equal(active.tool_progress[0].status, "completed");
+    assert.equal(active.tool_progress[0].tool_name, "dag_status");
+    const interrupted = next("conversation.interrupt_requested");
+    socket.send(JSON.stringify({ type: "conversation.interrupt", request_id: requestId }));
+    await interrupted;
+    assert.ok(getConversationTurnLease("default", session.session_id)?.cancel_requested_at);
+    const terminal = publish({ type: "conversation.completed", assistant_message: { content: { text: "One Main reply" } } });
+    const completed = next("conversation.completed");
+    socket.send(JSON.stringify({ type: "conversation.attach", after_sequence: terminal.sequence }));
+    assert.equal((await completed).assistant_message.content.text, "One Main reply");
+    releaseConversationTurnLease(lease);
+    const idle = next("conversation.idle");
+    socket.send(JSON.stringify({ type: "conversation.attach", after_sequence: terminal.sequence }));
+    await idle;
+    assert.equal(executions, 0);
+    assert.ok(!events.some(event => event.type === "conversation.error"));
+  } finally {
+    socket.close();
+    releaseConversationTurnLease(lease);
+    hub.close();
+    await close(server);
   }
 });
 

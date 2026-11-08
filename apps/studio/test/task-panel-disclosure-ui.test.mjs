@@ -22,14 +22,14 @@ import {
   taskProgressPresentation,
 } from "../src/task-workspace-model.js";
 import { buildTaskExecutionRouteModel, taskExecutionRouteLabel } from "../src/task-execution-route-model.js";
-import { agentActivityDisplayStatus, isAgentDelegationRunning } from "../src/agent-run-status-model.js";
+import { agentActivityDisplayStatus, agentActivityWasRecovered, isAgentDelegationRunning } from "../src/agent-run-status-model.js";
 import {
   agentFieldLabel,
   buildSubAgentConversationPresentation,
   parseAgentStructuredResult,
   visibleAgentResultEntries,
 } from "../src/agent-conversation-presenter.js";
-import { agentActivityStopNote, recoveryGateGroups, renderRecoveryGateGroupMarkup, renderAutomaticRetryNote, renderRecoveryGateMarkup } from "../src/task-recovery-view.js";
+import { agentActivityStopNote, recoveryGateGroups, renderRecoveryGateGroupMarkup, renderAutomaticRetryNote, renderRecoveryGateMarkup, renderTaskDagControl } from "../src/task-recovery-view.js";
 import { markdownPreviewText, taskNeedsUserAction } from "../src/task-panel-view.js";
 
 const agentInspectionViewSource = readFileSync(new URL("../src/agent-inspection-view.js", import.meta.url), "utf8");
@@ -74,6 +74,7 @@ function createPanelHarness(stateOverrides = {}) {
     exclude: ["activeTaskPreview", "buildTaskExperience", "renderTaskTechnicalSection", "getWorkspaceMissionSpec"],
     globals: {
       renderRecoveryGateMarkup,
+      renderTaskDagControl,
       recoveryGateGroups,
       renderRecoveryGateGroupMarkup,
       agentActivityStopNote,
@@ -93,6 +94,7 @@ function createPanelHarness(stateOverrides = {}) {
       taskExecutionRouteLabel,
       isAgentDelegationRunning,
       agentActivityDisplayStatus,
+      agentActivityWasRecovered,
       agentFieldLabel,
       renderMarkdown: (value) => String(value || ""),
       buildSubAgentConversationPresentation,
@@ -265,6 +267,16 @@ test("task workflow preserves DAG order, parallel branches, and the Human Gate",
   assert.match(html, /data-task-gate-response="gate-1"/);
 });
 
+test("task workflow exposes pause and resume without leaving the conversation", () => {
+  const { renderTaskGuideRail } = createPanelHarness();
+  const detail = dagDetail();
+  assert.match(renderTaskGuideRail(detail), /data-action="pause-agent-dag" data-dag-id="dag-1"[^>]*>Pause Agents/);
+  detail.agent_dag.status = "paused";
+  assert.match(renderTaskGuideRail(detail), /data-action="resume-agent-dag" data-dag-id="dag-1"[^>]*>Resume Agents/);
+  detail.agent_dag.status = "completed";
+  assert.doesNotMatch(renderTaskGuideRail(detail), /data-action="(?:pause|resume)-agent-dag"/);
+});
+
 test("task workflow renders dispatch receipt recovery without generic gate controls", () => {
   const { renderTaskGuideRail } = createPanelHarness();
   const html = renderTaskGuideRail(dagDetail({
@@ -307,6 +319,47 @@ function activityMessage(event, extra = {}) {
 function activityDetailsTag(html) {
   return html.match(/<details class="conversation-agent-activity-detail"[^>]*>/)?.[0] || "";
 }
+
+test("a recovered failure retains its original evidence without presenting a current failure", () => {
+  const detail = dagDetail();
+  detail.agent_dag.nodes.find((node) => node.node_id === "n5").status = "completed";
+  detail.agent_dag_gates = [];
+  const failed = { ...activityMessage("failed", { agent_dag_id: "dag-1", summary: "Earlier transport failure" }), created_at: "2026-10-18T01:00:00Z" };
+  detail.messages = [failed, { ...activityMessage("completed", { agent_dag_id: "dag-1" }), created_at: "2026-10-18T02:00:00Z" }];
+  const { renderAgentActivityMessage } = createPanelHarness({ workspaceDetail: detail });
+  const html = renderAgentActivityMessage(failed);
+  assert.match(html, />Earlier attempt</u);
+  assert.match(html, />Recovered</u);
+  assert.match(html, /Earlier transport failure/u);
+  assert.doesNotMatch(html, />Failed<|is-running|aria-busy/u);
+  assert.equal(failed.content.event, "failed");
+});
+
+test("accepted partial work no longer presents a historical child blocker as a current decision", () => {
+  assert.match(readAppSource(), /import\s*\{[^}]*\bpendingAgentDagGateForStep\b[^}]*\}\s*from\s*"\.\/task-workspace-model\.js"/u);
+  for (const [nodeStatus, partialAccepted, pendingGate = false] of [["completed", true], ["running", true], ["completed", false], ["completed", true, true]]) {
+    const detail = dagDetail();
+    if (!pendingGate) detail.agent_dag_gates = [];
+    detail.agent_dag.nodes.find(node => node.node_id === "n5").status = nodeStatus;
+    const delegation = detail.agent_delegations.find(item => item.node_id === "n5");
+    delegation.partial_accepted = partialAccepted;
+    delegation.result_status = "partial";
+    delegation.child_session_status = "waiting_human";
+    const { renderAgentActivityMessage } = createPanelHarness({ workspaceDetail: detail });
+    const message = activityMessage("waiting_human");
+    const html = renderAgentActivityMessage(message);
+    if (nodeStatus === "completed" && partialAccepted && !pendingGate) {
+      assert.match(html, />Partial accepted</u);
+      assert.match(html, /known gaps/u);
+      assert.doesNotMatch(html, />Waiting</u);
+    } else {
+      assert.match(html, />Waiting</u);
+      assert.doesNotMatch(html, />Partial accepted</u);
+    }
+    assert.equal(message.content.event, "waiting_human");
+    assert.equal(delegation.child_session_status, "waiting_human");
+  }
+});
 
 test("agent_activity entries start folded, even when the step needs attention (docs/146 U-23)", () => {
   const { renderAgentActivityMessage } = createPanelHarness();
@@ -372,6 +425,35 @@ test("completed Agent activity renders its returned result inside the card", () 
   assert.match(html, /data-agent-result-inline/);
   assert.match(html, /Returned/);
   assert.match(html, /The source report confirms three findings\./);
+});
+
+test("completed Agent activity leaves the full result to the open Task activity rail", () => {
+  const harness = createPanelHarness({
+    ui: { taskRailVisibilityTouched: true, taskRailCollapsed: false },
+    workspaceDetail: {
+      agent_dag: { dag_id: "dag-1" },
+      agent_delegations: [{
+        dag_id: "dag-1",
+        node_id: "n5",
+        status: "completed",
+        agent_name: "Researcher",
+        messages: [{
+          message_id: "child-result",
+          role: "orchestrator",
+          kind: "text",
+          content: { text: "The full result belongs in the Task activity rail." },
+        }],
+      }],
+    },
+  });
+  const html = harness.renderAgentActivityMessage(activityMessage("completed", {
+    agent_dag_id: "dag-1",
+    node_id: "n5",
+    summary: "The full result belongs in the Task activity rail.",
+  }));
+  assert.match(html, /data-agent-result-preview/);
+  assert.doesNotMatch(html, /data-agent-result-inline/);
+  assert.match(html, /The full result belongs in the Task activity rail\./);
 });
 
 test("completed long Agent results preview the conclusion instead of the setup narrative", () => {
@@ -460,7 +542,8 @@ test("app.js source contract: progressive disclosure state and wiring stay intac
   assert.match(agentInspectionViewSource, /const reviewer = String\(item\.role \|\| item\.agent_role/);
   assert.match(agentInspectionViewSource, /agent-activity-event .*agent\.narrative/);
   assert.match(agentInspectionViewSource, /data-agent-conversation-transcript/);
-  assert.match(agentInspectionViewSource, /conversation: \(presentation\.conversation \|\| \[\]\)\.filter/);
+  assert.match(agentInspectionViewSource, /renderConversationPresentation\(presentation, \{/);
+  assert.doesNotMatch(agentInspectionViewSource, /entry\.text === presentation\.result\.text/);
   // Workflow uses durable dependencies rather than regrouping nodes by status.
   const railStart = source.indexOf("function renderTaskGuideRail");
   const railEnd = source.indexOf("function renderTaskOutputsRail", railStart);

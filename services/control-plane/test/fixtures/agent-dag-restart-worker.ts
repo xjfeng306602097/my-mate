@@ -103,7 +103,6 @@ if (mode === "run-and-hold" || mode === "run-complete-and-hold") {
   process.stdout.write(`RECOVERED:${recovered.some((dag) => dag.dag_id === dagId)}\n`);
   const runner = new AgentDagRunner({
     ownerId: "restart-fixture-recovery",
-    leaseTtlMs: 2_000,
     turnHandler: async (input) => {
       const task = taskForSession(input.sessionId);
       if (task?.title === "Slow branch") {

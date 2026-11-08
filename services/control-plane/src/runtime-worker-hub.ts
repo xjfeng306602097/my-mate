@@ -24,6 +24,9 @@ import {
   type WorkerEvidence,
   type WorkerRegisterMessage,
   type WorkerToManagerMessage,
+  type RuntimeWorkerToolCall,
+  type RuntimeWorkerToolResult,
+  type WorkerToolRequestMessage,
   conversationTurnJobValidationError,
   conversationTurnMessageValidationError,
   isConversationTurnMessage,
@@ -208,6 +211,49 @@ function journalWorkerStatusChange(input: {
 
 export class RuntimeWorkerHub {
   readonly kind = "websocket-worker-hub";
+  private readonly toolBridges = new Map<string, { bridgeId: string; execute: (call: RuntimeWorkerToolCall, assertActive: () => void) => Promise<RuntimeWorkerToolResult> }>();
+
+  registerJobToolBridge(job: RuntimeWorkerJob, execute: (call: RuntimeWorkerToolCall, assertActive: () => void) => Promise<RuntimeWorkerToolResult>): () => void {
+    if (!job.tool_bridge) throw new Error("Worker tool bridge manifest is missing.");
+    const registration = { bridgeId: job.tool_bridge.bridge_id, execute };
+    this.toolBridges.set(job.job_id, registration);
+    return () => { if (this.toolBridges.get(job.job_id) === registration) this.toolBridges.delete(job.job_id); };
+  }
+
+  invalidateJobToolBridge(jobId: string): void { this.toolBridges.delete(jobId); }
+
+  private async handleToolRequest(connection: WorkerConnection, message: WorkerToolRequestMessage): Promise<void> {
+    const registration = this.toolBridges.get(message.job_id);
+    const assertActive = () => {
+      const job = connection.activeJob;
+      const manifest = job?.tool_bridge;
+      const lease = findActiveWorkerLeaseForWorker(connection.workerId);
+      const record = job ? getRuntimeJobRecord(job.run_id, job.job_id) : null;
+      if (!registration || this.toolBridges.get(message.job_id) !== registration || !job || !manifest ||
+        this.connections.get(connection.workerId) !== connection || connection.socket.readyState !== WebSocket.OPEN || connection.replayOnly ||
+        message.worker_id !== connection.workerId || message.job_id !== job.job_id || message.run_id !== job.run_id || message.node_run_id !== job.node_run_id ||
+        message.bridge_id !== manifest.bridge_id || message.bridge_id !== registration.bridgeId || message.session_id !== manifest.session_id ||
+        message.workspace_id !== manifest.workspace_id || message.workspace_id !== job.provision.workspace.workspace_id ||
+        !manifest.tools.some(tool => tool.name === message.tool_name) || !job.harness.allowed_tools.includes(message.tool_name) ||
+        !lease || lease.status !== "active" || lease.job_id !== job.job_id || lease.run_id !== job.run_id || lease.node_run_id !== job.node_run_id ||
+        (lease.expires_at && Date.parse(lease.expires_at) <= Date.now()) || !record || record.worker_id !== connection.workerId || record.lease_id !== lease.lease_id ||
+        !["dispatching", "accepted", "running", "waiting_human"].includes(record.status) || record.finished_at) {
+        throw new Error("Worker tool bridge is unavailable, stale, cancelled or outside the assigned job/lease scope.");
+      }
+    };
+    let result: RuntimeWorkerToolResult;
+    try {
+      assertActive();
+      result = await registration!.execute(message, assertActive);
+      assertActive();
+    } catch (error) {
+      result = { is_error: true, content: { ok: false, code: "runtime_worker_tool_bridge_rejected", message: error instanceof Error ? error.message : String(error), requires_review: true } };
+    }
+    if (connection.socket.readyState === WebSocket.OPEN && this.connections.get(connection.workerId) === connection) {
+      connection.socket.send(JSON.stringify({ ...createRuntimeMessageBase(), kind: "worker.tool_result", worker_id: connection.workerId,
+        job_id: message.job_id, bridge_id: message.bridge_id, call_id: message.call_id, result }));
+    }
+  }
 
   private readonly server = new WebSocketServer({ noServer: true });
   private readonly connections = new Map<string, WorkerConnection>();
@@ -420,6 +466,7 @@ export class RuntimeWorkerHub {
     payload?: Record<string, unknown> | null;
     reason?: string | null;
   }): boolean {
+    if (input.action === "cancel") this.invalidateJobToolBridge(input.jobId);
     const connection = this.connections.get(input.workerId);
     if (!connection || connection.socket.readyState !== WebSocket.OPEN) {
       return false;
@@ -441,6 +488,7 @@ export class RuntimeWorkerHub {
   releaseWorker(workerId: string, reason: string): void {
     this.expectations.delete(workerId);
     const connection = this.connections.get(workerId);
+    if (connection?.activeJob) this.invalidateJobToolBridge(connection.activeJob.job_id);
     this.disconnectedJobs.delete(workerId);
     this.disconnectedDispatchModes.delete(workerId);
     this.disconnectedEventSequences.delete(workerId);
@@ -875,6 +923,10 @@ export class RuntimeWorkerHub {
     connection: WorkerConnection,
     message: WorkerToManagerMessage,
   ): Promise<void> {
+    if (message.kind === "worker.tool_request") {
+      void this.handleToolRequest(connection, message).catch(() => {});
+      return;
+    }
     if (message.kind === "worker.heartbeat") {
       const previousActiveJobId = connection.activeJobId;
       const record = getRuntimeWorkerRecord(connection.workerId);
@@ -1036,6 +1088,7 @@ export class RuntimeWorkerHub {
         acknowledgeRuntimeWorkerSpoolRecord(message.message_id);
         this.sendWorkerMessageAck(connection, message.message_id, message.kind, "durable", null);
         if (isTerminalWorkerEventKind(event.kind)) {
+          this.invalidateJobToolBridge(event.job_id);
           await new Promise<void>((resolve) => setImmediate(resolve));
           await this.terminalEventHandler(event);
         }

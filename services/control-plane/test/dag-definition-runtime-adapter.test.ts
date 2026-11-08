@@ -3,6 +3,7 @@ import test from "node:test";
 import {
   applyRuntimeNodeDefinitionIdentity,
   runtimeNodeDefinitionIdentity,
+  runtimeNodeStatePath,
 } from "../src/dag-definition-runtime-adapter.js";
 import type { AgentDagNode, DagDefinitionNode } from "../src/types.js";
 
@@ -51,4 +52,17 @@ test("legacy runtime nodes keep metadata and fanout fallbacks", () => {
 
   const fanout = { ...runtimeNode(), node_id: "build__fanout_2", metadata: {} };
   assert.equal(runtimeNodeDefinitionIdentity(fanout).definition_node_id, "build");
+});
+
+test("definition state paths resolve unique runtime identities without copying outputs", () => {
+  const node = runtimeNode();
+  applyRuntimeNodeDefinitionIdentity(node, definitionNode);
+  const dag = { nodes: [node] };
+  assert.equal(runtimeNodeStatePath(dag, "nodes.build.output.decision"), "nodes.node_generated_1.output.decision");
+  assert.equal(runtimeNodeStatePath(dag, "$.gates.build.decision"), "gates.node_generated_1.decision");
+  for (const statePath of ["nodes.node_generated_1.output", "nodes.unknown.output", "output.decision", "request.build"]) {
+    assert.equal(runtimeNodeStatePath(dag, statePath), statePath);
+  }
+  const duplicate = { ...node, node_id: "node_generated_2" };
+  assert.equal(runtimeNodeStatePath({ nodes: [node, duplicate] }, "nodes.build.output"), "nodes.build.output");
 });

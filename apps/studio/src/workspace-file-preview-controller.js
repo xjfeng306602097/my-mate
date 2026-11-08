@@ -1,15 +1,32 @@
 import { workspaceChangeTextSnapshot } from "./workspace-change-diff-model.js";
 
-export function createWorkspaceFilePreviewController({ getState, request, render }) {
-  return async function openWorkspaceFilePreview(changeSetId, relativePath) {
+export function createWorkspaceFilePreviewController({ getState, request, render, activatePreview }) {
+  return async function openWorkspaceFilePreview(changeSetId, relativePath, transactionId = "") {
     const state = getState();
     const sessionId = state.selectedSessionId;
-    if (!sessionId || !changeSetId || !relativePath) return;
-    const preview = { open: true, loading: true, error: null, tab: "preview", artifactId: "", detail: null, compare: null };
-    const isCurrent = () => getState().artifactPreview === preview && getState().selectedSessionId === sessionId;
-    state.artifactPreview = preview;
-    render();
+    if (!sessionId || (!changeSetId && !transactionId) || !relativePath) return;
+    const workspaceKey = `workspace:${transactionId || changeSetId}:${relativePath}`;
+    const existing = state.workspaceFilesByTask?.[sessionId]?.find(file => file.workspaceKey === workspaceKey);
+    const show = preview => {
+      if (activatePreview) activatePreview(preview);
+      else {
+        preview.open = true;
+        state.artifactPreview = preview;
+        if (state.browserPreview) state.browserPreview.expanded = false;
+      }
+      render();
+    };
+    if (existing && (existing.loading || existing.detail || !existing.error)) { show(existing); return; }
+    const preview = { open: true, loading: true, error: null, tab: "preview", artifactId: "", taskId: sessionId, workspaceKey, name: relativePath, detail: null, compare: null };
+    const isVisible = () => getState().artifactPreview === preview && getState().selectedSessionId === sessionId;
+    const isCurrent = () => isVisible() || getState().workspaceFilesByTask?.[sessionId]?.includes(preview);
+    show(preview);
     try {
+      if (transactionId) {
+        const detail = await request(`/api/sessions/${encodeURIComponent(sessionId)}/workspace-sandbox-file?path=${encodeURIComponent(relativePath)}&transaction_id=${encodeURIComponent(transactionId)}`);
+        if (isCurrent()) preview.detail = detail;
+        return;
+      }
       const changeSet = await request(`/api/runtime/workspace-change-sets/${encodeURIComponent(changeSetId)}`);
       if (!isCurrent()) return;
       const change = changeSet.changes?.find((item) => item.relative_path === relativePath);
@@ -26,7 +43,7 @@ export function createWorkspaceFilePreviewController({ getState, request, render
     } finally {
       if (isCurrent()) {
         preview.loading = false;
-        render();
+        if (isVisible()) render();
       }
     }
   };

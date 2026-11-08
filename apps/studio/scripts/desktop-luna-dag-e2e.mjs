@@ -11,6 +11,7 @@ const studioBase = process.env.MY_MATE_DESKTOP_URL || "http://127.0.0.1:6374";
 const controlPlaneBase = process.env.MY_MATE_CONTROL_PLANE_URL || process.env.MY_MATE_DESKTOP_E2E_GATEWAY_URL || "http://127.0.0.1:6373";
 const providerConnectionId = process.env.MY_MATE_DESKTOP_E2E_CONNECTION_ID || "big-model-smart-agi";
 const providerModel = process.env.MY_MATE_DESKTOP_E2E_MODEL || "gpt-5.6-luna";
+const subagentModel = process.env.MY_MATE_DESKTOP_E2E_SUBAGENT_MODEL || providerModel;
 const outputDir = path.resolve(
   process.env.MY_MATE_DESKTOP_LUNA_E2E_OUT || "docs/evidence/desktop-luna-dag-e2e-20260808",
 );
@@ -20,17 +21,18 @@ const taskPrompt = [
   "Create a durable editable DAG Proposal for a read-only architecture acceptance exercise, then wait for my confirmation.",
   "This request explicitly requires coordinated dependencies and a real Human Gate. Do not silently reduce it to a single Agent or temporary delegation.",
   "Only reuse a published Workflow if it has exactly the topology and Agent assignments below; otherwise create a dynamic Proposal.",
+  `All five executable nodes must use Provider Connection ${providerConnectionId} and exact model ${subagentModel}. Resolve or automatically create task-scoped logical Agents for their roles through the normal Agent Factory; do not use test fixture Agents.`,
   "Use exactly seven nodes, with the End node included in that total. Use these compact node declarations (keep the IDs and kind fields exact):",
   "Read-only is an execution policy, not a required input field. Do not add required input_contract properties such as read_only or workspace_scope; use input_contract={} unless upstream state is explicitly mapped.",
   "A scope limitation in the available evidence is a successful finding, not a blocked outcome. Each worker must return a completed result and record limitations in findings/evidence. Use blocked only for an actual tool, provider, or runtime failure.",
   "The Reviewer evaluates whether the upstream Agents satisfied this exercise's read-only inspection, cited-evidence, and structured-output contracts. Existing project risks or failing historical test records are findings to report, not grounds to reject this exercise when those contracts are satisfied. The Reviewer must return verdict=accepted when every exercise contract is satisfied.",
   "Each executable Agent must inspect the available project with at least one read-only workspace command or tool, and cite the inspected path in its evidence so the Agent Conversation exposes real Process and tool activity.",
-  "1. node_id=research kind=agent_task agent_id=r16-architect-sol; allowed_tools=[workspace_list,workspace_read_text,workspace_search]; objective=read-only architecture summary; must call workspace_list, workspace_read_text, or workspace_search at least once and cite the inspected path; input_contract={}; output_contract=summary, evidence, read_only_confirmed.",
-  "2. node_id=backend kind=agent_task agent_id=e2e-medium-backend; allowed_tools=[workspace_list,workspace_read_text,workspace_search]; objective=read-only backend orchestration risk review using at least one available workspace read tool and cited project path; input_contract={} plus mapped research evidence; output_contract=findings, evidence, read_only_confirmed.",
-  "3. node_id=frontend kind=agent_task agent_id=e2e-medium-frontend; allowed_tools=[workspace_list,workspace_read_text,workspace_search]; objective=read-only Studio observability risk review using at least one available workspace read tool and cited project path; input_contract={} plus mapped research evidence; output_contract=findings, evidence, read_only_confirmed.",
-  "4. node_id=tester kind=agent_task agent_id=e2e-medium-test; allowed_tools=[workspace_list,workspace_read_text,workspace_search]; objective=read-only verification of combined findings using at least one available workspace read tool and cited project path; input_contract={} plus mapped backend and frontend evidence; output_contract=verification, evidence, read_only_confirmed.",
+  "1. node_id=research kind=agent_task role=architect; allowed_tools=[workspace_list,workspace_read_text,workspace_search]; objective=read-only architecture summary; must call workspace_list, workspace_read_text, or workspace_search at least once and cite the inspected path; input_contract={}; output_contract=summary, evidence, read_only_confirmed.",
+  "2. node_id=backend kind=agent_task role=worker; allowed_tools=[workspace_list,workspace_read_text,workspace_search]; objective=read-only backend orchestration risk review using at least one available workspace read tool and cited project path; input_contract={} plus mapped research evidence; output_contract=findings, evidence, read_only_confirmed.",
+  "3. node_id=frontend kind=agent_task role=worker; allowed_tools=[workspace_list,workspace_read_text,workspace_search]; objective=read-only Studio observability risk review using at least one available workspace read tool and cited project path; input_contract={} plus mapped research evidence; output_contract=findings, evidence, read_only_confirmed.",
+  "4. node_id=tester kind=agent_task role=tester; allowed_tools=[workspace_list,workspace_read_text,workspace_search]; objective=read-only verification of combined findings using at least one available workspace read tool and cited project path; input_contract={} plus mapped backend and frontend evidence; output_contract=verification, evidence, read_only_confirmed.",
   "5. node_id=approval_gate kind=human_gate; objective=explicit user approval before final review; human_gate gate_type=approval auto_resume=true.",
-  "6. node_id=reviewer kind=reviewer agent_id=e2e-medium-reviewer; allowed_tools=[workspace_list,workspace_read_text,workspace_search]; objective=read-only independent evidence review using at least one allowed workspace tool and cited path; output_contract=outcome, rationale, evidence_consistent, with outcome values success or blocked.",
+  "6. node_id=reviewer kind=reviewer role=reviewer; allowed_tools=[workspace_list,workspace_read_text,workspace_search]; objective=read-only independent evidence review using at least one allowed workspace tool and cited path; output_contract=outcome, rationale, evidence_consistent, with outcome values success or blocked.",
   "7. node_id=final_end kind=end; objective=record the final review outcome.",
   "The explicit edges are exactly these lines:",
   "research -> backend",
@@ -500,17 +502,15 @@ function assertProposal(proposal) {
   if (nodes.length !== expected.length || expected.some((id) => !byId.has(id))) {
     throw new Error(`Proposal topology mismatch: ${JSON.stringify(nodes.map((node) => node.node_id))}`);
   }
-  const expectedAgents = {
-    research: "r16-architect-sol",
-    backend: "e2e-medium-backend",
-    frontend: "e2e-medium-frontend",
-    tester: "e2e-medium-test",
-    reviewer: "e2e-medium-reviewer",
-  };
-  for (const [nodeId, agentId] of Object.entries(expectedAgents)) {
+  const expectedRoles = { research: "architect", backend: "worker", frontend: "worker", tester: "tester", reviewer: "reviewer" };
+  for (const [nodeId, role] of Object.entries(expectedRoles)) {
     const actualAgentId = byId.get(nodeId)?.agent_id || byId.get(nodeId)?.agent_selector?.agent_id || assignments.get(nodeId)?.agent_id || null;
-    if (actualAgentId !== agentId) {
-      throw new Error(`Proposal node ${nodeId} expected ${agentId}, received ${actualAgentId || "none"}`);
+    const route = assignments.get(nodeId)?.resolved_route || byId.get(nodeId)?.resolved_route;
+    if (!actualAgentId || /^e2e-|^test-/.test(actualAgentId)) {
+      throw new Error(`Proposal node ${nodeId} has no production Agent assignment: ${actualAgentId || "none"}`);
+    }
+    if (byId.get(nodeId)?.role !== role || route?.provider_connection_id !== providerConnectionId || route?.model !== subagentModel) {
+      throw new Error(`Proposal node ${nodeId} role or resolved route mismatch: ${JSON.stringify({ role: byId.get(nodeId)?.role, route })}`);
     }
   }
   const dependencies = {
@@ -959,9 +959,15 @@ async function main() {
     );
     if (!mainAgentMessages.some((message) =>
       message.content?.provider_connection_id === providerConnectionId && message.content?.model === providerModel)) {
-      throw new Error("Main Agent evidence does not identify gpt-5.6-luna.");
+      throw new Error(`Main Agent evidence does not identify ${providerConnectionId}/${providerModel}.`);
     }
     const dagNodesByDefinitionId = new Map(terminalDetail.agent_dag.nodes.map((node) => [node.metadata?.definition_node_id || node.node_id, node]));
+    for (const nodeId of ["research", "backend", "frontend", "tester", "reviewer"]) {
+      const binding = dagNodesByDefinitionId.get(nodeId)?.binding_snapshot;
+      if (binding?.provider_connection_id !== providerConnectionId || binding?.model !== subagentModel) {
+        throw new Error(`Executed node ${nodeId} changed its confirmed route: ${JSON.stringify(binding)}`);
+      }
+    }
     const delegationsByDefinitionId = new Map((terminalDetail.agent_delegations || []).map((item) => {
       const node = terminalDetail.agent_dag.nodes.find((candidate) => candidate.node_id === item.node_id);
       return [node?.metadata?.definition_node_id || item.node_id, item];

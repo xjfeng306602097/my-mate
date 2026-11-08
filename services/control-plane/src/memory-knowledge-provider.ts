@@ -1,8 +1,9 @@
+import { memoryPrincipalId, ownsUserMemory } from "./memory-identity.js";
 import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { MEMORY_KNOWLEDGE_INDEX_DIR, SERVICE_ROOT } from "./config.js";
-import { getActivePrincipalId, getActiveWorkspaceId } from "./request-security.js";
+import { getActiveWorkspaceId } from "./request-security.js";
 import type {
   MemoryKnowledgeProviderStatus,
   MemoryKnowledgeQueryResult,
@@ -220,7 +221,7 @@ export function queryMemoryKnowledgeGraph(input: { entity: string; asOf?: string
     const response = runHelper({ action: "query", entity, as_of: input.asOf || null });
     const provenance = readProvenance().triples;
     const workspaceId = getActiveWorkspaceId() || "default";
-    const principalId = getActivePrincipalId() || "dev-user";
+    const principalId = memoryPrincipalId() || "dev-user";
     const limit = Math.min(100, Math.max(1, Math.floor(input.limit || 25)));
     const relations: MemoryKnowledgeRelation[] = relationCandidates(response.result)
       .map((record) => {
@@ -231,9 +232,9 @@ export function queryMemoryKnowledgeGraph(input: { entity: string; asOf?: string
         };
         const source = provenance[tripleKey(candidate)];
         if (!source || source.workspace_id !== workspaceId) return null;
-        if (source.scope_kind === "user" && source.scope_id !== principalId) return null;
+        if (source.scope_kind === "user" && !ownsUserMemory(source.scope_id, principalId)) return null;
         if (source.sensitivity === "restricted") return null;
-        if (source.sensitivity === "private" && (source.scope_kind !== "user" || source.scope_id !== principalId)) return null;
+        if (source.sensitivity === "private" && (source.scope_kind !== "user" || !ownsUserMemory(source.scope_id, principalId))) return null;
         return {
           ...candidate,
           valid_from: typeof record.valid_from === "string" ? record.valid_from : source?.valid_from || null,

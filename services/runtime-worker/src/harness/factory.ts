@@ -32,6 +32,7 @@ const BASE_WORKER_CAPABILITIES = [
   "handoff",
   "evidence",
   "control.cancel",
+  "conversation.tools",
 ] as const;
 
 export function getHarnessTelemetry(): RuntimeWorkerHarnessTelemetry {
@@ -169,6 +170,7 @@ function nativeCommandHarness(command: string): RuntimeWorkerHarness {
         },
         selectOutput: () => adapter.getOutputText(),
         selectTerminalOutcome: () => adapter.getTerminalOutcome(),
+        terminalPolicy: "native_event",
       });
       if (adapter.recognizedEventCount() === 0) {
         degradedHarnessFallbackCount += 1;
@@ -202,21 +204,36 @@ function nativeCommandHarness(command: string): RuntimeWorkerHarness {
 }
 
 export function getHarness(job: RuntimeWorkerJob): RuntimeWorkerHarness {
+  const snapshot = (job.envelope as { input_payload?: Record<string, unknown> }).input_payload?.task_context_snapshot;
+  const env = { ...process.env, ...job.provision.env };
+  const contextReaderSupported = job.harness.agent_runtime === "codex" && (env.MY_MATE_CODEX_HARNESS || "app-server") !== "command" ||
+    job.harness.agent_runtime === "claude-sdk" && (env.MY_MATE_CLAUDE_HARNESS || "agent-sdk") !== "command" ||
+    job.harness.agent_runtime === "glm" && (env.MY_MATE_GLM_HARNESS || "agent-sdk") !== "command";
+  if (job.tool_bridge && !contextReaderSupported) return {
+    async execute() {
+      throw Object.assign(new Error("This Worker command harness cannot execute scoped conversation tools."), { code: "runtime_worker_tool_bridge_unsupported" });
+    },
+  };
+  if (snapshot && !contextReaderSupported) return {
+    async execute() {
+      throw Object.assign(new Error("This Worker harness cannot read required frozen task inputs."), { code: "agent_task_context_reader_unavailable" });
+    },
+  };
   if (job.harness.agent_runtime === "local") {
     return aggregateHarness(runLocalHarness);
   }
 
   if (
     job.harness.agent_runtime === "codex" &&
-    (process.env.MY_MATE_CODEX_HARNESS || "app-server") !== "command"
+    (env.MY_MATE_CODEX_HARNESS || "app-server") !== "command"
   ) {
     return createCodexAppServerHarness();
   }
 
   if (job.harness.agent_runtime === "claude-sdk" || job.harness.agent_runtime === "glm") {
     const mode = job.harness.agent_runtime === "glm"
-      ? process.env.MY_MATE_GLM_HARNESS
-      : process.env.MY_MATE_CLAUDE_HARNESS;
+      ? env.MY_MATE_GLM_HARNESS
+      : env.MY_MATE_CLAUDE_HARNESS;
     if ((mode || "agent-sdk") !== "command") return createClaudeAgentSdkHarness();
   }
 

@@ -29,6 +29,10 @@ export function sessionHasUnfinishedAgentDag(session: SessionRecord): boolean {
     seen.add(dagId);
     const dag = getAgentDag(workspaceId, dagId);
     if (dag && dag.status !== "completed") return true;
+    if (dag?.session_id === session.session_id && metadata.latest_agent_dag_id === dagId &&
+      (metadata.latest_aggregated_agent_dag_id !== dagId ||
+        metadata.latest_agent_dag_aggregation_status !== "completed" ||
+        metadata.latest_agent_dag_aggregation_state_revision !== dag.state_revision)) return true;
   }
   return false;
 }

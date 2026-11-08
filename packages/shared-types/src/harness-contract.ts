@@ -9,6 +9,15 @@ import {
 
 export const HARNESS_CONTRACT_VERSION = 1 as const;
 
+export function workspaceCommandArguments(command: string, args: string[] = []): string[] {
+  if (!["sh", "bash", "dash", "ash"].includes(command)) return [...args];
+  const scriptFlag = args.findIndex((value) => /^-[A-Za-z]*c[A-Za-z]*$/u.test(value));
+  if (scriptFlag < 0) return [...args];
+  const result = [...args];
+  if (!result[scriptFlag]!.includes("e")) result[scriptFlag] = `-e${result[scriptFlag]!.slice(1)}`;
+  return command === "bash" ? ["-o", "pipefail", ...result] : result;
+}
+
 export type HarnessContractLifecycleStatus =
   | "queued"
   | "running"

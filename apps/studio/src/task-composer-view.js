@@ -4,7 +4,7 @@ import {
   taskExecutionRoutePreferenceLabel,
   buildTaskExecutionRouteModel,
 } from "./task-execution-route-model.js";
-import { taskComposerWorkflowSearchValue } from "./task-composer-model.js";
+import { groupWorkflowChoices, taskComposerWorkflowSearchValue } from "./task-composer-model.js";
 
 function defaultEscapeHtml(value) {
   return String(value ?? "")
@@ -26,15 +26,24 @@ export function createTaskComposerView(dependencies = {}) {
   const getSelectedConversationTarget = dependencies.getSelectedConversationTarget || ((targets) => targets[0] || null);
 
   function renderTaskExecutionRouteChoices(model, workflows, workflowSearchMarkup = "") {
+    const grouped = groupWorkflowChoices(workflows);
+    const emptyFilterLine = '<p class="task-route-empty-filter" data-task-route-empty-filter hidden>No matching Workflows.</p>';
+    // Workflows the person saved themselves are one tap away; the search box and the
+    // "no match" line sit with them when they exist, because that is where people look.
+    const renderWorkflowButton = (template) => {
+      const name = template.name || template.template_id;
+        const stepCount = template.nodes?.length || template.node_count || 0;
+        return `<button type="button" role="menuitem" data-action="select-task-route" data-mode="template" data-template-id="${escapeHtml(template.template_id)}" data-task-route-search-value="${escapeHtml(taskComposerWorkflowSearchValue(template))}" ${model.locked ? "disabled" : ""}><span><strong>${escapeHtml(name)}</strong><small>${escapeHtml(`v${template.version} / ${stepCount} steps`)}</small></span>${model.preference.template_id === template.template_id ? '<span class="badge success">Selected</span>' : ""}</button>`;
+    };
+    const savedSection = grouped.saved.length
+      ? `<section class="task-route-menu-section task-route-saved-workflows" aria-label="Your saved workflows"><p class="task-route-section-title">Your saved workflows</p>${workflowSearchMarkup}${grouped.saved.map(renderWorkflowButton).join("")}${emptyFilterLine}</section>`
+      : "";
     return `<div class="task-route-menu task-route-option-list" role="menu">
       <button type="button" role="menuitem" data-action="select-task-route" data-mode="auto" ${model.locked ? "disabled" : ""}><span><strong>Automatic (recommended)</strong><small>Let My Mate choose the smallest suitable route and delegate only when useful.</small></span>${model.preference.mode === "auto" ? '<span class="badge success">Selected</span>' : ""}</button>
       <button type="button" role="menuitem" data-action="select-task-route" data-mode="workflow" ${model.locked ? "disabled" : ""}><span><strong>Plan as a workflow</strong><small>Break the Task into steps with assigned Agents. You review the plan before anything starts.</small></span>${model.preference.mode === "workflow" ? '<span class="badge success">Selected</span>' : ""}</button>
       <button type="button" role="menuitem" data-action="select-task-route" data-mode="direct" ${model.locked ? "disabled" : ""}><span><strong>Main Agent only</strong><small>Keep the Task in the Main Agent without delegation.</small></span>${model.preference.mode === "direct" ? '<span class="badge success">Selected</span>' : ""}</button>
-      ${workflows.length ? `<details class="task-route-menu-section task-route-workflows"><summary>Advanced: published Workflows</summary><div class="task-route-workflows-content">${workflowSearchMarkup}${workflows.map((template) => {
-        const name = template.name || template.template_id;
-        const stepCount = template.nodes?.length || template.node_count || 0;
-        return `<button type="button" role="menuitem" data-action="select-task-route" data-mode="template" data-template-id="${escapeHtml(template.template_id)}" data-task-route-search-value="${escapeHtml(taskComposerWorkflowSearchValue(template))}" ${model.locked ? "disabled" : ""}><span><strong>${escapeHtml(name)}</strong><small>${escapeHtml(`v${template.version} / ${stepCount} steps`)}</small></span>${model.preference.template_id === template.template_id ? '<span class="badge success">Selected</span>' : ""}</button>`;
-      }).join("")}<p class="task-route-empty-filter" data-task-route-empty-filter hidden>No matching Workflows.</p></div></details>` : ""}
+      ${savedSection}
+      ${grouped.other.length ? `<details class="task-route-menu-section task-route-workflows"><summary>Advanced: published Workflows</summary><div class="task-route-workflows-content">${grouped.saved.length ? "" : workflowSearchMarkup}${grouped.other.map(renderWorkflowButton).join("")}${grouped.saved.length ? "" : emptyFilterLine}</div></details>` : ""}
     </div>`;
   }
 

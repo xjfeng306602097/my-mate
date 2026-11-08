@@ -38,6 +38,7 @@ export interface AgentDagQueryRouteDependencies<
   listAgentMessages(workspaceId: string, dagId: string): TMessage[];
   listAgentDagGates(workspaceId: string, dagId: string): TGate[];
   agentDagAggregationProjection(workspaceId: string, dag: TDag): unknown;
+  agentDagTimingProjection?(dag: TDag, runs: TRun[], gates: TGate[]): unknown;
   getAgentDagRunGridView(input: {
     workspaceId: string;
     dagId: string;
@@ -126,22 +127,27 @@ export function registerAgentDagQueryRoutes<
         .map((item) => item.dag_id));
     }
     const workflowDagIds = new Set(workflowDags.map((item) => item.dag_id));
-    const workflowAgentRuns = workflowDags.flatMap((item) =>
+    const allWorkflowAgentRuns = workflowDags.flatMap((item) =>
       dependencies.listWorkflowAgentRuns(workspaceId, item.dag_id)
-    ).filter((run) =>
+    );
+    const workflowAgentRuns = allWorkflowAgentRuns.filter((run) =>
       !!run.workflow_run_id &&
       workflowDagIds.has(run.workflow_run_id) &&
       // Aggregation reduce runs belong to the Workflow but are not graph-node
       // attempts and must not inflate the inspection lifecycle.
       !!run.node_run_id
     );
+    const gates = dependencies.listAgentDagGates(workspaceId, dag.dag_id);
     return res.json({
       dag,
       tasks: dependencies.listAgentTasks(workspaceId, dag.dag_id),
       agent_runs: workflowAgentRuns.filter((run) => run.workflow_run_id === dag.dag_id),
       messages: dependencies.listAgentMessages(workspaceId, dag.dag_id),
-      gates: dependencies.listAgentDagGates(workspaceId, dag.dag_id),
+      gates,
       aggregation: dependencies.agentDagAggregationProjection(workspaceId, dag),
+      ...(dependencies.agentDagTimingProjection ? {
+        timing: dependencies.agentDagTimingProjection(dag, allWorkflowAgentRuns, gates),
+      } : {}),
       workflow: {
         dags: workflowDags,
         tasks: workflowDags.flatMap((item) =>

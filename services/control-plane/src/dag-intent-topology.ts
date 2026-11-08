@@ -32,13 +32,14 @@ export interface ParallelJoinIntent {
 }
 
 const TOPOLOGY_SYNTAX = /(?:\bdepends?\s+on\b|\bin\s+parallel\b|\bparallel\s+with\b|\bconcurrently\b|(?:->|→)|依赖(?!关系)|并行|同时执行)/iu;
+const NO_PREREQUISITES = /(?:无前置依赖|无依赖|不依赖|(?:没有|没)(?:前置|上游)?依赖|no\s+(?:prerequisite|upstream|prior)\s+dependenc)/iu;
 const PARALLEL_JOIN_SEMANTICS = /(?:\bwait\s+for\s+all\b|\bafter\s+all\s+(?:agents?\s+)?(?:complete|finish|return|report)\b|\bsynthesi[sz]e\b|\b(?:comparison|final|combined|summary)\s+report\b|全部(?:完成|结束|返回)(?:之后|以后|后)?|全部结果|汇总|合并|综合|对比|最终报告)/iu;
 const ENGLISH_PARALLEL_COUNT = /(?:\b(?:parallel|concurrent|fan.?out)\b.{0,48}?\b(one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|\d{1,2})\s+(?:agents?|workers?)\b|\b(one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|\d{1,2})\s+(?:agents?|workers?)\b.{0,48}?\b(?:parallel|concurrent|fan.?out)\b)/iu;
-const CHINESE_PARALLEL_COUNT = /(?:并行|并发|同时|多路).{0,24}?(?:开|启|运行|调用|委派)?\s*([一二两三四五六七八九十\d]{1,3})\s*(?:个|路)?\s*(?:agent|子\s*agent|工作者)/iu;
+const CHINESE_PARALLEL_COUNT = /(?:并行|并发|同时|多路).{0,24}?(?:开|启|运行|调用|委派)?\s*(?<!第\s{0,8})(?<![一二两三四五六七八九十\d])([一二两三四五六七八九十\d]{1,3})\s*(?:个|路)?\s*(?:[a-z0-9._/-]+(?:\s+|的\s*)){0,3}(?:agent|子\s*agent|工作者)/iu;
 // Chinese requests commonly put the count before the scheduling verb, for
 // example "安排4个Agent并行调研...". Keep this separate from the existing
 // pattern so a later "另安排一个汇总Agent" is not mistaken for the fan-out.
-const CHINESE_COUNT_BEFORE_PARALLEL = /(?:安排|开|启|启动|开启|委派)?\s*([一二两三四五六七八九十\d]{1,3})\s*(?:个|路)?\s*(?:agent|子\s*agent|工作者).{0,24}?(?:并行|并发|同时)/iu;
+const CHINESE_COUNT_BEFORE_PARALLEL = /(?:安排|开|启|启动|开启|委派)?\s*(?<!第\s{0,8})(?<![一二两三四五六七八九十\d])([一二两三四五六七八九十\d]{1,3})\s*(?:个|路)?\s*(?:[a-z0-9._/-]+(?:\s+|的\s*)){0,3}(?:agent|子\s*agent|工作者).{0,24}?(?:并行|并发|同时)/iu;
 const ENGLISH_INDEPENDENT_BRANCH_COUNT = /\b(?:([a-z0-9]+)\s+(?:independent|separate|distinct)\s+|(?:independent|separate|distinct)\s+([a-z0-9]+)\s+)(?:branches|workstreams|tracks|research\s+streams|lines\s+of\s+(?:inquiry|work))\b/iu;
 const ENGLISH_INDEPENDENT_BRANCH_UNCOUNTED = /\b(?:multiple|several)\s+(?:independent|separate|distinct)\s+(?:branches|workstreams|tracks|research\s+streams|lines\s+of\s+(?:inquiry|work))\b/iu;
 const CHINESE_INDEPENDENT_BRANCH_COUNT = /([一二两三四五六七八九十\d]{1,3})\s*(?:个|条|路)?\s*(?:独立|不同|分开)\s*(?:调研|研究|工作)?(?:分支|路径|方向|工作流)/iu;
@@ -101,16 +102,25 @@ export function parseParallelJoinIntent(value: string): ParallelJoinIntent {
 }
 
 function aliasesFor(node: DagIntentTopologyNode): string[] {
+  const nodeIdMarker = normalized(node.node_id.match(/^(?:node[_-])?([a-z])(?:[_-]|$)/iu)?.[1] || "");
+  const nameMarker = normalized(node.name.match(/^(?:节点\s*)?([a-z])(?:[\s:：·-]|$)/iu)?.[1] || "");
+  // A descriptive name may begin with another node's marker, for example
+  // "A 设计的状态冲突..." on node B. Only expose a name marker when it agrees
+  // with the stable node id; the id remains the authoritative short alias.
+  const namedMarker = nameMarker && (!nodeIdMarker || nameMarker === nodeIdMarker) ? nameMarker : "";
   return unique([
     // Stable node IDs are the least ambiguous reference in a user-authored
     // topology (for example, "research -> tester"). Keep human names and
     // roles as fallbacks, but never require the model to repeat display copy.
     node.node_id,
+    nodeIdMarker,
+    namedMarker,
     node.name,
     node.role || "",
     node.agent_id || "",
     ...(node.aliases || []),
-  ].map(normalized).filter((alias) => alias.length >= 2));
+  ].map(normalized).filter((alias) => alias.length >= 2 || alias === normalized(node.node_id)
+    || alias === nodeIdMarker || alias === namedMarker));
 }
 
 function referenceIds(value: string, nodes: DagIntentTopologyNode[]): string[] {
@@ -127,14 +137,16 @@ function referenceIds(value: string, nodes: DagIntentTopologyNode[]): string[] {
 
   const matches: Array<{ start: number; end: number; alias: string; nodes: DagIntentTopologyNode[] }> = [];
   for (const [alias, matchingNodes] of aliases.entries()) {
+    const referenceText = alias.length === 1 ? value.toLowerCase() : text;
     let offset = 0;
-    while (offset < text.length) {
-      const start = text.indexOf(alias, offset);
+    while (offset < referenceText.length) {
+      const start = referenceText.indexOf(alias, offset);
       if (start < 0) break;
       const end = start + alias.length;
-      const before = start === 0 ? " " : text[start - 1]!;
-      const after = end === text.length ? " " : text[end]!;
-      if (!/[\p{L}\p{N}]/u.test(before) && !/[\p{L}\p{N}]/u.test(after)) {
+      const before = start === 0 ? " " : referenceText[start - 1]!;
+      const after = end === referenceText.length ? " " : referenceText[end]!;
+      const identifierBoundary = /^[a-z0-9 ]+$/iu.test(alias) ? /[_a-z0-9-]/iu : /[a-z0-9_]/iu;
+      if (!identifierBoundary.test(before) && !identifierBoundary.test(after)) {
         matches.push({ start, end, alias, nodes: matchingNodes });
       }
       offset = start + 1;
@@ -169,8 +181,25 @@ function pairKey(left: string, right: string): string {
   return [left, right].sort().join("|");
 }
 
+function topologyText(value: string, nodes: DagIntentTopologyNode[] = []): string {
+  // Package constraints describe the implementation, rather than graph prerequisites.
+  return String(value || "").replace(/无(?:第三方|外部)?依赖(?:的)?\s*(?=(?:node(?:\.?js)?|javascript|typescript|python|http)\b|服务|应用|脚本|实现|项目)|不依赖(?:任何)?(?:第三方|外部)(?:库|包|模块|框架)/giu, "")
+    .replace(/^[\t ]*【([^】\r\n]*)】[\t ]*/gmu, (_match, heading: string) => {
+    const text = heading.trim();
+    const dependency = text.match(/^(.+?)\s*(?:同时)?依赖\s*(.+)$/u);
+    const nodeReference = /^(?:节点\s*)?[a-z](?:\s*节点)?$|^(?:节点\s*)?[一二两三四五六七八九十\d]+(?:\s*个?节点)?$|^nodes?\s+\d+$/iu;
+    const explicitDependency = /^.+?\s+(?:depends?|must\s+depend)\s+on\s+\S/iu.test(text) || Boolean(dependency && (
+      referenceIds(dependency[1]!, nodes).length || referenceIds(dependency[2]!, nodes).length ||
+      nodeReference.test(dependency[1]!.trim()) || nodeReference.test(dependency[2]!.trim())
+    ));
+    const explicitParallel = /\bin\s+parallel\b|\bparallel\s+with\b|\bconcurrently\b/iu.test(text) ||
+      /并行|同时执行/u.test(text) && (referenceIds(text, nodes).length > 0 || /节点|[a-z]\s*(?:和|与|、|and)|[、,，]/iu.test(text));
+    return /->|→/u.test(text) || explicitDependency || explicitParallel ? `${heading}。` : "";
+  });
+}
+
 export function hasExplicitDagTopologyIntent(value: string): boolean {
-  return TOPOLOGY_SYNTAX.test(String(value || ""));
+  return TOPOLOGY_SYNTAX.test(topologyText(value));
 }
 
 /**
@@ -183,7 +212,7 @@ export function resolveExplicitDagIntentTopology(
   value: string,
   nodes: DagIntentTopologyNode[],
 ): DagIntentTopologyResult {
-  const objective = String(value || "");
+  const objective = topologyText(value, nodes);
   const required = hasExplicitDagTopologyIntent(objective);
   const edgeMap = new Map<string, DagIntentTopologyEdge>();
   const parallelMap = new Map<string, [string, string]>();
@@ -199,8 +228,11 @@ export function resolveExplicitDagIntentTopology(
   }
   const references = (text: string): string[] => unique([
     ...referenceIds(text, nodes),
-    ...[...text.matchAll(/(?:节点|nodes?)\s*(\d{1,2})/giu)]
-      .flatMap((match) => ordinalNodeIds.get(Number(match[1])) || []),
+    ...[...text.matchAll(/(?:节点\s*([一二两三四五六七八九十\d]+)|\bnodes?\s+(\d+)\b|第\s*([一二两三四五六七八九十\d]+)\s*个?节点)/giu)]
+      .flatMap((match) => {
+        const ordinal = parallelCount(match[1] || match[2] || match[3]);
+        return ordinal ? ordinalNodeIds.get(ordinal) || nodes[ordinal - 1]?.node_id || [] : [];
+      }),
   ]);
 
   const addReferences = (ids: string[]): void => ids.forEach((id) => mentioned.add(id));
@@ -234,8 +266,31 @@ export function resolveExplicitDagIntentTopology(
   // Preserve file names and versioned model identifiers such as README.md and
   // gpt-5.6-terra while still separating ordinary prose sentences.
   const statements = objective.split(/(?:\r?\n|[;。；]+|\.(?=\s|$))/u).map((item) => item.trim()).filter(Boolean);
+  const previouslyReferenced = new Set<string>();
   for (const statement of statements) {
+    const priorReferences = [...previouslyReferenced];
+    references(statement).forEach(id => previouslyReferenced.add(id));
+    const bothSources = (targets: string[]): string[] => {
+      const parallel = unique([...parallelMap.values()].flat());
+      const antecedents = parallel.length ? parallel : priorReferences;
+      return antecedents.length === 2 && !antecedents.some(id => targets.includes(id)) ? antecedents : [];
+    };
     if (!TOPOLOGY_SYNTAX.test(statement)) continue;
+
+    // A saved workflow can name its workers by count rather than by ID. Only
+    // resolve this when the entire worker set is unambiguous; never include
+    // the named join target in the parallel group.
+    const countedJoin = statement.match(/^(?:保留|使用|安排)?\s*([一二两三四五六七八九十\d]{1,3})\s*个?\s*(?:互不依赖的?|独立的?)?\s*并行\s*(?:workers?|agents?|工作者)\s*(?:再|然后)?\s*汇入\s*(.+)$/iu);
+    if (countedJoin) {
+      const count = parallelCount(countedJoin[1]);
+      const targets = references(countedJoin[2]!);
+      const workers = nodes.filter(node => node.agent_id && !targets.includes(node.node_id)).map(node => node.node_id);
+      if (count && count > 1 && targets.length === 1 && workers.length === count) {
+        addParallel(workers, statement);
+        addEdges(workers, targets, statement);
+      } else gaps.push(`Could not resolve the counted parallel workers and join target: ${statement}`);
+      continue;
+    }
 
     // A counted fan-out followed by synthesis has its own structural
     // contract. Treating every mentioned Agent as parallel would incorrectly
@@ -244,10 +299,15 @@ export function resolveExplicitDagIntentTopology(
 
     const arrowGroups = statement.split(/\s*(?:->|→)\s*/u);
     if (arrowGroups.length > 1) {
+      if (/\b(?:GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS)\s+\/\S*[^\n]*?(?:->|→)\s*[1-5][0-9]{2}\b/iu.test(statement)) continue;
       const groups = arrowGroups.map((group) => references(group));
       groups.forEach(addReferences);
       if (groups.some((group) => group.length === 0)) {
-        gaps.push(`Could not resolve every node in explicit dependency chain: ${statement}`);
+        const phaseOverview = !groups[0]!.length
+          && /(?:流程|阶段|workflow|phases?)\s*[:：]/iu.test(arrowGroups[0]!)
+          && /并行|并发|\bparallel\b|\bconcurrent\b/iu.test(arrowGroups[0]!);
+        if (phaseOverview) warnings.push(`Could not resolve the phase overview into exact nodes; explicit node dependencies are checked separately: ${statement}`);
+        else gaps.push(`Could not resolve every node in explicit dependency chain: ${statement}`);
       } else {
         for (let index = 0; index < groups.length - 1; index += 1) {
           addEdges(groups[index]!, groups[index + 1]!, statement);
@@ -281,28 +341,66 @@ export function resolveExplicitDagIntentTopology(
       continue;
     }
 
+    const postposedDependency = statement.match(/依赖\s*(两者|二者)\s*的\s*(.+)$/u);
+    if (postposedDependency) {
+      const targets = references(postposedDependency[2]!.split(/[，,]/u)[0]!);
+      addEdges(bothSources(targets), targets, statement);
+      continue;
+    }
+
     const dependency = statement.match(/^(.+?)\s+(?:depends?|must\s+depend)\s+on\s+(?:both\s+)?(.+)$/iu)
       || statement.match(/^(.+?)\s*(?:同时)?依赖\s*(.+)$/u);
     if (dependency) {
-      if (/(?:无前置依赖|no\s+(?:prerequisite|upstream|prior)\s+dependenc)/iu.test(statement)) {
-        const roots = references(dependency[1] || statement);
+      if (/(?:安装|下载|升级|卸载)(?:项目|额外)?\s*$/u.test(dependency[1]!)) continue;
+      if (NO_PREREQUISITES.test(statement)) {
+        const roots = references(statement);
         addReferences(roots);
         if (!roots.length) gaps.push(`Could not resolve the root node in explicit dependency: ${statement}`);
+        if (/互不依赖|并行|并发|同时执行/u.test(statement)) addParallel(roots, statement);
       } else {
-        addEdges(references(dependency[2] || ""), references(dependency[1] || ""), statement);
+        const sourceText = (dependency[2] || "").replace(/^(nodes?|节点)\s*[:：]\s*/iu, "$1 ")
+          .split(/[，,](?=\s*(?:然后|随后|必须|需要|(?:节点\s*)?[a-z]\s*(?:是|为|负责|仅|用|读取|生成|检查)))/iu)[0] || "";
+        const sources = references(sourceText.split(/[:：]/u)[0] || "");
+        let targetText = dependency[1] || "";
+        const parallelPrefix = targetText.match(/^(.+?(?:并行[^，,]*|[^，,]*并行))[，,]\s*(?:然后|随后)?\s*(.+)$/u);
+        if (parallelPrefix) {
+          addParallel(references(parallelPrefix[1]!), statement);
+          targetText = parallelPrefix[2]!;
+        }
+        const targets = references(targetText);
+        if (!sources.length && /^(?:两者|二者|both|both\s+of\s+them)$/iu.test(sourceText.trim())) {
+          sources.push(...bothSources(targets));
+        }
+        const workerGroup = sourceText.match(/^(?:全部|所有|all)\s*([一二两三四五六七八九十\d]+|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve)?\s*个?\s*workers?\b/iu);
+        if (workerGroup && targets.length === 1) {
+          sources.length = 0;
+          const workers = nodes.filter((node) => !targets.includes(node.node_id) && (!node.role || node.role === "worker"));
+          const expectedCount = parallelCount(workerGroup[1]);
+          if (workers.length > 0 && (expectedCount === null || expectedCount === workers.length)) {
+            sources.push(...workers.map((node) => node.node_id));
+          }
+        }
+        if (!sources.length && !targets.length && !workerGroup && !/(?:节点|\bnodes?\b)/iu.test(statement)
+          && !dependency.slice(1).some((operand) => /^[a-z]$/iu.test(operand.trim()))) {
+          warnings.push(`Unsupported explicit topology statement: ${statement}`);
+          continue;
+        }
+        if (!sources.length && /^(?:原始结构|结果|成果|数据|内容)(?:读取|核对|阅读|\s|，|,|$)/u.test((dependency[2] || "").trim())) continue;
+        addEdges(sources, targets, statement);
       }
       continue;
     }
 
-    if (/(?:无前置依赖|no\s+(?:prerequisite|upstream|prior)\s+dependenc)/iu.test(statement)) {
+    if (NO_PREREQUISITES.test(statement)) {
       const roots = references(statement);
       addReferences(roots);
       if (!roots.length) gaps.push(`Could not resolve the root node in explicit dependency: ${statement}`);
-      if (!/(?:\bin\s+parallel\b|\bparallel\s+with\b|并行|同时执行)/iu.test(statement)) continue;
+      if (!/(?:\bin\s+parallel\b|\bparallel\s+with\b|并行|并发|同时执行)/iu.test(statement)) continue;
     }
 
-    const parallel = statement.match(/^(.+?)\s+(?:run|execute|work)\s+in\s+parallel$/iu)
-      || statement.match(/^(.+?)(?:并行(?:执行)?|同时执行)$/u);
+    const parallel = statement.match(/^(.+?)\s+(?:run|execute|work)\s+in\s+parallel(?:[,:，].*)?$/iu)
+      || statement.match(/^(.+?)(?:并行(?:执行)?|同时执行)(?:[，,].*)?$/u)
+      || statement.match(/^(?:[一二两三四五六七八九十\d]+\s*个?\s*)?并行节点(.+?)(?:分别|[，,]|$)/u);
     if (parallel) {
       addParallel(references(parallel[1] || ""), statement);
       continue;

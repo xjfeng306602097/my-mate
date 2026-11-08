@@ -3,6 +3,7 @@ import test from "node:test";
 
 import { generateProviderConversationReply, streamProviderConversationReply } from "../src/conversation-provider.js";
 import { completeConversationAction, createConversationAction } from "../src/conversation-action-store.js";
+import { createDagProposal } from "../src/dag-proposal-store.js";
 import { recordProviderConnectionVerification, upsertProviderConnection } from "../src/provider-connection-store.js";
 import { createSession } from "../src/session-store.js";
 import { resetTestRoot } from "./helpers.js";
@@ -346,9 +347,15 @@ test("a successful required proposal remains checkpoint evidence across repeated
   });
   recordProviderConnectionVerification(connection.connection_id, { status: "verified", tested_at: new Date().toISOString(), detail: "test", duration_ms: 1, model: "forced-model" });
   const session = createSession({ provider_connection_id: connection.connection_id, model: "forced-model" });
+  const proposal = createDagProposal({
+    sessionId: session.session_id, missionId: session.session_id, orchestratorAgentId: "default-agent",
+    sourceMessageId: null, sourceRevision: null, sourceOption: null, title: "Recovered proposal", summary: "Ready for review",
+    status: "review_ready", missionSpecContract: null, dagDraft: {}, routeCompare: null,
+    plannerContext: { provider_id: connection.connection_id, model: "forced-model", orchestrator_agent_id: "default-agent", system_prompt_summary: null, fallback_used: false, fallback_reason: null },
+  });
   const action = completeConversationAction({
     action: createConversationAction({ workspaceId: "default", sessionId: session.session_id, toolCallId: "saved-proposal-call", toolName: "dag_propose", arguments: {}, riskLevel: "T1" }),
-    result: { ok: true, proposal_id: "proposal-resumed" },
+    result: { ok: true, reviewable: true, proposal: { proposal_id: proposal.proposal_id, status: "review_ready" } },
   });
   const resumeToolHistory = [{
     role: "tool_results" as const,

@@ -1,10 +1,12 @@
 import type { ConversationIntentRoute, DagProposalRecord, SessionRecord } from "./types.js";
-import { hasCountedAgentAssignmentRequest } from "./orchestration-signals.js";
+import { hasCountedAgentAssignmentRequest, hasExplicitAgentFanOutRequest, hasFocusedAgentDelegationRequest, hasMultiAgentDelegationRequest } from "./orchestration-signals.js";
+import { hasConversationHostCleanupIntent } from "./conversation-file-deliverable-intent.js";
 
 const INTENTS = new Set<ConversationIntentRoute["intent"]>([
   "capture_goal", "clarify", "ask_status", "add_constraint", "ask_draft",
   "ask_plan", "ask_revise", "ask_confirm", "ask_run",
 ]);
+const NEGATED_RUN_REQUEST = /(?:\b(?:do not|don't|never|without|avoid)\b.{0,48}\b(?:run|execute|start|launch|proceed|executing|running)\b|(?:不要|无需|不需要|禁止|勿|先不|暂不|不).{0,32}(?:直接)?(?:执行|运行|开始|启动|开启))/iu;
 
 function normalized(value: string): string {
   return value.trim().toLowerCase().replace(/\s+/gu, " ");
@@ -73,16 +75,16 @@ export function syncConversationGreetingTitle(session: SessionRecord): void {
 export function routeConversationIntent(userText: string): ConversationIntentRoute {
   const text = normalized(userText);
   if (!text) return route("clarify", 1, "The message is empty.", userText);
-  const negatedWorkflowDraft = /(?:\b(?:do not|don't|never|without|avoid)\b.{0,40}\b(?:create|generate|draft|recommend|propose|creating|generating|drafting)\b.{0,80}\b(?:dag|workflow|proposal)\b|(?:\u4e0d\u8981|\u65e0\u9700|\u4e0d\u9700\u8981|\u7981\u6b62|\u52ff).{0,40}(?:\u521b\u5efa|\u751f\u6210|\u8d77\u8349|\u63a8\u8350|\u63d0\u51fa)?\s*(?:dag|workflow|proposal|\u5de5\u4f5c\u6d41|\u6d41\u7a0b\u65b9\u6848))/iu.test(userText);
+  const negatedWorkflowDraft = /(?:\b(?:do not|don't|never|without|avoid)\b.{0,40}\b(?:create|generate|draft|recommend|propose|creating|generating|drafting)\b.{0,80}\b(?:dag|workflow|proposal)\b|(?:\u4e0d(?:\u8981)?|\u65e0\u9700|\u4e0d\u9700\u8981|\u7981\u6b62|\u52ff).{0,40}(?:\u521b\u5efa|\u751f\u6210|\u8d77\u8349|\u63a8\u8350|\u63d0\u51fa)?\s*(?:dag|workflow|proposal|\u5de5\u4f5c\u6d41|\u6d41\u7a0b\u65b9\u6848))/iu.test(userText);
   const explicitWorkflowDraft = !negatedWorkflowDraft && /(?:\b(?:create|generate|draft|recommend|propose)\b.{0,160}\b(?:dag|workflow|proposal)\b|(?:\u751f\u6210|\u521b\u5efa|\u8d77\u8349|\u63a8\u8350).{0,160}(?:dag|workflow|proposal|\u5de5\u4f5c\u6d41|\u6d41\u7a0b\u65b9\u6848))/iu.test(userText);
-  if (explicitWorkflowDraft || includesAny(text, [
+  if (!negatedWorkflowDraft && (explicitWorkflowDraft || includesAny(text, [
     "draft dag", "draft workflow", "workflow draft", "generate dag draft", "dag draft",
     "\u8d77\u8349dag", "\u751f\u6210dag", "\u5de5\u4f5c\u6d41\u8349\u7a3f",
-  ])) {
+  ]))) {
     return route("ask_draft", 0.97, "Matched an explicit workflow draft request.", userText);
   }
-  if (hasCountedAgentAssignmentRequest(userText)) {
-    return route("capture_goal", 0.98, "Matched a counted multi-Agent assignment that should be evaluated for durable orchestration.", userText, userText);
+  if (hasCountedAgentAssignmentRequest(userText) || hasExplicitAgentFanOutRequest(userText) || hasFocusedAgentDelegationRequest(userText) || hasMultiAgentDelegationRequest(userText)) {
+    return route("capture_goal", 0.98, "Matched an explicit Agent assignment that should be evaluated for delegated execution.", userText, userText);
   }
   if (includesAny(text, [
     "create plan", "make a plan", "plan this", "plan options", "compare plans",
@@ -104,7 +106,7 @@ export function routeConversationIntent(userText: string): ConversationIntentRou
   if (statusRequest) {
     return route("ask_status", 0.96, "Matched a task status or next-step request.", userText);
   }
-  const negatedRunRequest = /(?:\b(?:do not|don't|never|without|avoid)\b.{0,48}\b(?:run|execute|start|launch|proceed)\b|(?:\u4e0d\u8981|\u65e0\u9700|\u4e0d\u9700\u8981|\u7981\u6b62|\u52ff|\u5148\u4e0d|\u6682\u4e0d).{0,32}(?:\u76f4\u63a5)?(?:\u6267\u884c|\u8fd0\u884c|\u5f00\u59cb|\u542f\u52a8|\u5f00\u542f))/iu.test(userText);
+  const negatedRunRequest = NEGATED_RUN_REQUEST.test(userText);
   if (!negatedRunRequest && includesAny(text, [
     "run this", "run the plan", "start run", "execute now", "launch run",
     "\u76f4\u63a5\u6267\u884c", "\u5f00\u59cb\u6267\u884c", "\u5f00\u59cb\u8fd0\u884c",
@@ -118,10 +120,13 @@ export function routeConversationIntent(userText: string): ConversationIntentRou
   ])) {
     return route("ask_confirm", 0.98, "Matched an explicit plan confirmation.", userText);
   }
-  const revise = /(?:\b(?:revise|adjust|rework|modify|change)\b.{0,20}\b(?:plan|workflow|dag|route)\b|(?:\u4fee\u6539|\u8c03\u6574|\u4fee\u8ba2|\u91cd\u65b0\u89c4\u5212).{0,20}(?:\u65b9\u6848|\u8ba1\u5212|\u6d41\u7a0b))/iu.exec(userText);
+  const revise = /(?:\b(?:revise|adjust|rework|modify|change)\b.{0,20}\b(?:proposal|plan|workflow|dag|route)\b|(?:\u4fee\u6539|\u8c03\u6574|\u4fee\u8ba2|\u91cd\u65b0\u89c4\u5212).{0,20}(?:\u63d0\u6848|\u65b9\u6848|\u8ba1\u5212|\u6d41\u7a0b))/iu.exec(userText);
   if (revise) return route("ask_revise", 0.95, "Matched a route revision instruction.", userText, userText.trim());
   const asksQuestion = /[?\uFF1F]\s*$/u.test(userText.trim()) || /^(?:what|which|how|why|when|where|who|can|could|should|is|are)\b/iu.test(text) || includesAny(text, ["\u600e\u4e48", "\u5982\u4f55", "\u4e3a\u4ec0\u4e48", "\u662f\u5426", "\u80fd\u4e0d\u80fd"]);
   if (asksQuestion) return route("clarify", 0.88, "Matched a question that does not directly mutate task state.", userText);
+  if (hasConversationHostCleanupIntent(userText)) {
+    return route("capture_goal", 0.96, "Matched a host cleanup operation; execution still requires Desktop confirmation.", userText);
+  }
   if (negatedWorkflowDraft) {
     const affirmativeTaskText = userText.replace(
       /(?:\u4e0d\u8981|\u65e0\u9700|\u4e0d\u9700\u8981|\u7981\u6b62|\u52ff).{0,40}?(?:dag|workflow|proposal|\u5de5\u4f5c\u6d41|\u6d41\u7a0b\u65b9\u6848|\u5b50\s*agent|\u59d4\u6d3e)/giu,
@@ -158,7 +163,7 @@ export function resolveContextualConversationIntent(
   routed: ConversationIntentRoute,
   context: ConversationIntentContext,
 ): ConversationIntentRoute {
-  if (routed.intent === "ask_status") return routed;
+  if (routed.intent === "ask_status" || routed.intent === "ask_revise") return routed;
   const text = normalized(userText);
   const acceptanceCue = /^(?:confirm|confirmed|yes|yes please|ok|okay|go ahead|do it|proceed|continue|\u786e\u8ba4|\u53ef\u4ee5|\u597d|\u597d\u7684|\u540c\u610f|\u5f00\u59cb|\u7ee7\u7eed)[!\uFF01.\u3002\s]*$/iu.test(text) ||
     includesAny(text, [
@@ -173,7 +178,7 @@ export function resolveContextualConversationIntent(
     (routed.intent === "add_constraint" || (routed.intent === "clarify" && routed.confidence >= 0.85))) {
     return route("capture_goal", 1, "Captured the first substantive request after a greeting.", userText);
   }
-  const startCue = includesAny(text, [
+  const startCue = !NEGATED_RUN_REQUEST.test(userText) && includesAny(text, [
     "start", "run", "execute", "proceed", "continue", "go ahead",
     "\u5f00\u59cb", "\u8fd0\u884c", "\u6267\u884c", "\u542f\u52a8", "\u7ee7\u7eed",
   ]);

@@ -1,0 +1,76 @@
+title = "My Mate secret scanning"
+
+[extend]
+useDefault = true
+
+[[allowlists]]
+description = "RFC 6455 WebSocket handshake nonce in a local socket test"
+condition = "AND"
+targetRules = ["generic-api-key"]
+regexTarget = "secret"
+paths = ['''(?:^|/)apps/desktop/test/browser\-network\-proxy\.test\.cjs$''']
+regexes = ['''^dGhlIHNhbXBsZSBub25jZQ==$''']
+
+[[allowlists]]
+description = "Synthetic encryption key for the isolated resilience profile"
+condition = "AND"
+targetRules = ["generic-api-key"]
+regexTarget = "secret"
+paths = ['''(?:^|/)apps/studio/scripts/desktop\-conversation\-resilience\-isolated\-e2e\.mjs$''']
+regexes = ['''^resilience\-isolated\-fixture\-secret\-32$''']
+
+[[allowlists]]
+description = "Synthetic encryption key for the isolated accounting profile"
+condition = "AND"
+targetRules = ["generic-api-key"]
+regexTarget = "secret"
+paths = ['''(?:^|/)apps/studio/scripts/harness\-recovery\-accounting\-browser\-e2e\.mjs$''']
+regexes = ['''^isolated\-ui\-internal\-secret\-32\-characters$''']
+
+[[allowlists]]
+description = "Non-credential workflow idempotency key"
+condition = "AND"
+targetRules = ["generic-api-key"]
+regexTarget = "secret"
+paths = ['''(?:^|/)apps/studio/scripts/uiux\-review/provider\.mjs$''']
+regexes = ['''^pricing\-compare\-v1$''']
+
+[[allowlists]]
+description = "Generated route inventory SHA-256, not a credential"
+condition = "AND"
+targetRules = ["generic-api-key"]
+regexTarget = "secret"
+paths = ['''(?:^|/)scripts/openapi\-route\-inventory\-baseline\.json$''']
+regexes = ['''^e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855$''']
+
+[[allowlists]]
+description = "Non-credential deterministic tool idempotency key"
+condition = "AND"
+targetRules = ["generic-api-key"]
+regexTarget = "secret"
+paths = ['''(?:^|/)services/control\-plane/scripts/kimi3\-deepseek\-flash\-dag\-e2e\.ts$''']
+regexes = ['''^kimi3\-dsfl\-tests\-v1$''']
+
+[[allowlists]]
+description = "Literal curl bearer value used only to test redaction"
+condition = "AND"
+targetRules = ["curl-auth-header"]
+regexTarget = "secret"
+paths = ['''(?:^|/)services/control\-plane/test/conversation\-action\-presentation\.test\.ts$''']
+regexes = ['''^private\-value$''']
+
+[[allowlists]]
+description = "Synthetic encryption key for the memory unit test"
+condition = "AND"
+targetRules = ["generic-api-key"]
+regexTarget = "secret"
+paths = ['''(?:^|/)services/control\-plane/test/memory\-m10\.test\.ts$''']
+regexes = ['''^m10\-purge\-root\-key$''']
+
+[[allowlists]]
+description = "Synthetic API key used only to test redaction"
+condition = "AND"
+targetRules = ["generic-api-key"]
+regexTarget = "secret"
+paths = ['''(?:^|/)services/control\-plane/test/runtime\-worker\-conversation\-projector\.test\.ts$''']
+regexes = ['''^sk\-12345678901234567890$''']

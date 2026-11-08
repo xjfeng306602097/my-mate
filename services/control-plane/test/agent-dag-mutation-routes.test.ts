@@ -176,6 +176,7 @@ test("workspace authorization Gate approval fails closed and auto-resumes only a
   try {
     const unauthorized = await postJson(server.baseUrl, "/api/agent-dags/dag-1/gates/gate-1/resolve", {
       approved: true,
+      resume: true,
       response: { approved: true },
     });
     assert.equal(unauthorized.status, 409);
@@ -195,6 +196,35 @@ test("workspace authorization Gate approval fails closed and auto-resumes only a
 
     const missing = await postJson(server.baseUrl, "/api/agent-dags/dag-1/gates/missing/resolve", { approved: false });
     assert.equal(missing.status, 404);
+  } finally {
+    await server.close();
+  }
+});
+
+test("manual Human Gate resolution dispatches only an explicitly requested continuation", async () => {
+  const manualGate = { ...gate, category: null, auto_resume: false };
+  const fixture = gateDependencies({
+    getAgentDagGate: () => manualGate,
+    resolveAgentDagGate: () => manualGate,
+  });
+  const server = await startRouteServer(stateDependencies().state, fixture.dependencies);
+  try {
+    for (const resume of [undefined, false, "true"]) {
+      const response = await postJson(server.baseUrl, "/api/agent-dags/dag-1/gates/gate-1/resolve", { approved: true, resume });
+      assert.equal(response.status, 200);
+      assert.equal(response.body.auto_resume_started, false);
+    }
+    assert.deepEqual(fixture.runs, []);
+    const continued = await postJson(server.baseUrl, "/api/agent-dags/dag-1/gates/gate-1/resolve", { approved: true, resume: true });
+    assert.equal(continued.status, 200);
+    assert.equal(continued.body.auto_resume_started, true);
+    await new Promise<void>(resolve => setTimeout(resolve, 0));
+    assert.deepEqual(fixture.runs, ["dag-1"]);
+    assert.deepEqual(fixture.summaries, ["dag-1"]);
+    fixture.dependencies.resolveAgentDagGate = () => { throw new Error("Gate is no longer pending"); };
+    const invalid = await postJson(server.baseUrl, "/api/agent-dags/dag-1/gates/gate-1/resolve", { approved: true, resume: true });
+    assert.equal(invalid.status, 409);
+    assert.deepEqual(fixture.runs, ["dag-1"]);
   } finally {
     await server.close();
   }

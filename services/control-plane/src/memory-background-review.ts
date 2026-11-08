@@ -1,4 +1,7 @@
+import { memoryPrincipalId, ownsUserMemory } from "./memory-identity.js";
+import { equivalentMemoryContent } from "./memory-equivalence.js";
 import { createHash } from "node:crypto";
+import { durableAutomaticMemoryContent, explicitMemoryMutation, explicitMemoryRequest, feedbackSentenceKind, feedbackSignal, sensitiveTopicText, trivialMemoryMessage } from "./memory-content-policy.js";
 import path from "node:path";
 import { MEMORY_REVIEWS_DIR } from "./config.js";
 import {
@@ -10,26 +13,103 @@ import {
 } from "./memory-policy.js";
 import { recordMemoryBackgroundReview } from "./memory-observability.js";
 import { extractModelMemoryProposals } from "./memory-intelligence.js";
-import { getMemorySettings } from "./memory-settings-store.js";
+import { getMemorySettings, memoryCaptureGeneration } from "./memory-settings-store.js";
 import {
   createMemory,
   createMemoryCandidate,
-  findExactMemory,
+  listAllMemories,
+  observeEquivalentMemory,
   getMemory,
   listMemoryCandidates,
   type MemoryProposalInput,
 } from "./memory-store.js";
-import { getActivePrincipalId, runWithSystemWorkspaceContext } from "./request-security.js";
+import { runWithSystemWorkspaceContext } from "./request-security.js";
 import { listRecommendationFeedback, listTurnMemoryContexts } from "./memory-activation-store.js";
 import { listSessionMessages } from "./session-message-store.js";
 import { getSession } from "./session-store.js";
 import { getJsonStorageBackend } from "./storage-backend.js";
 import { getTaskWorkspace } from "./task-workspace-store.js";
-import type { MemoryIntelligenceProposal, MemoryKind, MemoryReviewRecord, MemoryReviewTrigger, MemoryScopeKind, SessionMessageRecord } from "./types.js";
+import type { MemoryIntelligenceProposal, MemoryKind, MemoryReviewRecord, MemoryReviewTrigger, MemoryScopeKind, MemorySource, SessionMessageRecord } from "./types.js";
 import { nowIso } from "./utils.js";
 import { sessionAgentMemoryPolicy } from "./agent-memory-policy.js";
 import { resolveSessionAgentId } from "./session-agent-id.js";
 import { listPrimaryMemoryReviews, readPrimaryMemoryReview, writePrimaryMemoryReview } from "./relational/memory/primary-store.js";
+import { getConversationTurnLease, isConversationTurnLeaseActive } from "./conversation-turn-lease-store.js";
+
+type ReviewOptions = NonNullable<Parameters<typeof runBackgroundMemoryReview>[1]>;
+type PendingReviewSource = { options: ReviewOptions; immediate: boolean; controller: AbortController; captureGeneration: number };
+interface PendingReview {
+  timer?: ReturnType<typeof setTimeout>;
+  sources: Map<string, PendingReviewSource>;
+  draining: boolean;
+  active?: PendingReviewSource;
+}
+const pendingReviews = new Map<string, PendingReview>();
+
+/** Batch a burst after 15 quiet seconds; an explicit memory request bypasses the delay. */
+export function scheduleBackgroundMemoryReview(sessionId: string, options: ReviewOptions = {}): void {
+  const session = getSession(sessionId);
+  if (!session) return;
+  const workspaceId = session.workspace_id || "default";
+  if (!getMemorySettings(workspaceId).enabled) return;
+  const source = options.sourceMessageId
+    ? listSessionMessages(sessionId).find((message) => message.message_id === options.sourceMessageId)
+    : listSessionMessages(sessionId).filter((message) => message.role === "user").at(-1);
+  const text = options.sourceText || (source ? messageText(source) : "");
+  if (!text) return;
+  const key = `${reviewPath(workspaceId, sessionId, "pending")}:${memoryPrincipalId(session)!}`;
+  const pending: PendingReview = pendingReviews.get(key) || { sources: new Map(), draining: false };
+  pendingReviews.set(key, pending);
+  const immediate = explicitMemoryMutation(text);
+  if (immediate && !explicitMemoryRequest(text)) {
+    for (const [sourceId, queued] of pending.sources) {
+      if (queued.immediate) continue;
+      queued.controller.abort();
+      pending.sources.delete(sourceId);
+    }
+    if (pending.active && !pending.active.immediate) pending.active.controller.abort();
+  }
+  const controller = new AbortController();
+  const anchored = { ...options, sourceMessageId: options.sourceMessageId || source?.message_id, signal: controller.signal };
+  pending.sources.set(options.triggerId || anchored.sourceMessageId || text, { options: anchored, immediate, controller, captureGeneration: memoryCaptureGeneration(workspaceId) });
+  if (pending.timer) clearTimeout(pending.timer);
+  const drain = async (immediateOnly = false): Promise<void> => {
+    if (pending.draining) return;
+    if (pending.timer) clearTimeout(pending.timer);
+    pending.timer = undefined;
+    pending.draining = true;
+    try {
+      const turnActive = isConversationTurnLeaseActive(getConversationTurnLease(workspaceId, sessionId));
+      const sources = [...pending.sources.entries()]
+        .filter(([, source]) => source.immediate || (!immediateOnly && !turnActive))
+        .sort(([, left], [, right]) => Number(right.immediate) - Number(left.immediate));
+      for (const [sourceId, source] of sources) {
+        pending.sources.delete(sourceId);
+        if (source.controller.signal.aborted || !getMemorySettings(workspaceId).enabled || source.captureGeneration !== memoryCaptureGeneration(workspaceId)) continue;
+        pending.active = source;
+        try { await runBackgroundMemoryReview(sessionId, source.options); } catch {}
+        pending.active = undefined;
+      }
+    } catch {
+      pending.sources.clear();
+    } finally {
+      pending.draining = false;
+      pending.active = undefined;
+      if (pending.timer) clearTimeout(pending.timer);
+      if (!pending.sources.size) pendingReviews.delete(key);
+      else {
+        const delay = [...pending.sources.values()].some((source) => source.immediate) ? 0 : 15_000;
+        pending.timer = setTimeout(() => { void drain(delay === 0); }, delay);
+        pending.timer.unref?.();
+      }
+    }
+  };
+  if (immediate) void drain(true);
+  else {
+    pending.timer = setTimeout(() => { void drain(); }, 15_000);
+    pending.timer.unref?.();
+  }
+}
 
 interface ExtractedMemory {
   operation: "create";
@@ -72,6 +152,14 @@ function sentenceCandidates(text: string): string[] {
 }
 
 function classify(sentence: string): { kind: MemoryKind; confidence: number; importance: number; tags: string[] } | null {
+  if (!durableAutomaticMemoryContent(sentence)) return null;
+  const feedback = feedbackSentenceKind(sentence);
+  if (feedback) {
+    return { kind: "feedback", confidence: 0.86, importance: 0.7, tags: ["background-review", "feedback", feedback] };
+  }
+  if (/(?:文档|看板|仪表盘|监控|工单|频道|runbook|wiki).{0,24}(?:在|位于|地址是|链接是|:|：)\s*(?:https?:\/\/\S+|#[\w-]+)|\b(?:docs?|dashboard|tracker|board|runbook|wiki|channel)\b.{0,30}\b(?:is|are|lives?|at|in)\b.{0,20}(?:https?:\/\/\S+|#[\w-]+)/iu.test(sentence)) {
+    return { kind: "reference", confidence: 0.86, importance: 0.6, tags: ["background-review", "reference"] };
+  }
   if (/(?:我(?:更)?(?:喜欢|偏好|习惯|希望)|请(?:始终|默认)|以后(?:请|都)|\bI (?:prefer|like|usually|always want)\b|\bplease always\b)/iu.test(sentence)) {
     return { kind: "preference", confidence: 0.92, importance: 0.72, tags: ["background-review", "preference"] };
   }
@@ -81,31 +169,35 @@ function classify(sentence: string): { kind: MemoryKind; confidence: number; imp
   if (/(?:代码|项目|仓库|团队).{0,18}(?:必须|统一|应该|约定|规范)|\b(?:code|project|repository|team).{0,24}(?:must|should|convention)\b/iu.test(sentence)) {
     return { kind: "convention", confidence: 0.88, importance: 0.7, tags: ["background-review", "convention"] };
   }
-  if (/(?:我是|我在|我的(?:职位|角色|时区|语言)|\bI am\b|\bmy (?:role|timezone|language) is\b)/iu.test(sentence)) {
+  if (explicitMemoryRequest(sentence) || /(?:我的(?:职位|角色|时区|语言|姓名|名字|称呼)|我(?:是|常住|住在)|\bI (?:am (?:based|an?\b)|live in)\b|\bmy (?:role|timezone|language|name) is\b)/iu.test(sentence)) {
     return { kind: "fact", confidence: 0.86, importance: 0.58, tags: ["background-review", "fact"] };
   }
   return null;
 }
 
-function extract(message: SessionMessageRecord, max: number): ExtractedMemory[] {
+function extract(message: SessionMessageRecord, max: number, stats?: { sensitiveExcluded: number }): ExtractedMemory[] {
   const session = getSession(message.session_id);
   if (!session) return [];
   const settings = getMemorySettings(session.workspace_id || "default");
   const taskWorkspace = getTaskWorkspace(message.session_id);
-  const principalId = getActivePrincipalId() || session.created_by;
+  const principalId = memoryPrincipalId(session)!;
   const agentId = resolveSessionAgentId(session);
   const extracted: ExtractedMemory[] = [];
   for (const sentence of sentenceCandidates(messageText(message))) {
     const classification = classify(sentence);
     if (!classification) continue;
-    const projectOrConvention = classification.kind === "decision" || classification.kind === "convention";
+    if (settings.automatic_capture.sensitive_topics === "exclude" && !explicitMemoryRequest(sentence) && sensitiveTopicText(sentence)) {
+      if (stats) stats.sensitiveExcluded += 1;
+      continue;
+    }
+    const projectOrConvention = classification.kind === "decision" || classification.kind === "convention" || classification.kind === "reference";
     const agentSpecific = /(?:这个|当前)?agent|智能体|助手/iu.test(sentence);
     const scopeKind: MemoryScopeKind = agentSpecific && settings.scope_policy.agent_memory_enabled
       ? "agent"
       : projectOrConvention && settings.scope_policy.project_memory_enabled && taskWorkspace
         ? "project"
-        : "user";
-    const scopeId = scopeKind === "agent" ? agentId! : scopeKind === "project" ? taskWorkspace!.project_id : principalId;
+        : projectOrConvention ? "workspace" : "user";
+    const scopeId = scopeKind === "agent" ? agentId! : scopeKind === "project" ? taskWorkspace!.project_id : scopeKind === "workspace" ? session.workspace_id || "default" : principalId;
     extracted.push({ ...classification, operation: "create", target_memory_id: null, content: sentence, scopeKind, scopeId });
     if (extracted.length >= max) break;
   }
@@ -146,8 +238,8 @@ export interface MemoryReviewFunnel {
 
 function funnelExtraction(review: MemoryReviewRecord): MemoryReviewFunnel["extraction"] {
   if (review.reason === "extraction_failed" || review.status === "failed") return "extraction_failed";
-  if (review.reason === "filtered" || review.reason === "insufficient_event_content") return "filtered";
-  if (["policy_denied", "agent_memory_disabled", "agent_memory_write_disabled", "background_review_disabled"].includes(review.reason || "")) return "policy_denied";
+  if (review.reason === "filtered" || review.reason === "insufficient_event_content" || review.reason === "sensitive_topic_excluded") return "filtered";
+  if (["policy_denied", "memory_disabled", "agent_memory_disabled", "agent_memory_write_disabled", "background_review_disabled"].includes(review.reason || "")) return "policy_denied";
   if (review.proposed_operations.create || review.proposed_operations.update || review.proposed_operations.supersede || review.proposed_operations.delete) return "extracted";
   return "no_durable_memory";
 }
@@ -224,8 +316,13 @@ export async function runBackgroundMemoryReview(
   if (!session) throw new Error("SESSION_NOT_FOUND");
   const workspaceId = session.workspace_id || "default";
   const settings = getMemorySettings(workspaceId);
+  const captureGeneration = memoryCaptureGeneration(workspaceId);
   const agentMemoryPolicy = sessionAgentMemoryPolicy(session);
-  const latestUser = listSessionMessages(sessionId).filter((message) => message.role === "user" && message.kind === "text").at(-1);
+  const messages = listSessionMessages(sessionId);
+  const sourceMessage = options.sourceMessageId ? messages.find((message) => message.message_id === options.sourceMessageId) : undefined;
+  const latestUser = options.sourceMessageId && !options.sourceText
+    ? sourceMessage?.role === "user" && sourceMessage.kind === "text" ? sourceMessage : undefined
+    : messages.filter((message) => message.role === "user" && message.kind === "text").at(-1);
   const text = options.sourceText?.trim() || (latestUser ? messageText(latestUser) : "");
   const trigger = options.trigger || "conversation_turn";
   const triggerId = options.triggerId || latestUser?.message_id || "latest";
@@ -252,9 +349,16 @@ export async function runBackgroundMemoryReview(
     trigger,
     trigger_id: triggerId,
   };
-  if (!agentMemoryPolicy.enabled || agentMemoryPolicy.write_mode === "disabled" || !settings.background_review.enabled || !text || text.length < settings.background_review.min_user_characters) {
+  if (options.sourceText && sourceMessage && sourceMessage.role !== "user") {
     base.status = "skipped";
-    base.reason = !agentMemoryPolicy.enabled
+    base.reason = "filtered";
+    return saveReview(base);
+  }
+  if (!agentMemoryPolicy.enabled || agentMemoryPolicy.write_mode === "disabled" || !settings.background_review.enabled || !text || (text.length < settings.background_review.min_user_characters && !explicitMemoryMutation(text) && !feedbackSignal(text) && !(settings.intelligence.extraction_mode === "hybrid" && !trivialMemoryMessage(text)))) {
+    base.status = "skipped";
+    base.reason = !settings.enabled
+      ? "memory_disabled"
+      : !agentMemoryPolicy.enabled
       ? "agent_memory_disabled"
       : agentMemoryPolicy.write_mode === "disabled"
         ? "agent_memory_write_disabled"
@@ -276,12 +380,27 @@ export async function runBackgroundMemoryReview(
           linked_run_id: null,
           linked_node_run_id: null,
         };
+    // Hybrid: the model's own "ignore" is the filter, so only trivial messages are dropped up front.
+    // Deterministic: only rule hits can produce a memory, so require one.
+    const eligible = explicitMemoryMutation(text) || (settings.intelligence.extraction_mode === "hybrid" && !options.sourceText
+      ? !trivialMemoryMessage(text)
+      : sentenceCandidates(text).some((sentence) => classify(sentence)));
+    if (!eligible) {
+      base.reason = "no_durable_memory";
+      return saveReview(base);
+    }
     const modeled = options.sourceText
       ? null
-      : await extractModelMemoryProposals({ session, fetchImpl: options.fetchImpl, signal: options.signal });
+      : await extractModelMemoryProposals({ session, sourceMessageId: latestUser?.message_id, fetchImpl: options.fetchImpl, signal: options.signal });
+    if (options.signal?.aborted || !getMemorySettings(workspaceId).enabled || captureGeneration !== memoryCaptureGeneration(workspaceId)) {
+      base.status = "skipped";
+      base.reason = "filtered";
+      return saveReview(base);
+    }
+    const sensitiveStats = { sensitiveExcluded: 0 };
     const items: Array<MemoryIntelligenceProposal | ExtractedMemory> = modeled
       ? modeled.proposals.filter((proposal) => proposal.operation !== "ignore")
-      : extract(sourceMessage, settings.background_review.max_candidates_per_review);
+      : extract(sourceMessage, settings.background_review.max_candidates_per_review, sensitiveStats);
     if (modeled) {
       base.extractor = "model";
       base.provider_connection_id = modeled.providerConnectionId;
@@ -292,10 +411,40 @@ export async function runBackgroundMemoryReview(
     const filtered = modeled ? modeled.proposals.length - items.length : 0;
     for (const item of items) {
       if (item.operation === "ignore") continue;
+      if (item.operation === "create" && explicitMemoryMutation(text) && !explicitMemoryRequest(text)) continue;
+      if (item.operation !== "delete" && !durableAutomaticMemoryContent(item.content)) continue;
+      const explicitRequest = explicitMemoryRequest(text);
+      const sensitiveTopic = ("sensitive_topic" in item && item.sensitive_topic === true) || sensitiveTopicText(item.content);
+      if (sensitiveTopic && !explicitRequest && item.operation !== "delete" && settings.automatic_capture.sensitive_topics === "exclude") {
+        sensitiveStats.sensitiveExcluded += 1;
+        continue;
+      }
       const scopeKind = "scopeKind" in item ? item.scopeKind : item.scope_kind;
       const scopeId = "scopeId" in item ? item.scopeId : item.scope_id;
       base.proposed_operations[item.operation] += 1;
-      if (item.operation === "create" && findExactMemory({ content: item.content, scopeKind, scopeId, kind: item.kind })) {
+      const itemSensitivity = "sensitivity" in item ? item.sensitivity : "normal";
+      // An explicit "remember this" about a sensitive topic is allowed but never stored as plain "normal".
+      const sensitivity = sensitiveTopic && explicitRequest && itemSensitivity === "normal" ? "private" : itemSensitivity;
+      const policyOperation = item.operation === "supersede" ? "create" : item.operation;
+      const risk = deriveMemoryRisk({ operation: policyOperation, kind: item.kind, sensitivity, confidence: item.confidence });
+      const mode = resolveMemoryAutonomyMode(session);
+      const source: MemorySource = {
+        origin: "background_review", session_id: sessionId,
+        message_ids: options.sourceMessageId ? [options.sourceMessageId] : latestUser ? [latestUser.message_id] : [],
+        action_id: null, provider_id: modeled?.providerConnectionId || null, note: "Extracted after a successful Conversation turn.",
+        references: [{ session_id: sessionId, message_ids: options.sourceMessageId ? [options.sourceMessageId] : latestUser ? [latestUser.message_id] : [],
+          observed_at: base.reviewed_at, title: session.title.slice(0, 160) }],
+      };
+      const equivalent = item.operation === "create" ? listAllMemories({ status: "all", scopeKind, kind: item.kind })
+        .filter(memory => (memory.scope_id === scopeId || scopeKind === "user" && ownsUserMemory(memory.scope_id, scopeId))
+          && memory.sensitivity === sensitivity && !memory.valid_from && !memory.valid_until && !memory.expires_at)
+        .filter(memory => memory.status === "active" || !explicitMemoryRequest(text) && ["deleted", "superseded"].includes(memory.status))
+        .sort((left, right) => Number(right.status === "active") - Number(left.status === "active"))
+        .find(memory => equivalentMemoryContent(memory.content, item.content, item.kind)) : undefined;
+      if (equivalent) {
+        if (equivalent.status === "active" && shouldAutoCommitMemory({ operation: "create", kind: item.kind, sensitivity, risk, mode })) {
+          observeEquivalentMemory(equivalent, source, "agent:background-review");
+        }
         canonicalDuplicates += 1;
         continue;
       }
@@ -305,7 +454,7 @@ export async function runBackgroundMemoryReview(
         candidate.proposed_memory?.scope_kind === scopeKind &&
         candidate.proposed_memory.scope_id === scopeId &&
         candidate.proposed_memory.kind === item.kind &&
-        candidate.proposed_memory.content.toLowerCase() === item.content.toLowerCase(),
+        equivalentMemoryContent(candidate.proposed_memory.content, item.content, item.kind),
       );
       if (pendingDuplicate) {
         pendingDuplicates += 1;
@@ -319,22 +468,11 @@ export async function runBackgroundMemoryReview(
         content: item.content,
         confidence: item.confidence,
         importance: item.importance,
-        sensitivity: "sensitivity" in item ? item.sensitivity : "normal",
+        sensitivity,
         tags: item.tags,
-          source: {
-            origin: "background_review",
-            session_id: sessionId,
-            message_ids: options.sourceMessageId ? [options.sourceMessageId] : latestUser ? [latestUser.message_id] : [],
-          action_id: null,
-          provider_id: modeled?.providerConnectionId || null,
-          note: "Extracted after a successful Conversation turn.",
-        },
+          source,
         supersedes_memory_id: item.operation === "supersede" ? item.target_memory_id : null,
       };
-      const policyOperation = item.operation === "supersede" ? "create" : item.operation;
-      const sensitivity = "sensitivity" in item ? item.sensitivity : "normal";
-      const risk = deriveMemoryRisk({ operation: policyOperation, kind: item.kind, sensitivity, confidence: item.confidence });
-      const mode = resolveMemoryAutonomyMode(session);
       const origin = resolveMemorySourceOrigin(session, policyOperation).origin;
       // Only a genuine create of a low-risk personal fact/preference auto-commits.
       // Update, supersede, and delete are conflict-resolving or destructive and stay
@@ -369,7 +507,9 @@ export async function runBackgroundMemoryReview(
           ? "duplicate_pending"
           : policyDenied
             ? "policy_denied"
-            : filtered
+            : sensitiveStats.sensitiveExcluded
+              ? "sensitive_topic_excluded"
+              : filtered
               ? "filtered"
               : "no_durable_memory";
     recordMemoryBackgroundReview(base.candidate_ids.length, base.committed_memory_ids.length);

@@ -5,6 +5,26 @@ runtime. It connects to the Manager over WebSocket, registers capabilities,
 acknowledges jobs, executes a harness, emits ordered worker events and evidence,
 and exits when its lease is released.
 
+## Optional browser image
+
+Browser-based workspace checks on Alpine require a native musl Chromium, not
+Playwright's downloaded glibc build. Build the optional image after the base Worker:
+
+```sh
+docker build -f services/runtime-worker/Dockerfile.browser -t my-mate-runtime-worker:0.1.0-browser .
+```
+
+Set `MY_MATE_RUNTIME_WORKER_IMAGE=my-mate-runtime-worker:0.1.0-browser` before
+starting the Control Plane. The image exposes `CHROME_BIN`,
+`PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH`, and `E2E_CHROMIUM_EXECUTABLE_PATH`;
+Playwright configurations must use that executable explicitly. APK signatures
+remain required. The isolated Human Loop launcher checks an actual headless
+launch under the non-root, read-only, no-network command sandbox before any
+Provider configuration is copied or model calls are made. Chromium uses
+`--no-sandbox` inside that outer container boundary; this does not disable
+the container's capability, privilege, filesystem, or network restrictions.
+A successful launch is an environment check, not a business E2E pass.
+
 ## Egress policy
 
 Set `MY_MATE_RUNTIME_WORKER_EGRESS_MODE=allowlist` together with a comma-separated
@@ -39,6 +59,37 @@ Codex and Claude no longer use one-shot commands by default. Set
 with the corresponding `MY_MATE_*_COMMAND` only for compatibility with a
 custom command adapter.
 
+Conversation jobs may include a `tool_bridge` manifest. Codex app-server
+receives its registry schemas as dynamic tools; Claude/GLM Agent SDK receives
+an in-process `conversation` MCP server. Calls use `worker.tool_request` and
+`worker.tool_result` on the existing authenticated Worker socket. Control Plane
+checks the active job, assigned Worker lease, turn fence, session/workspace,
+and frozen tool ceiling before calling `executeConversationTool`. Browser,
+Desktop and session-scoped Computer Use MCP tools retain their normal grants,
+approval, ownership and Desktop result attestation. The Worker never receives
+the Desktop bridge credential.
+
+Request IDs and receipts are saved with the Runtime Job before execution.
+Duplicate IDs reuse the same result; changed arguments are rejected. A pending
+request after recovery has an unknown outcome and requires review. Requests
+are never queued or replayed on reconnect; disconnect/cancel aborts the pending
+native turn and invalidates its results. Compatibility command harnesses and
+transport paths without an executor reject bridge jobs explicitly. Rebuild the
+Worker image to advertise `conversation.tools` before dispatching these jobs.
+
+Screenshot results hydrate only session-owned, MIME/digest-verified attachments
+at the response boundary (at most four images and 8 MiB total). Native Codex
+receives `inputImage` blocks; Claude/GLM receives MCP image blocks. Durable tool
+receipts and Worker evidence retain attachment references, never these image
+bytes. Recovered receipts recheck attachment integrity before delivery. The
+canonical per-turn web cache, duplicate navigation checks and navigation limits
+also apply to bridged calls and are restored from completed action receipts.
+
+This bridge does not change Codex built-in tool admission: app-server cannot
+enforce a finite budget before every native tool starts. Finite-budget Codex
+turns still require the Direct execution boundary. Claude/GLM MCP handlers
+consume the tool budget before invoking the bridge.
+
 Compatibility command harnesses receive the normalized task prompt on stdin. The complete
 `RuntimeWorkerJob` is written under `.my-mate/jobs` in the mounted workspace,
 and its path is exposed as `MY_MATE_RUNTIME_JOB_PATH`. Stdout is persisted as a
@@ -55,7 +106,8 @@ synthetic compatibility path instead of claiming native evidence.
 ## Evidence Protocol V2
 
 Harnesses execute through the streaming `HarnessClient.execute(job, emit,
-signal)` contract. The Worker assigns every emitted record:
+signal, context?)` contract. The optional context holds the scoped tool
+executor. The Worker assigns every emitted record:
 
 - `evidence_schema_version=2` and a monotonic per-job sequence
 - provider/model/native-event source metadata
@@ -120,7 +172,7 @@ MY_MATE_LIVE_PROVIDERS=auto MY_MATE_LIVE_JUDGE=auto npm run live:acceptance -- -
 
 With no selected credentials or harnesses, the first command records `skipped`
 without making a model request. See `config/live-acceptance.json` and
-`docs/35-mw-04-live-01-materializer-and-live-acceptance-closure.md`.
+the maintained live-acceptance commands in the root package manifest.
 
 Build and verify:
 
@@ -138,4 +190,4 @@ requires workspace-derived output, correlated native tool evidence, and usage.
 
 ## Known Limitations and Deferred Work
 
-OS-level sandbox enforcement and provider-specific live certification remain deployment concerns.
+The production Linux image requires Landlock ABI >= 3 in addition to Docker. Native harness processes use the fixed static helper; unsupported kernels fail execution. Windows and macOS native execution do not receive this Linux policy. Provider-specific live certification still requires actual credentials and endpoints. Run `npm run runtime-worker:sandbox-smoke` after building; see [security and execution boundaries](../../SECURITY.md#execution-and-service-boundaries).
