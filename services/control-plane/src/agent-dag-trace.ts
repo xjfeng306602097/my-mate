@@ -56,18 +56,35 @@ export function agentDagTraceProjection(input: {
   const actualTokens = inputTokens !== null && outputTokens !== null ? inputTokens + outputTokens : null;
   const actualCost = total("estimated_cost_usd");
   const reportedCosts = reportedCostTotals(billable.map(receipt => receipt.usage.provider_reported_cost));
-  const tools = [...new Map(input.actions.filter(action => action.workspace_id === input.dag.workspace_id && sessionIds.has(action.session_id))
-    .map(action => [action.action_id, action])).values()].map(action => ({
+  const scopedActions = [...new Map(input.actions.filter(action => action.workspace_id === input.dag.workspace_id && sessionIds.has(action.session_id))
+    .map(action => [action.action_id, action])).values()];
+  const tools = scopedActions.map(action => ({
       action_id: action.action_id, session_id: action.session_id, tool_name: action.tool_name, executor: action.executor,
       status: action.status, duration_ms: elapsed(action.started_at, action.completed_at),
       pending_human_approval: action.status === "pending_approval", error_code: action.error_code,
     }));
+  const acceptedSources = new Set<string>();
+  let observedAcceptance = false;
+  for (const node of input.dag.nodes) {
+    const acceptance = node.metadata.research_acceptance;
+    if (!isPlainObject(acceptance) || !Array.isArray(acceptance.criteria)) continue;
+    observedAcceptance = true;
+    for (const criterion of acceptance.criteria) if (isPlainObject(criterion) && Array.isArray(criterion.evidence_keys)) {
+      for (const url of criterion.evidence_keys) if (typeof url === "string") acceptedSources.add(url);
+    }
+  }
+  const sourceReads = scopedActions.filter(action => ["web_fetch", "browser_snapshot"].includes(action.tool_name));
+  const verifiedUrls = new Set(sourceReads.filter(action => action.status === "succeeded" && acceptedSources.has(String(action.result?.url)))
+    .map(action => String(action.result?.url)));
   return {
     schema_version: 1, dag_id: input.dag.dag_id, workspace_id: input.dag.workspace_id,
     measurement: "durable_run_tool_and_gate_spans_not_provider_latency", timing: agentDagTimingProjection(input.dag, runs,
       input.gates.filter(gate => gate.workspace_id === input.dag.workspace_id && gate.dag_id === input.dag.dag_id), input.observedAt),
     estimate, estimate_source: input.originalEstimate ? "frozen_before_execution" : "current_topology_recomputed", receipts, tools,
     aggregate_receipt_run_ids: billable.map(receipt => receipt.agent_run_id),
+    effectiveness: { source_read_calls: sourceReads.length, verified_source_count: observedAcceptance ? verifiedUrls.size : null,
+      verified_source_read_ratio: observedAcceptance && sourceReads.length ? verifiedUrls.size / sourceReads.length : null,
+      successful_tool_call_ratio: tools.length ? tools.filter(tool => tool.status === "succeeded").length / tools.length : null },
     totals: { input_tokens: inputTokens, output_tokens: outputTokens, total_tokens: actualTokens,
       cache_read_tokens: total("cache_read_tokens"), cache_write_tokens: total("cache_write_tokens"),
       estimated_cost_usd: actualCost, provider_reported_cost: reportedCosts.complete_total,

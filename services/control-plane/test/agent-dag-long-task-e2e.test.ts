@@ -476,6 +476,9 @@ function createFourBranchProviderHarness(): FourBranchProviderHarness {
     if (prompt.includes("Act as the Main Agent completing a multi-Agent task")) {
       return immediateSse("The four-branch research comparison completed.");
     }
+    if (prompt.includes("Act as the Main Agent coordinating the existing DAG at a node outcome boundary")) {
+      return immediateSse("The completed branches are preserved; remaining work can continue without intervention.");
+    }
     const prefix = "Direct dependency manifest (durable Control Plane pins):\n";
     if (prompt.includes(prefix)) {
       const bundle = jsonObjectAt(prompt, prompt.indexOf(prefix) + prefix.length);
@@ -521,7 +524,7 @@ function createFourBranchProviderHarness(): FourBranchProviderHarness {
 async function createFourBranchProposal(baseUrl: string) {
   const created = await postJson(`${baseUrl}/api/sessions`, {
     title: "Four branch dependency compression E2E",
-    initial_message: "Create and execute a durable DAG workflow with four parallel Agent research branches, then return one durable summary.",
+    initial_message: "Create and execute a durable DAG workflow with four parallel simulated Agent research branches using supplied city and salary facts, then return one durable summary. Do not browse; this is an offline dependency-compression fixture.",
     provider_connection_id: "long-task-e2e-provider",
     model: "long-task-e2e-model",
     agent_id: "default-agent",
@@ -635,7 +638,13 @@ test("four branch all-join compacts durable results and completes the main sessi
     assert.equal(tasks.length, 5);
     assert.equal(tasks.every((task) => task.status === "completed" && listAgentResults(task.task_id).length === 1 && listAgentResults(task.task_id)[0].status === "completed"), true);
     const runs = listAgentRuns("default").filter((run) => run.workflow_run_id === dagId);
-    assert.equal(runs.length, dag.nodes.length + 2);
+    const coordinationRuns = runs.filter((run) => run.metadata.orchestration_phase === "coordinate");
+    assert.equal(runs.length, dag.nodes.length + 2 + coordinationRuns.length);
+    for (const run of coordinationRuns) {
+      assert.equal(run.node_run_id, null);
+      assert.equal(run.metadata.dag_node_budget_accounting, "separate_coordination_receipt");
+      assert.equal(run.status, "completed", JSON.stringify(run));
+    }
     const rootRuns = runs.filter((run) => run.node_run_id === null && run.metadata.root_orchestrator === true);
     assert.equal(rootRuns.length, 1);
     assert.equal(rootRuns[0].status, "completed");

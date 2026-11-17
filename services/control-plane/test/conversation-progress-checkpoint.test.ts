@@ -5,9 +5,67 @@ import { completeConversationAction, createConversationAction, listConversationA
 import { readClock } from "../src/conversation-tools.js";
 import { recordProviderConnectionVerification, upsertProviderConnection } from "../src/provider-connection-store.js";
 import { createSessionMessage } from "../src/session-message-store.js";
-import { createSession } from "../src/session-store.js";
+import { createSession, getSession } from "../src/session-store.js";
 import { beginTaskCheckpoint, getLatestTaskCheckpoint, listTaskCheckpoints } from "../src/task-checkpoint-store.js";
 import { resetTestRoot } from "./helpers.js";
+import { createConversationTurnCoordinator } from "../src/conversation-turn-coordinator.js";
+import { saveSession } from "../src/session-store.js";
+import { transitionTaskCheckpoint } from "../src/task-checkpoint-store.js";
+
+test("a delegated deadline fails once without recreating resumable checkpoints", async () => {
+  resetTestRoot();
+  const model = "deadline-fixture";
+  const connection = upsertProviderConnection({ connection_id: model, name: model, agent_runtime: "codex", provider: "fixture",
+    protocol: "openai-compatible", base_url: "https://provider.example", models: [model], default_model: model,
+    api_key: "fixture-secret", status: "active" });
+  recordProviderConnectionVerification(connection.connection_id, { model, status: "verified", tested_at: new Date().toISOString(), detail: "fixture", duration_ms: 1 });
+  const controller = new AbortController();
+  let requests = 0;
+  const app = createApp({ conversation: { fetchImpl: async () => {
+    requests++;
+    controller.abort(Object.assign(new Error("Agent Task or DAG runtime budget exceeded."), { code: "agent_task_timeout" }));
+    throw new DOMException("The operation was aborted", "AbortError");
+  } } });
+  const session = createSession({ initial_message: "Explain the saved result", provider_connection_id: connection.connection_id, model, autonomy_mode: "autopilot" });
+  await assert.rejects(app.locals.streamConversationTurn({ sessionId: session.session_id, content: "Explain the saved result", signal: controller.signal, onDelta: () => undefined,
+  }),
+    { code: "agent_task_timeout" });
+  assert.equal(requests, 1);
+  assert.equal(getSession(session.session_id)?.status, "failed");
+  const checkpoints = listTaskCheckpoints(session.session_id);
+  assert.equal(checkpoints.length, 1);
+  assert.equal(checkpoints[0]?.status, "failed");
+  assert.equal(checkpoints[0]?.auto_resume_eligible, false);
+  assert.equal(checkpoints[0]?.last_error_code, "agent_task_timeout");
+  assert.notEqual(checkpoints[0]?.reason, "client_disconnected");
+});
+
+test("deadline during retry backoff closes the existing checkpoint without starting a second attempt", async () => {
+  resetTestRoot();
+  const session = createSession({ title: "Retry deadline", autonomy_mode: "autopilot" });
+  const message = createSessionMessage({ session_id: session.session_id, role: "user", kind: "text", content: { text: "Explain the result" } });
+  const controller = new AbortController();
+  let attempts = 0;
+  const coordinator = createConversationTurnCoordinator({
+    requiredBoundary: () => "control-plane-in-process", workerDispatcher: () => undefined,
+    captureCoordination: () => {}, afterTurn: () => {}, consumeCoordination: async () => { throw new Error("Unexpected coordination"); },
+    runAttempt: async input => {
+      attempts++;
+      session.status = "running"; saveSession(session);
+      const checkpoint = beginTaskCheckpoint({ session, sourceUserMessageId: message.message_id });
+      transitionTaskCheckpoint(checkpoint, { status: "resumable", reason: "provider_interrupted", autoResumeEligible: true });
+      setTimeout(() => controller.abort(Object.assign(new Error("Deadline exceeded during backoff"), { code: "agent_task_timeout" })), 10);
+      return { automatic_resume: true, next_input: { ...input, automaticResume: true }, retry_delay_ms: 500 };
+    },
+  });
+  await assert.rejects(coordinator.streamSessionConversationTurn({ sessionId: session.session_id, content: "Explain the result", signal: controller.signal, onDelta: () => {} }), { code: "agent_task_timeout" });
+  assert.equal(attempts, 1);
+  assert.equal(getSession(session.session_id)?.status, "failed");
+  assert.equal(listTaskCheckpoints(session.session_id).length, 1);
+  const checkpoint = getLatestTaskCheckpoint(session.session_id)!;
+  assert.equal(checkpoint.status, "failed");
+  assert.equal(checkpoint.auto_resume_eligible, false);
+});
 
 for (const boundary of ["budget", "stalled"] as const) test(`${boundary} saves incomplete work without automatic replay; explicit resume retains cumulative usage`, async () => {
   resetTestRoot();

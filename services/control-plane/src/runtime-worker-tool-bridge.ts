@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import { AsyncLocalStorage } from "node:async_hooks";
 import type { SessionRecord } from "./types.js";
 import type { RuntimeWorkerJob, RuntimeWorkerToolBridgeManifest, RuntimeWorkerToolCall, RuntimeWorkerToolResult } from "./runtime-protocol.js";
+import { webHostScopeKeyForSession } from "./agent-dag-web-host-circuit.js";
 import { createConversationWebTurnState, executeConversationTool, getConversationToolDefinitions, restoreConversationWebTurnState } from "./conversation-tools.js";
 import { conversationActionArgumentsDigest } from "./conversation-action-store.js";
 import { getRuntimeJobRecord, saveRuntimeJobRecord } from "./runtime/runtime-job-store.js";
@@ -34,7 +35,7 @@ export function createRuntimeWorkerToolBridge(input: {
   const payload = input.job.envelope.input_payload as Record<string, unknown>;
   const connection = input.job.harness.provider_connection?.connection_id ? getProviderConnection(input.job.harness.provider_connection.connection_id) : undefined;
   const task = typeof input.session.metadata?.agent_task_id === "string" ? getAgentTask(workspaceId, input.session.metadata.agent_task_id) : null;
-  const webTurnState = createConversationWebTurnState(task?.budget.max_tool_rounds ?? (typeof payload.max_tool_rounds === "number" ? payload.max_tool_rounds : connection?.max_tool_rounds));
+  const webTurnState = createConversationWebTurnState(task?.budget.max_tool_rounds ?? (typeof payload.max_tool_rounds === "number" ? payload.max_tool_rounds : connection?.max_tool_rounds), webHostScopeKeyForSession(input.session));
   const restored = getRuntimeJobRecord(input.job.run_id, input.job.job_id)?.tool_bridge_requests;
   const actionIds = Object.values(restored || {}).flatMap(request => request.status === "completed" && request.result?.action_id ? [request.result.action_id] : []);
   if (Array.isArray(payload.completed_tool_results)) {

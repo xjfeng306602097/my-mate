@@ -42,6 +42,8 @@ export function artifactPreviewLanguage(artifact) {
 }
 
 export function renderArtifactTable(tablePreview, escapeHtml) {
+  if (Array.isArray(tablePreview?.sheets)) return tablePreview.sheets.map(sheet =>
+    `<details class="artifact-sheet-preview" open><summary>${escapeHtml(sheet.sheetName || "Worksheet")}</summary>${renderArtifactTable(sheet, escapeHtml)}</details>`).join("");
   const columns = Array.isArray(tablePreview?.columns) ? tablePreview.columns : [];
   const rows = Array.isArray(tablePreview?.rows) ? tablePreview.rows : [];
   if (!columns.length) return '<div class="artifact-preview-status"><strong>No spreadsheet rows are available.</strong></div>';
@@ -49,8 +51,9 @@ export function renderArtifactTable(tablePreview, escapeHtml) {
     <div class="artifact-table-preview">
       <table>
         <thead><tr>${columns.map((column) => `<th>${escapeHtml(String(column ?? ""))}</th>`).join("")}</tr></thead>
-        <tbody>${rows.map((row) => `<tr>${columns.map((_, index) => `<td>${escapeHtml(String(Array.isArray(row) ? row[index] ?? "" : ""))}</td>`).join("")}</tr>`).join("")}</tbody>
+        <tbody>${rows.slice(0, 200).map((row) => `<tr>${columns.map((_, index) => `<td>${escapeHtml(String(Array.isArray(row) ? row[index] ?? "" : ""))}</td>`).join("")}</tr>`).join("")}</tbody>
       </table>
+      ${rows.length > 200 ? `<p>Showing 200 of ${rows.length} rows. Download the workbook for all rows.</p>` : ""}
     </div>
   `;
 }

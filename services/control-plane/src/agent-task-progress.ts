@@ -10,11 +10,14 @@ export function isProviderTransportInterruption(evidence: ConversationProviderEv
 }
 
 export function taskBusinessProgressKey(input: { missingArtifacts: string[]; issues: string[]; qualityIssues: string[];
-  artifacts: AgentArtifactReference[]; actionEvidence: Array<{ tool_name: string; arguments_digest: string; status: string }> }): string {
+  artifacts: AgentArtifactReference[]; actionEvidence: Array<{ tool_name: string; arguments_digest: string; status: string }>;
+  acceptance?: { contract_digest: string; criteria: Array<{ id: string; required: number; evidence_keys: string[] }> } }): string {
   const stable = {
     missing_artifacts: [...input.missingArtifacts].sort(),
     artifacts: input.artifacts.map((artifact) => ({ name: artifact.name || null, uri: artifact.uri, kind: artifact.kind, sha256: artifact.sha256, size_bytes: artifact.size_bytes })).sort((left, right) => String(left.uri).localeCompare(String(right.uri))),
-    actions: [...new Set(input.actionEvidence.map((action) => `${action.tool_name}:${action.arguments_digest}:${action.status}`))].sort(),
+    actions: input.acceptance ? undefined : [...new Set(input.actionEvidence.map((action) => `${action.tool_name}:${action.arguments_digest}:${action.status}`))].sort(),
+    acceptance: input.acceptance ? { digest: input.acceptance.contract_digest, criteria: input.acceptance.criteria.map(item =>
+      ({ id: item.id, required: item.required, evidence: [...new Set(item.evidence_keys)].sort() })).sort((a, b) => a.id.localeCompare(b.id)) } : undefined,
   };
   return createHash("sha256").update(JSON.stringify(stable)).digest("hex");
 }

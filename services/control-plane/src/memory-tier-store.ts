@@ -43,7 +43,6 @@ function initialScore(memory: MemoryRecord): number {
 }
 
 function normalizeState(memory: MemoryRecord, value?: Partial<MemoryTierState> | null): MemoryTierState {
-  const timestamp = nowIso();
   return {
     schema_version: 1,
     memory_id: memory.memory_id,
@@ -59,7 +58,7 @@ function normalizeState(memory: MemoryRecord, value?: Partial<MemoryTierState> |
     last_accessed_at: typeof value?.last_accessed_at === "string" ? value.last_accessed_at : null,
     last_promoted_at: typeof value?.last_promoted_at === "string" ? value.last_promoted_at : null,
     last_demoted_at: typeof value?.last_demoted_at === "string" ? value.last_demoted_at : null,
-    updated_at: typeof value?.updated_at === "string" ? value.updated_at : timestamp,
+    updated_at: typeof value?.updated_at === "string" ? value.updated_at : memory.updated_at,
   };
 }
 
@@ -82,7 +81,7 @@ function tierRank(tier: MemoryTemperatureTier): number {
 
 function tierForScore(memory: MemoryRecord, score: number, accessCount: number): MemoryTemperatureTier {
   if (memory.importance >= 0.92 || score >= 0.86 || (score >= 0.78 && accessCount >= 5)) return "core";
-  if (score >= 0.43 || accessCount >= 2) return "working";
+  if (score >= 0.43) return "working";
   return "peripheral";
 }
 
@@ -118,11 +117,13 @@ export function maintainMemoryTiers(memories: MemoryRecord[], maintainedAt = now
   const now = Date.parse(maintainedAt);
   return memories.map((memory) => {
     const current = getMemoryTierState(memory);
+    if (now <= Date.parse(current.updated_at)) return current;
     const ageDays = current.last_accessed_at
       ? Math.max(0, (now - Date.parse(current.last_accessed_at)) / 86_400_000)
       : Math.max(0, (now - Date.parse(memory.updated_at)) / 86_400_000);
     const halfLifeDays = current.tier === "core" ? 180 : current.tier === "working" ? 45 : 14;
-    const decay = Math.pow(0.5, ageDays / halfLifeDays);
+    const elapsedDays = Math.max(0, (now - Date.parse(current.updated_at)) / 86_400_000);
+    const decay = Math.pow(0.5, elapsedDays / halfLifeDays);
     const floor = memory.importance * 0.42 + memory.confidence * 0.18;
     const activationScore = Number(Math.max(floor, current.activation_score * decay).toFixed(6));
     const tier = tierForScore(memory, activationScore, current.access_count);

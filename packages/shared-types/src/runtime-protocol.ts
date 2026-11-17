@@ -378,6 +378,10 @@ export interface RuntimeWorkerJob<TEnvelope = Record<string, unknown>> {
     run_id: string;
     node_run_id: string;
     requested_by: string;
+    traceparent?: string;
+    workspace_id?: string;
+    session_id?: string;
+    root_session_id?: string;
   };
   created_at: string;
 }

@@ -1,5 +1,12 @@
+import { buildPlanOptionComparisonRationale, resolvePlannerInvocationOptions, resolveSessionPlannerInvocationOptions, buildProviderDagProposalContext, PROVIDER_DAG_RESPONSE_CONTRACT } from "./planner-invocation-context.js";
 import { registerMemoryToolRoutes } from "./routes/memory-tool-routes.js";
+import { registerMemoryMaintenanceRoutes } from "./routes/memory-maintenance-routes.js";
+import { readSessionLifecycleTrace } from "./lifecycle-trace-store.js";
 import { createConversationTurnCoordinator, isOrchestrationSession, type ConversationTurnResumeDirective } from './conversation-turn-coordinator.js';
+import { revalidateInboxContext } from "./conversation-inbox-store.js";
+import { queueSessionAgentInstruction } from "./agent-task-instruction-store.js";
+import { createConversationDeltaBuffer } from "./conversation-delta-buffer.js";
+import { recordSessionLifecycleMarker } from "./lifecycle-tracing.js";
 import {
   FILE_CONVERSION_ACTION_PATTERN,
   FILE_REGENERATION_ACTION_PATTERN,
@@ -31,6 +38,7 @@ import {
 import { resolveConversationFileDeliverableRequests, resolveConversationFileDeliverable } from './conversation-artifact-resolution.js';
 import {
   guardConversationArtifactClaims,
+  verifiedArtifactTools,
   unfinishedArtifactPromise,
   conversationFileResponseContract,
   parseSpreadsheetPayload,
@@ -57,7 +65,7 @@ import { registerHumanLoopRoutes } from "./routes/human-loop-routes.js";
 import { registerDesktopConversationActionRoutes } from "./routes/desktop-conversation-action-routes.js";
 import { registerDesktopRemoteSessionRoutes } from "./routes/desktop-remote-session-routes.js";
 import { resolveConversationArtifactChangeSet } from "./conversation-artifact-review.js";
-import { publicConversationAction, publicConversationActionValue } from "./conversation-action-presentation.js";
+import { pendingConversationApprovals, pendingReconciliationApprovals, publicConversationAction, publicConversationActionValue } from "./conversation-action-presentation.js";
 import {
   isCreateSessionAttachmentBody,
   isCreateSessionInterventionBody,
@@ -83,7 +91,7 @@ import { strToU8, zipSync } from "fflate";
 import type { NextFunction, Request, Response } from "express";
 import type { AuthMeResponse, WorkspaceRole } from "@my-mate/shared-types/identity";
 import { ROLE_PERMISSIONS } from "@my-mate/shared-types/identity";
-import { hasConversationHostCleanupIntent } from "./conversation-file-deliverable-intent.js";
+import { hasConversationHostCleanupIntent, verbatimMarkdownContent } from "./conversation-file-deliverable-intent.js";
 import { checkpointSuccessfulDagProposalActions, checkpointSuccessfulWriteActions, isReviewableDagProposalAction } from "./conversation-checkpoint-evidence.js";
 import {
   AGENT_DAG_LIFECYCLE,
@@ -167,6 +175,7 @@ import {
 } from "./dag-proposal-store.js";
 import {
   compileDagProposalToAgentDag,
+  DAG_INTENT_CONFORMANCE_EVALUATOR_VERSION,
   dagDefinitionFromPlannerDraft,
   dagDefinitionFromWorkflowTemplate,
   evaluateExplicitDagIntentConformance,
@@ -214,7 +223,6 @@ import {
   recommendTemplate,
   validateRunRequestForTemplate,
 } from "./planner.js";
-import type { PlannerInvocationOptions } from "./planner.js";
 import { registerPlannerRoutes } from "./routes/planner-routes.js";
 import { registerInternalOpsRoutes } from "./routes/internal-ops-routes.js";
 import { registerProposalReviewRoutes } from "./routes/proposal-review-routes.js";
@@ -247,6 +255,7 @@ import {
 } from "./session-message-store.js";
 import {
   completeConversationAction,
+  authorizeArtifactActionForWorkspace,
   createConversationAction,
   getConversationAction,
   listConversationActions,
@@ -261,6 +270,7 @@ import {
   publicBrowserPreview,
 } from "./browser-preview-store.js";
 import { projectAgentTaskChangedFiles, projectBrowserDebugSummary, projectTaskGuide } from "./task-workspace-projection.js";
+import { settleTaskChecklist } from "./task-checklist.js";
 import {
   ArtifactWorkerError,
   checkArtifactWorkerAvailability,
@@ -277,6 +287,7 @@ import {
 import {
   getJsonStorageBackend,
   getJsonStorageBackendHealth,
+  getSessionListRevision,
   getStorageRevision,
   runJsonStorageTransaction,
 } from "./storage-backend.js";
@@ -285,6 +296,7 @@ import { paginateDescendingRecords } from "./storage-list-pagination.js";
 import { inspectRelationalRuntimeGate } from "./relational-runtime-gate.js";
 import type { RuntimeMemoryMonitor } from "./runtime-memory-monitor.js";
 import {
+  DESKTOP_AUTHORIZATION_FAILURE_CODES,
   looksLikeClarificationRequest,
   renderClockToolResult,
   streamProviderConversationReply,
@@ -293,6 +305,8 @@ import {
   type ProviderConversationMessage,
 } from "./conversation-provider.js";
 import { projectConversationCapabilities, type ConversationCapabilityProjection, type ConversationCompletionContext } from "./conversation-capability-projection.js";
+import { isUnexecutedArtifactAction, completedArtifactReplay } from "./conversation-artifact-recovery.js";
+import { artifactWorkspaceAuthorization } from "./conversation-tools.js";
 import { requestProviderCircuitRecoveryProbe } from "./provider-circuit-breaker.js";
 import type { ConversationDesktopCapabilityRequest, ConversationToolProgress } from "./conversation-tools.js";
 import { buildLongTaskRuntimeState } from "./conversation-usage-accounting.js";
@@ -305,7 +319,7 @@ import {
   isCheckpointReusableReadOnlyTool,
   workspaceScopesForSession,
 } from "./conversation-tools.js";
-import { AgentDagRunner, reconcileAgentDagUsage, repairAgentDagTerminalEvent } from "./agent-dag-runner.js";
+import { AgentDagRunner, reconcileAgentDagUsage, repairAgentDagTerminalEvent, supersededActiveAgentRuns } from "./agent-dag-runner.js";
 import {
   bindAgentDagBudgetReservation,
   commitAgentDagBudgetReservation,
@@ -342,6 +356,7 @@ import {
   getMemory,
   getMemoryCandidate,
   listMemories,
+  listMemoryPage,
   listMemoryCandidates,
   isMemoryKind,
   MemoryStoreError,
@@ -351,8 +366,8 @@ import {
   updateMemory,
 } from "./memory-store.js";
 import { listSessionMemoryReviewFunnels, runBackgroundMemoryReview, scheduleBackgroundMemoryReview } from "./memory-background-review.js";
-import { getLastMemoryMaintenance, runMemoryMaintenance, runMemoryMaintenanceSweep } from "./memory-lifecycle.js";
 import { getMemoryObservability } from "./memory-observability.js";
+import { getMemoryReviewQueueStatus } from "./memory-review-queue.js";
 import { getMemorySettings, MemorySettingsError, updateMemorySettings } from "./memory-settings-store.js";
 import { exportMemories, importMemories, serializeMemoryExport } from "./memory-transfer.js";
 import { syncConversationGreetingTitle, resolveSessionConversationIntent, routeConversationIntent } from "./conversation-intent-router.js";
@@ -407,7 +422,7 @@ import {
   syncExternalMemorySource,
 } from "./memory-external-sync.js";
 import { recallSessions } from "./session-recall-store.js";
-import { getMemoryRetrievalIndexStatus, rebuildMemoryRetrievalIndex, searchMemoryRetrieval } from "./memory-retrieval-index.js";
+import { searchMemoryRetrieval } from "./memory-retrieval-index.js";
 import { getMemoryKnowledgeProviderStatus, queryMemoryKnowledgeGraph, rebuildMemoryKnowledgeGraph } from "./memory-knowledge-provider.js";
 import {
   beginTaskCheckpoint,
@@ -523,7 +538,6 @@ function hasBearerToken(req: Request, token: string): boolean {
 }
 
 const WORKSPACE_MUTATION_TOOL_PATTERN = /(?:^|[-_.])(write|edit|patch|apply_patch|save|delete|remove|rename|move|shell|terminal|exec|command|bash|powershell|cmd|git)(?:$|[-_.])/i;
-const DAG_INTENT_CONFORMANCE_EVALUATOR_VERSION = "counted-worker-join-v7";
 
 function isInternalConversationRecoveryMessage(message: SessionMessageRecord): boolean {
   return message.role === "orchestrator" &&
@@ -651,7 +665,6 @@ import {
   saveAgentRun,
   upsertAgentDefinition,
 } from "./agent-runtime-store.js";
-import { isAgentAvailableForRealTask } from "./test-fixture-policy.js";
 import { listAgentRunEvents, subscribeAgentRunEvents } from "./agent-run-event-store.js";
 import {
   appendAgentDagEvent,
@@ -668,7 +681,7 @@ import {
   listAgentDagStateEdits,
   rejectAgentDagStateEdit,
 } from "./agent-dag-state-edit-store.js";
-import { carryDelegatedAgentDagLinks, sessionHasUnfinishedAgentDag } from "./agent-dag-session-status.js";
+import { carryDelegatedAgentDagLinks, projectSessionAgentDagStatus, sessionHasUnfinishedAgentDag } from "./agent-dag-session-status.js";
 import { desktopStartupHistoricalDagIds } from "./desktop-startup-dags.js";
 import {
   getAgentDag,
@@ -757,7 +770,6 @@ import type {
   TaskCheckpointRouteProfile,
   PlannerCandidatePlanRequest,
   PlannerPlanOptionContent,
-  PlannerValidationResult,
   RuntimeSummary,
   RunRecord,
   RunValidationMode,
@@ -951,20 +963,6 @@ function parseRunValidationMode(value: unknown): RunValidationMode | null {
     return value;
   }
   return null;
-}
-
-function getOptionalStringField(
-  value: Record<string, unknown>,
-  key: string,
-): { ok: true; value: string | null } | { ok: false; message: string } {
-  if (!(key in value) || value[key] === undefined || value[key] === null) {
-    return { ok: true, value: null };
-  }
-  if (typeof value[key] !== "string") {
-    return { ok: false, message: `${key} must be a string when provided.` };
-  }
-  const trimmed = value[key].trim();
-  return { ok: true, value: trimmed || null };
 }
 const DEFERRED_SCHEDULE_REQUEST_PATTERN =
   /(?:\bin\s+\d+\s+(?:seconds?|minutes?|hours?|days?)\b|\d+\s*(?:\u79d2|\u5206\u949f|\u5c0f\u65f6|\u5929)\s*\u540e|\u7a0d\u540e|\u660e\u5929|\u540e\u5929|\u4e0b\u5468|\blater\b|\btomorrow\b|\bnext\s+(?:hour|day|week)\b)/iu;
@@ -1170,117 +1168,6 @@ export function checkpointResumeToolHistory(
   });
 }
 
-function pendingConversationApprovals(sessionId?: string, workspaceId?: string): ApprovalRecord[] {
-  const sessions = (sessionId
-    ? [getSession(sessionId)].filter((item): item is SessionRecord => item !== null)
-    : listSessions())
-    .filter((session) => !workspaceId || (session.workspace_id || "default") === workspaceId);
-  return sessions.flatMap((session) => listConversationActions(session.session_id)
-    .filter((action) =>
-      action.status === "pending_approval" &&
-      action.approval_request?.type === "capability.approve" &&
-      (!workspaceId || action.workspace_id === workspaceId),
-    )
-    .map((action): ApprovalRecord => ({
-      approval_id: action.approval_id || `conversation_${action.action_id}`,
-      run_id: session.latest_run_id || `session:${session.session_id}`,
-      node_run_id: null,
-      kind: action.tool_name === "workspace_run_command" && action.arguments.network === "public"
-        ? "Public network access"
-        : action.tool_name === "presentation_create"
-          ? "Presentation generation"
-          : action.tool_name === "document_create"
-            ? "Document generation"
-            : action.tool_name === "spreadsheet_create"
-              ? "Spreadsheet generation"
-              : action.tool_name === "pdf_create"
-                ? "PDF generation"
-                : "Conversation capability",
-      status: "pending",
-      summary: action.tool_name === "workspace_run_command" && action.arguments.network === "public"
-        ? "Allow this task to use public network access for one sandbox command."
-        : action.tool_name === "presentation_create"
-          ? "Allow the Presentation Worker to render and validate this PPTX."
-          : action.tool_name === "document_create"
-            ? "Allow the Artifact Worker to render and validate this DOCX."
-            : action.tool_name === "spreadsheet_create"
-              ? "Allow the Artifact Worker to render and validate this XLSX."
-              : action.tool_name === "pdf_create"
-                ? "Allow the Artifact Worker to render and validate this PDF."
-                : `Allow ${action.approval_request?.capability_id || action.tool_name} for this task.`,
-      requested_at: action.updated_at,
-      resolved_at: null,
-      gate_id: null,
-      source: "conversation_action",
-      session_id: session.session_id,
-      action_id: action.action_id,
-      desktop_required: true,
-      capability_id: action.approval_request?.capability_id || action.tool_name,
-      executor: action.approval_request?.executor || "worker",
-      risk_level: action.approval_request?.risk_level || action.risk_level,
-      arguments: publicConversationActionValue(action.approval_request?.arguments || {}) as Record<string, unknown>,
-    })))
-    .sort((left, right) => right.requested_at.localeCompare(left.requested_at));
-}
-
-function pendingReconciliationApprovals(workspaceId: string): ApprovalRecord[] {
-  const items: ApprovalRecord[] = [];
-  for (const session of listSessions().filter((candidate) => (candidate.workspace_id || "default") === workspaceId)) {
-    for (const action of listConversationActions(session.session_id).filter((candidate) => candidate.status === "unknown")) {
-      items.push({
-        approval_id: `reconcile_conversation_${action.action_id}`,
-        run_id: session.latest_run_id || `session:${session.session_id}`,
-        node_run_id: null,
-        kind: "Unknown Conversation Action outcome",
-        status: "pending",
-        summary: `Reconcile the unknown outcome of ${action.tool_name} before any idempotent retry.`,
-        requested_at: action.updated_at,
-        resolved_at: null,
-        gate_id: null,
-        source: "conversation_action",
-        session_id: session.session_id,
-        action_id: action.action_id,
-        desktop_required: false,
-        capability_id: action.tool_name,
-        executor: action.executor === "runtime-worker" ? "worker" : action.executor === "mcp" ? "mcp" : null,
-        risk_level: action.risk_level,
-        arguments: publicConversationActionValue(action.arguments) as Record<string, unknown>,
-        reconciliation_type: "conversation_action",
-        idempotency_key: action.idempotency_key,
-      });
-    }
-    const transaction = getConversationCodingTransaction(session.session_id);
-    if (!transaction) continue;
-    for (const entry of transaction?.operation_ledger || []) {
-      if (entry.status !== "unknown") continue;
-      const digest = createHash("sha256").update(`${session.session_id}:${entry.idempotency_key}`).digest("hex").slice(0, 24);
-      items.push({
-        approval_id: `reconcile_workspace_${digest}`,
-        run_id: session.latest_run_id || `session:${session.session_id}`,
-        node_run_id: null,
-        kind: "Unknown Workspace operation outcome",
-        status: "pending",
-        summary: `Reconcile the unknown Workspace ${entry.kind} before retrying ${entry.idempotency_key}.`,
-        requested_at: entry.created_at,
-        resolved_at: null,
-        gate_id: null,
-        source: "conversation_action",
-        session_id: session.session_id,
-        action_id: null,
-        desktop_required: false,
-        capability_id: `workspace_${entry.kind}`,
-        executor: null,
-        risk_level: "T2",
-        arguments: { idempotency_key: entry.idempotency_key, kind: entry.kind },
-        reconciliation_type: "workspace_operation",
-        transaction_id: transaction.transaction_id,
-        idempotency_key: entry.idempotency_key,
-      });
-    }
-  }
-  return items.sort((left, right) => right.requested_at.localeCompare(left.requested_at));
-}
-
 function getPendingConversationApproval(approvalId: string, workspaceId?: string): ApprovalRecord | null {
   return pendingConversationApprovals(undefined, workspaceId).find((approval) => approval.approval_id === approvalId) || null;
 }
@@ -1325,322 +1212,6 @@ function repairStaleArtifactWorkerFailureStates(): number {
     repaired += 1;
   }
   return repaired;
-}
-
-function buildPlanOptionComparisonRationale(input: {
-  primaryTemplateName: string;
-  primaryValidation: PlannerValidationResult;
-  primaryPlan: RunPlanRecord;
-  primaryRecommendationReason: string | null;
-  primaryRecommendationEvidence?: {
-    coverage_score?: number;
-    density_score?: number;
-    registry_readiness_score?: number;
-    domain_overlap_score?: number;
-  } | null;
-  alternativeTemplateName: string | null;
-  alternativeValidation: PlannerValidationResult | null;
-  alternativePlan: RunPlanRecord | null;
-  alternativeRecommendationReason: string | null;
-  alternativeRecommendationEvidence?: {
-    coverage_score?: number;
-    density_score?: number;
-    registry_readiness_score?: number;
-    domain_overlap_score?: number;
-  } | null;
-}): string | null {
-  const {
-    primaryTemplateName,
-    primaryValidation,
-    primaryPlan,
-    primaryRecommendationReason,
-    primaryRecommendationEvidence,
-    alternativeTemplateName,
-    alternativeValidation,
-    alternativePlan,
-    alternativeRecommendationReason,
-    alternativeRecommendationEvidence,
-  } = input;
-
-  if (!alternativeTemplateName || !alternativeValidation || !alternativePlan) {
-    return null;
-  }
-
-  const primaryWarnings = primaryValidation.warnings.length;
-  const alternativeWarnings = alternativeValidation.warnings.length;
-  const primaryNodes = Array.isArray(primaryPlan.compiled_nodes) ? primaryPlan.compiled_nodes.length : 0;
-  const alternativeNodes = Array.isArray(alternativePlan.compiled_nodes) ? alternativePlan.compiled_nodes.length : 0;
-  const primaryReady = Array.isArray(primaryPlan.frontier) ? primaryPlan.frontier.length : 0;
-  const alternativeReady = Array.isArray(alternativePlan.frontier) ? alternativePlan.frontier.length : 0;
-
-  const reasons: string[] = [];
-  const tradeoffs: string[] = [];
-
-  if (primaryWarnings < alternativeWarnings) {
-    reasons.push(
-      `${primaryTemplateName} carries ${primaryWarnings} warning(s) versus ${alternativeWarnings} on ${alternativeTemplateName}`,
-    );
-  } else if (primaryWarnings > alternativeWarnings) {
-    tradeoffs.push(
-      `${primaryTemplateName} carries ${primaryWarnings} warning(s) versus ${alternativeWarnings} on ${alternativeTemplateName}`,
-    );
-  }
-
-  if (primaryReady > alternativeReady) {
-    reasons.push(
-      `${primaryTemplateName} exposes ${primaryReady} ready frontier node(s) versus ${alternativeReady}`,
-    );
-  } else if (primaryReady < alternativeReady) {
-    tradeoffs.push(
-      `${primaryTemplateName} exposes ${primaryReady} ready frontier node(s) versus ${alternativeReady}`,
-    );
-  }
-
-  if (primaryNodes < alternativeNodes) {
-    reasons.push(
-      `${primaryTemplateName} uses ${alternativeNodes - primaryNodes} fewer node(s) than ${alternativeTemplateName}`,
-    );
-  } else if (primaryNodes > alternativeNodes) {
-    tradeoffs.push(
-      `${primaryTemplateName} uses ${primaryNodes - alternativeNodes} more node(s) than ${alternativeTemplateName}`,
-    );
-  }
-
-  const primaryCoverage = primaryRecommendationEvidence?.coverage_score ?? null;
-  const alternativeCoverage = alternativeRecommendationEvidence?.coverage_score ?? null;
-  if (
-    typeof primaryCoverage === "number" &&
-    typeof alternativeCoverage === "number" &&
-    primaryCoverage > alternativeCoverage
-  ) {
-    reasons.push(
-      `planner coverage is stronger (${Math.round(primaryCoverage * 100)}% versus ${Math.round(alternativeCoverage * 100)}%)`,
-    );
-  }
-
-  const primaryReadiness = primaryRecommendationEvidence?.registry_readiness_score ?? null;
-  const alternativeReadiness = alternativeRecommendationEvidence?.registry_readiness_score ?? null;
-  if (
-    typeof primaryReadiness === "number" &&
-    typeof alternativeReadiness === "number" &&
-    primaryReadiness > alternativeReadiness
-  ) {
-    reasons.push(
-      `registry readiness is stronger (${Math.round(primaryReadiness * 100)}% versus ${Math.round(alternativeReadiness * 100)}%)`,
-    );
-  }
-
-  const primaryDomain = primaryRecommendationEvidence?.domain_overlap_score ?? null;
-  const alternativeDomain = alternativeRecommendationEvidence?.domain_overlap_score ?? null;
-  if (
-    typeof primaryDomain === "number" &&
-    typeof alternativeDomain === "number" &&
-    primaryDomain > alternativeDomain
-  ) {
-    reasons.push(
-      `domain fit is stronger (${Math.round(primaryDomain * 100)}% versus ${Math.round(alternativeDomain * 100)}%)`,
-    );
-  }
-
-  const lines = [
-    `${primaryTemplateName} is the current recommended route because ${reasons[0] || (primaryRecommendationReason || `it is the better fit right now`).toLowerCase()}.`,
-    reasons.length > 1 ? `It also helps because ${reasons.slice(1).join("; ")}.` : null,
-    tradeoffs.length > 0
-      ? `${alternativeTemplateName} remains the backup route, but ${tradeoffs.join("; ")}.`
-      : `${alternativeTemplateName} remains the backup route. ${alternativeRecommendationReason || "Keep it available if the main route becomes too heavy."}`,
-  ].filter((item): item is string => !!item);
-
-  return lines.join(" ");
-}
-
-function uniqueTrimmedStrings(values: unknown): string[] {
-  if (!Array.isArray(values)) {
-    return [];
-  }
-  return [
-    ...new Set(
-      values
-        .filter((item): item is string => typeof item === "string" && item.trim().length > 0)
-        .map((item) => item.trim()),
-    ),
-  ];
-}
-
-function getBooleanPolicyField(value: unknown, key: string): boolean | undefined {
-  if (!isPlainObject(value) || !(key in value) || value[key] === undefined) {
-    return undefined;
-  }
-  return typeof value[key] === "boolean" ? value[key] : undefined;
-}
-
-function getNumericPolicyField(value: unknown, key: string): number | undefined {
-  if (!isPlainObject(value) || !(key in value) || value[key] === undefined) {
-    return undefined;
-  }
-  const raw = value[key];
-  if (typeof raw !== "number" || !Number.isFinite(raw)) {
-    return undefined;
-  }
-  return Math.max(1, Math.floor(raw));
-}
-
-function resolvePlannerInvocationOptions(
-  body: unknown,
-): { ok: true; value: PlannerInvocationOptions } | { ok: false; status: number; message: string } {
-  if (!isPlainObject(body)) {
-    return { ok: true, value: {} };
-  }
-
-  const agentId = getOptionalStringField(body, "orchestrator_agent_id");
-  if (!agentId.ok) {
-    return { ok: false, status: 400, message: agentId.message };
-  }
-  const providerId = getOptionalStringField(body, "planner_provider_id");
-  if (!providerId.ok) {
-    return { ok: false, status: 400, message: providerId.message };
-  }
-  const model = getOptionalStringField(body, "planner_model");
-  if (!model.ok) {
-    return { ok: false, status: 400, message: model.message };
-  }
-  const providerConnection = getOptionalStringField(body, "planner_provider_connection_id");
-  if (!providerConnection.ok) {
-    return { ok: false, status: 400, message: providerConnection.message };
-  }
-  const systemPrompt = getOptionalStringField(body, "orchestrator_system_prompt");
-  if (!systemPrompt.ok) {
-    return { ok: false, status: 400, message: systemPrompt.message };
-  }
-
-  const workspaceId = getActiveWorkspaceId() || "default";
-  const agent = agentId.value ? getPublishedAgentVersion(agentId.value, workspaceId) : null;
-  if (agentId.value && !agent) {
-    return {
-      ok: false,
-      status: 404,
-      message: "Orchestrator Agent not found.",
-    };
-  }
-  if (agent && agent.role !== "orchestrator") {
-    return { ok: false, status: 409, message: "The selected Agent is not an orchestrator." };
-  }
-  const metadata = isPlainObject(agent?.metadata) ? agent.metadata : {};
-  const planningPolicy = isPlainObject(metadata.planning_policy) ? metadata.planning_policy : {};
-  const handoffPolicy = isPlainObject(metadata.handoff_policy) ? metadata.handoff_policy : {};
-  const preferDomainMatch = getBooleanPolicyField(planningPolicy, "prefer_domain_match");
-  const defaultMaxAgentNodes = getNumericPolicyField(planningPolicy, "max_agent_nodes");
-  const requireReview = getBooleanPolicyField(handoffPolicy, "require_review");
-  const preferredAgentIds = uniqueTrimmedStrings(metadata.preferred_agent_ids);
-
-  return {
-    ok: true,
-    value: {
-      providerId: providerId.value || (typeof metadata.planner_provider_id === "string" ? metadata.planner_provider_id : null),
-      providerConnectionId: providerConnection.value || agent?.model_policy.provider_connection_id || null,
-      model: model.value || agent?.model_policy.model || null,
-      orchestratorAgentId: agent?.agent_id || agentId.value || null,
-      orchestratorSystemPrompt: systemPrompt.value || agent?.system_prompt || null,
-      preferredAgentIds,
-      preferDomainMatch,
-      defaultMaxAgentNodes: defaultMaxAgentNodes ?? null,
-      requireReview,
-    },
-  };
-}
-
-function resolveSessionPlannerInvocationOptions(session: SessionRecord): PlannerInvocationOptions {
-  const metadata =
-    session.metadata && typeof session.metadata === "object" && !Array.isArray(session.metadata)
-      ? session.metadata
-      : {};
-  const agentId =
-    typeof metadata.agent_id === "string" && metadata.agent_id.trim()
-      ? metadata.agent_id.trim()
-      : "default-agent";
-  const agent = getPublishedAgentVersion(agentId, session.workspace_id || "default");
-  const agentMetadata = isPlainObject(agent?.metadata) ? agent.metadata : {};
-  const planningPolicy = isPlainObject(agentMetadata.planning_policy) ? agentMetadata.planning_policy : {};
-  const handoffPolicy = isPlainObject(agentMetadata.handoff_policy) ? agentMetadata.handoff_policy : {};
-  const preferDomainMatch = getBooleanPolicyField(planningPolicy, "prefer_domain_match");
-  const defaultMaxAgentNodes = getNumericPolicyField(planningPolicy, "max_agent_nodes");
-  const requireReview = getBooleanPolicyField(handoffPolicy, "require_review");
-  return {
-    providerId: typeof agentMetadata.planner_provider_id === "string" ? agentMetadata.planner_provider_id : null,
-    providerConnectionId: agent?.model_policy.provider_connection_id || null,
-    model: agent?.model_policy.model || null,
-    orchestratorAgentId: agent?.agent_id || agentId,
-    orchestratorSystemPrompt: agent?.system_prompt || null,
-    preferredAgentIds: uniqueTrimmedStrings(agentMetadata.preferred_agent_ids),
-    preferDomainMatch,
-    defaultMaxAgentNodes: defaultMaxAgentNodes ?? null,
-    requireReview,
-  };
-}
-
-async function buildProviderDagProposalContext(session: SessionRecord, objective: string): Promise<string> {
-  const workspaceId = session.workspace_id || "default";
-  const availableToolNames = getConversationCapabilityToolNames(workspaceId);
-  const agents = listAgentDefinitions(workspaceId)
-    .filter((definition) => definition.status === "active" && isAgentAvailableForRealTask(definition) && (definition.metadata.task_scoped !== true || definition.metadata.task_session_id === session.session_id))
-    .flatMap((definition) => {
-      const version = getPublishedAgentVersion(definition.agent_id, workspaceId);
-      if (!version) return [];
-      const readiness = evaluateAgentVersionReadiness(version, { workspaceId, availableToolNames });
-      return [{
-        agent_id: definition.agent_id,
-        name: definition.name,
-        description: definition.description,
-        version: version.version,
-        role: version.role,
-        model_policy: {
-          provider_connection_id: version.model_policy.provider_connection_id,
-          model: version.model_policy.model,
-          deployment_id: version.model_policy.deployment_id,
-        },
-        capability_tags: version.capability_policy?.capability_tags || [],
-        allowed_tools: version.tool_policy.allowed_tools,
-        locked_skills: version.skill_policy.locked_skills,
-        assignable: readiness.state === "ready",
-        readiness_issues: readiness.issues,
-      }];
-    });
-  const selectedRoute = getTaskExecutionRoutePreference(session);
-  const recommendation = selectedRoute.mode === "template" && selectedRoute.template_id
-    ? {
-        confident_match: true,
-        selected_template_id: selectedRoute.template_id,
-        source: "selected_task_route",
-        candidates: [] as Array<Record<string, unknown>>,
-      }
-    : await recommendTemplate(objective, {
-        ...resolveSessionPlannerInvocationOptions(session),
-        // Proposal routing is latency-sensitive. The deterministic fallback
-        // ranks the published registry without another model round trip.
-        providerId: getFallbackPlannerProvider().id,
-      }).then((result) => {
-        const selected = result?.selected_template || null;
-        const coverage = Number(selected?.evidence?.coverage_score || 0);
-        const matchedTerms = selected?.matched_terms?.length || 0;
-        const confident = !!selected && coverage >= 0.35 && (matchedTerms >= 2 || coverage >= 0.66);
-        return {
-          confident_match: confident,
-          selected_template_id: confident ? selected?.template_id || null : null,
-          source: "deterministic_registry_recommendation",
-          candidates: (result?.candidates || []).slice(0, 5).map((candidate) => ({
-            template_id: candidate.template_id,
-            name: candidate.name,
-            score: candidate.score,
-            matched_terms: candidate.matched_terms,
-          })),
-        };
-      });
-  return [
-    "Preloaded durable orchestration context from the Control Plane. This is authoritative registry evidence for this Proposal turn.",
-    JSON.stringify({ objective, agents, workflow_recommendation: recommendation }),
-    recommendation.confident_match && recommendation.selected_template_id
-      ? `Call dag_propose exactly once with template_id=${recommendation.selected_template_id} and omit nodes. If the requested model differs from the template route, use provider_model_search, then submit explicit nodes with a compatible logical Agent and model_requirement. Provision an Agent only when the required role/capabilities are missing.`
-      : "Use provider_model_search for verified models. Reuse a non-pinned agent_id with per-node model_requirement; only provision when the role/capabilities are missing. Call dag_propose once with the complete graph. Do not call agent_team_list, workflow_recommend, delegate_task, or delegate_batch in this turn.",
-  ].join("\n\n");
 }
 
 function isNullableString(value: unknown): value is string | null {
@@ -1832,7 +1403,13 @@ export interface ConversationStreamTurnInput {
   allowedToolNames?: string[];
   skillActivation?: boolean;
   targetArtifactId?: string;
+  /** Internal DAG retry: render this unchanged, persisted artifact without a new model round. */
+  resumeArtifactActionId?: string;
   signal?: AbortSignal;
+  /** Wall-clock task budget for bounded AgentDag nodes (countdown, soft-deadline finalization). */
+  runtimeBudget?: import("./agent-runtime-budget.js").AgentRuntimeBudget;
+  /** Reports the runtime-budget finalizing phase. */
+  onRuntimePhase?: (event: { phase: "finalizing"; reason: "runtime_soft_deadline"; trigger: "between_rounds" | "in_flight_reasoning"; remaining_seconds: number }) => void | Promise<void>;
   accumulatedToolRounds?: number;
   /** Internal caller ceiling used by bounded AgentDag nodes. */
   maxToolRounds?: number;
@@ -2016,6 +1593,7 @@ export function createApp(options?: {
         const current = getSession(input.sessionId);
         const dagId = current?.metadata?.latest_agent_dag_id;
         const dag = typeof dagId === "string" ? getAgentDag(session.workspace_id || "default", dagId) : null;
+        if (dag && !isOrchestrationSession(session)) wakeAgentDagCoordination(dag.workspace_id, dag.dag_id);
         if (!dag || dag.session_id !== input.sessionId || dag.status !== "completed" ||
           desktopRuntime && desktopStartupDagIds.has(dag.dag_id)) return;
         const aggregation = agentDagAggregationProjection(dag.workspace_id, dag);
@@ -4503,6 +4081,7 @@ export function createApp(options?: {
     sessionId: string;
     session: SessionRecord;
     requestedNames?: string[];
+    replaceRequestedNames?: boolean;
     completedNames?: string[];
     metadata?: Record<string, unknown>;
     deferSessionTerminalization?: boolean;
@@ -4518,7 +4097,7 @@ export function createApp(options?: {
       ...metadataStringList(input.session, "mission_requested_outputs"),
     ];
     const requestedNames = [...new Set([
-      ...existingRequested,
+      ...(input.replaceRequestedNames ? [] : existingRequested),
       ...(input.requestedNames || []).map((name) => name.trim()).filter(Boolean),
     ])];
     const completedNames = [...new Set([
@@ -4564,12 +4143,17 @@ export function createApp(options?: {
     sessionId: string,
     session: SessionRecord,
     requests: ConversationFileDeliverableRequest[],
+    replaceRequestedNames = false,
   ): void {
     if (!requests.length) return;
     updateConversationArtifactDeliveryState({
       sessionId,
       session,
       requestedNames: requests.map((request) => request.outputName),
+      replaceRequestedNames,
+      // Existing versions satisfy historical delivery, but this turn still
+      // needs to finish its own generation and publication decisions.
+      deferSessionTerminalization: true,
     });
   }
 
@@ -5100,6 +4684,8 @@ export function createApp(options?: {
     if (!outputName.toLocaleLowerCase().endsWith(`.${input.extension}`)) {
       throw new ArtifactWorkerError("artifact_output_name_invalid", `${input.artifactLabel} output_name must end with .${input.extension}.`);
     }
+    const replay = completedArtifactReplay(input);
+    if (replay) return replay;
     const executeArtifactWorker = options?.artifactWorker?.run || runArtifactWorker;
     const result = await executeArtifactWorker({
       signal: input.signal,
@@ -5135,6 +4721,13 @@ export function createApp(options?: {
       semanticRepairRounds: 0,
       deferSessionTerminalization: true,
     });
+    if (input.extension === "xlsx") {
+      const artifact = listSessionAttachments(input.sessionId).find(item => item.attachment_id === persisted.artifactId);
+      if (artifact) {
+        artifact.metadata = { ...artifact.metadata, generated_spreadsheet_preview_json: input.content };
+        saveSessionAttachment(artifact);
+      }
+    }
     return {
       ok: true,
       artifact_id: persisted.artifactId,
@@ -5175,11 +4768,12 @@ export function createApp(options?: {
     actionId: string;
     outputName: string;
     title: string;
-    sheet: Record<string, unknown>;
+    sheet?: Record<string, unknown>;
+    sheets?: Array<Record<string, unknown>>;
   }): Promise<Record<string, unknown>> {
     return createConversationStructuredWorkerArtifact({
       ...input,
-      content: JSON.stringify(input.sheet),
+      content: JSON.stringify(input.sheets ? { sheets: input.sheets } : input.sheet),
       extension: "xlsx",
       artifactLabel: "Spreadsheet",
       sourceSelectionReason: "The Spreadsheet Skill supplied a structured columns/rows sheet specification.",
@@ -5256,8 +4850,10 @@ export function createApp(options?: {
     const persistedSourceText = sourceAttachment
       ? conversationFileContent(sourceAttachment).replaceAll("\0", "").trim()
       : "";
-    const deterministicRerender = rerenderRequested && persistedSourceText.length >= 16;
-    let generatedContent = input.sharedGeneratedContent?.content || persistedSourceText;
+    const inlineSource = !sourceAttachment && /\.(?:pdf|docx)$/iu.test(input.request.outputName)
+      ? verbatimMarkdownContent(input.userText) : null;
+    const deterministicRerender = Boolean(inlineSource) || rerenderRequested && persistedSourceText.length >= 16;
+    let generatedContent = input.sharedGeneratedContent?.content || inlineSource || persistedSourceText;
     const executeArtifactWorker = options?.artifactWorker?.run || runArtifactWorker;
     let extractedSourceContent: string | null = null;
     let semanticRepairRounds = input.sharedGeneratedContent?.semanticRepairRounds || 0;
@@ -5435,8 +5031,10 @@ export function createApp(options?: {
     const checkpointAtTurnStart = getLatestTaskCheckpoint(input.sessionId, session.workspace_id);
     const latestIntent = routeConversationIntent(userText);
     const freshRequest = !input.resumeLatestUser && !input.automaticResume &&
-      ["capture_goal", "clarify", "ask_status"].includes(latestIntent.intent) && latestIntent.confidence >= 0.85 &&
-      !isExplicitOrchestrationContinuation(userText);
+      (latestIntent.intent === "ask_revise" || (
+        ["capture_goal", "clarify", "ask_status"].includes(latestIntent.intent) && latestIntent.confidence >= 0.85 &&
+        !isExplicitOrchestrationContinuation(userText)
+      ));
     const resumeSource = checkpointAtTurnStart?.status === "resumable" && !freshRequest
       ? checkpointAtTurnStart
       : null;
@@ -5618,7 +5216,8 @@ export function createApp(options?: {
     const providerDagProposalObligation =
       !delegatedAgentTurn &&
       Boolean(interpretation.workingGoal) &&
-      (interpretation.intent === "ask_draft" || (
+      (interpretation.intent === "ask_draft" || (interpretation.intent === "ask_revise" &&
+        listSessionDagProposals(input.sessionId).some(isEditableDagProposal)) || (
         interpretation.orchestrationDecision.requires_dag &&
         !filterActionableDagProposals(listSessionDagProposals(input.sessionId), (dagId) =>
           getAgentDag(session.workspace_id || "default", dagId)?.status || null
@@ -5681,7 +5280,7 @@ export function createApp(options?: {
     const deferredScheduleRequest = shouldCreateDeferredSchedule(session, userText);
     const providerOwnsFileDeliverables = isOrchestrationSession(session) || requiresOrchestration ||
       interpretation.orchestrationDecision.turn_execution_shape === "delegated";
-    const fileDeliverableResolution = deferredScheduleRequest || providerOwnsFileDeliverables
+    const fileDeliverableResolution = input.resumeArtifactActionId || deferredScheduleRequest || providerOwnsFileDeliverables
       ? null
       : await resolveConversationFileDeliverable({
           session,
@@ -5708,7 +5307,8 @@ export function createApp(options?: {
     const fileClarification = fileDeliverableResolution?.kind === "clarification"
       ? fileDeliverableResolution
       : null;
-    registerConversationArtifactRequests(input.sessionId, session, fileDeliverableRequests);
+    registerConversationArtifactRequests(input.sessionId, session, fileDeliverableRequests,
+      freshRequest && !MISSING_ARTIFACT_CONTINUATION_PATTERN.test(userText));
     if (
       fileDeliverableRequest?.sourceSelectionSource === "latest_generated" &&
       goalBeforeInterpretation &&
@@ -5723,10 +5323,38 @@ export function createApp(options?: {
       saveSession(session);
     }
     let streamedText = "";
+    // Provider text as streamed, the offset where the last tool call began, and
+    // the text the Provider wrote after that call (null when no tool ran or
+    // nothing followed it).
+    let providerDeltaText = "";
+    let lastToolBoundaryOffset = 0;
+    let closingTurnText: string | null = null;
     let conversationTurnFailed = false;
+    let artifactRecoveryToolRounds = 0;
     let conversationEvidence: ConversationProviderEvidence | DeterministicConversationEvidence;
     try {
-      if (interpretation.shouldAutoDraft && interpretation.workingGoal) {
+      if (input.resumeArtifactActionId) {
+        const saved = getConversationAction(input.sessionId, input.resumeArtifactActionId);
+        if (!saved || saved.workspace_id !== session.workspace_id || !isUnexecutedArtifactAction(saved) ||
+          !input.allowedToolNames?.includes(saved.tool_name)) {
+          throw Object.assign(new Error("The prepared artifact no longer matches this Task or its allowed tools."), { code: "artifact_resume_invalid" });
+        }
+        if (input.maxToolRounds !== undefined && (input.accumulatedToolRounds || 0) >= input.maxToolRounds) {
+          throw Object.assign(new Error("The prepared artifact requires one remaining tool round."), { code: "conversation_tool_round_limit" });
+        }
+        artifactRecoveryToolRounds = 1;
+        const result = await executeConversationTool({
+          session, call: { id: `artifact-resume:${saved.action_id}`, name: saved.tool_name, arguments: structuredClone(saved.arguments) },
+          turnRequestId, signal: input.signal, allowedToolNames: input.allowedToolNames,
+          onProgress: input.onToolProgress, onDesktopCapability: input.onDesktopCapability,
+          createPdfArtifact: request => createConversationPdfArtifact({ session, sessionId: input.sessionId, userText, ...request, signal: input.signal }),
+          createDocumentArtifact: request => createConversationDocumentArtifact({ session, sessionId: input.sessionId, userText, ...request, signal: input.signal }),
+        });
+        if (result.is_error) throw Object.assign(new Error(String(result.content.message || "Artifact recovery failed.")), { code: result.content.code });
+        streamedText = `[${String(result.content.output_name)}](${String(result.content.download_url)})`;
+        await input.onDelta(streamedText);
+        conversationEvidence = { response_source: "deterministic_fallback", fallback_reason: "Rendered the unchanged persisted artifact after authorization recovery; no model request was made." };
+      } else if (interpretation.shouldAutoDraft && interpretation.workingGoal) {
         await input.onPhase?.({
           phase: "planning",
           summary: "Matching Agents and building the DAG proposal",
@@ -5962,7 +5590,9 @@ export function createApp(options?: {
         };
         let approvedAction = workerAction;
         let batchCanExecute = true;
-        if (workerAction) {
+        if (workerAction && artifactWorkspaceAuthorization(session)) {
+          approvedAction = authorizeArtifactActionForWorkspace(workerAction, artifactWorkspaceAuthorization(session)!);
+        } else if (workerAction) {
           await emitBatchProgress("running", "Preparing multi-file Artifact Worker batch");
           markConversationActionPendingApproval(workerAction, {
             type: "capability.approve",
@@ -6242,19 +5872,21 @@ export function createApp(options?: {
             }
           };
           await emitWorkerProgress("running", "Preparing sandboxed Artifact Worker");
-          markConversationActionPendingApproval(workerAction, {
+          const artifactGrant = artifactWorkspaceAuthorization(session);
+          if (artifactGrant) authorizeArtifactActionForWorkspace(workerAction, artifactGrant);
+          else markConversationActionPendingApproval(workerAction, {
             type: "capability.approve",
             capability_id: "artifact_worker_run",
             executor: "worker",
             risk_level: "T2",
             arguments: workerArguments,
           });
-          await emitWorkerProgress("pending_approval", "Artifact generation requires one-time confirmation");
+          if (!artifactGrant) await emitWorkerProgress("pending_approval", "Artifact generation requires one-time confirmation");
           conversationEvidence = {
             response_source: "deterministic_fallback",
             fallback_reason: "The binary deliverable is governed by the sandboxed Artifact Worker.",
           };
-          if (!input.onDesktopCapability) {
+          if (!input.onDesktopCapability && !artifactGrant) {
             streamedText = /[\u3400-\u9fff]/u.test(userText)
               ? `已准备通过沙盒 Artifact Worker 生成 ${fileDeliverableRequest.outputName}，但当前连接没有 Desktop 授权通道。请在桌面端重试并确认本次 Worker 操作。`
               : `The sandboxed Artifact Worker is ready to generate ${fileDeliverableRequest.outputName}, but this connection has no Desktop approval channel. Retry from Desktop and approve the one-time Worker action.`;
@@ -6270,7 +5902,7 @@ export function createApp(options?: {
               latest_artifact_worker_action_id: workerAction.action_id,
             };
           } else {
-            await input.onDesktopCapability({
+            if (!artifactGrant) await input.onDesktopCapability!({
               action_id: workerAction.action_id,
               session_id: input.sessionId,
               type: "capability.approve",
@@ -6324,8 +5956,10 @@ export function createApp(options?: {
                 const persistedSourceText = sourceAttachment
                   ? conversationFileContent(sourceAttachment).replaceAll("\0", "").trim()
                   : "";
-                const deterministicRerender = rerenderRequested && persistedSourceText.length >= 16;
-                let generatedContent = persistedSourceText;
+                const inlineSource = !sourceAttachment && /\.(?:pdf|docx)$/iu.test(fileDeliverableRequest.outputName)
+                  ? verbatimMarkdownContent(userText) : null;
+                const deterministicRerender = Boolean(inlineSource) || rerenderRequested && persistedSourceText.length >= 16;
+                let generatedContent = inlineSource || persistedSourceText;
                 const executeArtifactWorker = options?.artifactWorker?.run || runArtifactWorker;
                 let extractedSourceContent: string | null = null;
                 let semanticRepairRounds = 0;
@@ -6563,7 +6197,7 @@ export function createApp(options?: {
         const providerDagResponseContract = providerDagProposalRequired
           ? [
               resumeContract,
-              "This turn requires one durable DAG Proposal. The Control Plane supplied the available Agent registry and Workflow recommendation. Call provider_model_search to discover requested models. Reuse a non-pinned Agent with model_requirement per node; only provision a task Agent when no existing role/capability profile fits. Then call dag_propose exactly once with the complete graph. Represent requested parallel Agents as sibling nodes at identical dependency depth. Do not substitute prose or multiple top-level delegate_task calls. If the requested structure cannot be preserved, call dag_propose with the best faithful draft so the Control Plane can expose the blocking validation gaps.",
+              PROVIDER_DAG_RESPONSE_CONTRACT,
             ].filter(Boolean).join("\n\n")
           : resumeContract;
         const allProviderToolNames = getConversationToolDefinitions(
@@ -6780,6 +6414,8 @@ export function createApp(options?: {
           signal: input.signal,
           turnRequestId,
           executionBudget: providerExecutionBudget,
+          runtimeBudget: input.runtimeBudget,
+          onRuntimePhase: input.onRuntimePhase,
           responseContract: providerDagResponseContract,
           orchestrationContext: providerDagOrchestrationContext,
           allowedToolNames: providerAllowedToolNames,
@@ -6807,6 +6443,7 @@ export function createApp(options?: {
           },
           onDelta: async (delta) => {
             streamedText += delta;
+            providerDeltaText += delta;
             await input.onDelta(delta);
           },
           onReasoningActivity: async () => {
@@ -6824,7 +6461,12 @@ export function createApp(options?: {
           },
           onToolProgress: input.onToolProgress,
           onDesktopCapability: input.onDesktopCapability,
-          toolExecutor: options?.conversation?.toolExecutor || ((toolInput) => executeConversationTool({
+          toolExecutor: (toolInput) => {
+            // Text streamed before a tool call is narration of work in
+            // progress, not the turn's closing answer.
+            lastToolBoundaryOffset = providerDeltaText.length;
+            if (options?.conversation?.toolExecutor) return options.conversation.toolExecutor(toolInput);
+            return executeConversationTool({
             ...toolInput,
             reusableActionIds: reusableCheckpointActionIds,
             createPresentationArtifact: (request) => createConversationPresentationArtifact({
@@ -6855,8 +6497,10 @@ export function createApp(options?: {
               ...request,
               signal: toolInput.signal,
             }),
-          })),
+            });
+          },
         });
+        closingTurnText = lastToolBoundaryOffset > 0 ? providerDeltaText.slice(lastToolBoundaryOffset).trim() || null : null;
         streamedText = routeAutoUpgradeNotice
           ? `${routeAutoUpgradeNotice}\n\n${reply.text}`
           : reply.text;
@@ -6904,6 +6548,7 @@ export function createApp(options?: {
         signalReasonCode === "subagent_task_paused";
       const providerTimedOut = rawErrorCode === "conversation_provider_timeout" ||
         signalReasonCode === "conversation_provider_timeout";
+      const taskBudgetExceeded = rawErrorCode === "agent_task_timeout" || signalReasonCode === "agent_task_timeout";
       const providerCircuitOpen = rawErrorCode === "conversation_provider_circuit_open";
       const providerTimeoutSeconds = providerTimedOut && error && typeof error === "object" && "timeout_ms" in error &&
         typeof (error as { timeout_ms?: unknown }).timeout_ms === "number"
@@ -6928,9 +6573,11 @@ export function createApp(options?: {
         : undefined;
       const errorCode = manuallyInterrupted
         ? "conversation_manual_interrupt"
-        : providerTimedOut
-          ? "conversation_provider_timeout"
-          : rawErrorCode;
+        : taskBudgetExceeded
+          ? "agent_task_timeout"
+          : providerTimedOut
+            ? "conversation_provider_timeout"
+            : rawErrorCode;
       // A required orchestration tool is a planning contract, not a transient
       // provider interruption. The provider may have completed a prose reply,
       // but the requested workflow was not created. Keep this at an explicit
@@ -6947,6 +6594,8 @@ export function createApp(options?: {
         /aborted|terminated|network|fetch failed|socket|timed out|DNS lookup|ENOTFOUND|EAI_AGAIN|HTTP (?:429|5\d\d)/iu.test(fallbackReason);
       const toolBudgetInterrupted = errorCode === "conversation_tool_round_limit" ||
         errorCode === "conversation_tool_call_limit";
+      const continuationBudgetInterrupted = errorCode === "conversation_continuation_limit" &&
+        partialProviderEvidence?.continuation_limit_reached === true;
       const hasPersistedToolEvidence = Boolean(
         partialProviderEvidence?.action_ids.length ||
         partialProviderEvidence?.tool_rounds ||
@@ -6958,21 +6607,22 @@ export function createApp(options?: {
         /HTTP 400/iu.test(fallbackReason) &&
         hasPersistedToolEvidence;
       const workspaceInterrupted = errorCode === "conversation_workspace_interrupted";
+      const desktopAuthorizationBlocked = DESKTOP_AUTHORIZATION_FAILURE_CODES.has(errorCode);
       const capabilityGapBlocked = errorCode === "agent_capability_gap";
       const savedProposal = !manuallyInterrupted && !input.signal?.aborted && fallbackReason === "Conversation Provider returned an empty response."
         ? findDagProposalCreatedByTurn(input.sessionId, checkpoint.created_at)
         : null;
       const savedProposalReady = savedProposal?.status === "review_ready" &&
         (savedProposal.metadata.intent_conformance as { status?: unknown } | undefined)?.status !== "failed";
-      const resumable = manuallyInterrupted || workspaceInterrupted || interrupted || toolBudgetInterrupted ||
-        transientAuthorizationFailure || providerRejectedContinuation;
+      const resumable = !taskBudgetExceeded && (manuallyInterrupted || workspaceInterrupted || interrupted || toolBudgetInterrupted || continuationBudgetInterrupted ||
+        transientAuthorizationFailure || providerRejectedContinuation);
       const partialToolRounds = partialProviderEvidence?.tool_rounds || 0;
       const toolBudgetAfterAttempt = (input.accumulatedToolRounds || 0) + partialToolRounds;
       const callerToolBudgetAvailable = typeof input.maxToolRounds !== "number" || toolBudgetAfterAttempt < input.maxToolRounds;
       // A no-first-response timeout is visible and user recoverable. Do not
       // silently spend all automatic resume attempts on the same dead route.
-      const willAutoResume = resumable && !manuallyInterrupted && !providerTimedOut && !providerCircuitOpen && !workspaceInterrupted &&
-        !providerRejectedContinuation && callerToolBudgetAvailable && checkpoint.auto_resume_eligible &&
+      const willAutoResume = resumable && !input.signal?.aborted && !manuallyInterrupted && !providerTimedOut && !providerCircuitOpen && !workspaceInterrupted &&
+        !desktopAuthorizationBlocked && !providerRejectedContinuation && !continuationBudgetInterrupted && callerToolBudgetAvailable && checkpoint.auto_resume_eligible &&
         checkpoint.resume_attempts < checkpoint.max_resume_attempts;
       const recoveryAuditMessage = willAutoResume
         ? createSessionMessage({
@@ -7000,6 +6650,21 @@ export function createApp(options?: {
           errorCode, errorMessage: fallbackReason,
           providerEvidence: partialProviderEvidence, longTaskRuntime: interruptedRuntime,
         });
+      } else if (desktopAuthorizationBlocked) {
+        // Direct artifact preflight fails before Provider evidence exists. Keep
+        // the same human boundary as tool-loop authorization failures.
+        const nextAction = "Open this Task in My Mate Desktop, review its authorization, then explicitly retry. No action was executed.";
+        transitionTaskCheckpoint(checkpoint, {
+          status: "waiting_human", reason: "waiting_approval", detail: fallbackReason,
+          nextAction, errorCode, errorMessage: fallbackReason, autoResumeEligible: false,
+          providerEvidence: partialProviderEvidence, longTaskRuntime: interruptedRuntime,
+        });
+        session.status = "waiting_human";
+        session.metadata = {
+          ...getSessionMetadataObject(session),
+          pending_decision: nextAction,
+          latest_orchestrator_intent: "desktop_authorization_required",
+        };
       } else if (capabilityGapBlocked) {
         transitionTaskCheckpoint(checkpoint, {
           status: "waiting_human",
@@ -7042,6 +6707,8 @@ export function createApp(options?: {
           status: resumable ? "resumable" : "failed",
           reason: manuallyInterrupted
             ? "manual_interrupt"
+            : taskBudgetExceeded
+            ? "unrecoverable_error"
             : workspaceInterrupted
             ? "workspace_interrupted"
             : interrupted || transientAuthorizationFailure || providerRejectedContinuation
@@ -7050,6 +6717,8 @@ export function createApp(options?: {
               : "provider_interrupted"
             : toolBudgetInterrupted
               ? "tool_round_limit"
+              : continuationBudgetInterrupted
+                ? "continuation_limit"
               : "unrecoverable_error",
           detail: fallbackReason,
           progressSummary: manuallyInterrupted
@@ -7064,11 +6733,17 @@ export function createApp(options?: {
             : "Review the error and retry with corrected configuration or guidance.",
           errorCode,
           errorMessage: fallbackReason,
-          ...(manuallyInterrupted ? { autoResumeEligible: false } : {}),
+          ...(manuallyInterrupted || input.signal?.aborted ? { autoResumeEligible: false } : {}),
           providerEvidence: partialProviderEvidence,
           longTaskRuntime: interruptedRuntime,
           ...(recoveryAuditMessage ? { sourceAssistantMessageId: recoveryAuditMessage.message_id } : {}),
         });
+      }
+      if (taskBudgetExceeded) {
+        session.status = "failed";
+        carryDelegatedAgentDagLinks(session, getSession(input.sessionId));
+        saveSession(session);
+        throw Object.assign(new Error(fallbackReason), { code: "agent_task_timeout" });
       }
       if (manuallyInterrupted) {
         session.status = "waiting_human";
@@ -7146,6 +6821,10 @@ export function createApp(options?: {
         ? usesChinese
           ? "执行提案已保存，模型的最终文字回复为空。请打开“Review plan”审阅已保存的提案；工作流尚未启动。"
           : "The execution proposal is saved for review, but the model's final text reply was empty. Open Review plan to inspect the saved proposal; the workflow has not started."
+        : desktopAuthorizationBlocked
+        ? usesChinese
+          ? "这一步需要 My Mate Desktop 授权，本轮未执行操作。请在桌面客户端打开同一任务，审阅授权后明确重试。"
+          : "This step requires My Mate Desktop authorization; no action was executed this turn. Open the same Task in Desktop, review its authorization, then explicitly retry."
         : providerTimedOut && resumable
         ? usesChinese
           ? `模型在 ${providerTimeoutSeconds} 秒内没有返回响应。本轮已暂停并保存任务状态；点击“继续”重试，或先切换模型。`
@@ -7318,6 +6997,10 @@ export function createApp(options?: {
     if (guardedArtifactClaims.rejected) {
       streamedText = guardedArtifactClaims.text;
       await input.onDelta(`\n\n${guardedArtifactClaims.text}`);
+      conversationEvidence = { ...conversationEvidence, completion_contract: {
+        successful_action_ids: [], failed_action_ids: [], ...conversationEvidence.completion_contract,
+        status: "incomplete", reason: "The claimed artifacts were not verified by the server.",
+      } };
       session.status = "waiting_human";
       session.metadata = {
         ...getSessionMetadataObject(session),
@@ -7326,13 +7009,25 @@ export function createApp(options?: {
         rejected_artifact_ids: guardedArtifactClaims.artifactIds,
       };
     }
-    const incompleteArtifactInvocationIds = guardedArtifactClaims.rejected
+    const verifiedTools = verifiedArtifactTools(input.sessionId, conversationEvidence);
+    const turnDagProposal = findDagProposalCreatedByTurn(input.sessionId, checkpoint.created_at);
+    const turnProposalConformance = turnDagProposal?.metadata?.intent_conformance;
+    const turnProposalConformanceFailed = isPlainObject(turnProposalConformance) &&
+      turnProposalConformance.status === "failed";
+    // Permission/dependency blockers take precedence over generic artifact warnings.
+    const artifactTurnBlocked = conversationEvidence.completion_contract?.status === "blocked";
+    const incompleteArtifactInvocationIds = guardedArtifactClaims.rejected || artifactTurnBlocked
       ? []
-      : unfinishedArtifactPromise(streamedText.trim(), conversationEvidence);
-    const artifactProgressText = /(?:请稍等|稍等一下|正在(?:调用|生成|导出|处理)|我现在(?:开始|马上)|please\s+wait|working\s+on\s+it|(?:now\s+)?(?:starting|generating|exporting|creating)[\s\S]{0,80}(?:file|pdf|docx|pptx|xlsx))/iu.test(streamedText);
-    const artifactPromiseWithoutInvocation = !guardedArtifactClaims.rejected &&
+      : unfinishedArtifactPromise(streamedText.trim(), conversationEvidence, verifiedTools);
+    const artifactProgressText = /(?:请稍等|稍等一下|正在(?:调用|生成|导出|处理)|我现在(?:开始|马上)|please\s+wait|working\s+on\s+it|(?:now\s+)?(?:starting|generating|exporting|creating)[\s\S]{0,80}(?:file|pdf|docx|pptx|xlsx))/iu
+      // Judge only what the Provider said after its last tool call. Opening
+      // narration such as "我现在开始调研…" ahead of a finished answer is not an
+      // unfulfilled promise (session 8wnm9r, Shanghai research node).
+      .test(closingTurnText !== null && streamedText.includes(closingTurnText) ? closingTurnText : streamedText);
+    const artifactPromiseWithoutInvocation = (turnDagProposal?.status !== "review_ready" || turnProposalConformanceFailed) &&
+      !guardedArtifactClaims.rejected && !artifactTurnBlocked &&
       conversationEvidence.response_source === "provider" &&
-      artifactProgressText;
+      artifactProgressText && verifiedTools.size === 0;
     if (incompleteArtifactInvocationIds.length || artifactPromiseWithoutInvocation) {
       const artifactInvocationIds = artifactPromiseWithoutInvocation
         ? getSkillHost().listInvocations(session.workspace_id || "default", session.session_id)
@@ -7358,6 +7053,9 @@ export function createApp(options?: {
         : "The model only returned a preparation or in-progress message without a server-verified artifact. This turn remains incomplete.";
       streamedText = `${streamedText.trim()}\n\n${incompleteNotice}`;
       await input.onDelta(`\n\n${incompleteNotice}`);
+      conversationEvidence = { ...conversationEvidence, completion_contract: {
+        successful_action_ids: [], failed_action_ids: [], ...conversationEvidence.completion_contract, status: "incomplete", reason: incompleteNotice,
+      } };
       session.status = "waiting_human";
       session.metadata = {
         ...getSessionMetadataObject(session),
@@ -7381,7 +7079,7 @@ export function createApp(options?: {
     const providerEvidence = conversationEvidence.response_source === "provider"
       ? conversationEvidence
       : null;
-    const accumulatedToolRounds = (input.accumulatedToolRounds || 0) + (providerEvidence?.tool_rounds || 0);
+    const accumulatedToolRounds = (input.accumulatedToolRounds || 0) + (providerEvidence?.tool_rounds || 0) + artifactRecoveryToolRounds;
     let latestCheckpoint = getTaskCheckpoint(
       input.sessionId,
       checkpoint.checkpoint_id,
@@ -7406,10 +7104,6 @@ export function createApp(options?: {
       ? `${latestCheckpoint.progress_summary}\n${streamedText}`
       : streamedText;
     const checkpointCapabilityProfile = latestCheckpoint.route_profile?.capability_projection.profile;
-    const turnDagProposal = findDagProposalCreatedByTurn(input.sessionId, checkpoint.created_at);
-    const turnProposalConformance = turnDagProposal?.metadata?.intent_conformance;
-    const turnProposalConformanceFailed = isPlainObject(turnProposalConformance) &&
-      turnProposalConformance.status === "failed";
     let finalCheckpoint = latestCheckpoint;
     let taskWasCompleted = false;
     runJsonStorageTransaction(() => {
@@ -7573,6 +7267,7 @@ export function createApp(options?: {
       finalCheckpoint = transitionTaskCheckpoint(latestCheckpoint, {
         status: "waiting_human",
         reason: "waiting_approval",
+        autoResumeEligible: providerEvidence.completion_contract.auto_resume_eligible !== false,
         detail: providerEvidence.completion_contract.reason,
         sourceAssistantMessageId: assistantMessage.message_id,
         progressSummary: checkpointProgress,
@@ -7726,6 +7421,9 @@ export function createApp(options?: {
       checkpoint: finalCheckpoint,
     });
     taskWasCompleted = session.status === "completed";
+    // The stored checklist must agree with the completed checkpoint; it is
+    // what the terminal event, the stream snapshot and the next Turn read.
+    if (finalCheckpoint.status === "completed") settleTaskChecklist(session);
     assertTurnLease();
     saveSession(session);
     if (providerEvidence?.resumed_human_input_action_ids?.length) {
@@ -7842,8 +7540,16 @@ export function createApp(options?: {
 
   function captureAgentDagCoordinationContext(session: SessionRecord): void {
     const context = getRequestAuthContext();
-    if (!context || context.principal.principal_id !== session.created_by) return;
-    session.metadata = { ...getSessionMetadataObject(session), agent_dag_coordination_context: structuredClone(context) };
+    if (!context) return;
+    // Capturing is opportunistic: it stores a member's authority for later DAG
+    // coordination. A turn running under a service identity (checkpoint
+    // recovery after a human reply, startup recovery) has no such authority to
+    // store, and that must not abort the turn itself (session t6auof).
+    let authorized: ReturnType<typeof revalidateInboxContext>;
+    try { authorized = revalidateInboxContext(context, session.session_id); } catch { return; }
+    session.metadata = { ...getSessionMetadataObject(session), agent_dag_coordination_context: structuredClone(authorized) };
+    const recovery = session.metadata.agent_dag_coordination_recovery;
+    if (isPlainObject(recovery) && recovery.code === "coordination_context_missing") delete session.metadata.agent_dag_coordination_recovery;
     saveSession(session);
   }
 
@@ -8237,7 +7943,14 @@ export function createApp(options?: {
     let settleAggregationUsage: (() => void) | null = null;
     const deliveryRequestId = deliveryLease.request_id || `dag-delivery:${dagId}:${dag.state_revision}:${aggregationRun.attempt}`;
     let deliveryStreamStarted = false;
+    const deliveryDelta = createConversationDeltaBuffer(delta => deliveryEvent({ type: "conversation.delta", delta }));
     const deliveryEvent = (payload: Record<string, unknown>) => {
+      if (payload.type === "conversation.interrupted" || payload.type === "conversation.error") {
+        // A fenced/failed delta sink must not prevent the terminal event from
+        // reaching the same stream. Do not flush new text after cancellation.
+        if (signal.aborted) deliveryDelta.dispose();
+        else { try { deliveryDelta.flush(); } catch { deliveryDelta.dispose(); } }
+      } else if (payload.type !== "conversation.delta") deliveryDelta.flush();
       if ((signal.aborted && payload.type !== "conversation.interrupted") || !assertConversationTurnLeaseFence(deliveryLease)) throw new Error("DAG delivery lease was fenced.");
       appendConversationEvent({ workspaceId, sessionId: parentSession.session_id, type: String(payload.type),
         payload: { ...payload, request_id: deliveryRequestId, session_id: parentSession.session_id, agent_dag_id: dagId },
@@ -8392,7 +8105,7 @@ export function createApp(options?: {
             linked_node_run_id: null,
             content: { text: prompt },
           }],
-          responseContract: prompt,
+          responseContract: "Deliver the final answer to the latest request now.",
           fetchImpl: options?.conversation?.fetchImpl,
           firstResponseTimeoutMs: options?.conversation?.firstResponseTimeoutMs,
           allowedToolNames: ["dag_status", "subagent_list", "tool_result_read"],
@@ -8405,9 +8118,10 @@ export function createApp(options?: {
           turnRequestId: deliveryRequestId,
           maxToolRounds: 8,
           signal,
-          onDelta: (delta) => deliveryEvent({ type: "conversation.delta", delta }),
+          onDelta: (delta) => deliveryDelta.push(delta),
           onToolProgress,
         });
+        deliveryDelta.flush();
         generated = { providerEvidence: reply.evidence, assistantMessage: { content: {
           text: reply.text, ...reply.evidence, aggregation_mode: "main_agent",
           artifact_refs: [...new Map([...latestResults.values()].flatMap((result) => result.artifact_refs)
@@ -8673,6 +8387,12 @@ export function createApp(options?: {
         console.warn(`Agent DAG ${dag.dag_id} summary failure notice was not saved:`, noticeError);
       }
       return null;
+    } finally {
+      deliveryDelta.dispose();
+      recordSessionLifecycleMarker(workspaceId, parentSession.session_id, "my_mate.delivery.stream", {
+        "my_mate.dag_id": dagId, "my_mate.stream_chunks": deliveryDelta.metrics.chunks,
+        "my_mate.stream_writes": deliveryDelta.metrics.writes, "my_mate.persistence_ms": deliveryDelta.metrics.persistence_ms,
+      });
     }
   }
 
@@ -8788,7 +8508,7 @@ export function createApp(options?: {
     onDagFinished: async (event) => {
       await finalizeAgentDagChanges(event.workspaceId, event.dagId);
       agentDagCoordinator.wakeAgentDagCoordination(event.workspaceId, event.dagId);
-      await agentDagCoordinator.waitForIdle();
+      await agentDagCoordinator.waitForIdle({ workspaceId: event.workspaceId, dagId: event.dagId });
       await synthesizeAgentDagOutcome(event.workspaceId, event.dagId);
     },
   });
@@ -8808,6 +8528,7 @@ export function createApp(options?: {
   const agentDagSupervisor = new AgentDagSupervisor({
     listDags: listAllAgentDags,
     maxReconciliationChecksPerTick: desktopRuntime ? 2 : undefined,
+    recoveryIntervalMs: 30_000,
     shouldExecute: (dag) => !desktopRuntime || !desktopStartupDagIds.has(dag.dag_id),
     // Desktop must reconcile durable projections so ambiguous historical
     // dispatches become visible review gates. `desktopStartupDagIds` below
@@ -8818,11 +8539,14 @@ export function createApp(options?: {
       const result = await agentDagRunner.run({ workspaceId, dagId });
       return result;
     }),
-    needsReconciliation: (dag) => needsAgentDagReconciliation(dag, {
+    needsReconciliation: (dag) => supersededActiveAgentRuns(dag).length > 0 || needsAgentDagReconciliation(dag, {
       historical: desktopRuntime && desktopStartupDagIds.has(dag.dag_id),
       aggregation: agentDagAggregationProjection, pendingDecision: agentDagDeliveryPendingDecision,
     }),
     reconcile: ({ workspaceId, dagId }) => runWithSystemWorkspaceContext(workspaceId, async () => {
+      if (["completed", "failed", "cancelled"].includes(getAgentDag(workspaceId, dagId)?.status || "")) {
+        repairAgentDagTerminalEvent({ workspaceId, dagId });
+      }
       await reconcileAgentDagCoordination(workspaceId, dagId);
       finalizeAgentDagChanges(workspaceId, dagId);
       await synthesizeAgentDagOutcome(workspaceId, dagId);
@@ -9993,6 +9717,9 @@ export function createApp(options?: {
     const workflowRouteDecision = workflowRouteSelected
       ? { forcedMode: "dynamic" as const, sourceReason: "The user chose to plan this Task as a Workflow." }
       : {};
+    const proposalRevisionRouteDecision = initiallyRouted.intent === "ask_revise" && actionableProposals.some(isEditableDagProposal)
+      ? { forcedMode: "dynamic" as const, sourceReason: "The user is revising an existing durable DAG Proposal; Agent binding details are plan edits, not a new delegated task." }
+      : {};
     const recommendationContinuationRequested = !input.seededGoal &&
       Boolean(input.session.current_goal || getLatestSessionGoal(input.sessionId)) &&
       isExplicitOrchestrationContinuation(input.userText);
@@ -10001,7 +9728,9 @@ export function createApp(options?: {
       /(?:\b(?:recover|recovery|resume|checkpoint|long.?running|durable)\b|恢复|续跑|断点|长任务|持久)/iu.test(priorGoal) &&
       // Reviewing a preview is not an instruction to add a workflow gate,
       // even when the earlier brief mentions database persistence or recovery.
-      /(?:\b(?:add|insert|include)\b[\s\S]{0,64}\b(?:review(?:er)?|approval|checkpoint|human.?gate)\b|(?:增加|新增|加入|添加|补上|设置|安排).{0,32}(?:评审|复核|审核|审批|检查点|review)|(?:\b(?:review|approval)\b|评审|复核|审核|审批).{0,24}(?:\b(?:node|step|gate)\b|节点|关卡|步骤))/iu.test(withoutNegatedReviewRequests(input.userText));
+      // A report can describe an already completed review node. Only an
+      // affirmative insertion request adds a new checkpoint to the workflow.
+      /(?:\b(?:add|insert|include)\b[\s\S]{0,64}\b(?:review(?:er)?|approval|checkpoint|human.?gate)\b|(?:增加|新增|加入|添加|补上|设置|安排).{0,32}(?:评审|复核|审核|审批|检查点|review))/iu.test(withoutNegatedReviewRequests(input.userText));
     const persistedOrchestrationContext = /(?:\b(?:dag|workflow|orchestrat(?:e|ion)|checkpoint|resume|recover|parallel|concurrent|fan.?out|review|approval|durable|long.?running)\b|工作流|编排|流程图|断点|恢复|并行|评审|审核|持久|长任务)/iu.test(
       input.session.current_goal || getLatestSessionGoal(input.sessionId) || "",
     );
@@ -10030,6 +9759,7 @@ export function createApp(options?: {
       ...workflowRouteDecision,
       ...recommendationRouteDecision,
       ...recoveryReviewRouteDecision,
+      ...proposalRevisionRouteDecision,
     });
     const preliminaryDecision = evaluateTurnPolicy(usesTaskContext(initiallyRouted.intent), input.session.current_goal);
     const confirmationTarget = resolveSessionConfirmationTarget(input.sessionId, input.session);
@@ -11353,7 +11083,7 @@ export function createApp(options?: {
       return null;
     }
 
-    session = normalizeLegacyProviderClarificationState(sessionId, session);
+    session = projectSessionAgentDagStatus(normalizeLegacyProviderClarificationState(sessionId, session));
 
     const linkedRunIds = getSessionLinkedRunIds(sessionId);
     const linkedRuns = linkedRunIds
@@ -11734,6 +11464,7 @@ export function createApp(options?: {
   }
 
   function compactPresentationSession(session: SessionRecord): { session: SessionSummaryProjection | SessionRecord; acceptancePending: boolean } {
+    session = projectSessionAgentDagStatus(session);
     const acceptancePending = hasCurrentAgentDagAcceptancePending(session);
     const planningContractBlocked = isPlanningContractFailure(getLatestTaskCheckpoint(session.session_id, session.workspace_id));
     const contract = session.mission_spec_contract;
@@ -11773,9 +11504,45 @@ export function createApp(options?: {
     };
   }
 
+  // Studio asks for the task tree, the compact list and the mission rail
+  // together, and again after most interactions. Each projection used to read
+  // and parse every Session record (tens of MB on a long-lived profile) on
+  // the single request thread, stalling the turn the user was waiting on.
+  // Results are reused until a record they read is written; the age cap covers
+  // writers in other processes, which do not advance this process's revisions.
+  const SESSION_LIST_CACHE_MAX_AGE_MS = 5_000;
+  const sessionListCache = new Map<string, { revision: number; at: number; value: unknown }>();
+  function cachedSessionList<T>(kind: string, filters: SessionListFilters | null, build: () => T, revision: () => number = getSessionListRevision): T {
+    const key = `${kind}:${getActiveWorkspaceId() || ""}:${filters ? JSON.stringify(filters) : ""}`;
+    const hit = sessionListCache.get(key);
+    if (hit && hit.revision === revision() && Date.now() - hit.at < SESSION_LIST_CACHE_MAX_AGE_MS) return hit.value as T;
+    const value = build();
+    if (sessionListCache.size > 64) sessionListCache.clear();
+    // Read the revision after building: a list read may lazily persist
+    // compatibility state, and that write is part of this result.
+    sessionListCache.set(key, { revision: revision(), at: Date.now(), value });
+    return value;
+  }
+  // Read-only: the records are shared between list projections.
+  const sessionsForLists = (): SessionRecord[] => cachedSessionList("records", null, () => listSessions());
+
+  // Turn-internal state that no list renders. It is most of a list response's
+  // bytes, and the coordination context is stored authority that must not be
+  // sent to a client at all.
+  const SESSION_LIST_OMITTED_METADATA = new Set(["mission_spec_contract", "context_working_set_query", "turn_context_log",
+    "conversation_loop_context_snapshot", "context_assembly_metrics", "agent_dag_coordination_context"]);
+  function listCompactSessionSummariesForClient(filters: SessionListFilters) {
+    return cachedSessionList("compact-client", filters, () => listCompactSessionSummaries(filters).map((item) => ({ ...item,
+      metadata: Object.fromEntries(Object.entries(item.metadata).filter(([key]) => !SESSION_LIST_OMITTED_METADATA.has(key))) })));
+  }
+
   function listCompactSessionSummaries(filters: SessionListFilters) {
+    return cachedSessionList("compact", filters, () => buildCompactSessionSummaries(filters));
+  }
+
+  function buildCompactSessionSummaries(filters: SessionListFilters) {
     const query = filters.query?.toLowerCase() || "";
-    return listSessions()
+    return sessionsForLists()
       .filter((session) => sessionMatchesVisibility(session, filters))
       .map((session) => ({ session, presentation: compactPresentationSession(session) }))
       .filter(({ presentation }) => !filters.status || presentation.session.status === filters.status)
@@ -11827,7 +11594,11 @@ export function createApp(options?: {
   }
 
   function listTaskTreeSessionSummaries(filters: SessionListFilters) {
-    return listSessions()
+    return cachedSessionList("task-tree", filters, () => buildTaskTreeSessionSummaries(filters));
+  }
+
+  function buildTaskTreeSessionSummaries(filters: SessionListFilters) {
+    return sessionsForLists()
       .filter((session) => sessionMatchesVisibility(session, filters))
       .map((session) => ({ session, presentation: compactPresentationSession(session) }))
       .filter(({ presentation }) => !filters.status || presentation.session.status === filters.status)
@@ -11849,7 +11620,7 @@ export function createApp(options?: {
           agent_dag_acceptance_pending: presentation.acceptancePending,
           workspace_change_review_pending: compact.status === "waiting_human" && metadata.latest_orchestrator_intent === "workspace_change_review",
           mission_spec_contract: presentation.acceptancePending ? compact.mission_spec_contract || null : null,
-          metadata: { local_project_id: localProjectId, awaiting_user_reply: metadata.awaiting_user_reply === true },
+          metadata: { local_project_id: localProjectId, awaiting_user_reply: metadata.awaiting_user_reply === true, latest_agent_dag_status: metadata.latest_agent_dag_status },
           awaiting_user_reply: metadata.awaiting_user_reply === true,
           workspace_state: {
             stage: typeof workspaceState.stage === "string" ? workspaceState.stage : null,
@@ -11871,6 +11642,11 @@ export function createApp(options?: {
   }
 
   function listMissionItems(filters: SessionListFilters = getDefaultSessionListFilters()): MissionListItem[] {
+    // Mission items also read messages and runs, so any write invalidates them.
+    return cachedSessionList("missions", filters, () => buildMissionItems(filters), getStorageRevision);
+  }
+
+  function buildMissionItems(filters: SessionListFilters): MissionListItem[] {
     // Studio requests the mission rail immediately after Desktop startup.
     // Building a full summary for every historical Session re-reads its
     // complete message/workspace projection and can monopolize the event
@@ -12342,6 +12118,13 @@ export function createApp(options?: {
               artifacts: latestResult?.artifact_refs || [],
               events,
               latest_event_sequence: events.at(-1)?.sequence || 0,
+              run_started_at: run?.started_at || null,
+              run_finished_at: run?.finished_at || null,
+              run_error_code: run?.error_code || null,
+              runtime_budget_seconds: Number.isFinite(Number(task?.budget?.max_runtime_seconds)) && Number(task?.budget?.max_runtime_seconds) > 0
+                ? Number(task?.budget?.max_runtime_seconds)
+                : null,
+              depends_on: [...node.depends_on],
             };
             });
           });
@@ -15091,6 +14874,11 @@ export function createApp(options?: {
       input.session.current_plan_summary = terminal
         ? `Agent DAG ${compiledDag.dag_id} is ${compiledDag.status}.`
         : `Agent DAG ${compiledDag.dag_id} is running.`;
+      const restartingTerminalSession = !terminal && ["failed", "cancelled", "completed"].includes(input.session.status);
+      if (restartingTerminalSession) {
+        input.session.status = "draft";
+        saveSession(input.session, { recovery: true });
+      }
       input.session.status = compiledDag.status === "completed"
         ? "completed"
         : compiledDag.status === "failed"
@@ -16272,24 +16060,23 @@ export function createApp(options?: {
     const scopeKind = getSingleParam(req.query.scope_kind) || undefined;
     const kind = getSingleParam(req.query.kind) || undefined;
     const limit = Number(getSingleParam(req.query.limit) || 100);
+    const offset = Number(getSingleParam(req.query.offset) || 0);
     if (
       (status && !["active", "superseded", "expired", "deleted", "all"].includes(status)) ||
       (scopeKind && !["user", "workspace", "project", "agent"].includes(scopeKind)) ||
       (kind && !isMemoryKind(kind)) ||
-      !Number.isFinite(limit) || limit < 1 || limit > 500
+      !Number.isSafeInteger(limit) || limit < 1 || limit > 500 || !Number.isSafeInteger(offset) || offset < 0
     ) {
       return res.status(400).json({ code: "invalid_request", message: "Memory filters are invalid." });
     }
-    return res.json({
-      items: listMemories({
+    return res.json(listMemoryPage({
         status: status as MemoryListFilters["status"],
         scopeKind: scopeKind as MemoryListFilters["scopeKind"],
         scopeId: getSingleParam(req.query.scope_id) || undefined,
         kind: kind as MemoryListFilters["kind"],
         query: getSingleParam(req.query.query) || undefined,
         limit,
-      }),
-    });
+      }, offset));
   });
 
   app.get("/api/memory-settings", (_req: Request, res: Response) => {
@@ -16308,32 +16095,14 @@ export function createApp(options?: {
   });
 
   app.get("/api/memory-observability", (_req: Request, res: Response) => {
-    return res.json(getMemoryObservability());
+    return res.json({ ...getMemoryObservability(), review_queue: getMemoryReviewQueueStatus() });
   });
 
   app.get("/api/memory-intelligence/evaluation", (_req: Request, res: Response) => {
     return res.json(evaluateConversationIntentRouter());
   });
 
-  app.get("/api/memory-maintenance", (_req: Request, res: Response) => {
-    return res.json({ last_run: getLastMemoryMaintenance() });
-  });
-
-  app.post("/api/memory-maintenance", (_req: Request, res: Response) => {
-    try {
-      return res.json(runMemoryMaintenance());
-    } catch (error) {
-      return res.status(503).json({
-        code: "memory_maintenance_failed",
-        message: error instanceof Error ? error.message : "Memory maintenance failed.",
-      });
-    }
-  });
-
-  app.post("/api/memory-maintenance/sweep", (_req: Request, res: Response) => {
-    const result = runMemoryMaintenanceSweep({ dueOnly: false });
-    return res.status(result.failed_workspaces.length ? 207 : 200).json(result);
-  });
+  registerMemoryMaintenanceRoutes(app);
 
   app.get("/api/memory-operations", (_req: Request, res: Response) => {
     try {
@@ -16444,28 +16213,6 @@ export function createApp(options?: {
     }
   });
 
-  app.get("/api/memory-retrieval/status", (_req: Request, res: Response) => {
-    try {
-      return res.json(getMemoryRetrievalIndexStatus());
-    } catch (error) {
-      return res.status(503).json({
-        code: "memory_retrieval_unavailable",
-        message: error instanceof Error ? error.message : "Memory retrieval is unavailable.",
-      });
-    }
-  });
-
-  app.post("/api/memory-retrieval/rebuild", (_req: Request, res: Response) => {
-    try {
-      const records = rebuildMemoryRetrievalIndex();
-      return res.json({ records, status: getMemoryRetrievalIndexStatus() });
-    } catch (error) {
-      return res.status(503).json({
-        code: "memory_retrieval_rebuild_failed",
-        message: error instanceof Error ? error.message : "Memory retrieval rebuild failed.",
-      });
-    }
-  });
 
   app.get("/api/memory-knowledge/status", (_req: Request, res: Response) => {
     return res.json(getMemoryKnowledgeProviderStatus());
@@ -17764,7 +17511,7 @@ export function createApp(options?: {
     getSingleParam,
     buildSessionListFilters,
     listSessionSummaries,
-    listCompactSessionSummaries,
+    listCompactSessionSummaries: listCompactSessionSummariesForClient,
     listTaskTreeSessionSummaries,
     getStorageRevision,
     buildSessionSummary,
@@ -17775,6 +17522,7 @@ export function createApp(options?: {
     getLatestTaskCheckpoint,
     getTaskCheckpointSessionAggregate,
     sessionExists: (sessionId) => Boolean(getSession(sessionId)),
+    getSessionLifecycleTrace: (sessionId, options) => readSessionLifecycleTrace(getSession(sessionId)!.workspace_id || "default", sessionId, options),
     listSessionMessagePage,
     buildSessionThreadMessages,
     stripMessageReasoningContent,
@@ -18716,9 +18464,12 @@ export function createApp(options?: {
     const versions = listGeneratedArtifactVersions(sessionId, artifact);
     const versionIndex = versions.findIndex((item) => item.attachment_id === artifact.attachment_id);
     const previousArtifact = versionIndex > 0 ? versions[versionIndex - 1] : null;
+    const workerAction = typeof artifact.metadata?.artifact_worker_action_id === "string"
+      ? getConversationAction(sessionId, artifact.metadata.artifact_worker_action_id) : null;
     const spreadsheetPreview = typeof artifact.metadata?.generated_spreadsheet_preview_json === "string"
       ? parseSpreadsheetPayload(artifact.metadata.generated_spreadsheet_preview_json)
-      : null;
+      : workerAction?.tool_name === "spreadsheet_create" && workerAction.status === "succeeded" && workerAction.result?.artifact_id === artifactId
+        ? parseSpreadsheetPayload(JSON.stringify(workerAction.arguments.sheets ? { sheets: workerAction.arguments.sheets } : workerAction.arguments.sheet)) : null;
     const hasPdfPreview =
       artifact.mime_type?.toLowerCase() === "application/pdf" ||
       (typeof artifact.metadata?.generated_preview_pdf_base64 === "string" &&
@@ -19012,6 +18763,17 @@ export function createApp(options?: {
         code: "not_found",
         message: "Session not found.",
       });
+    }
+
+    if (session.metadata.subagent === true && typeof session.metadata.agent_dag_id === "string" && typeof session.metadata.agent_task_id === "string") {
+      try {
+        const handle = await queueSessionAgentInstruction({ session, workspaceId: getActiveWorkspaceId() || "default",
+          instruction: req.body.content.trim(), idempotencyKey: `human:${req.get("x-request-id") || randomUUID()}` }, subagentProvider);
+        return res.status(202).json({ accepted: true, kind: "subagent_instruction", ...handle });
+      } catch (error) {
+        return res.status(409).json({ code: (error as { code?: string }).code || "subagent_instruction_failed",
+          message: error instanceof Error ? error.message : "The delegated task could not accept this instruction." });
+      }
     }
 
     let unifiedBaselineMessageCount = 0;
@@ -20730,13 +20492,18 @@ export function createApp(options?: {
         message: "confirmed_by must be a string and start must be a boolean when provided.",
       });
     }
-    const confirmed = await confirmSessionDagProposal({
-      sessionId,
-      proposalId,
-      confirmedBy: proposalApprovalActor(),
-      start: req.body.start === true,
-    });
-    return res.status(confirmed.status).json(confirmed.body);
+    try {
+      const confirmed = await confirmSessionDagProposal({
+        sessionId,
+        proposalId,
+        confirmedBy: proposalApprovalActor(),
+        start: req.body.start === true,
+      });
+      return res.status(confirmed.status).json(confirmed.body);
+    } catch (error) {
+      return sendDomainError(res, error, { code: "dag_proposal_confirmation_failed", message: "The reviewed proposal could not be started.",
+        httpStatus: 409, retryable: false, severity: "error", remediation: "Review the saved proposal and current task state before retrying.", domain: "orchestration" });
+    }
 
   });
 

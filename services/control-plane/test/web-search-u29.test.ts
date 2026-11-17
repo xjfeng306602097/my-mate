@@ -46,8 +46,8 @@ test("search engines share one deadline and retain timeout receipts before the o
       throw new WebNetworkError("web_request_timeout", "Fixture network deadline reached.");
     });
     const found = await searchWeb("四姑娘山 11月 天气", 6);
-    assert.deepEqual(timeouts, [8_000, 8_000, 8_000, 1_000]);
-    assert.equal(nowMs, 125_000);
+    assert.deepEqual(timeouts, [6_000, 6_000, 2_000]);
+    assert.equal(nowMs, 114_000);
     assert.equal(found.ok, false);
     assert.equal(found.code, "web_search_unavailable");
     assert.ok((found.attempts as Array<{ code: string }>).every(attempt => attempt.code === "web_request_timeout"));
@@ -55,6 +55,8 @@ test("search engines share one deadline and retain timeout receipts before the o
 });
 
 test("pages that match only the city, or nothing, are not search results", () => {
+  assert.equal(hasUsableSearchResults("site:gov.cn filetype:pdf inurl:recruit 广州 算法 薪资", [result("广州算法工程师薪资公告")]), true);
+  assert.equal(hasUsableSearchResults("site:gov.cn 广州 算法 薪资", [result("广州城市介绍")]), false);
   const salary = "上海 程序员 薪资 2025 报告";
   assert.equal(hasUsableSearchResults(salary, [result("上海市_百度百科"), result("上海市人民政府"), result("上海旅游必去十大景点游玩攻略")]), false);
   assert.equal(hasUsableSearchResults("广州 程序员 薪资 2025 5-10年经验", [
@@ -175,7 +177,8 @@ test("when every engine is off-topic the Agent is told search is degraded", with
   assert.equal(found.ok, false);
   assert.equal(found.code, "web_search_unavailable");
   assert.deepEqual(found.results, []);
-  assert.match(String(found.message), /search is degraded right now/u);
+  assert.equal(found.query_refinement_available, true);
+  assert.match(String(found.message), /one shorter query/u);
   assert.match(String(found.message), /web_fetch/u);
 }));
 
@@ -185,6 +188,23 @@ test("a valid empty search remains no_results and permits a different query", wi
   assert.equal(found.ok, true);
   assert.equal(found.search_status, "no_results");
   assert.equal(found.code, undefined);
+}));
+
+test("automatic search tries the second configured API when the first is unavailable", withAutomaticSearch(async () => {
+  process.env.BRAVE_SEARCH_API_KEY = "fixture-brave";
+  process.env.TAVILY_API_KEY = "fixture-tavily";
+  const requested: string[] = [];
+  setWebRequestForTests(async input => {
+    const url = String(input.url);
+    requested.push(new URL(url).hostname);
+    if (url.includes("brave")) throw new WebNetworkError("web_request_timeout", "Fixture timeout");
+    assert.equal(new URL(url).hostname, "api.tavily.com");
+    return { url, status: 200, headers: { "content-type": "application/json" }, body: Buffer.from(JSON.stringify({ results: [
+      { title: "广州 AI 工程师薪酬报告", url: "https://sources.example/report", content: "真实来源线索" },
+    ] })) };
+  });
+  assert.equal((await searchWeb("广州 AI 工程师 薪酬", 5)).provider, "tavily");
+  assert.deepEqual(requested, ["api.search.brave.com", "api.tavily.com"]);
 }));
 
 

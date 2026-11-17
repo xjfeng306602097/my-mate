@@ -35,6 +35,8 @@ export function renameWithRetry(sourcePath: string, targetPath: string): void {
 
 export interface JsonStorageBackend {
   readonly kind: string;
+  /** Cheap invalidation token; includes writes committed by other SQLite connections. */
+  readRevision?(): string | null;
   /** Releases process-local resources when a temporary backend is discarded. */
   dispose?(): void;
   ensureDir(dirPath: string): void;
@@ -79,6 +81,22 @@ const STORAGE_INSTANCE_EPOCH = randomUUID();
 let storageRevision = 0;
 export function getStorageRevision(): number {
   return storageRevision;
+}
+// Narrower signal for the Session list projections. They read Session
+// records and the task state around them (checkpoints, DAGs, gates,
+// approvals, change sets), never the append-only event logs. Those logs are
+// written many times a second while a turn streams, so they are the only
+// writes excluded here: anything else still invalidates a cached list.
+let sessionListRevision = 0;
+export function getSessionListRevision(): number {
+  return sessionListRevision;
+}
+// Counted before the compatibility-write gate: a store that has cut over to
+// the relational primary still changed the record even when this JSON
+// projection write is suppressed.
+const SESSION_LIST_UNRELATED_WRITE = /(?:^|[\\/])(?:conversation-events|agent-run-events|agent-dag-events|mission-materializer-events|audit-events|web-sources)(?:[\\/]|$)/u;
+function noteSessionListMutation(filePath: string): void {
+  if (!SESSION_LIST_UNRELATED_WRITE.test(filePath)) sessionListRevision += 1;
 }
 function bumpStorageRevision(): void {
   storageRevision += 1;
@@ -250,6 +268,7 @@ class FileJsonStorageBackend implements JsonStorageBackend {
   }
 
   writeJson(filePath: string, data: unknown): void {
+    noteSessionListMutation(filePath);
     if (shouldSuppressCompatibilityMutation(filePath)) return;
     bumpStorageRevision();
     if (this.pendingOperations) {
@@ -277,6 +296,7 @@ class FileJsonStorageBackend implements JsonStorageBackend {
   }
 
   removeJson(filePath: string): void {
+    noteSessionListMutation(filePath);
     if (shouldSuppressCompatibilityMutation(filePath)) return;
     bumpStorageRevision();
     if (this.pendingOperations) {
@@ -1070,6 +1090,7 @@ function detectPythonCommand(): string {
 }
 
 class SqliteJsonStorageBackend implements JsonStorageBackend {
+  private readonly readRevisionEpoch = randomUUID();
   readonly kind = "sqlite";
   private pendingOperations: Map<string, PendingJsonOperation> | null = null;
 
@@ -1107,6 +1128,13 @@ class SqliteJsonStorageBackend implements JsonStorageBackend {
       helper_mode: this.helperMode,
       requires_experimental_sqlite_flag: this.nodeHelper && !this.nodeDatabase,
     };
+  }
+
+  readRevision(): string | null {
+    // Pending reads may roll back without another revision increment.
+    if (!this.nodeDatabase || this.pendingOperations || activeWorkflowRuntimeTransactionDatabase(this.dbPath)) return null;
+    const version = this.nodeDatabase.prepare("PRAGMA data_version").get() as { data_version: number };
+    return `${this.readRevisionEpoch}:${storageRevision}:${version.data_version}`;
   }
 
   dispose(): void {
@@ -1254,6 +1282,7 @@ class SqliteJsonStorageBackend implements JsonStorageBackend {
   }
 
   writeJson(filePath: string, data: unknown): void {
+    noteSessionListMutation(filePath);
     if (shouldSuppressCompatibilityMutation(filePath)) return;
     bumpStorageRevision();
     if (this.pendingOperations) {
@@ -1270,6 +1299,7 @@ class SqliteJsonStorageBackend implements JsonStorageBackend {
   }
 
   removeJson(filePath: string): void {
+    noteSessionListMutation(filePath);
     if (shouldSuppressCompatibilityMutation(filePath)) return;
     bumpStorageRevision();
     if (this.pendingOperations) {

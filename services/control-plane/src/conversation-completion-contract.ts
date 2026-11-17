@@ -48,8 +48,8 @@ export function normalizePersistedCompletionContract(
     : "This legacy checkpoint has an incomplete persisted completion contract.";
   const successfulActionIds = persistedActionIds(persisted.successful_action_ids);
   const failedActionIds = persistedActionIds(persisted.failed_action_ids);
-  const resolvedProposalIds = status === "incomplete" && finishReason === "stop" && sessionId &&
-    LEGACY_UNRESOLVED_ACTION_FAILURE.test(reason) && failedActionIds.length > 0
+  const resolvedProposalIds = (status === "blocked" || status === "incomplete" && LEGACY_UNRESOLVED_ACTION_FAILURE.test(reason)) && finishReason === "stop" && sessionId &&
+    failedActionIds.length > 0
     ? resolvedProposalValidationActionIds(sessionId, failedActionIds, successfulActionIds) : new Set<string>();
   const proposalValidationRepaired = failedActionIds.length > 0 && resolvedProposalIds.size === failedActionIds.length;
   const legacyProjectionOnlyFailure =

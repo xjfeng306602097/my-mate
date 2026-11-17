@@ -1,6 +1,20 @@
 const ACTIVE_DAG_STATUSES = new Set(["running", "waiting_human"]);
 const SETTLED_AGGREGATION_STATUSES = new Set(["completed", "failed"]);
 
+export async function loadAgentDagEvents(request, dagId, previous = [], isCurrent = () => true) {
+  const events = new Map(previous.map(event => [event.sequence, event]));
+  let cursor = previous.at(-1)?.sequence || 0;
+  while (isCurrent()) {
+    const page = await request(`/api/agent-dags/${encodeURIComponent(dagId)}/events?limit=100&after_sequence=${cursor}`);
+    for (const event of page.items || []) events.set(event.sequence, event);
+    if (!page.has_more) break;
+    const next = Number(page.next_after_sequence);
+    if (!Number.isSafeInteger(next) || next <= cursor) throw new Error("Agent DAG event cursor did not advance.");
+    cursor = next;
+  }
+  return [...events.values()].sort((left, right) => left.sequence - right.sequence);
+}
+
 export function mergeAgentDagSummary(items, dag) {
   const summaries = Array.isArray(items) ? items : [];
   if (!dag?.dag_id) return summaries;

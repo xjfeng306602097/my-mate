@@ -842,6 +842,14 @@ export interface AgentDelegationProjection {
   artifacts: AgentArtifactReference[];
   events: AgentRunEventRecord[];
   latest_event_sequence: number;
+  /** Agent run start time; drives live elapsed timers in Studio. */
+  run_started_at?: string | null;
+  /** Task runtime budget in seconds (task.budget.max_runtime_seconds). */
+  runtime_budget_seconds?: number | null;
+  run_finished_at?: string | null;
+  run_error_code?: string | null;
+  /** Upstream node ids this node waits on. */
+  depends_on?: string[];
 }
 
 export interface SessionWorkspaceChangeProjection {
@@ -2620,6 +2628,7 @@ export type AgentDagEventType =
   | "node.workspace_runtime_required"
   | "node.workspace_runtime_restored"
   | "node.provider_configuration_restored"
+  | "node.runtime_budget_resolved"
   | "node.dispatch_receipt_abandoned"
   | "node.completed"
   | "node.completion.incomplete"
@@ -3007,6 +3016,7 @@ export interface AgentDagRecord {
   team_id: string | null;
   title: string;
   objective: string;
+  research_acceptance?: import("./agent-research-acceptance.js").ResearchAcceptanceContract | null;
   execution_contract?: ExecutionContract | null;
   status: SharedAgentDagStatus;
   /** Structured reason and resume action when the DAG is waiting for a person. */
@@ -3315,6 +3325,8 @@ export type ConversationActionRiskLevel = "T0" | "T1" | "T2" | "T3";
 export type ConversationActionStatus = "running" | "unknown" | "succeeded" | "failed" | "pending_approval" | "waiting_input";
 
 export interface ConversationActionRecord {
+  /** Existing Task sandbox-write grant used for isolated artifact creation. */
+  workspace_authorization?: { binding_id: string; owner_session_id: string };
   human_review_job?: {
     gate_id: string;
     intent: "discuss" | "continue" | "defer";

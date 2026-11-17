@@ -26,13 +26,28 @@ test("workspace path guard rejects traversal and symlink reads/writes", () => {
   }
 });
 
-test("guarded writes create missing parents and replace ordinary files atomically", () => {
+test("guarded writes create missing parents and replace ordinary files atomically", { skip: process.platform !== "win32" && process.platform !== "linux" }, () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "my-mate-path-write-"));
   try {
     const target = writeFileGuarded(root, "nested/result.txt", "hello");
     assert.equal(fs.readFileSync(target, "utf8"), "hello");
     writeFileGuarded(root, "nested/result.txt", "updated");
     assert.equal(fs.readFileSync(target, "utf8"), "updated");
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("unsupported native guarded writers fail closed without creating or replacing files", { skip: process.platform === "win32" || process.platform === "linux" }, () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "my-mate-unsupported-write-"));
+  try {
+    fs.writeFileSync(path.join(root, "existing.txt"), "original");
+    for (const relative of ["existing.txt", "nested/result.txt"]) {
+      assert.throws(() => writeFileGuarded(root, relative, "must not be written"),
+        (error: unknown) => (error as { code?: string }).code === "workspace_guarded_write_unsupported");
+    }
+    assert.equal(fs.readFileSync(path.join(root, "existing.txt"), "utf8"), "original");
+    assert.deepEqual(fs.readdirSync(root), ["existing.txt"]);
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }

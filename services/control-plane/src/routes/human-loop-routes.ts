@@ -5,7 +5,7 @@ import { getAgentDag, getAgentDagGate, getAgentTask, listAgentDags } from "../ag
 import { getAgentRun } from "../agent-runtime-store.js";
 import { getConversationAction, listConversationActions, saveConversationAction } from "../conversation-action-store.js";
 import { acquireConversationTurnLease, releaseConversationTurnLease } from "../conversation-turn-lease-store.js";
-import { publicHumanQuestion, recordHumanReply } from "../human-input.js";
+import { humanQuestionAnswerable, publicHumanQuestion, recordHumanReply } from "../human-input.js";
 import { enqueueHumanReview, pendingHumanReviews, processHumanReview, publicHumanReview } from "../human-review-service.js";
 import { pendingHumanLoopSessions, settleHumanLoop } from "../human-loop-outbox.js";
 import { humanInputContinuation } from "../human-input.js";
@@ -63,7 +63,7 @@ export function registerHumanLoopRoutes(app: Express, options: {
   };
   app.locals.recoverHumanLoop = recover;
 
-  const ownedSessions = (sessionId: string, workspaceId: string): string[] => [sessionId, ...listAgentDags(workspaceId, sessionId)
+  const ownedSessions = (sessionId: string, workspaceId: string, dags = listAgentDags(workspaceId, sessionId)): string[] => [sessionId, ...dags
     .flatMap(dag => dag.nodes.map(node => getAgentTask(workspaceId, node.task_id)?.assigned_agent_run_id))
     .flatMap(runId => { const run = runId ? getAgentRun(runId) : null; return run?.session_id ? [run.session_id] : []; })];
 
@@ -72,9 +72,19 @@ export function registerHumanLoopRoutes(app: Express, options: {
     const sessionId = String(req.params.sessionId);
     const session = getSession(sessionId);
     if (!session || session.workspace_id !== workspaceId) return res.status(404).json({ code: "session_not_found" });
-    const questions = [...new Set(ownedSessions(sessionId, workspaceId))].flatMap(ownerId => listConversationActions(ownerId)
-      .filter(action => action.human_input && ["waiting", "deferred", "queued"].includes(action.human_input.state)).map(publicHumanQuestion));
-    return res.json({ requests: [...questions, ...pendingHumanReviews(workspaceId, sessionId).map(({ dag, gate }) => publicHumanReview(dag, gate))] });
+    // Offer only questions the respond route below would accept; an answered
+    // one (queued) stays visible while its continuation is processed.
+    // This route is polled by every open Task. Listing the workspace's DAGs
+    // parses all of them, so do it once for both the questions and reviews.
+    const dags = listAgentDags(workspaceId, sessionId);
+    const questions = [...new Set(ownedSessions(sessionId, workspaceId, dags))].flatMap(ownerId => {
+      const checkpoint = getLatestTaskCheckpoint(ownerId, workspaceId);
+      return listConversationActions(ownerId)
+        .filter(action => action.human_input && (action.human_input.state === "queued" ||
+          ["waiting", "deferred"].includes(action.human_input.state) && humanQuestionAnswerable(action.action_id, checkpoint)))
+        .map(publicHumanQuestion);
+    });
+    return res.json({ requests: [...questions, ...pendingHumanReviews(workspaceId, sessionId, dags).map(({ dag, gate }) => publicHumanReview(dag, gate))] });
   });
 
   app.post("/api/sessions/:sessionId/human-interactions/:requestId/respond", (req, res) => {
@@ -103,9 +113,8 @@ export function registerHumanLoopRoutes(app: Express, options: {
       const owner = getSession(ownerId)!;
       const question = getConversationAction(ownerId, requestId);
       const checkpoint = getLatestTaskCheckpoint(ownerId, workspaceId);
-      if (question?.human_input?.response?.idempotency_key !== input.idempotency_key && checkpoint &&
-        (checkpoint.reason !== "waiting_input" || !checkpoint.provider_state?.action_ids.includes(requestId))) {
-        return res.status(409).json({ code: "human_input_stale", message: "This question is no longer the active Agent turn." });
+      if (question?.human_input?.response?.idempotency_key !== input.idempotency_key && !humanQuestionAnswerable(requestId, checkpoint)) {
+        return res.status(409).json({ code: "human_input_stale", message: "The conversation has moved on since this question was asked, so this answer was not sent. Reply in the chat instead." });
       }
       if (owner.metadata.subagent === true) {
         const childDag = typeof owner.metadata.agent_dag_id === "string" ? getAgentDag(workspaceId, owner.metadata.agent_dag_id) : null;

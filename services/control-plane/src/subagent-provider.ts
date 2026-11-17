@@ -88,6 +88,8 @@ export interface SubagentFollowupInput {
   instruction: string;
   idempotencyKey: string;
   reason?: string;
+  /** Main Agent coordination steering; see AgentTaskInstruction.origin. */
+  origin?: "coordination";
 }
 
 export interface SubagentInterruptInput {
@@ -377,14 +379,24 @@ export class AgentDagSubagentProvider implements SubagentProvider {
     if (instruction.length > 32_000) throw Object.assign(new Error("Subagent instruction exceeds 32000 characters."), { code: "subagent_instruction_too_large" });
     const idempotencyKey = assertNonEmpty(input.idempotencyKey, "idempotencyKey");
     const messageIdempotencyKey = `subagent.followup:${idempotencyKey}`;
-    if (listAgentMessages(input.workspaceId, dag.dag_id).some((message) => message.idempotency_key === messageIdempotencyKey)) {
+    const existingInstruction = listAgentMessages(input.workspaceId, dag.dag_id).find(message => message.idempotency_key === messageIdempotencyKey);
+    if (existingInstruction) {
+      if (existingInstruction.task_id !== task.task_id || existingInstruction.payload.instruction !== instruction) {
+        throw Object.assign(new Error("Instruction request id conflicts with its original task or content."), { code: "subagent_instruction_conflict" });
+      }
       return handleFor(dag, task);
     }
     if (pendingAgentTaskInstructions(task).length >= 32) throw Object.assign(new Error("Subagent instruction queue is full."), { code: "subagent_instruction_queue_full" });
     let currentDag = dag;
     runJsonStorageTransaction(() => {
       Object.assign(task, getAgentTask(input.workspaceId, task.task_id));
-      if (listAgentMessages(input.workspaceId, dag.dag_id).some((message) => message.idempotency_key === messageIdempotencyKey)) return;
+      const existing = listAgentMessages(input.workspaceId, dag.dag_id).find(message => message.idempotency_key === messageIdempotencyKey);
+      if (existing) {
+        if (existing.task_id !== task.task_id || existing.payload.instruction !== instruction) {
+          throw Object.assign(new Error("Instruction request id conflicts with its original task or content."), { code: "subagent_instruction_conflict" });
+        }
+        return;
+      }
       if (["completed", "cancelled", "skipped"].includes(task.status)) throw Object.assign(new Error("A terminal Subagent task cannot receive a follow-up."), { code: "subagent_task_terminal" });
       if (pendingAgentTaskInstructions(task).length >= 32) throw Object.assign(new Error("Subagent instruction queue is full."), { code: "subagent_instruction_queue_full" });
       if (task.status === "blocked" || task.status === "failed") {
@@ -393,7 +405,8 @@ export class AgentDagSubagentProvider implements SubagentProvider {
         Object.assign(task, getAgentTask(input.workspaceId, task.task_id));
       }
       const receivedAt = nowIso();
-      const queued: AgentTaskInstruction = { instruction, received_at: receivedAt, idempotency_key: idempotencyKey };
+      const queued: AgentTaskInstruction = { instruction, received_at: receivedAt, idempotency_key: idempotencyKey,
+        ...(input.origin === "coordination" ? { origin: "coordination" } : {}) };
       task.context = {
         ...task.context,
         pending_followups: [...(Array.isArray(task.context.pending_followups) ? task.context.pending_followups : []), queued],

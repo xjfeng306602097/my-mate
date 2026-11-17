@@ -193,6 +193,12 @@
   background: transparent;
 }
 
+/* Keep the conversation tools from covering the child task's return button. */
+.task-shell-active .task-conversation-rail.has-parent-task > .task-conversation-rail-header {
+  position: static;
+  padding: 6px 16px;
+}
+
 .task-shell-active .task-conversation-title-row {
   min-height: 0;
 }
@@ -330,7 +336,7 @@
 }
 
 .task-shell-active .task-conversation-rail.has-parent-task {
-  grid-template-rows: auto minmax(0, 1fr);
+  grid-template-rows: auto auto minmax(0, 1fr);
 }
 
 /* Task panel: "Next step" is the first collapsible section. */

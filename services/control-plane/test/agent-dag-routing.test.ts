@@ -611,7 +611,7 @@ test("delegated retries receive authoritative runtime capabilities without repla
     const child = getSession(input.sessionId)!;
     return { session: child, assistantMessage: createSessionMessage({ session_id: child.session_id, role: "orchestrator", kind: "text", content: { text: "Workspace verification completed." } }) };
   } });
-  assert.equal((await runner.run({ workspaceId: "default", dagId: dag.dag_id })).status, "completed");
+  assert.equal((await runner.run({ workspaceId: "default", dagId: dag.dag_id })).status, "completed", JSON.stringify(getAgentDag("default", dag.dag_id)?.nodes.map(node => node.metadata)));
 });
 
 test("latest route indexes remain correct beyond the public 1000-event page", () => {

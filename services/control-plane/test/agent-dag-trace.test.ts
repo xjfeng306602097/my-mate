@@ -15,6 +15,18 @@ const run = (id: string, second: number, metadata: Record<string, unknown> = {})
 const usage = (count: number) => ({ source: "session_checkpoint_aggregate", input_tokens: count, output_tokens: 10,
   input_token_accounting: "reported", output_token_accounting: "reported", cache_read_tokens: 0, cache_write_tokens: 0 });
 
+test("source effectiveness counts distinct acceptance evidence instead of every successful page read", () => {
+  const url = "https://jobs.example/detail/1?original=1";
+  const sourceDag = { ...dag, nodes: [{ node_id: "city", status: "completed", depends_on: [], metadata: { research_acceptance: { criteria: [{ evidence_keys: [url] }] } } }] } as unknown as AgentDagRecord;
+  const action = (id: string, source: string) => ({ workspace_id: "one", session_id: "city", action_id: id, tool_name: "web_fetch",
+    status: "succeeded", result: { url: source } }) as unknown as ConversationActionRecord;
+  const report = agentDagTraceProjection({ dag: sourceDag, runs: [run("city", 20)], gates: [], originalEstimate: estimateDagCost(dag), actions: [action("one", url), action("duplicate", url), action("lead", "https://jobs.example/search")] });
+  assert.equal(report.effectiveness.source_read_calls, 3);
+  assert.equal(report.effectiveness.verified_source_count, 1);
+  assert.equal(report.effectiveness.verified_source_read_ratio, 1 / 3);
+  assert.equal(report.effectiveness.successful_tool_call_ratio, 1);
+});
+
 test("trace filters workspace boundaries, deduplicates checkpoints by time, and excludes virtual supervision", () => {
   const newest = { ...run("new", 50, { usage_summary: usage(150), orchestration_phase: "reduce" }), session_id: "child", attempt: 2, execution_origin: "replay" } as AgentRunRecord;
   const old = { ...run("old", 20, { usage_summary: usage(100) }), session_id: "child" };

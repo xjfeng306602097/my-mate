@@ -25,6 +25,22 @@ const legacyRun = (id: string, status: "completed" | "failed") => ({
   session_id: undefined,
 } as RunRecord & { session_id?: undefined });
 
+test("latency percentiles use observed durations and latest terminal outcomes", () => {
+  const sessions = Array.from({ length: 20 }, (_, index) => session(`p${index}`));
+  const runs = sessions.map((value, index) => run(value.latest_run_id!, value.session_id, "completed", {
+    finished_at: new Date(Date.parse("2026-08-27T00:00:00Z") + (index + 1) * 1000).toISOString() }));
+  const obsoleteFailure = run("old-failure", sessions[0]!.session_id, "failed");
+  const metric = buildExecutionEffectivenessComparison(sessions, [obsoleteFailure, ...runs]).metrics[0]!;
+  assert.equal(metric.success_rate, 1);
+  assert.equal(metric.duration_ms_p50, 10000);
+  assert.equal(metric.duration_ms_p95, 19000);
+  assert.equal(metric.duration_observed_samples, 20);
+  runs[0]!.finished_at = "invalid";
+  const partial = buildExecutionEffectivenessComparison(sessions, runs);
+  assert.equal(partial.metrics[0]!.duration_observed_samples, 19);
+  assert.ok(partial.data_quality_gate.routes.direct.reasons.includes("duration_data_incomplete"));
+});
+
 test("observed route ignores recommendations, empty delegation lists and stale historical DAGs", () => {
   const result = buildExecutionEffectivenessComparison([
     session("recommended", { orchestration_decision: { recommended_shape: "durable_dag" } }),

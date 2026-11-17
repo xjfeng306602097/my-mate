@@ -10,7 +10,7 @@ import {
   listMemories,
   listMemoryCandidates,
 } from "../src/memory-store.js";
-import { createMemoryOverlay, freezeTurnMemoryContext } from "../src/memory-activation-store.js";
+import { createMemoryOverlay, freezeTurnMemoryContext, revokeMemoryOverlay } from "../src/memory-activation-store.js";
 import { getCapabilityPluginHost } from "../src/plugin-host.js";
 import { updateMemorySettings } from "../src/memory-settings-store.js";
 import { ensureCoreMemorySnapshot } from "../src/memory-snapshot-store.js";
@@ -19,6 +19,7 @@ import { getJsonStorageBackend } from "../src/storage-backend.js";
 import { runWithSystemWorkspaceContext } from "../src/request-security.js";
 import { createSessionMessage } from "../src/session-message-store.js";
 import { createSession } from "../src/session-store.js";
+import { saveTaskWorkspace } from "../src/task-workspace-store.js";
 import type { AgentBindingSnapshot, AutopilotMode, SessionRecord } from "../src/types.js";
 import { resetTestRoot } from "./helpers.js";
 
@@ -360,4 +361,64 @@ test("Agent rebinding excludes queued overlays and invalidates frozen Agent cont
     prompt: "test",
   });
   assert.equal(disabled.snapshot.entries.some((entry) => entry.memory_id === alphaMemory.memory_id), false);
+});
+
+for (const policy of ["workspace", "agent"] as const) test(`disabling ${policy} automatic recall invalidates the same turn without dropping its explicit next-turn overlay`, () => {
+  resetTestRoot();
+  const session = createSession({ title: "Recall policy change", created_by: "memory-user" });
+  const automatic = createMemory({ content: "Recall-only launch lesson.", kind: "lesson" });
+  const manual = createMemory({ content: "Explicitly selected launch lesson.", kind: "lesson" });
+  createMemoryOverlay({ session, memoryId: manual.memory_id, mode: "next_turn" });
+  const input = {
+    session, sourceUserMessageId: "same-turn", providerConnectionId: null, model: null, coreEntries: [], prompt: "launch",
+    automaticEntries: [{ memory_id: automatic.memory_id, memory_version: automatic.version, source: "automatic_recall" as const,
+      scope_kind: automatic.scope_kind, scope_id: automatic.scope_id, kind: automatic.kind, sensitivity: "normal" as const,
+      content: automatic.content, content_digest: "launch-lesson" }],
+  };
+  const first = freezeTurnMemoryContext(input);
+  assert.equal(first.snapshot.entries.length, 2);
+  if (policy === "workspace") updateMemorySettings({ automatic_recall: { enabled: false } });
+  else session.metadata.agent_binding_snapshot = { memory_policy: { enabled: true, automatic_recall: false, write_mode: "review" } } as AgentBindingSnapshot;
+  const retry = freezeTurnMemoryContext({ ...input, automaticEntries: [] });
+  assert.equal(retry.reused, false);
+  assert.deepEqual(retry.snapshot.entries.map((entry) => entry.memory_id), [manual.memory_id]);
+  assert.equal(freezeTurnMemoryContext({ ...input, automaticEntries: [] }).reused, true);
+  const next = freezeTurnMemoryContext({ ...input, sourceUserMessageId: "next-turn", automaticEntries: [] });
+  assert.equal(next.snapshot.entries.length, 0, "one-turn overlays must stay limited to their original user turn");
+});
+
+test("disabling project memory invalidates frozen recall and prevents project overlay activation", () => {
+  resetTestRoot();
+  const session = createSession({ title: "Project memory policy", created_by: "memory-user" });
+  const now = new Date().toISOString();
+  saveTaskWorkspace({ task_workspace_id: "taskws-policy", workspace_id: "default", session_id: session.session_id,
+    project_id: "project-policy", binding_id: "binding-policy", output_relative_path: "outputs", status: "active",
+    created_at: now, updated_at: now, archived_at: null, metadata: {} });
+  const memory = createMemory({ scope_kind: "project", scope_id: "project-policy", kind: "lesson", content: "Project-specific launch lesson." });
+  createMemoryOverlay({ session, memoryId: memory.memory_id, mode: "session" });
+  const input = { session, sourceUserMessageId: "project-turn", providerConnectionId: null, model: null,
+    coreEntries: [], automaticEntries: [], prompt: "launch" };
+  assert.equal(freezeTurnMemoryContext(input).snapshot.entries.length, 1);
+  updateMemorySettings({ scope_policy: { project_memory_enabled: false } });
+  const retry = freezeTurnMemoryContext(input);
+  assert.equal(retry.reused, false);
+  assert.equal(retry.snapshot.entries.length, 0);
+  assert.throws(() => createMemoryOverlay({ session, memoryId: memory.memory_id, mode: "next_turn" }), /not available/);
+});
+
+for (const mode of ["session", "next_turn"] as const) test(`revoking a ${mode} overlay removes it from a retry of the same user turn`, () => {
+  resetTestRoot();
+  const session = createSession({ title: "Revoke selected memory", created_by: "memory-user" });
+  const memory = createMemory({ kind: "lesson", content: "User-selected private launch lesson." });
+  const overlay = createMemoryOverlay({ session, memoryId: memory.memory_id, mode });
+  const input = { session, sourceUserMessageId: "overlay-turn", providerConnectionId: null, model: null,
+    coreEntries: [], automaticEntries: [], prompt: "launch" };
+  const original = freezeTurnMemoryContext(input);
+  assert.equal(original.snapshot.entries.length, 1);
+  assert.equal(freezeTurnMemoryContext(input).reused, true);
+  revokeMemoryOverlay(session.session_id, overlay.overlay_id);
+  const retried = freezeTurnMemoryContext(input);
+  assert.equal(retried.reused, false);
+  assert.equal(retried.snapshot.entries.length, 0);
+  assert.equal(freezeTurnMemoryContext(input).snapshot.entries.length, 0);
 });

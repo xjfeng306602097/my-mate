@@ -44,6 +44,7 @@ import { publicConversationActionValue } from "./conversation-action-presentatio
 import { frozenWorkerTaskContext, workerTaskContextReadSatisfied } from "./runtime-worker-task-context.js";
 import { createRuntimeWorkerToolBridge } from "./runtime-worker-tool-bridge.js";
 import { browserRuntimeContext } from "./browser-runtime-state.js";
+import { lifecycleEvent, withSessionLifecycleTrace } from "./lifecycle-tracing.js";
 
 type LiveCallbacks = Pick<ConversationStreamTurnInput,
   "onStarted" | "onPhase" | "onDelta" | "onReasoningDelta" | "onToolProgress"
@@ -811,6 +812,16 @@ export class RuntimeWorkerConversationTurnDispatcher implements AgentTurnDispatc
   constructor(private readonly dispatcher: WorkerRuntimeDispatcher) {}
 
   async dispatch(input: ConversationStreamTurnInput): Promise<ConversationStreamTurnResult> {
+    const session = getSession(input.sessionId);
+    if (!session) return this.dispatchTurn(input);
+    return withSessionLifecycleTrace(session, "invoke_agent runtime_worker", async span => {
+      const result = await this.dispatchTurn(input);
+      span.setAttribute("my_mate.outcome", result.providerEvidence?.completion_contract.status || "unknown");
+      return result;
+    }, { "my_mate.phase": "worker_dispatch" });
+  }
+
+  private async dispatchTurn(input: ConversationStreamTurnInput): Promise<ConversationStreamTurnResult> {
     const assertTurnLease = (): void => {
       if (input.turnLease && !assertConversationTurnLeaseFence(input.turnLease)) {
         throw Object.assign(new Error("Conversation turn lease was fenced by another owner."), {
@@ -995,6 +1006,8 @@ export class RuntimeWorkerConversationTurnDispatcher implements AgentTurnDispatc
     };
     saveSession(prepared.session);
     const notifyRuntimeWorkerAccepted = async (): Promise<void> => {
+      lifecycleEvent("my_mate.worker.accepted", { "my_mate.job_id": job.job_id, "my_mate.runtime_run_id": job.run_id,
+        "my_mate.runtime_node_run_id": job.node_run_id, "my_mate.attempt": job.attempt });
       await input.onRuntimeWorkerAccepted?.({
         checkpointId: checkpoint.checkpoint_id,
         jobId: job.job_id,

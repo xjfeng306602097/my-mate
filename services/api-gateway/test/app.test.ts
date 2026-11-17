@@ -83,6 +83,7 @@ function buildGatewayMissionSpec() {
 
 async function startUpstreamServer() {
   const app = express();
+  app.get("/api/sessions/:sessionId/lifecycle-trace", (req, res) => res.json({ session_id: req.params.sessionId, after: req.query.after, content_capture: false }));
   app.use(express.json());
 
   const requests: Array<{
@@ -173,6 +174,10 @@ async function startUpstreamServer() {
       body: req.body,
       gatewayHeader: req.header("x-my-mate-gateway"),
     });
+    if (req.path.endsWith("/aggregate") && req.body?.reason === "slow-final-summary") {
+      setTimeout(() => res.json({ ok: true, aggregation: { status: "completed" } }), 50);
+      return;
+    }
     res.status(req.method === "POST" && !req.path.endsWith("/run") && !req.path.endsWith("/cancel") && !req.path.endsWith("/retry") ? 201 : 200).json({
       ok: true,
       method: req.method,
@@ -1105,6 +1110,14 @@ async function startUpstreamServer() {
     res.setHeader("content-type", "text/markdown; charset=utf-8");
     res.setHeader("content-disposition", 'attachment; filename="guide-zh.md"');
     res.send("# 中文文件");
+  });
+
+  app.get("/api/sessions/sess_gateway_test/artifacts/art_gateway_test/preview", (req, res) => {
+    requests.push({ method: req.method, path: req.path, body: null, gatewayHeader: req.header("x-my-mate-gateway") });
+    res.setHeader("content-type", "application/pdf");
+    res.setHeader("content-disposition", 'inline; filename="preview.pdf"');
+    res.setHeader("x-content-type-options", "nosniff");
+    res.send(Buffer.from([0x25, 0x50, 0x44, 0x46, 0x00, 0xff, 0x10]));
   });
 
   app.get("/api/runs/run_gateway_test/artifacts/art_runtime_test", (req, res) => {
@@ -2314,6 +2327,18 @@ test("proxies allowed mobile GET requests to control-plane", async () => {
   }
 });
 
+test("proxies session lifecycle trace pages while keeping the endpoint read-only", async () => {
+  const upstream = await startUpstreamServer();
+  const server = await startTestServer({ controlPlaneBaseUrl: upstream.baseUrl });
+  try {
+    const response = await getJson(`${server.baseUrl}/api/sessions/trace-session/lifecycle-trace?limit=2&after=cursor`);
+    assert.equal(response.status, 200);
+    assert.deepEqual(response.body, { session_id: "trace-session", after: "cursor", content_capture: false });
+    const denied = await postJson(`${server.baseUrl}/api/sessions/trace-session/lifecycle-trace`, {});
+    assert.equal(denied.status, 404);
+  } finally { await server.close(); await upstream.close(); }
+});
+
 test("proxies canonical mobile Workflow list and detail requests", async () => {
   const upstream = await startUpstreamServer();
   const server = await startTestServer({ controlPlaneBaseUrl: upstream.baseUrl });
@@ -3395,6 +3420,19 @@ test("exposes explicit unknown-outcome reconciliation without opening arbitrary 
   }
 });
 
+test("keeps DAG final summary alive beyond the default proxy timeout", async () => {
+  const upstream = await startUpstreamServer();
+  const server = await startTestServer({ controlPlaneBaseUrl: upstream.baseUrl, requestTimeoutMs: 10 });
+  try {
+    const response = await postJson(`${server.baseUrl}/api/agent-dags/dag_gateway_test/aggregate`, { reason: "slow-final-summary" });
+    assert.equal(response.status, 200);
+    assert.equal(response.body.aggregation.status, "completed");
+  } finally {
+    await server.close();
+    await upstream.close();
+  }
+});
+
 test("keeps Task checkpoint resume acceptance alive beyond the default proxy timeout", async () => {
   const upstream = await startUpstreamServer();
   const server = await startTestServer({
@@ -3454,6 +3492,20 @@ test("proxies generated Session artifact downloads", async () => {
     await server.close();
     await upstream.close();
   }
+});
+
+test("proxies generated Session PDF previews with inline headers and exact binary bytes", async () => {
+  const upstream = await startUpstreamServer();
+  const server = await startTestServer({ controlPlaneBaseUrl: upstream.baseUrl });
+  try {
+    const response = await fetch(`${server.baseUrl}/api/sessions/sess_gateway_test/artifacts/art_gateway_test/preview`);
+    assert.equal(response.status, 200);
+    assert.equal(response.headers.get("content-type"), "application/pdf");
+    assert.match(response.headers.get("content-disposition") || "", /^inline/);
+    assert.equal(response.headers.get("x-content-type-options"), "nosniff");
+    assert.deepEqual([...new Uint8Array(await response.arrayBuffer())], [0x25, 0x50, 0x44, 0x46, 0x00, 0xff, 0x10]);
+    assert.equal(upstream.requests.at(-1)?.gatewayHeader, "api-gateway");
+  } finally { await server.close(); await upstream.close(); }
 });
 
 test("proxies runtime artifact preview and binary downloads without byte corruption", async () => {

@@ -20,6 +20,7 @@ export function compactWebPageEvidence(content: Record<string, unknown>, query?:
   }
   if (retainedLinks.length) page.links = retainedLinks;
   for (const key of ["ok", "code", "url", "title", "source_label", "source_id", "status", "fetched_at", "evidence_kind", "document_format", "truncated",
+    "message", "recovery_hint", "fetch_mode",
     "find", "find_match", "find_offset", "find_source_chars", "find_source_truncated", "find_representation", "find_match_kind"]) {
     const value = content[key];
     if (typeof value === "string") page[key] = new TextDecoder().decode(Buffer.from(value).subarray(0, key === "url" ? 2_048 : 300), { stream: true });

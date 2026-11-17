@@ -171,6 +171,11 @@ def visible_where(request):
         "(sensitivity <> 'private' OR (scope_kind = 'user' AND scope_id = ?))",
     ]
     values = [request["workspace_id"], request["principal_id"], request["principal_id"]]
+    clauses.append("(scope_kind <> 'agent' OR scope_id = ?)")
+    values.append(request.get("agent_id"))
+    if "project_id" in request:
+        clauses.append("(scope_kind <> 'project' OR scope_id = ?)")
+        values.append(request["project_id"])
     if request.get("scope_kind"):
         clauses.append("scope_kind = ?")
         values.append(request["scope_kind"])

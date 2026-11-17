@@ -6,6 +6,8 @@ import { runWithSystemWorkspaceContext } from "../src/request-security.js";
 import { recordProviderCircuitFailure } from "../src/provider-circuit-breaker.js";
 import { normalizeModelRequirement, resolveAgentRoute, searchProviderModels } from "../src/provider-model-resolution.js";
 import type { AgentVersionRecord, ProviderModelCapability } from "../src/types.js";
+import { buildProviderDagProposalContext } from "../src/planner-invocation-context.js";
+import { createSession } from "../src/session-store.js";
 
 function seed(id: string, models = ["route-model"], options: { workspace?: string; capabilities?: Partial<Record<ProviderModelCapability, boolean>>; verified?: boolean; credential?: boolean; context?: number; metadata?: Record<string, unknown> } = {}) {
   return runWithSystemWorkspaceContext(options.workspace || "default", () => {
@@ -14,6 +16,22 @@ function seed(id: string, models = ["route-model"], options: { workspace?: strin
     return record;
   });
 }
+
+test("proposal context preloads bounded exact verified model routes without secrets or stale cache", async () => {
+  resetTestRoot();
+  seed("catalog-route", ["model-one", "model-two"]);
+  seed("foreign", ["private-model"], { workspace: "other" });
+  const session = createSession({ title: "Plan with known models" });
+  const context = await buildProviderDagProposalContext(session, "Create a parallel execution proposal");
+  const parsed = JSON.parse(context.split("\n\n")[1]!);
+  assert.equal(parsed.model_catalog.total, 2);
+  assert.ok(parsed.model_catalog.candidates.every((candidate: { eligible: boolean }) => candidate.eligible));
+  assert.deepEqual(parsed.model_catalog.candidates.map((candidate: { model: string }) => candidate.model), ["model-one", "model-two"]);
+  assert.doesNotMatch(context, /fake-local-test-key|private-model|base_url|credential_env/u);
+  seed("catalog-route", ["model-new"]);
+  const refreshed = JSON.parse((await buildProviderDagProposalContext(session, "Create a parallel execution proposal")).split("\n\n")[1]!);
+  assert.deepEqual(refreshed.model_catalog.candidates.map((candidate: { model: string }) => candidate.model), ["model-new"]);
+});
 
 function policy(mode: "inherit" | "preferred" | "pinned", connection: string | null = null, model: string | null = null) {
   return { workspace_id: "default", model_policy: { routing_mode: mode, provider_connection_id: connection, model, deployment_id: null, allow_runtime_override: mode !== "pinned" }, tool_policy: { allowed_tools: [], denied_tools: [], max_tool_rounds: 0 } } as unknown as AgentVersionRecord;

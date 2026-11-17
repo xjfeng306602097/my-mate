@@ -135,7 +135,7 @@ test("automatic recall excludes an existing core item and a cached item after fo
 
 test("background review waits for a quiet window and retains all user sources in a burst", async (context) => {
   resetTestRoot();
-  context.mock.timers.enable({ apis: ["setTimeout"] });
+  context.mock.timers.enable({ apis: ["setTimeout", "Date"] });
   const session = createSession({ title: "Quiet review", created_by: "memory-owner" });
   const first = createSessionMessage({ session_id: session.session_id, role: "user", kind: "text", content: { text: "我偏好所有工程报告使用中文，并且保留必要的验证证据。" } });
   scheduleBackgroundMemoryReview(session.session_id, { sourceMessageId: first.message_id });
@@ -168,7 +168,7 @@ test("forgetting invalidates an automatic recall cache without dismissal feedbac
 
 test("an explicit remember bypasses an active turn while ordinary retention waits", async (context) => {
   resetTestRoot();
-  context.mock.timers.enable({ apis: ["setTimeout"] });
+  context.mock.timers.enable({ apis: ["setTimeout", "Date"] });
   const session = createSession({ title: "Active conversation", created_by: "memory-owner" });
   const lease = acquireConversationTurnLease({ workspaceId: "default", sessionId: session.session_id });
   assert.ok(lease);

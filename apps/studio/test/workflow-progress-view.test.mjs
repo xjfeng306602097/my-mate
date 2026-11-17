@@ -188,3 +188,32 @@ test("compact conversation view has one header and slim progress without losing 
   assert.ok(!finished.includes("is-executing"));
   assert.ok(renderWorkflowProgressPanel(data, { compact: true, selectedNodeId: "ux", expandedNodeId: "ux" }).includes('data-workflow-selected-node="ux" open'));
 });
+
+test("queued aggregate explains what it waits on and flags failed upstream", () => {
+  const data = { dag: { dag_id: "d", status: "running", nodes: [
+    { node_id: "sh", name: "上海", status: "running", depends_on: [] },
+    { node_id: "bj", name: "北京", status: "failed", depends_on: [] },
+    { node_id: "agg", name: "汇总", status: "queued", depends_on: ["sh", "bj"] },
+  ], edges: [] }, gates: [] };
+  const now = Date.parse("2026-01-01T00:12:01Z");
+  const delegations = [{ node_id: "sh", run_started_at: "2026-01-01T00:00:00Z" }, { node_id: "bj", run_error_code: "agent_task_timeout" }];
+  const model = workflowProgressModel(data, "agg", { delegations, now });
+  const waiting = model.steps.find(step => step.node_id === "agg").waiting;
+  assert.equal(waiting.text, "等待 上海（运行中 12:01） · 北京（失败：超时）");
+  assert.equal(waiting.stuck, true);
+  const html = renderWorkflowProgressPanel(data, { selectedNodeId: "agg", delegations, now });
+  assert.match(html, /「Retry」/);
+  assert.match(html, /上游失败，需重试/);
+});
+
+test("a node blocked by the runtime budget is explained and its dependants wait on that decision", () => {
+  const data = { dag: { dag_id: "d", status: "waiting_human", nodes: [
+    { node_id: "bj", name: "北京", status: "blocked", depends_on: [], metadata: { blocked_reason: "runtime_budget" } },
+    { node_id: "sum", name: "汇总", status: "queued", depends_on: ["bj"] },
+  ], edges: [] }, gates: [] };
+  const model = workflowProgressModel(data);
+  assert.equal(model.steps[0].waiting.text, "北京：运行预算用完，等待决定");
+  assert.equal(model.steps[1].waiting.text, "等待 北京（运行预算用完，等待决定）");
+  assert.equal(model.steps[1].waiting.stuck, false);
+  assert.match(model.steps[1].waiting.hint, /运行预算已用完/);
+});

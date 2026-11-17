@@ -1,4 +1,5 @@
 import path from "node:path";
+import { readTurnContextLog, TURN_CONTEXT_LOG_KEY } from "./context-turn-log.js";
 import {
   SESSION_ATTACHMENTS_DIR,
   SESSION_INTERVENTIONS_DIR,
@@ -247,6 +248,7 @@ function normalizeSessionRecord(record: SessionRecord): SessionRecord {
     agent_profile_id: legacyAgentProfileId,
     ...canonicalMetadata
   } = legacyMetadata;
+  if (Object.hasOwn(canonicalMetadata, TURN_CONTEXT_LOG_KEY)) canonicalMetadata[TURN_CONTEXT_LOG_KEY] = readTurnContextLog(canonicalMetadata);
   const agentId = typeof canonicalMetadata.agent_id === "string" && canonicalMetadata.agent_id.trim()
     ? canonicalMetadata.agent_id.trim()
     : typeof legacyOrchestratorProfileId === "string" && legacyOrchestratorProfileId.trim()

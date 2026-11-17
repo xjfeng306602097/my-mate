@@ -76,6 +76,39 @@ function success(call: ConversationToolCall): ConversationToolResult {
   return { tool_call_id: call.id, tool_name: call.name, action_id: `test-${call.id}`, is_error: false, content: { ok: true } };
 }
 
+test("parallel turns sharing a cancellation reason keep their recovery evidence isolated", { timeout: 15_000 }, async () => {
+  const { connection, session } = fixture("openai-compatible");
+  const other = createSession({ initial_message: "Update beta.md.", provider_connection_id: connection.connection_id, model: "loop-model" });
+  const controller = new AbortController();
+  const reason = Object.assign(new Error("Pause sibling turns."), { code: "agent_dag_manual_pause" });
+  let pending = 0;
+  let release!: () => void;
+  const bothPending = new Promise<void>(resolve => { release = resolve; });
+  const outcomes = await Promise.allSettled([session, other].map((child, index) => {
+    let requests = 0;
+    return streamProviderConversationReply({ session: child, messages: [], memoryRecall: false, skillActivation: false,
+      signal: controller.signal, allowedToolNames: ["workspace_apply_operations"], maxToolRounds: 2, onDelta: () => {},
+      fetchImpl: async () => {
+        if (requests++ === 0) return reply("openai-compatible", true, { finish: "tool_calls", calls: [writeCall(`child-${index}`)] });
+        if (++pending === 2) { controller.abort(reason); release(); }
+        await bothPending;
+        throw reason;
+      }, toolExecutor: async ({ call }) => success(call) });
+  }));
+  const failures = outcomes.map(outcome => {
+    assert.equal(outcome.status, "rejected");
+    return (outcome as PromiseRejectedResult).reason as Error & { code: string; partial_evidence: ConversationProviderEvidence };
+  });
+  assert.notEqual(failures[0], failures[1]);
+  assert.equal("partial_evidence" in reason, false);
+  for (const [index, failure] of failures.entries()) {
+    assert.notEqual(failure, reason);
+    assert.equal(failure.code, reason.code);
+    assert.deepEqual(failure.partial_evidence.completion_contract.successful_action_ids, [`test-child-${index}`]);
+  }
+  assert.notEqual(failures[0].partial_evidence.provider_attempt_id, failures[1].partial_evidence.provider_attempt_id);
+});
+
 for (const stream of [false, true]) for (const protocol of protocols) {
   const run = stream ? streamProviderConversationReply : generateProviderConversationReply;
   const label = `${protocol}/${stream ? "stream" : "generate"}`;

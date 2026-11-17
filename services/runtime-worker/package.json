@@ -19,7 +19,13 @@
     "@my-mate/shared-types": "file:../../packages/shared-types",
     "@openai/codex": "^0.144.1",
     "ajv": "^8.17.1",
-    "ws": "^8.18.3"
+    "ws": "^8.18.3",
+    "@opentelemetry/api": "1.9.0",
+    "@opentelemetry/context-async-hooks": "2.12.0",
+    "@opentelemetry/core": "2.12.0",
+    "@opentelemetry/exporter-trace-otlp-http": "0.223.0",
+    "@opentelemetry/resources": "2.12.0",
+    "@opentelemetry/sdk-trace": "2.12.0"
   },
   "devDependencies": {
     "@types/node": "^22.0.0",

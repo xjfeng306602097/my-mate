@@ -27,8 +27,15 @@ interface WebSearchProvider {
   search(query: string, limit: number, timeoutMs: number, onResponse?: (response: SafeWebResponse) => void): Promise<WebSearchResult[]>;
 }
 
-function decodeBody(body: Uint8Array): string {
-  return new TextDecoder("utf-8", { fatal: false }).decode(body);
+function decodeBody(body: Uint8Array, contentType = ""): string {
+  const bom = body[0] === 0xef && body[1] === 0xbb && body[2] === 0xbf ? "utf-8"
+    : body[0] === 0xff && body[1] === 0xfe ? "utf-16le"
+    : body[0] === 0xfe && body[1] === 0xff ? "utf-16be" : undefined;
+  const header = contentType.match(/\bcharset\s*=\s*["']?\s*([a-z0-9._:-]+)/iu)?.[1];
+  const meta = /html/iu.test(contentType) ? new TextDecoder().decode(body.subarray(0, 1024))
+    .match(/<meta\b[^>]*\bcharset\s*=\s*["']?\s*([a-z0-9._:-]+)/iu)?.[1] : undefined;
+  try { return new TextDecoder(bom || header || meta || "utf-8").decode(body); }
+  catch { return new TextDecoder("utf-8").decode(body); }
 }
 
 function normalizedText(value: string): string {
@@ -50,6 +57,25 @@ function publicResultUrl(value: string, baseUrl?: string): string | null {
   }
 }
 
+function structuredJobMetadata(document: ReturnType<typeof parseHTML>["document"]): string[] {
+  const jobMetadata: string[] = [];
+  // Read embedded source data, without executing scripts or requiring login.
+  const visitJob = (value: unknown, depth = 0): void => {
+    if (depth > 8 || jobMetadata.length >= 20 || !value || typeof value !== "object") return;
+    if (Array.isArray(value)) { for (const item of value.slice(0, 100)) visitJob(item, depth + 1); return; }
+    const data = value as Record<string, unknown>;
+    if ([data["@type"]].flat().includes("JobPosting")) {
+      const fields = ["title", "hiringOrganization", "jobLocation", "baseSalary", "salaryCurrency", "employmentType", "datePosted", "validThrough"];
+      jobMetadata.push(`JobPosting (embedded source data): ${JSON.stringify(Object.fromEntries(fields.filter(key => data[key] !== undefined).map(key => [key, data[key]]))).slice(0, 12000)}`);
+    }
+    if (data["@graph"]) visitJob(data["@graph"], depth + 1);
+  };
+  for (const script of [...document.querySelectorAll('script[type="application/ld+json"]')].slice(0, 30)) {
+    try { visitJob(JSON.parse(script.textContent || "")); } catch { /* malformed metadata is not evidence */ }
+  }
+  return jobMetadata;
+}
+
 function assertSearchPage(html: string): void {
   const { document } = parseHTML(html);
   const title = document.querySelector("title")?.textContent || "";
@@ -61,7 +87,8 @@ function assertSearchPage(html: string): void {
 const CJK = /[\u3400-\u9fff\uf900-\ufaff]/u;
 
 function queryWords(query: string): string[] {
-  return [...new Set([...new Intl.Segmenter("zh", { granularity: "word" }).segment(query.toLowerCase())]
+  const subject = query.replace(/\b(?:site|filetype|ext|inurl):\S+/giu, " ");
+  return [...new Set([...new Intl.Segmenter("zh", { granularity: "word" }).segment(subject.toLowerCase())]
     .filter((part) => part.isWordLike && /\p{L}/u.test(part.segment) && part.segment.length >= 2)
     .map((part) => part.segment).filter((word) => !STOP_WORDS.has(word)))];
 }
@@ -83,7 +110,7 @@ const NUMERIC_ENCYCLOPEDIA_FALLBACK = /^\s*\d+\s*(?:$|[-–—|]\s*(?:wikipedia|
  * returns the Shanghai encyclopedia page) or about nothing in it (a
  * cigarette shop for a salary query). Those are not results (docs/146 U-29,
  * sessions vkmdo4 and bat45r). At least one result title must name enough
- * of the query: one word for a one- or two-word query, otherwise at least two
+ * of the query: one word for a one-word query, otherwise at least two
  * and about a third of its words. A page whose only overlap is in the
  * snippet does not count, because encyclopedia and portal snippets mention
  * almost everything. Results with no overlap count only when they are in
@@ -93,7 +120,7 @@ const NUMERIC_ENCYCLOPEDIA_FALLBACK = /^\s*\d+\s*(?:$|[-–—|]\s*(?:wikipedia|
 export function hasUsableSearchResults(query: string, results: WebSearchResult[]): boolean {
   const words = queryWords(query);
   if (!words.length) return true;
-  const needed = words.length >= 3 ? Math.max(2, Math.ceil(words.length * 0.35)) : 1;
+  const needed = words.length >= 2 ? Math.max(2, Math.ceil(words.length * 0.35)) : 1;
   // Unrelated pages cannot pool separate keywords into one apparent match.
   if (results.some((result) => words.filter((word) => textHasWord(result.title.toLowerCase(), word)).length >= needed)) return true;
   const anyOverlap = results.some((result) => words.some((word) => textHasWord(`${result.title} ${result.description}`.toLowerCase(), word)));
@@ -119,8 +146,8 @@ const duckDuckGoProvider: WebSearchProvider = {
     if (response.status < 200 || response.status >= 300) {
       throw new WebNetworkError("web_search_http_error", `DuckDuckGo returned HTTP ${response.status}.`, response.network_timings);
     }
-    assertSearchPage(decodeBody(response.body));
-    const { document } = parseHTML(decodeBody(response.body));
+    assertSearchPage(decodeBody(response.body, response.headers["content-type"]));
+    const { document } = parseHTML(decodeBody(response.body, response.headers["content-type"]));
     const candidates = [...document.querySelectorAll(".result")];
     const results: WebSearchResult[] = [];
     for (const candidate of candidates) {
@@ -151,8 +178,8 @@ const bingProvider: WebSearchProvider = {
     if (response.status < 200 || response.status >= 300) {
       throw new WebNetworkError("web_search_http_error", `Bing returned HTTP ${response.status}.`, response.network_timings);
     }
-    assertSearchPage(decodeBody(response.body));
-    const { document } = parseHTML(decodeBody(response.body));
+    assertSearchPage(decodeBody(response.body, response.headers["content-type"]));
+    const { document } = parseHTML(decodeBody(response.body, response.headers["content-type"]));
     const results: WebSearchResult[] = [];
     for (const candidate of [...document.querySelectorAll("li.b_algo")]) {
       const anchor = candidate.querySelector("h2 a") as HTMLAnchorElement | null;
@@ -194,8 +221,8 @@ const so360Provider: WebSearchProvider = {
     if (response.status < 200 || response.status >= 300) {
       throw new WebNetworkError("web_search_http_error", `360 Search returned HTTP ${response.status}.`, response.network_timings);
     }
-    assertSearchPage(decodeBody(response.body));
-    const { document } = parseHTML(decodeBody(response.body));
+    assertSearchPage(decodeBody(response.body, response.headers["content-type"]));
+    const { document } = parseHTML(decodeBody(response.body, response.headers["content-type"]));
     const results: WebSearchResult[] = [];
     for (const candidate of [...document.querySelectorAll("li.res-list")]) {
       const anchor = candidate.querySelector("h3 a") as HTMLAnchorElement | null;
@@ -230,7 +257,7 @@ const braveProvider: WebSearchProvider = {
     if (response.status < 200 || response.status >= 300) {
       throw new WebNetworkError("web_search_http_error", `Brave Search returned HTTP ${response.status}.`, response.network_timings);
     }
-    const parsed = JSON.parse(decodeBody(response.body)) as { web?: { results?: unknown[] } };
+    const parsed = JSON.parse(decodeBody(response.body, response.headers["content-type"])) as { web?: { results?: unknown[] } };
     return (parsed.web?.results || []).flatMap((item, index) => {
       if (!item || typeof item !== "object" || Array.isArray(item)) return [];
       const value = item as Record<string, unknown>;
@@ -270,7 +297,7 @@ const tavilyProvider: WebSearchProvider = {
     if (response.status < 200 || response.status >= 300) {
       throw new WebNetworkError("web_search_http_error", `Tavily returned HTTP ${response.status}.`, response.network_timings);
     }
-    const parsed = JSON.parse(decodeBody(response.body)) as { results?: unknown[] };
+    const parsed = JSON.parse(decodeBody(response.body, response.headers["content-type"])) as { results?: unknown[] };
     return (parsed.results || []).flatMap((item, index) => {
       if (!item || typeof item !== "object" || Array.isArray(item)) return [];
       const value = item as Record<string, unknown>;
@@ -335,7 +362,7 @@ export function automaticSearchProviderOrder(query: string, nowMs = Date.now()):
   const preferred = preferredSearchProviders.get(CJK.test(query));
   if (preferred && healthy.includes(preferred)) healthy.unshift(...healthy.splice(healthy.indexOf(preferred), 1));
   const degraded = keyless.filter((id) => providerDegraded(id, nowMs));
-  return [...keyed.slice(0, 1), ...healthy, ...degraded];
+  return [...keyed, ...healthy, ...degraded];
 }
 
 export async function searchWeb(query: string, limit: number, filters?: { allowedDomains?: string[]; blockedDomains?: string[] }): Promise<Record<string, unknown>> {
@@ -344,7 +371,10 @@ export async function searchWeb(query: string, limit: number, filters?: { allowe
     ? [configured]
     : automaticSearchProviderOrder(query).map((id) => searchProviders.get(id)!);
   const attempts: Array<{ provider: string; status: string; code?: string; result_count?: number; elapsed_ms: number; network_timings?: WebNetworkTimings; skipped?: boolean; retry_after_ms?: number }> = [];
-  const deadline = Date.now() + 25_000;
+  // Engines are tried in turn. When all of them time out the Agent waited the
+  // whole deadline for nothing (26.7 s in session r1uxqv), so keep it short:
+  // a healthy engine answers in 1 to 3 seconds.
+  const deadline = Date.now() + 14_000;
   for (const candidate of candidates) {
     const cooldown = providerCooldowns.get(candidate.id);
     if (cooldown && cooldown.until > Date.now()) {
@@ -356,7 +386,7 @@ export async function searchWeb(query: string, limit: number, filters?: { allowe
     const attemptStarted = performance.now();
     let networkTimings: WebNetworkTimings | undefined;
     try {
-      const results = await candidate.search(query, limit, Math.min(8_000, remainingMs), response => { networkTimings = response.network_timings; });
+      const results = await candidate.search(query, limit, Math.min(6_000, remainingMs), response => { networkTimings = response.network_timings; });
       const allowed = new Set((filters?.allowedDomains || []).map((domain) => domain.toLowerCase().replace(/^\*\./u, "")));
       const blocked = new Set((filters?.blockedDomains || []).map((domain) => domain.toLowerCase().replace(/^\*\./u, "")));
       const filtered = results.filter((item) => { try { const host = new URL(item.url).hostname.toLowerCase(); return (!allowed.size || [...allowed].some((domain) => host === domain || host.endsWith(`.${domain}`))) && ![...blocked].some((domain) => host === domain || host.endsWith(`.${domain}`)); } catch { return false; } });
@@ -388,6 +418,7 @@ export async function searchWeb(query: string, limit: number, filters?: { allowe
   // helps, so say so instead of letting the Agent spend its budget on it.
   const degraded = attempts.length > 0 && attempts.every((attempt) => attempt.status !== "no_results");
   const unavailable = degraded || attempts.every((attempt) => attempt.status === "unavailable");
+  const queryRefinementAvailable = unavailable && attempts.some(attempt => attempt.status === "unrelated_results");
   return {
     ok: !unavailable,
     provider: candidates[0]!.id,
@@ -396,7 +427,10 @@ export async function searchWeb(query: string, limit: number, filters?: { allowe
     result_count: 0,
     search_status: unavailable ? "unavailable" : "no_results",
     ...(unavailable ? { code: "web_search_unavailable" } : {}),
-    message: degraded
+    ...(queryRefinementAvailable ? { query_refinement_available: true } : {}),
+    message: queryRefinementAvailable
+      ? "A search engine answered with off-topic results. Try one shorter query focused on the required subject, or use web_fetch on an exact source URL already known or returned by a retrieved page. Do not guess URL paths, repeat unavailable engines, or present snippets as verified evidence."
+      : degraded
       ? "The search engines returned only unrelated pages or were unavailable, so search is degraded right now. Rewording the query rarely helps: fetch a known authoritative URL with web_fetch, or report the evidence gap. Do not invent source links or values."
       : "No usable search evidence was retrieved. Use a known source URL or report the evidence gap; do not invent source links or values.",
     attempts,
@@ -431,8 +465,12 @@ export function extractedHtml(html: string, sourceUrl: string): {
   evidence_kind: "link_index" | "page" | "table";
 } {
   const { document } = parseHTML(html);
-  for (const selector of ["script", "style", "noscript", "template", "svg", "canvas", "iframe", "nav", "header", "footer", '[role="navigation"]']) {
+  const jobMetadata = structuredJobMetadata(document);
+  for (const selector of ["script", "style", "noscript", "template", "svg", "canvas", "iframe", "nav", "footer", '[role="navigation"]']) {
     for (const node of [...document.querySelectorAll(selector)]) node.remove();
+  }
+  for (const header of [...document.querySelectorAll("header")]) {
+    if (!header.closest("article, main")) header.remove();
   }
   const title = normalizedText(document.querySelector("title")?.textContent || "");
   const description = normalizedText(
@@ -456,12 +494,22 @@ export function extractedHtml(html: string, sourceUrl: string): {
   }
   const lines: string[] = [];
   const blocks = new Set([...root.querySelectorAll("h1,h2,h3,h4,h5,h6,p,li,pre,blockquote,tr")]);
-  for (const node of blocks) {
-    let ancestor = node.parentElement;
-    while (ancestor && ancestor !== root && !blocks.has(ancestor)) ancestor = ancestor.parentElement;
-    if (ancestor && blocks.has(ancestor)) continue;
+  let pendingText = "";
+  const flushText = () => { const text = normalizedText(pendingText); if (text) lines.push(text); pendingText = ""; };
+  const visit = (node: typeof root): void => {
+    if (!blocks.has(node)) {
+      const separate = /^(?:div|section|dl|dt|dd|br)$/iu.test(node.tagName || "");
+      if (separate) flushText();
+      for (const child of [...node.childNodes]) {
+        if (child.nodeType === 3) pendingText += ` ${child.textContent || ""}`;
+        else if (child.nodeType === 1) visit(child as typeof root);
+      }
+      if (separate) flushText();
+      return;
+    }
+    flushText();
     const text = normalizedText(node.textContent || "");
-    if (!text) continue;
+    if (!text) return;
     const tag = node.tagName.toLowerCase();
     if (/^h[1-6]$/u.test(tag)) lines.push(`${"#".repeat(Number(tag[1]))} ${text}`);
     else if (tag === "li") lines.push(`- ${text}`);
@@ -471,8 +519,11 @@ export function extractedHtml(html: string, sourceUrl: string): {
       const cells = [...node.querySelectorAll("th,td")].map((cell) => normalizedText(cell.textContent || "")).filter(Boolean);
       if (cells.length) lines.push(cells.join(" | "));
     } else lines.push(text);
-  }
-  const content = lines.length ? lines.join("\n\n") : normalizedText(root.textContent || "");
+  };
+  visit(root);
+  flushText();
+  const body = lines.length ? lines.join("\n\n") : normalizedText(root.textContent || "");
+  const content = [body, ...jobMetadata].filter(Boolean).join("\n\n");
   return {
     title: title || new URL(sourceUrl).hostname,
     description,
@@ -524,15 +575,13 @@ async function readWeb(input: {
       `Web Fetch does not extract binary content of type ${contentType}.`,
     );
   }
-  const raw = decodeBody(response.body);
+  const raw = decodeBody(response.body, contentType);
   const extracted = contentType.includes("html") || contentType.includes("xhtml")
     ? extractedHtml(raw, response.url)
     : { title: new URL(response.url).hostname, description: "", content: raw };
-  if (contentType.includes("html") || contentType.includes("xhtml")) {
-    const unavailable = unavailableWebPage(extracted.title, extracted.content);
-    if (unavailable) throw new WebNetworkError(unavailable === "challenge" ? "web_fetch_challenge" : "web_fetch_not_found",
-      `Web page returned HTTP ${response.status} with ${unavailable === "challenge" ? "a verification or access challenge" : "a missing-page error"} instead of source content. Use another authorized source.`, response.network_timings);
-  }
+  const unavailable = unavailableWebPage(extracted.title, extracted.content);
+  if (unavailable) throw new WebNetworkError(unavailable === "challenge" ? "web_fetch_challenge" : "web_fetch_not_found",
+    `Web page returned HTTP ${response.status} with ${unavailable === "challenge" ? "a verification or access challenge" : "a missing-page error"} instead of source content. Use another authorized source.`, response.network_timings);
   const selected = input.format === "html" && contentType.includes("html") ? raw : extracted.content;
   if (!extracted.content.trim()) {
     throw new WebNetworkError("web_fetch_empty_content", `Web page returned HTTP ${response.status} without readable source content. Try another source.`, response.network_timings);

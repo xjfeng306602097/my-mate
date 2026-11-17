@@ -19,7 +19,7 @@ import { runRelationalCutover } from "../src/relational-cutover.js";
 import { isConversationRelationalPrimaryAdapterActive } from "../src/relational/conversation/primary-store.js";
 import { seedHumanLoopFixture, type HumanLoopProviderRequest } from "./human-loop-fixture.js";
 import { pendingHumanLoopSessions, scheduleHumanLoop, settleHumanLoop } from "../src/human-loop-outbox.js";
-import { postJson, resetTestRoot, startTestServer, streamingProviderFetch } from "./helpers.js";
+import { getJson, postJson, resetTestRoot, startTestServer, streamingProviderFetch } from "./helpers.js";
 
 test("acknowledging an old Human Loop batch preserves newer and reinserted wakeups", () => {
   resetTestRoot();
@@ -318,6 +318,39 @@ test("main Agent human input survives a new app instance and resumes once throug
     assert.equal(getConversationAction(fixture.session.session_id, requestId)?.human_input?.state, "superseded");
     assert.equal(pendingHumanLoopSessions().some(item => item.session_id === fixture.session.session_id), false);
     assert.equal(calls, 2, "A stale outbox item never resurrects a completed Agent turn.");
+  } finally { await server.close(); }
+});
+
+// Session n74gl9: the user answered an Agent question in the chat box, the Agent
+// asked a second question, and the panel kept offering the first one. Answering
+// it there was rejected with "no longer the active Agent turn".
+test("a question the conversation has moved past is no longer offered in the panel", { timeout: 60000 }, async () => {
+  resetTestRoot();
+  const fixture = seedHumanLoopFixture();
+  let calls = 0;
+  const fetchImpl: typeof fetch = async () => {
+    calls += 1;
+    return Response.json({ model: "fixture", choices: [{ message: { role: "assistant", content: null, tool_calls: [
+      { id: `ask-${calls}`, type: "function", function: { name: "request_human_input", arguments: JSON.stringify({ question: calls === 1 ? "你想查哪里的余额？" : "是哪个模型平台？" }) } },
+    ] }, finish_reason: "tool_calls" }] });
+  };
+  const server = await startTestServer({ conversation: { fetchImpl } });
+  try {
+    const sessionId = fixture.session.session_id;
+    const listed = async () => ((await getJson(`${server.baseUrl}/api/sessions/${sessionId}/human-interactions`)).body.requests as Array<{ request_id: string }>)
+      .map(item => item.request_id);
+    const first = await server.app.locals.streamConversationTurn({ sessionId, content: "帮我查下余额。", allowedToolNames: ["request_human_input"], onDelta: () => {} });
+    const firstId = first.providerEvidence.human_input_action_ids[0];
+    assert.deepEqual(await listed(), [firstId]);
+    const second = await server.app.locals.streamConversationTurn({ sessionId, content: "查当前连接的模型的余额。", allowedToolNames: ["request_human_input"], onDelta: () => {} });
+    const secondId = second.providerEvidence.human_input_action_ids[0];
+    assert.notEqual(secondId, firstId);
+    assert.deepEqual(await listed(), [secondId], "only the question the Agent is actually waiting on is offered");
+    const stale = await postJson(`${server.baseUrl}/api/sessions/${sessionId}/human-interactions/${firstId}/respond`,
+      { intent: "continue", text: "DeepSeek", expected_revision: 1, idempotency_key: "late-answer" });
+    assert.equal(stale.status, 409);
+    assert.equal(stale.body.code, "human_input_stale");
+    assert.match(String(stale.body.message), /Reply in the chat/u);
   } finally { await server.close(); }
 });
 

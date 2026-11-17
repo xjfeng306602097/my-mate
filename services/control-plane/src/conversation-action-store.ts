@@ -1,10 +1,12 @@
 import { createHash } from "node:crypto";
+import { recordSessionLifecycleMarker } from "./lifecycle-tracing.js";
 import path from "node:path";
 import { CONVERSATION_ACTIONS_DIR } from "./config.js";
 import { getJsonStorageBackend } from "./storage-backend.js";
 import type {
   ConversationActionRecord,
   ConversationActionRiskLevel,
+  WorkspaceBindingRecord,
 } from "./types.js";
 import { getCapabilityRegistry, isCheckpointReusableReadOnlyTool, type CapabilityExecutor, type ToolExecutionPolicy } from "./capability-registry.js";
 import {
@@ -195,6 +197,10 @@ export function completeConversationAction(input: {
     updated_at: timestamp,
   });
   activeConversationActionIds.delete(input.action.action_id);
+  if (input.action.status === "pending_approval") recordSessionLifecycleMarker(completed.workspace_id, completed.session_id, "my_mate.approval.resolved", {
+    "my_mate.action_id": completed.action_id, "my_mate.outcome": completed.status,
+    "my_mate.wait_duration_ms": Math.max(0, Date.parse(timestamp) - Date.parse(input.action.updated_at)),
+  });
   return completed;
 }
 
@@ -202,13 +208,17 @@ export function markConversationActionPendingApproval(
   action: ConversationActionRecord,
   approvalRequest?: NonNullable<ConversationActionRecord["approval_request"]>,
 ): ConversationActionRecord {
-  return saveConversationAction({
+  const pending = saveConversationAction({
     ...action,
     status: "pending_approval",
     approval_id: action.approval_id || `conversation_${action.action_id}`,
     approval_request: approvalRequest || action.approval_request || null,
     updated_at: nowIso(),
   });
+  recordSessionLifecycleMarker(pending.workspace_id, pending.session_id, "my_mate.approval.opened", {
+    "my_mate.action_id": pending.action_id, "my_mate.outcome": "pending_approval",
+  });
+  return pending;
 }
 
 export function claimPendingConversationAction(action: ConversationActionRecord): ConversationActionRecord | null {
@@ -220,12 +230,28 @@ export function claimPendingConversationAction(action: ConversationActionRecord)
 export function markConversationActionApproved(
   action: ConversationActionRecord,
 ): ConversationActionRecord {
-  return saveConversationAction({
+  const approved = saveConversationAction({
     ...action,
     status: "running",
     result: { approved: true, desktop_attested: true },
     updated_at: nowIso(),
   });
+  recordSessionLifecycleMarker(approved.workspace_id, approved.session_id, "my_mate.approval.resolved", {
+    "my_mate.action_id": approved.action_id, "my_mate.outcome": "approved",
+    "my_mate.wait_duration_ms": Math.max(0, Date.parse(approved.updated_at) - Date.parse(action.updated_at)),
+  });
+  return approved;
+}
+
+export function authorizeArtifactActionForWorkspace(action: ConversationActionRecord, binding: WorkspaceBindingRecord): ConversationActionRecord {
+  if (!["artifact_worker_run", "pdf_create", "document_create", "spreadsheet_create", "presentation_create"].includes(action.tool_name) ||
+    binding.workspace_id !== action.workspace_id || binding.status !== "active" || binding.access !== "sandbox-write" ||
+    binding.expires_at && Date.parse(binding.expires_at) <= Date.now()) {
+    throw Object.assign(new Error("Artifact generation requires an active Task sandbox-write grant."), { code: "workspace_write_not_authorized" });
+  }
+  return saveConversationAction({ ...action, status: "running", workspace_authorization: { binding_id: binding.binding_id, owner_session_id: binding.session_id },
+    result: { approved: true, authorization_source: "task_workspace",
+    workspace_binding_id: binding.binding_id, workspace_owner_session_id: binding.session_id }, updated_at: nowIso() });
 }
 
 /** Resolve a recovered side-effect whose external outcome was unknown. */

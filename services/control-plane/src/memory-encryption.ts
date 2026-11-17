@@ -2,6 +2,7 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { MEMORY_SECRETS_DIR } from "./config.js";
+import { renameWithRetry } from "./storage-backend.js";
 import type {
   CoreMemorySnapshot,
   MemoryCandidateRecord,
@@ -66,7 +67,7 @@ interface PersistedPrivateOnboarding {
   private_onboarding: EncryptedPayload;
 }
 
-type EncryptedKind = "memory" | "candidate" | "snapshot" | "turn-context" | "overlay" | "onboarding";
+type EncryptedKind = "memory" | "candidate" | "snapshot" | "turn-context" | "overlay" | "onboarding" | "review-job";
 
 const MASTER_KEY_FILE = ".memory-master-key";
 const KEYRING_SUFFIX = ".memory-keyring.json";
@@ -165,7 +166,7 @@ function writeKeyring(keyring: WorkspaceKeyring): void {
   const file = keyringPath(keyring.workspace_id);
   const temporary = `${file}.${process.pid}.${Date.now()}.tmp`;
   fs.writeFileSync(temporary, `${JSON.stringify(keyring, null, 2)}\n`, { encoding: "utf8", mode: 0o600 });
-  fs.renameSync(temporary, file);
+  renameWithRetry(temporary, file);
   try {
     fs.chmodSync(file, 0o600);
   } catch {
@@ -276,6 +277,18 @@ function decrypt<T>(kind: EncryptedKind, workspaceId: string, recordId: string, 
     decipher.update(Buffer.from(payload.ciphertext, "base64")),
     decipher.final(),
   ]).toString("utf8")) as T;
+}
+
+export function encryptMemoryReviewJob(workspaceId: string, jobId: string, payload: unknown): EncryptedPayload {
+  return encrypt("review-job", workspaceId, jobId, payload);
+}
+
+export function decryptMemoryReviewJob<T>(workspaceId: string, jobId: string, payload: EncryptedPayload): T {
+  return decrypt<T>("review-job", workspaceId, jobId, payload);
+}
+
+export function reencryptMemoryPayload(kind: EncryptedKind, workspaceId: string, recordId: string, payload: unknown): EncryptedPayload {
+  return encrypt(kind, workspaceId, recordId, decrypt(kind, workspaceId, recordId, payload as EncryptedPayload));
 }
 
 export function serializeMemoryRecord(record: MemoryRecord): MemoryRecord | PersistedPrivateMemory {

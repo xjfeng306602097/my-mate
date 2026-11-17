@@ -17,6 +17,20 @@ const date = () => String(readClock().local_date);
 const receipt = (content: string): ConversationToolResult => ({ tool_call_id: "fetch", tool_name: "web_fetch", action_id: "forecast", is_error: false,
   content: { ok: true, url: "https://weather.example/guangzhou", title: "广州天气", content, fetched_at: new Date().toISOString() } });
 
+test("compacting an incomplete job page retains the failure reason and source-switch instruction", () => {
+  const source = { ok: false, code: "web_fetch_required_evidence_missing", url: "https://jobs.example/jobdetail/1",
+    title: "算法工程师", format: "text", content: "岗位职责与要求。".repeat(3000),
+    message: "The primary job body hides numeric salary.",
+    recovery_hint: "Use a different source; do not repeat this masked page.",
+  };
+  const compacted = compactToolResultContent(source, "web_fetch");
+  assert.equal(compacted.ok, false);
+  assert.equal(compacted.code, source.code);
+  assert.equal(compacted.message, source.message);
+  assert.equal(compacted.recovery_hint, source.recovery_hint);
+  assert.ok(Buffer.byteLength(JSON.stringify(compacted), "utf8") <= 5 * 1024);
+});
+
 test("short and complex lookups retain the natural loop without inferred hard budgets", () => {
   for (const message of [query, "联网判断这个 SDK 能否替代现有方案，给出迁移路线及风险", "比较广州与深圳今天的天气", "Research the latest exchange rate trends across multiple sources"]) {
     const projection = projectConversationCapabilities({ message, mode: "direct", requiresDag: false });

@@ -4,13 +4,42 @@ import { resetTestRoot } from "./helpers.js";
 import { getCapabilityPluginHost } from "../src/plugin-host.js";
 import { getCapabilityRegistry } from "../src/capability-registry.js";
 import { upsertProviderConnection, recordProviderConnectionVerification } from "../src/provider-connection-store.js";
-import { createSession } from "../src/session-store.js";
+import { createSession, saveSession } from "../src/session-store.js";
+import { createAgentBindingSnapshot } from "../src/agent-runtime-store.js";
+import { addAgentDagTask, createAgentDag } from "../src/agent-orchestration-store.js";
 import { listSessionMessages } from "../src/session-message-store.js";
 import { generateProviderConversationReply } from "../src/conversation-provider.js";
 
+test("a DAG scheduling slice keeps the durable task research allowance", async () => {
+  resetTestRoot();
+  const connection = upsertProviderConnection({ connection_id: "research-slice", name: "Research slice", agent_runtime: "glm",
+    protocol: "openai-compatible", base_url: "https://fixture.invalid/v1", models: ["fixture"], default_model: "fixture", max_tool_rounds: 32,
+    api_key: "fixture-key", status: "active" });
+  recordProviderConnectionVerification(connection.connection_id, { status: "verified", tested_at: new Date().toISOString(), model: "fixture", duration_ms: 1, detail: "fixture" });
+  const binding = createAgentBindingSnapshot({ providerConnectionId: connection.connection_id });
+  binding.tool_policy.allowed_tools = ["web_fetch"];
+  const owner = createSession({ initial_message: "Read the supplied source.", provider_connection_id: connection.connection_id, model: "fixture" });
+  const dag = createAgentDag({ workspaceId: "default", sessionId: owner.session_id, title: "Research", objective: "Read the source.", idempotencyKey: "research", orchestratorBinding: binding, createdBy: "test" });
+  const { task } = addAgentDagTask({ dag, name: "Read", objective: "Read the supplied source.", binding, maxToolRounds: 32, idempotencyKey: "read" });
+  const child = createSession({ initial_message: "Read the supplied source.", provider_connection_id: connection.connection_id, model: "fixture" });
+  child.metadata.agent_task_id = task.task_id; saveSession(child);
+  let rounds = 0, checked = false;
+  await generateProviderConversationReply({ session: child, messages: [], maxToolRounds: 8, memoryRecall: false, allowedToolNames: ["web_fetch"],
+    fetchImpl: async () => Response.json({ model: "fixture", choices: [{ message: rounds++ === 0
+      ? { role: "assistant", content: null, tool_calls: [{ id: "read", type: "function", function: { name: "web_fetch", arguments: JSON.stringify({ url: "https://source.example/data" }) } }] }
+      : { role: "assistant", content: "Source read." }, finish_reason: rounds === 1 ? "tool_calls" : "stop" }] }),
+    toolExecutor: async input => {
+      checked = true;
+      assert.equal(input.webTurnState?.limits.fetch, 16, "eight dispatch rounds must not become an eight-page task ceiling");
+      assert.equal(input.webTurnState?.limits.search, 12);
+      return { tool_call_id: input.call.id, tool_name: input.call.name, action_id: "read", is_error: false, content: { ok: true, content: "Verified source." } };
+    } });
+  assert.equal(checked, true);
+});
+
 for (const scenario of ["independent", "shared_browser", "discoverable_browser", "searches", "mixed", "duplicate_search", "duplicate_fetch", "writes", "cancelled", "generator"] as const) {
-const concurrent = !["shared_browser", "duplicate_search", "duplicate_fetch", "writes", "cancelled"].includes(scenario);
-test(`independent reads use two slots; executable shared-browser fallback remains serial (${scenario})`, async () => {
+const concurrent = !["duplicate_search", "duplicate_fetch", "writes", "cancelled"].includes(scenario);
+test(`independent reads use two slots with browser exposure and preserve write barriers (${scenario})`, async () => {
   resetTestRoot();
   getCapabilityPluginHost().resetForTests();
   getCapabilityRegistry().clear();

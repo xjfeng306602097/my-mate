@@ -64,7 +64,7 @@ select a workspace before asking for file operations. Real model calls may
 incur charges at your provider; no provider credentials are bundled.
 
 Desktop starts Control Plane, Gateway and Studio on loopback ports
-6372/6373/6374 and stops its child services when closed. Source runtime data
+6372/6373/6374 and stops its child services when the application quits. Source runtime data
 defaults to `services/control-plane/data`; Desktop credentials and preferences
 also use Electron's user-data directory. To keep a development launch separate
 from an existing profile, set these before starting:
@@ -76,7 +76,10 @@ $env:MY_MATE_DESKTOP_USER_DATA_DIR = Join-Path $env:LOCALAPPDATA "MyMate-alpha-d
 npm run desktop:dev
 ```
 
-Keep the selected three-port range free. See the [Desktop README](apps/desktop/README.md)
+Source startup requires a new process and free ports; an existing instance makes
+the command fail explicitly. Exit My Mate from the tray before restarting from
+source. With phone access enabled, closing the window keeps it running in the tray.
+See the [Desktop README](apps/desktop/README.md)
 if Electron is missing, and [CONTRIBUTING](CONTRIBUTING.md) for all-module setup,
 checks and local release candidates.
 
@@ -127,9 +130,35 @@ Workspace membership, Memory write permission and user-private scope are enforce
 on every request. Permanent purge is available only through the existing management
 flow, outside these tools.
 
-Automatic extraction currently queues its quiet-window work in the running
-Control Plane process. Exiting before that work runs can skip the pending capture;
-saved canonical memories persist across restarts.
+Automatic extraction persists encrypted jobs before the 15-second quiet window.
+The Control Plane recovers pending jobs at startup and during its 60-second maintenance scan,
+revalidates the original user's membership, and retries failures up to three attempts.
+Forget requests cancel older implicit capture in the same conversation; disabling
+Memory or background review invalidates pending capture across restarts. Terminal
+jobs retain status without their payload for 90 days.
+Background review processes at most four conversations concurrently. Memory diagnostics
+show waiting, running, retrying and failed reviews. Saved memories use paginated
+management lists with the total count, including collections larger than 500 records.
+
+## Local candidates and publishing
+
+`node scripts/prepare-source-candidate.mjs` snapshots maintained working source
+into a separate clean worktree, including existing local changes. It preserves
+the original branch and index and does not push or publish. Run candidate
+checks and packaging from that worktree; do not relax the dirty-source gate.
+
+After building, running the maintained acceptance commands, and hashing the
+artifacts, run `npm run desktop:verify:publish` on Windows. This requires matching
+source and acceptance evidence and valid Authenticode signatures on the installer
+and packaged executable. Signing environment variables alone do not establish
+a valid signature. Unsigned local builds are development candidates.
+
+Desktop source contracts run on Windows, Linux and macOS in CI; this does not
+establish signed installer or native write-isolation support on every platform.
+
+The Claude SDK can use a trusted installed CLI through the absolute path in
+`MY_MATE_CLAUDE_CODE_EXECUTABLE`. An installed or apparently logged-in CLI still
+needs a successful live task to verify its credentials and tool compatibility.
 
 ## Repository structure
 

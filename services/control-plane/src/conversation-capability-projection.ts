@@ -53,6 +53,8 @@ export const STABLE_DIRECT_TOOL_NAMES = [
   "workspace_status",
   "workspace_diff",
   "workspace_git",
+  "workspace_repo_map",
+  "workspace_code_intel",
   "workspace_apply_operations",
   "workspace_run_command",
   "workspace_start_service",
@@ -126,6 +128,8 @@ const WORKSPACE_READ_TOOLS = [
   "workspace_status",
   "workspace_diff",
   "workspace_git",
+  "workspace_repo_map",
+  "workspace_code_intel",
 ];
 // The Main Agent's own step list; multi-step work keeps the user's view of progress current.
 const CHECKLIST_TOOLS = ["task_checklist_update"];
@@ -347,7 +351,9 @@ export function projectConversationCapabilities(
     });
   }
 
-  if (MEMORY_PATTERN.test(intentMessage)) {
+  // Opting out of capture is a constraint on another task, not a request to manage saved Memory.
+  const memoryIntent = intentMessage.replace(/(?:不要|不需要|无需|禁止|别|不)(?:(?:写入|存入|保存到?|记录到?)\s*)?(?:长期)?记忆|\b(?:do not|don't|never)\s+(?:save|store|record|write)\b[^.!?;\n]{0,50}\bmemory\b/giu, " ");
+  if (MEMORY_PATTERN.test(memoryIntent)) {
     return narrowedProjection(input, {
       profile: "memory_operation",
       confidence: "high",
@@ -372,6 +378,11 @@ export function projectConversationCapabilities(
   }
 
   if (CLOCK_PATTERN.test(intentMessage) && !CLOCK_FALSE_POSITIVE_PATTERN.test(intentMessage)) {
+    if (/\b(?:explain|summari[sz]e|compare|project|analysis|report|review|calculate)\b|解释|总结|汇总|比较|项目|分析|报告|限制|代号/iu.test(intentMessage)) {
+      return narrowedProjection(input, { profile: "general_direct", confidence: "high",
+        tool_names: [...new Set([...DISCOVERY_DIRECT_TOOL_NAMES, ...CLOCK_TOOLS])], finalization_mode: "agent_loop",
+        reason: "The request combines clock evidence with another answer; keep the Agent loop and the authorized clock tool." });
+    }
     return narrowedProjection(input, {
       profile: "clock_lookup",
       confidence: "high",

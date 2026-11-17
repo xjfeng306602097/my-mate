@@ -87,6 +87,12 @@ async function runLayout(layout: "legacy" | "split") {
   saveSession(session);
   const turns: Array<Record<string, unknown>> = [];
   for (const [index, text] of TURNS.entries()) {
+    // MY_MATE_PROBE_VARY_STATE=1 changes the server-owned World State every turn
+    // (as recall, DAG progress or checkpoints do in real sessions).
+    if (process.env.MY_MATE_PROBE_VARY_STATE === "1") {
+      session.current_goal = `Prompt cache probe step ${index + 1}: ${text}`;
+      saveSession(session);
+    }
     createSessionMessage({ session_id: session.session_id, role: "user", kind: "text", content: { text } });
     const controller = new AbortController();
     const timeout = setTimeout(() => controller.abort(new Error("live_provider_timeout")), 600_000);

@@ -1,6 +1,6 @@
 import path from "node:path";
 
-import { detectConversationFileDeliverableIntent, hasConversationHostCleanupIntent, mentionsConversationArtifactFormat, type ConversationFileDeliverableIntent } from "./conversation-file-deliverable-intent.js";
+import { detectConversationFileDeliverableIntent, hasConversationHostCleanupIntent, mentionsConversationArtifactFormat, verbatimMarkdownContent, type ConversationFileDeliverableIntent } from "./conversation-file-deliverable-intent.js";
 
 import { listSessionMessages } from "./session-message-store.js";
 
@@ -339,6 +339,14 @@ export async function resolveConversationFileDeliverable(input: {
     : "";
   const targetArtifactId = explicitTargetArtifactId || inheritedTargetArtifactId;
   let intent = detectConversationFileDeliverableIntent(input.userText);
+  if (intent?.operation === "modify" && !targetArtifactId && candidates.length === 0 &&
+    /^(?:(?:请|麻烦|帮我|为我|直接|please)\s*)*(?:生成|创建|制作|create\b|generate\b)/iu.test(input.userText.trim()) &&
+    !FILE_EXISTING_SOURCE_REFERENCE_PATTERN.test(input.userText) &&
+    !/\b(?:existing|previous|current)\s+(?:file|document)\b/iu.test(input.userText)) {
+    // "Create a PDF and add a table" describes the new document's content;
+    // it must not require a source attachment just because it contains "add".
+    intent = { ...intent, operation: "transform" };
+  }
   if (!intent && artifactRerenderRequested && targetArtifactId) {
     const target = allReadableAttachments.find((candidate) => candidate.attachment_id === targetArtifactId);
     if (target) {
@@ -387,8 +395,9 @@ export async function resolveConversationFileDeliverable(input: {
   if (
     intent.operation === "transform" &&
     !targetArtifactId &&
-    !FILE_EXISTING_SOURCE_REFERENCE_PATTERN.test(input.userText) &&
-    !candidates.some((candidate) => input.userText.toLocaleLowerCase().includes(candidate.name.toLocaleLowerCase()))
+    (Boolean(/\.(?:pdf|docx)$/iu.test(intent.requestedOutputName || "") && verbatimMarkdownContent(input.userText)) ||
+      !FILE_EXISTING_SOURCE_REFERENCE_PATTERN.test(input.userText) &&
+      !candidates.some((candidate) => input.userText.toLocaleLowerCase().includes(candidate.name.toLocaleLowerCase())))
   ) {
     return { kind: "request", request: buildConversationNewFileDeliverableRequest(intent, sessionBusinessArtifactTopic(input.session)) };
   }

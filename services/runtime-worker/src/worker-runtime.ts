@@ -1,4 +1,5 @@
 import { getHarness } from "./harness/factory.js";
+import { activeRuntimeWorkerEvidenceTrace, recordRuntimeWorkerTraceOutcome, withRuntimeWorkerTrace } from "./lifecycle-tracing.js";
 import { buildWorkerEvidenceV2 } from "./evidence-normalizer.js";
 import {
   runtimeEventIdempotencyKey,
@@ -139,6 +140,13 @@ export async function runRuntimeWorkerJob(
     executeTool?: RuntimeWorkerToolExecutor;
   },
 ): Promise<RuntimeWorkerRunResult> {
+  return withRuntimeWorkerTrace(job, () => executeRuntimeWorkerJob(job, options));
+}
+
+async function executeRuntimeWorkerJob(
+  job: RuntimeWorkerJob,
+  options: Parameters<typeof runRuntimeWorkerJob>[1],
+): Promise<RuntimeWorkerRunResult> {
   const workerId = options?.workerId || "runtime-worker-local";
   const scopedWorkspace = prepareScopedWorkspace(job);
   prepareArtifactOutputDirectory(job);
@@ -152,7 +160,7 @@ export async function runRuntimeWorkerJob(
       job,
       workerId,
       sequence: ++evidenceSequence,
-      event,
+      event: { ...event, trace: { ...activeRuntimeWorkerEvidenceTrace(), ...event.trace } },
     });
     evidence.push(record);
     await options?.emitEvidence?.(record);
@@ -187,6 +195,7 @@ export async function runRuntimeWorkerJob(
   let deliverables: ExecutionArtifactRecord[];
   try {
     result = await harness.execute(job, emitEvidence, signal, options?.executeTool ? { executeTool: options.executeTool } : undefined);
+    recordRuntimeWorkerTraceOutcome(result.reports.at(-1));
     deliverables = collectArtifactOutputs(job);
     if (scopedWorkspace) commitScopedWorkspace(job, scopedWorkspace);
   } catch (error) {

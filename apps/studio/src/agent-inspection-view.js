@@ -4,6 +4,7 @@ import {
   buildSubAgentConversationPresentation,
   visibleAgentResultEntries,
 } from "./agent-conversation-presenter.js";
+import { formatClock, renderAgentRunLiveStatus } from "./agent-run-live-status.js";
 import { isAgentDelegationRunning } from "./agent-run-status-model.js";
 import { renderWorkflowGate } from "./workflow-gate-view.js";
 import {
@@ -11,6 +12,7 @@ import {
   effectiveAgentDelegationForInspection,
   pendingAgentDagGateForStep,
   resolveAgentDelegationForNode,
+  runtimeBudgetGateModel,
 } from "./task-workspace-model.js";
 
 const DEFAULT_LABELS = Object.freeze({
@@ -94,6 +96,13 @@ function pendingGatePresentation(gate = {}) {
       title: "Desktop authorization required",
       badge: "Desktop action required",
       detail: "Authorize the requested Workspace capability in My Mate Desktop before continuing.",
+    };
+  }
+  if (category === "artifact_authorization") {
+    return {
+      title: "File generation is waiting for authorization",
+      badge: "Prepared report saved",
+      detail: "Review the Task Workspace or file-generation authorization in My Mate Desktop. Continue to generate the saved report; completed research and synthesis will be reused.",
     };
   }
   if (category === "completion_contract") {
@@ -337,14 +346,32 @@ export function createAgentInspectionView(dependencies = {}) {
       ${!presentation.assignment && !presentation.conversation?.length && !presentation.result ? `<div class="agent-live-empty"><strong>${escapeHtml(inspection.label)}</strong><p>${escapeHtml(inspection.detail)}</p></div>` : ""}`;
   }
 
+  function renderRuntimeBudgetGate(detail, gate, nodeId, busy) {
+    const model = runtimeBudgetGateModel(gate);
+    const dagId = gate.dag_id || detail?.agent_dag?.dag_id || "";
+    const node = (detail?.agent_dag?.nodes || []).find((item) => item.node_id === (gate.node_id || nodeId));
+    const gid = escapeHtml(gate.gate_id);
+    const button = (decision, label, cls) => `<button class="${cls}" type="button" data-action="resolve-task-agent-dag-gate" data-dag-id="${escapeHtml(dagId)}" data-gate-id="${gid}" data-decision="${decision}" ${busy ? "disabled" : ""}>${escapeHtml(label)}</button>`;
+    const extend = model.options.includes("extend")
+      ? `<label class="runtime-budget-extend"><span class="visually-hidden">延长时长</span><select data-runtime-budget-extend="${gid}" ${busy ? "disabled" : ""}>${model.extendChoices.map((seconds) => `<option value="${seconds}" ${seconds === model.defaultExtendSeconds ? "selected" : ""}>${Math.round(seconds / 60)} 分钟</option>`).join("")}</select></label>${button("extend", `延长 ${Math.round(model.defaultExtendSeconds / 60)} 分钟继续`, "primary")}`
+      : "";
+    return `<section class="agent-step-acceptance task-agent-gate-control runtime-budget-gate" data-task-agent-gate-id="${gid}" data-runtime-budget-gate>
+      <header><strong>${escapeHtml(node?.name || gate.node_id || nodeId || "Agent")}：运行预算已用完</strong><span class="badge warn">等待你的决定</span></header>
+      <p>已用 <b>${escapeHtml(formatClock(model.usedSeconds))}</b> / 预算 <b>${escapeHtml(formatClock(model.budgetSeconds))}</b></p>
+      <small data-runtime-budget-partial>${model.partialAvailable ? "已有部分结果，可直接接受。" : "目前还没有可用的部分结果。"}</small>
+      <div class="agent-gate-actions">${extend}${model.options.includes("accept_partial") ? button("accept_partial", "接受部分结果", "secondary") : ""}${model.options.includes("retry") ? button("retry", "重试", "secondary") : ""}${button("stop", "停止", "secondary danger-action")}</div>
+    </section>`;
+  }
+
   function renderPendingGate(detail, nodeId) {
     const gate = getPendingGate(detail, nodeId);
     if (!gate) return "";
     const presentation = pendingGatePresentation(gate);
-    const continueLabel = gate.category === "workspace_runtime" ? "Retry after runtime is ready" : "Continue";
+    const continueLabel = gate.category === "workspace_runtime" ? "Retry after runtime is ready" : gate.category === "artifact_authorization" ? "Generate saved report" : "Continue";
     const resolving = isActionLoading("resolve-task-agent-dag-gate", gate.gate_id);
     const dagId = gate.dag_id || detail?.agent_dag?.dag_id || "";
     const isDispatchReceipt = gate.category === "dispatch_receipt";
+    if (gate.category === "runtime_budget") return renderRuntimeBudgetGate(detail, gate, nodeId, resolving || getPlanning());
     if (gate.gate_type === "input" && !gate.category && Object.keys(gate.input_schema?.properties || {}).length) {
       return renderWorkflowGate(gate, { ...detail.agent_dag, dag_id: dagId }, {
         escapeHtml, saving: resolving || getPlanning(), drafts: getGateDrafts(), taskControls: true,
@@ -352,7 +379,7 @@ export function createAgentInspectionView(dependencies = {}) {
     }
     return `<details class="agent-step-acceptance task-agent-gate-control" data-task-agent-gate-id="${escapeHtml(gate.gate_id)}">
       <summary><span>${escapeHtml(presentation.title)}</span><span class="badge warn">${escapeHtml(presentation.badge)}</span></summary>
-      <div><p>${escapeHtml(isDispatchReceipt ? presentation.detail : gate.prompt || presentation.detail)}</p><small>${escapeHtml(`${gate.gate_type || "approval"}${gate.category ? ` / ${gate.category}` : ""}`)}</small>${gate.gate_type === "input" && !isDispatchReceipt ? `<label class="agent-gate-input"><span>Response</span><textarea rows="2" data-task-gate-response="${escapeHtml(gate.gate_id)}" placeholder="Add a response (optional)"></textarea></label>` : ""}<div class="agent-gate-actions">${isDispatchReceipt ? `<button class="secondary danger-action" type="button" data-action="resolve-task-agent-dag-gate" data-dag-id="${escapeHtml(dagId)}" data-gate-id="${escapeHtml(gate.gate_id)}" data-decision="abandon" ${resolving || getPlanning() ? "disabled" : ""}>${resolving ? "Abandoning..." : "Abandon previous attempt"}</button>` : `<button class="secondary danger-action" type="button" data-action="resolve-task-agent-dag-gate" data-dag-id="${escapeHtml(dagId)}" data-gate-id="${escapeHtml(gate.gate_id)}" data-decision="stop" ${resolving || getPlanning() ? "disabled" : ""}>Reject</button><button class="primary" type="button" data-action="resolve-task-agent-dag-gate" data-dag-id="${escapeHtml(dagId)}" data-gate-id="${escapeHtml(gate.gate_id)}" data-decision="continue" ${resolving || getPlanning() ? "disabled" : ""}>${escapeHtml(resolving ? "Submitting..." : gate.gate_type === "input" ? "Submit" : continueLabel === "Continue" ? "Approve" : continueLabel)}</button>`}</div></div>
+      <div><p>${escapeHtml(isDispatchReceipt ? presentation.detail : gate.prompt || presentation.detail)}</p><small>${escapeHtml(`${gate.gate_type || "approval"}${gate.category ? ` / ${gate.category}` : ""}`)}</small>${gate.gate_type === "input" && !isDispatchReceipt ? `<label class="agent-gate-input"><span>Response</span><textarea rows="2" data-task-gate-response="${escapeHtml(gate.gate_id)}" placeholder="Add a response (optional)"></textarea></label>` : ""}<div class="agent-gate-actions">${isDispatchReceipt ? `<button class="secondary danger-action" type="button" data-action="resolve-task-agent-dag-gate" data-dag-id="${escapeHtml(dagId)}" data-gate-id="${escapeHtml(gate.gate_id)}" data-decision="abandon" ${resolving || getPlanning() ? "disabled" : ""}>${resolving ? "Abandoning..." : "Abandon previous attempt"}</button>` : `<button class="secondary danger-action" type="button" data-action="resolve-task-agent-dag-gate" data-dag-id="${escapeHtml(dagId)}" data-gate-id="${escapeHtml(gate.gate_id)}" data-decision="stop" ${resolving || getPlanning() ? "disabled" : ""}>Reject</button><button class="primary" type="button" data-action="resolve-task-agent-dag-gate" data-dag-id="${escapeHtml(dagId)}" data-gate-id="${escapeHtml(gate.gate_id)}" data-decision="continue" ${resolving || getPlanning() ? "disabled" : ""}>${escapeHtml(resolving ? "Submitting..." : gate.gate_type === "input" && gate.category !== "artifact_authorization" ? "Submit" : continueLabel === "Continue" ? "Approve" : continueLabel)}</button>`}</div></div>
     </details>`;
   }
 
@@ -398,7 +425,7 @@ export function createAgentInspectionView(dependencies = {}) {
     return `<div class="agent-delegation-backdrop">
       <section class="agent-delegation-drawer prototype-secondary-surface" role="dialog" aria-modal="true" aria-label="${escapeHtml(item.role_label || item.node_name)} conversation" data-agent-delegation-drawer data-dag-id="${escapeHtml(dagId)}" data-node-id="${escapeHtml(nodeId)}">
         <header class="agent-delegation-drawer-header"><div><span class="task-start-kicker">Agent details</span><h3>${escapeHtml(item.role_label || item.node_name)}</h3><p class="agent-drawer-context"><span>${escapeHtml(item.agent_name || "Agent")}</span><span>${escapeHtml(item.model || "Model unavailable")}</span></p></div><button class="icon-button" type="button" data-action="close-agent-delegation-conversation" title="Close" aria-label="Close Agent work">&#10005;</button></header>
-        <div class="agent-delegation-drawer-meta"><div class="agent-delegation-current-work">${renderRunState(item.status)}<span>${escapeHtml(item.objective || item.node_name)}</span></div><span class="agent-event-stream-state ${stream.status}" data-agent-event-stream-state title="${escapeHtml(stream.error || "Agent activity stream")}">${escapeHtml(streamLabel(stream))}</span></div>
+        <div class="agent-delegation-drawer-meta"><div class="agent-delegation-current-work">${renderRunState(item.status)}<span>${escapeHtml(item.objective || item.node_name)}</span></div>${renderAgentRunLiveStatus(item, { escapeHtml })}<span class="agent-event-stream-state ${stream.status}" data-agent-event-stream-state title="${escapeHtml(stream.error || "Agent activity stream")}">${escapeHtml(streamLabel(stream))}</span></div>
         <nav class="agent-delegation-tabs" role="tablist" aria-label="Agent task views">
           ${[["conversation", "Conversation"], ["outputs", "Outputs"]].map(([tab, label]) => `<button id="agent-delegation-tab-${tab}" type="button" role="tab" aria-controls="agent-delegation-panel-${tab}" tabindex="${selectedTab === tab ? "0" : "-1"}" aria-selected="${selectedTab === tab}" class="${selectedTab === tab ? "active" : ""}" data-action="select-agent-delegation-tab" data-tab="${tab}">${label}</button>`).join("")}
         </nav>
@@ -409,6 +436,22 @@ export function createAgentInspectionView(dependencies = {}) {
         <footer class="agent-delegation-drawer-footer"><span data-agent-delegation-footer-state>${escapeHtml(item.child_session_id ? "This Agent has a separate task." : inspection.detail)}</span><div data-agent-delegation-footer-actions>${item.child_session_id ? `<button class="primary" type="button" data-action="open-agent-delegation-task" data-session-id="${escapeHtml(item.child_session_id)}">Open full task</button>` : ""}<button class="secondary" type="button" data-action="close-agent-delegation-conversation">Close</button></div></footer>
       </section>
     </div>`;
+  }
+
+  function refreshLiveStatus(drawer, item) {
+    const element = drawer?.querySelector?.("[data-agent-live-status]");
+    if (element) element.outerHTML = renderAgentRunLiveStatus(item, { escapeHtml });
+  }
+
+  /** Cheap per-second tick: patches only the phase/timer strip. */
+  function tickLiveStatus(documentRef, detail, inspectionState) {
+    const drawer = documentRef.querySelector("[data-agent-delegation-drawer]");
+    if (!drawer || !inspectionState?.nodeId) return false;
+    const rawItem = getDelegation(detail, { dagId: inspectionState.dagId, nodeId: inspectionState.nodeId });
+    if (!rawItem) return false;
+    const item = getEffectiveItem(rawItem, detail);
+    refreshLiveStatus(drawer, item);
+    return isAgentDelegationRunning(item.status);
   }
 
   function refreshLiveSurface(documentRef, detail, inspectionState) {
@@ -433,6 +476,7 @@ export function createAgentInspectionView(dependencies = {}) {
     if (conversation && inspectionState.tab === "conversation") conversation.innerHTML = renderConversationPanel(item, presentation, inspectionState);
     if (outputs) outputs.innerHTML = renderOutputsPanel(item, presentation);
     if (runState) runState.outerHTML = renderRunState(item.status);
+    refreshLiveStatus(drawer, item);
     if (footerState) footerState.textContent = item.child_session_id ? "Full Agent task available" : inspectionPresentation(item, item).detail;
     if (footerActions) footerActions.innerHTML = `${item.child_session_id ? `<button class="primary" type="button" data-action="open-agent-delegation-task" data-session-id="${escapeHtml(item.child_session_id)}">Open full task</button>` : ""}<button class="secondary" type="button" data-action="close-agent-delegation-conversation">Close</button>`;
     if (drawer) {
@@ -459,5 +503,6 @@ export function createAgentInspectionView(dependencies = {}) {
     renderAgentStepReceipt: renderStepReceipt,
     renderAgentSummaryPanel: renderSummaryPanel,
     refreshAgentDelegationLiveSurface: refreshLiveSurface,
+    tickAgentDelegationLiveStatus: tickLiveStatus,
   };
 }

@@ -49,6 +49,12 @@ for (const protocol of ["openai-compatible", "anthropic-messages", "openai-respo
     assert.equal(reply.evidence.usage.input_tokens, 21);
     assert.equal(reply.evidence.usage.output_tokens, 7);
     assert.equal(reply.evidence.completion_contract.status, "satisfied");
+    const timing = reply.evidence.round_timings?.[0]?.stream_timing;
+    assert.ok(timing);
+    assert.equal(typeof timing.first_content_ms, "number");
+    assert.equal(timing.stream_characters, text.length);
+    assert.ok(timing.stream_chunks > 0);
+    assert.ok(timing.stream_callback_ms >= 0);
     assert.equal(cancelled, true);
   });
 }

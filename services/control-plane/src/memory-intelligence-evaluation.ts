@@ -64,8 +64,8 @@ interface OperationFixture {
 
 const OPERATION_FIXTURES: OperationFixture[] = [
   { id: "create-new", requestedOperation: "create", targetExists: false, similarity: 0.1, expected: "create" },
-  { id: "create-duplicate", requestedOperation: "create", targetExists: true, similarity: 1, expected: "ignore" },
-  { id: "create-consolidate", requestedOperation: "create", targetExists: true, similarity: 0.78, expected: "update" },
+  { id: "create-duplicate-observation", requestedOperation: "create", targetExists: true, similarity: 1, expected: "create" },
+  { id: "create-similar-not-authorized-update", requestedOperation: "create", targetExists: true, similarity: 0.78, expected: "create" },
   { id: "update-existing", requestedOperation: "update", targetExists: true, expected: "update" },
   { id: "supersede-existing", requestedOperation: "supersede", targetExists: true, expected: "supersede" },
   { id: "delete-existing", requestedOperation: "delete", targetExists: true, expected: "delete" },

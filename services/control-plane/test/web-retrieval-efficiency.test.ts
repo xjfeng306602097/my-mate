@@ -32,6 +32,8 @@ test("HTTP 200 challenge and missing pages are unavailable observations, not tas
     { title: "Client Challenge", content: "A required part of this site couldn’t load. This may be due to a browser extension, network issues, or browser settings.", code: "web_fetch_challenge" },
     { title: "WEB 应用防火墙", content: "当前正在对访问请求进行人机识别检测，请稍等片刻，即将为您加载访问页面", code: "web_fetch_challenge" },
     { title: "Just a moment…", content: "Please verify you are human", code: "web_fetch_challenge" },
+    { title: "请稍候 - BOSS直聘", content: "B O S S\n\n正在加载中...\n\n© copyright BOSS直聘 京ICP备14013441号-5", code: "web_fetch_challenge" },
+    { title: "DuckDuckGo", content: "DuckDuckGo\n\nUnfortunately, bots use DuckDuckGo too.\n\nPlease complete the following challenge to confirm this search was made by a human.", code: "web_fetch_challenge" },
     { title: "中央气象台-404错误页面", content: "很抱歉，您要访问的页面地址已经失效或者页面不存在。", code: "web_fetch_not_found" },
   ]) {
     setWebRequestForTests(async input => page(String(input.url), fixture.content, fixture.title));
@@ -47,6 +49,16 @@ test("HTTP 200 challenge and missing pages are unavailable observations, not tas
   assert.equal(unavailableWebPage("CAPTCHA troubleshooting", 'If the site says "please verify you are human", contact support.'), null);
   assert.equal(unavailableWebPage("Client Challenge", "<html>" + "<!-- filler -->".repeat(300) +
     "A required part of this site couldn’t load.</html>"), "challenge", "historical raw HTML receipts remain unavailable");
+  assert.equal(unavailableWebPage("请稍候 - BOSS直聘", "B O S S\n\n正在加载中...\n\n© copyright BOSS直聘 京ICP备14013441号-5"), "challenge");
+  assert.equal(unavailableWebPage("DuckDuckGo", "DuckDuckGo (https://html.duckduckgo.com/html/)\n\nUnfortunately, bots use DuckDuckGo too.\n\nPlease complete the following challenge to confirm this search was made by a human.\n\nSelect all squares containing a duck."), "challenge");
+  assert.equal(unavailableWebPage("www.zhipin.com", JSON.stringify({ code: 37, message: "您的环境存在异常." })), "challenge");
+  assert.equal(unavailableWebPage("Recruiter guide", "A searchable recruiter guide. ".repeat(90) + "正在加载中..."), null);
+  setWebRequestForTests(async input => ({ url: String(input.url), status: 200, headers: { "content-type": "application/json" },
+    body: Buffer.from(JSON.stringify({ code: 37, message: "您的环境存在异常." })) }));
+  try {
+    await assert.rejects(fetchWeb({ url: "https://www.zhipin.com/jobs", format: "text", max_chars: 1_000 }),
+      (error: unknown) => error instanceof WebNetworkError && error.code === "web_fetch_challenge");
+  } finally { setWebRequestForTests(null); }
 });
 
 test("task page cache coalesces reads, preserves full authorized views, expires and isolates scopes", async context => {

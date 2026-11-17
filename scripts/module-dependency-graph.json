@@ -56,6 +56,11 @@
       ]
     },
     {
+      "path": "services/phone-link",
+      "name": "@my-mate/phone-link",
+      "internal_dependencies": []
+    },
+    {
       "path": "services/runtime-worker",
       "name": "@my-mate/runtime-worker",
       "internal_dependencies": [

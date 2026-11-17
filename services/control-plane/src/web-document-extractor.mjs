@@ -63,8 +63,9 @@ process.once("message", async ({ bytes: input, format }) => {
     const bytes = new Uint8Array(input);
     const result = format === "pdf" ? await pdf(bytes) : spreadsheet(bytes);
     process.send({ ok: true, ...result });
-  } catch {
-    process.send({ ok: false });
+  } catch (error) {
+    const parserError = ["InvalidPDFException", "PasswordException", "UnknownErrorException", "ReferenceError", "TypeError", "RangeError", "Error"].includes(error?.name) ? error.name : "Error";
+    process.send({ ok: false, parser_error: parserError });
   // Let Node finish dispatching the first IPC message before closing its channel.
   } finally { setImmediate(() => process.disconnect()); }
 });

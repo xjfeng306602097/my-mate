@@ -13,8 +13,39 @@ import { publicMcpServer, upsertMcpServer } from "../src/mcp-server-store.js";
 import { createSession } from "../src/session-store.js";
 import { listSessionAttachments } from "../src/session-attachment-store.js";
 import { getJson, postJson, resetTestRoot, startTestServer, TEST_ROOT } from "./helpers.js";
+import { readOutputPage, type OutputReference } from "@my-mate/execution-runtime/process-output";
+import { executionOutputDirectory } from "../src/execution-output.js";
 
 const fixturePath = path.resolve("test/fixtures/mcp-echo-server.mjs");
+
+test("MCP oversized structured and text results report truncation and retain the complete session output", async () => {
+  resetTestRoot();
+  const host = new McpHost();
+  const session = createSession({ title: "large result", created_by: "test" });
+  upsertMcpServer("default", { server_id: "test.large", name: "Large result", transport: "stdio",
+    command: process.execPath, args: [fixturePath], enabled: true });
+  try {
+    await host.connect("test.large", "default");
+    host.grantCurrentToolScopes("test.large", "default", "test");
+    for (const structured_only of [true, false]) {
+      const result = await host.callTool("default", "test.large", "echo",
+        { text: "large", result_size: 100100, structured_only }, { sessionId: session.session_id });
+      assert.equal(result.ok, true);
+      assert.equal(result.truncated, true);
+      assert.equal(result.structured_content_omitted, true);
+      const ref = result.stdout_ref as OutputReference;
+      assert.ok(ref, "full MCP result must be readable through the existing session output reader");
+      let raw = "";
+      const first = readOutputPage(executionOutputDirectory(session.session_id), ref, 1);
+      for (let page = 1; page <= first.page_count; page++) raw += readOutputPage(executionOutputDirectory(session.session_id), ref, page).content;
+      const stored = JSON.parse(raw);
+      assert.equal(stored.structuredContent.echoed, "x".repeat(100100) + "END_OF_MCP_RESULT");
+    }
+    const short = await host.callTool("default", "test.large", "echo", { text: "small" });
+    assert.equal(short.truncated, false);
+    assert.equal(short.stdout_ref, undefined);
+  } finally { await host.shutdown(); }
+});
 
 test("MCP launch inherits explicit CA trust and uses cached npx packages without forwarding secrets", { concurrency: false }, () => {
   resetTestRoot();
@@ -52,9 +83,8 @@ test("MCP launch inherits explicit CA trust and uses cached npx packages without
 });
 
 test("automation isolates conversation processes, preserves image evidence and releases Desktop ownership", { concurrency: false }, async () => {
-  const host = getMcpHost();
-  await host.shutdown();
   resetTestRoot();
+  const host = new McpHost({ desktopControlDirectory: path.join(TEST_ROOT, `automation-control-${Date.now()}`) });
   const first = createSession({ initial_message: "first", created_by: "test" });
   const second = createSession({ initial_message: "second", created_by: "test" });
   const config = { name: "Automation", transport: "stdio" as const, command: process.execPath, args: [fixturePath], environment: { MCP_FIXTURE_AUTOMATION: "${MCP_FIXTURE_AUTOMATION}" }, secrets: { MCP_FIXTURE_AUTOMATION: "1" }, enabled: true };

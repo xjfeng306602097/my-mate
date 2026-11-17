@@ -71,6 +71,28 @@ function configureSupervisorBinding() {
   return createAgentBindingSnapshot({ agentId: "dag-supervisor-agent" });
 }
 
+test("recovery scans are paced while new DAGs remain dispatchable every tick", async t => {
+  let clock = 0;
+  t.mock.method(Date, "now", () => clock);
+  let recoveries = 0;
+  let executions = 0;
+  const supervisor = new AgentDagSupervisor({
+    recoveryIntervalMs: 30_000,
+    listDags: () => [dag("default", "new-dag", "ready")],
+    recoverInterrupted: () => { recoveries += 1; return []; },
+    run: async () => { executions += 1; },
+  });
+  supervisor.superviseOnce(); await supervisor.waitForIdle();
+  clock = 1_000;
+  supervisor.superviseOnce(); await supervisor.waitForIdle();
+  assert.equal(recoveries, 1);
+  assert.equal(executions, 2);
+  clock = 30_000;
+  supervisor.superviseOnce(); await supervisor.waitForIdle();
+  assert.equal(recoveries, 2);
+  assert.equal(executions, 3);
+});
+
 test("an empty DAG fails once during execution and is not redispatched by the supervisor", async () => {
   resetTestRoot();
   const empty = createAgentDag({
@@ -228,6 +250,61 @@ test("supervisor starts ready DAGs in multiple workspaces concurrently without b
   assert.deepEqual(duplicate.already_in_flight, ["dag-a", "dag-b"]);
   first.resolve();
   second.resolve();
+  await supervisor.waitForIdle();
+});
+
+test("supervisor bounds a ready backlog and fairly rotates slices without dispatching cancelled waiters", async () => {
+  const records = Array.from({ length: 50 }, (_, index) => dag(`workspace-${index % 2}`, `dag-${index}`, "ready"));
+  const holds = new Map<string, ReturnType<typeof deferred>>();
+  const calls: string[] = [];
+  const supervisor = new AgentDagSupervisor({
+    listDags: () => records,
+    recoverInterrupted: () => [],
+    run: ({ dagId }) => {
+      calls.push(dagId);
+      const hold = deferred(); holds.set(dagId, hold);
+      return hold.promise;
+    },
+  });
+  const first = supervisor.superviseOnce();
+  await Promise.resolve();
+  assert.equal(first.started.length, 4);
+  assert.equal(calls.length, 4);
+  assert.equal(supervisor.activeExecutions(), 4);
+  const cancelled = records[4]!;
+  cancelled.status = "cancelled";
+  assert.equal(supervisor.superviseOnce().started.length, 0);
+  for (const hold of holds.values()) hold.resolve();
+  await supervisor.waitForIdle();
+  records.reverse();
+  for (let wave = 0; wave < 12; wave++) {
+    const summary = supervisor.superviseOnce();
+    assert.ok(summary.started.length <= 4);
+    await Promise.resolve();
+    for (const hold of holds.values()) hold.resolve();
+    await supervisor.waitForIdle();
+  }
+  assert.equal(calls.includes(cancelled.dag_id), false);
+  const firstRepeat = calls.findIndex((id, index) => calls.indexOf(id) !== index);
+  assert.equal(firstRepeat, 49, "every other ready DAG gets a slice before the first DAG repeats");
+});
+
+test("supervisor accepts a smaller concurrency limit and keeps Human Gate reconciliation live", async () => {
+  const hold = deferred();
+  const reconciled: string[] = [];
+  const supervisor = new AgentDagSupervisor({
+    maxConcurrentExecutions: 1,
+    listDags: () => [dag("a", "first", "ready"), dag("b", "second", "ready"), dag("b", "gate", "waiting_human")],
+    recoverInterrupted: () => [], run: () => hold.promise,
+    needsReconciliation: record => record.status === "waiting_human",
+    reconcile: async ({ dagId }) => { reconciled.push(dagId); },
+  });
+  const summary = supervisor.superviseOnce();
+  await Promise.resolve(); await Promise.resolve();
+  assert.deepEqual(summary.executed, ["first"]);
+  assert.deepEqual(summary.queued, ["second"]);
+  assert.ok(reconciled.includes("gate"));
+  hold.resolve();
   await supervisor.waitForIdle();
 });
 

@@ -1,4 +1,5 @@
 import { spawnSync } from "node:child_process";
+import { lifecycleEvent } from "./lifecycle-tracing.js";
 import { X509Certificate } from "node:crypto";
 import { mkdirSync, readFileSync, rmSync } from "node:fs";
 import os from "node:os";
@@ -263,12 +264,14 @@ export async function providerFetchWithRetry(
       const retrying = attempt < maxAttempts
         && errorChain(error).some((item) => item.code && RETRYABLE_PROVIDER_TRANSPORT_CODES.has(item.code));
       options.onAttempt?.({ attempt, status: null, retrying });
+      lifecycleEvent("my_mate.provider.attempt", { "my_mate.attempt": attempt, "my_mate.retrying": retrying });
       if (!retrying) throw error;
       await wait(jitteredExponentialDelay(baseDelayMs, maxDelayMs, attempt, random), init?.signal);
       continue;
     }
     const retrying = RETRYABLE_PROVIDER_HTTP_STATUSES.has(response.status) && attempt < maxAttempts;
     options.onAttempt?.({ attempt, status: response.status, retrying });
+    lifecycleEvent("my_mate.provider.attempt", { "my_mate.attempt": attempt, "my_mate.retrying": retrying, "my_mate.http_status": response.status });
     if (!retrying) return response;
     if (response.body) await response.body.cancel().catch(() => undefined);
     const configuredDelay = retryAfterMs(response, now);

@@ -1,11 +1,13 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { createAgentDag, getAgentDag, saveAgentDag } from "../src/agent-orchestration-store.js";
-import { createAgentBindingSnapshot } from "../src/agent-runtime-store.js";
+import { addAgentDagTask, createAgentDag, getAgentDag, saveAgentDag, saveAgentTask } from "../src/agent-orchestration-store.js";
+import { createAgentBindingSnapshot, createAgentRun, saveAgentRun } from "../src/agent-runtime-store.js";
+import { completeConversationAction, createConversationAction } from "../src/conversation-action-store.js";
+import { createConversationWebTurnState, restoreConversationWebTurnState } from "../src/conversation-tools.js";
 import { recordProviderConnectionVerification, upsertProviderConnection } from "../src/provider-connection-store.js";
 import { createSession, saveSession } from "../src/session-store.js";
-import { sessionHasUnfinishedAgentDag } from "../src/agent-dag-session-status.js";
-import { resetTestRoot } from "./helpers.js";
+import { projectSessionAgentDagStatus, sessionHasUnfinishedAgentDag } from "../src/agent-dag-session-status.js";
+import { getJson, resetTestRoot, startTestServer } from "./helpers.js";
 
 function configureProvider() {
   const connection = upsertProviderConnection({
@@ -54,6 +56,39 @@ function makeDag(session: ReturnType<typeof createSession>, binding: ReturnType<
   return dag;
 }
 
+test("a current delegated task projects live status over a stale provider Session without mutating it", async () => {
+  resetTestRoot();
+  configureProvider();
+  const binding = createAgentBindingSnapshot({ agentId: "default-agent" });
+  const parent = createSession({ title: "Parent", provider_connection_id: "session-status-provider", model: "orchestration-model" });
+  const dag = makeDag(parent, binding, "child-live", "ready");
+  const { task } = addAgentDagTask({ dag, name: "Research", objective: "Read public sources", binding, idempotencyKey: "child-live" });
+  const child = createSession({ title: "Child", provider_connection_id: "session-status-provider", model: "orchestration-model" });
+  const run = createAgentRun({ workspaceId: "default", kind: "conversation", bindingSnapshot: binding, sessionId: child.session_id });
+  task.status = "running";
+  task.assigned_agent_run_id = run.agent_run_id;
+  saveAgentTask(task);
+  child.metadata = { ...child.metadata, subagent: true, agent_task_id: task.task_id, parent_agent_run_id: run.agent_run_id };
+  for (const status of ["draft", "completed", "waiting_human"] as const) {
+    child.status = status;
+    assert.equal(projectSessionAgentDagStatus(child).status, "running");
+    assert.equal(child.status, status);
+  }
+  child.status = "draft";
+  saveSession(child);
+  const server = await startTestServer();
+  try {
+    const response = await getJson(`${server.baseUrl}/api/sessions?visibility=all&projection=task_tree`);
+    assert.equal(response.body.items.find((item: { session_id: string }) => item.session_id === child.session_id)?.status, "running");
+  } finally { await server.close(); }
+  task.status = "blocked";
+  saveAgentTask(task);
+  assert.equal(projectSessionAgentDagStatus(child).status, "waiting_human");
+  child.metadata.parent_agent_run_id = "unrelated-run";
+  child.status = "draft";
+  assert.equal(projectSessionAgentDagStatus(child), child);
+});
+
 test("sessionHasUnfinishedAgentDag blocks only a non-completed delegated Agent DAG", () => {
   resetTestRoot();
   configureProvider();
@@ -101,6 +136,45 @@ test("sessionHasUnfinishedAgentDag blocks only a non-completed delegated Agent D
   session.metadata = { ...session.metadata, active_agent_dag_ids: ["agent_dag_missing"], latest_agent_dag_id: "agent_dag_missing" };
   saveSession(session);
   assert.equal(sessionHasUnfinishedAgentDag(session), false);
+});
+
+test("an explicit new retry rechecks a source whose browser was disconnected, preserving real source failures", () => {
+  resetTestRoot();
+  configureProvider();
+  const session = createSession({ title: "Retry research" });
+  const binding = createAgentBindingSnapshot({ agentId: "default-agent" });
+  const dag = makeDag(session, binding, "browser-retry", "ready");
+  const { task } = addAgentDagTask({ dag, name: "Research", objective: "Read sources", binding, idempotencyKey: "browser-retry" });
+  session.metadata = { ...session.metadata, subagent: true, agent_task_id: task.task_id };
+  for (const [url, result] of [
+    ["https://public.example/job/1", { code: "web_fetch_empty_content", browser_fallback: { status: "failed", code: "desktop_client_required" } }],
+    ["https://public.example/job/2", { code: "web_fetch_empty_content", browser_fallback: { status: "failed", code: "web_fetch_empty_content" } }],
+  ] as const) {
+    const action = createConversationAction({ workspaceId: "default", sessionId: session.session_id, toolCallId: url, toolName: "web_fetch", riskLevel: "T1", arguments: { url } });
+    completeConversationAction({ action, errorCode: result.code, result: { ok: false, ...result } });
+  }
+  const run = createAgentRun({ workspaceId: "default", kind: "conversation", bindingSnapshot: binding, sessionId: session.session_id, executionOrigin: "retry" });
+  run.started_at = new Date(Date.now() + 1).toISOString();
+  saveAgentRun(run);
+  dag.nodes[0]!.metadata.retried_at = run.started_at;
+  saveAgentDag(dag);
+  session.metadata.parent_agent_run_id = run.agent_run_id;
+  const restored = createConversationWebTurnState();
+  restoreConversationWebTurnState(session, [], restored);
+  assert.equal(restored.unavailable_pages.has("https://public.example/job/1"), false);
+  assert.equal(restored.unavailable_pages.has("https://public.example/job/2"), true);
+  run.execution_origin = "initial";
+  saveAgentRun(run);
+  const sameAttempt = createConversationWebTurnState();
+  restoreConversationWebTurnState(session, [], sameAttempt);
+  assert.equal(sameAttempt.unavailable_pages.has("https://public.example/job/1"), true);
+  run.execution_origin = "retry";
+  saveAgentRun(run);
+  delete dag.nodes[0]!.metadata.retried_at;
+  saveAgentDag(dag);
+  const automaticSlice = createConversationWebTurnState();
+  restoreConversationWebTurnState(session, [], automaticSlice);
+  assert.equal(automaticSlice.unavailable_pages.has("https://public.example/job/1"), true);
 });
 
 test("sessionHasUnfinishedAgentDag detects any unfinished DAG among multiple active delegations", () => {

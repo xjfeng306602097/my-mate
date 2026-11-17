@@ -1,6 +1,10 @@
 import { randomUUID } from "node:crypto";
+import { compileResearchAcceptance } from "./agent-research-acceptance.js";
+import { getSession } from "./session-store.js";
+import { listSessionMessages } from "./session-message-store.js";
+import { recordSessionLifecycleMarker } from "./lifecycle-tracing.js";
 import { appendAuditEvent } from "./audit-store.js";
-import { prepareAgentTaskFileContract } from "./agent-task-file-contract.js";
+import { effectiveAgentTaskTools, prepareAgentTaskFileContract } from "./agent-task-file-contract.js";
 import { assertDependencySelectionScope, dependencySelections, inheritedDependencySelections } from "./agent-dependency-contract.js";
 import { taskOutputTokenBudget, taskToolRoundBudget } from "./agent-task-execution-policy.js";
 import path from "node:path";
@@ -447,6 +451,7 @@ export function createAgentDag(input: {
   sessionId: string;
   workspaceBindingId?: string | null;
   sourceMessageId?: string | null;
+  researchSourceRequest?: string;
   idempotencyKey: string;
   teamId?: string | null;
   title: string;
@@ -478,6 +483,9 @@ export function createAgentDag(input: {
     team_id: team?.team_id || null,
     title: input.title.trim().slice(0, 160),
     objective: input.objective.trim().slice(0, 32_000),
+    research_acceptance: compileResearchAcceptance(input.researchSourceRequest ?? (input.sourceMessageId
+      ? String(listSessionMessages(input.sessionId).find(message => message.message_id === input.sourceMessageId && message.role === "user")?.content.text || input.objective)
+      : getSession(input.sessionId)?.current_goal || input.objective)),
     execution_contract: input.executionContract || null,
     status: "draft",
     orchestrator_binding: input.orchestratorBinding,
@@ -512,6 +520,7 @@ export function saveAgentDag(dag: AgentDagRecord, options: {
   const targetFile = scopedTarget(AGENT_DAGS_DIR, normalized.workspace_id, normalized.dag_id);
   const relationalPrevious = readPrimaryAgentDag(normalized.workspace_id, normalized.dag_id);
   const previousRaw = relationalPrevious === undefined ? read<AgentDagRecord>(targetFile) : relationalPrevious;
+  if (previousRaw?.research_acceptance) normalized.research_acceptance = structuredClone(previousRaw.research_acceptance);
   const latestFencingToken = getAgentDagFencingToken(normalized.workspace_id, normalized.dag_id);
   const previousToken = Number(previousRaw?.lease_fencing_token || 0);
   const incomingToken = Number(normalized.lease_fencing_token || 0);
@@ -667,10 +676,11 @@ export function getAgentDag(workspaceId: string, dagId: string): AgentDagRecord 
 }
 export function listAgentDags(workspaceId: string, sessionId?: string): AgentDagRecord[] {
   const relational = listPrimaryAgentDags(workspaceId);
-  if (relational !== undefined) return relational.map(normalizeDagRecord).filter((item) => !sessionId || item.session_id === sessionId).sort((a, b) => b.updated_at.localeCompare(a.updated_at));
+  if (relational !== undefined) return relational.filter((item) => !sessionId || item.session_id === sessionId).map(normalizeDagRecord).sort((a, b) => b.updated_at.localeCompare(a.updated_at));
   return storage().listJsonFiles(path.join(AGENT_DAGS_DIR, encodeURIComponent(workspaceId)))
-    .map((file) => normalizeDagRecord(storage().readJson<AgentDagRecord>(file)))
+    .map((file) => storage().readJson<AgentDagRecord>(file))
     .filter((item) => !sessionId || item.session_id === sessionId)
+    .map(normalizeDagRecord)
     .sort((a, b) => b.updated_at.localeCompare(a.updated_at));
 }
 
@@ -992,6 +1002,9 @@ export function createAgentDagGate(input: {
   writePrimaryAgentDagGate(gate);
   write(scopedTarget(AGENT_DAG_GATES_DIR, gate.workspace_id, gate.gate_id), gate);
   appendAgentMessage({ workspaceId: gate.workspace_id, dagId: gate.dag_id, taskId: gate.task_id, messageType: "gate.requested", correlationId: gate.gate_id, idempotencyKey: `gate.requested:${gate.gate_id}`, payload: { gate_id: gate.gate_id, gate_type: gate.gate_type, category: gate.category || null, prompt: gate.prompt }, artifactRefs: [] });
+  recordSessionLifecycleMarker(gate.workspace_id, input.dag.session_id, "my_mate.human_gate.opened", {
+    "my_mate.dag_id": gate.dag_id, "my_mate.node_id": gate.node_id, "my_mate.gate_id": gate.gate_id, "my_mate.outcome": "pending",
+  });
   return gate;
 }
 
@@ -1003,11 +1016,39 @@ export function getAgentDagGate(workspaceId: string, gateId: string): AgentDagGa
 
 export function listAgentDagGates(workspaceId: string, dagId?: string): AgentDagGateRecord[] {
   const relational = listPrimaryAgentDagGates(workspaceId, dagId);
-  if (relational !== undefined) return relational;
-  return storage().listJsonFiles(path.join(AGENT_DAG_GATES_DIR, encodeURIComponent(workspaceId)))
+  const gates = relational ?? storage().listJsonFiles(path.join(AGENT_DAG_GATES_DIR, encodeURIComponent(workspaceId)))
     .map((file) => storage().readJson<AgentDagGateRecord>(file))
     .filter((gate) => !dagId || gate.dag_id === dagId)
     .sort((a, b) => b.created_at.localeCompare(a.created_at));
+  // Idempotent read repair for historical capability decisions; this only
+  // reoffers retry and never resolves a gate or executes an Agent.
+  return gates.map(gate => {
+    if (gate.status !== "pending" || gate.category !== "completion_contract") return gate;
+    const dag = getAgentDag(workspaceId, gate.dag_id);
+    const task = getAgentTask(workspaceId, gate.task_id);
+    return dag && task ? refreshRestoredWebCompletionGate(gate, effectiveAgentTaskTools({ binding: task.binding_snapshot,
+      orchestratorBinding: dag.orchestrator_binding, allowedTools: task.permission_ceiling.allowed_tools })) : gate;
+  });
+}
+
+/** Reoffer retry after a historical capability gap is genuinely restored. */
+export function refreshRestoredWebCompletionGate(gate: AgentDagGateRecord, tools: string[]): AgentDagGateRecord {
+  if (gate.status !== "pending" || gate.category !== "completion_contract" ||
+    !tools.some(tool => ["web_search", "web_fetch"].includes(tool))) return gate;
+  const dag = getAgentDag(gate.workspace_id, gate.dag_id);
+  const node = dag?.nodes.find(node => node.node_id === gate.node_id);
+  if (node?.metadata.completion_limit_reason !== "missing_web_tools") return gate;
+  const schema = isPlainObject(gate.input_schema) ? gate.input_schema : {};
+  const properties = isPlainObject(schema.properties) ? schema.properties : {};
+  const decision = isPlainObject(properties.decision) ? properties.decision : {};
+  if (!Array.isArray(decision.enum) || decision.enum.includes("continue")) return gate;
+  const refreshed = { ...gate, prompt: "Web tools are available again within this step's approved permissions. Retry to continue research, keep the partial result, or stop.",
+    input_schema: { ...schema, properties: { ...properties, decision: { ...decision, enum: ["continue", ...decision.enum] } } } };
+  writePrimaryAgentDagGate(refreshed);
+  write(scopedTarget(AGENT_DAG_GATES_DIR, gate.workspace_id, gate.gate_id), refreshed);
+  appendAgentMessage({ workspaceId: gate.workspace_id, dagId: gate.dag_id, taskId: gate.task_id, messageType: "task.progress", correlationId: gate.gate_id,
+    idempotencyKey: `gate.web_tools_restored:${gate.gate_id}`, payload: { gate_id: gate.gate_id, state: "retry_available", tools }, artifactRefs: [] });
+  return refreshed;
 }
 
 export function resolveAgentDagGate(input: {
@@ -1027,6 +1068,19 @@ export function resolveAgentDagGate(input: {
     throw Object.assign(new Error("A dispatch receipt Gate remains pending until the previous attempt is explicitly abandoned."), {
       code: "agent_dag_dispatch_receipt_decision_invalid",
     });
+  }
+  if (gate.category === "runtime_budget" && input.approved) {
+    const meta = isPlainObject(gate.input_schema) && isPlainObject((gate.input_schema as Record<string, unknown>).runtime_budget)
+      ? (gate.input_schema as Record<string, unknown>).runtime_budget as { options?: unknown } : {};
+    const options = Array.isArray(meta.options) ? meta.options : ["extend", "retry"];
+    const decision = input.response?.decision;
+    if (typeof decision !== "string" || !options.includes(decision)) {
+      throw Object.assign(new Error(`A runtime budget Gate requires decision to be one of: ${options.join(", ")}.`), { code: "agent_dag_gate_input_invalid" });
+    }
+    const extend = input.response?.extend_seconds;
+    if (extend !== undefined && (typeof extend !== "number" || !Number.isFinite(extend) || extend <= 0)) {
+      throw Object.assign(new Error("extend_seconds must be a positive number."), { code: "agent_dag_gate_input_invalid" });
+    }
   }
   // Declining an input request must not require supplying the requested data.
   if (gate.gate_type === "input" && input.approved) {
@@ -1073,6 +1127,11 @@ export function resolveAgentDagGate(input: {
   writePrimaryAgentDagGate(gate);
   write(scopedTarget(AGENT_DAG_GATES_DIR, gate.workspace_id, gate.gate_id), gate);
   appendAgentMessage({ workspaceId: gate.workspace_id, dagId: gate.dag_id, taskId: gate.task_id, messageType: "gate.resolved", correlationId: gate.gate_id, idempotencyKey: `gate.resolved:${gate.gate_id}`, payload: { gate_id: gate.gate_id, status: gate.status, response: gate.response || {} }, artifactRefs: [] });
+  const dag = getAgentDag(gate.workspace_id, gate.dag_id);
+  if (dag) recordSessionLifecycleMarker(gate.workspace_id, dag.session_id, "my_mate.human_gate.resolved", {
+    "my_mate.dag_id": gate.dag_id, "my_mate.node_id": gate.node_id, "my_mate.gate_id": gate.gate_id, "my_mate.outcome": gate.status,
+    "my_mate.wait_duration_ms": Math.max(0, Date.parse(gate.resolved_at) - Date.parse(gate.created_at)),
+  });
   return gate;
 }
 
@@ -1193,6 +1252,8 @@ export function pauseAgentDag(
   reason: string,
   options: { fence?: { lease_id: string; fencing_token: number } } = {},
 ): AgentDagRecord {
+  // A rejected DAG write must not leave task/run pause checkpoints committed.
+  return runJsonStorageTransaction(() => {
   const dag = getAgentDag(workspaceId, dagId);
   if (!dag) throw Object.assign(new Error("Agent DAG not found."), { code: "agent_dag_not_found" });
   if (["completed", "failed", "cancelled"].includes(dag.status)) {
@@ -1251,6 +1312,7 @@ export function pauseAgentDag(
   dag.revision += 1;
   dag.updated_at = timestamp;
   return saveAgentDag(dag, { recovery: true, fence: options.fence });
+  });
 }
 
 export interface AgentDagBudgetExtension {
@@ -1437,6 +1499,9 @@ export function retryAgentDag(workspaceId: string, dagId: string, reason: string
       next_execution_origin: revisionNodeIds.has(node.node_id) ? "revision" : "retry",
       recovery_reason: reason,
       retried_at: timestamp,
+      // Explicit recovery grants a fresh node attempt; prior usage remains
+      // charged to the DAG and its durable Agent runs.
+      completion_runtime_consumed_seconds: 0,
       ...(dependencyRecovery ? { recovered_downstream: true } : {}),
     };
     const task = getAgentTask(workspaceId, node.task_id);
@@ -1661,16 +1726,210 @@ export function getAgentDagRetryPlan(workspaceId: string, dagId: string): AgentD
   };
 }
 
+/**
+ * Reconciles a DAG whose previous owner stopped mid-run: nodes still marked
+ * running or accepted are settled from durable evidence, queued for a safe
+ * replay or reattach, or blocked behind a dispatch-receipt Gate. The caller
+ * holds the DAG lease, derives the DAG status and saves the DAG. Restart
+ * recovery and a Runner that takes over an expired lease both use it, so a
+ * takeover never mistakes an orphaned running node for a scheduler deadlock
+ * (agent_dag_f96d1b42).
+ */
+export function reconcileInterruptedAgentDagNodes(input: {
+  dag: AgentDagRecord;
+  lease: { lease_id: string; fencing_token: number };
+  reattachReservationIds: Set<string>;
+  timestamp?: string;
+}): { changed: boolean; requeued: boolean; waitingForReceiptReview: boolean; terminalEvidence: TerminalEvidence[] } {
+  const { dag, reattachReservationIds } = input;
+  const currentWorkspaceId = dag.workspace_id;
+  const timestamp = input.timestamp || nowIso();
+  let changed = false;
+  let requeued = false;
+  let waitingForReceiptReview = false;
+  const terminalEvidence: TerminalEvidence[] = [];
+    // A prior version recovered only the DAG's active projection and then
+    // unconditionally requeued it.  That can overwrite a terminal task
+    // mirror, or replay an attempt whose durable receipt is ambiguous.
+    // Reconcile the projection with durable records for this generation
+    // before deciding whether a node is safe to replay.
+    const runs = listAgentRuns(currentWorkspaceId).filter((candidate) => candidate.workflow_run_id === dag.dag_id);
+    for (const node of dag.nodes) {
+      const task = getAgentTask(currentWorkspaceId, node.task_id);
+      if (!task) continue;
+      const generation = Number(node.metadata.execution_generation || 0);
+      const nodeRuns = runs.filter((candidate) =>
+        candidate.node_run_id === node.node_id && Number(candidate.metadata.execution_generation || 0) === generation,
+      );
+      const assignedRun = task.assigned_agent_run_id
+        ? runs.find((candidate) => candidate.agent_run_id === task.assigned_agent_run_id) || null
+        : null;
+      const assignedGeneration = Number(assignedRun?.metadata.execution_generation || 0);
+      if (assignedRun && assignedRun.node_run_id === node.node_id
+        && ["running", "waiting_human"].includes(assignedRun.status)
+        && (generation !== assignedGeneration || node.status !== task.status)) {
+        node.status = task.status;
+        node.metadata = {
+          ...node.metadata,
+          execution_generation: assignedGeneration,
+          reconciled_after_restart: true,
+          reconciled_at: timestamp,
+        };
+        changed = true;
+        continue;
+      }
+      const terminalRun = nodeRuns.find((candidate) => {
+        if (candidate.status === "failed" || candidate.status === "cancelled") return true;
+        if (candidate.status !== "completed") return false;
+        const result = listAgentResults(task.task_id).find((item) => item.agent_run_id === candidate.agent_run_id);
+        return result?.status === "completed" && result.verification.status !== "rejected" &&
+          isPlainObject(result.verification.evidence.completion_contract) &&
+          result.verification.evidence.completion_contract.satisfied === true &&
+          (task.status === "completed" || node.status === "completed" || node.metadata.completed_result_id === result.result_id);
+      });
+      const checkpoint = terminalRun?.session_id ? getLatestTaskCheckpoint(terminalRun.session_id, currentWorkspaceId) : null;
+      const terminalStatus = checkpoint?.status === "failed"
+        ? checkpoint.status
+        : terminalRun?.status === "failed" || terminalRun?.status === "cancelled" || terminalRun?.status === "completed"
+          ? terminalRun.status
+          : null;
+      const terminalEvidenceApplies = node.status === terminalStatus
+        || node.status === "running"
+        || node.status === "accepted"
+        || task.assigned_agent_run_id === terminalRun?.agent_run_id;
+      if (terminalStatus && terminalEvidenceApplies && (node.status !== terminalStatus || task.status !== terminalStatus)) {
+        // Only a current-generation run or checkpoint establishes an
+        // automatic terminal state. A task terminal state without that
+        // evidence is handled as an ambiguous receipt below.
+        const evidence: TerminalEvidence = {
+          agent_run_id: terminalRun!.agent_run_id,
+          node_id: node.node_id,
+          execution_generation: generation,
+        };
+        terminalEvidence.push(evidence);
+        if (task.status !== terminalStatus) {
+          task.status = terminalStatus;
+          saveAgentTask(task, { recovery: true, terminalEvidence: evidence });
+        }
+        node.status = terminalStatus;
+        node.metadata = { ...node.metadata, reconciled_after_restart: true, reconciled_at: timestamp };
+        changed = true;
+        continue;
+      }
+      const activeRun = nodeRuns.find((candidate) => candidate.status === "running" || candidate.status === "waiting_human");
+      if (activeRun && node.status !== task.status && ["queued", "accepted", "running", "blocked"].includes(task.status)) {
+        node.status = task.status;
+        node.metadata = { ...node.metadata, reconciled_after_restart: true, reconciled_at: timestamp };
+        changed = true;
+      }
+    }
+    for (const node of dag.nodes) {
+      if (node.status !== "running" && node.status !== "accepted") continue;
+      const generation = Number(node.metadata.execution_generation || 0);
+      const nodeRuns = runs.filter((candidate) => candidate.node_run_id === node.node_id && Number(candidate.metadata.execution_generation || 0) === generation);
+      const hasDurableReceipt = nodeRuns.some((candidate) => {
+        const binding = candidate.metadata.dispatch_binding;
+        return isReattachableRuntimeWorkerReceipt(dag, node, candidate) &&
+          isPlainObject(binding) && reattachReservationIds.has(String(binding.reservation_id));
+      });
+      const inProcessRun = nodeRuns.find((candidate) => isReattachableInProcessCheckpoint(node, candidate, currentWorkspaceId));
+      const hasInProcessCheckpoint = Boolean(inProcessRun);
+      if (hasDurableReceipt || hasInProcessCheckpoint) {
+        // The runner enters its reattach path from the queued frontier.
+        // Preserve the AgentRun and immutable binding, then queue only the
+        // projection; this cannot create a new Provider request.
+        const task = getAgentTask(currentWorkspaceId, node.task_id);
+        if (task && task.status !== "queued") {
+          task.status = "queued";
+          saveAgentTask(task, { recovery: true });
+        }
+        if (inProcessRun) {
+          inProcessRun.error_code = "agent_dag_lease_lost";
+          inProcessRun.error_message = "The in-process Control Plane owner exited; resume from the durable checkpoint.";
+          saveAgentRun(inProcessRun, { recovery: true });
+        }
+        requeued = true;
+        node.status = "queued";
+        node.metadata = {
+          ...node.metadata,
+          next_execution_origin: hasInProcessCheckpoint ? "replay" : node.metadata.next_execution_origin,
+          recovered_after_restart: true,
+          recovered_after_lease_loss: true,
+          recovered_at: timestamp,
+        };
+        appendAgentDagEvent({
+          workspaceId: dag.workspace_id,
+          dagId: dag.dag_id,
+          nodeId: node.node_id,
+          stateRevision: dag.state_revision,
+          type: "run.resumed",
+          payload: { recovery: "durable_in_process_checkpoint", checkpoint_status: getLatestTaskCheckpoint(inProcessRun?.session_id || "", currentWorkspaceId)?.status || null },
+          idempotencyKey: `dag.recovery.in_process_checkpoint:${dag.dag_id}:${node.node_id}:${generation}`,
+          fence: { lease_id: input.lease.lease_id, fencing_token: input.lease.fencing_token },
+        });
+        changed = true;
+        continue;
+      }
+      const task = getAgentTask(currentWorkspaceId, node.task_id);
+      if (nodeRuns.length || ["failed", "cancelled", "completed"].includes(task?.status || "")) {
+        // A durable local run without a dispatch receipt cannot prove that
+        // the Provider boundary was not crossed.  It requires explicit
+        // review instead of a blind replay.
+        const existingGate = typeof node.metadata.dispatch_receipt_gate_id === "string"
+          ? getAgentDagGate(currentWorkspaceId, node.metadata.dispatch_receipt_gate_id)
+          : null;
+        const gate = existingGate?.status === "pending" ? existingGate : createAgentDagGate({
+          dag,
+          node,
+          task: task!,
+          config: {
+            gate_type: "input",
+            category: "dispatch_receipt",
+            prompt: `The previous dispatch for "${node.name}" has no verifiable Runtime Worker receipt. Explicitly abandon it before retrying.`,
+            input_schema: { type: "object", properties: { decision: { enum: ["abandon"] } }, required: ["decision"] },
+            auto_resume: true,
+          },
+        });
+        if (task && task.status !== "blocked") {
+          task.status = "blocked";
+          saveAgentTask(task, { recovery: true });
+        }
+        node.status = "blocked";
+        node.metadata = { ...node.metadata, recovery_receipt_review_required: true, dispatch_receipt_gate_id: gate.gate_id, dispatch_reservation_id: typeof nodeRuns[0]?.metadata.dispatch_binding === "object" && nodeRuns[0].metadata.dispatch_binding ? String((nodeRuns[0].metadata.dispatch_binding as Record<string, unknown>).reservation_id || "") : null, error_code: "agent_dag_recovery_dispatch_receipt_required", recovered_at: timestamp };
+        waitingForReceiptReview = true;
+        changed = true;
+        continue;
+      }
+      requeued = true;
+      node.status = "queued";
+      node.metadata = {
+        ...node.metadata,
+        next_execution_origin: "replay",
+        recovered_after_restart: true,
+        recovered_after_lease_loss: true,
+        recovered_at: timestamp,
+      };
+      if (task) {
+        task.status = "queued";
+        task.assigned_agent_run_id = null;
+        saveAgentTask(task, { recovery: true });
+        appendAgentMessage({ workspaceId: currentWorkspaceId, dagId: dag.dag_id, taskId: task.task_id, messageType: "task.progress", correlationId: task.task_id, idempotencyKey: `task.restart-recovery:${task.task_id}:${dag.revision + 1}`, payload: { state: "queued_after_restart" }, artifactRefs: [] });
+      }
+      changed = true;
+    }
+  return { changed, requeued, waitingForReceiptReview, terminalEvidence };
+}
+
 export function recoverInterruptedAgentDags(workspaceId?: string): AgentDagRecord[] {
-  const workspaceIds = workspaceId
-    ? [workspaceId]
-    : listAllAgentDags().map((dag) => dag.workspace_id);
+  const dags = workspaceId ? listAgentDags(workspaceId) : listAllAgentDags();
+  const workspaceIds = [...new Set(dags.map(dag => dag.workspace_id))];
   const recovered: AgentDagRecord[] = [];
   for (const currentWorkspaceId of [...new Set(workspaceIds)]) {
-    const activeWorkflowIds = new Set(listAgentRuns(currentWorkspaceId).filter((run) => run.status === "running" && run.node_run_id).map((run) => run.workflow_run_id));
-    for (const dag of listAgentDags(currentWorkspaceId).filter((item) => item.status === "running" ||
+    const activeRuns = listAgentRuns(currentWorkspaceId, "running");
+    const activeWorkflowIds = new Set(activeRuns.filter((run) => run.node_run_id).map((run) => run.workflow_run_id));
+    for (const dag of dags.filter((item) => item.workspace_id === currentWorkspaceId && (item.status === "running" ||
       ["completed", "failed", "cancelled"].includes(item.status) && activeWorkflowIds.has(item.dag_id) ||
-      item.status === "waiting_human" && item.nodes.some((node) => node.status === "running" || node.status === "accepted"))) {
+      item.status === "waiting_human" && item.nodes.some((node) => node.status === "running" || node.status === "accepted")))) {
       const lease = getAgentDagLease(currentWorkspaceId, dag.dag_id);
       if (lease && Date.parse(lease.expires_at) > Date.now() && lease.status === "active") continue;
       reclaimExpiredAgentDagLease(currentWorkspaceId, dag.dag_id);
@@ -1684,7 +1943,7 @@ export function recoverInterruptedAgentDags(workspaceId?: string): AgentDagRecor
         const timestamp = nowIso();
         if (["completed", "failed", "cancelled"].includes(dag.status)) {
           let reconciled = false;
-          for (const run of listAgentRuns(currentWorkspaceId).filter((candidate) => candidate.workflow_run_id === dag.dag_id && candidate.status === "running")) {
+          for (const run of activeRuns.filter((candidate) => candidate.workflow_run_id === dag.dag_id)) {
             const node = dag.nodes.find((candidate) => candidate.node_id === run.node_run_id);
             const task = node ? getAgentTask(currentWorkspaceId, node.task_id) : null;
             if (!node || !task || node.status !== task.status || !["completed", "failed"].includes(node.status)
@@ -1705,9 +1964,6 @@ export function recoverInterruptedAgentDags(workspaceId?: string): AgentDagRecor
           if (reconciled) recovered.push(dag);
           continue;
         }
-        let changed = false;
-        let waitingForReceiptReview = false;
-        const terminalEvidence: TerminalEvidence[] = [];
         const receiptRecovery = reconcileDispatchedAgentDagBudgetReservations({
           workspaceId: currentWorkspaceId,
           dagId: dag.dag_id,
@@ -1716,185 +1972,34 @@ export function recoverInterruptedAgentDags(workspaceId?: string): AgentDagRecor
           fencingToken: recoveryLease.fencing_token,
         });
         const reattachReservationIds = new Set(receiptRecovery?.reattach_reservation_ids || []);
-
-        // A prior version recovered only the DAG's active projection and then
-        // unconditionally requeued it.  That can overwrite a terminal task
-        // mirror, or replay an attempt whose durable receipt is ambiguous.
-        // Reconcile the projection with durable records for this generation
-        // before deciding whether a node is safe to replay.
-        const runs = listAgentRuns(currentWorkspaceId).filter((candidate) => candidate.workflow_run_id === dag.dag_id);
-        for (const node of dag.nodes) {
-          const task = getAgentTask(currentWorkspaceId, node.task_id);
-          if (!task) continue;
-          const generation = Number(node.metadata.execution_generation || 0);
-          const nodeRuns = runs.filter((candidate) =>
-            candidate.node_run_id === node.node_id && Number(candidate.metadata.execution_generation || 0) === generation,
-          );
-          const assignedRun = task.assigned_agent_run_id
-            ? runs.find((candidate) => candidate.agent_run_id === task.assigned_agent_run_id) || null
-            : null;
-          const assignedGeneration = Number(assignedRun?.metadata.execution_generation || 0);
-          if (assignedRun && assignedRun.node_run_id === node.node_id
-            && ["running", "waiting_human"].includes(assignedRun.status)
-            && (generation !== assignedGeneration || node.status !== task.status)) {
-            node.status = task.status;
-            node.metadata = {
-              ...node.metadata,
-              execution_generation: assignedGeneration,
-              reconciled_after_restart: true,
-              reconciled_at: timestamp,
-            };
-            changed = true;
-            continue;
-          }
-          const terminalRun = nodeRuns.find((candidate) => {
-            if (candidate.status === "failed" || candidate.status === "cancelled") return true;
-            if (candidate.status !== "completed") return false;
-            const result = listAgentResults(task.task_id).find((item) => item.agent_run_id === candidate.agent_run_id);
-            return result?.status === "completed" && result.verification.status !== "rejected" &&
-              isPlainObject(result.verification.evidence.completion_contract) &&
-              result.verification.evidence.completion_contract.satisfied === true &&
-              (task.status === "completed" || node.status === "completed" || node.metadata.completed_result_id === result.result_id);
-          });
-          const checkpoint = terminalRun?.session_id ? getLatestTaskCheckpoint(terminalRun.session_id, currentWorkspaceId) : null;
-          const terminalStatus = checkpoint?.status === "failed"
-            ? checkpoint.status
-            : terminalRun?.status === "failed" || terminalRun?.status === "cancelled" || terminalRun?.status === "completed"
-              ? terminalRun.status
-              : null;
-          const terminalEvidenceApplies = node.status === terminalStatus
-            || node.status === "running"
-            || node.status === "accepted"
-            || task.assigned_agent_run_id === terminalRun?.agent_run_id;
-          if (terminalStatus && terminalEvidenceApplies && (node.status !== terminalStatus || task.status !== terminalStatus)) {
-            // Only a current-generation run or checkpoint establishes an
-            // automatic terminal state. A task terminal state without that
-            // evidence is handled as an ambiguous receipt below.
-            const evidence: TerminalEvidence = {
-              agent_run_id: terminalRun!.agent_run_id,
-              node_id: node.node_id,
-              execution_generation: generation,
-            };
-            terminalEvidence.push(evidence);
-            if (task.status !== terminalStatus) {
-              task.status = terminalStatus;
-              saveAgentTask(task, { recovery: true, terminalEvidence: evidence });
-            }
-            node.status = terminalStatus;
-            node.metadata = { ...node.metadata, reconciled_after_restart: true, reconciled_at: timestamp };
-            changed = true;
-            continue;
-          }
-          const activeRun = nodeRuns.find((candidate) => candidate.status === "running" || candidate.status === "waiting_human");
-          if (activeRun && node.status !== task.status && ["queued", "accepted", "running", "blocked"].includes(task.status)) {
-            node.status = task.status;
-            node.metadata = { ...node.metadata, reconciled_after_restart: true, reconciled_at: timestamp };
-            changed = true;
-          }
-        }
-        for (const node of dag.nodes) {
-          if (node.status !== "running" && node.status !== "accepted") continue;
-          const generation = Number(node.metadata.execution_generation || 0);
-          const nodeRuns = runs.filter((candidate) => candidate.node_run_id === node.node_id && Number(candidate.metadata.execution_generation || 0) === generation);
-          const hasDurableReceipt = nodeRuns.some((candidate) => {
-            const binding = candidate.metadata.dispatch_binding;
-            return isReattachableRuntimeWorkerReceipt(dag, node, candidate) &&
-              isPlainObject(binding) && reattachReservationIds.has(String(binding.reservation_id));
-          });
-          const inProcessRun = nodeRuns.find((candidate) => isReattachableInProcessCheckpoint(node, candidate, currentWorkspaceId));
-          const hasInProcessCheckpoint = Boolean(inProcessRun);
-          if (hasDurableReceipt || hasInProcessCheckpoint) {
-            // The runner enters its reattach path from the queued frontier.
-            // Preserve the AgentRun and immutable binding, then queue only the
-            // projection; this cannot create a new Provider request.
-            const task = getAgentTask(currentWorkspaceId, node.task_id);
-            if (task && task.status !== "queued") {
-              task.status = "queued";
-              saveAgentTask(task, { recovery: true });
-            }
-            if (inProcessRun) {
-              inProcessRun.error_code = "agent_dag_lease_lost";
-              inProcessRun.error_message = "The in-process Control Plane owner exited; resume from the durable checkpoint.";
-              saveAgentRun(inProcessRun, { recovery: true });
-            }
-            node.status = "queued";
-            node.metadata = {
-              ...node.metadata,
-              next_execution_origin: hasInProcessCheckpoint ? "replay" : node.metadata.next_execution_origin,
-              recovered_after_restart: true,
-              recovered_after_lease_loss: true,
-              recovered_at: timestamp,
-            };
-            appendAgentDagEvent({
-              workspaceId: dag.workspace_id,
-              dagId: dag.dag_id,
-              nodeId: node.node_id,
-              stateRevision: dag.state_revision,
-              type: "run.resumed",
-              payload: { recovery: "durable_in_process_checkpoint", checkpoint_status: getLatestTaskCheckpoint(inProcessRun?.session_id || "", currentWorkspaceId)?.status || null },
-              idempotencyKey: `dag.recovery.in_process_checkpoint:${dag.dag_id}:${node.node_id}:${generation}`,
-              fence: { lease_id: recoveryLease.lease_id, fencing_token: recoveryLease.fencing_token },
-            });
-            changed = true;
-            continue;
-          }
-          const task = getAgentTask(currentWorkspaceId, node.task_id);
-          if (nodeRuns.length || ["failed", "cancelled", "completed"].includes(task?.status || "")) {
-            // A durable local run without a dispatch receipt cannot prove that
-            // the Provider boundary was not crossed.  It requires explicit
-            // review instead of a blind replay.
-            const existingGate = typeof node.metadata.dispatch_receipt_gate_id === "string"
-              ? getAgentDagGate(currentWorkspaceId, node.metadata.dispatch_receipt_gate_id)
-              : null;
-            const gate = existingGate?.status === "pending" ? existingGate : createAgentDagGate({
-              dag,
-              node,
-              task: task!,
-              config: {
-                gate_type: "input",
-                category: "dispatch_receipt",
-                prompt: `The previous dispatch for "${node.name}" has no verifiable Runtime Worker receipt. Explicitly abandon it before retrying.`,
-                input_schema: { type: "object", properties: { decision: { enum: ["abandon"] } }, required: ["decision"] },
-                auto_resume: true,
-              },
-            });
-            if (task && task.status !== "blocked") {
-              task.status = "blocked";
-              saveAgentTask(task, { recovery: true });
-            }
-            node.status = "blocked";
-            node.metadata = { ...node.metadata, recovery_receipt_review_required: true, dispatch_receipt_gate_id: gate.gate_id, dispatch_reservation_id: typeof nodeRuns[0]?.metadata.dispatch_binding === "object" && nodeRuns[0].metadata.dispatch_binding ? String((nodeRuns[0].metadata.dispatch_binding as Record<string, unknown>).reservation_id || "") : null, error_code: "agent_dag_recovery_dispatch_receipt_required", recovered_at: timestamp };
-            waitingForReceiptReview = true;
-            changed = true;
-            continue;
-          }
-          node.status = "queued";
-          node.metadata = {
-            ...node.metadata,
-            next_execution_origin: "replay",
-            recovered_after_restart: true,
-            recovered_after_lease_loss: true,
-            recovered_at: timestamp,
-          };
-          if (task) {
-            task.status = "queued";
-            task.assigned_agent_run_id = null;
-            saveAgentTask(task, { recovery: true });
-            appendAgentMessage({ workspaceId: currentWorkspaceId, dagId: dag.dag_id, taskId: task.task_id, messageType: "task.progress", correlationId: task.task_id, idempotencyKey: `task.restart-recovery:${task.task_id}:${dag.revision + 1}`, payload: { state: "queued_after_restart" }, artifactRefs: [] });
-          }
-          changed = true;
-        }
+        const interruptedWhileRunning = dag.status === "running";
+        const { changed, requeued, waitingForReceiptReview, terminalEvidence } = reconcileInterruptedAgentDagNodes({
+          dag, lease: recoveryLease, reattachReservationIds, timestamp,
+        });
         const pendingGate = listAgentDagGates(currentWorkspaceId, dag.dag_id).some((gate) => gate.status === "pending");
+        // A DAG is terminal only when nothing is left to run. A failed node next
+        // to queued or blocked work used to end the whole DAG here. A DAG that
+        // was executing when its owner died also resumes the work recovery just
+        // requeued: parked as waiting_human behind an unrelated pending Gate it
+        // was never executed again (agent_dag_bfa24edf). The Runner derives
+        // waiting_human or the terminal status once it has run. A DAG that was
+        // already waiting on a person stays parked.
+        const openWork = dag.nodes.some((node) => ["queued", "accepted", "running", "blocked"].includes(node.status));
+        const unroutedFailure = dag.nodes.some((node) => node.status === "failed" && node.metadata.failure_routed !== true);
         const terminalNodeStatuses = dag.nodes.map((node) => node.status);
-        dag.status = pendingGate || waitingForReceiptReview
-          ? "waiting_human"
-          : terminalNodeStatuses.some((status) => status === "failed")
-            ? "failed"
-            : terminalNodeStatuses.length > 0 && terminalNodeStatuses.every((status) => status === "cancelled")
-              ? "cancelled"
-              : terminalNodeStatuses.length > 0 && terminalNodeStatuses.every((status) => status === "completed" || status === "skipped")
-                ? "completed"
-                : "ready";
+        dag.status = requeued && interruptedWhileRunning
+          ? "ready"
+          : pendingGate || waitingForReceiptReview
+            ? "waiting_human"
+            : openWork
+              ? "ready"
+              : unroutedFailure
+                ? "failed"
+                : terminalNodeStatuses.length > 0 && terminalNodeStatuses.every((status) => status === "cancelled")
+                  ? "cancelled"
+                  : terminalNodeStatuses.length > 0 && terminalNodeStatuses.every((status) => status === "completed" || status === "skipped")
+                    ? "completed"
+                    : "ready";
         if (changed) dag.revision += 1;
         dag.updated_at = timestamp;
         recovered.push(saveAgentDag(dag, {

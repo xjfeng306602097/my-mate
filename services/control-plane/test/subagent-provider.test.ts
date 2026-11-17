@@ -435,6 +435,46 @@ test("live follow-up targets one task and preserves its sibling execution", { ti
   assert.equal(listSessionMessages(target.child_session_id!).filter((message) => message.content.subagent_followup_key === "primary-source-followup").length, 1);
 });
 
+// Session 8wnm9r: Main Agent coordination steering reached a research node
+// seconds before it finished with an accepted report. The unread hint forced a
+// second attempt, which did worse and stopped the workflow at a human gate.
+test("unread coordination steering does not re-run a task that already satisfied its contract", { timeout: 30_000 }, async () => {
+  resetTestRoot();
+  configureAgents();
+  const main = createAgentBindingSnapshot({ agentId: "main-agent" });
+  const worker = createAgentBindingSnapshot({ agentId: "worker-agent" });
+  const owner = createSession({ title: "Late steering", provider_connection_id: main.provider_connection_id, model: main.model });
+  let release!: () => void;
+  const held = new Promise<void>((resolve) => { release = resolve; });
+  let started!: () => void;
+  const allStarted = new Promise<void>((resolve) => { started = resolve; });
+  const calls: string[] = [];
+  const runner = new AgentDagRunner({ turnHandler: async (input) => {
+    const session = getSession(input.sessionId)!;
+    const task = getAgentTask("default", String(session.metadata?.agent_task_id))!;
+    calls.push(task.title);
+    if (calls.length === 2) started();
+    if (calls.length <= 2) await held;
+    return { session, assistantMessage: createSessionMessage({ session_id: session.session_id, role: "orchestrator", kind: "text", content: { text: `Completed ${task.title}.` } }) };
+  } });
+  const provider = new AgentDagSubagentProvider(runner);
+  const handle = await provider.spawn({ workspaceId: "default", sessionId: owner.session_id, idempotencyKey: "late-steering", title: "Late steering", objective: "Coordinate two tasks.", orchestratorBinding: main,
+    batch: { tasks: [{ name: "Target", objective: "Write the first analysis.", binding: worker }, { name: "Sibling", objective: "Write the second analysis.", binding: worker }], synthesis: { name: "Final", objective: "Combine the results.", binding: worker } }, createdBy: "test" });
+  const execution = runner.run({ workspaceId: "default", dagId: handle.dag_id });
+  await allStarted;
+  const targetTaskId = handle.task_handles[0]!.task_id;
+  await provider.followup({ workspaceId: "default", dagId: handle.dag_id, taskId: targetTaskId, instruction: "Wrap up within the remaining budget.", idempotencyKey: "steer-1", origin: "coordination" });
+  release();
+  assert.equal((await execution).status, "completed");
+  assert.equal(calls.filter((name) => name === "Target").length, 1, "the accepted result stands without another attempt");
+  const followups = getAgentTask("default", targetTaskId)!.context.pending_followups as Array<Record<string, unknown>>;
+  assert.equal(followups.length, 1);
+  assert.equal(followups[0]!.superseded_reason, "completion_satisfied");
+  assert.equal(typeof followups[0]!.consumed_at, "string");
+  const target = getAgentDag("default", handle.dag_id)!.nodes.find((node) => node.task_id === targetTaskId)!;
+  assert.equal(target.metadata.coordination_steering_superseded, true);
+});
+
 test("targeted pause stops one task without aborting its sibling", { timeout: 30_000 }, async () => {
   resetTestRoot();
   configureAgents();

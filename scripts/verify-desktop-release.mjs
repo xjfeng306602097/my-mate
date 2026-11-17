@@ -2,6 +2,10 @@ import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { bindingDigest, sha256, sourceBinding, validateReleaseVerificationReport, verifyReleaseEvidenceFiles } from "./desktop-release-binding.mjs";
+import { verifyWindowsArtifactSignatures } from "./desktop-signatures.mjs";
+
+const publishing = process.argv.includes("--publish");
+const requireArtifacts = publishing || process.env.MY_MATE_REQUIRE_DESKTOP_ARTIFACTS === "true";
 
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 if (String(process.env.MY_MATE_ENABLE_LEGACY_RUN_CREATION || "").trim() === "1") {
@@ -64,19 +68,26 @@ if (fs.existsSync(artifactManifestPath)) {
     if (path.basename(fileName) !== fileName || !entry || typeof entry !== "object") throw new Error("Desktop release evidence filename is invalid.");
     const evidence = path.join(releaseRoot, "evidence", fileName);
     if (!fs.existsSync(evidence) || sha256(fs.readFileSync(evidence)) !== entry.sha256) throw new Error(`Desktop release evidence digest mismatch: ${fileName}`);
-    const report = validateReleaseVerificationReport(JSON.parse(fs.readFileSync(evidence, "utf8")), binding);
+    const report = validateReleaseVerificationReport(JSON.parse(fs.readFileSync(evidence, "utf8")), binding,
+      { strict: requireArtifacts });
     verifyReleaseEvidenceFiles(report, path.dirname(evidence));
     evidenceChecks.push(...report.checks);
   }
-  if (process.env.MY_MATE_REQUIRE_DESKTOP_ARTIFACTS === "true") {
+  if (requireArtifacts) {
     if (!Object.keys(artifactManifest.evidence || {}).length || !Object.keys(artifactManifest.artifacts || {}).some((name) => name.endsWith(".exe"))) {
       throw new Error("Strict Desktop release requires an .exe artifact and verification evidence.");
     }
     for (const kind of ["check", "test", "live_provider", "process_restart", "electron_ui"]) {
-      if (!evidenceChecks.some((check) => check.kind === kind && check.ok === true && check.fixture !== true)) throw new Error(`Strict Desktop release lacks a passing ${kind} check.`);
+      if (!evidenceChecks.some((check) => check.kind === kind && check.ok === true && check.fixture === false)) throw new Error(`Strict Desktop release lacks a passing ${kind} check.`);
     }
   }
-} else if (process.env.MY_MATE_REQUIRE_DESKTOP_ARTIFACTS === "true") {
+  if (publishing || process.env.MY_MATE_REQUIRE_DESKTOP_SIGNING === "true") {
+    const files = Object.keys(artifactManifest.artifacts || {}).filter(name => name.endsWith(".exe")).map(name => path.join(releaseRoot, name));
+    const executable = path.join(releaseRoot, "win-unpacked", "My Mate.exe");
+    if (fs.existsSync(executable)) files.push(executable);
+    verifyWindowsArtifactSignatures(files);
+  }
+} else if (requireArtifacts) {
   throw new Error("Desktop release artifacts and release-artifacts.json are required for this gate.");
 }
 
@@ -93,7 +104,7 @@ for (const relativePath of retiredRuntimePaths) {
   }
 }
 
-if (process.env.MY_MATE_REQUIRE_DESKTOP_SIGNING === "true") {
+if (!fs.existsSync(artifactManifestPath) && process.env.MY_MATE_REQUIRE_DESKTOP_SIGNING === "true") {
   if (!process.env.CSC_LINK || !process.env.CSC_KEY_PASSWORD) {
     throw new Error("Desktop signing is required but CSC_LINK or CSC_KEY_PASSWORD is missing.");
   }

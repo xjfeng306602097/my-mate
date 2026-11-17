@@ -5,7 +5,7 @@ import { getSkillHost } from "./skill-host.js";
 import { getCapabilityPluginHost } from "./plugin-host.js";
 import { createAgentBindingSnapshot, normalizeAgentBindingSnapshot, saveAgentBindingSnapshot } from "./agent-runtime-store.js";
 import type { AgentBindingSnapshot, DelegationCapabilitySelectionSnapshot, ModelRequirement } from "./types.js";
-import { delegationToolAuthority as authority, TASK_SCOPED_READERS } from "./agent-task-file-contract.js";
+import { delegationToolAuthority as authority, effectiveAgentTaskTools, TASK_SCOPED_READERS } from "./agent-task-file-contract.js";
 
 export interface DelegationCapabilitySelection {
   tools?: string[];
@@ -22,6 +22,14 @@ export interface DelegationCapabilityCatalog {
 const digest = (value: unknown) => createHash("sha256").update(JSON.stringify(value)).digest("hex");
 const strings = (value: unknown): string[] => Array.isArray(value) ? [...new Set(value.filter((item): item is string => typeof item === "string" && Boolean(item.trim())).map((item) => item.trim()))] : [];
 const delegationToolNames = (workspaceId: string): string[] => [...new Set([...getCapabilityRegistry().availableToolNames(workspaceId), ...TASK_SCOPED_READERS])];
+function parentAuthority(workspaceId: string, binding: AgentBindingSnapshot): Set<string> {
+  // Legacy Main bindings use the enabled tool catalog; explicit selections remain strict.
+  if (binding.agent_role === "orchestrator" && !binding.capability_selection &&
+      binding.capability_policy?.delegation_tools === undefined && binding.tool_policy.allowed_tools.length === 0) {
+    return authority({ ...binding, tool_policy: { ...binding.tool_policy, allowed_tools: delegationToolNames(workspaceId) } });
+  }
+  return authority(binding);
+}
 function fail(code: string, message: string, missing: string[] = []): never { throw Object.assign(new Error(message), { code, missing_capabilities: missing }); }
 
 function skillSelection(workspaceId: string, ids: string[], available: Set<string>, denied: Set<string>) {
@@ -44,7 +52,7 @@ function skillSelection(workspaceId: string, ids: string[], available: Set<strin
 }
 
 export function listDelegationCapabilities(input: { workspaceId: string; parentBinding: AgentBindingSnapshot }): DelegationCapabilityCatalog {
-  const allowed = authority(input.parentBinding);
+  const allowed = parentAuthority(input.workspaceId, input.parentBinding);
   const registry = getCapabilityRegistry();
   const descriptors = registry.listCapabilities(input.workspaceId).filter((item) => item.kind === "tool" && item.enabled && allowed.has(item.capability_id));
   const plugins = getCapabilityPluginHost().listPlugins();
@@ -76,9 +84,10 @@ export function resolveDelegationCapabilities(input: {
   if (input.selection?.plugins !== undefined && (!Array.isArray(input.selection.plugins) || input.selection.plugins.some((plugin) => !plugin || typeof plugin.plugin_id !== "string" || !Array.isArray(plugin.tools) || plugin.tools.some((tool) => typeof tool !== "string" || !tool.trim())))) fail("delegation_selection_invalid", "plugins must enumerate non-empty tool names.");
   const parent = normalizeAgentBindingSnapshot(input.parentBinding);
   const template = input.templateBinding ? normalizeAgentBindingSnapshot(input.templateBinding) : null;
-  const allowed = authority(parent);
-  if (template) for (const tool of [...allowed]) {
-    if ((!template.tool_policy.allowed_tools.includes(tool) && !TASK_SCOPED_READERS.has(tool)) || template.tool_policy.denied_tools.includes(tool)) allowed.delete(tool);
+  const allowed = parentAuthority(input.workspaceId, parent);
+  if (template) {
+    const templateTools = new Set(effectiveAgentTaskTools({ binding: template, allowedTools: [...allowed] }));
+    for (const tool of allowed) if (!templateTools.has(tool)) allowed.delete(tool);
   }
   const available = new Map(getCapabilityRegistry().listCapabilities(input.workspaceId).filter((item) => item.kind === "tool" && item.enabled).map((item) => [item.capability_id, item]));
   for (const name of delegationToolNames(input.workspaceId)) {

@@ -162,5 +162,7 @@ test("a source circuit does not revoke all Web tools in the conversation", () =>
   assert.equal(state.budget_exhausted, false);
   assert.equal(state.infrastructure_failures.size, 0);
   for (let index = 0; index < 2; index += 1) recordWebInfrastructureFailures(state, [{ tool_call_id: `network-${index}`, tool_name: "web_fetch", action_id: `network-${index}`, is_error: true, content: { code: "web_dns_timeout" } }]);
-  assert.equal(state.budget_exhausted, true, "repeated network failure remains bounded");
+  assert.equal(state.budget_exhausted, false, "source DNS timeouts must preserve alternative sources");
+  assert.equal(state.infrastructure_failures.get("web_dns_timeout"), 2);
+  assert.equal(state.limits.fetch, 16, "the independent fetch allowance still bounds source retries");
 });

@@ -1,6 +1,6 @@
 import path from "node:path";
 
-import { requestedOutputFileName, type ConversationFileDeliverableIntent } from "./conversation-file-deliverable-intent.js";
+import { conversationFileRequestLead, requestedOutputFileName, type ConversationFileDeliverableIntent } from "./conversation-file-deliverable-intent.js";
 
 import { listSessionAttachments } from "./session-attachment-store.js";
 
@@ -189,6 +189,7 @@ export const MULTI_ARTIFACT_OUTPUT_SEPARATOR_PATTERN =
   /(?:\u3001|\uff0c|,|\u548c|\u4e0e|\u53ca|\u4ee5\u53ca|and|&|\+|\u53e6\u4e00\u4e2a\s*\u662f|\u4e00\u4e2a\s*\u662f|\u4e00\u4efd)/iu;
 
 export function requestedArtifactExtensions(userText: string): string[] {
+  userText = conversationFileRequestLead(userText);
   if (FILE_CONVERSION_ACTION_PATTERN.test(userText)) return [];
   const aliases: Array<[RegExp, string]> = [
     [/(?:\bpdf\b)/iu, "pdf"],
@@ -197,6 +198,14 @@ export function requestedArtifactExtensions(userText: string): string[] {
     [/(?:\bexcel\b|\bxlsx?\b|\bspreadsheet\b|\bworkbook\b|\u8868\u683c|\u5de5\u4f5c\u7c3f)/iu, "xlsx"],
     [/(?:\bmarkdown\b|\bmd\b)/iu, "md"],
   ];
+  // Earlier format mentions can describe an existing workbook or Markdown
+  // source. Start from the creation request when it names an output format.
+  const outputs = userText.split(/[。！？;；\n]|(?<=[.!?])\s+/u).flatMap(clause => {
+    const creation = /(?:生成|创建|输出|导出|保存|写成|\b(?:create|generate|export|save|write|produce)\b)/iu.exec(clause);
+    const output = creation ? clause.slice(creation.index) : "";
+    return output && aliases.some(([pattern]) => pattern.test(output)) ? [output] : [];
+  }).join("; ");
+  if (outputs) userText = outputs;
   const mentions = aliases
     .map(([pattern, extension]) => {
       const match = pattern.exec(userText);

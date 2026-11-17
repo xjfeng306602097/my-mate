@@ -44,3 +44,12 @@ export function isUpstreamSynthesis(node: AgentDagNode): boolean {
   return taskExecutionPurpose(node) === "synthesis" && requiresUpstreamEvidence(node)
     && node.kind === "agent_task" && node.join_policy === "all" && node.depends_on.length > 0;
 }
+
+export function isUpstreamResultConsumer(node: {
+  kind?: string; join_policy?: string | null; depends_on: string[]; metadata?: Record<string, unknown>;
+}): boolean {
+  const policy = isPlainObject(node.metadata?.entry_policy) ? node.metadata.entry_policy : {};
+  return (node.kind || "agent_task") === "agent_task" && node.join_policy === "all" && node.depends_on.length > 0
+    && (node.metadata?.requires_upstream_evidence === true || policy.requires_upstream_evidence === true)
+    && ["synthesis", "integration"].includes(String(node.metadata?.execution_purpose || (node.metadata?.final_aggregate === true ? "synthesis" : "work")));
+}

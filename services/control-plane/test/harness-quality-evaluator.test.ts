@@ -202,6 +202,13 @@ test("long-task quality evaluator rejects mutated role, serial branch, digest, a
   }
 });
 
+test("Memory quality evaluator rejects an empty or negative-only release corpus", async () => {
+  assert.equal((await evaluateMemoryRetrievalQuality({ cases: [] })).passed, false);
+  const result = await evaluateMemoryRetrievalQuality({ cases: [{ name: "negative-only",
+    search: { query: "absent-corpus-query", workspaceId: "default", principalId: "quality-owner" }, expected_memory_ids: [] }] });
+  assert.equal(result.passed, false);
+});
+
 test("Memory quality evaluator executes retrieval against annotated isolated corpus and rejects cross-scope and stale records", async () => {
   resetTestRoot();
   const workspace = "quality-memory";

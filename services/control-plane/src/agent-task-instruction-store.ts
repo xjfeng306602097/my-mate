@@ -3,12 +3,57 @@ import { createSessionMessage, listSessionMessages } from "./session-message-sto
 import { runJsonStorageTransaction } from "./storage-backend.js";
 import type { AgentTaskRecord, SessionRecord } from "./types.js";
 import { isPlainObject, nowIso } from "./utils.js";
+import { getAgentRun } from "./agent-runtime-store.js";
+import { getSession } from "./session-store.js";
+import type { SubagentProvider } from "./subagent-provider.js";
+
+export async function queueSessionAgentInstruction(input: {
+  session: SessionRecord; workspaceId: string; instruction: string; idempotencyKey: string;
+}, provider: Pick<SubagentProvider, "followup">) {
+  const { session, workspaceId } = input;
+  const taskId = session.metadata.agent_task_id, dagId = session.metadata.agent_dag_id;
+  const task = typeof taskId === "string" ? getAgentTask(workspaceId, taskId) : null;
+  const dag = typeof dagId === "string" ? getAgentDag(workspaceId, dagId) : null;
+  const run = task?.assigned_agent_run_id ? getAgentRun(task.assigned_agent_run_id) : null;
+  const owner = dag ? getSession(dag.session_id) : null;
+  if (session.workspace_id !== workspaceId || session.archived || !task || !dag || task.dag_id !== dag.dag_id
+    || run?.session_id !== session.session_id || run.workflow_run_id !== dag.dag_id || run.node_run_id !== task.node_id
+    || !owner || owner.workspace_id !== workspaceId || owner.archived) {
+    throw Object.assign(new Error("This delegated conversation is no longer the current task attempt. Open its main task to continue."), { code: "subagent_instruction_stale" });
+  }
+  return provider.followup({ workspaceId, dagId: dag.dag_id, taskId: task.task_id,
+    instruction: input.instruction, idempotencyKey: input.idempotencyKey });
+}
 
 export interface AgentTaskInstruction {
   instruction: string;
   idempotency_key: string;
   received_at: string;
   consumed_at?: string;
+  /**
+   * "coordination" marks Main Agent steering sent while siblings settle. It
+   * guides unfinished work only; an explicit follow-up (no origin) is always
+   * delivered, even if that means another attempt.
+   */
+  origin?: "coordination";
+  superseded_reason?: "completion_satisfied";
+}
+
+/**
+ * Retires coordination steering that arrived while an attempt was running and
+ * was still unread when that attempt satisfied its completion contract.
+ * Returns true only when every pending instruction was such steering, so the
+ * accepted result can stand instead of being re-run.
+ */
+export function supersedeCoordinationSteering(task: AgentTaskRecord): boolean {
+  const pending = pendingAgentTaskInstructions(task);
+  if (!pending.length || !pending.every((item) => item.origin === "coordination")) return false;
+  const keys = new Set(pending.map((item) => item.idempotency_key));
+  const consumedAt = nowIso();
+  task.context = { ...task.context,
+    pending_followups: (task.context.pending_followups as AgentTaskInstruction[]).map((item) => keys.has(item.idempotency_key)
+      ? { ...item, consumed_at: consumedAt, superseded_reason: "completion_satisfied" as const } : item) };
+  return true;
 }
 
 export function pendingAgentTaskInstructions(task: AgentTaskRecord): AgentTaskInstruction[] {

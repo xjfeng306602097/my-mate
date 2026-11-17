@@ -1,4 +1,5 @@
 import type { ProviderConnectionRecord } from "./types.js";
+import { lifecycleEvent } from "./lifecycle-tracing.js";
 
 
 
@@ -116,6 +117,7 @@ export async function fetchProviderResponse(
   timeoutMs = PROVIDER_FIRST_RESPONSE_TIMEOUT_MS,
   streamIdleTimeoutMs = resolveProviderStreamIdleTimeoutMs(),
 ): Promise<Response> {
+  const requestStarted = performance.now();
   const timeoutController = new AbortController();
   let timedOut = false;
   let timeoutError: Error | null = null;
@@ -151,6 +153,7 @@ export async function fetchProviderResponse(
       timeoutPromise,
       abortPromise,
     ]);
+    lifecycleEvent("my_mate.provider.headers", { "my_mate.http_status": response.status, "my_mate.duration_ms": performance.now() - requestStarted });
     if (!response.body) return response;
 
     // fetch() resolves as soon as response headers arrive. Keep the first-
@@ -158,6 +161,7 @@ export async function fetchProviderResponse(
     // otherwise an empty SSE stream can leave Studio waiting for 30 minutes.
     reader = response.body.getReader();
     const firstChunk = await Promise.race([reader.read(), timeoutPromise, abortPromise]);
+    lifecycleEvent("my_mate.provider.first_byte", { "my_mate.duration_ms": performance.now() - requestStarted });
     if (firstChunk.done) {
       return new Response(null, {
         status: response.status,

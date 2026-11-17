@@ -10,7 +10,7 @@ const {
   desktopStudioUrl,
 } = require("../src/service-supervisor.cjs");
 const { RuntimeProvisioner } = require("../src/runtime-provisioner.cjs");
-const { DesktopNotificationHost } = require("../src/notification-host.cjs");
+const { DesktopNotificationHost, loadWorkspaceNotifications } = require("../src/notification-host.cjs");
 const { StudioCredentialVault } = require("../src/studio-credential-vault.cjs");
 const { ServiceSecretVault } = require("../src/service-secret-vault.cjs");
 const { injectStudioBearerAuthorization } = require("../src/studio-request-auth.cjs");
@@ -151,11 +151,19 @@ function revealMainWindow() {
 
 if (!hasSingleInstanceLock) {
   appendStartupLog("secondary-instance-exit");
-  app.quit();
+  if (app.isPackaged) app.quit();
+  else {
+    process.stderr.write("My Mate source startup refused: another Desktop instance owns this profile. Exit My Mate from the system tray, then rerun the development command.\n");
+    app.exit(1);
+  }
 }
 
 app.on("second-instance", () => {
   appendStartupLog("second-instance");
+  if (!app.isPackaged) {
+    appendStartupLog("source-launch-blocked");
+    return;
+  }
   revealMainWindow();
 });
 
@@ -360,6 +368,8 @@ function openNotificationInbox(item) {
       : "";
   const target = new URL(STUDIO_URL);
   target.searchParams.set("nav", nav);
+  const workspaceId = navigationTarget.workspace_id || item?.workspace_id;
+  if (workspaceId) target.searchParams.set("workspace", workspaceId);
   if (sessionId) target.searchParams.set("session", sessionId);
   void mainWindow.loadURL(target.toString());
 }
@@ -1986,7 +1996,14 @@ function configureSessionSecurity() {
       for (const name of Object.keys(responseHeaders)) {
         if (name.toLowerCase() === "content-security-policy") delete responseHeaders[name];
       }
-      responseHeaders["Content-Security-Policy"] = [studioCsp];
+      const contentType = Object.entries(responseHeaders).find(([name]) => name.toLowerCase() === "content-type")?.[1];
+      const target = new URL(details.url);
+      const artifactPdfFrame = details.resourceType === "subFrame" && target.origin === STUDIO_ORIGIN &&
+        /^\/api\/sessions\/[^/]+\/artifacts\/[^/]+\/preview$/u.test(target.pathname) &&
+        String(contentType || "").toLowerCase().startsWith("application/pdf");
+      responseHeaders["Content-Security-Policy"] = [artifactPdfFrame
+        ? studioCsp.replace("frame-ancestors 'none'", "frame-ancestors 'self'")
+        : studioCsp];
       callback({ responseHeaders });
     },
   );
@@ -2196,8 +2213,13 @@ app.whenReady().then(async () => {
   notificationHost = new DesktopNotificationHost({
     Notification,
     statePath: desktopNotificationStatePath(),
-    request: () => desktopControlPlaneRequest("/api/notifications?status=unread", {
-      headers: { "x-my-mate-workspace-id": "default" },
+    request: () => loadWorkspaceNotifications(async (pathname, options = {}) => {
+      const response = await fetch(`${DESKTOP_ENDPOINTS.gatewayBaseUrl}${pathname}`, {
+        ...options,
+        headers: { ...(studioBearerToken ? { authorization: `Bearer ${studioBearerToken}` } : {}), ...options.headers },
+      });
+      if (!response.ok) throw new Error(`Notification request failed (${response.status}).`);
+      return await response.json();
     }),
     onClick: openNotificationInbox,
   });

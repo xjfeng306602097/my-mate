@@ -29,6 +29,7 @@ import { createPinnedPublicFetch } from "./web-network.js";
 import { storeToolImageEvidence } from "./conversation-image-evidence.js";
 import { DesktopControl, type DesktopControlStatus } from "./desktop-control.js";
 import { DesktopDriverTransport } from "./desktop-driver-transport.js";
+import { boundedExecutionOutput } from "./execution-output.js";
 
 interface ActiveMcpConnection {
   record: McpServerRecord;
@@ -187,11 +188,15 @@ function boundedJson(value: unknown): Record<string, unknown> | null {
 
 function normalizeToolResult(record: McpServerRecord, toolName: string, result: Awaited<ReturnType<Client["callTool"]>>, sessionId?: string): Record<string, unknown> {
   if ("toolResult" in result) {
+    const text = String(result.toolResult);
+    const truncated = text.length > MAX_MCP_RESULT_CHARS;
     return {
       ok: true,
       server_id: record.server_id,
       tool_name: toolName,
-      legacy_result: String(result.toolResult).slice(0, MAX_MCP_RESULT_CHARS),
+      legacy_result: text.slice(0, MAX_MCP_RESULT_CHARS),
+      truncated,
+      ...(truncated && sessionId ? { ...boundedExecutionOutput(sessionId, { stdout: JSON.stringify(result), stderr: "" }), full_result_format: "mcp-result-json" } : {}),
       untrusted_content: true,
     };
   }
@@ -201,8 +206,10 @@ function normalizeToolResult(record: McpServerRecord, toolName: string, result: 
   const images: Array<Record<string, unknown>> = [];
   let omittedBinaryBlocks = 0;
   let totalChars = 0;
+  let truncated = false;
   const appendText = (text: string) => {
     const remaining = MAX_MCP_RESULT_CHARS - totalChars;
+    if (text.length > remaining) truncated = true;
     if (remaining <= 0) return;
     const selected = text.slice(0, remaining);
     textParts.push(selected);
@@ -212,6 +219,7 @@ function normalizeToolResult(record: McpServerRecord, toolName: string, result: 
     if (block.type === "text") appendText(block.text);
     else if (block.type === "resource" && "text" in block.resource) {
       const text = block.resource.text.slice(0, Math.max(0, MAX_MCP_RESULT_CHARS - totalChars));
+      if (text.length < block.resource.text.length) truncated = true;
       resources.push({ uri: block.resource.uri, mime_type: block.resource.mimeType || null, text });
       totalChars += text.length;
     } else if (block.type === "resource_link") {
@@ -229,6 +237,8 @@ function normalizeToolResult(record: McpServerRecord, toolName: string, result: 
     }
   }
   const structured = boundedJson(result.structuredContent);
+  const structuredOmitted = result.structuredContent != null && structured === null;
+  truncated ||= structuredOmitted;
   const message = textParts.join("\n\n").trim();
   if (result.isError) {
     throw new CapabilityToolError(
@@ -245,8 +255,10 @@ function normalizeToolResult(record: McpServerRecord, toolName: string, result: 
     resource_links: links,
     image_evidence: images,
     structured_content: structured,
+    structured_content_omitted: structuredOmitted,
     omitted_binary_blocks: omittedBinaryBlocks,
-    truncated: totalChars >= MAX_MCP_RESULT_CHARS,
+    truncated,
+    ...(truncated && sessionId ? { ...boundedExecutionOutput(sessionId, { stdout: JSON.stringify(result), stderr: "" }), full_result_format: "mcp-result-json" } : {}),
     untrusted_content: true,
   };
 }

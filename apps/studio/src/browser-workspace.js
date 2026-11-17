@@ -496,11 +496,21 @@ export function createBrowserWorkspace({ state, desktopHost, escapeHtml, render,
     return embeddedPreviewSyncQueue;
   }
 
+  function canMountEmbeddedPreview(request, slot) {
+    return Boolean(request && ownsTaskPreviewRequest(request)) && shouldMountTaskPreview({
+      previewSessionId: request?.previewSessionId,
+      previewTaskId: request?.taskId,
+      previewStatus: state.browserPreview.status,
+      focusedTaskId: state.workspaceDetail?.session?.session_id || "",
+      hasSlot: Boolean(slot),
+      overlayOpen: Boolean(document.querySelector(PREVIEW_BLOCKING_OVERLAY_SELECTOR)),
+    });
+  }
+
   async function syncEmbeddedPreviewSurfaceNow(syncVersion) {
     if (syncVersion !== embeddedPreviewSyncVersion) return;
     if (isBrowserPanelResizing()) return;
     const request = taskPreviewRequest();
-    const focusedTaskId = state.workspaceDetail?.session?.session_id || "";
     const slot = document.querySelector("[data-task-preview-slot]");
     if (slot !== previewObservedSlot && globalThis.ResizeObserver) {
       previewSlotResizeObserver?.disconnect();
@@ -508,16 +518,7 @@ export function createBrowserWorkspace({ state, desktopHost, escapeHtml, render,
       previewObservedSlot = slot;
       if (slot) previewSlotResizeObserver.observe(slot);
     }
-    const overlayOpen = Boolean(document.querySelector(PREVIEW_BLOCKING_OVERLAY_SELECTOR));
-    const canMount = Boolean(request && ownsTaskPreviewRequest(request)) && shouldMountTaskPreview({
-      previewSessionId: request?.previewSessionId,
-      previewTaskId: request?.taskId,
-      previewStatus: state.browserPreview.status,
-      focusedTaskId,
-      hasSlot: Boolean(slot),
-      overlayOpen,
-    });
-    if (!canMount) {
+    if (!canMountEmbeddedPreview(request, slot)) {
       await unmountEmbeddedPreviewSurface();
       return;
     }
@@ -542,11 +543,9 @@ export function createBrowserWorkspace({ state, desktopHost, escapeHtml, render,
         : boundsKey !== state.browserPreview.lastBoundsKey
           ? await desktopHost.preview.setBounds({ ...request, bounds })
           : null;
-      if (
-        syncVersion !== embeddedPreviewSyncVersion ||
-        !ownsTaskPreviewRequest(request) ||
-        document.querySelector(PREVIEW_BLOCKING_OVERLAY_SELECTOR)
-      ) {
+      // A newer layout pass can update bounds after this IPC completes. It
+      // must not detach a still-visible browser and restart the mount cycle.
+      if (!canMountEmbeddedPreview(request, document.querySelector("[data-task-preview-slot]"))) {
         await desktopHost.preview.unmount(request).catch(() => undefined);
         if (ownsTaskPreviewRequest(request)) clearMountedTaskPreview(request);
         return;

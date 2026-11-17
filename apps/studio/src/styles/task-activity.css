@@ -970,3 +970,16 @@
   white-space: pre-wrap;
   overflow-wrap: anywhere;
 }
+
+.agent-live-status { display: flex; flex-wrap: wrap; gap: 6px 14px; align-items: center; flex-basis: 100%; font-size: 12px; color: var(--muted, #667085); }
+.agent-live-status[hidden] { display: none; }
+.agent-live-status b { font-variant-numeric: tabular-nums; color: var(--text, inherit); }
+.agent-live-phase { display: inline-flex; align-items: center; gap: 6px; font-weight: 600; color: var(--text, inherit); }
+.workflow-progress-waiting { padding: 8px 10px; border-left: 3px solid var(--workflow-warn); background: var(--surface-subtle, #f8fafc); font-size: 12px; }
+.workflow-progress-waiting.is-stuck { border-left-color: var(--danger, #d92d20); }
+.workflow-progress-node .workflow-progress-node-waiting.is-stuck { color: var(--danger, #d92d20); }
+.agent-live-reason { color: var(--muted, #667085); font-weight: 400; }
+.agent-live-status.is-paused .agent-live-phase { color: var(--warn, #b54708); }
+.runtime-budget-gate header { display: flex; justify-content: space-between; gap: 8px; align-items: center; }
+.runtime-budget-gate .agent-gate-actions { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+.runtime-budget-extend select { font-size: 12px; }

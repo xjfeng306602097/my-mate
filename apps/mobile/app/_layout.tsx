@@ -1,12 +1,16 @@
 import { Ionicons } from "@expo/vector-icons";
 import { Tabs } from "expo-router";
 import { StatusBar } from "expo-status-bar";
+import { useSyncExternalStore } from "react";
+import { getActiveWorkspaceId, subscribeActiveWorkspaceId } from "@/lib/api";
 
 export default function RootLayout() {
+  const workspaceId = useSyncExternalStore(subscribeActiveWorkspaceId, getActiveWorkspaceId, getActiveWorkspaceId);
   return (
     <>
       <StatusBar style="dark" />
       <Tabs
+        key={workspaceId || "unselected-workspace"}
         screenOptions={{
           headerShadowVisible: false,
           headerStyle: {

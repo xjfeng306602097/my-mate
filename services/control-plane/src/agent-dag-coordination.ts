@@ -35,7 +35,14 @@ import {
 import type { UsageSummary } from "@my-mate/shared-types/runtime-protocol";
 
 export const AGENT_DAG_COORDINATION_TOOLS = ["dag_status", "subagent_list", "subagent_followup", "subagent_interrupt", "tool_result_read"];
-const coordinationBudget = { max_tool_rounds: 4, max_tool_calls: 4, max_runtime_seconds: 60, max_total_tokens: 16_384 };
+const baseCoordinationBudget = { max_tool_rounds: 4, max_tool_calls: 8, max_runtime_seconds: 60, max_total_tokens: 32_768 };
+
+function coordinationBudgetFor(outcomes: number) {
+  const count = Math.max(1, outcomes);
+  return { ...baseCoordinationBudget, max_tool_calls: Math.max(8, count * 4 + 4),
+    max_tool_rounds: Math.max(4, count * 2 + 2), max_total_tokens: 32_768 * count,
+    max_runtime_seconds: 60 * Math.max(1, Math.ceil(count / 2)) };
+}
 
 function coordinationUsage(evidence: ConversationProviderEvidence | undefined, binding: AgentDagRecord["orchestrator_binding"], startedAt: number, toolCalls: number) {
   const inputTokens = typeof evidence?.usage.input_tokens === "number" ? Math.max(0, evidence.usage.input_tokens) : null;
@@ -78,7 +85,7 @@ function coordinationUsage(evidence: ConversationProviderEvidence | undefined, b
   } as const;
 }
 
-function coordinationReservedCost(binding: AgentDagRecord["orchestrator_binding"]): number | undefined {
+function coordinationReservedCost(binding: AgentDagRecord["orchestrator_binding"], coordinationBudget: typeof baseCoordinationBudget): number | undefined {
   const usage: UsageSummary = {
     availability: "partial",
     input_tokens: coordinationBudget.max_total_tokens,
@@ -145,7 +152,7 @@ export function recordAgentDagCoordinationEvent(input: {
 }
 
 export function requiresAgentDagCoordination(status: string): boolean {
-  return ["waiting_human", "failed", "cancelled", "incomplete"].includes(status);
+  return ["completed", "waiting_human", "failed", "cancelled", "incomplete"].includes(status);
 }
 
 export function pendingAgentDagCoordinationEvents(sessionId: string, dagId: string): SessionMessageRecord[] {
@@ -167,6 +174,87 @@ export function agentDagCoordinationStable(dag: AgentDagRecord): boolean {
     ["queued", "accepted", "running"].includes(node.status)) && dag.nodes.some((node) =>
     ["completed", "failed", "blocked", "cancelled"].includes(node.status));
   return ["ready", "running", "waiting_human", "completed", "failed", "cancelled"].includes(dag.status);
+}
+
+const BLOCKED_REASON_TEXT: Record<string, string> = {
+  artifact_authorization: "报告正文已保存，文件生成仍需任务工作区或桌面授权",
+  workspace_authorization: "这一步需要任务工作区写入授权",
+  web_evidence_unusable: "调研仍缺少可核验的网页来源；生成文件不会补齐资料核验",
+  tool_budget: "已用完这一步的工具调用预算",
+  missing_web_tools: "这一步需要联网检索，但没有可用的联网工具",
+  provider_unavailable: "模型服务没有响应",
+  no_progress: "连续重试没有新的进展",
+};
+
+/** The last failed tool call of the blocked attempt, e.g. an unavailable Artifact Worker. */
+function lastFailedToolObservation(result: AgentResultRecord | undefined): string | null {
+  const evidence = result?.verification.evidence as Record<string, unknown> | undefined;
+  const execution = evidence && isPlainObject(evidence.execution) ? evidence.execution : null;
+  const actions = execution && Array.isArray(execution.actions) ? execution.actions.filter(isPlainObject) : [];
+  const failed = actions.filter((action, index) => {
+    if (action.status !== "failed") return false;
+    if (!["pdf_create", "document_create", "spreadsheet_create", "presentation_create"].includes(String(action.tool_name)) ||
+      !/^(?:desktop_|workspace_write_not_authorized)/u.test(String(action.error_code || ""))) return true;
+    const name = isPlainObject(action.arguments) ? action.arguments.output_name : null;
+    return !name || !actions.slice(index + 1).some(later => later.status === "succeeded" && later.tool_name === action.tool_name &&
+      isPlainObject(later.arguments) && later.arguments.output_name === name);
+  }).at(-1);
+  if (!failed) return null;
+  const body = isPlainObject(failed.result) ? isPlainObject(failed.result.preview) ? failed.result.preview : failed.result : {};
+  const detail = typeof body.message === "string" && body.message.trim() ? body.message.trim() : String(failed.error_code || "tool_error");
+  return `${String(failed.tool_name)} 调用失败：${boundedCoordinationText(detail, 300)}`;
+}
+
+/** One plain sentence saying why a blocked step is waiting; audit detail stays on the result. */
+function blockedNodeReason(node: AgentDagNode, result: AgentResultRecord | undefined): string {
+  const missing = Array.isArray(node.metadata.completion_missing_artifacts)
+    ? node.metadata.completion_missing_artifacts.map(String).filter(Boolean) : [];
+  const limitReason = typeof node.metadata.completion_limit_reason === "string" ? node.metadata.completion_limit_reason : "";
+  const recoveryReason = typeof node.metadata.recovery_reason === "string" ? node.metadata.recovery_reason : "";
+  const parts: string[] = [];
+  if (missing.length) parts.push(`缺少交付物 ${boundedCoordinationText(missing.slice(0, 4).join("、"), 300)}`);
+  if (BLOCKED_REASON_TEXT[recoveryReason]) parts.push(BLOCKED_REASON_TEXT[recoveryReason]!);
+  else if (BLOCKED_REASON_TEXT[limitReason]) parts.push(BLOCKED_REASON_TEXT[limitReason]!);
+  else {
+    const failedTool = lastFailedToolObservation(result);
+    if (failedTool) parts.push(failedTool);
+  }
+  if (!parts.length) {
+    const evidence = result?.verification.evidence as Record<string, unknown> | undefined;
+    const issues = evidence && isPlainObject(evidence.completion_contract) && Array.isArray(evidence.completion_contract.issues)
+      ? evidence.completion_contract.issues.map(String).filter(Boolean) : [];
+    parts.push(issues[0] ? boundedCoordinationText(issues[0], 300) : "仍有未完成的工作");
+  }
+  return parts.join("；");
+}
+
+/**
+ * A blocked dependency must not leave the owner with only "Plan approved".
+ * This is a status note, not a delivery: it says what is finished, what is
+ * waiting and why. Step outputs stay in their own child conversations; pasting
+ * truncated copies of every step here buried the one decision the user owes.
+ */
+export function agentDagBlockedReport(dag: AgentDagRecord): { identity: string; text: string } | null {
+  if (dag.status !== "waiting_human" || dag.nodes.some(node => ["running", "accepted"].includes(node.status)) ||
+    !dag.nodes.some(node => node.status === "blocked")) return null;
+  const outcomes = dag.nodes.map(node => ({ node, result: listAgentResults(node.task_id).at(-1) }));
+  const identity = coordinationIdentity([dag.dag_id, outcomes.map(({ node, result }) => [node.node_id, node.status, result?.result_id])]);
+  const countable = dag.nodes.filter(node => node.status !== "skipped");
+  const completed = countable.filter(node => node.status === "completed").length;
+  const blocked = countable.filter(node => node.status === "blocked").length;
+  const lines = outcomes.flatMap(({ node, result }) => {
+    if (node.status === "skipped") return [];
+    if (node.status === "completed") return [`- ${node.name}：已完成。`];
+    if (node.status === "queued") return [`- ${node.name}：等待上游结果，尚未执行。`];
+    if (node.status === "blocked") return [`- **${node.name}：等待你的决定。** ${blockedNodeReason(node, result).replace(/[。.\s]+$/u, "")}。`];
+    return [`- ${node.name}：${node.status === "failed" ? "执行失败" : node.status === "cancelled" ? "已取消" : node.status}。`];
+  });
+  const text = [
+    `当前工作流尚未完成：已完成 ${completed}/${countable.length} 步，有 ${blocked} 步在等待你的决定。`,
+    lines.join("\n"),
+    "请在等待中的步骤上选择继续、保留现有结果或到此为止；已完成步骤的结果已保存，不会重跑。全部步骤有结论后，我会给出正式汇总。",
+  ].join("\n\n");
+  return { identity, text };
 }
 
 export function enqueueAgentDagCoordination(input: {
@@ -237,7 +325,23 @@ export function createAgentDagCoordinator(hooks: {
       acknowledgeAgentDagCoordination(events, workspaceId, savedResponse.message_id);
       return { session: parent, assistantMessage: savedResponse };
     }
-    if (!events.length) throw new Error("DAG coordination outcomes have already been consumed.");
+    if (!events.length) {
+      // Overlapping outcome sets enqueue more than one coordination request. A
+      // later request whose outcomes an earlier decision already acknowledged
+      // is a duplicate, not a failed turn: answer with that decision instead of
+      // surfacing a conversation error the user is then asked to retry.
+      const consumedBy = listSessionMessages(parent.session_id).filter((message) =>
+        message.content.agent_dag_id === dag.dag_id && message.content.coordination_state === "acked" &&
+        payload.event_ids.includes(String(message.content.coordination_event_id)) &&
+        typeof message.content.coordination_response_id === "string")
+        .map((message) => String(message.content.coordination_response_id)).at(-1);
+      const priorResponse = consumedBy
+        ? listSessionMessages(parent.session_id).find((message) => message.message_id === consumedBy)
+        : undefined;
+      if (priorResponse) return { session: parent, assistantMessage: priorResponse };
+      throw new Error("DAG coordination outcomes have already been consumed.");
+    }
+    const coordinationBudget = coordinationBudgetFor(new Set(events.map(event => event.content.node_id)).size);
     const coordinationRequestKey = input.turnRequestId || `dag-coordination:${coordinationIdentity([dag.dag_id, payload.event_ids])}`;
     const coordinationOwnerId = `coordination:${dag.dag_id}:${coordinationRequestKey}`;
     const coordinationGeneration = 1;
@@ -265,6 +369,8 @@ export function createAgentDagCoordinator(hooks: {
       "Sibling tasks may still be running. Use only scoped controls for the affected unfinished task. Do not pause the graph, rerun completed siblings, create a new DAG, approve Gates, or apply changes.",
       "A human authorization/input Gate requires the user; report it without bypassing it. If no safe repair exists, state the missing input.",
       "A partial delivery is not full verification. Keep the gap explicit. Give a short coordination decision, not another full report.",
+      "Your reply is posted to the user in the main conversation, so write it for them, in the language of the Objective. Use at most a few short sentences or bullets: what finished, what is still running, and, only if something needs the user, the one decision they owe and the choices they have. Refer to steps by their names. Never include internal identifiers or field names: no DAG, node, task, result, run or Gate ids, no status enums such as waiting_human or verification_status, no error codes and no tool names. If nothing needs the user and nothing needs repair, reply in one sentence.",
+      "The envelope already contains current durable status, result summaries and pending gates. Do not poll those facts again. Read one affected result only if needed for a specific repair decision; then finish the decision promptly.",
       "Result projections omit full output. If details are needed, use dag_status with the affected node_id and result_field (summary or typed_output), then read only that receipt with bounded tool_result_read pages. Never page the entire graph to inspect one node.",
       `Objective: ${boundedCoordinationText(dag.objective, 2048)}`,
       envelope,
@@ -280,7 +386,7 @@ export function createAgentDagCoordinator(hooks: {
     let reservationSettled = false;
     let completedResponse: SessionMessageRecord | null = null;
     try {
-      const reservedCost = coordinationReservedCost(dag.orchestrator_binding);
+      const reservedCost = coordinationReservedCost(dag.orchestrator_binding, coordinationBudget);
       coordinationReservation = reserveAgentDagBudget({
         workspaceId,
         dagId: dag.dag_id,
@@ -402,19 +508,22 @@ export function createAgentDagCoordinator(hooks: {
           return result;
         } });
       providerEvidence = reply.evidence;
-      if (reply.evidence.completion_contract?.status !== "satisfied") throw new Error("Main coordination did not complete its decision contract.");
+      if (reply.evidence.completion_contract?.status !== "satisfied") throw new Error(`Main coordination did not complete its decision contract: ${reply.evidence.completion_contract?.reason || reply.evidence.budget_limit_reason || "unknown"}`);
       if (!input.turnLease || !assertConversationTurnLeaseFence(input.turnLease)) throw new Error("DAG coordination lease was fenced before ACK.");
       const response = runJsonStorageTransaction(() => {
+      const latestDag = getAgentDag(workspaceId, dag.dag_id) || dag;
+      const visibleText = freshCoordinationText(dag, latestDag, reply.text);
       run.status = "completed";
       run.finished_at = nowIso();
+      run.metadata = { ...run.metadata, coordination_snapshot_refreshed: visibleText !== reply.text };
       settleUsage(providerEvidence);
       saveAgentRun(run);
       const response = saveSessionMessage({ message_id: responseId, session_id: parent.session_id, role: "orchestrator",
         kind: "agent_activity", created_at: nowIso(), linked_run_id: null, linked_node_run_id: null,
-        content: { text: reply.text, summary: reply.text, agent_dag_id: dag.dag_id, event: "coordinated",
-          coordination_request_id: input.turnRequestId, coordination_event_ids: payload.event_ids, agent_dag_state_revision: dag.state_revision,
+        content: { text: visibleText, summary: visibleText, agent_dag_id: dag.dag_id, event: "coordinated",
+          coordination_request_id: input.turnRequestId, coordination_event_ids: payload.event_ids, agent_dag_state_revision: latestDag.state_revision,
+          coordination_input_state_revision: dag.state_revision,
           completion_contract: reply.evidence.completion_contract } });
-      const latestDag = getAgentDag(workspaceId, dag.dag_id) || dag;
       const latestPendingEvents = pendingAgentDagCoordinationEvents(parent.session_id, dag.dag_id);
       const latestResults = new Map(latestDag.nodes.flatMap((node) => {
         const result = listAgentResults(node.task_id).at(-1);
@@ -458,12 +567,60 @@ export function createAgentDagCoordinator(hooks: {
     }
   }
 
+  /**
+   * Every reconcile enqueues a request for the outcomes pending at that moment,
+   * so requests overlap while an earlier one is still queued or in flight. Two
+   * kinds have nothing left to decide and must not hold the strictly ordered
+   * Inbox: a request whose outcomes an earlier decision already acknowledged
+   * (including one parked as recovery_required for exactly that reason), and a
+   * queued request whose open outcomes a later queued request also covers.
+   */
+  function settleRedundantCoordinationRequests(workspaceId: string, sessionId: string, dagId: string): void {
+    const pendingIds = new Set(pendingAgentDagCoordinationEvents(sessionId, dagId)
+      .map((message) => String(message.content.coordination_event_id)));
+    const requests = listConversationInbox(workspaceId, sessionId).flatMap((entry) => {
+      if (!entry.request_id.startsWith("dag-coordination:") || entry.status === "dispatching") return [];
+      try {
+        const envelope = JSON.parse(entry.command.content!) as { dag_id?: unknown; event_ids?: unknown };
+        if (envelope.dag_id !== dagId || !Array.isArray(envelope.event_ids)) return [];
+        return [{ entry, open: envelope.event_ids.map(String).filter((id) => pendingIds.has(id)) }];
+      } catch { return []; }
+    });
+    const settled = requests.filter(({ entry, open }, index) => open.length === 0 ||
+      entry.status === "queued" && requests.slice(index + 1).some((later) =>
+        later.entry.status === "queued" && open.every((id) => later.open.includes(id))));
+    if (!settled.length) return;
+    for (const { entry } of settled) settleConversationInbox(entry, "completed");
+    const session = getSession(sessionId);
+    const recovery = session?.metadata?.agent_dag_coordination_recovery;
+    if (session && isPlainObject(recovery) && recovery.dag_id === dagId &&
+        settled.some(({ entry }) => entry.request_id === recovery.request_id)) {
+      const { agent_dag_coordination_recovery: _recovery, ...metadata } = session.metadata;
+      session.metadata = { ...metadata,
+        ...(metadata.pending_decision === "Review the interrupted Main coordination before replaying lifecycle controls." ? { pending_decision: null } : {}) };
+      saveSessionFromAsyncProjection(session, "agent_dag_coordination_recovery_settled");
+    }
+    hooks.invalidateSessionWorkspace(sessionId);
+  }
+
   async function reconcileAgentDagCoordination(workspaceId: string, dagId: string): Promise<void> {
     const dag = getAgentDag(workspaceId, dagId);
     if (!dag || !agentDagCoordinationStable(dag)) return;
     const owner = getSession(dag.session_id);
     const parent = owner ? getSession(rootSessionFor(owner)) : null;
-    if (!parent) return;
+    if (!parent || parent.archived || owner?.archived) return;
+    const partial = agentDagBlockedReport(dag);
+    if (partial) {
+      const messageId = `dag-blocked-report-${partial.identity}`;
+      if (!listSessionMessages(parent.session_id).some(message => message.message_id === messageId)) {
+        const message = saveSessionMessage({ message_id: messageId, session_id: parent.session_id, role: "orchestrator", kind: "text",
+          created_at: nowIso(), linked_run_id: null, linked_node_run_id: null,
+          content: { text: partial.text, agent_dag_id: dag.dag_id, agent_dag_partial_report: true,
+            completion_contract: { status: "incomplete", reason: "Required upstream evidence is still missing.", successful_action_ids: [], failed_action_ids: [], auto_resume_eligible: false } } });
+        hooks.publishDurableSessionMessage(message);
+        hooks.invalidateSessionWorkspace(parent.session_id);
+      }
+    }
     for (const entry of listConversationInbox(workspaceId, parent.session_id).filter((item) => item.request_id.startsWith("dag-coordination:"))) {
       const responseId = `dag-coordination-response-${coordinationIdentity([entry.request_id])}`;
       const response = listSessionMessages(parent.session_id).find((message) => message.message_id === responseId);
@@ -475,6 +632,7 @@ export function createAgentDagCoordinator(hooks: {
       settleConversationInbox(entry, "completed");
       hooks.publishDurableSessionMessage(response);
     }
+    settleRedundantCoordinationRequests(workspaceId, parent.session_id, dagId);
     for (const node of dag.nodes.filter((candidate) =>
       !["queued", "accepted", "running", "skipped"].includes(candidate.status) &&
       requiresAgentDagCoordination(candidate.status)
@@ -487,6 +645,10 @@ export function createAgentDagCoordinator(hooks: {
     }
     const events = pendingAgentDagCoordinationEvents(parent.session_id, dagId);
     if (!events.length) return;
+    // The terminal delivery consumes success notifications. Running a separate
+    // coordination model here would summarize the same completed work twice.
+    if (["completed", "failed", "cancelled"].includes(dag.status) &&
+        events.every(event => event.content.event === "completed")) return;
     const results = new Map(dag.nodes.flatMap((node) => {
       const result = listAgentResults(node.task_id).at(-1);
       return result ? [[node.task_id, result] as const] : [];
@@ -500,8 +662,24 @@ export function createAgentDagCoordinator(hooks: {
       return;
     }
     const rawContext = parent.metadata?.agent_dag_coordination_context;
-    if (!isPlainObject(rawContext)) return;
-    const context = revalidateInboxContext(rawContext as unknown as Parameters<typeof runWithRequestContext>[0], parent.session_id);
+    let context: ReturnType<typeof revalidateInboxContext> | null = null;
+    try {
+      if (isPlainObject(rawContext)) context = revalidateInboxContext(rawContext as unknown as Parameters<typeof runWithRequestContext>[0], parent.session_id);
+    } catch { /* Revoked authority requires a fresh human turn, not repeated background failures. */ }
+    if (!context) {
+      const recovery = parent.metadata?.agent_dag_coordination_recovery;
+      if (!isPlainObject(recovery) || recovery.dag_id !== dagId || recovery.code !== "coordination_context_missing") {
+        parent.metadata = { ...parent.metadata,
+          agent_dag_coordination_recovery: { dag_id: dagId, code: "coordination_context_missing",
+            reason: "Send a message in this conversation to reconnect background task updates." } };
+        saveSessionFromAsyncProjection(parent, "agent_dag_coordination_context_missing");
+        appendConversationEvent({ workspaceId, sessionId: parent.session_id, type: "agent_dag.coordination.blocked",
+          idempotencyKey: `dag-coordination-context-missing:${dagId}`,
+          payload: { dag_id: dagId, code: "coordination_context_missing" } });
+        hooks.invalidateSessionWorkspace(parent.session_id);
+      }
+      return;
+    }
     const entry = enqueueAgentDagCoordination({ dag, sessionId: parent.session_id, events, context,
       facts: { dag_status: dag.status, state_revision: dag.state_revision,
         nodes: dag.nodes.map((node) => ({ node_id: node.node_id, task_id: node.task_id,
@@ -509,6 +687,9 @@ export function createAgentDagCoordinator(hooks: {
           result: coordinationResultProjection(node, results.get(node.task_id)) })),
         gates: listAgentDagGates(workspaceId, dagId).filter((gate) => gate.status === "pending").map((gate) =>
           ({ gate_id: gate.gate_id, task_id: gate.task_id, category: gate.category })) } });
+    // The request just enqueued covers every pending outcome; older queued
+    // requests for a subset would only repeat the same decision.
+    settleRedundantCoordinationRequests(workspaceId, parent.session_id, dagId);
     if (!entry || entry.status !== "queued" || listConversationInbox(workspaceId, parent.session_id)[0]?.sequence !== entry.sequence) return;
     const lease = acquireConversationTurnLease({ workspaceId, sessionId: parent.session_id,
       ownerId: `dag-coordination:${process.pid}:${randomUUID()}`, requestId: entry.request_id, requestDigest: entry.request_digest });
@@ -612,11 +793,28 @@ export function createAgentDagCoordinator(hooks: {
       if (coordination) wakeAgentDagCoordination(parentSession.workspace_id || "default", event.dagId);
   };
 
-  return { consumeAgentDagCoordination, reconcileAgentDagCoordination, wakeAgentDagCoordination, onNodeActivity,
-    waitForIdle: async () => {
+  return { consumeAgentDagCoordination, reconcileAgentDagCoordination, settleRedundantCoordinationRequests, wakeAgentDagCoordination, onNodeActivity,
+    waitForIdle: async (scope?: { workspaceId: string; dagId: string }) => {
+      if (scope) {
+        const key = `${scope.workspaceId}:${scope.dagId}`;
+        while (coordinationWakeups.has(key)) await Promise.allSettled([coordinationWakeups.get(key)!]);
+        return;
+      }
       while (coordinationWakeups.size) await Promise.allSettled([...coordinationWakeups.values()]);
     } };
 }
+/** Provider latency must not publish an obsolete node-status snapshot. */
+export function freshCoordinationText(initial: AgentDagRecord, current: AgentDagRecord, text: string): string {
+  if (initial.nodes.length === current.nodes.length && initial.nodes.every(node =>
+    current.nodes.some(latest => latest.node_id === node.node_id && latest.status === node.status))) return text;
+  const completed = current.nodes.filter(node => node.status === "completed").length;
+  const active = current.nodes.filter(node => ["running", "accepted"].includes(node.status)).map(node => node.name).join("、");
+  const attention = current.nodes.filter(node => ["blocked", "failed"].includes(node.status)).map(node => node.name).join("、");
+  return /\p{Script=Han}/u.test(current.objective)
+    ? `进度已更新：已完成 ${completed}/${current.nodes.length} 步。${active ? `正在处理：${active}。` : ""}${attention ? `需要处理：${attention}，请查看步骤中的具体原因。` : ""}${completed === current.nodes.length ? "正在整理最终交付。" : "其余步骤将按依赖继续执行。"}`
+    : `Progress updated: ${completed}/${current.nodes.length} steps completed.${active ? ` Working: ${active}.` : ""}${attention ? ` Needs attention: ${attention}; inspect the step for details.` : ""}${completed === current.nodes.length ? " Final delivery is being prepared." : " Remaining steps follow their dependencies."}`;
+}
+
 export function needsAgentDagReconciliation(dag: AgentDagRecord, hooks: {
   historical: boolean;
   aggregation: (workspaceId: string, dag: AgentDagRecord) => { status: string; latest_run_id: string | null; attempt_count: number };
@@ -624,17 +822,21 @@ export function needsAgentDagReconciliation(dag: AgentDagRecord, hooks: {
 }): boolean {
     if (!agentDagCoordinationStable(dag)) return false;
     const owner = getSession(dag.session_id);
+    const recovery = owner?.metadata?.agent_dag_coordination_recovery;
+    const recoveryPending = isPlainObject(recovery) && recovery.dag_id === dag.dag_id;
     if (owner && owner.metadata?.latest_agent_dag_id !== dag.dag_id &&
       ["completed", "failed", "cancelled"].includes(dag.status)) return false;
     if (owner?.metadata?.latest_agent_dag_id === dag.dag_id &&
       owner.metadata.latest_agent_dag_aggregation_state_revision === dag.state_revision &&
       owner.status === "completed" && owner.metadata.agent_dag_delivery !== undefined &&
+      !recoveryPending &&
       pendingAgentDagCoordinationEvents(dag.session_id, dag.dag_id).length === 0) return false;
     const aggregation = hooks.aggregation(dag.workspace_id, dag);
     if (aggregation.status === "completed") {
       const parent = getSession(dag.session_id);
       if (!parent || parent.metadata?.latest_agent_dag_id !== dag.dag_id) return false;
       return parent?.metadata?.latest_agent_dag_aggregation_state_revision !== dag.state_revision ||
+        recoveryPending ||
         parent?.metadata?.agent_dag_delivery === undefined || pendingAgentDagCoordinationEvents(dag.session_id, dag.dag_id).length > 0 ||
         parent?.status === "running" || parent?.status === "waiting_human" && !hooks.pendingDecision(dag, parent) &&
           ["full", "partial"].includes(String(isPlainObject(parent.metadata.agent_dag_delivery) ? parent.metadata.agent_dag_delivery.status : ""));

@@ -11,7 +11,7 @@ const MAX_PARALLEL_WIDTH = 16;
  */
 const PARALLEL_READ_TOOL_NAMES: ReadonlySet<string> = new Set([
   "web_fetch", "web_search", "web_sources_list",
-  "workspace_list", "workspace_read_text", "workspace_search", "workspace_status", "workspace_diff", "workspace_git", "workspace_service_status",
+  "workspace_list", "workspace_read_text", "workspace_search", "workspace_status", "workspace_diff", "workspace_git", "workspace_repo_map", "workspace_code_intel", "workspace_service_status",
   "tool_result_read", "agent_dependency_result_read", "agent_task_context_read",
   "dag_status", "subagent_list", "agent_list", "agent_team_list", "agent_capabilities", "provider_model_search", "schedule_list",
   "system_clock_read", "system_host_info", "system_hardware_info", "system_storage_info",
@@ -64,14 +64,8 @@ export function segmentToolCalls(calls: ConversationToolCall[], parallelSafe: (c
   return segments;
 }
 
-/**
- * Web reads stay serial when Browser tools are exposed because a fetch may
- * fall back into the shared browser session. Human-input batches never fan out.
- */
 export function parallelReadPredicate(input: { asksHuman: boolean; allowed: Set<string> | null; ceiling: Set<string> | null }): (call: ConversationToolCall) => boolean {
-  const browserExposed = !input.ceiling || [...input.ceiling].some(name => name.startsWith("browser_"));
-  return (call) => !input.asksHuman && PARALLEL_READ_TOOL_NAMES.has(call.name) && (!input.allowed || input.allowed.has(call.name)) &&
-    !(WEB_READ_TOOL_NAMES.has(call.name) && browserExposed);
+  return (call) => !input.asksHuman && PARALLEL_READ_TOOL_NAMES.has(call.name) && (!input.allowed || input.allowed.has(call.name));
 }
 
 /** External sites keep two slots by default; purely local reads use the wider limit. */

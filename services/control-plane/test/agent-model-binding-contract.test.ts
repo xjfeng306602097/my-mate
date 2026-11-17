@@ -63,6 +63,47 @@ test("new route snapshots and explicit connection migration retain consistent va
   assert.throws(() => rebindAgentBindingSnapshot(source, { providerConnectionId: connections[1]!.connection_id, model: "beta" }), /tool_continuation/);
 });
 
+test("system research defaults include a complete read-only browser fallback without widening historical pins", () => {
+  const { bootstrap } = seed();
+  const fallback = ["browser_navigate", "browser_snapshot", "browser_close"];
+  const current = getPublishedAgentVersion(bootstrap.agent_id)!;
+  const legacy = upsertAgentDefinition({ agentId: bootstrap.agent_id, name: "Legacy research", createdBy: "system", version: {
+    ...current, tool_policy: { ...current.tool_policy, allowed_tools: current.tool_policy.allowed_tools.filter(tool => !fallback.includes(tool)) },
+    metadata: { ...current.metadata, bootstrap_tool_policy: "registered_v7" },
+  } }).version;
+  const pinned = createAgentBindingSnapshot({ agentId: bootstrap.agent_id, agentVersion: legacy.version });
+  const upgraded = ensureBootstrapAgentTools(bootstrap.agent_id)!;
+  assert.ok(fallback.every(tool => upgraded.tool_policy.allowed_tools.includes(tool)));
+  assert.ok(fallback.every(tool => !pinned.tool_policy.allowed_tools.includes(tool)));
+  assert.equal(upgraded.tool_policy.allowed_tools.includes("browser_click"), false);
+  const user = upsertAgentDefinition({ agentId: bootstrap.agent_id, name: "Explicit HTTP only", createdBy: "user", version: {
+    ...upgraded, tool_policy: { ...legacy.tool_policy, denied_tools: ["browser_navigate"] },
+  } }).version;
+  assert.equal(ensureBootstrapAgentTools(bootstrap.agent_id)!.version, user.version);
+  assert.equal(getPublishedAgentVersion(bootstrap.agent_id)!.tool_policy.allowed_tools.includes("browser_navigate"), false);
+});
+
+test("salary proposal preflight rejects sample fields the evidence verifier cannot read", async () => {
+  const { bootstrap, connections } = seed();
+  const session = createSession({ initial_message: "创建DAG工作流提案，我确认后调研深圳招聘岗位薪资，至少2条网页正文可核验样本。", provider_connection_id: connections[0]!.connection_id, model: "alpha" });
+  const propose = (fields: string[], key: string) => executeConversationTool({ session, call: { id: key, name: "dag_propose", arguments: {
+    title: "薪资调研", objective: session.current_goal, idempotency_key: key,
+    nodes: [{ node_id: "research", name: "深圳岗位薪资调研", kind: "agent_task", role: "worker", agent_id: bootstrap.agent_id,
+      objective: session.current_goal, allowed_tools: ["web_search", "web_fetch"], depends_on: [],
+      output_contract: { type: "object", properties: { samples: { type: "array", minItems: 2,
+        items: { type: "object", required: fields, properties: Object.fromEntries(fields.map(field => [field, { type: "string" }])) } } } },
+    }],
+  } } });
+  const shared = ["company", "position", "city", "salary_unit", "source_url", "access_date"];
+  const invalid = await propose([...shared, "salary_range_raw", "citation"], "unsupported-fields");
+  assert.equal(invalid.is_error, true);
+  assert.equal(invalid.content.code, "dag_definition_salary_sample_schema");
+  assert.match(String(invalid.content.message), /salary_range.*quote/u);
+  const valid = await propose([...shared, "salary_range", "quote"], "supported-fields");
+  assert.equal(valid.is_error, false, JSON.stringify(valid.content));
+  assert.equal(valid.content.reviewable, true);
+});
+
 test("explicit workspace authorization derives legacy bootstrap tools without changing route or historical pins", () => {
   const { bootstrap } = seed();
   const published = getPublishedAgentVersion(bootstrap.agent_id)!;

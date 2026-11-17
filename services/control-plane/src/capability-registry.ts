@@ -187,7 +187,7 @@ const CORE_TOOL_EXECUTION_POLICIES = new Map<string, ToolExecutionPolicy>([
 
 const CHECKPOINT_REUSABLE_READ_ONLY_TOOLS = new Set([
   "agent_task_context_read", "agent_dependency_result_read", "agent_team_list", "workflow_recommend",
-  "workspace_list", "workspace_read_text", "workspace_search", "workspace_status", "workspace_diff", "workspace_git",
+  "workspace_list", "workspace_read_text", "workspace_search", "workspace_status", "workspace_diff", "workspace_git", "workspace_repo_map", "workspace_code_intel",
   "system_clock_read", "system_host_info", "system_hardware_info", "system_storage_info",
   "system_recycle_bin_inspect", "schedule_list", "web_search", "web_fetch",
   "memory_search", "memory_get", "session_recall",

@@ -1,0 +1,47 @@
+{
+  "instance_id": "local-js-rename-api",
+  "problem_statement": "Rename the exported function fmtName in src/lib.js to formatName and update every caller (src/app.js). Behaviour must stay identical; fmtName should no longer be exported.",
+  "test_command": [
+    "node",
+    "--test",
+    "{tests}"
+  ],
+  "fail_to_pass": [
+    "test/api.test.js"
+  ],
+  "pass_to_pass": [
+    "test/app.test.js"
+  ],
+  "fixture_files": {
+    "src/lib.js": "function fmtName(first, last) {\n  return `${last}, ${first}`;\n}\nmodule.exports = { fmtName };\n",
+    "src/app.js": "const { fmtName } = require('./lib.js');\nfunction greet(first, last) {\n  return 'Hello ' + fmtName(first, last);\n}\nmodule.exports = { greet };\n",
+    "test/api.test.js": "const test = require('node:test');\nconst assert = require('node:assert/strict');\nconst lib = require('../src/lib.js');\ntest('renamed', () => {\n  assert.equal(lib.formatName('Ada', 'Lovelace'), 'Lovelace, Ada');\n  assert.equal(lib.fmtName, undefined);\n});\n",
+    "test/app.test.js": "const test = require('node:test');\nconst assert = require('node:assert/strict');\nconst { greet } = require('../src/app.js');\ntest('greet', () => { assert.equal(greet('Ada', 'Lovelace'), 'Hello Lovelace, Ada'); });\n"
+  },
+  "reference_operations": [
+    {
+      "kind": "replace",
+      "path": "src/lib.js",
+      "old_text": "function fmtName(",
+      "new_text": "function formatName("
+    },
+    {
+      "kind": "replace",
+      "path": "src/lib.js",
+      "old_text": "{ fmtName }",
+      "new_text": "{ formatName }"
+    },
+    {
+      "kind": "replace",
+      "path": "src/app.js",
+      "old_text": "{ fmtName }",
+      "new_text": "{ formatName }"
+    },
+    {
+      "kind": "replace",
+      "path": "src/app.js",
+      "old_text": "fmtName(first, last)",
+      "new_text": "formatName(first, last)"
+    }
+  ]
+}

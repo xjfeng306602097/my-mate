@@ -48,6 +48,42 @@ const batch = (agentId: string, allowedTools?: string[]) => ({
   synthesis: { name: "Summary", objective: "汇总四个上游结果。", agent_id: agentId, allowed_tools: [] },
 });
 
+test("same-agent delegation inherits the session model while a specialist keeps its pinned route", async () => {
+  const { session, binding } = fixture();
+  const connection = upsertProviderConnection({ connection_id: binding.provider_connection_id, name: "Two models", agent_runtime: "glm",
+    protocol: "openai-compatible", base_url: "https://fixture.example", models: ["fixture", "fast"], default_model: "fixture",
+    api_key: "fixture-secret", status: "active" });
+  recordProviderConnectionVerification(connection.connection_id, { status: "verified", model: "fast", tested_at: new Date().toISOString(), duration_ms: 1, detail: "fixture" });
+  recordProviderConnectionVerification(connection.connection_id, { status: "verified", model: "fixture", tested_at: new Date().toISOString(), duration_ms: 1, detail: "fixture" });
+  const parent = createAgentBindingSnapshot({ agentId: binding.agent_id, providerConnectionId: connection.connection_id, model: "fast" });
+  session.metadata = { ...session.metadata, conversation_model: "fast", agent_binding_snapshot: parent };
+  saveSession(session);
+  upsertAgentDefinition({ agentId: "pinned-specialist", name: "Specialist", createdBy: "test", version: {
+    role: "worker", model_policy: { routing_mode: "pinned", provider_connection_id: connection.connection_id, model: "fixture", allow_runtime_override: false, deployment_id: null },
+    tool_policy: { allowed_tools: [], denied_tools: [], max_tool_rounds: 4 },
+  } });
+  upsertAgentDefinition({ agentId: "inherited-specialist", name: "Inherited specialist", createdBy: "test", version: {
+    role: "worker", model_policy: { routing_mode: "inherit", provider_connection_id: null, model: null, allow_runtime_override: true, deployment_id: null },
+    tool_policy: { allowed_tools: [], denied_tools: [], max_tool_rounds: 4 },
+  } });
+  configureSubagentProvider(null);
+  configureAgentDagExecutionHandler(async () => ({ queued: true }));
+  try {
+    const delegated = await executeConversationTool({ session, call: { id: "inherit-model", name: "delegate_batch", arguments: {
+      name: "Compare supplied facts", objective: "Compare the supplied facts", idempotency_key: "inherit-model",
+      tasks: [{ name: "Same Agent", objective: "Explain fact A", agent_id: binding.agent_id, agent_version: binding.agent_version, allowed_tools: [] },
+        { name: "Specialist", objective: "Explain fact B", agent_id: "pinned-specialist", allowed_tools: [] },
+        { name: "Inherited specialist", objective: "Explain fact C", agent_id: "inherited-specialist", allowed_tools: [] }],
+    } } });
+    assert.equal(delegated.is_error, false, JSON.stringify(delegated.content));
+    const dag = listAgentDags("default", session.session_id)[0]!;
+    const tasks = listAgentTasks("default", dag.dag_id);
+    assert.equal(tasks.find(task => task.binding_snapshot.agent_id === binding.agent_id)?.binding_snapshot.model, "fast");
+    assert.equal(tasks.find(task => task.binding_snapshot.agent_id === "pinned-specialist")?.binding_snapshot.model, "fixture");
+    assert.equal(tasks.find(task => task.binding_snapshot.agent_id === "inherited-specialist")?.binding_snapshot.model, "fast");
+  } finally { configureAgentDagExecutionHandler(null); }
+});
+
 test("a concrete task reusing the Main Agent compiles as an independent worker without default self-review", async () => {
   const { session, binding } = fixture();
   session.current_goal = "Create a DAG with one task that explains a supplied fact.";

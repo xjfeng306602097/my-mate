@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { isSuccessRoutingPort, isFailureRoutingPort } from "./runtime/edge-condition.js";
-import { explicitDagArtifactPaths, inferExplicitWorkspaceFileDeliverables } from "./agent-task-file-contract.js";
+import { effectiveAgentTaskTools, explicitDagArtifactPaths, inferExplicitWorkspaceFileDeliverables } from "./agent-task-file-contract.js";
 import {
   addAgentDagTask,
   createAgentDag,
@@ -98,6 +98,8 @@ function strings(value: unknown): string[] {
     : [];
 }
 
+export const DAG_INTENT_CONFORMANCE_EVALUATOR_VERSION = "file-and-model-constraints-v9";
+
 export interface ExplicitDagIntentConformance {
   required: boolean;
   status: "not_required" | "passed" | "failed";
@@ -182,10 +184,13 @@ function numberedDagNodeKinds(value: string): string[] {
 }
 
 function explicitDagNodeExpectation(value: string): ExplicitDagNodeExpectation | null {
+  if (/\b(?:single[- ]node|one[- ]node)\b|单节点/iu.test(value)) {
+    return { count: 1, scope: "executable", operator: "exact", source: "node_count" };
+  }
   const numberedKinds = numberedDagNodeKinds(value);
   const includesExplicitEnd = numberedKinds.includes("end");
   const patterns: Array<{ pattern: RegExp; operator: "exact" | "minimum"; contextual?: boolean }> = [
-    { pattern: /(?:恰好|正好|总共|共计|一共)\s*([一二两三四五六七八九十\d]{1,3})\s*个?\s*(?:可审批|可执行)?\s*(?:(?:agent|worker)\s*)?节点/iu, operator: "exact" },
+    { pattern: /(?:恰好|正好|总共|共计|一共)\s*([一二两三四五六七八九十\d]{1,3})\s*个?\s*(?:可审批|可执行|工作)?\s*(?:(?:agent|worker)\s*)?节点/iu, operator: "exact" },
     { pattern: /(?:至少(?:包含|含|有)?|不少于|最少)\s*([一二两三四五六七八九十\d]{1,3})\s*个?\s*(?:清晰|明确)?\s*(?:agent\s*)?节点/iu, operator: "minimum" },
     { pattern: /\b(?:at\s+least|minimum(?:\s+of)?)\s+(one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|\d{1,2})\s+(?:distinct\s+)?(?:agent\s+)?nodes?\b/iu, operator: "minimum" },
     { pattern: /(?:以下|包含|使用|必须包含)\s*([一二两三四五六七八九十\d]{1,3})\s*个?\s*(?:(?:agent|worker)\s*)?节点/iu, operator: "exact" },
@@ -194,12 +199,14 @@ function explicitDagNodeExpectation(value: string): ExplicitDagNodeExpectation |
   ];
   const isStageReference = (match: RegExpMatchArray): boolean => {
     const start = match.index || 0;
-    return /(?:这|那|上述|前述|其中|前|后)\s*$/u.test(value.slice(0, start)) ||
+    return /(?:这|那|上述|前述|其中|前|后|第)\s*$/u.test(value.slice(0, start)) ||
       /(?:节点|\bnodes?)$/iu.test(match[0]) && /^\s*(?:(?:可以|可|应该|应|需要|先|同时|全部|均|都|can|must|should|will|run|execute|in|are)\s*){0,4}(?:并行|并发|同时执行|\bparallel\b|\bconcurrent(?:ly)?\b)/iu.test(value.slice(start + match[0].length));
   };
+  const isNegatedCount = (match: RegExpMatchArray): boolean => /(?:不(?:要|得|能|可)?|禁止|无需)\s*(?:再|额外|另外)?\s*(?:(?:新建|增加|创建|添加|包含|使用)\s*)?$|\b(?:do\s+not|don't|never)\s+(?:add|create|include|use)\s*$/iu
+    .test(value.slice(Math.max(0, (match.index || 0) - 80), match.index || 0));
   for (const entry of patterns) {
     const match = [...value.matchAll(new RegExp(entry.pattern, "giu"))]
-      .find(candidate => !entry.contextual || !isStageReference(candidate));
+      .find(candidate => !isNegatedCount(candidate) && (!entry.contextual || !isStageReference(candidate)));
     const count = dagCount(match?.[1]);
     if (count !== null && Number.isInteger(count) && count > 0) {
       return {
@@ -214,7 +221,7 @@ function explicitDagNodeExpectation(value: string): ExplicitDagNodeExpectation |
     }
   }
   const wordMatch = [...value.matchAll(/\b(?:all\s+)?(one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve)\s+(?:(?:distinct|independent)\s+)?(?:agent\s+)?(?:nodes?|roles?|steps?|branches?|tasks?)\b/giu)]
-    .find(candidate => !isStageReference(candidate));
+    .find(candidate => !isStageReference(candidate) && !isNegatedCount(candidate));
   if (wordMatch?.[1]) {
     return {
       count: DAG_COUNT_WORDS[wordMatch[1].toLowerCase()] || 0,
@@ -251,6 +258,12 @@ export function inferExplicitDagNodeCount(value: string): number | null {
   return expectation.count;
 }
 
+export function inferExplicitDagConcurrency(value: string): number | null {
+  const match = value.match(/(?:并发上限|最大并发(?:数)?|max(?:imum)?\s+concurrency)\s*[:：=]?\s*([一二两三四五六七八九十\d]+)/iu);
+  const count = dagCount(match?.[1]);
+  return count !== null && count >= 1 && count <= 32 ? count : null;
+}
+
 export function requiresExplicitDagIntentConformance(value: string): boolean {
   const objective = String(value || "");
   return explicitModelAgentGroups(objective).length > 0 || explicitDagNodeCount(objective) !== null ||
@@ -273,7 +286,7 @@ export function evaluateExplicitDagIntentConformance(input: {
     // Referenced contracts and existing inputs are evidence to read, not
     // additional files that every plan must promise to recreate.
     if (/的(?:契约|规范)/u.test(clause) && !/写|保存|产出|生成|创建|导出|输出/u.test(clause)) return [];
-    return /\bread\b|读取|阅读|参考|依据|根据|基于|按照/iu.test(clause)
+    return /\b(?:read|existing|input|source|provided)\b|读取|阅读|参考|依据|根据|基于|按照|只读|已有|输入(?:文件|数据)|测试数据|原始(?:文件|数据)|禁止修改|现有(?:输入)?文件|当前\s*Workspace/iu.test(clause)
       ? inferExplicitWorkspaceFileDeliverables([clause])
       : explicitDagArtifactPaths(clause);
   }))];
@@ -1377,6 +1390,11 @@ export function compileDagProposalToAgentDag(input: {
         missing_tools: missingTools,
       });
     }
+    const effectiveTools = new Set(effectiveAgentTaskTools({ binding, orchestratorBinding: input.orchestratorBinding, allowedTools: requestedTools, availableToolNames: availableTools || undefined }));
+    const deniedTools = requiresAgent ? requestedTools.filter(tool => !effectiveTools.has(tool)) : [];
+    if (deniedTools.length) throw Object.assign(new Error(`Node ${node.node_id} requests tools outside its effective Agent/parent authority: ${deniedTools.join(", ")}.`), {
+      code: "agent_tool_authority_missing", node_id: node.node_id, missing_tools: deniedTools,
+    });
     const kind = binding.agent_role === "reviewer" ? "reviewer" : node.kind;
     const entryPolicy = isPlainObject(node.metadata.entry_policy) ? node.metadata.entry_policy : {};
     const requiresUpstreamEvidence = kind === "reviewer" || node.metadata.requires_upstream_evidence === true || entryPolicy.requires_upstream_evidence === true;
@@ -1455,6 +1473,10 @@ export function compileDagProposalToAgentDag(input: {
       sessionId: input.proposal.session_id,
       workspaceBindingId: input.workspaceBindingId,
       sourceMessageId: input.proposal.source_message_id,
+      // A revision audits its latest message, but retains the canonical
+      // Mission's research floor. Independent new proposals use their own source.
+      researchSourceRequest: input.proposal.supersedes_proposal_id
+        ? input.intentObjective?.trim() || input.proposal.mission_spec_contract?.objective?.trim() || undefined : undefined,
       idempotencyKey: `proposal:${input.proposal.proposal_id}`,
       teamId: typeof input.proposal.metadata.team_id === "string" ? input.proposal.metadata.team_id : null,
       title: definition.title,

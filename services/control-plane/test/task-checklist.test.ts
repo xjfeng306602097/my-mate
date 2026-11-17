@@ -7,7 +7,7 @@ import test from "node:test";
 import { projectConversationCapabilities } from "../src/conversation-capability-projection.js";
 import { executeConversationTool } from "../src/conversation-tools.js";
 import { createSession, getSession } from "../src/session-store.js";
-import { taskChecklistFromSession } from "../src/task-checklist.js";
+import { settleTaskChecklist, taskChecklistFromSession } from "../src/task-checklist.js";
 import { projectTaskGuide } from "../src/task-workspace-projection.js";
 import type { ConversationActionRecord, SessionRecord } from "../src/types.js";
 import { resetTestRoot } from "./helpers.js";
@@ -109,6 +109,32 @@ test("a terminal direct turn closes a stale in-progress checklist projection", (
     checkpoint: { status: "completed" },
   });
   assert.deepEqual(guide.map((step) => step.status), ["completed", "completed", "completed"]);
+});
+
+test("a finished Turn settles the stored checklist: the running step completes, untouched steps stay pending", () => {
+  const session = {
+    session_id: "settle-checklist",
+    title: "Salary research",
+    status: "draft",
+    metadata: {
+      task_checklist: {
+        updated_at: "2026-11-10T00:54:46.885Z",
+        items: [
+          { title: "Collect sources", status: "completed" },
+          { title: "Write the conclusion", status: "in_progress" },
+          { title: "Optional appendix", status: "pending" },
+        ],
+      },
+    },
+  } as unknown as SessionRecord;
+  assert.equal(settleTaskChecklist(session), true);
+  assert.deepEqual(taskChecklistFromSession(session)?.items.map((item) => item.status), ["completed", "completed", "pending"]);
+  assert.notEqual(taskChecklistFromSession(session)?.updated_at, "2026-11-10T00:54:46.885Z");
+  // Nothing running: nothing to settle, and no Session without a checklist is touched.
+  assert.equal(settleTaskChecklist(session), false);
+  const plain = { session_id: "no-checklist", metadata: {} } as unknown as SessionRecord;
+  assert.equal(settleTaskChecklist(plain), false);
+  assert.deepEqual(plain.metadata, {});
 });
 
 test("the direct and multi-step capability profiles offer the checklist; one-shot lookups do not", () => {

@@ -1,4 +1,5 @@
 import type { AgentDagGateRecord, AgentDagRecord, AgentRunRecord } from "./types.js";
+import { agentDagCriticalPath } from "./agent-dag-critical-path.js";
 
 type Interval = [number, number];
 
@@ -16,6 +17,7 @@ export interface AgentDagTiming {
   active_runs: number;
   pending_gates: number;
   incomplete_records: number;
+  critical_path: ReturnType<typeof agentDagCriticalPath>;
 }
 
 function timestamp(value: string | null | undefined): number | null {
@@ -95,5 +97,6 @@ export function agentDagTimingProjection(
     active_runs: activeRuns,
     pending_gates: dagGates.filter((gate) => gate.status === "pending").length,
     incomplete_records: incomplete,
+    critical_path: agentDagCriticalPath(dag, executionRuns),
   };
 }

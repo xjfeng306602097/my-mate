@@ -1,4 +1,6 @@
-import { memoryPrincipalId, ownsUserMemory } from "./memory-identity.js";
+import { memoryScopeMatches, sessionMemoryScopes } from "./memory-scope-policy.js";
+import { memoryPrincipalId } from "./memory-identity.js";
+import { sessionAgentMemoryPolicy } from "./agent-memory-policy.js";
 import { MEMORY_FRESHNESS_GUIDANCE, memoryAgeField } from "./memory-age.js";
 import { createHash, randomUUID } from "node:crypto";
 import path from "node:path";
@@ -20,8 +22,6 @@ import { listEvaluations } from "./evaluation/evaluation-store.js";
 import { listScorecards } from "./evaluation/scorecard-store.js";
 import { getActiveWorkspaceId } from "./request-security.js";
 import { getMemorySettings } from "./memory-settings-store.js";
-import { getTaskWorkspace } from "./task-workspace-store.js";
-import { resolveBoundSessionAgentId } from "./session-agent-id.js";
 import { listSessions } from "./session-store.js";
 import { getJsonStorageBackend } from "./storage-backend.js";
 import type {
@@ -60,20 +60,11 @@ function digest(value: string): string {
 function visibleToSession(memory: NonNullable<ReturnType<typeof getMemory>>, session: SessionRecord): boolean {
   const targetWorkspaceId = workspaceId(session);
   if (memory.workspace_id !== targetWorkspaceId || memory.sensitivity === "restricted") return false;
-  if (memory.scope_kind === "workspace") return memory.scope_id === targetWorkspaceId;
-  if (memory.scope_kind === "user") return ownsUserMemory(memory.scope_id, memoryPrincipalId(session)!);
-  if (memory.scope_kind === "project") return memory.scope_id === getTaskWorkspace(session.session_id)?.project_id;
-  return getMemorySettings(targetWorkspaceId).scope_policy.agent_memory_enabled && memory.scope_id === resolveBoundSessionAgentId(session);
+  return memoryScopeMatches(memory, sessionMemoryScopes(session));
 }
 
 function contextEntryVisibleToSession(entry: Pick<TurnMemoryContextEntry, "scope_kind" | "scope_id">, session: SessionRecord): boolean {
-  if (entry.scope_kind === "workspace") return entry.scope_id === workspaceId(session);
-  if (entry.scope_kind === "user") return ownsUserMemory(entry.scope_id, memoryPrincipalId(session)!);
-  if (entry.scope_kind === "project") return entry.scope_id === getTaskWorkspace(session.session_id)?.project_id;
-  return entry.scope_kind !== "agent" || (
-    getMemorySettings(workspaceId(session)).scope_policy.agent_memory_enabled &&
-    entry.scope_id === resolveBoundSessionAgentId(session)
-  );
+  return memoryScopeMatches(entry, sessionMemoryScopes(session));
 }
 
 function currentEntryValidator(targetWorkspaceId: string): (entry: TurnMemoryContextEntry) => boolean {
@@ -249,28 +240,31 @@ export function freezeTurnMemoryContext(input: {
 }): { snapshot: TurnMemoryContextSnapshot; reused: boolean } {
   const startedAt = Date.now();
   const targetWorkspaceId = workspaceId(input.session);
+  const settings = getMemorySettings(targetWorkspaceId);
+  const agentPolicy = sessionAgentMemoryPolicy(input.session);
   const currentEntry = currentEntryValidator(targetWorkspaceId);
   const previous = listTurnMemoryContexts(input.session.session_id, targetWorkspaceId).find((item) =>
     item.source_user_message_id === input.sourceUserMessageId &&
     item.provider_connection_id === input.providerConnectionId &&
     item.model === input.model,
   );
-  if (previous && previous.entries.every((entry) => contextEntryVisibleToSession(entry, input.session) && currentEntry(entry))) {
-    return { snapshot: previous, reused: true };
-  }
-
-  const overlays = (getMemorySettings(targetWorkspaceId).enabled ? listMemoryOverlays(input.session.session_id, targetWorkspaceId) : [])
-    .filter((item) => item.status === "queued" || item.status === "active")
+  const overlays = (settings.enabled ? listMemoryOverlays(input.session.session_id, targetWorkspaceId) : [])
+    .filter((item) => item.status === "queued" || item.status === "active"
+      || item.status === "consumed" && item.consumed_context_id === previous?.context_id)
     .filter((item) => contextEntryVisibleToSession(item.entry, input.session));
+  const allowedEntry = (entry: TurnMemoryContextEntry) => agentPolicy.enabled && contextEntryVisibleToSession(entry, input.session) && currentEntry(entry)
+    && (entry.source === "manual_overlay" || agentPolicy.automatic_recall)
+    && (entry.source !== "automatic_recall" || settings.automatic_recall.enabled)
+    && (entry.source !== "manual_overlay" || overlays.some((overlay) => overlay.memory_id === entry.memory_id && overlay.memory_version === entry.memory_version));
+  if (previous && previous.entries.every(allowedEntry)) return { snapshot: previous, reused: true };
   const memoryIds = new Set<string>();
   const contents = new Set<string>();
   const entries = [
-    ...input.coreEntries.filter((entry) => contextEntryVisibleToSession(entry, input.session)),
-    ...input.automaticEntries.filter((entry) => contextEntryVisibleToSession(entry, input.session)),
-    ...(previous?.entries || []).filter((entry) => entry.source === "manual_overlay" && contextEntryVisibleToSession(entry, input.session)),
+    ...input.coreEntries,
+    ...input.automaticEntries,
     ...overlays.map((overlay): TurnMemoryContextEntry => ({ ...overlay.entry, source: "manual_overlay" })),
   ].filter((entry) => {
-    if (!currentEntry(entry)) return false;
+    if (!allowedEntry(entry)) return false;
     const contentKey = memoryContentKey(entry.content);
     if (memoryIds.has(entry.memory_id) || contents.has(contentKey)) return false;
     memoryIds.add(entry.memory_id);

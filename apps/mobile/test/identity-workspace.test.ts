@@ -2,7 +2,38 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
 import test from "node:test";
-import { getCurrentIdentity, setActiveWorkspaceId } from "../lib/api";
+import * as api from "../lib/api";
+import { getCurrentIdentity, setActiveWorkspaceId, getMobileHome } from "../lib/api";
+
+test("workspace changes notify mounted surfaces and invalidate late responses", async () => {
+  const originalFetch = globalThis.fetch;
+  const previousWorkspace = api.getActiveWorkspaceId();
+  let release!: (response: Response) => void;
+  let pendingSignal: AbortSignal | null | undefined;
+  const observed: Array<string | null> = [];
+  setActiveWorkspaceId("before");
+  const unsubscribe = api.subscribeActiveWorkspaceId(() => observed.push(api.getActiveWorkspaceId()));
+  globalThis.fetch = async (_input, init) => {
+    pendingSignal = init?.signal;
+    return await new Promise(resolve => { release = resolve; });
+  };
+  try {
+    const pending = getMobileHome();
+    setActiveWorkspaceId("after");
+    setActiveWorkspaceId("after");
+    assert.equal(pendingSignal?.aborted, true);
+    release(new Response(JSON.stringify({ stale: true }), { status: 200 }));
+    await assert.rejects(pending, /Workspace changed/);
+    assert.deepEqual(observed, ["after"]);
+    unsubscribe();
+    setActiveWorkspaceId("third");
+    assert.deepEqual(observed, ["after"]);
+  } finally {
+    unsubscribe();
+    globalThis.fetch = originalFetch;
+    setActiveWorkspaceId(previousWorkspace || "");
+  }
+});
 
 test("mobile API sends bearer and selected workspace identity headers", async () => {
   const originalFetch = globalThis.fetch;

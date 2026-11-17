@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { lifecycleEvent, withSessionLifecycleTrace } from "./lifecycle-tracing.js";
 import { conversationRequestDigest, getConversationInbox, revalidateInboxContext } from "./conversation-inbox-store.js";
 import {
   acquireConversationTurnLease,
@@ -10,9 +11,9 @@ import {
 } from "./conversation-turn-lease-store.js";
 import { listSessionMessages } from "./session-message-store.js";
 import { projectConversationCompletionContext } from "./conversation-capability-projection.js";
-import { getLatestTaskCheckpoint } from "./task-checkpoint-store.js";
+import { getLatestTaskCheckpoint, transitionTaskCheckpoint } from "./task-checkpoint-store.js";
 import { runWithRequestContext } from "./request-security.js";
-import { getSession } from "./session-store.js";
+import { getSession, saveSession } from "./session-store.js";
 import { waitForConversationResume } from "./conversation-resume-backoff.js";
 import { assertScheduledExecutionScope, scheduledConversationPolicy } from "./user-schedule-runtime.js";
 import type { SessionRecord } from "./types.js";
@@ -47,6 +48,7 @@ async function runSessionConversationTurn(
     let nextInput = input;
     let authoritativeResumeAttempts = 0;
     while (true) {
+      nextInput.signal?.throwIfAborted();
       const latestSession = getSession(input.sessionId);
       if (!latestSession) throw Object.assign(new Error("Mission not found."), { code: "not_found" });
       const latestCheckpoint = getLatestTaskCheckpoint(input.sessionId, latestSession.workspace_id);
@@ -86,6 +88,22 @@ async function runSessionConversationTurn(
       }
       authoritativeResumeAttempts = nextResumeAttempt;
       await waitForConversationResume(outcome.retry_delay_ms || 0, input.signal);
+      if (input.signal?.aborted && (!input.turnLease || assertConversationTurnLeaseFence(input.turnLease))) {
+        const reason = input.signal.reason;
+        const code = reason && typeof reason === "object" && "code" in reason ? String(reason.code) : "conversation_interrupted";
+        const checkpoint = getLatestTaskCheckpoint(input.sessionId, reloadedSession.workspace_id);
+        if (checkpoint?.status === "resumable") {
+          const timedOut = code === "agent_task_timeout";
+          transitionTaskCheckpoint(checkpoint, { status: timedOut ? "failed" : "resumable",
+            reason: timedOut ? "unrecoverable_error" : checkpoint.reason, autoResumeEligible: false,
+            errorCode: code, errorMessage: reason instanceof Error ? reason.message : "Task interrupted during retry backoff." });
+          if (timedOut) {
+            const session = getSession(input.sessionId);
+            if (session) { session.status = "failed"; saveSession(session); }
+          }
+        }
+      }
+      input.signal?.throwIfAborted();
       nextInput = outcome.next_input;
     }
   }
@@ -94,10 +112,24 @@ async function streamAuthorizedSessionConversationTurn(
     input: ConversationStreamTurnInput,
     session: SessionRecord,
   ): Promise<ConversationStreamTurnResult> {
+    return withSessionLifecycleTrace(session, "invoke_agent My Mate", async span => {
+      const result = await streamAuthorizedSessionConversationTurnImpl(input, session);
+      span.setAttribute("my_mate.outcome", result.session.status);
+      return result;
+    }, {
+      "my_mate.turn_request_id": input.turnRequestId || "", "my_mate.resumed": input.resumeLatestUser === true,
+      "my_mate.dag_id": String(session.metadata?.agent_dag_id || ""), "my_mate.agent_run_id": String(session.metadata?.parent_agent_run_id || ""),
+    });
+  }
+
+async function streamAuthorizedSessionConversationTurnImpl(
+    input: ConversationStreamTurnInput,
+    session: SessionRecord,
+  ): Promise<ConversationStreamTurnResult> {
     const coordinationEntry = input.turnRequestId?.startsWith("dag-coordination:")
       ? getConversationInbox(session.workspace_id || "default", session.session_id, input.turnRequestId)
       : null;
-    if (!coordinationEntry && input.turnRequestId && !isOrchestrationSession(session)) dependencies.captureCoordination(session);
+    if (!coordinationEntry && !isOrchestrationSession(session)) dependencies.captureCoordination(session);
     const ownsLease = !input.turnLease;
     const lease = input.turnLease || acquireConversationTurnLease({
       workspaceId: session.workspace_id || "default",
@@ -161,7 +193,7 @@ async function streamAuthorizedSessionConversationTurn(
       }
       const sourceUserRequest = input.resumeLatestUser
         ? [...listSessionMessages(input.sessionId)].reverse().find((message) =>
-            message.role === "user" && message.kind === "text" && typeof message.content?.text === "string"
+            message.role === "user" && message.kind === "text" && !message.content.steering_request_id && typeof message.content?.text === "string"
           )?.content.text
         : input.content;
       const workerCompletionContext = input.completionContext || projectConversationCompletionContext({
@@ -188,10 +220,11 @@ async function streamAuthorizedSessionConversationTurn(
           if (!assertConversationTurnLeaseFence(lease)) throw Object.assign(new Error("Conversation turn lease was fenced."), { code: "conversation_turn_lease_fenced" });
           await input.onRuntimeWorkerAccepted!(accepted);
         } : undefined,
-        onPhase: input.onPhase ? async (phase) => {
+        onPhase: async (phase) => {
           if (!assertConversationTurnLeaseFence(lease)) throw Object.assign(new Error("Conversation turn lease was fenced."), { code: "conversation_turn_lease_fenced" });
-          await input.onPhase!(phase);
-        } : undefined,
+          lifecycleEvent("my_mate.phase", { "my_mate.phase": phase.phase });
+          await input.onPhase?.(phase);
+        },
         onDelta: async (delta) => {
           if (!assertConversationTurnLeaseFence(lease)) throw Object.assign(new Error("Conversation turn lease was fenced."), { code: "conversation_turn_lease_fenced" });
           await input.onDelta(delta);

@@ -97,6 +97,20 @@ export function createProposalSessionLoader({
       const proposal = preferredId
         ? await loadDagProposalDetail({ sessionId, proposalId: preferredId, request, requestOptions: fetchOptions })
         : null;
+      // Proposal creation can provision the default Agent after the initial
+      // registry load. Verify its current catalog entry before showing repair UI.
+      const missingAgent = proposal?.assignments?.some((assignment) =>
+        assignment.agent_id && assignment.metadata?.task_scoped !== true &&
+        !(state.agentDefinitions || []).some((agent) => agent.agent_id === assignment.agent_id));
+      if (missingAgent) {
+        const catalog = await request("/api/agent-catalog", fetchOptions);
+        if (fetchOptions.signal?.aborted || (workspaceSeq !== null && workspaceSeq !== getWorkspaceLoadSeq())) return null;
+        state.agentDefinitions = catalog.items || [];
+        state.agentVersions = catalog.versions || [];
+        state.agentDeployments = catalog.deployments || [];
+        state.agentReadiness = catalog.readiness || [];
+        state.agentCapabilities = catalog.capabilities || [];
+      }
       if (workspaceSeq !== null && workspaceSeq !== getWorkspaceLoadSeq()) return null;
       applyDurableProposalToPlanner(proposal);
       state.planner.proposalConfirmationError = proposalConfirmationErrorPresentation(

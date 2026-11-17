@@ -1,7 +1,8 @@
+import { compactAgentRunEvents } from "./agent-run-status-model.js";
 const ACTIVE_PHASES = new Set(["clarify", "prepare", "ready", "running", "briefing", "plan", "execution"]);
 export const TASK_RAIL_MIN_WIDTH = 320;
 export const TASK_RAIL_MAX_WIDTH = 640;
-const DAG_INTENT_CONFORMANCE_EVALUATOR_VERSION = "parallel-phase-overview-v6";
+const DAG_INTENT_CONFORMANCE_EVALUATOR_VERSION = "file-and-model-constraints-v9";
 
 export function clampTaskRailWidth(value, availableWidth = Number.POSITIVE_INFINITY) {
   const requested = Number.isFinite(Number(value)) ? Math.round(Number(value)) : 420;
@@ -30,6 +31,15 @@ export function upsertTaskInventoryMission(items = [], mission = null) {
   );
   if (index < 0) return [mission, ...inventory];
   return inventory.map((item, itemIndex) => itemIndex === index ? { ...item, ...mission } : item);
+}
+
+export function reconcileDelegatedTaskInventory(items = [], delegations = []) {
+  const statuses = new Map(delegations.filter(item => item?.child_session_id && item?.child_session_status)
+    .map(item => [item.child_session_id, item.child_session_status]));
+  return items.map(item => {
+    const status = statuses.get(item.session_id || item.mission_id);
+    return status && status !== item.status ? { ...item, status } : item;
+  });
 }
 
 export function taskWorkspaceCenterMode({ phase, hasPreviewableResult = false, explicitMode = "" } = {}) {
@@ -219,7 +229,8 @@ export function resolveAgentDelegationForNode(detail = {}, { dagId = "", nodeId 
     );
     if (exact) return exact;
   }
-  const matches = delegations.filter((item) => String(item?.node_id || "") === normalizedNodeId);
+  const matches = delegations.filter((item) => String(item?.node_id || "") === normalizedNodeId &&
+    (!normalizedDagId || !item?.dag_id));
   return matches.length === 1 ? matches[0] : null;
 }
 
@@ -250,7 +261,7 @@ export function pendingAgentDagGateForStep(detail = {}, nodeId = "", dagId = "")
   ) || null;
 }
 
-const RECOVERY_GATE_CATEGORIES = new Set(["completion_contract", "loop_limit"]);
+const RECOVERY_GATE_CATEGORIES = new Set(["completion_contract", "loop_limit", "review_rejection"]);
 const RECOVERY_GATE_CHOICES = Object.freeze({
   continue: Object.freeze({ decision: "continue", label: "Retry", tone: "primary" }),
   accept_partial: Object.freeze({ decision: "accept_partial", label: "Use what's done", tone: "secondary" }),
@@ -285,7 +296,38 @@ export function agentDagNodeAutomaticRetry(node = null, now = Date.now()) {
   };
 }
 
-export function agentDagGateResolutionPayload(gate = {}, decision = "continue") {
+export const RUNTIME_BUDGET_EXTEND_OPTIONS = Object.freeze([300, 600, 1200]);
+
+/** Presentation facts for a runtime_budget gate (null for any other gate). */
+export function runtimeBudgetGateModel(gate = {}) {
+  if (gate?.category !== "runtime_budget") return null;
+  const meta = gate.input_schema?.runtime_budget || {};
+  const offered = gate.input_schema?.properties?.decision?.enum || meta.options;
+  const options = (Array.isArray(offered) && offered.length ? offered : ["extend", "retry"])
+    .filter((option) => ["extend", "accept_partial", "retry"].includes(option));
+  const defaultExtend = Number(meta.default_extend_seconds) > 0 ? Number(meta.default_extend_seconds) : 600;
+  return {
+    options,
+    budgetSeconds: Number(meta.budget_seconds) || 0,
+    usedSeconds: Number(meta.used_seconds) || 0,
+    partialAvailable: meta.partial_available === true,
+    defaultExtendSeconds: defaultExtend,
+    extendChoices: [...new Set([...RUNTIME_BUDGET_EXTEND_OPTIONS, defaultExtend])].sort((a, b) => a - b),
+  };
+}
+
+export function agentDagGateResolutionPayload(gate = {}, decision = "continue", { extendSeconds } = {}) {
+  if (gate?.category === "runtime_budget") {
+    if (decision === "stop") return { approved: false };
+    const model = runtimeBudgetGateModel(gate);
+    const normalized = ["extend", "accept_partial", "retry"].includes(decision) ? decision : "extend";
+    const response = { decision: normalized };
+    if (normalized === "extend") {
+      const seconds = Number(extendSeconds);
+      response.extend_seconds = Number.isFinite(seconds) && seconds > 0 ? Math.floor(seconds) : model.defaultExtendSeconds;
+    }
+    return { approved: true, response };
+  }
   if (gate?.category === "dispatch_receipt") {
     if (decision !== "abandon") {
       throw new Error("A dispatch receipt must be explicitly abandoned before retrying.");
@@ -1249,9 +1291,9 @@ export function mergeAgentDelegationSnapshots(nextDelegations = [], currentDeleg
       ),
     );
     const previous = sameRun ? currentItem : null;
-    const events = mergeDelegationCollection(previous?.events, item?.events, (event) =>
+    const events = compactAgentRunEvents(mergeDelegationCollection(previous?.events, item?.events, (event) =>
       event?.event_id || `${event?.sequence || ""}:${event?.type || ""}`,
-    ).sort((left, right) => Number(left?.sequence || 0) - Number(right?.sequence || 0)).slice(-500);
+    ));
     return {
       ...item,
       child_session_id: item?.child_session_id ?? previous?.child_session_id ?? null,

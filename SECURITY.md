@@ -34,6 +34,10 @@ the egress boundary. See the [execution package](packages/execution-runtime/READ
 and [Worker README](services/runtime-worker/README.md).
 Windows/macOS native processes do not have equivalent native sandbox coverage.
 An approval prompt does not provide operating-system isolation.
+The native workspace boundary CI lane checks authorization and file guards on
+Linux, Windows and macOS separately. macOS guarded writes are unsupported and
+must fail without changing files; passing that lane does not certify a macOS
+process sandbox or installer.
 
 ## Local data and external providers
 

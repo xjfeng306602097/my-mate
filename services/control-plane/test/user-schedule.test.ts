@@ -5,9 +5,12 @@ import { getSession, saveSession } from "../src/session-store.js";
 import { createSessionMessage } from "../src/session-message-store.js";
 import {
   createUserSchedule,
+  getUserSchedule,
+  listUserSchedules,
   listUserScheduleRuns,
   nextScheduleRunAt,
   saveUserSchedule,
+  updateUserSchedule,
 } from "../src/user-schedule-store.js";
 import { UserScheduleRunner } from "../src/user-schedule-runner.js";
 import {
@@ -18,6 +21,19 @@ import {
 import { createSession } from "../src/session-store.js";
 import { ensureWorkspace, upsertWorkspaceMember } from "../src/workspace-store.js";
 import { getJson, postJson, resetTestRoot, startTestServer } from "./helpers.js";
+import { recordProviderConnectionVerification, upsertProviderConnection } from "../src/provider-connection-store.js";
+import { runWithSystemWorkspaceContext } from "../src/request-security.js";
+
+function seedScheduleProvider(connectionId = "schedule-provider", workspaceId = "default"): void {
+  runWithSystemWorkspaceContext(workspaceId, () => {
+    upsertProviderConnection({ connection_id: connectionId, name: "Schedule provider", agent_runtime: "codex",
+      provider: "fixture", protocol: "openai-compatible", base_url: "https://invalid.example", models: ["model-a", "model-b"],
+      default_model: "model-a", credential_source: "managed", api_key: "synthetic-schedule-key", status: "active", metadata: {} });
+    for (const model of ["model-a", "model-b"]) recordProviderConnectionVerification(connectionId, {
+      status: "verified", tested_at: new Date().toISOString(), detail: "Synthetic schedule fixture", duration_ms: 1, model,
+    });
+  });
+}
 
 function authorizeOwner(workspaceId: string, owner: string): void {
   ensureWorkspace({ workspaceId, name: workspaceId, createdBy: owner });
@@ -48,14 +64,95 @@ test("timezone-aware cron and interval schedules calculate bounded next runs", (
   }), /SCHEDULE_CRON_INVALID/u);
 });
 
+test("explicit invalid schedule Agent selections fail without persisting a fallback", async () => {
+  resetTestRoot();
+  seedScheduleProvider();
+  const params = { workspaceId: "default", name: "Agent selection", prompt: "Use the selected Agent.", timezone: "UTC",
+    recurrence: { kind: "interval" as const, interval_minutes: 60 }, createdBy: "schedule-owner", providerConnectionId: "schedule-provider", model: "model-a" };
+  assert.throws(() => createUserSchedule({ ...params, agentId: "missing-explicit-agent" }), { code: "agent_not_found" });
+  assert.throws(() => createUserSchedule({ ...params, agentId: "default-agent", agentVersion: 999 }), { code: "agent_version_not_found" });
+  assert.equal(listUserSchedules("default").length, 0);
+  const server = await startTestServer();
+  try {
+    const response = await postJson(`${server.baseUrl}/api/schedules`, {
+      name: params.name, prompt: params.prompt, timezone: params.timezone, recurrence: params.recurrence,
+      provider_connection_id: params.providerConnectionId, model: params.model, agent_id: "missing-explicit-agent",
+    });
+    assert.equal(response.status, 400);
+    assert.match(response.body.message, /missing-explicit-agent/u);
+    assert.equal(listUserSchedules("default").length, 0);
+  } finally { await server.close(); }
+});
+
+test("schedule model changes update the persisted binding and actual Runner Session atomically", async () => {
+  resetTestRoot();
+  seedScheduleProvider();
+  authorizeOwner("default", "schedule-owner");
+  const original = createUserSchedule({ workspaceId: "default", name: "Model selection", prompt: "Use the selected model.",
+    timezone: "UTC", recurrence: { kind: "interval", interval_minutes: 60 }, createdBy: "schedule-owner",
+    providerConnectionId: "schedule-provider", model: "model-a" });
+  const server = await startTestServer();
+  let patched = original;
+  try {
+    const response = await fetch(`${server.baseUrl}/api/schedules/${original.schedule_id}`, { method: "PATCH",
+      headers: { "content-type": "application/json" }, body: JSON.stringify({ model: "model-b" }) });
+    assert.equal(response.status, 200);
+    const body = await response.json();
+    assert.equal(body.model, "model-b");
+    assert.equal(body.agent_binding_snapshot.model, "model-b");
+    patched = getUserSchedule("default", original.schedule_id)!;
+  } finally { await server.close(); }
+  assert.equal(original.agent_binding_snapshot?.model, "model-a");
+  assert.equal(patched.agent_binding_snapshot?.model, "model-b");
+  assert.throws(() => updateUserSchedule(patched, { model: "missing-model", name: "Should not persist" }), { code: "agent_model_unavailable" });
+  assert.deepEqual(getUserSchedule("default", original.schedule_id), patched);
+  seedScheduleProvider("other-workspace-provider", "other-workspace");
+  assert.throws(() => updateUserSchedule(patched, { provider_connection_id: "other-workspace-provider" }), { code: "agent_provider_unavailable" });
+  assert.deepEqual(getUserSchedule("default", original.schedule_id), patched);
+  let observedModel: unknown;
+  const runner = new UserScheduleRunner({ turnHandler: async (input) => {
+    const session = getSession(input.sessionId)!;
+    observedModel = session.metadata.conversation_model;
+    session.status = "completed";
+    saveSession(session, { recovery: true });
+    return { session, assistantMessage: createSessionMessage({ session_id: session.session_id, role: "orchestrator", kind: "text", content: { text: "Model confirmed." } }) };
+  } });
+  try {
+    await runner.runNow(patched);
+    await runner.idle();
+    assert.equal(observedModel, "model-b");
+    assert.equal(listUserScheduleRuns("default", original.schedule_id)[0]?.status, "completed");
+  } finally { runner.stop(); }
+});
+
+test("schedule metadata edits preserve due time while timing changes and reenable recompute it", () => {
+  resetTestRoot();
+  const original = createUserSchedule({ workspaceId: "default", name: "Hourly", prompt: "Review progress.", timezone: "UTC",
+    recurrence: { kind: "interval", interval_minutes: 60 }, createdBy: "schedule-owner", now: new Date("2026-11-11T00:00:00Z") });
+  const editedAt = new Date("2026-11-11T00:59:00Z");
+  const renamed = updateUserSchedule(original, { name: "Renamed", prompt: "Updated prompt.", enabled: true,
+    timezone: "UTC", recurrence: { kind: "interval", interval_minutes: 60 } }, editedAt);
+  assert.equal(renamed.next_run_at, "2026-11-11T01:00:00.000Z");
+  const changed = updateUserSchedule(renamed, { recurrence: { kind: "interval", interval_minutes: 30 } }, editedAt);
+  assert.equal(changed.next_run_at, "2026-11-11T01:29:00.000Z");
+  const disabled = updateUserSchedule(changed, { enabled: false }, editedAt);
+  assert.equal(disabled.next_run_at, null);
+  const enabled = updateUserSchedule(disabled, { enabled: true }, new Date("2026-11-11T02:00:00Z"));
+  assert.equal(enabled.next_run_at, "2026-11-11T02:30:00.000Z");
+  const once = createUserSchedule({ workspaceId: "default", name: "One-time", prompt: "Run once.", timezone: "UTC",
+    recurrence: { kind: "once", run_at: "2026-11-11T01:00:00Z" }, createdBy: "schedule-owner", now: new Date("2026-11-11T00:00:00Z") });
+  assert.equal(updateUserSchedule(once, { name: "Due but renamed" }, new Date("2026-11-11T01:01:00Z")).next_run_at, once.next_run_at);
+});
+
 test("Conversation Agent creates and manages a real cron schedule with bounded preauthorization", async () => {
   resetTestRoot();
+  seedScheduleProvider();
   const session = createSession({
     initial_message: "Every day at 9 AM review the project",
     created_by: "schedule-user",
     autonomy_mode: "assisted",
-    provider_connection_id: "provider-test",
-    model: "model-test",
+    provider_connection_id: "schedule-provider",
+    model: "model-a",
   });
   const created = await executeConversationTool({
     session,
@@ -75,8 +172,8 @@ test("Conversation Agent creates and manages a real cron schedule with bounded p
   const schedule = (created.content.schedule || {}) as { schedule_id?: string; next_run_at?: string; provider_connection_id?: string; model?: string };
   assert.ok(schedule.schedule_id);
   assert.ok(schedule.next_run_at);
-  assert.equal(schedule.provider_connection_id, "provider-test");
-  assert.equal(schedule.model, "model-test");
+  assert.equal(schedule.provider_connection_id, "schedule-provider");
+  assert.equal(schedule.model, "model-a");
 
   const listed = await executeConversationTool({
     session,

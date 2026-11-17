@@ -6,7 +6,7 @@ import { once } from "node:events";
 import path from "node:path";
 import WebSocket from "ws";
 import { ConversationWebSocketHub } from "../src/conversation-websocket.js";
-import { cancelConversationInbox, claimConversationInbox, conversationInboxHeads, enqueueConversationInbox, getConversationInbox, listConversationInbox, revalidateInboxContext } from "../src/conversation-inbox-store.js";
+import { cancelConversationInbox, claimConversationInbox, conversationInboxHeads, enqueueConversationInbox, getConversationInbox, listConversationInbox, publicInboxItem, revalidateInboxContext } from "../src/conversation-inbox-store.js";
 import { createSession, getSession } from "../src/session-store.js";
 import { createSessionMessage, listSessionMessages } from "../src/session-message-store.js";
 import { resolveTrustedRequestContext } from "../src/request-security.js";
@@ -45,6 +45,19 @@ async function until(predicate: () => boolean, timeout = 8000) {
     await new Promise((resolve) => setTimeout(resolve, 20));
   }
 }
+
+test("coordination queue projection hides internal payload while preserving its durable command", () => {
+  const { context, session, command } = setup();
+  const content = '{"internal_dag_decision":"private-repair-context"}';
+  const entry = enqueueConversationInbox(session.session_id, { ...command("dag-coordination:test"), content }, context);
+  const publicEntry = publicInboxItem(entry);
+  assert.equal(publicEntry.internal, true);
+  assert.doesNotMatch(String(publicEntry.content), /private-repair-context/);
+  assert.equal(getConversationInbox("default", session.session_id, entry.request_id)?.command.content, content);
+  const userEntry = enqueueConversationInbox(session.session_id, command("user-request"), context);
+  assert.equal(publicInboxItem(userEntry).content, userEntry.command.content);
+  assert.equal(publicInboxItem(userEntry).internal, undefined);
+});
 
 test("durable acceptance freezes payload and principal, enforces FIFO and atomic cancellation", () => {
   const { context, session, command } = setup();
@@ -118,7 +131,9 @@ for (const blockActive of [false, true]) test(`real WebSocket queue survives dis
     await once(socket, "open");
     socket.send(JSON.stringify(command("active")));
     await until(() => executions.length === 1);
-    socket.send(JSON.stringify({ ...command("next"), type: "conversation.enqueue" }));
+    // The client observed an idle task, but another turn acquired the lease
+    // before its send arrived. Preserve the same message in the durable FIFO.
+    socket.send(JSON.stringify({ ...command("next"), queue_if_busy: true }));
     socket.send(JSON.stringify({ ...command("last"), type: "conversation.enqueue" }));
     socket.send(JSON.stringify({ ...command("removed"), type: "conversation.enqueue" }));
     socket.send(JSON.stringify({ ...command("next"), type: "conversation.enqueue" }));

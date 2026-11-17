@@ -1,6 +1,7 @@
 import path from "node:path";
 
 import { listSessionAttachments } from "./session-attachment-store.js";
+import { getConversationAction } from "./conversation-action-store.js";
 
 import { type ConversationProviderEvidence } from "./conversation-provider.js";
 
@@ -52,13 +53,27 @@ export function guardConversationArtifactClaims(_sessionId: string, text: string
   };
 }
 
+export function verifiedArtifactTools(sessionId: string, evidence: ConversationProviderEvidence | DeterministicConversationEvidence): Set<string> {
+  const attachments = listSessionAttachments(sessionId);
+  return new Set((Array.isArray(evidence.action_ids) ? evidence.action_ids as string[] : []).flatMap(id => {
+    const action = getConversationAction(sessionId, id);
+    if (action?.status !== "succeeded" || action.result?.ok !== true || typeof action.result.artifact_id !== "string") return [];
+    return attachments.some(artifact => artifact.attachment_id === action.result!.artifact_id &&
+      isConversationGeneratedArtifact(artifact) && artifact.storage_uri === action.result!.download_url) ? [action.tool_name] : [];
+  }));
+}
+
 export function unfinishedArtifactPromise(
   text: string,
   evidence: ConversationProviderEvidence | DeterministicConversationEvidence,
+  verifiedTools = new Set<string>(),
 ): string[] {
   if (evidence.response_source !== "provider" || !UNFINISHED_ARTIFACT_PROMISE_PATTERN.test(text)) return [];
   return (evidence.active_skills || [])
-    .filter((skill) => skill.skill_id.startsWith("artifact-"))
+    .filter((skill) => skill.skill_id.startsWith("artifact-") && !verifiedTools.has({
+      "artifact-document": "document_create", "artifact-pdf": "pdf_create", "artifact-presentation": "presentation_create",
+      "artifact-spreadsheet": "spreadsheet_create",
+    }[skill.skill_id] || ""))
     .map((skill) => skill.invocation_id);
 }
 
@@ -73,6 +88,7 @@ export function conversationFileResponseContract(
     ? [
         "The server will create the XLSX binary. You must return the workbook data as strict JSON inside the file envelope.",
         'Use this exact JSON shape: {"sheet_name":"Sheet1","columns":["Column A","Column B"],"rows":[["value",1],["value",2]]}',
+        'For multiple physical worksheets use {"sheets":[{"name":"Orders","columns":["id"],"rows":[["A1"]]},{"name":"Fees","columns":["id","cents"],"rows":[["A1",123]]}]}. Include every requested sheet and all detail rows; totals cannot replace detail.',
         "Use only string, number, boolean, or null cell values. Keep every row aligned with the columns array.",
         "Do not return Markdown tables, CSV, base64, XML, formulas, prose, or a placeholder.",
       ]
@@ -143,6 +159,11 @@ export function isInvalidArtifactWorkerSource(content: string): boolean {
 export function parseSpreadsheetPayload(value: string): ParsedSpreadsheet | null {
   try {
     const parsed = JSON.parse(value) as unknown;
+    if (isPlainObject(parsed) && Array.isArray(parsed.sheets) && parsed.sheets.length) {
+      const sheets = parsed.sheets.map(sheet => parseSpreadsheetPayload(JSON.stringify(sheet)));
+      if (sheets.some(sheet => !sheet)) return null;
+      return { ...sheets[0]!, sheets: sheets as ParsedSpreadsheet[] };
+    }
     if (!isPlainObject(parsed) || !Array.isArray(parsed.columns) || !Array.isArray(parsed.rows)) return null;
     const columns = parsed.columns.map((column) => String(column ?? "").trim());
     if (!columns.length || columns.some((column) => !column)) return null;
@@ -161,7 +182,7 @@ export function parseSpreadsheetPayload(value: string): ParsedSpreadsheet | null
     if (!rows.length) return null;
     return {
       sheetName: sanitizeGeneratedFileName(
-        typeof parsed.sheet_name === "string" ? parsed.sheet_name : "Sheet1",
+        typeof parsed.name === "string" ? parsed.name : typeof parsed.sheet_name === "string" ? parsed.sheet_name : "Sheet1",
         "Sheet1",
       ).slice(0, 31),
       columns,

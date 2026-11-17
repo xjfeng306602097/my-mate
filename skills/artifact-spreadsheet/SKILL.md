@@ -5,8 +5,8 @@ Use for real spreadsheet deliverables. Clarify ambiguous columns only when the m
 ## Required workflow
 
 1. Establish the decision the workbook supports, then design the columns before writing any rows.
-2. Represent the workbook as a `spreadsheet_create` call with one `sheet` object: `{ "columns": ["..."], "rows": [[...], ...] }`. Never hand-write OOXML, ZIP entries, or base64, and never use `workspace_run_command` to generate XLSX.
-3. Call `spreadsheet_create` exactly once with a stable idempotency key after the full sheet is ready. Its result is the authoritative artifact and validation record.
+2. Represent a single worksheet with `sheet: { "columns": ["..."], "rows": [[...], ...] }`, or a multi-sheet workbook with `sheets: [{ "name": "Summary", "columns": ["..."], "rows": [[...], ...] }, ...]`. Supply exactly one of `sheet` and `sheets`. Named worksheets must be unique and at most 31 characters. Never replace requested physical worksheets with sections in one sheet. Never hand-write OOXML, ZIP entries, or base64, and never use `workspace_run_command` to generate XLSX.
+3. Read complete row-level inputs through the permitted dependency or Workspace tools before rendering. If the required details are unavailable, return a structured partial/blocked result with the missing requirements; totals cannot substitute for requested detail rows. Call `spreadsheet_create` once with a stable idempotency key after all worksheets are ready. Its result includes authoritative per-sheet names, columns, and data-row counts for output-contract validation.
 4. Do not claim completion unless the tool returns `ok: true`, a real `artifact_id`, a `.xlsx` `download_url`, and validation evidence.
 
 ## Column and row contract

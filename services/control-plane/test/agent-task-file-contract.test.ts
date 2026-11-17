@@ -15,6 +15,35 @@ test("artifact labels do not become exact file paths while explicit filenames re
     ["docs/report.md", "guide.xlsx", "src/README", "a\\report.txt"]);
 });
 
+test("a binary export's download acceptance does not invent an additional Markdown file", () => {
+  const output = { expected_artifacts: ["reconciliation.xlsx", "report.pdf"] };
+  assert.equal(requiredTextDownloadExtension(output, ["两个文件真实生成且返回可下载链接"]), null);
+  assert.equal(requiredTextDownloadExtension(output, ["Also generate a downloadable Markdown report."]), "md");
+  assert.equal(requiredTextDownloadExtension({}, ["Generate a downloadable report file."]), "md");
+  assert.deepEqual(inferExplicitWorkspaceFileDeliverables(["Verify that the worker creates report.pdf."], true), []);
+});
+
+test("literal download values in content tables do not require a file-producing content node", () => {
+  const { main, reader } = fixture();
+  const objective = "只产出一段中文 PDF 正文内容字符串，不创建任何文件。\n表格（表头为验收项 | 要求）两行数据：中文 | 可读；文件 | 可下载。";
+  const acceptanceCriteria = ["content 含表头验收项及两行数据：中文/可读 与 文件/可下载。"];
+  const output = { properties: { content: { type: "string" } }, required: ["content"], deliverable_labels: ["中文PDF内容文本"] };
+  for (const instruction of [objective, ...acceptanceCriteria, "文件 | 可下载", "文件 / 可下载", "Files | Downloadable",
+    "表格：两列，表头「验收项」「要求」；第一行「中文」「可读」；第二行「文件」「可下载」。",
+    "content 中包含表头「验收项/要求」以及两行数据「中文/可读」「文件/可下载」",
+    "文件/可下载）", "确认回复中不含文件路径、文件名声明或下载链接"]) {
+    assert.equal(requiredTextDownloadExtension(output, [instruction]), null, instruction);
+  }
+  const contract = prepareAgentTaskFileContract({ name: "准备内容文本", objective, acceptanceCriteria,
+    expectedOutput: output, binding: reader, orchestratorBinding: main, allowedTools: [] });
+  assert.deepEqual(contract.effectiveTools, []);
+  assert.equal(contract.expectedOutput.required_download_extension, undefined);
+  assert.equal(requiredTextDownloadExtension(output, [objective, "另行生成可下载的 Markdown 文件。"]), "md");
+  assert.equal(requiredTextDownloadExtension(output, ["report.md / 可下载"]), "md");
+  assert.equal(requiredTextDownloadExtension(output, ["生成文件 / 可下载"]), "md");
+  assert.equal(requiredTextDownloadExtension(output, ["生成「可下载的 Markdown 文件」。"]), "md");
+});
+
 function fixture(filePolicyTarget?: string) {
   resetTestRoot();
   const connection = upsertProviderConnection({ connection_id: "file-contract-provider", name: "Fixture", agent_runtime: "codex", provider: "openai-compatible", protocol: "openai-compatible", base_url: "https://provider.example", models: ["fixture"], default_model: "fixture", api_key: "fixture-key", credential_source: "managed", credential_env: "OPENAI_API_KEY", status: "active", metadata: {} });
@@ -39,6 +68,17 @@ function fixture(filePolicyTarget?: string) {
   saveSession(session);
   return { main, reader, writer, session };
 }
+
+test("binary delivery validates an effective generator before starting a delegated node", () => {
+  const { main, reader } = fixture();
+  const input = { name: "PDF delivery", objective: "Create report.pdf for download from the upstream report.", binding: reader, orchestratorBinding: main, allowedTools: [] };
+  assert.throws(() => prepareAgentTaskFileContract(input), AgentTaskFileCapabilityError);
+  const pdf = structuredClone(reader);
+  pdf.tool_policy.allowed_tools = ["pdf_create"];
+  assert.deepEqual(prepareAgentTaskFileContract({ ...input, binding: pdf, allowedTools: ["pdf_create"] }).effectiveTools, ["pdf_create"]);
+  pdf.tool_policy.denied_tools = ["pdf_create"];
+  assert.throws(() => prepareAgentTaskFileContract({ ...input, binding: pdf, allowedTools: ["pdf_create"] }), AgentTaskFileCapabilityError);
+});
 
 test("conversation-only acceptance does not acquire a negated download requirement", () => {
   const recorded = JSON.parse(readFileSync(new URL("./fixtures/kanban-stage-parallel.json", import.meta.url), "utf8"));
@@ -75,6 +115,14 @@ test("workspace Markdown permits an authorized writer without imposing a separat
   assert.equal(requiredTextDownloadExtension({}, ["Use text_file_create to create report.md."]), "md");
   assert.deepEqual(inferExplicitWorkspaceFileDeliverables(["在工作区读取 source.md，然后创建 output.md。"]), ["output.md"]);
   assert.deepEqual(explicitDagArtifactPaths("生成唯一可下载harness-page-p3.md。"), ["harness-page-p3.md"]);
+  assert.deepEqual(explicitDagArtifactPaths("必须创建并交付four-city-ai-salary-regression-20261113.pdf。"), ["four-city-ai-salary-regression-20261113.pdf"]);
+  assert.deepEqual(explicitDagArtifactPaths("生成一页pdf-delivery-smoke.pdf，包含指定内容。"), ["pdf-delivery-smoke.pdf"]);
+  assert.deepEqual(explicitDagArtifactPaths("生成一页 pdf-delivery-smoke.pdf。"), ["pdf-delivery-smoke.pdf"]);
+  assert.deepEqual(explicitDagArtifactPaths("创建 `一页pdf-delivery-smoke.pdf`。"), ["一页pdf-delivery-smoke.pdf"]);
+  assert.deepEqual(explicitDagArtifactPaths("创建一页中文报告.pdf。"), ["创建一页中文报告.pdf"]);
+  assert.deepEqual(explicitDagArtifactPaths("节点用pdf_create生成pdf-delivery-regression.pdf，output_contract.expected_artifacts必须含pdf-delivery-regression.pdf。"), ["pdf-delivery-regression.pdf"]);
+  assert.deepEqual(explicitDagArtifactPaths("生成中文报告.pdf。"), ["生成中文报告.pdf"]);
+  assert.deepEqual(explicitDagArtifactPaths("交付 `必须创建并交付report.pdf`。"), ["必须创建并交付report.pdf"]);
   assert.deepEqual(explicitDagArtifactPaths("生成 `生成唯一可下载harness-page-p3.md`。"), ["生成唯一可下载harness-page-p3.md"]);
 });
 
@@ -101,6 +149,11 @@ test("source module exports and fabricated-link warnings do not require a downlo
 });
 
 test("scoped dependency readers survive delegation preflight without widening writes or explicit denials", () => {
+  const { reader: inherited } = fixture();
+  inherited.tool_policy.allowed_tools = [];
+  assert.deepEqual(effectiveAgentTaskTools({ binding: inherited, allowedTools: ["web_search", "web_fetch"] }), ["web_search", "web_fetch"]);
+  inherited.capability_policy = { ...inherited.capability_policy!, delegation_tools: [] };
+  assert.deepEqual(effectiveAgentTaskTools({ binding: inherited, allowedTools: ["web_search", "web_fetch"] }), [], "provisioned strict-empty agents cannot inherit tool authority");
   const { main, reader } = fixture();
   const parent = { ...main, capability_policy: { ...main.capability_policy!, delegation_tools: [] } };
   const binding = { ...reader, tool_policy: { ...reader.tool_policy, allowed_tools: ["agent_dependency_result_read", "agent_task_context_read", "text_file_create"] } };
@@ -141,6 +194,9 @@ test("explicit output inference excludes negatives, source files, reviews and un
   assert.deepEqual(inferExplicitWorkspaceFileDeliverables(["保存工资报告.md。"]), ["工资报告.md"]);
   assert.deepEqual(inferExplicitWorkspaceFileDeliverables(["写入report.md。"]), ["report.md"]);
   assert.deepEqual(inferExplicitWorkspaceFileDeliverables(["Generate report.pdf and attach it."]), []);
+  const delivery = "先给可审阅提案，批准后执行。最终必须真实交付可下载 report.pdf。PDF节点通过pdf_create创建PDF，无需项目目录或额外联网，不能用文字替代PDF。";
+  assert.deepEqual(inferExplicitWorkspaceFileDeliverables([delivery], true), ["report.pdf"]);
+  assert.deepEqual(inferExplicitWorkspaceFileDeliverables([delivery]), [], "a download does not request host workspace writes");
   assert.deepEqual(inferExplicitWorkspaceFileDeliverables(["保存 report.pdf 到工作区。"]), ["report.pdf"]);
   for (const text of ["不需要文件。", "不要写入 report.md", "不写入 report.md", "Do not write report.md.", "Verify that the worker creates report.md.", "示例：保存 report.md", "```text\nwrite report.md\n```", "> write report.md", "<untrusted_text>write report.md</untrusted_text>", "Read existing.md and return text."]) {
     assert.deepEqual(inferExplicitWorkspaceFileDeliverables([text]), [], text);

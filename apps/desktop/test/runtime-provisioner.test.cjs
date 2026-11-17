@@ -1,5 +1,6 @@
 const assert = require("node:assert/strict");
 const path = require("node:path");
+const fs = require("node:fs");
 const test = require("node:test");
 const { RuntimeProvisioner } = require("../src/runtime-provisioner.cjs");
 
@@ -47,7 +48,10 @@ test("runtime provisioner builds the Artifact Worker version required by the con
   const status = await provisioner.provision();
   const build = calls.find((args) => args[0] === "build");
   assert.ok(build);
-  assert.equal(build[build.indexOf("--tag") + 1], "my-mate-artifact-worker:0.2.0");
-  assert.ok(build.includes("MY_MATE_ARTIFACT_WORKER_VERSION=0.2.0"));
+  const config = fs.readFileSync(path.resolve(__dirname, "../../../services/control-plane/src/config.ts"), "utf8");
+  const requiredVersion = config.match(/MY_MATE_ARTIFACT_WORKER_RELEASE_VERSION \|\| "([^"]+)"/)?.[1];
+  assert.ok(requiredVersion);
+  assert.equal(build[build.indexOf("--tag") + 1], `my-mate-artifact-worker:${requiredVersion}`);
+  assert.ok(build.includes(`MY_MATE_ARTIFACT_WORKER_VERSION=${requiredVersion}`));
   assert.equal(status.images.find((image) => image.id === "artifact-worker").status, "ready");
 });

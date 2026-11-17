@@ -43,6 +43,7 @@ export function userTaskStatusKeyFromRaw(status, hints = {}) {
   if (hints.acceptancePending || hints.receiptGate) return "needs_decision";
   const raw = String(status || "").trim().toLowerCase();
   const key = RAW_STATUS_KEYS.get(raw) || "ready";
+  if (key === "ready" && hints.activeConversation) return "in_progress";
   if (key === "needs_decision" && hints.changesReady) return "changes_ready";
   if (key === "completed" && hints.awaitingReply) return "waiting_reply";
   return key;
@@ -65,7 +66,7 @@ export function workflowStepStatusLabel(status) {
 }
 
 export function taskDagStatus(item) {
-  const status = String(item?.agent_dag?.status || "").trim().toLowerCase();
+  const status = String(item?.agent_dag?.status || item?.session?.metadata?.latest_agent_dag_status || item?.metadata?.latest_agent_dag_status || "").trim().toLowerCase();
   if (status) return status;
   const intent = item?.session?.metadata?.latest_orchestrator_intent || item?.metadata?.latest_orchestrator_intent;
   return intent === "agent_dag_paused" ? "paused" : "";
@@ -115,6 +116,7 @@ export function createTaskUserStatusCache() {
         if (currentKey === "in_progress") return userTaskStatusKeyFromRaw("running", hints);
       }
       if (dagStatus) return userTaskStatusKeyFromRaw(dagStatus, hints);
+      if (hints?.activeConversation && currentKey === "in_progress") return currentKey;
       const cached = bySession.get(item?.session_id || "");
       const staleCompletion = ["completed", "waiting_reply"].includes(cached?.key) && currentKey === "in_progress";
       if (cached && !staleCompletion && (!item?.updated_at || String(item.updated_at) <= cached.updatedAt)) return cached.key;

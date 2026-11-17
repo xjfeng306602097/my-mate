@@ -135,7 +135,7 @@ test("M6 Project memory extends but does not mutate the frozen base snapshot", (
   assert.notEqual(extended.digest, initial.digest);
 });
 
-test("M6 import ignores foreign ids and supports dry-run, export, expiration, and restore", () => {
+test("M6 import ignores foreign ids and supports dry-run, export, expiration, and restore", async () => {
   resetTestRoot();
   const payload = {
     schema_version: 1,
@@ -166,7 +166,7 @@ test("M6 import ignores foreign ids and supports dry-run, export, expiration, an
     content: "Temporary fact that has expired.",
     expires_at: "2020-01-01T00:00:00.000Z",
   });
-  const maintenance = runMemoryMaintenance();
+  const maintenance = await runMemoryMaintenance();
   assert.equal(maintenance.expired_memories, 1);
   assert.equal(getMemory(expiring.memory_id)?.status, "expired");
   const restored = restoreMemory(expiring.memory_id);

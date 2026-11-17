@@ -209,8 +209,8 @@ export async function processHumanReview(action: ConversationActionRecord, optio
   }
 }
 
-export function pendingHumanReviews(workspaceId: string, sessionId?: string): Array<{ dag: AgentDagRecord; gate: AgentDagGateRecord }> {
-  return listAgentDags(workspaceId, sessionId).flatMap(dag => listAgentDagGates(workspaceId, dag.dag_id)
+export function pendingHumanReviews(workspaceId: string, sessionId?: string, dags = listAgentDags(workspaceId, sessionId)): Array<{ dag: AgentDagRecord; gate: AgentDagGateRecord }> {
+  return dags.flatMap(dag => listAgentDagGates(workspaceId, dag.dag_id)
     .filter(gate => gate.status === "pending" && dag.nodes.some(node => node.node_id === gate.node_id && node.kind === "human_gate" && node.rework) && !gate.category)
     .map(gate => ({ dag, gate })));
 }

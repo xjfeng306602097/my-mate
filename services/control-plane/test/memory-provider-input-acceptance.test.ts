@@ -25,6 +25,9 @@ const { createMemoryOverlay, listTurnMemoryContexts } = await import("../src/mem
 const { buildAutomaticMemoryRecallContext } = await import("../src/memory-auto-recall.js");
 const { upsertProviderConnection, recordProviderConnectionVerification } = await import("../src/provider-connection-store.js");
 const { streamProviderConversationReply } = await import("../src/conversation-provider.js");
+const { updateMemorySettings } = await import("../src/memory-settings-store.js");
+const { hardPurgeMemory } = await import("../src/memory-operations.js");
+const { getSession } = await import("../src/session-store.js");
 
 runRelationalCutover({
   databasePath: process.env.MY_MATE_SQLITE_PATH!,
@@ -165,6 +168,43 @@ test("automatic Memory recall fails closed without an explicit caller identity",
   assert.equal(recall.error_code, "memory_recall_identity_required");
   assert.deepEqual(recall.entries, []);
   assert.equal(recall.text, null);
+});
+
+test("a later Provider turn cannot replay purged private recall after Memory is disabled", async () => {
+  const owner = "recall-purge-owner";
+  const canary = "quasar rollout lesson PRIVATE_RECALL_PURGE_CANARY";
+  const memory = store.createMemory({ kind: "lesson", scope_kind: "user", scope_id: owner, sensitivity: "private", content: canary });
+  const connection = upsertProviderConnection({
+    connection_id: "recall-purge", name: "Recall purge", agent_runtime: "glm", provider: "anthropic-compatible",
+    protocol: "anthropic-messages", base_url: "https://purge.example", models: ["memory-input-model"], default_model: "memory-input-model",
+    credential_source: "managed", credential_env: "GLM_API_KEY", api_key: "isolated-test-secret", status: "active", metadata: {},
+  });
+  recordProviderConnectionVerification(connection.connection_id, { status: "verified", tested_at: new Date().toISOString(), detail: "mock", duration_ms: 1, model: "memory-input-model" });
+  let session = createSession({ title: "Private recall", created_by: owner, provider_connection_id: connection.connection_id, model: "memory-input-model" });
+  const messages = [createSessionMessage({ session_id: session.session_id, role: "user", kind: "text", content: { text: "Tell me the quasar rollout lesson." } })];
+  const caller = {
+    schema_version: 1 as const, principal: { principal_id: owner, display_name: owner, principal_type: "user" as const },
+    memberships: [{ workspace_id: "default", workspace_name: "Default", role: "owner" as const }],
+    selected_workspace: { workspace_id: "default", workspace_name: "Default", role: "owner" as const },
+    permissions: ["memory.read", "memory.write", "memory.manage"] as const, auth_method: "bearer" as const,
+    issued_at: new Date().toISOString(), request_id: "recall-purge",
+  };
+  const capture = () => runWithRequestContext(caller, async () => {
+    let body = "";
+    await streamProviderConversationReply({ session, messages, toolsEnabled: false, onDelta: () => {}, fetchImpl: async (_url, init) => {
+      body = String(init?.body);
+      return new Response('data: {"type":"message_start","message":{"model":"memory-input-model","usage":{"input_tokens":1}}}\n\ndata: {"type":"content_block_delta","delta":{"type":"text_delta","text":"Done."}}\n\ndata: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":1}}\n\n', { headers: { "content-type": "text/event-stream" } });
+    } });
+    return body;
+  });
+  assert.ok((await capture()).includes(canary));
+  session = getSession(session.session_id)!;
+  try {
+    runWithRequestContext(caller, () => { store.deleteMemory(memory.memory_id, owner, memory.version); hardPurgeMemory(memory.memory_id); updateMemorySettings({ enabled: false }); });
+    messages.push(createSessionMessage({ session_id: session.session_id, role: "user", kind: "text", content: { text: "What next?" } }));
+    assert.ok(!(await capture()).includes(canary), "purged recall must not survive in a historical turn block");
+    assert.ok(!JSON.stringify(getSession(session.session_id)?.metadata).includes(canary), "private recall must not be copied into Session metadata");
+  } finally { runWithRequestContext(caller, () => updateMemorySettings({ enabled: true })); }
 });
 
 test("Provider requests recheck caller identity for frozen core and reused overlay memory", async () => {

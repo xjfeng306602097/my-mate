@@ -17,7 +17,7 @@ test("an authoritative disable cancels queued retention even if its JSON mirror 
   resetTestRoot();
   const previousBackend = getJsonStorageBackend();
   const previousEnv = { MY_MATE_STORAGE_BACKEND: process.env.MY_MATE_STORAGE_BACKEND, MY_MATE_SQLITE_PATH: process.env.MY_MATE_SQLITE_PATH };
-  context.mock.timers.enable({ apis: ["setTimeout"] });
+  context.mock.timers.enable({ apis: ["setTimeout", "Date"] });
   try {
     const databasePath = path.join(DATA_DIR, "_storage", "control-plane.sqlite3");
     process.env.MY_MATE_STORAGE_BACKEND = "sqlite";

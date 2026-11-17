@@ -20,6 +20,7 @@ import type {
 } from "@my-mate/shared-types/runtime-protocol";
 import { getProviderDescriptor } from "@my-mate/shared-types/provider-descriptor";
 import { normalizeWorkspacePathScope } from "@my-mate/shared-types/workspace-path-scope";
+import { activeLifecycleTraceCarrier } from "./lifecycle-tracing.js";
 
 export {
   RUNTIME_PROTOCOL_VERSION,
@@ -379,7 +380,7 @@ export function buildRuntimeWorkerJob(
       completion_contract: true,
       desktop_capability: false,
     },
-    trace_context: envelope.trace_context,
+    trace_context: { ...envelope.trace_context, ...activeLifecycleTraceCarrier() },
     created_at: options?.createdAt || new Date().toISOString(),
   };
 }

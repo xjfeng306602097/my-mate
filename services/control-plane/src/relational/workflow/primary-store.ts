@@ -147,11 +147,14 @@ export function readPrimaryAgentRun(agentRunId: string): AgentRunRecord | null |
   });
 }
 
-export function listPrimaryAgentRuns(workspaceId: string): AgentRunRecord[] | undefined {
-  return withWorkflowRuntimeRelationalPrimary((database) => publicEnvelopes<AgentRunRecord>(
-    database.prepare("SELECT metadata_json FROM relational_agent_runs WHERE workspace_id=? ORDER BY created_at DESC, agent_run_id DESC").all(workspaceId),
-    "metadata_json", "agent run",
-  ));
+export function listPrimaryAgentRuns(workspaceId: string, filters: { workflowRunId?: string; status?: AgentRunRecord["status"] } = {}): AgentRunRecord[] | undefined {
+  return withWorkflowRuntimeRelationalPrimary((database) => {
+    const clauses = ["workspace_id=?"];
+    const params: string[] = [workspaceId];
+    if (filters.workflowRunId) { clauses.push("workflow_run_id=?"); params.push(filters.workflowRunId); }
+    if (filters.status) { clauses.push("status=?"); params.push(filters.status); }
+    return publicEnvelopes<AgentRunRecord>(database.prepare(`SELECT metadata_json FROM relational_agent_runs WHERE ${clauses.join(" AND ")} ORDER BY created_at DESC, agent_run_id DESC`).all(...params), "metadata_json", "agent run");
+  });
 }
 
 export function writePrimaryAgentRun(run: AgentRunRecord): boolean {

@@ -32,6 +32,7 @@ const files = [
   "src/task-activity-store.js",
   "src/task-activity-view.js",
   "src/agent-inspection-controller.js",
+  "src/subagent-run-stream.js",
   "src/agent-inspection-store.js",
   "src/agent-inspection-view.js",
   "src/workspace-review-controller.js",
@@ -47,6 +48,7 @@ const files = [
   "src/workboard-files-model.js",
   "src/agent-model-binding-model.js",
   "src/agent-editor-model.js",
+  "src/agent-editor-view.js",
   "src/agent-conversation-presenter.js",
   "src/agent-run-status-model.js",
   "src/agent-run-grid-model.js",
@@ -100,7 +102,8 @@ const tests = spawnSync(process.execPath, ["--test", ...testFiles], {
 });
 if (tests.status !== 0) process.exit(tests.status || 1);
 
-const appSource = readFileSync("src/app.js", "utf8");
+const appSource = readFileSync("src/app.js", "utf8").replace(/\r\n/g, "\n");
+const agentEditorSource = readFileSync("src/agent-editor-view.js", "utf8");
 const browserWorkspaceSource = readFileSync("src/browser-workspace.js", "utf8");
 const taskResultsSource = readFileSync("src/task-results-view.js", "utf8");
 const missionProjectionSource = readFileSync("src/mission-projection-model.js", "utf8");
@@ -334,7 +337,7 @@ const smokeMarkers = [
   ["provider connection removal review", appSource, 'data-action="inspect-provider-connection-references"'],
   ["provider connection deletion confirmation", appSource, 'data-action="confirm-delete-provider-connection"'],
   ["provider connection removal panel", styleSource, ".provider-removal-panel"],
-  ["Agent V2 provider connection binding", appSource, 'data-field="agentDefinition.connectionId"'],
+  ["Agent V2 provider connection binding", agentEditorSource, 'data-field="agentDefinition.connectionId"'],
   ["registry section tabs", appSource, 'data-action="select-registry-section"'],
   ["registry section state", appSource, 'registrySection: "connections"'],
   ["registry governance renderer", appSource, "function renderGovernancePanel"],
@@ -651,7 +654,7 @@ const retiredAgentSurfaceMarkers = [
   "loadOrchestratorProfiles",
 ];
 for (const marker of retiredAgentSurfaceMarkers) {
-  if (appSource.includes(marker)) {
+  if (appSource.includes(marker) || agentEditorSource.includes(marker)) {
     console.error(`Studio smoke check failed: retired Agent surface returned (${marker}).`);
     process.exit(1);
   }

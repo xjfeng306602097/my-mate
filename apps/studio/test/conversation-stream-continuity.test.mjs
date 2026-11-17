@@ -3,9 +3,44 @@ import test from "node:test";
 import { createAppRenderHarness, createStudioState, indexAppFunctions } from "./helpers/app-render-harness.mjs";
 import { mergeWorkspaceMessages } from "../src/workspace-snapshot-model.js";
 
+test("delegated Workspace authorization binds the parent but acknowledges the child's Action", async () => {
+  const authorizations = [];
+  const acknowledgements = [];
+  const state = createStudioState({ selectedSessionId: "parent", security: { workspaceId: "default" },
+    desktop: { workspace: { capabilityId: "project" } }, workspaceDetail: { session: { session_id: "parent" } } });
+  const harness = createAppRenderHarness({ functions: ["handleConversationDesktopAction"],
+    exclude: ["openConversationSocket", "renderTaskWorkspaceSurface", "scheduleConversationSocketReconnect"],
+    globals: { desktopHost: { workspace: { authorize: async args => { authorizations.push(args); return { binding: {} }; } } },
+      openConversationSocket: async sessionId => ({ send: text => acknowledgements.push({ sessionId, payload: JSON.parse(text) }) }),
+      renderTaskWorkspaceSurface: () => {}, scheduleConversationSocketReconnect: () => {} }, state });
+  await harness.fns.handleConversationDesktopAction({ session_id: "parent", action_session_id: "child", workspace_session_id: "parent",
+    action_id: "child-pdf", capability_request_id: "request", action_type: "workspace.authorize", workspace_access: "sandbox-write" });
+  assert.equal(authorizations[0]?.sessionId, "parent");
+  assert.equal(acknowledgements[0]?.sessionId, "parent");
+  assert.equal(acknowledgements[0]?.payload.action_id, "child-pdf");
+});
+
+test("a Desktop authorization handler failure reports the child Action without granting it", async () => {
+  const acknowledgements = [];
+  const state = createStudioState({ selectedSessionId: "parent", security: { workspaceId: "default" },
+    desktop: { workspace: { capabilityId: "project" } }, workspaceDetail: { session: { session_id: "parent" } } });
+  const harness = createAppRenderHarness({ functions: ["handleConversationDesktopAction"],
+    exclude: ["openConversationSocket", "renderTaskWorkspaceSurface", "scheduleConversationSocketReconnect"],
+    globals: { desktopHost: { workspace: { authorize: async () => { throw new Error("No active Project"); } } },
+      openConversationSocket: async sessionId => ({ send: text => acknowledgements.push({ sessionId, payload: JSON.parse(text) }) }),
+      renderTaskWorkspaceSurface: () => {}, scheduleConversationSocketReconnect: () => {} }, state });
+  await harness.fns.handleConversationDesktopAction({ session_id: "parent", action_session_id: "child", workspace_session_id: "parent",
+    action_id: "child-pdf", capability_request_id: "request", action_type: "workspace.authorize" });
+  assert.equal(state.conversationSocketError, "No active Project");
+  assert.deepEqual(acknowledgements, [{ sessionId: "parent", payload: {
+    type: "conversation.desktop_unavailable", capability_request_id: "request", action_id: "child-pdf",
+  } }]);
+});
+
 function streamHarness() {
   let sequence = 0;
   const frames = [];
+  const desktopActions = [];
   const state = createStudioState({
     selectedSessionId: "task-a",
     workspaceDetail: { session: { session_id: "task-a" }, messages: [] },
@@ -29,13 +64,24 @@ function streamHarness() {
       scheduleConversationWorkspaceRefresh() {},
       mergeWorkspaceMessages: (current, incoming) => [...current, ...incoming],
       uiLanguageMessage: (message) => message,
+      handleConversationDesktopAction: async payload => { desktopActions.push(payload.action_id); },
     },
   });
   const event = (payload) => harness.fns.handleConversationSocketEvent({ data: JSON.stringify({
     session_id: "task-a", request_id: "request-a", ...payload,
   }) }, "task-a");
-  return { state, frames, event, sequence: () => sequence };
+  return { state, frames, event, desktopActions, sequence: () => sequence };
 }
+
+test("Desktop approval replay advances history without reopening native prompts", async () => {
+  const { event, desktopActions, sequence } = streamHarness();
+  await event({ type: "conversation.desktop_action", sequence: 1, action_id: "expired-action", replayed: true });
+  await event({ type: "conversation.desktop_action", sequence: 2, action_id: "live-action", replayed: true });
+  assert.equal(sequence(), 2);
+  assert.deepEqual(desktopActions, []);
+  await event({ type: "conversation.desktop_action", action_id: "live-action" });
+  assert.deepEqual(desktopActions, ["live-action"]);
+});
 
 test("normal deltas and the terminal handoff never expose an empty response", async () => {
   const { event, state, frames } = streamHarness();
@@ -196,4 +242,34 @@ test("same-session refresh cannot replace a terminal socket reply with an older 
   assert.equal(state.workspaceDetail.messages.find(message => message.message_id === "reply")?.content.text, "Final response");
   rejectNetwork(Object.assign(new Error("Test refresh stopped"), { name: "AbortError" }));
   await loading;
+});
+
+test("reloading a retried DAG reconnects Desktop approvals after the main response completed", async () => {
+  for (const dagStatus of ["running", "waiting_human", "completed"]) {
+    const detail = { session: { session_id: "task-a" }, task_checkpoint: { status: "completed" },
+      agent_dag: { dag_id: "retried-dag", status: dagStatus }, messages: [] };
+    const state = createStudioState({ selectedSessionId: "task-a", workspaceDetail: detail });
+    const subscribed = [];
+    const harness = createAppRenderHarness({
+      functions: ["loadSessionWorkspace"],
+      exclude: [...indexAppFunctions().keys()].filter(name => name !== "loadSessionWorkspace"),
+      state,
+      globals: {
+        AbortController, URLSearchParams, workspaceLoadSeq: 0, workspaceLoadController: null,
+        getCachedSessionWorkspace: () => null,
+        getWorkspaceSessionId: current => current?.session?.session_id || "",
+        applyWorkspaceSnapshot: snapshot => { state.workspaceDetail = snapshot; },
+        request: async endpoint => endpoint.includes("?include=summary") ? detail : {},
+        openConversationSocket: async sessionId => { subscribed.push(sessionId); },
+        synchronizeDesktopProjectForTask: () => {}, synchronizeRouteCompareSelection: () => {},
+        syncTaskInventoryFromDetail: () => {}, buildStudioLocationState: () => {},
+        getWorkspaceSelectedRunId: () => "", cacheSessionWorkspace: () => {}, openSessionStream: () => {},
+        queueRestoredWorkspaceFocusFromLocation: () => {}, hydrateSessionWorkspaceSecondary: async () => {},
+        shouldRetryMissingProposal: () => false,
+      },
+    });
+    await harness.fns.loadSessionWorkspace("task-a", false);
+    assert.equal(state.error ?? null, null);
+    assert.deepEqual(subscribed, dagStatus === "completed" ? [] : ["task-a"], dagStatus);
+  }
 });

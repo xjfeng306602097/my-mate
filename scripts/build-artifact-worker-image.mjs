@@ -5,7 +5,7 @@ import { fileURLToPath } from "node:url";
 
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const dockerBin = process.env.MY_MATE_RUNTIME_DOCKER_BIN || "docker";
-const releaseVersion = process.env.MY_MATE_ARTIFACT_WORKER_RELEASE_VERSION || "0.2.0";
+const releaseVersion = process.env.MY_MATE_ARTIFACT_WORKER_RELEASE_VERSION || "0.2.1";
 const image = process.env.MY_MATE_ARTIFACT_WORKER_IMAGE || `my-mate-artifact-worker:${releaseVersion}`;
 const baseImage = process.env.MY_MATE_ARTIFACT_WORKER_BASE_IMAGE || "python:3.12.11-slim-bookworm";
 const debianMirror = process.env.MY_MATE_ARTIFACT_WORKER_DEBIAN_MIRROR?.trim() || "";

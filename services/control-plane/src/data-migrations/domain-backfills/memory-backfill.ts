@@ -319,7 +319,10 @@ export function backfillMemoryPrimaryExtension(db: MemorySqliteDatabase, options
   withTx(db, () => {
     for (const input of rows) {
       const match = /^(memory-overlays|memory-collections|memory-shares|memory-conflicts|memory-external-sources|memory-external-bindings|memory-sync-runs|memory-settings|memory-onboarding|memory-observability|memory-tier-state|memory-operations)\//u.exec(input.path);
-      if (!match) continue; source_records += 1;
+      if (!match) continue;
+      // Nested capture-generation fences remain KV runtime metadata, not settings aggregates.
+      if (match[1] === "memory-settings" && !/^memory-settings\/[^/]+\.json$/u.test(input.path)) continue;
+      source_records += 1;
       let value: Record<string, unknown>; try { value = obj(JSON.parse(input.json_text)) || {}; } catch { quarantined += 1; continue; }
       try {
         const kind = match[1];

@@ -86,6 +86,23 @@ test("desktop compact mission lists retain current DAG acceptance pending over s
     const failedTask = afterFailure.body.items.find((item: { session_id: string }) => item.session_id === failedSession.session_id);
     assert.equal(failedTask.status, "failed");
     assert.equal(failedTask.agent_dag_acceptance_pending, false);
+
+    const pausedSession = createSession({ title: "Paused workflow", provider_connection_id: binding.provider_connection_id, model: binding.model });
+    const pausedDag = createAgentDag({ workspaceId: "default", sessionId: pausedSession.session_id, idempotencyKey: "paused-projection", title: "Paused workflow", objective: "Keep saved work", orchestratorBinding: binding, createdBy: "test" });
+    for (const status of ["ready", "running", "paused"] as const) { pausedDag.status = status; saveAgentDag(pausedDag); }
+    const pausedParent = getSession(pausedSession.session_id)!;
+    pausedParent.status = "running";
+    pausedParent.metadata = { ...pausedParent.metadata, latest_agent_dag_id: pausedDag.dag_id };
+    saveSession(pausedParent);
+    for (const projection of ["compact", "task_tree"]) {
+      const list = await getJson(`${server.baseUrl}/api/sessions?projection=${projection}`);
+      const item = list.body.items.find((entry: { session_id: string }) => entry.session_id === pausedSession.session_id);
+      assert.equal(item.status, "waiting_human", `${projection} must not show a paused DAG as running`);
+      assert.equal(item.metadata.latest_agent_dag_status, "paused");
+    }
+    pausedDag.status = "running"; saveAgentDag(pausedDag);
+    const resumedList = await getJson(`${server.baseUrl}/api/sessions?projection=task_tree`);
+    assert.equal(resumedList.body.items.find((entry: { session_id: string }) => entry.session_id === pausedSession.session_id).metadata.latest_agent_dag_status, "running");
   } finally {
     await server.close();
     if (previousDesktopRuntime === undefined) delete process.env.MY_MATE_DESKTOP_RUNTIME;

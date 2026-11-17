@@ -13,13 +13,18 @@ server.registerTool(
     inputSchema: {
       text: z.string().min(1).max(200),
       note: z.string().nullable().optional(),
+      result_size: z.number().int().min(0).max(200000).optional(),
+      structured_only: z.boolean().optional(),
     },
     annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: false },
   },
-  async ({ text, note }) => ({
-    content: [{ type: "text", text: note ? `${text}:${note}` : text }],
-    structuredContent: { echoed: text, note: note ?? null },
-  }),
+  async ({ text, note, result_size, structured_only }) => {
+    const payload = result_size ? "x".repeat(result_size) + "END_OF_MCP_RESULT" : text;
+    return {
+      content: [{ type: "text", text: structured_only ? "Structured result attached." : note ? `${payload}:${note}` : payload }],
+      structuredContent: { echoed: payload, note: note ?? null },
+    };
+  },
 );
 
 server.registerTool(

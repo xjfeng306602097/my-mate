@@ -12,6 +12,7 @@ import { getRequestAuthContext } from "./request-security.js";
 import type { RequestAuthContext } from "@my-mate/shared-types/identity";
 import { getWorkspaceMember, reconcileMembership } from "./workspace-store.js";
 import { listScheduleExecutions } from "./user-schedule-execution-store.js";
+import { getProviderConnection } from "./provider-connection-store.js";
 
 export type ScheduleAutonomyMode = AutonomyMode;
 export type ScheduleRecurrence =
@@ -236,14 +237,15 @@ export function createUserSchedule(input: {
   try {
     agentBindingSnapshot = createAgentBindingSnapshot({
       workspaceId: input.workspaceId,
-      agentId: input.agentId || null,
+      agentId: input.agentId?.trim() || null,
       agentVersion: input.agentVersion || null,
       providerConnectionId: input.providerConnectionId || null,
       model: input.model || null,
       autonomyMode: input.autonomyMode,
     });
-  } catch {
-    // A schedule can be created before provider setup; runner will report a durable failure.
+  } catch (error) {
+    if (input.agentId?.trim() || input.agentVersion != null) throw error;
+    // Only an unbound schedule may be saved before provider setup.
   }
   const schedule: UserScheduleRecord = {
     schema_version: 2,
@@ -257,8 +259,8 @@ export function createUserSchedule(input: {
     autonomy_mode: input.autonomyMode === "review_first" || input.autonomyMode === "autopilot"
       ? input.autonomyMode
       : "assisted",
-    provider_connection_id: input.providerConnectionId?.trim() || null,
-    model: input.model?.trim() || null,
+    provider_connection_id: agentBindingSnapshot?.provider_connection_id || input.providerConnectionId?.trim() || null,
+    model: agentBindingSnapshot?.model || input.model?.trim() || null,
     timezone,
     recurrence,
     enabled,
@@ -314,8 +316,10 @@ export function updateUserSchedule(
   const sessionId = patch.session_id === undefined ? current.session_id : patch.session_id?.trim() || null;
   if (taskMode === "resume_task" && !sessionId) throw new Error("SCHEDULE_SESSION_REQUIRED");
   const enabled = patch.enabled ?? current.enabled;
-  const nextRunAt = enabled ? nextScheduleRunAt({ recurrence, timezone, after: now }) : null;
-  if (enabled && !nextRunAt) throw new Error("SCHEDULE_HAS_NO_FUTURE_RUN");
+  const timingChanged = !current.enabled || timezone !== current.timezone
+    || JSON.stringify(recurrence) !== JSON.stringify(validateScheduleRecurrence(current.recurrence, current.timezone));
+  const nextRunAt = enabled ? timingChanged ? nextScheduleRunAt({ recurrence, timezone, after: now }) : current.next_run_at : null;
+  if (enabled && timingChanged && !nextRunAt) throw new Error("SCHEDULE_HAS_NO_FUTURE_RUN");
   const next: UserScheduleRecord = {
     ...current,
     name: patch.name?.trim().slice(0, 160) || current.name,
@@ -335,7 +339,28 @@ export function updateUserSchedule(
     trigger_spec: triggerFromRecurrence(recurrence, timezone),
     ...schedulePolicies(patch.retry_policy, patch.concurrency_policy, current),
   };
+  if (patch.provider_connection_id !== undefined || patch.model !== undefined) {
+    const connectionId = patch.provider_connection_id === undefined
+      ? next.provider_connection_id || current.agent_binding_snapshot?.provider_connection_id
+      : next.provider_connection_id;
+    if (!connectionId) throw new Error("SCHEDULE_PROVIDER_REQUIRED");
+    const binding = rebindScheduleAgent(next, connectionId, next.model);
+    next.agent_binding_snapshot = binding;
+    next.provider_connection_id = binding.provider_connection_id;
+    next.model = binding.model;
+  }
   return saveUserSchedule(next);
+}
+
+function rebindScheduleAgent(current: UserScheduleRecord, providerConnectionId: string, model: string | null, agentVersion?: number | null): AgentBindingSnapshot {
+  const connection = getProviderConnection(providerConnectionId);
+  if (!connection || (connection.workspace_id || "default") !== current.workspace_id) {
+    throw Object.assign(new Error("The selected Provider Connection is unavailable for this Workspace."), { code: "agent_provider_unavailable" });
+  }
+  return current.agent_binding_snapshot
+    ? rebindAgentBindingSnapshot(current.agent_binding_snapshot, { providerConnectionId, model, agentVersion })
+    : createAgentBindingSnapshot({ workspaceId: current.workspace_id, providerConnectionId, model, agentVersion,
+        autonomyMode: current.autonomy_mode });
 }
 
 export function rebindUserScheduleProviderConnection(
@@ -344,13 +369,7 @@ export function rebindUserScheduleProviderConnection(
   model: string,
   agentVersion?: number | null,
 ): UserScheduleRecord {
-  const binding = current.agent_binding_snapshot
-    ? rebindAgentBindingSnapshot(current.agent_binding_snapshot, {
-        providerConnectionId,
-        model,
-        agentVersion,
-      })
-    : null;
+  const binding = rebindScheduleAgent(current, providerConnectionId, model, agentVersion);
   return saveUserSchedule({
     ...current,
     provider_connection_id: providerConnectionId,

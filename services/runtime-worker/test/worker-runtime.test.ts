@@ -117,6 +117,17 @@ test("command harness builds a minimal environment and rejects injected credenti
   );
 });
 
+test("command harness preserves configured CA trust without inheriting TLS bypasses or host secrets", () => {
+  const trust = { NODE_EXTRA_CA_CERTS: "C:/trust/node.pem", SSL_CERT_FILE: "C:/trust/python.pem", SSL_CERT_DIR: "C:/trust/roots" };
+  const environment = buildHarnessEnvironment({ ...trust,
+    NODE_TLS_REJECT_UNAUTHORIZED: "0", PYTHONHTTPSVERIFY: "0", NODE_OPTIONS: "--require injected.cjs", MOONSHOT_API_KEY: "host-secret",
+  }, {});
+  for (const [name, value] of Object.entries(trust)) assert.equal(environment[name], value);
+  for (const name of ["NODE_TLS_REJECT_UNAUTHORIZED", "PYTHONHTTPSVERIFY", "NODE_OPTIONS", "MOONSHOT_API_KEY"]) {
+    assert.equal(environment[name], undefined);
+  }
+});
+
 test("runtime worker withholds handoffs when a harness has not completed", () => {
   const job = buildJob();
   const createdAt = "2026-07-10T00:00:00.000Z";

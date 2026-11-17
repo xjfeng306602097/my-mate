@@ -31,14 +31,14 @@ export interface AgentEventStreamRouteDependencies<
     afterSequence: number;
     limit: number;
   }): TAgentRunEvent[];
-  subscribeAgentRunEvents(agentRunId: string, listener: () => void): () => void;
+  subscribeAgentRunEvents(agentRunId: string, listener: (event?: TAgentRunEvent) => void): () => void;
   listAgentDagEvents(input: {
     workspaceId: string;
     dagId: string;
     afterSequence: number;
     limit: number;
   }): TAgentDagEvent[];
-  subscribeAgentDagEvents(dagId: string, listener: () => void): () => void;
+  subscribeAgentDagEvents(dagId: string, listener: (event?: TAgentDagEvent) => void): () => void;
   scheduleHeartbeat?(writeHeartbeat: () => void, intervalMs: number): () => void;
 }
 
@@ -81,23 +81,29 @@ export function registerAgentEventStreamRoutes<
     );
     initializeEventStream(res);
 
-    const writeAvailableEvents = () => {
-      const events = dependencies.listAgentRunEvents({
-        workspaceId,
-        agentRunId: run.agent_run_id,
-        afterSequence: cursor,
-        limit: 250,
-      });
-      for (const event of events) {
-        cursor = event.sequence;
-        res.write(`id: ${event.sequence}\n`);
-        res.write("event: agent.event\n");
-        res.write(`data: ${JSON.stringify(publicAgentRunEvent(event))}\n\n`);
+    const writeEvent = (event: TAgentRunEvent) => {
+      if (event.sequence <= cursor) return;
+      cursor = event.sequence;
+      res.write(`id: ${event.sequence}\n`);
+      res.write("event: agent.event\n");
+      res.write(`data: ${JSON.stringify(publicAgentRunEvent(event))}\n\n`);
+    };
+    const drainEvents = () => {
+      while (true) {
+        const before = cursor;
+        const events = dependencies.listAgentRunEvents({
+          workspaceId, agentRunId: run.agent_run_id, afterSequence: cursor, limit: 250,
+        });
+        for (const event of events) writeEvent(event);
+        if (events.length < 250 || cursor <= before) break;
       }
     };
-
-    writeAvailableEvents();
-    const unsubscribe = dependencies.subscribeAgentRunEvents(run.agent_run_id, writeAvailableEvents);
+    const unsubscribe = dependencies.subscribeAgentRunEvents(run.agent_run_id, (event) => {
+      if (event && event.sequence <= cursor) return;
+      if (event?.sequence === cursor + 1) writeEvent(event);
+      else drainEvents();
+    });
+    drainEvents();
     const stopHeartbeat = scheduleHeartbeat(() => {
       res.write(`event: heartbeat\ndata: ${JSON.stringify({ agent_run_id: run.agent_run_id, sequence: cursor })}\n\n`);
     }, 15_000);
@@ -118,23 +124,29 @@ export function registerAgentEventStreamRoutes<
       parseAgentEventCursor(req.query.after_sequence), parseAgentEventCursor(req.headers["last-event-id"]));
     initializeEventStream(res);
 
-    const writeAvailableEvents = () => {
-      const events = dependencies.listAgentDagEvents({
-        workspaceId,
-        dagId: dag.dag_id,
-        afterSequence: cursor,
-        limit: 250,
-      });
-      for (const event of events) {
-        cursor = event.sequence;
-        res.write(`id: ${event.sequence}\n`);
-        res.write("event: orchestration.event\n");
-        res.write(`data: ${JSON.stringify(event)}\n\n`);
+    const writeEvent = (event: TAgentDagEvent) => {
+      if (event.sequence <= cursor) return;
+      cursor = event.sequence;
+      res.write(`id: ${event.sequence}\n`);
+      res.write("event: orchestration.event\n");
+      res.write(`data: ${JSON.stringify(event)}\n\n`);
+    };
+    const drainEvents = () => {
+      while (true) {
+        const before = cursor;
+        const events = dependencies.listAgentDagEvents({
+          workspaceId, dagId: dag.dag_id, afterSequence: cursor, limit: 250,
+        });
+        for (const event of events) writeEvent(event);
+        if (events.length < 250 || cursor <= before) break;
       }
     };
-
-    writeAvailableEvents();
-    const unsubscribe = dependencies.subscribeAgentDagEvents(dag.dag_id, writeAvailableEvents);
+    const unsubscribe = dependencies.subscribeAgentDagEvents(dag.dag_id, (event) => {
+      if (event && event.sequence <= cursor) return;
+      if (event?.sequence === cursor + 1) writeEvent(event);
+      else drainEvents();
+    });
+    drainEvents();
     const stopHeartbeat = scheduleHeartbeat(() => {
       res.write(`event: heartbeat\ndata: ${JSON.stringify({ dag_id: dag.dag_id, sequence: cursor })}\n\n`);
     }, 15_000);

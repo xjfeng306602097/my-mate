@@ -5,6 +5,28 @@ import { refreshMemoryWorkspace, saveMemoryRecord, changeMemoryRecordStatus } fr
 
 const source = fs.readFileSync(new URL("../src/app.js", import.meta.url), "utf8");
 
+test("Memory can load past 500 records and resets pagination when filters change", async () => {
+  const state = { security: { workspaceId: "default" }, memory: { query: "", records: [] } };
+  const request = async path => {
+    if (!path.startsWith("/api/memories?")) return { items: [] };
+    const params = new URL(path, "http://localhost").searchParams;
+    const offset = Number(params.get("offset") || 0);
+    return { items: [{ memory_id: `record-${offset + 1}` }], total: 501, offset,
+      limit: 100, has_more: offset < 500, next_offset: offset < 500 ? offset + 100 : null };
+  };
+  const context = { state, request, render() {} };
+  await refreshMemoryWorkspace(context);
+  assert.equal(state.memory.total, 501);
+  state.memory.pageOffset = 500;
+  await refreshMemoryWorkspace(context);
+  assert.equal(state.memory.records[0].memory_id, "record-501");
+  assert.equal(state.memory.hasMore, false);
+  state.memory.query = "new filter";
+  await refreshMemoryWorkspace(context);
+  assert.equal(state.memory.pageOffset, 0);
+  assert.equal(state.memory.records[0].memory_id, "record-1");
+});
+
 test("records paint before a deferred diagnostic finishes and an optional failure cannot hide them", async () => {
   const state = { security: { workspaceId: "default" }, selectedSessionId: "chat", memory: { query: "TypeScript", records: [] } };
   let finish, renders = 0;

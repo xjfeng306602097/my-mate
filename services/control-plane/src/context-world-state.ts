@@ -82,6 +82,8 @@ export function buildConversationWorldState(session: SessionRecord): Conversatio
   }
   const payload = {
     schema_version: 1,
+    clock: { now: new Date().toISOString(), timezone: Intl.DateTimeFormat().resolvedOptions().timeZone,
+      instruction: "Use this current date when planning. A requested year is not a forecast merely because it is later than model training data. Separate source publication dates, observation periods and forecasts; never invent current data." },
     session: {
       session_id: session.session_id,
       status: session.status,

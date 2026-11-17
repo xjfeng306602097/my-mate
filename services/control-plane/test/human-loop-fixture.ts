@@ -1,5 +1,5 @@
 import { createAgentBindingSnapshot, upsertAgentDefinition } from "../src/agent-runtime-store.js";
-import { providerInstructionText } from "./provider-instruction-text.js";
+import { latestRealUserMessage, providerInstructionText } from "./provider-instruction-text.js";
 import { addAgentDagTask, createAgentDag, saveAgentDag } from "../src/agent-orchestration-store.js";
 import { recordProviderConnectionVerification, upsertProviderConnection } from "../src/provider-connection-store.js";
 import { createSession } from "../src/session-store.js";
@@ -55,7 +55,7 @@ export function humanLoopFixtureProvider(frontendNodeId: string) {
   const fetchImpl: typeof fetch = async (_url, init) => {
     const body = JSON.parse(String(init?.body)) as HumanLoopProviderRequest;
     const system = providerInstructionText(body as unknown as Record<string, unknown>);
-    const text = JSON.stringify(body.messages.filter((message) => message.role === "user").at(-1));
+    const text = JSON.stringify(latestRealUserMessage(body.messages));
     const mode = system.includes("collaborating with a human") ? "consultation" : text.includes("HUMAN_FRONTEND") ? "frontend"
       : text.includes("HUMAN_BACKEND") ? "backend" : text.includes("HUMAN_REVIEW") ? "review" : "other";
     requests.push({ mode, body });

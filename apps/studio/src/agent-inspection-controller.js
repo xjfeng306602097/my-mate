@@ -7,7 +7,7 @@ import {
   selectAgentTab,
   setAgentInspectionStream,
 } from "./agent-inspection-store.js";
-import { agentDelegationStatusFromEvent } from "./agent-run-status-model.js";
+import { agentDelegationStatusFromEvent, compactAgentRunEvents } from "./agent-run-status-model.js";
 import {
   effectiveAgentDelegationForInspection,
   resolveAgentDelegationForNode,
@@ -20,16 +20,14 @@ function eventIdentity(event = {}) {
   return event.event_id || `${event.sequence || ""}:${event.type || ""}`;
 }
 
-export function mergeAgentInspectionEvents(current = [], incoming = [], limit = 500) {
+export function mergeAgentInspectionEvents(current = [], incoming = [], limit = 2000) {
   const merged = new Map();
   for (const event of [...current, ...incoming]) {
     const key = eventIdentity(event);
     if (!key || key === ":") continue;
     merged.set(key, event);
   }
-  return [...merged.values()]
-    .sort((left, right) => Number(left.sequence || 0) - Number(right.sequence || 0))
-    .slice(-limit);
+  return compactAgentRunEvents([...merged.values()], limit);
 }
 
 function applyInspectionPayload(item, inspection = {}) {
@@ -59,8 +57,26 @@ export function createAgentInspectionController(dependencies = {}) {
     request,
     render,
     renderLive,
+    renderTick,
     openSession,
   } = dependencies;
+  const setIntervalFn = dependencies.setInterval || ((fn, ms) => globalThis.setInterval(fn, ms));
+  const clearIntervalFn = dependencies.clearInterval || ((id) => globalThis.clearInterval(id));
+  let tickTimer = null;
+
+  function stopTicker() {
+    if (tickTimer !== null) clearIntervalFn(tickTimer);
+    tickTimer = null;
+  }
+
+  // Keeps elapsed/budget timers moving while the drawer is open on a running
+  // Agent. Self-cancels once the drawer closes or the Agent stops running.
+  function ensureTicker() {
+    if (tickTimer !== null || typeof renderTick !== "function") return;
+    tickTimer = setIntervalFn(() => {
+      if (!getInspection()?.nodeId || renderTick() !== true) stopTicker();
+    }, 1000);
+  }
   const createEventSource = dependencies.createEventSource || ((url) => new EventSource(url));
   let streamSource = null;
 
@@ -84,6 +100,7 @@ export function createAgentInspectionController(dependencies = {}) {
   }
 
   function closeStream({ updateState = true } = {}) {
+    stopTicker();
     if (streamSource) streamSource.close();
     streamSource = null;
     if (updateState) {
@@ -119,6 +136,7 @@ export function createAgentInspectionController(dependencies = {}) {
       if (event.payload?.result && typeof event.payload.result === "object") item.latest_result = event.payload.result;
     }
     renderLive();
+    ensureTicker();
     return true;
   }
 
@@ -181,7 +199,7 @@ export function createAgentInspectionController(dependencies = {}) {
       renderLive();
       return;
     }
-    if (item.inspection_loaded && !force) {
+    if (item.inspection_loaded && !force && !item.inspection_events_has_more) {
       setInspection(completeAgentInspection(getInspection(), identity));
       openStream(item, identity);
       renderLive();
@@ -199,8 +217,22 @@ export function createAgentInspectionController(dependencies = {}) {
         current.agent_run_id !== item.agent_run_id
       ) return;
       applyInspectionPayload(current, inspection);
+      let cursor = Number(inspection.latest_event_sequence || 0);
+      for (let page = 0; current.inspection_events_has_more && page < 20; page += 1) {
+        const result = await request(`/api/agent-runs/${encodeURIComponent(item.agent_run_id)}/events?limit=500&after_sequence=${cursor}`);
+        const selected = resolveAgentDelegationForNode(getWorkspaceDetail(), identity);
+        if (!isAgentInspectionCurrent(getInspection(), identity) ||
+          getWorkspaceSessionId(getWorkspaceDetail()) !== identity.sessionId || selected?.agent_run_id !== item.agent_run_id) return;
+        selected.events = mergeAgentInspectionEvents(selected.events, result.items || []);
+        const next = Number(result.next_after_sequence || result.items?.at(-1)?.sequence || cursor);
+        selected.latest_event_sequence = Math.max(Number(selected.latest_event_sequence || 0), next);
+        selected.inspection_events_has_more = result.has_more === true && next > cursor;
+        current.inspection_events_has_more = selected.inspection_events_has_more;
+        cursor = next;
+        renderLive();
+      }
       setInspection(completeAgentInspection(getInspection(), identity));
-      openStream(current, identity);
+      openStream(resolveAgentDelegationForNode(getWorkspaceDetail(), identity), identity);
     } catch (error) {
       if (!isAgentInspectionCurrent(getInspection(), identity)) return;
       setInspection(failAgentInspection(
@@ -235,6 +267,7 @@ export function createAgentInspectionController(dependencies = {}) {
       renderLive();
       return;
     }
+    ensureTicker();
     void loadInspection(item, next, options);
   }
 
@@ -262,6 +295,12 @@ export function createAgentInspectionController(dependencies = {}) {
     await openSession(sessionId);
   }
 
+  async function openConversation(dagId, nodeId) {
+    const item = resolveAgentDelegationForNode(getWorkspaceDetail(), { dagId, nodeId });
+    if (item?.child_session_id) return openFullTask(item.child_session_id);
+    openInspection(dagId, nodeId);
+  }
+
   function refreshSelected() {
     const current = getInspection();
     if (!current?.nodeId) return;
@@ -275,6 +314,7 @@ export function createAgentInspectionController(dependencies = {}) {
       !TERMINAL_AGENT_STATUSES.has(String(effectiveItem.status || ""))
     ) openStream(item, selectedIdentity());
     renderLive();
+    ensureTicker();
   }
 
   return {
@@ -283,6 +323,7 @@ export function createAgentInspectionController(dependencies = {}) {
     closeStream,
     loadInspection,
     openFullTask,
+    openConversation,
     openInspection,
     openStream,
     refreshSelected,

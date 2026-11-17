@@ -8,6 +8,7 @@ export interface AgentDagSupervisorSummary {
   already_in_flight: string[];
   waiting_human: string[];
   recovered: string[];
+  queued: string[];
 }
 
 export interface AgentDagSupervisorOptions {
@@ -17,6 +18,8 @@ export interface AgentDagSupervisorOptions {
   shouldExecute?: (dag: AgentDagRecord) => boolean;
   needsReconciliation?: (dag: AgentDagRecord) => boolean;
   maxReconciliationChecksPerTick?: number;
+  recoveryIntervalMs?: number;
+  maxConcurrentExecutions?: number;
   reconcile?: (input: { workspaceId: string; dagId: string }) => Promise<unknown>;
   onError?: (error: unknown, input: { workspaceId: string; dagId: string }) => void;
 }
@@ -33,7 +36,10 @@ export class AgentDagSupervisor {
   private readonly inFlight = new Map<string, Promise<unknown>>();
   private readonly reconciling = new Map<string, Promise<unknown>>();
   private tickRunning = false;
+  private lastRecoveryAt = -Infinity;
   private readonly pendingReconciliationChecks = new Set<string>();
+  private readonly pendingExecutions = new Set<string>();
+  private readonly executing = new Set<string>();
 
   constructor(private readonly options: AgentDagSupervisorOptions) {}
 
@@ -47,17 +53,28 @@ export class AgentDagSupervisor {
         already_in_flight: [...this.inFlight.keys()],
         waiting_human: [],
         recovered: [],
+        queued: [],
       };
     }
     this.tickRunning = true;
     try {
       let recovered: AgentDagRecord[] = [];
       try {
-        recovered = this.options.recoverInterrupted();
+        if (Date.now() - this.lastRecoveryAt >= Math.max(0, this.options.recoveryIntervalMs ?? 0)) {
+          this.lastRecoveryAt = Date.now();
+          recovered = this.options.recoverInterrupted();
+        }
       } catch (error) {
         this.options.onError?.(error, { workspaceId: "*", dagId: "*" });
       }
       const dags = this.options.listDags();
+      const executable = new Set(dags.filter(dag => (dag.status === "ready" || dag.status === "running")
+        && this.options.shouldExecute?.(dag) !== false).map(dag => executionKey({ workspaceId: dag.workspace_id, dagId: dag.dag_id })));
+      for (const key of this.pendingExecutions) if (!executable.has(key)) this.pendingExecutions.delete(key);
+      for (const key of executable) if (!this.inFlight.has(key)) this.pendingExecutions.add(key);
+      const configuredLimit = this.options.maxConcurrentExecutions ?? 4;
+      const limit = Number.isSafeInteger(configuredLimit) && configuredLimit > 0 ? configuredLimit : 4;
+      const admitted = new Set([...this.pendingExecutions].slice(0, Math.max(0, limit - this.executing.size)));
       // Historical delivery audits can read entire workflows. Rotate a bounded
       // batch so the watchdog leaves time for Provider streams and local HTTP.
       // ponytail: fallback audits take ceil(DAG count / batch size) ticks;
@@ -78,11 +95,12 @@ export class AgentDagSupervisor {
         already_in_flight: [],
         waiting_human: dags.filter((dag) => dag.status === "waiting_human").map((dag) => dag.dag_id),
         recovered: recovered.map((dag) => dag.dag_id),
+        queued: [],
       };
       for (const dag of dags) {
-        const execute = (dag.status === "ready" || dag.status === "running") && this.options.shouldExecute?.(dag) !== false;
         const input = { workspaceId: dag.workspace_id, dagId: dag.dag_id };
         const key = executionKey(input);
+        const execute = executable.has(key);
         const reconcile = checkKeys.has(key) && this.options.reconcile && this.options.needsReconciliation?.(dag);
         if (!execute && !reconcile) continue;
         summary.eligible += 1;
@@ -90,6 +108,15 @@ export class AgentDagSupervisor {
           summary.already_in_flight.push(dag.dag_id);
           if (reconcile) void this.reconcileOnce(input);
           continue;
+        }
+        if (execute && !admitted.has(key)) {
+          summary.queued.push(dag.dag_id);
+          if (reconcile) void this.reconcileOnce(input);
+          continue;
+        }
+        if (execute) {
+          this.pendingExecutions.delete(key);
+          this.executing.add(key);
         }
         const execution = Promise.resolve()
           .then(async () => {
@@ -99,6 +126,7 @@ export class AgentDagSupervisor {
           .catch((error) => this.options.onError?.(error, input))
           .finally(() => {
             this.inFlight.delete(key);
+            this.executing.delete(key);
           });
         this.inFlight.set(key, execution);
         summary.started.push(dag.dag_id);

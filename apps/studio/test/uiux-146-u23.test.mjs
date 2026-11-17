@@ -83,6 +83,8 @@ test("several stopped steps share one decision that resolves all of their gates"
   assert.match(html, /data-gate-id="gate-gz,gate-sz,gate-sh,gate-bj" data-decision="continue">Retry all<\/button>/u);
   assert.match(html, /data-decision="accept_partial">Use what&#39;s done|data-decision="accept_partial">Use what's done/u);
   assert.match(html, /data-decision="stop">Stop all<\/button>/u);
+  assert.match(html, /data-task-gate-response="gate-gz,gate-sz,gate-sh,gate-bj"/u);
+  assert.match(html, /Add new sources, missing evidence, or corrected input/u);
   // One stopped step keeps its own box.
   assert.deepEqual(recoveryGateGroups([stoppedStep("gz", "Guangzhou")]), []);
   // Steps with different choices are not merged.

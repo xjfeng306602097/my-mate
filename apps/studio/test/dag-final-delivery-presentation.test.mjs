@@ -14,6 +14,20 @@ function harness(renderMarkdown = text => `<markdown>${escapeHtml(text)}</markdo
 }
 const content = { orchestration_summary: true, aggregation_mode: "final_result" };
 
+test("final narrative exposes verified child artifacts even when the model prints only a code path", () => {
+  const uri = "/api/sessions/child/artifacts/pdf/download";
+  const file = { kind: "generated_output", uri, name: 'report <test>.pdf' };
+  const message = { content: { ...content, aggregation_mode: "main_agent", artifact_refs: [file, file,
+    { ...file, uri: "javascript:alert(1)" }, { ...file, uri: "/api/sessions/child/artifacts/source/download", kind: "source" }] } };
+  const render = harness(text => marked.parse(text)).renderAgentDagFinalDelivery;
+  const html = render(message, `PDF created: \`${uri}\``);
+  assert.match(html, /<a href="\/api\/sessions\/child\/artifacts\/pdf\/download" download>下载 report &lt;test&gt;\.pdf<\/a>/u);
+  assert.equal((html.match(/<a /gu) || []).length, 1);
+  assert.doesNotMatch(html, /javascript:|artifacts\/source/u);
+  assert.equal((render(message, `[PDF](${uri})`).match(/<a /gu) || []).length, 1, "do not duplicate a real Markdown download link");
+  assert.doesNotMatch(render({ content: { artifact_refs: [file] } }, "ordinary reply"), /<a /u);
+});
+
 test("historical final JSON renders a comparison table, conclusions, caveats and evidence", () => {
   const summary = JSON.stringify({ session_id: "internal", comparison: {
     comparison_table: [{ 指标: "人口", 广州: "1882.70万人", 深圳: "1779.01万人" },

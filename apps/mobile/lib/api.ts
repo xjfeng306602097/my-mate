@@ -40,13 +40,25 @@ import type {
 
 const DEFAULT_BASE_URL = "http://127.0.0.1:4030";
 let activeWorkspaceId = process.env.EXPO_PUBLIC_MY_MATE_WORKSPACE_ID || "";
+let workspaceRequests = new AbortController();
+const workspaceListeners = new Set<() => void>();
 
 export function getActiveWorkspaceId(): string | null {
   return activeWorkspaceId || null;
 }
 
 export function setActiveWorkspaceId(workspaceId: string): void {
-  activeWorkspaceId = workspaceId.trim();
+  const next = workspaceId.trim();
+  if (next === activeWorkspaceId) return;
+  activeWorkspaceId = next;
+  workspaceRequests.abort();
+  workspaceRequests = new AbortController();
+  for (const listener of workspaceListeners) listener();
+}
+
+export function subscribeActiveWorkspaceId(listener: () => void): () => void {
+  workspaceListeners.add(listener);
+  return () => { workspaceListeners.delete(listener); };
 }
 
 export class ApiError extends Error {
@@ -90,17 +102,22 @@ function getBaseUrl(): string {
 
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
   const apiKey = process.env.EXPO_PUBLIC_MY_MATE_API_KEY || "";
+  const scope = workspaceRequests;
   const response = await fetch(`${getBaseUrl()}${path}`, {
+    ...init,
+    signal: init?.signal || scope.signal,
     headers: {
       "content-type": "application/json",
       ...(apiKey ? { authorization: `Bearer ${apiKey}` } : {}),
       ...(activeWorkspaceId ? { "x-my-mate-workspace-id": activeWorkspaceId } : {}),
       ...(init?.headers || {}),
     },
-    ...init,
   });
 
   const text = await response.text();
+  if (scope !== workspaceRequests) {
+    throw new ApiError("Workspace changed while the request was in flight.", { status: 409, code: "workspace_changed", validation: null });
+  }
   const body = text.trim() ? JSON.parse(text) : null;
   if (!response.ok) {
     const message =
@@ -120,7 +137,7 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
 
 export async function getCurrentIdentity(): Promise<AuthMeResponse> {
   const identity = await request<AuthMeResponse>("/api/auth/me");
-  if (!activeWorkspaceId) activeWorkspaceId = identity.selected_workspace.workspace_id;
+  if (!activeWorkspaceId) setActiveWorkspaceId(identity.selected_workspace.workspace_id);
   return identity;
 }
 

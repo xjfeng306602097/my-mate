@@ -1,5 +1,8 @@
+import { cancelMemoryReviewSources, reencryptMemoryReviewJobs } from "./memory-review-queue.js";
 import crypto, { randomUUID } from "node:crypto";
 import path from "node:path";
+import { listSessions, saveSession } from "./session-store.js";
+import { TURN_CONTEXT_LOG_KEY } from "./context-turn-log.js";
 import {
   MEMORIES_DIR,
   MEMORY_BACKUPS_DIR,
@@ -67,14 +70,14 @@ import { nowIso } from "./utils.js";
 import { purgeMemorySharingReferences } from "./memory-sharing-store.js";
 import { purgeExternalMemoryBinding } from "./memory-external-sync.js";
 import { purgePrimaryMemory, readPrimaryMemoryOperationResult, writePrimaryMemoryOperationResult } from "./relational/memory/primary-store.js";
+import { primaryMemoryBackupRecords, prunePrimaryMemoryRetention, reencryptPrimaryMemoryRecords, restorePrimaryMemoryBackup, type MemoryBackupRecord } from "./relational/memory/operations.js";
 
-type BackupRecordType = "memory" | "candidate" | "snapshot" | "context" | "overlay" | "feedback" | "onboarding" | "settings" | "collection" | "share" | "conflict" | "external_source" | "external_binding" | "sync_run";
 
 interface LogicalBackup {
   schema_version: 1;
   workspace_id: string;
   created_at: string;
-  records: Array<{ type: BackupRecordType; value: unknown }>;
+  records: MemoryBackupRecord[];
 }
 
 interface PersistedBackup {
@@ -182,7 +185,8 @@ export function rotateMemoryEncryptionKey(targetWorkspaceId = workspaceId()): {
   retired_keys_destroyed: number;
 } {
   beginMemoryKeyRotation(targetWorkspaceId);
-  const rewritten = rewriteEncryptedWorkspaceRecords(targetWorkspaceId);
+  const rewritten = rewriteEncryptedWorkspaceRecords(targetWorkspaceId) + reencryptPrimaryMemoryRecords(targetWorkspaceId);
+  reencryptMemoryReviewJobs(targetWorkspaceId);
   const destroyed = discardRetiredMemoryKeys(targetWorkspaceId);
   const result = {
     key: getMemoryKeyStatus(targetWorkspaceId),
@@ -231,6 +235,7 @@ export function hardPurgeMemory(memoryId: string): MemoryPurgeResult {
   }
   const storage = getJsonStorageBackend();
   const removed: Record<string, number> = {};
+  cancelMemoryReviewSources(targetWorkspaceId, [memory.source, ...(memory.source.references || [])]);
   const canonical = path.join(workspaceDir(MEMORIES_DIR, targetWorkspaceId), `${encodeURIComponent(memoryId)}.json`);
   // Capture the durable identity before hard delete so the audit ledger still
   // records what was removed. Unlike soft delete, purge leaves no canonical
@@ -252,6 +257,10 @@ export function hardPurgeMemory(memoryId: string): MemoryPurgeResult {
   if (relationalRemoved !== undefined) Object.assign(removed, relationalRemoved);
   storage.removeJson(canonical);
   removed.memory = Math.max(1, removed.memory || 0);
+  // Persist normalization of old mixed context logs, including dormant sessions.
+  for (const session of listSessions()) {
+    if (session.workspace_id === targetWorkspaceId && Object.hasOwn(session.metadata, TURN_CONTEXT_LOG_KEY)) saveSession(session);
+  }
 
   removeMatching(workspaceFiles(MEMORY_CANDIDATES_DIR, targetWorkspaceId), "candidate", (raw) => {
     const item = deserializeMemoryCandidate(raw).record;
@@ -300,6 +309,8 @@ export function hardPurgeMemory(memoryId: string): MemoryPurgeResult {
 }
 
 function backupRecords(targetWorkspaceId: string): LogicalBackup["records"] {
+  const primary = primaryMemoryBackupRecords(targetWorkspaceId);
+  if (primary !== undefined) return primary;
   const storage = getJsonStorageBackend();
   const records: LogicalBackup["records"] = [];
   for (const file of workspaceFiles(MEMORIES_DIR, targetWorkspaceId)) records.push({ type: "memory", value: deserializeMemoryRecord(storage.readJson(file)).record });
@@ -470,6 +481,7 @@ export function restoreEncryptedMemoryBackup(input: {
   const targetWorkspaceId = workspaceId();
   const backup = decryptBackup(input.backupId, input.passphrase);
   if (!input.dryRun) {
+    restorePrimaryMemoryBackup(backup.records, targetWorkspaceId);
     for (const record of backup.records) restoreRecord(record, targetWorkspaceId);
     rebuildMemoryRetrievalIndex();
     rebuildMemoryKnowledgeGraph(listAllMemories({ status: "all" }));
@@ -598,6 +610,9 @@ export function runMemoryRetention(targetWorkspaceId = workspaceId()): MemoryRet
     }
   }
   const storage = getJsonStorageBackend();
+  const primaryPruned = prunePrimaryMemoryRetention(targetWorkspaceId,
+    new Date(now - settings.turn_context_days * 86_400_000).toISOString(),
+    new Date(now - settings.feedback_days * 86_400_000).toISOString());
   let contexts = 0;
   for (const file of workspaceFiles(MEMORY_TURN_CONTEXTS_DIR, targetWorkspaceId)) {
     try {
@@ -631,8 +646,8 @@ export function runMemoryRetention(targetWorkspaceId = workspaceId()): MemoryRet
     schema_version: 1,
     workspace_id: targetWorkspaceId,
     purged_memories: purged,
-    pruned_contexts: contexts,
-    pruned_feedback: feedback,
+    pruned_contexts: primaryPruned?.contexts ?? contexts,
+    pruned_feedback: primaryPruned?.feedback ?? feedback,
     pruned_backups: backups,
     completed_at: nowIso(),
   };

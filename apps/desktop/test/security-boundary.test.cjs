@@ -125,13 +125,40 @@ test("Electron injects a restrictive CSP into the privileged Studio origin", () 
   assert.match(mainSource, /frame-ancestors 'none'/u);
 });
 
-test("Desktop launch reuses and reveals the existing Studio window", () => {
+test("only same-origin artifact PDF subframes can be embedded in Studio", () => {
+  const source = mainSource.match(/function configureSessionSecurity\(\) \{[\s\S]*?\n\}/u)?.[0];
+  let onHeaders;
+  vm.runInNewContext(`(${source})()`, {
+    STUDIO_ORIGIN: "http://127.0.0.1:4992", URL,
+    session: { defaultSession: { setPermissionCheckHandler() {}, setPermissionRequestHandler() {},
+      webRequest: { onHeadersReceived(_filter, handler) { onHeaders = handler; }, onBeforeSendHeaders() {} } } },
+  });
+  for (const [url, resourceType, mime, allowed] of [
+    ["http://127.0.0.1:4992/api/sessions/s/artifacts/a/preview", "subFrame", "application/pdf", true],
+    ["http://127.0.0.1:4992/api/sessions/s/artifacts/a/preview", "mainFrame", "application/pdf", false],
+    ["http://127.0.0.1:4992/api/sessions/s/artifacts/a/preview", "subFrame", "text/html", false],
+    ["http://127.0.0.1:4992/", "subFrame", "text/html", false],
+    ["https://elsewhere.example/api/sessions/s/artifacts/a/preview", "subFrame", "application/pdf", false],
+  ]) {
+    let headers;
+    onHeaders({ url, resourceType, responseHeaders: { "Content-Type": [mime], "content-security-policy": ["default-src *"] } },
+      response => { headers = response.responseHeaders; });
+    assert.match(headers["Content-Security-Policy"][0], allowed ? /frame-ancestors 'self'/u : /frame-ancestors 'none'/u);
+    assert.match(headers["Content-Security-Policy"][0], /object-src 'none'/u);
+    assert.equal(headers["content-security-policy"], undefined);
+  }
+});
+
+test("packaged Desktop reveals its window while source duplicates fail explicitly", () => {
   assert.match(mainSource, /app\.requestSingleInstanceLock\(\)/u);
   assert.match(mainSource, /app\.on\("second-instance"/u);
   assert.match(mainSource, /function revealMainWindow\(\)/u);
   assert.match(mainSource, /mainWindow\.isMinimized\(\)\) mainWindow\.restore\(\)/u);
   assert.match(mainSource, /mainWindow\.focus\(\)/u);
   assert.match(mainSource, /app\.on\("activate"/u);
+  assert.match(mainSource, /if \(app\.isPackaged\) app\.quit\(\)/u);
+  assert.match(mainSource, /app\.exit\(1\)/u);
+  assert.match(mainSource, /if \(!app\.isPackaged\) \{\s*appendStartupLog\("source-launch-blocked"\)/u);
 });
 
 test("Desktop shows a local progress surface while services start", () => {

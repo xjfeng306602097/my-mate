@@ -89,7 +89,7 @@ test("M8 encrypts private canonical memory, candidates, and snapshots at rest", 
   }
 });
 
-test("M8 maintenance sweep processes every discovered Workspace independently", () => {
+test("M8 maintenance sweep processes every discovered Workspace independently", async () => {
   resetTestRoot();
   for (const workspaceId of ["alpha", "beta"]) {
     runWithSystemWorkspaceContext(workspaceId, () => {
@@ -101,7 +101,7 @@ test("M8 maintenance sweep processes every discovered Workspace independently", 
       });
     });
   }
-  const sweep = runMemoryMaintenanceSweep({ dueOnly: false });
+  const sweep = await runMemoryMaintenanceSweep({ dueOnly: false });
   assert.ok(sweep.workspace_count >= 3);
   assert.ok(sweep.results.some((result) => result.workspace_id === "alpha" && result.expired_memories === 1));
   assert.ok(sweep.results.some((result) => result.workspace_id === "beta" && result.expired_memories === 1));

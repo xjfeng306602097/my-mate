@@ -7,10 +7,17 @@ import { nowIso } from "./utils.js";
 import { getProviderConnection, hasVerifiedProviderModel } from "./provider-connection-store.js";
 import { readPrimaryMemorySettings, writePrimaryMemorySettings } from "./relational/memory/primary-store.js";
 
-const captureGenerations = new Map<string, number>();
-
 export function memoryCaptureGeneration(workspaceId: string): number {
-  return captureGenerations.get(workspaceId) || 0;
+  const storage = getJsonStorageBackend();
+  const file = path.join(MEMORY_SETTINGS_DIR, "capture-generations", `${encodeURIComponent(workspaceId)}.json`);
+  return storage.exists(file) ? storage.readJson<number>(file) : 0;
+}
+
+export function invalidateMemoryCapture(workspaceId: string): void {
+  getJsonStorageBackend().writeJson(
+    path.join(MEMORY_SETTINGS_DIR, "capture-generations", `${encodeURIComponent(workspaceId)}.json`),
+    memoryCaptureGeneration(workspaceId) + 1,
+  );
 }
 
 export class MemorySettingsError extends Error {
@@ -351,8 +358,9 @@ export function getMemorySettings(workspaceId = getActiveWorkspaceId() || "defau
 export function updateMemorySettings(input: unknown): MemorySettings {
   const workspaceId = getActiveWorkspaceId() || "default";
   const next = normalizeSettings(input, getMemorySettings(workspaceId));
+  // Invalidate first: a crash while disabling must never revive queued capture.
+  if (!next.enabled || !next.background_review.enabled) invalidateMemoryCapture(workspaceId);
   writePrimaryMemorySettings(next);
-  if (!next.enabled) captureGenerations.set(workspaceId, memoryCaptureGeneration(workspaceId) + 1);
   getJsonStorageBackend().writeJson(settingsPath(workspaceId), next);
   return next;
 }

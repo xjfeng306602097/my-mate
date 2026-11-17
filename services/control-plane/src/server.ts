@@ -1,4 +1,6 @@
 import http from "node:http";
+import { pruneLifecycleTraces } from "./lifecycle-trace-store.js";
+import { shutdownLifecycleTracing } from "./lifecycle-tracing.js";
 import { BIND_HOST, DATA_DIR, PORT, PUBLIC_BASE_URL } from "./config.js";
 import { RUNTIME_DISPATCHER_KIND } from "./config.js";
 import { acquireDataDirectoryLease } from "./data-directory-lease.js";
@@ -18,6 +20,7 @@ import {
   scanRuntimeTimeouts,
 } from "./runtime/runtime-recovery-service.js";
 import { runMemoryMaintenanceSweep } from "./memory-lifecycle.js";
+import { recoverBackgroundMemoryReviews } from "./memory-review-queue.js";
 import { assertDesktopRuntimeConfiguration } from "./desktop-runtime-guard.js";
 import { RuntimeMemoryMonitor } from "./runtime-memory-monitor.js";
 import { applyRelationalPrimaryStartupMigrations, assertRelationalRuntimeStartupGate } from "./relational-runtime-gate.js";
@@ -104,6 +107,7 @@ let agentDagSupervisorWatchdog: NodeJS.Timeout | null = null;
 let agentDagSupervisorStartTimer: NodeJS.Timeout | null = null;
 
 async function startControlPlane(): Promise<void> {
+  setImmediate(() => { void pruneLifecycleTraces().catch(() => {}); });
   const executionNetworks = await recoverExecutionNetworks();
   reconcileWorkspaceServiceNetworks(executionNetworks.removed);
   if (executionNetworks.failed.length) throw new Error(`Execution namespace recovery failed: ${executionNetworks.failed.join(", ")}`);
@@ -260,18 +264,22 @@ async function startControlPlane(): Promise<void> {
     }, intervalMs);
     recoveryWatchdog.unref();
   }
-  memoryMaintenanceWatchdog = setInterval(() => {
+  const maintainMemory = async () => {
     if (memoryMaintenanceRunning) return;
     memoryMaintenanceRunning = true;
     try {
-      runMemoryMaintenanceSweep({ dueOnly: true });
+      await runMemoryMaintenanceSweep({ dueOnly: true });
+      await recoverBackgroundMemoryReviews();
     } catch (error) {
       console.error("Memory maintenance failed:", error);
     } finally {
       memoryMaintenanceRunning = false;
     }
-  }, 60_000);
+  };
+  memoryMaintenanceWatchdog = setInterval(maintainMemory, 60_000);
   memoryMaintenanceWatchdog.unref();
+  // Recover persisted capture at startup; future quiet-window jobs arm their timers.
+  void maintainMemory();
   const runUserScheduleScan = () => {
     if (userScheduleScanRunning) return;
     userScheduleScanRunning = true;
@@ -319,8 +327,10 @@ async function shutdown(): Promise<void> {
   runtime.workerHub?.close();
   runtime.conversationHub.close();
   runtime.server.close(() => {
-    dataDirectoryLease.release();
-    process.exit(0);
+    void shutdownLifecycleTracing().catch(() => {}).finally(() => {
+      dataDirectoryLease.release();
+      process.exit(0);
+    });
   });
 }
 

@@ -87,6 +87,26 @@ test("DOCX or PDF is treated as an alternative output contract", () => {
   }]), []);
 });
 
+test("forbidden DOCX side files do not block an explicitly requested PDF", () => {
+  const task = { context: {}, binding_snapshot: { skill_policy: { locked_skills: [] } },
+    title: "Generate the single PDF", expected_output: { expected_artifacts: ["report.pdf"] },
+    objective: "生成单页 report.pdf。不创建除 report.pdf 以外的任何文件（不创建 md、docx、pptx、xlsx、图片或中间产物）。",
+    acceptance_criteria: ["Do not create DOCX side files."], verification_steps: [],
+  } as never;
+  assert.deepEqual(documentArtifactContractIssues(task, []), []);
+  assert.deepEqual(documentArtifactContractIssues({ ...task as object,
+    objective: "Create report.pdf. No DOCX files.", acceptance_criteria: [],
+  } as never, []), []);
+  assert.match(documentArtifactContractIssues({ ...task as object,
+    expected_output: { expected_artifacts: ["report.docx"] }, objective: "Create report.docx, do not create other files.",
+  } as never, [])[0]!, /real validated DOCX/u);
+  for (const objective of ["不要创建 PDF，生成 Word文档。", "Do not create PDF, create a Word document.", "生成 DOCX，不要创建其他文件。"]) {
+    assert.match(documentArtifactContractIssues({ ...task as object, expected_output: {}, objective,
+      acceptance_criteria: [],
+    } as never, [])[0]!, /real validated DOCX/u, objective);
+  }
+});
+
 test("a durable downloadable artifact closes a zero-round Provider interruption", () => {
   const completionContract: {
     status: "incomplete" | "blocked";

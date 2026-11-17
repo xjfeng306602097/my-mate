@@ -32,6 +32,40 @@ function fixture(maxTotalToolRounds = 256) {
   return { dag, worker, reviewer };
 }
 
+test("explicit retry renews the failed node runtime without resetting DAG usage or completed siblings", async () => {
+  const { dag, worker } = fixture();
+  const source = addAgentDagTask({ dag, name: "Source", objective: "Return saved input.", binding: worker, idempotencyKey: "saved-source" });
+  const delivery = addAgentDagTask({ dag, name: "Delivery", objective: "Return the final result.", binding: worker,
+    dependsOn: [source.node.node_id], maxRuntimeSeconds: 30, idempotencyKey: "retry-delivery" });
+  let failing = true;
+  let sourceCalls = 0;
+  let deliveryCalls = 0;
+  const runner = new AgentDagRunner({ turnHandler: async input => {
+    const child = getSession(input.sessionId)!;
+    if (child.metadata.agent_task_id === source.task.task_id) sourceCalls += 1;
+    if (child.metadata.agent_task_id === delivery.task.task_id) {
+      deliveryCalls += 1;
+      if (failing) throw Object.assign(new Error("Approval wait exhausted the node runtime."), { code: "agent_task_timeout" });
+    }
+    return { session: child, assistantMessage: createSessionMessage({ session_id: child.session_id, role: "orchestrator",
+      kind: "text", content: { text: "Verified result complete." } }) };
+  } });
+  assert.equal((await runner.run({ workspaceId: "default", dagId: dag.dag_id })).status, "failed");
+  const failed = getAgentDag("default", dag.dag_id)!;
+  const sourceBefore = structuredClone(failed.nodes.find(n => n.node_id === source.node.node_id)!);
+  failed.nodes.find(n => n.node_id === delivery.node.node_id)!.metadata.completion_runtime_consumed_seconds = delivery.task.budget.max_runtime_seconds;
+  saveAgentDag(failed);
+  const usageBefore = structuredClone(failed.budget_usage);
+  const retried = runner.retry({ workspaceId: "default", dagId: dag.dag_id, reason: "User authorized a fresh delivery attempt." });
+  assert.equal(retried.nodes.find(n => n.node_id === delivery.node.node_id)!.metadata.completion_runtime_consumed_seconds, 0);
+  assert.deepEqual(retried.budget_usage, usageBefore);
+  assert.deepEqual(retried.nodes.find(n => n.node_id === source.node.node_id), sourceBefore);
+  failing = false;
+  assert.equal((await runner.run({ workspaceId: "default", dagId: dag.dag_id })).status, "completed");
+  assert.equal(sourceCalls, 1);
+  assert.equal(deliveryCalls, 2);
+});
+
 for (const fault of ["none", "other_unfinished_work", "missing_decision", "checkpoint_mismatch"] as const) {
 test(`retry revalidates a legacy prose-prefixed business decision with ${fault}`, async () => {
   const { dag, worker } = fixture();
@@ -139,7 +173,7 @@ test("a natural final reply at the last allocated tool round hands off without a
   assert.equal(listAgentDagGates("default", dag.dag_id).length, 0);
 });
 
-for (const checkpointStatus of ["completed", "resumable"] as const) test(`extending a tool budget continues the same child from a ${checkpointStatus} checkpoint`, async () => {
+for (const checkpointStatus of ["completed", "resumable", "waiting_human"] as const) test(`extending a tool budget continues the same child from a ${checkpointStatus} checkpoint`, async () => {
   const { dag, worker } = fixture();
   const producer = addAgentDagTask({ dag, name: "Producer", objective: "Return the supplied note in full.", binding: worker,
     maxToolRounds: 1, idempotencyKey: "budget-continue-producer" });
@@ -160,9 +194,10 @@ for (const checkpointStatus of ["completed", "resumable"] as const) test(`extend
     if (producerCalls === 1) childSessionId = child.session_id;
     else {
       assert.equal(child.session_id, childSessionId);
-      assert.equal(input.resumeLatestUser, checkpointStatus === "resumable" ? true : undefined);
+      assert.equal(input.resumeLatestUser, checkpointStatus !== "completed" ? true : undefined);
+      if (checkpointStatus === "waiting_human") assert.equal(input.automaticResume, false);
       assert.equal(input.accumulatedToolRounds, 1);
-      assert.equal(getLatestTaskCheckpoint(child.session_id)?.status, checkpointStatus);
+      assert.equal(getLatestTaskCheckpoint(child.session_id)?.status, checkpointStatus === "waiting_human" ? "resumable" : checkpointStatus);
     }
     const source = input.resumeLatestUser ? getLatestTaskCheckpoint(child.session_id) : null;
     const sourceUserMessageId = source?.source_user_message_id || createSessionMessage({ session_id: child.session_id,
@@ -170,8 +205,9 @@ for (const checkpointStatus of ["completed", "resumable"] as const) test(`extend
     const checkpoint = beginTaskCheckpoint({ session: child, sourceUserMessageId, resumeFrom: source, automaticResume: input.automaticResume });
     const assistantMessage = createSessionMessage({ session_id: child.session_id, role: "orchestrator", kind: "text",
       content: { text: producerCalls === 1 ? "The supplied note is unfinished." : "The supplied note is complete." } });
-    if (producerCalls === 1 && checkpointStatus === "resumable") {
-      transitionTaskCheckpoint(checkpoint, { status: "resumable", reason: "completion_contract_incomplete", autoResumeEligible: false });
+    if (producerCalls === 1 && checkpointStatus !== "completed") {
+      transitionTaskCheckpoint(checkpoint, { status: checkpointStatus,
+        reason: checkpointStatus === "waiting_human" ? "waiting_approval" : "completion_contract_incomplete", autoResumeEligible: false });
     } else {
       transitionTaskCheckpoint(checkpoint, { status: "completed", reason: "turn_completed", sourceAssistantMessageId: assistantMessage.message_id });
     }
@@ -192,14 +228,14 @@ for (const checkpointStatus of ["completed", "resumable"] as const) test(`extend
   const checkpoints = listTaskCheckpoints(childSessionId);
   assert.equal(checkpoints.length, 2);
   assert.equal(checkpoints.find(checkpoint => checkpoint.checkpoint_id === originalCheckpointId)?.status,
-    checkpointStatus === "resumable" ? "superseded" : "completed");
-  if (checkpointStatus === "resumable") {
+    checkpointStatus !== "completed" ? "superseded" : "completed");
+  if (checkpointStatus !== "completed") {
     assert.equal(checkpoints.find(checkpoint => checkpoint.checkpoint_id !== originalCheckpointId)?.resume_from_checkpoint_id, originalCheckpointId);
   }
   assert.equal(listAgentRuns("default").some(run => run.error_code === "invalid_lifecycle_transition"), false);
 });
 
-test("an explicit retry manually resumes a non-auto-resumable child checkpoint without replacing its conversation", async () => {
+for (const [checkpointStatus, checkpointReason] of [["resumable", "completion_contract_incomplete"], ["waiting_human", "waiting_approval"], ["waiting_human", "completion_contract_incomplete"]] as const) test(`an explicit retry manually resumes a ${checkpointStatus}/${checkpointReason} child checkpoint without replacing its conversation`, async () => {
   const { dag, worker } = fixture();
   addAgentDagTask({ dag, name: "Recover", objective: "Return the supplied note.", binding: worker, idempotencyKey: "recover" });
   let calls = 0;
@@ -211,7 +247,7 @@ test("an explicit retry manually resumes a non-auto-resumable child checkpoint w
       childSessionId = child.session_id;
       const user = createSessionMessage({ session_id: child.session_id, role: "user", kind: "text", content: { text: input.content } });
       transitionTaskCheckpoint(beginTaskCheckpoint({ session: child, sourceUserMessageId: user.message_id }), {
-        status: "resumable", reason: "completion_contract_incomplete", detail: "Review before retry.", autoResumeEligible: false,
+        status: checkpointStatus, reason: checkpointReason, detail: "Review before retry.", autoResumeEligible: false,
       });
       throw new Error("Interrupted child execution.");
     }
@@ -265,12 +301,17 @@ for (const boundary of ["attempts", "tools", "dag-tools", "runtime", "explicit"]
     saveAgentDag(dag);
   }
   const outcome = await runner.run({ workspaceId: "default", dagId: dag.dag_id });
-  assert.equal(outcome.status, boundary === "runtime" ? "failed" : "waiting_human",
+  assert.equal(outcome.status, "waiting_human",
     JSON.stringify(listAgentRuns("default").map(run => ({ error: run.error_code, message: run.error_message }))));
   assert.equal(calls, boundary === "attempts" ? 2 : 1);
   const node = getAgentDag("default", dag.dag_id)!.nodes.find(node => node.node_id === repair.node.node_id)!;
-  if (boundary === "tools" || boundary === "dag-tools") assert.equal(node.metadata.completion_limit_reason, "tool_budget");
-  if (boundary === "runtime") assert.equal(listAgentRuns("default").find(run => run.node_run_id === node.node_id)?.error_code, "agent_task_timeout");
+  if (boundary === "tools") assert.equal(node.metadata.completion_limit_reason, "tool_budget");
+  if (boundary === "dag-tools") {
+    const control = getAgentDag("default", dag.dag_id)!.state._control as { budget_limit?: { reason?: string } };
+    assert.match(control.budget_limit?.reason || "", /tool.round budget/iu, "the shared DAG budget owns this pause");
+    assert.equal(getAgentDag("default", dag.dag_id)!.budget_usage.tool_rounds, dag.policy.max_total_tool_rounds);
+  }
+  if (boundary === "runtime") assert.equal(listAgentRuns("default").find(run => run.node_run_id === node.node_id)?.error_code, "agent_task_runtime_budget");
   assert.equal(getAgentDag("default", dag.dag_id)!.budget_usage.tool_rounds, boundary === "runtime" ? 0 : boundary === "dag-tools" ? 3 : calls);
   await runner.run({ workspaceId: "default", dagId: dag.dag_id });
   assert.equal(calls, boundary === "attempts" ? 2 : 1, "scheduler ticks cannot bypass the node boundary");

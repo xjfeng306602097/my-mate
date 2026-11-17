@@ -8,7 +8,7 @@ import { runJsonStorageTransaction } from "./storage-backend.js";
 export const HUMAN_DISCUSSION_TOOLS = new Set([
   "request_human_input", "human_review_decide", "system_clock_read", "agent_task_context_read",
   "agent_dependency_result_read", "tool_result_read", "workspace_list", "workspace_read_text",
-  "workspace_search", "workspace_status", "workspace_diff", "workspace_git", "dag_status", "web_sources_list", "session_recall",
+  "workspace_search", "workspace_status", "workspace_diff", "workspace_git", "workspace_repo_map", "workspace_code_intel", "dag_status", "web_sources_list", "session_recall",
   "subagent_list",
 ]);
 
@@ -104,6 +104,17 @@ export function recordHumanReply(sessionId: string, actionId: string, input: {
   action.updated_at = new Date().toISOString();
   if (input.intent !== "defer") scheduleHumanLoop(action.workspace_id, sessionId);
   return saveConversationAction(action);
+}
+
+/**
+ * A question can only be answered while the session's latest turn is the one
+ * waiting on it. Once the user moves the conversation on (for example by
+ * answering in the chat box instead of the panel), the older question is
+ * stale: its reply would be rejected, so it must not be offered either.
+ */
+export function humanQuestionAnswerable(actionId: string,
+  checkpoint: { reason?: string | null; provider_state?: { action_ids?: string[] } | null } | null | undefined): boolean {
+  return !checkpoint || checkpoint.reason === "waiting_input" && checkpoint.provider_state?.action_ids?.includes(actionId) === true;
 }
 
 export function publicHumanQuestion(action: ConversationActionRecord): Record<string, unknown> {

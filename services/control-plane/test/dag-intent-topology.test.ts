@@ -4,9 +4,89 @@ import test from "node:test";
 import { hasExplicitDagTopologyIntent, parseParallelJoinIntent, resolveExplicitDagIntentTopology } from "../src/dag-intent-topology.js";
 import { buildProposalAgentRequirements } from "../src/dag-proposal-store.js";
 import { generateDagDraft } from "../src/planner/index.js";
-import { dagDefinitionFromPlannerDraft, evaluateExplicitDagIntentConformance, inferExplicitDagNodeCount, normalizeDagDefinition } from "../src/orchestration-protocol.js";
+import { dagDefinitionFromPlannerDraft, evaluateExplicitDagIntentConformance, inferExplicitDagConcurrency, inferExplicitDagNodeCount, normalizeDagDefinition } from "../src/orchestration-protocol.js";
 import type { DagDefinition } from "../src/types.js";
+
+test("inline runtime settings do not become part of an explicit node reference", () => {
+  const objective = "PDF节点execution_purpose=integration，requires_upstream_evidence=true、evidence_mode=mixed、requires_live_verification=false，仅依赖汇总，明确使用pdf_create和agent_dependency_result_read。";
+  const nodes = [{ node_id: "summary", name: "汇总节点" }, { node_id: "pdf", name: "PDF节点" }];
+  const topology = resolveExplicitDagIntentTopology(objective, nodes);
+  assert.deepEqual(topology.gaps, []);
+  assert.deepEqual(topology.edges, [{ from_node_id: "summary", to_node_id: "pdf" }]);
+  assert.ok(resolveExplicitDagIntentTopology(objective, nodes.slice(1)).gaps.length);
+});
+
+test("the live four-city quantified reference resolves only the named city tasks and its join", () => {
+  const cities = ["广州", "深圳", "北京", "上海"];
+  const objective = "调研广州、深圳、北京、上海的 AI 工程师薪酬。请直接使用多 Agent DAG 执行，四个城市并行，汇总节点依赖四个城市结果。";
+  const nodes = [...cities.map((city, index) => ({ node_id: `city_${index}`, name: `${city} AI 工程师薪酬调研 Agent`, agent_id: "researcher" })),
+    { node_id: "summary", name: "四城汇总 Agent", agent_id: "synthesizer" }];
+  const topology = resolveExplicitDagIntentTopology(objective, nodes);
+  assert.deepEqual(topology.gaps, []);
+  assert.equal(topology.parallel_pairs.length, 6);
+  assert.deepEqual(topology.edges, cities.map((_, index) => ({ from_node_id: `city_${index}`, to_node_id: "summary" })));
+  const definition = normalizeDagDefinition({ schema_version: 1, definition_id: "cities", revision: 1, title: "Cities", objective, source: { kind: "model" },
+    nodes: nodes.map(node => ({ ...node, kind: "agent_task", agent_selector: { agent_id: node.agent_id, role: "worker" }, allowed_tools: [],
+      depends_on: node.node_id === "summary" ? nodes.slice(0, 4).map(node => node.node_id) : [] })), edges: [] } as unknown as DagDefinition);
+  assert.equal(evaluateExplicitDagIntentConformance({ objective, definition }).status, "passed");
+  definition.nodes.at(-1)!.depends_on.pop();
+  definition.edges = definition.edges.filter(edge => edge.from_node_id !== "city_3");
+  assert.equal(evaluateExplicitDagIntentConformance({ objective, definition }).status, "failed", "still enforce every required dependency");
+  assert.ok(resolveExplicitDagIntentTopology(objective, nodes.slice(1)).gaps.length, "missing named city must not be guessed");
+  assert.ok(resolveExplicitDagIntentTopology(objective, [...nodes, { ...nodes[0]!, node_id: "duplicate" }]).gaps.length, "duplicate city is ambiguous");
+  assert.ok(resolveExplicitDagIntentTopology(objective, [...nodes, { node_id: "summary2", name: "独立汇总 Agent" }]).gaps.length, "ambiguous join must not be guessed");
+});
+
+test("a compound summary PDF join does not turn counted city workers into mutual dependencies", () => {
+  const cities = ["北京", "上海", "广州", "深圳"];
+  const nodes = [...cities.map((city, index) => ({ node_id: `city_${index}`, name: `${city} AI/大模型岗位薪酬调研`, agent_id: "researcher" })),
+    { node_id: "summary", name: "对照汇总与 PDF 交付", agent_id: "synthesizer" }];
+  const objective = "研究北京、上海、广州、深圳薪酬。先创建提案等我确认：四城分别并行调研，再由一个汇总/PDF节点依赖全部四城成功。汇总节点读取四城依赖结果，交付四城样本对照表、原始口径、局限和可读来源URL，用pdf_create生成真实PDF并提供下载链接。";
+  const topology = resolveExplicitDagIntentTopology(objective, nodes);
+  assert.deepEqual(topology.gaps, []);
+  assert.equal(topology.parallel_pairs.length, 6);
+  assert.deepEqual(topology.edges, cities.map((_, index) => ({ from_node_id: `city_${index}`, to_node_id: "summary" })));
+  assert.ok(resolveExplicitDagIntentTopology(objective, nodes.slice(1)).gaps.length);
+  assert.ok(resolveExplicitDagIntentTopology(objective, [...nodes, { node_id: "other_summary", name: "另一个汇总" }]).gaps.length);
+});
+
+test("explicit concurrency is independent of node counts and rejects invalid limits", () => {
+  for (const request of ["五个工作节点，并发上限 4", "最大并发数：四", "maximum concurrency=4"]) assert.equal(inferExplicitDagConcurrency(request), 4);
+  for (const request of ["四个调研节点", "并发上限 0", "最大并发 33"]) assert.equal(inferExplicitDagConcurrency(request), null);
+});
+
+test("single-node wording is an exact executable-node contract", () => {
+  for (const request of ["创建一个单节点DAG", "Use a single-node DAG", "Use a one-node workflow"]) {
+    assert.equal(inferExplicitDagNodeCount(request), 1, request);
+  }
+});
 import { resetTestRoot, seedAgentProfile } from "./helpers.js";
+
+test("provided CSV data is input evidence rather than a promised deliverable", () => {
+  const definition = normalizeDagDefinition({ schema_version: 1, definition_id: "input-data", revision: 1, title: "Input data", objective: "Read inputs", source: { kind: "model" },
+    nodes: [{ node_id: "deliver", name: "deliver", kind: "agent_task", agent_selector: { agent_id: "worker", role: "worker" }, depends_on: [], allowed_tools: [],
+      output_contract: { expected_artifacts: ["result.xlsx", "result.pdf"] } }], edges: [] } as unknown as DagDefinition);
+  for (const sources of [
+    "north.csv、south.csv、refunds.csv、fees.csv 是人工测试数据，按 DATA-README.txt 规则处理，禁止修改原 CSV。",
+    "输入文件 north.csv 和 DATA-README.txt 已有，禁止修改。",
+    "Provided source files north.csv and DATA-README.txt are read-only.",
+  ]) {
+    const assessment = evaluateExplicitDagIntentConformance({ objective: `${sources} 创建 result.xlsx 和 result.pdf。`, definition });
+    assert.deepEqual(assessment.required_artifacts, ["result.xlsx", "result.pdf"]);
+    assert.deepEqual(assessment.missing_artifacts, []);
+  }
+});
+
+test("a file extraction group resolves short names in a seven-node arrow chain", () => {
+  const inputs = ["north", "south", "refunds", "fees"];
+  const nodes = [...inputs.map(id => ({ node_id: `extract_${id}`, name: `${id}.csv 提取` })),
+    ...["reconcile", "review", "deliver"].map(id => ({ node_id: id, name: id }))];
+  const topology = resolveExplicitDagIntentTopology("严格 7 节点：north、south、refunds、fees 四个独立提取节点同时启动 → reconcile 汇总 → review 独立审查 → deliver 交付。", nodes);
+  assert.deepEqual(topology.gaps, []);
+  for (const id of inputs) assert.ok(topology.edges.some(edge => edge.from_node_id === `extract_${id}` && edge.to_node_id === "reconcile"));
+  const withModelConstraint = resolveExplicitDagIntentTopology("north → reconcile → review → deliver。后面三个节点也必须设置，不可依赖 default-agent 默认模型。", nodes);
+  assert.deepEqual(withModelConstraint.gaps, []);
+});
 
 test("Chinese node names in continuous prose preserve parallel relationships", () => {
   const nodes = [{ node_id: "frontend", name: "前端" }, { node_id: "backend", name: "后端" }, { node_id: "join", name: "整合" }];
@@ -121,6 +201,34 @@ test("an explicit reviewable total outranks references to saved results from fou
   for (const count of ["恰好5个可审批节点", "总共五个可执行节点", "共计5个节点"]) {
     assert.equal(inferExplicitDagNodeCount(`建立${count}：4个独立并行研究worker，最后一个synthesis依赖全部四个worker。整合四个节点的已存成果。`), 5);
   }
+});
+
+test("a forbidden extra ordinal node is not a requested workflow total", () => {
+  assert.equal(inferExplicitDagNodeCount("DAG 恰好四个工作节点。不额外创建第五个节点。"), 4);
+  for (const objective of ["不额外创建第五个节点。", "不要增加五个节点。", "禁止使用五个节点。", "Do not add five nodes."]) {
+    assert.equal(inferExplicitDagNodeCount(objective), null, objective);
+  }
+  assert.equal(inferExplicitDagNodeCount("恰好五个工作节点。"), 5);
+});
+
+test("numbered node pronouns and counted prior dependencies preserve the complete review fan-in", () => {
+  const objective = "DAG 恰好四个工作节点，并发上限 2：\n1. north_extract：只读取 north.csv。\n2. south_extract：只读取 south.csv。此节点与 north_extract 无依赖，应并行运行。\n3. join：依赖上述两个节点，只使用它们的结构化结果。\n4. review：依赖前述三个节点，独立检查。\n不额外创建第五个节点。";
+  const nodes = ["north_extract", "south_extract", "join", "review"].map(node_id => ({ node_id, name: node_id }));
+  const topology = resolveExplicitDagIntentTopology(objective, nodes);
+  assert.deepEqual(topology.gaps, []);
+  assert.deepEqual(topology.parallel_pairs, [["south_extract", "north_extract"]]);
+  assert.deepEqual(topology.edges.map(edge => `${edge.from_node_id}->${edge.to_node_id}`).sort(),
+    ["north_extract->join", "south_extract->join", "north_extract->review", "south_extract->review", "join->review"].sort());
+  const definition = normalizeDagDefinition({ schema_version: 1, definition_id: "numbered-review", revision: 1,
+    title: "Numbered review", objective, source: { kind: "model" }, edges: [],
+    nodes: nodes.map(node => ({ ...node, kind: "agent_task", agent_selector: { agent_id: "worker", role: "worker" }, allowed_tools: [],
+      depends_on: node.node_id === "review" ? ["north_extract", "south_extract", "join"] : node.node_id === "join" ? ["north_extract", "south_extract"] : [] })),
+  } as unknown as DagDefinition);
+  assert.equal(evaluateExplicitDagIntentConformance({ objective, definition }).status, "passed");
+  definition.nodes.at(-1)!.depends_on = ["north_extract", "south_extract"];
+  definition.edges = definition.edges.filter(edge => edge.from_node_id !== "join");
+  assert.equal(evaluateExplicitDagIntentConformance({ objective, definition }).status, "failed");
+  assert.ok(resolveExplicitDagIntentTopology("此节点与 north_extract 无依赖，应并行运行。", nodes).gaps.length);
 });
 
 test("a counted all-worker join resolves upstream nodes without treating the synthesis as its own dependency", () => {
@@ -1113,4 +1221,15 @@ test("REST response arrows and package installation do not create workflow depen
   assert.deepEqual(result.edges, [{ from_node_id: "ux_design", to_node_id: "handoff" }, { from_node_id: "backend_arch", to_node_id: "handoff" }]);
   assert.ok(resolveExplicitDagIntentTopology("ux_design → missing_node。", nodes).gaps.length);
   assert.ok(resolveExplicitDagIntentTopology("handoff 依赖 missing_node。", nodes).gaps.length);
+});
+
+test("a counted upstream pronoun resolves only an unambiguous preceding group", () => {
+  const ids = ["north", "south", "refunds", "fees"];
+  const nodes = [...ids, "reconcile"].map(node_id => ({ node_id, name: node_id }));
+  const prefix = "north、south、refunds、fees 四个提取 Agent 独立并行，分别读取数据；";
+  const result = resolveExplicitDagIntentTopology(prefix + "reconcile 对账 Agent 依赖这四个节点、join_policy=all，汇总金额。", nodes);
+  assert.deepEqual(result.gaps, []);
+  assert.deepEqual(result.edges, ids.map(from_node_id => ({ from_node_id, to_node_id: "reconcile" })));
+  assert.ok(resolveExplicitDagIntentTopology(prefix + "reconcile 依赖这三个节点。", nodes).gaps.length);
+  assert.ok(resolveExplicitDagIntentTopology("reconcile 依赖这四个节点。", nodes).gaps.length);
 });

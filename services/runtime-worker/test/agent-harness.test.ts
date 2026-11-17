@@ -14,6 +14,27 @@ import { codexProviderConfigArgs } from "../src/harness/codex-provider-config.js
 
 const BRIDGE_IMAGE = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRZkAAAAASUVORK5CYII=";
 
+for (const channel of ["stderr", "native_result"]) test(`Claude SDK preserves redacted native authentication diagnostics (${channel})`, async () => {
+  const secret = "private-test-provider-value";
+  setClaudeAgentSdkQueryForTest(params => (async function* () {
+    assert.equal(params.options?.pathToClaudeCodeExecutable, "C:/configured/claude.exe");
+    if (channel === "stderr") params.options?.stderr?.(`HTTP 401 invalid API key; api_key=${secret}`);
+    else yield { type: "result", is_error: true, result: `HTTP 401 invalid API key; api_key=${secret}` };
+    throw new Error("Claude Code process exited with code 1");
+  })());
+  try {
+    const job = buildJob(); job.harness.agent_runtime = "claude-sdk";
+    job.provision.env.ANTHROPIC_API_KEY = secret;
+    job.provision.env.MY_MATE_CLAUDE_CODE_EXECUTABLE = "C:/configured/claude.exe";
+    await assert.rejects(runRuntimeWorkerJob(job), (error: unknown) => {
+      assert.equal((error as { code: string }).code, "provider_authentication_required");
+      assert.match((error as Error).message, /HTTP 401/u);
+      assert.doesNotMatch((error as Error).message, /private-test-provider-value/u);
+      return true;
+    });
+  } finally { setClaudeAgentSdkQueryForTest(null); }
+});
+
 test("command harness spills output beyond four MiB and publishes a readable complete artifact", async () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "my-mate-large-command-"));
   const fixture = path.join(root, "large.mjs");

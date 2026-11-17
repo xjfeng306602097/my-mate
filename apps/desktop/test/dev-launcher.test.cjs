@@ -2,7 +2,58 @@ const assert = require("node:assert/strict");
 const { EventEmitter } = require("node:events");
 const test = require("node:test");
 
-const { startDesktop } = require("../scripts/dev.cjs");
+const { startDesktop, startFreshDesktop, occupiedDesktopPorts } = require("../scripts/dev.cjs");
+
+test("source launch refuses occupied service ports before spawning or revealing an old instance", async () => {
+  let launched = false;
+  let output = "";
+  const environment = { MY_MATE_DESKTOP_PORT_BASE: "17000" };
+  const result = await startFreshDesktop({ environment,
+    occupiedDesktopPorts: async value => { assert.equal(value, environment); return [17000, 17002]; },
+    launch: () => { launched = true; }, stderr: { write: text => { output += text; } } });
+  assert.equal(result, 1);
+  assert.equal(launched, false);
+  assert.match(output, /17000, 17002.*already in use/u);
+  assert.match(output, /Exit My Mate from the system tray/u);
+});
+
+test("an uncertain port check fails without starting a second Desktop", async () => {
+  let launched = false;
+  let output = "";
+  assert.equal(await startFreshDesktop({ occupiedDesktopPorts: async () => { throw new Error("probe timed out"); },
+    launch: () => { launched = true; }, stderr: { write: text => { output += text; } } }), 1);
+  assert.equal(launched, false);
+  assert.match(output, /Could not verify a fresh Desktop startup: probe timed out/u);
+});
+
+test("fresh source startup forwards the same port environment to the new process", async () => {
+  const parent = new EventEmitter();
+  parent.argv = ["node", "dev.cjs"];
+  parent.platform = "win32";
+  const child = new EventEmitter();
+  child.kill = () => {};
+  const environment = { MY_MATE_DESKTOP_PORT_BASE: "17000" };
+  let spawnedEnvironment;
+  assert.equal(await startFreshDesktop({ processRef: parent, environment, occupiedDesktopPorts: async () => [],
+    resolveElectron: () => "C:\\electron.exe", fileExists: () => true,
+    launch: (_executable, _args, options) => { spawnedEnvironment = options.env; return child; } }), child);
+  assert.equal(spawnedEnvironment, environment);
+  child.emit("close", 0, null);
+});
+
+test("the source port probe detects an actual TCP listener", async () => {
+  const net = require("node:net");
+  const server = net.createServer(socket => socket.end());
+  await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
+  const port = server.address().port;
+  try {
+    // Place the random listener last when it is at the top of the port range.
+    const base = Math.min(port, 65533);
+    assert.ok((await occupiedDesktopPorts({ MY_MATE_DESKTOP_PORT_BASE: String(base) })).includes(port));
+  } finally {
+    await new Promise(resolve => server.close(resolve));
+  }
+});
 
 test("dev launcher reports a missing Electron executable without spawning", () => {
   let output = "";

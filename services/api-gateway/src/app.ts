@@ -136,10 +136,12 @@ const PROXY_RULES: RouteRule[] = [
   { method: "GET", pattern: /^\/api\/sessions\/[^/]+\/artifacts\/[^/]+$/ },
   { method: "GET", pattern: /^\/api\/sessions\/[^/]+\/artifacts\/[^/]+\/compare$/ },
   { method: "GET", pattern: /^\/api\/sessions\/[^/]+\/artifacts\/[^/]+\/download$/ },
+  { method: "GET", pattern: /^\/api\/sessions\/[^/]+\/artifacts\/[^/]+\/preview$/ },
   { method: "GET", pattern: /^\/api\/sessions\/[^/]+\/compare$/ },
   { method: "GET", pattern: /^\/api\/sessions\/[^/]+\/stream$/ },
   { method: "GET", pattern: /^\/api\/sessions\/[^/]+\/messages$/ },
   { method: "GET", pattern: /^\/api\/sessions\/[^/]+\/conversation-actions$/ },
+  { method: "GET", pattern: /^\/api\/sessions\/[^/]+\/lifecycle-trace$/ },
   { method: "GET", pattern: /^\/api\/sessions\/[^/]+\/human-interactions$/ },
   { method: "POST", pattern: /^\/api\/sessions\/[^/]+\/human-interactions\/[^/]+\/respond$/ },
   { method: "POST", pattern: /^\/api\/sessions\/[^/]+\/messages$/ },
@@ -339,6 +341,7 @@ function proxyTimeoutMs(req: Request, config: GatewayConfig): number {
     req.method.toUpperCase() === "POST" &&
     (
       /^\/api\/sessions\/[^/]+\/messages$/.test(getOriginalPath(req)) ||
+      /^\/api\/agent-dags\/[^/]+\/aggregate$/.test(getOriginalPath(req)) ||
       /^\/api\/schedules\/[^/]+\/run$/.test(getOriginalPath(req)) ||
       /^\/api\/sessions\/[^/]+\/dag-proposals\/[^/]+\/confirm$/.test(getOriginalPath(req)) ||
       /^\/api\/sessions\/[^/]+\/checkpoints\/[^/]+\/resume$/.test(getOriginalPath(req))

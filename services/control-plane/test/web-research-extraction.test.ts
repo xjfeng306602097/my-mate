@@ -1,5 +1,8 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { spawn } from "node:child_process";
+import { fileURLToPath } from "node:url";
+import { extractWebDocument } from "../src/web-document-reader.js";
 import { zipSync, strToU8 } from "fflate";
 import { fetchWeb, searchWeb, setWebRequestForTests } from "../src/web-capabilities.js";
 
@@ -12,6 +15,26 @@ function pdfFixture(): Buffer {
   body += `xref\n0 6\n0000000000 65535 f \n${offsets.slice(1).map((offset) => `${String(offset).padStart(10, "0")} 00000 n \n`).join("")}trailer\n<< /Size 6 /Root 1 0 R >>\nstartxref\n${start}\n%%EOF`;
   return Buffer.from(body);
 }
+
+test("document parser retries a process crash once without accepting its output or retrying malformed content", async () => {
+  const launch = (source: string) => spawn(process.execPath, ["-e", source], { stdio: ["ignore", "ignore", "ignore", "ipc"], windowsHide: true });
+  let attempts = 0;
+  const parsed = await extractWebDocument(pdfFixture(), "pdf", () => {
+    attempts++;
+    return attempts === 1
+      ? launch('process.once("message",()=>{process.send({ok:true,content:"untrusted crashed output",truncated:false},()=>process.exit(42))})')
+      : spawn(process.execPath, [fileURLToPath(new URL("../src/web-document-extractor.mjs", import.meta.url))], { serialization: "advanced", stdio: ["ignore", "ignore", "ignore", "ipc"], windowsHide: true });
+  });
+  assert.equal(attempts, 2);
+  assert.match(parsed.content, /103\.3/u);
+  assert.doesNotMatch(parsed.content, /untrusted/u);
+  attempts = 0;
+  await assert.rejects(extractWebDocument(pdfFixture(), "pdf", () => { attempts++; return launch('process.once("message",()=>process.exit(42))'); }), { code: "web_document_unreadable" });
+  assert.equal(attempts, 2);
+  attempts = 0;
+  await assert.rejects(extractWebDocument(pdfFixture(), "pdf", () => { attempts++; return launch('process.once("message",()=>process.send({ok:false},()=>process.disconnect()))'); }), { code: "web_document_unreadable" });
+  assert.equal(attempts, 1);
+});
 
 test("web fetch reads PDF table text and XLSX cells without Docker or document execution", async () => {
   const workbook = zipSync({

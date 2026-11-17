@@ -1,0 +1,28 @@
+{
+  "instance_id": "local-js-slugify-hyphens",
+  "problem_statement": "slugify in src/slug.js leaves runs of separators as several hyphens ('Hello,   World!' becomes 'hello---world-'). It should collapse runs into one hyphen and strip leading/trailing hyphens, giving 'hello-world'. Simple inputs like 'Cat' must keep working.",
+  "test_command": [
+    "node",
+    "--test",
+    "{tests}"
+  ],
+  "fail_to_pass": [
+    "test/slug.test.js"
+  ],
+  "pass_to_pass": [
+    "test/slug-simple.test.js"
+  ],
+  "fixture_files": {
+    "src/slug.js": "function slugify(text) {\n  return text.toLowerCase().replace(/[^a-z0-9]/g, '-');\n}\nmodule.exports = { slugify };\n",
+    "test/slug.test.js": "const test = require('node:test');\nconst assert = require('node:assert/strict');\nconst { slugify } = require('../src/slug.js');\ntest('collapse', () => { assert.equal(slugify('Hello,   World!'), 'hello-world'); });\n",
+    "test/slug-simple.test.js": "const test = require('node:test');\nconst assert = require('node:assert/strict');\nconst { slugify } = require('../src/slug.js');\ntest('simple', () => { assert.equal(slugify('Cat'), 'cat'); });\n"
+  },
+  "reference_operations": [
+    {
+      "kind": "replace",
+      "path": "src/slug.js",
+      "old_text": "return text.toLowerCase().replace(/[^a-z0-9]/g, '-');",
+      "new_text": "return text.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '');"
+    }
+  ]
+}

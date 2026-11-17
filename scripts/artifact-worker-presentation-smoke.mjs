@@ -4,7 +4,7 @@ import os from "node:os";
 import path from "node:path";
 
 const dockerBin = process.env.MY_MATE_RUNTIME_DOCKER_BIN || "docker";
-const releaseVersion = process.env.MY_MATE_ARTIFACT_WORKER_RELEASE_VERSION || "0.2.0";
+const releaseVersion = process.env.MY_MATE_ARTIFACT_WORKER_RELEASE_VERSION || "0.2.1";
 const image = process.env.MY_MATE_ARTIFACT_WORKER_IMAGE || `my-mate-artifact-worker:${releaseVersion}`;
 const inputRoot = fs.mkdtempSync(path.join(os.tmpdir(), "my-mate-presentation-smoke-input-"));
 const configuredOutput = process.env.MY_MATE_ARTIFACT_PRESENTATION_EVIDENCE_DIR?.trim() || "";

@@ -1,17 +1,28 @@
 const fs = require("node:fs");
 const path = require("node:path");
 
+async function loadWorkspaceNotifications(request) {
+  const identity = await request("/api/auth/me");
+  const workspaceIds = [...new Set((identity.available_workspaces || []).map(item => item.workspace_id).filter(Boolean))];
+  const pages = await Promise.allSettled(workspaceIds.map(async workspaceId => {
+    const page = await request("/api/notifications?status=unread", { headers: { "x-my-mate-workspace-id": workspaceId } });
+    return (page.items || []).map(item => ({ ...item, workspace_id: workspaceId }));
+  }));
+  return { items: pages.flatMap(page => page.status === "fulfilled" ? page.value : []) };
+}
+
 function notificationNavigationTarget(item) {
   const sessionId = typeof item?.session_id === "string" && item.session_id ? item.session_id : null;
   const resourceType = typeof item?.resource_type === "string" && item.resource_type ? item.resource_type : null;
   const resourceId = typeof item?.resource_id === "string" && item.resource_id ? item.resource_id : null;
+  const scope = typeof item?.workspace_id === "string" && item.workspace_id ? { workspace_id: item.workspace_id } : {};
   if (item?.kind === "task_completed" || resourceType === "session") {
-    return { nav: "orchestrator", session_id: sessionId || resourceId, resource_type: resourceType, resource_id: resourceId };
+    return { ...scope, nav: "orchestrator", session_id: sessionId || resourceId, resource_type: resourceType, resource_id: resourceId };
   }
   if (item?.kind === "schedule_completed" || item?.kind === "schedule_failed" || resourceType === "schedule") {
-    return { nav: "scheduled", session_id: sessionId, resource_type: resourceType, resource_id: resourceId };
+    return { ...scope, nav: "scheduled", session_id: sessionId, resource_type: resourceType, resource_id: resourceId };
   }
-  return { nav: "inbox", session_id: sessionId, resource_type: resourceType, resource_id: resourceId };
+  return { ...scope, nav: "inbox", session_id: sessionId, resource_type: resourceType, resource_id: resourceId };
 }
 
 class DesktopNotificationHost {
@@ -61,10 +72,11 @@ class DesktopNotificationHost {
       const response = await this.request();
       for (const item of Array.isArray(response?.items) ? response.items : []) {
         const id = typeof item?.notification_id === "string" ? item.notification_id : "";
-        if (!id || this.seen.has(id) || item.read_at || item.dismissed_at) continue;
+        const seenKey = item.workspace_id && item.workspace_id !== "default" ? JSON.stringify([item.workspace_id, id]) : id;
+        if (!id || this.seen.has(seenKey) || item.read_at || item.dismissed_at) continue;
         const createdAt = typeof item.created_at === "string" ? item.created_at : "";
         if (item.kind === "task_completed" && createdAt && createdAt < this.initializedAt) {
-          this.seen.add(id);
+          this.seen.add(seenKey);
           stateChanged = true;
           continue;
         }
@@ -76,7 +88,7 @@ class DesktopNotificationHost {
         const navigationTarget = notificationNavigationTarget(item);
         notification.on?.("click", () => this.onClick({ ...item, navigation_target: navigationTarget }, navigationTarget));
         notification.show();
-        this.seen.add(id);
+        this.seen.add(seenKey);
         stateChanged = true;
         shown.push(id);
       }
@@ -101,4 +113,4 @@ class DesktopNotificationHost {
   }
 }
 
-module.exports = { DesktopNotificationHost, notificationNavigationTarget };
+module.exports = { DesktopNotificationHost, notificationNavigationTarget, loadWorkspaceNotifications };

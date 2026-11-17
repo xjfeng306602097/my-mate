@@ -4204,6 +4204,25 @@ export type paths = {
         readonly patch?: never;
         readonly trace?: never;
     };
+    readonly "/api/sessions/{sessionId}/lifecycle-trace": {
+        readonly parameters: {
+            readonly query?: never;
+            readonly header?: never;
+            readonly path: {
+                readonly sessionId: string;
+            };
+            readonly cookie?: never;
+        };
+        /** Read metadata-only lifecycle spans across turns, DAGs and process restarts */
+        readonly get: operations["getSessionsBySessionIdLifecycleTrace"];
+        readonly put?: never;
+        readonly post?: never;
+        readonly delete?: never;
+        readonly options?: never;
+        readonly head?: never;
+        readonly patch?: never;
+        readonly trace?: never;
+    };
     readonly "/api/sessions/{sessionId}/memory-contexts": {
         readonly parameters: {
             readonly query?: never;
@@ -4365,7 +4384,7 @@ export type paths = {
         /** Get Api Sessions SessionId Messages */
         readonly get: operations["getSessionsBySessionIdMessages"];
         readonly put?: never;
-        /** Post Api Sessions SessionId Messages */
+        /** Send a message or queue an instruction for a delegated Agent */
         readonly post: operations["postSessionsBySessionIdMessages"];
         readonly delete?: never;
         readonly options?: never;
@@ -7347,6 +7366,25 @@ export type components = {
             readonly retrieval_last_latency_ms: number | null;
             readonly retrieval_queries: number;
             readonly retrieval_total_latency_ms: number;
+            /** @description Current Workspace capture queue status; contains no memory payload or identity. */
+            readonly review_queue?: {
+                readonly cancelled?: number;
+                readonly completed?: number;
+                readonly failed?: number;
+                /** Format: date-time */
+                readonly last_error_at?: string | null;
+                readonly last_error_code?: string | null;
+                /** Format: date-time */
+                readonly last_success_at?: string | null;
+                readonly max_concurrent?: number;
+                /** Format: date-time */
+                readonly next_retry_at?: string | null;
+                readonly oldest_pending_age_ms?: number | null;
+                readonly pending?: number;
+                readonly retrying?: number;
+                readonly running?: number;
+                readonly skipped?: number;
+            };
             /** @constant */
             readonly schema_version: 1;
             /** Format: date-time */
@@ -12159,6 +12197,7 @@ export interface operations {
             readonly query?: {
                 readonly kind?: components["schemas"]["MemoryKind"];
                 readonly limit?: number;
+                readonly offset?: number;
                 readonly query?: string;
                 readonly scope_id?: string;
                 readonly scope_kind?: components["schemas"]["MemoryScopeKind"];
@@ -12177,7 +12216,12 @@ export interface operations {
                 };
                 content: {
                     readonly "application/json": {
+                        readonly has_more: boolean;
                         readonly items: readonly components["schemas"]["MemoryRecord"][];
+                        readonly limit: number;
+                        readonly next_offset: number | null;
+                        readonly offset: number;
+                        readonly total: number;
                     };
                 };
             };
@@ -17849,6 +17893,79 @@ export interface operations {
             };
         };
     };
+    readonly getSessionsBySessionIdLifecycleTrace: {
+        readonly parameters: {
+            readonly query?: {
+                readonly after?: string;
+                readonly limit?: number;
+            };
+            readonly header?: never;
+            readonly path: {
+                readonly sessionId: string;
+            };
+            readonly cookie?: never;
+        };
+        readonly requestBody?: never;
+        readonly responses: {
+            /** @description Chronological span page. Unfinished spans have no completion claim; refresh pages to observe updates. */
+            readonly 200: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": {
+                        /** @enum {boolean} */
+                        readonly content_capture: false;
+                        readonly has_more: boolean;
+                        readonly items: readonly {
+                            readonly attributes: {
+                                readonly [key: string]: unknown;
+                            };
+                            readonly duration_ms?: number | null;
+                            readonly events: readonly {
+                                readonly [key: string]: unknown;
+                            }[];
+                            /** Format: date-time */
+                            readonly finished_at: string | null;
+                            readonly name: string;
+                            readonly parent_span_id: string | null;
+                            readonly span_id: string;
+                            /** Format: date-time */
+                            readonly started_at: string;
+                            /** @enum {string} */
+                            readonly status: "unfinished" | "ok" | "error";
+                            readonly trace_id: string;
+                        }[];
+                        readonly next_after: string | null;
+                        readonly root_session_id: string;
+                        /** @enum {integer} */
+                        readonly schema_version: 1;
+                        readonly session_id: string;
+                        readonly storage?: {
+                            readonly [key: string]: unknown;
+                        };
+                        readonly total_spans?: number;
+                        readonly trace_id: string | null;
+                        readonly unfinished_spans_on_page?: number;
+                    };
+                };
+            };
+            /** @description Session not visible in the active workspace */
+            readonly 404: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Lifecycle tracing query is unavailable */
+            readonly 503: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
     readonly listSessionTurnMemoryContexts: {
         readonly parameters: {
             readonly query?: never;
@@ -18190,6 +18307,17 @@ export interface operations {
             };
             /** @description Successful response */
             readonly 200: {
+                headers: {
+                    readonly [name: string]: unknown;
+                };
+                content: {
+                    readonly "application/json": {
+                        readonly [key: string]: unknown;
+                    };
+                };
+            };
+            /** @description A scoped instruction was saved for the current delegated task; no competing model turn was started. Repeated x-request-id values identify the same instruction. */
+            readonly 202: {
                 headers: {
                     readonly [name: string]: unknown;
                 };

@@ -1955,7 +1955,7 @@ test("a Workspace write authorization retry in one Conversation Turn still final
     });
     let authorizationRequests = 0;
     let toolExecutions = 0;
-    const result = await generateProviderConversationReply({
+    const turnInput: Parameters<typeof generateProviderConversationReply>[0] = {
       session: getSession(sessionId)!,
       messages: [],
       fetchImpl: providerFetch,
@@ -2000,7 +2000,13 @@ test("a Workspace write authorization retry in one Conversation Turn still final
         }
         return executeConversationTool(input);
       },
-    });
+    };
+    const blocked = await generateProviderConversationReply(turnInput);
+    assert.equal(blocked.evidence.completion_contract?.status, "blocked", "an approval response without a persisted write grant must pause");
+    assert.equal(providerRound, 1, "the model cannot retry an unauthorized write automatically");
+    registerWorkspaceBinding({ workspaceId: "default", sessionId, desktopInstanceId: "desktop-authorization-retry",
+      capabilityId: "capability-authorization-retry", rootPath: root, access: "sandbox-write", scope: "session" });
+    const result = await generateProviderConversationReply({ ...turnInput, session: getSession(sessionId)! });
     assert.equal(providerRound, 3, JSON.stringify({
       evidence: result.evidence,
       session: getSession(sessionId),

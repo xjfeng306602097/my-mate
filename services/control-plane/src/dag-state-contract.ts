@@ -14,6 +14,7 @@ const CONTRACT_METADATA_KEYS = new Set([
   "deliverable_labels",
   "required_download_extension",
   "required_source_inclusions",
+  "artifact_validations",
 ]);
 
 function shorthandType(value: string): string | null {
@@ -51,7 +52,9 @@ function executableContractValue(value: unknown): unknown {
 export function expectedContractArtifacts(value: unknown): string[] {
   if (!value || typeof value !== "object" || Array.isArray(value)) return [];
   const record = value as Record<string, unknown>;
-  return [...new Set([record.expected_artifacts, record.expected_outputs]
+  return [...new Set([record.expected_artifacts, record.expected_outputs,
+    record.artifact_validations && typeof record.artifact_validations === "object" && !Array.isArray(record.artifact_validations)
+      ? Object.keys(record.artifact_validations) : []]
     .flatMap((items) => Array.isArray(items) ? items : [])
     .filter((item): item is string => typeof item === "string" && !!item.trim())
     .map((item) => item.trim()))];
@@ -64,6 +67,18 @@ export function normalizeContractSchema(value: unknown): Record<string, unknown>
 }
 
 export function compileContractSchema(value: unknown, label: string): ValidateFunction | null {
+  if (value && typeof value === "object" && !Array.isArray(value) && "artifact_validations" in value) {
+    const validations = (value as Record<string, unknown>).artifact_validations;
+    if (!validations || typeof validations !== "object" || Array.isArray(validations)) {
+      throw Object.assign(new Error(`${label} artifact_validations must map filenames to JSON Schemas.`), { code: "agent_contract_schema_invalid" });
+    }
+    for (const [name, schema] of Object.entries(validations)) {
+      if (!name.trim() || !schema || typeof schema !== "object" || Array.isArray(schema)) {
+        throw Object.assign(new Error(`${label} artifact validation requires a filename and JSON Schema.`), { code: "agent_contract_schema_invalid" });
+      }
+      compileContractSchema(schema, `${label} artifact ${name}`);
+    }
+  }
   const schema = normalizeContractSchema(value);
   if (!schema) return null;
   try {

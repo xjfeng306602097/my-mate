@@ -32,13 +32,25 @@ export async function refreshMemoryWorkspace({ state, request, render }, shouldR
   memory.partialError = "";
   memory.coreUnavailable = false;
   if (shouldRender) render();
-  const params = new URLSearchParams({ status: memory.statusFilter || "active", limit: "500" });
+  const params = new URLSearchParams({ status: memory.statusFilter || "active", limit: "100" });
   if (memory.scopeFilter && memory.scopeFilter !== "all") params.set("scope_kind", memory.scopeFilter);
   if (memory.kindFilter && memory.kindFilter !== "all") params.set("kind", memory.kindFilter);
   if (memory.query?.trim()) params.set("query", memory.query.trim());
+  const pageFilterKey = `${workspace}:${params}`;
+  if (memory.pageFilterKey !== pageFilterKey) memory.pageOffset = 0;
+  memory.pageFilterKey = pageFilterKey;
+  params.set("offset", String(memory.pageOffset || 0));
   const core = await Promise.allSettled([request(`/api/memories?${params}`), request("/api/memory-settings"), request("/api/memory-candidates?status=pending")]);
   if (!current()) return;
-  if (core[0].status === "fulfilled") memory.records = core[0].value?.items || [];
+  if (core[0].status === "fulfilled") {
+    const page = core[0].value || {};
+    memory.records = page.items || [];
+    memory.total = Number.isSafeInteger(page.total) ? page.total : memory.records.length;
+    memory.pageOffset = page.offset || 0;
+    memory.pageLimit = page.limit || 100;
+    memory.hasMore = page.has_more === true;
+    memory.nextOffset = page.next_offset ?? null;
+  }
   memory.coreUnavailable = core[0].status === "rejected";
   if (memory.settings === settingsAtStart && !memory.saving) {
     if (core[1].status === "fulfilled") memory.settings = core[1].value;

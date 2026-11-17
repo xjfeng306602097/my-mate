@@ -1,7 +1,9 @@
 import assert from "node:assert/strict";
 import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
-import { backfillMemoryDomain, checkMemoryDomainParity } from "../src/data-migrations/domain-backfills/memory-backfill.js";
+import { backfillMemoryDomain, backfillMemoryPrimaryExtension, checkMemoryDomainParity } from "../src/data-migrations/domain-backfills/memory-backfill.js";
+import { applyMemoryPrimaryExtensionSchema } from "../src/relational/memory/primary-extension-schema.js";
+import { applyMemoryStateExtensionSchema } from "../src/relational/memory/state-extension-schema.js";
 
 const ISO = "2026-08-18T08:00:00.000Z";
 const digest = "b".repeat(64);
@@ -77,4 +79,23 @@ test("dry-run creates only schema and leaves canonical rows empty", () => {
   assert.equal((database.prepare("SELECT count(*) AS c FROM memories").get() as { c: number }).c, 0);
   assert.equal(checkMemoryDomainParity(database).ok, false);
   database.close();
+});
+
+test("settings backfill preserves capture generations as KV metadata", () => {
+  const database = db();
+  try {
+    applyMemoryPrimaryExtensionSchema(database);
+    applyMemoryStateExtensionSchema(database);
+    put(database, "memory-settings/workspace-1.json", { schema_version: 1, workspace_id: "workspace-1", enabled: false, updated_by: "user-1", updated_at: ISO });
+    put(database, "memory-settings/capture-generations/workspace-1.json", 3);
+    const report = backfillMemoryPrimaryExtension(database);
+    assert.equal(report.quarantined, 0);
+    assert.equal(report.source_records, 1);
+    assert.equal(report.imported, 1);
+    assert.equal(report.parity_ok, true);
+    const settings = database.prepare("SELECT settings_json FROM memory_settings WHERE workspace_id=?").get("workspace-1") as { settings_json: string };
+    assert.equal(JSON.parse(settings.settings_json).enabled, false);
+    const generation = database.prepare("SELECT json_text FROM json_records WHERE path=?").get("memory-settings/capture-generations/workspace-1.json") as { json_text: string };
+    assert.equal(JSON.parse(generation.json_text), 3);
+  } finally { database.close(); }
 });

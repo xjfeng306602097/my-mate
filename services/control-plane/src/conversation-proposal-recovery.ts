@@ -5,11 +5,12 @@ import { listSessionUserMessageSources } from "./session-message-store.js";
 import type { ConversationActionRecord } from "./types.js";
 
 const PROPOSAL_VALIDATION_FAILURE_CODES = new Set([
-  "invalid_arguments", "dag_proposal_revision_required", "dag_proposal_revision_conflict",
+  "invalid_arguments", "agent_capability_gap", "dag_proposal_revision_required", "dag_proposal_revision_conflict",
   "dag_definition_invalid", "dag_definition_empty", "dag_definition_node_id_missing", "dag_definition_node_duplicate",
   "dag_definition_objective_missing", "dag_definition_agent_missing", "dag_definition_edge_duplicate", "dag_definition_edge_invalid",
   "dag_definition_route_port_invalid", "dag_definition_dependency_invalid", "dag_definition_join_quorum_invalid",
   "dag_definition_human_gate_invalid", "dag_definition_loop_invalid", "dag_definition_cycle", "dag_definition_rework_invalid",
+  "dag_definition_salary_sample_schema",
   "proposal_agent_role_mismatch", "proposal_agent_not_found", "proposal_agent_version_not_published", "proposal_model_used_as_agent_id",
 ]);
 
@@ -91,17 +92,27 @@ function hasValidatedPlanningSuccess(failure: ConversationActionRecord, success:
     current.metadata.capability_gap_required === true ||
     (Array.isArray(current.metadata.capability_gaps) && current.metadata.capability_gaps.length > 0) ||
     (current.metadata.intent_conformance as { status?: string } | undefined)?.status === "failed") return false;
-  if (failure.arguments.template_id) {
+  if (failure.error_code === "invalid_arguments" && typeof failure.arguments._invalid_json === "string" &&
+    Object.keys(failure.arguments).length === 1) {
+    // Parsing failed before a draft or side effect existed. Only the validated
+    // same-user-message proposal above can replace that rejected submission.
+  } else if (failure.arguments.template_id) {
     if (failure.arguments.template_id !== success.arguments.template_id) return false;
   } else {
     if (!Array.isArray(failure.arguments.nodes) || !Array.isArray(success.arguments.nodes)) return false;
     const corrected = success.arguments.nodes as Record<string, unknown>[];
     const failedNodes = failure.arguments.nodes as Record<string, unknown>[];
+    const failedIds = new Set(failedNodes.map(node => node?.node_id));
+    const sameRoute = (before: Record<string, unknown>, after: Record<string, unknown>) =>
+      ["model_requirement", "model", "provider_connection_id"].every(key => isDeepStrictEqual(before[key], after[key]));
     if (new Set(failedNodes.map(node => node?.node_id)).size !== failedNodes.length || !failedNodes.every(node => {
       if (!node || typeof node.node_id !== "string") return false;
       const replacement = corrected.find(candidate => candidate.node_id === node.node_id);
-      return replacement && ["model_requirement", "model", "provider_connection_id"].every(key =>
-        isDeepStrictEqual(node[key], replacement[key]));
+      if (replacement) return sameRoute(node, replacement);
+      // Preflight never dispatched this graph. A validated same-source repair
+      // may merge synthesis + delivery under a new id, keeping its model pin.
+      return failure.error_code === "agent_capability_gap" && corrected.some(candidate =>
+        !failedIds.has(candidate.node_id) && sameRoute(node, candidate));
     })) return false;
   }
   if (typeof failure.arguments.supersedes_proposal_id === "string") {

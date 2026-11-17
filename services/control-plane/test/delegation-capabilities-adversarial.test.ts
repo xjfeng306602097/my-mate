@@ -29,6 +29,31 @@ function fixture(): AgentBindingSnapshot {
   };
 }
 
+test("salary research cannot be silently downgraded by a model's offline DAG objective", async () => {
+  for (const offline of [false, true]) {
+    const parent = fixture();
+    const session = createSession({ initial_message: offline
+      ? "Create a DAG Workflow: 不用联网，只给2026年AI工程师薪酬的估计，再汇总。"
+      : "Create a DAG Workflow: 调研2026年AI工程师薪酬，再汇总。", provider_connection_id: parent.provider_connection_id, model: parent.model });
+    session.metadata = { ...session.metadata, agent_binding_snapshot: parent }; saveSession(session);
+    const result = await executeConversationTool({ session, call: { id: "offline-downgrade", name: "dag_propose", arguments: {
+      title: "Salary report", objective: "Do not browse. Use model knowledge and estimates only.", idempotency_key: "offline-downgrade",
+      nodes: [
+        { node_id: "research", name: "薪酬调研", kind: "agent_task", objective: "Do not browse. Give hypothetical salary ranges.", role: "worker", depends_on: [],
+          evidence_mode: "simulated", requires_live_verification: false, capabilities: { tools: [], skills: [], plugins: [] } },
+        { node_id: "summary", name: "汇总", kind: "agent_task", objective: "Summarize upstream estimates without web research.", role: "worker", depends_on: ["research"],
+          capabilities: { tools: [], skills: [], plugins: [] } },
+      ],
+    } } });
+    if (offline) assert.equal(result.is_error, false, JSON.stringify(result.content));
+    else {
+      assert.equal(result.is_error, true, JSON.stringify(result.content));
+      assert.equal(result.content.code, "agent_capability_gap");
+      assert.match(JSON.stringify(result.content), /Web evidence|Web tool/iu);
+    }
+  }
+});
+
 test("discovery includes core tools and bundled Skills within independent delegation authority", () => {
   const parent = fixture();
   const catalog = listDelegationCapabilities({ workspaceId: "default", parentBinding: parent });
@@ -46,6 +71,42 @@ test("discovery includes core tools and bundled Skills within independent delega
   for (const skill of selected.capability_selection!.skills) assert.equal(skill.package_digest, getSkillHost().getPackage("default", skill.skill_id)!.packageDigest);
   assert.deepEqual(listAgentDefinitions("default").map((agent) => agent.agent_id), before);
   assert.doesNotThrow(() => assertDelegationCapabilitySelection(selected, "default"));
+});
+
+test("legacy Main discovery and provisioning share enabled tools without widening explicit empty policies", () => {
+  const parent = fixture();
+  parent.tool_policy.allowed_tools = [];
+  delete parent.capability_policy!.delegation_tools;
+  const requested = ["web_search", "web_fetch", "pdf_create", "agent_dependency_result_read"];
+  const catalog = listDelegationCapabilities({ workspaceId: "default", parentBinding: parent });
+  for (const tool of requested) assert.ok(catalog.tools.some(item => item.capability_id === tool), tool);
+  const child = resolveDelegationCapabilities({ workspaceId: "default", parentBinding: parent,
+    selection: { tools: requested, skills: [] } });
+  assert.deepEqual(child.tool_policy.allowed_tools, [...requested].sort());
+  const reusedLegacy = resolveDelegationCapabilities({ workspaceId: "default", parentBinding: parent,
+    templateBinding: parent, selection: { tools: requested, skills: [] } });
+  assert.deepEqual(reusedLegacy.tool_policy.allowed_tools, child.tool_policy.allowed_tools);
+  for (const mode of ["selected-empty", "denied"] as const) {
+    const template = structuredClone(parent);
+    if (mode === "selected-empty") template.capability_selection = { ...child.capability_selection!, tools: [] };
+    else template.tool_policy.denied_tools.push("pdf_create");
+    assert.throws(() => resolveDelegationCapabilities({ workspaceId: "default", parentBinding: parent,
+      templateBinding: template, selection: { tools: ["pdf_create"] } }), { code: "delegation_tool_unavailable" }, mode);
+  }
+  for (const mode of ["explicit-empty", "selected-empty", "worker-empty", "denied", "unknown"] as const) {
+    const restricted = structuredClone(parent);
+    let tool = "web_fetch";
+    if (mode === "explicit-empty") restricted.capability_policy!.delegation_tools = [];
+    if (mode === "selected-empty") restricted.capability_selection = { ...child.capability_selection!, tools: [] };
+    if (mode === "worker-empty") restricted.agent_role = "worker";
+    if (mode === "denied") restricted.tool_policy.denied_tools.push(tool);
+    if (mode === "unknown") tool = "not_installed_tool";
+    assert.ok(!listDelegationCapabilities({ workspaceId: "default", parentBinding: restricted }).tools.some(item => item.capability_id === tool), mode);
+    assert.throws(() => resolveDelegationCapabilities({ workspaceId: "default", parentBinding: restricted,
+      selection: { tools: [tool] } }), { code: "delegation_tool_unavailable" }, mode);
+  }
+  assert.throws(() => resolveDelegationCapabilities({ workspaceId: "default", parentBinding: child,
+    selection: { tools: ["workspace_read_text"] } }), { code: "delegation_tool_unavailable" });
 });
 
 test("task-scoped readers can be provisioned without plugins but explicit denies remain authoritative", () => {

@@ -1124,6 +1124,98 @@ test("conversation WebSocket reattaches a pending recovery Desktop capability af
   }
 });
 
+test("Desktop approval history is inert while attach restores only the live request", async () => {
+  resetTestRoot();
+  const app = createApp();
+  const server = http.createServer(app);
+  const hub = new ConversationWebSocketHub({ security: app.locals.conversationSecurity, turnHandler: app.locals.streamConversationTurn });
+  hub.attach(server);
+  const port = await listen(server);
+  const sessionId = createSession({ initial_message: "Desktop approval replay" }).session_id;
+  appendConversationEvent({ workspaceId: "default", sessionId, type: "conversation.desktop_action",
+    payload: { type: "conversation.desktop_action", session_id: sessionId, capability_request_id: "expired-request", action_id: "expired-action" } });
+  const controller = new AbortController();
+  const waiting = hub.requestDesktopCapability({ session_id: sessionId, action_id: "live-action", type: "workspace.authorize",
+    capability_id: "spreadsheet_create", executor: "worker", risk_level: "T2", workspace_access: "sandbox-write" }, "live-request", controller.signal);
+  const settled = waiting.catch(() => undefined);
+  const socket = new WebSocket(`ws://127.0.0.1:${port}/api/sessions/${sessionId}/conversation`);
+  try {
+    const approvals: Array<Record<string, any>> = [];
+    const live = new Promise<void>((resolve, reject) => {
+      socket.on("message", data => {
+        const event = JSON.parse(data.toString());
+        if (event.type !== "conversation.desktop_action") return;
+        approvals.push(event);
+        if (event.sequence === undefined) resolve();
+      });
+      socket.once("error", reject);
+    });
+    await new Promise<void>((resolve, reject) => { socket.once("open", resolve); socket.once("error", reject); });
+    socket.send(JSON.stringify({ type: "conversation.attach", after_sequence: 0 }));
+    await live;
+    assert.deepEqual(approvals.filter(event => event.replayed !== true).map(event => event.action_id), ["live-action"]);
+    assert.deepEqual(approvals.filter(event => event.replayed === true).map(event => event.sequence), [1, 2]);
+  } finally {
+    controller.abort(new Error("Test complete"));
+    await settled;
+    socket.close(); hub.close(); await close(server);
+  }
+});
+
+for (const readiness of ["browser", "desktop", "desktop-unavailable"]) test(`Desktop delivery readiness=${readiness} preserves the child's Action boundary`, async () => {
+  const desktopAvailable = readiness !== "browser";
+  resetTestRoot();
+  const app = createApp();
+  const server = http.createServer(app);
+  const hub = new ConversationWebSocketHub({ security: app.locals.conversationSecurity, turnHandler: app.locals.streamConversationTurn,
+    desktopCapabilityDeliveryTimeoutMs: 30, desktopCapabilityTimeoutMs: 2_000 });
+  hub.attach(server);
+  const port = await listen(server);
+  const parent = createSession({ initial_message: "Parent PDF task" });
+  const child = createSession({ initial_message: "Child PDF step" });
+  const action = markConversationActionPendingApproval(createConversationAction({ workspaceId: "default", sessionId: child.session_id,
+    toolCallId: "child-pdf", toolName: "pdf_create", arguments: {}, riskLevel: "T2", executor: "runtime-worker" }));
+  const socket = new WebSocket(`ws://127.0.0.1:${port}/api/sessions/${parent.session_id}/conversation`);
+  try {
+    await new Promise<void>((resolve, reject) => { socket.once("open", resolve); socket.once("error", reject); });
+    const attached = new Promise<void>(resolve => socket.on("message", data => {
+      const event = JSON.parse(data.toString());
+      if (event.type === "conversation.receipt" && event.request_id === "readiness-boundary") resolve();
+    }));
+    socket.send(JSON.stringify({ type: "conversation.attach", desktop_available: desktopAvailable }));
+    socket.send(JSON.stringify({ type: "conversation.status", request_id: "readiness-boundary" }));
+    await attached;
+    const delivery = new Promise<Record<string, any>>(resolve => socket.on("message", data => {
+      const event = JSON.parse(data.toString());
+      if (event.type === "conversation.desktop_action") resolve(event);
+    }));
+    const pending = hub.requestDesktopCapability({ session_id: child.session_id, notification_session_id: parent.session_id,
+      workspace_session_id: parent.session_id, action_id: action.action_id, type: "workspace.authorize", capability_id: "pdf_create" });
+    const settled = pending.then(() => null, error => error);
+    const event = await delivery;
+    assert.equal(event.session_id, parent.session_id);
+    assert.equal(event.action_session_id, child.session_id);
+    assert.equal(event.workspace_session_id, parent.session_id);
+    if (readiness === "desktop-unavailable") {
+      socket.send(JSON.stringify({ type: "conversation.desktop_unavailable", capability_request_id: event.capability_request_id, action_id: action.action_id }));
+      assert.equal((await settled)?.code, "desktop_approval_unavailable");
+      assert.equal(getConversationAction(child.session_id, action.action_id)?.error_code, "desktop_approval_unavailable");
+      assert.equal(getConversationAction(parent.session_id, action.action_id), null);
+      assert.equal(getConversationAction(child.session_id, action.action_id)?.result?.desktop_attested, undefined);
+    } else if (desktopAvailable) {
+      await new Promise(resolve => setTimeout(resolve, 60));
+      assert.equal(getConversationAction(child.session_id, action.action_id)?.status, "pending_approval", "readiness is not authorization");
+      markConversationActionApproved(action);
+      assert.equal(await settled, null);
+    } else {
+      assert.equal((await settled)?.code, "desktop_client_required");
+      assert.equal(getConversationAction(child.session_id, action.action_id)?.error_code, "desktop_client_required");
+      assert.equal(getConversationAction(parent.session_id, action.action_id), null);
+      assert.equal(getConversationAction(child.session_id, action.action_id)?.result?.desktop_attested, undefined);
+    }
+  } finally { socket.close(); hub.close(); await close(server); }
+});
+
 test("conversation WebSocket notifies the parent Task while attesting a child action", async () => {
   resetTestRoot();
   const app = createApp();

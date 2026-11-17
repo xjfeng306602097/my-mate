@@ -101,7 +101,7 @@ test("Settings stays outside Advanced, and Advanced lists five destinations", ()
 test("Advanced pages drop the Mission rail, the Sync Missions header, and the Governance tab", () => {
   const source = readAppSource();
   assert.match(source, /state\.activeNav === "missions" \|\| state\.activeNav === "sessions" \? renderDesktopRail\(\) : ""\}/u);
-  assert.match(source, /state\.activeNav === "settings" \|\| state\.activeNav === "registry" \|\| state\.activeNav === "dashboard" \|\| state\.activeNav === "operations"\n\s*\? ""/u);
+  assert.match(source, /state\.activeNav === "settings" \|\| state\.activeNav === "registry" \|\| state\.activeNav === "dashboard" \|\| state\.activeNav === "operations"\s*\? ""/u);
   assert.doesNotMatch(source, /Registry Workspace|Run setup<\/button>|"Unified Dashboard"/u);
   assert.doesNotMatch(source, /\["governance", "Governance"/u);
   assert.match(source, /<summary><span>Change governance<\/span>[\s\S]{0,200}renderGovernancePanel\(true\)/u);

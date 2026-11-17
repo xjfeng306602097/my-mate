@@ -73,13 +73,17 @@ export function bindingDigest(binding) {
 }
 
 const verificationKinds = new Set(["check", "test", "live_provider", "process_restart", "electron_ui"]);
-export function validateReleaseVerificationReport(report, binding) {
+export function validateReleaseVerificationReport(report, binding, { strict = false } = {}) {
   if (!report || report.schema_version !== 1 || report.source_binding_digest !== binding.source_tree_digest || report.commit !== binding.commit || !Array.isArray(report.checks)) {
     throw new Error("Release verification report does not bind to this source candidate.");
+  }
+  if (strict && (binding.dirty || report.producer !== "my-mate-desktop-release/v1" || report.source_stable !== true || report.candidate_only !== false)) {
+    throw new Error("Strict release requires maintained acceptance from a stable, clean source candidate.");
   }
   for (const check of report.checks) {
     if (!check || typeof check.name !== "string" || !verificationKinds.has(check.kind) || check.ok !== true
       || (check.fixture !== undefined && typeof check.fixture !== "boolean") ||
+      (strict && (check.fixture !== false || check.exit_code !== 0)) ||
       !check.evidence || typeof check.evidence.sha256 !== "string" || !/^[a-f0-9]{64}$/u.test(check.evidence.sha256)
       || typeof check.evidence.file !== "string" || !check.evidence.file
       || path.isAbsolute(check.evidence.file) || /[:\u0000]/u.test(check.evidence.file)

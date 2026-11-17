@@ -9,6 +9,7 @@ import {
 import { getRuntimeWorkerBuildInfo } from "./build-info.js";
 import { buildWorkerEvidenceV2 } from "./evidence-normalizer.js";
 import { runRuntimeWorkerJob } from "./worker-runtime.js";
+import { shutdownRuntimeWorkerTracing } from "./lifecycle-tracing.js";
 import {
   acknowledgeWorkerMessage,
   listPendingWorkerMessages,
@@ -247,6 +248,7 @@ export class RuntimeWorkerManagerClient {
     if (message.kind === "worker.release") {
       this.stop();
       if (this.options.exitOnRelease !== false) {
+        await shutdownRuntimeWorkerTracing();
         setTimeout(() => process.exit(0), 25).unref();
       }
     }

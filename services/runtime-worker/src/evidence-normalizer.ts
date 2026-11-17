@@ -28,7 +28,7 @@ function isSecretKey(key: string): boolean {
   return SECRET_KEY.test(normalized);
 }
 
-function redactString(value: string): { value: string; changed: boolean } {
+export function redactString(value: string): { value: string; changed: boolean } {
   const redacted = value
     .replace(BEARER_VALUE, "Bearer [REDACTED]")
     .replace(PROVIDER_KEY, "$1-[REDACTED]")

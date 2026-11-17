@@ -12,6 +12,13 @@ export function withoutNegatedReviewRequests(value: string): string {
   return value.replace(/(?:\b(?:do not|don't|never|no|without|avoid)\b|不要|无需|不需要|没有|禁止|勿|无)[^.!?;,\n。！？；，]{0,48}(?:\b(?:reviewers?|reviews?|audit|quality\s+gate)\b|审核|审查|评审|复核|验收|返工|质量关卡)/giu, "");
 }
 
+/** A requested execution plan awaits review; quoted source text grants no work. */
+export function hasExecutionProposalConfirmationRequest(value: string): boolean {
+  const request = value.split(/(?:正文|原文|这段话|这句话)[^。！？;；\n:：]{0,40}[:：]|(?:把|将)\s*(?:下面|以下)(?:的)?(?:原文|正文|文本|文字|内容)[^\n]{0,160}\n|(?:^|\n)[ \t]*(?:```|~~~|>|[“‘「])/u, 1)[0] || "";
+  if (!/执行(?:节点的)?(?:提案|计划|方案)|\b(?:dag|workflow)\b|工作流|并行(?:调研|研究|执行)/iu.test(request)) return false;
+  return /(?:^|[。！？;；:：\n])\s*(?:请(?:帮我)?|帮我|麻烦(?:你)?)?\s*(?:先)?(?:创建|生成|起草|提出)[^。！？;；\n,，“”‘’"'「」《》]{0,96}(?:执行(?:节点的)?(?:提案|计划|方案)|提案)\s*(?:供(?:我|人工)(?:确认|审批|批准)|[,，]?\s*(?:等(?:待)?(?:我|人工)(?:确认|审批|批准)|(?:我|人工)(?:确认|审批|批准)后(?:再)?(?:开始|执行|启动)))/u.test(request);
+}
+
 /** Detect durable fan-out wording without importing policy or storage code. */
 export function hasCountedAgentAssignmentRequest(value: string | null | undefined): boolean {
   const text = typeof value === "string" ? value : "";

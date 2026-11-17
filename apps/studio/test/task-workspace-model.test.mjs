@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { readFileSync } from "node:fs";
 import {
   agentDagGateResolutionPayload,
   agentStepInspectionPresentation,
@@ -36,6 +37,7 @@ import {
   taskWorkspaceDefaultRailTab,
   taskWorkspaceRailTabs,
   upsertTaskInventoryMission,
+  reconcileDelegatedTaskInventory,
 } from "../src/task-workspace-model.js";
 
 test("main Conversation execution cards project DAG nodes and preserve Agent drill-down identity", () => {
@@ -454,7 +456,7 @@ test("review-ready DAG proposals remain visible when capability gaps block confi
     status: "draft",
     metadata: {
       intent_conformance: { status: "failed" },
-      intent_conformance_evaluator_version: "parallel-phase-overview-v6",
+      intent_conformance_evaluator_version: "file-and-model-constraints-v9",
     },
   }), {
     visible: true,
@@ -465,6 +467,14 @@ test("review-ready DAG proposals remain visible when capability gaps block confi
     title: "Execution plan needs revision",
     detail: "Update the execution plan to resolve the current validation issues before it can start.",
   });
+});
+
+test("Studio and server agree on the plan validation version used for safe rechecks", () => {
+  const version = source => source.match(/DAG_INTENT_CONFORMANCE_EVALUATOR_VERSION = "([^"]+)"/)?.[1];
+  const studio = version(readFileSync(new URL("../src/task-workspace-model.js", import.meta.url), "utf8"));
+  const server = version(readFileSync(new URL("../../../services/control-plane/src/orchestration-protocol.ts", import.meta.url), "utf8"));
+  assert.ok(studio);
+  assert.equal(studio, server);
 });
 
 test("conversation stays pinned based on its position before a large stream update", () => {
@@ -493,6 +503,21 @@ test("fresh task details replace stale planning state in the sidebar inventory",
   assert.equal(refreshed[0].status, "waiting_human");
   assert.equal(refreshed[0].mission_snapshot.missionStatusLabel, "Waiting");
   assert.equal(stale[0].status, "planning");
+});
+
+test("parent snapshots refresh existing child task badges using canonical Session status", () => {
+  const stale = [{ session_id: "child", status: "waiting_human", title: "Research", hidden: true },
+    { session_id: "unrelated", status: "running" }];
+  const updated = reconcileDelegatedTaskInventory(stale, [
+    { child_session_id: "child", status: "waiting_human", child_session_status: "completed" },
+    { child_session_id: "not-opened", child_session_status: "completed" },
+    { child_session_id: "unrelated", status: "completed" },
+  ]);
+  assert.equal(updated.length, 2);
+  assert.deepEqual(updated[0], { ...stale[0], status: "completed" });
+  assert.equal(updated[1], stale[1]);
+  assert.equal(stale[0].status, "waiting_human");
+  assert.equal(reconcileDelegatedTaskInventory(updated, [{ child_session_id: "child", status: "completed", child_session_status: "running" }])[0].status, "running");
 });
 
 test("run book projects graph assignments and durable Agent activity without message deltas", () => {
@@ -1314,4 +1339,12 @@ test("canonical runtime facts drive Agent model and token presentation without c
   const runbook = buildTaskRunbook(detail);
   assert.equal(runbook.steps.find((step) => step.step_id === "work")?.model, "gpt-5.6-luna");
   assert.equal(runbook.steps.find((step) => step.step_id === "work")?.usage?.total_tokens, 345);
+});
+test("delegation snapshot retains a 649-event execution history and only the latest reasoning summary", () => {
+  const events = Array.from({ length: 649 }, (_, i) => ({ event_id: `e-${i}`, sequence: i + 1, type: i === 0 ? "task.assigned" : "tool.completed" }));
+  events.push({ event_id: "r1", sequence: 650, type: "agent.reasoning.delta" }, { event_id: "r2", sequence: 651, type: "agent.reasoning.delta" });
+  const [merged] = mergeAgentDelegationSnapshots([{ dag_id: "d", node_id: "n", agent_run_id: "r", events: [] }], [{ dag_id: "d", node_id: "n", agent_run_id: "r", events }]);
+  assert.equal(merged.events.length, 650);
+  assert.equal(merged.events[0].type, "task.assigned");
+  assert.deepEqual(merged.events.filter(e => e.type === "agent.reasoning.delta").map(e => e.sequence), [651]);
 });

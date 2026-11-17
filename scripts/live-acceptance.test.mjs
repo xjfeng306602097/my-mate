@@ -112,6 +112,14 @@ test("live acceptance extracts the actual failure from Node TAP output", async (
   );
 });
 
+test("live acceptance extracts multiline TAP diagnostics and redacts them without stack noise", async () => {
+  const result = await runLiveAcceptance({ manifest, env: { MY_MATE_LIVE_PROVIDERS: "codex", OPENAI_API_KEY: "private-configured-value" },
+    async execute() { return { exitCode: 1, stdout: "TAP version 13\nnot ok 1 - native provider\n  error: |-\n    HTTP 401 rejected\n    token=private-configured-value\n  code: provider_authentication_required\n  stack: |-\n    private stack noise\n" }; },
+  });
+  assert.match(result.lanes[0].error, /HTTP 401 rejected/u);
+  assert.doesNotMatch(result.lanes[0].error, /private-configured-value|private stack noise|TAP version/u);
+});
+
 test("live acceptance rejects successful exits without verified native evidence", async () => {
   for (const evidence of [null, {}, {
     scenario: "workspace_tool_usage", output_verified: true, native_evidence_count: 1,

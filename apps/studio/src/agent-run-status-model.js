@@ -45,3 +45,9 @@ export function agentDelegationStatusFromEvent(currentStatus, event = {}) {
   if (type === "task.assigned" && ["", "draft", "queued"].includes(String(currentStatus || ""))) return "accepted";
   return String(currentStatus || "queued");
 }
+// Only the newest reasoning summary is displayed; retain the useful execution log.
+export function compactAgentRunEvents(events = [], limit = 2000) {
+  const ordered = [...events].sort((a, b) => Number(a?.sequence || 0) - Number(b?.sequence || 0));
+  const latest = ordered.findLast(event => event?.type === "agent.reasoning.delta");
+  return ordered.filter(event => event?.type !== "agent.reasoning.delta" || event === latest).slice(-limit);
+}

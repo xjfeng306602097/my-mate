@@ -1,4 +1,4 @@
-import { TURN_CONTEXT_HEADER } from "../src/context-turn-header.js";
+import { TURN_CONTEXT_HEADER, TURN_DIRECTIVE_HEADER, TURN_MEMORY_HEADER } from "../src/context-turn-header.js";
 /**
  * Every server-authored instruction in a provider request body: the system
  * prefix (OpenAI system messages, Anthropic `system`, Responses `instructions`)
@@ -14,6 +14,16 @@ export function providerInstructionText(body: Record<string, unknown>): string {
     textOf(body.system),
     textOf(body.instructions),
     ...messages.filter((message) => message.role === "system").map((message) => textOf(message.content)),
-    ...messages.filter((message) => message.role === "user" && textOf(message.content).startsWith(TURN_CONTEXT_HEADER)).map((message) => textOf(message.content)),
+    ...messages.filter((message) => message.role === "user" && [TURN_CONTEXT_HEADER, TURN_DIRECTIVE_HEADER, TURN_MEMORY_HEADER].some((header) => textOf(message.content).startsWith(header))).map((message) => textOf(message.content)),
   ].filter(Boolean).join("\n");
+}
+
+/** The latest user-role message that a person wrote, skipping server-authored turn blocks. */
+export function latestRealUserMessage<T extends { role?: string; content?: unknown }>(messages: T[]): T | undefined {
+  const text = (content: unknown): string => typeof content === "string"
+    ? content
+    : Array.isArray(content) ? content.map((part) => String((part as { text?: unknown })?.text ?? "")).join("") : "";
+  return messages.filter((message) => message.role === "user")
+    .filter((message) => ![TURN_CONTEXT_HEADER, TURN_DIRECTIVE_HEADER, TURN_MEMORY_HEADER].some((header) => text(message.content).startsWith(header)))
+    .at(-1);
 }

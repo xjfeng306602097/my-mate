@@ -1,0 +1,28 @@
+{
+  "instance_id": "local-py-empty-average",
+  "problem_statement": "stats.average in stats.py raises ZeroDivisionError for an empty list. It should return 0.0 for an empty list and keep returning the arithmetic mean otherwise.",
+  "test_command": [
+    "python",
+    "-m",
+    "unittest",
+    "{tests}"
+  ],
+  "fail_to_pass": [
+    "test_stats.TestAverage.test_empty"
+  ],
+  "pass_to_pass": [
+    "test_stats.TestAverage.test_mean"
+  ],
+  "fixture_files": {
+    "stats.py": "def average(values):\n    return sum(values) / len(values)\n",
+    "test_stats.py": "import unittest\nfrom stats import average\n\n\nclass TestAverage(unittest.TestCase):\n    def test_mean(self):\n        self.assertEqual(average([1, 2, 3]), 2)\n\n    def test_empty(self):\n        self.assertEqual(average([]), 0.0)\n\n\nif __name__ == '__main__':\n    unittest.main()\n"
+  },
+  "reference_operations": [
+    {
+      "kind": "replace",
+      "path": "stats.py",
+      "old_text": "    return sum",
+      "new_text": "    if not values:\n        return 0.0\n    return sum"
+    }
+  ]
+}

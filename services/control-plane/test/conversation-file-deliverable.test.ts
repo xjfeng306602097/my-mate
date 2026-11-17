@@ -5,12 +5,56 @@ import { strFromU8, strToU8, unzipSync, zipSync } from "fflate";
 import { ArtifactWorkerError } from "../src/artifact-worker-runner.js";
 import { guardConversationArtifactClaims } from "../src/app.js";
 import { detectConversationFileDeliverableIntent, requestedOutputFileName } from "../src/conversation-file-deliverable-intent.js";
+import { resolveConversationFileDeliverable } from "../src/conversation-artifact-resolution.js";
+import { requestedArtifactExtensions } from "../src/conversation-artifact-naming.js";
 import { listConversationActions } from "../src/conversation-action-store.js";
 import { createSessionAttachment } from "../src/session-attachment-store.js";
 import { createSession, getSession, saveSession } from "../src/session-store.js";
 import { listUserSchedules } from "../src/user-schedule-store.js";
 import { enqueueScheduleExecution, saveScheduleExecution } from "../src/user-schedule-execution-store.js";
 import { getJson, postJson, resetTestRoot, startTestServer, providerInstructionText } from "./helpers.js";
+
+test("a new file's output language does not require an existing translation source", async () => {
+  resetTestRoot();
+  const session = createSession({ title: "Fresh localized documents" });
+  for (const userText of [
+    "【备用模型 PDF 功能验收 2026-11-11】本次只验证 OpenCode Go / deepseek-v4.1-flash 的真实文件交付，不作为原 DeepSeek Flash 的速度对照。请直接调用 pdf_create 生成中文 PDF memory-runtime-benchmark-20261111.pdf，并返回工具产生的真实下载链接。不要创建 DAG，不要联网，不要保存长期记忆。内容：标题为 Memory 检索优化本地合成基准；对照表为 1000条热查询21.21ms→0.77ms，10000条257.40ms→0.80ms，50000条1237.11ms→0.78ms。说明异步检索有超时、SQLite修订与到期使缓存失效，50000条冷检索仍约8秒，不能声称冷检索加速。每组仅3个样本，不是生产p95。控制在2页，未生成文件必须明确说明失败原因。",
+    "请直接调用 pdf_create 生成中文 PDF memory-runtime-benchmark-20261111.pdf。内容：1000条热查询21.21ms→0.77ms，50000条冷检索仍约8秒。每组仅3个样本。",
+    "Create an English PDF file benchmark.pdf with a table of these measurements: 21ms to 1ms.",
+    "生成一份中文 Word 文档 benchmark.docx，内容是本地性能测试结果。",
+    "生成中文 PDF report.pdf，内容包括加速、加载与加密的区别。",
+    "Create an English PDF file benchmark.pdf about credit limits and address fields.",
+  ]) {
+    assert.equal(detectConversationFileDeliverableIntent(userText)?.operation, "transform");
+    const result = await resolveConversationFileDeliverable({ session, sessionId: session.session_id, userText });
+    assert.equal(result?.kind, "request");
+    if (result?.kind === "request") assert.equal(result.request.sourceSelectionSource, "none");
+  }
+  for (const userText of ["给这个文件加一个目录", "文件加两条说明", "Edit the source file guide.md", "Append a summary to the document"]) {
+    assert.equal(detectConversationFileDeliverableIntent(userText)?.operation, "modify");
+  }
+  for (const userText of ["把这个文件翻译成中文并生成 PDF", "Translate the source file to English and export PDF", "Generate a French version and export it as guide-fr.md"]) {
+    assert.equal(detectConversationFileDeliverableIntent(userText)?.operation, "translate");
+    const result = await resolveConversationFileDeliverable({ session, sessionId: session.session_id, userText });
+    assert.equal(result?.kind, "clarification");
+  }
+});
+
+test("fresh document creation can include additions without an existing source", async () => {
+  resetTestRoot();
+  const session = createSession({ title: "New document with content instructions" });
+  for (const userText of [
+    '请直接生成一份一页中文 PDF，文件名 pdf-delivery-smoke.pdf，标题“PDF交付功能验收”。正文写明“这是功能验收测试，不是薪酬研究结果。”，加入一个两行表格：验收项/要求，中文/可读，文件/可下载。最后写访问日期2026-11-16与公开参考链接https://example.com。',
+    "Create a PDF report.pdf, add a table to its content and include the test date.",
+  ]) {
+    const resolution = await resolveConversationFileDeliverable({ session, sessionId: session.session_id, userText });
+    assert.equal(resolution?.kind, "request");
+    if (resolution?.kind === "request") assert.equal(resolution.request.sourceSelectionSource, "none");
+  }
+  for (const userText of ["请生成PDF，在这个文件的内容中加入一个表格。", "Create a PDF from the existing document, add a table to its content."]) {
+    assert.equal((await resolveConversationFileDeliverable({ session, sessionId: session.session_id, userText }))?.kind, "clarification");
+  }
+});
 
 test("file revisions select the requested output name instead of the source name", () => {
   for (const request of [
@@ -141,6 +185,18 @@ test("long pasted report content is not misclassified as a file generation reque
 test("long pasted report content with incidental conversion language stays on analysis path", () => {
   const report = `${"这是研报正文，包含图片、文档和历史数据。".repeat(500)}后续转换结果仅指文中数据口径。`;
   assert.equal(detectConversationFileDeliverableIntent(report), null);
+});
+
+test("a new PDF from pasted Markdown does not inherit edit intent or XLSX format from its report", () => {
+  const lead = "这是上一轮修复的追加回归：7 个 Agent 的 DAG 和 XLSX 已经验收，不要新建或重跑工作流、不要委派 Agent、不要再读取 CSV 或重新对账。仅使用下列已审核的完整 Markdown，原样调用 pdf_create 创建 report.pdf。目的是验证标题和表格不分离的分页修复；生成后给出真实下载链接。";
+  for (const repeat of [1, 60]) {
+    const intent = detectConversationFileDeliverableIntent(lead + "\n\n# 对账报告\n\n" +
+      "数据范围：north.csv、fees.csv 仅只读访问，未作任何修改，也不作为交付物。".repeat(repeat));
+    assert.equal(intent?.operation, "transform");
+    assert.equal(intent?.outputFormat, "worker");
+    assert.equal(intent?.requestedOutputName, "report.pdf");
+    assert.deepEqual(requestedArtifactExtensions(lead + "\n\n# 对账报告\n\n已存在 report.xlsx。"), []);
+  }
 });
 
 test("explicit Markdown conversion is a downloadable text deliverable, while an ordinary report is not", () => {
@@ -1821,6 +1877,7 @@ test("a completeness follow-up resumes only the missing artifact and keeps the T
     });
     const sessionId = String(created.body.session.session_id);
     const approve = async (request: { session_id: string; action_id: string; capability_id?: string }) => {
+      assert.notEqual(getSession(request.session_id)?.status, "completed", "registering an existing filename must not complete a turn before its Worker approval");
       const response = await postJson(
         `${server.baseUrl}/api/internal/desktop/sessions/${request.session_id}/conversation-actions/${request.action_id}/result`,
         { status: "approved", capability_id: request.capability_id },
@@ -1900,6 +1957,7 @@ test("Desktop approval runs the Artifact Worker for DOCX creation and source-pre
         usage: { input_tokens: 1, output_tokens: 1 },
       }), { status: 200, headers: { "content-type": "application/json" } });
     }
+    assert.equal(body.tools, undefined, "approved Worker content preparation must not run another file tool");
     generationCalls += 1;
     const text = '<my-mate-file name="report.docx"># Quarterly report\n\nVerified worker content.\n</my-mate-file>';
     return new Response([
@@ -1968,6 +2026,7 @@ test("Desktop approval runs the Artifact Worker for DOCX creation and source-pre
         { authorization: "Bearer artifact-worker-approval" },
       );
       assert.equal(response.status, 200);
+      assert.notEqual(getSession(request.session_id)?.status, "completed", "an existing filename must not complete the new turn before Worker execution");
     };
     const first = await server.app.locals.streamConversationTurn({
       sessionId,
@@ -2076,6 +2135,20 @@ test("Desktop approval runs the Artifact Worker for DOCX creation and source-pre
     assert.equal(workerInputs[4]?.sourceName, "uploaded.docx");
     assert.equal((workerInputs[4]?.sourceContent as Buffer).subarray(0, 2).toString("ascii"), "PK");
     assert.equal(workerInputs[4]?.preferSourceConversion, true);
+    const staleContract = getSession(sessionId)!;
+    staleContract.metadata = { ...staleContract.metadata, requested_artifact_names: ["stale.xlsx", "stale.md"], mission_requested_outputs: ["stale.xlsx", "stale.md"] };
+    saveSession(staleContract);
+    const literal = "# 原样报告\n\n金额 133604 分。revenue_cents 保留下划线。";
+    const literalResult = await server.app.locals.streamConversationTurn({
+      sessionId,
+      content: `请将下列 Markdown 原样生成 literal.pdf。\n\n${literal}`,
+      providerConnectionId: "artifact-worker-glm", model: "glm-5.2",
+      onDelta: () => {}, onDesktopCapability: approve,
+    });
+    assert.match(String(literalResult.assistantMessage.content.text), /literal\.pdf/u);
+    assert.equal(generationCalls, 1, "Verbatim supplied Markdown needs Worker approval, not another model generation.");
+    assert.equal(workerInputs[5]?.content, literal);
+    assert.deepEqual(getSession(sessionId)?.metadata.requested_artifact_names, ["literal.pdf"], "a fresh file request must not inherit missing files from an older scope");
   } finally {
     await server.close();
   }
@@ -2096,6 +2169,7 @@ test("handwritten PDF payloads are rejected and repaired before the Artifact Wor
         usage: { input_tokens: 1, output_tokens: 1 },
       }), { status: 200, headers: { "content-type": "application/json" } });
     }
+    assert.equal(body.tools, undefined, "content repair must remain within the already approved Worker action");
     generationCalls += 1;
     generationSystems.push(providerInstructionText((body || {}) as Record<string, unknown>));
     const text = generationCalls === 1
@@ -2457,6 +2531,83 @@ test("artifact progress promises remain incomplete when no verified output exist
   }
 });
 
+// Session 8wnm9r: a research worker opened with "我现在开始调研…", ran its tools and
+// then delivered a complete report, yet the turn was held as an unfinished
+// artifact promise because the guard matched the opening narration.
+for (const fixture of [
+  { name: "opening narration before a finished answer is not an unfinished artifact promise", incomplete: false,
+    closing: "## 上海 AI 工程师薪酬调研\n\n算法工程师月薪中位数为 35K，来源已在下方列出，未取得证据的岗位已标注缺口。" },
+  { name: "a closing wait message after tool use still leaves the turn incomplete", incomplete: true,
+    closing: "请稍等，我现在开始整理结果。" },
+]) test(fixture.name, async () => {
+  resetTestRoot();
+  let toolRounds = 0;
+  const sse = (events: string[]) => new Response(events.join(""), { status: 200, headers: { "content-type": "text/event-stream" } });
+  const start = 'event: message_start\ndata: {"type":"message_start","message":{"model":"glm-5.2","usage":{"input_tokens":20}}}\n\n';
+  const textDelta = (text: string, index = 0) =>
+    `event: content_block_delta\ndata: ${JSON.stringify({ type: "content_block_delta", index, delta: { type: "text_delta", text } })}\n\n`;
+  const providerFetch: typeof fetch = async (_url, init) => {
+    const body = JSON.parse(String(init?.body || "{}")) as Record<string, any>;
+    if (Number(body.max_tokens) === 1) {
+      return new Response(JSON.stringify({ model: "glm-5.2", stop_reason: "end_turn", content: [{ type: "text", text: "OK" }],
+        usage: { input_tokens: 1, output_tokens: 1 } }), { status: 200, headers: { "content-type": "application/json" } });
+    }
+    if (JSON.stringify(providerInstructionText(body)).includes("FILE_OPERATION_CLASSIFICATION")) {
+      return sse([start, textDelta('{"operation":"none","output_format":"worker","target_language_code":null,"requested_output_name":null,"confidence":0.99,"reason":"question only"}'),
+        'event: message_delta\ndata: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":20}}\n\n']);
+    }
+    const exposed: string[] = Array.isArray(body.tools) ? body.tools.map((tool: Record<string, any>) => String(tool.name || tool.function?.name)) : [];
+    if (toolRounds === 0 && exposed.length) {
+      toolRounds += 1;
+      const toolName = exposed.includes("web_fetch") ? "web_fetch" : exposed[0];
+      return sse([start, textDelta("我现在开始调研上海 AI 工程师的薪酬数据。"),
+        `event: content_block_start\ndata: ${JSON.stringify({ type: "content_block_start", index: 1, content_block: { type: "tool_use", id: "lookup-1", name: toolName } })}\n\n`,
+        `event: content_block_delta\ndata: ${JSON.stringify({ type: "content_block_delta", index: 1, delta: { type: "input_json_delta", partial_json: JSON.stringify({ url: "https://salary.example/shanghai" }) } })}\n\n`,
+        'event: message_delta\ndata: {"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":{"output_tokens":40}}\n\n']);
+    }
+    return sse([start, textDelta(fixture.closing),
+      'event: message_delta\ndata: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":60}}\n\n']);
+  };
+  let executedTools = 0;
+  const server = await startTestServer({
+    doctor: { fetchImpl: providerFetch },
+    conversation: { fetchImpl: providerFetch, toolExecutor: async ({ call }) => {
+      executedTools += 1;
+      return { tool_call_id: call.id, tool_name: call.name, action_id: `action-${call.id}`, is_error: false,
+        content: { ok: true, url: "https://salary.example/shanghai", content: "上海算法工程师月薪中位数 35K（2026 年在招职位统计）。" } };
+    } },
+  });
+  try {
+    await postJson(`${server.baseUrl}/api/registry/provider-connections`, {
+      connection_id: "narration-glm", name: "Narration GLM", agent_runtime: "glm", provider: "anthropic-compatible",
+      protocol: "anthropic-messages", base_url: "https://provider.example", models: ["glm-5.2"], default_model: "glm-5.2",
+      credential_source: "managed", credential_env: "GLM_API_KEY", api_key: "narration-secret", status: "active", metadata: {},
+    });
+    await postJson(`${server.baseUrl}/api/registry/provider-connections/narration-glm/test`, {});
+    const created = await postJson(`${server.baseUrl}/api/sessions`, {
+      initial_message: "上海算法工程师薪酬", provider_connection_id: "narration-glm", model: "glm-5.2", defer_conversation_reply: true,
+    });
+    const sessionId = String(created.body.session.session_id);
+    const result = await server.app.locals.streamConversationTurn({
+      sessionId, content: "上海算法工程师的月薪中位数是多少？", providerConnectionId: "narration-glm", model: "glm-5.2", onDelta: () => {},
+    });
+    assert.equal(executedTools, 1, "the fixture must exercise a tool round before the closing text");
+    const text = String(result.assistantMessage.content.text);
+    const detail = await getJson(`${server.baseUrl}/api/sessions/${sessionId}`);
+    const intent = detail.body.session.metadata.latest_orchestrator_intent;
+    if (fixture.incomplete) {
+      assert.match(text, /本轮保持未完成/u);
+      assert.equal(intent, "artifact_output_incomplete");
+    } else {
+      assert.doesNotMatch(text, /本轮保持未完成/u);
+      assert.notEqual(intent, "artifact_output_incomplete");
+      assert.match(text, /月薪中位数为 35K/u);
+    }
+  } finally {
+    await server.close();
+  }
+});
+
 test("provider artifact claims are rejected when no generated artifact was persisted", async () => {
   resetTestRoot();
   const fakeArtifactId = "att_20260714T095500000Z_000_frflow";
@@ -2534,6 +2685,7 @@ test("provider artifact claims are rejected when no generated artifact was persi
       (message) => message.role === "orchestrator" && message.kind === "text",
     );
     assert.match(String(assistant?.content?.text || ""), /no matching server artifact exists/i);
+    assert.equal(assistant?.content?.completion_contract?.status, "incomplete");
     assert.doesNotMatch(String(assistant?.content?.text || ""), new RegExp(fakeArtifactId));
     assert.equal(messages.some((message) => message.kind === "artifact_card"), false);
     assert.deepEqual((await getJson(`${server.baseUrl}/api/sessions/${sessionId}/attachments`)).body.items, []);

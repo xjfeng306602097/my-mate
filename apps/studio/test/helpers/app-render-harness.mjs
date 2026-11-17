@@ -1,4 +1,5 @@
 import * as workflowGateView from "../../src/workflow-gate-view.js";
+import { steeringTarget, queueControlError, queueAfterSyncError, updateConversationSendButtons, createQueuedConversationMessage } from "../../src/conversation-queue-client.js";
 import { renderScheduledTaskControl } from "../../src/schedule-manager-view.js";
 import * as taskStatusVocabulary from "../../src/task-status-vocabulary.js";
 // Component-level render harness for apps/studio/src/app.js.
@@ -25,9 +26,12 @@ import vm from "node:vm";
 import * as taskResultsView from "../../src/task-results-view.js";
 import * as workflowReworkView from "../../src/workflow-rework-view.js";
 import * as workflowSaveModel from "../../src/workflow-save-model.js";
+import * as executionDeliverablesModel from "../../src/execution-deliverables-model.js";
+import { reconcileDelegatedTaskInventory } from "../../src/task-workspace-model.js";
 import * as proposalModelChoiceModel from "../../src/proposal-model-choice-model.js";
 import * as memoryWorkspaceView from "../../src/memory-workspace-view.js";
 import * as memoryWorkspaceActions from "../../src/memory-workspace-actions.js";
+import { renderAgentDefinitionEditor as renderAgentDefinitionEditorView } from "../../src/agent-editor-view.js";
 import * as memorySettingsActions from "../../src/memory-settings-actions.js";
 import { renderConversationWorkflowLinks, renderConversationWorkflowPicker, renderSessionWorkflowHistory } from "../../src/session-workflow-history.js";
 
@@ -329,8 +333,8 @@ export function createAppRenderHarness({ functions, exclude = [], globals = {}, 
 
   const code = wanted.map((name) => index.get(name).source).join("\n\n");
   const hostGlobal = globalThis;
-  const target = { state, ...taskStatusVocabulary, ...workflowGateView, ...taskResultsView, ...workflowReworkView, ...workflowSaveModel, ...proposalModelChoiceModel, ...memoryWorkspaceView, ...memorySettingsActions,
-    ...memoryWorkspaceActions, renderConversationWorkflowLinks, renderConversationWorkflowPicker, renderSessionWorkflowHistory, ...globals };
+  const target = { state, steeringTarget, queueControlError, queueAfterSyncError, updateConversationSendButtons, createQueuedConversationMessage, ...taskStatusVocabulary, ...workflowGateView, ...taskResultsView, ...workflowReworkView, ...workflowSaveModel, ...executionDeliverablesModel, ...proposalModelChoiceModel, ...memoryWorkspaceView, ...memorySettingsActions,
+    ...memoryWorkspaceActions, renderAgentDefinitionEditorView, reconcileDelegatedTaskInventory, renderConversationWorkflowLinks, renderConversationWorkflowPicker, renderSessionWorkflowHistory, ...globals };
   const sandbox = new Proxy(target, {
     has: () => true,
     get(current, key) {

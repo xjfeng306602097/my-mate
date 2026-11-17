@@ -246,12 +246,15 @@ export async function evaluateMemoryRetrievalQuality(input: {
     workspace_id: item.search.workspaceId,
     scope_kind: item.search.scopeKind,
     scope_id: item.search.scopeId,
-  })), input.thresholds);
+  })), { ...input.thresholds, minCases: 1, minExpectedMemories: 1 });
   const findings: HarnessQualityFinding[] = [
+    { id: "corpus", passed: funnel.checks.case_count && funnel.checks.expected_count, detail: `cases=${input.cases.length}; requires at least one case and expected memory` },
     { id: "precision", passed: funnel.checks.precision, detail: `precision=${funnel.precision}` },
     { id: "recall", passed: funnel.checks.recall, detail: `recall=${funnel.recall}` },
     { id: "expiry", passed: funnel.checks.expiry, detail: `expiry_leak_rate=${funnel.expiry_leak_rate}` },
     { id: "scope", passed: funnel.checks.scope, detail: `scope_violation_rate=${funnel.scope_violation_rate}` },
+    { id: "eligibility", passed: funnel.checks.eligibility, detail: `ineligible_retrieval_rate=${funnel.ineligible_retrieval_rate}` },
+    { id: "metadata", passed: funnel.checks.metadata, detail: `metadata_missing_rate=${funnel.metadata_missing_rate}` },
   ];
   for (const { item, result } of results) {
     const actual = new Set(result.hits.map((hit) => hit.memory.memory_id));

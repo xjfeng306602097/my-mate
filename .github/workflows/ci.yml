@@ -125,6 +125,8 @@ jobs:
           - { module: apps/mobile, os: ubuntu-latest }
           - { module: apps/studio, os: ubuntu-latest }
           - { module: apps/desktop, os: windows-latest }
+          - { module: apps/desktop, os: ubuntu-latest }
+          - { module: apps/desktop, os: macos-latest }
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -154,6 +156,82 @@ jobs:
       - name: Test module
         if: matrix.module != 'apps/desktop'
         run: npm --prefix '${{ matrix.module }}' test
+      - name: Test standalone server collaboration and Memory
+        if: matrix.module == 'services/control-plane'
+        run: npm run test:e2e
+      - name: Verify harness delivery benchmark pipeline
+        if: matrix.module == 'services/control-plane'
+        run: npm --prefix services/control-plane run bench -- --suite local --fixture reference --require-delivery --run-id ci-reference
+      - name: Upload server acceptance evidence
+        if: always() && matrix.module == 'services/control-plane'
+        uses: actions/upload-artifact@v4
+        with:
+          name: server-e2e-${{ github.sha }}
+          path: output/standalone-multi-agent-e2e/
+          if-no-files-found: warn
+          retention-days: 14
+      - name: Upload harness delivery benchmark evidence
+        if: always() && matrix.module == 'services/control-plane'
+        uses: actions/upload-artifact@v4
+        with:
+          name: harness-bench-${{ github.sha }}
+          path: output/bench/ci-reference/
+          if-no-files-found: error
+          retention-days: 14
+
+  native-workspace-boundaries:
+    name: Native workspace boundaries / ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    env:
+      MY_MATE_DESKTOP_CONTROL_DIR: ${{ runner.temp }}/my-mate-native-boundaries
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22.12.0
+          cache: npm
+          cache-dependency-path: |
+            packages/execution-runtime/package-lock.json
+            packages/shared-types/package-lock.json
+            services/control-plane/package-lock.json
+      - name: Install boundary test dependencies
+        shell: bash
+        run: |
+          npm ci --prefix packages/execution-runtime
+          npm ci --prefix packages/shared-types
+          npm ci --prefix services/control-plane
+          npm run build:protocol
+      - name: Verify native workspace authorization and file boundaries
+        working-directory: services/control-plane
+        shell: bash
+        run: |
+          set -o pipefail
+          evidence="../../output/native-workspace-boundaries/${{ runner.os }}"
+          mkdir -p "$evidence"
+          # macOS has no guarded writer: assert its fail-closed contract, and
+          # exclude the mutation replay scenario that requires a supported writer.
+          pattern='.*'
+          if [ '${{ runner.os }}' = 'macOS' ]; then
+            pattern='^(?!core Workspace mutations).*'
+          fi
+          node --experimental-sqlite --experimental-test-coverage --import tsx --test --test-force-exit --test-concurrency=1 \
+            --test-name-pattern="$pattern" \
+            test/workspace-binding.test.ts test/workspace-path-guard.test.ts \
+            test/tool-execution-policy.test.ts test/windows-guarded-write.test.ts \
+            2>&1 | tee "$evidence/boundaries.log"
+      - name: Upload native boundary evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: native-workspace-boundaries-${{ runner.os }}-${{ github.sha }}
+          path: output/native-workspace-boundaries/
+          if-no-files-found: warn
+          retention-days: 14
 
   verify:
     runs-on: ubuntu-latest

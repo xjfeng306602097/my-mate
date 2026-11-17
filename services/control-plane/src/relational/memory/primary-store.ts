@@ -17,6 +17,9 @@ import {
 
 type Row = Record<string, unknown>;
 const PRIMARY_PHASES = new Set(["relational_primary", "relational_only", "compatibility_removed"]);
+// All adapter callbacks are synchronous. Reuse this connection so composed
+// operations participate in the same transaction rather than opening a writer.
+let activeDatabase: RelationalDatabase | null = null;
 
 function databasePath(): string {
   return path.resolve(process.env.MY_MATE_SQLITE_PATH || path.join(DATA_DIR, "_storage", "control-plane.sqlite3"));
@@ -67,11 +70,19 @@ function assertReady(database: RelationalDatabase): boolean {
 }
 
 export function withMemoryRelationalPrimary<T>(operation: (database: RelationalDatabase) => T): T | undefined {
+  if (activeDatabase) return operation(activeDatabase);
   if (getJsonStorageBackendKind() !== "sqlite") return undefined;
   const target = databasePath();
   if (!fs.existsSync(target)) return undefined;
   const database = openRelationalDatabase(target);
-  try { return assertReady(database) ? operation(database) : undefined; } finally { database.close(); }
+  try {
+    if (!assertReady(database)) return undefined;
+    activeDatabase = database;
+    return operation(database);
+  } finally {
+    activeDatabase = null;
+    database.close();
+  }
 }
 
 export function isMemoryRelationalPrimaryAdapterActive(input: { readonly database: RelationalDatabase }): boolean {
@@ -155,11 +166,11 @@ export function listPrimaryMemories(workspaceId: string | null, filters: { statu
     if (filters.scopeKind) { clauses.push("scope_kind=?"); params.push(filters.scopeKind); }
     if (filters.scopeId) { clauses.push("scope_id=?"); params.push(filters.scopeId); }
     if (filters.kind) { clauses.push("kind=?"); params.push(filters.kind); }
-    if (filters.query?.trim()) { clauses.push("(lower(content) LIKE ? OR lower(tags_json) LIKE ?)"); const query = `%${filters.query.trim().toLowerCase()}%`; params.push(query, query); }
+    const query = filters.query?.trim().toLowerCase();
     return database.prepare(`SELECT * FROM memories${clauses.length ? ` WHERE ${clauses.join(" AND ")}` : ""} ORDER BY updated_at DESC, memory_id DESC`).all(...params)
       .flatMap((value) => {
         const record = readMemoryRowIfDecryptable(value);
-        return record ? [record] : [];
+        return record && (!query || record.content.toLowerCase().includes(query) || record.tags.some((tag) => tag.includes(query))) ? [record] : [];
       });
   });
 }
@@ -274,6 +285,13 @@ export function readPrimaryCoreMemorySnapshot(workspaceId: string, sessionId: st
   });
 }
 
+export function listAllPrimaryCoreMemorySnapshots(workspaceId: string): CoreMemorySnapshot[] | undefined {
+  return withMemoryRelationalPrimary((database) => database.prepare("SELECT * FROM memory_snapshots WHERE workspace_id=?").all(workspaceId).map((value) => {
+    const header = value as Row;
+    return snapshotFromRows(header, database.prepare("SELECT * FROM memory_snapshot_items WHERE snapshot_id=? ORDER BY ordinal").all(header.snapshot_id) as Row[]);
+  }));
+}
+
 export function writePrimaryCoreMemorySnapshot(snapshot: CoreMemorySnapshot): boolean {
   return writeRows((database) => {
     const encoded = encodedSnapshot(snapshot);
@@ -372,4 +390,57 @@ export function readPrimaryMemoryTierState(workspaceId: string, memoryId: string
 export function writePrimaryMemoryTierState(record: Record<string, unknown>): boolean { return writeRows((database) => database.prepare("INSERT INTO memory_tier_states(workspace_id,memory_id,tier,access_count,consecutive_hits,activation_score,last_accessed_at,last_promoted_at,last_demoted_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?) ON CONFLICT(workspace_id,memory_id) DO UPDATE SET tier=excluded.tier,access_count=excluded.access_count,consecutive_hits=excluded.consecutive_hits,activation_score=excluded.activation_score,last_accessed_at=excluded.last_accessed_at,last_promoted_at=excluded.last_promoted_at,last_demoted_at=excluded.last_demoted_at,updated_at=excluded.updated_at").run(record.workspace_id, record.memory_id, record.tier, record.access_count, record.consecutive_hits, record.activation_score, record.last_accessed_at, record.last_promoted_at, record.last_demoted_at, record.updated_at)); }
 export function readPrimaryMemoryOperationResult<T>(workspaceId: string, operationKind: string): T | null | undefined { return tableRow("SELECT result_json FROM memory_operation_results WHERE workspace_id=? AND operation_kind=? ORDER BY completed_at DESC LIMIT 1", [workspaceId, operationKind], (value) => parseJson(value.result_json, null)); }
 export function writePrimaryMemoryOperationResult(workspaceId: string, operationId: string, operationKind: string, result: unknown, completedAt: string): boolean { return writeRows((database) => database.prepare("INSERT OR REPLACE INTO memory_operation_results(operation_id,workspace_id,operation_kind,result_json,completed_at) VALUES(?,?,?,?,?)").run(operationId, workspaceId, operationKind, JSON.stringify(result), completedAt)); }
-export function purgePrimaryMemory(memoryId: string, workspaceId: string): Record<string, number> | undefined { return withMemoryRelationalPrimary((database) => database.transaction(() => { const changes = (name: string, sql: string, ...args: unknown[]) => { database.prepare(sql).run(...args); const value = row(database.prepare("SELECT changes() AS count").get()); return [name, Number(value?.count || 0)] as const; }; const candidateIds = database.prepare("SELECT candidate_id FROM memory_candidates WHERE target_memory_id=? OR committed_memory_id=?").all(memoryId, memoryId).map((value) => String((value as Row).candidate_id)); const shareIds = database.prepare("SELECT share_id FROM memory_shares WHERE source_workspace_id=? AND source_memory_id=?").all(workspaceId, memoryId).map((value) => String((value as Row).share_id)); const snapshotIds = database.prepare("SELECT DISTINCT snapshot_id FROM memory_snapshot_items WHERE memory_id=?").all(memoryId).map((value) => String((value as Row).snapshot_id)); const contextIds = database.prepare("SELECT DISTINCT context_id FROM memory_turn_context_items WHERE memory_id=?").all(memoryId).map((value) => String((value as Row).context_id)); for (const id of candidateIds) database.prepare("DELETE FROM memory_review_candidates WHERE candidate_id=?").run(id); database.prepare("DELETE FROM memory_review_commits WHERE memory_id=?").run(memoryId); for (const id of shareIds) database.prepare("DELETE FROM memory_share_targets WHERE share_id=?").run(id); database.prepare("UPDATE memories SET supersedes_memory_id=NULL WHERE supersedes_memory_id=?").run(memoryId); const output = Object.fromEntries([changes("candidate", "DELETE FROM memory_candidates WHERE target_memory_id=? OR committed_memory_id=?", memoryId, memoryId), changes("overlay", "DELETE FROM memory_overlays WHERE workspace_id=? AND memory_id=?", workspaceId, memoryId), changes("feedback", "DELETE FROM memory_feedback WHERE workspace_id=? AND memory_id=?", workspaceId, memoryId), changes("share", "DELETE FROM memory_shares WHERE source_workspace_id=? AND source_memory_id=?", workspaceId, memoryId), changes("conflict", "DELETE FROM memory_conflicts WHERE workspace_id=? AND target_memory_id=?", workspaceId, memoryId), changes("external_binding", "DELETE FROM memory_external_bindings WHERE workspace_id=? AND memory_id=?", workspaceId, memoryId), changes("tier", "DELETE FROM memory_tier_states WHERE workspace_id=? AND memory_id=?", workspaceId, memoryId)]); let snapshots = 0; for (const id of snapshotIds) { database.prepare("DELETE FROM memory_snapshot_items WHERE snapshot_id=?").run(id); database.prepare("DELETE FROM memory_snapshots WHERE snapshot_id=?").run(id); snapshots += 1; } let contexts = 0; for (const id of contextIds) { database.prepare("DELETE FROM memory_turn_context_items WHERE context_id=?").run(id); database.prepare("DELETE FROM memory_turn_contexts WHERE context_id=?").run(id); contexts += 1; } database.prepare("DELETE FROM memory_sources WHERE memory_id=?").run(memoryId); database.prepare("DELETE FROM memory_versions WHERE memory_id=?").run(memoryId); database.prepare("DELETE FROM memories WHERE memory_id=? AND workspace_id=?").run(memoryId, workspaceId); return { ...output, snapshot: snapshots, turn_context: contexts, memory: 1 }; })); }
+export function purgePrimaryMemory(memoryId: string, workspaceId: string): Record<string, number> | undefined {
+  return withMemoryRelationalPrimary((database) => database.transaction(() => {
+    const changes = (sql: string, ...args: unknown[]): number => {
+      database.prepare(sql).run(...args);
+      return Number(row(database.prepare("SELECT changes() AS count").get())?.count || 0);
+    };
+    const candidateIds = database.prepare("SELECT candidate_id FROM memory_candidates WHERE target_memory_id=? OR committed_memory_id=?").all(memoryId, memoryId) as Row[];
+    const shareIds = database.prepare("SELECT share_id FROM memory_shares WHERE source_workspace_id=? AND source_memory_id=?").all(workspaceId, memoryId) as Row[];
+    const snapshotIds = new Set(database.prepare("SELECT DISTINCT snapshot_id FROM memory_snapshot_items WHERE memory_id=?").all(memoryId).map((value) => String((value as Row).snapshot_id)));
+    const contextIds = new Set(database.prepare("SELECT DISTINCT context_id FROM memory_turn_context_items WHERE memory_id=?").all(memoryId).map((value) => String((value as Row).context_id)));
+    // Private snapshots store their entries only in the encrypted header.
+    for (const value of database.prepare("SELECT * FROM memory_snapshots WHERE workspace_id=? AND encrypted_payload_json IS NOT NULL").all(workspaceId)) {
+      const snapshot = snapshotFromRows(value as Row, []);
+      if ([...snapshot.entries, ...snapshot.project_entries].some((entry) => entry.memory_id === memoryId)) snapshotIds.add(snapshot.snapshot_id);
+    }
+    for (const value of database.prepare("SELECT * FROM memory_turn_contexts WHERE workspace_id=? AND encrypted_payload_json IS NOT NULL").all(workspaceId)) {
+      const context = contextFromRows(value as Row, []);
+      if (context.entries.some((entry) => entry.memory_id === memoryId)) contextIds.add(context.context_id);
+    }
+    let onboardings = 0;
+    for (const value of database.prepare("SELECT principal_id,committed_memory_ids_json FROM memory_onboardings WHERE workspace_id=?").all(workspaceId) as Row[]) {
+      if (parseJson<string[]>(value.committed_memory_ids_json, []).includes(memoryId)) {
+        onboardings += changes("DELETE FROM memory_onboardings WHERE workspace_id=? AND principal_id=?", workspaceId, value.principal_id);
+      }
+    }
+    for (const value of candidateIds) database.prepare("DELETE FROM memory_review_candidates WHERE candidate_id=?").run(value.candidate_id);
+    database.prepare("DELETE FROM memory_review_commits WHERE memory_id=?").run(memoryId);
+    for (const value of shareIds) database.prepare("DELETE FROM memory_share_targets WHERE share_id=?").run(value.share_id);
+    database.prepare("UPDATE memories SET supersedes_memory_id=NULL WHERE supersedes_memory_id=?").run(memoryId);
+    const output = {
+      candidate: changes("DELETE FROM memory_candidates WHERE target_memory_id=? OR committed_memory_id=?", memoryId, memoryId),
+      overlay: changes("DELETE FROM memory_overlays WHERE workspace_id=? AND memory_id=?", workspaceId, memoryId),
+      feedback: changes("DELETE FROM memory_feedback WHERE workspace_id=? AND memory_id=?", workspaceId, memoryId),
+      share: changes("DELETE FROM memory_shares WHERE source_workspace_id=? AND source_memory_id=?", workspaceId, memoryId),
+      conflict: changes("DELETE FROM memory_conflicts WHERE workspace_id=? AND target_memory_id=?", workspaceId, memoryId),
+      external_binding: changes("DELETE FROM memory_external_bindings WHERE workspace_id=? AND memory_id=?", workspaceId, memoryId),
+      tier: changes("DELETE FROM memory_tier_states WHERE workspace_id=? AND memory_id=?", workspaceId, memoryId),
+      access_event: changes("DELETE FROM memory_access_events WHERE workspace_id=? AND memory_id=?", workspaceId, memoryId),
+      onboarding: onboardings,
+    };
+    for (const id of snapshotIds) {
+      database.prepare("DELETE FROM memory_snapshot_items WHERE snapshot_id=?").run(id);
+      database.prepare("DELETE FROM memory_snapshots WHERE snapshot_id=?").run(id);
+    }
+    for (const id of contextIds) {
+      database.prepare("DELETE FROM memory_turn_context_items WHERE context_id=?").run(id);
+      database.prepare("DELETE FROM memory_turn_contexts WHERE context_id=?").run(id);
+    }
+    database.prepare("DELETE FROM memory_sources WHERE memory_id=?").run(memoryId);
+    database.prepare("DELETE FROM memory_versions WHERE memory_id=?").run(memoryId);
+    const memory = changes("DELETE FROM memories WHERE memory_id=? AND workspace_id=?", memoryId, workspaceId);
+    return { ...output, snapshot: snapshotIds.size, turn_context: contextIds.size, memory };
+  }));
+}

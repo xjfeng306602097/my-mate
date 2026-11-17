@@ -15,12 +15,16 @@ import type {
 import type { LocalHarnessResult } from "./local.js";
 import { completedToolResultsPrompt, workspaceContextPrompt } from "../workspace-context.js";
 import { artifactOutputPrompt } from "../artifact-collector.js";
+import { providerExecutionFailure } from "../provider-adapters/utils.js";
 
 const MAX_NATIVE_LINE_BYTES = 1024 * 1024;
 const SENSITIVE_ENV_NAME = /(?:KEY|SECRET|TOKEN|PASSWORD|_AUTH|_PAT|DATABASE_URL)/iu;
 const SAFE_BASE_ENV_NAMES = new Set([
   "PATH", "HOME", "USERPROFILE", "TEMP", "TMP", "TMPDIR", "LANG", "LC_ALL",
   "SYSTEMROOT", "COMSPEC", "PATHEXT", "WINDIR",
+  // Preserve configured certificate trust for Node/Python CLIs; do not inherit
+  // verification bypass flags or arbitrary runtime injection options.
+  "NODE_EXTRA_CA_CERTS", "SSL_CERT_FILE", "SSL_CERT_DIR",
 ]);
 
 function nowIso(): string {
@@ -219,8 +223,9 @@ async function executeCommand(input: {
       const stdout = captured.stdout.trim();
       const stderr = captured.stderr.trim();
       if (code !== 0) {
-        const detail = stderr || stdout || `terminated by ${signal || "unknown signal"}`;
-        reject(Object.assign(new Error(`Harness command exited with code ${code}: ${detail.slice(-2000)}`), { ...captured, code }));
+        const detail = [stderr, stdout].filter(Boolean).join("\n") || `terminated by ${signal || "unknown signal"}`;
+        const failure = providerExecutionFailure(Object.assign(new Error(`Harness command exited with code ${code}.`), { code }), detail, input.env);
+        reject(Object.assign(failure, captured, { exit_code: code }));
         return;
       }
       resolve({ ...captured, stdout, stderr });

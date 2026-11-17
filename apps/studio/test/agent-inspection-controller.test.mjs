@@ -79,6 +79,38 @@ function delegation(dagId, nodeId, runId, status = "running") {
   };
 }
 
+for (const status of ["completed", "running"]) {
+  test(`drawer loads the tail of a 649-event ${status} run before subscribing`, async () => {
+    const events = Array.from({ length: 649 }, (_, i) => ({ event_id: `e-${i + 1}`, sequence: i + 1, type: i === 648 ? "agent.completed" : "tool.completed" }));
+    const h = createHarness({ request: async url => url.includes("/inspection?")
+      ? { events: events.slice(0, 500), latest_event_sequence: 500, events_has_more: true }
+      : { items: events.slice(500), next_after_sequence: 649, has_more: false } });
+    h.detail.agent_delegations = [delegation("dag-a", "node-a", "run-a", status)];
+    h.controller.openInspection("dag-a", "node-a");
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(h.detail.agent_delegations[0].events.length, 649);
+    assert.equal(h.detail.agent_delegations[0].events.at(-1).type, "agent.completed");
+    if (status === "running") assert.match(h.sources[0].url, /after_sequence=649/);
+    else assert.equal(h.sources.length, 0);
+    h.controller.closeStream();
+  });
+}
+
+test("drawer ignores a page that arrives after switching nodes", async () => {
+  let resolvePage;
+  const h = createHarness({ request: async url => url.includes("/inspection?")
+    ? { events: [{ sequence: 1 }], latest_event_sequence: 1, events_has_more: true }
+    : new Promise(resolve => { resolvePage = resolve; }) });
+  h.detail.agent_delegations = [delegation("dag-a", "node-a", "run-a")];
+  h.controller.openInspection("dag-a", "node-a");
+  await new Promise(resolve => setImmediate(resolve));
+  h.controller.closeInspection();
+  resolvePage({ items: [{ sequence: 2 }], next_after_sequence: 2, has_more: false });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(h.detail.agent_delegations[0].events.length, 1);
+  assert.equal(h.sources.length, 0);
+});
+
 test("Agent inspection ignores a stale response after the selected DAG-node changes", async () => {
   const pending = new Map();
   const harness = createHarness({
@@ -175,4 +207,38 @@ test("Agent inspection exposes a retryable error and recovers in the same drawer
   assert.equal(harness.inspection.status, "ready");
   assert.equal(harness.inspection.error, "");
   assert.equal(harness.inspection.nodeId, "node-a");
+});
+
+for (const status of ["running", "completed"]) test(`Workflow Agent opens its own conversation directly (${status})`, async () => {
+  const opened = [];
+  const harness = createHarness({ openSession: async id => opened.push(id) });
+  harness.detail = { ...harness.detail, agent_delegations: [
+    { ...delegation("dag-other", "node-a", "run-other", status), child_session_id: "child-other" },
+    { ...delegation("dag-a", "node-a", "run-a", status), child_session_id: "child-a" },
+  ] };
+  await harness.controller.openConversation("dag-a", "node-a");
+  assert.deepEqual(opened, ["child-a"]);
+  assert.equal(harness.inspection.nodeId, "");
+  assert.equal(harness.requests.length, 0, "navigation does not need an intermediate inspection request");
+});
+
+test("queued Agent with no child conversation opens assignment details", async () => {
+  const opened = [];
+  const harness = createHarness({ openSession: async id => opened.push(id) });
+  harness.detail = { ...harness.detail, agent_delegations: [delegation("dag-a", "node-a", "", "queued")] };
+  await harness.controller.openConversation("dag-a", "node-a");
+  assert.deepEqual(opened, []);
+  assert.equal(harness.inspection.nodeId, "node-a");
+  assert.equal(harness.inspection.status, "ready");
+});
+
+test("a missing Workflow node never opens a different Workflow's same-name conversation", async () => {
+  const opened = [];
+  const harness = createHarness({ openSession: async id => opened.push(id) });
+  harness.detail = { ...harness.detail, agent_delegations: [
+    { ...delegation("dag-other", "node-a", "run-other", "completed"), child_session_id: "wrong-child" },
+  ] };
+  await harness.controller.openConversation("dag-a", "node-a");
+  assert.deepEqual(opened, []);
+  assert.equal(harness.inspection.status, "error");
 });

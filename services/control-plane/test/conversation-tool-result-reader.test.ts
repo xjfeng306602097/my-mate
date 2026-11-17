@@ -6,15 +6,42 @@ import test from "node:test";
 
 import { compactToolResultContent } from "../src/conversation-provider.js";
 import { executeConversationTool } from "../src/conversation-tools.js";
-import { completeConversationAction, createConversationAction } from "../src/conversation-action-store.js";
+import { completeConversationAction, createConversationAction, listConversationActions } from "../src/conversation-action-store.js";
 import { createSession } from "../src/session-store.js";
 import { createJsonStorageBackend, setJsonStorageBackend } from "../src/storage-backend.js";
 import { resetTestRoot } from "./helpers.js";
 import { dependencyResultFieldDigest } from "../src/dependency-result-content.js";
 import { boundedExecutionOutput } from "../src/execution-output.js";
-import { readConversationToolResultPage } from "../src/conversation-tool-result-reader.js";
+import { readConversationToolResultPage, resolvedToolResultPageFailureActionIds, ConversationToolResultReadError } from "../src/conversation-tool-result-reader.js";
 
 const MAX_PROVIDER_TOOL_CONTENT_BYTES = 20 * 1024;
+
+test("a mistyped digest is resolved only by a verified same-source same-page read", () => {
+  resetTestRoot();
+  const session = createSession({ title: "Digest correction" });
+  const source = persistedResult(session.session_id, { ok: true, content: "Verified source content." });
+  const args = { action_id: source.action_id, digest: "sha256:mistyped", page: 1 };
+  let failure!: ConversationToolResultReadError;
+  assert.throws(() => readConversationToolResultPage({ session, actionId: args.action_id, digest: args.digest, page: 1 }), error => {
+    assert.ok(error instanceof ConversationToolResultReadError);
+    failure = error;
+    assert.equal(error.details.digest, dependencyResultFieldDigest(source.result));
+    return true;
+  });
+  const receipt = completeConversationAction({ action: createConversationAction({ workspaceId: "default", sessionId: session.session_id,
+    toolCallId: "mistyped", toolName: "tool_result_read", arguments: args, riskLevel: "T0" }),
+    result: { ok: false, code: failure.code, ...failure.details }, errorCode: failure.code });
+  assert.equal(resolvedToolResultPageFailureActionIds(listConversationActions(session.session_id)).size, 0);
+  const correctedArgs = { ...args, digest: String(failure.details.digest) };
+  const result = readConversationToolResultPage({ session, actionId: correctedArgs.action_id, digest: correctedArgs.digest, page: 1 });
+  completeConversationAction({ action: createConversationAction({ workspaceId: "default", sessionId: session.session_id,
+    toolCallId: "corrected", toolName: "tool_result_read", arguments: correctedArgs, riskLevel: "T0" }), result });
+  const actions = listConversationActions(session.session_id);
+  assert.deepEqual([...resolvedToolResultPageFailureActionIds(actions)], [receipt.action_id]);
+  assert.equal(resolvedToolResultPageFailureActionIds(actions.filter(action => action.action_id !== source.action_id)).size, 0);
+  assert.equal(resolvedToolResultPageFailureActionIds(actions.map(action => action.action_id === receipt.action_id
+    ? { ...action, arguments: { ...action.arguments, page: 2 } } : action)).size, 0);
+});
 
 test("stored process output is digest-verified, stream-specific and Session-authorized", () => {
   resetTestRoot();

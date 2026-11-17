@@ -98,6 +98,27 @@ export function updateTaskChecklist(session: SessionRecord, args: Record<string,
   };
 }
 
+/**
+ * A Turn that finished leaves no step running. Models often write the final
+ * answer right after marking the last step in_progress and never send the
+ * closing update, so the stored checklist kept that step in_progress and any
+ * reader holding a snapshot from before the checkpoint completed showed it
+ * spinning for good (session i1ztlp). Only the given Session object is
+ * changed; the caller saves it. Pending steps stay pending: they were not done.
+ */
+export function settleTaskChecklist(session: SessionRecord): boolean {
+  const checklist = taskChecklistFromSession(session);
+  if (!checklist?.items.some((item) => item.status === "in_progress")) return false;
+  session.metadata = {
+    ...(session.metadata || {}),
+    task_checklist: {
+      items: checklist.items.map((item) => item.status === "in_progress" ? { ...item, status: "completed" as const } : item),
+      updated_at: nowIso(),
+    },
+  };
+  return true;
+}
+
 const GUIDE_STATUS: Record<TaskChecklistItemStatus, TaskGuideStepStatus> = {
   pending: "queued",
   in_progress: "working",

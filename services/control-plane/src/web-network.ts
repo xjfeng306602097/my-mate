@@ -125,6 +125,28 @@ async function systemLookup(hostname: string): Promise<ResolvedAddress[]> {
   return items.map((item) => ({ address: item.address, family: item.family as 4 | 6 }));
 }
 
+/**
+ * Behind a Fake-IP proxy every request and every redirect hop paid a DNS over
+ * HTTPS round trip (0.1 to 1 s in session i1ztlp), and one slow spell of the
+ * resolvers failed every search engine in a row. A verified public answer is
+ * reused for a few minutes, and for an hour when the resolvers cannot be
+ * reached. Connections stay pinned to the verified addresses either way, so
+ * this narrows the rebinding window rather than widening it. The cache is per
+ * resolver transport so an injected one never shares answers with the real one.
+ */
+const TRUSTED_DNS_FRESH_MS = 5 * 60_000;
+const TRUSTED_DNS_STALE_MS = 60 * 60_000;
+const TRUSTED_DNS_REFRESH_TIMEOUT_MS = 2_000;
+const TRUSTED_DNS_CACHE_LIMIT = 512;
+interface TrustedDnsEntry { addresses: ResolvedAddress[]; resolved_at: number }
+const trustedDnsCaches = new WeakMap<typeof fetch, Map<string, TrustedDnsEntry>>();
+
+function trustedDnsCacheFor(fetchImpl: typeof fetch): Map<string, TrustedDnsEntry> {
+  let cache = trustedDnsCaches.get(fetchImpl);
+  if (!cache) trustedDnsCaches.set(fetchImpl, cache = new Map());
+  return cache;
+}
+
 async function trustedPublicDnsLookup(hostname: string, fetchImpl: typeof fetch, signal?: AbortSignal): Promise<ResolvedAddress[]> {
   installSystemCaCertificates();
   const controller = new AbortController();
@@ -254,19 +276,39 @@ async function resolvePublicWebUrlAddresses(value: string | URL, options: Resolv
   if (!resolved.length) throw new WebNetworkError("web_dns_empty", `DNS returned no addresses for ${hostname}.`);
   options.signal?.throwIfAborted();
   let addresses = resolved.map((item) => ({ address: item.address, family: item.family as 4 | 6 }));
+  let trustedDns: { cache: Map<string, TrustedDnsEntry>; fresh: boolean } | null = null;
   if (
     literalFamily === 0 &&
     addresses.length > 0 &&
     addresses.every((item) => fakeIpAddress(item.address, item.family))
   ) {
-    try {
-      resolved = await trustedPublicDnsLookup(hostname, options.dohFetchImpl || fetch, options.signal);
-      addresses = resolved.map((item) => ({ address: item.address, family: item.family as 4 | 6 }));
-    } catch (error) {
-      throw new WebNetworkError(
-        "web_fake_ip_resolution_failed",
-        `The public hostname resolved only to a proxy Fake-IP, and trusted public DNS verification failed: ${error instanceof Error ? error.message : "unknown error"}`,
-      );
+    const fetchImpl = options.dohFetchImpl || fetch;
+    const cache = trustedDnsCacheFor(fetchImpl);
+    const cached = cache.get(hostname);
+    const age = cached ? Date.now() - cached.resolved_at : Number.POSITIVE_INFINITY;
+    if (cached && age < TRUSTED_DNS_FRESH_MS) {
+      addresses = cached.addresses;
+    } else {
+      const usableStale = cached && age < TRUSTED_DNS_STALE_MS ? cached : null;
+      try {
+        // With an earlier answer to fall back on, a slow resolver is not worth
+        // the request's whole deadline.
+        const signal = usableStale
+          ? AbortSignal.any([AbortSignal.timeout(TRUSTED_DNS_REFRESH_TIMEOUT_MS), ...(options.signal ? [options.signal] : [])])
+          : options.signal;
+        resolved = await trustedPublicDnsLookup(hostname, fetchImpl, signal);
+        addresses = resolved.map((item) => ({ address: item.address, family: item.family as 4 | 6 }));
+        trustedDns = { cache, fresh: true };
+      } catch (error) {
+        options.signal?.throwIfAborted();
+        if (!usableStale) {
+          throw new WebNetworkError(
+            "web_fake_ip_resolution_failed",
+            `The public hostname resolved only to a proxy Fake-IP, and trusted public DNS verification failed: ${error instanceof Error ? error.message : "unknown error"}`,
+          );
+        }
+        addresses = usableStale.addresses;
+      }
     }
   }
   if (addresses.some((item) => blockedAddress(item.address, item.family))) {
@@ -274,6 +316,12 @@ async function resolvePublicWebUrlAddresses(value: string | URL, options: Resolv
       "web_url_private_blocked",
       "The URL resolves to a private, local, reserved, or non-routable network address.",
     );
+  }
+  if (trustedDns?.fresh) {
+    // Only answers that passed the private-address check are kept.
+    trustedDns.cache.delete(hostname);
+    trustedDns.cache.set(hostname, { addresses, resolved_at: Date.now() });
+    if (trustedDns.cache.size > TRUSTED_DNS_CACHE_LIMIT) trustedDns.cache.delete(trustedDns.cache.keys().next().value!);
   }
   return { url, addresses };
 }

@@ -539,11 +539,14 @@ test("new tasks start the turn before loading expensive workspace inventories", 
     loadWorkspaceTaskInventory: inventory,
     loadSessionWorkspace: inventory,
     loadInbox: inventory,
+    refreshTaskListsInBackground: () => { events.push("background-lists"); },
   });
 
   await harness.fns.sendOrchestratorMessage();
   assert.equal(events[0], "turn");
-  assert.equal(events.filter((event) => event === "inventory").length, 5);
+  // Only the open Task's own detail may hold the composer after a turn; the
+  // list inventories are slow on a large profile and refresh in the background.
+  assert.deepEqual(events, ["turn", "inventory", "background-lists"]);
 });
 
 test("a new saved-workflow task prepares one local proposal without a redundant model planning turn", async () => {
@@ -575,6 +578,7 @@ test("a new saved-workflow task prepares one local proposal without a redundant 
     },
     sendConversationSocketTurn: async () => { modelTurns += 1; },
     loadMissions: inventory, loadSessions: inventory, loadWorkspaceTaskInventory: inventory, loadSessionWorkspace: inventory, loadInbox: inventory,
+    refreshTaskListsInBackground() {},
   });
   await harness.fns.sendOrchestratorMessage();
   assert.deepEqual(requests.map(request => request.url), ["/api/sessions", "/api/sessions/template-task/dag-proposals"]);

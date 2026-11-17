@@ -59,7 +59,10 @@ if (action === 'seed') {
         assert.equal(record.default_model, 'deepseek-v4-pro');
         assert.equal(record.status, 'active');
         assert.equal(record.verification.status, 'verified');
-        Object.assign(record, { max_input_tokens: 32_768, max_output_tokens: 2048, max_tool_rounds: 4, max_continuation_rounds: 0 });
+        // Reasoning tokens share the output budget. A bounded continuation is
+        // needed to exercise DAG reliability rather than force hidden-reasoning
+        // truncation before the synthesis node can emit its JSON result.
+        Object.assign(record, { max_input_tokens: 32_768, max_output_tokens: 4096, max_tool_rounds: 4, max_continuation_rounds: 1 });
       }
       const directory = path.join(process.env.MY_MATE_DATA_DIR!, parent);
       fs.mkdirSync(directory, { recursive: true });
@@ -125,7 +128,7 @@ const app = createApp({ agentDagExecutionBoundary: 'control-plane-in-process', c
   }, 200);
   return providerFetch(...args);
 } } });
-const liveTurn = async (input: any) => app.locals.streamConversationTurn({ ...input, providerConnectionId: 'deepseek', model, maxOutputTokens: 2048 });
+const liveTurn = async (input: any) => app.locals.streamConversationTurn({ ...input, providerConnectionId: 'deepseek', model, maxOutputTokens: 4096 });
 if (action === 'cancel') {
   const session = sessions.createSession({ title: 'Live cancellation', agent_id: 'reliability-worker', provider_connection_id: 'deepseek', model });
   sessions.saveSession(session);

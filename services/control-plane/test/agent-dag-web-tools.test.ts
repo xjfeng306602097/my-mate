@@ -4,8 +4,9 @@
 // tools out of such a step reports a capability gap before approval.
 import assert from "node:assert/strict";
 import test from "node:test";
-import { AgentDagRunner, usableWebEvidence, semanticResultFailure } from "../src/agent-dag-runner.js";
-import { addAgentDagTask, createAgentDag, getAgentDag, getAgentTask, listAgentDagGates, listAgentResults, resolveAgentDagGate, saveAgentDag, saveAgentResult } from "../src/agent-orchestration-store.js";
+import { AgentDagRunner, completionGateExplanation, usableWebEvidence, semanticResultFailure } from "../src/agent-dag-runner.js";
+import { agentDagBlockedReport } from "../src/agent-dag-coordination.js";
+import { addAgentDagTask, createAgentDag, createAgentDagGate, getAgentDag, getAgentTask, listAgentDagGates, listAgentResults, resolveAgentDagGate, saveAgentDag, saveAgentTask, saveAgentResult } from "../src/agent-orchestration-store.js";
 import { listAgentDagEvents } from "../src/agent-dag-event-store.js";
 import { createAgentBindingSnapshot, createAgentRun, saveAgentRun, upsertAgentDefinition } from "../src/agent-runtime-store.js";
 import { recordProviderConnectionVerification, upsertProviderConnection } from "../src/provider-connection-store.js";
@@ -13,10 +14,22 @@ import { createSessionMessage, listSessionMessages } from "../src/session-messag
 import { generateProviderConversationReply } from "../src/conversation-provider.js";
 import { createSession, getSession } from "../src/session-store.js";
 import { completeConversationAction, createConversationAction, listConversationActions } from "../src/conversation-action-store.js";
+import { registerWebSources, resolveWebCitations } from "../src/web-source-store.js";
 import { proposalWebToolGaps } from "../src/dag-proposal-store.js";
+import { webResearchPlanningWarning } from "../src/agent-task-web-contract.js";
 import { getCapabilityRegistry } from "../src/capability-registry.js";
 import { getCapabilityPluginHost } from "../src/plugin-host.js";
+import { compileResearchAcceptance } from "../src/agent-research-acceptance.js";
 import { resetTestRoot, seedAgentProfile } from "./helpers.js";
+
+test("research plans expose browser fallback gaps before confirmation without granting tools", () => {
+  const node = { name: "City research", objective: "Research current salaries using public sources", allowed_tools: ["web_search", "web_fetch"], metadata: { allowed_tools_explicit: true } };
+  assert.match(webResearchPlanningWarning(node)!, /browser_navigate, browser_snapshot, browser_close/u);
+  assert.deepEqual(node.allowed_tools, ["web_search", "web_fetch"]);
+  assert.equal(webResearchPlanningWarning({ ...node, allowed_tools: [...node.allowed_tools, "browser_navigate", "browser_snapshot", "browser_close"] }), null);
+  assert.equal(webResearchPlanningWarning({ ...node, objective: "Summarize provided notes without browsing" }), null);
+  assert.equal(webResearchPlanningWarning({ ...node, metadata: {} }), null, "inherited Agent policies are not guessed");
+});
 
 function configureWebAgent() {
   // Register the built-in web tools (web_search, web_fetch) as in the app.
@@ -29,7 +42,285 @@ function configureWebAgent() {
   upsertAgentDefinition({ agentId: "web-agent", name: "Web Research", createdBy: "test", version: { role: "worker", model_policy: { deployment_id: null, provider_connection_id: connection.connection_id, model: "web-model", allow_runtime_override: false }, tool_policy: { allowed_tools: ["web_search", "web_fetch"], denied_tools: [], max_tool_rounds: 8 }, workspace_policy: { read: false, write: false, allowed_project_ids: [] } } });
 }
 
-for (const strict of [false, true]) test(`a normal worker loop reports a missing source once (strict=${strict})`, async () => {
+test("DAG acceptance is frozen from its source user request across plan revisions", () => {
+  resetTestRoot(); configureWebAgent();
+  const parent = createSession({ title: "Frozen original request" });
+  const request = "调研北京当前岗位薪酬，每城至少2条样本。";
+  const message = createSessionMessage({ session_id: parent.session_id, role: "user", kind: "text", content: { text: request } });
+  const dag = createAgentDag({ workspaceId: "default", sessionId: parent.session_id, sourceMessageId: message.message_id,
+    title: "research", objective: "北京薪酬至少1条样本", orchestratorBinding: createAgentBindingSnapshot({ agentId: "web-agent" }),
+    createdBy: "test", idempotencyKey: "frozen" });
+  assert.equal(dag.research_acceptance?.minimum_samples, 2);
+  dag.research_acceptance = compileResearchAcceptance(dag.objective);
+  assert.equal(saveAgentDag(dag).research_acceptance?.minimum_samples, 2);
+  assert.equal(getAgentDag("default", dag.dag_id)?.research_acceptance?.source_request, request);
+});
+
+for (const coverage of ["missing", "skipped", "complete"]) test(`workflow acceptance preserves all original cities when coverage is ${coverage}`, async () => {
+  resetTestRoot(); configureWebAgent();
+  const binding = createAgentBindingSnapshot({ agentId: "web-agent" });
+  const request = "调研北京上海广州深圳当前招聘岗位薪酬，每城至少2条可核验样本。";
+  const parent = createSession({ initial_message: request });
+  const dag = createAgentDag({ workspaceId: "default", sessionId: parent.session_id, title: "City coverage", objective: request,
+    orchestratorBinding: binding, createdBy: "test", idempotencyKey: coverage });
+  const cities = coverage === "missing" ? ["北京"] : ["北京", "上海", "广州", "深圳"];
+  for (const city of cities) {
+    const { node } = addAgentDagTask({ dag, binding, name: `${city}调研`, objective: `${city}招聘岗位薪酬调研`, allowedTools: ["web_fetch"], idempotencyKey: city });
+    if (coverage === "skipped" && city !== "北京") node.condition = { path: "include_other_cities", operator: "truthy" };
+  }
+  saveAgentDag(dag);
+  const runner = new AgentDagRunner({ turnHandler: async input => {
+    const child = getSession(input.sessionId)!;
+    const task = getAgentTask("default", String(child.metadata.agent_task_id))!;
+    const city = cities.find(city => task.title.includes(city))!;
+    const lines = [0, 1].map(index => {
+      const url = `https://jobs.example/jobs/detail/${encodeURIComponent(city)}/${index}?source=original`;
+      const action = createConversationAction({ workspaceId: "default", sessionId: child.session_id, toolCallId: `read-${index}`, toolName: "web_fetch", arguments: { url }, riskLevel: "T0" });
+      completeConversationAction({ action, result: { ok: true, url, content: `${city}甲${index}公司 AI工程师，薪资20-30K/月，正在招聘。` } });
+      return `${city}甲${index}公司 AI工程师，薪资20-30K/月 [岗位](${url})`;
+    });
+    return { session: child, assistantMessage: createSessionMessage({ session_id: child.session_id, role: "orchestrator", kind: "text", content: { text: lines.join("\n") } }) };
+  } });
+  const outcome = await runner.run({ workspaceId: "default", dagId: dag.dag_id });
+  assert.equal(outcome.status, coverage === "complete" ? "completed" : "waiting_human", JSON.stringify(outcome));
+  if (coverage !== "complete") assert.match(JSON.stringify(getAgentDag("default", dag.dag_id)?.blocking_reason), /上海 has 0\/2/);
+});
+
+for (const recovers of [true, false]) test(`parent salary acceptance survives a weaker child objective and resumes only missing evidence (${recovers})`, async () => {
+  resetTestRoot(); configureWebAgent();
+  const binding = createAgentBindingSnapshot({ agentId: "web-agent" });
+  const request = "调研北京当前招聘岗位薪酬，每城至少2条可核验的网页正文样本，全部达标后交付PDF。";
+  const parent = createSession({ title: "Frozen parent acceptance", initial_message: request });
+  const dag = createAgentDag({ workspaceId: "default", sessionId: parent.session_id, title: "Salary research", objective: request,
+    orchestratorBinding: binding, createdBy: "test", idempotencyKey: "parent-acceptance" });
+  const research = addAgentDagTask({ dag, binding, name: "北京调研", objective: "北京招聘岗位薪酬调研，至少1条网页样本即可。",
+    allowedTools: ["web_fetch"], idempotencyKey: "beijing" });
+  research.node.metadata.max_completion_attempts = 6;
+  const join = addAgentDagTask({ dag, binding, name: "汇总", objective: "整理上游结果", purpose: "synthesis", dependsOn: [research.node.node_id],
+    allowedTools: [], idempotencyKey: "join" });
+  saveAgentDag(dag);
+  let attempts = 0, joins = 0;
+  const runner = new AgentDagRunner({ turnHandler: async input => {
+    const child = getSession(input.sessionId)!;
+    if (child.metadata.agent_task_id === join.task.task_id) {
+      joins++;
+      return { session: child, assistantMessage: createSessionMessage({ session_id: child.session_id, role: "orchestrator", kind: "text", content: { text: "汇总完成。" } }) };
+    }
+    attempts++;
+    const count = recovers && attempts > 1 ? 2 : 1;
+    const ids: string[] = [], lines: string[] = [];
+    for (let index = 0; index < count; index++) {
+      const url = `https://jobs.example/jobs/detail/${index}?source=original`;
+      const action = createConversationAction({ workspaceId: "default", sessionId: child.session_id, toolCallId: `source-${attempts}-${index}`, toolName: "web_fetch",
+        arguments: { url, find: `attempt-${attempts}` }, riskLevel: "T0" });
+      completeConversationAction({ action, result: { ok: true, url, content: `北京甲${index}公司 AI工程师，薪资20-30K/月，正在招聘。` } });
+      ids.push(action.action_id); lines.push(`北京甲${index}公司 AI工程师，薪资20-30K/月 [岗位](${url})`);
+    }
+    return { session: child, assistantMessage: createSessionMessage({ session_id: child.session_id, role: "orchestrator", kind: "text", content: { text: lines.join("\n") } }),
+      providerEvidence: { response_source: "provider", provider: "fixture", model: "web-model", usage: { input_tokens: 1, output_tokens: 1 }, finish_reason: "stop",
+        completion_contract: { status: "satisfied", reason: "done", successful_action_ids: ids, failed_action_ids: [] } } as never };
+  } });
+  const outcome = await runner.run({ workspaceId: "default", dagId: dag.dag_id });
+  const diagnostic = JSON.stringify(getAgentDag("default", dag.dag_id)?.nodes.map(node => ({ status: node.status, metadata: node.metadata })));
+  assert.equal(joins, recovers ? 1 : 0, diagnostic);
+  assert.equal(outcome.status, recovers ? "completed" : "waiting_human", diagnostic);
+  assert.equal(attempts, recovers ? 2 : 3, "new search arguments must not reset business no-progress");
+  const node = getAgentDag("default", dag.dag_id)!.nodes.find(item => item.node_id === research.node.node_id)!;
+  assert.equal(node.metadata.completion_recovery_strategy, "change_source");
+});
+
+for (const policy of ["legacy", "explicit-empty", "provisioned-empty", "denied"]) test(`Runner preserves reviewed tools without widening authority: ${policy}`, async () => {
+  resetTestRoot(); configureWebAgent();
+  const binding = createAgentBindingSnapshot({ agentId: "web-agent" });
+  binding.tool_policy.allowed_tools = [];
+  if (policy === "explicit-empty") binding.capability_selection = { tools: [], skills: [], plugins: [], template_binding_id: null, template_agent_id: null, task_scoped: true };
+  if (policy === "provisioned-empty") binding.capability_policy = { ...binding.capability_policy!, delegation_tools: [] };
+  if (policy === "denied") binding.tool_policy.denied_tools = ["web_fetch"];
+  const session = createSession({ title: "Legacy runtime tool contract" });
+  const dag = createAgentDag({ workspaceId: "default", sessionId: session.session_id, title: "Capability regression", objective: "Inspect supplied notes", orchestratorBinding: binding, createdBy: "test", idempotencyKey: policy });
+  addAgentDagTask({ dag, binding, name: "Inspect", objective: "Inspect supplied notes", allowedTools: ["web_fetch"], idempotencyKey: "inspect" });
+  let calls = 0;
+  const runner = new AgentDagRunner({ turnHandler: async input => {
+    calls++;
+    assert.equal(input.allowedToolNames?.includes("web_fetch"), policy === "legacy");
+    assert.equal(input.allowedToolNames?.includes("web_search"), false, "inherit only the reviewed task ceiling");
+    const child = getSession(input.sessionId)!;
+    return { session: child, assistantMessage: createSessionMessage({ session_id: child.session_id, role: "orchestrator", kind: "text", content: { text: "Supplied notes inspected." } }) };
+  } });
+  await runner.run({ workspaceId: "default", dagId: dag.dag_id });
+  assert.equal(calls, 1);
+});
+
+for (const denied of [false, true]) test(`historical missing-Web gate reoffers retry only after authority is restored: ${denied}`, async () => {
+  resetTestRoot(); configureWebAgent();
+  const binding = createAgentBindingSnapshot({ agentId: "web-agent" });
+  binding.tool_policy.allowed_tools = [];
+  if (denied) binding.tool_policy.denied_tools = ["web_fetch"];
+  const session = createSession({ title: "Restore pending decision" });
+  const dag = createAgentDag({ workspaceId: "default", sessionId: session.session_id, title: "Restore", objective: "Inspect notes", orchestratorBinding: binding, createdBy: "test", idempotencyKey: "restore" });
+  const work = addAgentDagTask({ dag, binding, name: "Inspect", objective: "Inspect notes", allowedTools: ["web_fetch"], idempotencyKey: "inspect" });
+  dag.status = "running"; saveAgentDag(dag);
+  const gate = createAgentDagGate({ dag, node: work.node, task: work.task, config: { gate_type: "input", category: "completion_contract", auto_resume: false,
+    prompt: "No web tools", input_schema: { type: "object", properties: { decision: { enum: ["accept_partial", "stop"] } }, required: ["decision"] } } });
+  work.node.status = "blocked";
+  work.task.status = "running"; saveAgentTask(work.task);
+  work.task.status = "blocked"; saveAgentTask(work.task);
+  work.node.metadata = { ...work.node.metadata, completion_limit_reason: "missing_web_tools", completion_limit_gate_id: gate.gate_id };
+  dag.status = "waiting_human"; saveAgentDag(dag, { recovery: true });
+  const runner = new AgentDagRunner({ turnHandler: async () => { throw new Error("A pending gate must not dispatch an Agent"); } });
+  await runner.run({ workspaceId: "default", dagId: dag.dag_id });
+  const saved = listAgentDagGates("default", dag.dag_id)[0]!;
+  assert.equal(saved.gate_id, gate.gate_id);
+  assert.equal(saved.status, "pending");
+  assert.equal((saved.input_schema as { properties: { decision: { enum: string[] } } }).properties.decision.enum.includes("continue"), !denied);
+});
+
+test("completion retry delivers new human evidence through a durable instruction without widening tools", async () => {
+  resetTestRoot(); configureWebAgent();
+  const binding = createAgentBindingSnapshot({ agentId: "web-agent" });
+  const parent = createSession({ title: "Retry with a readable replacement source" });
+  const dag = createAgentDag({ workspaceId: "default", sessionId: parent.session_id, title: "Retry", objective: "Inspect supplied notes", orchestratorBinding: binding, createdBy: "test", idempotencyKey: "retry-feedback" });
+  const work = addAgentDagTask({ dag, binding, name: "Inspect", objective: "Inspect supplied notes", allowedTools: [], idempotencyKey: "inspect" });
+  dag.status = "running"; saveAgentDag(dag);
+  const gate = createAgentDagGate({ dag, node: work.node, task: work.task, config: { gate_type: "input", category: "completion_contract", auto_resume: false, prompt: "Missing source", input_schema: { type: "object", properties: { decision: { enum: ["continue", "stop"] } } } } });
+  work.node.status = "blocked";
+  work.node.metadata = { ...work.node.metadata, completion_limit_gate_id: gate.gate_id };
+  work.task.status = "running"; saveAgentTask(work.task);
+  work.task.status = "blocked"; saveAgentTask(work.task);
+  dag.status = "waiting_human"; saveAgentDag(dag, { recovery: true });
+  const feedback = "Use replacement source https://university.example/jobs; preserve valid prior records.";
+  resolveAgentDagGate({ workspaceId: "default", gateId: gate.gate_id, approved: true, response: { decision: "continue", feedback }, resolvedBy: "test" });
+  let calls = 0;
+  const runner = new AgentDagRunner({ turnHandler: async input => {
+    calls++;
+    assert.match(input.content || "", /Subagent instructions:/u);
+    assert.ok(input.content?.includes(feedback));
+    assert.deepEqual(input.allowedToolNames, ["request_human_input"]);
+    const child = getSession(input.sessionId)!;
+    assert.equal(listSessionMessages(child.session_id).filter(message => message.content.subagent_followup_key === `completion-gate:${gate.gate_id}`).length, 1);
+    return { session: child, assistantMessage: createSessionMessage({ session_id: child.session_id, role: "orchestrator", kind: "text", content: { text: "Supplied notes inspected with corrected input." } }) };
+  } });
+  await runner.run({ workspaceId: "default", dagId: dag.dag_id });
+  assert.equal(calls, 1);
+  assert.equal(getAgentDag("default", dag.dag_id)?.status, "completed", JSON.stringify(getAgentDag("default", dag.dag_id)?.nodes.map(node => node.metadata)));
+});
+
+test("blocked research publishes an explicit partial report without satisfying the all-dependency join", () => {
+  resetTestRoot(); configureWebAgent();
+  const binding = createAgentBindingSnapshot({ agentId: "web-agent" });
+  const parent = createSession({ title: "Blocked evidence" });
+  const dag = createAgentDag({ workspaceId: "default", sessionId: parent.session_id, title: "Partial research", objective: "Research sources",
+    orchestratorBinding: binding, createdBy: "test", idempotencyKey: "partial-research" });
+  const research = addAgentDagTask({ dag, binding, name: "广州调研", objective: "Read sources", allowedTools: ["web_fetch"], idempotencyKey: "research" });
+  const join = addAgentDagTask({ dag, binding, name: "正式四城统计", objective: "Combine verified results", allowedTools: [], dependsOn: [research.node.node_id], joinPolicy: "all", idempotencyKey: "join" });
+  research.node.status = "blocked"; dag.status = "waiting_human";
+  research.node.metadata = { ...research.node.metadata, completion_limit_reason: "tool_budget",
+    completion_missing_artifacts: ["report.pdf"] };
+  const report = agentDagBlockedReport(dag)!;
+  assert.match(report.text, /尚未完成/u);
+  assert.match(report.text, /广州调研/u);
+  assert.match(report.text, /等待上游结果/u);
+  // A status note, not a delivery: one line per step with the plain reason,
+  // never quoted copies of the step outputs.
+  assert.match(report.text, /已完成 0\/2 步，有 1 步在等待你的决定/u);
+  assert.match(report.text, /广州调研：等待你的决定。\*\* 缺少交付物 report\.pdf；已用完这一步的工具调用预算。/u);
+  assert.doesNotMatch(report.text, /^>/mu);
+  assert.equal(report.text.split("\n").filter(line => line.startsWith("- ")).length, 2);
+  assert.equal(join.node.status, "queued");
+  dag.state_revision += 1;
+  assert.equal(agentDagBlockedReport(dag)?.identity, report.identity, "idle state revisions do not duplicate reports");
+  research.node.status = "running";
+  assert.equal(agentDagBlockedReport(dag), null);
+});
+
+test("the completion gate says in plain words why a step stopped and whether a result exists", () => {
+  const report = "北京 AI 工程师薪酬调研报告。".repeat(40);
+  assert.equal(completionGateExplanation(["The Provider returned 1 unresolved tool action failure(s); the task is not complete until they are resolved."], report),
+    " One tool call failed and was not recovered. It saved a written result you can inspect or keep as partial progress; this does not mean it passed acceptance.");
+  assert.equal(completionGateExplanation(["The Provider returned 3 unresolved tool action failure(s); the task is not complete until they are resolved."], "short"),
+    " 3 tool calls failed and were not recovered.");
+  assert.match(completionGateExplanation(["模型只返回了准备或正在生成的说明，但没有创建经过服务端验证的真实产出物。本轮保持未完成，不会标记为任务完成。"], report),
+    /^ The Agent said it was still working, then ended its turn\. It saved a written result/u);
+  assert.match(completionGateExplanation(["Web lookup is unavailable (web_search_unavailable). Collected results are saved; retry when the source or network is available."], ""),
+    /^ Web search or page reads were unavailable/u);
+  // Unrecognised internal wording is never shown to the user.
+  assert.equal(completionGateExplanation(["internal_contract_digest_mismatch for binding 7f3a"], "short"), "");
+  assert.equal(completionGateExplanation([], ""), "");
+});
+
+test("citation-only completion gets one repair attempt despite unrelated failed searches", async () => {
+  resetTestRoot(); configureWebAgent();
+  const binding = createAgentBindingSnapshot({ agentId: "web-agent" });
+  const parent = createSession({ title: "Repair an exact source citation" });
+  const dag = createAgentDag({ workspaceId: "default", sessionId: parent.session_id, title: "Citation repair",
+    objective: "Research a public AI job and cite its verified source URL", orchestratorBinding: binding, createdBy: "test",
+    idempotencyKey: "citation-only-repair" });
+  const research = addAgentDagTask({ dag, name: "Research", objective: "Read an AI job page and cite the source URL",
+    binding, allowedTools: ["web_fetch", "web_search"], idempotencyKey: "research" });
+  const synthesis = addAgentDagTask({ dag, name: "Synthesize PDF", objective: "Synthesize the verified research",
+    binding, dependsOn: [research.node.node_id], purpose: "synthesis", finalAggregate: true, idempotencyKey: "synthesis" });
+  research.node.metadata = { ...research.node.metadata, evidence_mode: "live_verified", requires_live_verification: true,
+    requires_verified_citations: true };
+  saveAgentDag(dag);
+
+  const registeredUrl = "https://jobs.example/detail/123?deliverSource=1&pageSource=5001&channel=search";
+  const shortenedUrl = "https://jobs.example/detail/123";
+  let researchExecutions = 0;
+  let synthesisExecutions = 0;
+  let researchSessionId = "";
+  const runner = new AgentDagRunner({ turnHandler: async input => {
+    const child = getSession(input.sessionId)!;
+    if (child.metadata.agent_task_id !== research.task.task_id) {
+      synthesisExecutions++;
+      return { session: child, assistantMessage: createSessionMessage({ session_id: child.session_id, role: "orchestrator", kind: "text",
+        content: { text: "The verified research is ready for PDF synthesis." } }), providerEvidence: { response_source: "provider",
+        provider: "fixture", model: binding.model, usage: { input_tokens: 1, output_tokens: 1 }, finish_reason: "stop", tool_rounds: 0,
+        completion_contract: { status: "satisfied", reason: "complete", successful_action_ids: [], failed_action_ids: [] } } as never };
+    }
+    researchExecutions++;
+    researchSessionId = child.session_id;
+    if (researchExecutions === 1) {
+      const fetched = createConversationAction({ workspaceId: "default", sessionId: child.session_id,
+        toolCallId: "job-page", toolName: "web_fetch", arguments: { url: registeredUrl }, riskLevel: "T0" });
+      const completedFetch = completeConversationAction({ action: fetched, result: { ok: true, url: registeredUrl,
+        title: "AI Engineer", content: "AI Engineer salary range and responsibilities from the verified job detail page. ".repeat(3),
+        content_type: "text/html" } });
+      const source = registerWebSources({ session: child, action: completedFetch }).sources[0]!;
+      const failed = createConversationAction({ workspaceId: "default", sessionId: child.session_id,
+        toolCallId: "optional-search", toolName: "web_search", arguments: { query: "backup search" }, riskLevel: "T0" });
+      const failedAction = completeConversationAction({ action: failed, result: { ok: false, code: "web_search_unavailable" },
+        errorCode: "web_search_unavailable" });
+      const text = `AI Engineer has verified salary evidence. Source: ${shortenedUrl}`;
+      return { session: child, assistantMessage: createSessionMessage({ session_id: child.session_id, role: "orchestrator", kind: "text",
+        content: resolveWebCitations(child, { text }) }), providerEvidence: { response_source: "provider", provider: "fixture",
+        model: binding.model, usage: { input_tokens: 1, output_tokens: 1 }, finish_reason: "stop", tool_rounds: 2, completion_contract: { status: "satisfied", reason: "complete",
+          successful_action_ids: [source.action_id], failed_action_ids: [failedAction.action_id] } } as never };
+    }
+
+    assert.match(input.content || "", /copy the exact registered source URL/i);
+    assert.match(input.content || "", /query string/i);
+    const text = `AI Engineer has verified salary evidence. Source: ${registeredUrl}`;
+    return { session: child, assistantMessage: createSessionMessage({ session_id: child.session_id, role: "orchestrator", kind: "text",
+      content: resolveWebCitations(child, { text }) }), providerEvidence: { response_source: "provider", provider: "fixture",
+      model: binding.model, usage: { input_tokens: 1, output_tokens: 1 }, finish_reason: "stop", tool_rounds: 0, completion_contract: { status: "satisfied", reason: "complete",
+        successful_action_ids: [], failed_action_ids: [] } } as never };
+  } });
+
+  const result = await runner.run({ workspaceId: "default", dagId: dag.dag_id });
+  const saved = getAgentDag("default", dag.dag_id)!;
+  assert.equal(researchExecutions, 2, JSON.stringify({ node: saved.nodes[0]?.metadata,
+    results: listAgentResults(research.task.task_id).map(result => ({ summary: result.summary, error: result.error_code })) }));
+  assert.equal(synthesisExecutions, 1);
+  assert.equal(result.status, "completed", JSON.stringify({ status: result.status, node: saved.nodes[0]?.metadata,
+    messages: listSessionMessages(researchSessionId).map(message => message.content) }));
+  assert.equal(saved.nodes.find(node => node.node_id === research.node.node_id)?.status, "completed");
+  assert.equal(saved.nodes.find(node => node.node_id === synthesis.node.node_id)?.status, "completed");
+  assert.equal(listAgentDagGates("default", dag.dag_id).length, 0);
+  assert.deepEqual(listSessionMessages(researchSessionId).at(-1)?.content.citation_check,
+    { cited: 1, unknown_labels: [], unregistered_urls: [], usable_sources_available: 1 });
+});
+
+for (const strict of [false, true]) test(`a normal worker makes only one bounded source correction (strict=${strict})`, async () => {
   resetTestRoot();
   configureWebAgent();
   const main = createAgentBindingSnapshot({ agentId: "default-agent" });
@@ -63,8 +354,8 @@ for (const strict of [false, true]) test(`a normal worker loop reports a missing
       content: { text: generated.text } }), providerEvidence: generated.evidence };
   } });
   const result = await runner.run({ workspaceId: "default", dagId: dag.dag_id });
-  assert.equal(executions, 1);
-  assert.equal(rounds, 2, JSON.stringify({ node: getAgentDag("default", dag.dag_id)!.nodes[0].metadata,
+  assert.equal(executions, 2);
+  assert.equal(rounds, 3, JSON.stringify({ node: getAgentDag("default", dag.dag_id)!.nodes[0].metadata,
     results: listAgentResults(worker.task.task_id).map(result => ({ summary: result.summary, error: result.error_code })) }));
   assert.equal(result.status, "waiting_human", JSON.stringify(getAgentDag("default", dag.dag_id)!.nodes[0].metadata));
   if (!strict) {
@@ -72,6 +363,73 @@ for (const strict of [false, true]) test(`a normal worker loop reports a missing
     const output = listAgentResults(worker.task.task_id).at(-1)!;
     assert.match(output.summary, /No weather values were verified/u);
     assert.ok(listConversationActions(String(output.output.session_id)).some(action => action.error_code === "web_request_timeout"));
+  }
+});
+
+for (const failure of ["web_document_unreadable", "web_url_private_blocked", "web_research_budget_reached"] as const)
+test(`DAG recovery preserves completed siblings, authority and failed receipts: ${failure}`, async () => {
+  resetTestRoot(); configureWebAgent();
+  const binding = createAgentBindingSnapshot({ agentId: "web-agent" });
+  const root = createSession({ title: "Recover one source", provider_connection_id: binding.provider_connection_id, model: binding.model });
+  const dag = createAgentDag({ workspaceId: "default", sessionId: root.session_id, idempotencyKey: "recovery-matrix",
+    title: "Recovery matrix", objective: "Inspect supplied reference notes and combine verified results", orchestratorBinding: binding, createdBy: "test",
+    policy: { max_concurrency: 2 } });
+  const sibling = addAgentDagTask({ dag, name: "Supplied notes", objective: "Summarize the supplied stable notes", binding, idempotencyKey: "sibling" });
+  const reader = addAgentDagTask({ dag, name: "Reader", objective: "Read a public technical reference and report its findings", binding,
+    allowedTools: ["web_fetch"], idempotencyKey: "reader" });
+  const join = addAgentDagTask({ dag, name: "Join", objective: "Combine the verified upstream findings", binding,
+    dependsOn: [sibling.node.node_id, reader.node.node_id], purpose: "synthesis", requiresUpstreamEvidence: true, finalAggregate: true, idempotencyKey: "join" });
+  saveAgentDag(dag);
+  let readerCalls = 0, siblingCalls = 0, joinCalls = 0;
+  let childId = "", failedId = "";
+  const recoverable = failure === "web_document_unreadable";
+  const runner = new AgentDagRunner({ turnHandler: async input => {
+    const child = getSession(input.sessionId)!;
+    const isReader = child.metadata.agent_task_id === reader.task.task_id;
+    const isSibling = child.metadata.agent_task_id === sibling.task.task_id;
+    if (isSibling) siblingCalls++;
+    else if (!isReader) joinCalls++;
+    let incomplete = false;
+    if (isReader) {
+      readerCalls++;
+      assert.deepEqual(input.allowedToolNames?.filter(tool => tool !== "request_human_input"), ["web_fetch"]);
+      assert.equal(child.metadata.conversation_model, binding.model);
+      if (readerCalls === 1) childId = child.session_id;
+      else {
+        assert.equal(child.session_id, childId, "reuse the same conversation and receipts");
+        const prompt = input.content || "";
+        assert.match(prompt, /Change the source or retrieval method/);
+        assert.match(prompt, /web_document_unreadable/);
+      }
+      const action = createConversationAction({ workspaceId: "default", sessionId: child.session_id, toolCallId: `read-${readerCalls}`,
+        toolName: "web_fetch", arguments: { url: `https://reference.invalid/${readerCalls === 1 ? "source.pdf" : "reference.html"}` }, riskLevel: "T0" });
+      incomplete = readerCalls === 1;
+      if (incomplete) failedId = action.action_id;
+      completeConversationAction({ action, result: incomplete ? { ok: false, code: failure } : {
+        ok: true, url: "https://reference.invalid/reference.html", title: "Technical reference",
+        content: "The public technical reference explains idempotency keys and durable receipt handling for retry-safe operations.",
+      }, ...(incomplete ? { errorCode: failure } : {}) });
+    }
+    const text = incomplete ? "Source reading is incomplete; the evidence has not been verified." : isReader
+      ? "The reference describes durable receipts and idempotency keys for retry-safe operations." : "Supplied upstream notes are summarized.";
+    return { session: child, assistantMessage: createSessionMessage({ session_id: child.session_id, role: "orchestrator", kind: "text", content: { text } }),
+      providerEvidence: { response_source: "provider", provider: "fixture", model: binding.model, usage: { input_tokens: 1, output_tokens: 1 }, finish_reason: "stop", tool_rounds: isReader ? 1 : 0,
+        completion_contract: { status: incomplete ? "incomplete" : "satisfied", reason: incomplete ? "Web lookup is unavailable; evidence has not been retrieved." : "complete",
+          successful_action_ids: [], failed_action_ids: incomplete ? [failedId] : [], ...(incomplete ? { auto_resume_eligible: false } : {}) } } as never };
+  } });
+  const outcome = await runner.run({ workspaceId: "default", dagId: dag.dag_id });
+  const diagnostics = JSON.stringify(getAgentDag("default", dag.dag_id)!.nodes.map(node => ({ name: node.name, status: node.status, metadata: node.metadata })));
+  assert.equal(readerCalls, recoverable ? 2 : 1, diagnostics);
+  assert.equal(siblingCalls, 1, diagnostics);
+  assert.equal(joinCalls, recoverable ? 1 : 0, diagnostics);
+  assert.equal(outcome.status, recoverable ? "completed" : "waiting_human", diagnostics);
+  const stored = getAgentDag("default", dag.dag_id)!;
+  assert.equal(stored.nodes.find(node => node.node_id === sibling.node.node_id)!.status, "completed");
+  assert.equal(listConversationActions(childId).find(action => action.action_id === failedId)!.status, "failed");
+  if (recoverable) {
+    assert.equal(stored.nodes.find(node => node.node_id === join.node.node_id)!.status, "completed");
+    assert.equal(listAgentDagGates("default", dag.dag_id).length, 0);
+    assert.equal(listAgentResults(reader.task.task_id).filter(result => result.status === "completed").length, 1);
   }
 });
 
@@ -297,6 +655,16 @@ test("successful search alone, empty content, and login pages are not usable Web
   assert.equal(usableWebEvidence([{ tool_name: "web_fetch", status: "succeeded", result: { ok: true, url: "https://example.test/report", title: "Report", content: "A readable report body with enough factual source material to support a research conclusion and cite the page. It also includes the date, methodology, and several observations that can be checked by the downstream summarizer." } }]).usable, true);
 });
 
+test("readable job bodies with login widgets are not whole-page challenges", () => {
+  const body = "广东亿迅科技有限公司 算法工程师 广州天河区 12-15K\n" + "岗位职责：研究机器学习模型并优化算法，负责模型评估和应用开发。\n".repeat(24);
+  for (const widget of ["发送手机验证码\n发送邮箱验证码", "手机验证码登录 | 账号密码登录", "请登录后投递简历"]) {
+    assert.equal(usableWebEvidence([{tool_name:"web_fetch",status:"succeeded",result:{ok:true,title:"职位详情",content:body+widget}}]).usable,true,widget);
+  }
+  for (const [title, content] of [["验证码验证","拖动滑块完成拼图，请完成下方验证后继续操作。"],["Login","Please sign in to continue. "+"Account information and help. ".repeat(40)]]) {
+    assert.equal(usableWebEvidence([{tool_name:"web_fetch",status:"succeeded",result:{ok:true,title,content}}]).reason,"login_or_challenge");
+  }
+});
+
 test("worker findings declaring partial evidence are not promoted to full completion", () => {
   assert.equal(semanticResultFailure({ properties: { findings: { evidence_status: "PARTIAL_EVIDENCE_GAP — no verified numeric values" } } }, ""), null);
   assert.equal(semanticResultFailure({ findings: { verification_status: "PARTIAL / NOT LIVE-VERIFIED" } }, ""), null);
@@ -420,7 +788,7 @@ test(`a terminal summary classifies observation failure ${scenario}`, async () =
 });
 }
 
-test("a retrieved live weather report survives optional HTTP 417 and releases its synthesis", async () => {
+test("a retrieved live weather report survives optional HTTP 405/417 and releases its synthesis", async () => {
   resetTestRoot();
   configureWebAgent();
   const main = createAgentBindingSnapshot({ agentId: "default-agent" });
@@ -449,6 +817,7 @@ test("a retrieved live weather report survives optional HTTP 417 and releases it
         ["web_request_timeout", "Web request to www.tianqi.com timed out after 20000 ms."],
         ["web_fetch_access_denied", "Web page returned HTTP 403."],
         ["web_fetch_http_error", "Web page returned HTTP 417."],
+        ["web_fetch_http_error", "Web page returned HTTP 405."],
         ["web_fetch_http_error", "Web page returned HTTP 404."],
         ["web_request_timeout", "Web request to www.yangshitianqi.com timed out after 20000 ms."],
         ["web_request_timeout", "Web request to www.tianqi.com timed out after 20000 ms."],
@@ -474,7 +843,7 @@ test("a retrieved live weather report survives optional HTTP 417 and releases it
   assert.equal(listAgentDagGates("default", dag.dag_id).length, 0);
   const output = listAgentResults(research.task.task_id).at(-1)!;
   assert.equal(output.status, "completed");
-  assert.equal(listConversationActions(String(output.output.session_id)).filter(action => action.status === "failed").length, 6);
+  assert.equal(listConversationActions(String(output.output.session_id)).filter(action => action.status === "failed").length, 7);
 });
 
 for (const failureCode of ["capability_tool_timeout", "web_research_budget_reached", "web_fetch_access_denied", "web_tls_certificate_untrusted"]) {
@@ -491,6 +860,7 @@ test(`Web recovery boundary ${failureCode} pauses once and explicit recovery pre
   saveAgentDag(dag);
   let attempts = 0;
   let summaryAttempts = 0;
+  const researchSessionIds: string[] = [];
   const partialReport = `# Population research\nNo current source evidence was obtained.\nThe tool returned:\n\n\`\`\`json\n${JSON.stringify({ ok: false, code: failureCode })}\n\`\`\`\n\nKeep these findings pending source verification.`;
   const runner = new AgentDagRunner({ turnHandler: async (input) => {
     const child = getSession(input.sessionId)!;
@@ -509,6 +879,7 @@ test(`Web recovery boundary ${failureCode} pauses once and explicit recovery pre
           content: "Official weather forecast for October 8 through October 14: rain followed by clear weather. This source reports weather observations and does not provide the requested population census." } });
         successfulActionIds.push(source.action_id);
       }
+      researchSessionIds.push(child.session_id);
       return { session: child,
         assistantMessage: createSessionMessage({ session_id: child.session_id, role: "orchestrator", kind: "text", content: { text: attempts === 1 ? partialReport : "Population: 2484万人 from the official census." } }),
         providerEvidence: { response_source: "provider", provider: "fixture", model: "web-model", usage: { input_tokens: 1, output_tokens: 1 },
@@ -541,6 +912,7 @@ test(`Web recovery boundary ${failureCode} pauses once and explicit recovery pre
   const recovered = await runner.run({ workspaceId: "default", dagId: dag.dag_id });
   assert.equal(recovered.status, "completed");
   assert.equal(attempts, 2);
+  assert.equal(new Set(researchSessionIds).size, 1, "Continue must reuse the child's conversation and collected evidence");
   assert.equal(summaryAttempts, 1);
 });
 }
@@ -950,7 +1322,7 @@ test("a plan step that needs live web evidence but lists no web tool is a capabi
 });
 
 
-for (const evidence of ["missing", "unrelated", "shanghai-failure", "valid", "quoted-example"] as const) test(`mixed research completion checks required evidence and actual candidates: ${evidence}`, async () => {
+for (const evidence of ["missing", "unrelated", "shanghai-failure", "unmet-acceptance", "live-guangzhou", "live-beijing", "live-shenzhen", "empty-matrix", "empty-matrix-table", "short-numeric-records", "unmet-acceptance-en", "quoted-acceptance", "fenced-acceptance", "optional-gap", "valid", "quoted-example"] as const) test(`mixed research completion checks required evidence and actual candidates: ${evidence}`, async () => {
   resetTestRoot();
   configureWebAgent();
   const main = createAgentBindingSnapshot({ agentId: "default-agent" });
@@ -958,11 +1330,11 @@ for (const evidence of ["missing", "unrelated", "shanghai-failure", "valid", "qu
   main.tool_policy.allowed_tools = [...main.tool_policy.allowed_tools, "web_fetch"];
   const parent = createSession({ title: "Restaurant research", provider_connection_id: main.provider_connection_id, model: main.model });
   const dag = createAgentDag({ workspaceId: "default", sessionId: parent.session_id, idempotencyKey: "food-research", title: "Restaurants", objective: "调研广州餐厅并评审", orchestratorBinding: main, createdBy: "test" });
-  const source = addAgentDagTask({ dag, name: "广州调研", objective: "调研广州餐厅，至少给出一家可核查的候选与来源。", binding: worker, allowedTools: ["web_fetch"], idempotencyKey: "food-source" });
+  const source = addAgentDagTask({ dag, name: "广州调研", objective: evidence === "short-numeric-records" ? "调研上海岗位薪酬，至少4条可核查数值记录。" : "调研广州餐厅，至少给出一家可核查的候选与来源。", binding: worker, allowedTools: ["web_fetch"], idempotencyKey: "food-source" });
   const final = addAgentDagTask({ dag, name: "榜单", objective: "仅汇总上游餐厅", binding: worker, dependsOn: [source.node.node_id], purpose: "synthesis", requiresUpstreamEvidence: true, finalAggregate: true, partialResultPolicy: "forbid", idempotencyKey: "food-final" });
   source.node.metadata = { ...source.node.metadata, evidence_mode: "mixed", max_completion_attempts: 1 };
   saveAgentDag(dag);
-  const complete = evidence === "valid" || evidence === "quoted-example";
+  const complete = ["valid", "quoted-example", "quoted-acceptance", "fenced-acceptance", "optional-gap"].includes(evidence);
   let finalCalls = 0;
   const runner = new AgentDagRunner({ turnHandler: async input => {
     const child = getSession(input.sessionId)!;
@@ -971,16 +1343,30 @@ for (const evidence of ["missing", "unrelated", "shanghai-failure", "valid", "qu
       assert.equal(input.completionContext?.requires_web_evidence, true);
       if (evidence !== "missing") {
         const action = createConversationAction({ workspaceId: "default", sessionId: child.session_id, toolCallId: "source", toolName: "web_fetch", arguments: { url: "https://fixture.invalid/source" }, riskLevel: "T0" });
-        completeConversationAction({ action, result: { ok: true, content: complete ? "Guangzhou Example Restaurant, Cantonese cuisine, published guide entry with confirmed address and restaurant name." : "A readable article about unrelated traditional folk literature with enough words to pass the content check." } });
+        completeConversationAction({ action, result: { ok: true, content: complete || (evidence.startsWith("unmet-acceptance") || evidence === "live-guangzhou") ? "Guangzhou Example Restaurant, Cantonese cuisine, published guide entry with confirmed address and restaurant name." : "A readable article about unrelated traditional folk literature with enough words to pass the content check." } });
       }
     } else finalCalls += 1;
-    const text = !isSource || complete ? "Example Restaurant verified with source.\n> 示例：取证失败报告，候选数量：0 家。" : evidence === "shanghai-failure" ? "本次执行的联网取证**整体失败**，未能产出任何一条可核验的餐厅证据，因此**候选清单为 0 家**。" : "工具过程...## 广州候选清单（取证失败报告）\n本轮可核验餐厅条目：0 家。候选无法交付。";
+    let text = !isSource || complete ? "Example Restaurant verified with source.\n> 示例：取证失败报告，候选数量：0 家。" : evidence === "shanghai-failure" ? "本次执行的联网取证**整体失败**，未能产出任何一条可核验的餐厅证据，因此**候选清单为 0 家**。" : "工具过程...## 广州候选清单（取证失败报告）\n本轮可核验餐厅条目：0 家。候选无法交付。";
+    if (isSource && evidence === "unmet-acceptance") text = "已记录检索过程。**本节点未能完成验收标准 1–3 中的数值部分**，需要下游补数。";
+    if (isSource && evidence === "live-guangzhou") text = "给汇总节点的要点：本节点未能满足验收标准 1–3（分岗位薪酬区间、来源链接、时间口径）。已满足标准4（明确缺口、零编造）。";
+    if (isSource && evidence === "live-beijing") text = '未能达到 8 条北京数据点下限，不做任何虚构填补。\n```json\n{"data_gaps":["北京单列薪酬为0条，验收标准1、2未能满足。"]}\n```';
+    if (isSource && evidence === "live-shenzhen") text = '```json\n{"data_gaps":["交付未达标（硬缺口）：仅核实4条，未达不少于8条。"]}\n```';
+    if (isSource && evidence === "empty-matrix") text = '深圳 × 6 类岗位 × 3 个层级的 18 个单元格，全部缺失。';
+    if (isSource && evidence === "empty-matrix-table") text = '### 7. 验收对照\n| 验收项 | 状态 |\n|---|---|\n| 1) ≥5 类岗位薪酬区间并按层级拆分 | **未达成**（0/18 单元格有数；骨架已就绪） |';
+    if (isSource && evidence === "short-numeric-records") text = JSON.stringify({ records: [
+      { monthly_min_cny: 20000 }, { monthly_min_cny: 30000 }, { monthly_min_cny: null }, { monthly_min_cny: null },
+    ] });
+    if (isSource && evidence === "unmet-acceptance-en") text = "This node could not meet the acceptance criteria. The requested evidence remains missing.";
+    if (isSource && evidence === "quoted-acceptance") text = "Example Restaurant verified with source.\n> 本节点未能完成验收标准，仅作为引用示例。";
+    if (isSource && evidence === "fenced-acceptance") text = "Example Restaurant verified with source.\n```text\n本节点未能完成验收标准，仅作为代码示例。\n```";
+    if (isSource && evidence === "optional-gap") text = "Example Restaurant verified with source. 可选营业时间数据不足，必需验收标准已完成。";
     return { session: child, assistantMessage: createSessionMessage({ session_id: child.session_id, role: "orchestrator", kind: "text", content: { text } }),
       providerEvidence: { response_source: "provider", provider: "fixture", model: "web-model", usage: { input_tokens: 1, output_tokens: 1 }, completion_contract: { status: "satisfied", reason: "complete", successful_action_ids: [], failed_action_ids: [] } } as never };
   } });
   const outcome = await runner.run({ workspaceId: "default", dagId: dag.dag_id });
   assert.equal(outcome.status, complete ? "completed" : "waiting_human", JSON.stringify(getAgentDag("default", dag.dag_id)!.nodes.map(node => ({ status: node.status, ...node.metadata }))));
   assert.equal(finalCalls, complete ? 1 : 0);
+  if (evidence === "short-numeric-records") assert.match(JSON.stringify(listAgentDagGates("default", dag.dag_id)), /only 2 numeric records; 4 required/u);
   assert.equal(getAgentDag("default", dag.dag_id)!.nodes.find(node => node.node_id === source.node.node_id)!.metadata.completion_contract_satisfied, complete);
 });
 

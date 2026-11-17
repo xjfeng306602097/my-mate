@@ -154,6 +154,17 @@ test("dispatch receipt inspection exposes only the explicit abandon recovery act
   assert.doesNotMatch(html, /data-decision="(?:continue|stop)"/);
 });
 
+test("artifact authorization presents the saved report and its specific recovery action", () => {
+  const html = createView().renderPendingTaskAgentDagGate({ agent_dag: { dag_id: "pdf-dag" }, agent_dag_gates: [{
+    gate_id: "pdf-gate", dag_id: "pdf-dag", node_id: "pdf-node", status: "pending", gate_type: "input",
+    category: "artifact_authorization", prompt: "The prepared report is saved.",
+  }] }, "pdf-node");
+  assert.match(html, /File generation is waiting for authorization/);
+  assert.match(html, /Prepared report saved/);
+  assert.match(html, /Generate saved report/);
+  assert.doesNotMatch(html, /Verification required/);
+});
+
 test("Agent inspection presents work state before technical stream details without hiding task actions", () => {
   const view = createView();
   const html = view.renderAgentDelegationConversationModal({
@@ -195,4 +206,71 @@ test("historical inspection uses the canonical result_output and keeps the prose
   assert.match(transcript, /The checks are complete\./);
   assert.match(transcript, /Verified result/);
   assert.doesNotMatch(transcript, /wire-only/);
+});
+
+import { agentRunLiveStatus, formatClock } from "../src/agent-run-live-status.js";
+
+const ev = (sequence, type, at, payload = {}) => ({ sequence, type, created_at: new Date(at).toISOString(), payload });
+const T0 = Date.parse("2026-01-01T00:00:00Z");
+
+test("live status reports the running tool by name", () => {
+  const status = agentRunLiveStatus({ status: "running", run_started_at: new Date(T0).toISOString(), runtime_budget_seconds: 1800,
+    events: [ev(1, "tool.started", T0 + 1000, { action_id: "a", tool_name: "web_fetch" })] }, T0 + 60_000);
+  assert.equal(status.phase, "tool");
+  assert.match(status.phaseLabel, /调用工具 web_fetch…/);
+  assert.equal(status.budgetLabel, "01:00 / 30:00");
+  assert.equal(status.budgetTone, "info");
+});
+
+test("reasoning after the last completed tool is thinking, with time since tool activity", () => {
+  const status = agentRunLiveStatus({ status: "running", run_started_at: new Date(T0).toISOString(), runtime_budget_seconds: 1800,
+    events: [ev(1, "tool.started", T0, { action_id: "a", tool_name: "web_fetch" }), ev(2, "tool.completed", T0 + 5000, { action_id: "a", tool_name: "web_fetch" }),
+      ev(3, "agent.reasoning.delta", T0 + 6000)] }, T0 + 11 * 60_000 + 5000);
+  assert.equal(status.phase, "thinking");
+  assert.equal(status.sinceToolLabel, "11:00");
+});
+
+test("message deltas mean writing; pending approval wins", () => {
+  assert.equal(agentRunLiveStatus({ events: [ev(1, "agent.reasoning.delta", T0), ev(2, "agent.message.delta", T0)] }, T0).phase, "writing");
+  assert.equal(agentRunLiveStatus({ events: [ev(1, "tool.waiting_approval", T0, { action_id: "x", tool_name: "shell" })] }, T0).phase, "waiting_approval");
+});
+
+test("budget tone warns at 80% and turns danger near 100%", () => {
+  const base = { run_started_at: new Date(T0).toISOString(), runtime_budget_seconds: 1800, events: [] };
+  assert.equal(agentRunLiveStatus(base, T0 + 1440_000).budgetTone, "warn");
+  assert.equal(agentRunLiveStatus(base, T0 + 1750_000).budgetTone, "danger");
+  assert.equal(formatClock(3725), "1:02:05");
+});
+
+test("live status strip renders only while running", async () => {
+  const { renderAgentRunLiveStatus } = await import("../src/agent-run-live-status.js");
+  const item = { status: "running", run_started_at: new Date(T0).toISOString(), runtime_budget_seconds: 1800, events: [] };
+  const html = renderAgentRunLiveStatus(item, { now: T0 + 1500_000 });
+  assert.match(html, /25:00 \/ 30:00/);
+  assert.match(html, /data-agent-budget-tone="warn"/);
+  assert.match(renderAgentRunLiveStatus({ ...item, status: "completed" }, { now: T0 }), /hidden/);
+});
+
+test("finalizing progress takes precedence and keeps timers and a reason", () => {
+  const item = { status: "running", run_started_at: new Date(T0).toISOString(), runtime_budget_seconds: 1800,
+    events: [ev(1, "tool.started", T0, { action_id: "a", tool_name: "web_fetch" }),
+      ev(2, "agent.progress", T0 + 1000, { phase: "finalizing", reason: "runtime_soft_deadline", trigger: "between_rounds", remaining_seconds: 120 })] };
+  const status = agentRunLiveStatus(item, T0 + 1500_000);
+  assert.equal(status.phase, "finalizing");
+  assert.match(status.phaseLabel, /收尾中/);
+  assert.match(status.phaseReason, /接近运行预算/);
+  assert.equal(status.budgetLabel, "25:00 / 30:00");
+});
+
+test("paused budget shows a decision state instead of the running strip", async () => {
+  const { renderAgentRunLiveStatus } = await import("../src/agent-run-live-status.js");
+  const events = [ev(1, "agent.progress", T0, { phase: "finalizing" }),
+    ev(2, "agent.progress", T0 + 1000, { phase: "runtime_budget_paused", gate_id: "g", error_code: "agent_task_runtime_budget", budget_seconds: 1800 })];
+  const item = { status: "waiting_human", run_started_at: new Date(T0).toISOString(), runtime_budget_seconds: 1800, events };
+  const html = renderAgentRunLiveStatus(item, { now: T0 + 1800_000 });
+  assert.match(html, /运行预算已用完，等待你的决定/);
+  assert.match(html, /data-phase="paused"/);
+  assert.doesNotMatch(html, /data-agent-budget-tone/);
+  assert.match(renderAgentRunLiveStatus({ ...item, status: "running" }, { now: T0 + 1800_000 }), /收尾中|思考中|启动中/);
+  assert.match(renderAgentRunLiveStatus({ ...item, status: "completed" }, { now: T0 }), /hidden/);
 });

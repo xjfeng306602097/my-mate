@@ -27,7 +27,8 @@
     "build:protocol": "npm --prefix packages/execution-runtime run build && npm --prefix packages/shared-types run build",
     "build:runtime": "npm run build:protocol && npm --prefix services/runtime-worker run build && npm --prefix services/control-plane run build && npm --prefix apps/cli run build",
     "check": "npm run check:node && npm run check:openapi && npm run check:openapi:routes && npm run check:docs && npm run check:source && npm run check:modules && npm run check:quality && npm run check:release && npm --prefix packages/execution-runtime run check && npm --prefix packages/shared-types run check && npm --prefix services/runtime-worker run check && npm --prefix services/control-plane run check && npm --prefix services/api-gateway run check && npm --prefix apps/cli run check && npm --prefix apps/mobile run check && npm --prefix apps/studio run check && npm --prefix apps/desktop run check",
-    "test:tooling": "node --test scripts/check-quality-gate.test.mjs scripts/check-doc-links.test.mjs scripts/workspace-status-snapshot.test.mjs scripts/check-module-freshness.test.mjs scripts/check-source-hygiene.test.mjs scripts/desktop-release-binding.test.mjs scripts/prepare-source-candidate.test.mjs",
+    "test:tooling": "node --test scripts/check-quality-gate.test.mjs scripts/check-doc-links.test.mjs scripts/workspace-status-snapshot.test.mjs scripts/check-module-freshness.test.mjs scripts/check-source-hygiene.test.mjs scripts/desktop-release-binding.test.mjs scripts/desktop-signatures.test.mjs scripts/prepare-source-candidate.test.mjs scripts/e2e-fetch.test.mjs",
+    "test:e2e": "node scripts/standalone-multi-agent-e2e.mjs",
     "test": "npm run test:tooling && npm --prefix packages/execution-runtime test && npm --prefix packages/shared-types test && npm --prefix services/runtime-worker test && npm --prefix services/control-plane test && npm --prefix services/api-gateway test && npm --prefix apps/cli test && npm --prefix apps/mobile test && npm --prefix apps/studio test",
     "my-mate": "npm --prefix apps/cli run build --silent && node apps/cli/dist/src/index.js",
     "runtime-worker:image": "node scripts/build-runtime-worker-image.mjs",
@@ -76,6 +77,7 @@
     "desktop:pack": "npm run desktop:prepare && npm --prefix apps/desktop run pack:dir",
     "desktop:dist": "npm run desktop:prepare && npm --prefix apps/desktop run dist:win",
     "desktop:hash": "node scripts/hash-desktop-release.mjs",
+    "desktop:verify:publish": "node scripts/verify-desktop-release.mjs --publish",
     "runtime-worker:sandbox-smoke": "node scripts/runtime-worker-native-sandbox-smoke.mjs",
     "source:candidate": "node scripts/prepare-source-candidate.mjs",
     "runtime-worker:managed-provider-smoke": "node scripts/run-control-plane-script.mjs runtime-worker-managed-provider-smoke.ts"

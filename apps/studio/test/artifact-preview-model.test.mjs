@@ -1,6 +1,17 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { artifactPreviewLanguage, compactArtifactDiffLines, emptyArtifactPreview, renderArtifactText } from "../src/artifact-preview-model.js";
+import { artifactPreviewLanguage, compactArtifactDiffLines, emptyArtifactPreview, renderArtifactText, renderArtifactTable } from "../src/artifact-preview-model.js";
+
+test("workbook preview shows separate named worksheets and bounds large row rendering", () => {
+  const html = renderArtifactTable({ sheets: [
+    { sheetName: "Summary", columns: ["Metric"], rows: [["Revenue"]] },
+    { sheetName: "Fees", columns: ["ID"], rows: Array.from({ length: 201 }, (_, index) => [`F${index}`]) },
+  ] }, value => String(value).replaceAll("<", "&lt;"));
+  assert.match(html, /<summary>Summary/);
+  assert.match(html, /<summary>Fees/);
+  assert.match(html, /F199/); assert.doesNotMatch(html, /F200/);
+  assert.match(html, /Showing 200 of 201/); assert.doesNotMatch(html, /iframe/);
+});
 
 test("artifact diff preserves changes and bounded context without mutating the source", () => {
   const lines = Array.from({ length: 20 }, (_, index) => ({ type: index === 10 ? "added" : "context", text: String(index) }));

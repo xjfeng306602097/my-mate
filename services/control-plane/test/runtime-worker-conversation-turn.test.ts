@@ -26,6 +26,7 @@ import { taskContextPrompt, readAgentTaskContext } from "../src/agent-task-conte
 import { frozenWorkerTaskContext, workerTaskContextReadSatisfied } from "../src/runtime-worker-task-context.js";
 import { registerWorkspaceBinding } from "../src/workspace-binding-store.js";
 import { updateBrowserRuntimeState } from "../src/browser-runtime-state.js";
+import { readSessionLifecycleTrace } from "../src/lifecycle-trace-store.js";
 
 const agentResultModuleUrl = pathToFileURL(path.resolve(
   path.dirname(fileURLToPath(import.meta.url)),
@@ -315,6 +316,11 @@ test("Worker settles native failures with their code and partial authoritative e
   assert.equal(checkpoint.long_task_runtime.cumulative_cache_read_tokens, 5);
   assert.equal(checkpoint.long_task_runtime.cumulative_cache_write_tokens, 0);
   assert.equal(checkpoint.long_task_runtime.cumulative_reasoning_tokens, 2);
+  const spans = readSessionLifecycleTrace(session.workspace_id || "default", session.session_id).items;
+  const workerSpan = spans.find(span => span.name === "invoke_agent runtime_worker")!;
+  assert.equal(workerSpan.status, "error");
+  assert.equal(workerSpan.attributes["error.type"], "native_auth_failed");
+  assert.ok(workerSpan.events.some(event => event.name === "my_mate.worker.accepted" && event.attributes["my_mate.job_id"] === job.job_id));
 });
 
 test("Worker usage combines message receipts without double counting job snapshots or inventing unknown zero", () => {

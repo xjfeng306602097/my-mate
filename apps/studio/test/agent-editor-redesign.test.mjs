@@ -148,12 +148,7 @@ test("capability presets produce a bounded read-only or workspace-write policy",
 });
 
 test("Agent Editor removes only confirmed dead UI fields and keeps denied tools visible", async () => {
-  const source = await readFile(path.join(studioRoot, "src", "app.js"), "utf8");
-  const start = source.indexOf("function renderAgentDefinitionEditor()");
-  const end = source.indexOf("\nfunction ", start + 1);
-  const advancedStart = source.indexOf("function renderAgentAdvancedPolicy(");
-  const advancedEnd = source.indexOf("\nfunction ", advancedStart + 1);
-  const renderer = `${source.slice(start, end)}\n${source.slice(advancedStart, advancedEnd)}`;
+  const renderer = await readFile(path.join(studioRoot, "src", "agent-editor-view.js"), "utf8");
   assert.doesNotMatch(renderer, /agentDefinition\.(routingPreference|allowModelEscalation|allowDelegation|fallbackModels)/u);
   assert.match(renderer, /agentDefinition\.deniedTools/u);
   assert.match(renderer, /agentDefinition\.skillMode/u);
@@ -168,12 +163,13 @@ test("Agent Editor removes only confirmed dead UI fields and keeps denied tools 
 
 test("Agent Editor presents immutable deny globs separately from user additions", async () => {
   const source = await readFile(path.join(studioRoot, "src", "app.js"), "utf8");
+  const editorSource = await readFile(path.join(studioRoot, "src", "agent-editor-view.js"), "utf8");
   const draftStart = source.indexOf("function emptyAgentDefinitionDraft()");
   const recordsStart = source.indexOf("function agentDefinitionDraftFromRecords(");
-  const advancedStart = source.indexOf("function renderAgentAdvancedPolicy(");
+  const advancedStart = editorSource.indexOf("function renderAgentAdvancedPolicy(");
   const draftSource = source.slice(draftStart, recordsStart);
   const recordsSource = source.slice(recordsStart, source.indexOf("\nfunction ", recordsStart + 1));
-  const advancedSource = source.slice(advancedStart, source.indexOf("\nfunction ", advancedStart + 1));
+  const advancedSource = editorSource.slice(advancedStart, editorSource.indexOf("export function renderAgentDefinitionEditor("));
   assert.match(draftSource, /workspaceDenyGlobs: ""/u);
   assert.match(recordsSource, /additionalWorkspaceDenyGlobs/u);
   assert.match(advancedSource, /Security baseline/u);
@@ -184,10 +180,11 @@ test("Agent Editor presents immutable deny globs separately from user additions"
 
 test("Agent Editor progressively discloses defaults while preserving contracts and validation links", async () => {
   const source = await readFile(path.join(studioRoot, "src", "app.js"), "utf8");
-  const rendererStart = source.indexOf("function renderAgentDefinitionEditor()");
-  const renderer = source.slice(rendererStart, source.indexOf("\nfunction ", rendererStart + 1));
+  const editorSource = await readFile(path.join(studioRoot, "src", "agent-editor-view.js"), "utf8");
+  const renderer = editorSource.slice(editorSource.indexOf("export function renderAgentDefinitionEditor("));
   const validationStart = source.indexOf("function agentDraftValidationDetails(");
-  const validation = source.slice(validationStart, source.indexOf("\nfunction syncAgentModelBindingSummary", validationStart));
+  const validation = source.slice(validationStart, source.indexOf("\nfunction syncAgentModelBindingSummary", validationStart))
+    + editorSource.slice(editorSource.indexOf("function agentValidationAttributes("), editorSource.indexOf("function renderAgentAdvancedPolicy("));
 
   assert.match(renderer, /id="agent-name"/u);
   assert.match(renderer, /id="agent-role"/u);
@@ -215,8 +212,7 @@ test("Agent Editor preserves its local scroll and focused Skill mode across full
   const renderStart = source.indexOf("function render()", captureStart);
   const preservation = source.slice(captureStart, renderStart);
   const renderer = source.slice(renderStart, source.indexOf("\nfunction handleChange", renderStart));
-  const editorStart = source.indexOf("function renderAgentDefinitionEditor()");
-  const editor = source.slice(editorStart, source.indexOf("\nfunction ", editorStart + 1));
+  const editor = await readFile(path.join(studioRoot, "src", "agent-editor-view.js"), "utf8");
 
   assert.match(editor, /data-agent-editor-key/u);
   assert.match(preservation, /\.agent-editor-scroll/u);
@@ -227,10 +223,8 @@ test("Agent Editor preserves its local scroll and focused Skill mode across full
 });
 
 test("Agent Editor uses compact segmented controls for capability, Skill, and model routing choices", async () => {
-  const source = await readFile(path.join(studioRoot, "src", "app.js"), "utf8");
+  const renderer = await readFile(path.join(studioRoot, "src", "agent-editor-view.js"), "utf8");
   const styles = await readFile(path.join(studioRoot, "src", "styles.css"), "utf8");
-  const rendererStart = source.indexOf("function renderAgentDefinitionEditor()");
-  const renderer = source.slice(rendererStart, source.indexOf("\nfunction ", rendererStart + 1));
 
   assert.equal((renderer.match(/agent-compact-choice/gu) || []).length, 3);
   assert.match(renderer, /agent-capability-preset-description/u);
@@ -242,10 +236,10 @@ test("Agent Editor uses compact segmented controls for capability, Skill, and mo
 });
 
 test("Runtime defaults use compact controls without weakening immutable path boundaries", async () => {
-  const source = await readFile(path.join(studioRoot, "src", "app.js"), "utf8");
+  const source = await readFile(path.join(studioRoot, "src", "agent-editor-view.js"), "utf8");
   const styles = await readFile(path.join(studioRoot, "src", "styles.css"), "utf8");
   const advancedStart = source.indexOf("function renderAgentAdvancedPolicy(");
-  const advanced = source.slice(advancedStart, source.indexOf("\nfunction ", advancedStart + 1));
+  const advanced = source.slice(advancedStart, source.indexOf("export function renderAgentDefinitionEditor("));
 
   assert.match(advanced, /class="agent-runtime-defaults"/u);
   assert.match(advanced, /class="agent-runtime-parameter-grid"/u);

@@ -10,6 +10,18 @@ const direct = {
   requiresDag: false,
 };
 
+test("memory capture opt-out does not hide a clock tool or discard the rest of a mixed request", () => {
+  const projection = projectConversationCapabilities({ ...direct,
+    message: "请回答本会话最开始确定的项目代号和交付限制，并调用 system_clock_read 核对当前日期，只用三条要点。不要写入长期记忆。",
+    callerAllowedToolNames: ["system_clock_read"],
+  });
+  assert.equal(projection.profile, "general_direct");
+  assert.equal(projection.finalization_mode, "agent_loop");
+  assert.deepEqual(projection.allowed_tool_names, ["system_clock_read"]);
+  assert.equal(projectConversationCapabilities({ ...direct, message: "Explain retries. Do not save this to long-term memory." }).profile, "general_direct");
+  assert.equal(projectConversationCapabilities({ ...direct, message: "忘记之前关于中文输出的记忆。" }).profile, "memory_operation");
+});
+
 test("questions about this conversation's search mechanism do not demand new Web evidence", () => {
   for (const message of [
     "当前这个会话的web search是用模型本身自带的搜索吗",

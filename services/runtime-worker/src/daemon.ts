@@ -1,6 +1,7 @@
 import { createRuntimeWorkerServer } from "./server.js";
 import { RuntimeWorkerManagerClient } from "./manager-client.js";
 import { installRuntimeWorkerEgressPolicy } from "./egress-policy.js";
+import { shutdownRuntimeWorkerTracing } from "./lifecycle-tracing.js";
 
 const port = Number(process.env.PORT || 4040);
 const managerUrl = process.env.MY_MATE_MANAGER_WS_URL || "";
@@ -35,7 +36,7 @@ server.listen(port, "0.0.0.0", () => {
 
 function shutdown(): void {
   managerClient?.stop();
-  server.close(() => process.exit(0));
+  server.close(() => { void shutdownRuntimeWorkerTracing().finally(() => process.exit(0)); });
 }
 
 process.once("SIGINT", shutdown);

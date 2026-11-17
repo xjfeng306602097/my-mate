@@ -355,6 +355,29 @@ test("a blocked completion contract without an approval shows the actual blocker
   assert.equal(deriveTaskGuidance(detail({ session: { status: "ready" }, messages: [{ content: { text: "The Agent cannot write a file." } }] })).primaryAction, "start-task-work", "prose alone is not a control signal");
 });
 
+test("a failed Desktop authorization reviews its persisted blocker without opening an empty Inbox", () => {
+  const nextAction = "Open this Task in My Mate Desktop, review its authorization, then explicitly retry. No action was executed.";
+  const blocked = detail({
+    session: { status: "waiting_human", metadata: { latest_orchestrator_intent: "desktop_authorization_required" } },
+    task_checkpoint: {
+      status: "waiting_human", reason: "waiting_approval", next_action: nextAction,
+      last_error_code: "desktop_client_required", provider_state: null,
+    },
+    conversation_actions: [{ tool_name: "artifact_worker_run", status: "failed", error_code: "desktop_client_required" }],
+  });
+  const guidance = deriveTaskGuidance(blocked);
+  assert.equal(guidance.title, "Desktop authorization required");
+  assert.equal(guidance.detail, nextAction);
+  assert.equal(guidance.primaryAction, "review-task-conversation");
+  assert.equal(guidance.primaryLabel, "Review blocker");
+  assert.equal(guidance.decisionKind, "desktop_authorization");
+  assert.equal(guidance.signals[1].value, "None");
+  assert.equal(deriveTaskGuidance({ ...blocked, pending_approvals: [{ approval_id: "actual-approval" }] }).primaryAction, "open-task-inbox");
+  assert.equal(deriveTaskGuidance({ ...blocked, pending_human_inputs: [{ input_request_id: "actual-input" }] }).primaryAction, "open-task-inbox");
+  assert.notEqual(deriveTaskGuidance({ ...blocked, task_checkpoint: { status: "completed" } }).decisionKind, "desktop_authorization", "stale session metadata does not invent a current blocker");
+  assert.notEqual(deriveTaskGuidance(blocked, { activeConversation: true }).decisionKind, "desktop_authorization", "an active retry is not presented as the previous blocker");
+});
+
 test("task guidance projects a persisted DAG Proposal confirmation into the page status", () => {
   const guidance = deriveTaskGuidance(
     detail({

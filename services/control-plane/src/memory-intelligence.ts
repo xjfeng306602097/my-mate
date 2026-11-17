@@ -1,10 +1,11 @@
-import { memoryPrincipalId, ownsUserMemory } from "./memory-identity.js";
+import { usableMemory } from "./memory-content-policy.js";
+import { equivalentMemoryContent } from "./memory-equivalence.js";
+import { memoryScopeMatches, sessionMemoryScopes } from "./memory-scope-policy.js";
 import { generateProviderConversationReply } from "./conversation-provider.js";
 import { recordMemoryModelExtraction } from "./memory-observability.js";
 import { getMemorySettings } from "./memory-settings-store.js";
 import { listAllMemories } from "./memory-store.js";
 import { listSessionMessages } from "./session-message-store.js";
-import { getTaskWorkspace } from "./task-workspace-store.js";
 import type {
   MemoryIntelligenceProposal,
   MemoryKind,
@@ -13,7 +14,6 @@ import type {
   SessionMessageRecord,
   SessionRecord,
 } from "./types.js";
-import { resolveSessionAgentId } from "./session-agent-id.js";
 
 const OPERATIONS = new Set(["create", "update", "supersede", "delete", "ignore"]);
 const KINDS = new Set<MemoryKind>(["preference", "fact", "convention", "decision", "lesson", "feedback", "reference"]);
@@ -21,16 +21,12 @@ const SCOPES = new Set<MemoryScopeKind>(["user", "workspace", "project", "agent"
 const SENSITIVITIES = new Set<MemorySensitivity>(["normal", "private", "restricted"]);
 
 export function resolveMemoryOperation(input: {
-  requestedOperation: string;
-  targetExists: boolean;
-  similarity?: number;
+  requestedOperation: string; targetExists: boolean; similarity?: number;
 }): MemoryIntelligenceProposal["operation"] {
   if (!OPERATIONS.has(input.requestedOperation)) return "ignore";
   if (["update", "supersede", "delete"].includes(input.requestedOperation) && !input.targetExists) return "ignore";
-  if (input.requestedOperation === "create") {
-    if (input.similarity === 1) return "ignore";
-    if ((input.similarity || 0) >= 0.72) return "update";
-  }
+  // Similar words can express opposite preferences. Only an explicit target
+  // may request mutation; duplicate creates are handled by shared equivalence.
   return input.requestedOperation as MemoryIntelligenceProposal["operation"];
 }
 
@@ -53,24 +49,6 @@ function tags(value: unknown): string[] {
     : [];
 }
 
-function ngrams(value: string): Set<string> {
-  const normalized = value.toLowerCase().replace(/\s+/gu, " ").trim();
-  const grams = new Set<string>();
-  const compact = normalized.replace(/\s/gu, "");
-  for (let index = 0; index < compact.length - 1; index += 1) grams.add(compact.slice(index, index + 2));
-  for (const token of normalized.split(/[^\p{L}\p{N}]+/u).filter(Boolean)) grams.add(token);
-  return grams;
-}
-
-function similarity(left: string, right: string): number {
-  const a = ngrams(left);
-  const b = ngrams(right);
-  if (!a.size || !b.size) return 0;
-  let intersection = 0;
-  for (const item of a) if (b.has(item)) intersection += 1;
-  return intersection / (a.size + b.size - intersection);
-}
-
 function parsePayload(value: string): unknown[] | null {
   const match = /\{[\s\S]*\}/u.exec(value);
   if (!match) return null;
@@ -82,32 +60,11 @@ function parsePayload(value: string): unknown[] | null {
   }
 }
 
-function allowedScope(session: SessionRecord, requested: MemoryScopeKind): { kind: MemoryScopeKind; id: string } {
-  const settings = getMemorySettings(session.workspace_id || "default");
-  const principalId = memoryPrincipalId(session)!;
-  const taskWorkspace = getTaskWorkspace(session.session_id);
-  if (requested === "workspace") return { kind: "workspace", id: session.workspace_id || "default" };
-  if (requested === "project" && settings.scope_policy.project_memory_enabled && taskWorkspace) {
-    return { kind: "project", id: taskWorkspace.project_id };
-  }
-  if (requested === "agent" && settings.scope_policy.agent_memory_enabled) {
-    const agentId = resolveSessionAgentId(session);
-    return { kind: "agent", id: agentId };
-  }
-  return { kind: "user", id: principalId };
-}
-
 function visibleTargets(session: SessionRecord) {
   const workspaceId = session.workspace_id || "default";
-  const principalId = memoryPrincipalId(session)!;
-  const taskWorkspace = getTaskWorkspace(session.session_id);
-  const settings = getMemorySettings(workspaceId);
-  const agentId = resolveSessionAgentId(session);
+  const scopes = sessionMemoryScopes(session);
   return listAllMemories({ status: "active" }).filter((memory) =>
-    (memory.scope_kind === "workspace" && memory.scope_id === workspaceId) ||
-    (memory.scope_kind === "user" && ownsUserMemory(memory.scope_id, principalId)) ||
-    (memory.scope_kind === "project" && !!taskWorkspace && memory.scope_id === taskWorkspace.project_id) ||
-    (memory.scope_kind === "agent" && settings.scope_policy.agent_memory_enabled && memory.scope_id === agentId),
+    memory.workspace_id === workspaceId && usableMemory(memory) && memoryScopeMatches(memory, scopes),
   );
 }
 
@@ -118,16 +75,18 @@ function normalizeProposal(
 ): MemoryIntelligenceProposal | null {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
   const value = raw as Record<string, unknown>;
-  const operation = typeof value.operation === "string" ? value.operation : "ignore";
-  if (!OPERATIONS.has(operation)) return null;
+  const requestedOperation = typeof value.operation === "string" ? value.operation : "ignore";
+  if (!OPERATIONS.has(requestedOperation)) return null;
   const kind = KINDS.has(value.kind as MemoryKind) ? value.kind as MemoryKind : "fact";
   const requestedScope = SCOPES.has(value.scope_kind as MemoryScopeKind) ? value.scope_kind as MemoryScopeKind : "user";
-  const scope = allowedScope(session, requestedScope);
+  const scopeId = sessionMemoryScopes(session)[requestedScope];
+  if (!scopeId) return null;
   const targetId = typeof value.target_memory_id === "string" && targets.some((memory) => memory.memory_id === value.target_memory_id)
     ? value.target_memory_id
     : null;
   const target = targetId ? targets.find((memory) => memory.memory_id === targetId) || null : null;
-  if (["update", "supersede", "delete"].includes(operation) && !target) return null;
+  if (["update", "supersede", "delete"].includes(requestedOperation) && !target) return null;
+  const operation = resolveMemoryOperation({ requestedOperation, targetExists: Boolean(target) });
   const content = typeof value.content === "string" && value.content.trim()
     ? value.content.trim().replace(/\r\n/gu, "\n").slice(0, 4_000)
     : target?.content || "";
@@ -135,8 +94,8 @@ function normalizeProposal(
   const proposal: MemoryIntelligenceProposal = {
     operation: operation as MemoryIntelligenceProposal["operation"],
     target_memory_id: targetId,
-    scope_kind: target?.scope_kind || scope.kind,
-    scope_id: target?.scope_id || scope.id,
+    scope_kind: target?.scope_kind || requestedScope,
+    scope_id: target?.scope_id || scopeId,
     kind: target?.kind || kind,
     content,
     confidence: bounded(value.confidence, 0.7),
@@ -148,27 +107,12 @@ function normalizeProposal(
     tags: tags(value.tags).length ? tags(value.tags) : target?.tags || [],
     rationale: typeof value.rationale === "string" ? value.rationale.trim().slice(0, 1_000) : "Model-assisted memory review.",
   };
-  if (proposal.operation === "create") {
-    const related = targets
-      .filter((memory) => memory.scope_kind === proposal.scope_kind && memory.scope_id === proposal.scope_id && memory.kind === proposal.kind)
-      .map((memory) => ({ memory, score: similarity(memory.content, proposal.content) }))
-      .sort((left, right) => right.score - left.score)[0];
-    const resolvedOperation = resolveMemoryOperation({
-      requestedOperation: proposal.operation,
-      targetExists: Boolean(related),
-      similarity: related?.score,
-    });
-    if (resolvedOperation === "ignore" && related) {
-      return { ...proposal, operation: "ignore", target_memory_id: related.memory.memory_id };
-    }
-    if (resolvedOperation === "update" && related) {
-      return {
-        ...proposal,
-        operation: "update",
-        target_memory_id: related.memory.memory_id,
-        rationale: `${proposal.rationale} Consolidated with a semantically equivalent memory (${related.score.toFixed(2)}).`,
-      };
-    }
+  // An equivalent update is an observation, not a destructive mutation. Route
+  // it through the same deduplicator as rule/MCP captures so provenance is kept.
+  if (proposal.operation === "update" && target && target.sensitivity === proposal.sensitivity
+    && !target.valid_from && !target.valid_until && !target.expires_at
+    && equivalentMemoryContent(target.content, proposal.content, proposal.kind)) {
+    return { ...proposal, operation: "create", target_memory_id: null };
   }
   return proposal;
 }
@@ -218,6 +162,7 @@ export async function extractModelMemoryProposals(input: {
   sourceMessageId?: string;
   fetchImpl?: typeof fetch;
   signal?: AbortSignal;
+  retryOnFailure?: boolean;
 }): Promise<{ proposals: MemoryIntelligenceProposal[]; providerConnectionId: string } | null> {
   const settings = getMemorySettings(input.session.workspace_id || "default");
   if (!settings.enabled || settings.intelligence.extraction_mode !== "hybrid") return null;
@@ -262,8 +207,11 @@ export async function extractModelMemoryProposals(input: {
     });
     const payload = parsePayload(reply.text);
     if (!payload) throw new Error("Memory model returned an invalid contract.");
+    // Settings or records can change while the provider is responding.
+    const currentTargets = visibleTargets(input.session).filter((memory) => targets.some((previous) =>
+      previous.memory_id === memory.memory_id && previous.version === memory.version));
     const proposals = payload
-      .map((item) => normalizeProposal(item, input.session, targets))
+      .map((item) => normalizeProposal(item, input.session, currentTargets))
       .filter((item): item is MemoryIntelligenceProposal => !!item)
       .filter((item) => item.operation === "ignore" || item.confidence >= settings.intelligence.min_confidence)
       .slice(0, settings.background_review.max_candidates_per_review);
@@ -273,8 +221,9 @@ export async function extractModelMemoryProposals(input: {
     });
     recordMemoryModelExtraction({ outcome: "success", operations });
     return { proposals, providerConnectionId: reply.evidence.provider_connection_id };
-  } catch {
+  } catch (error) {
     recordMemoryModelExtraction({ outcome: "fallback" });
+    if (input.retryOnFailure) throw error;
     return null;
   }
 }

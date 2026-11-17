@@ -1,4 +1,5 @@
 import { memoryPrincipalId, ownsUserMemory } from "./memory-identity.js";
+import { traceFailure, withSessionLifecycleTrace } from "./lifecycle-tracing.js";
 import { equivalentMemoryContent } from "./memory-equivalence.js";
 import { createHash } from "node:crypto";
 import { durableAutomaticMemoryContent, explicitMemoryMutation, explicitMemoryRequest, feedbackSentenceKind, feedbackSignal, sensitiveTopicText, trivialMemoryMessage } from "./memory-content-policy.js";
@@ -34,82 +35,8 @@ import { nowIso } from "./utils.js";
 import { sessionAgentMemoryPolicy } from "./agent-memory-policy.js";
 import { resolveSessionAgentId } from "./session-agent-id.js";
 import { listPrimaryMemoryReviews, readPrimaryMemoryReview, writePrimaryMemoryReview } from "./relational/memory/primary-store.js";
-import { getConversationTurnLease, isConversationTurnLeaseActive } from "./conversation-turn-lease-store.js";
 
-type ReviewOptions = NonNullable<Parameters<typeof runBackgroundMemoryReview>[1]>;
-type PendingReviewSource = { options: ReviewOptions; immediate: boolean; controller: AbortController; captureGeneration: number };
-interface PendingReview {
-  timer?: ReturnType<typeof setTimeout>;
-  sources: Map<string, PendingReviewSource>;
-  draining: boolean;
-  active?: PendingReviewSource;
-}
-const pendingReviews = new Map<string, PendingReview>();
-
-/** Batch a burst after 15 quiet seconds; an explicit memory request bypasses the delay. */
-export function scheduleBackgroundMemoryReview(sessionId: string, options: ReviewOptions = {}): void {
-  const session = getSession(sessionId);
-  if (!session) return;
-  const workspaceId = session.workspace_id || "default";
-  if (!getMemorySettings(workspaceId).enabled) return;
-  const source = options.sourceMessageId
-    ? listSessionMessages(sessionId).find((message) => message.message_id === options.sourceMessageId)
-    : listSessionMessages(sessionId).filter((message) => message.role === "user").at(-1);
-  const text = options.sourceText || (source ? messageText(source) : "");
-  if (!text) return;
-  const key = `${reviewPath(workspaceId, sessionId, "pending")}:${memoryPrincipalId(session)!}`;
-  const pending: PendingReview = pendingReviews.get(key) || { sources: new Map(), draining: false };
-  pendingReviews.set(key, pending);
-  const immediate = explicitMemoryMutation(text);
-  if (immediate && !explicitMemoryRequest(text)) {
-    for (const [sourceId, queued] of pending.sources) {
-      if (queued.immediate) continue;
-      queued.controller.abort();
-      pending.sources.delete(sourceId);
-    }
-    if (pending.active && !pending.active.immediate) pending.active.controller.abort();
-  }
-  const controller = new AbortController();
-  const anchored = { ...options, sourceMessageId: options.sourceMessageId || source?.message_id, signal: controller.signal };
-  pending.sources.set(options.triggerId || anchored.sourceMessageId || text, { options: anchored, immediate, controller, captureGeneration: memoryCaptureGeneration(workspaceId) });
-  if (pending.timer) clearTimeout(pending.timer);
-  const drain = async (immediateOnly = false): Promise<void> => {
-    if (pending.draining) return;
-    if (pending.timer) clearTimeout(pending.timer);
-    pending.timer = undefined;
-    pending.draining = true;
-    try {
-      const turnActive = isConversationTurnLeaseActive(getConversationTurnLease(workspaceId, sessionId));
-      const sources = [...pending.sources.entries()]
-        .filter(([, source]) => source.immediate || (!immediateOnly && !turnActive))
-        .sort(([, left], [, right]) => Number(right.immediate) - Number(left.immediate));
-      for (const [sourceId, source] of sources) {
-        pending.sources.delete(sourceId);
-        if (source.controller.signal.aborted || !getMemorySettings(workspaceId).enabled || source.captureGeneration !== memoryCaptureGeneration(workspaceId)) continue;
-        pending.active = source;
-        try { await runBackgroundMemoryReview(sessionId, source.options); } catch {}
-        pending.active = undefined;
-      }
-    } catch {
-      pending.sources.clear();
-    } finally {
-      pending.draining = false;
-      pending.active = undefined;
-      if (pending.timer) clearTimeout(pending.timer);
-      if (!pending.sources.size) pendingReviews.delete(key);
-      else {
-        const delay = [...pending.sources.values()].some((source) => source.immediate) ? 0 : 15_000;
-        pending.timer = setTimeout(() => { void drain(delay === 0); }, delay);
-        pending.timer.unref?.();
-      }
-    }
-  };
-  if (immediate) void drain(true);
-  else {
-    pending.timer = setTimeout(() => { void drain(); }, 15_000);
-    pending.timer.unref?.();
-  }
-}
+export { scheduleBackgroundMemoryReview } from "./memory-review-queue.js";
 
 interface ExtractedMemory {
   operation: "create";
@@ -160,7 +87,7 @@ function classify(sentence: string): { kind: MemoryKind; confidence: number; imp
   if (/(?:文档|看板|仪表盘|监控|工单|频道|runbook|wiki).{0,24}(?:在|位于|地址是|链接是|:|：)\s*(?:https?:\/\/\S+|#[\w-]+)|\b(?:docs?|dashboard|tracker|board|runbook|wiki|channel)\b.{0,30}\b(?:is|are|lives?|at|in)\b.{0,20}(?:https?:\/\/\S+|#[\w-]+)/iu.test(sentence)) {
     return { kind: "reference", confidence: 0.86, importance: 0.6, tags: ["background-review", "reference"] };
   }
-  if (/(?:我(?:更)?(?:喜欢|偏好|习惯|希望)|请(?:始终|默认)|以后(?:请|都)|\bI (?:prefer|like|usually|always want)\b|\bplease always\b)/iu.test(sentence)) {
+  if (/(?:我(?:更)?(?:喜欢|偏好|习惯|希望)|(?:^|[，,])我[^。！？!?;；\n]{0,16}(?:喜欢|偏好|习惯)|请(?:始终|默认)|以后(?:请|都)|\bI (?:prefer|like|usually|always want)\b|\bplease always\b)/iu.test(sentence)) {
     return { kind: "preference", confidence: 0.92, importance: 0.72, tags: ["background-review", "preference"] };
   }
   if (/(?:我们|这个项目|本项目).{0,18}(?:决定|采用|使用|约定|统一)|(?:决定|约定).{0,18}(?:使用|采用)|\bwe (?:decided|will use|agreed)\b|\bthis project (?:uses|will use)\b/iu.test(sentence)) {
@@ -301,11 +228,23 @@ export function listSessionMemoryReviewFunnels(sessionId: string, targetWorkspac
   });
 }
 
-export async function runBackgroundMemoryReview(
+export function runBackgroundMemoryReview(...args: Parameters<typeof runBackgroundMemoryReviewImpl>): Promise<MemoryReviewRecord> {
+  const session = getSession(args[0]);
+  return session ? withSessionLifecycleTrace(session, "my_mate.memory.capture", async span => {
+    const result = await runBackgroundMemoryReviewImpl(...args);
+    span.setAttribute("my_mate.outcome", result.status);
+    if (result.status === "failed") traceFailure(span, { code: "memory_extraction_failed" });
+    return result;
+  }) : runBackgroundMemoryReviewImpl(...args);
+}
+
+async function runBackgroundMemoryReviewImpl(
   sessionId: string,
   options: {
     fetchImpl?: typeof fetch;
     signal?: AbortSignal;
+    canCommit?: () => boolean;
+    retryOnFailure?: boolean;
     trigger?: MemoryReviewTrigger;
     triggerId?: string;
     sourceText?: string;
@@ -320,7 +259,7 @@ export async function runBackgroundMemoryReview(
   const agentMemoryPolicy = sessionAgentMemoryPolicy(session);
   const messages = listSessionMessages(sessionId);
   const sourceMessage = options.sourceMessageId ? messages.find((message) => message.message_id === options.sourceMessageId) : undefined;
-  const latestUser = options.sourceMessageId && !options.sourceText
+  const latestUser = options.sourceMessageId
     ? sourceMessage?.role === "user" && sourceMessage.kind === "text" ? sourceMessage : undefined
     : messages.filter((message) => message.role === "user" && message.kind === "text").at(-1);
   const text = options.sourceText?.trim() || (latestUser ? messageText(latestUser) : "");
@@ -329,9 +268,12 @@ export async function runBackgroundMemoryReview(
   const digest = createHash("sha256").update(JSON.stringify([latestUser?.message_id || null, options.sourceMessageId || null, text, trigger, triggerId])).digest("hex");
   const file = reviewPath(workspaceId, sessionId, digest);
   const relational = readPrimaryMemoryReview(workspaceId, sessionId, digest);
-  if (relational) return normalizeReviewRecord(relational);
+  if (relational && relational.status !== "failed") return normalizeReviewRecord(relational);
   const storage = getJsonStorageBackend();
-  if (storage.exists(file)) return normalizeReviewRecord(storage.readJson<MemoryReviewRecord>(file));
+  if (storage.exists(file)) {
+    const previous = storage.readJson<MemoryReviewRecord>(file);
+    if (previous.status !== "failed") return normalizeReviewRecord(previous);
+  }
   const base: MemoryReviewRecord = {
     schema_version: 1,
     workspace_id: workspaceId,
@@ -354,7 +296,7 @@ export async function runBackgroundMemoryReview(
     base.reason = "filtered";
     return saveReview(base);
   }
-  if (!agentMemoryPolicy.enabled || agentMemoryPolicy.write_mode === "disabled" || !settings.background_review.enabled || !text || (text.length < settings.background_review.min_user_characters && !explicitMemoryMutation(text) && !feedbackSignal(text) && !(settings.intelligence.extraction_mode === "hybrid" && !trivialMemoryMessage(text)))) {
+  if (!settings.enabled || !agentMemoryPolicy.enabled || agentMemoryPolicy.write_mode === "disabled" || !settings.background_review.enabled || !text || (text.length < settings.background_review.min_user_characters && !explicitMemoryMutation(text) && !feedbackSignal(text) && !(settings.intelligence.extraction_mode === "hybrid" && !trivialMemoryMessage(text)))) {
     base.status = "skipped";
     base.reason = !settings.enabled
       ? "memory_disabled"
@@ -391,8 +333,8 @@ export async function runBackgroundMemoryReview(
     }
     const modeled = options.sourceText
       ? null
-      : await extractModelMemoryProposals({ session, sourceMessageId: latestUser?.message_id, fetchImpl: options.fetchImpl, signal: options.signal });
-    if (options.signal?.aborted || !getMemorySettings(workspaceId).enabled || captureGeneration !== memoryCaptureGeneration(workspaceId)) {
+      : await extractModelMemoryProposals({ session, sourceMessageId: latestUser?.message_id, fetchImpl: options.fetchImpl, signal: options.signal, retryOnFailure: options.retryOnFailure });
+    if (options.signal?.aborted || options.canCommit?.() === false || !getMemorySettings(workspaceId).enabled || captureGeneration !== memoryCaptureGeneration(workspaceId)) {
       base.status = "skipped";
       base.reason = "filtered";
       return saveReview(base);

@@ -11,6 +11,7 @@ import type { MemoryCandidateRecord, MemoryMaintenanceResult, MemoryMaintenanceS
 import { nowIso } from "./utils.js";
 import { listWorkspaceRecords } from "./workspace-store.js";
 import { readPrimaryMemoryOperationResult, writePrimaryMemoryOperationResult } from "./relational/memory/primary-store.js";
+import { prunePrimaryResolvedMemoryCandidates } from "./relational/memory/operations.js";
 
 function maintenancePath(workspaceId: string): string {
   return path.join(MEMORY_MAINTENANCE_DIR, `${encodeURIComponent(workspaceId)}.json`);
@@ -24,7 +25,7 @@ export function getLastMemoryMaintenance(workspaceId = getActiveWorkspaceId() ||
   return storage.exists(file) ? storage.readJson<MemoryMaintenanceResult>(file) : null;
 }
 
-function runCurrentWorkspaceMemoryMaintenance(): MemoryMaintenanceResult {
+async function runCurrentWorkspaceMemoryMaintenance(): Promise<MemoryMaintenanceResult> {
   const startedAt = Date.now();
   const workspaceId = getActiveWorkspaceId() || "default";
   const settings = getMemorySettings(workspaceId);
@@ -38,6 +39,7 @@ function runCurrentWorkspaceMemoryMaintenance(): MemoryMaintenanceResult {
     if (expired && expireMemory(memory.memory_id)) expiredMemories += 1;
   }
   const cutoff = Date.now() - settings.retention.resolved_candidate_days * 86_400_000;
+  const primaryPruned = prunePrimaryResolvedMemoryCandidates(workspaceId, new Date(cutoff).toISOString());
   let prunedCandidates = 0;
   const candidateDir = path.join(MEMORY_CANDIDATES_DIR, encodeURIComponent(workspaceId));
   for (const file of storage.listJsonFiles(candidateDir)) {
@@ -48,7 +50,7 @@ function runCurrentWorkspaceMemoryMaintenance(): MemoryMaintenanceResult {
   }
   let retrievalRebuilt = false;
   try {
-    const status = getMemoryRetrievalIndexStatus();
+    const status = await getMemoryRetrievalIndexStatus();
     if (status.journal_records > settings.retention.journal_max_records || expiredMemories > 0) {
       rebuildMemoryRetrievalIndex();
       retrievalRebuilt = true;
@@ -61,7 +63,7 @@ function runCurrentWorkspaceMemoryMaintenance(): MemoryMaintenanceResult {
     schema_version: 1,
     workspace_id: workspaceId,
     expired_memories: expiredMemories,
-    pruned_candidates: prunedCandidates,
+    pruned_candidates: primaryPruned ?? prunedCandidates,
     retrieval_rebuilt: retrievalRebuilt,
     canonical_memories: listAllMemories({ status: "all" }).length,
     private_memories_migrated: migration.memories,
@@ -75,7 +77,7 @@ function runCurrentWorkspaceMemoryMaintenance(): MemoryMaintenanceResult {
   return result;
 }
 
-export function runMemoryMaintenance(workspaceId?: string): MemoryMaintenanceResult {
+export async function runMemoryMaintenance(workspaceId?: string): Promise<MemoryMaintenanceResult> {
   const targetWorkspaceId = workspaceId || getActiveWorkspaceId() || "default";
   if ((getActiveWorkspaceId() || "default") === targetWorkspaceId) {
     return runCurrentWorkspaceMemoryMaintenance();
@@ -103,7 +105,7 @@ export function listMemoryWorkspaceIds(): string[] {
   return [...ids].filter(Boolean).sort();
 }
 
-export function runMemoryMaintenanceSweep(input: { dueOnly?: boolean; now?: number } = {}): MemoryMaintenanceSweepResult {
+export async function runMemoryMaintenanceSweep(input: { dueOnly?: boolean; now?: number } = {}): Promise<MemoryMaintenanceSweepResult> {
   const workspaceIds = listMemoryWorkspaceIds();
   const now = input.now ?? Date.now();
   const results: MemoryMaintenanceResult[] = [];
@@ -122,7 +124,7 @@ export function runMemoryMaintenanceSweep(input: { dueOnly?: boolean; now?: numb
         skippedWorkspaces += 1;
         continue;
       }
-      results.push(runMemoryMaintenance(workspaceId));
+      results.push(await runMemoryMaintenance(workspaceId));
     } catch (error) {
       failedWorkspaces.push({
         workspace_id: workspaceId,

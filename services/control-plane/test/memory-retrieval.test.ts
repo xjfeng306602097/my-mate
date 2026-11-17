@@ -96,7 +96,7 @@ test("hybrid memory retrieval supports paraphrase, CJK, privacy, lifecycle chang
   const recovered = await searchMemoryRetrieval({ query: "nimbus", principalId: "memory-owner" });
   assert.equal(recovered.index_rebuilt, true);
   assert.equal(recovered.hits[0]?.memory.memory_id, outputMemory.memory_id);
-  const status = getMemoryRetrievalIndexStatus();
+  const status = await getMemoryRetrievalIndexStatus();
   assert.ok(status.indexed_records >= 4);
   assert.equal(status.embedding.state, "disabled");
 });
@@ -137,14 +137,14 @@ test("OpenAI-compatible embeddings rerank hybrid results and invalidate cache by
     const semanticOnly = await searchMemoryRetrieval({ query: "retrospective sequence", principalId: "owner" });
     assert.match(semanticOnly.hits[0]?.memory.content || "", /Beta/u);
     assert.equal(semanticOnly.hits[0]?.evidence.lexical_rank, null);
-    const firstFingerprint = getMemoryRetrievalIndexStatus().embedding.fingerprint;
+    const firstFingerprint = (await getMemoryRetrievalIndexStatus()).embedding.fingerprint;
     const requestsAfterFirst = requests;
 
     await searchMemoryRetrieval({ query: "incident timeline", principalId: "owner" });
     assert.equal(requests, requestsAfterFirst + 1, "only the query vector should be fetched from a warm cache");
 
     process.env.MY_MATE_MEMORY_EMBEDDING_MODEL = "embedding-test-v2";
-    const secondFingerprint = getMemoryRetrievalIndexStatus().embedding.fingerprint;
+    const secondFingerprint = (await getMemoryRetrievalIndexStatus()).embedding.fingerprint;
     assert.notEqual(secondFingerprint, firstFingerprint);
     await searchMemoryRetrieval({ query: "incident timeline", principalId: "owner" });
     assert.ok(requests >= requestsAfterFirst + 3, "a provider fingerprint change rebuilds document vectors");
@@ -154,18 +154,18 @@ test("OpenAI-compatible embeddings rerank hybrid results and invalidate cache by
   }
 });
 
-test("retrieval index fingerprint rebuilds after an in-place journal rewrite", () => {
+test("retrieval index fingerprint rebuilds after an in-place journal rewrite", async () => {
   clearM5Environment();
   resetTestRoot();
   createMemory({ content: "Fingerprint rewrite probe.", kind: "fact" });
-  const first = getMemoryRetrievalIndexStatus();
+  const first = await getMemoryRetrievalIndexStatus();
   const paths = memoryRetrievalPathsForTests();
   const lines = fs.readFileSync(paths.journal, "utf-8").trim().split("\n");
   const record = JSON.parse(lines[0]!) as { digest: string };
   record.digest = "f".repeat(64);
   lines[0] = JSON.stringify(record);
   fs.writeFileSync(paths.journal, `${lines.join("\n")}\n`, "utf-8");
-  const rebuilt = getMemoryRetrievalIndexStatus();
+  const rebuilt = await getMemoryRetrievalIndexStatus();
   assert.notEqual(rebuilt.index_fingerprint, first.index_fingerprint);
   assert.notEqual(rebuilt.journal_fingerprint, first.journal_fingerprint);
 });

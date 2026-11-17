@@ -597,9 +597,12 @@ export function appendConversationEvent(input: {
     idempotency_key: idempotencyKey,
     created_at: nowIso(),
   };
-  storage.writeJson(cursorPath(input.sessionId), { ...cursor, last_sequence: event.sequence, updated_at: event.created_at });
-  if (idempotencyKey) storage.writeJson(idempotencyPath(input.sessionId, idempotencyKey), { workspace_id: input.workspaceId, session_id: input.sessionId, idempotency_key: idempotencyKey, event } satisfies ConversationEventIdempotencyRecord);
-  storage.writeJson(eventPath(input.sessionId, event.sequence, event.event_id), event);
+  const persist = () => {
+    storage.writeJson(cursorPath(input.sessionId), { ...cursor, last_sequence: event.sequence, updated_at: event.created_at });
+    if (idempotencyKey) storage.writeJson(idempotencyPath(input.sessionId, idempotencyKey), { workspace_id: input.workspaceId, session_id: input.sessionId, idempotency_key: idempotencyKey, event } satisfies ConversationEventIdempotencyRecord);
+    storage.writeJson(eventPath(input.sessionId, event.sequence, event.event_id), event);
+  };
+  if (storage.transaction) storage.transaction(persist); else persist();
   maybeCompactConversationEvents(input.workspaceId, input.sessionId, event.sequence);
   for (const listener of listeners.get(input.sessionId) || []) {
     try { listener(event); } catch { /* Event observers cannot change persistence. */ }

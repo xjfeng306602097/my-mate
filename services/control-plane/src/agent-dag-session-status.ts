@@ -1,6 +1,34 @@
-import { getAgentDag } from "./agent-orchestration-store.js";
+import { getAgentDag, getAgentTask } from "./agent-orchestration-store.js";
+import { getAgentRun } from "./agent-runtime-store.js";
 import { isPlainObject } from "./utils.js";
 import type { SessionRecord } from "./types.js";
+
+/** List projections need live DAG facts without loading messages or mutating Session authority. */
+export function projectSessionAgentDagStatus(session: SessionRecord): SessionRecord {
+  const metadata = session.metadata || {};
+  if (metadata.subagent === true && typeof metadata.agent_task_id === "string") {
+    const task = getAgentTask(session.workspace_id || "default", metadata.agent_task_id);
+    const run = task?.assigned_agent_run_id ? getAgentRun(task.assigned_agent_run_id) : null;
+    if (task && run?.session_id === session.session_id && run.workspace_id === session.workspace_id &&
+      run.agent_run_id === metadata.parent_agent_run_id) {
+      // Provider turns can save draft/awaiting-reply state while the delegated
+      // task is still validating evidence or continuing another tool slice.
+      const status = task.status === "blocked" ? "waiting_human" : task.status === "skipped" ? "completed"
+        : ["queued", "accepted"].includes(task.status) ? "running" : task.status;
+      return { ...session, status: status as SessionRecord["status"] };
+    }
+  }
+  const dagId = metadata.latest_agent_dag_id;
+  const dag = typeof dagId === "string" ? getAgentDag(session.workspace_id || "default", dagId) : null;
+  if (!dag || dag.session_id !== session.session_id) return session;
+  const otherRunning = Array.isArray(metadata.active_agent_dag_ids) && metadata.active_agent_dag_ids.some(id => {
+    const other = typeof id === "string" && id !== dagId ? getAgentDag(session.workspace_id || "default", id) : null;
+    return other?.session_id === session.session_id && ["running", "ready"].includes(other.status);
+  });
+  const status = otherRunning ? "running" : dag.status;
+  return { ...session, status: ["paused", "waiting_human"].includes(status) ? "waiting_human" : session.status,
+    metadata: { ...metadata, latest_agent_dag_status: status } };
+}
 
 /**
  * A session that delegated Agent DAG work must not be auto-completed by the

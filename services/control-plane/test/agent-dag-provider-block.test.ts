@@ -79,6 +79,8 @@ test("known Provider setup failures are classified as durable configuration bloc
     "agent_model_unavailable",
     "agent_binding_drift",
     "provider_connection_not_ready",
+    "provider_authentication_required",
+    "provider_certificate_untrusted",
   ]) {
     assert.equal(isProviderConfigurationBlock(Object.assign(new Error(code), { code })), true, code);
   }

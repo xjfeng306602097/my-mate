@@ -116,6 +116,9 @@ function aliasesFor(node: DagIntentTopologyNode): string[] {
     nodeIdMarker,
     namedMarker,
     node.name,
+    node.name.replace(/节点$/u, ""),
+    // "north.csv 提取" is commonly referenced as "north" in an explicit chain.
+    node.name.match(/^([a-z][a-z0-9_-]*)\.(?:csv|json|txt)(?:\s|$)/iu)?.[1] || "",
     node.role || "",
     node.agent_id || "",
     ...(node.aliases || []),
@@ -183,7 +186,9 @@ function pairKey(left: string, right: string): string {
 
 function topologyText(value: string, nodes: DagIntentTopologyNode[] = []): string {
   // Package constraints describe the implementation, rather than graph prerequisites.
-  return String(value || "").replace(/无(?:第三方|外部)?依赖(?:的)?\s*(?=(?:node(?:\.?js)?|javascript|typescript|python|http)\b|服务|应用|脚本|实现|项目)|不依赖(?:任何)?(?:第三方|外部)(?:库|包|模块|框架)/giu, "")
+  return String(value || "").replace(/\b(?:execution_purpose|requires_upstream_evidence|evidence_mode|requires_live_verification)\s*=\s*[a-z_]+/giu, " ")
+    .replace(/无(?:第三方|外部)?依赖(?:的)?\s*(?=(?:node(?:\.?js)?|javascript|typescript|python|http)\b|服务|应用|脚本|实现|项目)|不依赖(?:任何)?(?:第三方|外部)(?:库|包|模块|框架)/giu, "")
+    .replace(/(?:不(?:可|能|得)?|不要|无需|禁止)\s*依赖\s*(?:[a-z][a-z0-9_-]*\s*)?(?:的\s*)?默认(?:模型|配置|绑定)/giu, "")
     .replace(/^[\t ]*【([^】\r\n]*)】[\t ]*/gmu, (_match, heading: string) => {
     const text = heading.trim();
     const dependency = text.match(/^(.+?)\s*(?:同时)?依赖\s*(.+)$/u);
@@ -212,7 +217,15 @@ export function resolveExplicitDagIntentTopology(
   value: string,
   nodes: DagIntentTopologyNode[],
 ): DagIntentTopologyResult {
-  const objective = topologyText(value, nodes);
+  // Resolve a local pronoun only inside an unambiguous numbered declaration.
+  // Other uses of "this node" remain gaps rather than guessing a graph edge.
+  const objective = topologyText(value, nodes).replace(
+    /^(\s*\d{1,2}[.、)]\s*)([^:：\r\n]+)([:：])([^\r\n]*)/gmu,
+    (line, prefix: string, label: string, separator: string, body: string) => {
+      const ids = referenceIds(label, nodes);
+      return ids.length === 1 ? `${prefix}${label}${separator}${body.replace(/(?:此|该|本)节点/gu, ids[0]!)}` : line;
+    },
+  );
   const required = hasExplicitDagTopologyIntent(objective);
   const edgeMap = new Map<string, DagIntentTopologyEdge>();
   const parallelMap = new Map<string, [string, string]>();
@@ -223,11 +236,26 @@ export function resolveExplicitDagIntentTopology(
   for (const line of objective.split(/\r?\n/u)) {
     const ordinal = Number(line.match(/^\s*(\d{1,2})[.、)]/u)?.[1]);
     if (!Number.isInteger(ordinal) || ordinal <= 0) continue;
-    const ids = referenceIds(line, nodes);
+    const ids = referenceIds(line.match(/^\s*\d{1,2}[.、)]\s*([^:：\r\n]+)[:：]/u)?.[1] || line, nodes);
     if (ids.length === 1) ordinalNodeIds.set(ordinal, ids[0]!);
   }
+  // Counted entity references must agree with names explicitly present in the
+  // request. Do not guess from every worker (which may include a reviewer).
+  const cityNodes = nodes.filter(node => {
+    const label = node.name.match(/^[\u3400-\u9fff]+/u)?.[0]?.replace(/(?:节点|调研|研究|薪酬).*$/u, "") || "";
+    return label.length >= 2 && label.length <= 8 &&
+      new RegExp(`(?:${label}\\s*[、，,和与及]|[、，,和与及]\\s*${label})`, "u").test(value);
+  }).map(node => node.node_id);
   const references = (text: string): string[] => unique([
     ...referenceIds(text, nodes),
+    ...(() => {
+      const count = parallelCount(text.match(/([一二两三四五六七八九十\d]+)\s*(?:个城市|座城市|城)(?:结果)?/u)?.[1]);
+      return count && count === cityNodes.length ? cityNodes : [];
+    })(),
+    ...(/汇总(?:\s*[/+与和]\s*PDF)?(?:节点|\s*agent)/iu.test(text) ? (() => {
+      const targets = nodes.filter(node => /汇总/u.test(node.name));
+      return targets.length === 1 ? [targets[0]!.node_id] : [];
+    })() : []),
     ...[...text.matchAll(/(?:节点\s*([一二两三四五六七八九十\d]+)|\bnodes?\s+(\d+)\b|第\s*([一二两三四五六七八九十\d]+)\s*个?节点)/giu)]
       .flatMap((match) => {
         const ordinal = parallelCount(match[1] || match[2] || match[3]);
@@ -270,10 +298,10 @@ export function resolveExplicitDagIntentTopology(
   for (const statement of statements) {
     const priorReferences = [...previouslyReferenced];
     references(statement).forEach(id => previouslyReferenced.add(id));
-    const bothSources = (targets: string[]): string[] => {
+    const antecedentSources = (targets: string[], count = 2): string[] => {
       const parallel = unique([...parallelMap.values()].flat());
-      const antecedents = parallel.length ? parallel : priorReferences;
-      return antecedents.length === 2 && !antecedents.some(id => targets.includes(id)) ? antecedents : [];
+      const antecedents = parallel.length === count ? parallel : priorReferences;
+      return antecedents.length === count && !antecedents.some(id => targets.includes(id)) ? antecedents : [];
     };
     if (!TOPOLOGY_SYNTAX.test(statement)) continue;
 
@@ -344,7 +372,15 @@ export function resolveExplicitDagIntentTopology(
     const postposedDependency = statement.match(/依赖\s*(两者|二者)\s*的\s*(.+)$/u);
     if (postposedDependency) {
       const targets = references(postposedDependency[2]!.split(/[，,]/u)[0]!);
-      addEdges(bothSources(targets), targets, statement);
+      addEdges(antecedentSources(targets), targets, statement);
+      continue;
+    }
+
+    // Here "依赖结果" is a noun: the named reader consumes the preceding
+    // sources. Later prose about a four-city table must not become an operand.
+    const dependencyResults = statement.match(/^(.+?)读取(.+?)依赖结果(?:[，,]|$)/u);
+    if (dependencyResults) {
+      addEdges(references(dependencyResults[2]!), references(dependencyResults[1]!), statement);
       continue;
     }
 
@@ -359,17 +395,22 @@ export function resolveExplicitDagIntentTopology(
         if (/互不依赖|并行|并发|同时执行/u.test(statement)) addParallel(roots, statement);
       } else {
         const sourceText = (dependency[2] || "").replace(/^(nodes?|节点)\s*[:：]\s*/iu, "$1 ")
-          .split(/[，,](?=\s*(?:然后|随后|必须|需要|(?:节点\s*)?[a-z]\s*(?:是|为|负责|仅|用|读取|生成|检查)))/iu)[0] || "";
+          .split(/[，,](?=\s*(?:然后|随后|必须|需要|明确|仅用|只用|使用|通过|工具|(?:节点\s*)?[a-z]\s*(?:是|为|负责|仅|用|读取|生成|检查)))/iu)[0] || "";
         const sources = references(sourceText.split(/[:：]/u)[0] || "");
         let targetText = dependency[1] || "";
-        const parallelPrefix = targetText.match(/^(.+?(?:并行[^，,]*|[^，,]*并行))[，,]\s*(?:然后|随后)?\s*(.+)$/u);
+        const parallelPrefix = targetText.match(/^(.+?(?:并行[^，,]*|[^，,]*并行))[，,]\s*(?:然后|随后|再由|再)?\s*(.+)$/u);
         if (parallelPrefix) {
           addParallel(references(parallelPrefix[1]!), statement);
           targetText = parallelPrefix[2]!;
         }
         const targets = references(targetText);
         if (!sources.length && /^(?:两者|二者|both|both\s+of\s+them)$/iu.test(sourceText.trim())) {
-          sources.push(...bothSources(targets));
+          sources.push(...antecedentSources(targets));
+        }
+        const countedAntecedent = sourceText.match(/^(?:这|上述|以上|前述)([一二两三四五六七八九十\d]+)\s*个\s*(?:节点|agents?)(?=[、，,\s]|$)/iu);
+        const antecedentCount = parallelCount(countedAntecedent?.[1]);
+        if (!sources.length && antecedentCount && antecedentCount > 1) {
+          sources.push(...antecedentSources(targets, antecedentCount));
         }
         const workerGroup = sourceText.match(/^(?:全部|所有|all)\s*([一二两三四五六七八九十\d]+|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve)?\s*个?\s*workers?\b/iu);
         if (workerGroup && targets.length === 1) {

@@ -57,7 +57,7 @@ function monitorFixture(handler) {
 const receipt = (finished = false) => ({ schedule_id: "schedule-1", run_id: "run-1", status: finished ? "cancelled" : "running",
   cancel_requested_at: "accepted", finished_at: finished ? "stopped" : null });
 
-test("visible history follows a slow cancellation beyond 30 seconds and stops at actual settlement", async () => {
+test("visible history follows a slow cancellation and keeps watching for future runs", async () => {
   let finished = false;
   const fixture = monitorFixture((_path, options) => options.method ? receipt() : { items: [receipt(finished)] });
   try {
@@ -68,7 +68,7 @@ test("visible history follows a slow cancellation beyond 30 seconds and stops at
     finished = true; await fixture.step();
     assert.equal(fixture.state.schedules.runs["schedule-1"][0].status, "cancelled");
     assert.match(fixture.state.notice, /Task cancelled/u);
-    assert.equal(fixture.timers.size, 0);
+    assert.equal(fixture.timers.size, 1);
   } finally { fixture.actions.dispose(); }
 });
 
@@ -116,7 +116,7 @@ test("temporary status errors retry and clear after recovery", async () => {
     await fixture.step();
     assert.equal(fixture.state.schedules.error, null);
     assert.equal(fixture.state.schedules.runs["schedule-1"][0].status, "cancelled");
-    assert.equal(fixture.timers.size, 0);
+    assert.equal(fixture.timers.size, 1);
   } finally { fixture.actions.dispose(); }
 });
 
@@ -137,16 +137,27 @@ test("the scheduled task page follows its own execution without opening history"
   } finally { fixture.actions.dispose(); }
 });
 
-test("a manual schedule refresh restarts an already settled history subscription", async () => {
+test("a manual schedule refresh replaces the existing history subscription", async () => {
   let finished = true;
   const fixture = monitorFixture(path => path === "/api/schedules" ? { items: [{ schedule_id: "schedule-1" }] } : { items: [receipt(finished)] });
   try {
     fixture.actions.sync(); await fixture.step();
-    assert.equal(fixture.timers.size, 0);
+    assert.equal(fixture.timers.size, 1);
     finished = false;
     await fixture.actions.loadSchedules(false); await fixture.step();
     assert.equal(fixture.state.schedules.runs["schedule-1"][0].status, "running");
     assert.equal(fixture.timers.size, 1);
+  } finally { fixture.actions.dispose(); }
+});
+
+test("an empty open history discovers a newly triggered run without reopening", async () => {
+  let items = [];
+  const fixture = monitorFixture(() => ({ items }));
+  try {
+    fixture.actions.sync(); await fixture.step();
+    assert.equal(fixture.timers.size, 1);
+    items = [receipt()]; await fixture.step();
+    assert.equal(fixture.state.schedules.runs["schedule-1"][0].run_id, "run-1");
   } finally { fixture.actions.dispose(); }
 });
 

@@ -7,6 +7,7 @@ import test from "node:test";
 import { runRuntimeWorkerJob } from "../src/worker-runtime.js";
 import type { RuntimeAgentRuntime } from "../src/types.js";
 import { buildJob } from "./worker-runtime.test.js";
+import { shutdownRuntimeWorkerTracing } from "../src/lifecycle-tracing.js";
 
 const runLive = process.env.MY_MATE_RUN_LIVE_PROVIDER_TESTS === "true";
 const commandEnv: Record<string, string> = {
@@ -44,6 +45,12 @@ test("opt-in live provider completes the workspace tool and usage scenario", { s
       "utf-8",
     );
     const job = buildJob();
+    const traceparent = process.env.MY_MATE_LIVE_TRACEPARENT;
+    if (traceparent) {
+      assert.match(traceparent, /^00-[a-f0-9]{32}-[a-f0-9]{16}-0[01]$/u);
+      job.trace_context = { ...job.trace_context, traceparent, workspace_id: "default",
+        session_id: process.env.MY_MATE_LIVE_TRACE_SESSION_ID || "live-trace", root_session_id: process.env.MY_MATE_LIVE_TRACE_SESSION_ID || "live-trace" };
+    }
     job.harness.agent_runtime = provider;
     job.harness.runtime_agent_ref = process.env.MY_MATE_LIVE_MODEL || null;
     job.harness.allowed_tools = ["read", "shell"];
@@ -80,6 +87,8 @@ test("opt-in live provider completes the workspace tool and usage scenario", { s
     const usage = native.find((item) => item.kind === "usage")?.usage;
     assert.ok(usage, `${provider} returned no provider-native usage record.`);
     assert.notEqual(usage.availability, "unavailable", `${provider} usage was unavailable.`);
+    const traceIds = [...new Set(native.map(item => item.trace?.trace_id).filter(Boolean))];
+    if (traceparent) assert.deepEqual(traceIds, [traceparent.split("-")[1]], "native evidence must retain the dispatched trace across the Worker process");
     console.log(`LIVE_ACCEPTANCE_EVIDENCE ${JSON.stringify({
       scenario: "workspace_tool_usage",
       actual_models: [...new Set(native.map(item => item.source?.model).filter(Boolean))],
@@ -89,8 +98,10 @@ test("opt-in live provider completes the workspace tool and usage scenario", { s
       tool_result_count: toolResults.length,
       tool_correlation_verified: correlated,
       usage_availability: usage.availability,
+      trace_ids: traceIds,
     })}`);
   } finally {
+    await shutdownRuntimeWorkerTracing();
     if (previousWorkspace === undefined) delete process.env.MY_MATE_WORKSPACE;
     else process.env.MY_MATE_WORKSPACE = previousWorkspace;
     fs.rmSync(tempRoot, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });

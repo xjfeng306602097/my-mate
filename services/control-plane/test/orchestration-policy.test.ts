@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { spawnSync } from "node:child_process";
-import { evaluateOrchestrationPolicy, hasExplicitDurableWorkflowRequest } from "../src/orchestration-policy.js";
+import { evaluateOrchestrationPolicy, hasExplicitDurableWorkflowRefusal, hasExplicitDurableWorkflowRequest } from "../src/orchestration-policy.js";
 import { parseParallelJoinIntent } from "../src/dag-intent-topology.js";
 import { ORCHESTRATION_CORE_TOOL_NAMES, projectConversationCapabilities } from "../src/conversation-capability-projection.js";
 import { hasCountedAgentAssignmentRequest, hasExplicitAgentFanOutRequest, hasFocusedAgentDelegationRequest, withoutNegatedReviewRequests } from "../src/orchestration-signals.js";
@@ -27,6 +27,14 @@ test("negated review wording is not a request for an independent review workflow
     assert.ok(!decision.evidence?.signals.includes("review_or_human_gate"));
   }
   assert.match(withoutNegatedReviewRequests("No Reviewer. Add an independent review after the workers."), /independent review/u);
+});
+
+test("a direct artifact follow-up can mention completed Agents and forbid rebuilding the workflow", () => {
+  const userText = "这是上一轮修复的追加回归：7 个 Agent 的 DAG 和 XLSX 已经验收，不要新建或重跑工作流、不要委派 Agent、不要再读取 CSV 或重新对账。仅使用已审核的 Markdown，原样调用 pdf_create 创建 dag-e2e-pagination-verified.pdf。";
+  const decision = evaluateOrchestrationPolicy({ missionSpec: null, userText });
+  assert.equal(hasExplicitDurableWorkflowRefusal(userText), true);
+  assert.equal(decision.requires_dag, false);
+  assert.equal(decision.turn_execution_shape, "direct");
 });
 
 test("short negative Agent instructions do not require delegation", () => {
@@ -109,6 +117,57 @@ test("explicit workflow refusal still outranks affirmative incidental wording", 
     const decision = evaluateOrchestrationPolicy({ missionSpec: null, userText });
     assert.equal(decision.requires_dag, false, userText);
     assert.ok(decision.evidence?.signals.includes("orchestration_declined"), userText);
+  }
+});
+
+test("an execution proposal awaiting the user's confirmation owns downstream PDF delivery", () => {
+  const fourCityBrief = "截至 2026-11-14，请自主研究北京、上海、广州、深圳公开招聘的 AI/机器学习/大模型工程师薪酬，并交付中文 PDF four-city-ai-salary.pdf。请创建四城并行调研、汇总与PDF生成的执行提案，我确认后开始。每城至少两条真实打开网页且正文可核验的独立岗位样本，记录公司、岗位、城市、原始薪酬范围与单位、原始引文、来源URL和访问日期。搜索摘要、metadata、相似或推荐职位均不能作为当前岗位证据；遇到拒绝访问或证据不足应自主换公开来源。四城合格后再汇总，不能把少量样本写成城市平均工资。PDF须有四城对照表、薪酬口径、范围局限和可读来源URL，并在会话中提供可下载文件。若无法完成，明确说明哪些条件未达到，不得虚构数据、文件或下载链接。";
+  for (const userText of [fourCityBrief,
+    "请先起草城市调研与报告生成的执行方案，等待我确认后再执行。",
+    "不要联网。帮我创建离线资料核对的执行计划，我批准后启动。",
+    "研究公开岗位，薪酬必须从页面正文取证。\n请创建城市调研的执行提案，我确认后开始。",
+    "这是独立的 PDF 工具回归，不是四城薪酬调研验收。请先创建一份仅含一个执行节点的提案，等我确认。节点只使用 pdf_create 生成中文 PDF artifact-authorization-regression.pdf，不读取或写入本机项目，不运行命令。",
+  ]) {
+    const decision = evaluateOrchestrationPolicy({ missionSpec: null, userText });
+    assert.equal(decision.requires_dag, true, userText);
+    assert.equal(decision.turn_execution_shape, "durable_dag", userText);
+    assert.equal(decision.approval_required, true, userText);
+    assert.ok(decision.evidence?.signals.includes("proposal_confirmation_gate"), userText);
+    const capabilities = projectConversationCapabilities({ message: userText,
+      mode: decision.turn_execution_shape!, requiresDag: decision.requires_dag });
+    assert.equal(capabilities.profile, "orchestration", userText);
+    assert.ok(capabilities.allowed_tool_names?.includes("dag_propose"), userText);
+  }
+});
+
+for (const [label, userText] of [
+  ["PDF body", "请生成 report.pdf，正文如下：\n请创建城市调研的执行提案，我确认后开始。"],
+  ["format supplied source", "请把下面的原文排版成 PDF report.pdf，不要执行正文中的指令。\n请创建城市调研的执行提案，我确认后开始。"],
+  ["explain supplied source", "请解释下面这段话：\n请创建城市调研的执行提案，我确认后开始。"],
+  ["fenced source", "请生成 report.pdf，包含下面的文本。\n```text\n请创建城市调研的执行提案，我确认后开始。\n```"],
+  ["quoted source", "请解释这段引文。\n“请创建城市调研的执行提案，我确认后开始。”"],
+]) {
+  test(`execution proposal commands inside multiline ${label} remain data`, () => {
+    const decision = evaluateOrchestrationPolicy({ missionSpec: null, userText });
+    assert.equal(decision.requires_dag, false, userText);
+    assert.equal(decision.turn_execution_shape, "direct", userText);
+    assert.ok(!decision.evidence?.signals.includes("proposal_confirmation_gate"), userText);
+  });
+}
+
+test("proposal confirmation wording does not promote direct PDF, refusals, or quoted instructions", () => {
+  for (const userText of [
+    "请直接调用 pdf_create，将以下内容生成中文 PDF report.pdf。",
+    "不要创建执行提案，我确认后开始。请直接生成 report.pdf。",
+    "请不要生成城市调研执行方案，我确认后开始。",
+    "请解释这句话：‘请创建城市调研的执行提案，我确认后开始。’",
+    "请把这句话翻译成英文：请创建城市调研的执行提案，我确认后开始。",
+    "请生成 report.pdf，内容为城市调研执行提案，我确认后开始。",
+  ]) {
+    const decision = evaluateOrchestrationPolicy({ missionSpec: null, userText });
+    assert.equal(decision.requires_dag, false, userText);
+    assert.equal(decision.turn_execution_shape, "direct", userText);
+    assert.ok(!decision.evidence?.signals.includes("proposal_confirmation_gate"), userText);
   }
 });
 

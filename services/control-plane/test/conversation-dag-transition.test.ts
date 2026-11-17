@@ -10,7 +10,7 @@ import { executeConversationTool, getConversationToolDefinitions } from "../src/
 import { evaluateExplicitDagIntentConformance } from "../src/orchestration-protocol.js";
 import { getCapabilityPluginHost } from "../src/plugin-host.js";
 import { listConversationEventPage } from "../src/conversation-event-store.js";
-import { beginTaskCheckpoint, getLatestTaskCheckpoint, transitionTaskCheckpoint } from "../src/task-checkpoint-store.js";
+import { beginTaskCheckpoint, getLatestTaskCheckpoint, transitionTaskCheckpoint, updateTaskCheckpointRouteProfile } from "../src/task-checkpoint-store.js";
 import { createSessionMessage } from "../src/session-message-store.js";
 import { listSessionMessages } from "../src/session-message-store.js";
 import { compactToolResultContent, streamProviderConversationReply } from "../src/conversation-provider.js";
@@ -102,6 +102,43 @@ function configureOrchestration(provider = "glm") {
   });
   return connection;
 }
+
+test("long workspace DAG briefs retain multiple requested exports without recreating existing inputs", async () => {
+  resetTestRoot();
+  const connection = configureOrchestration();
+  const tools = ["workspace_read_text", "pdf_create", "spreadsheet_create", "document_create"];
+  for (const [id, role] of [["export-main", "orchestrator"], ["export-worker", "worker"]] as const) {
+    upsertAgentDefinition({ agentId: id, name: id, createdBy: "test", version: {
+      role, model_policy: { deployment_id: null, provider_connection_id: connection.connection_id,
+        model: "conversation-dag-model", allow_runtime_override: false },
+      tool_policy: { allowed_tools: ["dag_propose", ...tools], denied_tools: [], max_tool_rounds: 8 },
+      workspace_policy: { read: true, write: false, allowed_project_ids: [] },
+    } });
+  }
+  const session = createSession({ title: "Multiple exports", provider_connection_id: connection.connection_id,
+    model: "conversation-dag-model", agent_id: "export-main" });
+  session.current_goal = "创建一个持久化 DAG。当前 Workspace 的 north.csv、DATA-README.txt 都是现有输入文件，只读原始数据。"
+    + "金额全部使用整数分，保留数据来源。".repeat(150)
+    + "deliver 报告 Agent 依赖 source 和 review，仅审核通过才生成 reconciliation.xlsx 与 report.pdf 两个可下载文件，不更改原 CSV。";
+  saveSession(session);
+  const proposed = await executeConversationTool({ session, call: { id: "multiple-exports", name: "dag_propose", arguments: {
+    title: "Multiple exports", objective: session.current_goal, idempotency_key: "multiple-exports", nodes: [
+      { node_id: "source", name: "Source", kind: "agent_task", agent_id: "export-worker", role: "worker",
+        objective: "Read north.csv and DATA-README.txt and return structured data.", depends_on: [], allowed_tools: ["workspace_read_text"] },
+      { node_id: "deliver", name: "Delivery", kind: "agent_task", agent_id: "export-worker", role: "worker",
+        objective: "Generate the requested downloadable reconciliation.xlsx and report.pdf files.", depends_on: ["source"],
+        allowed_tools: ["pdf_create", "spreadsheet_create", "document_create"],
+        acceptance_criteria: ["两个文件真实生成且返回可下载链接"],
+        output_contract: { expected_artifacts: ["reconciliation.xlsx", "report.pdf", "unsolicited.docx"] } },
+    ],
+  } } });
+  assert.equal(proposed.is_error, false, JSON.stringify(proposed.content));
+  const proposal = listSessionDagProposals(session.session_id)[0]!;
+  assert.deepEqual(proposal.dag_definition!.nodes[1]!.allowed_tools, ["pdf_create", "spreadsheet_create"]);
+  assert.deepEqual(proposal.dag_definition!.nodes[1]!.output_contract.expected_artifacts, ["reconciliation.xlsx", "report.pdf"]);
+  assert.deepEqual((proposed.content.intent_conformance as { missing_artifacts: string[] }).missing_artifacts, []);
+  assert.equal(proposed.content.reviewable, true, JSON.stringify(proposed.content));
+});
 
 test("proposal confirmation freezes selected dependency inheritance and full-source delivery contracts", async () => {
   resetTestRoot();
@@ -1149,6 +1186,45 @@ test("an empty final Provider reply preserves the current review-ready proposal 
   assert.doesNotMatch(result.assistantMessage.content.text, /No workflow was created|Invalid TaskCheckpoint transition/iu);
 });
 
+test("a fresh plan revision does not reuse an interrupted turn's confirmation route", async () => {
+  resetTestRoot();
+  const connection = configureOrchestration();
+  const session = createSession({ initial_message: "Create a DAG Workflow to transform supplied notes without browsing.", provider_connection_id: connection.connection_id, model: "conversation-dag-model", agent_id: "default-agent" });
+  const proposal = await executeConversationTool({ session, call: { id: "pending-plan", name: "dag_propose", arguments: {
+    title: "Pending plan", objective: "Transform supplied notes without browsing", idempotency_key: "pending-plan",
+    nodes: [{ node_id: "transform", name: "Transform", kind: "agent_task", objective: "Transform the supplied notes", agent_id: "conversation-worker", role: "worker", allowed_tools: [], depends_on: [] }],
+  } } });
+  assert.equal(proposal.is_error, false, JSON.stringify(proposal.content));
+  const requestedTools: string[][] = [];
+  const app = createApp({ conversation: { fetchImpl: async (_url, init) => {
+    const body = JSON.parse(String(init?.body));
+    requestedTools.push((body.tools || []).map((tool: { function: { name: string } }) => tool.function.name));
+    const message = { role: "assistant", content: "Immutable evidence records verified results." };
+    return body.stream ? new Response(`data: ${JSON.stringify({ choices: [{ delta: message, finish_reason: "stop" }], usage: { prompt_tokens: 20, completion_tokens: 10 } })}\n\ndata: [DONE]\n\n`, { headers: { "content-type": "text/event-stream" } })
+      : Response.json({ choices: [{ message, finish_reason: "stop" }], usage: { prompt_tokens: 20, completion_tokens: 10 } });
+  } } });
+  await app.locals.streamConversationTurn({ sessionId: session.session_id, content: "Explain immutable workflow evidence without running any workflow.", onDelta: () => {} });
+  const completed = getLatestTaskCheckpoint(session.session_id)!;
+  assert.ok(completed.route_profile);
+  const persisted = getSession(session.session_id)!;
+  const checkpoint = beginTaskCheckpoint({ session: persisted, sourceUserMessageId: completed.source_user_message_id });
+  const routed = updateTaskCheckpointRouteProfile(checkpoint, { ...completed.route_profile!, source_user_message_id: checkpoint.source_user_message_id });
+  transitionTaskCheckpoint(routed, { status: "resumable", reason: "provider_interrupted", autoResumeEligible: false });
+  persisted.status = "draft";
+  saveSession(persisted, { recovery: true });
+  persisted.status = "waiting_human";
+  persisted.metadata = { ...persisted.metadata, latest_orchestrator_intent: "ask_confirm" };
+  saveSession(persisted);
+  const result = await app.locals.streamConversationTurn({ sessionId: session.session_id,
+    content: "修订待审批计划：把 reconcile、review、deliver 固定为指定模型，使用 reviewer Agent task-agent-review；保留原有节点，并重新提交完整计划。", onDelta: () => {} });
+  assert.notEqual(getLatestTaskCheckpoint(session.session_id)?.source_user_message_id, completed.source_user_message_id);
+  assert.doesNotMatch(String(result.assistantMessage.content.fallback_reason || ""), /requires the explicit Proposal approval action/);
+  assert.doesNotMatch(String(result.assistantMessage.content.text || ""), /当前没有待确认的 DAG Proposal/);
+  assert.ok(requestedTools.at(-1)?.includes("dag_propose"), "the main planner can directly revise its Proposal");
+  assert.ok(!requestedTools.at(-1)?.includes("delegate_task"), "a plan edit must not create an incidental execution DAG");
+  assert.equal(listAgentDags("default", session.session_id).length, 0);
+});
+
 test("a corrected Provider revision resolves only its rejected graph and persists a replacement", async () => {
   resetTestRoot();
   const connection = configureOrchestration();
@@ -1748,10 +1824,10 @@ test("a confirmed replacement clears older plan review attention while a newer p
   }
 });
 
-test("an explicit DAG brief uses the Main Agent dag_propose path instead of deterministic planner compression", async () => {
+for (const language of ["en", "zh"] as const) test(`an explicit DAG brief uses the Main Agent dag_propose path instead of deterministic planner compression (${language})`, async () => {
   resetTestRoot();
   const connection = configureOrchestration();
-  const objective = [
+  const objective = language === "zh" ? "请创建两步执行提案供我确认：第一步由 conversation-worker 执行任务，role=worker，无依赖；第二步是结束节点。只创建提案，等待审批。" : [
     "Create a DAG Proposal containing exactly 1 agent node and one explicit End node.",
     "1. Agent ID=conversation-worker, role=worker, no prior dependency.",
   ].join("\n");
@@ -1808,7 +1884,7 @@ test("an explicit DAG brief uses the Main Agent dag_propose path instead of dete
           ].join(""), { status: 200, headers: { "content-type": "text/event-stream" } });
         }
         return new Response([
-          'data: {"model":"conversation-dag-model","choices":[{"delta":{"content":"The explicit DAG Proposal is ready for review."},"finish_reason":"stop"}],"usage":{"prompt_tokens":10,"completion_tokens":5}}\n\n',
+          'data: {"model":"conversation-dag-model","choices":[{"delta":{"content":"执行提案已生成，等待你审批；需要我现在开始吗？"},"finish_reason":"stop"}],"usage":{"prompt_tokens":10,"completion_tokens":5}}\n\n',
           "data: [DONE]\n\n",
         ].join(""), { status: 200, headers: { "content-type": "text/event-stream" } });
       },
@@ -1826,8 +1902,10 @@ test("an explicit DAG brief uses the Main Agent dag_propose path instead of dete
   });
 
   const proposal = listSessionDagProposals(session.session_id)[0];
-  assert.equal(providerTurns, 2);
+  assert.equal(providerTurns, 2, `${deltas.join("")} ${JSON.stringify(getLatestTaskCheckpoint(session.session_id)?.last_error_message)}`);
   assert.equal(proposal?.status, "review_ready", deltas.join(""));
+  assert.doesNotMatch(deltas.join(""), /本轮保持未完成|without a server-verified artifact/u,
+    "a durable proposal awaiting approval is not an unfulfilled artifact promise");
   assert.equal(proposal?.compiled_agent_dag_id, null, "a review-ready Proposal must not compile before user approval");
   assert.deepEqual(proposal?.dag_definition?.nodes.map((node) => node.node_id), ["work", "end"]);
   assert.equal(proposal?.dag_definition?.nodes[0]?.agent_selector?.agent_id, "conversation-worker");
@@ -2080,6 +2158,25 @@ for (const scenario of [
   } finally {
     await server.close();
   }
+});
+
+test("a report describing a completed review node does not insert another review gate", async () => {
+  resetTestRoot();
+  const connection = configureOrchestration();
+  const session = createSession({ title: "Artifact follow-up", provider_connection_id: connection.connection_id,
+    model: "conversation-dag-model", agent_id: "default-agent" });
+  session.current_goal = "Run a durable seven-Agent DAG with restart recovery and independent review.";
+  saveSession(session);
+  const app = createApp({ conversation: { fetchImpl: async (_url, init) => {
+    assert.doesNotMatch(String(init?.body), /This turn requires one durable DAG Proposal|This Task requires one reviewable durable DAG/);
+    return new Response('data: {"choices":[{"delta":{"content":"No file created in this routing fixture."},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n',
+      { headers: { "content-type": "text/event-stream" } });
+  } } });
+  await app.locals.streamConversationTurn({ sessionId: session.session_id,
+    content: "仅使用下列已审核的 Markdown 调用 pdf_create 创建 report.pdf，不要新建或重跑工作流。\n\n复核状态：独立审查节点结论为 accepted，17 项 checks 全部通过。", onDelta: () => {} });
+  const decision = getSession(session.session_id)?.metadata.orchestration_decision as { requires_dag?: boolean } | undefined;
+  assert.equal(decision?.requires_dag, false);
+  assert.equal(listSessionDagProposals(session.session_id).length, 0);
 });
 
 for (const request of ["Add an independent review gate before completion.", "增加一个人工审核节点，通过后再结束。"])

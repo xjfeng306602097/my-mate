@@ -55,15 +55,20 @@ for (const available of [false, true]) test(`partial task refresh updates the si
   assert.equal(list.scrollTop, 73);
 });
 
-test("inventory labels expose a running spinner state for the active conversation", () => {
+test("both inventories label an active draft conversation In progress", () => {
   const { fns } = createHarness();
-  const labels = fns.getTaskInventoryLabels({
+  const item = {
     session_id: "session-running",
     title: "Running task",
     status: "draft",
-  });
-  assert.equal(labels.running, true);
-  assert.equal(labels.tone, "info");
+  };
+  for (const labels of [fns.getTaskInventoryLabels(item), fns.getSessionInventoryLabels(item)]) {
+    assert.equal(labels.subtitle, "In progress");
+    assert.equal(labels.running, true);
+    assert.equal(labels.tone, "info");
+  }
+  item.agent_dag_acceptance_pending = true;
+  assert.equal(fns.getSessionInventoryLabels(item).subtitle, "Needs your decision");
 });
 
 test("compact paused DAG stays Paused in both inventories without a detail cache after refresh", () => {
@@ -72,6 +77,18 @@ test("compact paused DAG stays Paused in both inventories without a detail cache
     metadata: { latest_orchestrator_intent: "agent_dag_paused" } };
   assert.equal(fns.getTaskInventoryLabels(item).subtitle, "Paused");
   assert.equal(fns.getSessionInventoryLabels(item).subtitle, "Paused");
+});
+
+test("projected DAG state supersedes stale intent in both unopened inventories", () => {
+  const { fns } = createHarness({ selectedSessionId: "other", workspaceDetail: null, conversationStream: null });
+  const item = { session_id: "projected-pause", status: "waiting_human", metadata: { latest_agent_dag_status: "paused" } };
+  for (const labels of [fns.getTaskInventoryLabels(item), fns.getSessionInventoryLabels(item)]) {
+    assert.equal(labels.subtitle, "Paused");
+    assert.equal(labels.running, false);
+  }
+  item.status = "running";
+  item.metadata = { latest_agent_dag_status: "running", latest_orchestrator_intent: "agent_dag_paused" };
+  assert.equal(fns.getSessionInventoryLabels(item).subtitle, "In progress");
 });
 
 test("P2 paused detail overrides compact proposal-review status without a warmed cache", () => {

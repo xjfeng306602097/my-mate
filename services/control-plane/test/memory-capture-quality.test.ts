@@ -7,6 +7,8 @@ import { createMemory, getMemory, listAllMemories, listMemoryCandidates } from "
 import { recordProviderConnectionVerification, upsertProviderConnection } from "../src/provider-connection-store.js";
 import { createSessionMessage } from "../src/session-message-store.js";
 import { createSession } from "../src/session-store.js";
+import { extractModelMemoryProposals } from "../src/memory-intelligence.js";
+import { saveTaskWorkspace } from "../src/task-workspace-store.js";
 import { resetTestRoot } from "./helpers.js";
 
 function configureHybrid(): void {
@@ -39,11 +41,72 @@ function modelFetch(memories: unknown[], calls: string[] = []): typeof fetch {
   };
 }
 
+for (const operation of ["create", "update"] as const) test(`equivalent hybrid ${operation} retains one memory and adds the new source`, async () => {
+  resetTestRoot(); configureHybrid();
+  const original = createMemory({ scope_kind: "user", scope_id: "cq-owner", kind: "preference", content: "我偏好技术回答使用中文，先给结论。" })!;
+  const session = turn("以后所有技术回答默认用中文，开头先说结论。");
+  const review = await runBackgroundMemoryReview(session.session_id, { fetchImpl: modelFetch([{
+    operation, target_memory_id: operation === "update" ? original.memory_id : null,
+    scope_kind: "user", kind: "preference", content: "技术解释默认使用中文，首先给结论。", confidence: 0.95, sensitivity: "normal",
+  }]) });
+  assert.equal(review.reason, "duplicate_canonical");
+  assert.equal(listAllMemories({ status: "active" }).length, 1);
+  assert.equal(review.candidate_ids.length, 0);
+  assert.ok(getMemory(original.memory_id)!.source.references?.some(reference => reference.session_id === session.session_id));
+});
+
+test("lexically similar opposite preferences cannot become an inferred update", async () => {
+  resetTestRoot(); configureHybrid();
+  const original = createMemory({ scope_kind: "user", scope_id: "cq-owner", kind: "preference", content: "我默认希望所有技术回答都使用中文，先给结论，再给三个步骤。" })!;
+  const session = turn("以后所有技术回答都不要使用中文，其他格式沿用。");
+  const extracted = await extractModelMemoryProposals({ session, fetchImpl: modelFetch([{
+    operation: "create", scope_kind: "user", kind: "preference", content: "我默认希望所有技术回答都不使用中文，先给结论，再给三个步骤。", confidence: 0.95,
+  }]) });
+  assert.equal(extracted!.proposals[0]!.operation, "create");
+  assert.equal(extracted!.proposals[0]!.target_memory_id, null);
+  assert.equal(getMemory(original.memory_id)!.content, original.content);
+});
+
 const feedbackProposal = {
   operation: "create", target_memory_id: null, scope_kind: "user", kind: "feedback",
   content: "Do not mock the database in integration tests; mocks hid a migration failure.",
   confidence: 0.9, importance: 0.7, sensitivity: "normal", tags: [], rationale: "correction",
 };
+
+test("hybrid extraction respects scope switches, record eligibility and the requested scope", async () => {
+  resetTestRoot();
+  configureHybrid();
+  const session = turn("For future releases this project uses the stable deployment channel.");
+  const now = new Date().toISOString();
+  saveTaskWorkspace({ task_workspace_id: "capture-scope", workspace_id: "default", session_id: session.session_id,
+    project_id: "capture-project", binding_id: "capture-binding", output_relative_path: "outputs", status: "active",
+    created_at: now, updated_at: now, archived_at: null, metadata: {} });
+  const project = createMemory({ scope_kind: "project", scope_id: "capture-project", kind: "decision", content: "PROJECT_SCOPE_CANARY" })!;
+  createMemory({ scope_kind: "project", scope_id: "other-project", kind: "decision", content: "OTHER_PROJECT_CANARY" });
+  createMemory({ scope_kind: "workspace", kind: "fact", content: "RESTRICTED_CANARY", sensitivity: "restricted" });
+  createMemory({ scope_kind: "workspace", kind: "fact", content: "EXPIRED_CANARY", expires_at: "2020-01-01T00:00:00.000Z" });
+  createMemory({ scope_kind: "user", scope_id: "cq-owner", kind: "preference", content: "VISIBLE_USER_CANARY" });
+  updateMemorySettings({ scope_policy: { project_memory_enabled: false, agent_memory_enabled: false } });
+  const calls: string[] = [];
+  const proposals = [
+    { ...feedbackProposal, scope_kind: "project" },
+    { ...feedbackProposal, scope_kind: "agent" },
+    { ...feedbackProposal, operation: "update", target_memory_id: project.memory_id, scope_kind: "user" },
+  ];
+  const disabled = await extractModelMemoryProposals({ session, fetchImpl: modelFetch(proposals, calls) });
+  assert.equal(calls.length, 1);
+  assert.match(calls[0]!, /VISIBLE_USER_CANARY/);
+  for (const marker of ["PROJECT_SCOPE_CANARY", "OTHER_PROJECT_CANARY", "RESTRICTED_CANARY", "EXPIRED_CANARY"]) {
+    assert.equal(calls[0]!.includes(marker), false, `${marker} must not reach the extraction provider`);
+  }
+  assert.deepEqual(disabled?.proposals, [], "disabled scopes must never widen into the user profile");
+  updateMemorySettings({ scope_policy: { project_memory_enabled: true } });
+  const enabled = await extractModelMemoryProposals({ session, fetchImpl: modelFetch([proposals[0]], calls) });
+  assert.match(calls[1]!, /PROJECT_SCOPE_CANARY/);
+  assert.equal(calls[1]!.includes("OTHER_PROJECT_CANARY"), false);
+  assert.equal(enabled?.proposals[0]?.scope_kind, "project");
+  assert.equal(enabled?.proposals[0]?.scope_id, "capture-project");
+});
 
 test("hybrid mode calls the model without a regex hit and skips trivial messages", async () => {
   resetTestRoot();
@@ -86,6 +149,15 @@ test("deterministic mode captures corrections and confirmations as feedback", as
     ...listAllMemories({ status: "all" }).map((memory) => memory.kind),
   ];
   assert.ok(kinds.includes("feedback"));
+});
+
+for (const text of ["我在做产品汇报，习惯先用中文给结论，再给简洁的要点。", "我看技术建议时喜欢中文先讲结论，然后列几个简洁要点。"]) test(`default capture recognizes a contextual first-person preference: ${text}`, async () => {
+  resetTestRoot();
+  const session = turn(text);
+  const review = await runBackgroundMemoryReview(session.session_id);
+  assert.ok(review.committed_memory_ids.length + review.candidate_ids.length > 0);
+  const captured = [...listAllMemories({ status: "all" }).map(memory => memory.content), ...listMemoryCandidates("pending").map(candidate => candidate.proposed_memory?.content)];
+  assert.ok(captured.includes(text), "preserve the original context and qualifiers instead of broadening the preference");
 });
 
 test("feedback and reference kinds round-trip through create and get", () => {

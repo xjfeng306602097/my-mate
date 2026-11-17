@@ -1,4 +1,23 @@
 import type { MoneyAmount, UsageSummary } from "../types.js";
+import { redactString } from "../evidence-normalizer.js";
+
+/** Keep native diagnostics actionable without retaining credentials in the thrown message. */
+export function providerExecutionFailure(error: unknown, diagnostic: string, env: NodeJS.ProcessEnv): Error {
+  const original = error instanceof Error ? error.message : String(error);
+  const raw = [original, diagnostic].filter(Boolean).join("\n");
+  const code = /(?:\b(?:HTTP|status(?:_code)?|error(?:\s+code)?)\s*[:=]?\s*401\b|invalid authentication|authentication_error|invalid[_ -]api[_ -]key|(?:token|credential|session).{0,40}(?:invalid|expired)|sign in again|not logged in|unauthenticated)/iu.test(raw)
+    ? "provider_authentication_required"
+    : /CERT_HAS_EXPIRED|UNABLE_TO_VERIFY_LEAF_SIGNATURE|SELF_SIGNED_CERT|unable to (?:verify|locate|get local issuer).{0,30}certificate|certificate verify failed/iu.test(raw)
+      ? "provider_certificate_untrusted"
+      : /\bHTTP\s*429\b|rate_limit_error/iu.test(raw) ? "provider_rate_limited" : null;
+  let message = raw;
+  for (const [name, secret] of Object.entries(env)) {
+    if (/(?:KEY|TOKEN|SECRET|PASSWORD|AUTHORIZATION)/iu.test(name) && secret && secret.length >= 6) message = message.replaceAll(secret, "[REDACTED]");
+  }
+  message = redactString(message).value.slice(-2000);
+  return Object.assign(new Error(message), { code: code || (error as { code?: unknown } | null)?.code || "provider_process_failed",
+    ...(code ? { retryable: code === "provider_rate_limited" } : {}) });
+}
 
 export function asRecord(value: unknown): Record<string, unknown> | null {
   return value && typeof value === "object" && !Array.isArray(value)

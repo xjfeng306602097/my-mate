@@ -4,6 +4,7 @@ import path from "node:path";
 import test from "node:test";
 import {
   MEMORIES_DIR,
+  SESSIONS_DIR,
   MEMORY_FEEDBACK_DIR,
   MEMORY_OVERLAYS_DIR,
   MEMORY_RETRIEVAL_INDEX_DIR,
@@ -26,7 +27,7 @@ import {
 } from "../src/memory-operations.js";
 import { ensureCoreMemorySnapshot } from "../src/memory-snapshot-store.js";
 import { createMemory, deleteMemory, getMemory, listAllMemories } from "../src/memory-store.js";
-import { createSession } from "../src/session-store.js";
+import { createSession, getSession } from "../src/session-store.js";
 import { createSessionMessage } from "../src/session-message-store.js";
 import { getJson, postJson, resetTestRoot, startTestServer } from "./helpers.js";
 
@@ -40,7 +41,7 @@ function rawTree(root: string): string {
   }).join("\n");
 }
 
-test("M10 rotates workspace data keys and re-encrypts every Private Memory surface", () => {
+test("M10 rotates workspace data keys and re-encrypts every Private Memory surface", (context) => {
   resetTestRoot();
   process.env.MY_MATE_MEMORY_SECRET_KEY = "m10-root-key";
   const content = "Private M10 Polaris launch convention.";
@@ -64,6 +65,15 @@ test("M10 rotates workspace data keys and re-encrypts every Private Memory surfa
     prompt: "M10 prompt",
   });
   const before = getMemoryOperationsStatus().key.active_key_id;
+  let transientFailure = process.platform === "win32";
+  const rename = fs.renameSync.bind(fs);
+  context.mock.method(fs, "renameSync", (source: fs.PathLike, target: fs.PathLike) => {
+    if (transientFailure && String(target).endsWith(".memory-keyring.json")) {
+      transientFailure = false;
+      throw Object.assign(new Error("Keyring briefly held by Windows"), { code: "EPERM" });
+    }
+    rename(source, target);
+  });
   const result = rotateMemoryEncryptionKey();
   assert.notEqual(result.key.active_key_id, before);
   assert.ok(result.rewritten_records >= 3);
@@ -85,6 +95,11 @@ test("M10 hard purge removes derived copies and cryptographically erases Private
     sensitivity: "private",
   });
   const session = createSession({ title: "Vega", created_by: "m10-owner" });
+  // Simulate an older persisted session that mixed private recall into its world-state log.
+  const sessionFile = path.join(SESSIONS_DIR, `${session.session_id}.json`);
+  session.metadata.turn_context_log = [{ anchor: "legacy", content: memory.content }];
+  fs.writeFileSync(sessionFile, JSON.stringify(session), "utf8");
+  assert.doesNotMatch(JSON.stringify(getSession(session.session_id)?.metadata), /Vega customer constraint/u);
   const message = createSessionMessage({ session_id: session.session_id, role: "user", kind: "text", content: { text: "Use Vega constraint." } });
   const overlay = createMemoryOverlay({ session, memoryId: memory.memory_id, mode: "session" });
   freezeTurnMemoryContext({ session, sourceUserMessageId: message.message_id, providerConnectionId: null, model: null, coreEntries: [], automaticEntries: [], prompt: "Vega" });
@@ -98,6 +113,7 @@ test("M10 hard purge removes derived copies and cryptographically erases Private
   const result = hardPurgeMemory(memory.memory_id);
   assert.equal(result.cryptographic_erasure, true);
   assert.equal(getMemory(memory.memory_id), null);
+  assert.doesNotMatch(fs.readFileSync(sessionFile, "utf8"), /Vega customer constraint/u);
   assert.ok(result.removed_by_type.overlay >= 1);
   assert.ok(result.removed_by_type.turn_context >= 1);
   assert.ok(result.removed_by_type.feedback >= 1);

@@ -488,6 +488,15 @@ export function listMemories(filters: MemoryListFilters = {}): MemoryRecord[] {
   return listAllMemories(filters).slice(0, Math.min(500, Math.max(1, filters.limit || 100)));
 }
 
+export function listMemoryPage(filters: MemoryListFilters = {}, offset = 0) {
+  const records = listAllMemories(filters);
+  const limit = Math.min(500, Math.max(1, filters.limit || 100));
+  const items = records.slice(offset, offset + limit);
+  const next = offset + items.length;
+  return { items, total: records.length, offset, limit, has_more: next < records.length,
+    next_offset: next < records.length ? next : null };
+}
+
 export function listAllMemories(filters: Omit<MemoryListFilters, "limit"> = {}): MemoryRecord[] {
   const relational = listPrimaryMemories(workspaceId(), filters);
   if (relational !== undefined) return relational;
@@ -501,7 +510,7 @@ export function listAllMemories(filters: Omit<MemoryListFilters, "limit"> = {}):
     .filter((record) => !filters.scopeId || record.scope_id === filters.scopeId)
     .filter((record) => !filters.kind || record.kind === filters.kind)
     .filter((record) => !query || record.content.toLowerCase().includes(query) || record.tags.some((tag) => tag.includes(query)))
-    .sort((left, right) => right.updated_at.localeCompare(left.updated_at));
+    .sort((left, right) => right.updated_at.localeCompare(left.updated_at) || left.memory_id.localeCompare(right.memory_id));
 }
 
 export function getMemory(memoryId: string): MemoryRecord | null {

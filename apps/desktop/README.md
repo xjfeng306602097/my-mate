@@ -15,6 +15,13 @@ If it remains missing after reinstalling, inspect your security software's
 quarantine history. The launcher does not change security settings or download
 an alternate binary.
 
+Source launches require a fresh Desktop process and free Control Plane, Gateway
+and Studio ports. If an instance is already running, the command exits with an
+error instead of reusing its window or services. Exit My Mate from the system
+tray, then rerun the command to load current source. Closing the window while
+phone access is enabled keeps the instance running in the tray. The installed
+application still supports reopening its existing window.
+
 ## Phone access
 
 In Desktop, open **Settings → Phone access → Manage phone access**. Access is
@@ -48,6 +55,27 @@ records persist only authentication hashes in the Desktop profile. There is no
 general-purpose remote shell or provider-management endpoint on this listener.
 
 ## Known Limitations and Deferred Work
+
+Formal Windows releases run maintained checks, the repository test suite,
+standalone process restart acceptance, a configured live Provider lane, and
+human-gate UI acceptance against `release/win-unpacked/My Mate.exe`.
+Set the repository variable `MY_MATE_LIVE_PROVIDERS` to the selected Provider
+IDs and configure their credentials/models; an empty selection fails acceptance.
+Tagged releases verify the installer Authenticode signature after building.
+`run-bound-acceptance.mjs --release --kind <kind> --output <fresh-directory>`
+records each run against a clean, unchanged source candidate. Generic command
+wrappers remain useful for diagnosis but cannot satisfy strict release checks.
+The restart and UI fixtures use a simulated model; the separate live Provider
+lane must pass with real configuration. These checks do not establish live
+four-city research or PDF success rates.
+
+After packaging and evidence collection, `desktop:hash` copies the bound logs
+and reports. The workflow then requires `MY_MATE_REQUIRE_DESKTOP_ARTIFACTS=true`
+before upload or publication. Missing credentials, skipped live lanes, missing
+fixture markers, nonzero exits, or changed source block formal acceptance.
+The release includes `release-artifacts.json` and `acceptance-evidence.zip`.
+Evidence integrity is checked by hashes; trust in execution comes from the
+maintained CI producer, not from a caller editing a JSON report.
 
 The desktop shell depends on the packaged service runtime; installer and
 platform-specific release validation remain separate checks.

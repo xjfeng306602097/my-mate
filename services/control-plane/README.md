@@ -52,16 +52,38 @@ Control Plane responsibilities.
 
 ## Storage
 
-File-backed JSON is the default development backend. SQLite is available for
-durable local deployments. Runtime storage is rooted by
-`MY_MATE_CONTROL_PLANE_DATA_DIR`; packaged Desktop supplies a directory under
-its user-data location.
+New installations default to SQLite KV. File-backed JSON remains supported for
+legacy data; relational-primary domains require an explicit cutover and are not
+enabled merely by selecting SQLite. Runtime storage is rooted at
+`MY_MATE_DATA_DIR`; packaged Desktop supplies a directory under its user-data
+location. Use a separate directory when testing migrations or restoration.
 
 Sensitive credentials are never persisted in provider records. Connections
 store credential environment-variable references, and Desktop/runtime hosts
 resolve the values at execution time.
 
 ## Development
+
+Memory retrieval executes its Python/SQLite helper asynchronously. Index writes
+are serialized per derived database. The 30-second deadline includes queue
+waiting and terminates the helper; automatic recall retains its fail-open
+behavior. `MY_MATE_MEMORY_RETRIEVAL_TIMEOUT_MS` can adjust this deadline between
+100 ms and 120 seconds. Timeout does not trigger a second rebuild attempt.
+
+SQLite cache hits use the storage revision and SQLite `data_version`, so writes
+from other connections invalidate cached results. Unrelated storage writes also
+invalidate conservatively; frequent writes can therefore reduce the cache benefit.
+Memory validity/expiry times
+also bound cache lifetime. Legacy file-JSON and subprocess storage retain full
+content validation. Cold retrieval still scans the corpus; this optimization
+does not make large first-time searches constant-time.
+
+From this directory, run `npm run bench:memory -- --sizes 1000,10000,50000
+--samples 5 --out ../../output/memory-benchmark.json` to measure a synthetic
+SQLite corpus and a loopback HTTP probe sharing the retrieval event loop.
+`--baseline <memory-retrieval-index.ts>` compares a saved implementation with
+the same fixture. These samples measure local retrieval and responsiveness,
+not real-model latency or production percentiles.
 
 ```powershell
 npm install
@@ -76,8 +98,8 @@ Run these commands from `services/control-plane`. From the repository root,
 
 Important development environment variables:
 
-- `MY_MATE_CONTROL_PLANE_PORT`
-- `MY_MATE_CONTROL_PLANE_DATA_DIR`
+- `PORT` (standalone default: `4010`)
+- `MY_MATE_DATA_DIR` (standalone default: `services/control-plane/data`)
 - `MY_MATE_EXECUTION_ADAPTER=local`
 - `MY_MATE_ENABLE_LOCAL_EXECUTION=true`
 - `MY_MATE_RUNTIME_DEFAULT_TARGET_KIND=local|docker-worker`
@@ -222,6 +244,65 @@ a 128 MiB V8 old-generation heap limit. These are extraction limits, not an OS
 sandbox or a cap on native RSS. Parser output is accepted only after clean exit;
 diagnostics are discarded because they may contain untrusted document content.
 
+## Lifecycle tracing
+
+Native conversation execution records OpenTelemetry spans locally by default. The same persisted
+W3C trace context correlates later turns, DAG runs/nodes, approval/human-gate decisions and background Memory
+review after process restart. Model spans report provider/model, available token/cache usage, retries,
+response headers, first body byte and first streamed output/reasoning timestamps. Tool spans carry
+call/action IDs; arguments and results are excluded. Scheduled turns also carry schedule/run IDs. Context preparation, recall and compaction have
+separate spans. `ok` means the operation returned; `my_mate.outcome` reports the business result
+(`satisfied`, `blocked`, `waiting_human`, etc.). An unfinished span never proves completion.
+
+Streaming round receipts also expose `stream_timing`: time to first content/reasoning,
+callback duration, visible chunk count and character count. Callback duration includes local
+event delivery and persistence; subtracting it does not isolate remote inference from network
+or parsing time. HTTP header/first-byte events include elapsed milliseconds. DAG dequeue events
+report time since task creation or its most recent explicit retry was queued. Final delivery
+reports input chunks, persisted batches and persistence time. It publishes the first chunk
+immediately, then coalesces subsequent chunks for up to 50 ms or 256 characters, flushing before
+tool/terminal events. Cursor and event writes commit together.
+
+Task deadlines end the current attempt without automatic resume, including deadlines during
+retry backoff. Existing evidence and completed siblings remain available for explicit DAG retry.
+Same-agent delegation without an explicit model choice inherits the conversation route, including
+when the planner supplies the published Agent version;
+specialist and pinned routes retain their configured model. Completion/failure notifications
+are persisted, acknowledged and replayed under revalidated workspace authority. A completion
+can wake Main while siblings run; terminal success notifications are consumed by final delivery
+without an extra coordination summary. Missing authority is recorded as a recoverable incident
+and an authorized conversation turn refreshes it; the runtime never invents user authority.
+Coordination budgets scale with the number of pending node outcomes, so inspecting several
+receipts does not consume the former four-call ceiling. Every coordination attempt still
+reserves and settles against the DAG's remaining token, tool and runtime budgets.
+
+Read `GET /api/sessions/{sessionId}/lifecycle-trace?limit=200&after=...` in the active workspace.
+The response contains `trace_id`, parent/child span IDs, timings, metadata, events and a cursor.
+Refresh pages to see an unfinished span's final state. The local files live under
+`<MY_MATE_DATA_DIR>/lifecycle-traces/`; inactive trace directories older than 14 days are pruned on
+server startup. These are diagnostic sidecars; checkpoints and approvals remain authoritative.
+
+External export is opt-in. Set these in the environment of the Control Plane/Desktop runtime, then restart:
+
+```powershell
+$env:OTEL_SERVICE_NAME = "my-mate-control-plane"
+$env:OTEL_EXPORTER_OTLP_TRACES_ENDPOINT = "http://127.0.0.1:4318/v1/traces"
+```
+
+An OTLP/HTTP JSON receiver such as an OpenTelemetry Collector or Jaeger receives batched spans.
+`OTEL_EXPORTER_OTLP_ENDPOINT` is also supported (the exporter appends `/v1/traces`); standard
+`OTEL_EXPORTER_OTLP_TRACES_HEADERS` supplies receiver authentication when needed. No receiver is
+required for local tracing. `MY_MATE_TRACE_ENABLED=0` or `OTEL_SDK_DISABLED=true` disables new spans.
+The integration does not capture prompts, completions, reasoning text, file paths, tool arguments,
+tool results, authorization headers or exception messages. It does not inject trace headers into
+third-party model requests. Remote Worker internal operations are still represented by their existing
+evidence trace; the new SDK spans measure the Control Plane invocation, including its wait for tools.
+
+The adapter keeps evolving GenAI conventions in one place and uses manual instrumentation, following
+the [JavaScript SDK](https://opentelemetry.io/docs/languages/js/instrumentation/) and
+[OTLP exporter](https://opentelemetry.io/docs/languages/js/exporters/) contracts. Dependencies stay on
+the compatible OTel 2.12/0.223 line because this repository supports Node 22.12; OTel 3.1 requires 22.15.
+
 ## Verification
 
 The Control Plane test suite covers:
@@ -238,7 +319,51 @@ The Control Plane test suite covers:
 The repository release checks additionally reject retired adapter sources,
 provider harnesses, fixtures, and schemas from Desktop staging.
 
+### Artifact authorization and recovery
+
+In assisted/autopilot Tasks, the active owner Session's sandbox-write binding
+also authorizes Artifact Worker file generation inside that Task. Child Agents
+inherit this grant only within the same workspace. Review-first Tasks retain
+per-action approval; expired/revoked grants, host operations and public-network
+commands retain their existing checks. Action receipts preserve the binding id
+without claiming a new Desktop attestation.
+
+PDF/DOCX approval failures open an `artifact_authorization` DAG gate rather than
+an evidence-repair gate. Explicit native DAG continuation reuses the saved Markdown only
+when the assignment, permissions and pinned dependencies still match; the normal
+tool validation and authorization path runs again. Changed inputs require a new
+model turn. Unknown execution outcomes and user denials are not replayed.
+The Runtime Worker dispatcher retains its normal continuation path; the
+prepared-artifact fast path currently uses the native Control Plane dispatcher.
+
+Salary/market research requires live source evidence by default. A model cannot
+override the user's request by proposing offline estimates; explicit user
+requests for offline analysis remain supported. Existing estimated results stay
+in history and do not become verified research merely because a PDF was rendered.
+
 ## Known Limitations and Deferred Work
+
+Web research acceptance restores original successful receipts from the owning
+session instead of treating bounded model-facing previews as missing evidence.
+Structured recruitment samples are checked against fetched page bodies and metadata,
+including city, employer, role, salary and distinct source identity. Search
+snippets and loading shells cannot verify samples. A soft Web budget stop does
+not invalidate sufficient evidence; hard execution, authorization and required
+source boundaries still apply. Static JobPosting JSON-LD is read without script
+execution; empty pages may use the existing browser fallback only within the
+approved browser capability ceiling. A blocked DAG publishes an idempotent,
+explicitly incomplete owner report without satisfying its all-dependency join.
+Prose/table reports retain normal Web acceptance; a JSON schema is not imposed
+on tasks that did not request one. An explicit concurrency limit in the owner's
+request is preserved in the reviewable proposal even when the model omits it.
+
+An empty legacy Agent tool list inherits only the reviewed task ceiling when
+neither capability selection nor an explicit delegation policy is present.
+Provisioned Agents with explicit empty capability policies remain tool-less;
+confirmation rejects requested tools outside their effective authority.
+Approving a replacement plan explicitly reopens a terminal Session through
+the recovery-to-draft transition before execution. Checkpoints that forbid
+automatic resume still require an explicit recovery decision.
 
 Execution boundary convergence and the remaining storage cutovers are tracked separately.
 

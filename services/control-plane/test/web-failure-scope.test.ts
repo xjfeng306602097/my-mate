@@ -110,7 +110,115 @@ test("a real transport size-limit error remains page-scoped, including restored 
   }
 });
 
+for (const code of ["web_fetch_empty_content", "web_document_unreadable"] as const) test(`${code} is remembered across task continuation without blocking a new task`, async () => {
+  const priorProvider = process.env.MY_MATE_WEB_SEARCH_PROVIDER;
+  process.env.MY_MATE_WEB_SEARCH_PROVIDER = "duckduckgo";
+  const session = fixture();
+  session.metadata = { ...session.metadata, subagent: true, agent_task_id: "task-a" };
+  const url = "https://www.liepin.com/job/1972342375.shtml";
+  const failed = completeConversationAction({
+    action: createConversationAction({ workspaceId: "default", sessionId: session.session_id,
+      toolCallId: `failed-${code}`, toolName: "web_fetch", arguments: { url }, riskLevel: "T0" }),
+    result: { ok: false, code, message: "No readable source content." }, errorCode: code,
+  });
+  const saved = completeConversationAction({
+    action: createConversationAction({ workspaceId: "default", sessionId: session.session_id,
+      toolCallId: `saved-${code}`, toolName: "web_fetch", arguments: { url: "https://public.example/verified" }, riskLevel: "T0" }),
+    result: { ok: true, url: "https://public.example/verified", title: "Verified source", format: "text",
+      content: "Previously verified source evidence." },
+  });
+  const failedSearch = completeConversationAction({
+    action: createConversationAction({ workspaceId: "default", sessionId: session.session_id,
+      toolCallId: `search-${code}`, toolName: "web_search", arguments: { query: "广州 AI 岗位薪资" }, riskLevel: "T0" }),
+    result: { ok: false, code: "web_search_unavailable", query_refinement_available: true }, errorCode: "web_search_unavailable",
+  });
+  const failedSearchAgain = completeConversationAction({
+    action: createConversationAction({ workspaceId: "default", sessionId: session.session_id,
+      toolCallId: `search-again-${code}`, toolName: "web_search", arguments: { query: "广州 大模型 算法薪酬" }, riskLevel: "T0" }),
+    result: { ok: false, code: "web_search_unavailable", query_refinement_available: true }, errorCode: "web_search_unavailable",
+  });
+  let requests = 0;
+  setWebRequestForTests(async input => {
+    requests += 1;
+    const requestUrl = String(input.url);
+    if (requestUrl.startsWith("https://html.duckduckgo.com/")) {
+      return { url: requestUrl, status: 200, headers: { "content-type": "text/html" },
+        body: Buffer.from('<div class="result"><a class="result__a" href="//duckduckgo.com/l/?uddg=https%3A%2F%2Fexample.com%2Fresult">Verified result</a><a class="result__snippet">Source preview.</a></div>') };
+    }
+    return { url: String(input.url), status: 200, headers: { "content-type": "text/html" },
+      body: Buffer.from(`<html><body><main>${"Verified public source content. ".repeat(30)}</main></body></html>`) };
+  });
+  try {
+    const resumed = createConversationWebTurnState();
+    restoreConversationWebTurnState(session, [], resumed);
+    const reused = await executeConversationTool({ session, webTurnState: resumed, allowedToolNames: ["web_fetch"],
+      call: { id: "reuse-success", name: "web_fetch", arguments: { url: "https://public.example/verified" } } });
+    assert.equal(reused.is_error, false);
+    assert.equal(reused.content.cache_hit, true);
+    assert.ok(saved.action_id);
+    const repeated = await executeConversationTool({ session, webTurnState: resumed, allowedToolNames: ["web_fetch"],
+      call: { id: "same-task-retry", name: "web_fetch", arguments: { url } } });
+    assert.equal(repeated.is_error, true);
+    assert.equal(repeated.content.code, code);
+    assert.equal(repeated.content.cached_failure, true);
+    assert.equal(repeated.content.original_action_id, failed.action_id);
+    assert.equal(resumed.search_calls, 0, "historical task attempts do not spend this continuation's search allowance");
+    assert.equal(resumed.fetch_calls, 0, "historical task attempts do not spend this continuation's fetch allowance");
+    assert.equal(resumed.limits.search, createConversationWebTurnState().limits.search);
+    assert.equal(resumed.seen_search_queries.has("广州 ai 岗位薪资"), true, "historical query attempts remain visible for duplicate control");
+    assert.equal(resumed.infrastructure_failures.get("web_search_refinement"), 2,
+      "only the trailing refinable search failures survive a task continuation");
+    assert.equal(requests, 0, "the resumed task must not repeat an unreadable source request");
+    assert.ok(failedSearch.action_id);
+    assert.ok(failedSearchAgain.action_id);
+    const duplicateSearch = await executeConversationTool({ session, webTurnState: resumed, allowedToolNames: ["web_fetch", "web_search"],
+      call: { id: "same-query-again", name: "web_search", arguments: { query: "广州  AI 岗位薪资" } } });
+    assert.equal(duplicateSearch.content.code, "web_search_duplicate_skipped");
+    assert.equal(requests, 0, "an exact query is not sent again after resume");
+    const distinctSearch = await executeConversationTool({ session, webTurnState: resumed, allowedToolNames: ["web_fetch", "web_search"],
+      call: { id: "new-query", name: "web_search", arguments: { query: "广州 机器学习 职位 招聘" } } });
+    assert.equal(distinctSearch.is_error, false, "a distinct query retains its own search opportunity");
+    assert.equal(resumed.search_calls, 1);
+    assert.equal(requests, 1);
+
+    const freshTask = createSession({ initial_message: "Retry with a different source task", created_by: "test" });
+    freshTask.metadata = { ...freshTask.metadata, subagent: true, agent_task_id: "task-b" };
+    const freshState = createConversationWebTurnState();
+    restoreConversationWebTurnState(freshTask, [], freshState);
+    const requestsBeforeFreshTask = requests;
+    const retried = await executeConversationTool({ session: freshTask, webTurnState: freshState, allowedToolNames: ["web_fetch"],
+      call: { id: "new-task-retry", name: "web_fetch", arguments: { url } } });
+    assert.equal(retried.is_error, false);
+    assert.equal(requests, requestsBeforeFreshTask + 1, "a different task may retry the same URL");
+  } finally {
+    setWebRequestForTests(null);
+    getCapabilityPluginHost().resetForTests();
+    getCapabilityRegistry().clear();
+    if (priorProvider === undefined) delete process.env.MY_MATE_WEB_SEARCH_PROVIDER;
+    else process.env.MY_MATE_WEB_SEARCH_PROVIDER = priorProvider;
+  }
+});
+
+test("a successful source read clears the persisted refinable-search failure streak", () => {
+  const session = fixture();
+  session.metadata = { ...session.metadata, subagent: true, agent_task_id: "task-with-recovery" };
+  for (let index = 0; index < 2; index += 1) completeConversationAction({
+    action: createConversationAction({ workspaceId: "default", sessionId: session.session_id,
+      toolCallId: `failed-search-${index}`, toolName: "web_search", arguments: { query: `distinct query ${index}` }, riskLevel: "T0" }),
+    result: { ok: false, code: "web_search_unavailable", query_refinement_available: true }, errorCode: "web_search_unavailable",
+  });
+  completeConversationAction({
+    action: createConversationAction({ workspaceId: "default", sessionId: session.session_id,
+      toolCallId: "successful-source", toolName: "web_fetch", arguments: { url: "https://public.example/source" }, riskLevel: "T0" }),
+    result: { ok: true, url: "https://public.example/source", content: "Verified evidence." },
+  });
+  const resumed = createConversationWebTurnState();
+  restoreConversationWebTurnState(session, [], resumed);
+  assert.equal(resumed.infrastructure_failures.has("web_search_refinement"), false);
+});
+
 for (const status of [403, 500, 429]) test(`HTTP ${status} keeps its appropriate failure scope across resume`, async () => {
+  const blocksHost = status === 429; // path denials and a single 5xx do not establish an origin outage
   const session = fixture();
   let requests = 0;
   setWebRequestForTests(async input => {
@@ -123,12 +231,12 @@ for (const status of [403, 500, 429]) test(`HTTP ${status} keeps its appropriate
       call: { id, name: "web_fetch", arguments: { url: `https://public.example/${id}` } } });
     const first = await read("failed-path");
     assert.equal(first.is_error, true);
-    assert.equal(state.blocked_hosts.has("public.example"), status === 429);
+    assert.equal(state.blocked_hosts.has("public.example"), blocksHost);
     const restored = createConversationWebTurnState();
     restoreConversationWebTurnState(session, [first.action_id], restored);
-    assert.equal(restored.blocked_hosts.has("public.example"), status === 429);
-    assert.equal((await read("other-path", restored)).is_error, status === 429);
-    assert.equal(requests, status === 429 ? 1 : 2);
+    assert.equal(restored.blocked_hosts.has("public.example"), blocksHost);
+    assert.equal((await read("other-path", restored)).is_error, blocksHost);
+    assert.equal(requests, blocksHost ? 1 : 2);
   } finally {
     setWebRequestForTests(null);
     getCapabilityPluginHost().resetForTests();

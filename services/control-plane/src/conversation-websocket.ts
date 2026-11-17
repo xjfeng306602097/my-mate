@@ -34,6 +34,7 @@ import {
   type SecurityOptions,
 } from "./request-security.js";
 import { getSession } from "./session-store.js";
+import { listSessionMessages } from "./session-message-store.js";
 import { getMcpHost } from "./mcp-host.js";
 import { completeConversationAction, getConversationAction } from "./conversation-action-store.js";
 import { ConversationToolError, type ConversationDesktopCapabilityRequest } from "./conversation-tools.js";
@@ -55,6 +56,7 @@ interface ConversationInterruptCommand {
 interface ConversationAttachCommand {
   type: "conversation.attach";
   after_sequence?: number;
+  desktop_available?: boolean;
 }
 
 interface ConversationStatusCommand {
@@ -69,6 +71,7 @@ interface ConversationSocketOptions {
   providerFirstResponseTimeoutMs?: number;
   providerWaitHeartbeatMs?: number;
   desktopCapabilityTimeoutMs?: number;
+  desktopCapabilityDeliveryTimeoutMs?: number;
 }
 
 interface DesktopCapabilityResultCommand {
@@ -174,7 +177,8 @@ function isConversationCommand(value: unknown): value is ConversationCommand {
     (typeof command.content === "string" || command.resume_latest_user === true) &&
     (command.provider_connection_id === undefined || typeof command.provider_connection_id === "string") &&
     (command.model === undefined || typeof command.model === "string") &&
-    (command.target_artifact_id === undefined || typeof command.target_artifact_id === "string")
+      (command.target_artifact_id === undefined || typeof command.target_artifact_id === "string") &&
+      (command.queue_if_busy === undefined || typeof command.queue_if_busy === "boolean")
   );
 }
 
@@ -230,6 +234,7 @@ export class ConversationWebSocketHub {
   private readonly server = new WebSocketServer({ noServer: true });
   private readonly sessions = new Map<string, ConversationSessionRuntime>();
   private readonly desktopCapabilityWaiters = new Map<string, DesktopCapabilityWaiter>();
+  private readonly desktopAvailability = new WeakMap<WebSocket, boolean>();
   private attached = false;
   private inboxTimer: NodeJS.Timeout | null = null;
   private stopped = false;
@@ -321,8 +326,8 @@ export class ConversationWebSocketHub {
     return created;
   }
 
-  private sendPersisted(socket: WebSocket, event: ConversationEventRecord): void {
-    send(socket, { ...event.payload, sequence: event.sequence });
+  private sendPersisted(socket: WebSocket, event: ConversationEventRecord, replayed = false): void {
+    send(socket, { ...event.payload, sequence: event.sequence, ...(replayed ? { replayed: true } : {}) });
   }
 
   private publish(sessionId: string, payload: Record<string, unknown>, idempotencyKey?: string | null): void {
@@ -446,7 +451,7 @@ export class ConversationWebSocketHub {
       afterSequence,
       limit: 1_000,
     });
-    for (const event of page.events) this.sendPersisted(socket, event);
+    for (const event of page.events) this.sendPersisted(socket, event, true);
     send(socket, {
       type: "conversation.replay",
       session_id: sessionId,
@@ -706,6 +711,7 @@ export class ConversationWebSocketHub {
       const capabilityRequestId = `desktop_${randomUUID()}`;
       const dispose = () => {
         clearTimeout(timeout);
+        clearTimeout(deliveryTimeout);
         clearInterval(attestationPoll);
         signal?.removeEventListener("abort", abort);
         this.desktopCapabilityWaiters.delete(capabilityRequestId);
@@ -736,12 +742,21 @@ export class ConversationWebSocketHub {
         arguments: request.arguments,
         workspace_access: request.workspace_access,
         workspace_scope: request.workspace_scope,
+        workspace_session_id: request.workspace_session_id,
       };
       const timeout = setTimeout(() => {
         fail(new ConversationToolError("desktop_capability_timeout", request.capability_id === "desktop_cleanup_execute"
           ? "Cleanup confirmation expired. Rescan cleanup to review a new plan; deletion requires a new native confirmation."
           : "Desktop approval expired. Open this Task in My Mate Desktop and request a new approval before retrying."));
       }, this.options.desktopCapabilityTimeoutMs ?? 600_000);
+      // Delivery is distinct from permission: a browser-only/disconnected Task
+      // cannot display the native prompt. Preserve its Action and pause promptly.
+      const deliveryTimeout = setTimeout(() => {
+        const recipients = this.sessions.get(sessionId)?.sockets;
+        if (recipients && [...recipients].some(socket => socket.readyState === WebSocket.OPEN && this.desktopAvailability.get(socket) === true)) return;
+        fail(new ConversationToolError("desktop_client_required",
+          "This step requires My Mate Desktop. Open the same Task there and explicitly retry after reviewing its authorization; no action was executed."));
+      }, this.options.desktopCapabilityDeliveryTimeoutMs ?? 5_000);
       const attestationPoll = setInterval(() => {
         const action = getConversationAction(actionSessionId, request.action_id);
         const approved = action?.status === "running" && action.result?.approved === true && action.result?.desktop_attested === true;
@@ -806,10 +821,11 @@ export class ConversationWebSocketHub {
             const pending = {
               type: "conversation.send", request_id: control.request_id, content: control.content,
               provider_connection_id: control.provider_connection_id, model: control.model,
+              ...(control.mode === "steer" ? { mode: "steer" as const, target_request_id: String(control.target_request_id || "") } : {}),
               ...(control.target_artifact_id !== undefined ? { target_artifact_id: control.target_artifact_id } : {}),
             };
-            if (!isConversationCommand(pending) || (control.mode !== undefined && control.mode !== "follow_up") || control.resume_latest_user) {
-              throw new Error("Only a new follow-up message can be queued.");
+            if (!isConversationCommand(pending) || (control.mode !== undefined && !["follow_up", "steer"].includes(String(control.mode))) || control.resume_latest_user) {
+              throw new Error("Queue mode must be follow_up or steer for a new message.");
             }
             const saved = enqueueConversationInbox(sessionId, pending, freshContext);
             send(socket, { type: "conversation.queued", session_id: sessionId, request_id: saved.request_id,
@@ -822,7 +838,7 @@ export class ConversationWebSocketHub {
           this.drainInbox();
         } catch (error) {
           send(socket, { type: "conversation.queue_error", session_id: sessionId, request_id: control.request_id,
-            control_id: control.control_id, message: error instanceof Error ? error.message : "Queue operation failed." });
+            control_id: control.control_id, code: (error as { code?: string })?.code, message: error instanceof Error ? error.message : "Queue operation failed." });
         }
         return;
       }
@@ -830,7 +846,16 @@ export class ConversationWebSocketHub {
         this.resolveDesktopCapability(sessionId, command);
         return;
       }
+      if (command && typeof command === "object" && (command as Record<string, unknown>).type === "conversation.desktop_unavailable") {
+        const failure = command as Record<string, unknown>;
+        const waiter = typeof failure.capability_request_id === "string" ? this.desktopCapabilityWaiters.get(failure.capability_request_id) : null;
+        if (waiter?.sessionId === sessionId && waiter.actionId === failure.action_id) {
+          waiter.reject(new ConversationToolError("desktop_approval_unavailable", "My Mate Desktop could not open this authorization. Select the Task's Project in the updated Desktop client and explicitly retry. No action was executed."));
+        }
+        return;
+      }
       if (isConversationAttachCommand(command)) {
+        if (typeof command.desktop_available === "boolean") this.desktopAvailability.set(socket, command.desktop_available);
         if (Number.isInteger(command.after_sequence)) {
           this.replay(sessionId, socket, Math.max(0, command.after_sequence || 0));
         }
@@ -894,6 +919,12 @@ export class ConversationWebSocketHub {
         }
         const lease = getConversationTurnLease(entry.workspace_id, entry.session_id);
         if (isConversationTurnLeaseActive(lease) || this.sessions.get(entry.session_id)?.activeTurn) continue;
+        if (entry.command.mode === "steer") {
+          const applied = listSessionMessages(entry.session_id).some(message => message.content.steering_request_id === entry.request_id);
+          settleConversationInbox(entry, applied ? "completed" : "recovery_required", applied ? null : "The target turn ended before applying this instruction. Review saved state before continuing.");
+          this.sendInboxSnapshot(entry);
+          continue;
+        }
         const receipt = readConversationRequestReceipt({ workspaceId: entry.workspace_id, sessionId: entry.session_id, requestId: entry.request_id });
         if (receipt) {
           const completed = receipt.request_digest === entry.request_digest && receipt.status === "terminal" && receipt.terminal_type === "conversation.completed";
@@ -909,7 +940,11 @@ export class ConversationWebSocketHub {
         if (entry.predecessor_request_id) {
           const previous = readConversationRequestReceipt({ workspaceId: entry.workspace_id, sessionId: entry.session_id, requestId: entry.predecessor_request_id });
           const previousQueue = getConversationInbox(entry.workspace_id, entry.session_id, entry.predecessor_request_id);
-          if (previousQueue?.status !== "cancelled" && previous?.terminal_type !== "conversation.completed") {
+          // A predecessor the Inbox itself settled as completed (for example a
+          // coordination request that had nothing left to decide) has no
+          // failed turn to review, even without a completed receipt.
+          if (previousQueue?.status !== "cancelled" && previousQueue?.status !== "completed" &&
+              previous?.terminal_type !== "conversation.completed") {
             throw new Error("The preceding turn did not complete successfully. Review its saved state before running follow-up messages.");
           }
         }
@@ -944,12 +979,23 @@ export class ConversationWebSocketHub {
       const digest = conversationRequestDigest(command);
       const receiptStatus = this.sendRequestReceipt(sessionId, runtime.workspaceId, socket, command.request_id, digest);
       if (receiptStatus !== "not_found") return;
+      const queueIfBusy = () => {
+        if (!socket || inboxEntry || command.queue_if_busy !== true || command.resume_latest_user || !command.content?.trim()
+          || !command.provider_connection_id?.trim() || !command.model?.trim() || getSession(sessionId)?.metadata.subagent === true) return false;
+        const saved = enqueueConversationInbox(sessionId, command, revalidateInboxContext(context, sessionId));
+        send(socket, { type: "conversation.queued", session_id: sessionId, request_id: saved.request_id, item: publicInboxItem(saved) });
+        this.sendInboxSnapshot(saved);
+        this.drainInbox();
+        return true;
+      };
       if (!inboxEntry && (getConversationInbox(runtime.workspaceId, sessionId, command.request_id) || listConversationInbox(runtime.workspaceId, sessionId).length)) {
+        if (queueIfBusy()) return;
         send(socket, { type: "conversation.error", session_id: sessionId, request_id: command.request_id,
           code: "conversation_request_queued", message: "Use the persisted queue; direct sending cannot overtake or replay queued messages." });
         return;
       }
       if (runtime.activeTurn || runtime.queuedTurnRequestIds.size) {
+        if (queueIfBusy()) return;
         send(socket, {
           type: "conversation.error",
           request_id: command.request_id,
@@ -978,6 +1024,7 @@ export class ConversationWebSocketHub {
           this.sendRequestReceipt(sessionId, runtime.workspaceId, socket, command.request_id, digest);
           return;
         }
+        if (queueIfBusy()) return;
         send(socket, {
           type: "conversation.error",
           request_id: command.request_id,

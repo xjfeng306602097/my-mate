@@ -180,7 +180,19 @@ export function createAgentDagDelivery(hooks: {
   reconcileAgentDagCoordination: (workspaceId: string, dagId: string) => Promise<void>;
   publishAgentDagOutcome: (workspaceId: string, dagId: string, lease: ConversationTurnLease, signal: AbortSignal) => Promise<SessionMessageRecord | null>;
 }) {
-  async function synthesizeAgentDagOutcome(workspaceId: string, dagId: string): Promise<SessionMessageRecord | null> {
+  const deliveries = new Map<string, Promise<SessionMessageRecord | null>>();
+  function synthesizeAgentDagOutcome(workspaceId: string, dagId: string): Promise<SessionMessageRecord | null> {
+    const key = `${workspaceId}:${dagId}`;
+    const existing = deliveries.get(key);
+    if (existing) return existing;
+    // Include reconciliation in the shared attempt: a supervisor and a caller
+    // arriving together must observe the same failure, not silently retry it.
+    const delivery = Promise.resolve().then(() => deliverAgentDagOutcome(workspaceId, dagId))
+      .finally(() => { if (deliveries.get(key) === delivery) deliveries.delete(key); });
+    deliveries.set(key, delivery);
+    return delivery;
+  }
+  async function deliverAgentDagOutcome(workspaceId: string, dagId: string): Promise<SessionMessageRecord | null> {
     const current = getAgentDag(workspaceId, dagId);
     if (!current || agentDagCompletionBarrier(current).length) return null;
     await hooks.reconcileAgentDagCoordination(workspaceId, dagId);
@@ -257,6 +269,8 @@ export function createAgentDagDelivery(hooks: {
       pending_decision: activeOtherTurn ? parent.metadata?.pending_decision || null
         : pendingDecision || (delivered ? null : acceptance.reason),
       latest_orchestrator_intent: "agent_dag_aggregated" };
+    const recovery = parent.metadata.agent_dag_coordination_recovery;
+    if (delivered && isPlainObject(recovery) && recovery.dag_id === dag.dag_id) delete parent.metadata.agent_dag_coordination_recovery;
     parent.updated_at = nowIso();
     if (!activeOtherTurn) hooks.syncSessionWorkingState(parent.session_id, parent);
     saveSessionFromAsyncProjection(parent, "agent_dag_delivery_projected");

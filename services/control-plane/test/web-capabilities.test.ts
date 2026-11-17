@@ -50,6 +50,37 @@ test("Fake-IP DNS verification installs trusted system certificates before its f
   assert.deepEqual(resolved.addresses, [{ address: "93.184.216.34", family: 4 }]);
 });
 
+test("Web fetch preserves Chinese job evidence declared as GBK in HTTP or HTML metadata", async () => {
+  resetTestRoot();
+  // GBK bytes for 广州大模型工程师 薪酬：12000～20000元 from the legacy recruitment-page shape.
+  const gbk = Buffer.from("b9e3d6ddb4f3c4a3d0cdb9a4b3cccaa620d0bdb3eaa3ba3132303030a1ab3230303030d4aa", "hex");
+  for (const [contentType, meta] of [
+    ["text/html; charset=gbk", ""],
+    ["text/html", '<meta charset="gb2312">'],
+    ["text/html", '<meta http-equiv="Content-Type" content="text/html; charset=GB18030">'],
+  ]) {
+    setWebRequestForTests(async input => ({ url: String(input.url), status: 200, headers: { "content-type": contentType! },
+      body: Buffer.concat([Buffer.from(`<html><head>${meta}</head><body><main><p>`), gbk, Buffer.from("</p></main></body></html>")]) }));
+    try {
+      const page = await fetchWeb({ url: "https://jobs.example/jobInfo.jsp?recruit_no=123", max_chars: 2000, format: "text", find: "薪酬" });
+      assert.equal(page.content, "广州大模型工程师 薪酬：12000～20000元");
+      assert.equal(page.find_match, true);
+      assert.doesNotMatch(String(page.content), /\uFFFD/u);
+    } finally { setWebRequestForTests(null); }
+  }
+});
+
+test("Web text decoding honors a UTF-8 BOM and tolerates unsupported charset labels", async () => {
+  resetTestRoot();
+  const html = "<html><body><main>广州薪酬正文</main></body></html>";
+  for (const [contentType, bom] of [["text/html; charset=gbk", true], ["text/html; charset=invalid-encoding", false]] as const) {
+    setWebRequestForTests(async input => ({ url: String(input.url), status: 200, headers: { "content-type": contentType },
+      body: Buffer.concat([bom ? Buffer.from([0xef, 0xbb, 0xbf]) : Buffer.alloc(0), Buffer.from(html)]) }));
+    try { assert.equal((await fetchWeb({ url: "https://jobs.example/article", max_chars: 2000, format: "text" })).content, "广州薪酬正文"); }
+    finally { setWebRequestForTests(null); }
+  }
+});
+
 test("Web capability plugin searches, extracts HTML, and blocks local targets", async () => {
   resetTestRoot();
   const priorProvider = process.env.MY_MATE_WEB_SEARCH_PROVIDER;
@@ -206,6 +237,45 @@ test("Fake-IP verification supports IPv6-only hosts and cancels timed-out DoH re
   assert.ok(signals.length > 0 && signals.every(signal => signal.aborted));
 });
 
+test("a verified Fake-IP answer is reused, survives a resolver outage, and never caches a private answer", async (t) => {
+  const lookupImpl = async () => [{ address: "198.18.0.44", family: 4 as const }];
+  let calls = 0;
+  let outage = false;
+  const dohFetchImpl = (async (input: string | URL | Request) => {
+    calls += 1;
+    if (outage) throw new Error("Resolver unavailable");
+    const type = new URL(String(input)).searchParams.get("type");
+    return Response.json({ Status: 0, Answer: type === "A" ? [{ type: 1, data: "93.184.216.34" }] : [] });
+  }) as typeof fetch;
+  // Only the clock is mocked, starting from the real time.
+  t.mock.timers.enable({ apis: ["Date"], now: Date.now() });
+  const resolve = () => resolvePublicWebUrl("https://cached.example.org/", { lookupImpl, dohFetchImpl });
+  const expected = [{ address: "93.184.216.34", family: 4 }];
+
+  assert.deepEqual((await resolve()).addresses, expected);
+  const afterFirst = calls;
+  assert.deepEqual((await resolve()).addresses, expected);
+  assert.equal(calls, afterFirst, "a fresh answer must not query the resolvers again");
+
+  // Past the fresh window the resolvers are asked again; if they are down the
+  // earlier verified answer still serves the request.
+  t.mock.timers.tick(6 * 60_000);
+  outage = true;
+  assert.deepEqual((await resolve()).addresses, expected);
+  assert.ok(calls > afterFirst);
+  // An answer older than the stale limit is not trusted any more.
+  t.mock.timers.tick(61 * 60_000);
+  await assert.rejects(resolve(), (error: unknown) => error instanceof WebNetworkError && error.code === "web_fake_ip_resolution_failed");
+  t.mock.timers.reset();
+
+  // A private answer is rejected every time, never remembered as verified.
+  const privateDoh = (async () => Response.json({ Status: 0, Answer: [{ type: 1, data: "127.0.0.1" }] })) as typeof fetch;
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    await assert.rejects(resolvePublicWebUrl("https://private.example.org/", { lookupImpl, dohFetchImpl: privateDoh }),
+      (error: unknown) => error instanceof WebNetworkError && error.code === "web_url_private_blocked");
+  }
+});
+
 test("public DNS verification is bounded even when the system resolver never settles", async () => {
   await assert.rejects(resolvePublicWebUrl("https://public.example.org/", {
     lookupImpl: () => new Promise(() => {}), timeoutMs: 20,
@@ -271,6 +341,53 @@ test("public URL resolution verifies proxy Fake-IP answers through trusted DNS w
     resolvePublicWebUrl("https://198.18.0.44/"),
     (error: unknown) => error instanceof WebNetworkError && error.code === "web_url_private_blocked",
   );
+});
+
+test("parallel Web Fetch serializes complete browser fallback sequences and keeps results bound to URLs", async () => {
+  resetTestRoot();
+  const host = getCapabilityPluginHost();
+  const registry = getCapabilityRegistry();
+  host.resetForTests(); registry.clear();
+  setWebRequestForTests(async input => response({ url: String(input.url), contentType: "text/html", body: "blocked", status: 403 }));
+  let release!: () => void;
+  const gate = new Promise<void>(resolve => { release = resolve; });
+  let entered!: () => void;
+  const firstNavigation = new Promise<void>(resolve => { entered = resolve; });
+  try {
+    host.discover();
+    const session = createSession({ initial_message: "Read two protected articles" });
+    const webTurnState = createConversationWebTurnState();
+    const sequence: string[] = [];
+    let currentUrl = "";
+    const desktop = async (request: ConversationDesktopCapabilityRequest) => {
+      sequence.push(String(request.capability_id));
+      if (request.capability_id === "browser_navigate") {
+        currentUrl = String(request.arguments?.url);
+        if (sequence.length === 1) { entered(); await gate; }
+      }
+      const action = getConversationAction(session.session_id, request.action_id)!;
+      completeConversationAction({ action, result: { ok: true, browser_session_id: "browser_test_shared", url: currentUrl,
+        ...(request.capability_id === "browser_snapshot" ? { text: (`Verified rendered content from ${currentUrl}. `).repeat(8), truncated: false }
+          : request.capability_id === "browser_close" ? { closed: true } : { title: "Protected article" }) } });
+    };
+    const read = (label: string) => executeConversationTool({ session,
+      call: { id: label, name: "web_fetch", arguments: { url: `https://example.com/${label}` } }, webTurnState, onDesktopCapability: desktop });
+    const first = read("first");
+    await firstNavigation;
+    const second = read("second");
+    await new Promise(resolve => setTimeout(resolve, 25));
+    assert.deepEqual(sequence, ["browser_navigate"], "the second fallback must wait until the first closes");
+    release();
+    const results = await Promise.all([first, second]);
+    assert.ok(results.every(result => !result.is_error), JSON.stringify(results));
+    assert.deepEqual(sequence, ["browser_navigate", "browser_snapshot", "browser_close", "browser_navigate", "browser_snapshot", "browser_close"]);
+    for (const [index, label] of ["first", "second"].entries()) {
+      assert.equal(results[index]!.is_error, false, JSON.stringify(results[index]!.content));
+      assert.match(String(results[index]!.content.content), new RegExp(`example.com/${label}`));
+    }
+  } finally {
+    release(); setWebRequestForTests(null); host.resetForTests(); registry.clear();
+  }
 });
 
 test("Web Fetch falls back to the isolated browser without exposing an intermediate failure", async () => {
@@ -344,6 +461,29 @@ test("Web Fetch falls back to the isolated browser without exposing an intermedi
     host.resetForTests();
     registry.clear();
   }
+});
+
+for (const desktopConnected of [false, true]) test(`Web Fetch explains missing browser authorization without executing it (desktop=${desktopConnected})`, async () => {
+  resetTestRoot();
+  const host = getCapabilityPluginHost();
+  const registry = getCapabilityRegistry();
+  host.resetForTests(); registry.clear();
+  setWebRequestForTests(async input => await response({ url: String(input.url), contentType: "text/html", body: "blocked", status: 403 }));
+  try {
+    host.discover();
+    const session = createSession({ initial_message: "Read a public source", created_by: "test" });
+    let calls = 0;
+    const result = await executeConversationTool({ session, allowedToolNames: ["web_fetch"],
+      call: { id: "explain-missing-fallback", name: "web_fetch", arguments: { url: "https://example.com/protected" } },
+      ...(desktopConnected ? { onDesktopCapability: async () => { calls++; } } : {}),
+    });
+    assert.equal(result.is_error, true);
+    assert.equal(result.content.code, "web_fetch_access_denied");
+    assert.deepEqual((result.content.browser_fallback as { missing_tools: string[] }).missing_tools, ["browser_navigate", "browser_snapshot", "browser_close"]);
+    assert.equal((result.content.browser_fallback as { reason: string }).reason, "tools_not_authorized");
+    assert.equal(calls, 0);
+    assert.equal(listConversationActions(session.session_id).filter(action => action.tool_name.startsWith("browser_")).length, 0);
+  } finally { setWebRequestForTests(null); host.resetForTests(); registry.clear(); }
 });
 
 test("Web Fetch cache separates formats while preserving requested content views", async () => {
@@ -609,7 +749,9 @@ test("Web research state stops additional searches after the bounded evidence bu
     host.discover();
     const session = createSession({ initial_message: "Bounded research", created_by: "test" });
     const webTurnState = createConversationWebTurnState();
-    for (let index = 0; index < 8; index += 1) {
+    const searchBudget = webTurnState.limits.search;
+    assert.equal(searchBudget, 12);
+    for (let index = 0; index < searchBudget; index += 1) {
       const result = await executeConversationTool({
         session,
         call: { id: `web-search-${index}`, name: "web_search", arguments: { query: `distinct query ${index}` } },
@@ -626,7 +768,7 @@ test("Web research state stops additional searches after the bounded evidence bu
     assert.equal(blocked.content.code, "web_research_budget_reached");
     assert.equal(webTurnState.budget_exhausted, false);
     assert.equal(webTurnState.exhausted_tools.has("web_search"), true);
-    assert.equal(requests, 8);
+    assert.equal(requests, searchBudget);
   } finally {
     setWebRequestForTests(null);
     host.resetForTests();
@@ -672,14 +814,14 @@ test("Web resume preserves cached reads and failed hosts without importing anoth
   }
 });
 
-for (const policy of ["fetch-only", "browser-denied", "browser-allowed", "browser-one-call"]) {
-test(`Web browser fallback obeys frozen tools and navigation accounting: ${policy}`, async () => {
+for (const source of ["denied", "empty"]) for (const policy of ["fetch-only", "browser-denied", "browser-allowed", "browser-one-call"]) {
+test(`Web browser fallback obeys frozen tools and navigation accounting: ${source}/${policy}`, async () => {
   resetTestRoot();
   const host = getCapabilityPluginHost();
   const registry = getCapabilityRegistry();
   host.resetForTests();
   registry.clear();
-  setWebRequestForTests(async (input) => await response({ url: String(input.url), contentType: "text/html", body: "blocked", status: 403 }));
+  setWebRequestForTests(async (input) => await response({ url: String(input.url), contentType: "text/html", body: source === "empty" ? "<html><body></body></html>" : "blocked", status: source === "empty" ? 200 : 403 }));
   try {
     host.discover();
     const session = createSession({ initial_message: "Read protected source", created_by: "test" });
@@ -712,6 +854,127 @@ test(`Web browser fallback obeys frozen tools and navigation accounting: ${polic
 });
 }
 
+for (const policy of ["fetch-only", "browser-allowed", "browser-still-masked"] as const) {
+test(`HTTP 200 with hidden job salary changes retrieval strategy without weakening evidence: ${policy}`, async () => {
+  resetTestRoot();
+  const host = getCapabilityPluginHost(), registry = getCapabilityRegistry();
+  host.resetForTests(); registry.clear();
+  const url = "https://jobs.example/jobdetail/123";
+  const hidden = "# 大模型算法工程师\n**-**元\n深圳\n示例科技有限公司\n岗位职责：" + "负责模型训练与推理优化。".repeat(50)
+    + "\n## 公司介绍\n公司注册资本由1000万元增加到5000万。\n## 工商信息\n注册资本 5158万元人民币\n营业收入 2亿元\n## 相似职位\n其他岗位 30-50K/月";
+  let requests = 0;
+  setWebRequestForTests(async input => {
+    requests++;
+    return response({ url: String(input.url), contentType: "text/html", body: `<html><head><meta name="description" content="薪资20-40K/月"></head><body><main>${hidden.replaceAll("\n", "<br>")}</main></body></html>` });
+  });
+  try {
+    host.discover();
+    const session = createSession({ initial_message: "调研深圳公开招聘岗位薪资，至少2条正文可核验样本。" });
+    const state = createConversationWebTurnState();
+    const calls: string[] = [];
+    const result = await executeConversationTool({ session, webTurnState: state,
+      call: { id: "hidden-salary", name: "web_fetch", arguments: { url } },
+      allowedToolNames: policy === "fetch-only" ? ["web_fetch"] : ["web_fetch", "browser_navigate", "browser_snapshot", "browser_close"],
+      onDesktopCapability: async request => {
+        calls.push(String(request.capability_id));
+        completeConversationAction({ action: getConversationAction(session.session_id, request.action_id)!, result: {
+          ok: true, browser_session_id: "salary-browser", url, title: "大模型算法工程师",
+          ...(request.capability_id === "browser_snapshot" ? { text: policy === "browser-still-masked" ? hidden : hidden.replace("**-**元", "20-40K/月") } : {}),
+        } });
+      } });
+    assert.equal(result.is_error, policy !== "browser-allowed");
+    if (policy === "browser-allowed") {
+      assert.equal(result.content.fetch_mode, "isolated_browser");
+      assert.match(String(result.content.content), /20-40K\/月/u);
+      assert.equal((result.content.direct_fetch_error as { code: string }).code, "web_fetch_required_evidence_missing");
+    } else {
+      assert.equal(result.content.code, "web_fetch_required_evidence_missing");
+      assert.match(String(result.content.content), /算法工程师/u, "retain the partial page for diagnosis, never as qualified evidence");
+      assert.match(String(result.content.recovery_hint), /different source|another source/iu);
+      const again = await executeConversationTool({ session, webTurnState: state, allowedToolNames: ["web_fetch"],
+        call: { id: "repeat-hidden", name: "web_fetch", arguments: { url, find: "薪资" } } });
+      assert.equal(again.content.cached_failure, true);
+      assert.equal(requests, 1, "changing find must not refetch a known masked page");
+    }
+    if (policy === "fetch-only") assert.deepEqual(calls, []);
+    else assert.equal(calls.at(-1), "browser_close");
+  } finally { setWebRequestForTests(null); host.resetForTests(); registry.clear(); }
+});
+}
+
+
+test("salary verification rechecks cached pages originally fetched for job responsibilities", async () => {
+  resetTestRoot();
+  const host = getCapabilityPluginHost(), registry = getCapabilityRegistry();
+  host.resetForTests(); registry.clear();
+  let requests = 0;
+  setWebRequestForTests(async input => {
+    requests++;
+    return response({ url: String(input.url), contentType: "text/plain", body: "# 算法工程师\n深圳示例公司\n**-**元\n负责模型训练。" });
+  });
+  try {
+    host.discover();
+    const session = createSession({ initial_message: "读取这个岗位的职责。" });
+    const state = createConversationWebTurnState();
+    const read = (id: string) => executeConversationTool({ session, webTurnState: state, allowedToolNames: ["web_fetch"],
+      call: { id, name: "web_fetch", arguments: { url: "https://jobs.example/jobdetail/123" } } });
+    assert.equal((await read("responsibilities")).is_error, false);
+    session.current_goal = "核验深圳招聘岗位薪资。";
+    const salary = await read("salary");
+    assert.equal(salary.is_error, true);
+    assert.equal(salary.content.code, "web_fetch_required_evidence_missing");
+    assert.equal((await read("salary-again")).content.cached_failure, true);
+    assert.equal(requests, 1, "the existing page is sufficient to identify the evidence gap");
+  } finally { setWebRequestForTests(null); host.resetForTests(); registry.clear(); }
+});
+
+test("two salary-masked details stop same-host waste while other sources and non-research reads remain usable", async () => {
+  resetTestRoot();
+  const host = getCapabilityPluginHost(), registry = getCapabilityRegistry();
+  host.resetForTests(); registry.clear();
+  let requests = 0;
+  setWebRequestForTests(async input => {
+    requests++;
+    return response({ url: String(input.url), contentType: "text/plain", body: "# 算法工程师\n深圳示例科技有限公司\n**-**元\n岗位职责：模型训练。" });
+  });
+  try {
+    host.discover();
+    const session = createSession({ initial_message: "调研深圳招聘岗位薪资，至少2条样本。" });
+    const state = createConversationWebTurnState();
+    const read = (url: string) => executeConversationTool({ session, webTurnState: state, allowedToolNames: ["web_fetch"],
+      call: { id: `read-${requests}`, name: "web_fetch", arguments: { url } } });
+    const results = [];
+    for (const id of [1, 2, 3]) results.push(await read(`https://masked.example/jobdetail/${id}`));
+    assert.equal(results[2]!.content.code, "web_salary_source_exhausted");
+    assert.equal(requests, 2);
+    const { recordWebInfrastructureFailures } = await import("../src/conversation-provider.js");
+    recordWebInfrastructureFailures(state, results);
+    assert.equal(state.budget_exhausted, false, "semantic source gaps must not exhaust every Web tool");
+    assert.equal((await read("https://employer.example/careers")).is_error, false);
+    assert.equal(requests, 3);
+    const restored = createConversationWebTurnState();
+    session.metadata.subagent = true; session.metadata.agent_task_id = "salary-research";
+    restoreConversationWebTurnState(session, [], restored);
+    const skipped = await executeConversationTool({ session, webTurnState: restored, allowedToolNames: ["web_fetch"],
+      call: { id: "resumed-gap", name: "web_fetch", arguments: { url: "https://masked.example/jobdetail/4" } } });
+    assert.equal(skipped.content.code, "web_salary_source_exhausted");
+    const ordinary = createSession({ initial_message: "读取这个岗位的职责，不需要薪资。" });
+    const normal = await executeConversationTool({ session: ordinary, webTurnState: state, allowedToolNames: ["web_fetch"],
+      call: { id: "ordinary", name: "web_fetch", arguments: { url: "https://masked.example/jobdetail/5" } } });
+    assert.equal(normal.is_error, false);
+  } finally { setWebRequestForTests(null); host.resetForTests(); registry.clear(); }
+});
+
+test("HTTP 200 loading shells with punctuation cannot become successful page evidence", async () => {
+  resetTestRoot();
+  for (const text of ["加载中，请稍候", "正在加载中，请稍候…", "Loading, please wait."]) {
+    setWebRequestForTests(input => response({ url: String(input.url), contentType: "text/html", body: `<html><head><title>招聘网站</title></head><body><div id="app">${text}</div></body></html>` }));
+    try {
+      await assert.rejects(fetchWeb({ url: "https://jobs.example/search", max_chars: 2000, format: "text" }),
+        (error: unknown) => (error as { code: string }).code === "web_fetch_challenge", text);
+    } finally { setWebRequestForTests(null); }
+  }
+});
 
 test("HTTP 202 and empty HTML cannot produce successful source receipts", async () => {
   resetTestRoot();
@@ -722,4 +985,40 @@ test("HTTP 202 and empty HTML cannot produce successful source receipts", async 
         (error: unknown) => (error as { code: string }).code === "web_fetch_empty_content");
     } finally { setWebRequestForTests(null); }
   }
+});
+
+test("HTTP 200 search verification forms with a normal title are failed receipts", async () => {
+  resetTestRoot();
+  setWebRequestForTests(() => response({ url: "https://www.sogou.com/captcha/?from=search", contentType: "text/html", body:
+    '<html><head><title>搜狗搜索</title></head><body><a href="/">返回首页</a><p>IP：192.0.2.1 访问时间：2026.11.16</p>' +
+    '<p>此验证码用于确认这些请求是您的正常行为而不是自动程序发出的，需要您协助验证。</p>' +
+    '<form>验证码：<input name="captcha"><button>提交</button></form></body></html>' }));
+  try {
+    for (const format of ["text", "html"] as const) {
+      await assert.rejects(fetchWeb({ url: "https://www.sogou.com/web?query=test", max_chars: 2000, format }),
+        (error: unknown) => (error as { code: string }).code === "web_fetch_challenge");
+    }
+  } finally { setWebRequestForTests(null); }
+});
+
+test("an article discussing search verification remains readable", async () => {
+  resetTestRoot();
+  setWebRequestForTests(input => response({ url: String(input.url), contentType: "text/html", body:
+    '<html><head><title>验证码使用说明</title></head><body><article><h1>搜索验证说明</h1>' +
+    '<p>此验证码用于确认这些请求是您的正常行为而不是自动程序发出的，需要您协助验证。</p>' +
+    '<p>本文介绍验证码的作用与隐私保护，没有要求读者提交验证码。</p></article></body></html>' }));
+  try {
+    assert.equal((await fetchWeb({ url: "https://help.example/captcha-guide", max_chars: 2000, format: "text" })).ok, true);
+  } finally { setWebRequestForTests(null); }
+});
+
+test("HTTP 200 robot confirmation pages cannot become successful source receipts", async () => {
+  resetTestRoot();
+  setWebRequestForTests(input => response({ url: String(input.url), contentType: "text/html", body:
+    '<html><head><title>Are you not a robot?</title></head><body><h1>Please confirm that you are not a robot</h1>' +
+    '<p>It looks like requests sent from your device are automated.</p><button>I am not a robot</button></body></html>' }));
+  try {
+    await assert.rejects(fetchWeb({ url: "https://search.example/search?q=test", max_chars: 2000, format: "text" }),
+      (error: unknown) => (error as { code: string }).code === "web_fetch_challenge");
+  } finally { setWebRequestForTests(null); }
 });

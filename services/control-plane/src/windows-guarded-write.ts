@@ -120,10 +120,9 @@ export function writeWindowsWorkspaceFile(root: string, relative: string, conten
   const executable = path.join(process.env.SystemRoot || "C:\\Windows", "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
   const encodedScript = Buffer.from(script, "utf16le").toString("base64");
   let lastFailure: Error | undefined;
-  // PowerShell can exit cleanly without flushing stdout when several isolated
-  // Control Plane turns start the native helper at once (for example, after a
-  // parallel DAG barrier). A missing receipt is ambiguous: the write may have
-  // completed, so retry the same idempotent content before surfacing failure.
+  // A clean exit without a receipt has been observed, but its cause is not
+  // established. The write may have completed, so retry the same idempotent
+  // content without treating the exit status alone as proof of success.
   for (let attempt = 0; attempt < 3; attempt += 1) {
     const receipt = randomUUID();
     const acknowledgement = `my-mate-guarded-write:${receipt}`;

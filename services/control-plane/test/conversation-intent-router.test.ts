@@ -13,6 +13,18 @@ const emptyContext = {
   requires_dag: false,
 };
 
+test("an explicit Chinese execution proposal routes to review before file source selection", () => {
+  assert.equal(routeConversationIntent("请创建两步执行提案供我确认：第一步准备内容，第二步生成一页pdf-delivery-smoke.pdf，加表格；先给提案，等待我确认。").intent, "ask_draft");
+  assert.equal(routeConversationIntent("独立 PDF 功能验收：请创建两步执行提案供我确认，不要先执行。").intent, "ask_draft");
+  assert.equal(routeConversationIntent("研究北京、上海、广州、深圳薪酬，交付 four-city-ai-salary.pdf。先创建提案等我确认：四城分别并行调研，再由汇总/PDF节点依赖全部四城成功。").intent, "ask_draft");
+  assert.notEqual(routeConversationIntent("请生成 PDF，正文如下：先创建提案等我确认：四城分别并行调研。").intent, "ask_draft");
+  assert.notEqual(routeConversationIntent("请把这句话翻译成英文：请创建两步执行提案供我确认。").intent, "ask_draft");
+  assert.notEqual(routeConversationIntent("请生成 PDF，正文如下：请创建两步执行提案供我确认。").intent, "ask_draft");
+  assert.notEqual(routeConversationIntent("请生成一页 report.pdf，不要创建执行提案。").intent, "ask_draft");
+  assert.notEqual(routeConversationIntent("请写一份商业提案并生成 report.pdf。").intent, "ask_draft");
+  assert.notEqual(routeConversationIntent("请先创建商业提案等我确认，最终生成 report.pdf。").intent, "ask_draft");
+});
+
 test("a first-turn DAG request is not mistaken for confirmation because it describes a future gate", () => {
   const request = [
     "\u8bf7\u8bbe\u8ba1\u4e00\u4e2a\u591a Agent \u6267\u884c\u65b9\u6848\uff0c",
@@ -218,7 +230,10 @@ test("status requests stay read-only even while a proposal awaits confirmation",
 });
 
 test("an explicit Proposal correction cannot become approval while waiting for review", () => {
-  for (const request of ["请修订当前提案，明确人工驳回后的定向返工，并修复 Agent 绑定。不执行工作流。", "Please revise the current proposal without executing it."]) {
+  for (const request of ["请修订当前提案，明确人工驳回后的定向返工，并修复 Agent 绑定。不执行工作流。", "Please revise the current proposal without executing it.",
+    "修订待审批计划：把 reconcile、review、deliver 固定为 deepseek-flash，使用 reviewer Agent task-agent-review。通过 supersedes_proposal_id 提交完整修订版，不要把修改请求当成审批确认。",
+    "Please revise the current workflow: assign the review node to Agent reviewer-one and preserve all seven nodes.",
+  ]) {
     const routed = routeConversationIntent(request);
     assert.equal(routed.intent, "ask_revise");
     assert.equal(resolveContextualConversationIntent(request, routed,

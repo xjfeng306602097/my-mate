@@ -31,6 +31,8 @@
     "storage:relational:relational-only": "node --experimental-sqlite --import tsx src/relational-cutover-cli.ts relational-only --domains conversation",
     "storage:relational:rollback-to-json": "node --experimental-sqlite --import tsx src/relational-cutover-cli.ts rollback-to-json",
     "dag:repair-historical-batch": "node --experimental-sqlite --import tsx scripts/repair-historical-dag-batch.ts",
+    "bench": "node --experimental-sqlite --import tsx scripts/bench/cli.ts",
+    "bench:memory": "node --experimental-sqlite --import tsx scripts/memory-retrieval-benchmark.ts",
     "memory:mcp": "node --import tsx src/memory-mcp-cli.ts"
   },
   "dependencies": {
@@ -38,6 +40,12 @@
     "@modelcontextprotocol/sdk": "^1.32.0",
     "@my-mate/execution-runtime": "file:../../packages/execution-runtime",
     "@my-mate/shared-types": "file:../../packages/shared-types",
+    "@opentelemetry/api": "1.9.0",
+    "@opentelemetry/context-async-hooks": "2.12.0",
+    "@opentelemetry/core": "2.12.0",
+    "@opentelemetry/exporter-trace-otlp-http": "0.223.0",
+    "@opentelemetry/resources": "2.12.0",
+    "@opentelemetry/sdk-trace": "2.12.0",
     "ajv": "^8.17.1",
     "ajv-formats": "^3.0.1",
     "cron-parser": "4.9.0",

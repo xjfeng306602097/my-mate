@@ -15,6 +15,7 @@ test("explanations and negated file creation are not execution requests", () => 
     "Explain how to add a search box to a product page. Give advice only; no files or commands.",
     "我偏好技术答复用中文，开头先说结论，再给两个操作步骤。用电梯按钮的例子解释一下幂等性。",
     "解释如何修改这个文件，只给建议，不生成文件。", "Explain how to create a workflow with approval gates.",
+    "给客户的报告里，我习惯让数字带上原始出处链接，先结论后要点。请给一条简短写作建议，不要创建文件或工作流。",
   ]) {
     assert.equal(isAdviceOnlyRequest(text), true, text);
     assert.equal(detectConversationFileDeliverableIntent(text), null, text);
@@ -41,7 +42,7 @@ test("a model cannot create a review proposal for an explanatory request despite
 });
 
 test("affirmative edits, implementation and selected Workflows retain execution capability", () => {
-  for (const text of ["Explain the trade-offs, then create report.md.", "先解释方案，然后修改 app.ts。", "请创建一个工作流来解释幂等性。", "Create a workflow to explain idempotency."])
+  for (const text of ["Explain the trade-offs, then create report.md.", "先解释方案，然后修改 app.ts。", "请创建一个工作流来解释幂等性。", "Create a workflow to explain idempotency.", "请给一条简短写作建议，然后创建 report.md。", "生成一份建议报告.pdf。"])
     assert.equal(isAdviceOnlyRequest(text), false, text);
   assert.equal(hasAffirmativeWorkflowRequest("请创建一个工作流来解释幂等性。"), true);
   assert.equal(hasAffirmativeWorkflowRequest("Explain how to create a workflow."), false);

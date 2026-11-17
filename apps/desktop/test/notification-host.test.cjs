@@ -3,7 +3,27 @@ const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
 const test = require("node:test");
-const { DesktopNotificationHost, notificationNavigationTarget } = require("../src/notification-host.cjs");
+const { DesktopNotificationHost, notificationNavigationTarget, loadWorkspaceNotifications } = require("../src/notification-host.cjs");
+
+test("notification polling uses every authorized workspace and retains its navigation scope", async () => {
+  const scopes = [];
+  const response = await loadWorkspaceNotifications(async (pathname, options) => {
+    if (pathname === "/api/auth/me") return { available_workspaces: [{ workspace_id: "team-a" }, { workspace_id: "team-b" }] };
+    const workspace = options.headers["x-my-mate-workspace-id"];
+    scopes.push(workspace);
+    return { items: [{ notification_id: "shared-id", workspace_id: workspace, kind: "task_completed", session_id: `${workspace}-session` }] };
+  });
+  assert.deepEqual(scopes, ["team-a", "team-b"]);
+  assert.deepEqual(response.items.map(item => notificationNavigationTarget(item).workspace_id), ["team-a", "team-b"]);
+  const clicked = [];
+  class NotificationStub {
+    on(_name, callback) { this.click = callback; }
+    show() { this.click(); }
+  }
+  const host = new DesktopNotificationHost({ Notification: NotificationStub, request: async () => response, onClick: item => clicked.push(item.workspace_id) });
+  await host.poll(); await host.poll();
+  assert.deepEqual(clicked, ["team-a", "team-b"], "IDs are deduplicated within their Workspace");
+});
 
 test("desktop notification host shows unread schedule notifications once and routes clicks", async () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "my-mate-notifications-"));

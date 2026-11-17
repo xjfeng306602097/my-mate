@@ -8,7 +8,8 @@ import { agentDagDeliveryAssessment, agentDagFinalDeliveryText, qualifiedAgentDa
 import { AGENT_DAG_COORDINATION_TOOLS, acknowledgeAgentDagCoordination, agentDagCoordinationStable, coordinationIdentity, createAgentDagCoordinator, enqueueAgentDagCoordination, guardedCoordinationToolCall, needsAgentDagReconciliation, pendingAgentDagCoordinationEvents, recordAgentDagCoordinationEvent } from "../src/agent-dag-coordination.js";
 import { AgentDagSupervisor } from "../src/agent-dag-supervisor.js";
 import { agentDagAggregationProjection, agentDagCompletionBarrier, createAgentDagDelivery } from "../src/agent-dag-delivery.js";
-import { reconcileAgentDagUsage } from "../src/agent-dag-runner.js";
+import { reconcileAgentDagUsage, repairAgentDagTerminalEvent, supersededActiveAgentRuns } from "../src/agent-dag-runner.js";
+import { acquireAgentDagLease, getAgentDagFencingToken, releaseAgentDagLease } from "../src/agent-dag-lease-store.js";
 import { completeConversationAction, createConversationAction } from "../src/conversation-action-store.js";
 import { historicalExecutionUsageSamples } from "../src/agent-execution-cost.js";
 import { buildLongTaskRuntimeState } from "../src/conversation-usage-accounting.js";
@@ -20,22 +21,38 @@ import { executeConversationTool } from "../src/conversation-tools.js";
 import { compactToolResultContent } from "../src/conversation-provider.js";
 import { createDagProposal, saveDagProposal } from "../src/dag-proposal-store.js";
 import { readConversationToolResultPage } from "../src/conversation-tool-result-reader.js";
-import { claimConversationInbox, getConversationInbox, listConversationInbox } from "../src/conversation-inbox-store.js";
+import { claimConversationInbox, getConversationInbox, listConversationInbox, settleConversationInbox } from "../src/conversation-inbox-store.js";
 import { claimConversationRequestReceipt } from "../src/conversation-request-receipt-store.js";
 import { acquireConversationTurnLease, getConversationTurnLease, releaseConversationTurnLease, requestConversationTurnCancellation } from "../src/conversation-turn-lease-store.js";
 import { recordProviderConnectionVerification, upsertProviderConnection } from "../src/provider-connection-store.js";
 import { runRelationalCutover } from "../src/relational-cutover.js";
 import { isWorkflowRuntimeRelationalPrimaryAdapterActive, withWorkflowRuntimeRelationalPrimary } from "../src/relational/workflow/primary-store.js";
 import { createJsonStorageBackend, getJsonStorageBackend, setJsonStorageBackend } from "../src/storage-backend.js";
-import { getRequestAuthContext, resolveTrustedRequestContext } from "../src/request-security.js";
+import { getRequestAuthContext, resolveTrustedRequestContext, runWithRequestContext } from "../src/request-security.js";
 import { createSessionMessage, listSessionMessages, saveSessionMessage } from "../src/session-message-store.js";
 import { createSession, getSession, saveSession } from "../src/session-store.js";
 import { beginTaskCheckpoint, getLatestTaskCheckpoint, transitionTaskCheckpoint } from "../src/task-checkpoint-store.js";
 import type { AgentDagRecord, AgentResultRecord } from "../src/types.js";
 import { registerWorkspaceBinding } from "../src/workspace-binding-store.js";
 import { upsertWorkspaceMember } from "../src/workspace-store.js";
+import { freshCoordinationText } from "../src/agent-dag-coordination.js";
 import { auditAllPersistedWorkflowLifecycles, auditPersistedWorkflowLifecycle } from "../src/workflow-lifecycle-audit.js";
 import { getJson, resetTestRoot, startTestServer, streamingProviderFetch } from "./helpers.js";
+
+test("a slow coordination response uses current step status without claiming final delivery", () => {
+  const { dag } = fixture();
+  const initial = structuredClone(dag);
+  const stale = "The first branch still needs your decision.";
+  assert.equal(freshCoordinationText(initial, dag, stale), stale);
+  for (const node of dag.nodes) node.status = "completed";
+  const text = freshCoordinationText(initial, dag, stale);
+  assert.match(text, /2\/2 steps completed/u);
+  assert.match(text, /being prepared/u);
+  assert.ok(!text.includes(stale));
+  dag.objective = "四城薪酬调研";
+  dag.nodes[1]!.status = "blocked";
+  assert.match(freshCoordinationText(initial, dag, stale), /需要处理/u);
+});
 
 async function waitUntil(predicate: () => boolean, description: string) {
   const deadline = Date.now() + 15_000;
@@ -363,6 +380,41 @@ test("completed node results cannot publish while an owned execution attempt is 
   run.finished_at = new Date().toISOString();
   saveAgentRun(run);
   assert.ok(await app.locals.synthesizeAgentDagOutcome(dag.workspace_id, dag.dag_id));
+});
+
+test("terminal recovery cancels only an older fenced attempt with a completed replacement", async () => {
+  for (const olderGeneration of [1, 2]) {
+    const { app, dag, work } = fixture();
+    const stale = createAgentRun({ workspaceId: "default", kind: "workflow_node", bindingSnapshot: dag.orchestrator_binding,
+      workflowRunId: dag.dag_id, nodeRunId: work.node.node_id, metadata: { execution_generation: olderGeneration } });
+    stale.status = "running";
+    saveAgentRun(stale);
+    const winner = createAgentRun({ workspaceId: "default", kind: "workflow_node", bindingSnapshot: dag.orchestrator_binding,
+      workflowRunId: dag.dag_id, nodeRunId: work.node.node_id, metadata: { execution_generation: 2 } });
+    winner.status = "completed";
+    winner.finished_at = new Date().toISOString();
+    saveAgentRun(winner);
+    const completed = saveAgentResult({ task_id: work.task.task_id, agent_run_id: winner.agent_run_id, status: "completed",
+      summary: "Completed replacement", output: {}, artifact_refs: [], verification: { status: "verified", reviewer_agent_run_id: null, evidence: {} }, error_code: null });
+    work.node.metadata = { ...work.node.metadata, execution_generation: 2, completed_result_id: completed.result_id };
+    result(dag, 1);
+    finish(dag);
+    // Production DAGs have already persisted a nonzero execution fence.
+    const previousLease = acquireAgentDagLease({ workspaceId: "default", dagId: dag.dag_id })!;
+    saveAgentDag(dag, { fence: previousLease });
+    releaseAgentDagLease(previousLease);
+    assert.equal(agentDagCompletionBarrier(dag).length, 1);
+    assert.equal(supersededActiveAgentRuns(dag).length, olderGeneration === 1 ? 1 : 0);
+    repairAgentDagTerminalEvent({ workspaceId: "default", dagId: dag.dag_id });
+    const repaired = listWorkflowAgentRuns("default", dag.dag_id).find(run => run.agent_run_id === stale.agent_run_id)!;
+    assert.equal(repaired.status, olderGeneration === 1 ? "cancelled" : "running");
+    if (olderGeneration === 1) {
+      assert.equal(repaired.error_code, "agent_attempt_superseded");
+      assert.equal(agentDagCompletionBarrier(dag).length, 0);
+      assert.equal(getAgentDag("default", dag.dag_id)!.lease_fencing_token, getAgentDagFencingToken("default", dag.dag_id));
+      assert.ok(await app.locals.synthesizeAgentDagOutcome("default", dag.dag_id));
+    } else assert.equal(await app.locals.synthesizeAgentDagOutcome("default", dag.dag_id), null);
+  }
 });
 
 test("a legacy paused attempt does not block delivery after its node has completed", async () => {
@@ -895,6 +947,66 @@ test("a durable Main reply survives publication failure without paying for anoth
   assert.equal(getAgentDag("default", dag.dag_id)?.budget_usage.aggregation_tokens, 120);
 });
 
+test("completed outcomes wake Main once while the remaining sibling keeps running", async () => {
+  let calls = 0;
+  const { app, session, dag, work } = fixture({ conversation: { fetchImpl: streamingProviderFetch(async () => {
+    calls++;
+    return Response.json({ model: "closure-model", usage: { prompt_tokens: 100, completion_tokens: 20 },
+      choices: [{ message: { role: "assistant", content: "One branch is ready; the other is still running." }, finish_reason: "stop" }] });
+  }) } });
+  result(dag, 0);
+  dag.nodes[0]!.status = "completed";
+  persistFixtureDag(dag);
+  await app.locals.reconcileAgentDagCoordination("default", dag.dag_id);
+  await app.locals.reconcileAgentDagCoordination("default", dag.dag_id);
+  assert.equal(calls, 1);
+  assert.equal(getAgentDag("default", dag.dag_id)?.nodes[1]?.status, "running");
+  assert.equal(pendingAgentDagCoordinationEvents(session.session_id, dag.dag_id).length, 0);
+  assert.equal(listSessionMessages(session.session_id).filter(message => message.content.event === "coordinated").length, 1);
+});
+
+test("concurrent terminal delivery requests share one model attempt and publication", async () => {
+  let calls = 0;
+  const { app, dag, final, session } = fixture({ conversation: { fetchImpl: streamingProviderFetch(async () => {
+    calls++;
+    return Response.json({ model: "closure-model", choices: [{ message: { role: "assistant", content: "The evidence branches are complete." }, finish_reason: "stop" }] });
+  }) } });
+  final.node.metadata = { final_aggregate: false };
+  session.metadata.agent_dag_coordination_recovery = { dag_id: dag.dag_id, reason: "Previous coordination was interrupted" };
+  saveSession(session);
+  result(dag, 0); result(dag, 1); finish(dag);
+  const [first, second] = await Promise.all([app.locals.synthesizeAgentDagOutcome("default", dag.dag_id), app.locals.synthesizeAgentDagOutcome("default", dag.dag_id)]);
+  assert.equal(calls, 1);
+  assert.ok(first);
+  assert.equal(first.message_id, second.message_id);
+  assert.equal(getSession(session.session_id)?.metadata.agent_dag_coordination_recovery, undefined);
+});
+
+test("authorized turns without a request id capture coordination authority for a legacy session owner", async () => {
+  const { app, context, dag } = fixture({ conversation: { fetchImpl: streamingProviderFetch(async () =>
+    Response.json({ model: "closure-model", choices: [{ message: { role: "assistant", content: "The task is still being processed." }, finish_reason: "stop" }] })) } });
+  const session = createSession({ title: "Legacy owner", created_by: "legacy-user", provider_connection_id: dag.orchestrator_binding.provider_connection_id,
+    model: "closure-model", defer_conversation_reply: true });
+  await runWithRequestContext(context, () => app.locals.streamConversationTurn({ sessionId: session.session_id,
+    content: "Explain asynchronous tasks briefly.", onDelta: () => {} }));
+  const saved = getSession(session.session_id)!;
+  assert.equal((saved.metadata.agent_dag_coordination_context as typeof context).principal.principal_id, context.principal.principal_id);
+});
+
+test("missing coordination authority is visible and pending outcomes survive for a later authorized turn", async () => {
+  const { app, session, dag } = fixture();
+  delete session.metadata.agent_dag_coordination_context;
+  saveSession(session);
+  result(dag, 0, "failed");
+  dag.nodes[0]!.status = "failed";
+  persistFixtureDag(dag);
+  await app.locals.reconcileAgentDagCoordination("default", dag.dag_id);
+  await app.locals.reconcileAgentDagCoordination("default", dag.dag_id);
+  assert.equal((getSession(session.session_id)?.metadata.agent_dag_coordination_recovery as { code: string }).code, "coordination_context_missing");
+  assert.equal(pendingAgentDagCoordinationEvents(session.session_id, dag.dag_id).length, 1);
+  assert.equal(listConversationEvents({ workspaceId: "default", sessionId: session.session_id }).filter(event => event.type === "agent_dag.coordination.blocked").length, 1);
+});
+
 test("outcomes are durable and Main consumes at a node boundary while a sibling is running", async () => {
   let decisions = 0;
   let coordinationPrompt = "";
@@ -941,6 +1053,26 @@ test("outcomes are durable and Main consumes at a node boundary while a sibling 
   assert.equal(listConversationEvents({ workspaceId: "default", sessionId: session.session_id }).filter((event) =>
     event.type === "agent_dag.coordination.acked").length, 1);
   assert.equal(getAgentDag("default", dag.dag_id)?.nodes[1]?.status, "running");
+});
+
+test("a coordination decision can read scoped receipts with realistic usage and still finish", async () => {
+  let calls = 0;
+  let activeDag: AgentDagRecord;
+  const { app, session, dag } = fixture({ conversation: { fetchImpl: streamingProviderFetch(async () => {
+    calls++;
+    const toolCalls = activeDag.nodes.flatMap((node, index) => ["summary", "typed_output"].map(field => ({
+      id: `read-${index}-${field}`, type: "function", function: { name: "dag_status", arguments: JSON.stringify({ dag_id: activeDag.dag_id, node_id: node.node_id, result_field: field }) },
+    })));
+    return Response.json({ model: "closure-model", usage: { prompt_tokens: calls === 1 ? 12_000 : 8_000, completion_tokens: 20 }, choices: [{ message: calls === 1
+      ? { role: "assistant", content: null, tool_calls: toolCalls }
+      : { role: "assistant", content: "The failed branch needs input; the remaining sibling should keep running." }, finish_reason: calls === 1 ? "tool_calls" : "stop" }] });
+  }) } });
+  activeDag = dag;
+  result(dag, 0, "failed"); dag.nodes[0]!.status = "failed"; persistFixtureDag(dag);
+  await app.locals.reconcileAgentDagCoordination("default", dag.dag_id);
+  assert.equal(calls, 2);
+  assert.equal(pendingAgentDagCoordinationEvents(session.session_id, dag.dag_id).length, 0);
+  assert.equal(listWorkflowAgentRuns("default", dag.dag_id).find(run => run.metadata.orchestration_phase === "coordinate")?.status, "completed");
 });
 
 test("Main consumes the actual Inbox under the original authority, performs a scoped control and ACKs once", async () => {
@@ -997,6 +1129,11 @@ test("Main consumes the actual Inbox under the original authority, performs a sc
   assert.equal(listAgentResults(fixtureValue.final.task.task_id).at(-1)?.result_id, siblingResult.result_id);
   assert.equal(getAgentTask("default", fixtureValue.work.task.task_id)?.status, "completed");
   assert.equal(listAgentMessages("default", fixtureValue.dag.dag_id).filter((message) => message.message_type === "task.steer").length, 1);
+  // The instruction is tagged from the coordination session itself, so a
+  // repair of unfinished work is delivered while late steering can be retired.
+  const steering = getAgentTask("default", fixtureValue.work.task.task_id)!.context.pending_followups as Array<Record<string, unknown>>;
+  assert.equal(steering[0]?.origin, "coordination");
+  assert.equal(steering[0]?.superseded_reason, undefined);
   assert.ok(workerRounds > 0);
   assert.equal(listConversationInbox("default", fixtureValue.session.session_id).length, 0);
   assert.equal(pendingAgentDagCoordinationEvents(fixtureValue.session.session_id, fixtureValue.dag.dag_id).length, 0,
@@ -1085,7 +1222,9 @@ test("revoked original authority cannot fall back to the supervisor identity", a
   result(dag, 1, "failed");
   finish(dag, "failed");
   upsertWorkspaceMember({ workspaceId: "default", principal: context.principal, role: "viewer", status: "active" });
-  await assert.rejects(() => app.locals.reconcileAgentDagCoordination("default", dag.dag_id), /revoked/);
+  await app.locals.reconcileAgentDagCoordination("default", dag.dag_id);
+  await app.locals.reconcileAgentDagCoordination("default", dag.dag_id);
+  assert.equal((getSession(session.session_id)?.metadata.agent_dag_coordination_recovery as { code: string }).code, "coordination_context_missing");
   assert.equal(listConversationInbox("default", session.session_id).length, 0);
   assert.equal(pendingAgentDagCoordinationEvents(session.session_id, dag.dag_id).length, 2);
 });
@@ -1110,6 +1249,40 @@ test("a saved Main response recovers ACK after dispatch interruption without rep
   await app.locals.reconcileAgentDagCoordination("default", dag.dag_id);
   assert.equal(getConversationInbox("default", session.session_id, entry.request_id)?.status, "completed");
   assert.equal(pendingAgentDagCoordinationEvents(session.session_id, dag.dag_id).length, 0);
+});
+
+test("coordination requests with nothing left to decide do not hold the ordered Inbox", () => {
+  const { session, dag, context, work, final } = fixture();
+  dag.nodes[0]!.status = "blocked";
+  const record = (node: typeof work.node, taskId: string) => recordAgentDagCoordinationEvent({ workspaceId: "default",
+    sessionId: session.session_id, dagId: dag.dag_id, nodeId: node.node_id, taskId, agentRunId: `run-${node.node_id}`,
+    status: "waiting_human", summary: "Needs input" })!;
+  const first = record(work.node, work.task.task_id);
+  const second = record(final.node, final.task.task_id);
+  const enqueue = (events: typeof first[]) => enqueueAgentDagCoordination({ dag, sessionId: session.session_id, context, events, facts: {} })!;
+  const consumed = enqueue([first]);
+  const subset = enqueue([second]);
+  const latest = enqueue([first, second]);
+  // An earlier decision consumed `first`; the duplicate request for it then
+  // failed and was parked, which used to stall every request queued behind it.
+  acknowledgeAgentDagCoordination([first], "default", "earlier-decision");
+  settleConversationInbox(consumed, "recovery_required", "DAG coordination outcomes have already been consumed.");
+  let invalidated = 0;
+  const coordinator = createAgentDagCoordinator({
+    streamSessionConversationTurn: async () => { throw new Error("Unexpected dispatch"); },
+    publishDurableSessionMessage: () => {},
+    invalidateSessionWorkspace: () => { invalidated += 1; },
+  });
+  coordinator.settleRedundantCoordinationRequests("default", session.session_id, dag.dag_id);
+  assert.equal(getConversationInbox("default", session.session_id, consumed.request_id)?.status, "completed");
+  assert.equal(getConversationInbox("default", session.session_id, subset.request_id)?.status, "completed");
+  assert.deepEqual(listConversationInbox("default", session.session_id).map((entry) => [entry.request_id, entry.status]),
+    [[latest.request_id, "queued"]]);
+  assert.equal(invalidated, 1);
+  // The surviving request still has an open outcome, so a second pass keeps it.
+  coordinator.settleRedundantCoordinationRequests("default", session.session_id, dag.dag_id);
+  assert.equal(getConversationInbox("default", session.session_id, latest.request_id)?.status, "queued");
+  assert.equal(invalidated, 1);
 });
 
 test("a failed publication observer cannot undo a committed Main decision or replay its usage", async () => {
@@ -1143,6 +1316,12 @@ test("a failed publication observer cannot undo a committed Main decision or rep
     const first = await coordinator.consumeAgentDagCoordination(input, envelope);
     const replayed = await coordinator.consumeAgentDagCoordination(input, envelope);
     assert.equal(first.assistantMessage.message_id, replayed.assistantMessage.message_id);
+    assert.equal(calls, 1);
+    // Overlapping outcome sets enqueue a second request for outcomes an earlier
+    // decision already consumed. It resolves to that decision; throwing here
+    // parked the Inbox entry as recovery_required and stalled every later one.
+    const duplicate = await coordinator.consumeAgentDagCoordination({ ...input, turnRequestId: "observer-test-duplicate" }, envelope);
+    assert.equal(duplicate.assistantMessage.message_id, first.assistantMessage.message_id);
     assert.equal(calls, 1);
     assert.equal(listConversationEvents({ workspaceId: "default", sessionId: session.session_id })
       .filter((entry) => entry.type === "agent_dag.coordination.usage").length, 1);
@@ -1217,6 +1396,20 @@ test("terminal delivery deferred by a busy Main turn remains eligible without re
     aggregation: () => ({ status: "failed", latest_run_id: "failed-summary", attempt_count: 1 }) }), false);
   assert.equal(needsAgentDagReconciliation(dag, { ...hooks,
     aggregation: () => ({ status: "running", latest_run_id: "active-summary", attempt_count: 1 }) }), false);
+});
+
+test("a completed historical delivery repairs only its stale coordination warning", () => {
+  const { session, dag } = fixture();
+  result(dag, 0); result(dag, 1); finish(dag);
+  session.status = "completed";
+  session.metadata = { ...session.metadata, latest_agent_dag_aggregation_state_revision: dag.state_revision,
+    agent_dag_delivery: { status: "full" }, agent_dag_coordination_recovery: { dag_id: dag.dag_id } };
+  saveSession(session);
+  const hooks = { historical: true, pendingDecision: () => null,
+    aggregation: () => ({ status: "completed", latest_run_id: "saved-summary", attempt_count: 1 }) };
+  assert.equal(needsAgentDagReconciliation(dag, hooks), true);
+  delete session.metadata.agent_dag_coordination_recovery; saveSession(session);
+  assert.equal(needsAgentDagReconciliation(dag, hooks), false);
 });
 
 test("releasing a Main turn immediately publishes an already completed DAG once", async () => {

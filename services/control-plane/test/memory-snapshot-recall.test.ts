@@ -3,6 +3,9 @@ import fs from "node:fs";
 import test from "node:test";
 import { ensureCoreMemorySnapshot, getCoreMemorySnapshot } from "../src/memory-snapshot-store.js";
 import { createMemory } from "../src/memory-store.js";
+import { buildAutomaticMemoryRecallContext } from "../src/memory-auto-recall.js";
+import { searchMemoryRetrievalCached } from "../src/memory-retrieval-index.js";
+import { runWithSystemWorkspaceContext } from "../src/request-security.js";
 import { createSessionMessage } from "../src/session-message-store.js";
 import {
   recallSessions,
@@ -10,6 +13,35 @@ import {
 } from "../src/session-recall-store.js";
 import { createSession } from "../src/session-store.js";
 import { getJson, postJson, resetTestRoot, startTestServer } from "./helpers.js";
+
+test("other projects cannot consume the automatic recall top-k budget", async () => {
+  resetTestRoot();
+  await runWithSystemWorkspaceContext("default", async () => {
+    for (let index = 0; index < 25; index += 1) createMemory({ kind: "lesson", scope_kind: "project", scope_id: "other-project", content: `quasar release deployment procedure ${index}` });
+    const allowed = createMemory({ kind: "lesson", content: "quasar long standard documentation with additional guidance for testing reports and repository maintenance" });
+    const session = createSession({ title: "quasar release deployment procedure" });
+    const message = createSessionMessage({ session_id: session.session_id, role: "user", kind: "text", content: { text: "quasar release deployment procedure" } });
+    const result = await buildAutomaticMemoryRecallContext(session, [message]);
+    assert.ok(result.entries.some((entry) => entry.memory_id === allowed.memory_id));
+    assert.ok(result.entries.every((entry) => entry.scope_kind !== "project"));
+  });
+});
+
+test("retrieval cache separates current-project, no-project and explicit cross-project searches", async () => {
+  resetTestRoot();
+  const shared = createMemory({ kind: "lesson", content: "Quasar release checklist" });
+  const projectA = createMemory({ kind: "lesson", scope_kind: "project", scope_id: "project-a", content: "Quasar release checklist for project A" });
+  const projectB = createMemory({ kind: "lesson", scope_kind: "project", scope_id: "project-b", content: "Quasar release checklist for project B" });
+  for (const [projectId, expected] of [
+    ["project-a", [shared.memory_id, projectA.memory_id]],
+    [null, [shared.memory_id]],
+    ["project-b", [shared.memory_id, projectB.memory_id]],
+    [undefined, [shared.memory_id, projectA.memory_id, projectB.memory_id]],
+  ] as const) {
+    const result = await searchMemoryRetrievalCached({ query: "Quasar release checklist", principalId: "owner", projectId, limit: 20 }, 60);
+    assert.deepEqual(result.result.hits.map((hit) => hit.memory.memory_id).sort(), [...expected].sort());
+  }
+});
 
 test("Core Memory snapshot is visibility-filtered and frozen for the Session", () => {
   resetTestRoot();

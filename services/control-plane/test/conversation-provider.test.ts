@@ -250,11 +250,33 @@ test("optional 404 observation failures can complete while mandatory reads remai
   assert.equal(mandatoryRead.status, "blocked");
 });
 
-test("optional HTTP 417 does not block retrieved weather evidence, but missing and required sources do", () => {
+// Session 8wnm9r: web_fetch reports a guessed URL as `http_status: 404` with a
+// "do not guess URL paths" message; that one optional miss blocked a finished
+// research node as an unresolved tool failure.
+test("a web_fetch 404 reported through http_status stays an optional observation failure", () => {
+  const content = { ok: false, code: "web_fetch_http_error", http_status: 404,
+    message: "This URL does not exist (HTTP 404). Do not guess URL paths. Use URLs returned by web_search or links found on pages you already read." };
+  assert.equal(isNonBlockingObservationFailure("web_fetch", "web_fetch_http_error", content), true);
+  assert.equal(isNonBlockingObservationFailure("web_fetch", "web_fetch_http_error", { http_status: 500 }), false);
+  assert.equal(isNonBlockingObservationFailure("web_fetch", "web_fetch_http_error", { status: "failed", http_status: 404 }), true);
+  assert.equal(isNonBlockingObservationFailure("web_fetch", "web_fetch_access_denied", { http_status: 404 }), false);
+  const source = { tool_call_id: "source", tool_name: "web_fetch", action_id: "source", is_error: false,
+    content: { ok: true, url: "https://www.zhaopin.com/jobdetail/CC000145900J40880992201.htm", content: "北京大模型算法工程师，月薪 40-70K，16 薪，2026-11 在招。" } };
+  const guessed = { tool_call_id: "guessed", tool_name: "web_fetch", action_id: "guessed", is_error: true, content };
+  const base = { text: "北京大模型算法工程师月薪 40-70K（智联招聘在招职位）。自动驾驶岗位未取得证据，已列为缺口。",
+    userRequest: "调研北京 AI 工程师薪酬，缺口如实标注。", requiresWebEvidence: true,
+    finishReason: "stop" as const, continuationLimitReached: false, toolRoundLimitReached: false };
+  const complete = completionContractForReply({ ...base, toolResults: [source, guessed] });
+  assert.equal(complete.status, "satisfied", complete.reason);
+  assert.deepEqual(complete.failed_action_ids, ["guessed"]);
+  assert.equal(completionContractForReply({ ...base, toolResults: [guessed] }).status, "incomplete");
+});
+
+for (const status of [405, 417]) test(`optional HTTP ${status} does not block retrieved weather evidence, but missing and required sources do`, () => {
   resetTestRoot();
   const url = "https://www.nmc.cn/rest/weather?areaCode=AGD_guangzhou";
   const failure = { tool_call_id: "optional-api", tool_name: "web_fetch", action_id: "optional-api", is_error: true,
-    content: { ok: false, code: "web_fetch_http_error", message: "Web page returned HTTP 417." } };
+    content: { ok: false, code: "web_fetch_http_error", message: `Web page returned HTTP ${status}.` } };
   const source = { tool_call_id: "forecast", tool_name: "web_fetch", action_id: "forecast", is_error: false,
     content: { ok: true, url: "https://www.weather.com.cn/weather/101280101.shtml",
       content: "广州未来7天天气预报：2026-10-11 晴 33/21℃；10-12 晴33/23℃；10-13晴34/24℃；10-14多云33/23℃；10-15多云32/22℃；10-16多云32/23℃；10-17多云33/24℃。" } };
@@ -262,7 +284,7 @@ test("optional HTTP 417 does not block retrieved weather evidence, but missing a
     userRequest: "研究广州未来7天天气并制定3日行程。", requiresWebEvidence: true,
     finishReason: "stop" as const, continuationLimitReached: false, toolRoundLimitReached: false };
   assert.equal(isNonBlockingObservationFailure("web_fetch", "web_fetch_http_error", failure.content), true);
-  assert.equal(isNonBlockingObservationFailure("web_fetch", "web_fetch_http_error", { status: 417 }), true);
+  assert.equal(isNonBlockingObservationFailure("web_fetch", "web_fetch_http_error", { status }), true);
   const complete = completionContractForReply({ ...base, toolResults: [source, failure] });
   assert.equal(complete.status, "satisfied");
   assert.deepEqual(complete.failed_action_ids, [failure.action_id]);
@@ -277,19 +299,19 @@ test("optional HTTP 417 does not block retrieved weather evidence, but missing a
   assert.equal(required.status, "incomplete");
 });
 
-test("optional empty Web pages do not invalidate alternative evidence but required sources remain blocking", () => {
+for (const code of ["web_fetch_empty_content", "web_document_unreadable", "web_fetch_required_evidence_missing", "web_salary_source_exhausted"]) test(`optional ${code} does not invalidate alternative evidence but required sources remain blocking`, () => {
   resetTestRoot();
   const url = "https://official.example/empty";
   const failure = { tool_call_id: "empty-page", tool_name: "web_fetch", action_id: "empty-page", is_error: true,
-    content: { ok: false, code: "web_fetch_empty_content", message: "Web page returned HTTP 200 without readable source content. Try another source." } };
+    content: { ok: false, code, message: "The optional source has no readable content. Try another source." } };
   const source = { tool_call_id: "source", tool_name: "web_fetch", action_id: "source", is_error: false,
     content: { ok: true, url: "https://official.example/employment", content: "Published employment bulletin: software industry hiring and salary data, with publication date and methodology." } };
   const base = { text: "Employment findings are based on the available sources; the optional page returned no readable body.",
     userRequest: "Research current IT employment using public sources and identify uncertainties.", requiresWebEvidence: true,
     finishReason: "stop" as const, continuationLimitReached: false, toolRoundLimitReached: false };
-  assert.equal(isNonBlockingObservationFailure("web_fetch", "web_fetch_empty_content"), true);
-  assert.equal(isNonBlockingObservationFailure("workspace_read_text", "web_fetch_empty_content"), false);
-  assert.equal(isNonBlockingObservationFailure("web_search", "web_fetch_empty_content"), false);
+  assert.equal(isNonBlockingObservationFailure("web_fetch", code), true);
+  assert.equal(isNonBlockingObservationFailure("workspace_read_text", code), false);
+  assert.equal(isNonBlockingObservationFailure("web_search", code), false);
   const complete = completionContractForReply({ ...base, toolResults: [failure, source] });
   assert.equal(complete.status, "satisfied");
   assert.deepEqual(complete.failed_action_ids, [failure.action_id]);
@@ -303,7 +325,7 @@ test("optional empty Web pages do not invalidate alternative evidence but requir
   const session = createSession({ initial_message: `Read this exact source: ${url}` });
   const action = createConversationAction({ workspaceId: "default", sessionId: session.session_id, toolCallId: "required-empty",
     toolName: "web_fetch", arguments: { url }, riskLevel: "T0" });
-  completeConversationAction({ action, result: failure.content, errorCode: "web_fetch_empty_content" });
+  completeConversationAction({ action, result: failure.content, errorCode: code });
   assert.equal(completionContractForReply({ ...base, session, userRequest: session.current_goal || "",
     toolResults: [source, { ...failure, action_id: action.action_id }] }).status, "incomplete");
   assert.equal(completionContractForReply({ ...base, requiredToolName: "web_fetch", toolResults: [failure, source] }).status, "incomplete");
@@ -450,7 +472,7 @@ test("repeated search failures pause search without closing direct source reads"
   assert.equal(unavailable.budget_exhausted, false);
   recordWebInfrastructureFailures(state, [1, 2].map(attempt => ({ tool_call_id: `fetch-${attempt}`, tool_name: "web_fetch", action_id: `fetch-${attempt}`,
     is_error: true, content: { ok: false, code: "web_request_timeout" } })));
-  assert.equal(state.budget_exhausted, true);
+  assert.equal(state.budget_exhausted, false, "source timeouts preserve alternative fetches within their own budgets");
 });
 
 test("ordinary observation failures end naturally without pretending the requested facts were verified", () => {
@@ -1782,6 +1804,52 @@ test("a Chinese current-value clarification is a normal completed chat turn", ()
   assert.doesNotMatch(contract.reason, /additional user input|additional/i);
 });
 
+test("reasoning-only exhaustion preserves the configured continuation boundary and checkpoint", async () => {
+  resetTestRoot();
+  const model = "reasoning-exhausted-model";
+  const connection = upsertProviderConnection({ connection_id: "reasoning-exhausted", name: "Reasoning exhausted",
+    agent_runtime: "codex", provider: "openai-compatible", protocol: "openai-compatible",
+    base_url: "https://reasoning-exhausted.example", models: [model], default_model: model,
+    credential_source: "managed", api_key: "reasoning-exhausted-secret", status: "active",
+    max_continuation_rounds: 0 });
+  recordProviderConnectionVerification(connection.connection_id, { status: "verified", tested_at: new Date().toISOString(),
+    detail: "fixture", duration_ms: 1, model });
+  let calls = 0;
+  const fetchImpl: typeof fetch = async () => {
+    calls++;
+    return Response.json({ model, choices: [{ message: { role: "assistant", content: "", reasoning_content: "Saved reasoning." },
+      finish_reason: "length" }], usage: { prompt_tokens: 10, completion_tokens: 20,
+      completion_tokens_details: { reasoning_tokens: 20 } } });
+  };
+  const session = createSession({ title: "Bounded reasoning", provider_connection_id: connection.connection_id, model });
+  await assert.rejects(generateProviderConversationReply({ session, messages: listSessionMessages(session.session_id),
+    fetchImpl, toolsEnabled: false }), (error: unknown) => {
+      const failure = error as { code?: string; partial_evidence?: { continuation_limit_reached: boolean; continuation_rounds: number;
+        completion_contract: { status: string }; usage?: { output_tokens?: number | null } } };
+      assert.equal(failure.code, "conversation_continuation_limit");
+      assert.equal(failure.partial_evidence?.continuation_limit_reached, true);
+      assert.equal(failure.partial_evidence?.continuation_rounds, 0);
+      assert.equal(failure.partial_evidence?.completion_contract.status, "incomplete");
+      assert.equal(failure.partial_evidence?.usage?.output_tokens, 20);
+      return true;
+    });
+  assert.equal(calls, 1, "the configured continuation ceiling must not be increased");
+  const server = await startTestServer({ conversation: { fetchImpl } });
+  try {
+    const paused = createSession({ title: "Bounded checkpoint", provider_connection_id: connection.connection_id, model,
+      autonomy_mode: "review_first" });
+    const turn = await server.app.locals.streamConversationTurn({ sessionId: paused.session_id,
+      content: "Return JSON with the answer 42.", allowedToolNames: [], onDelta: () => {} });
+    const checkpoint = getLatestTaskCheckpoint(paused.session_id);
+    assert.equal(checkpoint?.status, "resumable");
+    assert.equal(checkpoint?.reason, "continuation_limit");
+    assert.equal(checkpoint?.provider_state?.continuation_limit_reached, true);
+    assert.equal(checkpoint?.provider_state?.completion_contract.status, "incomplete");
+    assert.equal(turn.providerEvidence.continuation_limit_reached, true);
+    assert.equal(calls, 2, "pausing must not silently spend another model attempt");
+  } finally { await server.close(); }
+});
+
 test("reasoning-only stream round-trips reasoning_content and continues instead of failing empty", async () => {
   resetTestRoot();
   const connection = upsertProviderConnection({
@@ -2026,12 +2094,14 @@ test("transient Provider failures fall back once and open a circuit without rero
         usage: { input_tokens: 9, output_tokens: 3 },
       }), { status: 200, headers: { "content-type": "application/json" } });
     };
+    const observedRoutes: unknown[] = [];
     for (let attempt = 0; attempt < 3; attempt += 1) {
       const reply = await generateProviderConversationReply({
         session,
         messages: listSessionMessages(session.session_id),
         fetchImpl,
         toolsEnabled: false,
+        onProviderRound: (_round, route) => { observedRoutes.push(route); },
       });
       assert.equal(reply.text, "fallback succeeded");
       assert.equal(reply.evidence.provider_connection_id, "fallback-secondary");
@@ -2042,6 +2112,7 @@ test("transient Provider failures fall back once and open a circuit without rero
       assert.equal(reply.evidence.round_timings?.[0]?.tool_calls, 0);
       assert.equal(reply.evidence.round_timings?.[0]?.input_tokens, 9);
       assert.equal(reply.evidence.round_timings?.[0]?.output_tokens, 3);
+      assert.deepEqual(observedRoutes.at(-1), { provider: "same-provider", protocol: "anthropic-messages", connectionId: "fallback-secondary", model: "secondary-model" });
       assert.equal(typeof reply.evidence.first_visible_output_ms, "number");
       assert.ok((reply.evidence.provider_elapsed_ms || 0) >= (reply.evidence.first_visible_output_ms || 0));
     }
@@ -3957,8 +4028,10 @@ test("conversation Provider uses the selected model window and compacts large to
   }
 });
 
-for (const mode of ["generate", "stream"] as const) test(`in-loop compaction retains full constraints and authorized recovery (${mode})`, async () => {
+for (const mode of ["generate", "stream"] as const) for (const longInput of [false, true]) test(`in-loop compaction retains full constraints and authorized recovery (${mode}, ${longInput ? "long input" : "multiple snapshots"})`, async () => {
   resetTestRoot();
+  const toolCalls = 8;
+  const reportedTokens = longInput ? 16_000 : 8_000;
   const requests: Array<Record<string, unknown>> = [];
   let round = 0;
   const providerFetch: typeof fetch = async (_url, init) => {
@@ -3974,13 +4047,13 @@ for (const mode of ["generate", "stream"] as const) test(`in-loop compaction ret
     requests.push(body);
     assert.equal(JSON.stringify(body.messages).includes('"contextSnapshot":'), false, "internal flags must not leak onto the Provider wire");
     round += 1;
-    const block = round <= 4
-      ? { type: "tool_use", id: `read-snapshot-${round}`, name: "workspace_read_text", input: { path: round % 2 === 1 ? "one.txt" : "two.txt" } }
+    const block = round <= toolCalls
+      ? { type: "tool_use", id: `read-snapshot-${round}`, name: "workspace_read_text", input: { path: `part-${round}.txt` } }
       : { type: "text", text: "Recovered the requested facts." };
-    const stopReason = round <= 4 ? "tool_use" : "end_turn";
+    const stopReason = round <= toolCalls ? "tool_use" : "end_turn";
     if (body.stream) {
       const events = [
-        { type: "message_start", message: { model: "glm-5.2", usage: { input_tokens: 3_500 } } },
+        { type: "message_start", message: { model: "glm-5.2", usage: { input_tokens: reportedTokens } } },
         ...(block.type === "tool_use"
           ? [{ type: "content_block_start", index: 0, content_block: block }]
           : [{ type: "content_block_delta", index: 0, delta: { type: "text_delta", text: block.text } }]),
@@ -3988,7 +4061,7 @@ for (const mode of ["generate", "stream"] as const) test(`in-loop compaction ret
       ];
       return new Response(events.map((event) => `data: ${JSON.stringify(event)}\n\n`).join(""), { headers: { "content-type": "text/event-stream" } });
     }
-    return new Response(JSON.stringify({ model: "glm-5.2", stop_reason: stopReason, content: [block], usage: { input_tokens: 3_500, output_tokens: 20 } }), { headers: { "content-type": "application/json" } });
+    return new Response(JSON.stringify({ model: "glm-5.2", stop_reason: stopReason, content: [block], usage: { input_tokens: reportedTokens, output_tokens: 20 } }), { headers: { "content-type": "application/json" } });
   };
   const server = await startTestServer({ doctor: { fetchImpl: providerFetch }, conversation: { fetchImpl: providerFetch } });
   try {
@@ -4001,20 +4074,20 @@ for (const mode of ["generate", "stream"] as const) test(`in-loop compaction ret
       base_url: "https://durable-loop-snapshot.example",
       models: ["glm-5.2"],
       default_model: "glm-5.2",
-      model_descriptors: [{ model: "glm-5.2", context_window: 4_096, max_output_tokens: 1_024 }],
+      model_descriptors: [{ model: "glm-5.2", context_window: longInput ? 16_384 : 8_192, max_output_tokens: 1_024 }],
       max_input_tokens: 524_288,
       max_output_tokens: 1_024,
       context_compression_enabled: true,
       context_compression_threshold_percent: 50,
       max_continuation_rounds: 2,
-      max_tool_rounds: 8,
+      max_tool_rounds: 12,
       credential_source: "managed",
       api_key: "durable-loop-snapshot-secret",
       status: "active",
       metadata: {},
     });
     await postJson(`${server.baseUrl}/api/registry/provider-connections/durable-loop-snapshot-provider/test`, {});
-    const lateConstraint = `${"x".repeat(mode === "stream" ? 24_000 : 510)}_COST_CEILING_17_MUST_SURVIVE`;
+    const lateConstraint = `${"x".repeat(longInput ? 24_000 : 510)}_COST_CEILING_17_MUST_SURVIVE`;
     const created = await postJson(`${server.baseUrl}/api/sessions`, {
       initial_message: lateConstraint,
       provider_connection_id: "durable-loop-snapshot-provider",
@@ -4048,9 +4121,9 @@ for (const mode of ["generate", "stream"] as const) test(`in-loop compaction ret
       },
     });
     assert.equal(reply.text, "Recovered the requested facts.");
-    assert.ok(reply.evidence.in_loop_compaction_count >= 2, JSON.stringify(reply.evidence));
+    assert.ok(reply.evidence.in_loop_compaction_count >= (longInput ? 1 : 2), JSON.stringify(reply.evidence));
     const finalRequest = JSON.stringify(requests.at(-1)?.messages);
-    if (mode === "generate") assert.ok(finalRequest.includes(lateConstraint), "retain the late constraint verbatim, not merely its prefix");
+    if (!longInput) assert.ok(finalRequest.includes(lateConstraint), "retain the late constraint verbatim, not merely its prefix");
 
     const snapshot = getSession(sessionId)?.metadata.conversation_loop_context_snapshot as Record<string, unknown>;
     assert.equal(typeof snapshot.action_id, "string");
@@ -4084,8 +4157,8 @@ for (const mode of ["generate", "stream"] as const) test(`in-loop compaction ret
       }
     };
     recover(String(snapshot.action_id), String(snapshot.digest));
-    assert.ok(seen.size >= 2, "multiple compactions must keep a recoverable chain");
-    assert.equal(listConversationActions(sessionId).length, 4, "internal snapshots must not consume tool execution budgets");
+    assert.ok(seen.size >= (longInput ? 1 : 2), "every accepted compaction must remain recoverable");
+    assert.equal(listConversationActions(sessionId).length, toolCalls, "internal snapshots must not consume tool execution budgets");
     assert.deepEqual(listRecentConversationActions(sessionId, 1), listConversationActions(sessionId).slice(-1), "snapshots must not hide the most recent tool execution");
     assert.ok(recoveredUsers.includes(lateConstraint), "the complete original user message including overflow must remain readable");
     const firstWorkspaceRead = resultLocators.find((locator) => getConversationAction(sessionId, locator.action_id)?.tool_name === "workspace_read_text");

@@ -3,7 +3,7 @@ import fs from "node:fs";
 import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
-import { createAppRenderHarness, createStudioState } from "./helpers/app-render-harness.mjs";
+import { createAppRenderHarness, createStudioState, indexAppFunctions } from "./helpers/app-render-harness.mjs";
 import { agentDagGateResolutionPayload } from "../src/task-workspace-model.js";
 import { renderWorkflowGate } from "../src/workflow-gate-view.js";
 
@@ -11,8 +11,25 @@ const testRoot = path.dirname(fileURLToPath(import.meta.url));
 const appSource = fs.readFileSync(path.join(testRoot, "..", "src", "app.js"), "utf8");
 const agentInspectionViewSource = fs.readFileSync(path.join(testRoot, "..", "src", "agent-inspection-view.js"), "utf8");
 
+test("reviewing a blocked child task opens its owner's actionable decision panel", async () => {
+  const events = [];
+  const state = createStudioState({ workspaceDetail: { session: { session_id: "child", metadata: { parent_session_id: "owner" } } } });
+  const harness = createAppRenderHarness({ functions: ["reviewTaskConversation"],
+    exclude: ["openSessionFromCommand", "openTaskActivityRail", "render"], state, globals: {
+      openSessionFromCommand: async (nav, id) => { events.push([nav, id]); },
+      openTaskActivityRail: () => { events.push("decision panel"); },
+      render: () => { events.push("redraw only"); },
+    },
+  });
+  await harness.fns.reviewTaskConversation();
+  assert.deepEqual(events, [["orchestrator", "owner"], "decision panel"]);
+  const inboxHandler = appSource.slice(appSource.indexOf('if (action === "open-task-inbox")'), appSource.indexOf('if (action === "review-task-generated-files")'));
+  assert.match(inboxHandler, /parent_session_id\) void reviewTaskConversation\(\)/u);
+  assert.match(inboxHandler, /else switchDesktopNav\("inbox"\)/u);
+});
+
 test("Task Agent DAG gate resolve is idempotent per Gate ID and survives redraws", () => {
-  const handler = appSource.match(/async function resolveTaskAgentDagGate\(dagId, gateIdList, decision = "continue"\) \{([\s\S]*?)\n\}\n\nasync function resumeLatestTaskInstruction/u)?.[1] || "";
+  const handler = indexAppFunctions(appSource).get("resolveTaskAgentDagGate")?.source || "";
   assert.ok(handler, "resolveTaskAgentDagGate body not found");
   // A redraw swaps the button mid-submit, so the resolve must be guarded by a
   // per-Gate-ID in-flight flag instead of trusting the DOM.
@@ -194,4 +211,40 @@ test("full DAG submit keeps the explicit abandon decision above any stale respon
     url: "/api/agent-dags/dag-receipt/gates/gate-receipt/resolve",
     body: { approved: true, response: { decision: "abandon" }, resume: true },
   }]);
+});
+
+test("runtime_budget gate renders per-option buttons and sends the documented bodies", async () => {
+  const { createAgentInspectionView } = await import("../src/agent-inspection-view.js");
+  const gate = (options, partial) => ({ gate_id: "g1", dag_id: "dag1", node_id: "bj", status: "pending", category: "runtime_budget", gate_type: "input",
+    input_schema: { properties: { decision: { enum: options } }, runtime_budget: { budget_seconds: 1800, used_seconds: 1800, partial_available: partial, options, default_extend_seconds: 600 } } });
+  const view = createAgentInspectionView({ isActionLoading: () => false, getPlanning: () => false, getGateDrafts: () => ({}) });
+  const detail = (g) => ({ agent_dag: { dag_id: "dag1", nodes: [{ node_id: "bj", name: "北京" }] }, agent_dag_gates: [g] });
+  const full = view.renderPendingTaskAgentDagGate(detail(gate(["extend", "accept_partial", "retry"], true)), "bj");
+  assert.match(full, /北京/);
+  assert.match(full, /已用 <b>30:00<\/b> \/ 预算 <b>30:00<\/b>/u);
+  for (const decision of ["extend", "accept_partial", "retry", "stop"]) assert.ok(full.includes(`data-decision="${decision}"`), decision);
+  assert.match(full, /延长 10 分钟继续/u);
+  assert.match(full, /接受部分结果/u);
+  const noPartial = view.renderPendingTaskAgentDagGate(detail(gate(["extend", "retry"], false)), "bj");
+  assert.ok(!noPartial.includes('data-decision="accept_partial"'));
+  assert.match(noPartial, /还没有可用的部分结果/u);
+
+  const requests = [];
+  const g = gate(["extend", "accept_partial", "retry"], true);
+  const state = createStudioState({ selectedSessionId: "s", workspaceDetail: { session: { session_id: "s" }, agent_dag_gates: [g] } });
+  const harness = createAppRenderHarness({ functions: ["resolveTaskAgentDagGate"],
+    exclude: ["isActionLoading", "setActionLoading", "render", "request", "loadSessionWorkspace", "loadSessions", "loadInbox"],
+    globals: { agentDagGateResolutionPayload, CSS: { escape: (v) => v }, confirm: () => true,
+      document: { querySelectorAll: () => [], querySelector: () => ({ value: "1200" }) },
+      isActionLoading: () => false, setActionLoading: () => {}, render: () => {},
+      request: async (url, options) => { requests.push({ url, body: JSON.parse(options.body) }); },
+      loadSessionWorkspace: async () => {}, loadSessions: async () => {}, loadInbox: async () => {} }, state });
+  for (const decision of ["extend", "accept_partial", "retry", "stop"]) await harness.fns.resolveTaskAgentDagGate("dag1", "g1", decision);
+  const url = "/api/agent-dags/dag1/gates/g1/resolve";
+  assert.deepEqual(requests, [
+    { url, body: { approved: true, response: { decision: "extend", extend_seconds: 1200 }, resume: true } },
+    { url, body: { approved: true, response: { decision: "accept_partial" }, resume: true } },
+    { url, body: { approved: true, response: { decision: "retry" }, resume: true } },
+    { url, body: { approved: false, resume: true } },
+  ]);
 });

@@ -62,8 +62,11 @@ test("a terminal failure bounds the turn even when mixed with successes", () => 
 });
 
 test("exhausting one Web class preserves the other classes and existing browser evidence readers", () => {
+  // A caller's tool-round budget tightens the research budget, never widens it.
+  assert.deepEqual(createConversationWebTurnState(32).limits, createConversationWebTurnState().limits);
+  assert.deepEqual(createConversationWebTurnState().limits, { search: 12, fetch: 16, browser: 12 });
+  assert.deepEqual(createConversationWebTurnState(4).limits, { search: 4, fetch: 4, browser: 4 });
   const state = createConversationWebTurnState(24);
-  assert.equal(state.limits.fetch, 24);
   const tools = new Set(["web_search", "web_fetch", "browser_navigate", "browser_snapshot", "browser_close", "tool_result_read"]);
   state.exhausted_tools.add("web_search");
   assert.deepEqual([...toolsAllowedForRound("default", tools, state)!], [...tools].filter((tool) => tool !== "web_search"));

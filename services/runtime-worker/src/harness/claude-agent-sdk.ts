@@ -14,6 +14,7 @@ import { createTaskContextReader, taskContextToolName } from "./task-context.js"
 import { createConversationTools } from "./conversation-tools.js";
 import { spawn } from "node:child_process";
 import { nativeSandboxInvocation } from "@my-mate/execution-runtime/native-sandbox";
+import { providerExecutionFailure } from "../provider-adapters/utils.js";
 
 type ClaudeQuery = (params: Parameters<typeof query>[0]) => AsyncIterable<unknown>;
 let claudeQuery: ClaudeQuery = query;
@@ -113,6 +114,7 @@ export function createClaudeAgentSdkHarness(): HarnessClient {
       if (signal.aborted) abort();
       else signal.addEventListener("abort", abort, { once: true });
       let iterator: AsyncIterator<unknown> | null = null;
+      let providerError: string | null = null;
       try {
         let budgetExceeded = false;
         const configuredMaxTurns = Math.max(1, Number(env.MY_MATE_AGENT_MAX_TURNS) || 8);
@@ -123,6 +125,7 @@ export function createClaudeAgentSdkHarness(): HarnessClient {
           prompt: [promptFrom(job), contextReader?.prompt].filter(Boolean).join("\n\n"),
           options: {
             model,
+            ...(env.MY_MATE_CLAUDE_CODE_EXECUTABLE ? { pathToClaudeCodeExecutable: env.MY_MATE_CLAUDE_CODE_EXECUTABLE } : {}),
             settingSources: [],
             cwd: env.MY_MATE_WORKSPACE || process.cwd(),
             tools,
@@ -206,7 +209,6 @@ export function createClaudeAgentSdkHarness(): HarnessClient {
           },
         });
         iterator = stream[Symbol.asyncIterator]();
-        let providerError: string | null = null;
         while (true) {
           const next = await Promise.race([iterator.next(), interruption]);
           if (next.done) break;
@@ -243,6 +245,9 @@ export function createClaudeAgentSdkHarness(): HarnessClient {
           terminalOutcome: terminalOutcome === "completed" && contextReader && !contextReader.wasRead() ? "incomplete" : terminalOutcome || "incomplete",
           terminalMessage: `Claude Agent SDK turn ${terminalOutcome}.`,
         });
+      } catch (error) {
+        if (signal.aborted || (error as { code?: unknown } | null)?.code) throw error;
+        throw providerExecutionFailure(error, [providerError, stderrTail].filter(Boolean).join("\n"), env);
       } finally {
         clearTimeout(timer);
         signal.removeEventListener("abort", abort);

@@ -1,5 +1,5 @@
 import type { ConversationIntentRoute, DagProposalRecord, SessionRecord } from "./types.js";
-import { hasCountedAgentAssignmentRequest, hasExplicitAgentFanOutRequest, hasFocusedAgentDelegationRequest, hasMultiAgentDelegationRequest } from "./orchestration-signals.js";
+import { hasCountedAgentAssignmentRequest, hasExplicitAgentFanOutRequest, hasFocusedAgentDelegationRequest, hasMultiAgentDelegationRequest, hasExecutionProposalConfirmationRequest } from "./orchestration-signals.js";
 import { hasConversationHostCleanupIntent } from "./conversation-file-deliverable-intent.js";
 
 const INTENTS = new Set<ConversationIntentRoute["intent"]>([
@@ -75,9 +75,14 @@ export function syncConversationGreetingTitle(session: SessionRecord): void {
 export function routeConversationIntent(userText: string): ConversationIntentRoute {
   const text = normalized(userText);
   if (!text) return route("clarify", 1, "The message is empty.", userText);
+  // Editing an existing plan can name Agent bindings without requesting a
+  // separate delegated execution. Preserve the leading editing instruction.
+  if (/^(?:(?:please)\s+)?(?:revise|adjust|rework|modify|change)\b.{0,40}\b(?:proposal|plan|workflow|dag|route)\b|^(?:(?:请|帮我)\s*)?(?:修改|调整|修订|重新规划).{0,20}(?:提案|方案|计划|流程)/iu.test(userText.trim())) {
+    return route("ask_revise", 0.98, "Matched an explicit plan revision before Agent binding details.", userText, userText.trim());
+  }
   const negatedWorkflowDraft = /(?:\b(?:do not|don't|never|without|avoid)\b.{0,40}\b(?:create|generate|draft|recommend|propose|creating|generating|drafting)\b.{0,80}\b(?:dag|workflow|proposal)\b|(?:\u4e0d(?:\u8981)?|\u65e0\u9700|\u4e0d\u9700\u8981|\u7981\u6b62|\u52ff).{0,40}(?:\u521b\u5efa|\u751f\u6210|\u8d77\u8349|\u63a8\u8350|\u63d0\u51fa)?\s*(?:dag|workflow|proposal|\u5de5\u4f5c\u6d41|\u6d41\u7a0b\u65b9\u6848))/iu.test(userText);
   const explicitWorkflowDraft = !negatedWorkflowDraft && /(?:\b(?:create|generate|draft|recommend|propose)\b.{0,160}\b(?:dag|workflow|proposal)\b|(?:\u751f\u6210|\u521b\u5efa|\u8d77\u8349|\u63a8\u8350).{0,160}(?:dag|workflow|proposal|\u5de5\u4f5c\u6d41|\u6d41\u7a0b\u65b9\u6848))/iu.test(userText);
-  if (!negatedWorkflowDraft && (explicitWorkflowDraft || includesAny(text, [
+  if (!negatedWorkflowDraft && (explicitWorkflowDraft || hasExecutionProposalConfirmationRequest(userText) || includesAny(text, [
     "draft dag", "draft workflow", "workflow draft", "generate dag draft", "dag draft",
     "\u8d77\u8349dag", "\u751f\u6210dag", "\u5de5\u4f5c\u6d41\u8349\u7a3f",
   ]))) {

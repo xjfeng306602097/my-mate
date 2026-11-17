@@ -252,3 +252,62 @@ test("late native mount and resize results cannot change another task or workspa
     else globalThis.document = previousDocument;
   }
 });
+
+test("a layout update during native mount keeps the same browser attached", async () => {
+  const previousDocument = globalThis.document;
+  const slot = { getBoundingClientRect: () => ({ left: 0, top: 0, width: 800, height: 600, right: 800, bottom: 600 }) };
+  globalThis.document = { querySelector: selector => selector === "[data-task-preview-slot]" ? slot : null };
+  try {
+    const pending = Promise.withResolvers(), started = Promise.withResolvers();
+    const state = { selectedSessionId: "task-a", workspaceDetail: { session: { session_id: "task-a" } },
+      desktop: { workspace: { capabilityId: "cap-a" } },
+      browserPreview: { taskId: "task-a", previewSessionId: "page-a", status: "ready", viewport: "desktop" } };
+    let mounts = 0, unmounts = 0;
+    const workspace = createBrowserWorkspace({ state, isBrowserPanelResizing: () => false,
+      renderTaskWorkspaceSurface: () => {}, desktopHost: { preview: {
+        mount: () => { mounts++; started.resolve(); return pending.promise; },
+        unmount: async () => { unmounts++; },
+        setBounds: async () => ({}),
+      } } });
+    const first = workspace.syncEmbeddedPreviewSurface();
+    await started.promise;
+    const layoutUpdate = workspace.syncEmbeddedPreviewSurface();
+    pending.resolve({ preview_session_id: "page-a", status: "ready" });
+    await Promise.all([first, layoutUpdate]);
+    assert.equal(unmounts, 0, "a newer layout pass must not hide a still-owned browser");
+    assert.equal(mounts, 1);
+    assert.equal(state.browserPreview.mounted, true);
+  } finally {
+    if (previousDocument === undefined) delete globalThis.document;
+    else globalThis.document = previousDocument;
+  }
+});
+
+for (const hiddenBy of ["overlay", "closed-panel"]) test(`a pending native mount still detaches when hidden by ${hiddenBy}`, async () => {
+  const previousDocument = globalThis.document;
+  let hidden = false;
+  const slot = { getBoundingClientRect: () => ({ left: 0, top: 0, width: 800, height: 600, right: 800, bottom: 600 }) };
+  globalThis.document = { querySelector: selector => selector === "[data-task-preview-slot]"
+    ? hidden && hiddenBy === "closed-panel" ? null : slot
+    : hidden && hiddenBy === "overlay" ? {} : null };
+  try {
+    const pending = Promise.withResolvers(), started = Promise.withResolvers();
+    const state = { selectedSessionId: "task-a", workspaceDetail: { session: { session_id: "task-a" } },
+      desktop: { workspace: { capabilityId: "cap-a" } },
+      browserPreview: { taskId: "task-a", previewSessionId: "page-a", status: "ready" } };
+    let unmounts = 0;
+    const workspace = createBrowserWorkspace({ state, isBrowserPanelResizing: () => false,
+      desktopHost: { preview: { mount: () => { started.resolve(); return pending.promise; },
+        unmount: async () => { unmounts++; } } } });
+    const running = workspace.syncEmbeddedPreviewSurface();
+    await started.promise;
+    hidden = true;
+    pending.resolve({ preview_session_id: "page-a", status: "ready" });
+    await running;
+    assert.equal(unmounts, 1);
+    assert.equal(state.browserPreview.mounted, false);
+  } finally {
+    if (previousDocument === undefined) delete globalThis.document;
+    else globalThis.document = previousDocument;
+  }
+});

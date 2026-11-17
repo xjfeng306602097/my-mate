@@ -7,15 +7,25 @@ import { executionOutputDirectory } from "./execution-output.js";
 export function resolvedToolResultPageFailureActionIds(actions: ConversationActionRecord[]): Set<string> {
   const resolved = new Set<string>();
   for (const failure of actions) {
+    const digestMismatch = failure.error_code === "tool_result_digest_mismatch";
     if (failure.tool_name !== "tool_result_read" || failure.status !== "failed"
-      || failure.error_code !== "tool_result_page_out_of_range"
+      || !digestMismatch && failure.error_code !== "tool_result_page_out_of_range"
       || typeof failure.arguments.action_id !== "string" || typeof failure.arguments.digest !== "string") continue;
-    if (actions.some(candidate => candidate.session_id === failure.session_id && candidate.tool_name === "tool_result_read"
+    const source = digestMismatch ? actions.find(action => action.action_id === failure.arguments.action_id
+      && action.session_id === failure.session_id && action.workspace_id === failure.workspace_id && action.result) : null;
+    const outputRef = source?.result?.[`${failure.arguments.stream}_ref`] as OutputReference | undefined;
+    const expectedDigest = !digestMismatch ? failure.arguments.digest : !source?.result ? null
+      : failure.arguments.stream === undefined ? dependencyResultFieldDigest(source.result)
+        : outputRef?.store === "process-output-v1" ? `sha256:${outputRef.sha256}` : null;
+    if (!expectedDigest) continue;
+    if (actions.some(candidate => candidate.session_id === failure.session_id && candidate.workspace_id === failure.workspace_id
+      && candidate.tool_name === "tool_result_read"
       && candidate.status === "succeeded" && candidate.result?.ok === true
-      && candidate.arguments.action_id === failure.arguments.action_id && candidate.arguments.digest === failure.arguments.digest
+      && candidate.arguments.action_id === failure.arguments.action_id && candidate.arguments.digest === expectedDigest
+      && (!digestMismatch || Number(candidate.arguments.page) === Number(failure.arguments.page))
       && (candidate.arguments.stream ?? null) === (failure.arguments.stream ?? null)
       && (candidate.result.stream ?? null) === (failure.arguments.stream ?? null)
-      && candidate.result.action_id === failure.arguments.action_id && candidate.result.digest === failure.arguments.digest
+      && candidate.result.action_id === failure.arguments.action_id && candidate.result.digest === expectedDigest
       && Number.isInteger(candidate.result.page) && Number(candidate.result.page) >= 1
       && Number(candidate.result.page) <= Number(candidate.result.page_count)
       && (candidate.created_at > failure.created_at || candidate.created_at === failure.created_at && candidate.action_id > failure.action_id))) {
@@ -81,7 +91,10 @@ export function readConversationToolResultPage(input: {
   }
   const actualDigest = dependencyResultFieldDigest(action.result);
   if (digest !== actualDigest) {
-    throw new ConversationToolResultReadError("tool_result_digest_mismatch", "The tool result digest does not match the persisted content.");
+    throw new ConversationToolResultReadError("tool_result_digest_mismatch", "The tool result digest does not match the persisted content.", {
+      action_id: actionId, digest: actualDigest, read_tool: "tool_result_read",
+      recovery_hint: "Retry the same page using this session-authorized digest. No content was read by the failed request.",
+    });
   }
   const page = positiveInteger(input.page, "page", 100000);
   // Kept as a validated legacy hint. Page identity is fixed by the digest and

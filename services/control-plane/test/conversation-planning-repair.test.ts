@@ -43,6 +43,43 @@ function setup() {
   return { session, args, call };
 }
 
+test("a corrected same-turn capability preflight clears the blocked notice without erasing audit failures", async () => {
+  const { session, args, call } = setup();
+  const failure = completeConversationAction({ action: createConversationAction({ workspaceId: "default", sessionId: session.session_id,
+    toolCallId: "capability-preflight", toolName: "dag_propose", arguments: args, riskLevel: "T1" }),
+    result: { ok: false, message: "Node pdf_delivery requires Web evidence but has no effective Web tool." }, errorCode: "agent_capability_gap" });
+  const success = await call("capability-fixed", { ...args, idempotency_key: "capability-fixed" });
+  assert.equal(success.content.reviewable, true);
+  const original = { status: "blocked" as const, reason: String(failure.result?.message), successful_action_ids: [], failed_action_ids: [failure.action_id] };
+  const normalized = normalizePersistedCompletionContract(original, "stop", session.session_id);
+  assert.equal(normalized.status, "satisfied", "historical notice follows the validated later plan, including confirmed plans");
+  assert.deepEqual(normalized.failed_action_ids, []);
+  assert.equal(getConversationAction(session.session_id, failure.action_id)?.status, "failed");
+  assert.equal(normalizePersistedCompletionContract(original, "length", session.session_id).status, "blocked");
+  assert.equal(normalizePersistedCompletionContract({ ...original, status: "incomplete", reason: "The total wall-time budget was exhausted." }, "stop", session.session_id).status, "incomplete");
+  const denied = completeConversationAction({ action: createConversationAction({ workspaceId: "default", sessionId: session.session_id,
+    toolCallId: "permission", toolName: "workspace_apply_operations", arguments: {}, riskLevel: "T1" }), result: { ok: false }, errorCode: "workspace_write_not_authorized" });
+  assert.equal(normalizePersistedCompletionContract({ ...original, failed_action_ids: [failure.action_id, denied.action_id] }, "stop", session.session_id).status, "blocked");
+});
+
+test("a same-source capability repair may merge undispatched delivery nodes while preserving model pins", async () => {
+  const { session, args, call } = setup();
+  const previous = structuredClone(args);
+  const merged = previous.nodes.at(-1);
+  previous.nodes.pop();
+  previous.nodes.push({ ...merged, node_id: "old-summary" }, { ...merged, node_id: "old-delivery" });
+  const failure = completeConversationAction({ action: createConversationAction({ workspaceId: "default", sessionId: session.session_id,
+    toolCallId: "split-preflight", toolName: "dag_propose", arguments: previous, riskLevel: "T1" }), result: { ok: false }, errorCode: "agent_capability_gap" });
+  const result = await call("merged-repair", { ...args, idempotency_key: "merged-repair" });
+  assert.equal(result.content.reviewable, true);
+  const success = getConversationAction(session.session_id, result.action_id)!;
+  assert.equal(hasSuccessfulProposalValidationRetry(failure, [success]), true);
+  const changedPin = structuredClone(failure);
+  changedPin.arguments.nodes = structuredClone(previous.nodes);
+  (changedPin.arguments.nodes as Array<Record<string, unknown>>).at(-1)!.model_requirement = { mode: "exact", model: "different", fallback: "forbid" };
+  assert.equal(hasSuccessfulProposalValidationRetry(changedPin, [success]), false);
+});
+
 test("proposal compilation does not infer live Web evidence from a negated design requirement", async () => {
   const { session, args, call } = setup();
   for (const node of args.nodes.filter((candidate: Record<string, unknown>) => ["ux_design", "backend_architecture"].includes(String(candidate.node_id)))) {
@@ -132,13 +169,13 @@ test("a current route-blocked draft can be repaired in the originating user turn
   assert.equal(listAgentDags("default", session.session_id).length, 0);
 });
 
-for (const variant of ["same-turn", "other-user", "other-user-identical", "changed-route", "runtime", "permission", "forged", "stale-target", "draft-target"] as const) {
+for (const variant of ["same-turn", "invalid-json", "invalid-json-other-user", "other-user", "other-user-identical", "changed-route", "runtime", "permission", "forged", "stale-target", "draft-target"] as const) {
   test(`planning lineage recovery preserves unrelated or unsafe failures: ${variant}`, async () => {
     const { session, args, call } = setup();
     const failure = completeConversationAction({ action: createConversationAction({ workspaceId: "default", sessionId: session.session_id, toolCallId: "rejected", toolName: "dag_propose",
-      arguments: { ...args, ...(variant === "stale-target" ? { supersedes_proposal_id: "foreign-proposal" } : {}) }, riskLevel: "T1" }), result: { ok: false },
+      arguments: variant.startsWith("invalid-json") ? { _invalid_json: '{"nodes":[' } : { ...args, ...(variant === "stale-target" ? { supersedes_proposal_id: "foreign-proposal" } : {}) }, riskLevel: "T1" }), result: { ok: false },
       errorCode: variant === "runtime" ? "tool_execution_failed" : variant === "permission" ? "tool_not_allowed" : variant === "stale-target" ? "dag_proposal_revision_conflict" : "invalid_arguments" });
-    if (variant.startsWith("other-user")) createSessionMessage({ session_id: session.session_id, role: "user", kind: "text", content: { text: "Create a different workflow instead." } });
+    if (variant.includes("other-user")) createSessionMessage({ session_id: session.session_id, role: "user", kind: "text", content: { text: "Create a different workflow instead." } });
     const corrected = structuredClone(args);
     corrected.idempotency_key = "corrected";
     if (variant !== "other-user-identical") corrected.title = "New wording";
@@ -148,6 +185,6 @@ for (const variant of ["same-turn", "other-user", "other-user-identical", "chang
     assert.equal(result.is_error, false, JSON.stringify(result.content));
     const success = getConversationAction(session.session_id, result.action_id)!;
     if (variant === "forged") success.arguments = { ...success.arguments, title: "Tampered arguments" };
-    assert.equal(hasSuccessfulProposalValidationRetry(failure, [success]), variant === "same-turn");
+    assert.equal(hasSuccessfulProposalValidationRetry(failure, [success]), variant === "same-turn" || variant === "invalid-json");
   });
 }

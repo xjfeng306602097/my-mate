@@ -65,9 +65,10 @@ const digest = (value: unknown) => createHash("sha256").update(JSON.stringify(va
 function bootstrapAgentTools(workspaceId: string): string[] {
   const defaults = new Set([
     "system_clock_read", "tool_search", "tool_result_read", "task_checklist_update",
-    "workspace_status", "workspace_diff", "workspace_git", "workspace_list", "workspace_read_text", "workspace_search",
+    "workspace_status", "workspace_diff", "workspace_git", "workspace_repo_map", "workspace_code_intel", "workspace_list", "workspace_read_text", "workspace_search",
     "workspace_apply_operations", "workspace_run_command",
     "web_search", "web_fetch", "memory_search", "skill_list", "skill_load",
+    "browser_navigate", "browser_snapshot", "browser_close",
     "agent_dependency_result_read", "agent_task_context_read",
     "agent_list", "agent_team_list", "agent_capabilities", "provider_model_search", "agent_provision", "workflow_recommend", "dag_propose",
     "dag_status", "dag_run", "dag_cancel", "delegate_task", "delegate_batch", "subagent_list", "subagent_followup", "subagent_interrupt",
@@ -96,7 +97,7 @@ export function ensureBootstrapAgentTools(agentId: string, workspaceId = "defaul
   return upsertAgentDefinition({
     workspaceId, agentId, name: definition.name, description: definition.description, createdBy: "system",
     version: { ...published, tool_policy: { ...published.tool_policy, allowed_tools: allowedTools },
-      metadata: { ...published.metadata, bootstrap_tool_policy: "registered_v7" } },
+      metadata: { ...published.metadata, bootstrap_tool_policy: "registered_v8" } },
   }).version;
 }
 
@@ -1310,7 +1311,7 @@ export function saveAgentRun(run: AgentRunRecord, options: { recovery?: boolean 
   return written;
 }
 export function getAgentRun(agentRunId: string): AgentRunRecord | null { const relational = readPrimaryAgentRun(agentRunId); if (relational !== undefined) return relational ? normalizeAgentRun(relational) : null; const run = read<AgentRunRecord>(file(AGENT_RUNS_DIR, agentRunId)); return run ? normalizeAgentRun(run) : null; }
-export function listAgentRuns(workspaceId = "default", status?: AgentRunStatus): AgentRunRecord[] { const relational = listPrimaryAgentRuns(workspaceId); if (relational !== undefined) return relational.filter((item) => !status || item.status === status).map(normalizeAgentRun).sort((a, b) => b.created_at.localeCompare(a.created_at)); return (ensureAgentRunWorkspaceIndex().byWorkspace.get(workspaceId) || []).map((item) => read<AgentRunRecord>(item)).filter((item): item is AgentRunRecord => !!item && item.workspace_id === workspaceId && (!status || item.status === status)).map(normalizeAgentRun).sort((a, b) => b.created_at.localeCompare(a.created_at)); }
+export function listAgentRuns(workspaceId = "default", status?: AgentRunStatus): AgentRunRecord[] { const relational = listPrimaryAgentRuns(workspaceId, { status }); if (relational !== undefined) return relational.filter((item) => !status || item.status === status).map(normalizeAgentRun).sort((a, b) => b.created_at.localeCompare(a.created_at)); return (ensureAgentRunWorkspaceIndex().byWorkspace.get(workspaceId) || []).map((item) => read<AgentRunRecord>(item)).filter((item): item is AgentRunRecord => !!item && item.workspace_id === workspaceId && (!status || item.status === status)).map(normalizeAgentRun).sort((a, b) => b.created_at.localeCompare(a.created_at)); }
 
 /** Mark conversation/continuation runs abandoned by a crashed process.
  * Workflow-node runs are owned by AgentDag recovery and are deliberately
@@ -1332,7 +1333,7 @@ export function recoverOrphanedAgentRuns(workspaceId = "default", staleMs = 30 *
 }
 
 export function listWorkflowAgentRuns(workspaceId: string, workflowRunId: string, status?: AgentRunStatus): AgentRunRecord[] {
-  const relational = listPrimaryAgentRuns(workspaceId);
+  const relational = listPrimaryAgentRuns(workspaceId, { workflowRunId, status });
   if (relational !== undefined) return relational
     .filter((item) => item.workflow_run_id === workflowRunId && (!status || item.status === status))
     .map(normalizeAgentRun)

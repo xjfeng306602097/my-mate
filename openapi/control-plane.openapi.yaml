@@ -1065,6 +1065,23 @@ components:
     MemoryObservability:
       type: object
       properties:
+        review_queue:
+          type: object
+          description: Current Workspace capture queue status; contains no memory payload or identity.
+          properties:
+            pending: { type: integer, minimum: 0 }
+            running: { type: integer, minimum: 0 }
+            retrying: { type: integer, minimum: 0 }
+            failed: { type: integer, minimum: 0 }
+            completed: { type: integer, minimum: 0 }
+            skipped: { type: integer, minimum: 0 }
+            cancelled: { type: integer, minimum: 0 }
+            max_concurrent: { type: integer, minimum: 1 }
+            oldest_pending_age_ms: { type: [integer, "null"], minimum: 0 }
+            next_retry_at: { type: [string, "null"], format: date-time }
+            last_success_at: { type: [string, "null"], format: date-time }
+            last_error_at: { type: [string, "null"], format: date-time }
+            last_error_code: { type: [string, "null"] }
         schema_version: { type: integer, const: 1 }
         workspace_id: { type: string }
         retrieval_queries: { type: integer, minimum: 0 }
@@ -9582,6 +9599,9 @@ paths:
         - in: query
           name: limit
           schema: { type: integer, minimum: 1, maximum: 500, default: 100 }
+        - in: query
+          name: offset
+          schema: { type: integer, minimum: 0, default: 0 }
       responses:
         "200":
           description: Workspace memory list
@@ -9594,7 +9614,12 @@ paths:
                     type: array
                     items:
                       $ref: "#/components/schemas/MemoryRecord"
-                required: [items]
+                  total: { type: integer, minimum: 0 }
+                  offset: { type: integer, minimum: 0 }
+                  limit: { type: integer, minimum: 1, maximum: 500 }
+                  has_more: { type: boolean }
+                  next_offset: { type: [integer, "null"], minimum: 0 }
+                required: [items, total, offset, limit, has_more, next_offset]
     post:
       operationId: createMemory
       tags: [Memory]
@@ -12432,6 +12457,63 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/Error"
+  /api/sessions/{sessionId}/lifecycle-trace:
+    parameters:
+      - in: path
+        name: sessionId
+        required: true
+        schema: { type: string }
+    get:
+      operationId: getSessionsBySessionIdLifecycleTrace
+      tags: [Sessions]
+      summary: Read metadata-only lifecycle spans across turns, DAGs and process restarts
+      x-contract-scope: public
+      parameters:
+        - in: query
+          name: limit
+          schema: { type: integer, minimum: 1, maximum: 500, default: 200 }
+        - in: query
+          name: after
+          schema: { type: string }
+      responses:
+        "200":
+          description: Chronological span page. Unfinished spans have no completion claim; refresh pages to observe updates.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [schema_version, session_id, root_session_id, trace_id, items, has_more, next_after, content_capture]
+                properties:
+                  schema_version: { type: integer, enum: [1] }
+                  session_id: { type: string }
+                  root_session_id: { type: string }
+                  trace_id: { type: string, nullable: true }
+                  content_capture: { type: boolean, enum: [false] }
+                  items:
+                    type: array
+                    items:
+                      type: object
+                      required: [trace_id, span_id, parent_span_id, name, status, started_at, finished_at, attributes, events]
+                      properties:
+                        trace_id: { type: string }
+                        span_id: { type: string }
+                        parent_span_id: { type: string, nullable: true }
+                        name: { type: string }
+                        status: { type: string, enum: [unfinished, ok, error] }
+                        started_at: { type: string, format: date-time }
+                        finished_at: { type: string, format: date-time, nullable: true }
+                        duration_ms: { type: number, nullable: true }
+                        attributes: { type: object, additionalProperties: true }
+                        events: { type: array, items: { type: object, additionalProperties: true } }
+                  has_more: { type: boolean }
+                  next_after: { type: string, nullable: true }
+                  total_spans: { type: integer }
+                  unfinished_spans_on_page: { type: integer }
+                  storage: { type: object, additionalProperties: true }
+        "404":
+          description: Session not visible in the active workspace
+        "503":
+          description: Lifecycle tracing query is unavailable
   /api/sessions/{sessionId}/messages:
     parameters:
       - in: path
@@ -12460,9 +12542,16 @@ paths:
     post:
       operationId: postSessionsBySessionIdMessages
       tags: [Sessions]
-      summary: Post Api Sessions SessionId Messages
+      summary: Send a message or queue an instruction for a delegated Agent
       x-contract-scope: public
       responses:
+        "202":
+          description: A scoped instruction was saved for the current delegated task; no competing model turn was started. Repeated x-request-id values identify the same instruction.
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: true
         "200":
           description: Successful response
           content:

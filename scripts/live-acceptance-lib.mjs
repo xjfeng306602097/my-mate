@@ -90,7 +90,8 @@ function redact(value, env) {
 function executionFailure(execution) {
   const raw = execution.stderr || execution.stdout || `Lane exited ${execution.exitCode}.`;
   const tapErrors = [...String(raw).matchAll(/^\s*error:\s*(['"])(.*?)\1\s*$/gm)];
-  return tapErrors.at(-1)?.[2] || raw;
+  const blocks = [...String(raw).matchAll(/^  error:\s*\|[-+]?\r?\n((?: {4}[^\r\n]*(?:\r?\n|$))+)/gm)];
+  return tapErrors.at(-1)?.[2] || blocks.at(-1)?.[1].replace(/^ {4}/gm, "").trim() || raw;
 }
 
 function validEvidence(lane, evidence) {

@@ -45,7 +45,7 @@ export function renderTaskDagControl(dag, saving, escapeHtml) {
 export function renderRecoveryGateMarkup(step, dagId, escapeHtml) {
   const choices = Array.isArray(step?.gate_choices) ? step.gate_choices : [];
   if (step?.status !== "waiting_human" || !step.gate_id || !choices.length) return "";
-  return `<div class="task-guide-gate-actions is-recovery" data-task-gate="${escapeHtml(step.gate_id)}"><small>${escapeHtml(step.gate_prompt || "This step needs your decision.")}</small><div>${choices.map((choice) => `<button type="button" class="${buttonClass(choice.tone)} compact-button" data-action="resolve-task-agent-dag-gate" data-dag-id="${escapeHtml(dagId)}" data-gate-id="${escapeHtml(step.gate_id)}" data-decision="${escapeHtml(choice.decision)}">${escapeHtml(choice.label)}</button>`).join("")}</div></div>`;
+  return `<div class="task-guide-gate-actions is-recovery" data-task-gate="${escapeHtml(step.gate_id)}"><small>${escapeHtml(step.gate_prompt || "This step needs your decision.")}</small>${retryFeedbackField(step.gate_id, choices, escapeHtml)}<div>${choices.map((choice) => `<button type="button" class="${buttonClass(choice.tone)} compact-button" data-action="resolve-task-agent-dag-gate" data-dag-id="${escapeHtml(dagId)}" data-gate-id="${escapeHtml(step.gate_id)}" data-decision="${escapeHtml(choice.decision)}">${escapeHtml(choice.label)}</button>`).join("")}</div></div>`;
 }
 
 /** A short status note while a step waits for its automatic retry. */
@@ -79,6 +79,11 @@ const GROUP_LABELS = { continue: "Retry all", stop: "Stop all" };
 const recoveryChoices = (step) => (Array.isArray(step?.gate_choices) ? step.gate_choices : []);
 const buttonClass = (tone) => tone === "primary" ? "primary" : tone === "danger" ? "secondary danger-action" : "secondary";
 
+function retryFeedbackField(gateIds, choices, escapeHtml) {
+  return choices.some(choice => choice.decision === "continue")
+    ? `<label><span>Additional context for retry (optional)</span><textarea rows="3" data-task-gate-response="${escapeHtml(gateIds)}" placeholder="Add new sources, missing evidence, or corrected input"></textarea></label>` : "";
+}
+
 /**
  * Recovery gates of the same workflow that wait at the same time with the same
  * choices. Two or more of them get one decision box instead of one per step
@@ -104,7 +109,7 @@ export function renderRecoveryGateGroupMarkup(group, dagId, escapeHtml) {
     ? prompts[0].replace(/^This step\b/u, "Each of these steps")
     : "These steps stopped before they finished. Retry them, keep what they have so far, or stop them.";
   const workflowId = group[0].dag_id || dagId;
-  return `<div class="task-guide-gate-actions is-recovery is-group" data-task-gate="${escapeHtml(group[0].gate_id)}"><strong>${escapeHtml(`${group.length} steps need your decision`)}</strong><small>${escapeHtml(prompt)}</small><ul>${group.map((step) => `<li>${escapeHtml(step.title || step.step_id || "Step")}</li>`).join("")}</ul><div>${recoveryChoices(group[0]).map((choice) => `<button type="button" class="${buttonClass(choice.tone)} compact-button" data-action="resolve-task-agent-dag-gate" data-dag-id="${escapeHtml(workflowId)}" data-gate-id="${escapeHtml(gateIds)}" data-decision="${escapeHtml(choice.decision)}">${escapeHtml(GROUP_LABELS[choice.decision] || choice.label)}</button>`).join("")}</div></div>`;
+  return `<div class="task-guide-gate-actions is-recovery is-group" data-task-gate="${escapeHtml(group[0].gate_id)}"><strong>${escapeHtml(`${group.length} steps need your decision`)}</strong><small>${escapeHtml(prompt)}</small><ul>${group.map((step) => `<li>${escapeHtml(step.title || step.step_id || "Step")}</li>`).join("")}</ul>${retryFeedbackField(gateIds, recoveryChoices(group[0]), escapeHtml)}<div>${recoveryChoices(group[0]).map((choice) => `<button type="button" class="${buttonClass(choice.tone)} compact-button" data-action="resolve-task-agent-dag-gate" data-dag-id="${escapeHtml(workflowId)}" data-gate-id="${escapeHtml(gateIds)}" data-decision="${escapeHtml(choice.decision)}">${escapeHtml(GROUP_LABELS[choice.decision] || choice.label)}</button>`).join("")}</div></div>`;
 }
 
 /**

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import hashlib
+from html import escape as escape_html
 import json
 import math
 import os
@@ -29,7 +30,7 @@ from reportlab.lib.styles import ParagraphStyle, getSampleStyleSheet
 from reportlab.lib.units import mm
 from reportlab.pdfbase import pdfmetrics
 from reportlab.pdfbase.ttfonts import TTFont
-from reportlab.platypus import PageBreak, Paragraph, SimpleDocTemplate, Spacer, Table, TableStyle
+from reportlab.platypus import LongTable, PageBreak, Paragraph, SimpleDocTemplate, Spacer, Table, TableStyle
 
 
 SUPPORTED_EXTENSIONS = {"pdf", "docx", "pptx", "xlsx"}
@@ -101,18 +102,44 @@ def format_pdf_text(value: str, cjk_font: str | None) -> str:
     if not cjk_font:
         return escaped
     return re.sub(
-        r"([\u2e80-\u9fff\uf900-\ufaff\u3040-\u30ff\uac00-\ud7af]+)",
+        r"([\u2e80-\u9fff\uf900-\ufaff\uff00-\uffef\u3040-\u30ff\uac00-\ud7af]+)",
         rf'<font name="{cjk_font}">\1</font>',
         escaped,
     )
 
 
 def clean_inline_markdown(value: str) -> str:
+    value = value.replace("\ufe0f", "").replace("\ufe0e", "")
     value = re.sub(r"!\[([^\]]*)\]\([^)]*\)", r"\1", value)
     value = re.sub(r"\[([^\]]+)\]\(([^)]+)\)", r"\1 (\2)", value)
     value = re.sub(r"`([^`]+)`", r"\1", value)
-    value = re.sub(r"[*_~]+", "", value)
+    value = re.sub(r"(\*\*|__|~~)(.+?)\1", r"\2", value)
+    value = re.sub(r"(?<!\w)\*([^*]+)\*(?!\w)", r"\1", value)
     return value.strip()
+
+
+def format_pdf_paragraph(value: str, cjk_font: str | None) -> str:
+    links: list[tuple[str, str]] = []
+
+    def preserve_link(label: str, url: str) -> str:
+        token = f"MYMATEPDFLINK{len(links)}TOKEN"
+        clean_label = clean_inline_markdown(label)
+        link_text = format_pdf_text(clean_label if url in clean_label else f"{clean_label} ({url})", cjk_font)
+        links.append((token, f'<link href="{escape_html(url, quote=True)}" color="#1D4ED8">{link_text}</link>'))
+        return token
+
+    value = re.sub(r"\[([^\]]+)\]\((https?://[^)\s]+)\)", lambda match: preserve_link(match.group(1), match.group(2)), value)
+
+    def preserve_raw_url(match: re.Match[str]) -> str:
+        value = match.group(0)
+        url = value.rstrip(".,，。;；:：!?！？")
+        return preserve_link(url, url) + value[len(url):]
+
+    value = re.sub(r"https?://[^\s<>\"']+", preserve_raw_url, value)
+    formatted = format_pdf_text(clean_inline_markdown(value), cjk_font)
+    for token, markup in links:
+        formatted = formatted.replace(token, markup)
+    return formatted
 
 
 def content_lines(content: str) -> list[str]:
@@ -122,20 +149,29 @@ def content_lines(content: str) -> list[str]:
 def create_pdf(content: str, output_path: Path, title: str) -> None:
     font, cjk_font = register_document_fonts(content)
     styles = getSampleStyleSheet()
-    body = ParagraphStyle("ArtifactBody", parent=styles["BodyText"], fontName=font, fontSize=10.5, leading=16, spaceAfter=6)
+    body = ParagraphStyle("ArtifactBody", parent=styles["BodyText"], fontName=font, fontSize=10.5, leading=16, spaceAfter=6, wordWrap="CJK", allowWidows=0, allowOrphans=0)
     heading = {
         1: ParagraphStyle("ArtifactH1", parent=body, fontSize=22, leading=28, spaceBefore=8, spaceAfter=12),
         2: ParagraphStyle("ArtifactH2", parent=body, fontSize=16, leading=22, spaceBefore=12, spaceAfter=8),
         3: ParagraphStyle("ArtifactH3", parent=body, fontSize=13, leading=18, spaceBefore=10, spaceAfter=6),
     }
     code = ParagraphStyle("ArtifactCode", parent=body, fontName=font, fontSize=8.5, leading=12, backColor=colors.HexColor("#F3F4F6"), borderPadding=6)
+    for style in heading.values():
+        style.keepWithNext = True
+    table_style = ParagraphStyle("ArtifactTable", parent=body, fontSize=8.5, leading=12, spaceAfter=0)
     document = SimpleDocTemplate(
         str(output_path), pagesize=A4, rightMargin=18 * mm, leftMargin=18 * mm,
         topMargin=18 * mm, bottomMargin=18 * mm, title=title,
     )
     story: list[Any] = []
     in_code = False
-    for raw in content_lines(content):
+    lines = iter(content_lines(content))
+    pending = None
+    while True:
+        raw = pending if pending is not None else next(lines, None)
+        pending = None
+        if raw is None:
+            break
         stripped = raw.strip()
         if stripped.startswith("```"):
             in_code = not in_code
@@ -146,23 +182,57 @@ def create_pdf(content: str, output_path: Path, title: str) -> None:
         match = re.match(r"^(#{1,6})\s+(.*)$", stripped)
         if match:
             level = min(3, len(match.group(1)))
-            story.append(Paragraph(format_pdf_text(clean_inline_markdown(match.group(2)), cjk_font), heading[level]))
+            story.append(Paragraph(format_pdf_paragraph(match.group(2), cjk_font), heading[level]))
             continue
         if stripped == "\f":
             story.append(PageBreak())
             continue
         if not stripped:
-            story.append(Spacer(1, 2.5 * mm))
+            if story and not story[-1].getKeepWithNext():
+                story.append(Spacer(1, 2.5 * mm))
             continue
+        if not in_code and "|" in stripped:
+            next_line = next(lines, None)
+            cells = lambda line: [cell.strip().replace("\\|", "|") for cell in re.split(r"(?<!\\)\|", line.strip().strip("|"))]
+            header = cells(stripped)
+            separators = cells(next_line) if next_line is not None else []
+            if len(header) == len(separators) and all(re.fullmatch(r":?-{3,}:?", cell) for cell in separators):
+                table_rows = [header]
+                while True:
+                    line = next(lines, None)
+                    if line is None or not line.strip() or "|" not in line:
+                        pending = line
+                        break
+                    table_rows.append((cells(line) + [""] * len(header))[:len(header)])
+                # Preserve wide source-detail tables as readable record cards on A4.
+                wide = len(header) > 8
+                tables = [[["字段", f"记录 {index}"], *map(list, zip(header, row))] for index, row in enumerate(table_rows[1:], 1)] if wide else [table_rows]
+                for rows in tables:
+                    paragraphs = [[Paragraph(format_pdf_paragraph(cell, cjk_font), table_style) for cell in row] for row in rows]
+                    weights = [min(28, max(8, max(len(row[i]) for row in rows))) for i in range(len(rows[0]))]
+                    floor = min(44, document.width / len(weights))
+                    widths = [floor + (document.width - floor * len(weights)) * weight / sum(weights) for weight in weights]
+                    table = LongTable(paragraphs, colWidths=widths, repeatRows=1, splitByRow=1, splitInRow=1)
+                    table.setStyle(TableStyle([("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#EEF2F6")),
+                        ("GRID", (0, 0), (-1, -1), 0.3, colors.HexColor("#CBD5E1")), ("VALIGN", (0, 0), (-1, -1), "TOP"),
+                        ("LEFTPADDING", (0, 0), (-1, -1), 5), ("RIGHTPADDING", (0, 0), (-1, -1), 5),
+                        ("TOPPADDING", (0, 0), (-1, -1), 5), ("BOTTOMPADDING", (0, 0), (-1, -1), 5)]))
+                    story.append(table)
+                    if wide:
+                        story.append(Spacer(1, 2.5 * mm))
+                if line is None:
+                    break
+                continue
+            pending = next_line
         list_item = re.match(r"^([-*+]|\d+[.)])\s+(.*)$", stripped)
         text = clean_inline_markdown(list_item.group(2) if list_item else stripped)
         prefix = ""
         if list_item:
             marker = list_item.group(1)
             prefix = f"{marker if marker[0].isdigit() else '-'} "
-        story.append(Paragraph(prefix + format_pdf_text(text, cjk_font), code if in_code else body))
+        story.append(Paragraph(format_pdf_paragraph(prefix + (list_item.group(2) if list_item else stripped), cjk_font), code if in_code else body))
     if not story:
-        story.append(Paragraph(format_pdf_text(title or "Artifact", cjk_font), heading[1]))
+        story.append(Paragraph(format_pdf_paragraph(title or "Artifact", cjk_font), heading[1]))
     document.build(story)
 
 
@@ -361,13 +431,35 @@ def parse_table_content(content: str) -> tuple[list[str], list[list[Any]]]:
 
 
 def create_xlsx(content: str, output_path: Path, title: str) -> None:
-    columns, rows = parse_table_content(content)
+    parsed = json.loads(content) if content.lstrip().startswith("{") else None
+    specs = parsed.get("sheets") if isinstance(parsed, dict) and "sheets" in parsed else [parsed]
+    if specs == [None]:
+        columns, rows = parse_table_content(content)
+        specs = [{"columns": columns, "rows": rows}]
+    if not isinstance(specs, list) or not 1 <= len(specs) <= 32:
+        fail("artifact_spreadsheet_invalid", "A workbook requires 1 to 32 worksheets.")
     workbook = Workbook()
-    sheet = workbook.active
-    sheet.title = (title or "Sheet1")[:31]
-    sheet.append(columns)
-    for row in rows:
-        sheet.append(row[: len(columns)] + [None] * max(0, len(columns) - len(row)))
+    workbook.remove(workbook.active)
+    names: set[str] = set()
+    for spec in specs:
+        if not isinstance(spec, dict) or not isinstance(spec.get("columns"), list) or not spec["columns"] or not isinstance(spec.get("rows"), list):
+            fail("artifact_spreadsheet_invalid", "Every worksheet requires columns and rows.")
+        name = str(spec.get("name") or spec.get("sheet_name") or title or "Sheet1")[:31]
+        if not name.strip() or re.search(r"[\\/\[\]*?:]", name) or name.casefold() in names:
+            fail("artifact_spreadsheet_invalid", "Worksheet names must be valid and unique.")
+        names.add(name.casefold())
+        sheet = workbook.create_sheet(name)
+        columns, rows = spec["columns"], spec["rows"]
+        sheet.append(columns)
+        for row in rows:
+            if not isinstance(row, list) or len(row) > len(columns):
+                fail("artifact_spreadsheet_invalid", "Worksheet rows must align with their columns.")
+            sheet.append(row + [None] * (len(columns) - len(row)))
+        format_worksheet(sheet)
+    workbook.save(output_path)
+
+
+def format_worksheet(sheet: Any) -> None:
     sheet.freeze_panes = "A2"
     sheet.auto_filter.ref = sheet.dimensions
     for column in sheet.columns:
@@ -395,7 +487,6 @@ def create_xlsx(content: str, output_path: Path, title: str) -> None:
     sheet.print_options.horizontalCentered = True
     sheet.page_margins.top = sheet.page_margins.bottom = 0.4
     sheet.page_margins.left = sheet.page_margins.right = 0.3
-    workbook.save(output_path)
 
 
 def libreoffice_convert(source: Path, extension: str, output_dir: Path) -> Path:
@@ -468,7 +559,9 @@ def validate_output(path: Path, extension: str) -> dict[str, Any]:
         try:
             if not workbook.sheetnames:
                 fail("artifact_validation_failed", "The generated workbook has no worksheets.")
-            details = {"sheet_count": len(workbook.sheetnames), "sheet_names": workbook.sheetnames[:20]}
+            details = {"sheet_count": len(workbook.sheetnames), "sheet_names": workbook.sheetnames,
+                "sheets": [{"name": sheet.title, "row_count": max(0, sheet.max_row - 1),
+                    "columns": [str(cell.value or "") for cell in next(sheet.iter_rows(max_row=1))]} for sheet in workbook]}
         finally:
             workbook.close()
     return details
@@ -607,7 +700,7 @@ def main() -> None:
     manifest = {
         "ok": True,
         "schema_version": 1,
-        "worker_version": "0.2.0",
+        "worker_version": "0.2.1",
         "output_file": output_path.name,
         "mime_type": MIME_TYPES[extension],
         "size_bytes": output_path.stat().st_size,

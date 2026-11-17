@@ -34,6 +34,48 @@ function webResponse(url: string, contentType: string, body: string | Uint8Array
   });
 }
 
+test("salary research pivots from a masked HTTP 200 page and accepts the proposal quote schema", async () => {
+  resetTestRoot();
+  const host = getCapabilityPluginHost(), registry = getCapabilityRegistry();
+  host.resetForTests(); registry.clear();
+  const rows = [1, 2].map(id => ({ company: `深圳示例科技${id}公司`, position: "大模型算法工程师", city: "深圳",
+    salary_range: "20-40K/月", salary_unit: "K/月", quote: "20-40K/月", source_url: `https://employer.example/jobs/detail/${id}`, access_date: "2026-11-15" }));
+  const urls: string[] = [];
+  setWebRequestForTests(async input => {
+    const url = String(input.url); urls.push(url);
+    const row = rows.find(item => item.source_url === url);
+    return webResponse(url, "text/html", `<main><h1>大模型算法工程师</h1><p>深圳 ${row?.company || "不可读公司"}</p><p>${row?.quote || "**-**元"}</p><p>${"岗位职责与要求：训练推理优化。".repeat(250)}</p><h2>公司介绍</h2><p>公司注册资本由1000万元增加到5000万。</p><h2>工商信息</h2><p>注册资本 5158万元人民币</p><h2>相似职位</h2><p>其他岗位 30-50K/月</p></main>`);
+  });
+  try {
+    host.discover();
+    const connection = upsertProviderConnection({ connection_id: "salary-pivot", name: "Salary pivot", agent_runtime: "glm", protocol: "openai-compatible",
+      base_url: "https://provider.example/v1", models: ["salary-model"], default_model: "salary-model", api_key: "fixture-key", max_tool_rounds: 8, status: "active" });
+    recordProviderConnectionVerification(connection.connection_id, { status: "verified", tested_at: new Date().toISOString(), detail: "fixture", duration_ms: 1, model: "salary-model" });
+    const session = createSession({ initial_message: "调研深圳公开招聘岗位薪资，至少2条网页正文可核验样本。", provider_connection_id: connection.connection_id, model: "salary-model" });
+    let rounds = 0;
+    const result = await generateProviderConversationReply({ session, messages: listSessionMessages(session.session_id), allowedToolNames: ["web_fetch"],
+      fetchImpl: async (_url, init) => {
+        const body = JSON.parse(String(init?.body));
+        if (rounds === 1) {
+          const failed = JSON.parse(body.messages.filter((message: { role: string }) => message.role === "tool").at(-1).content);
+          assert.equal(failed.ok, false);
+          assert.equal(failed.code, "web_fetch_required_evidence_missing");
+          assert.match(failed.recovery_hint, /different source/u);
+          assert.ok(body.tools.some((tool: { function: { name: string } }) => tool.function.name === "web_fetch"));
+        }
+        const url = ["https://masked.example/jobdetail/1", ...rows.map(row => row.source_url)][rounds++];
+        return Response.json({ model: "salary-model", choices: [{ message: url
+          ? { role: "assistant", content: null, tool_calls: [{ id: `read-${rounds}`, type: "function", function: { name: "web_fetch", arguments: JSON.stringify({ url }) } }] }
+          : { role: "assistant", content: JSON.stringify({ city: "深圳", samples: rows }) }, finish_reason: url ? "tool_calls" : "stop" }] });
+      } });
+    assert.equal(rounds, 4);
+    assert.equal(urls.length, 3);
+    assert.equal(result.evidence.completion_contract.status, "satisfied", result.evidence.completion_contract.reason);
+    const actions = listConversationActions(session.session_id).filter(action => action.tool_name === "web_fetch");
+    assert.deepEqual(actions.map(action => action.status), ["failed", "succeeded", "succeeded"]);
+  } finally { setWebRequestForTests(null); host.resetForTests(); registry.clear(); }
+});
+
 test("Web research keeps tools after search and fetched pages until the model finishes", async () => {
   resetTestRoot();
   const host = getCapabilityPluginHost();

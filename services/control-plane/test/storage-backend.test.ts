@@ -3,6 +3,8 @@ import fs from "node:fs";
 import path from "node:path";
 import { createHash } from "node:crypto";
 import test from "node:test";
+import { openRelationalDatabase } from "../src/db/sqlite-database.js";
+import { withWorkflowRuntimeTransactionScope } from "../src/relational/workflow/transaction-scope.js";
 import { appendRunEvent, listRunEvents } from "../src/event-store.js";
 import {
   NODE_RUNS_DIR,
@@ -727,9 +729,11 @@ test("sqlite transaction commits a batch atomically and discards a failed callba
     const directory = path.join(DATA_DIR, "sqlite-transaction-test");
     const firstPath = path.join(directory, "first.json");
     const secondPath = path.join(directory, "second.json");
+    assert.ok(backend.readRevision?.(), "committed SQLite data has a revision token");
     backend.transaction!(() => {
       backend.writeJson(firstPath, { revision: 1 });
       backend.writeJson(secondPath, { revision: 1 });
+      assert.equal(backend.readRevision?.(), null, "pending data must not be cached as a committed snapshot");
       assert.deepEqual(backend.readJson(firstPath), { revision: 1 });
       assert.deepEqual(backend.listJsonFiles(directory).map((item) => path.basename(item)), ["first.json", "second.json"]);
     });
@@ -739,10 +743,23 @@ test("sqlite transaction commits a batch atomically and discards a failed callba
     assert.throws(() => backend.transaction!(() => {
       backend.writeJson(firstPath, { revision: 2 });
       backend.removeJson(secondPath);
+      assert.equal(backend.readRevision?.(), null);
       throw new Error("fault injection");
     }), /fault injection/);
     assert.deepEqual(backend.readJson(firstPath), { revision: 1 });
     assert.deepEqual(backend.readJson(secondPath), { revision: 1 });
+    assert.ok(backend.readRevision?.(), "rollback restores a committed snapshot");
+    const database = openRelationalDatabase(sqlitePath);
+    try {
+      assert.throws(() => database.transaction(() => withWorkflowRuntimeTransactionScope(database, () => {
+        backend.writeJson(firstPath, { revision: 99 });
+        assert.deepEqual(backend.readJson(firstPath), { revision: 99 });
+        assert.equal(backend.readRevision?.(), null, "scoped transaction reads are not committed snapshots");
+        throw new Error("scoped rollback");
+      })), /scoped rollback/);
+      assert.deepEqual(backend.readJson(firstPath), { revision: 1 });
+      assert.ok(backend.readRevision?.());
+    } finally { database.close(); }
   } finally {
     if (previousSqlitePath === undefined) delete process.env.MY_MATE_SQLITE_PATH;
     else process.env.MY_MATE_SQLITE_PATH = previousSqlitePath;

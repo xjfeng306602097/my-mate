@@ -2,6 +2,90 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { buildRuntimeWorkerJob } from "../src/runtime-protocol.js";
 import type { DispatchEnvelope } from "../src/types.js";
+import { spawn } from "node:child_process";
+import http from "node:http";
+import fs from "node:fs";
+import path from "node:path";
+import { activeTraceparent, withSessionLifecycleTrace } from "../src/lifecycle-tracing.js";
+import { resetTestRoot, TEST_ROOT } from "./helpers.js";
+
+test("Worker process exports execution spans under the dispatched W3C parent without task content", async () => {
+  resetTestRoot();
+  const bodies: string[] = [];
+  const collector = http.createServer((req, res) => {
+    let body = "";
+    req.on("data", chunk => { body += String(chunk); });
+    req.on("end", () => { bodies.push(body); res.end("{}"); });
+  });
+  await new Promise<void>(resolve => collector.listen(0, "127.0.0.1", resolve));
+  const address = collector.address();
+  assert.ok(address && typeof address !== "string");
+  try {
+    const jobs: ReturnType<typeof buildRuntimeWorkerJob>[] = [];
+    const parents: string[] = [];
+    for (const sessionId of ["worker-trace-one", "worker-trace-two"]) {
+      await withSessionLifecycleTrace({ workspace_id: "default", session_id: sessionId, metadata: {} }, "my_mate.dispatch_fixture", async () => {
+        parents.push(activeTraceparent()!);
+        jobs.push(buildRuntimeWorkerJob(buildEnvelope({ agent_runtime: "local", allowed_tools: [], allowed_skills: [],
+          intent: "PRIVATE_WORKER_INTENT", input_payload: { node_config: { deterministic_output: "PRIVATE_WORKER_OUTPUT" } } })));
+      });
+    }
+    assert.equal((jobs[0]!.trace_context as { traceparent?: string }).traceparent, parents[0], "dispatch must carry the active W3C parent into the actual Worker process");
+    const workspace = path.join(TEST_ROOT, "trace-worker");
+    fs.mkdirSync(workspace, { recursive: true });
+    const script = `import { runRuntimeWorkerJob } from '../runtime-worker/src/worker-runtime.ts';
+      import { shutdownRuntimeWorkerTracing } from '../runtime-worker/src/lifecycle-tracing.ts';
+      import fs from 'node:fs'; import path from 'node:path';
+      let input=''; for await(const chunk of process.stdin) input+=chunk;
+      const jobs=JSON.parse(input); const traces=[];
+      for(const job of jobs) traces.push((await runRuntimeWorkerJob(job)).evidence[0].trace);
+      await runRuntimeWorkerJob({...jobs[0],job_id:'failure-job'}, {emitEvidence(){throw new Error('PRIVATE_WORKER_EXCEPTION')}}).catch(()=>{});
+      const fixture=path.join(process.env.MY_MATE_WORKSPACE,'terminal.mjs');
+      fs.writeFileSync(fixture,"process.stdout.write(JSON.stringify({type:'turn_complete',status:process.argv[2]})+String.fromCharCode(10))");
+      for(const status of ['failed','cancelled']) {
+        process.env.MY_MATE_KIMI_COMMAND='"'+process.execPath+'" "'+fixture+'" '+status;
+        const result=await runRuntimeWorkerJob({...jobs[0],job_id:'reported-'+status,harness:{...jobs[0].harness,agent_runtime:'kimi'}});
+        if(result.events.at(-1).kind!=='worker.'+status) throw new Error('wrong terminal fixture outcome');
+      }
+      const invalid={...jobs[0],trace_context:{...jobs[0].trace_context,traceparent:'00-'+ '0'.repeat(32)+'-'+ '0'.repeat(16)+'-01'}};
+      traces.push((await runRuntimeWorkerJob(invalid)).evidence[0].trace);
+      await shutdownRuntimeWorkerTracing(); process.stdout.write(JSON.stringify(traces));`;
+    const output = await new Promise<string>((resolve, reject) => {
+      const child = spawn(process.execPath, ["--experimental-sqlite", "--import", "tsx", "--input-type=module", "-e", script], {
+        cwd: process.cwd(), windowsHide: true, stdio: ["pipe", "pipe", "pipe"],
+        env: { ...process.env, MY_MATE_WORKSPACE: workspace, OTEL_SERVICE_NAME: "", MY_MATE_TRACE_ENABLED: "1", OTEL_SDK_DISABLED: "false",
+          OTEL_EXPORTER_OTLP_TRACES_ENDPOINT: `http://127.0.0.1:${address.port}/v1/traces`, OTEL_EXPORTER_OTLP_ENDPOINT: "", OTEL_EXPORTER_OTLP_HEADERS: "", OTEL_EXPORTER_OTLP_TRACES_HEADERS: "" },
+      });
+      let stdout = "", stderr = "";
+      const timer = setTimeout(() => { child.kill(); reject(new Error("Worker trace process timed out")); }, 30_000);
+      child.stdout.on("data", chunk => { stdout += String(chunk); });
+      child.stderr.on("data", chunk => { stderr += String(chunk); });
+      child.on("error", reject);
+      child.on("close", code => { clearTimeout(timer); code === 0 ? resolve(stdout) : reject(new Error(`Worker trace process failed (${code}): ${stderr}`)); });
+      child.stdin.end(JSON.stringify(jobs));
+    });
+    const traces = JSON.parse(output) as Array<{ trace_id: string; span_id: string }>;
+    const exported = bodies.map(body => JSON.parse(body)).flatMap(body => body.resourceSpans.flatMap((resource: { scopeSpans: Array<{ spans: Array<Record<string, unknown>> }> }) => resource.scopeSpans.flatMap(scope => scope.spans)));
+    assert.equal(exported.length, 5, "two successful jobs, thrown failure and reported failure/cancellation export; invalid context never joins a trace");
+    for (let index = 0; index < parents.length; index++) {
+      const [, traceId, parentId] = parents[index]!.split("-");
+      const span = exported.find((item: Record<string, unknown>) => item.spanId === traces[index]!.span_id);
+      assert.ok(span);
+      assert.equal(span.traceId, traceId);
+      assert.equal(span.parentSpanId, parentId);
+      assert.equal(span.name, "my_mate.worker.execute");
+      assert.equal(traces[index]!.trace_id, traceId);
+    }
+    assert.notEqual(traces[0]!.trace_id, traces[1]!.trace_id);
+    assert.ok(exported.some((span: Record<string, unknown>) => (span.status as { code?: number })?.code === 2));
+    const terminalSpan = (jobId: string) => exported.find((span: Record<string, unknown>) => (span.attributes as Array<{ key: string; value: { stringValue?: string } }>).some(attribute => attribute.key === "my_mate.job_id" && attribute.value.stringValue === jobId));
+    assert.equal((terminalSpan("reported-failed")!.status as { code?: number })?.code, 2, "a normally returned failed HarnessResult must export an error span");
+    assert.ok((terminalSpan("reported-cancelled")!.attributes as Array<{ key: string; value: { stringValue?: string } }>).some(attribute => attribute.key === "my_mate.outcome" && attribute.value.stringValue === "cancelled"));
+    for (const secret of ["PRIVATE_WORKER_INTENT", "PRIVATE_WORKER_OUTPUT", "PRIVATE_WORKER_EXCEPTION"]) assert.equal(bodies.join("").includes(secret), false);
+  } finally {
+    await new Promise<void>((resolve, reject) => collector.close(error => error ? reject(error) : resolve()));
+  }
+});
 
 function buildEnvelope(overrides: Partial<DispatchEnvelope> = {}): DispatchEnvelope {
   return {

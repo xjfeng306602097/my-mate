@@ -11,7 +11,8 @@ export function renderWorkflowTiming(detail) {
   const rows = [["Workflow elapsed", timing.elapsed_ms], ["Agent run spans", timing.execution_span_ms],
     ["Decision windows", timing.gate_wait_ms], ["Execution / decision overlap", timing.execution_gate_overlap_ms],
     ["Unattributed", timing.unattributed_ms], ["Node execution spans", timing.phases?.node_ms],
-    ["Main coordination spans", timing.phases?.coordination_ms], ["Final delivery spans", timing.phases?.aggregation_ms]];
+    ["Main coordination spans", timing.phases?.coordination_ms], ["Final delivery spans", timing.phases?.aggregation_ms],
+    ["Longest dependency path: observed node work", timing.critical_path?.work_ms]];
   const coverage = ["complete", "partial", "unavailable"].includes(timing.coverage) ? timing.coverage : "unavailable";
   return `<details class="workflow-progress-inspector" data-workflow-timing><summary><strong>Workflow timing</strong><span>${formatDuration(timing.elapsed_ms)} · ${coverage} coverage</span></summary>
     <div class="workflow-progress-inspector-body"><dl class="sidebar-usage-list compact">${rows.map(([label, value]) => `<div><dt>${label}</dt><dd>${formatDuration(value)}</dd></div>`).join("")}</dl>

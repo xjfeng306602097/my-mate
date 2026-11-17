@@ -6,6 +6,18 @@ import { fileURLToPath } from "node:url";
 import { createProviderAdapterSession } from "../src/provider-adapters/registry.js";
 import type { HarnessEvidenceEvent, RuntimeAgentRuntime } from "../src/types.js";
 import { normalizeTerminalOutcome } from "@my-mate/shared-types/runtime-protocol";
+import { providerExecutionFailure } from "../src/provider-adapters/utils.js";
+
+test("native auth and TLS diagnostics retain recovery codes and redact credentials", () => {
+  for (const [diagnostic, code] of [["Error code: 401 - Invalid Authentication", "provider_authentication_required"],
+    ["HTTP 401 invalid API key", "provider_authentication_required"], ["unable to get local issuer certificate", "provider_certificate_untrusted"],
+    ["HTTP 429 rate_limit_error", "provider_rate_limited"]]) {
+    const error = providerExecutionFailure(new Error("Process exited"), `${diagnostic}; token=some-private-value`, { KIMI_API_KEY: "some-private-value" });
+    assert.equal((error as { code?: string }).code, code);
+    assert.doesNotMatch(error.message, /some-private-value/u);
+  }
+  assert.equal((providerExecutionFailure(Object.assign(new Error("policy"), { code: "policy_denied" }), "", {}) as { code?: string }).code, "policy_denied");
+});
 
 const testDir = path.dirname(fileURLToPath(import.meta.url));
 

@@ -1,4 +1,5 @@
-import { memoryPrincipalId, ownsUserMemory } from "./memory-identity.js";
+import { memoryPrincipalId } from "./memory-identity.js";
+import { memoryScopeMatches, sessionMemoryScopes } from "./memory-scope-policy.js";
 import { createHash } from "node:crypto";
 import { getMemorySettings } from "./memory-settings-store.js";
 import { activeCoreMemoryEntries, getCoreMemorySnapshot } from "./memory-snapshot-store.js";
@@ -72,11 +73,13 @@ export async function buildAutomaticMemoryRecallContext(
     const principalId = memoryPrincipalId(session)!;
     const taskWorkspace = getTaskWorkspace(session.session_id);
     const agentId = resolveBoundSessionAgentId(session);
+    const scopes = sessionMemoryScopes(session);
     const snapshot = getCoreMemorySnapshot(session.session_id, workspaceId);
     const coreEntries = snapshot ? activeCoreMemoryEntries(snapshot) : [];
     const snapshotIds = new Set(coreEntries.map((entry) => entry.memory_id));
     const cached = await searchMemoryRetrievalCached(
-      { query, workspaceId, principalId, agentId: agentId || undefined, limit: 20 },
+      { query, workspaceId, principalId, agentId: settings.scope_policy.agent_memory_enabled ? agentId || undefined : undefined,
+        projectId: settings.scope_policy.project_memory_enabled ? taskWorkspace?.project_id || null : null, limit: 20 },
       settings.automatic_recall.cache_ttl_seconds,
     );
     const result = cached.result;
@@ -98,12 +101,7 @@ export async function buildAutomaticMemoryRecallContext(
       .filter(({ memory }) => usableMemory(memory) && !snapshotIds.has(memory.memory_id))
       .filter(({ memory }) => !dismissed.some((item) => item.memory_id === memory.memory_id && item.memory_version === memory.version))
       .filter((hit) => scoreContent(hit.memory.content) > 0 || ("matched_by" in hit.evidence && Array.isArray(hit.evidence.matched_by) && hit.evidence.matched_by.includes("embedding") && "semantic_score" in hit.evidence && Number(hit.evidence.semantic_score) >= 0.78))
-      .filter(({ memory }) => {
-        if (memory.scope_kind === "workspace") return memory.scope_id === workspaceId;
-        if (memory.scope_kind === "user") return ownsUserMemory(memory.scope_id, principalId);
-        if (memory.scope_kind === "project") return !!taskWorkspace && memory.scope_id === taskWorkspace.project_id;
-        return settings.scope_policy.agent_memory_enabled && !!agentId && memory.scope_id === agentId;
-      })
+      .filter(({ memory }) => memoryScopeMatches(memory, scopes))
       .map((hit) => ({
         ...hit,
         workingSet: memoryWorkingSetScore({

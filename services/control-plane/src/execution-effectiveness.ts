@@ -1,4 +1,5 @@
 import type { RunRecord, SessionRecord } from "./types.js";
+import { samplePercentile } from "./lifecycle-trace-metrics.js";
 import { effectivenessRouteFromExecutionShape, executionShapeFromSessionMetadata, type ExecutionEffectivenessRouteKind } from "./execution-classification.js";
 
 export type ExecutionEffectivenessRoute = ExecutionEffectivenessRouteKind;
@@ -10,6 +11,9 @@ export interface ExecutionEffectivenessMetric {
   success_rate: number | null;
   rework_rate: number | null;
   average_duration_ms: number | null;
+  duration_ms_p50: number | null;
+  duration_ms_p95: number | null;
+  duration_observed_samples: number;
   average_tokens: number | null;
   human_intervention_rate: number | null;
   human_intervention_observed_samples: number;
@@ -77,7 +81,9 @@ export function buildExecutionEffectivenessComparison(
         .map((runId) => runById.get(runId))
         .filter((run): run is RunRecord => !!run),
     ].filter((run, index, all) => all.findIndex((candidate) => candidate.run_id === run.run_id) === index);
-    const terminalRun = linkedRuns.find((run) => ["completed", "failed", "cancelled"].includes(run.status));
+    const terminalRuns = linkedRuns.filter((run) => ["completed", "failed", "cancelled"].includes(run.status));
+    const terminalRun = terminalRuns.find(run => run.run_id === session.latest_run_id)
+      || terminalRuns.sort((a, b) => Date.parse(b.finished_at || b.updated_at) - Date.parse(a.finished_at || a.updated_at))[0];
     if (terminalRun) {
       bucket.terminal += 1;
       if (terminalRun.status === "completed") bucket.success += 1;
@@ -105,6 +111,8 @@ export function buildExecutionEffectivenessComparison(
       success_rate: bucket.terminal ? bucket.success / bucket.terminal : null,
       rework_rate: bucket.terminal ? bucket.rework / bucket.terminal : null,
       average_duration_ms: average(bucket.durations), average_tokens: average(bucket.tokens),
+      duration_ms_p50: samplePercentile(bucket.durations, 0.5), duration_ms_p95: samplePercentile(bucket.durations, 0.95),
+      duration_observed_samples: bucket.durations.length,
       human_intervention_rate: bucket.samples ? bucket.interventions / bucket.samples : null,
       human_intervention_observed_samples: bucket.interventionObserved,
       exit_reasons: bucket.reasons,
@@ -136,6 +144,7 @@ export function evaluateExecutionEffectivenessDataQuality(
       if (metric.samples < minimumSamples) reasons.push('insufficient_samples');
       if (metric.terminal_samples !== metric.samples) reasons.push('non_terminal_samples');
       if (metric.average_duration_ms === null) reasons.push('duration_unavailable');
+      if (metric.duration_observed_samples !== metric.terminal_samples) reasons.push('duration_data_incomplete');
       if (metric.average_tokens === null) reasons.push('tokens_unavailable');
       if (metric.human_intervention_rate === null || metric.human_intervention_observed_samples !== metric.samples) reasons.push('intervention_data_unavailable');
       if (Object.values(metric.exit_reasons).reduce((total, count) => total + count, 0) !== metric.terminal_samples) {

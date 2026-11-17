@@ -16,6 +16,10 @@ export interface ConversationCommand {
   provider_connection_id?: string;
   model?: string;
   target_artifact_id?: string;
+  /** A new interactive message may join the durable queue if a turn wins the lease. */
+  queue_if_busy?: boolean;
+  mode?: "follow_up" | "steer";
+  target_request_id?: string;
 }
 export type InboxStatus = "queued" | "dispatching" | "completed" | "cancelled" | "recovery_required";
 export interface ConversationInboxItem {
@@ -41,6 +45,7 @@ export function conversationRequestDigest(command: ConversationCommand): string 
     provider_connection_id: command.provider_connection_id ?? null,
     model: command.model ?? null,
     target_artifact_id: command.target_artifact_id ?? null,
+    ...(command.mode === "steer" ? { mode: "steer", target_request_id: command.target_request_id ?? null } : {}),
   }), "utf8").digest("hex");
 }
 
@@ -96,10 +101,14 @@ export function enqueueConversationInbox(sessionId: string, command: Conversatio
     if (count.n >= 100) throw new Error("This session already has 100 pending messages.");
     const previous = db.prepare("SELECT request_id FROM conversation_inbox WHERE workspace_id=? AND session_id=? AND status NOT IN ('completed','cancelled') ORDER BY sequence DESC LIMIT 1").get(workspaceId, sessionId) as { request_id: string } | undefined;
     const lease = getConversationTurnLease(workspaceId, sessionId);
+    if (command.mode === "steer" && (!command.target_request_id || !isConversationTurnLeaseActive(lease)
+      || lease?.request_id !== command.target_request_id || lease.cancel_requested_at || command.target_artifact_id)) {
+      throw Object.assign(new Error("Steering requires the matching active turn; review saved state if the turn has ended."), { code: "steering_target_inactive" });
+    }
     const predecessor = previous?.request_id || (isConversationTurnLeaseActive(lease) ? lease?.request_id : null) || null;
     const now = new Date().toISOString();
-    db.prepare(`INSERT INTO conversation_inbox(workspace_id,session_id,request_id,request_digest,command_json,context_json,status,queued_at,updated_at,predecessor_request_id)
-      VALUES(?,?,?,?,?,?,'queued',?,?,?)`).run(workspaceId, sessionId, command.request_id, digest, JSON.stringify(command), JSON.stringify(context), now, now, predecessor);
+    db.prepare(`INSERT INTO conversation_inbox(workspace_id,session_id,request_id,request_digest,command_json,context_json,status,queued_at,updated_at,predecessor_request_id,lease_id)
+      VALUES(?,?,?,?,?,?,'queued',?,?,?,?)`).run(workspaceId, sessionId, command.request_id, digest, JSON.stringify(command), JSON.stringify(context), now, now, predecessor, command.mode === "steer" ? lease!.lease_id : null);
     return item(db.prepare("SELECT * FROM conversation_inbox WHERE workspace_id=? AND session_id=? AND request_id=?").get(workspaceId, sessionId, command.request_id))!;
   }));
 }
@@ -122,6 +131,7 @@ export function conversationInboxHeads(): ConversationInboxItem[] {
 }
 
 export function claimConversationInbox(entry: ConversationInboxItem, leaseId: string): boolean {
+  if (entry.command.mode === "steer") return false;
   return withInbox((db) => db.transaction(() => {
     db.prepare(`UPDATE conversation_inbox SET status='dispatching',lease_id=?,updated_at=?
       WHERE sequence=? AND status='queued' AND NOT EXISTS (SELECT 1 FROM conversation_inbox p
@@ -156,6 +166,7 @@ export function cancelConversationInbox(workspaceId: string, sessionId: string, 
 }
 
 export function publicInboxItem(entry: ConversationInboxItem) {
-  return { ...entry.command, queue_id: entry.request_id, queued_at: entry.queued_at,
+  const internal = entry.request_id.startsWith("dag-coordination:");
+  return { ...entry.command, ...(internal ? { internal: true, content: "My Mate is reviewing Agent progress." } : {}), queue_id: entry.request_id, queued_at: entry.queued_at,
     delivery_state: entry.status, server_accepted: true, last_error: entry.last_error };
 }

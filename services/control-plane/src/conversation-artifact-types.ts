@@ -52,4 +52,5 @@ export interface ParsedSpreadsheet {
   sheetName: string;
   columns: string[];
   rows: SpreadsheetCell[][];
+  sheets?: ParsedSpreadsheet[];
 }

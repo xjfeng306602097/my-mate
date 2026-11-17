@@ -20,7 +20,7 @@ import type {
 } from "./types.js";
 import { isPlainObject, nowIso } from "./utils.js";
 import { parseParallelJoinIntent } from "./dag-intent-topology.js";
-import { hasCountedAgentAssignmentRequest, hasExplicitAgentFanOutRequest, hasFocusedAgentDelegationRequest, hasMultiAgentDelegationRequest, withoutNegatedReviewRequests } from "./orchestration-signals.js";
+import { hasCountedAgentAssignmentRequest, hasExplicitAgentFanOutRequest, hasFocusedAgentDelegationRequest, hasMultiAgentDelegationRequest, withoutNegatedReviewRequests, hasExecutionProposalConfirmationRequest } from "./orchestration-signals.js";
 import { executionShapeFromDecisionParts } from "./execution-classification.js";
 
 export const EXECUTION_SHAPE_POLICY_VERSION = "execution-shape-policy-v1";
@@ -81,7 +81,7 @@ const EXPLICIT_ORCHESTRATION_ACTION_PATTERN = /(?:\b(?:create|draft|propose|run|
 const EXPLICIT_SINGLE_AGENT_PATTERN = /\b(?:single[- ]agent|solo agent|independently complete|without delegation|without delegating|do not delegate)\b|(?:\u72ec\u7acb\u5b8c\u6210|\u5355\u72ec\u5b8c\u6210|\u4ec5\u7531\u4e3b\s*agent\u5b8c\u6210|\u53ea\u7531\u4e3b\s*agent\u5b8c\u6210|\u4e0d\u8981\u59d4\u6d3e(?:\u5b50)?\s*agent)/iu;
 const ORCHESTRATION_TOPIC_ANALYSIS_PATTERN = /(?:\b(?:compare|contrast|benchmark|analy[sz]e|evaluate|review|explain|study|research|score|audit)\b[\s\S]{0,160}\b(?:multi[- ]agent|agent harness|agent orchestration|agent collaboration|workflow architecture)\b[\s\S]{0,120}\b(?:architecture|trade[- ]offs?|cost|tokens?|protocol|recovery|verification|acceptance)\b|(?:\u6bd4\u8f83|\u5bf9\u6bd4|\u8c03\u7814|\u7814\u7a76|\u5206\u6790|\u8bc4\u4f30|\u5ba1\u67e5|\u8bc4\u5206|\u5ba1\u8ba1|\u68b3\u7406|\u89e3\u91ca).{0,160}(?:\u591a\s*agent|\u591a\u667a\u80fd\u4f53|agent\s*(?:harness|\u7f16\u6392|\u534f\u540c)|\u667a\u80fd\u4f53\u7f16\u6392).{0,120}(?:\u67b6\u6784|\u53d6\u820d|\u6210\u672c|token|\u4ee4\u724c|\u534f\u8bae|\u6062\u590d|\u9a8c\u6536|\u9a8c\u8bc1|\u534f\u4f5c))/iu;
 const EXPLICIT_PARALLEL_AGENT_PATTERN = /(?:\b(?:parallel|concurrent|fan.?out)\b.{0,48}\b(?:\d+|two|three|four|five|six|seven|eight|nine|ten)\s+(?:(?:[\p{L}\p{N}_-]+)\s+){0,3}(?:agents?|workers?)\b|\b(?:\d+|two|three|four|five|six|seven|eight|nine|ten)\s+(?:(?:[\p{L}\p{N}_-]+)\s+){0,3}(?:agents?|workers?)\b.{0,48}\b(?:parallel|concurrent|fan.?out)\b|(?:\u5e76\u884c|\u5e76\u53d1|\u540c\u65f6|\u591a\u8def).{0,24}(?:\u5f00|\u542f|\u8fd0\u884c|\u8c03\u7528|\u59d4\u6d3e).{0,12}\d+\s*(?:\u4e2a|\u8def)?\s*(?:agent|\u5b50\s*agent|\u5de5\u4f5c\u8005))/iu;
-const NEGATED_ORCHESTRATION_PATTERN = /(?:\b(?:do not|don't|never|without|avoid)\s+(?:(?:creat(?:e|ing)|start(?:ing)?|run(?:ning)?|execut(?:e|ing)|us(?:e|ing)|build(?:ing)?|submit(?:ting)?|call(?:ing)?)\s+)?(?:(?:a|an|the|any|new|another|durable|multi-agent|execution)\s+){0,4}(?:dag(?:_propose)?|workflow|orchestrat(?:e|ion))\b|(?:不(?:要)?|无需|不需要|禁止|勿)\s*(?:(?:再|额外|自动|实际)\s*)?(?:(?:创建|生成|启动|运行|执行|使用|提交|调用)\s*)?(?:(?:新的?|一个|任何|额外的?|持久的?|可审批的?)\s*){0,3}(?:dag(?:_propose)?\b|workflow\b|orchestrat(?:e|ion)\b|工作流|编排|流程图|持续任务流程))/iu;
+const NEGATED_ORCHESTRATION_PATTERN = /(?:\b(?:do not|don't|never|without|avoid)\s+(?:(?:creat(?:e|ing)|start(?:ing)?|run(?:ning)?|execut(?:e|ing)|us(?:e|ing)|build(?:ing)?|submit(?:ting)?|call(?:ing)?)\s+)?(?:(?:a|an|the|any|new|another|durable|multi-agent|execution)\s+){0,4}(?:dag(?:_propose)?|workflow|orchestrat(?:e|ion))\b|(?:不(?:要)?|无需|不需要|禁止|勿)\s*(?:(?:再|额外|自动|实际)\s*)?(?:(?:创建|新建|重建|重跑|生成|启动|运行|执行|使用|提交|调用)\s*(?:或|和|与|、)?\s*){0,3}(?:(?:新的?|一个|任何|额外的?|持久的?|可审批的?)\s*){0,3}(?:dag(?:_propose)?\b|workflow\b|orchestrat(?:e|ion)\b|工作流|编排|流程图|持续任务流程))/iu;
 const PROPOSAL_CONFIRMATION_PATTERN = /(?:\b(?:reviewable|review)\s+(?:execution\s+)?proposal\b[\s\S]{0,96}\b(?:wait|await|pending)\b[\s\S]{0,32}\b(?:my\s+)?confirmation\b|\b(?:wait|await|pending)\b[\s\S]{0,32}\b(?:my\s+)?confirmation\b[\s\S]{0,96}\b(?:reviewable|review)\s+(?:execution\s+)?proposal\b|(?:\u53ef\u5ba1\u9605|\u5f85\u5ba1\u6838|\u8bc4\u5ba1).{0,32}(?:\u65b9\u6848|\u8ba1\u5212).{0,48}(?:\u7b49\u5f85|\u5f85).{0,16}(?:\u6211|\u4eba\u5de5)?.{0,12}(?:\u786e\u8ba4|\u5ba1\u6279|\u6279\u51c6))/iu;
 const DISCUSSION_ONLY_PATTERN = /(?:\b(?:just|only)\s+(?:discuss|explain|compare)\b|\b(?:do not|don't|never)\s+(?:create|draft|propose|run|execute|start)\b[\s\S]{0,64}\b(?:just|only)\s+(?:discuss|explain|compare)\b|(?:\u53ea|\u4ec5)\s*(?:\u60f3|\u9700\u8981)?(?:\u8ba8\u8bba|\u4e86\u89e3|\u89e3\u91ca|\u6bd4\u8f83)|(?:\u4e0d\u6267\u884c|\u4e0d\u8fd0\u884c).{0,24}(?:\u53ea|\u4ec5).{0,16}(?:\u8ba8\u8bba|\u4e86\u89e3|\u89e3\u91ca|\u6bd4\u8f83))/iu;
 const WORKFLOW_REFERENCE_ONLY_PATTERN = /(?:\b(?:my|our|existing|current|this|that)\s+(?:workflow|orchestration)\b|(?:\u6211\u7684|\u6211\u4eec\u7684|\u73b0\u6709|\u5df2\u6709|\u5f53\u524d|\u8fd9\u4e2a|\u8be5)\s*(?:\u5de5\u4f5c\u6d41|\u7f16\u6392)|(?:\u901a\u8fc7|\u57fa\u4e8e)\s*(?:\u6211\u7684|\u73b0\u6709|\u5df2\u6709)?\s*(?:\u5de5\u4f5c\u6d41|workflow))/iu;
@@ -246,7 +246,8 @@ function collectSignals(input: {
     scores.durable_dag += 30;
     rationale.push("The task requests independent review or a human approval boundary.");
   }
-  if (PROPOSAL_CONFIRMATION_PATTERN.test(value)) {
+  // Source bodies may contain imperative sentences without authorizing their execution.
+  if (PROPOSAL_CONFIRMATION_PATTERN.test(value) || hasExecutionProposalConfirmationRequest(value)) {
     signals.push("proposal_confirmation_gate");
     scores.durable_dag += 50;
     rationale.push("The user requests a reviewable Proposal that waits for confirmation.");

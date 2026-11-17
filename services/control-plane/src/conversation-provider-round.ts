@@ -1,4 +1,6 @@
 import { createInlineToolCallStreamFilter, parseInlineToolCalls } from "./provider-inline-tool-calls.js";
+import { lifecycleEvent } from "./lifecycle-tracing.js";
+import { traceProviderRound } from "./conversation-provider-tracing.js";
 
 import { resolveProviderModelLimits } from "./provider-connection-store.js";
 
@@ -59,7 +61,47 @@ function anthropicRequestParts(
   return anthropicPromptCacheEnabled(connection) ? anthropicCachedRequestParts(system, messages) : { system, messages };
 }
 
-export async function streamProviderRound(input: {
+export function streamProviderRound(input: Parameters<typeof streamProviderRoundImpl>[0]): Promise<ProviderRoundResult> {
+  const started = performance.now();
+  const timing: NonNullable<ProviderRoundResult["stream_timing"]> = {
+    first_content_ms: null, first_reasoning_ms: null, stream_callback_ms: 0, stream_chunks: 0, stream_characters: 0,
+  };
+  const callback = async (execute: () => void | Promise<void>) => {
+    const start = performance.now();
+    try { await execute(); } finally { timing.stream_callback_ms += performance.now() - start; }
+  };
+  return traceProviderRound(input, async () => {
+    try {
+      const result = await streamProviderRoundImpl({ ...input,
+        onDelta: async text => {
+          if (text && timing.first_content_ms === null) {
+            timing.first_content_ms = performance.now() - started;
+            lifecycleEvent("gen_ai.first_output");
+          }
+          timing.stream_chunks++;
+          timing.stream_characters += text.length;
+          await callback(() => input.onDelta(text));
+        },
+        onReasoningDelta: async text => {
+          if (text && timing.first_reasoning_ms === null) {
+            timing.first_reasoning_ms = performance.now() - started;
+            lifecycleEvent("gen_ai.first_reasoning");
+          }
+          await callback(() => input.onReasoningDelta?.(text));
+        },
+      });
+      return { ...result, stream_timing: timing };
+    } catch (error) {
+      if (error && typeof error === "object") Object.assign(error, { provider_stream_timing: timing });
+      throw error;
+    } finally {
+      lifecycleEvent("my_mate.stream.timing", Object.fromEntries(Object.entries(timing)
+        .filter(([, value]) => value !== null).map(([key, value]) => [`my_mate.${key}`, value!])));
+    }
+  });
+}
+
+async function streamProviderRoundImpl(input: {
   connection: ProviderConnectionRecord;
   apiKey: string;
   sessionId: string;
@@ -80,6 +122,10 @@ export async function streamProviderRound(input: {
   omitRequiredToolChoice?: boolean;
   firstResponseTimeoutMs: number;
   maxOutputTokens?: number;
+  /** Finalization rounds ask thinking-mode models (DeepSeek) to skip reasoning; retried once without it on a 4xx. */
+  disableThinking?: boolean;
+  /** Fired when the stream starts producing a tool call (used to avoid aborting a round that already committed to one). */
+  onToolCallActivity?: () => void;
   onToolSchema?: (names: string[], tokens: number, preparationMs: number) => void;
 }): Promise<ProviderRoundResult> {
   const tools = providerRequestTools(input);
@@ -338,8 +384,10 @@ export async function streamProviderRound(input: {
       ? input.requiredToolName
       : null;
     let forceCheckpointEvidence = false;
+    let thinkingDisabledSent = input.disableThinking === true && isDeepSeekThinkingModel(input.model, input.connection.provider);
     const requestBody = (compatibilityMode = false, omitRequiredToolChoice = input.omitRequiredToolChoice === true) => ({
         model: input.model,
+        ...(thinkingDisabledSent ? { thinking: { type: "disabled" } } : {}),
         max_tokens: descriptor?.max_output_tokens
           ? Math.min(modelLimits.max_output_tokens, descriptor.max_output_tokens)
           : modelLimits.max_output_tokens,
@@ -377,6 +425,14 @@ export async function streamProviderRound(input: {
         signal: conversationSignal(input.signal),
       }, input.firstResponseTimeoutMs);
     response = await sendRequest(false, requiredToolChoiceOmitted);
+    if (!response.ok && thinkingDisabledSent && response.status >= 400 && response.status < 500 &&
+      response.status !== 401 && response.status !== 403 && response.status !== 429) {
+      // The per-request thinking switch is not guaranteed by every gateway.
+      // Retry the same finalization request once without it.
+      compatibilityRetries += 1;
+      thinkingDisabledSent = false;
+      response = await sendRequest(false, requiredToolChoiceOmitted);
+    }
     if (!response.ok && input.requiredToolName && !requiredToolChoiceOmitted && await rejectsThinkingToolChoice(response)) {
       compatibilityRetries += 1;
       requiredToolChoiceOmitted = true;
@@ -430,6 +486,7 @@ export async function streamProviderRound(input: {
         const fn = raw.function && typeof raw.function === "object" && !Array.isArray(raw.function)
           ? raw.function as Record<string, unknown>
           : {};
+        input.onToolCallActivity?.();
         const existing = toolCallParts.get(index) || { id: "", name: "", argumentsJson: "" };
         if (typeof raw.id === "string") existing.id = raw.id;
         if (typeof fn.name === "string") existing.name += fn.name;
@@ -508,7 +565,11 @@ export async function streamProviderRound(input: {
   };
 }
 
-export async function generateProviderRound(input: {
+export function generateProviderRound(input: Parameters<typeof generateProviderRoundImpl>[0]): Promise<ProviderRoundResult> {
+  return traceProviderRound(input, () => generateProviderRoundImpl(input));
+}
+
+async function generateProviderRoundImpl(input: {
   connection: ProviderConnectionRecord;
   apiKey: string;
   sessionId: string;
@@ -526,6 +587,10 @@ export async function generateProviderRound(input: {
   omitRequiredToolChoice?: boolean;
   firstResponseTimeoutMs: number;
   maxOutputTokens?: number;
+  /** Finalization rounds ask thinking-mode models (DeepSeek) to skip reasoning; retried once without it on a 4xx. */
+  disableThinking?: boolean;
+  /** Fired when the stream starts producing a tool call (used to avoid aborting a round that already committed to one). */
+  onToolCallActivity?: () => void;
   onToolSchema?: (names: string[], tokens: number, preparationMs: number) => void;
 }): Promise<ProviderRoundResult> {
   const tools = providerRequestTools(input);
@@ -602,8 +667,10 @@ export async function generateProviderRound(input: {
       ? input.requiredToolName
       : null;
     const requestUrl = providerUrl(input.connection.base_url!, "/v1/chat/completions");
+    let thinkingDisabledSent = input.disableThinking === true && isDeepSeekThinkingModel(input.model, input.connection.provider);
     const requestBody = (omitRequiredToolChoice = input.omitRequiredToolChoice === true) => ({
         model: input.model,
+        ...(thinkingDisabledSent ? { thinking: { type: "disabled" } } : {}),
         max_tokens: modelLimits.max_output_tokens,
         messages: openAiMessages([
           { role: "system", content: input.system },
@@ -632,7 +699,12 @@ export async function generateProviderRound(input: {
     }, input.firstResponseTimeoutMs);
     let requiredToolChoiceOmitted = input.omitRequiredToolChoice === true;
     response = await sendRequest(requiredToolChoiceOmitted);
-    let compatibilityRetries = 0;
+    if (!response.ok && thinkingDisabledSent && response.status >= 400 && response.status < 500 &&
+      response.status !== 401 && response.status !== 403 && response.status !== 429) {
+      compatibilityRetries += 1;
+      thinkingDisabledSent = false;
+      response = await sendRequest(requiredToolChoiceOmitted);
+    }
     if (!response.ok && input.requiredToolName && !requiredToolChoiceOmitted && await rejectsThinkingToolChoice(response)) {
       compatibilityRetries += 1;
       requiredToolChoiceOmitted = true;

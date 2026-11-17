@@ -6,7 +6,7 @@
   "description": "Research a current topic with bounded search, source inspection, and an evidence-based synthesis.",
   "category": "research",
   "risk_level": "T1",
-  "allowed_tools": ["web_search", "web_fetch", "browser_navigate", "browser_snapshot"],
+  "allowed_tools": ["web_search", "web_fetch", "browser_navigate", "browser_snapshot", "browser_close"],
   "required_capabilities": ["web_search", "web_fetch"],
   "permission_scopes": ["network.public.read"],
   "activation_keywords": ["research", "latest", "current", "trend", "调查", "研究", "最新", "趋势", "热度"],

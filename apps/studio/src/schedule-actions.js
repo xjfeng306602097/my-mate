@@ -80,12 +80,12 @@ export function createScheduleActions(dependencies) {
         state.notice = "Task cancelled. Saved progress is retained.";
       }
       if (changed || restored) render();
-      if (runs.every(terminal)) {
+      if (watch.runId && runs.every(terminal)) {
         if (watch.sessionId && state.workspaceDetail?.session?.session_id === watch.sessionId) await loadSessionWorkspace(watch.sessionId, false);
         if (current(watch)) { await loadInbox(false); if (current(watch)) render(); }
         return;
       }
-      watch.delay = changed ? 1000 : Math.min(5000, watch.delay * 2);
+      watch.delay = runs.every(terminal) ? 5000 : changed ? 1000 : Math.min(5000, watch.delay * 2);
     } catch (error) {
       if (!current(watch) || watch.abort.signal.aborted) return;
       watch.error = error.message || "Task status could not be refreshed.";

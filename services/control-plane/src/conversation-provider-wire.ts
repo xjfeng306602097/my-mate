@@ -357,6 +357,13 @@ export function throwIfProviderStreamError(event: Record<string, unknown>): void
 }
 
 export interface ProviderRoundResult {
+  stream_timing?: {
+    first_content_ms: number | null;
+    first_reasoning_ms: number | null;
+    stream_callback_ms: number;
+    stream_chunks: number;
+    stream_characters: number;
+  };
   text: string;
   responseModel: string | null;
   inputTokens: number | null;

@@ -1,6 +1,7 @@
 import { memoryPrincipalId, ownsUserMemory } from "./memory-identity.js";
 import { createHash } from "node:crypto";
-import { spawnSync } from "node:child_process";
+import { execFile } from "node:child_process";
+import { promisify } from "node:util";
 import fs from "node:fs";
 import path from "node:path";
 import {
@@ -80,6 +81,8 @@ export interface MemoryRetrievalSearchInput {
   principalId?: string;
   /** Trusted runtime identity. Omit to exclude Agent-scoped memory. */
   agentId?: string;
+  /** Automatic recall supplies a project or null; omitted keeps explicit cross-project search available. */
+  projectId?: string | null;
   scopeKind?: MemoryScopeKind;
   scopeId?: string;
   kind?: MemoryKind;
@@ -181,6 +184,32 @@ function rawMemories(workspaceId?: string): MemoryRecord[] {
   );
 }
 
+function memoryReader(): typeof rawMemories {
+  // Request-local only: callers may mutate returned records, and storage can
+  // change while Python or an embedding Provider is running.
+  let snapshot: {
+    storage: ReturnType<typeof getJsonStorageBackend>;
+    directory: string;
+    database: string | undefined;
+    workspaceId: string | undefined;
+    revision: string;
+    records: MemoryRecord[];
+  } | undefined;
+  return (workspaceId) => {
+    const storage = getJsonStorageBackend();
+    const revision = storage.readRevision?.();
+    const database = process.env.MY_MATE_SQLITE_PATH;
+    if (revision && snapshot?.revision === revision && snapshot.storage === storage && snapshot.directory === MEMORIES_DIR &&
+      snapshot.database === database && snapshot.workspaceId === workspaceId) return snapshot.records;
+    snapshot = undefined;
+    const records = rawMemories(workspaceId);
+    if (revision && storage === getJsonStorageBackend() && revision === storage.readRevision?.()) {
+      snapshot = { storage, directory: MEMORIES_DIR, database, workspaceId, revision, records };
+    }
+    return records;
+  };
+}
+
 export function appendMemoryRetrievalJournal(record: MemoryRecord): void {
   invalidateRetrievalCache();
   fs.mkdirSync(MEMORY_RETRIEVAL_INDEX_DIR, { recursive: true });
@@ -204,9 +233,23 @@ export function rebuildMemoryRetrievalIndex(): number {
   return records.length;
 }
 
-function detectPython(): string {
+const execFileAsync = promisify(execFile);
+const pythonExecutables = new Map<string, Promise<string>>();
+const indexRequests = new Map<string, Promise<void>>();
+
+async function detectPython(): Promise<string> {
   const configured = process.env.MY_MATE_STORAGE_PYTHON?.trim();
   if (configured) return configured;
+  const key = process.env.LOCALAPPDATA || "";
+  const existing = pythonExecutables.get(key);
+  if (existing) return existing;
+  const detection = discoverPython();
+  pythonExecutables.set(key, detection);
+  try { return await detection; }
+  catch (error) { pythonExecutables.delete(key); throw error; }
+}
+
+async function discoverPython(): Promise<string> {
   const candidates = process.platform === "win32"
     ? [
         ...["Python313", "Python312", "Python311", "Python310"].map((version) =>
@@ -219,8 +262,10 @@ function detectPython(): string {
     : ["python3", "python"];
   for (const candidate of candidates) {
     if (path.isAbsolute(candidate) && !fs.existsSync(candidate)) continue;
-    const probe = spawnSync(candidate, ["--version"], { encoding: "utf-8", windowsHide: true });
-    if (probe.status === 0) return candidate;
+    try {
+      await execFileAsync(candidate, ["--version"], { encoding: "utf-8", windowsHide: true, timeout: 2_000 });
+      return candidate;
+    } catch { /* Try the next installed interpreter. */ }
   }
   throw new Error("Memory retrieval requires Python 3 with SQLite FTS5 support.");
 }
@@ -247,36 +292,60 @@ function ensureJournal(): boolean {
   return true;
 }
 
-function runLocalIndex(request: Record<string, unknown>): LocalIndexResponse {
-  const result = spawnSync(detectPython(), ["-X", "utf8", helperPath()], {
-    encoding: "utf-8",
-    input: JSON.stringify({
+async function runLocalIndex(request: Record<string, unknown>, signal: AbortSignal): Promise<LocalIndexResponse> {
+  const command = await detectPython();
+  signal.throwIfAborted();
+  let stdout: string;
+  try {
+    const execution = execFileAsync(command, ["-X", "utf8", helperPath()], {
+      encoding: "utf-8", windowsHide: true, maxBuffer: 8 * 1024 * 1024, signal,
+      env: { ...process.env, PYTHONUTF8: "1", PYTHONIOENCODING: "utf-8" },
+    });
+    execution.child.stdin!.on("error", () => { /* The process result reports early exit or timeout. */ });
+    execution.child.stdin!.end(JSON.stringify({
       ...request,
       journal_fingerprint: journalFingerprint(),
       db_path: databasePath(),
       journal_path: journalPath(),
-    }),
-    windowsHide: true,
-    maxBuffer: 8 * 1024 * 1024,
-    env: { ...process.env, PYTHONUTF8: "1", PYTHONIOENCODING: "utf-8" },
-  });
-  if (result.error || result.status !== 0) {
-    throw new Error(result.error?.message || result.stderr.trim() || "Memory retrieval index failed.");
+    }));
+    ({ stdout } = await execution);
+  } catch (error) {
+    if (signal.aborted) throw signal.reason;
+    if ((error as { killed?: boolean }).killed && (error as NodeJS.ErrnoException).code !== "ERR_CHILD_PROCESS_STDIO_MAXBUFFER") {
+      throw Object.assign(new Error("Memory retrieval helper timed out."), { code: "memory_retrieval_timeout" });
+    }
+    throw error;
   }
-  const response = JSON.parse(result.stdout) as LocalIndexResponse;
+  const response = JSON.parse(stdout) as LocalIndexResponse;
   if (!response.ok) throw new Error(response.error || "Memory retrieval index failed.");
   return response;
 }
 
-function executeLocalIndex(request: Record<string, unknown>): { response: LocalIndexResponse; rebuilt: boolean } {
-  let rebuilt = ensureJournal();
-  try {
-    return { response: runLocalIndex(request), rebuilt };
-  } catch {
-    rebuildMemoryRetrievalIndex();
-    rebuilt = true;
-    return { response: runLocalIndex(request), rebuilt };
-  }
+async function executeLocalIndex(request: Record<string, unknown>, forceRebuild = false): Promise<{ response: LocalIndexResponse; rebuilt: boolean }> {
+  // SQLite synchronization/rebuild is single-writer per derived index. Waiting
+  // callers yield to HTTP, Provider streams and cancellation callbacks.
+  const key = databasePath();
+  const controller = new AbortController();
+  const timeoutError = () => Object.assign(new Error("Memory retrieval timed out."), { code: "memory_retrieval_timeout" });
+  const timeout = Math.max(100, Math.min(120_000, Number(process.env.MY_MATE_MEMORY_RETRIEVAL_TIMEOUT_MS) || 30_000));
+  const timer = setTimeout(() => controller.abort(timeoutError()), timeout);
+  const deadline = new Promise<never>((_resolve, reject) => controller.signal.addEventListener("abort", () => reject(controller.signal.reason), { once: true }));
+  const execution = (indexRequests.get(key) || Promise.resolve()).then(async () => {
+    controller.signal.throwIfAborted();
+    let rebuilt = forceRebuild ? (rebuildMemoryRetrievalIndex(), true) : ensureJournal();
+    try { return { response: await runLocalIndex(request, controller.signal), rebuilt }; }
+    catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "memory_retrieval_timeout") throw error;
+      rebuildMemoryRetrievalIndex();
+      rebuilt = true;
+      controller.signal.throwIfAborted();
+      return { response: await runLocalIndex(request, controller.signal), rebuilt };
+    }
+  });
+  const settled = execution.then(() => {}, () => {});
+  indexRequests.set(key, settled);
+  void settled.then(() => { if (indexRequests.get(key) === settled) indexRequests.delete(key); });
+  return Promise.race([execution, deadline]).finally(() => clearTimeout(timer));
 }
 
 function currentlyValid(record: MemoryRecord, timestamp: string): boolean {
@@ -287,14 +356,15 @@ function currentlyValid(record: MemoryRecord, timestamp: string): boolean {
   return true;
 }
 
-function visibleRecords(input: MemoryRetrievalSearchInput, workspaceId: string, principalId: string): MemoryRecord[] {
+function visibleRecords(input: MemoryRetrievalSearchInput, workspaceId: string, principalId: string, records: MemoryRecord[]): MemoryRecord[] {
   const timestamp = nowIso();
-  return rawMemories(workspaceId)
+  return records
     .filter((record) => record.workspace_id === workspaceId)
     .filter((record) => currentlyValid(record, timestamp))
     .filter((record) => record.sensitivity !== "restricted")
     .filter((record) => record.scope_kind !== "user" || ownsUserMemory(record.scope_id, principalId))
     .filter((record) => record.scope_kind !== "agent" || Boolean(input.agentId) && record.scope_id === input.agentId)
+    .filter((record) => input.projectId === undefined || record.scope_kind !== "project" || record.scope_id === input.projectId)
     .filter((record) => record.sensitivity !== "private" || (record.scope_kind === "user" && ownsUserMemory(record.scope_id, principalId)))
     .filter((record) => !input.scopeKind || record.scope_kind === input.scopeKind)
     .filter((record) => !input.scopeId || record.scope_id === input.scopeId)
@@ -404,7 +474,7 @@ function privateMemoryRanks(query: string, records: MemoryRecord[]): {
   };
 }
 
-async function searchMemoryRetrievalInternal(input: MemoryRetrievalSearchInput): Promise<MemoryRetrievalResult> {
+async function searchMemoryRetrievalInternal(input: MemoryRetrievalSearchInput, readMemories: typeof rawMemories): Promise<MemoryRetrievalResult> {
   const activeWorkspaceId = getActiveWorkspaceId();
   const workspaceId = input.workspaceId || activeWorkspaceId || "default";
   if (activeWorkspaceId && input.workspaceId && input.workspaceId !== activeWorkspaceId) {
@@ -418,28 +488,28 @@ async function searchMemoryRetrievalInternal(input: MemoryRetrievalSearchInput):
     workspace_id: workspaceId,
     principal_id: principalId,
     agent_id: input.agentId || null,
+    ...(input.projectId === undefined ? {} : { project_id: input.projectId }),
     scope_kind: input.scopeKind || null,
     scope_id: input.scopeId || null,
     kind: input.kind || null,
     limit: 500,
   };
-  let indexed = executeLocalIndex(request);
-  let records = visibleRecords(input, workspaceId, principalId);
+  let indexed = await executeLocalIndex(request);
+  let records = visibleRecords(input, workspaceId, principalId, readMemories(workspaceId));
   let recordMap = new Map(records.map((record) => [record.memory_id, record]));
   const stale = (indexed.response.hits || []).some((hit) => {
     const record = recordMap.get(hit.memory_id);
     return !record || record.version !== hit.version || canonicalDigest(record) !== hit.digest;
   });
   if (stale) {
-    rebuildMemoryRetrievalIndex();
-    indexed = { response: runLocalIndex(request), rebuilt: true };
-    records = visibleRecords(input, workspaceId, principalId);
+    indexed = await executeLocalIndex(request, true);
+    records = visibleRecords(input, workspaceId, principalId, readMemories(workspaceId));
     recordMap = new Map(records.map((record) => [record.memory_id, record]));
   }
   const embedding = await embeddingRanks(input.query, records);
   // Embedding can await external I/O. A record deleted, expired or rebound
   // while it was in flight must not be returned with its earlier visibility.
-  const currentRecords = new Map(visibleRecords(input, workspaceId, principalId).map((record) => [record.memory_id, record]));
+  const currentRecords = new Map(visibleRecords(input, workspaceId, principalId, readMemories(workspaceId)).map((record) => [record.memory_id, record]));
   const privateMemory = privateMemoryRanks(input.query, records);
   const embeddingEnabled = Boolean(getMemoryEmbeddingProvider()) && !embedding.fallback;
   const localHits = new Map((indexed.response.hits || []).map((hit) => [hit.memory_id, hit]));
@@ -489,9 +559,13 @@ async function searchMemoryRetrievalInternal(input: MemoryRetrievalSearchInput):
 }
 
 export async function searchMemoryRetrieval(input: MemoryRetrievalSearchInput): Promise<MemoryRetrievalResult> {
+  return retrieveMemory(input, memoryReader());
+}
+
+async function retrieveMemory(input: MemoryRetrievalSearchInput, readMemories: typeof rawMemories): Promise<MemoryRetrievalResult> {
   const startedAt = Date.now();
   try {
-    const result = await searchMemoryRetrievalInternal(input);
+    const result = await searchMemoryRetrievalInternal(input, readMemories);
     recordMemoryRetrieval(result, Date.now() - startedAt);
     return result;
   } catch (error) {
@@ -510,10 +584,12 @@ export async function searchMemoryRetrievalCached(
     throw new Error("WORKSPACE_SCOPE_MISMATCH");
   }
   const principalId = input.principalId || memoryPrincipalId() || "dev-user";
+  const readMemories = memoryReader();
   const key = JSON.stringify([
     workspaceId,
     principalId,
     input.agentId || null,
+    input.projectId === undefined ? "*" : input.projectId,
     input.query.trim().toLowerCase(),
     input.scopeKind || null,
     input.scopeId || null,
@@ -521,20 +597,36 @@ export async function searchMemoryRetrievalCached(
     input.limit || 8,
     getMemoryEmbeddingProvider()?.fingerprint || null,
   ]);
-  const fingerprint = () => createHash("sha256")
-    .update(JSON.stringify(visibleRecords(input, workspaceId, principalId).map(canonicalDigest).sort()))
-    .digest("hex");
-  const currentFingerprint = fingerprint();
+  const fingerprint = () => {
+    const scanRevision = getJsonStorageBackend().readRevision?.() || null;
+    const records = readMemories(workspaceId);
+    const now = Date.now();
+    let nextBoundary = Infinity;
+    for (const record of records) {
+      if (record.status !== "active") continue;
+      for (const date of [record.valid_from, record.valid_until, record.expires_at]) {
+        const at = date ? Date.parse(date) : NaN;
+        if (at > now) nextBoundary = Math.min(nextBoundary, at);
+      }
+    }
+    const digest = createHash("sha256").update(JSON.stringify(visibleRecords(input, workspaceId, principalId, records).map(canonicalDigest).sort())).digest("hex");
+    return { digest, nextBoundary, revision: scanRevision === (getJsonStorageBackend().readRevision?.() || null) ? scanRevision : null };
+  };
+  const revision = () => getJsonStorageBackend().readRevision?.() || null;
   const cached = retrievalCache.get(key);
-  if (ttlSeconds > 0 && cached && cached.generation === retrievalGeneration && cached.fingerprint === currentFingerprint && cached.expiresAt > Date.now()) {
-    return { result: structuredClone(cached.result), cache_hit: true };
+  let before: ReturnType<typeof fingerprint> | undefined;
+  if (ttlSeconds > 0 && cached && cached.generation === retrievalGeneration && cached.expiresAt > Date.now()) {
+    const token = revision() || (before = fingerprint()).digest;
+    if (cached.fingerprint === token) return { result: structuredClone(cached.result), cache_hit: true };
   }
-  const result = await searchMemoryRetrieval(input);
-  if (ttlSeconds > 0 && fingerprint() === currentFingerprint) {
-    retrievalCache.set(key, {
+  before ||= fingerprint();
+  const result = await retrieveMemory(input, readMemories);
+  if (ttlSeconds > 0) {
+    const after = fingerprint();
+    if (after.digest === before.digest) retrievalCache.set(key, {
       generation: retrievalGeneration,
-      fingerprint: currentFingerprint,
-      expiresAt: Date.now() + ttlSeconds * 1_000,
+      fingerprint: after.revision || after.digest,
+      expiresAt: Math.min(Date.now() + ttlSeconds * 1_000, before.nextBoundary, after.nextBoundary),
       result: structuredClone(result),
     });
   }
@@ -559,9 +651,9 @@ function lastRebuiltAt(): string | null {
   }
 }
 
-export function getMemoryRetrievalIndexStatus(): MemoryRetrievalIndexStatus {
+export async function getMemoryRetrievalIndexStatus(): Promise<MemoryRetrievalIndexStatus> {
   const workspaceId = getActiveWorkspaceId() || "default";
-  const indexed = executeLocalIndex({
+  const indexed = await executeLocalIndex({
     action: "status",
     workspace_id: workspaceId,
     principal_id: memoryPrincipalId() || "dev-user",

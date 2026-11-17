@@ -28,13 +28,15 @@ function createDependencies() {
     { sequence: 2, type: "node.completed" },
     { sequence: 3, type: "dag.completed" },
   ];
-  const runSubscribers = new Set<() => void>();
-  const dagSubscribers = new Set<() => void>();
+  const runSubscribers = new Set<(event?: Event) => void>();
+  const dagSubscribers = new Set<(event?: Event) => void>();
   const heartbeatWrites: Array<() => void> = [];
   let unsubscribed = 0;
   let stoppedHeartbeats = 0;
   let heartbeatInterval = 0;
 
+  let runReads = 0;
+  let dagReads = 0;
   const dependencies: AgentEventStreamRouteDependencies<Run, Dag, Event, Event> = {
     getActiveWorkspaceId: () => "default",
     getSingleParam(value) {
@@ -43,9 +45,7 @@ function createDependencies() {
     },
     getAgentRun: (agentRunId) => agentRunId === run.agent_run_id ? run : null,
     getAgentDag: (_workspaceId, dagId) => dagId === dag.dag_id ? dag : null,
-    listAgentRunEvents: ({ afterSequence, limit }) => agentRunEvents
-      .filter((event) => event.sequence > afterSequence)
-      .slice(0, limit),
+    listAgentRunEvents: ({ afterSequence, limit }) => { runReads += 1; return agentRunEvents.filter(event => event.sequence > afterSequence).slice(0, limit); },
     subscribeAgentRunEvents: (_agentRunId, listener) => {
       runSubscribers.add(listener);
       return () => {
@@ -53,9 +53,7 @@ function createDependencies() {
         unsubscribed += 1;
       };
     },
-    listAgentDagEvents: ({ afterSequence, limit }) => agentDagEvents
-      .filter((event) => event.sequence > afterSequence)
-      .slice(0, limit),
+    listAgentDagEvents: ({ afterSequence, limit }) => { dagReads += 1; return agentDagEvents.filter(event => event.sequence > afterSequence).slice(0, limit); },
     subscribeAgentDagEvents: (_dagId, listener) => {
       dagSubscribers.add(listener);
       return () => {
@@ -72,6 +70,7 @@ function createDependencies() {
 
   return {
     dependencies,
+    agentRunEvents, agentDagEvents, runSubscribers, dagSubscribers, reads: () => ({ runReads, dagReads }),
     heartbeatWrites,
     state: () => ({
       runSubscriberCount: runSubscribers.size,
@@ -169,3 +168,41 @@ test("Agent event streams resume from the highest durable cursor and clean up su
     await server.close();
   }
 });
+
+for (const kind of ["run", "dag"] as const) {
+  test(`${kind} stream drains 600 events, skips reads for ordered live delivery and repairs gaps`, async () => {
+    const f = createDependencies();
+    const events = kind === "run" ? f.agentRunEvents : f.agentDagEvents;
+    const subscribers = kind === "run" ? f.runSubscribers : f.dagSubscribers;
+    events.splice(0, events.length, ...Array.from({ length: 600 }, (_, i) => ({ sequence: i + 1, type: "agent.working" })));
+    const server = await startRouteServer(f.dependencies);
+    const abort = new AbortController();
+    try {
+      const response = await fetch(`${server.baseUrl}/api/agent-${kind === "run" ? "runs/run-1" : "dags/dag-1"}/events/stream`, { signal: abort.signal });
+      const reader = response.body!.getReader();
+      let text = "";
+      const until = async (sequence: number) => {
+        while (!text.includes(`id: ${sequence}\n`)) {
+          const next = await reader.read();
+          assert.equal(next.done, false);
+          text += new TextDecoder().decode(next.value);
+        }
+      };
+      await until(600);
+      assert.equal((text.match(/^id:/gm) || []).length, 600);
+      const before = f.reads();
+      const live = { sequence: 601, type: "agent.reasoning.delta", payload: { text: "private hidden reasoning", progress: "Working" } };
+      events.push(live);
+      for (const callback of subscribers) callback(live);
+      await until(601);
+      assert.deepEqual(f.reads(), before);
+      if (kind === "run") assert.doesNotMatch(text, /private hidden reasoning/);
+      for (const callback of subscribers) callback(live);
+      events.push({ sequence: 602, type: "tool.started" }, { sequence: 603, type: "tool.completed" });
+      for (const callback of subscribers) callback(events.at(-1));
+      await until(603);
+      assert.deepEqual([...text.matchAll(/^id: (\d+)/gm)].map(match => Number(match[1])), Array.from({ length: 603 }, (_, i) => i + 1));
+      await closeStream(abort, reader);
+    } finally { abort.abort(); await server.close(); }
+  });
+}

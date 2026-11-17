@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -7,16 +8,17 @@ import { strToU8, zipSync } from "fflate";
 
 import {
   createConversationAction,
+  listConversationActions,
   getConversationAction,
   markConversationActionApproved,
   markConversationActionPendingApproval,
 } from "../src/conversation-action-store.js";
-import { executeConversationTool, getConversationToolDefinitions } from "../src/conversation-tools.js";
+import { artifactWorkspaceAuthorization, executeConversationTool, getConversationToolDefinitions } from "../src/conversation-tools.js";
 import { ArtifactWorkerError } from "../src/artifact-worker-runner.js";
 import { getCapabilityPluginHost } from "../src/plugin-host.js";
-import { createSession, getSession } from "../src/session-store.js";
+import { createSession, getSession, saveSession } from "../src/session-store.js";
 import { getSkillHost } from "../src/skill-host.js";
-import { registerWorkspaceBinding } from "../src/workspace-binding-store.js";
+import { registerWorkspaceBinding, revokeWorkspaceBinding } from "../src/workspace-binding-store.js";
 import { getJson, postJson, resetTestRoot, startTestServer } from "./helpers.js";
 
 const ARTIFACT_CREATE_TOOLS = [
@@ -29,7 +31,7 @@ const ARTIFACT_CREATE_TOOLS = [
   {
     tool: "spreadsheet_create",
     skill: "artifact-spreadsheet",
-    required: ["idempotency_key", "output_name", "title", "sheet"],
+    required: ["idempotency_key", "output_name", "title"],
     instruction: /Never hand-write OOXML/u,
   },
   {
@@ -39,6 +41,43 @@ const ARTIFACT_CREATE_TOOLS = [
     instruction: /Never hand-write PDF objects/u,
   },
 ];
+
+test("artifact generation inherits its owning Task sandbox grant and keeps review-first approval", async (t) => {
+  resetTestRoot();
+  const owner = createSession({ initial_message: "PDF Task" });
+  owner.metadata = { ...owner.metadata, autonomy_mode: "autopilot" };
+  saveSession(owner);
+  const child = createSession({ initial_message: "Render the PDF" });
+  child.metadata = { ...child.metadata, autonomy_mode: "autopilot", coding_workspace_owner_session_id: owner.session_id };
+  saveSession(child);
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), "mate-artifact-grant-"));
+  t.after(() => fs.rmSync(directory, { recursive: true, force: true }));
+  const binding = registerWorkspaceBinding({ workspaceId: "default", sessionId: owner.session_id, desktopInstanceId: "desktop",
+    capabilityId: "task-grant", rootPath: directory, access: "sandbox-write", scope: "session" });
+  assert.equal(artifactWorkspaceAuthorization({ ...child, workspace_id: "another-workspace" }), null);
+  let approvals = 0, renders = 0;
+  const render = (key: string) => executeConversationTool({ session: child,
+    call: { id: key, name: "pdf_create", arguments: { idempotency_key: key, output_name: "report.pdf", title: "Report", content_markdown: "# Report" } },
+    createPdfArtifact: async () => { renders += 1; return { ok: true, output_name: "report.pdf" }; },
+    onDesktopCapability: async request => { approvals += 1; const action = getConversationAction(child.session_id, request.action_id)!;
+      if (request.type === "capability.approve") markConversationActionApproved(action); },
+  });
+  assert.equal((await render("inherited")).is_error, false);
+  assert.equal(approvals, 0);
+  assert.equal(listConversationActions(child.session_id)[0]?.workspace_authorization?.owner_session_id, owner.session_id);
+  owner.metadata.autonomy_mode = "review_first";
+  saveSession(owner);
+  assert.equal((await render("review-first")).is_error, false);
+  assert.equal(approvals, 1);
+  revokeWorkspaceBinding(binding.binding_id);
+  const denied = await executeConversationTool({ session: child,
+    call: { id: "revoked", name: "pdf_create", arguments: { idempotency_key: "revoked", output_name: "report.pdf", title: "Report", content_markdown: "# Report" } },
+    createPdfArtifact: async () => { renders += 1; return { ok: true }; },
+  });
+  assert.equal(denied.is_error, true);
+  assert.equal(denied.content.code, "desktop_workspace_authorization_unavailable");
+  assert.equal(renders, 2);
+});
 
 test("Artifact Skills expose the governed create tools", () => {
   resetTestRoot();
@@ -328,7 +367,7 @@ test("Artifact create tools run end-to-end through the governed Artifact Worker"
           content: extension === "pdf" ? pdf : zip,
           extractedText: "extracted artifact text",
           previewPdf: pdf,
-          sha256: `sha-${input.outputName}`,
+          sha256: createHash("sha256").update(extension === "pdf" ? pdf : zip).digest("hex"),
           workerVersion: "test-worker",
           validation: { page_count: 1 },
         };
@@ -355,6 +394,7 @@ test("Artifact create tools run end-to-end through the governed Artifact Worker"
 
     const markdown = "# Quarterly Review\n\nExecutive summary.\n\n## Details\n\n- one\n- two";
     const sheet = { columns: ["Metric", "Value"], rows: [["Revenue", 120], ["Cost", 80]] };
+    const sheets = [{ name: "Summary", ...sheet }, { name: "Fees", columns: ["ID", "Cents"], rows: [["F001", 27]] }];
     const turns: Array<{ toolName: string; outputName: string; toolInput: Record<string, unknown>; cancel?: boolean }> = [
       {
         toolName: "document_create",
@@ -387,7 +427,11 @@ test("Artifact create tools run end-to-end through the governed Artifact Worker"
         },
       },
     ];
+    turns.push({ toolName: "spreadsheet_create", outputName: "multi.xlsx", toolInput: {
+      idempotency_key: "multi-sheet-e2e", output_name: "multi.xlsx", title: "Multi", sheets,
+    } });
     turns.push({ ...turns[0]!, cancel: true });
+    let pdfSessionId = "";
     for (const turn of turns) {
       cancelWorker = turn.cancel ? new AbortController() : null;
       const created = await postJson(`${server.baseUrl}/api/sessions`, {
@@ -410,7 +454,7 @@ test("Artifact create tools run end-to-end through the governed Artifact Worker"
         callId: `${turn.toolName}-call`,
         toolName: turn.toolName,
         input: turn.toolInput,
-        finalText: `Created ${turn.outputName} as a governed Task artifact.`,
+        finalText: `现在生成文件。 Created ${turn.outputName} as a governed Task artifact.`,
         round: 0,
       };
       await server.app.locals.streamConversationTurn({
@@ -437,6 +481,8 @@ test("Artifact create tools run end-to-end through the governed Artifact Worker"
       pendingToolUse = null;
 
       const detail = await getJson(`${server.baseUrl}/api/sessions/${sessionId}`);
+      const toolReceipt = listConversationActions(sessionId).find(action => action.tool_name === turn.toolName);
+      assert.equal(toolReceipt?.workspace_authorization?.owner_session_id, sessionId);
       const artifacts = (detail.body.messages as Array<Record<string, any>>)
         .filter((message) => message.kind === "artifact_card");
       if (turn.cancel) {
@@ -445,21 +491,59 @@ test("Artifact create tools run end-to-end through the governed Artifact Worker"
         continue;
       }
       assert.deepEqual(artifacts.map((message) => message.content?.name), [turn.outputName]);
+      assert.doesNotMatch(String(detail.body.messages.at(-1)?.content?.text), /本轮保持未完成/);
+      assert.equal(detail.body.task_checkpoint?.provider_state?.completion_contract?.status, "satisfied");
       const download = await fetch(`${server.baseUrl}${artifacts[0]?.content?.storage_uri}`);
       assert.equal(download.status, 200);
+      if (turn.toolName === "pdf_create") {
+        pdfSessionId = sessionId;
+        const workerCount = workerInputs.length;
+        pendingToolUse = { callId: "pdf-recovery-new-key", toolName: turn.toolName,
+          input: { ...turn.toolInput, idempotency_key: "recovery-changed-key" },
+          finalText: "The requested PDF is available.", round: 0 };
+        await server.app.locals.streamConversationTurn({ sessionId, content: "Continue the unfinished deliverable using the saved work.",
+          providerConnectionId: "artifact-create-glm", model: "glm-5.2", onDelta: () => {} });
+        pendingToolUse = null;
+        assert.equal(workerInputs.length, workerCount, "an unchanged artifact must not render again when the model changes its key");
+        const recovered = await getJson(`${server.baseUrl}/api/sessions/${sessionId}`);
+        assert.equal(recovered.body.messages.filter((message: Record<string, any>) => message.kind === "artifact_card").length, 1);
+        const receipts = listConversationActions(sessionId).filter(action => action.tool_name === "pdf_create");
+        assert.equal(receipts.at(-1)?.result?.original_action_id, receipts[0]?.action_id);
+      }
+      if (turn.toolName === "spreadsheet_create") {
+        const preview = await getJson(`${server.baseUrl}${String(artifacts[0]?.content?.storage_uri).replace(/\/download$/u, "")}`);
+        assert.equal(preview.body.preview_kind, "table");
+        if (turn.outputName === "multi.xlsx") assert.deepEqual(preview.body.table_preview.sheets.map((item: { sheetName: string }) => item.sheetName), ["Summary", "Fees"]);
+        else assert.deepEqual(preview.body.table_preview.rows, sheet.rows);
+      }
     }
 
     assert.deepEqual(
       approvalRequests.map((request) => request.capability_id),
-      ["document_create", "spreadsheet_create", "pdf_create", "document_create"],
+      [],
     );
-    assert.equal(workerInputs.length, 3);
+    assert.equal(workerInputs.length, 4);
     assert.equal(workerInputs[0]?.outputName, "quarterly-review.docx");
     assert.equal(workerInputs[0]?.content, markdown, "document_create must pass the Markdown source verbatim");
     assert.equal(workerInputs[1]?.outputName, "quarterly-metrics.xlsx");
     assert.deepEqual(JSON.parse(String(workerInputs[1]?.content)), sheet, "spreadsheet_create must pass the sheet as JSON");
     assert.equal(workerInputs[2]?.outputName, "quarterly-review.pdf");
     assert.equal(workerInputs[2]?.content, markdown, "pdf_create must pass the Markdown source verbatim");
+    assert.deepEqual(JSON.parse(String(workerInputs[3]?.content)), { sheets });
+    const pdfInput = turns.find(turn => turn.toolName === "pdf_create")!.toolInput;
+    cancelWorker = null;
+    for (const [index, variant] of [
+      { text: "Continue the deliverable.", content: `${markdown}\n\nRevised content.` },
+      { text: "Regenerate without changing the content.", content: markdown },
+    ].entries()) {
+      const count: number = workerInputs.length;
+      pendingToolUse = { callId: `pdf-revision-${index}`, toolName: "pdf_create", round: 0,
+        input: { ...pdfInput, content_markdown: variant.content, idempotency_key: `explicit-revision-${index}` }, finalText: "Done." };
+      await server.app.locals.streamConversationTurn({ sessionId: pdfSessionId, content: variant.text,
+        providerConnectionId: "artifact-create-glm", model: "glm-5.2", onDelta: () => {} });
+      pendingToolUse = null;
+      assert.equal(workerInputs.length, count + 1, "changed content and an explicit regeneration must still render");
+    }
   } finally {
     pendingToolUse = null;
     await server.close();

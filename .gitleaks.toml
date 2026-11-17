@@ -4,6 +4,22 @@ title = "My Mate secret scanning"
 useDefault = true
 
 [[allowlists]]
+description = "Synthetic provider and Memory encryption keys for the isolated server E2E"
+condition = "AND"
+targetRules = ["generic-api-key"]
+regexTarget = "secret"
+paths = ['''(?:^|/)scripts/standalone\-multi\-agent\-e2e\.mjs$''']
+regexes = ['''^standalone\-e2e\-(?:synthetic\-secret\-32\-bytes|memory\-synthetic\-secret)$''']
+
+[[allowlists]]
+description = "Synthetic encryption key for the isolated benchmark fixture connection"
+condition = "AND"
+targetRules = ["generic-api-key"]
+regexTarget = "secret"
+paths = ['''(?:^|/)services/control\-plane/scripts/bench/suite\.ts$''']
+regexes = ['''^bench\-fixture\-secret\-key\-with\-at\-least\-32\-characters$''']
+
+[[allowlists]]
 description = "RFC 6455 WebSocket handshake nonce in a local socket test"
 condition = "AND"
 targetRules = ["generic-api-key"]

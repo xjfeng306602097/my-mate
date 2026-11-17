@@ -40,6 +40,7 @@ export interface SessionQueryRouteDependencies<
   getLatestTaskCheckpoint(sessionId: string): unknown;
   getTaskCheckpointSessionAggregate(sessionId: string): unknown;
   sessionExists(sessionId: string): boolean;
+  getSessionLifecycleTrace?(sessionId: string, options: { limit: number; after: string }): unknown;
   listSessionMessagePage(
     sessionId: string,
     options: { beforeMessageId: string; limit: number },
@@ -84,7 +85,10 @@ export function registerSessionQueryRoutes<
       : projection === "compact"
         ? dependencies.listCompactSessionSummaries(filters)
         : dependencies.listSessionSummaries(filters);
-    return res.json({ items, filters });
+    // `limit` was accepted and ignored, so a one-item probe paid for the
+    // whole inventory. Items are already ordered newest first.
+    const limit = Number(dependencies.getSingleParam(req.query.limit));
+    return res.json({ items: Number.isInteger(limit) && limit > 0 ? items.slice(0, limit) : items, filters });
   });
 
   app.get("/api/sessions/:sessionId", (req: Request, res: Response) => {
@@ -215,5 +219,14 @@ export function registerSessionQueryRoutes<
     const limit = Number.isFinite(requestedLimit) && requestedLimit > 0 ? Math.max(1, Math.min(200, Math.floor(requestedLimit))) : 100;
     const page = dependencies.listSessionActionPage(sessionId, { beforeActionId: dependencies.getSingleParam(req.query.before) || "", limit });
     return res.json({ items: page.items, has_more: page.hasMore, next_before_action_id: page.nextBeforeActionId });
+  });
+
+  app.get("/api/sessions/:sessionId/lifecycle-trace", (req: Request, res: Response) => {
+    const sessionId = dependencies.getSingleParam(req.params.sessionId);
+    if (!sessionId || !dependencies.sessionExists(sessionId)) return res.status(404).json({ code: "not_found", message: "Session not found." });
+    if (!dependencies.getSessionLifecycleTrace) return res.status(503).json({ code: "trace_unavailable", message: "Lifecycle tracing is unavailable." });
+    const value = Number(req.query.limit);
+    const limit = Number.isFinite(value) && value > 0 ? Math.min(500, Math.floor(value)) : 200;
+    return res.json(dependencies.getSessionLifecycleTrace(sessionId, { limit, after: dependencies.getSingleParam(req.query.after) || "" }));
   });
 }

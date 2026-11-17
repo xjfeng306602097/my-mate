@@ -159,6 +159,9 @@ export async function generateConversationFile<TFile>(input: {
           fetchImpl: input.fetchImpl,
           signal: input.signal,
           turnRequestId: input.turnRequestId,
+          // This sub-call prepares content for an already approved Worker.
+          // File creation here would recursively request another approval.
+          toolsEnabled: input.request.outputFormat !== "worker",
           responseContract: extractedSource,
           attachmentIds: input.sourceContentOverride
             ? []

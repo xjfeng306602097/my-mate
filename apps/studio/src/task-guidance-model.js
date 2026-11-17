@@ -490,6 +490,17 @@ function deriveTaskGuidanceBase(detail, options = {}) {
     };
   }
 
+  if (!activeDag && !hasActiveTurn && !decisionCount && checkpointStatus === "waiting_human" &&
+    detail.task_checkpoint.reason === "waiting_approval" && session.metadata?.latest_orchestrator_intent === "desktop_authorization_required") {
+    return {
+      phase: "decision", tone: "warn", statusLabel: "Waiting for you",
+      title: "Desktop authorization required",
+      detail: detail.task_checkpoint.next_action || detail.task_checkpoint.last_error_message || "Open this Task in My Mate Desktop, review its authorization, then explicitly retry. No action was executed.",
+      primaryAction: "review-task-conversation", primaryLabel: "Review blocker",
+      decisionKind: "desktop_authorization", signals,
+    };
+  }
+
   if (
     decisionCount ||
     runStatus === "waiting_human" ||
