@@ -1,5 +1,4 @@
 // Dependency result bundles and reviewer input binding.
-import path from "node:path";
 import { getAgentDagGate, getAgentTask, listAgentResults, saveAgentDag, saveAgentResult } from "./agent-orchestration-store.js";
 import { createAgentRun, listAgentRuns, saveAgentRun } from "./agent-runtime-store.js";
 import { listWebSources, rootSessionFor } from "./web-source-store.js";
@@ -12,7 +11,9 @@ import { dependencyResultContentDigest, dependencyResultFieldDigest, dependencyR
 import { isConsumableAgentResult, partialResultPolicy } from "./agent-result-contract.js";
 import { activeLeaseFence } from "./agent-dag-runtime-shared.js";
 import { nodeEvidenceRefs, compactEvidenceValue, executionEvidenceForSession } from "./agent-dag-completion.js";
-import { requiresAgentExecution } from "./agent-dag-scheduler.js";
+import { requiresAgentExecution } from "./agent-dag-node-kind.js";
+import { dependencyBindingMigrationEnabled, jsonByteLength, dependencyFieldDigest } from "./agent-dag-binding-util.js";
+export { dependencyBindingMigrationEnabled, jsonByteLength, dependencyFieldDigest } from "./agent-dag-binding-util.js";
 
 export function upstreamNodes(dag: AgentDagRecord, node: AgentDagNode): AgentDagNode[] {
   const collected = new Map<string, AgentDagNode>();
@@ -40,18 +41,6 @@ export interface ReviewerInputSelection {
   producer_node_id: string | null;
   producer_task_id: string;
   result_digest: string;
-}
-
-/**
- * A dependency pin identifies the producer payload independently from its
- * mutable verification projection.  This keeps Reviewer verification from
- * changing the identity of the result that downstream nodes consume.
- */
-export function dependencyBindingMigrationEnabled(node: AgentDagNode): boolean {
-  const metadata = node.metadata || {};
-  return metadata.dependency_result_binding_mode === "legacy_latest"
-    || metadata.dependency_binding_migration_mode === "legacy_latest"
-    || metadata.legacy_dependency_result_migration === true;
 }
 
 export function resultBindingError(message: string, code = "agent_dependency_result_binding_mismatch"): Error {
@@ -352,14 +341,6 @@ export interface DependencyArtifactField {
 export interface DependencyEvidenceField {
   container: Record<string, unknown>;
   original: unknown;
-}
-
-export function jsonByteLength(value: unknown): number {
-  return Buffer.byteLength(JSON.stringify(value) ?? "null", "utf8");
-}
-
-export function dependencyFieldDigest(value: unknown): string {
-  return dependencyResultFieldDigest(value);
 }
 
 export function dependencyContentDigest(summary: unknown, typedOutput: unknown): string {

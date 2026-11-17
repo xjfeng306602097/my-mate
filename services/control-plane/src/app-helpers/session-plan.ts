@@ -1,33 +1,24 @@
 import { buildPlanOptionComparisonRationale, resolveSessionPlannerInvocationOptions } from "../planner-invocation-context.js";
-
 import { buildPlanRevisionDiff } from "../plan-card-diff.js";
-
 import { SESSION_LIFECYCLE, isTerminalStatus } from "@my-mate/shared-types/domain-lifecycle";
-
 import { listArtifacts } from "../artifact-store.js";
-
 import { appendConversationEvent } from "../conversation-event-store.js";
 import { resolveWebCitations } from "../web-source-store.js";
-
 import { generateCandidatePlan, recommendTemplate, validateRunRequestForTemplate } from "../planner.js";
-
 import { createSessionMessage, listSessionMessages } from "../session-message-store.js";
-
 import { getSession, saveSession } from "../session-store.js";
 import { getRun } from "../run-store.js";
 import { compileRunPlan } from "../run-plan-compiler.js";
-
 import { getTemplate } from "../template-store.js";
-
 import type { PlannerCandidatePlanRequest, PlannerPlanOptionContent, SessionRecord, SessionWorkspaceStreamEvent, SessionMessageRecord, WorkflowEdge, WorkflowNode, WorkflowTemplateRecord } from "../types.js";
 import { generateNodeRunId, isPlainObject, nowIso } from "../utils.js";
-
 import { ReviseDirective } from "../app-helpers/conversation-helpers.js";
 import { runtimeArtifactDownloadUri } from "../app-helpers/runtime-artifact-helpers.js";
-
 import { buildSessionSummary, buildSessionThreadMessages } from "./session-summary.js";
 import { extractRequestedParallelismFromText, getSessionIdsLinkedToRun } from "./session-runtime-steering.js";
 import { getSessionMetadataObject, syncSessionWorkingState } from "./session-state.js";
+import { listPersistedPlanningMessages } from "./session-plan-lookup.js";
+export { listPersistedPlanningMessages, getPlanningMessageByRevision } from "./session-plan-lookup.js";
 
 export function buildSessionWorkspaceStreamEvent(input: {
   sessionId: string;
@@ -64,36 +55,11 @@ export function listPersistedPlanCards(sessionId: string): SessionMessageRecord[
   return listSessionMessages(sessionId).filter((message) => message.kind === "plan_card");
 }
 
-export function listPersistedPlanningMessages(sessionId: string): SessionMessageRecord[] {
-  return listSessionMessages(sessionId).filter(
-    (message) => message.kind === "plan_options_card" || message.kind === "plan_card",
-  );
-}
-
 export function getPlanCardByRevision(sessionId: string, revision: number): SessionMessageRecord | null {
   return (
     listPersistedPlanCards(sessionId).find(
       (message) => typeof message.content.revision === "number" && message.content.revision === revision,
     ) || null
-  );
-}
-
-export function getPlanningMessageByRevision(sessionId: string, revision: number): SessionMessageRecord | null {
-  const messages = listPersistedPlanningMessages(sessionId);
-  return (
-    messages.find(
-      (message) =>
-        message.kind === "plan_options_card" &&
-        typeof message.content.revision === "number" &&
-        message.content.revision === revision,
-    ) ||
-    messages.find(
-      (message) =>
-        message.kind === "plan_card" &&
-        typeof message.content.revision === "number" &&
-        message.content.revision === revision,
-    ) ||
-    null
   );
 }
 

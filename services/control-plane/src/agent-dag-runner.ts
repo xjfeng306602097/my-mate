@@ -1,59 +1,53 @@
 import { createHash } from "node:crypto";
-import { humanInputContinuation } from "./human-input.js";
-import { createAgentRuntimeBudget, RUNTIME_BUDGET_EXTEND_DEFAULT_SECONDS } from "./agent-runtime-budget.js";
-import { humanReviewReworkPolicy } from "./human-review-service.js";
-import path from "node:path";
+import { createAgentRuntimeBudget } from "./agent-runtime-budget.js";
 import { setImmediate as yieldToEventLoop } from "node:timers/promises";
 import type { ConversationStreamTurnResult } from "./app.js";
-import { appendAgentMessage, assertAgentDagGraphAcyclic, assertAgentDagReworkPolicies, cancelAgentDag, createAgentDagGate, getAgentDag, getAgentDagGate, getAgentTask, invalidateDependencyResultBindingsForRevision, listAgentDagGates, listAgentResults, pauseAgentDag, reconcileInterruptedAgentDagNodes, recoverInterruptedAgentDags, resolveAgentDagGate, resumeAgentDag, saveAgentDag, saveAgentResult, saveAgentTask, retryAgentDag, verifyAgentTaskResult, type AgentDagBudgetExtension } from "./agent-orchestration-store.js";
+import { appendAgentMessage, cancelAgentDag, createAgentDagGate, getAgentDag, getAgentTask, invalidateDependencyResultBindingsForRevision, listAgentDagGates, listAgentResults, pauseAgentDag, resumeAgentDag, saveAgentDag, saveAgentResult, saveAgentTask, retryAgentDag, verifyAgentTaskResult, type AgentDagBudgetExtension } from "./agent-orchestration-store.js";
 import { createAgentRun, listAgentRuns, saveAgentRun } from "./agent-runtime-store.js";
 import { getAgentFactory } from "./agent-factory.js";
 import { listConversationActions } from "./conversation-action-store.js";
 import { appendAgentRunEvent } from "./agent-run-event-store.js";
 import { appendAgentDagEvent } from "./agent-dag-event-store.js";
-import { workspaceScopesForSession, type ConversationDesktopCapabilityRequest } from "./conversation-tools.js";
-import { getActiveSessionWorkspaceBinding } from "./workspace-binding-store.js";
+import { workspaceScopesForSession } from "./conversation-tools.js";
 import { conversationWorkspaceSessionId } from "./conversation-coding-workspace.js";
 import { createSession, getSession, saveSession } from "./session-store.js";
 import { lifecycleEvent, traceFailure, withLifecycleSpan, withSessionLifecycleContext } from "./lifecycle-tracing.js";
 import { getLatestTaskCheckpoint, getTaskCheckpointSessionAggregate, transitionTaskCheckpoint } from "./task-checkpoint-store.js";
 import { listSessionMessages } from "./session-message-store.js";
 import { runJsonStorageTransaction } from "./storage-backend.js";
-import { withWorkflowRuntimeRelationalTransaction } from "./relational/workflow/primary-store.js";
-import type { AgentDagNode, AgentDagRecord, AgentDependencyResultBundle, AgentReviewerVerdict, AgentRunRecord, AgentTaskRecord } from "./types.js";
+import type { AgentDagNode, AgentDagRecord, AgentDependencyResultBundle, AgentRunRecord, AgentTaskRecord } from "./types.js";
 import { isPlainObject, nowIso } from "./utils.js";
 import { assertContractValue, normalizeContractSchema } from "./dag-state-contract.js";
-import { inferExplicitWorkspaceFileDeliverables, requiredTextDownloadExtension } from "./agent-task-file-contract.js";
+import { requiredTextDownloadExtension } from "./agent-task-file-contract.js";
 import { assertDelegationCapabilitySelection } from "./delegation-capabilities.js";
-import { acquireAgentDagLease, assertAgentDagLeaseFence, DEFAULT_AGENT_DAG_LEASE_TTL_MS, releaseAgentDagLease, renewAgentDagLease, type AgentDagExecutionLease } from "./agent-dag-lease-store.js";
-import { acquireWorkflowAuthorityClaim, assertWorkflowAuthorityClaimFence, releaseWorkflowAuthorityClaim, renewWorkflowAuthorityClaim, type WorkflowAuthorityClaim } from "./workflow-authority-store.js";
-import { recordDagExecution, recordDagLeaseConflict, recordDagRecovery, recordDagRetry } from "./control-plane-metrics.js";
+import { acquireAgentDagLease, assertAgentDagLeaseFence, DEFAULT_AGENT_DAG_LEASE_TTL_MS, releaseAgentDagLease, type AgentDagExecutionLease } from "./agent-dag-lease-store.js";
+import { acquireWorkflowAuthorityClaim, assertWorkflowAuthorityClaimFence, type WorkflowAuthorityClaim } from "./workflow-authority-store.js";
+import { recordDagLeaseConflict } from "./control-plane-metrics.js";
 import { summarizeReasoningProgress } from "./reasoning-progress.js";
 import { validateDependencyResultBinding } from "./dependency-result-content.js";
-import { taskExecutionPurpose, taskOutputTokenBudget, taskToolRoundAllocation } from "./agent-task-execution-policy.js";
-import { estimateAgentTaskCost, estimateAgentTaskTokenBudget, executionCostCalibrationProfile } from "./agent-execution-cost.js";
+import { taskExecutionPurpose, taskOutputTokenBudget } from "./agent-task-execution-policy.js";
+import { executionCostCalibrationProfile } from "./agent-execution-cost.js";
 import { consumeAgentTaskInstructions, pendingAgentTaskInstructions, supersedeCoordinationSteering } from "./agent-task-instruction-store.js";
 import { inheritedTaskSources, nodeExecutionContractPrompt, projectInheritedDependencyBundle, taskContextPrompt } from "./agent-task-context.js";
 import { dependencySelectionSource } from "./agent-dependency-processing.js";
 import { dependencySelections } from "./agent-dependency-contract.js";
 import { isProviderTransportInterruption, taskBusinessProgressKey } from "./agent-task-progress.js";
 import { artifactRecoveryContractDigest, canResumePreparedArtifact, preparedArtifactAction } from "./conversation-artifact-recovery.js";
-import { commitAgentDagBudgetReservation, bindAgentDagBudgetReservation, enrichAgentDagBudgetDispatchBinding, abandonAgentDagBudgetReservation, dispatchAgentDagBudgetReservation, releaseAgentDagBudgetReservation, reconcileDispatchedAgentDagBudgetReservations, renewAgentDagBudgetReservations, reserveAgentDagBudget, type AgentDagDispatchBinding, type AgentDagBudgetReservation } from "./agent-dag-budget-store.js";
+import { bindAgentDagBudgetReservation, enrichAgentDagBudgetDispatchBinding, dispatchAgentDagBudgetReservation, type AgentDagDispatchBinding, type AgentDagBudgetReservation } from "./agent-dag-budget-store.js";
 import { reviewerOutputContract } from "./agent-reviewer-contract.js";
-import { computeFrontier } from "./agent-dag-frontier.js";
-import { runtimeNodeDefinitionIdentity, runtimeNodeStatePath } from "./dag-definition-runtime-adapter.js";
-import { assertAgentTurnDispatcherContract, assertAgentTurnDispatcherDagCapabilities, assertAgentTurnDispatcherExecutionBoundary, InProcessAgentTurnDispatcher, type AgentTurnExecutionBoundary, type AgentTurnDispatcher } from "./agent-turn-dispatcher.js";
-import { TurnHandler, WRITE_TOOLS, WORKSPACE_AUTHORIZATION_GATE_CATEGORY, ARTIFACT_AUTHORIZATION_GATE_CATEGORY, WORKSPACE_RUNTIME_GATE_CATEGORY, PROVIDER_CONFIGURATION_GATE_CATEGORY, RUNTIME_BUDGET_GATE_CATEGORY, RUNTIME_BUDGET_ABORT_CODE, DISPATCH_RECEIPT_GATE_CATEGORY, COMPLETION_CONTRACT_GATE_CATEGORY, LOOP_LIMIT_GATE_CATEGORY, REVIEW_REJECTION_GATE_CATEGORY, TRANSPORT_RETRY_BACKOFF_SECONDS, WORKSPACE_AUTHORIZATION_ERROR_CODES, RECOVERABLE_WORKSPACE_RUNTIME_ERROR_CODES, activeLeaseByDagId, activeAuthorityByDagId, activeControllerByDagId, MAX_RENEW_FAILURES, isManualPauseSignal, signalCode, abortAwareTurn, activeLeaseFence, repairAgentDagTerminalEvent, abortActiveDagTree, assertCurrentDagLease, assertCurrentWorkflowAuthority, resultText, assertChildTurnDidNotFail, updateSubAgentSessionLifecycle } from "./agent-dag-runtime-shared.js";
-import { artifactReferences, workspaceFileArtifacts, allowedTools, restoreFilteredTaskArtifactTools, runtimeCapabilityPrompt, completionFeedbackPrompt, workspaceOwnerSessionIdForDag, workspaceWriteAuthorizedForDag, nodeNeedsWorkspaceAuthorization } from "./agent-dag-task-context.js";
-import { pathParts, valueAtPath, assignAtPath, stateSchemaAllowsTopLevelAlias, projectNodeStateOutput, reconcileCompletedNodeState, evaluateCondition, routeDecisionForSource, persistResolvedRoutes, explicitRouteState, unmatchedRouteSources, retryNotBefore, isRetryableNodeFailure, classifyAgentDagExecutionFailure } from "./agent-dag-routing.js";
-import { waitForChildTurnRelease, waitForRetryWindow, parseJsonObject, parseTerminalJsonObject, parseExpectedOutput, parseReviewerOutput, conversationActionsAcross, nodeExecutionSessionIds, nodeEvidenceRefs, assertExecutionEvidence, completionGateExplanation, completionRecoveryReason, citationOnlyCompletionIssue, completionRecoveryPrompt, agentWebTools, webEvidenceStepWithoutWebTools, taskFileInstructions, expectedTaskArtifacts, completionContextForAgentTask, completionAttemptLimit, completionNoProgressLimit, assessNodeCompletion, WorkspaceRecoveryEvidence, workspaceFailureForSession, workspaceRuntimeFailureForSession, latestWorkspaceRuntimeFailureForTask, executionEvidenceForSession } from "./agent-dag-completion.js";
-import { resultBindingError, completedResultIdForPin, materializeAcceptedPartialResult, bindReviewerResults, reviewerEvidenceBundle, jsonByteLength, dependencyResultManifestBundle, materializeHumanGateResult, bindDependencyResults, reviewedTaskIds } from "./agent-dag-dependencies.js";
-import { agentEvidenceMode, dagCompletionIssues } from "./agent-dag-acceptance.js";
-import { appendDagNodeEvent, nodeExecutionInput, captureDagNodeEvidence, dependenciesSatisfied, dependenciesResolved, requiresAgentExecution, unsupportedDependencyReaderNodeIds, workerDependencyBundleValidationError } from "./agent-dag-scheduler.js";
-import { ControlledLoopRuntimeState, controlledLoopConfig, controlledLoopState, loopUsage, AgentRunUsageProjection, usageCostStatus, projectedAgentRunUsage, reconcileAgentDagUsage, controlledLoopLimit, extendControlledLoopBudget } from "./agent-dag-usage-loop.js";
-import { fanoutConfig, materializeAgentDagFanout, fanoutConcurrency, latestMainAgentRun, rootSessionIdForDag, workflowAuthorityKeyForDag } from "./agent-dag-fanout.js";
-import { workspaceAuthorizationHoldApplies, ensureWorkspaceAuthorizationGate, ensureWorkspaceRuntimeGate, pauseNodeForRuntimeBudget, ensureProviderConfigurationGate, blockAmbiguousDispatches, ensureReviewRejectionGates, applyResolvedHumanGates } from "./agent-dag-gates.js";
-import { pendingBusinessRework, applyBusinessRework, requeueRetryableFailures, requeueRejectedReviews } from "./agent-dag-recovery.js";
+import { runtimeNodeStatePath } from "./dag-definition-runtime-adapter.js";
+import { assertAgentTurnDispatcherContract, assertAgentTurnDispatcherDagCapabilities, assertAgentTurnDispatcherExecutionBoundary, InProcessAgentTurnDispatcher, type AgentTurnDispatcher } from "./agent-turn-dispatcher.js";
+import { WRITE_TOOLS, ARTIFACT_AUTHORIZATION_GATE_CATEGORY, RUNTIME_BUDGET_ABORT_CODE, COMPLETION_CONTRACT_GATE_CATEGORY, LOOP_LIMIT_GATE_CATEGORY, TRANSPORT_RETRY_BACKOFF_SECONDS, WORKSPACE_AUTHORIZATION_ERROR_CODES, RECOVERABLE_WORKSPACE_RUNTIME_ERROR_CODES, isManualPauseSignal, signalCode, abortAwareTurn, activeLeaseFence, repairAgentDagTerminalEvent, abortActiveDagTree, assertCurrentDagLease, assertCurrentWorkflowAuthority, resultText, assertChildTurnDidNotFail, updateSubAgentSessionLifecycle } from "./agent-dag-runtime-shared.js";
+import { artifactReferences, workspaceFileArtifacts, allowedTools, runtimeCapabilityPrompt, completionFeedbackPrompt, workspaceWriteAuthorizedForDag, nodeNeedsWorkspaceAuthorization } from "./agent-dag-task-context.js";
+import { valueAtPath, assignAtPath, projectNodeStateOutput, evaluateCondition, classifyAgentDagExecutionFailure } from "./agent-dag-routing.js";
+import { waitForChildTurnRelease, parseJsonObject, parseTerminalJsonObject, parseExpectedOutput, parseReviewerOutput, conversationActionsAcross, nodeExecutionSessionIds, nodeEvidenceRefs, assertExecutionEvidence, completionGateExplanation, completionRecoveryReason, citationOnlyCompletionIssue, completionRecoveryPrompt, agentWebTools, taskFileInstructions, expectedTaskArtifacts, completionContextForAgentTask, completionAttemptLimit, completionNoProgressLimit, assessNodeCompletion, WorkspaceRecoveryEvidence, workspaceFailureForSession, workspaceRuntimeFailureForSession, executionEvidenceForSession } from "./agent-dag-completion.js";
+import { resultBindingError, completedResultIdForPin, bindReviewerResults, reviewerEvidenceBundle, jsonByteLength, dependencyResultManifestBundle, bindDependencyResults, reviewedTaskIds } from "./agent-dag-dependencies.js";
+import { agentEvidenceMode } from "./agent-dag-acceptance.js";
+import { appendDagNodeEvent, nodeExecutionInput, captureDagNodeEvidence, requiresAgentExecution, workerDependencyBundleValidationError } from "./agent-dag-scheduler.js";
+import { ControlledLoopRuntimeState, controlledLoopConfig, controlledLoopState, loopUsage, AgentRunUsageProjection, usageCostStatus, projectedAgentRunUsage, reconcileAgentDagUsage, controlledLoopLimit } from "./agent-dag-usage-loop.js";
+import { fanoutConfig, materializeAgentDagFanout, latestMainAgentRun, rootSessionIdForDag, workflowAuthorityKeyForDag } from "./agent-dag-fanout.js";
+import { ensureWorkspaceAuthorizationGate, ensureWorkspaceRuntimeGate, pauseNodeForRuntimeBudget, ensureProviderConfigurationGate } from "./agent-dag-gates.js";
+import type { AgentDagRunnerHost, AgentDagRunnerOptions } from "./agent-dag-host.js";
 import { runOwnedDag } from "./agent-dag-dispatch-loop.js";
 export { usableWebEvidence, supersededActiveAgentRuns, repairAgentDagTerminalEvent } from "./agent-dag-runtime-shared.js";
 export { isProviderConfigurationBlock, classifyAgentDagExecutionFailure } from "./agent-dag-routing.js";
@@ -68,18 +62,19 @@ const REASONING_DELTA_FLUSH_MS = 1_500;
 const REASONING_DELTA_FLUSH_CHARS = 1_200;
 
 export class AgentDagRunner {
-  readonly running = new Set<string>();
-  readonly wakeups = new Map<string, () => void>();
-  readonly pendingWakeups = new Set<string>();
-  readonly controllers = new Map<string, AbortController>();
-  readonly taskControllers = new Map<string, AbortController>();
-  readonly activeLeases = new Map<string, AgentDagExecutionLease>();
-  readonly activeAuthorities = new Map<string, WorkflowAuthorityClaim>();
-  readonly resumeAfterStop = new Set<string>();
-  readonly ownerId: string;
-  readonly leaseTtlMs: number;
-  readonly turnDispatcher: AgentTurnDispatcher;
-  saveDag(dag: AgentDagRecord, options: { recovery?: boolean; fork?: boolean } = {}): AgentDagRecord {
+  private readonly running = new Set<string>();
+  private readonly wakeups = new Map<string, () => void>();
+  private readonly pendingWakeups = new Set<string>();
+  private readonly controllers = new Map<string, AbortController>();
+  private readonly taskControllers = new Map<string, AbortController>();
+  private readonly activeLeases = new Map<string, AgentDagExecutionLease>();
+  private readonly activeAuthorities = new Map<string, WorkflowAuthorityClaim>();
+  private readonly resumeAfterStop = new Set<string>();
+  private readonly ownerId: string;
+  private readonly leaseTtlMs: number;
+  private readonly turnDispatcher: AgentTurnDispatcher;
+  private readonly host: AgentDagRunnerHost;
+  private saveDag(dag: AgentDagRecord, options: { recovery?: boolean; fork?: boolean } = {}): AgentDagRecord {
     const controller = this.controllers.get(dag.dag_id);
     // A pause checkpoint is authoritative.  A late completion/failure callback
     // from the aborted turn must never write its stale in-memory DAG over that
@@ -117,7 +112,7 @@ export class AgentDagRunner {
    * it observable rather than silently discarding lease, contract, or
    * provider errors.
    */
-  reportBackgroundRunError(error: unknown, input: { workspaceId: string; dagId: string }): void {
+  private reportBackgroundRunError(error: unknown, input: { workspaceId: string; dagId: string }): void {
     if (this.options.onError) {
       this.options.onError(error, input);
       return;
@@ -125,51 +120,11 @@ export class AgentDagRunner {
     console.error(`Agent DAG background run failed for ${input.workspaceId}/${input.dagId}:`, error);
   }
 
-  resumeInBackground(input: { workspaceId: string; dagId: string }): void {
+  private resumeInBackground(input: { workspaceId: string; dagId: string }): void {
     void this.run(input).catch((error) => this.reportBackgroundRunError(error, input));
   }
 
-  constructor(readonly options: {
-    turnHandler: TurnHandler;
-    /** Optional execution boundary adapter; defaults to the in-process Control Plane adapter. */
-    turnDispatcher?: AgentTurnDispatcher;
-    /**
-     * Production callers set this to prevent a missing Worker adapter from
-     * silently selecting the in-process compatibility dispatcher.
-     */
-    requiredExecutionBoundary?: AgentTurnExecutionBoundary;
-    onNodeCompleted?: (input: { sessionId: string; dagId: string; nodeId: string; summary: string; reviewerAccepted: boolean }) => void | Promise<void>;
-    onNodeActivity?: (input: {
-      parentSessionId: string;
-      dagId: string;
-      parentDagId: string | null;
-      nodeId: string;
-      taskId: string;
-      agentRunId: string | null;
-      childSessionId: string | null;
-      status: "started" | "waiting_human" | "completed" | "failed" | "cancelled" | "incomplete";
-      summary: string;
-      agentName: string;
-      role: string;
-      model: string;
-    }) => void | Promise<void>;
-    onDagFinished?: (input: { workspaceId: string; sessionId: string; dagId: string; status: AgentDagRecord["status"] }) => void | Promise<void>;
-    /**
-     * Routes Desktop capability requests (e.g. workspace.authorize) raised by
-     * background DAG turns to a connected My Mate Desktop. Session ids are
-     * rewritten to the Workspace-owning Session before invocation.
-     */
-    desktopCapabilityHandler?: (request: ConversationDesktopCapabilityRequest, signal?: AbortSignal) => void | Promise<void>;
-    /** Receives errors from asynchronous resume requests that callers cannot await. */
-    onError?: (error: unknown, input: { workspaceId: string; dagId: string }) => void;
-    ownerId?: string;
-    leaseTtlMs?: number;
-    /**
-     * Waits (seconds) before each automatic retry after a model-service
-     * interruption with no completed work; its length is the retry count.
-     */
-    transportRetryBackoffSeconds?: readonly number[];
-  }) {
+  constructor(private readonly options: AgentDagRunnerOptions) {
     this.turnDispatcher = options.turnDispatcher || new InProcessAgentTurnDispatcher(options.turnHandler);
     assertAgentTurnDispatcherContract(this.turnDispatcher);
     if (options.requiredExecutionBoundary) {
@@ -183,9 +138,28 @@ export class AgentDagRunner {
     }
     this.ownerId = options.ownerId || `agent-dag-runner:${process.pid}:${Math.random().toString(36).slice(2, 10)}`;
     this.leaseTtlMs = Math.max(100, options.leaseTtlMs || Number(process.env.MY_MATE_AGENT_DAG_LEASE_TTL_MS || DEFAULT_AGENT_DAG_LEASE_TTL_MS));
+    this.host = {
+      options,
+      ownerId: this.ownerId,
+      leaseTtlMs: this.leaseTtlMs,
+      turnDispatcher: this.turnDispatcher,
+      running: this.running,
+      wakeups: this.wakeups,
+      pendingWakeups: this.pendingWakeups,
+      controllers: this.controllers,
+      activeLeases: this.activeLeases,
+      activeAuthorities: this.activeAuthorities,
+      resumeAfterStop: this.resumeAfterStop,
+      saveDag: (dag, saveOptions) => this.saveDag(dag, saveOptions),
+      emitNodeActivity: (dag, node, task, input) => this.emitNodeActivity(dag, node, task, input),
+      recoverFailedParentSession: (dag, intent) => this.recoverFailedParentSession(dag, intent),
+      reportBackgroundRunError: (error, input) => this.reportBackgroundRunError(error, input),
+      resumeInBackground: (input) => this.resumeInBackground(input),
+      executeNode: (...args) => this.executeNode(...args),
+    };
   }
 
-  async emitNodeActivity(
+  private async emitNodeActivity(
     dag: AgentDagRecord,
     node: AgentDagNode,
     task: AgentTaskRecord,
@@ -335,7 +309,7 @@ export class AgentDagRunner {
     });
   }
 
-  recoverFailedParentSession(dag: AgentDagRecord, intent: string): void {
+  private recoverFailedParentSession(dag: AgentDagRecord, intent: string): void {
     runJsonStorageTransaction(() => {
       const session = getSession(dag.session_id);
       if (session?.status === "failed" && !session.archived && session.workspace_id === dag.workspace_id &&
@@ -386,7 +360,7 @@ export class AgentDagRunner {
       releaseAgentDagLease(lease);
       return { ok: true, dag_id: dag.dag_id, status: "running", already_running: true, authority_held: true };
     }
-    const execute = () => runOwnedDag(this, input, dag, lease, authority);
+    const execute = () => runOwnedDag(this.host, input, dag, lease, authority);
     // Trace actual ownership, not unsuccessful lease/authority probes. Waiting
     // gates retain context for node spans without creating one span per poll.
     if (dag.status === "waiting_human") return execute();
@@ -398,7 +372,7 @@ export class AgentDagRunner {
     });
   }
 
-  async executeNode(dag: AgentDagRecord, node: AgentDagNode, dagSignal: AbortSignal, dagDeadlineMs: number, budgetReservation?: AgentDagBudgetReservation | null, allocatedToolRounds?: number): Promise<void> {
+  private async executeNode(dag: AgentDagRecord, node: AgentDagNode, dagSignal: AbortSignal, dagDeadlineMs: number, budgetReservation?: AgentDagBudgetReservation | null, allocatedToolRounds?: number): Promise<void> {
     return withLifecycleSpan("my_mate.dag.node", { "my_mate.dag_id": dag.dag_id, "my_mate.node_id": node.node_id,
       "my_mate.attempt": Number(node.metadata.execution_generation || 0) + 1 }, span =>
       this.executeNodeTraced(dag, node, dagSignal, dagDeadlineMs, budgetReservation, allocatedToolRounds).then(() => {
@@ -408,7 +382,7 @@ export class AgentDagRunner {
       }));
   }
 
-  async executeNodeTraced(dag: AgentDagRecord, node: AgentDagNode, dagSignal: AbortSignal, dagDeadlineMs: number, budgetReservation?: AgentDagBudgetReservation | null, allocatedToolRounds?: number): Promise<void> {
+  private async executeNodeTraced(dag: AgentDagRecord, node: AgentDagNode, dagSignal: AbortSignal, dagDeadlineMs: number, budgetReservation?: AgentDagBudgetReservation | null, allocatedToolRounds?: number): Promise<void> {
     await yieldToEventLoop();
     if (dagSignal.aborted) throw dagSignal.reason;
     node = dag.nodes.find((candidate) => candidate.node_id === node.node_id) || node;
@@ -1706,7 +1680,7 @@ export class AgentDagRunner {
         appendDagNodeEvent({ dag, node, type: "loop.iteration.completed", payload: { agent_run_id: agentRun.agent_run_id, iteration: loopState.iteration, execution_origin: agentRun.execution_origin, condition_satisfied: loopSatisfied, metrics: loopState } });
       }
       if (workspaceRuntimeFailure) {
-        ensureWorkspaceRuntimeGate(this, dag, node, task, workspaceRuntimeFailure, "execution_blocked");
+        ensureWorkspaceRuntimeGate(this.host, dag, node, task, workspaceRuntimeFailure, "execution_blocked");
         appendDagNodeEvent({
           dag,
           node,
@@ -1814,7 +1788,7 @@ export class AgentDagRunner {
             };
             saveAgentTask(task, { recovery: true });
           }
-          ensureWorkspaceAuthorizationGate(this, dag, node, task, "execution_blocked");
+          ensureWorkspaceAuthorizationGate(this.host, dag, node, task, "execution_blocked");
         } else {
           // A semantic block is a real recovery decision, not an invisible
           // waiting state. Persist a Gate so the user can retry after the
@@ -1980,7 +1954,7 @@ export class AgentDagRunner {
       }
       if (!cancelled && signalCode(nodeController.signal) === RUNTIME_BUDGET_ABORT_CODE) {
         flushNarrativeDelta();
-        await pauseNodeForRuntimeBudget(this, {
+        await pauseNodeForRuntimeBudget(this.host, {
           dag, node, task, agentRun, childSessionId: subAgentSessionId, partialText: partialOutputText,
           budgetSeconds: dispatchRuntimeSeconds, usedSeconds: Math.ceil((Date.now() - startedAt) / 1000),
           recordRunEvent,
@@ -2048,9 +2022,9 @@ export class AgentDagRunner {
         } : {}),
       };
       if (runtimeBlocked && workspaceRuntimeFailure) {
-        ensureWorkspaceRuntimeGate(this, dag, node, task, workspaceRuntimeFailure, "execution_error");
+        ensureWorkspaceRuntimeGate(this.host, dag, node, task, workspaceRuntimeFailure, "execution_error");
       } else if (providerBlocked) {
-        ensureProviderConfigurationGate(this, dag, node, task, failureErrorCode, message);
+        ensureProviderConfigurationGate(this.host, dag, node, task, failureErrorCode, message);
       }
       agentRun.status = cancelled ? "cancelled" : providerBlocked || runtimeBlocked ? "waiting_human" : "failed";
       agentRun.error_code = failureErrorCode;

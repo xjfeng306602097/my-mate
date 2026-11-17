@@ -39,13 +39,18 @@ function isolationPaths(): { config: string; hooks: string } {
   return { config, hooks };
 }
 
-async function git(root: string, args: string[]): Promise<string> {
+/**
+ * `hooks: "repo"` lets the repository's own hooks run (git write tools in a
+ * trusted-local workspace only); the default points hooksPath at an empty dir.
+ */
+export async function git(root: string, args: string[], options: { hooks?: "isolated" | "repo"; extraConfig?: string[] } = {}): Promise<string> {
   const isolation = isolationPaths();
   const safeRoot = root.replaceAll("\\", "/");
   const gitArgs = [
     "-c", `safe.directory=${safeRoot}`,
     "-c", "core.fsmonitor=false",
-    "-c", `core.hooksPath=${isolation.hooks}`,
+    ...(options.hooks === "repo" ? [] : ["-c", `core.hooksPath=${isolation.hooks}`]),
+    ...(options.extraConfig || []).flatMap((entry) => ["-c", entry]),
     "-c", "core.untrackedCache=false",
     "-c", "protocol.allow=never",
     "--no-pager",
@@ -92,19 +97,14 @@ function revisionArg(value: unknown): string | null {
   return value;
 }
 
-export async function runWorkspaceGit(input: {
-  root: string;
-  args: Record<string, unknown>;
-  /** Already normalized and authorized relative path, or null for the whole repository. */
-  path: string | null;
-  env?: NodeJS.ProcessEnv;
-}): Promise<Record<string, unknown>> {
-  if (!hostGitAllowed(input.env)) {
+/** Shared preflight: trusted-local profile, inside a work tree, no program-running local config. */
+export async function assertWorkspaceGitRepo(root: string, env?: NodeJS.ProcessEnv): Promise<void> {
+  if (!hostGitAllowed(env)) {
     throw new WorkspaceGitError("workspace_git_unavailable", "Host git inspection is only available in the trusted-local execution profile. Use workspace_run_command with git inside the sandbox instead.");
   }
   let inside: string;
   try {
-    inside = (await git(input.root, ["rev-parse", "--is-inside-work-tree"])).trim();
+    inside = (await git(root, ["rev-parse", "--is-inside-work-tree"])).trim();
   } catch (error) {
     const code = (error as { code?: string }).code;
     throw code === "ENOENT"
@@ -112,11 +112,21 @@ export async function runWorkspaceGit(input: {
       : new WorkspaceGitError("workspace_not_git_repository", "The authorized Workspace is not a git repository.");
   }
   if (inside !== "true") throw new WorkspaceGitError("workspace_not_git_repository", "The authorized Workspace is not a git repository.");
-  const config = await git(input.root, ["config", "--local", "--name-only", "--list"]).catch(() => "");
+  const config = await git(root, ["config", "--local", "--name-only", "--list"]).catch(() => "");
   const unsafe = config.split(/\r?\n/u).map((key) => key.trim()).filter((key) => key && UNSAFE_CONFIG_KEY.test(key));
   if (unsafe.length) {
     throw new WorkspaceGitError("workspace_git_config_untrusted", `This repository's local git config can run external programs (${unsafe.slice(0, 5).join(", ")}). Inspect it with workspace_run_command inside the sandbox instead.`);
   }
+}
+
+export async function runWorkspaceGit(input: {
+  root: string;
+  args: Record<string, unknown>;
+  /** Already normalized and authorized relative path, or null for the whole repository. */
+  path: string | null;
+  env?: NodeJS.ProcessEnv;
+}): Promise<Record<string, unknown>> {
+  await assertWorkspaceGitRepo(input.root, input.env);
   const pathArgs = input.path ? ["--", input.path] : [];
   const command = String(input.args.command || "");
   const revision = revisionArg(input.args.revision);

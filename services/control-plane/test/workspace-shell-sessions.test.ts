@@ -23,7 +23,7 @@ test("shell container is reused and hardened", async () => {
   const run = runs(calls)[0]!;
   for (const flag of ["--read-only", "--cap-drop", "no-new-privileges", "--label", "my-mate.runtime=workspace-shell"]) assert.ok(run.includes(flag), flag);
   assert.equal(run[run.indexOf("--network") + 1], "none");
-  assert.equal(calls.filter((a) => a[0] === "exec").length, 2);
+  assert.equal(calls.filter((a) => a[0] === "exec").length, 3, "two commands plus one bash probe");
 });
 
 test("network policy change creates a new container, never upgrades in place", async () => {
@@ -78,4 +78,22 @@ test("startup recovery removes labelled orphans; scripts persist cwd/env", async
   assert.equal(removed.length, 2);
   assert.match(wrapShellScript("echo hi"), /trap .*export -p.*EXIT/su);
   assert.equal(shellQuote("a'b"), "'a'\\''b'");
+});
+
+test("shell probes bash once per container and falls back to sh", async () => {
+  for (const [stdout, expected] of [["/usr/bin/bash\n", "bash"], ["", "sh"]] as const) {
+    const calls: string[][] = [];
+    const manager = new WorkspaceShellSessions({
+      docker: async (_bin, args) => { calls.push(args); return { stdout: args.includes("command -v bash") ? stdout : "", stderr: "" }; },
+      capture: async (args) => { calls.push(args); return { stdout: "ok", stderr: "" }; },
+    });
+    const base = { sessionId: "s1", userId: "u1", workspaceRoot: "/w", dependencyCache: "/c", network: "none" as const };
+    const first = await manager.exec({ ...base, command: "echo hi" });
+    await manager.exec({ ...base, command: "echo again" });
+    assert.equal(first.shell, expected);
+    assert.equal(calls.filter((a) => a.includes("command -v bash")).length, 1);
+    const exec = calls.filter((a) => a[0] === "exec" && !a.includes("command -v bash"))[0]!;
+    assert.ok(exec.includes(expected === "bash" ? "-lc" : "-c"));
+    assert.ok(exec.includes(expected));
+  }
 });

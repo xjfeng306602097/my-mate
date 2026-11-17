@@ -77,6 +77,8 @@ export function permissionRestrictionViolations(
   if (intent.deny_workspace_write && (
     tool === "write" ||
     tool === "workspace_apply_operations" ||
+    tool === "workspace_apply_patch" ||
+    tool.startsWith("workspace_git_") ||
     tool === "workspace_run_command"
   )) {
     violations.push("workspace_write");

@@ -1,94 +1,31 @@
-
-
 import { pendingConversationApprovals } from "../conversation-action-presentation.js";
-
 import type { Request } from "express";
-
 import { listApprovals } from "../approval-store.js";
 import { listRuntimeWorkspaceChangeSetsForSession } from "../runtime/workspace-change-set.js";
-
 import { agentDagDeliveryPendingDecision } from "../agent-dag-delivery.js";
-
 import { listSessionDagProposals } from "../dag-proposal-store.js";
-
 import { listHumanInputs } from "../human-input-store.js";
-
-import { listRecentSessionMessages, listSessionMessages, saveSessionMessage } from "../session-message-store.js";
+import { listSessionMessages, saveSessionMessage } from "../session-message-store.js";
 import { listConversationActions } from "../conversation-action-store.js";
-
 import { runJsonStorageTransaction } from "../storage-backend.js";
-
 import { looksLikeClarificationRequest } from "../conversation-provider.js";
-
-import { getLatestTaskCheckpoint, listTaskCheckpoints, transitionTaskCheckpoint } from "../task-checkpoint-store.js";
-
+import { getLatestTaskCheckpoint, transitionTaskCheckpoint } from "../task-checkpoint-store.js";
 import { getSession, listSessions, saveSession } from "../session-store.js";
 import { getRun } from "../run-store.js";
-
 import { getRunRouteOrLegacy } from "../run-route-store.js";
-
 import { projectSessionAgentDagStatus } from "../agent-dag-session-status.js";
-
 import { getAgentDag, listAgentDagGates, listAgentDags } from "../agent-orchestration-store.js";
-
-import type { MissionListItem, MissionRouteSummary, MissionView, SessionRecord, SessionStatus, SessionMessageRecord } from "../types.js";
+import type { MissionListItem, MissionRouteSummary, MissionView, SessionRecord, SessionStatus } from "../types.js";
 import { isPlainObject, nowIso } from "../utils.js";
-
 import type { SessionListVisibility, SessionListFilters } from "../app-helpers/session-route-types.js";
 import { isPlanningContractFailure } from "../app-helpers/conversation-helpers.js";
-
 import { getSingleParam } from "../app-helpers/request-helpers.js";
-
-import { isInternalConversationRecoveryMessage, LEGACY_PROVIDER_CLARIFICATION_REASON, NORMALIZED_PROVIDER_CLARIFICATION_REASON } from "../app-helpers/conversation-turn-support.js";
-import { projectRunToSessionMessages, projectSessionInterventionsToMessages, projectSessionDagPatchesToMessages, getSessionLinkedRunIds } from "./session-runtime-steering.js";
+import { LEGACY_PROVIDER_CLARIFICATION_REASON, NORMALIZED_PROVIDER_CLARIFICATION_REASON } from "../app-helpers/conversation-turn-support.js";
+import { getSessionLinkedRunIds } from "./session-runtime-steering.js";
 import { getSessionMetadataObject, buildSessionWorkspaceState, buildPersistedMissionContractState, getEffectiveConstraintsSummary, getSessionOpenQuestions } from "./session-state.js";
-import { buildMaterializedMissionProjection } from "./mobile-projection.js";
-
-export function buildSessionThreadMessages(sessionId: string, options?: { persistedMessageLimit?: number }): SessionMessageRecord[] {
-  const persistedMessages = options?.persistedMessageLimit
-    ? listRecentSessionMessages(sessionId, options.persistedMessageLimit)
-    : listSessionMessages(sessionId);
-  const projectionMessages = projectRunToSessionMessages(sessionId);
-  const interventionMessages = projectSessionInterventionsToMessages(sessionId);
-  const dagPatchMessages = projectSessionDagPatchesToMessages(sessionId);
-  const recoveredAttemptMessageIds = new Set(listTaskCheckpoints(sessionId)
-    .filter((checkpoint) => checkpoint.status === "superseded" && checkpoint.reason === "automatic_resume")
-    .map((checkpoint) => checkpoint.source_assistant_message_id).filter(Boolean));
-  for (const message of persistedMessages) {
-    if (isInternalConversationRecoveryMessage(message)) recoveredAttemptMessageIds.add(message.message_id);
-  }
-  let precedingAssistant: SessionMessageRecord | undefined;
-  for (const message of persistedMessages) {
-    if (message.role === "orchestrator" && message.kind === "text") precedingAssistant = message;
-    if (message.kind !== "orchestrator_turn") continue;
-    const sourceId = message.content.source_assistant_message_id;
-    if (typeof sourceId === "string" && recoveredAttemptMessageIds.has(sourceId) ||
-      !sourceId && precedingAssistant && recoveredAttemptMessageIds.has(precedingAssistant.message_id) &&
-      message.content.narrative_reply === precedingAssistant.content.text) {
-      recoveredAttemptMessageIds.add(message.message_id);
-    }
-  }
-  const deduped = new Map<string, SessionMessageRecord>();
-
-  for (const message of [
-    ...persistedMessages,
-    ...projectionMessages,
-    ...interventionMessages,
-    ...dagPatchMessages,
-  ]) {
-    deduped.set(message.message_id, message);
-  }
-
-  return [...deduped.values()]
-    .filter((message) => !isInternalConversationRecoveryMessage(message))
-    .filter((message) => !recoveredAttemptMessageIds.has(message.message_id))
-    .sort((a, b) => {
-    if (a.created_at === b.created_at) {
-      return a.message_id.localeCompare(b.message_id);
-    }
-    return a.created_at.localeCompare(b.created_at);
-    });
-}
+import { buildMaterializedMissionProjection } from "./mission-projection-core.js";
+import { buildSessionThreadMessages } from "./session-thread-messages.js";
+export { buildSessionThreadMessages } from "./session-thread-messages.js";
 
 /**
  * Older direct conversations treated a natural-language clarification as a

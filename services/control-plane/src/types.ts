@@ -2462,6 +2462,8 @@ export interface AgentVersionRecord {
     allow_runtime_override: boolean;
     routing_preference?: "quality" | "balanced" | "cost" | "latency";
     fallback_models?: string[];
+    /** Explicit cross-connection (possibly cross-vendor) fallbacks; each target must be verified. */
+    fallback_routes?: Array<{ connection_id: string; model: string }>;
     allow_model_escalation?: boolean;
   };
   capability_policy?: {
@@ -3099,6 +3101,7 @@ export interface AgentBindingSnapshot {
     routing_mode?: "inherit" | "preferred" | "pinned";
     routing_preference: "quality" | "balanced" | "cost" | "latency";
     fallback_models: string[];
+    fallback_routes?: Array<{ connection_id: string; model: string }>;
     allow_model_escalation: boolean;
   };
   system_prompt: string;

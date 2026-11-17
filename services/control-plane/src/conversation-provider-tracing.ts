@@ -44,3 +44,10 @@ export function traceProviderRound(input: { model: string; connection: ProviderC
     return round;
   });
 }
+
+export function traceProviderRouteSwitch(input: { from_connection_id: string; from_model: string; to_connection_id: string; to_model: string;
+  reason: string; attempt: number; cross_vendor: boolean }): void {
+  lifecycleEvent("my_mate.provider.route_switch", { "my_mate.from_connection_id": input.from_connection_id, "my_mate.from_model": input.from_model,
+    "my_mate.to_connection_id": input.to_connection_id, "my_mate.to_model": input.to_model, "my_mate.switch_reason": input.reason,
+    "my_mate.switch_attempt": input.attempt, "my_mate.cross_vendor": input.cross_vendor });
+}

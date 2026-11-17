@@ -667,6 +667,7 @@ export function upsertAgentDefinition(input: {
         ? requestedModelPolicy.routing_preference as NonNullable<AgentVersionRecord["model_policy"]["routing_preference"]>
         : base.model_policy.routing_preference,
       fallback_models: normalizeStrings(requestedModelPolicy.fallback_models),
+      fallback_routes: normalizeFallbackRoutes(requestedModelPolicy.fallback_routes),
       allow_model_escalation: requestedModelPolicy.allow_model_escalation !== false,
     },
     capability_policy: {
@@ -1022,6 +1023,7 @@ export function createAgentBindingSnapshot(input: {
       routing_mode: resolvedRoute || explicitRuntimeRoute ? "pinned" as const : routingMode,
       routing_preference: agent.model_policy.routing_preference || "balanced",
       fallback_models: resolvedRoute || explicitRuntimeRoute ? [] : normalizeStrings(agent.model_policy.fallback_models),
+      fallback_routes: resolvedRoute || explicitRuntimeRoute ? [] : normalizeFallbackRoutes(agent.model_policy.fallback_routes),
       allow_model_escalation: resolvedRoute || explicitRuntimeRoute ? false : agent.model_policy.allow_model_escalation !== false,
     },
     system_prompt: agent.system_prompt,
@@ -1118,7 +1120,7 @@ export function resolveSessionAgentBinding(session: { workspace_id?: string; met
     const snapshot = normalizeAgentBindingSnapshot(existing as AgentBindingSnapshot);
     return legacyExplicitSessionRoute
       ? normalizeAgentBindingSnapshot({ ...snapshot, model_routing_policy: {
-          ...snapshot.model_routing_policy!, routing_mode: "pinned", fallback_models: [], allow_model_escalation: false,
+          ...snapshot.model_routing_policy!, routing_mode: "pinned", fallback_models: [], fallback_routes: [], allow_model_escalation: false,
         } })
       : snapshot;
   }
@@ -1373,4 +1375,11 @@ export function completeWorkflowAgentRun(input: { workflowRunId: string; nodeRun
   run.output_digest = input.outputDigest || run.output_digest;
   if (input.status !== "waiting_human") run.finished_at = nowIso();
   return saveAgentRun(run);
+}
+
+function normalizeFallbackRoutes(value: unknown): Array<{ connection_id: string; model: string }> {
+  if (!Array.isArray(value)) return [];
+  return value.flatMap((item) => item && typeof item === "object" &&
+    typeof (item as { connection_id?: unknown }).connection_id === "string" && typeof (item as { model?: unknown }).model === "string"
+    ? [{ connection_id: (item as { connection_id: string }).connection_id, model: (item as { model: string }).model }] : []);
 }

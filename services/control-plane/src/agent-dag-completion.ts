@@ -26,10 +26,10 @@ import { sourceArtifactContractIssues } from "./agent-dependency-processing.js";
 import { resolvedToolResultPageFailureActionIds } from "./conversation-tool-result-reader.js";
 import { preparedArtifactAction } from "./conversation-artifact-recovery.js";
 import { WRITE_TOOLS, RECOVERABLE_WORKSPACE_RUNTIME_ERROR_CODES, usableWebEvidence } from "./agent-dag-runtime-shared.js";
-import { allowedTools, onlyCitationCompletionIssues } from "./agent-dag-task-context.js";
-import { valueAtPath } from "./agent-dag-routing.js";
-import { dependencyBindingMigrationEnabled, jsonByteLength, dependencyFieldDigest } from "./agent-dag-dependencies.js";
-import { AgentEvidenceMode } from "./agent-dag-acceptance.js";
+import { allowedTools, onlyCitationCompletionIssues } from "./agent-dag-tool-policy.js";
+import { valueAtPath } from "./agent-dag-paths.js";
+import { dependencyBindingMigrationEnabled, jsonByteLength, dependencyFieldDigest } from "./agent-dag-binding-util.js";
+import type { AgentEvidenceMode } from "./agent-dag-acceptance.js";
 import { controlledLoopConfig } from "./agent-dag-usage-loop.js";
 
 export const CHILD_TURN_RELEASE_WAIT_MS = 30_000;

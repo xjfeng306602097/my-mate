@@ -19,6 +19,7 @@ export function parseHookResponse(stdout: string): HookResponse {
   else if (v.decision !== undefined) throw new HookExecutionError("error", "Hook decision must be allow, deny or ask.");
   if (typeof v.reason === "string") out.reason = v.reason;
   if (typeof v.additional_context === "string") out.additional_context = v.additional_context;
+  if (typeof v.additional_instructions === "string") out.additional_instructions = v.additional_instructions;
   if (typeof v.continue === "boolean") out.continue = v.continue;
   if (v.updated_input && typeof v.updated_input === "object" && !Array.isArray(v.updated_input)) out.updated_input = v.updated_input as Record<string, unknown>;
   return out;

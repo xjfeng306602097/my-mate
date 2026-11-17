@@ -5,7 +5,7 @@ import type { AgentArtifactReference, AgentDagRecord } from "./types.js";
 import { isPlainObject } from "./utils.js";
 import { validateDependencyResultBinding } from "./dependency-result-content.js";
 import { conversationActionsAcross, nodeExecutionSessionIds, missingExpectedArtifacts, documentArtifactContractIssues, artifactValidationContractIssues, missingTaskArtifacts } from "./agent-dag-completion.js";
-import { requiresAgentExecution } from "./agent-dag-scheduler.js";
+import { requiresAgentExecution } from "./agent-dag-node-kind.js";
 
 export type AgentEvidenceMode = "simulated" | "live_verified" | "mixed";
 

@@ -44,9 +44,12 @@ lifetime only: it provides no filesystem or network isolation, and no
 restricted or low-integrity token or AppContainer is applied. Native spawn sites routed through the Job Object wrapper: `git` (a trusted
 client binary, also wrapped outside `trusted-local`) and MCP stdio servers
 (fail closed outside `trusted-local`; Desktop-driver servers keep their own
-supervisor). Skill scripts run only in Docker. The document-extraction child
-needs an IPC channel the wrapper cannot carry, and `node-provisioner` is the
-Docker CLI client, so neither is wrapped. The hook runner is owned separately.
+supervisor). The Web document reader child (PDF/XLSX parsing) is also wrapped
+on Windows (like `git`, also outside `trusted-local`): it exchanges one JSON
+line each way over stdio because an IPC channel cannot cross the wrapper;
+Linux/macOS keep the IPC child unchanged. Skill scripts run only in Docker.
+`node-provisioner` is the Docker CLI client and is not wrapped. The hook
+runner is owned separately.
 The compiled helper is cached as a DLL, but each wrapped spawn still adds
 about 0.5 s of PowerShell startup. Persistent shell containers use the same hardening
 as per-command containers, are reused per conversation, Workspace and network

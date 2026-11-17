@@ -1,4 +1,4 @@
-export const HOOK_EVENTS = ["PreToolUse", "PostToolUse", "Stop", "UserPromptSubmit", "SessionStart"] as const;
+export const HOOK_EVENTS = ["PreToolUse", "PostToolUse", "Stop", "UserPromptSubmit", "SessionStart", "PreCompact", "SubagentStop", "Notification"] as const;
 export type HookEventName = (typeof HOOK_EVENTS)[number];
 export type HookSource = "project" | "user" | "plugin";
 
@@ -7,6 +7,7 @@ export const HOOK_MAX_TIMEOUT_MS = 120_000;
 export const HOOK_MAX_OUTPUT_BYTES = 64 * 1024;
 export const HOOK_MAX_CONTEXT_CHARS = 4_000;
 export const HOOK_MAX_STOP_CONTINUATIONS = 3;
+export const HOOK_MAX_COMPACT_INSTRUCTIONS_CHARS = 2_000;
 
 export interface HookDefinition {
   id: string;
@@ -38,6 +39,15 @@ export interface HookPayload {
   dag_id?: string;
   node_id?: string;
   stop_hook_active?: boolean;
+  /** PreCompact. */
+  compaction_trigger?: "auto" | "in_loop";
+  estimated_tokens?: number;
+  /** SubagentStop. */
+  subagent_status?: string;
+  subagent_session_id?: string;
+  /** Notification. */
+  notification_type?: "approval_needed" | "human_input" | "blocked";
+  message?: string;
 }
 
 export interface HookResponse {
@@ -47,6 +57,8 @@ export interface HookResponse {
   additional_context?: string;
   /** Stop only. */
   continue?: boolean;
+  /** PreCompact only: extra guidance appended to the summary prompt (bounded). */
+  additional_instructions?: string;
 }
 
 export interface HookInvocation {

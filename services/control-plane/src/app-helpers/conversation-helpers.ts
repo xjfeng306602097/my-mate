@@ -1,5 +1,4 @@
 import type { ConversationStreamTurnResult } from "../app.js";
-import type { Request } from "express";
 import type { SessionMessageRecord, DeriveTemplateRequest, MemoryReviewTrigger, ApprovalRecord, CreateSessionRequest, CreateSessionMessageRequest } from "../types.js";
 import { isPlainObject } from "../utils.js";
 import { scheduleBackgroundMemoryReview } from "../memory-background-review.js";

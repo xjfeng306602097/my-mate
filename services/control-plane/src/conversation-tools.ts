@@ -45,6 +45,8 @@ import {
 } from "./user-schedule-store.js";
 import {
   applyConversationWorkspaceOperationsAsync,
+  applyConversationWorkspacePatchAsync,
+  getConversationCodingTransaction,
   conversationWorkspaceSessionId,
   ConversationCodingError,
   conversationWorkspaceRoot,
@@ -112,6 +114,7 @@ import { listConversationActions } from "./conversation-action-store.js";
 import { redactSecrets } from "./relational/registry/repository.js";
 import { publicConversationAction } from "./conversation-action-presentation.js";
 import { runWorkspaceGit, WorkspaceGitError } from "./workspace-git.js";
+import { runWorkspaceGitWrite, type GitWriteTool } from "./workspace-git-write.js";
 import { CodeToolError } from "./workspace-code-files.js";
 import { runCodeIntel } from "./workspace-code-intel.js";
 import { buildRepoMap } from "./workspace-repo-map.js";
@@ -641,8 +644,22 @@ const BUILT_IN_CONVERSATION_TOOL_DEFINITIONS = [
     },
   },
   {
+    name: "workspace_apply_patch",
+    description: "Apply a patch to the persistent sandbox as one atomic batch (same path, review and approval as workspace_apply_operations; never writes the real Workspace). Accepts a git-style unified diff (multiple files, new/deleted files, renames, CRLF-tolerant) or a Codex envelope (*** Begin Patch / *** Update File: / *** Add File: / *** Delete File: / *** Move to: / @@ / *** End Patch). Hunks must match exactly (no fuzz); set max_offset to allow a small line-number drift for unified diffs. Any mismatch fails the whole patch with the file, hunk index and nearest line; nothing is written.",
+    input_schema: {
+      type: "object",
+      properties: {
+        idempotency_key: { type: "string", minLength: 1, maxLength: 160 },
+        patch: { type: "string", minLength: 1, maxLength: 400000 },
+        max_offset: { type: "integer", minimum: 0, maximum: 200, description: "Unified diffs only: search +/- this many lines for a hunk. Default 0." },
+      },
+      required: ["idempotency_key", "patch"],
+      additionalProperties: false,
+    },
+  },
+  {
     name: "workspace_run_command",
-    description: "Run one executable with structured arguments using the pinned Runtime Worker Docker image. Each call starts a fresh, non-root container with a read-only system; only authorized /workspace files and the dependency cache persist. /tmp is disposable and noexec. Install project dependencies inside your writable Workspace scope (for Python, use a workspace venv or --target directory), not globally or in /tmp. NODE_ENV defaults to development; explicit env values override it. Network defaults to none; public requires Desktop approval. The runtime image provides POSIX sh but not bash. `sh -c` scripts run with errexit; pipefail is unavailable, so preserve and exit with the status you need. Use direct test executables or explicitly preserve and exit with the test status; a trailing echo must not hide a failed test. exit_code is the container process status, not a verdict on every assertion or deliberately ignored failure. Use for formatting, builds and tests with a stable idempotency_key.",
+    description: "Run one executable with structured arguments using the pinned Runtime Worker Docker image. Each call starts a fresh, non-root container with a read-only system; only authorized /workspace files and the dependency cache persist. /tmp is disposable and noexec. Install project dependencies inside your writable Workspace scope (for Python, use a workspace venv or --target directory), not globally or in /tmp. NODE_ENV defaults to development; explicit env values override it. Network defaults to none; public requires Desktop approval. The image provides POSIX sh and bash (invoke them explicitly as the executable, e.g. bash with args -lc and the script). `sh -c` scripts run with errexit; pipefail needs bash, so preserve and exit with the status you need. Use direct test executables or explicitly preserve and exit with the test status; a trailing echo must not hide a failed test. exit_code is the container process status, not a verdict on every assertion or deliberately ignored failure. Use for formatting, builds and tests with a stable idempotency_key.",
     input_schema: {
       type: "object",
       properties: {
@@ -660,7 +677,7 @@ const BUILT_IN_CONVERSATION_TOOL_DEFINITIONS = [
   },
   {
     name: "workspace_shell_exec",
-    description: "Run a shell command inside a persistent, session-scoped Docker container (same hardening as workspace_run_command: non-root, read-only system, no capabilities, resource limits). The container is the sandbox: pass `command` (executed by POSIX sh -c inside it; the image has no bash) or `argv`. Working directory and exported environment persist between calls; only /workspace files and the dependency cache persist across containers. The container is reused per conversation, workspace and network policy, expires after 15 idle minutes, and is removed on timeout. Changing network creates a new container. Only for unrestricted Workspace scopes. Network defaults to none; public requires Desktop approval.",
+    description: "Run a shell command inside a persistent, session-scoped Docker container (same hardening as workspace_run_command: non-root, read-only system, no capabilities, resource limits). The container is the sandbox: pass `command` (executed by `bash -lc` when the image ships bash (probed once per container, reported as `shell`), otherwise POSIX `sh -c`; do not rely on bashisms unless the result shows shell=bash) or `argv`. Working directory and exported environment persist between calls; only /workspace files and the dependency cache persist across containers. The container is reused per conversation, workspace and network policy, expires after 15 idle minutes, and is removed on timeout. Changing network creates a new container. Only for unrestricted Workspace scopes. Network defaults to none; public requires Desktop approval.",
     input_schema: {
       type: "object",
       properties: {
@@ -865,6 +882,49 @@ const BUILT_IN_CONVERSATION_TOOL_DEFINITIONS = [
         end_line: { type: "integer", minimum: 1, description: "blame only; at most 400 lines per call." },
       },
       required: ["command"],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "workspace_git_commit",
+    description: "Commit changes in the real source Workspace (local only; never pushes or amends). Requires approval. Apply and accept the sandbox Change Set first; refuses while sandbox edits are pending. With paths, stages and commits exactly those files; without, commits what is already staged. Refuses empty commits. Repository hooks are not run.",
+    input_schema: {
+      type: "object",
+      properties: {
+        idempotency_key: { type: "string", minLength: 1, maxLength: 160 },
+        message: { type: "string", minLength: 1, maxLength: 4000 },
+        paths: { type: "array", maxItems: 200, items: { type: "string", minLength: 1, maxLength: 4096 } },
+      },
+      required: ["idempotency_key", "message"],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "workspace_git_branch",
+    description: "Create or switch a local branch in the real source Workspace (no force, no delete). Requires approval; refuses while sandbox edits are pending.",
+    input_schema: {
+      type: "object",
+      properties: {
+        idempotency_key: { type: "string", minLength: 1, maxLength: 160 },
+        action: { type: "string", enum: ["create", "switch"] },
+        name: { type: "string", minLength: 1, maxLength: 200 },
+      },
+      required: ["idempotency_key", "action", "name"],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "workspace_git_stash",
+    description: "Stash push/pop/list in the real source Workspace. Requires approval; refuses while sandbox edits are pending. Never drops or clears stashes.",
+    input_schema: {
+      type: "object",
+      properties: {
+        idempotency_key: { type: "string", minLength: 1, maxLength: 160 },
+        action: { type: "string", enum: ["push", "pop", "list"] },
+        message: { type: "string", maxLength: 500 },
+        paths: { type: "array", maxItems: 200, items: { type: "string", minLength: 1, maxLength: 4096 } },
+      },
+      required: ["idempotency_key", "action"],
       additionalProperties: false,
     },
   },
@@ -1803,6 +1863,30 @@ function runWorkspaceCodeTool(session: SessionRecord, name: string, args: Record
   }
 }
 
+const GIT_WRITE_TOOLS: ReadonlySet<string> = new Set(["workspace_git_commit", "workspace_git_branch", "workspace_git_stash"]);
+
+async function runGitWriteTool(session: SessionRecord, tool: GitWriteTool, args: Record<string, unknown>, scopes: WorkspacePathScope[]): Promise<Record<string, unknown>> {
+  const pending = (conversationWorkspaceStatus(session).changes as unknown[] | undefined) || [];
+  const transaction = getConversationCodingTransaction(conversationWorkspaceSessionId(session));
+  if (pending.length && transaction && transaction.status !== "closed") {
+    throw new ConversationToolError("workspace_git_pending_sandbox_changes", `${pending.length} sandbox edit(s) are not applied to the real Workspace yet. Finish and apply the Change Set first, then retry ${tool}.`);
+  }
+  const paths = (Array.isArray(args.paths) ? args.paths : []).map((value) => {
+    const relative = normalizedRelativePath(value, false);
+    assertWorkspacePathAllowed(relative, "write", scopes);
+    return relative;
+  });
+  const binding = activeBinding(conversationWorkspaceSessionId(session));
+  try {
+    return await runWorkspaceGitWrite({ root: binding.root_path, tool, args, paths });
+  } catch (error) {
+    if (error instanceof WorkspaceGitError) throw new ConversationToolError(error.code, error.message);
+    const detail = error as { killed?: boolean; stderr?: string; message?: string };
+    throw new ConversationToolError(detail.killed ? "workspace_git_timeout" : "workspace_git_failed",
+      String(detail.stderr || detail.message || "git failed").trim().slice(0, 500));
+  }
+}
+
 async function inspectWorkspaceGit(session: SessionRecord, args: Record<string, unknown>, scopes: WorkspacePathScope[]): Promise<Record<string, unknown>> {
   const relativePath = args.path === undefined || args.path === "" ? null : normalizedRelativePath(args.path, true);
   const scopedPath = relativePath === "." ? null : relativePath;
@@ -1879,7 +1963,7 @@ function readWorkspaceText(sessionId: string, args: Record<string, unknown>, sco
 function toolRiskLevel(toolName: string, workspaceId: string): ConversationActionRiskLevel {
   if (toolName === "request_human_input" || toolName === "human_review_decide") return "T0";
   if (toolName === "desktop_application_open") return "T2";
-  if (toolName === "workspace_apply_operations" || toolName === "workspace_run_command" || toolName === "workspace_shell_exec" || toolName === "workspace_shell_close" || toolName === "workspace_start_service" ||
+  if (toolName === "workspace_apply_operations" || toolName === "workspace_apply_patch" || GIT_WRITE_TOOLS.has(toolName) || toolName === "workspace_run_command" || toolName === "workspace_shell_exec" || toolName === "workspace_shell_close" || toolName === "workspace_start_service" ||
       toolName === "workspace_stop_service" || toolName === "presentation_create" ||
       toolName === "document_create" || toolName === "spreadsheet_create" || toolName === "pdf_create") return "T2";
   if (["subagent_list", "agent_task_context_read", "tool_search", "system_clock_read", "system_host_info", "system_hardware_info", "system_storage_info", "system_recycle_bin_inspect", "workspace_list", "workspace_read_text", "workspace_search", "workspace_glob", "workspace_status", "workspace_diff", "workspace_git", "workspace_repo_map", "workspace_code_intel", "workspace_service_status", "schedule_list", "agent_list", "agent_team_list", "agent_capabilities", "provider_model_search", "workflow_recommend", "dag_status", "web_sources_list", TASK_CHECKLIST_TOOL_NAME].includes(toolName)) return "T0";
@@ -1998,7 +2082,9 @@ function progressSummary(
           ? "Finding Workspace files"
         : toolName === "workspace_search"
           ? "Searching Workspace"
-          : toolName === "workspace_apply_operations"
+          : GIT_WRITE_TOOLS.has(toolName)
+            ? "Running git write command"
+          : toolName === "workspace_apply_operations" || toolName === "workspace_apply_patch"
             ? "Editing sandbox Workspace"
       : toolName === "workspace_run_command"
         ? "Running sandbox command"
@@ -4137,7 +4223,7 @@ function workspaceToolNeedsDesktopApproval(
     return !dagArtifactAuthorized && !artifactWorkspaceAuthorization(session);
   }
   if (toolName === "workspace_start_service" || toolName === "workspace_stop_service") return true;
-  if (toolName !== "workspace_apply_operations" && toolName !== "workspace_run_command" && toolName !== "workspace_shell_exec") return false;
+  if (toolName !== "workspace_apply_operations" && toolName !== "workspace_apply_patch" && !GIT_WRITE_TOOLS.has(toolName) && toolName !== "workspace_run_command" && toolName !== "workspace_shell_exec") return false;
   if ((toolName === "workspace_run_command" || toolName === "workspace_shell_exec") && args.network === "public") return true;
   const mode = session.metadata?.autonomy_mode;
   if (mode === "review_first") return true;
@@ -4310,6 +4396,8 @@ export async function executeConversationTool(input: {
     ? input.call.arguments.idempotency_key.trim()
     : "";
   const governedWorkspaceWorker = input.call.name === "workspace_apply_operations" ||
+    GIT_WRITE_TOOLS.has(input.call.name) ||
+    input.call.name === "workspace_apply_patch" ||
     input.call.name === "workspace_run_command" ||
     input.call.name === "workspace_shell_exec" ||
     input.call.name === "workspace_start_service" ||
@@ -4820,6 +4908,13 @@ export async function executeConversationTool(input: {
       operations: input.call.arguments.operations as WorkspaceOperation[],
       workspaceScopes,
     });
+    else if (input.call.name === "workspace_apply_patch") result = await applyConversationWorkspacePatchAsync({
+      session: input.session,
+      idempotencyKey: String(input.call.arguments.idempotency_key || ""),
+      patch: String(input.call.arguments.patch || ""),
+      maxOffset: typeof input.call.arguments.max_offset === "number" ? input.call.arguments.max_offset : undefined,
+      workspaceScopes,
+    });
     else if (input.call.name === "workspace_run_command") result = await (input.runWorkspaceCommand || runConversationWorkspaceCommand)({
       session: input.session,
       idempotencyKey: String(input.call.arguments.idempotency_key || ""),
@@ -4933,6 +5028,7 @@ export async function executeConversationTool(input: {
     }
     else if (input.call.name === "workspace_status") result = conversationWorkspaceStatus(input.session, workspaceScopes);
     else if (input.call.name === "workspace_diff") result = conversationWorkspaceDiff(input.session, input.call.arguments, workspaceScopes);
+    else if (GIT_WRITE_TOOLS.has(input.call.name)) result = await runGitWriteTool(input.session, input.call.name as GitWriteTool, input.call.arguments, workspaceScopes);
     else if (input.call.name === "workspace_git") result = await inspectWorkspaceGit(input.session, input.call.arguments, workspaceScopes);
     else if (input.call.name === "workspace_repo_map" || input.call.name === "workspace_code_intel") result = runWorkspaceCodeTool(input.session, input.call.name, input.call.arguments, workspaceScopes);
     else if (input.call.name.startsWith("schedule_")) result = scheduleToolResult(input.session, input.call.name, input.call.arguments);

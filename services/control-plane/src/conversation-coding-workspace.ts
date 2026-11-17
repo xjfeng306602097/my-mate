@@ -28,6 +28,7 @@ import { getJsonStorageBackend } from "./storage-backend.js";
 import { resolveRipgrepPath } from "./workspace-search-rg.js";
 import { normalizeSearchArgs, runWorkspaceGlob, runWorkspaceSearch, SearchArgumentError } from "./workspace-search.js";
 import { unifiedDiff } from "./workspace-unified-diff.js";
+import { buildPatchOperations, PatchError } from "./workspace-patch.js";
 import { parseCommandDiagnostics } from "./workspace-diagnostics.js";
 import type { SessionRecord, WorkspaceBindingRecord } from "./types.js";
 import { ensureDir, nowIso, writeJsonAtomic } from "./utils.js";
@@ -814,6 +815,32 @@ export async function applyConversationWorkspaceOperationsAsync(input: Workspace
   const request = validateWorkspaceApplyRequest(input);
   const transaction = await ensureConversationCodingTransactionAsync(input.session);
   return applyConversationWorkspaceOperationsInTransaction(input, currentTransaction(transaction), request.key, request.operations);
+}
+
+/**
+ * Parse a unified diff or Codex apply_patch envelope into the same atomic
+ * operation batch used by workspace_apply_operations (sandbox overlay, scope
+ * checks, expected_sha256, path claims). Any hunk mismatch fails the whole patch.
+ */
+export async function applyConversationWorkspacePatchAsync(input: Omit<WorkspaceApplyInput, "operations"> & { patch: string; maxOffset?: number }): Promise<Record<string, unknown>> {
+  const transaction = currentTransaction(await ensureConversationCodingTransactionAsync(input.session));
+  let built: { operations: WorkspaceOperation[]; files: string[] };
+  try {
+    built = buildPatchOperations(input.patch, (relative) => {
+      const target = targetPath(transaction.sandbox_root, relative).absolute;
+      if (!fs.existsSync(target)) return null;
+      if (!fs.statSync(target).isFile()) throw new PatchError("patch_target_not_file", `${relative} is not a file.`);
+      const buffer = fs.readFileSync(target);
+      if (buffer.includes(0)) throw new PatchError("patch_target_binary", `${relative} is not UTF-8 text.`);
+      return new TextDecoder("utf-8", { fatal: true }).decode(buffer);
+    }, { maxOffset: input.maxOffset });
+  } catch (error) {
+    if (error instanceof PatchError) throw new ConversationCodingError(error.code, error.message);
+    throw error;
+  }
+  const request = validateWorkspaceApplyRequest({ ...input, operations: built.operations });
+  const result = applyConversationWorkspaceOperationsInTransaction(input, currentTransaction(transaction), request.key, request.operations);
+  return { ...result, patched_files: built.files };
 }
 
 export async function searchConversationWorkspace(input: {

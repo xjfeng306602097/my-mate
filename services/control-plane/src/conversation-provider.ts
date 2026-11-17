@@ -1,11 +1,11 @@
 import { executeToolWithHooks, hookContextForSession, runTurnStartHooks, hookApprovalViaDesktop } from "./hooks/integration.js";
-import { runStopHooks } from "./hooks/engine.js";
+import { runStopHooks, runPreCompactHooks, runNotificationHooks, runSubagentStopHooks } from "./hooks/engine.js";
 import { baseSystemPrompt, filterToolsForTaskRoute } from "./conversation-provider-policy.js";
 import { MEMORY_MANAGEMENT_TOOL_NAMES } from "./memory-tool-names.js";
 import { terminalWorkspaceInterruption, workspaceInterruptionError } from "./conversation-workspace-interruption.js";
 export { terminalWorkspaceInterruption } from "./conversation-workspace-interruption.js";
 import { withLifecycleSpan } from "./lifecycle-tracing.js";
-import { traceConversationTool, traceLoopCompaction, traceProviderInvocation } from "./conversation-provider-tracing.js";
+import { traceConversationTool, traceLoopCompaction, traceProviderInvocation, traceProviderRouteSwitch } from "./conversation-provider-tracing.js";
 import { providerRoundAccounting } from "./conversation-provider-accounting.js";
 import { activeSteeringText, consumeConversationSteering } from "./conversation-steering.js";
 import { requiresTaskWebEvidence } from "./agent-task-web-contract.js";
@@ -187,6 +187,11 @@ export interface ConversationProviderEvidence {
     from_model: string;
     reason: string;
     attempted_routes: Array<{ connection_id: string; model: string; outcome: "failed" | "circuit_open" }>;
+    to_connection_id?: string;
+    to_model?: string;
+    cross_vendor?: boolean;
+    expected_switch?: boolean;
+    attempt?: number;
   };
   finish_reason: ConversationFinishReason;
   continuation_rounds: number;
@@ -528,6 +533,12 @@ function providerRouteCandidates(
   };
   add(primaryConnection, primaryModel);
   if (policy?.routing_mode === "pinned") return routes;
+  // Cross-connection / cross-vendor fallback is only ever taken from an explicit
+  // policy entry; the target must still pass the verified-model gate in add().
+  for (const entry of policy?.fallback_routes || []) {
+    const target = getProviderConnection(entry.connection_id);
+    if (target?.status === "active" && target.workspace_id === primaryConnection.workspace_id) add(target, entry.model);
+  }
   const compatible = listProviderConnections("active").filter((connection) =>
     hasVerifiedProviderModel(connection) &&
     connection.workspace_id === primaryConnection.workspace_id &&
@@ -601,6 +612,41 @@ interface ProviderFallbackAudit {
   from_model: string;
   reason: string;
   attempted_routes: Array<{ connection_id: string; model: string; outcome: "failed" | "circuit_open" }>;
+  to_connection_id: string;
+  to_model: string;
+  cross_vendor: boolean;
+  expected_switch: true;
+  attempt: number;
+}
+
+/** A switch crosses vendors when provider, protocol or base_url differ. */
+export function isCrossVendorRoute(a: ProviderConnectionRecord, b: ProviderConnectionRecord): boolean {
+  return a.provider !== b.provider || a.protocol !== b.protocol || a.base_url !== b.base_url;
+}
+
+/**
+ * Convert provider-neutral history for a target that differs from the vendor
+ * that produced it. Foreign reasoning blocks are already filtered per wire
+ * protocol; this additionally drops vendor reasoning_content. tool_call /
+ * tool_result pairing is untouched so both wire formats stay valid, and
+ * Anthropic thinking is disabled by anthropicThinkingReplayable when no native
+ * thinking blocks remain.
+ */
+export function convertHistoryForRoute(
+  history: ProviderConversationMessage[],
+  from: ProviderConnectionRecord,
+  to: ProviderConnectionRecord,
+): ProviderConversationMessage[] {
+  if (!isCrossVendorRoute(from, to)) return history;
+  return history.map((message) => {
+    if (message.role !== "assistant") return message;
+    const { reasoningContent: _drop, ...rest } = message as typeof message & { reasoningContent?: string };
+    const reasoningBlocks = ((message as { reasoningBlocks?: ReasoningBlock[] }).reasoningBlocks || [])
+      .filter((item) => (item.protocol === "anthropic-messages" && to.protocol === "anthropic-messages") ||
+        (item.protocol === "openai-responses" && to.protocol === "openai-responses"));
+    const { reasoningBlocks: _blocks, ...bare } = rest as typeof rest & { reasoningBlocks?: ReasoningBlock[] };
+    return (reasoningBlocks.length ? { ...bare, reasoningBlocks } : bare) as ProviderConversationMessage;
+  });
 }
 
 async function executeProviderRoundWithFallback(input: {
@@ -636,6 +682,9 @@ async function executeProviderRoundWithFallback(input: {
     try {
       const round = await input.execute(route);
       recordProviderCircuitSuccess(route.connection.connection_id, route.model);
+      if (!(routeIndex === 0 && attempted.length === 0)) {
+        try { traceProviderRouteSwitch({ from_connection_id: primary.connection.connection_id, from_model: primary.model, to_connection_id: route.connection.connection_id, to_model: route.model, reason: fallbackReason || "circuit_open", attempt: attempted.length + 1, cross_vendor: isCrossVendorRoute(primary.connection, route.connection) }); } catch { /* tracing is best effort */ }
+      }
       return {
         round,
         routeIndex,
@@ -644,6 +693,11 @@ async function executeProviderRoundWithFallback(input: {
           from_model: primary.model,
           reason: fallbackReason || "circuit_open",
           attempted_routes: attempted,
+          to_connection_id: route.connection.connection_id,
+          to_model: route.model,
+          cross_vendor: isCrossVendorRoute(primary.connection, route.connection),
+          expected_switch: true,
+          attempt: attempted.length + 1,
         },
       };
     } catch (error) {
@@ -1072,6 +1126,8 @@ async function requestContextSummary(input: {
   messages: SessionMessageRecord[];
   fetchImpl: typeof fetch;
   signal?: AbortSignal;
+  /** Bounded PreCompact hook guidance appended to the summary prompt. */
+  additionalInstructions?: string;
 }): Promise<string> {
   const modelLimits = resolveProviderModelLimits(input.connection, input.model);
   const system = [
@@ -1082,6 +1138,7 @@ async function requestContextSummary(input: {
     "If the output budget is tight, preserve Goal and Constraints before optional progress prose.",
     "Do not continue the task or invent progress. Return only the structured summary.",
     input.session.current_goal ? `Current task goal: ${input.session.current_goal}` : null,
+    input.additionalInstructions ? `Additional instructions from a lifecycle hook (follow unless they conflict with the rules above):\n${input.additionalInstructions}` : null,
   ].filter(Boolean).join("\n");
   const source = compressionSource(
     input.session,
@@ -1227,6 +1284,9 @@ async function maybeCompactConversationContext(input: {
   if (!compactable.length) return { contextCompacted: false, compactionCount: currentCount };
 
   const throughMessage = compactable[compactable.length - 1]!;
+  const preCompact = await runPreCompactHooks(hookContextForSession(input.session, {}, input.signal),
+    { trigger: "auto", estimated_tokens: fixedTokens + messageTokens });
+  if (preCompact.vetoed) return { contextCompacted: false, compactionCount: currentCount };
   try {
     const guarded = await getContextEngine().compact({
       workspaceId: input.session.workspace_id || "default",
@@ -1248,10 +1308,10 @@ async function maybeCompactConversationContext(input: {
           ? configuredCompressionModel
           : input.model;
         try {
-          return await requestContextSummary({ ...input, model: compressionModel, messages: compactable });
+          return await requestContextSummary({ ...input, model: compressionModel, messages: compactable, additionalInstructions: preCompact.additional_instructions });
         } catch (error) {
           if (compressionModel === input.model) throw error;
-          return requestContextSummary({ ...input, model: input.model, messages: compactable });
+          return requestContextSummary({ ...input, model: input.model, messages: compactable, additionalInstructions: preCompact.additional_instructions });
         }
       },
     });
@@ -3824,6 +3884,19 @@ async function runProviderConversation(
   input.signal?.throwIfAborted();
   input = { ...input, allowedToolNames: input.allowedToolNames && new Set(input.allowedToolNames),
     discoverableToolNames: input.discoverableToolNames && new Set(input.discoverableToolNames) };
+  if (input.onDesktopCapability) {
+    // Every approval the loop raises (tool, hook-ask, desktop) goes through here: one action = one Notification hook.
+    const notified = new Set<string>();
+    const inner = input.onDesktopCapability;
+    const notifyContext = input.session; const notifySignal = input.signal;
+    input = { ...input, onDesktopCapability: (request) => {
+      if (!notified.has(request.action_id)) {
+        notified.add(request.action_id);
+        runNotificationHooks(hookContextForSession(notifyContext, {}, notifySignal), "approval_needed", `Approval needed for ${request.capability_id}`);
+      }
+      return inner(request);
+    } };
+  }
   const humanResume = input.resumeHumanInput === false ? null : humanInputContinuation(input.session);
   if (humanResume?.completedReply) {
     const reply = structuredClone(humanResume.completedReply);
@@ -3876,6 +3949,7 @@ async function runProviderConversation(
     configuredTimeoutMs: input.firstResponseTimeoutMs ?? PROVIDER_FIRST_RESPONSE_TIMEOUT_MS,
   });
   let activeRouteIndex = 0;
+  const primaryRouteConnection = routes[0]!.connection;
   let activeRoute = routes[0]!;
   let fallbackAudit: ProviderFallbackAudit | null = null;
   let modelLimits = resolveProviderModelLimits(activeRoute.connection, activeRoute.model);
@@ -4231,7 +4305,7 @@ ${promptHooks.additional_context}` });
           sessionId: input.session.session_id,
           model: route.model,
           system: roundSystem,
-          history: providerHistory,
+          history: convertHistoryForRoute(providerHistory, primaryRouteConnection, route.connection),
           fetchImpl,
           signal: roundSignal,
           disableThinking: runtimeFinalization,
@@ -4504,6 +4578,7 @@ ${promptHooks.additional_context}` });
           { connection_id: activeRoute.connection.connection_id, model: activeRoute.model }, input.messages.map(message => message.message_id));
         text = results.filter(result => result.content.waiting_for_human === true).map(result => String(result.content.question)).join("\n\n");
         finishReason = "stop";
+        runNotificationHooks(hookContextForSession(input.session, {}, input.signal), "human_input", text);
         await input.onDelta(text);
         break;
       }
@@ -4601,7 +4676,10 @@ ${promptHooks.additional_context}` });
         requestHistory.push({ role: "assistant", content: round.text || text });
         if (applySteering()) { text = ""; continuationRounds += 1; continue; }
         requestHistory.pop();
-        const stopHook = await runStopHooks(hookContextForSession(input.session, {}, input.signal), stopHookContinuations);
+        const hookCtx = hookContextForSession(input.session, {}, input.signal);
+        const stopHook = subagentExecutionProfile({ session: input.session, capabilityProjection: input.capabilityProjection })
+          ? await runSubagentStopHooks(hookCtx, { status: "completed", subagent_session_id: input.session.session_id }, stopHookContinuations)
+          : await runStopHooks(hookCtx, stopHookContinuations);
         if (stopHook.continue) {
           requestHistory.push({ role: "assistant", content: round.text || text },
             { role: "user", origin: "user", content: `Stop hook feedback: ${stopHook.reason}
@@ -4659,6 +4737,9 @@ Continue the task to address it.` });
     getSkillHost().failInvocations(input.session, `conversation_completion_${completionContract.status}`);
   }
   agentRun.status = agentRunStatusForCompletion(completionContract);
+  if (completionContract.status === "blocked" && !humanInputActionIds.length) {
+    runNotificationHooks(hookContextForSession(input.session, {}, input.signal), "blocked", completionContract.reason || "The turn is blocked.");
+  }
   agentRun.metadata = {
     ...agentRun.metadata,
     provider_route: {

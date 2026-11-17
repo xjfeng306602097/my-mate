@@ -92,6 +92,7 @@ jobs:
           npm run check:openapi:routes
           npm run check:docs
           npm run check:modules
+          npm run check:cycles
           npm run check:release
       - name: Check committed quality delta
         env:

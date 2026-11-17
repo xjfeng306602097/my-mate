@@ -58,14 +58,35 @@ async function pdf(bytes) {
   } finally { await task.destroy(); }
 }
 
-process.once("message", async ({ bytes: input, format }) => {
-  try {
-    const bytes = new Uint8Array(input);
-    const result = format === "pdf" ? await pdf(bytes) : spreadsheet(bytes);
-    process.send({ ok: true, ...result });
-  } catch (error) {
-    const parserError = ["InvalidPDFException", "PasswordException", "UnknownErrorException", "ReferenceError", "TypeError", "RangeError", "Error"].includes(error?.name) ? error.name : "Error";
-    process.send({ ok: false, parser_error: parserError });
-  // Let Node finish dispatching the first IPC message before closing its channel.
-  } finally { setImmediate(() => process.disconnect()); }
-});
+function parserErrorName(error) {
+  return ["InvalidPDFException", "PasswordException", "UnknownErrorException", "ReferenceError", "TypeError", "RangeError", "Error"].includes(error?.name) ? error.name : "Error";
+}
+
+async function extract(input, format) {
+  const bytes = new Uint8Array(input);
+  return format === "pdf" ? await pdf(bytes) : spreadsheet(bytes);
+}
+
+if (typeof process.send === "function") {
+  // IPC mode (POSIX default and injected test launchers).
+  process.once("message", async ({ bytes: input, format }) => {
+    try { process.send({ ok: true, ...(await extract(input, format)) }); }
+    catch (error) { process.send({ ok: false, parser_error: parserErrorName(error) }); }
+    // Let Node finish dispatching the first IPC message before closing its channel.
+    finally { setImmediate(() => process.disconnect()); }
+  });
+} else {
+  // Stdio JSON-lines mode: one request line on stdin ({bytes: base64, format}),
+  // one result line on stdout. Used where an IPC channel cannot cross the
+  // Windows Job Object wrapper.
+  const chunks = [];
+  process.stdin.on("data", (chunk) => chunks.push(chunk));
+  process.stdin.on("end", async () => {
+    let result;
+    try {
+      const { bytes, format } = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+      result = { ok: true, ...(await extract(Buffer.from(String(bytes), "base64"), format)) };
+    } catch (error) { result = { ok: false, parser_error: parserErrorName(error) }; }
+    process.stdout.write(`${JSON.stringify(result)}\n`);
+  });
+}

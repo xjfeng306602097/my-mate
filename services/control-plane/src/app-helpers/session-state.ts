@@ -32,10 +32,10 @@ import { type MissionWorkspaceProjection } from "../mission-workspace.js";
 
 import type { PersistedMissionRouteState, PersistedMissionRevisionLineage } from "../app-helpers/session-route-types.js";
 
-import { summarizeSessionConstraints, isMetaDraftChoiceQuestion, detectSessionMessageIntentRefined } from "./session-intent.js";
-import { buildSessionThreadMessages } from "./session-summary.js";
-import { getPlanningMessageByRevision } from "./session-plan.js";
-import { buildMaterializedMissionProjection } from "./mobile-projection.js";
+import { summarizeSessionConstraints, isMetaDraftChoiceQuestion, detectSessionMessageIntentRefined } from "./session-intent-text.js";
+import { buildSessionThreadMessages } from "./session-thread-messages.js";
+import { getPlanningMessageByRevision } from "./session-plan-lookup.js";
+import { buildMaterializedMissionProjection } from "./mission-projection-core.js";
 
 export function getLatestSessionGoal(sessionId: string): string | null {
   const session = getSession(sessionId);

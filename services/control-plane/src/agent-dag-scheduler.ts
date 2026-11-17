@@ -8,9 +8,11 @@ import { dependencyResultContentDigest } from "./dependency-result-content.js";
 import { runtimeNodeStatePath } from "./dag-definition-runtime-adapter.js";
 import { type AgentTurnDispatcher } from "./agent-turn-dispatcher.js";
 import { activeLeaseFence } from "./agent-dag-runtime-shared.js";
-import { valueAtPath, explicitRouteState } from "./agent-dag-routing.js";
+import { valueAtPath } from "./agent-dag-paths.js";
 import { successfulDependencyStatus } from "./agent-dag-completion.js";
 import { dependencyResultManifestBundle } from "./agent-dag-dependencies.js";
+import { requiresAgentExecution } from "./agent-dag-node-kind.js";
+export { requiresAgentExecution } from "./agent-dag-node-kind.js";
 
 export function appendDagNodeEvent(input: {
   dag: AgentDagRecord;
@@ -86,10 +88,6 @@ export function dependenciesResolved(dag: AgentDagRecord, node: AgentDagNode): b
     .filter(Boolean) as AgentDagNode[];
   return dependencies.length === node.depends_on.length
     && dependencies.every((dependency) => resolvedDependencyStatus(dependency.status));
-}
-
-export function requiresAgentExecution(node: AgentDagNode): boolean {
-  return node.kind === "agent_task" || node.kind === "reviewer" || node.kind === "repeat_until" || node.kind === "review_loop" || node.kind === "subworkflow";
 }
 
 export function unsupportedDependencyReaderNodeIds(dag: AgentDagRecord, dispatcher: AgentTurnDispatcher): string[] {

@@ -1,6 +1,5 @@
 // State projection, edge routing and retry/failure classification.
 import { createHash } from "node:crypto";
-import path from "node:path";
 import { getAgentTask, listAgentResults } from "./agent-orchestration-store.js";
 import { appendAgentDagEvent, appendAgentDagRouteDecision, listLatestAgentDagRouteEvents } from "./agent-dag-event-store.js";
 import type { AgentDagCondition, AgentDagEventRecord, AgentDagNode, AgentDagRecord, AgentDagRouteDecision } from "./types.js";
@@ -9,24 +8,8 @@ import { evaluateEdgeCondition, routingPortsMatch, type EdgeConditionContext, ty
 import { runtimeNodeStatePath } from "./dag-definition-runtime-adapter.js";
 import { activeLeaseFence } from "./agent-dag-runtime-shared.js";
 import { parseJsonObject, parseExpectedOutput } from "./agent-dag-completion.js";
-
-export function pathParts(path: string): string[] {
-  return path
-    .trim()
-    .replace(/^\$\.?/u, "")
-    .split(".")
-    .map((part) => part.trim())
-    .filter(Boolean);
-}
-
-export function valueAtPath(value: unknown, path: string): unknown {
-  let current = value;
-  for (const part of pathParts(path)) {
-    if (!current || typeof current !== "object" || Array.isArray(current)) return undefined;
-    current = (current as Record<string, unknown>)[part];
-  }
-  return current;
-}
+import { pathParts, valueAtPath } from "./agent-dag-paths.js";
+export { pathParts, valueAtPath } from "./agent-dag-paths.js";
 
 export function assignAtPath(target: Record<string, unknown>, path: string, value: unknown, reducer: "replace" | "merge" | "append" = "replace"): void {
   const parts = pathParts(path);

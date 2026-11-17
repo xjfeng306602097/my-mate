@@ -1,44 +1,21 @@
-
-
 import { pendingConversationApprovals, pendingReconciliationApprovals } from "../conversation-action-presentation.js";
-
 import { listApprovals } from "../approval-store.js";
-
 import { listArtifacts } from "../artifact-store.js";
-
 import { listRunEvents } from "../event-store.js";
-
 import { listHumanInputs } from "../human-input-store.js";
-
 import { listNodeRuns } from "../node-run-store.js";
-
 import { projectTaskActivityEvents } from "../workflow-run-projection.js";
-
 import { getActiveWorkspaceId } from "../request-security.js";
-
 import { getSession, listSessions } from "../session-store.js";
 import { getRun } from "../run-store.js";
-
 import { getRunPlan } from "../run-plan-store.js";
-
 import { listAgentDagEvents } from "../agent-dag-event-store.js";
-
 import { getAgentDagRetryPlan, listAgentDags, listAgentTasks } from "../agent-orchestration-store.js";
-
 import type { ApprovalRecord, AgentDagRecord, EventRecord, MobileInboxItem, MobileRunDetail, MobileRunFollowUp, MobileRunSummary, MobileWorkflowDetail, MobileWorkflowTaskItem, MobileWorkflowSummary, MobileWorkflowControlAction, HumanInputRecord, WorkflowRunSummary } from "../types.js";
 import { isPlainObject } from "../utils.js";
-import { type MissionWorkspaceProjection } from "../mission-workspace.js";
-
-import { synchronizeAndMaterializeMission, type MissionMaterializerSource } from "../mission-materializer.js";
-
 import { workflowRunListSummaries, workflowRunFacts } from "./workflow-run-projection.js";
 import { buildMissionListItem } from "./session-summary.js";
-
-export function buildMaterializedMissionProjection(
-  input: MissionMaterializerSource,
-): MissionWorkspaceProjection {
-  return synchronizeAndMaterializeMission(input).projection;
-}
+export { buildMaterializedMissionProjection } from "./mission-projection-core.js";
 
 export function eventSummary(event: EventRecord): string | null {
   const message = event.payload.message;

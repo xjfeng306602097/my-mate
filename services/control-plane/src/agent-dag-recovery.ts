@@ -1,5 +1,5 @@
 // Business rework and retry/rejection requeue recovery.
-import type { AgentDagRunner } from "./agent-dag-runner.js";
+import type { AgentDagRunnerHost } from "./agent-dag-host.js";
 import { humanReviewReworkPolicy } from "./human-review-service.js";
 import { appendAgentMessage, createAgentDagGate, getAgentDagGate, getAgentTask, invalidateDependencyResultBindingsForRevision, listAgentDagGates, listAgentResults, resolveAgentDagGate, saveAgentTask } from "./agent-orchestration-store.js";
 import { listAgentRuns } from "./agent-runtime-store.js";
@@ -11,7 +11,7 @@ import { pathParts, valueAtPath, assignAtPath, evaluateCondition, routeDecisionF
 import { activeLeaseFence } from "./agent-dag-runtime-shared.js";
 import { appendDagNodeEvent, requiresAgentExecution } from "./agent-dag-scheduler.js";
 
-export function pendingBusinessRework(host: AgentDagRunner, dag: AgentDagRecord, node: AgentDagNode): boolean {
+export function pendingBusinessRework(host: AgentDagRunnerHost, dag: AgentDagRecord, node: AgentDagNode): boolean {
   const policy = humanReviewReworkPolicy(dag, node) || node.rework;
   const completedReviewRejection = node.status === "blocked" && node.role === "reviewer"
     && node.metadata.review_verdict === "rejected" && node.metadata.completion_contract_satisfied === true;
@@ -24,7 +24,7 @@ export function pendingBusinessRework(host: AgentDagRunner, dag: AgentDagRecord,
     && evaluateCondition(policy.when, { ...dag.state, ...output, output }, dag));
 }
 
-export function applyBusinessRework(host: AgentDagRunner, dag: AgentDagRecord): void {
+export function applyBusinessRework(host: AgentDagRunnerHost, dag: AgentDagRecord): void {
   for (const source of dag.nodes) {
     const policy = humanReviewReworkPolicy(dag, source) || source.rework;
     if (!policy || !pendingBusinessRework(host, dag, source)) continue;
@@ -121,7 +121,7 @@ export function applyBusinessRework(host: AgentDagRunner, dag: AgentDagRecord): 
   }
 }
 
-export function requeueRetryableFailures(host: AgentDagRunner, dag: AgentDagRecord): boolean {
+export function requeueRetryableFailures(host: AgentDagRunnerHost, dag: AgentDagRecord): boolean {
   let requeued = false;
   for (const node of dag.nodes.filter((candidate) => candidate.status === "failed" && requiresAgentExecution(candidate))) {
     const attempts = listAgentRuns(dag.workspace_id)
@@ -173,7 +173,7 @@ export function requeueRetryableFailures(host: AgentDagRunner, dag: AgentDagReco
   return requeued;
 }
 
-export function requeueRejectedReviews(host: AgentDagRunner, dag: AgentDagRecord): boolean {
+export function requeueRejectedReviews(host: AgentDagRunnerHost, dag: AgentDagRecord): boolean {
   let requeued = false;
   for (const reviewerNode of dag.nodes.filter((node) => node.role === "reviewer" && node.status === "blocked" && node.metadata.review_verdict === "rejected")) {
     if (reviewerNode.rework) continue;

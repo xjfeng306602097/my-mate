@@ -1,5 +1,5 @@
 // Workspace, runtime budget, provider and review gate handling.
-import type { AgentDagRunner } from "./agent-dag-runner.js";
+import type { AgentDagRunnerHost } from "./agent-dag-host.js";
 import { humanInputContinuation } from "./human-input.js";
 import { RUNTIME_BUDGET_EXTEND_DEFAULT_SECONDS } from "./agent-runtime-budget.js";
 import { createAgentDagGate, getAgentTask, listAgentDagGates, listAgentResults, resolveAgentDagGate, saveAgentResult, saveAgentTask, verifyAgentTaskResult } from "./agent-orchestration-store.js";
@@ -25,7 +25,7 @@ import { restoreFilteredTaskArtifactTools, workspaceOwnerSessionIdForDag, worksp
 import { controlledLoopConfig, controlledLoopState, extendControlledLoopBudget } from "./agent-dag-usage-loop.js";
 import { pendingBusinessRework, requeueRejectedReviews } from "./agent-dag-recovery.js";
 
-export function workspaceAuthorizationHoldApplies(host: AgentDagRunner, dag: AgentDagRecord): boolean {
+export function workspaceAuthorizationHoldApplies(host: AgentDagRunnerHost, dag: AgentDagRecord): boolean {
   if (workspaceWriteAuthorizedForDag(dag)) return false;
   if (host.options.desktopCapabilityHandler) return true;
   if (dag.nodes.some((node) => {
@@ -44,7 +44,7 @@ export function workspaceAuthorizationHoldApplies(host: AgentDagRunner, dag: Age
  * active sandbox-write binding. The Gate keeps the DAG's waiting_human state
  * resolvable instead of stranding the node without a recovery path.
  */
-export function ensureWorkspaceAuthorizationGate(host: AgentDagRunner, 
+export function ensureWorkspaceAuthorizationGate(host: AgentDagRunnerHost, 
   dag: AgentDagRecord,
   node: AgentDagNode,
   task: AgentTaskRecord,
@@ -72,7 +72,7 @@ export function ensureWorkspaceAuthorizationGate(host: AgentDagRunner,
   });
 }
 
-export function applyResolvedWorkspaceAuthorizationGates(host: AgentDagRunner, dag: AgentDagRecord, gates: ReturnType<typeof listAgentDagGates>): void {
+export function applyResolvedWorkspaceAuthorizationGates(host: AgentDagRunnerHost, dag: AgentDagRecord, gates: ReturnType<typeof listAgentDagGates>): void {
   for (const node of dag.nodes.filter((candidate) =>
     (candidate.status === "blocked" || candidate.status === "queued") &&
     typeof candidate.metadata.workspace_authorization_gate_id === "string"
@@ -134,7 +134,7 @@ export function applyResolvedWorkspaceAuthorizationGates(host: AgentDagRunner, d
   }
 }
 
-export function ensureWorkspaceRuntimeGate(host: AgentDagRunner, 
+export function ensureWorkspaceRuntimeGate(host: AgentDagRunnerHost, 
   dag: AgentDagRecord,
   node: AgentDagNode,
   task: AgentTaskRecord,
@@ -198,7 +198,7 @@ export function ensureWorkspaceRuntimeGate(host: AgentDagRunner,
   });
 }
 
-export async function pauseNodeForRuntimeBudget(host: AgentDagRunner, input: {
+export async function pauseNodeForRuntimeBudget(host: AgentDagRunnerHost, input: {
   dag: AgentDagRecord;
   node: AgentDagNode;
   task: AgentTaskRecord;
@@ -281,7 +281,7 @@ export async function pauseNodeForRuntimeBudget(host: AgentDagRunner, input: {
   });
 }
 
-export function applyResolvedRuntimeBudgetGates(host: AgentDagRunner, 
+export function applyResolvedRuntimeBudgetGates(host: AgentDagRunnerHost, 
   dag: AgentDagRecord,
   gates: ReturnType<typeof listAgentDagGates>,
 ): void {
@@ -340,7 +340,7 @@ export function applyResolvedRuntimeBudgetGates(host: AgentDagRunner,
   }
 }
 
-export function ensureProviderConfigurationGate(host: AgentDagRunner, 
+export function ensureProviderConfigurationGate(host: AgentDagRunnerHost, 
   dag: AgentDagRecord,
   node: AgentDagNode,
   task: AgentTaskRecord,
@@ -381,7 +381,7 @@ export function ensureProviderConfigurationGate(host: AgentDagRunner,
   });
 }
 
-export function blockAmbiguousDispatches(host: AgentDagRunner, dag: AgentDagRecord, reservationIds: string[]): void {
+export function blockAmbiguousDispatches(host: AgentDagRunnerHost, dag: AgentDagRecord, reservationIds: string[]): void {
   const runs = listAgentRuns(dag.workspace_id);
   for (const reservationId of reservationIds) {
     const run = runs.find((candidate) => (candidate.metadata.dispatch_binding as { reservation_id?: unknown } | undefined)?.reservation_id === reservationId);
@@ -404,7 +404,7 @@ export function blockAmbiguousDispatches(host: AgentDagRunner, dag: AgentDagReco
   host.saveDag(dag, { recovery: true });
 }
 
-export function migrateLegacyWorkspaceRuntimeBlocks(host: AgentDagRunner, 
+export function migrateLegacyWorkspaceRuntimeBlocks(host: AgentDagRunnerHost, 
   dag: AgentDagRecord,
   gates: ReturnType<typeof listAgentDagGates>,
 ): void {
@@ -435,7 +435,7 @@ export function migrateLegacyWorkspaceRuntimeBlocks(host: AgentDagRunner,
   }
 }
 
-export function applyResolvedWorkspaceRuntimeGates(host: AgentDagRunner, 
+export function applyResolvedWorkspaceRuntimeGates(host: AgentDagRunnerHost, 
   dag: AgentDagRecord,
   gates: ReturnType<typeof listAgentDagGates>,
 ): void {
@@ -473,7 +473,7 @@ export function applyResolvedWorkspaceRuntimeGates(host: AgentDagRunner,
   }
 }
 
-export function applyResolvedProviderConfigurationGates(host: AgentDagRunner, 
+export function applyResolvedProviderConfigurationGates(host: AgentDagRunnerHost, 
   dag: AgentDagRecord,
   gates: ReturnType<typeof listAgentDagGates>,
 ): void {
@@ -516,7 +516,7 @@ export function applyResolvedProviderConfigurationGates(host: AgentDagRunner,
  * (agent_dag_b231daaa). Give the person the decision: rework with the
  * Reviewer's feedback, use the result as it is, or stop.
  */
-export function ensureReviewRejectionGates(host: AgentDagRunner, dag: AgentDagRecord): void {
+export function ensureReviewRejectionGates(host: AgentDagRunnerHost, dag: AgentDagRecord): void {
   if (dag.status === "cancelled" || dag.status === "paused") return;
   const gates = listAgentDagGates(dag.workspace_id, dag.dag_id);
   for (const node of dag.nodes) {
@@ -540,7 +540,7 @@ export function ensureReviewRejectionGates(host: AgentDagRunner, dag: AgentDagRe
   }
 }
 
-export function applyResolvedReviewRejectionGates(host: AgentDagRunner, dag: AgentDagRecord, gates: ReturnType<typeof listAgentDagGates>): void {
+export function applyResolvedReviewRejectionGates(host: AgentDagRunnerHost, dag: AgentDagRecord, gates: ReturnType<typeof listAgentDagGates>): void {
   let changed = false;
   for (const node of dag.nodes.filter((candidate) => candidate.status === "blocked" && typeof candidate.metadata.review_rejection_gate_id === "string")) {
     const gate = gates.find((candidate) => candidate.gate_id === node.metadata.review_rejection_gate_id);
@@ -578,7 +578,7 @@ export function applyResolvedReviewRejectionGates(host: AgentDagRunner, dag: Age
   if (changed) host.saveDag(dag, { recovery: true });
 }
 
-export async function applyResolvedHumanGates(host: AgentDagRunner, dag: AgentDagRecord): Promise<void> {
+export async function applyResolvedHumanGates(host: AgentDagRunnerHost, dag: AgentDagRecord): Promise<void> {
   for (const node of dag.nodes.filter(candidate => candidate.status === "blocked" && typeof candidate.metadata.human_input_session_id === "string")) {
     const session = getSession(String(node.metadata.human_input_session_id));
     if (!session || !humanInputContinuation(session)) continue;

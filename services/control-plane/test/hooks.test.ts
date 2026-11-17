@@ -4,7 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { hookMatches, inspectWorkspaceHooks, loadHooks, parseHooksDocument, HOOKS_RUN_SCOPE } from "../src/hooks/config.js";
-import { runPostToolUseHooks, runPreToolUseHooks, runStopHooks, type HookContext } from "../src/hooks/engine.js";
+import { runPostToolUseHooks, runPreToolUseHooks, runStopHooks, runPreCompactHooks, runSubagentStopHooks, runNotificationHooks, type HookContext } from "../src/hooks/engine.js";
 import { HookExecutionError, runHookCommand } from "../src/hooks/runner.js";
 import type { HookDefinition, HookInvocation, HookResponse } from "../src/hooks/types.js";
 
@@ -115,4 +115,48 @@ test("command runner pipes JSON on stdin, parses stdout and enforces timeout", a
   assert.deepEqual(await runHookCommand(echo, payload), { decision: "deny", reason: "abc" });
   const slow = hook("PreToolUse", { command: [process.execPath, "-e", "setTimeout(()=>{},10000)"], timeout_ms: 4_000 });
   await assert.rejects(runHookCommand(slow, payload), (e: HookExecutionError) => e.kind === "timeout");
+});
+
+test("PreCompact can veto with a reason", async () => {
+  const { context } = ctx([hook("PreCompact")], () => ({ decision: "deny", reason: "keep full history" }));
+  const out = await runPreCompactHooks(context, { trigger: "auto", estimated_tokens: 10 });
+  assert.equal(out.vetoed, "keep full history");
+});
+
+test("PreCompact additional_instructions are bounded and cannot veto otherwise", async () => {
+  let seen: unknown;
+  const { context } = ctx([hook("PreCompact")], () => ({ additional_instructions: "k".repeat(9_000) }),
+    { runner: async (_h, payload) => { seen = payload; return { additional_instructions: "k".repeat(9_000) }; } });
+  const out = await runPreCompactHooks(context, { trigger: "auto" });
+  assert.equal(out.vetoed, undefined);
+  assert.equal(out.additional_instructions?.length, 2000);
+  assert.equal((seen as { hook_event_name: string }).hook_event_name, "PreCompact");
+});
+
+test("SubagentStop payload carries ids and status; continue is capped at 3", async () => {
+  const payloads: Array<Record<string, unknown>> = [];
+  const { context } = ctx([hook("SubagentStop")], () => ({}), {
+    agentId: "a1", dagId: "d1", nodeId: "n1",
+    runner: async (_h, payload) => { payloads.push(payload as never); return { continue: true, reason: "more" }; },
+  });
+  let forced = 0;
+  while ((await runSubagentStopHooks(context, { status: "completed", subagent_session_id: "s9" }, forced)).continue) forced += 1;
+  assert.equal(forced, 3);
+  assert.equal(payloads[0]!.agent_id, "a1");
+  assert.equal(payloads[0]!.dag_id, "d1");
+  assert.equal(payloads[0]!.node_id, "n1");
+  assert.equal(payloads[0]!.subagent_status, "completed");
+  assert.equal(payloads[1]!.stop_hook_active, true);
+});
+
+test("Notification is fire-and-forget and never throws", async () => {
+  const seen: Array<Record<string, unknown>> = [];
+  const { context } = ctx([hook("Notification"), hook("Notification", { id: "bad" })], () => ({}), {
+    runner: async (h, payload) => { seen.push(payload as never); if (h.id === "bad") throw new Error("boom"); return { decision: "deny" }; },
+  });
+  assert.equal(runNotificationHooks(context, "approval_needed", "needs you"), undefined);
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  assert.equal(seen.length, 2);
+  assert.equal(seen[0]!.notification_type, "approval_needed");
+  assert.equal(seen[0]!.message, "needs you");
 });

@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import { randomUUID } from "node:crypto";
 import type { ConversationStreamTurnInput, ConversationStreamTurnResult } from "./app.js";
-import type { AgentDagRunner } from "./agent-dag-runner.js";
+import type { AgentDagRunnerOptions } from "./agent-dag-host.js";
 import { getAgentDag, getAgentTask, listAgentDagGates, listAgentResults } from "./agent-orchestration-store.js";
 import { createAgentRun, getAgentRun, saveAgentRun } from "./agent-runtime-store.js";
 import { agentDagDeliveryAssessment, qualifiedAgentDagFinalResult } from "./agent-dag-aggregation.js";
@@ -744,7 +744,7 @@ export function createAgentDagCoordinator(hooks: {
     coordinationWakeups.set(key, continuation);
   }
 
-  const onNodeActivity: NonNullable<ConstructorParameters<typeof AgentDagRunner>[0]["onNodeActivity"]> = async (event) => {
+  const onNodeActivity: NonNullable<AgentDagRunnerOptions["onNodeActivity"]> = async (event) => {
       const parentSession = getSession(event.parentSessionId);
       if (!parentSession) return;
       const eventKey = `${event.dagId}:${event.nodeId}:${event.agentRunId || "control"}:${event.status}`;

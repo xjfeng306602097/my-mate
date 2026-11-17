@@ -1,5 +1,5 @@
 // Owned DAG dispatch loop: lease, frontier scheduling, concurrency and wakeups.
-import type { AgentDagRunner } from "./agent-dag-runner.js";
+import type { AgentDagRunnerHost } from "./agent-dag-host.js";
 import { setImmediate as yieldToEventLoop } from "node:timers/promises";
 import { appendAgentMessage, assertAgentDagGraphAcyclic, assertAgentDagReworkPolicies, cancelAgentDag, getAgentDag, getAgentTask, listAgentDagGates, reconcileInterruptedAgentDagNodes, recoverInterruptedAgentDags, saveAgentDag, saveAgentTask } from "./agent-orchestration-store.js";
 import { createAgentRun, listAgentRuns, saveAgentRun } from "./agent-runtime-store.js";
@@ -27,7 +27,7 @@ import { appendDagNodeEvent, dependenciesSatisfied, dependenciesResolved, requir
 import { nodeNeedsWorkspaceAuthorization } from "./agent-dag-task-context.js";
 import { projectedAgentRunUsage, reconcileAgentDagUsage } from "./agent-dag-usage-loop.js";
 
-export async function runOwnedDag(host: AgentDagRunner, input: { workspaceId: string; dagId: string }, dag: AgentDagRecord,
+export async function runOwnedDag(host: AgentDagRunnerHost, input: { workspaceId: string; dagId: string }, dag: AgentDagRecord,
   lease: AgentDagExecutionLease, authority: WorkflowAuthorityClaim): Promise<Record<string, unknown>> {
   host.running.add(dag.dag_id);
   const controller = new AbortController();

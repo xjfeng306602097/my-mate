@@ -63,7 +63,7 @@ WORKDIR /app/services/runtime-worker
 # Used only by the privileged, short-lived network-namespace enforcer. The
 # Worker itself continues to run as `node` with all capabilities dropped.
 USER root
-RUN apk add --no-cache iptables python3 py3-pip
+RUN apk add --no-cache iptables python3 py3-pip bash
 COPY services/runtime-worker/egress-enforcer.sh /usr/local/bin/runtime-worker-egress-enforcer
 COPY services/runtime-worker/egress-enforcer-check.sh /usr/local/bin/runtime-worker-egress-enforcer-check
 RUN chmod 0755 /usr/local/bin/runtime-worker-egress-enforcer /usr/local/bin/runtime-worker-egress-enforcer-check

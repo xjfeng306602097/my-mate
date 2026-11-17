@@ -39,6 +39,7 @@ export interface ShellOpenInput {
 interface ShellSession {
   key: string; sessionId: string; userId: string; container: string; network: ShellNetwork;
   createdAt: number; lastUsedAt: number; busy: Promise<unknown>; releaseNetwork: () => Promise<void>;
+  shell?: "bash" | "sh";
 }
 
 /** Sourced by every exec so cwd and exported environment survive between calls. */
@@ -147,15 +148,26 @@ export class WorkspaceShellSessions {
     return session;
   }
 
+  /** Probed once per container: bash when the image ships it, else POSIX sh. */
+  private async probeShell(session: ShellSession): Promise<"bash" | "sh"> {
+    try {
+      const result = await this.docker(RUNTIME_DOCKER_BIN, ["exec", session.container, "sh", "-c", "command -v bash"], { timeout: 15_000, windowsHide: true });
+      return String(result.stdout || "").trim().endsWith("bash") ? "bash" : "sh";
+    } catch { return "sh"; }
+  }
+
   /** Runs one script/argv inside the persistent container; execs of one shell are serialized. */
-  async exec(input: ShellOpenInput & { command?: string; argv?: string[]; env?: Record<string, string>; cwd?: string; timeoutSeconds?: number }): Promise<ProcessOutput & { container: string }> {
+  async exec(input: ShellOpenInput & { command?: string; argv?: string[]; env?: Record<string, string>; cwd?: string; timeoutSeconds?: number }): Promise<ProcessOutput & { container: string; shell?: "bash" | "sh" }> {
     const session = await this.open(input);
     const script = input.argv?.length ? input.argv.map(shellQuote).join(" ") : String(input.command || "");
     if (!script.trim()) throw Object.assign(new Error("A command or argv is required."), { code: "invalid_arguments" });
     const timeoutMs = Math.min(900, Math.max(1, input.timeoutSeconds || 120)) * 1_000;
-    const run = async (): Promise<ProcessOutput & { container: string }> => {
+    const run = async (): Promise<ProcessOutput & { container: string; shell?: "bash" | "sh" }> => {
       session.lastUsedAt = this.now();
-      const launch = dockerSandboxCommand("sh", ["-c", wrapShellScript(script)]);
+      session.shell ??= await this.probeShell(session);
+      const launch = session.shell === "bash"
+        ? dockerSandboxCommand("bash", ["-lc", wrapShellScript(script)])
+        : dockerSandboxCommand("sh", ["-c", wrapShellScript(script)]);
       const args = ["exec", ...(input.cwd ? ["--workdir", input.cwd] : [])];
       for (const [name, value] of Object.entries(input.env || {})) args.push("--env", `${name}=${value}`);
       args.push(session.container, launch.entrypoint, ...launch.args);
@@ -164,7 +176,7 @@ export class WorkspaceShellSessions {
           ? await this.captureOverride(args, timeoutMs, input.signal)
           : await captureProcessOutput({ executable: RUNTIME_DOCKER_BIN, args, directory: executionOutputDirectory(input.sessionId),
               timeout: timeoutMs, signal: input.signal, env: { ...process.env } });
-        return { ...output, container: session.container };
+        return { ...output, container: session.container, shell: session.shell };
       } catch (error) {
         const code = (error as { code?: unknown })?.code;
         // A timeout or abort leaves an unknown process tree: drop the whole container rather than leak it.

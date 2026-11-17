@@ -1,0 +1,9 @@
+{
+  "cycles": [
+    "agent-capability-resolver.ts | agent-dependency-contract.ts | agent-dependency-result-reader.ts | agent-orchestration-store.ts | agent-task-file-contract.ts | conversation-completion-contract.ts | conversation-proposal-recovery.ts | dag-proposal-store.ts | session-message-store.ts | task-checkpoint-store.ts",
+    "agent-runtime-store.ts | memory-embedding-provider.ts | memory-knowledge-provider.ts | memory-retrieval-index.ts | memory-settings-store.ts | memory-sharing-store.ts | memory-snapshot-store.ts | memory-store.ts | provider-connection-store.ts | provider-model-resolution.ts | provider-native-web-search.ts | session-store.ts | task-workspace-store.ts | web-source-store.ts",
+    "bundled-plugins.ts | conversation-provider-policy.ts | conversation-provider-round.ts | conversation-provider-wire.ts | conversation-provider.ts | conversation-tool-parallelism.ts | conversation-tools.ts | delegation-capabilities.ts | memory-capabilities.ts | memory-consolidation.ts | memory-management.ts | orchestration-policy.ts | orchestration-protocol.ts | plugin-host.ts",
+    "memory-background-review.ts | memory-review-queue.ts",
+    "relational/workflow/primary-store.ts | storage-backend.ts"
+  ]
+}

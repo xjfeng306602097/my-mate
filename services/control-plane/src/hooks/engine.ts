@@ -2,7 +2,7 @@ import { appendAuditEvent } from "../audit-store.js";
 import { loadHooks, hookMatches } from "./config.js";
 import { defaultHookRunner } from "./runner.js";
 import {
-  HOOK_MAX_CONTEXT_CHARS, HOOK_MAX_STOP_CONTINUATIONS,
+  HOOK_MAX_COMPACT_INSTRUCTIONS_CHARS, HOOK_MAX_CONTEXT_CHARS, HOOK_MAX_STOP_CONTINUATIONS,
   type HookDefinition, type HookEventName, type HookInvocation, type HookPayload, type HookResponse, type HookRunner,
 } from "./types.js";
 
@@ -144,6 +144,44 @@ export async function runStopHooks(ctx: HookContext, forced: number): Promise<{ 
     }
   }
   return { continue: false };
+}
+
+/** SubagentStop: same continuation semantics and cap as Stop; payload names the finished sub-agent. */
+export async function runSubagentStopHooks(
+  ctx: HookContext, info: { status: string; subagent_session_id?: string }, forced: number,
+): Promise<{ continue: boolean; reason?: string }> {
+  if (forced >= HOOK_MAX_STOP_CONTINUATIONS) return { continue: false };
+  for (const hook of selected("SubagentStop", ctx)) {
+    const response = await invoke(hook, payloadFor("SubagentStop", ctx, { stop_hook_active: forced > 0,
+      subagent_status: info.status, ...(info.subagent_session_id ? { subagent_session_id: info.subagent_session_id } : {}) }), ctx);
+    if (response.continue === true) {
+      return { continue: true, reason: (response.reason || "A SubagentStop hook requested more work.").slice(0, HOOK_MAX_CONTEXT_CHARS) };
+    }
+  }
+  return { continue: false };
+}
+
+/** PreCompact: may veto (with reason) or add bounded summary instructions. */
+export async function runPreCompactHooks(
+  ctx: HookContext, info: { trigger: "auto" | "in_loop"; estimated_tokens?: number },
+): Promise<{ vetoed?: string; additional_instructions?: string }> {
+  const notes: string[] = [];
+  for (const hook of selected("PreCompact", ctx)) {
+    const response = await invoke(hook, payloadFor("PreCompact", ctx, { compaction_trigger: info.trigger,
+      ...(info.estimated_tokens === undefined ? {} : { estimated_tokens: info.estimated_tokens }) }), ctx);
+    if (response.decision === "deny") return { vetoed: (response.reason || `Compaction vetoed by hook ${hook.id}.`).slice(0, HOOK_MAX_CONTEXT_CHARS) };
+    if (response.additional_instructions) notes.push(response.additional_instructions);
+  }
+  const joined = notes.join("\n").slice(0, HOOK_MAX_COMPACT_INSTRUCTIONS_CHARS);
+  return joined ? { additional_instructions: joined } : {};
+}
+
+/** Notification: fire-and-forget, no decision; never throws and never delays the turn. */
+export function runNotificationHooks(ctx: HookContext, type: "approval_needed" | "human_input" | "blocked", message: string): void {
+  const hooks = selected("Notification", ctx);
+  for (const hook of hooks) {
+    void invoke(hook, payloadFor("Notification", ctx, { notification_type: type, message: message.slice(0, 1_000) }), ctx).catch(() => undefined);
+  }
 }
 
 /** UserPromptSubmit / SessionStart: returns additional context, or a block reason (prompt only). */
