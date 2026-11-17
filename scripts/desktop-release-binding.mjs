@@ -14,15 +14,18 @@ export function git(repoRoot, args) {
 }
 
 export function assertPublicSourcePaths(files) {
+  const localRoots = new Set(["docs", "output", "tmp", "research", "prototypes", "claude outputs", ".codex-logs", ".codex-tmp"]);
+  const localOnlyFiles = new Set(["services/control-plane/liepin-gz-ai.yml", "services/control-plane/src/relational/conversation/integration-notes.md"]);
   const localDirectories = new Set([".my-mate", ".ssh", ".auth", ".playwright", ".playwright-mcp", "playwright-report", "test-results", "blob-report", "__pycache__"]);
   const rejected = files.filter((file) => {
     if (file === "apps/mobile/android/app/debug.keystore") return false;
     const segments = file.toLowerCase().split("/");
     const name = segments.at(-1);
-    return segments[0] === "docs" || segments.some((part) => localDirectories.has(part)) ||
+    return localRoots.has(segments[0]) || localOnlyFiles.has(segments.join("/")) || segments.some((part) => localDirectories.has(part)) ||
       (/^\.env(?:\.|$)/iu.test(name) && !/\.example$/iu.test(name)) || name === ".npmrc" ||
+      /^(?:\.envrc|\.netrc|_netrc|\.pypirc|\.git-credentials|auth(?:-state)?\.json|tokens?\.json)$/iu.test(name) || /(?:^|\.)(?:credentials|secrets)\.json$/iu.test(name) ||
       /^(?:id_rsa|id_ed25519|control-plane-provider-key\.json|studio-bearer-token\.json|storagestate\.json|storage-state\.json|cookies|login data|local state)$/iu.test(name) ||
-      /\.(?:pem|key|p12|pfx|jks|keystore|har|py[co]|(?:db|sqlite3?)(?:-shm|-wal|-journal)?)$/iu.test(name);
+      /\.(?:pem|key|p12|pfx|jks|keystore|har|log|py[co]|(?:db|sqlite3?)(?:-shm|-wal|-journal)?)$/iu.test(name);
   });
   if (rejected.length) throw new Error(`Private or local-only files cannot be distributed:\n${rejected.join("\n")}`);
 }

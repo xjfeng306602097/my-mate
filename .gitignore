@@ -45,6 +45,19 @@ id_ed25519
 !apps/mobile/android/app/debug.keystore
 control-plane-provider-key.json
 studio-bearer-token.json
+.envrc
+.netrc
+_netrc
+.pypirc
+.git-credentials
+credentials.json
+.credentials.json
+auth.json
+auth-state.json
+token.json
+tokens.json
+*.credentials.json
+*.secrets.json
 *.har
 
 # Dependencies
@@ -82,6 +95,8 @@ pelican-bike.html
 pelican-bicycle.html
 services/control-plane/full-test-output.txt
 services/control-plane/_debug-*.ts
+services/control-plane/liepin-gz-ai.yml
+services/control-plane/src/relational/conversation/integration-notes.md
 
 # JavaScript / TypeScript build output
 dist/
