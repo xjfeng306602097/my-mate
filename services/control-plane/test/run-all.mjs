@@ -14,7 +14,10 @@ import path from "node:path";
 // Files containing wall-clock performance assertions (release evidence).
 // They must run without parallel CPU contention to stay meaningful.
 const SERIAL_FILES = new Set(["memory-m9.test.ts", "task-checkpoint.test.ts", "agent-dag-restart-process.test.ts", "agent-dag-long-task-e2e.test.ts"]);
-const PARALLEL_CONCURRENCY = process.platform === "win32" ? 4 : 8;
+const DEFAULT_CONCURRENCY = process.platform === "win32" ? 4 : 8;
+const requestedConcurrency = Number.parseInt(process.env.MY_MATE_TEST_CONCURRENCY ?? "", 10);
+// Lower this on memory-constrained machines; each test file runs in its own Node process.
+const PARALLEL_CONCURRENCY = requestedConcurrency >= 1 && requestedConcurrency <= 32 ? requestedConcurrency : DEFAULT_CONCURRENCY;
 const failedFiles = [];
 // Fixture MCP drivers must never acquire or resume the user's real desktop
 // mutex. Set this before any child imports the process-wide McpHost singleton.

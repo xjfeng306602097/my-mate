@@ -4,7 +4,7 @@
   "source": "Existing Studio budgets retained; Control Plane app and Provider facade budgets ratcheted down after domain and transport extraction. No incremental growth is permitted.",
   "monoliths": {
     "services/control-plane/src/app.ts": {
-      "bytes": 1023108,
+      "bytes": 697678,
       "allowedGrowthBytes": 0
     },
     "apps/studio/src/app.js": {
