@@ -1,0 +1,25 @@
+{
+  "name": "@my-mate/studio",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "node server.mjs",
+    "check": "node scripts/check.mjs",
+    "test": "node scripts/test.mjs",
+    "e2e:browser": "node scripts/studio-browser-real-e2e.mjs",
+    "check:runtime-graph": "node scripts/runtime-graph-visual-check.mjs --layout-only",
+    "visual:chrome": "node scripts/visual-check.mjs",
+    "visual:conversation": "node scripts/conversation-ui-regression.mjs",
+    "visual:runtime-graph": "node scripts/runtime-graph-visual-check.mjs",
+    "visual:workflow": "node scripts/authoring-graph-visual-check.mjs",
+    "visual:matrix": "npm run visual:chrome && npm run visual:conversation && npm run visual:workflow && npm run visual:runtime-graph"
+  },
+  "dependencies": {
+    "@highlightjs/cdn-assets": "^11.11.1",
+    "dompurify": "^3.4.17",
+    "marked": "^15.0.12",
+    "mermaid": "11.17.2"
+  },
+  "license": "MIT"
+}

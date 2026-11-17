@@ -1,0 +1,266 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>My Mate · Task activity 悬浮层设计</title>
+  <style>
+    :root { font-family: Inter, "Segoe UI", "Microsoft YaHei", sans-serif; color: #292c33; background: #f8f9fb; font-synthesis: none; --muted: #818794; --border: #e8eaee; --green: #248367; --accent: #376ed6; }
+    * { box-sizing: border-box; }
+    body { margin: 0; }
+    button, textarea, summary { font: inherit; }
+    button { color: inherit; cursor: pointer; }
+    button, summary { -webkit-tap-highlight-color: transparent; }
+    button:focus-visible, summary:focus-visible, [tabindex]:focus-visible, textarea:focus-visible { outline: 2px solid #5884d6; outline-offset: 3px; }
+    button:disabled { cursor: default; opacity: .5; }
+    [hidden] { display: none !important; }
+    svg { width: 17px; height: 17px; fill: none; stroke: currentColor; stroke-width: 1.5; stroke-linecap: round; stroke-linejoin: round; flex: none; }
+    .design-bar { min-height: 38px; display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 8px 22px; background: #edf1f7; color: #6e788b; font-size: 11px; }
+    .design-bar strong { color: #52617a; font-weight: 600; }
+    .design-bar span { display: inline-flex; align-items: center; gap: 8px; }
+    .design-bar output { color: #40745f; font-variant-numeric: tabular-nums; }
+    .app { display: grid; grid-template-columns: 216px minmax(0, 1fr); height: calc(100dvh - 38px); min-height: 560px; }
+    .sidebar { display: flex; flex-direction: column; gap: 28px; padding: 28px 18px 22px; border-right: 1px solid var(--border); background: #f5f6f7; }
+    .brand { display: flex; align-items: center; gap: 9px; padding-inline: 9px; font-size: 17px; letter-spacing: -.5px; font-weight: 650; }
+    .brand-mark { width: 9px; height: 9px; background: #557ae8; box-shadow: 0 0 0 4px #e6ebfc; border-radius: 50%; }
+    .new-task { border: 0; border-radius: 10px; background: #24262b; color: white; min-height: 42px; font-size: 12px; }
+    .side-label { display: block; padding-inline: 10px; margin-bottom: 10px; font-size: 10px; letter-spacing: .07em; color: #969da7; }
+    .side-item { display: flex; align-items: center; gap: 9px; padding: 12px 10px; color: #7d8593; border-radius: 9px; font-size: 12px; }
+    .side-item.selected { background: #fff; box-shadow: 0 1px 5px #273b5110; color: #323b4a; }
+    .side-item span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .sidebar-bottom { margin-top: auto; color: #8f97a4; font-size: 11px; line-height: 1.8; padding: 12px 10px 0; border-top: 1px solid var(--border); }
+    .workspace { position: relative; min-width: 0; min-height: 0; display: grid; grid-template-rows: auto auto minmax(0, 1fr) auto; background: #fff; }
+    .topbar { display: flex; align-items: center; justify-content: space-between; gap: 20px; padding: 25px 36px 20px; }
+    .breadcrumb { margin-bottom: 10px; color: #9bA1ac; font-size: 10px; letter-spacing: .02em; }
+    h1 { margin: 0; font-size: 23px; font-weight: 620; letter-spacing: -.5px; }
+    .heading-meta { margin-top: 7px; color: #8a919e; font-size: 10px; }
+    .activity-trigger { display: inline-flex; align-items: center; gap: 8px; flex: none; padding: 9px 13px; border: 1px solid #dbe4e1; border-radius: 9px; background: #fff; color: #4d6a5c; font-size: 12px; transition: background .16s; }
+    .activity-trigger[aria-expanded="true"] { background: #f3f8f5; }
+    .activity-trigger .count { margin-left: 2px; padding-left: 9px; border-left: 1px solid #dce5df; color: #7c9185; font-size: 10px; }
+    .viewbar { display: flex; align-items: center; justify-content: space-between; padding: 0 36px 17px; border-bottom: 1px solid #f0f1f3; }
+    .view-tabs { display: flex; padding: 3px; gap: 3px; border-radius: 9px; background: #f1f2f5; }
+    .view-tabs span { display: flex; align-items: center; gap: 7px; padding: 7px 12px; color: #8a919e; font-size: 11px; }
+    .view-tabs .selected { color: #373f4c; background: #fff; box-shadow: 0 1px 4px #293b4c0b; border-radius: 6px; }
+    .view-tabs svg { width: 14px; height: 14px; }
+    .view-tabs small { color: #919aaa; font-size: 10px; }
+    .all-records { color: #9199a5; font-size: 10px; }
+    .conversation { overflow-y: auto; min-height: 0; padding: 30px 0; scrollbar-gutter: stable; }
+    .conversation-track, .composer-track { width: min(760px, calc(100% - 88px)); margin-inline: auto; }
+    .message { padding: 0 0 25px; }
+    .message.user { display: flex; justify-content: flex-end; margin-bottom: 16px; }
+    .user-bubble { max-width: 84%; padding: 14px 18px; border-radius: 15px 15px 5px 15px; background: #f2f3f6; color: #4b5260; font-size: 13px; line-height: 1.8; }
+    .agent-heading { display: flex; align-items: center; gap: 8px; margin-bottom: 18px; font-size: 12px; font-weight: 600; }
+    .agent-mark { display: grid; place-items: center; width: 23px; height: 23px; border-radius: 8px; background: #f0f3fa; color: #6981aa; font-size: 12px; }
+    .agent-heading small { color: #a1a7b0; font-size: 10px; font-weight: 400; }
+    .answer { padding-left: 31px; font-size: 13px; color: #555e6b; line-height: 1.95; }
+    .answer h2 { margin: 0 0 15px; color: #2d3543; font-size: 18px; font-weight: 600; letter-spacing: -.3px; }
+    .answer h3 { margin: 22px 0 9px; color: #394353; font-size: 13px; font-weight: 600; }
+    .answer p { margin: 10px 0; }
+    .answer ul { padding-left: 19px; margin: 10px 0; }
+    .answer li { padding-bottom: 7px; }
+    .inline-workflow { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 12px 14px; margin: 20px 0; border: 1px solid #e4ebe7; border-radius: 9px; background: #fbfdfc; font-size: 11px; color: #6b8375; }
+    .inline-workflow span { display: flex; align-items: center; gap: 7px; }
+    .inline-workflow strong { font-weight: 500; color: #4c6458; }
+    .inline-workflow button { border: 0; background: transparent; font-size: 11px; color: #4f735f; padding: 4px 0; }
+    .composer-shell { padding: 14px 0 22px; background: linear-gradient(#ffffffd0, #fff 18%); }
+    .composer { border: 1px solid #e0e3e9; border-radius: 16px; box-shadow: 0 4px 18px #28364d07; padding: 16px 18px 12px; background: white; }
+    .composer textarea { display: block; width: 100%; min-height: 48px; resize: none; border: 0; background: transparent; color: #4d5663; font-size: 13px; line-height: 1.65; }
+    .composer textarea::placeholder { color: #a1a6b2; }
+    .composer-tools { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding-top: 10px; color: #9199a7; font-size: 10px; }
+    .composer-tools span { display: flex; align-items: center; gap: 10px; }
+    .send { display: grid; place-items: center; width: 30px; height: 30px; border-radius: 50%; background: #e9ebf0; border: 0; color: #acb3c0; }
+    .composer-note { margin: 9px 0 0; text-align: center; font-size: 10px; color: #a9afba; }
+    .activity-plane { position: absolute; z-index: 20; inset: 156px 22px 190px; pointer-events: none; }
+    .activity-panel { position: absolute; top: 0; right: 0; width: min(420px, 100%); height: min(620px, 100%); display: grid; grid-template-rows: auto auto minmax(0, 1fr) auto; min-height: 0; pointer-events: auto; background: #fff; border: 1px solid #e2e6ec; border-radius: 17px; box-shadow: 0 20px 60px #24334d1c, 0 4px 12px #24334d09; animation: appear .18s ease-out; }
+    .activity-panel[data-expanded="true"] { width: min(760px, 100%); height: 100%; }
+    .panel-header { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 19px 18px 15px 23px; }
+    .panel-header > div { display: flex; align-items: center; gap: 8px; }
+    .panel-header strong { font-size: 14px; font-weight: 600; letter-spacing: -.1px; }
+    .panel-header .count-label { padding: 3px 6px; color: #9ba2ae; font-size: 9px; background: #f5f6f8; border-radius: 4px; }
+    .icon-button { display: grid; place-items: center; width: 28px; height: 28px; padding: 6px; border: 0; border-radius: 6px; background: transparent; color: #8c95a3; }
+    .icon-button:hover { background: #f1f3f6; color: #46556d; }
+    .icon-button svg { width: 15px; height: 15px; }
+    .section-tabs { display: flex; gap: 4px; padding: 3px; margin: 0 21px 6px; border-radius: 8px; background: #f3f4f7; }
+    .section-tabs button { flex: 1; min-height: 34px; padding: 7px 8px; border: 0; border-radius: 6px; background: transparent; color: #818a99; font-size: 12px; }
+    .section-tabs button[aria-selected="true"] { color: #38414e; background: white; box-shadow: 0 1px 3px #24334d09; }
+    .panel-body { min-height: 0; overflow-y: auto; overscroll-behavior: contain; padding: 17px 23px 23px; scrollbar-width: thin; scrollbar-color: #d9dfe7 transparent; }
+    .context-picker { position: relative; margin-bottom: 16px; }
+    .context-picker summary { display: flex; justify-content: space-between; align-items: center; gap: 12px; list-style: none; cursor: pointer; color: #737e8f; border-radius: 5px; font-size: 12px; }
+    .context-picker summary::-webkit-details-marker { display: none; }
+    .context-picker summary span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .context-picker summary svg { width: 12px; height: 12px; color: #98a2b0; }
+    .context-menu { position: absolute; z-index: 2; top: calc(100% + 10px); left: -6px; right: -6px; padding: 6px; background: #fff; border: 1px solid var(--border); border-radius: 10px; box-shadow: 0 10px 30px #24334d15; }
+    .context-menu button { display: block; width: 100%; text-align: left; padding: 10px; border: 0; border-radius: 6px; background: transparent; font-size: 11px; line-height: 1.65; }
+    .context-menu button:hover { background: #f4f6f9; }
+    .context-menu small { display: block; color: #a0a7b1; font-size: 10px; margin-top: 2px; }
+    .completion { display: flex; align-items: center; gap: 12px; margin: 12px 0 17px; }
+    .completion-icon { display: grid; place-items: center; width: 33px; height: 33px; color: #4a9679; background: #ecf6f0; border-radius: 50%; flex: none; }
+    .completion-icon svg { width: 18px; height: 18px; }
+    .completion strong { display: block; font-size: 15px; font-weight: 550; color: #394e44; }
+    .completion small { display: block; margin-top: 5px; font-size: 11px; color: #84928a; }
+    .progress-track { height: 3px; margin-bottom: 20px; border-radius: 3px; background: #e3efe8; }
+    .progress-track span { display: block; height: 100%; width: 100%; border-radius: inherit; background: #7faf97; }
+    .summary-copy { color: #7c8796; font-size: 12px; line-height: 1.9; margin: 0 0 15px; }
+    .quiet-link { display: inline-flex; align-items: center; gap: 6px; border: 0; border-radius: 5px; padding: 5px 0; background: transparent; color: #657e9c; font-size: 12px; }
+    .quiet-link svg { width: 13px; height: 13px; }
+    .section-head { display: flex; justify-content: space-between; align-items: center; padding-top: 20px; margin: 18px 0 13px; border-top: 1px solid #eef0f4; }
+    .section-head h2 { margin: 0; font-size: 12px; font-weight: 550; color: #4b5668; }
+    .section-head small { color: #939dab; font-size: 10px; }
+    .event-list { display: grid; gap: 17px; padding: 0; margin: 0; list-style: none; }
+    .event-list li { display: grid; grid-template-columns: 7px minmax(0, 1fr) auto; align-items: baseline; gap: 10px; font-size: 12px; }
+    .dot { display: inline-block; width: 6px; height: 6px; border-radius: 50%; background: #82aa95; flex: none; }
+    .dot.muted { background: #b8c0cd; }
+    .event-list strong { color: #5b6574; font-weight: 450; }
+    .event-list small { display: block; margin-top: 5px; color: #8f9aaa; font-size: 11px; line-height: 1.7; }
+    .event-list time { color: #9fa8b7; font-size: 10px; font-variant-numeric: tabular-nums; }
+    .more-events { margin: 18px 0 0 17px; }
+    .panel-footer { display: flex; justify-content: space-between; align-items: center; gap: 10px; padding: 12px 23px; border-top: 1px solid #f0f2f5; color: #909baa; font-size: 10px; }
+    .panel-footer span { display: flex; align-items: center; gap: 5px; }
+    .panel-footer svg { width: 12px; height: 12px; }
+    .panel-footer kbd { font: inherit; padding: 2px 4px; border: 1px solid #e9ecf1; border-radius: 4px; }
+    .attention { padding: 18px; border-radius: 11px; background: #fcf8ef; }
+    .attention small { color: #ae9361; font-size: 10px; }
+    .attention h2 { margin: 10px 0 8px; font-size: 14px; font-weight: 550; line-height: 1.6; color: #665a43; }
+    .attention p { color: #a49780; font-size: 11px; line-height: 1.85; margin: 0 0 14px; }
+    .primary { border: 0; padding: 9px 13px; border-radius: 7px; background: #30333b; color: white; font-size: 11px; }
+    .plan-steps { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; margin-top: 20px; }
+    .plan-step { border: 1px solid var(--border); padding: 14px; border-radius: 9px; font-size: 11px; color: #626f83; }
+    .plan-step small { display: block; margin-top: 6px; font-size: 10px; color: #a0a7b5; }
+    .plan-step.review { background: #f6f8fc; border-color: #e2e9f4; }
+    .file-row { display: flex; align-items: flex-start; gap: 12px; padding: 17px 0; border-bottom: 1px solid #f0f2f5; }
+    .file-row > svg { margin-top: 2px; color: #9cabc0; }
+    .file-row strong { font-size: 12px; font-weight: 500; color: #586476; }
+    .file-row p { color: #a0a7b4; font-size: 10px; line-height: 1.8; margin: 5px 0 0; }
+    .workspace-note { padding: 28px 10px; text-align: center; color: #99a3b1; font-size: 11px; line-height: 1.9; }
+    .workspace-note svg { width: 28px; height: 28px; margin-bottom: 10px; }
+    @keyframes appear { from { opacity: 0; transform: translateY(5px); } to { opacity: 1; transform: translateY(0); } }
+    @media (prefers-reduced-motion: reduce) { *, *::before, *::after { animation: none !important; transition: none !important; } }
+    @media (max-height: 760px) and (min-width: 701px) { .activity-plane { top: 142px; bottom: 178px; } .topbar { padding-block: 19px 15px; } }
+    @media (max-width: 1050px) { .app { grid-template-columns: 176px minmax(0, 1fr); } .sidebar { padding-inline: 14px; } .topbar { padding-inline: 24px; } .viewbar { padding-inline: 24px; } .conversation-track, .composer-track { width: calc(100% - 48px); } .activity-plane { right: 16px; left: 16px; } }
+    @media (max-width: 700px) { .app { display: block; height: calc(100dvh - 38px); min-height: 0; } .sidebar { display: none; } .workspace { height: 100%; } .design-bar { padding-inline: 12px; } .design-bar .design-explanation { display: none; } .topbar { padding: 20px 18px 16px; gap: 10px; } h1 { font-size: 19px; } .breadcrumb { font-size: 9px; } .activity-trigger { padding: 9px; font-size: 10px; } .activity-trigger .count { display: none; } .viewbar { padding: 0 18px 13px; } .all-records { display: none; } .conversation-track, .composer-track { width: calc(100% - 36px); } .conversation { padding-top: 22px; } .answer { padding-left: 0; } .composer-shell { padding-bottom: 12px; } .composer { padding: 12px 14px; } .composer-note { display: none; } .activity-plane { position: fixed; inset: 184px 10px 174px; } .activity-panel, .activity-panel[data-expanded="true"] { width: 100%; height: 100%; border-radius: 14px; } #expand-activity { display: none; } .panel-header { padding-block: 13px 10px; } .panel-body { padding-top: 13px; } .panel-footer { padding-block: 10px; } .plan-steps { grid-template-columns: 1fr; } }
+  </style>
+</head>
+<body>
+  <svg hidden aria-hidden="true"><symbol id="icon-activity" viewBox="0 0 20 20"><path d="M2 10h4l2-6 4 12 2-6h4"/></symbol><symbol id="icon-expand" viewBox="0 0 20 20"><path d="M7 3H3v4m10 10h4v-4M3 3l5 5m9 9-5-5"/></symbol><symbol id="icon-restore" viewBox="0 0 20 20"><path d="M3 7h4V3m10 10h-4v4M7 7 2 2m11 11 5 5"/></symbol><symbol id="icon-check" viewBox="0 0 20 20"><path d="m5 10 3 3 7-7"/></symbol><symbol id="icon-arrow" viewBox="0 0 20 20"><path d="M4 10h12m-5-5 5 5-5 5"/></symbol><symbol id="icon-chevron" viewBox="0 0 20 20"><path d="m6 8 4 4 4-4"/></symbol><symbol id="icon-file" viewBox="0 0 20 20"><path d="M12 2H5v16h11V6l-4-4v4h4M8 10h5m-5 3h5"/></symbol><symbol id="icon-chat" viewBox="0 0 20 20"><path d="M3 3h14v11H7l-4 3V3Z"/></symbol><symbol id="icon-workflow" viewBox="0 0 20 20"><rect x="2" y="3" width="5" height="5" rx="1"/><rect x="13" y="12" width="5" height="5" rx="1"/><path d="M7 5h4v9h2"/></symbol><symbol id="icon-close" viewBox="0 0 20 20"><path d="m5 5 10 10M5 15 15 5"/></symbol><symbol id="icon-keyboard" viewBox="0 0 20 20"><rect x="2" y="4" width="16" height="12" rx="2"/><path d="M5 8h1m3 0h1m3 0h1m-9 4h9"/></symbol></svg>
+  <div class="design-bar"><span><strong>交互设计预览</strong><span class="design-explanation">不连接真实任务 · 面板悬浮，不占会话宽度</span></span><output id="layout-proof" aria-label="会话布局检查"></output></div>
+  <div class="app">
+    <aside class="sidebar" aria-label="设计示例导航">
+      <div class="brand"><i class="brand-mark"></i>My Mate</div>
+      <button class="new-task" disabled>＋ 新任务</button>
+      <div><span class="side-label">WORKSPACE</span><div class="side-item">任务</div><div class="side-item">定时任务</div><div class="side-item">收件箱</div></div>
+      <div><span class="side-label">最近会话</span><div class="side-item selected"><i class="dot"></i><span>今天天气如何？</span></div><div class="side-item"><i class="dot muted"></i><span>团队任务看板方案</span></div></div>
+      <div class="sidebar-bottom">界面内容为设计示例<br>不代表任务当前实时状态</div>
+    </aside>
+    <main class="workspace">
+      <header class="topbar"><div><div class="breadcrumb">Workspace / 会话</div><h1>今天天气如何？</h1><div class="heading-meta">Main Agent · deepseek-flash</div></div><button id="activity-trigger" class="activity-trigger" aria-expanded="true" aria-controls="activity-panel"><svg aria-hidden="true"><use href="#icon-activity"/></svg>Task activity<span class="count" id="trigger-count">5 / 5</span></button></header>
+      <div class="viewbar"><div class="view-tabs"><span class="selected"><svg aria-hidden="true"><use href="#icon-chat"/></svg>Conversation</span><span><svg aria-hidden="true"><use href="#icon-workflow"/></svg>Workflows <small>2</small></span></div><span class="all-records">全部记录</span></div>
+      <section class="conversation" aria-label="会话内容设计示例" tabindex="0"><div class="conversation-track">
+        <div class="message user"><div class="user-bubble">帮我调研广州、深圳、北京、上海未来 7 天的天气，并分别给出 3 日游建议，开启多个 Agent 并行处理。</div></div>
+        <div class="message"><div class="agent-heading"><span class="agent-mark">M</span>My Mate <small>任务已完成</small></div><div class="answer">
+          <h2>四城天气与旅行建议</h2>
+          <p>四个城市的调研已完成，主 Agent 已整合各子任务的结果。你可以直接阅读报告，也可以打开 Task activity，回看每一步的处理过程。</p>
+          <div class="inline-workflow"><span><i class="dot"></i><strong>四城未来7天天气与3日游规划</strong> · 5 / 5</span><button data-open-activity>查看进展 ↗</button></div>
+          <h3>怎么阅读这份报告</h3><ul><li>先看各城市的天气变化，再结合出行日期安排室内、室外活动。</li><li>每个城市的完整调研内容都保留在对应子任务中，不需要在主会话里反复展开。</li><li>如果要比较不同方案，可以通过 Workflows 切换历史执行或待审核计划。</li></ul>
+          <h3>对话仍然是主角</h3><p>查看任务状态时，这段文字的宽度、换行和位置不会发生改变。面板只叠在上面，不会把 Conversation 挤成一条窄列。</p><p>你也可以继续向下阅读、选中文字，或在下方输入框补充需求。需要完整阅读时，点右上角的减号收起面板即可。</p>
+        </div></div>
+      </div></section>
+      <footer class="composer-shell"><div class="composer-track"><div class="composer"><textarea id="message-input" aria-label="补充需求（设计演示，不发送）" placeholder="继续补充需求，或调整方向…"></textarea><div class="composer-tools"><span>＋ <span>deepseek-flash⌄</span><span>Auto⌄</span></span><button class="send" aria-label="设计预览不发送消息" disabled>↑</button></div></div><p class="composer-note">设计预览 · 输入内容仅留在当前页面，不会发送或触发任务</p></div></footer>
+      <div class="activity-plane" id="activity-plane"><aside class="activity-panel" id="activity-panel" data-expanded="false" aria-label="Task activity 悬浮面板">
+        <header class="panel-header"><div><strong>Task activity</strong><span class="count-label">此会话</span></div><div><button class="icon-button" id="expand-activity" title="展开阅读" aria-label="展开阅读" aria-pressed="false"><svg aria-hidden="true"><use href="#icon-expand"/></svg></button><button class="icon-button" id="minimize-activity" title="收起 · Esc" aria-label="收起 Task activity"><svg aria-hidden="true"><path d="M4 10h12"/></svg></button></div></header>
+        <div class="section-tabs" role="tablist" aria-label="Task activity 分区"><button id="tab-overview" role="tab" aria-selected="true" aria-controls="panel-content" tabindex="0" data-tab="overview">概览</button><button id="tab-outputs" role="tab" aria-selected="false" aria-controls="panel-content" tabindex="-1" data-tab="outputs">产物</button><button id="tab-workspace" role="tab" aria-selected="false" aria-controls="panel-content" tabindex="-1" data-tab="workspace">工作区</button></div>
+        <div class="panel-body" id="panel-content" role="tabpanel" aria-labelledby="tab-overview" tabindex="0">
+          <details class="context-picker" id="context-picker"><summary><span id="context-title">四城未来7天天气与3日游规划</span><svg aria-hidden="true"><use href="#icon-chevron"/></svg></summary><div class="context-menu"><button data-context="weather" aria-pressed="true">四城未来7天天气与3日游规划<small>已完成 · 5 / 5 节点</small></button><button data-context="plan" aria-pressed="false">团队任务看板：并行开发与验收流程<small>计划 · 待审核，尚未启动</small></button></div></details>
+          <section id="overview-weather" data-pane="overview"><div class="completion"><span class="completion-icon"><svg aria-hidden="true"><use href="#icon-check"/></svg></span><div><strong>任务已完成</strong><small>5 / 5 个节点完成 · 结果已保留</small></div></div><div class="progress-track" role="progressbar" aria-label="节点完成进度" aria-valuemin="0" aria-valuemax="5" aria-valuenow="5"><span></span></div><p class="summary-copy">四个城市并行调研，最后由主 Agent 统一整理。完整结果仍在会话和子任务中。</p><button class="quiet-link" data-select-outputs>查看子任务成果<svg aria-hidden="true"><use href="#icon-arrow"/></svg></button><div class="section-head"><h2>最近动态</h2><small>仅显示关键变化</small></div><ol class="event-list"><li><i class="dot"></i><span><strong>主 Agent 完成汇总</strong><small>四城调研已整合</small></span><time>10:28</time></li><li><i class="dot"></i><span><strong>四个城市子任务已完成</strong><small>完整回复与来源保留在子会话</small></span><time>10:27</time></li><li><i class="dot muted"></i><span><strong>已启动并行调研</strong></span><time>10:24</time></li></ol><button class="quiet-link more-events" id="toggle-events" aria-expanded="false" aria-controls="more-events">查看全部动态 ↓</button><ol class="event-list" id="more-events" hidden style="margin-top:20px"><li><i class="dot muted"></i><span><strong>Agent 已分配</strong><small>每个子任务拥有独立上下文</small></span><time>10:24</time></li><li><i class="dot muted"></i><span><strong>执行计划已确认</strong></span><time>10:23</time></li></ol></section>
+          <section id="overview-plan" data-pane="overview" hidden><div class="attention"><small>需要你确认</small><h2>执行计划待审核</h2><p>先审阅任务分工和模型，再决定是否执行。此预览不会批准或启动计划。</p><button class="primary" id="review-plan" aria-expanded="false" aria-controls="plan-detail">展开审阅</button></div><div id="plan-detail" hidden><div class="section-head"><h2>计划分工</h2><small>结构示意 · 非执行记录</small></div><p class="summary-copy">设计与架构 → 前后端并行开发 → Review → 人工验收。驳回后由 Review 安排调整，再次验收。</p><div class="plan-steps"><div class="plan-step">UX/UI 设计<small>准备开发设计</small></div><div class="plan-step">架构设计<small>明确模块及接口</small></div><div class="plan-step">前端开发<small>与后端并行</small></div><div class="plan-step">后端开发<small>与前端并行</small></div><div class="plan-step review">Review 与定向返工<small>接收人工驳回与调整意见</small></div><div class="plan-step">人工验收 / Testing<small>确认后进入后续环节</small></div></div></div></section>
+          <section data-pane="outputs" hidden><p class="summary-copy">成果展示示意。正式版从当前 Workflow 加载，点击后查看完整子会话，不重复生成。</p><div class="file-row"><svg aria-hidden="true"><use href="#icon-file"/></svg><div><strong>四城调研与汇总 · 5 个子任务成果</strong><p>广州 · 深圳 · 北京 · 上海 · 综合整理<br>保留完整回复、来源与用量</p></div></div><p class="summary-copy" style="margin-top:18px">没有文件时不展示虚假的下载入口；有实际产物后再提供预览与下载。</p></section>
+          <section data-pane="workspace" hidden><div class="workspace-note"><svg aria-hidden="true"><use href="#icon-file"/></svg><p>保留现有工作区与变更入口<br>此预览不读取或修改任务文件</p></div></section>
+        </div>
+        <footer class="panel-footer"><span><svg aria-hidden="true"><use href="#icon-keyboard"/></svg>不影响继续对话</span><span><kbd>Esc</kbd> 收起，不停止任务</span></footer>
+      </aside></div>
+    </main>
+  </div>
+  <script>
+    const panel = document.getElementById("activity-panel");
+    const plane = document.getElementById("activity-plane");
+    const trigger = document.getElementById("activity-trigger");
+    const expand = document.getElementById("expand-activity");
+    const tabs = [...document.querySelectorAll(".section-tabs [role=tab]")];
+    let context = "weather";
+    let selectedTab = "overview";
+    let baselineWidth = 0;
+    function measure() {
+      const width = Math.round(document.querySelector(".conversation-track").getBoundingClientRect().width);
+      if (!baselineWidth) baselineWidth = width;
+      document.getElementById("layout-proof").textContent = `会话 ${width}px · ${width === baselineWidth ? "未挤压" : "视口已调整"}`;
+    }
+    function setOpen(open, restoreFocus = false) {
+      plane.hidden = !open;
+      trigger.setAttribute("aria-expanded", String(open));
+      if (restoreFocus) trigger.focus({ preventScroll: true });
+      measure();
+    }
+    function setExpanded(expanded) {
+      panel.dataset.expanded = String(expanded);
+      expand.setAttribute("aria-pressed", String(expanded));
+      expand.setAttribute("aria-label", expanded ? "恢复悬浮面板大小" : "展开阅读");
+      expand.title = expanded ? "恢复面板大小" : "展开阅读";
+      expand.querySelector("use").setAttribute("href", expanded ? "#icon-restore" : "#icon-expand");
+      measure();
+    }
+    function selectTab(name, focus = false) {
+      selectedTab = name;
+      for (const tab of tabs) {
+        const selected = tab.dataset.tab === name;
+        tab.setAttribute("aria-selected", String(selected));
+        tab.tabIndex = selected ? 0 : -1;
+        if (selected && focus) tab.focus({ preventScroll: true });
+      }
+      for (const pane of document.querySelectorAll("[data-pane]")) pane.hidden = pane.dataset.pane !== name || name === "overview" && pane.id !== `overview-${context}`;
+      document.getElementById("panel-content").setAttribute("aria-labelledby", `tab-${name}`);
+    }
+    trigger.addEventListener("click", () => setOpen(plane.hidden));
+    document.getElementById("minimize-activity").addEventListener("click", () => setOpen(false, true));
+    expand.addEventListener("click", () => setExpanded(panel.dataset.expanded !== "true"));
+    for (const button of document.querySelectorAll("[data-open-activity]")) button.addEventListener("click", () => { setOpen(true); tabs.find(tab => tab.dataset.tab === selectedTab).focus({ preventScroll: true }); });
+    for (const tab of tabs) tab.addEventListener("click", () => selectTab(tab.dataset.tab));
+    document.querySelector(".section-tabs").addEventListener("keydown", event => {
+      if (!["ArrowLeft", "ArrowRight", "Home", "End"].includes(event.key)) return;
+      event.preventDefault();
+      const current = tabs.indexOf(document.activeElement);
+      const next = event.key === "Home" ? 0 : event.key === "End" ? tabs.length - 1 : (current + (event.key === "ArrowRight" ? 1 : -1) + tabs.length) % tabs.length;
+      selectTab(tabs[next].dataset.tab, true);
+    });
+    for (const button of document.querySelectorAll("[data-context]")) button.addEventListener("click", () => {
+      context = button.dataset.context;
+      document.getElementById("context-title").textContent = context === "weather" ? "四城未来7天天气与3日游规划" : "团队任务看板：并行开发与验收流程";
+      document.getElementById("trigger-count").textContent = context === "weather" ? "5 / 5" : "待审核";
+      for (const choice of document.querySelectorAll("[data-context]")) choice.setAttribute("aria-pressed", String(choice === button));
+      document.getElementById("context-picker").open = false;
+      document.querySelector("#context-picker > summary").focus({ preventScroll: true });
+      selectTab("overview");
+    });
+    document.getElementById("toggle-events").addEventListener("click", event => {
+      const events = document.getElementById("more-events");
+      events.hidden = !events.hidden;
+      event.currentTarget.setAttribute("aria-expanded", String(!events.hidden));
+      event.currentTarget.textContent = events.hidden ? "查看全部动态 ↓" : "收起历史动态 ↑";
+    });
+    document.querySelector("[data-select-outputs]").addEventListener("click", () => selectTab("outputs", true));
+    document.getElementById("review-plan").addEventListener("click", event => {
+      setExpanded(true);
+      document.getElementById("plan-detail").hidden = false;
+      event.currentTarget.setAttribute("aria-expanded", "true");
+      event.currentTarget.textContent = "正在审阅 · 仅设计演示";
+    });
+    document.addEventListener("keydown", event => {
+      if (event.key !== "Escape" || plane.hidden || event.isComposing) return;
+      event.preventDefault();
+      const picker = document.getElementById("context-picker");
+      if (picker.open) { picker.open = false; picker.querySelector("summary").focus({ preventScroll: true }); return; }
+      setOpen(false, panel.contains(document.activeElement));
+    });
+    new ResizeObserver(() => { baselineWidth = Math.round(document.querySelector(".conversation-track").getBoundingClientRect().width); measure(); }).observe(document.querySelector(".workspace"));
+    measure();
+  </script>
+</body>
+</html>

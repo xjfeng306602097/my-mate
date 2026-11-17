@@ -1,0 +1,56 @@
+/* Task Composer feature layer. */
+.task-chat-context-controls,
+.task-start-context {
+  min-width: 0;
+}
+
+.task-execution-options-popover,
+.conversation-model-popover {
+  max-width: min(420px, calc(100vw - 24px));
+  border-color: var(--color-border, #cbd5e1);
+  border-radius: var(--radius-panel, 12px);
+  background: var(--color-surface, #fff);
+  box-shadow: 0 12px 28px rgb(23 32 51 / 12%);
+}
+
+.task-execution-options-popover section,
+.conversation-model-popover header {
+  color: var(--color-text, #172033);
+}
+
+.task-route-option-list button {
+  border-radius: var(--radius-control, 9px);
+}
+
+.task-route-option-list button:hover,
+.task-route-option-list button:focus-visible {
+  background: var(--color-primary-soft, #edf3ff);
+}
+
+.task-route-current {
+  border-color: var(--color-border-subtle, #e4e7ec);
+  border-radius: var(--radius-control, 9px);
+  background: var(--color-canvas, #f5f7fa);
+}
+
+.task-execution-options summary:focus-visible,
+.task-chat-model-picker summary:focus-visible {
+  outline: 2px solid var(--color-primary, #2563eb);
+  outline-offset: 3px;
+}
+
+@media (max-width: 700px) {
+  .task-chat-context-controls {
+    width: 100%;
+  }
+}
+.task-chat-composer,
+.task-start-composer {
+  anchor-name: --task-composer;
+}
+
+/* Notices sit above the composer, leaving Send and the header Files entry usable. */
+body:has(.task-chat-composer, .task-start-composer) .feedback-center {
+  bottom: 180px;
+  bottom: calc(anchor(--task-composer top, 162px) + 18px);
+}

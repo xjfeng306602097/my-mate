@@ -1,0 +1,787 @@
+/*
+ * Task page clarity (docs/146 U-03, U-10, U-12).
+ *
+ * Loaded last. At 1280x720 the conversation used to get 148px because the
+ * header (two-line title), the Next step card, a separate "Conversation" title
+ * row and a tall composer were stacked above and below it. The conversation
+ * now owns the main column. Progress floats over its top right and takes no
+ * layout space; Next step details and activity live in the Task panel, which
+ * stays closed until the user opens it.
+ */
+
+.conversation-completion-notice.info {
+  border-top-color: var(--border);
+  color: var(--muted);
+}
+
+.conversation-completion-diagnostics > summary {
+  cursor: pointer;
+  font-size: 12px;
+}
+
+.conversation-completion-diagnostics > small {
+  display: block;
+  margin-top: 4px;
+  color: var(--muted);
+}
+
+/* Header: one-line title (full title on hover), tighter padding. */
+.task-shell-active .workspace > header.topbar {
+  padding: 10px 24px 8px;
+  gap: 12px;
+}
+
+.task-shell-active .task-header-title-row {
+  align-items: center;
+  margin-bottom: 2px;
+  min-width: 0;
+}
+
+.task-shell-active .task-header-title-row h2 {
+  min-width: 0;
+  flex: 0 1 auto;
+  overflow: hidden;
+  font-size: 20px;
+  line-height: 28px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.task-shell-active .task-header-title-row .badge {
+  flex: none;
+}
+
+/* The conversation needs no title row of its own: keep the heading for screen
+ * readers and put the tools in a slim right-aligned strip. */
+.task-shell-active .task-conversation-rail-header {
+  padding: 4px 24px;
+}
+
+.task-shell-active .task-conversation-title-row {
+  justify-content: flex-end;
+  min-height: 36px;
+}
+
+.task-shell-active .task-conversation-title-row > div:first-child {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip: rect(0 0 0 0);
+  white-space: nowrap;
+}
+
+/* Raw message counts are not user information. The Task ID is copied from a
+ * small icon next to search (docs/146 U-23); the full ID is in its tooltip. */
+.task-shell-active .task-conversation-message-count {
+  display: none;
+}
+
+.task-shell-active .task-session-id-copy {
+  width: 30px;
+  max-width: none;
+  height: 30px;
+  justify-content: center;
+  padding: 0;
+}
+
+/* Composer: grows with its text, and only shows a status line while a reply is
+ * being produced (the title badge already carries the Task status). */
+.task-shell-active .orchestrator-composer {
+  margin-top: 6px;
+  padding: 6px 12px;
+  gap: 6px;
+}
+
+.task-shell-active .orchestrator-composer textarea {
+  min-height: 44px;
+  max-height: 40vh;
+  field-sizing: content;
+}
+
+.task-shell-active .task-composer-context:not(:has(.is-running)) {
+  display: none;
+}
+
+/* Model / provider label in a reply header is metadata, not a success signal;
+ * "Memory 0" says nothing and is hidden (the count shows when Memory was used). */
+.conversation-source.provider {
+  color: var(--color-text-muted, #566174);
+  font-weight: 500;
+}
+
+.conversation-memory-context.empty {
+  display: none;
+}
+
+/* Sidebar: the Workspace card shows the name only (path on hover). The
+ * per-Workspace "New task" shortcut becomes a "+" on the project row, shown on
+ * hover or focus, so the global button is the one obvious entry and no blank
+ * row is left behind (docs/146 U-10, doc 130 §3.2, §3.4). */
+.workspace-tree-project {
+  position: relative;
+}
+
+.workspace-tree-list {
+  overflow-x: hidden;
+}
+
+.workspace-new-task {
+  position: absolute;
+  top: 11px;
+  right: 34px;
+  width: 26px;
+  min-height: 26px;
+  padding: 0;
+  overflow: hidden;
+  border-radius: 6px;
+  font-size: 0;
+  opacity: 0;
+  transition: opacity 120ms ease;
+}
+
+.workspace-new-task > span {
+  font-size: 16px;
+  line-height: 26px;
+}
+
+.workspace-tree-project:hover .workspace-new-task,
+.workspace-tree-project:focus-within .workspace-new-task {
+  opacity: 1;
+}
+
+.workspace-tree-empty-state {
+  display: grid;
+  gap: 4px;
+}
+
+.workspace-tree-empty-state span {
+  color: var(--color-text-muted, #566174);
+  font-size: 12px;
+}
+
+/* "Workflow details5/5" — the count is a separate token. */
+.task-workflow-details > summary > span {
+  margin-left: 6px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .workspace-new-task {
+    transition: none;
+  }
+}
+
+/* Title row never wraps the status badge onto a second line. */
+.task-shell-active .task-header-title-row {
+  flex-wrap: nowrap;
+}
+
+/* The header "Steps n/m" chip already opens Task activity; the second entry in
+ * the conversation strip was a duplicate (docs/146 U-10). The remaining tools
+ * float over the conversation's top edge instead of taking a row. */
+.task-shell-active .task-conversation-rail {
+  position: relative;
+}
+
+.task-shell-active .task-conversation-rail-header {
+  position: absolute;
+  top: 6px;
+  right: 24px;
+  z-index: 3;
+  padding: 0;
+  border: 0;
+  background: transparent;
+}
+
+/* Keep the conversation tools from covering the child task's return button. */
+.task-shell-active .task-conversation-rail.has-parent-task > .task-conversation-rail-header {
+  position: static;
+  padding: 6px 16px;
+}
+
+.task-shell-active .task-conversation-title-row {
+  min-height: 0;
+}
+
+.task-shell-active .task-conversation-header-actions .task-activity-header-entry:not(.task-files-header-entry) {
+  display: none;
+}
+
+.task-shell-active .task-conversation-header-actions {
+  gap: 4px;
+  padding: 2px;
+  border-radius: 10px;
+  background: color-mix(in srgb, var(--color-surface, #fff) 88%, transparent);
+}
+
+
+/* Recovery gates and automatic retries on a workflow step (docs/146 U-05).
+ * The choices share one row when the Task panel is wide enough and fill a
+ * second row otherwise, never one button per line (U-23). */
+.task-guide-gate-actions.is-recovery > div {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.task-guide-gate-actions.is-recovery > div > button {
+  flex: 1 1 auto;
+  min-height: 30px;
+  height: auto;
+  padding: 4px 8px;
+  font-size: 12px;
+  line-height: 1.2;
+  white-space: nowrap;
+}
+
+/* The box never grows past the panel: long labels shorten instead. */
+.task-guide-gate-actions.is-recovery {
+  grid-template-columns: minmax(0, 1fr);
+}
+
+/* Several steps stopped at once: one box above the workflow for all of them. */
+.task-guide-gate-actions.is-group {
+  margin: 0 0 10px;
+}
+
+.task-guide-gate-actions.is-group > strong {
+  color: #7a2e0e;
+  font-size: 13px;
+}
+
+.task-guide-gate-actions.is-group > ul {
+  margin: 0;
+  padding-left: 18px;
+  color: #7a2e0e;
+  font-size: 12px;
+  line-height: 1.5;
+}
+
+/* A stopped Agent's card: its reason in two lines; the Agent's own output,
+ * when opened, scrolls inside a bounded box instead of filling the page. */
+.conversation-agent-activity-detail[open] .conversation-activity-summary,
+.conversation-activity-output {
+  max-height: 240px;
+  overflow: auto;
+}
+
+.conversation-agent-activity .conversation-activity-output {
+  justify-self: stretch;
+  margin: 0;
+  padding: 8px 10px;
+  border-radius: 8px;
+  background: var(--color-surface-muted, #f5f7fa);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.task-guide-retry-note {
+  margin-top: 6px;
+  padding: 6px 10px;
+  border-radius: 8px;
+  background: var(--color-info-soft, #eef4ff);
+  color: var(--color-text-muted, #566174);
+}
+
+.alert.proposal-unread-statements,
+.alert.proposal-integrity-warning {
+  display: grid;
+  gap: 4px;
+  font-weight: 500;
+}
+
+.proposal-unread-statements p {
+  margin: 0;
+  color: var(--color-text-muted, #566174);
+  font-size: 13px;
+}
+
+.proposal-unread-statements ul,
+.proposal-integrity-warning ul {
+  margin: 2px 0 0;
+  padding-left: 18px;
+  font-size: 13px;
+}
+
+/* The Workspace name gets the whole row; the archive and "+" shortcuts float
+ * over its right edge on hover or focus instead of reserving a column that
+ * squeezed the name to a few characters (docs/146 U-10). */
+.workspace-project-row {
+  grid-template-columns: 24px minmax(0, 1fr);
+}
+
+.workspace-project-archive {
+  position: absolute;
+  top: 11px;
+  right: 4px;
+  width: 26px;
+  min-width: 26px;
+  height: 26px;
+  min-height: 26px;
+  padding: 0;
+}
+
+.workspace-project-archive,
+.workspace-new-task {
+  z-index: 2;
+  border: 1px solid var(--color-border, #d6dde8);
+  background: var(--color-surface, #fff);
+}
+
+/* The rail header floats (above), so it no longer takes the first grid row:
+ * without this the panel sat in an auto-height row and the composer floated
+ * above an empty band whenever the conversation was short. */
+.task-shell-active .task-conversation-rail {
+  grid-template-rows: minmax(0, 1fr);
+}
+
+.task-shell-active .task-conversation-rail.has-parent-task {
+  grid-template-rows: auto auto minmax(0, 1fr);
+}
+
+/* Task panel: "Next step" is the first collapsible section. */
+.task-next-step-section {
+  margin: 0 0 10px;
+  border: 1px solid var(--color-border, #d6dde8);
+  border-radius: 10px;
+  background: var(--color-surface, #fff);
+}
+
+.task-next-step-section > summary {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 10px 12px;
+  cursor: pointer;
+  list-style: none;
+}
+
+.task-next-step-section > summary::-webkit-details-marker {
+  display: none;
+}
+
+.task-next-step-section > summary::after {
+  content: "";
+  width: 7px;
+  height: 7px;
+  margin-left: 4px;
+  border-right: 1.5px solid currentColor;
+  border-bottom: 1.5px solid currentColor;
+  transform: rotate(45deg);
+  opacity: 0.55;
+  transition: transform 120ms ease;
+}
+
+.task-next-step-section[open] > summary::after {
+  transform: rotate(225deg);
+}
+
+.task-panel-section-title {
+  flex: 1 1 auto;
+  font-size: 14px;
+  font-weight: 650;
+}
+
+.task-panel-section-body {
+  display: grid;
+  gap: 10px;
+  padding: 0 12px 12px;
+}
+
+.task-next-step-section .task-guidance-panel {
+  margin: 0;
+  padding: 0;
+  gap: 10px;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  box-shadow: none;
+}
+
+.task-next-step-section .task-start-kicker,
+.task-next-step-section .task-guidance-heading-meta {
+  display: none;
+}
+
+.task-next-step-section .task-guidance-heading h3 {
+  font-size: 15px;
+  line-height: 22px;
+}
+
+.task-next-step-section .task-guidance-heading p {
+  margin: 4px 0 0;
+  font-size: 13px;
+  line-height: 1.5;
+}
+
+.task-next-step-section .task-lifecycle {
+  max-width: none;
+}
+
+.task-next-step-section .task-lifecycle-step small {
+  font-size: 11px;
+  line-height: 14px;
+  text-align: center;
+}
+
+.task-next-step-section .task-guidance-actions button {
+  width: 100%;
+}
+
+.task-next-step-section > summary .badge {
+  flex: none;
+  white-space: nowrap;
+}
+
+/* In the narrow panel only the current lifecycle step keeps its label. */
+.task-next-step-section .task-lifecycle-step small {
+  white-space: nowrap;
+}
+
+.task-next-step-section .task-lifecycle-step:not(.current) small {
+  visibility: hidden;
+}
+
+/* Next step already carries the Task status; the Progress card below keeps
+ * its recovery buttons but not a second status badge. */
+.task-workspace-rail .task-guide-rail > header > .badge {
+  display: none;
+}
+
+.task-panel-section-title {
+  white-space: nowrap;
+}
+
+.task-next-step-section .task-lifecycle-step.current small {
+  overflow: visible;
+  text-overflow: clip;
+}
+
+.task-next-step-section .task-lifecycle-step:first-child.current small {
+  justify-self: start;
+}
+
+.task-next-step-section .task-lifecycle-step:last-child.current small {
+  justify-self: end;
+}
+
+/* Floating Task progress: next to the conversation tools at the top right,
+ * over the conversation, taking no layout space. Collapsed it is one pill
+ * (the step being worked on, n/m, the action when one is needed); expanded it
+ * is a checklist. */
+.task-shell-active .task-conversation-title-row {
+  align-items: flex-start;
+  gap: 8px;
+}
+
+.task-progress-float {
+  border: 1px solid var(--color-border, #e1e6ee);
+  border-radius: 12px;
+  background: color-mix(in srgb, var(--color-surface, #fff) 96%, transparent);
+  box-shadow: 0 8px 24px rgb(15 23 42 / 10%), 0 1px 3px rgb(15 23 42 / 8%);
+  backdrop-filter: blur(6px);
+  color: var(--color-text, #172033);
+  font-size: 13px;
+}
+
+.task-progress-float.is-collapsed {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  max-width: min(420px, 52vw);
+  min-height: 34px;
+  padding: 3px 4px 3px 8px;
+  border-radius: 999px;
+}
+
+.task-progress-float.is-collapsed.warn {
+  border-color: #eadbb8;
+  background: color-mix(in srgb, var(--color-warning-soft, #fff8e8) 94%, transparent);
+}
+
+.task-progress-float.is-collapsed.danger {
+  border-color: #efcfd4;
+  background: color-mix(in srgb, var(--color-danger-soft, #fff1f2) 94%, transparent);
+}
+
+.task-progress-float-pill-text {
+  min-width: 0;
+  overflow: hidden;
+  font-weight: 600;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.task-progress-float-more {
+  flex: none;
+  font-weight: 600;
+}
+
+.task-progress-float-count {
+  flex: none;
+  color: var(--color-text-muted, #566174);
+  font-variant-numeric: tabular-nums;
+}
+
+.task-progress-float .compact-button {
+  flex: none;
+  min-height: 26px;
+  padding: 2px 10px;
+  border-radius: 999px;
+  font-size: 12px;
+}
+
+.task-progress-float-toggle {
+  display: inline-grid;
+  flex: none;
+  place-items: center;
+  width: 28px;
+  min-width: 28px;
+  height: 28px;
+  min-height: 28px;
+  padding: 0;
+  border-radius: 999px;
+}
+
+.task-progress-float-toggle > i {
+  width: 7px;
+  height: 7px;
+  margin-top: -3px;
+  border-right: 1.5px solid currentColor;
+  border-bottom: 1.5px solid currentColor;
+  transform: rotate(45deg);
+}
+
+.task-progress-float-toggle[aria-expanded="true"] > i {
+  margin-top: 3px;
+  transform: rotate(225deg);
+}
+
+.task-progress-float.is-expanded {
+  display: grid;
+  grid-template-rows: auto auto minmax(0, 1fr) auto;
+  width: min(320px, 44vw);
+  max-height: min(60vh, 460px);
+  overflow: hidden;
+}
+
+.task-progress-float.is-expanded > header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 10px 8px 6px 14px;
+}
+
+.task-progress-float-heading {
+  display: grid;
+  gap: 1px;
+  min-width: 0;
+}
+
+.task-progress-float-heading strong {
+  font-size: 14px;
+}
+
+.task-progress-float-heading small,
+.task-progress-float-copy small {
+  color: var(--color-text-muted, #566174);
+  font-size: 12px;
+}
+
+.task-progress-float-bar {
+  height: 3px;
+  margin: 0 14px 6px;
+  overflow: hidden;
+  border-radius: 3px;
+  background: var(--color-border-subtle, #edf0f5);
+}
+
+.task-progress-float-bar > span {
+  display: block;
+  height: 100%;
+  background: var(--color-success, #16764d);
+  transition: width 200ms ease;
+}
+
+.task-progress-float-list {
+  display: grid;
+  align-content: start;
+  gap: 2px;
+  margin: 0;
+  padding: 2px 8px 8px;
+  overflow-y: auto;
+  list-style: none;
+}
+
+.task-progress-float-item {
+  display: grid;
+  grid-template-columns: 22px minmax(0, 1fr);
+  align-items: start;
+  gap: 8px;
+  padding: 6px;
+  border-radius: 8px;
+}
+
+.task-progress-float-item.is-focus {
+  background: var(--color-primary-soft, #edf3ff);
+}
+
+.task-progress-float-item.is-waiting.is-focus {
+  background: var(--color-warning-soft, #fff8e8);
+}
+
+.task-progress-float-item.is-failed.is-focus {
+  background: var(--color-danger-soft, #fff1f2);
+}
+
+.task-progress-float-marker {
+  display: inline-grid;
+  flex: none;
+  place-items: center;
+  width: 20px;
+  height: 20px;
+  border: 1.5px solid #c3cbd7;
+  border-radius: 50%;
+  color: var(--color-text-muted, #566174);
+  font-size: 11px;
+  font-weight: 700;
+  line-height: 1;
+}
+
+.task-progress-float-item.is-done .task-progress-float-marker,
+.task-progress-float.success .task-progress-float-marker {
+  border-color: var(--color-success, #16764d);
+  background: var(--color-success, #16764d);
+  color: #fff;
+}
+
+.task-progress-float-item.is-current .task-progress-float-marker,
+.task-progress-float.is-collapsed.info .task-progress-float-marker {
+  border-color: var(--color-primary, #2563eb);
+  color: var(--color-primary, #2563eb);
+}
+
+.task-progress-float-item.is-waiting .task-progress-float-marker,
+.task-progress-float.is-collapsed.warn .task-progress-float-marker {
+  border-color: var(--color-warning, #8c5608);
+  background: var(--color-warning, #8c5608);
+  color: #fff;
+}
+
+.task-progress-float-item.is-failed .task-progress-float-marker,
+.task-progress-float.is-collapsed.danger .task-progress-float-marker {
+  border-color: var(--color-danger, #b32e36);
+  background: var(--color-danger, #b32e36);
+  color: #fff;
+}
+
+.task-progress-float-copy {
+  display: grid;
+  gap: 2px;
+  min-width: 0;
+}
+
+.task-progress-float-copy strong {
+  font-weight: 600;
+  line-height: 18px;
+  overflow-wrap: anywhere;
+}
+
+.task-progress-float-item.is-done .task-progress-float-copy strong,
+.task-progress-float-item.is-skipped .task-progress-float-copy strong {
+  color: var(--color-text-muted, #566174);
+  font-weight: 500;
+  text-decoration: line-through;
+}
+
+.task-progress-float-copy .compact-button {
+  justify-self: start;
+  margin-top: 4px;
+}
+
+.task-progress-float.is-expanded > footer {
+  display: flex;
+  justify-content: flex-end;
+  gap: 6px;
+  padding: 8px 10px;
+  border-top: 1px solid var(--color-border-subtle, #edf0f5);
+}
+
+.task-progress-float-spinner {
+  display: block;
+  width: 10px;
+  height: 10px;
+  border: 2px solid currentColor;
+  border-right-color: transparent;
+  border-radius: 50%;
+  animation: task-progress-float-spin 0.9s linear infinite;
+}
+
+@keyframes task-progress-float-spin {
+  to { transform: rotate(360deg); }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .task-progress-float-spinner { animation: none; }
+  .task-progress-float-bar > span { transition: none; }
+}
+
+/* The float carries the step count; the header button only opens the Task panel. */
+.task-shell-active:has([data-task-progress-float]) .task-execution-center-trigger > b {
+  display: none;
+}
+
+/* The first message starts below the float and the conversation tools, and
+ * text scrolling up fades out before it reaches them (docs/146 U-23). */
+.task-shell-active .task-conversation-center .task-conversation-scroll {
+  padding-top: 48px;
+}
+
+.task-shell-active .task-conversation-scroll {
+  -webkit-mask-image: linear-gradient(to bottom, transparent 0, transparent 30px, #000 52px);
+  mask-image: linear-gradient(to bottom, transparent 0, transparent 30px, #000 52px);
+}
+
+/* A reply is still adding to this Change Set (docs/146 U-24): an in-progress
+ * note, not an error. */
+.workspace-change-updating {
+  display: grid;
+  gap: 2px;
+  margin: 8px 0;
+  padding: 8px 12px;
+  border: 1px solid var(--color-info-border, #c7d7fe);
+  border-radius: 8px;
+  background: var(--color-info-soft, #eef4ff);
+  color: var(--color-text, #172033);
+  font-size: 12px;
+}
+
+.workspace-change-updating strong {
+  font-size: 13px;
+}
+
+/* Workflows the person saved from finished tasks, shown directly in the execution menu. */
+.task-route-section-title {
+  margin: 0;
+  padding: 3px 8px;
+  font-weight: 700;
+  text-transform: uppercase;
+}
+
+.task-execution-options-popover .task-route-saved-workflows {
+  display: grid;
+  gap: 2px;
+  max-height: clamp(140px, 34vh, 300px);
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  scrollbar-gutter: stable;
+}
+
+.task-execution-options-popover .task-route-saved-workflows .task-route-section-title {
+  position: sticky;
+  z-index: 1;
+  top: 0;
+  background: #ffffff;
+}

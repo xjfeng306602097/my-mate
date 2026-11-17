@@ -1,0 +1,275 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches:
+      - main
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  secrets:
+    name: Source and Git history secret scan
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Reject private files in the source tree
+        run: node scripts/check-source-hygiene.mjs
+      - name: Install pinned Gitleaks CLI
+        shell: bash
+        run: |
+          curl --fail --location --retry 3 --max-time 120 \
+            https://github.com/gitleaks/gitleaks/releases/download/v8.30.1/gitleaks_8.30.1_linux_x64.tar.gz \
+            --output "$RUNNER_TEMP/gitleaks.tar.gz"
+          echo "551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb  $RUNNER_TEMP/gitleaks.tar.gz" | sha256sum --check
+          mkdir "$RUNNER_TEMP/gitleaks-bin"
+          tar -xzf "$RUNNER_TEMP/gitleaks.tar.gz" -C "$RUNNER_TEMP/gitleaks-bin" gitleaks
+          echo "$RUNNER_TEMP/gitleaks-bin" >> "$GITHUB_PATH"
+      - name: Scan history and distributed source
+        shell: bash
+        run: |
+          gitleaks git . --log-opts="--all" --redact --no-banner
+          mkdir "$RUNNER_TEMP/my-mate-source"
+          git archive HEAD | tar -x -C "$RUNNER_TEMP/my-mate-source"
+          gitleaks dir "$RUNNER_TEMP/my-mate-source" --config "$GITHUB_WORKSPACE/.gitleaks.toml" --redact --no-banner
+
+  quality-gate:
+    name: Repository contracts and quality gate
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22.12.0
+          cache: npm
+          cache-dependency-path: |
+            packages/execution-runtime/package-lock.json
+            packages/shared-types/package-lock.json
+            services/runtime-worker/package-lock.json
+            services/control-plane/package-lock.json
+            services/api-gateway/package-lock.json
+            apps/cli/package-lock.json
+            apps/mobile/package-lock.json
+            apps/studio/package-lock.json
+            apps/desktop/package-lock.json
+      - name: Install workspace dependencies
+        run: |
+          npm ci --prefix packages/execution-runtime
+          npm ci --prefix packages/shared-types
+          npm ci --prefix services/runtime-worker
+          npm ci --prefix services/control-plane
+          npm ci --prefix services/api-gateway
+          npm ci --prefix apps/cli
+          npm ci --prefix apps/mobile
+          npm ci --prefix apps/studio
+          npm ci --prefix apps/desktop
+      - name: Audit supported Alpha runtime dependencies
+        shell: bash
+        run: |
+          # Mobile SDK upgrades and binary acceptance are tracked separately in SECURITY.md.
+          for module in packages/shared-types services/runtime-worker services/control-plane services/api-gateway apps/cli apps/studio apps/desktop; do
+            npm audit --prefix "$module" --omit=dev --audit-level=high
+          done
+      - name: Run static checks
+        run: |
+          npm run check:node
+          npm run check:openapi
+          npm run check:openapi:routes
+          npm run check:docs
+          npm run check:modules
+          npm run check:release
+      - name: Check committed quality delta
+        env:
+          QUALITY_GATE_BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+          QUALITY_GATE_HEAD: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          if [ "$QUALITY_GATE_BASE" = "0000000000000000000000000000000000000000" ]; then
+            QUALITY_GATE_BASE="$(git hash-object -t tree /dev/null)"
+          else
+            QUALITY_GATE_BASE="$(git merge-base "$QUALITY_GATE_BASE" "$QUALITY_GATE_HEAD")"
+          fi
+          node scripts/check-quality-gate.mjs --base "$QUALITY_GATE_BASE" --head "$QUALITY_GATE_HEAD"
+      - name: Test repository gates
+        run: npm run test:tooling
+
+  modules:
+    name: Module / ${{ matrix.module }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { module: packages/execution-runtime, os: ubuntu-latest }
+          - { module: packages/shared-types, os: ubuntu-latest }
+          - { module: services/runtime-worker, os: ubuntu-latest }
+          - { module: services/control-plane, os: ubuntu-latest }
+          - { module: services/api-gateway, os: ubuntu-latest }
+          - { module: services/phone-link, os: ubuntu-latest }
+          - { module: apps/cli, os: ubuntu-latest }
+          - { module: apps/mobile, os: ubuntu-latest }
+          - { module: apps/studio, os: ubuntu-latest }
+          - { module: apps/desktop, os: windows-latest }
+          - { module: apps/desktop, os: ubuntu-latest }
+          - { module: apps/desktop, os: macos-latest }
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22.12.0
+          cache: npm
+          cache-dependency-path: |
+            packages/execution-runtime/package-lock.json
+            packages/shared-types/package-lock.json
+            services/control-plane/package-lock.json
+            ${{ matrix.module }}/package-lock.json
+      - name: Install shared contracts and module
+        shell: bash
+        run: |
+          npm ci --prefix packages/execution-runtime
+          npm ci --prefix packages/shared-types
+          if [ '${{ matrix.module }}' != 'packages/shared-types' ] && [ '${{ matrix.module }}' != 'packages/execution-runtime' ]; then
+            npm ci --prefix '${{ matrix.module }}'
+          fi
+          # Gateway integration tests start a real Control Plane from its source.
+          if [ '${{ matrix.module }}' = 'services/api-gateway' ]; then
+            npm ci --prefix services/control-plane
+          fi
+          npm run build:protocol
+      - name: Check module
+        run: npm --prefix '${{ matrix.module }}' run check
+      - name: Test module
+        if: matrix.module != 'apps/desktop'
+        run: npm --prefix '${{ matrix.module }}' test
+      - name: Test standalone server collaboration and Memory
+        if: matrix.module == 'services/control-plane'
+        run: npm run test:e2e
+      - name: Verify harness delivery benchmark pipeline
+        if: matrix.module == 'services/control-plane'
+        run: npm --prefix services/control-plane run bench -- --suite local --fixture reference --require-delivery --run-id ci-reference
+      - name: Upload server acceptance evidence
+        if: always() && matrix.module == 'services/control-plane'
+        uses: actions/upload-artifact@v4
+        with:
+          name: server-e2e-${{ github.sha }}
+          path: output/standalone-multi-agent-e2e/
+          if-no-files-found: warn
+          retention-days: 14
+      - name: Upload harness delivery benchmark evidence
+        if: always() && matrix.module == 'services/control-plane'
+        uses: actions/upload-artifact@v4
+        with:
+          name: harness-bench-${{ github.sha }}
+          path: output/bench/ci-reference/
+          if-no-files-found: error
+          retention-days: 14
+
+  native-workspace-boundaries:
+    name: Native workspace boundaries / ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    env:
+      MY_MATE_DESKTOP_CONTROL_DIR: ${{ runner.temp }}/my-mate-native-boundaries
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22.12.0
+          cache: npm
+          cache-dependency-path: |
+            packages/execution-runtime/package-lock.json
+            packages/shared-types/package-lock.json
+            services/control-plane/package-lock.json
+      - name: Install boundary test dependencies
+        shell: bash
+        run: |
+          npm ci --prefix packages/execution-runtime
+          npm ci --prefix packages/shared-types
+          npm ci --prefix services/control-plane
+          npm run build:protocol
+      - name: Verify native workspace authorization and file boundaries
+        working-directory: services/control-plane
+        shell: bash
+        run: |
+          set -o pipefail
+          evidence="../../output/native-workspace-boundaries/${{ runner.os }}"
+          mkdir -p "$evidence"
+          # macOS has no guarded writer: assert its fail-closed contract, and
+          # exclude the mutation replay scenario that requires a supported writer.
+          pattern='.*'
+          if [ '${{ runner.os }}' = 'macOS' ]; then
+            pattern='^(?!core Workspace mutations).*'
+          fi
+          node --experimental-sqlite --experimental-test-coverage --import tsx --test --test-force-exit --test-concurrency=1 \
+            --test-name-pattern="$pattern" \
+            test/workspace-binding.test.ts test/workspace-path-guard.test.ts \
+            test/tool-execution-policy.test.ts test/windows-guarded-write.test.ts \
+            2>&1 | tee "$evidence/boundaries.log"
+      - name: Upload native boundary evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: native-workspace-boundaries-${{ runner.os }}-${{ github.sha }}
+          path: output/native-workspace-boundaries/
+          if-no-files-found: warn
+          retention-days: 14
+
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22.12.0
+          cache: npm
+          cache-dependency-path: |
+            packages/execution-runtime/package-lock.json
+            packages/shared-types/package-lock.json
+            services/runtime-worker/package-lock.json
+            services/control-plane/package-lock.json
+            services/api-gateway/package-lock.json
+            apps/cli/package-lock.json
+            apps/mobile/package-lock.json
+            apps/studio/package-lock.json
+            apps/desktop/package-lock.json
+      - name: Install workspace dependencies
+        run: |
+          npm ci --prefix packages/execution-runtime
+          npm ci --prefix packages/shared-types
+          npm ci --prefix services/runtime-worker
+          npm ci --prefix services/control-plane
+          npm ci --prefix services/api-gateway
+          npm ci --prefix apps/cli
+          npm ci --prefix apps/mobile
+          npm ci --prefix apps/studio
+          npm ci --prefix apps/desktop
+      - name: Run verification and generate report
+        run: npm run verification
+      - name: Upload verification report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: verification-report-${{ github.sha }}
+          path: output/verification/
+          if-no-files-found: error
+          retention-days: 30

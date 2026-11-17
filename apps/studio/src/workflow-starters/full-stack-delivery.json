@@ -1,0 +1,129 @@
+{
+  "name": "Full-stack delivery",
+  "description": "Implement a frontend and backend change from an agreed API contract, integrate both sides, review the diff, and verify it with tests.",
+  "input_schema": {
+    "type": "object",
+    "properties": {
+      "objective": { "type": "string", "description": "Describe the feature, its acceptance criteria, and any constraints for the selected workspace." }
+    },
+    "required": ["objective"]
+  },
+  "policy": {
+    "max_parallel_nodes": 1,
+    "default_timeout_seconds": 900,
+    "budget_policy": {},
+    "approval_policy": {}
+  },
+  "nodes": [
+    {
+      "id": "contract",
+      "name": "Define the change and API contract",
+      "type": "agent_task",
+      "agent_id": null,
+      "allowed_skills": [],
+      "config": {
+        "allowed_tools": ["workspace_list", "workspace_search", "workspace_read_text"],
+        "acceptance_criteria": ["Identify the existing frontend and backend entry points.", "Agree on request and response shapes, error cases and acceptance criteria before editing."]
+      },
+      "retry_policy": { "max_attempts": 1, "backoff_seconds": 0 },
+      "timeout_seconds": 600,
+      "parallelism": 1,
+      "approval_kind": null,
+      "human_input_schema": null
+    },
+    {
+      "id": "backend",
+      "name": "Implement backend",
+      "type": "agent_task",
+      "agent_id": null,
+      "allowed_skills": [],
+      "config": {
+        "allowed_tools": ["workspace_list", "workspace_search", "workspace_read_text", "workspace_apply_operations", "workspace_run_command"],
+        "acceptance_criteria": ["Implement the agreed API and preserve existing caller behavior.", "Cover authorization, validation and failure paths where relevant."],
+        "verification_steps": ["Report changed backend files and focused checks with their results."]
+      },
+      "retry_policy": { "max_attempts": 1, "backoff_seconds": 0 },
+      "timeout_seconds": 900,
+      "parallelism": 1,
+      "approval_kind": null,
+      "human_input_schema": null
+    },
+    {
+      "id": "frontend",
+      "name": "Implement frontend",
+      "type": "agent_task",
+      "agent_id": null,
+      "allowed_skills": [],
+      "config": {
+        "allowed_tools": ["workspace_list", "workspace_search", "workspace_read_text", "workspace_apply_operations", "workspace_run_command"],
+        "acceptance_criteria": ["Implement the user flow against the agreed API contract.", "Handle loading, success, empty and error states where applicable."],
+        "verification_steps": ["Report changed frontend files and focused checks with their results."]
+      },
+      "retry_policy": { "max_attempts": 1, "backoff_seconds": 0 },
+      "timeout_seconds": 900,
+      "parallelism": 1,
+      "approval_kind": null,
+      "human_input_schema": null
+    },
+    {
+      "id": "integration",
+      "name": "Integrate frontend and backend",
+      "type": "agent_task",
+      "agent_id": null,
+      "allowed_skills": [],
+      "config": {
+        "allowed_tools": ["workspace_list", "workspace_search", "workspace_read_text", "workspace_apply_operations", "workspace_run_command"],
+        "acceptance_criteria": ["Connect the implemented frontend to the real backend in the selected test environment.", "Check an expected success path and a relevant failure path through both layers."],
+        "verification_steps": ["Record the integration steps and observed results for the reviewer."]
+      },
+      "retry_policy": { "max_attempts": 1, "backoff_seconds": 0 },
+      "timeout_seconds": 900,
+      "parallelism": 1,
+      "approval_kind": null,
+      "human_input_schema": null
+    },
+    {
+      "id": "review",
+      "name": "Review the integrated change",
+      "type": "agent_task",
+      "agent_id": null,
+      "allowed_skills": [],
+      "config": {
+        "agent_role": "reviewer",
+        "max_tool_rounds": 8,
+        "allowed_tools": ["workspace_list", "workspace_search", "workspace_read_text"],
+        "acceptance_criteria": ["Inspect the actual changes against the requirements and integration evidence.", "Report actionable findings with file references. Reject material defects and missing required evidence before testing."]
+      },
+      "retry_policy": { "max_attempts": 1, "backoff_seconds": 0 },
+      "timeout_seconds": 600,
+      "parallelism": 1,
+      "approval_kind": null,
+      "human_input_schema": null
+    },
+    {
+      "id": "testing",
+      "name": "Run acceptance and regression tests",
+      "type": "agent_task",
+      "agent_id": null,
+      "allowed_skills": [],
+      "config": {
+        "allowed_tools": ["workspace_list", "workspace_search", "workspace_read_text", "workspace_run_command"],
+        "acceptance_criteria": ["Run the relevant existing tests and exercise the user-facing change.", "Record commands, exit results, failures and skipped coverage. Report blocked or failed checks instead of claiming success."]
+      },
+      "retry_policy": { "max_attempts": 1, "backoff_seconds": 0 },
+      "timeout_seconds": 900,
+      "parallelism": 1,
+      "approval_kind": null,
+      "human_input_schema": null
+    }
+  ],
+  "edges": [
+    { "from": "contract", "to": "backend", "condition": null, "label": null },
+    { "from": "contract", "to": "frontend", "condition": null, "label": null },
+    { "from": "backend", "to": "integration", "condition": null, "label": null },
+    { "from": "frontend", "to": "integration", "condition": null, "label": null },
+    { "from": "integration", "to": "review", "condition": null, "label": null },
+    { "from": "review", "to": "testing", "condition": null, "label": null }
+  ],
+  "metadata": { "domain": "software-development", "tags": ["frontend", "backend", "integration", "review", "testing"] }
+}

@@ -1,0 +1,350 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>My Mate · 工作流展示设计预览</title>
+  <style>
+    :root { font-family: Inter, "Segoe UI", "Microsoft YaHei", sans-serif; color: #242832; background: #f7f8fa; font-synthesis: none; --muted: #7b8290; --border: #e7e9ee; --green: #21835e; --accent: #426fe1; }
+    * { box-sizing: border-box; }
+    body { margin: 0; }
+    button, input, summary { font: inherit; }
+    button, summary { -webkit-tap-highlight-color: transparent; }
+    button { cursor: pointer; }
+    button:focus-visible, summary:focus-visible, [tabindex]:focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; }
+    button { color: inherit; }
+    button:disabled { cursor: default; opacity: .4; }
+    svg { width: 18px; height: 18px; flex-shrink: 0; fill: none; stroke: currentColor; stroke-width: 1.6; stroke-linecap: round; stroke-linejoin: round; }
+    [hidden] { display: none !important; }
+    .shell { display: grid; grid-template-columns: 212px minmax(0, 1fr); min-height: 100vh; }
+    aside { background: #f3f4f6; border-right: 1px solid var(--border); padding: 28px 18px 22px; display: flex; flex-direction: column; gap: 28px; }
+    .brand { display: flex; align-items: center; gap: 9px; font-size: 18px; font-weight: 700; letter-spacing: -.5px; padding-inline: 10px; }
+    .brand-mark { display: grid; place-items: center; width: 24px; height: 24px; color: white; background: #252a35; border-radius: 8px; font-size: 14px; }
+    .sidebar-new { display: flex; align-items: center; justify-content: center; gap: 8px; background: #20232b; color: #fff; border-radius: 9px; padding: 12px; font-size: 12px; }
+    .sidebar-section { display: grid; gap: 7px; }
+    .sidebar-section > small { padding: 0 12px; color: #979da8; font-size: 11px; margin-bottom: 7px; }
+    .sidebar-item { display: flex; align-items: center; gap: 9px; padding: 11px 12px; border-radius: 9px; font-size: 12px; color: #737b8a; }
+    .sidebar-item.active { color: #303744; background: #fff; box-shadow: 0 1px 3px #202c3e09; }
+    .sidebar-item.active .dot { background: var(--green); }
+    .sidebar-bottom { margin-top: auto; font-size: 11px; color: #9a9fab; padding: 12px; line-height: 1.8; }
+    main { min-width: 0; padding: 30px 38px 24px; max-width: 1600px; width: 100%; margin: 0 auto; }
+    .breadcrumb { color: #989fab; font-size: 11px; display: flex; gap: 10px; align-items: center; margin-bottom: 18px; }
+    .breadcrumb span:last-child { color: #697282; }
+    .heading { display: flex; align-items: flex-start; justify-content: space-between; gap: 20px; }
+    h1 { font-size: 25px; font-weight: 650; margin: 0; letter-spacing: -.6px; }
+    .heading p { font-size: 11px; color: var(--muted); margin: 9px 0 0; }
+    .prototype-tag { display: flex; align-items: center; gap: 6px; color: #8b8474; border: 1px solid #e8e3d8; border-radius: 6px; padding: 5px 8px; font-size: 10px; white-space: nowrap; }
+    .prototype-tag svg { width: 13px; height: 13px; }
+    .viewbar { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin: 28px 0 22px; }
+    .view-tabs { display: inline-flex; align-items: center; padding: 4px; gap: 3px; border-radius: 11px; background: #eaecf0; }
+    .view-tabs button { display: flex; align-items: center; justify-content: center; gap: 7px; padding: 8px 14px; min-height: 34px; border-radius: 8px; border: 0; background: transparent; font-size: 12px; color: #7a8190; }
+    .view-tabs button[aria-selected="true"] { color: #252b37; background: #fff; box-shadow: 0 1px 4px #26344b12; }
+    .view-tabs svg { width: 15px; height: 15px; }
+    .count { font-size: 10px; color: #7d8595; background: #e9ecf1; border-radius: 5px; padding: 1px 5px; }
+    .quiet { display: inline-flex; align-items: center; gap: 7px; border: 0; background: transparent; color: #818998; padding: 7px 9px; border-radius: 7px; font-size: 11px; }
+    .quiet:hover { color: #303847; background: #eceef2; }
+    .quiet svg { width: 15px; height: 15px; }
+    .workflow { border: 1px solid var(--border); border-radius: 14px; background: #fff; box-shadow: 0 3px 12px #28374f03; }
+    .workflow-toolbar { display: flex; align-items: flex-start; justify-content: space-between; gap: 18px; padding: 23px 26px 20px; }
+    .workflow-toolbar > div { min-width: 0; }
+    .eyebrow { font-size: 10px; letter-spacing: .04em; color: #969da9; margin-bottom: 7px; }
+    .workflow-picker { position: relative; max-width: 100%; }
+    .workflow-picker summary { display: flex; align-items: center; gap: 10px; list-style: none; cursor: pointer; width: fit-content; max-width: 100%; border-radius: 5px; }
+    .workflow-picker summary::-webkit-details-marker { display: none; }
+    .workflow-picker summary strong { font-weight: 600; font-size: 17px; letter-spacing: -.3px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .workflow-picker summary svg { color: #929aa7; width: 14px; height: 14px; transition: transform .15s ease; }
+    .workflow-picker[open] summary svg { transform: rotate(180deg); }
+    .workflow-meta { display: flex; flex-wrap: wrap; align-items: center; gap: 7px; margin-top: 9px; font-size: 11px; color: #9a9fab; }
+    .workflow-meta .divider { color: #d0d4dc; }
+    .workflow-status { display: inline-flex; align-items: center; flex-shrink: 0; gap: 6px; margin-top: 20px; color: var(--green); font-size: 11px; }
+    .workflow-status svg { width: 15px; height: 15px; }
+    .workflow-status.plan { color: #a48445; }
+    .picker-menu { position: absolute; top: calc(100% + 17px); left: 0; z-index: 5; padding: 9px; width: 350px; max-width: calc(100vw - 64px); background: #fff; border: 1px solid #e4e7ed; border-radius: 12px; box-shadow: 0 14px 44px #24324b18, 0 2px 6px #24324b08; }
+    .menu-label { padding: 9px 10px 6px; font-size: 10px; color: #969eab; }
+    .workflow-option { display: flex; align-items: center; gap: 11px; width: 100%; text-align: left; background: transparent; border: 0; padding: 11px 10px; border-radius: 7px; }
+    .workflow-option:hover, .workflow-option[aria-pressed="true"] { background: #f4f6f9; }
+    .workflow-option > span:not([data-icon]) { flex: 1; min-width: 0; }
+    .workflow-option > [data-icon] { display: flex; flex: 0 0 14px; }
+    .workflow-option strong { font-size: 12px; font-weight: 550; display: block; line-height: 1.7; }
+    .workflow-option small { display: block; font-size: 10px; color: #969eaa; margin-top: 2px; }
+    .workflow-option > svg { color: #6d7a90; width: 14px; }
+    .dot { width: 6px; height: 6px; border-radius: 50%; background: #a3aabc; flex: 0 0 6px; }
+    .dot.green { background: #3d9e7b; }
+    .dot.amber { background: #c4a264; }
+    .menu-footer { border-top: 1px solid #eef0f4; padding: 6px 0 0; margin-top: 6px; }
+    .menu-footer button { width: 100%; justify-content: flex-start; padding: 9px 10px; }
+    .progressline { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 12px 26px; border-top: 1px solid #f0f1f4; border-bottom: 1px solid #edf0f4; background: #fcfcfd; font-size: 11px; color: #8d95a3; }
+    .progressline > span { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+    .progressline b { color: #596475; font-weight: 500; }
+    .progress-dots { display: flex; gap: 4px; }
+    .progress-dots i { display: block; width: 23px; height: 3px; border-radius: 5px; background: #dceee5; }
+    .progress-dots.plan i { background: #e6e9ef; width: 12px; }
+    .canvas-wrap { position: relative; }
+    .canvas { overflow: auto; overscroll-behavior-x: contain; min-height: 460px; background-color: #fdfdfe; background-image: radial-gradient(#dfe4ed .65px, transparent .65px); background-size: 18px 18px; border-radius: 0; }
+    .scene { position: relative; margin: 0 auto; }
+    .scene > svg { position: absolute; inset: 0; width: 100%; height: 100%; overflow: visible; }
+    .edge { stroke: #ccd5df; stroke-width: 1.5; fill: none; }
+    .edge.complete { stroke: #9ebfac; }
+    .graph-node { position: absolute; text-align: left; border: 1px solid #e0e5ed; background: #fff; padding: 13px 16px; border-radius: 10px; box-shadow: 0 2px 5px #293c5706; transition: border-color .14s, box-shadow .14s; }
+    .graph-node:hover { border-color: #aabbd6; box-shadow: 0 4px 13px #293c570c; }
+    .graph-node.selected { border-color: #7b9de9; box-shadow: 0 0 0 3px #eef3ff; }
+    .graph-node .node-head { display: flex; align-items: center; justify-content: space-between; color: #9aa2af; font-size: 10px; margin-bottom: 7px; }
+    .graph-node .node-head svg { width: 13px; height: 13px; color: #66a78c; }
+    .graph-node strong { display: block; font-size: 13px; font-weight: 550; line-height: 1.5; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .graph-node > small { display: block; color: #9ba3b0; font-size: 10px; margin-top: 5px; }
+    .graph-node::before, .graph-node::after { position: absolute; content: ""; width: 6px; height: 6px; top: calc(50% - 3px); background: #c5d1df; border: 1px solid white; border-radius: 50%; }
+    .graph-node::before { left: -4px; }
+    .graph-node::after { right: -4px; }
+    .graph-node.start::before, .graph-node.end::after { display: none; }
+    .canvas-tools { position: absolute; right: 17px; bottom: 17px; display: flex; align-items: center; gap: 3px; background: #fff; padding: 4px; border: 1px solid var(--border); box-shadow: 0 2px 8px #24324b05; border-radius: 8px; }
+    .canvas-tools button { display: grid; place-items: center; border: 0; background: transparent; width: 27px; height: 27px; color: #7c8798; border-radius: 5px; }
+    .canvas-tools button:hover { background: #f0f3f8; }
+    .canvas-tools svg { width: 14px; height: 14px; }
+    .canvas-tools output { min-width: 38px; text-align: center; font-size: 10px; color: #8992a0; }
+    .node-inspector { display: flex; align-items: center; justify-content: space-between; gap: 16px; padding: 15px 23px; border-top: 1px solid var(--border); min-height: 68px; }
+    .node-inspector > div { display: flex; align-items: center; gap: 12px; min-width: 0; }
+    .node-inspector .node-icon { display: grid; place-items: center; background: #f2f5f9; color: #8392a9; width: 30px; height: 30px; border-radius: 8px; flex-shrink: 0; }
+    .node-inspector strong { display: block; font-size: 11px; font-weight: 550; }
+    .node-inspector small { font-size: 10px; color: #9ba3af; display: block; margin-top: 4px; }
+    .node-inspector .quiet { flex-shrink: 0; }
+    .design-note { display: flex; align-items: center; justify-content: space-between; gap: 16px; margin-top: 16px; font-size: 10px; color: #a0a6b1; }
+    .design-note > span { display: flex; align-items: center; gap: 6px; }
+    .design-note svg { width: 12px; height: 12px; }
+    .conversation { min-height: 590px; display: flex; flex-direction: column; max-width: 760px; margin: 0 auto; padding-top: 28px; }
+    .prompt { align-self: flex-end; background: #eef0f4; padding: 15px 19px; border-radius: 14px 14px 4px 14px; max-width: 88%; font-size: 13px; line-height: 1.9; }
+    .answer { padding: 27px 0 15px; font-size: 13px; line-height: 1.9; }
+    .answer small { color: #a2a9b3; display: block; margin-top: 10px; font-size: 11px; }
+    .inline-workflow { margin-top: 18px; display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 14px 17px; border: 1px solid var(--border); border-radius: 10px; background: white; }
+    .inline-workflow span { font-size: 12px; }
+    .inline-workflow small { display: block; color: #939caa; font-size: 10px; }
+    .composer { margin-top: auto; background: white; color: #a7adb7; padding: 18px; border: 1px solid #e1e5ec; border-radius: 13px; box-shadow: 0 6px 22px #20304e04; font-size: 12px; }
+    .composer input { width: 100%; border: none; background: transparent; color: #4d5768; outline: none; font-size: 12px; }
+    .composer small { display: block; margin-top: 20px; color: #a1a9b6; font-size: 10px; }
+    dialog { border: 1px solid var(--border); border-radius: 16px; padding: 24px; width: 480px; max-width: calc(100vw - 32px); box-shadow: 0 24px 90px #1c2b4620; }
+    dialog::backdrop { background: #17233b20; backdrop-filter: blur(3px); }
+    dialog header { display: flex; justify-content: space-between; align-items: center; margin-bottom: 7px; }
+    dialog h2 { margin: 0; font-size: 17px; font-weight: 600; }
+    dialog p { color: #939baa; font-size: 11px; line-height: 1.8; margin: 8px 0 18px; }
+    .dialog-close { background: #f3f5f8; border: 0; border-radius: 7px; display: grid; place-items: center; width: 29px; height: 29px; color: #8d96a5; }
+    .history-group { margin-top: 17px; }
+    .history-group h3 { font-size: 10px; color: #929aaa; font-weight: 500; margin: 0 10px 5px; }
+    .history-group .workflow-option { padding-block: 15px; }
+    .detail-facts { display: grid; grid-template-columns: 80px minmax(0, 1fr); font-size: 12px; gap: 15px 10px; margin: 24px 0; line-height: 1.7; }
+    .detail-facts dt { color: #9aa2af; }
+    .detail-facts dd { margin: 0; overflow-wrap: anywhere; }
+    .detail-footnote { border-top: 1px solid var(--border); padding-top: 14px; font-size: 11px; color: #9ba3b0; line-height: 1.8; }
+    @media (min-width: 1500px) { main { padding-inline: 52px; } }
+    @media (max-width: 1000px) { .shell { grid-template-columns: 174px minmax(0, 1fr); } main { padding: 26px; } aside { padding-inline: 12px; } .prototype-tag { font-size: 0; gap: 0; } .prototype-tag svg { width: 14px; height: 14px; } }
+    @media (max-width: 700px) { .shell { display: block; } aside { display: none; } main { padding: 22px 16px; } .breadcrumb { margin-bottom: 14px; } h1 { font-size: 22px; } .heading p { font-size: 10px; } .viewbar { margin-block: 23px 18px; } .workflow-toolbar { flex-direction: column; gap: 0; padding: 18px; } .workflow-toolbar > div { width: 100%; } .workflow-picker summary strong { font-size: 15px; } .workflow-status { margin-top: 13px; } .progressline { padding-inline: 18px; align-items: flex-start; } .progress-dots { padding-top: 5px; } .progress-dots i { width: 12px; } .node-inspector { padding-inline: 15px; } .node-inspector > div { gap: 8px; } .node-inspector .node-icon { display: none; } .node-inspector strong { font-size: 10px; } .node-inspector .quiet { font-size: 10px; padding-inline: 2px; } .design-note { display: block; line-height: 2; } .conversation { min-height: 580px; } .prompt { max-width: 95%; } .canvas { min-height: 465px; } }
+    @media (prefers-reduced-motion: reduce) { * { transition: none !important; } }
+  </style>
+</head>
+<body>
+  <div class="shell">
+    <aside aria-label="产品导航示意">
+      <div class="brand"><span class="brand-mark">m</span>My Mate</div>
+      <div class="sidebar-new">＋　新任务</div>
+      <div class="sidebar-section">
+        <small>工作空间</small>
+        <div class="sidebar-item"><span data-icon="grid"></span>所有任务</div>
+        <div class="sidebar-item"><span data-icon="clock"></span>定时任务</div>
+      </div>
+      <div class="sidebar-section"><small>当前会话</small><div class="sidebar-item active"><i class="dot"></i>今天天气如何?</div></div>
+      <div class="sidebar-bottom">设计预览<br>不执行或修改任何真实任务</div>
+    </aside>
+    <main>
+      <div class="breadcrumb"><span>工作空间</span><span>/</span><span>当前会话</span></div>
+      <div class="heading"><div><h1>今天天气如何?</h1><p>主 Agent <span aria-hidden="true">·</span> gpt-6.1-sol</p></div><span class="prototype-tag"><span data-icon="eye"></span>交互设计预览</span></div>
+      <div class="viewbar">
+        <nav class="view-tabs" role="tablist" aria-label="会话视图">
+          <button id="tab-conversation" role="tab" aria-selected="false" aria-controls="panel-conversation" tabindex="-1" data-view="conversation"><span data-icon="chat"></span>对话</button>
+          <button id="tab-workflow" role="tab" aria-selected="true" aria-controls="panel-workflow" tabindex="0" data-view="workflow"><span data-icon="branch"></span>工作流 <span class="count">2</span></button>
+        </nav>
+        <button class="quiet" data-history><span data-icon="clock"></span>全部记录</button>
+      </div>
+      <section id="panel-workflow" role="tabpanel" aria-labelledby="tab-workflow" tabindex="0">
+        <div class="workflow">
+          <header class="workflow-toolbar">
+            <div><div class="eyebrow">当前流程</div>
+              <details class="workflow-picker"><summary aria-label="切换工作流"><strong id="workflow-title">四城未来7天天气与3日游规划</strong><span data-icon="chevron"></span></summary>
+                <div class="picker-menu"><div class="menu-label">本会话的工作流</div>
+                  <button class="workflow-option" data-workflow="weather" aria-pressed="true"><i class="dot green"></i><span><strong>四城未来7天天气与3日游规划</strong><small>已完成 · 5 个节点</small></span><span data-icon="check"></span></button>
+                  <button class="workflow-option" data-workflow="board" aria-pressed="false"><i class="dot amber"></i><span><strong>团队任务看板：并行开发与验收流程</strong><small>待审核计划 · 尚未执行</small></span></button>
+                  <div class="menu-footer"><button class="quiet" data-history><span data-icon="clock"></span>查看全部记录</button></div>
+                </div>
+              </details>
+              <div class="workflow-meta" id="workflow-meta"></div>
+            </div>
+            <span class="workflow-status" id="workflow-status"></span>
+          </header>
+          <div class="progressline"><span id="flow-summary"></span><div class="progress-dots" aria-hidden="true"></div></div>
+          <div class="canvas-wrap"><div class="canvas" tabindex="0" role="region" aria-label="可滚动的工作流画布"><div class="scene"></div></div>
+            <div class="canvas-tools" aria-label="画布缩放"><button data-zoom="out" aria-label="缩小"><span data-icon="minus"></span></button><output id="zoom-label">100%</output><button data-zoom="in" aria-label="放大"><span data-icon="plus"></span></button><button data-zoom="fit" aria-label="适应画布"><span data-icon="fit"></span></button></div>
+          </div>
+          <footer class="node-inspector"><div><span class="node-icon" data-icon="branch"></span><span><strong id="node-title"></strong><small id="node-meta"></small></span></div><button class="quiet" data-node-detail>节点详情<span data-icon="arrow"></span></button></footer>
+        </div>
+        <div class="design-note"><span><span data-icon="lock"></span>当前为记录预览，切换视图不会重新运行流程。</span><span>点击节点查看详情 · 从流程标题切换其他流程</span></div>
+      </section>
+      <section id="panel-conversation" class="conversation" role="tabpanel" aria-labelledby="tab-conversation" tabindex="0" hidden>
+        <div class="prompt">使用 deepseek-flash 并行调研广州、深圳、北京、上海未来 7 天的天气，各自制定适应天气的 3 天旅游线路，最后用中文汇总。</div>
+        <div class="answer">对话内容与最终交付留在这里，流程执行细节收进「工作流」，不再混在同一排导航中。
+          <div class="inline-workflow"><span>四城未来7天天气与3日游规划<small>已完成 · 5 / 5 节点</small></span><button class="quiet" data-workflow="weather">查看流程<span data-icon="arrow"></span></button></div>
+          <small>此处为对话布局示意，并非该会话原始回复。</small>
+        </div>
+        <div class="composer"><input aria-label="预览草稿" placeholder="继续对话，或补充新的任务…"><small>草稿仅保留在本原型中，不会发送给模型。</small></div>
+      </section>
+    </main>
+  </div>
+  <dialog id="history"><header><h2>本会话的工作流</h2><button class="dialog-close" data-close aria-label="关闭记录"><span data-icon="close"></span></button></header><p>1 次执行，1 个待审核计划。历史记录与当前计划分别保留。</p>
+    <div class="history-group"><h3>待审核计划</h3><button class="workflow-option" data-workflow="board"><i class="dot amber"></i><span><strong>团队任务看板：并行开发与验收流程</strong><small>10 个节点 · 尚未执行</small></span><span data-icon="arrow"></span></button></div>
+    <div class="history-group"><h3>已完成的执行</h3><button class="workflow-option" data-workflow="weather"><i class="dot green"></i><span><strong>四城未来7天天气与3日游规划</strong><small>2026 年 10 月 16 日 · 5 / 5 节点</small></span><span data-icon="arrow"></span></button></div>
+  </dialog>
+  <dialog id="node-detail"><header><h2 id="detail-title"></h2><button class="dialog-close" data-close aria-label="关闭节点详情"><span data-icon="close"></span></button></header><dl class="detail-facts" id="detail-facts"></dl><div class="detail-footnote">这是交互设计原型。正式接入时，这里承载对应节点的真实 Agent 对话与产物；原型不加载或生成报告内容。</div></dialog>
+  <script type="module">
+    import { buildDagLayout } from "/src/dag-layout.js";
+
+    const paths = {
+      chat: '<path d="M5 18H3V4h18v12H8z"/>',
+      branch: '<rect x="3" y="3" width="6" height="6" rx="1.5"/><rect x="15" y="15" width="6" height="6" rx="1.5"/><path d="M6 9v9h9M9 6h9v9"/>',
+      grid: '<rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/>',
+      clock: '<circle cx="12" cy="12" r="8"/><path d="M12 7v5l3 2"/>',
+      chevron: '<path d="m6 9 6 6 6-6"/>', check: '<path d="m5 12 4 4L19 6"/>',
+      arrow: '<path d="M5 12h14m-5-5 5 5-5 5"/>', plus: '<path d="M5 12h14M12 5v14"/>', minus: '<path d="M5 12h14"/>',
+      fit: '<path d="M8 3H3v5m13-5h5v5M3 16v5h5m13-5v5h-5"/>', close: '<path d="m6 6 12 12M18 6 6 18"/>',
+      lock: '<rect x="5" y="10" width="14" height="11" rx="2"/><path d="M8 10V7a4 4 0 0 1 8 0v3"/>',
+      eye: '<path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7S2 12 2 12z"/><circle cx="12" cy="12" r="3"/>'
+    };
+    const icon = name => `<svg viewBox="0 0 24 24" aria-hidden="true">${paths[name] || paths.branch}</svg>`;
+    const escape = value => String(value ?? "").replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;").replaceAll('"', "&quot;");
+    const workflows = {
+      weather: { title: "四城未来7天天气与3日游规划", complete: true, summary: "4 个城市并行调研，统一汇总交付", nodes: [
+        { id: "guangzhou", name: "广州天气与3日游", kind: "城市调研", model: "deepseek-flash", dependencies: [] },
+        { id: "shenzhen", name: "深圳天气与3日游", kind: "城市调研", model: "deepseek-flash", dependencies: [] },
+        { id: "beijing", name: "北京天气与3日游", kind: "城市调研", model: "deepseek-flash", dependencies: [] },
+        { id: "shanghai", name: "上海天气与3日游", kind: "城市调研", model: "deepseek-flash", dependencies: [] },
+        { id: "summary", name: "四城天气与旅游方案汇总", kind: "结果汇总", model: "deepseek-flash", dependencies: ["guangzhou", "shenzhen", "beijing", "shanghai"] }
+      ] },
+      board: { title: "团队任务看板：并行开发与验收流程", complete: false, summary: "计划预览，尚未批准或开始执行", nodes: [
+        { id: "ux", name: "UX/UI 设计", kind: "Agent", model: "deepseek-v4-pro", dependencies: [] },
+        { id: "architecture", name: "后端架构与 REST 契约", kind: "Agent", model: "gpt-6.1-sol", dependencies: [] },
+        { id: "frontend", name: "前端开发", kind: "Agent", model: "deepseek-flash", dependencies: ["ux"] },
+        { id: "backend", name: "后端开发", kind: "Agent", model: "deepseek-flash", dependencies: ["architecture"] },
+        { id: "review", name: "Review 与定向返工", kind: "Review", model: "gpt-6.1-sol", dependencies: ["frontend", "backend"] },
+        { id: "human", name: "人工验收", kind: "人工节点", model: "人工决定", dependencies: ["review"] },
+        { id: "revision_review", name: "人工驳回后安排调整", kind: "Review", model: "gpt-6.1-sol", dependencies: ["human"] },
+        { id: "human_reacceptance", name: "调整后人工复验", kind: "人工节点", model: "人工决定", dependencies: ["revision_review"] },
+        { id: "testing_pass", name: "Testing：人工验收放行", kind: "结束", model: "系统节点", dependencies: ["human"] },
+        { id: "testing_revision_pass", name: "Testing：调整后人工放行", kind: "结束", model: "系统节点", dependencies: ["human_reacceptance"] }
+      ] }
+    };
+    const state = { workflow: "weather", node: "summary", scale: 1, view: "workflow" };
+    let currentLayout;
+    document.querySelectorAll("[data-icon]").forEach(element => { element.innerHTML = icon(element.dataset.icon); });
+
+    function selectView(view) {
+      state.view = view;
+      document.querySelectorAll("[data-view]").forEach(button => {
+        const selected = button.dataset.view === view;
+        button.setAttribute("aria-selected", String(selected));
+        button.tabIndex = selected ? 0 : -1;
+      });
+      document.getElementById("panel-conversation").hidden = view !== "conversation";
+      document.getElementById("panel-workflow").hidden = view !== "workflow";
+    }
+
+    function selectNode(id) {
+      state.node = id;
+      const workflow = workflows[state.workflow];
+      const node = workflow.nodes.find(item => item.id === id);
+      document.querySelectorAll(".graph-node").forEach(button => {
+        const selected = button.dataset.node === id;
+        button.classList.toggle("selected", selected);
+        button.setAttribute("aria-pressed", String(selected));
+      });
+      document.getElementById("node-title").textContent = node.name;
+      document.getElementById("node-meta").textContent = `${node.model} · ${workflow.complete ? "已完成" : "尚未执行"}`;
+    }
+
+    function scaleGraph(scale) {
+      state.scale = Math.min(1.5, Math.max(.4, scale));
+      const scene = document.querySelector(".scene");
+      scene.style.width = `${currentLayout.width * state.scale}px`;
+      scene.style.height = `${currentLayout.height * state.scale}px`;
+      const content = scene.firstElementChild;
+      content.style.transform = `scale(${state.scale})`;
+      document.getElementById("zoom-label").textContent = `${Math.round(state.scale * 100)}%`;
+    }
+
+    function renderWorkflow(id) {
+      state.workflow = id;
+      const workflow = workflows[id];
+      document.querySelectorAll(".workflow-picker").forEach(element => { element.open = false; });
+      document.querySelectorAll("dialog[open]").forEach(dialog => dialog.close());
+      selectView("workflow");
+      document.getElementById("workflow-title").textContent = workflow.title;
+      document.getElementById("workflow-meta").innerHTML = `${workflow.nodes.length} 个节点 <span class="divider">·</span> ${workflow.complete ? "2026 年 10 月 16 日" : "待审核计划"}`;
+      document.getElementById("workflow-status").classList.toggle("plan", !workflow.complete);
+      document.getElementById("workflow-status").innerHTML = `${icon(workflow.complete ? "check" : "clock")}${workflow.complete ? "已完成" : "未开始"}`;
+      document.getElementById("flow-summary").innerHTML = `${workflow.complete ? '<b>5 / 5 节点完成</b><span class="divider">·</span>' : ""}${escape(workflow.summary)}`;
+      document.querySelector(".progress-dots").classList.toggle("plan", !workflow.complete);
+      document.querySelector(".progress-dots").innerHTML = workflow.nodes.map(() => "<i></i>").join("");
+      document.querySelectorAll(".workflow-option").forEach(button => button.setAttribute("aria-pressed", String(button.dataset.workflow === id)));
+      const edges = workflow.nodes.flatMap(node => node.dependencies.map(dependency => ({ id: `${dependency}:${node.id}`, from: dependency, to: node.id })));
+      currentLayout = buildDagLayout(workflow.nodes.map((node, order) => ({ id: node.id, order, width: 216, height: 94 })), edges, { columnGap: 116, rowGap: 23, minWidth: 740, minHeight: 480 });
+      if (id === "weather") {
+        const summary = currentLayout.nodes.find(node => node.id === "summary");
+        const cities = currentLayout.nodes.filter(node => node.id !== "summary");
+        const center = cities.reduce((total, node) => total + node.y, 0) / cities.length;
+        const offset = center - summary.y;
+        summary.y = center;
+        currentLayout.edges.filter(edge => edge.to === "summary").forEach(edge => { edge.toY += offset; });
+      }
+      const scene = document.querySelector(".scene");
+      scene.innerHTML = `<div style="position:relative;width:${currentLayout.width}px;height:${currentLayout.height}px;transform-origin:top left"><svg width="${currentLayout.width}" height="${currentLayout.height}" style="position:absolute;inset:0;width:100%;height:100%" aria-hidden="true">${currentLayout.edges.filter(edge => edge.valid).map(edge => {
+        const bend = (edge.fromX + edge.toX) / 2;
+        return `<path class="edge ${workflow.complete ? "complete" : ""}" d="M${edge.fromX} ${edge.fromY} C${bend} ${edge.fromY} ${bend} ${edge.toY} ${edge.toX} ${edge.toY}"/>`;
+      }).join("")}</svg>${currentLayout.nodes.map(position => {
+        const node = workflow.nodes.find(item => item.id === position.id);
+        const isEnd = !edges.some(edge => edge.from === node.id);
+        return `<button class="graph-node ${!node.dependencies.length ? "start" : ""} ${isEnd ? "end" : ""}" data-node="${node.id}" style="left:${position.x}px;top:${position.y}px;width:${position.width}px;height:${position.height}px" title="${escape(node.name)}"><span class="node-head">${escape(node.kind)}${workflow.complete ? icon("check") : ""}</span><strong>${escape(node.name)}</strong><small>${escape(node.model)}</small></button>`;
+      }).join("")}</div>`;
+      scaleGraph(1);
+      const canvas = document.querySelector(".canvas");
+      canvas.scrollLeft = 0;
+      canvas.scrollTop = 0;
+      selectNode(workflow.complete ? "summary" : "review");
+    }
+
+    document.addEventListener("click", event => {
+      const button = event.target.closest("button");
+      if (!event.target.closest(".workflow-picker")) document.querySelector(".workflow-picker").open = false;
+      if (!button) return;
+      if (button.dataset.view) selectView(button.dataset.view);
+      if (button.dataset.workflow) renderWorkflow(button.dataset.workflow);
+      if (button.dataset.node) selectNode(button.dataset.node);
+      if (button.hasAttribute("data-history")) { document.querySelector(".workflow-picker").open = false; document.getElementById("history").showModal(); }
+      if (button.hasAttribute("data-close")) button.closest("dialog").close();
+      if (button.dataset.zoom) scaleGraph(button.dataset.zoom === "fit" ? Math.min(1, (document.querySelector(".canvas").clientWidth - 30) / currentLayout.width) : state.scale + (button.dataset.zoom === "in" ? .1 : -.1));
+      if (button.hasAttribute("data-node-detail")) {
+        const workflow = workflows[state.workflow];
+        const node = workflow.nodes.find(item => item.id === state.node);
+        document.getElementById("detail-title").textContent = node.name;
+        document.getElementById("detail-facts").innerHTML = `<dt>节点状态</dt><dd>${workflow.complete ? "已完成" : "尚未执行"}</dd><dt>执行模型</dt><dd>${escape(node.model)}</dd><dt>上游依赖</dt><dd>${escape(node.dependencies.map(dependency => workflow.nodes.find(item => item.id === dependency).name).join("、") || "无，从此开始")}</dd>`;
+        document.getElementById("node-detail").showModal();
+      }
+    });
+    document.addEventListener("keydown", event => {
+      if (event.key === "Escape") document.querySelector(".workflow-picker").open = false;
+      const tab = event.target.closest('[role="tab"]');
+      if (tab && ["ArrowLeft", "ArrowRight", "Home", "End"].includes(event.key)) {
+        event.preventDefault();
+        const view = event.key === "Home" ? "conversation" : event.key === "End" ? "workflow" : state.view === "workflow" ? "conversation" : "workflow";
+        selectView(view);
+        document.getElementById(`tab-${view}`).focus();
+      }
+    });
+    renderWorkflow("weather");
+    window.prototypeReady = true;
+  </script>
+</body>
+</html>

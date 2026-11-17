@@ -1,0 +1,39 @@
+.compact-navigation-toggle { display: none; }
+.agent-gate-list > .section-heading, .agent-dag-list > .section-heading { display: flex; align-items: baseline; gap: 8px; }
+.workflow-gate-fields { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(220px, 100%), 1fr)); gap: 12px; }
+.agent-gate-row label { display: grid; gap: 6px; }
+.agent-gate-row p { font-size: 13px; line-height: 1.6; margin: 6px 0; }
+.agent-gate-row > details { min-width: 0; }
+.agent-gate-row summary, .task-result-more summary { cursor: pointer; }
+.agent-gate-actions { flex-wrap: wrap; gap: 8px; }
+.agent-gate-actions button { min-height: 38px; }
+.task-result-actions { align-items: flex-start; flex-wrap: wrap; }
+.task-result-more { min-width: 0; }
+.task-result-more > summary { padding: 8px; border-radius: 6px; min-height: 36px; }
+.task-result-secondary-actions { display: flex; flex-wrap: wrap; gap: 6px; padding-top: 6px; }
+#root .task-workboard-panel .task-result-actions .task-result-download { width: auto; min-width: 0; height: auto; min-height: 36px; padding: 6px 10px; }
+.task-result-preview-action { min-height: 36px; }
+.automation-settings-note > summary { font-weight: 600; }
+:where(.task-result-more, .agent-gate-row details, .automation-settings-note) > summary:focus-visible { outline: 2px solid var(--color-primary, #2563eb); outline-offset: 3px; }
+@media (max-width: 1100px) {
+  #root .app-shell.studio-navigation-shell { grid-template-columns: minmax(0, 1fr); grid-template-rows: 44px auto minmax(0, 1fr); height: 100dvh; min-height: 0; overflow: hidden; }
+  .compact-navigation-toggle { display: block; grid-row: 1; border: 0; border-bottom: 1px solid var(--color-border, #e4e7ec); border-radius: 0; padding: 10px 16px; text-align: left; min-height: 44px; background: var(--color-surface, #fff); color: var(--color-text, #172033); }
+  #root .studio-navigation-shell > .sidebar { display: none; grid-row: 2; position: relative; width: 100%; height: auto; min-height: 0; max-height: 45dvh; overflow: auto; padding: 12px 16px; border-bottom: 1px solid var(--color-border, #e4e7ec); }
+  #root .studio-navigation-shell.navigation-expanded > .sidebar { display: flex; }
+  #root .studio-navigation-shell > .workspace { grid-row: 3; height: 100%; min-height: 0; overflow: auto; }
+  .studio-sidebar-resize-handle { display: none; }
+  #root .studio-navigation-shell .desktop-nav-tabs { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+}
+@media (pointer: coarse), (max-width: 700px) {
+  #root .task-result-actions :where(button, a), #root .task-result-more > summary, #root .agent-gate-actions button { min-height: 44px; }
+  .workflow-gate-fields { grid-template-columns: minmax(0, 1fr); }
+  .agent-dag-detail-header, .task-result-item { flex-wrap: wrap; }
+  .agent-dag-detail-header .panel-actions { justify-content: flex-start; flex-wrap: wrap; }
+  .task-result-side { max-width: 100%; }
+}
+@media (max-width: 700px) {
+  .agent-runs-workspace { display: flex; flex-direction: column; }
+  .agent-runs-workspace > .agent-dag-detail { order: 0; }
+  .agent-runs-workspace > .agent-dag-list { order: 1; max-height: 220px; overflow: auto; }
+  .agent-runs-workspace > .agent-dag-detail:not([data-agent-dag-id]) { order: 2; }
+}

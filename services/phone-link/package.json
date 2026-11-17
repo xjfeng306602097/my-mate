@@ -1,0 +1,14 @@
+{
+  "name": "@my-mate/phone-link",
+  "version": "0.1.0",
+  "private": true,
+  "scripts": {
+    "start": "node signal.cjs",
+    "check": "node --check signal.cjs",
+    "test": "node --test signal.test.cjs"
+  },
+  "dependencies": {
+    "ws": "^8.18.3"
+  },
+  "license": "MIT"
+}

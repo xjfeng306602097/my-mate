@@ -1,0 +1,177 @@
+name: Desktop Release
+
+on:
+  workflow_dispatch:
+  push:
+    tags:
+      - "v*"
+
+concurrency:
+  group: desktop-release-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+
+jobs:
+  windows-release:
+    runs-on: windows-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22.12.0
+          cache: npm
+          cache-dependency-path: |
+            packages/execution-runtime/package-lock.json
+            packages/shared-types/package-lock.json
+            services/runtime-worker/package-lock.json
+            services/control-plane/package-lock.json
+            services/api-gateway/package-lock.json
+            apps/studio/package-lock.json
+            apps/desktop/package-lock.json
+            apps/cli/package-lock.json
+            apps/mobile/package-lock.json
+      - name: Install Desktop build dependencies
+        shell: pwsh
+        run: |
+          npm ci --prefix packages/execution-runtime
+          npm ci --prefix packages/shared-types
+          npm ci --prefix services/runtime-worker
+          npm ci --prefix services/control-plane
+          npm ci --prefix services/api-gateway
+          npm ci --prefix apps/studio
+          npm ci --prefix apps/desktop
+          npm ci --prefix apps/cli
+          npm ci --prefix apps/mobile
+      - name: Verify release tag
+        if: github.ref_type == 'tag'
+        shell: pwsh
+        run: |
+          $version = node -p "require('./package.json').version"
+          if ("v$version" -ne "$env:GITHUB_REF_NAME") { throw "Tag does not match package version." }
+      - name: Check Desktop
+        run: npm run desktop:check
+      - name: Run Desktop Workflow E2E
+        shell: pwsh
+        run: |
+          $electron = Resolve-Path "apps/desktop/node_modules/.bin/electron.cmd"
+          $desktop = Start-Process -FilePath $electron -ArgumentList @("--remote-debugging-port=9223", ".") -WorkingDirectory (Resolve-Path "apps/desktop") -PassThru -WindowStyle Hidden
+          try {
+            $deadline = (Get-Date).AddMinutes(3)
+            do {
+              try {
+                $targets = Invoke-RestMethod -Uri "http://127.0.0.1:9223/json/list" -TimeoutSec 2
+                $ready = @($targets | Where-Object { $_.title -eq "My Mate Studio" }).Count -gt 0
+              } catch {
+                $ready = $false
+              }
+              if (-not $ready) { Start-Sleep -Milliseconds 500 }
+            } while (-not $ready -and (Get-Date) -lt $deadline)
+            if (-not $ready) { throw "Desktop CDP endpoint did not become ready." }
+            $env:MY_MATE_DESKTOP_E2E_EDITOR_ONLY = "1"
+            node apps/studio/scripts/desktop-workflow-e2e.mjs
+          } finally {
+            if ($desktop -and -not $desktop.HasExited) { Stop-Process -Id $desktop.Id -Force }
+          }
+      - name: Upload Desktop E2E evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: desktop-workflow-e2e-${{ github.run_id }}
+          path: output/desktop-workflow-e2e/**
+          if-no-files-found: warn
+      - name: Build signed Windows installer
+        env:
+          MY_MATE_REQUIRE_DESKTOP_SIGNING: ${{ github.ref_type == 'tag' && 'true' || 'false' }}
+          CSC_LINK: ${{ secrets.WINDOWS_CSC_LINK }}
+          CSC_KEY_PASSWORD: ${{ secrets.WINDOWS_CSC_KEY_PASSWORD }}
+        run: npm run desktop:dist
+      - name: Verify installer signature
+        if: github.ref_type == 'tag'
+        shell: pwsh
+        run: |
+          $installers = @(Get-ChildItem -LiteralPath apps/desktop/release -Filter *.exe)
+          if ($installers.Count -eq 0) { throw "No Windows installer was produced." }
+          foreach ($installer in $installers) {
+            $signature = Get-AuthenticodeSignature -LiteralPath $installer.FullName
+            if ($signature.Status -ne 'Valid') { throw "Invalid installer signature: $($installer.Name)" }
+          }
+      - name: Run maintained repository, restart and packaged UI acceptance
+        shell: pwsh
+        run: |
+          foreach ($kind in @("check", "test", "process_restart", "electron_ui")) {
+            $directory = "output/desktop-release/$kind"
+            node scripts/run-bound-acceptance.mjs --release --kind $kind --output $directory
+            if ($LASTEXITCODE -ne 0) { throw "Release acceptance failed: $kind" }
+          }
+      - name: Require a configured live Provider
+        env:
+          MY_MATE_LIVE_PROVIDERS: ${{ vars.MY_MATE_LIVE_PROVIDERS }}
+          OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+          CODEX_API_KEY: ${{ secrets.CODEX_API_KEY }}
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          KIMI_API_KEY: ${{ secrets.KIMI_API_KEY }}
+          MOONSHOT_API_KEY: ${{ secrets.MOONSHOT_API_KEY }}
+          GLM_API_KEY: ${{ secrets.GLM_API_KEY }}
+          ZAI_API_KEY: ${{ secrets.ZAI_API_KEY }}
+          ZHIPU_API_KEY: ${{ secrets.ZHIPU_API_KEY }}
+          MY_MATE_CODEX_COMMAND: ${{ vars.MY_MATE_CODEX_COMMAND }}
+          MY_MATE_CLAUDE_SDK_COMMAND: ${{ vars.MY_MATE_CLAUDE_SDK_COMMAND }}
+          MY_MATE_KIMI_COMMAND: ${{ vars.MY_MATE_KIMI_COMMAND }}
+          MY_MATE_CODEX_MODEL: ${{ vars.MY_MATE_CODEX_MODEL }}
+          MY_MATE_CLAUDE_MODEL: ${{ vars.MY_MATE_CLAUDE_MODEL }}
+          MY_MATE_KIMI_MODEL: ${{ vars.MY_MATE_KIMI_MODEL }}
+          MY_MATE_GLM_ANTHROPIC_BASE_URL: ${{ vars.MY_MATE_GLM_ANTHROPIC_BASE_URL }}
+          MY_MATE_GLM_MODEL: ${{ vars.MY_MATE_GLM_MODEL }}
+        run: node scripts/run-bound-acceptance.mjs --release --kind live_provider --output output/desktop-release/live_provider
+      - name: Bind acceptance evidence and generate SHA-256 manifest
+        shell: pwsh
+        run: |
+          $reports = @("check", "test", "live_provider", "process_restart", "electron_ui") | ForEach-Object { "output/desktop-release/$_/$_-verification.json" }
+          $env:MY_MATE_RELEASE_EVIDENCE = $reports -join [IO.Path]::PathSeparator
+          npm run desktop:hash
+          if ($LASTEXITCODE -ne 0) { throw "Release evidence hashing failed." }
+      - name: Require bound release evidence before publishing
+        env:
+          MY_MATE_REQUIRE_DESKTOP_ARTIFACTS: "true"
+          MY_MATE_REQUIRE_DESKTOP_SIGNING: ${{ github.ref_type == 'tag' && 'true' || 'false' }}
+        run: node scripts/verify-desktop-release.mjs
+      - name: Bundle release evidence
+        shell: pwsh
+        run: Compress-Archive -Path apps/desktop/release/evidence,apps/desktop/release/release-artifacts.json -DestinationPath output/desktop-release/acceptance-evidence.zip
+      - name: Upload acceptance diagnostics
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: desktop-acceptance-${{ github.run_id }}
+          path: |
+            output/desktop-release/
+            output/desktop-human-gate-state-e2e/
+            output/standalone-multi-agent-e2e/
+          if-no-files-found: warn
+      - uses: actions/upload-artifact@v4
+        with:
+          name: my-mate-windows-${{ github.ref_name }}
+          path: |
+            apps/desktop/release/*.exe
+            apps/desktop/release/*.yml
+            apps/desktop/release/*.blockmap
+            apps/desktop/release/SHA256SUMS.txt
+            apps/desktop/release/release-artifacts.json
+            output/desktop-release/acceptance-evidence.zip
+          if-no-files-found: error
+      - name: Publish GitHub release assets
+        if: github.ref_type == 'tag'
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            apps/desktop/release/*.exe
+            apps/desktop/release/*.yml
+            apps/desktop/release/*.blockmap
+            apps/desktop/release/SHA256SUMS.txt
+            apps/desktop/release/release-artifacts.json
+            output/desktop-release/acceptance-evidence.zip

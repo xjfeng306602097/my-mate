@@ -1,0 +1,33 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta
+      http-equiv="Content-Security-Policy"
+      content="default-src 'self'; script-src 'self'; style-src 'self'; img-src 'none'; connect-src 'none'"
+    />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Starting My Mate</title>
+    <link rel="stylesheet" href="./startup.css" />
+  </head>
+  <body>
+    <main class="startup-shell">
+      <div class="brand">MY MATE</div>
+      <section aria-labelledby="startup-title">
+        <div class="heading-row">
+          <span class="spinner" aria-hidden="true"></span>
+          <div>
+            <h1 id="startup-title">Starting My Mate</h1>
+            <p id="startup-summary" aria-live="polite">Preparing local services...</p>
+          </div>
+        </div>
+
+        <div class="service-list" id="service-list" aria-label="Local service status"></div>
+
+        <p class="elapsed" id="startup-elapsed">Starting now</p>
+        <p class="slow-hint" id="startup-hint" aria-live="polite"></p>
+      </section>
+    </main>
+    <script src="./startup.js"></script>
+  </body>
+</html>

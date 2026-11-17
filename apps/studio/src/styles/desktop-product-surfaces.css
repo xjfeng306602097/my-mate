@@ -1,0 +1,339 @@
+/*
+ * Product-surface consolidation.
+ *
+ * Studio historically gained a page-specific visual treatment whenever a
+ * feature was added. This final, late-loaded layer keeps those feature
+ * layouts intact while giving every desktop destination the same hierarchy as
+ * the task workspace: a quiet canvas, one clear page heading, and controls
+ * that read as part of the work rather than decoration.
+ */
+
+.studio-navigation-shell .desktop-grid.product-single-column > .desktop-center {
+  width: min(1180px, 100%);
+  margin-inline: auto;
+}
+
+.studio-navigation-shell .desktop-grid.product-single-column {
+  align-content: start;
+}
+
+/* Most product pages already render one of these roots. Keep the page frame
+   open and use panels only to group information that needs a boundary. */
+.product-surface,
+.settings-panel,
+.agents-page,
+.advanced-page-surface,
+.runtime-graph-panel,
+.runtime-graph-v2,
+.governance-workbench,
+.registry-workbench,
+.dashboard-panel,
+.workflow-editor,
+.workflow-generator,
+.schedule-manager,
+.schedule-page,
+.library-page,
+.memory-workspace {
+  color: var(--color-text);
+}
+
+.product-surface > :first-child,
+.settings-panel > :first-child,
+.agents-page > :first-child,
+.advanced-page-surface > :first-child,
+.runtime-graph-panel > :first-child,
+.runtime-graph-v2 > :first-child,
+.dashboard-panel > :first-child {
+  margin-top: 0;
+}
+
+.product-surface-heading,
+.agents-page-header,
+.settings-panel > .panel-header,
+.advanced-page-header,
+.runtime-inspector-toolbar,
+.runtime-run-toolbar,
+.workflow-editor > header,
+.workflow-generator > header,
+.schedule-manager > header,
+.library-page > header,
+.memory-workspace > header {
+  position: relative;
+}
+
+.product-surface-heading h3,
+.agents-page-header h3,
+.settings-panel > .panel-header h3,
+.advanced-page-header h3,
+.runtime-inspector-title h3,
+.runtime-run-identity h3,
+.workflow-editor > header h3,
+.workflow-generator > header h3,
+.schedule-manager > header h3,
+.library-page > header h3,
+.memory-workspace > header h3 {
+  font-size: 18px;
+  font-weight: 650;
+  line-height: 1.4;
+  letter-spacing: 0;
+}
+
+.product-surface-heading p,
+.agents-page-header p,
+.settings-panel > .panel-header p,
+.advanced-page-header p,
+.runtime-inspector-toolbar p,
+.runtime-run-toolbar p,
+.workflow-editor > header p,
+.workflow-generator > header p,
+.schedule-manager > header p,
+.library-page > header p,
+.memory-workspace > header p {
+  max-width: 680px;
+  margin-top: 6px;
+  color: var(--color-text-muted);
+  font-size: 13px;
+  line-height: 1.65;
+}
+
+/* Repeated records should scan as rows. A heavy card surround is kept for
+   dialogs and focused tools, not for every item in an operational list. */
+.library-item,
+.inbox-item,
+.registry-item,
+.settings-home-row,
+.schedule-item,
+.schedule-run,
+.dashboard-summary-card,
+.runtime-monitoring-card,
+.runtime-secondary-row,
+.runtime-drawer-row,
+.runtime-evidence-row,
+.agent-run-grid-workspace,
+.agent-delegation-panel .agent-delegation-card,
+.memory-record-row,
+.memory-candidate-row,
+.memory-recommendation-row,
+.memory-context-row,
+.memory-result-row {
+  border-color: var(--color-border-subtle);
+  border-radius: var(--radius-control);
+  box-shadow: none;
+}
+
+.library-item:hover,
+.registry-item:hover,
+.schedule-item:hover,
+.memory-record-row:hover,
+.runtime-node-button:hover,
+.runtime-graph-list-node:hover {
+  border-color: #c8d9fa;
+  background: var(--color-primary-soft);
+}
+
+.library-item strong,
+.registry-item strong,
+.schedule-item strong,
+.settings-home-row strong,
+.dashboard-summary-card strong,
+.runtime-monitoring-card strong,
+.runtime-secondary-row strong,
+.agent-delegation-panel .agent-delegation-card strong {
+  color: var(--color-text);
+  font-weight: 600;
+}
+
+.library-item p,
+.library-item small,
+.registry-item small,
+.schedule-item p,
+.schedule-item small,
+.settings-home-row small,
+.dashboard-summary-card small,
+.runtime-monitoring-card p,
+.runtime-monitoring-card small,
+.runtime-secondary-row small,
+.agent-delegation-panel .agent-delegation-card small {
+  color: var(--color-text-muted);
+}
+
+/* Tabs are a navigation aid, never a second row of raised buttons. */
+.agent-page-tabs,
+.runtime-secondary-tabs,
+.registry-section-tabs,
+.workflow-tab-list,
+.settings-tabs,
+.memory-tabs {
+  gap: 4px;
+  padding-inline: 0;
+  border-bottom-color: var(--color-border);
+  background: transparent;
+}
+
+.agent-page-tabs button,
+.runtime-secondary-tabs button,
+.registry-section-tabs button,
+.workflow-tab-list button,
+.settings-tabs button,
+.memory-tabs button {
+  min-height: 38px;
+  padding-inline: 10px;
+  border: 0;
+  border-bottom: 2px solid transparent;
+  border-radius: 0;
+  background: transparent;
+  color: var(--color-text-muted);
+  font-size: 12px;
+  font-weight: 500;
+}
+
+.agent-page-tabs button:hover,
+.runtime-secondary-tabs button:hover,
+.registry-section-tabs button:hover,
+.workflow-tab-list button:hover,
+.settings-tabs button:hover,
+.memory-tabs button:hover {
+  color: var(--color-text);
+  background: var(--color-canvas);
+}
+
+.agent-page-tabs button.selected,
+.runtime-secondary-tabs button.selected,
+.registry-section-tabs button.selected,
+.workflow-tab-list button.selected,
+.settings-tabs button.selected,
+.memory-tabs button.selected {
+  border-bottom-color: var(--color-primary);
+  color: var(--color-primary);
+  background: transparent;
+  box-shadow: none;
+}
+
+/* Tables and key-value grids stay dense enough for an operator desktop while
+   preserving a readable rhythm at high zoom. */
+.studio-navigation-shell table {
+  width: 100%;
+  border-color: var(--color-border);
+  border-collapse: collapse;
+  background: var(--color-surface);
+  color: var(--color-text);
+  font-size: 13px;
+}
+
+.studio-navigation-shell th {
+  padding: 10px 12px;
+  border-bottom: 1px solid var(--color-border);
+  background: var(--color-canvas);
+  color: var(--color-text-muted);
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: .04em;
+  text-align: left;
+  text-transform: uppercase;
+}
+
+.studio-navigation-shell td {
+  padding: 11px 12px;
+  border-bottom: 1px solid var(--color-border-subtle);
+  vertical-align: top;
+}
+
+.studio-navigation-shell tr:last-child td { border-bottom: 0; }
+.studio-navigation-shell tbody tr:hover { background: #fbfdff; }
+
+.studio-navigation-shell :where(input:not([type="checkbox"]):not([type="radio"]), select, textarea) {
+  background: var(--color-surface);
+  color: var(--color-text);
+}
+
+.studio-navigation-shell :where(input:not([type="checkbox"]):not([type="radio"]), select):focus,
+.studio-navigation-shell textarea:focus {
+  border-color: #7b9deb;
+  box-shadow: var(--focus-ring);
+}
+
+.product-empty,
+.runtime-empty-state,
+.memory-empty-activation,
+.empty-state,
+.empty-panel {
+  border-color: var(--color-border);
+  border-radius: var(--radius-panel);
+  background: #fbfcfe;
+  color: var(--color-text-muted);
+}
+
+.product-empty strong,
+.runtime-empty-state strong,
+.memory-empty-activation strong,
+.empty-state strong,
+.empty-panel strong {
+  color: var(--color-text);
+  font-weight: 600;
+}
+
+/* Keep alerts semantic and visibly distinct without introducing prominent
+   card shadows into the normal reading path. */
+.alert,
+.inline-alert,
+.control-plane-status {
+  border-radius: var(--radius-control);
+  box-shadow: none;
+}
+
+.alert.info,
+.control-plane-status.info { border-color: #c8d9fa; background: #f8faff; }
+.alert.success,
+.control-plane-status.success { border-color: #cce5d5; background: #fbfefa; }
+.alert.warn,
+.control-plane-status.warn { border-color: #ead9b4; background: #fffdf8; }
+.alert.danger,
+.control-plane-status.danger { border-color: #f0cdd0; background: #fffafa; }
+
+/* Focused editors and modal workflows keep a stronger boundary than an index
+   page, so users can tell when they have changed context. */
+.studio-dialog,
+.command-palette,
+.provider-connection-modal,
+.mcp-server-modal,
+.artifact-preview-modal,
+.workspace-modal,
+.setup-modal,
+.agent-inspection-modal,
+.workspace-review-modal,
+.task-activity-modal {
+  border-color: var(--color-border);
+  border-radius: var(--radius-panel);
+  background: var(--color-surface);
+  box-shadow: var(--shadow-dialog);
+}
+
+.command-palette-search,
+.setup-modal-header,
+.workspace-modal-header,
+.artifact-preview-header,
+.studio-dialog > header {
+  border-color: var(--color-border);
+  background: #fbfcfe;
+}
+
+@media (max-width: 900px) {
+  .studio-navigation-shell .desktop-grid.product-single-column > .desktop-center { width: 100%; }
+
+  .product-surface-heading,
+  .agents-page-header,
+  .settings-panel > .panel-header,
+  .advanced-page-header,
+  .runtime-run-toolbar,
+  .workflow-editor > header,
+  .workflow-generator > header,
+  .schedule-manager > header,
+  .library-page > header,
+  .memory-workspace > header {
+    align-items: flex-start;
+    flex-direction: column;
+  }
+
+  .studio-navigation-shell th,
+  .studio-navigation-shell td { padding: 9px 10px; }
+}

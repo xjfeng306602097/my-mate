@@ -1,0 +1,252 @@
+/* Secondary product pages: state and the next action precede configuration detail. */
+.product-surface {
+  max-width: 1180px;
+  margin-inline: auto;
+}
+
+.product-surface-heading,
+.agents-page-header,
+.settings-panel > .panel-header {
+  align-items: flex-start;
+  gap: 16px;
+}
+
+.product-surface-heading h3,
+.agents-page-header h3,
+.settings-panel > .panel-header h3 {
+  color: var(--color-text, #172033);
+  letter-spacing: 0;
+}
+
+.product-surface-heading p,
+.agents-page-header p,
+.settings-panel > .panel-header p {
+  max-width: 620px;
+  color: var(--color-text-muted, #475569);
+  line-height: 1.6;
+}
+
+.product-page-heading {
+  margin-bottom: 20px;
+  padding-bottom: 16px;
+  border-bottom: 1px solid var(--color-border-subtle, #e4e7ec);
+}
+
+/* Advanced pages stay operational, with diagnostics clearly separated from normal controls. */
+.advanced-page-surface {
+  border-color: var(--color-border-subtle, #e4e7ec);
+  border-radius: var(--radius-panel, 12px);
+  background: var(--color-surface, #fff);
+}
+
+.advanced-page-header {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 16px;
+  padding-bottom: 16px;
+  border-bottom: 1px solid var(--color-border-subtle, #e4e7ec);
+}
+
+.advanced-page-header h3 { margin: 3px 0 0; color: var(--color-text, #172033); }
+.advanced-page-header p { max-width: 640px; margin-bottom: 0; color: var(--color-text-muted, #475569); line-height: 1.6; }
+
+.advanced-technical-details {
+  grid-column: 1 / -1;
+  border: 1px solid var(--color-border-subtle, #e4e7ec);
+  border-radius: var(--radius-panel, 12px);
+  background: var(--color-canvas, #f5f7fa);
+}
+
+.advanced-technical-details > summary {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  min-height: 48px;
+  padding: 10px 14px;
+  color: var(--color-text, #172033);
+  cursor: pointer;
+  font-weight: 600;
+}
+
+.advanced-technical-details > summary small { color: var(--color-text-muted, #475569); font-weight: 400; }
+.advanced-technical-details[open] { background: var(--color-surface, #fff); }
+
+.advanced-technical-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 12px;
+  padding: 0 14px 14px;
+}
+
+.advanced-technical-grid .subpanel { min-width: 0; }
+
+/* Inbox keeps decisions visible and makes lower-priority notices easy to scan. */
+.inbox-surface .inbox-list {
+  display: grid;
+  gap: 10px;
+}
+
+.inbox-surface .inbox-item {
+  align-items: flex-start;
+  border-color: var(--color-border-subtle, #e4e7ec);
+  border-radius: var(--radius-panel, 12px);
+  background: var(--color-surface, #fff);
+  box-shadow: 0 1px 2px rgb(23 32 51 / 3%);
+}
+
+.inbox-surface .inbox-item-kind {
+  border-radius: var(--radius-control, 9px);
+  background: var(--color-primary-soft, #edf3ff);
+  color: var(--color-primary, #2563eb);
+}
+
+.inbox-surface .supervision-inbox-item .inbox-item-kind { background: #fff3da; color: var(--color-warning, #8c5608); }
+.inbox-surface .memory-candidate-inbox-item .inbox-item-kind { background: #f2f5ff; color: #4054a5; }
+.inbox-surface .notification-inbox-item.is-read { background: var(--color-canvas, #f5f7fa); }
+
+.inbox-surface .inbox-item strong { color: var(--color-text, #172033); }
+.inbox-surface .inbox-item p,
+.inbox-surface .inbox-item small { color: var(--color-text-muted, #475569); line-height: 1.55; }
+
+.inbox-surface .inbox-item-actions {
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+}
+
+/* Memory treats the canonical record list as the working surface. */
+.memory-workspace .memory-toolbar,
+.memory-workspace .memory-record-list,
+.memory-workspace .memory-review-section,
+.memory-workspace .memory-recommendation-section,
+.memory-workspace .memory-onboarding-section,
+.memory-workspace .memory-onboarding-flow,
+.memory-workspace .memory-advanced-section {
+  border-color: var(--color-border-subtle, #e4e7ec);
+  border-radius: var(--radius-panel, 12px);
+  background: var(--color-surface, #fff);
+}
+
+.memory-workspace .memory-toolbar { background: var(--color-canvas, #f5f7fa); }
+
+.memory-workspace .memory-status-table > div {
+  border-color: var(--color-border-subtle, #e4e7ec);
+  background: var(--color-surface, #fff);
+}
+
+.memory-workspace .memory-record-row,
+.memory-workspace .memory-candidate-row,
+.memory-workspace .memory-recommendation-row,
+.memory-workspace .memory-context-row,
+.memory-workspace .memory-result-row {
+  border-color: var(--color-border-subtle, #e4e7ec);
+}
+
+.memory-workspace .memory-record-row:hover { background: var(--color-primary-soft, #edf3ff); }
+.memory-workspace .memory-record-main p,
+.memory-workspace .memory-candidate-row p,
+.memory-workspace .memory-recommendation-row p { color: var(--color-text, #172033); line-height: 1.65; }
+.memory-workspace .memory-record-meta small,
+.memory-workspace .memory-record-main > small { color: var(--color-text-muted, #475569); }
+
+.memory-workspace .memory-advanced-section summary {
+  color: var(--color-text, #172033);
+  font-weight: 650;
+}
+
+.memory-workspace .memory-advanced-section[open] { background: var(--color-canvas, #f5f7fa); }
+
+/* Agent pages retain their tables, but use the same quiet panel and tab language. */
+.agents-page,
+.settings-panel {
+  border-color: var(--color-border-subtle, #e4e7ec);
+  border-radius: var(--radius-panel, 12px);
+  background: var(--color-surface, #fff);
+}
+
+.agents-page-header,
+.settings-panel > .panel-header {
+  border-bottom-color: var(--color-border-subtle, #e4e7ec);
+  background: var(--color-surface, #fff);
+}
+
+.agent-page-tabs {
+  gap: 4px;
+  border-bottom-color: var(--color-border-subtle, #e4e7ec);
+}
+
+.agent-page-tabs button {
+  border-radius: var(--radius-control, 9px) var(--radius-control, 9px) 0 0;
+  color: var(--color-text-muted, #475569);
+}
+
+.agent-page-tabs button:hover,
+.agent-page-tabs button:focus-visible { background: var(--color-primary-soft, #edf3ff); }
+.agent-page-tabs button.selected { color: var(--color-primary, #2563eb); }
+
+.agent-page-body { background: var(--color-canvas, #f5f7fa); }
+
+/* Runtime and security remain operational, so their status and controls stay explicit. */
+.settings-panel .subpanel {
+  border-color: var(--color-border-subtle, #e4e7ec);
+  border-radius: var(--radius-panel, 12px);
+  background: var(--color-surface, #fff);
+}
+
+.settings-panel .subpanel-header {
+  border-bottom-color: var(--color-border-subtle, #e4e7ec);
+  background: var(--color-canvas, #f5f7fa);
+}
+
+.settings-panel .desktop-runtime-actions,
+.settings-panel .security-auth-row,
+.settings-panel .panel-actions {
+  gap: 8px;
+}
+
+.settings-home .settings-home-row,
+.settings-home .autonomy-policy-panel {
+  border-color: var(--color-border-subtle, #e4e7ec);
+  border-radius: var(--radius-panel, 12px);
+  background: var(--color-surface, #fff);
+}
+
+.settings-home .settings-home-index {
+  border-radius: var(--radius-control, 9px);
+  background: var(--color-primary-soft, #edf3ff);
+  color: var(--color-primary, #2563eb);
+}
+
+.settings-home .autonomy-option {
+  border-color: var(--color-border-subtle, #e4e7ec);
+  border-radius: var(--radius-control, 9px);
+  background: var(--color-surface, #fff);
+}
+
+.settings-home .autonomy-option:hover,
+.settings-home .autonomy-option:focus-visible,
+.settings-home .autonomy-option.selected {
+  border-color: var(--color-primary, #2563eb);
+  background: var(--color-primary-soft, #edf3ff);
+}
+
+@media (max-width: 760px) {
+  .product-surface-heading,
+  .agents-page-header,
+  .settings-panel > .panel-header {
+    flex-direction: column;
+  }
+
+  .inbox-surface .inbox-item-actions {
+    width: 100%;
+    justify-content: flex-start;
+  }
+
+  .inbox-surface .inbox-item-actions > button { flex: 1 1 auto; }
+
+  .advanced-page-header { flex-direction: column; }
+  .advanced-technical-details > summary { align-items: flex-start; flex-direction: column; gap: 2px; }
+  .advanced-technical-grid { grid-template-columns: minmax(0, 1fr); }
+}

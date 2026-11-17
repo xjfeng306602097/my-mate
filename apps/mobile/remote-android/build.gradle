@@ -1,0 +1,39 @@
+plugins {
+    id 'com.android.application' version '8.8.2'
+}
+
+android {
+    namespace 'com.mymate.remote'
+    compileSdk 35
+    buildToolsVersion '35.0.0'
+
+    defaultConfig {
+        applicationId 'com.mymate.remote'
+        minSdk 26
+        targetSdk 35
+        versionCode 2
+        versionName '0.1.0-preview.2'
+    }
+    buildTypes {
+        debug { applicationIdSuffix '.debug'; versionNameSuffix '-debug' }
+        release { minifyEnabled false }
+    }
+    buildFeatures { buildConfig true }
+    sourceSets.main.assets.srcDir layout.buildDirectory.dir('generated/phone-link')
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_11
+        targetCompatibility JavaVersion.VERSION_11
+    }
+}
+
+tasks.register('syncPhoneLinkAssets', Sync) {
+    from('../../studio/mobile') { include 'index.html', 'mobile.js', 'mobile.css', 'link-mobile.js', 'link-transport.js', 'icon.svg' }
+    from('../../desktop/electron/phone-link-wire.js')
+    from('node_modules/jsqr/dist/jsQR.js') { rename { 'jsqr.js' } }
+    from('node_modules/jsqr/LICENSE') { rename { 'jsqr-LICENSE.txt' } }
+    into layout.buildDirectory.dir('generated/phone-link')
+    doFirst {
+        if (!file('node_modules/jsqr/dist/jsQR.js').isFile()) throw new GradleException('Install Android assets with npm ci in remote-android.')
+    }
+}
+tasks.named('preBuild') { dependsOn tasks.named('syncPhoneLinkAssets') }

@@ -1,0 +1,40 @@
+{
+  "name": "@my-mate/mobile",
+  "version": "0.1.0",
+  "private": true,
+  "main": "expo-router/entry",
+  "scripts": {
+    "precheck": "npm --prefix ../../packages/shared-types run build",
+    "dev": "expo start",
+    "android": "expo run:android",
+    "android:remote:apk": "node scripts/build-remote-android.mjs",
+    "check:remote": "node scripts/build-remote-android.mjs --check",
+    "ios": "expo run:ios",
+    "web": "expo start --web",
+    "check": "tsc --noEmit",
+    "pretest": "npm --prefix ../../packages/shared-types run build",
+    "test": "node --import tsx --require ./test/register-paths.cjs --test ./test/planner.test.ts ./test/schema-form.test.ts ./test/task-thread.test.ts ./test/mission-workspace-contract.test.ts ./test/runtime-evaluation.test.ts ./test/identity-workspace.test.ts ./test/mobile-executions.test.ts ./test/mission-projection.test.ts"
+  },
+  "dependencies": {
+    "@my-mate/shared-types": "file:../../packages/shared-types",
+    "@expo/vector-icons": "^14.1.0",
+    "@react-navigation/native": "^7.1.17",
+    "expo": "53.0.27",
+    "expo-linking": "7.1.7",
+    "expo-router": "5.1.11",
+    "expo-status-bar": "2.2.3",
+    "react": "19.0.0",
+    "react-dom": "^19.0.0",
+    "react-native": "0.79.6",
+    "react-native-safe-area-context": "5.4.0",
+    "react-native-screens": "4.11.1",
+    "react-native-web": "^0.20.0"
+  },
+  "devDependencies": {
+    "@types/node": "^22.0.0",
+    "@types/react": "~19.0.10",
+    "tsx": "^4.20.6",
+    "typescript": "~5.8.3"
+  },
+  "license": "MIT"
+}

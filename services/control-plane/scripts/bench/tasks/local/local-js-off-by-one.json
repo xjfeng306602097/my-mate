@@ -1,0 +1,25 @@
+{
+  "instance_id": "local-js-off-by-one",
+  "problem_statement": "sumTo(n) in src/range.js should return the sum of the integers from 1 to n inclusive, but sumTo(3) returns 3 instead of 6. Fix the bug.",
+  "test_command": [
+    "node",
+    "--test",
+    "{tests}"
+  ],
+  "fail_to_pass": [
+    "test/range.test.js"
+  ],
+  "pass_to_pass": [],
+  "fixture_files": {
+    "src/range.js": "function sumTo(n) {\n  let total = 0;\n  for (let i = 1; i < n; i++) total += i;\n  return total;\n}\nmodule.exports = { sumTo };\n",
+    "test/range.test.js": "const test = require('node:test');\nconst assert = require('node:assert/strict');\nconst { sumTo } = require('../src/range.js');\ntest('sumTo is inclusive', () => {\n  assert.equal(sumTo(3), 6);\n  assert.equal(sumTo(1), 1);\n  assert.equal(sumTo(0), 0);\n});\n"
+  },
+  "reference_operations": [
+    {
+      "kind": "replace",
+      "path": "src/range.js",
+      "old_text": "i < n;",
+      "new_text": "i <= n;"
+    }
+  ]
+}

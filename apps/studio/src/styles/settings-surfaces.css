@@ -1,0 +1,193 @@
+/*
+ * Settings and Advanced surfaces (U-26). Loaded in both themes, before the
+ * calm theme layer. Holds the layout fixes that used to break in classic too
+ * and the small pieces added when Settings was trimmed.
+ */
+
+/* The global `input, select, textarea { width: 100% }` rule also stretched
+   checkboxes into 200px blocks. :where() keeps this at element specificity so
+   any component rule that sizes its own checkbox still wins. */
+input:where([type="checkbox"], [type="radio"]) {
+  width: auto;
+  min-height: 0;
+  padding: 0;
+  flex: none;
+}
+
+/* Memory filters sat one per line because each select took 100% width. */
+.memory-filter-row select {
+  width: auto;
+  flex: 0 1 180px;
+}
+
+/* A blocked Agent's reason was squeezed into a ~48px column between the
+   label and the button. The button now gets its own row. */
+.agent-library-blocker {
+  grid-template-columns: max-content minmax(0, 1fr);
+  row-gap: 6px;
+}
+
+.agent-library-blocker > button {
+  grid-column: 1 / -1;
+  justify-self: start;
+}
+
+.link-button {
+  display: inline;
+  min-height: 0;
+  padding: 0;
+  border: 0;
+  background: none;
+  color: var(--color-text, #172033);
+  font: inherit;
+  font-weight: 600;
+  text-decoration: underline;
+  text-underline-offset: 2px;
+  cursor: pointer;
+}
+
+.test-data-hidden-note {
+  margin: 0 0 10px;
+  color: var(--color-text-muted, #475569);
+  font-size: 12.5px;
+}
+
+.library-item-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.library-item-actions .primary {
+  flex: 1 1 auto;
+}
+
+.system-page-tabs {
+  display: inline-flex;
+  gap: 2px;
+  margin: 0 0 14px;
+  padding: 3px;
+  border: 1px solid var(--color-border, #e4e7ec);
+  border-radius: var(--radius-control, 8px);
+  background: var(--color-surface, #fff);
+}
+
+.system-page-tab {
+  min-height: 30px;
+  padding: 4px 14px;
+  border: 0;
+  border-radius: calc(var(--radius-control, 8px) - 2px);
+  background: transparent;
+  color: var(--color-text-muted, #475569);
+  font-weight: 500;
+}
+
+.system-page-tab.selected {
+  background: var(--color-canvas, #f5f7fa);
+  color: var(--color-text, #172033);
+  box-shadow: inset 0 0 0 1px var(--color-border, #e4e7ec);
+}
+
+.system-test-data p,
+.system-test-data-plan {
+  margin: 4px 0 0;
+  color: var(--color-text-muted, #475569);
+  line-height: 1.5;
+}
+
+.system-test-data-plan {
+  margin: 10px 0 0;
+  padding: 10px 12px;
+  border-radius: var(--radius-control, 8px);
+  background: var(--color-warning-soft, #fff7e8);
+  color: var(--color-text, #172033);
+}
+
+.system-test-data-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+  margin-top: 12px;
+}
+
+.system-test-data-records {
+  max-height: 220px;
+  overflow: auto;
+  overflow-wrap: anywhere;
+}
+
+.system-details-stack {
+  display: grid;
+  gap: 10px;
+  padding: 0 14px 14px;
+}
+
+.system-governance > .registry-governance-view {
+  padding: 0 14px 14px;
+}
+
+.system-diagnostics-actions {
+  display: flex;
+  justify-content: flex-end;
+  padding: 0 14px 10px;
+}
+
+.legacy-skill-registry {
+  margin-top: 14px;
+}
+
+.legacy-skill-registry[open] > :not(summary) {
+  margin-inline: 14px;
+}
+
+.legacy-skill-registry[open] > :last-child {
+  margin-bottom: 14px;
+}
+
+/* The Skills auto-activation label stays on one line with its checkbox. */
+.skill-policy-bar label {
+  display: inline-flex;
+  flex-direction: row;
+  align-items: center;
+  gap: 8px;
+}
+
+.agent-library-pane > .test-data-hidden-note {
+  margin: 0;
+  padding: 8px 14px;
+  border-bottom: 1px solid var(--color-border-subtle, #e4e7ec);
+}
+
+/* The Activity filters were full-width selects stacked on top of each other. */
+.dashboard-toolbar .dashboard-filter-select {
+  width: auto;
+  flex: 0 0 auto;
+}
+.automation-settings .automation-setting {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 24px;
+  padding: 18px 0;
+  border-bottom: 1px solid var(--border, #e6e8ec);
+}
+
+.automation-setting-copy { min-width: 0; }
+.automation-setting-copy p, .automation-settings-note { color: var(--color-text-muted, #64748b); line-height: 1.55; }
+.automation-setting-copy p { margin: 6px 0; }
+.automation-setting-copy small { color: var(--color-text-muted, #64748b); }
+.automation-setting-actions { display: flex; align-items: center; gap: 12px; flex-shrink: 0; }
+.automation-settings-note { margin: 16px 0 0; font-size: 12px; }
+
+.automation-switch { display: inline-flex; align-items: center; gap: 8px; border: 0; background: transparent; color: inherit; cursor: pointer; padding: 8px; }
+.automation-switch > span:first-child { display: block; width: 36px; height: 22px; border-radius: 12px; background: #94a3b8; position: relative; }
+.automation-switch > span:first-child::after { content: ""; position: absolute; top: 3px; left: 3px; width: 16px; height: 16px; border-radius: 50%; background: white; transition: transform 160ms ease; }
+.automation-switch[aria-checked="true"] > span:first-child { background: #15803d; }
+.automation-switch[aria-checked="true"] > span:first-child::after { transform: translateX(14px); }
+.automation-switch:focus-visible { outline: 2px solid #2563eb; outline-offset: 3px; border-radius: 6px; }
+.automation-switch:disabled { opacity: .5; cursor: not-allowed; }
+
+@media (max-width: 640px) {
+  .automation-settings .automation-setting { align-items: flex-start; gap: 12px; flex-direction: column; }
+  .automation-setting-actions { align-self: flex-end; }
+}

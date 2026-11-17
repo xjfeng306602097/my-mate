@@ -1,0 +1,71 @@
+{
+  "name": "@my-mate/desktop",
+  "version": "0.1.0",
+  "description": "My Mate local-first AI agent desktop application",
+  "author": "My Mate contributors",
+  "private": true,
+  "main": "electron/main.cjs",
+  "scripts": {
+    "dev": "node scripts/dev.cjs",
+    "pack:dir": "node node_modules/electron-builder/cli.js --dir --win --x64 --config.win.signAndEditExecutable=false",
+    "dist:win": "node scripts/build-windows.cjs",
+    "smoke:browser": "electron scripts/browser-capability-smoke.cjs",
+    "smoke:preview": "electron scripts/preview-browser-smoke.cjs",
+    "smoke:browser:user": "electron scripts/browser-user-smoke.cjs",
+    "check": "node scripts/check-syntax.cjs && node --test \"test/*.test.cjs\""
+  },
+  "dependencies": {
+    "electron-updater": "6.8.11",
+    "qrcode-generator": "2.0.4",
+    "ws": "^8.18.3"
+  },
+  "devDependencies": {
+    "electron": "40.10.2",
+    "electron-builder": "26.0.12"
+  },
+  "build": {
+    "appId": "com.mymate.desktop",
+    "productName": "My Mate",
+    "asar": true,
+    "directories": {
+      "output": "release"
+    },
+    "files": [
+      "electron/**/*",
+      "src/**/*",
+      "package.json"
+    ],
+    "extraResources": [
+      {
+        "from": "runtime",
+        "to": "runtime"
+      }
+    ],
+    "publish": [
+      {
+        "provider": "github",
+        "owner": "xjfeng306602097",
+        "repo": "my-mate"
+      }
+    ],
+    "win": {
+      "target": [
+        {
+          "target": "nsis",
+          "arch": [
+            "x64"
+          ]
+        }
+      ],
+      "artifactName": "My-Mate-Setup-${version}-${arch}.${ext}"
+    },
+    "nsis": {
+      "oneClick": false,
+      "allowToChangeInstallationDirectory": true,
+      "createDesktopShortcut": true,
+      "createStartMenuShortcut": true,
+      "shortcutName": "My Mate"
+    }
+  },
+  "license": "MIT"
+}

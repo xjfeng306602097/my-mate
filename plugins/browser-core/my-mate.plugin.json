@@ -1,0 +1,593 @@
+{
+  "schema_version": 1,
+  "id": "browser.core",
+  "name": "Browser Automation",
+  "version": "1.2.0",
+  "description": "Typed browser automation through an isolated browser or a visible My Mate Chrome/Edge profile.",
+  "runtime": "browser",
+  "enabled_by_default": true,
+  "capabilities": [
+    {
+      "id": "browser_navigate",
+      "kind": "tool",
+      "name": "Open a webpage in a browser",
+      "description": "Navigate to a public HTTP or HTTPS page. Use isolated mode for clean temporary browsing, or chrome/edge for a visible persistent My Mate browser profile that the user can sign into. A registered local Preview may only navigate to its task-owned allowed origins.",
+      "risk_level": "T1",
+      "permission_scopes": ["browser.public.navigate"],
+      "executor": "browser",
+      "timeout_ms": 60000,
+      "execution_policy": { "side_effects": "none", "max_attempts": 2 },
+      "progress_label": "Opening webpage",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "url": { "type": "string", "minLength": 8, "maxLength": 2048 },
+          "mode": { "type": "string", "enum": ["isolated", "chrome", "edge"], "description": "Defaults to the mode of an existing browser_session_id, otherwise isolated." },
+          "read_only_extract": { "type": "boolean", "default": false, "description": "Stop nonessential loading after DOM readiness for a bounded read-only extraction." },
+          "browser_session_id": { "type": "string", "minLength": 8, "maxLength": 120 },
+          "preview_session_id": { "type": "string", "pattern": "^preview_[A-Za-z0-9-]+$", "maxLength": 160, "description": "Opaque registered local Preview Session. When supplied, navigation stays within its allowed origins." }
+        },
+        "anyOf": [{ "required": ["url"] }, { "required": ["preview_session_id"] }],
+        "additionalProperties": false
+      }
+    },
+    {
+      "id": "browser_snapshot",
+      "kind": "tool",
+      "name": "Read the current browser page",
+      "description": "Return a bounded accessibility-tree snapshot that pierces shadow roots and same-process iframes, with stable element references such as @e1 for later browser actions.",
+      "risk_level": "T0",
+      "permission_scopes": ["browser.page.read"],
+      "executor": "browser",
+      "timeout_ms": 30000,
+      "execution_policy": { "side_effects": "none", "max_attempts": 2 },
+      "progress_label": "Reading browser page",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "browser_session_id": { "type": "string", "minLength": 8, "maxLength": 160 },
+          "preview_session_id": { "type": "string", "pattern": "^preview_[A-Za-z0-9-]+$", "maxLength": 160 },
+          "max_chars": { "type": "integer", "minimum": 1000, "maximum": 50000, "default": 20000 },
+          "max_elements": { "type": "integer", "minimum": 25, "maximum": 1000, "default": 200 }
+        },
+        "anyOf": [{ "required": ["browser_session_id"] }, { "required": ["preview_session_id"] }],
+        "additionalProperties": false
+      }
+    },
+    {
+      "id": "browser_click",
+      "kind": "tool",
+      "name": "Click a referenced browser element",
+      "description": "Click one element reference returned by browser_snapshot. User Chrome/Edge interactions prompt once per origin; sensitive controls always prompt.",
+      "risk_level": "T2",
+      "permission_scopes": ["browser.page.interact"],
+      "executor": "browser",
+      "timeout_ms": 30000,
+      "execution_policy": { "side_effects": "external_mutation", "max_attempts": 1 },
+      "progress_label": "Clicking browser element",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "browser_session_id": { "type": "string", "minLength": 8, "maxLength": 160 },
+          "preview_session_id": { "type": "string", "pattern": "^preview_[A-Za-z0-9-]+$", "maxLength": 160 },
+          "ref": { "type": "string", "pattern": "^@e[1-9][0-9]{0,3}$" },
+          "button": { "type": "string", "enum": ["left", "right", "middle"], "default": "left" },
+          "click_count": { "type": "integer", "minimum": 1, "maximum": 3, "default": 1 },
+          "include_snapshot": { "type": "boolean", "default": true },
+          "snapshot_max_chars": { "type": "integer", "minimum": 1000, "maximum": 50000, "default": 8000 }
+        },
+        "anyOf": [{ "required": ["browser_session_id", "ref"] }, { "required": ["preview_session_id", "ref"] }],
+        "additionalProperties": false
+      }
+    },
+    {
+      "id": "browser_upload_file",
+      "kind": "tool",
+      "name": "Choose files for a browser upload",
+      "description": "Upload to a file input from the latest browser snapshot. Opens a native chooser so the user explicitly selects the files; arbitrary filesystem paths are not accepted. Returns cancellation or selected file names/count. Normal page submission and action approvals still apply.",
+      "risk_level": "T2",
+      "permission_scopes": [
+        "browser.page.input"
+      ],
+      "executor": "browser",
+      "timeout_ms": 120000,
+      "execution_policy": {
+        "side_effects": "external_mutation",
+        "max_attempts": 1
+      },
+      "progress_label": "Choosing upload files",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "browser_session_id": {
+            "type": "string",
+            "minLength": 8,
+            "maxLength": 160
+          },
+          "preview_session_id": {
+            "type": "string",
+            "maxLength": 160
+          },
+          "ref": {
+            "type": "string",
+            "pattern": "^@e[1-9][0-9]{0,3}$"
+          }
+        },
+        "required": [
+          "ref"
+        ],
+        "anyOf": [
+          {
+            "required": [
+              "browser_session_id"
+            ]
+          },
+          {
+            "required": [
+              "preview_session_id"
+            ]
+          }
+        ],
+        "additionalProperties": false
+      }
+    },
+    {
+      "id": "browser_type",
+      "kind": "tool",
+      "name": "Type into a referenced browser field",
+      "description": "Replace the value of a referenced input, textarea, or editable element without submitting the form. Password and secret fields always require Desktop confirmation.",
+      "risk_level": "T2",
+      "permission_scopes": ["browser.page.input"],
+      "executor": "browser",
+      "timeout_ms": 30000,
+      "execution_policy": { "side_effects": "external_mutation", "max_attempts": 1 },
+      "progress_label": "Typing into browser field",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "browser_session_id": { "type": "string", "minLength": 8, "maxLength": 160 },
+          "preview_session_id": { "type": "string", "pattern": "^preview_[A-Za-z0-9-]+$", "maxLength": 160 },
+          "ref": { "type": "string", "pattern": "^@e[1-9][0-9]{0,3}$" },
+          "text": { "type": "string", "maxLength": 4000 },
+          "include_snapshot": { "type": "boolean", "default": true },
+          "snapshot_max_chars": { "type": "integer", "minimum": 1000, "maximum": 50000, "default": 8000 }
+        },
+        "anyOf": [{ "required": ["browser_session_id", "ref", "text"] }, { "required": ["preview_session_id", "ref", "text"] }],
+        "additionalProperties": false
+      }
+    },
+    {
+      "id": "browser_press",
+      "kind": "tool",
+      "name": "Press a key in the browser",
+      "description": "Dispatch a real keyboard event such as Enter, Tab, Escape, ArrowDown, or Control+a. Optionally focus a referenced element first.",
+      "risk_level": "T2",
+      "permission_scopes": ["browser.page.input"],
+      "executor": "browser",
+      "timeout_ms": 30000,
+      "execution_policy": { "side_effects": "external_mutation", "max_attempts": 1 },
+      "progress_label": "Pressing a key",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "browser_session_id": { "type": "string", "minLength": 8, "maxLength": 160 },
+          "preview_session_id": { "type": "string", "pattern": "^preview_[A-Za-z0-9-]+$", "maxLength": 160 },
+          "key": { "type": "string", "minLength": 1, "maxLength": 40 },
+          "ref": { "type": "string", "pattern": "^@e[1-9][0-9]{0,3}$" },
+          "include_snapshot": { "type": "boolean", "default": true },
+          "snapshot_max_chars": { "type": "integer", "minimum": 1000, "maximum": 50000, "default": 8000 }
+        },
+        "anyOf": [{ "required": ["browser_session_id", "key"] }, { "required": ["preview_session_id", "key"] }],
+        "additionalProperties": false
+      }
+    },
+    {
+      "id": "browser_hover",
+      "kind": "tool",
+      "name": "Hover a referenced browser element",
+      "description": "Move the pointer over an element returned by browser_snapshot to reveal menus or tooltips before the next action.",
+      "risk_level": "T1",
+      "permission_scopes": ["browser.page.interact"],
+      "executor": "browser",
+      "timeout_ms": 30000,
+      "execution_policy": { "side_effects": "none", "max_attempts": 2 },
+      "progress_label": "Hovering browser element",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "browser_session_id": { "type": "string", "minLength": 8, "maxLength": 160 },
+          "preview_session_id": { "type": "string", "pattern": "^preview_[A-Za-z0-9-]+$", "maxLength": 160 },
+          "ref": { "type": "string", "pattern": "^@e[1-9][0-9]{0,3}$" }
+        },
+        "anyOf": [{ "required": ["browser_session_id", "ref"] }, { "required": ["preview_session_id", "ref"] }],
+        "additionalProperties": false
+      }
+    },
+    {
+      "id": "browser_drag",
+      "kind": "tool",
+      "name": "Drag a browser element onto another",
+      "description": "Press a referenced element with the real pointer, move with the button held, and release on a second referenced element. Use this for HTML5 drag-and-drop such as reordering cards, moving list items, or dragging files onto a drop zone; click and type cannot express it.",
+      "risk_level": "T2",
+      "permission_scopes": ["browser.page.input"],
+      "executor": "browser",
+      "timeout_ms": 45000,
+      "execution_policy": { "side_effects": "external_mutation", "max_attempts": 1 },
+      "progress_label": "Dragging browser element",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "browser_session_id": { "type": "string", "minLength": 8, "maxLength": 160 },
+          "preview_session_id": { "type": "string", "pattern": "^preview_[A-Za-z0-9-]+$", "maxLength": 160 },
+          "from_ref": { "type": "string", "pattern": "^@e[1-9][0-9]{0,3}$" },
+          "to_ref": { "type": "string", "pattern": "^@e[1-9][0-9]{0,3}$" },
+          "include_snapshot": { "type": "boolean", "default": true },
+          "snapshot_max_chars": { "type": "integer", "minimum": 1000, "maximum": 50000, "default": 8000 }
+        },
+        "anyOf": [
+          { "required": ["browser_session_id", "from_ref", "to_ref"] },
+          { "required": ["preview_session_id", "from_ref", "to_ref"] }
+        ],
+        "additionalProperties": false
+      }
+    },
+    {
+      "id": "browser_scroll",
+      "kind": "tool",
+      "name": "Scroll the browser page",
+      "description": "Scroll the page or a referenced scrollable element by a bounded pixel delta.",
+      "risk_level": "T0",
+      "permission_scopes": ["browser.page.read"],
+      "executor": "browser",
+      "timeout_ms": 30000,
+      "execution_policy": { "side_effects": "none", "max_attempts": 2 },
+      "progress_label": "Scrolling browser page",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "browser_session_id": { "type": "string", "minLength": 8, "maxLength": 160 },
+          "preview_session_id": { "type": "string", "pattern": "^preview_[A-Za-z0-9-]+$", "maxLength": 160 },
+          "delta_x": { "type": "integer", "minimum": -5000, "maximum": 5000, "default": 0 },
+          "delta_y": { "type": "integer", "minimum": -5000, "maximum": 5000, "default": 0 },
+          "ref": { "type": "string", "pattern": "^@e[1-9][0-9]{0,3}$" }
+        },
+        "anyOf": [{ "required": ["browser_session_id"] }, { "required": ["preview_session_id"] }],
+        "additionalProperties": false
+      }
+    },
+    {
+      "id": "browser_select",
+      "kind": "tool",
+      "name": "Select a browser dropdown option",
+      "description": "Choose an option in a referenced select control and dispatch input and change events.",
+      "risk_level": "T2",
+      "permission_scopes": ["browser.page.input"],
+      "executor": "browser",
+      "timeout_ms": 30000,
+      "execution_policy": { "side_effects": "external_mutation", "max_attempts": 1 },
+      "progress_label": "Selecting browser option",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "browser_session_id": { "type": "string", "minLength": 8, "maxLength": 160 },
+          "preview_session_id": { "type": "string", "pattern": "^preview_[A-Za-z0-9-]+$", "maxLength": 160 },
+          "ref": { "type": "string", "pattern": "^@e[1-9][0-9]{0,3}$" },
+          "value": { "type": "string", "maxLength": 1000 },
+          "include_snapshot": { "type": "boolean", "default": true },
+          "snapshot_max_chars": { "type": "integer", "minimum": 1000, "maximum": 50000, "default": 8000 }
+        },
+        "anyOf": [{ "required": ["browser_session_id", "ref", "value"] }, { "required": ["preview_session_id", "ref", "value"] }],
+        "additionalProperties": false
+      }
+    },
+    {
+      "id": "browser_wait_for",
+      "kind": "tool",
+      "name": "Wait for a browser condition",
+      "description": "Wait until visible text, a selector, a URL fragment, page load, or network idle is observed. Returns a fresh snapshot by default.",
+      "risk_level": "T0",
+      "permission_scopes": ["browser.page.read"],
+      "executor": "browser",
+      "timeout_ms": 60000,
+      "execution_policy": { "side_effects": "none", "max_attempts": 2 },
+      "progress_label": "Waiting for browser page",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "browser_session_id": { "type": "string", "minLength": 8, "maxLength": 160 },
+          "preview_session_id": { "type": "string", "pattern": "^preview_[A-Za-z0-9-]+$", "maxLength": 160 },
+          "text": { "type": "string", "maxLength": 1000 },
+          "selector": { "type": "string", "maxLength": 1000 },
+          "url": { "type": "string", "maxLength": 2048 },
+          "loaded": { "type": "boolean" },
+          "network_idle": { "type": "boolean" },
+          "timeout_ms": { "type": "integer", "minimum": 100, "maximum": 60000, "default": 10000 },
+          "idle_ms": { "type": "integer", "minimum": 100, "maximum": 10000, "default": 500 },
+          "include_snapshot": { "type": "boolean", "default": true },
+          "snapshot_max_chars": { "type": "integer", "minimum": 1000, "maximum": 50000, "default": 8000 }
+        },
+        "anyOf": [{ "required": ["browser_session_id"] }, { "required": ["preview_session_id"] }],
+        "additionalProperties": false
+      }
+    },
+    {
+      "id": "browser_tabs",
+      "kind": "tool",
+      "name": "List browser tabs",
+      "description": "List the tabs owned by this task's browser session. Tabs from other tasks are never exposed.",
+      "risk_level": "T0",
+      "permission_scopes": ["browser.page.read"],
+      "executor": "browser",
+      "timeout_ms": 30000,
+      "execution_policy": { "side_effects": "none", "max_attempts": 2 },
+      "progress_label": "Listing browser tabs",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "browser_session_id": { "type": "string", "minLength": 8, "maxLength": 160 },
+          "preview_session_id": { "type": "string", "pattern": "^preview_[A-Za-z0-9-]+$", "maxLength": 160 }
+        },
+        "anyOf": [{ "required": ["browser_session_id"] }, { "required": ["preview_session_id"] }],
+        "additionalProperties": false
+      }
+    },
+    {
+      "id": "browser_switch_tab",
+      "kind": "tool",
+      "name": "Switch browser tab",
+      "description": "Make one tab owned by this task's browser session active.",
+      "risk_level": "T1",
+      "permission_scopes": ["browser.page.interact"],
+      "executor": "browser",
+      "timeout_ms": 30000,
+      "execution_policy": { "side_effects": "none", "max_attempts": 2 },
+      "progress_label": "Switching browser tab",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "browser_session_id": { "type": "string", "minLength": 8, "maxLength": 160 },
+          "preview_session_id": { "type": "string", "pattern": "^preview_[A-Za-z0-9-]+$", "maxLength": 160 },
+          "tab_id": { "type": "string", "minLength": 1, "maxLength": 160 }
+        },
+        "anyOf": [{ "required": ["browser_session_id", "tab_id"] }, { "required": ["preview_session_id", "tab_id"] }],
+        "additionalProperties": false
+      }
+    },
+    {
+      "id": "browser_new_tab",
+      "kind": "tool",
+      "name": "Open a browser tab",
+      "description": "Open a new task-owned tab in the current browser session and make it active.",
+      "risk_level": "T1",
+      "permission_scopes": ["browser.public.navigate"],
+      "executor": "browser",
+      "timeout_ms": 60000,
+      "execution_policy": { "side_effects": "none", "max_attempts": 2 },
+      "progress_label": "Opening browser tab",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "browser_session_id": { "type": "string", "minLength": 8, "maxLength": 160 },
+          "url": { "type": "string", "minLength": 8, "maxLength": 2048 }
+        },
+        "required": ["browser_session_id", "url"],
+        "additionalProperties": false
+      }
+    },
+    {
+      "id": "browser_close_tab",
+      "kind": "tool",
+      "name": "Close a browser tab",
+      "description": "Close one task-owned tab. Use browser_close for the last tab or the whole session.",
+      "risk_level": "T1",
+      "permission_scopes": ["browser.page.interact"],
+      "executor": "browser",
+      "timeout_ms": 30000,
+      "execution_policy": { "side_effects": "none", "max_attempts": 2 },
+      "progress_label": "Closing browser tab",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "browser_session_id": { "type": "string", "minLength": 8, "maxLength": 160 },
+          "tab_id": { "type": "string", "minLength": 1, "maxLength": 160 }
+        },
+        "required": ["browser_session_id", "tab_id"],
+        "additionalProperties": false
+      }
+    },
+    {
+      "id": "browser_back",
+      "kind": "tool",
+      "name": "Go back in browser history",
+      "description": "Navigate one step back in the selected browser session.",
+      "risk_level": "T1",
+      "permission_scopes": ["browser.public.navigate"],
+      "executor": "browser",
+      "timeout_ms": 30000,
+      "execution_policy": { "side_effects": "none", "max_attempts": 2 },
+      "progress_label": "Going back in browser",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "browser_session_id": { "type": "string", "minLength": 8, "maxLength": 160 },
+          "preview_session_id": { "type": "string", "pattern": "^preview_[A-Za-z0-9-]+$", "maxLength": 160 }
+        },
+        "anyOf": [{ "required": ["browser_session_id"] }, { "required": ["preview_session_id"] }],
+        "additionalProperties": false
+      }
+    },
+    {
+      "id": "browser_reload",
+      "kind": "tool",
+      "name": "Reload the current browser page",
+      "description": "Reload the current task-owned browser page without changing its registered navigation policy.",
+      "risk_level": "T0",
+      "permission_scopes": ["browser.page.read"],
+      "executor": "browser",
+      "timeout_ms": 30000,
+      "execution_policy": { "side_effects": "none", "max_attempts": 2 },
+      "progress_label": "Reloading browser page",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "browser_session_id": { "type": "string", "minLength": 8, "maxLength": 160 },
+          "preview_session_id": { "type": "string", "pattern": "^preview_[A-Za-z0-9-]+$", "maxLength": 160, "description": "Opaque registered local Preview Session. Resolved to its root owner Task before routing." }
+        },
+        "anyOf": [{ "required": ["browser_session_id"] }, { "required": ["preview_session_id"] }],
+        "additionalProperties": false
+      }
+    },
+    {
+      "id": "browser_screenshot",
+      "kind": "tool",
+      "name": "Capture bounded browser evidence",
+      "description": "Capture the visible page as bounded task evidence. Returns an opaque evidence reference, never unbounded base64.",
+      "risk_level": "T0",
+      "permission_scopes": ["browser.page.read"],
+      "executor": "browser",
+      "timeout_ms": 30000,
+      "execution_policy": { "side_effects": "none", "max_attempts": 2 },
+      "progress_label": "Capturing browser evidence",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "browser_session_id": { "type": "string", "minLength": 8, "maxLength": 160 },
+          "preview_session_id": { "type": "string", "pattern": "^preview_[A-Za-z0-9-]+$", "maxLength": 160, "description": "Opaque registered local Preview Session. Resolved to its root owner Task before routing." }
+        },
+        "anyOf": [{ "required": ["browser_session_id"] }, { "required": ["preview_session_id"] }],
+        "additionalProperties": false
+      }
+    },
+    {
+      "id": "browser_console",
+      "kind": "tool",
+      "name": "Read bounded browser console output",
+      "description": "Return the latest bounded, credential-redacted console messages for the selected browser session.",
+      "risk_level": "T0",
+      "permission_scopes": ["browser.page.read"],
+      "executor": "browser",
+      "timeout_ms": 30000,
+      "execution_policy": { "side_effects": "none", "max_attempts": 2 },
+      "progress_label": "Reading browser console",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "browser_session_id": { "type": "string", "minLength": 8, "maxLength": 160 },
+          "preview_session_id": { "type": "string", "pattern": "^preview_[A-Za-z0-9-]+$", "maxLength": 160, "description": "Opaque registered local Preview Session. Resolved to its root owner Task before routing." }
+        },
+        "anyOf": [{ "required": ["browser_session_id"] }, { "required": ["preview_session_id"] }],
+        "additionalProperties": false
+      }
+    },
+    {
+      "id": "browser_network_failures",
+      "kind": "tool",
+      "name": "Read failed browser requests",
+      "description": "Return the latest bounded, credential-redacted failed requests for the selected browser session.",
+      "risk_level": "T0",
+      "permission_scopes": ["browser.page.read"],
+      "executor": "browser",
+      "timeout_ms": 30000,
+      "execution_policy": { "side_effects": "none", "max_attempts": 2 },
+      "progress_label": "Reading failed browser requests",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "browser_session_id": { "type": "string", "minLength": 8, "maxLength": 160 },
+          "preview_session_id": { "type": "string", "pattern": "^preview_[A-Za-z0-9-]+$", "maxLength": 160, "description": "Opaque registered local Preview Session. Resolved to its root owner Task before routing." }
+        },
+        "anyOf": [{ "required": ["browser_session_id"] }, { "required": ["preview_session_id"] }],
+        "additionalProperties": false
+      }
+    },
+    {
+      "id": "browser_set_viewport",
+      "kind": "tool",
+      "name": "Set browser viewport",
+      "description": "Switch the task-owned browser between bounded desktop and mobile viewport modes.",
+      "risk_level": "T0",
+      "permission_scopes": ["browser.page.read"],
+      "executor": "browser",
+      "timeout_ms": 30000,
+      "execution_policy": { "side_effects": "none", "max_attempts": 2 },
+      "progress_label": "Changing browser viewport",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "browser_session_id": { "type": "string", "minLength": 8, "maxLength": 160 },
+          "preview_session_id": { "type": "string", "pattern": "^preview_[A-Za-z0-9-]+$", "maxLength": 160, "description": "Opaque registered local Preview Session. Resolved to its root owner Task before routing." },
+          "mode": { "type": "string", "enum": ["desktop", "mobile"] }
+        },
+        "anyOf": [{ "required": ["browser_session_id", "mode"] }, { "required": ["preview_session_id", "mode"] }],
+        "additionalProperties": false
+      }
+    },
+    {
+      "id": "browser_pause",
+      "kind": "tool",
+      "name": "Pause for user takeover",
+      "description": "Reveal the browser so the user can take over (sign in, complete a captcha, approve a payment). Task actions are blocked until browser_resume.",
+      "risk_level": "T0",
+      "permission_scopes": ["browser.page.interact"],
+      "executor": "browser",
+      "timeout_ms": 30000,
+      "execution_policy": { "side_effects": "none", "max_attempts": 2 },
+      "progress_label": "Handing browser to user",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "browser_session_id": { "type": "string", "minLength": 8, "maxLength": 160 },
+          "preview_session_id": { "type": "string", "pattern": "^preview_[A-Za-z0-9-]+$", "maxLength": 160 }
+        },
+        "anyOf": [{ "required": ["browser_session_id"] }, { "required": ["preview_session_id"] }],
+        "additionalProperties": false
+      }
+    },
+    {
+      "id": "browser_resume",
+      "kind": "tool",
+      "name": "Resume task control",
+      "description": "Resume task control after the user finishes interacting with the browser.",
+      "risk_level": "T0",
+      "permission_scopes": ["browser.page.interact"],
+      "executor": "browser",
+      "timeout_ms": 30000,
+      "execution_policy": { "side_effects": "none", "max_attempts": 2 },
+      "progress_label": "Resuming browser control",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "browser_session_id": { "type": "string", "minLength": 8, "maxLength": 160 },
+          "preview_session_id": { "type": "string", "pattern": "^preview_[A-Za-z0-9-]+$", "maxLength": 160 }
+        },
+        "anyOf": [{ "required": ["browser_session_id"] }, { "required": ["preview_session_id"] }],
+        "additionalProperties": false
+      }
+    },
+    {
+      "id": "browser_close",
+      "kind": "tool",
+      "name": "Close a browser session",
+      "description": "Close the selected isolated or user-visible browser session and release its task-scoped automation connection.",
+      "risk_level": "T0",
+      "permission_scopes": ["browser.session.close"],
+      "executor": "browser",
+      "timeout_ms": 30000,
+      "execution_policy": { "side_effects": "none", "max_attempts": 2 },
+      "progress_label": "Closing browser session",
+      "input_schema": {
+        "type": "object",
+        "properties": { "browser_session_id": { "type": "string", "minLength": 8, "maxLength": 120 } },
+        "required": ["browser_session_id"],
+        "additionalProperties": false
+      }
+    }
+  ],
+  "metadata": {
+    "session_isolation": "per-task",
+    "user_browser_profile": "my-mate-dedicated",
+    "raw_cdp_exposed": false,
+    "snapshot_source": "cdp-accessibility-tree",
+    "interaction_grants": "per-task-per-origin"
+  }
+}

@@ -1,0 +1,28 @@
+{
+  "instance_id": "local-js-missing-branch",
+  "problem_statement": "classify(n) in src/classify.js returns 'positive' for 0. It must return 'zero' for 0, 'negative' for negative numbers and 'positive' otherwise. Existing behaviour for non-zero numbers must not change.",
+  "test_command": [
+    "node",
+    "--test",
+    "{tests}"
+  ],
+  "fail_to_pass": [
+    "test/zero.test.js"
+  ],
+  "pass_to_pass": [
+    "test/basic.test.js"
+  ],
+  "fixture_files": {
+    "src/classify.js": "function classify(n) {\n  if (n < 0) return 'negative';\n  return 'positive';\n}\nmodule.exports = { classify };\n",
+    "test/zero.test.js": "const test = require('node:test');\nconst assert = require('node:assert/strict');\nconst { classify } = require('../src/classify.js');\ntest('zero', () => { assert.equal(classify(0), 'zero'); });\n",
+    "test/basic.test.js": "const test = require('node:test');\nconst assert = require('node:assert/strict');\nconst { classify } = require('../src/classify.js');\ntest('basic', () => { assert.equal(classify(-2), 'negative'); assert.equal(classify(5), 'positive'); });\n"
+  },
+  "reference_operations": [
+    {
+      "kind": "replace",
+      "path": "src/classify.js",
+      "old_text": "  return 'positive';",
+      "new_text": "  if (n === 0) return 'zero';\n  return 'positive';"
+    }
+  ]
+}
