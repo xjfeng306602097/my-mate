@@ -7204,6 +7204,53 @@ paths:
             application/json:
               schema: { $ref: "#/components/schemas/McpServer" }
 
+  /api/registry/mcp-servers/{serverId}/oauth:
+    get:
+      operationId: getRegistryMcpServersByServerIdOauth
+      tags: [Agents]
+      summary: Report whether an MCP connector holds OAuth credentials
+      parameters:
+        - in: path
+          name: serverId
+          required: true
+          schema: { type: string }
+      responses:
+        "200":
+          description: OAuth status
+          content:
+            application/json:
+              schema: { type: object, additionalProperties: true }
+    delete:
+      operationId: deleteRegistryMcpServersByServerIdOauth
+      tags: [Agents]
+      summary: Revoke and remove MCP connector OAuth credentials
+      parameters:
+        - in: path
+          name: serverId
+          required: true
+          schema: { type: string }
+      responses:
+        "200":
+          description: OAuth credentials revoked
+          content:
+            application/json:
+              schema: { type: object, additionalProperties: true }
+  /api/registry/mcp-servers/{serverId}/oauth/start:
+    post:
+      operationId: postRegistryMcpServersByServerIdOauthStart
+      tags: [Agents]
+      summary: Start OAuth authorization (PKCE) for a Streamable HTTP MCP connector
+      parameters:
+        - in: path
+          name: serverId
+          required: true
+          schema: { type: string }
+      responses:
+        "200":
+          description: Authorization URL or already authorized
+          content:
+            application/json:
+              schema: { type: object, additionalProperties: true }
   /api/registry/mcp-servers/{serverId}/enable:
     post:
       operationId: postRegistryMcpServersByServerIdEnable

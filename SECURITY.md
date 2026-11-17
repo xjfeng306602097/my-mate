@@ -128,3 +128,36 @@ Secret scanning does not inspect screenshot pixels or prove the absence of
 personal data. Review images, generated evidence and any release attachments
 separately; runtime profiles and private configuration are excluded from source
 distribution.
+
+## Capability plugins
+
+Plugins shipped in the repository `plugins/` directory (`builtin:<id>` entrypoints,
+source `bundled`) are manifest-only and run inside the Control Plane process.
+Every other plugin (data directory, `MY_MATE_PLUGIN_DIRS`) must additionally be
+listed in `MY_MATE_TRUSTED_CONTROL_PLANE_PLUGIN_IDS` to load, and its entrypoint
+always runs out-of-process:
+
+- One child Node process per plugin, launched through `wrapNativeLaunch`
+  (Windows Job Object; fails closed where native execution is disabled), with
+  a scrubbed environment: only `PATH`, temp, locale/timezone variables and an
+  explicit allowlist. Provider secrets and `MY_MATE_*` variables are not passed.
+- When the Node runtime supports the permission model (`--permission` or
+  `--experimental-permission`), the child gets `--allow-fs-read` for the plugin
+  directory only and `--allow-fs-write` for `<data>/plugin-data/<plugin id>` only;
+  child processes and workers are denied. If the runtime lacks the flag, the
+  plugin still runs isolated and env-scrubbed, and an audit warning is logged
+  that filesystem confinement is unavailable. Node 22.12 provides
+  `--experimental-permission`; this is a best-effort guardrail, not a hardened
+  sandbox, so only trust plugins you would run as your user.
+- Protocol: newline-delimited JSON-RPC over stdio (`initialize`, `invoke`,
+  `shutdown`). Requests time out (default 30 s, the process is killed), messages
+  are capped at 1 MiB (oversize kills the process), concurrency is capped per
+  plugin, and calls for capabilities not granted by the manifest are refused.
+  Plugins have no store access; the only host callback is `host.log`, and any
+  other host method is denied.
+- A crash marks the plugin degraded and restarts it on demand with exponential
+  backoff; three crashes open the circuit and the plugin stays disabled until
+  discovery reloads.
+- `MY_MATE_PLUGIN_INPROCESS=1` loads third-party plugins in-process without
+  isolation. It is a development aid, logged on use, and refused (the plugin
+  fails to load) when `NODE_ENV=production`.

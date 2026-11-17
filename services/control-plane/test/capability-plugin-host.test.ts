@@ -8,6 +8,10 @@ import { getCapabilityPluginHost } from "../src/plugin-host.js";
 import { createSession } from "../src/session-store.js";
 import { getJson, postJson, resetTestRoot, startTestServer, TEST_ROOT } from "./helpers.js";
 
+// These tests exercise in-process register()/context semantics (dev-only path). Out-of-process
+// behavior is covered by plugin-process.test.ts and plugin-host-isolation.test.ts.
+if (process.env.NODE_ENV !== "production") process.env.MY_MATE_PLUGIN_INPROCESS = "1";
+
 function writePlugin(root: string): void {
   const pluginRoot = path.join(root, "example-echo");
   fs.mkdirSync(pluginRoot, { recursive: true });

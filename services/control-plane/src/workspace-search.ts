@@ -204,8 +204,16 @@ export function matchText(text: string, regex: RegExp, args: WorkspaceSearchArgs
 export interface RunSearchInput {
   args: WorkspaceSearchArgs;
   walk: WalkOptions;
-  /** Set only when no per-path scope restrictions apply (rg cannot enforce them). */
+  /** ripgrep binary; its results are filtered through walk.canTraverse/canRead. */
   rgPath?: string | null;
+}
+
+function scopeAllowsRipgrepResult(file: string, walk: WalkOptions): boolean {
+  const segments = file.split("/");
+  for (let index = 1; index < segments.length; index += 1) {
+    if (!walk.canTraverse(segments.slice(0, index).join("/"))) return false;
+  }
+  return walk.canRead(file);
 }
 
 export async function runWorkspaceSearch(input: RunSearchInput): Promise<Record<string, unknown>> {
@@ -228,6 +236,9 @@ export async function runWorkspaceSearch(input: RunSearchInput): Promise<Record<
       includeIgnored: input.walk.includeIgnored, tick: input.walk.tick });
     if (found) {
       for (const [file, entry] of found) {
+        // rg does not know agent scopes or sensitive-path denials; apply the same
+        // traverse/read policy as the JS walk before any match is counted or returned.
+        if (!scopeAllowsRipgrepResult(file, input.walk)) continue;
         if (mode === "count") { produced += 1; if (produced > offset && counts.length < limit) counts.push({ path: file, count: entry.count }); }
         else if (mode === "files_with_matches") { produced += 1; if (produced > offset && matchedFiles.length < limit) matchedFiles.push(file); }
         else for (const hit of entry.hits) { produced += 1; if (produced > offset && hits.length < limit) hits.push(hit); }

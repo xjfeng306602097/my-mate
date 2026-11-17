@@ -116,3 +116,27 @@ test("walk skips symlinks escaping the workspace", async () => {
   const g = await runWorkspaceGlob({ patterns: ["**/*.txt"], walk: walk(root) });
   assert.deepEqual(g.files, []);
 });
+
+test("rg results obey scope traverse/read policy like the JS walk", async (t) => {
+  const rg = resolveRipgrepPath();
+  if (!rg) { t.skip("ripgrep unavailable"); return; }
+  const root = fixture();
+  fs.writeFileSync(path.join(root, ".env"), "FOO_SECRET=foo\n");
+  try {
+    const policy = {
+      canTraverse: (p: string) => !p.startsWith("src"),
+      canRead: (p: string) => p !== ".env" && !p.startsWith("src/"),
+    };
+    const raw = { pattern: "foo", case_insensitive: true, output_mode: "content" };
+    const viaRg = await runWorkspaceSearch({ args: normalizeSearchArgs(raw), walk: walk(root, root, policy), rgPath: rg });
+    const viaJs = await runWorkspaceSearch({ args: normalizeSearchArgs(raw), walk: walk(root, root, policy) });
+    assert.equal(viaRg.engine, "ripgrep");
+    const text = JSON.stringify(viaRg);
+    assert.doesNotMatch(text, /FOO_SECRET/);
+    assert.doesNotMatch(text, /src\//);
+    const paths = (result: Record<string, unknown>) => (result.results as Array<{ path: string }>).map((hit) => hit.path).sort();
+    assert.deepEqual(paths(viaRg), paths(viaJs));
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});

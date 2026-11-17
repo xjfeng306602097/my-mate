@@ -234,6 +234,40 @@ jobs:
           if-no-files-found: warn
           retention-days: 14
 
+  headless-smoke:
+    name: Headless exec smoke (keyless, offline)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22.12.0
+          cache: npm
+          cache-dependency-path: |
+            packages/execution-runtime/package-lock.json
+            packages/shared-types/package-lock.json
+            services/control-plane/package-lock.json
+            apps/cli/package-lock.json
+      - name: Install dependencies
+        run: |
+          npm ci --prefix packages/execution-runtime
+          npm ci --prefix packages/shared-types
+          npm ci --prefix services/control-plane
+          npm ci --prefix apps/cli
+      - name: Run headless smoke (builds protocol and CLI; no Docker, no provider keys)
+        run: npm run smoke:headless
+      - name: Run headless smoke direct to Control Plane (includes workspace hooks)
+        run: HEADLESS_SMOKE_SKIP_BUILD=1 node scripts/headless-smoke.mjs --direct
+      - name: Upload smoke evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: headless-smoke-${{ github.sha }}
+          path: output/headless-smoke/
+          if-no-files-found: warn
+          retention-days: 7
+
   verify:
     runs-on: ubuntu-latest
     timeout-minutes: 30

@@ -894,8 +894,8 @@ export async function searchConversationWorkspace(input: {
   try {
     return await runWorkspaceSearch({
       args: searchArgs,
-      // rg cannot enforce per-path agent scopes; only use it for the unrestricted default scope.
-      rgPath: input.workspaceScopes ? null : resolveRipgrepPath(),
+      // rg results are filtered through the same canTraverse/canRead scope policy as the walk.
+      rgPath: resolveRipgrepPath(),
       walk: {
         root, startAbsolute: start, includeIgnored: explicitlySearchingIgnoredDirectory, tick: assertSearchActive,
         canTraverse: (relative) => workspacePathCanTraverse(relative, scopes),

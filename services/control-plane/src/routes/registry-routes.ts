@@ -6,6 +6,7 @@ import { disableSkill, getSkill, listSkills, upsertSkill } from "../registry-sto
 import { getActiveWorkspaceId } from "../request-security.js";
 import { getCapabilityPluginHost } from "../plugin-host.js";
 import { getMcpHost } from "../mcp-host.js";
+import { registerMcpOAuthRoutes } from "./mcp-oauth-routes.js";
 import { listMcpConnectorPresets } from "../mcp-connector-presets.js";
 import { getMcpServer, listMcpServers, publicMcpServer, upsertMcpServer, type UpsertMcpServerInput } from "../mcp-server-store.js";
 import { disableProviderConnection, enableProviderConnection, getProviderConnection, listProviderConnections, providerConnectionStatus, recordProviderConnectionVerification, upsertProviderConnection } from "../provider-connection-store.js";
@@ -142,6 +143,8 @@ export function registerRegistryRoutes(app: Express, dependencies: RegistryRoute
     pluginHost: getCapabilityPluginHost(),
     getSingleParam,
   });
+
+  registerMcpOAuthRoutes(app);
 
   app.get("/api/registry/mcp-connector-presets", (_req: Request, res: Response) => {
     return res.json({ items: listMcpConnectorPresets() });

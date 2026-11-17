@@ -56,3 +56,7 @@ reviewed for private data before being shared.
 Contributions are made under the repository's [MIT License](LICENSE). Please
 keep discussion respectful and report security issues privately using
 [SECURITY](SECURITY.md).
+
+## Headless smoke
+
+`npm run smoke:headless` boots a real Control Plane and drives one `my-mate exec` turn against a scripted local mock model (no API keys, no Docker, no network). It checks project-instruction injection, search/glob/apply_patch/read tools, the PostToolUse hook and secret hygiene, then writes evidence to `output/headless-smoke/`. Run it after changes to the conversation loop, tools, hooks or the CLI.

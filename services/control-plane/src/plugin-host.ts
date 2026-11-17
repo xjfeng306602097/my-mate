@@ -11,10 +11,13 @@ import {
   type CapabilityKind,
   type ToolExecutionPolicyInput,
   type CapabilityToolHandler,
+  CapabilityToolError,
 } from "./capability-registry.js";
 import { DATA_DIR, REPO_ROOT } from "./config.js";
 import type { ConversationActionRiskLevel } from "./types.js";
 import { getBundledPluginModule } from "./bundled-plugins.js";
+import { PluginProcess, PluginRpcError } from "./plugin-runtime/process.js";
+import { resolveThirdPartyExecution } from "./plugin-runtime/policy.js";
 
 const require = createRequire(import.meta.url);
 const MANIFEST_NAME = "my-mate.plugin.json";
@@ -434,6 +437,45 @@ export class CapabilityPluginHost {
     }
   }
 
+  /** Third-party plugins run in an isolated child process; register() mirrors the manifest and proxies calls over JSON-RPC. */
+  private createOutOfProcessModule(plugin: DiscoveredPlugin, entrypoint: string): Partial<CapabilityPluginModule> {
+    const pluginId = plugin.manifest.id;
+    const proc = new PluginProcess({
+      pluginId,
+      pluginDir: plugin.rootPath,
+      dataDir: path.join(DATA_DIR, "plugin-data", pluginId),
+      entrypoint,
+      manifest: plugin.manifest as unknown as Record<string, unknown>,
+      grantedCapabilities: plugin.manifest.capabilities.map((c) => c.id),
+      audit: (note) => console.warn(note),
+    });
+    const generation = plugin.generation + 1;
+    return {
+      register: (context) => {
+        for (const capability of plugin.manifest.capabilities) {
+          if (capability.kind === "tool" && capability.input_schema) {
+            context.registerTool(capability.id, async ({ arguments: input }) => {
+              try {
+                return await proc.invoke(capability.id, input);
+              } catch (error) {
+                if (error instanceof PluginRpcError) throw new CapabilityToolError(error.code, error.message);
+                throw error;
+              }
+            });
+          } else {
+            context.registerCapability(capability.id);
+          }
+        }
+        void proc.ensureStarted().catch((error: Error) => {
+          if (plugin.generation !== generation || !plugin.loaded) return;
+          this.unload(plugin);
+          plugin.error = `Plugin ${pluginId} failed to start: ${error.message}`;
+        });
+        return () => { void proc.shutdown(); };
+      },
+    };
+  }
+
   ensureDiscovered(): void {
     if (!this.discovered) this.discover();
   }
@@ -548,8 +590,12 @@ export class CapabilityPluginHost {
         if (!realRelative || realRelative.startsWith("..") || path.isAbsolute(realRelative)) {
           throw new Error(`Plugin ${pluginId} entrypoint escapes its plugin directory.`);
         }
-        delete require.cache[realEntrypoint];
-        moduleValue = require(realEntrypoint) as Partial<CapabilityPluginModule>;
+        if (resolveThirdPartyExecution() === "inprocess") {
+          delete require.cache[realEntrypoint];
+          moduleValue = require(realEntrypoint) as Partial<CapabilityPluginModule>;
+        } else {
+          moduleValue = this.createOutOfProcessModule(plugin, realRelative);
+        }
       }
       if (typeof moduleValue.register !== "function") {
         throw new Error(`Plugin ${pluginId} must export register(context).`);

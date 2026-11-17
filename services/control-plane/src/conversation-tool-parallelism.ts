@@ -16,6 +16,8 @@ const PARALLEL_READ_TOOL_NAMES: ReadonlySet<string> = new Set([
   "dag_status", "subagent_list", "agent_list", "agent_team_list", "agent_capabilities", "provider_model_search", "schedule_list",
   "system_clock_read", "system_host_info", "system_hardware_info", "system_storage_info",
 ]);
+/** Per-connector MCP resource/prompt read tools (see mcp-host registerResourcePromptTools). */
+const MCP_READ_TOOL_PREFIX = /^mcp_(?:resource_(?:list|read)|prompt_(?:list|get))_/u;
 const WEB_READ_TOOL_NAMES: ReadonlySet<string> = new Set(["web_fetch", "web_search"]);
 
 function toolConcurrencyLimit(envName: string, fallback: number): number {
@@ -65,7 +67,7 @@ export function segmentToolCalls(calls: ConversationToolCall[], parallelSafe: (c
 }
 
 export function parallelReadPredicate(input: { asksHuman: boolean; allowed: Set<string> | null; ceiling: Set<string> | null }): (call: ConversationToolCall) => boolean {
-  return (call) => !input.asksHuman && PARALLEL_READ_TOOL_NAMES.has(call.name) && (!input.allowed || input.allowed.has(call.name));
+  return (call) => !input.asksHuman && (PARALLEL_READ_TOOL_NAMES.has(call.name) || MCP_READ_TOOL_PREFIX.test(call.name)) && (!input.allowed || input.allowed.has(call.name));
 }
 
 /** External sites keep two slots by default; purely local reads use the wider limit. */

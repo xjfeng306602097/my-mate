@@ -1,0 +1,1 @@
+{"schema_version":1,"id":"fixture-third-party","name":"Fixture","version":"1.0.0","description":"fixture","runtime":"control-plane","entrypoint":"index.cjs","capabilities":[]}
