@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
+import { readdirSync, readFileSync } from "node:fs";
 import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
@@ -7,6 +7,18 @@ import { stripMessageReasoningContent } from "../src/session-message-store.js";
 import type { SessionMessageRecord } from "../src/types.js";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
+
+/** createApp is a composition root; its routes and helpers live in these modules. */
+function appCompositionSource(): string {
+  const src = path.join(here, "..", "src");
+  const files = [path.join(src, "app.ts")];
+  for (const dir of ["routes", "app-helpers", "app-context"]) {
+    for (const name of readdirSync(path.join(src, dir)).filter((file) => file.endsWith(".ts")).sort()) {
+      files.push(path.join(src, dir, name));
+    }
+  }
+  return files.map((file) => readFileSync(file, "utf8")).join("\n");
+}
 
 function message(content: Record<string, unknown>): SessionMessageRecord {
   return {
@@ -53,7 +65,7 @@ test("stripMessageReasoningContent returns the same reference when there is noth
 });
 
 test("app.js projection strips reasoning_content at the session detail and SSE snapshot boundaries", () => {
-  const appSource = readFileSync(path.join(here, "..", "src", "app.ts"), "utf8");
+  const appSource = appCompositionSource();
   // The helper must be wired into the outbound projection, not the store read
   // path (listSessionMessages stays reasoning-preserving for the provider).
   assert.match(appSource, /stripMessageReasoningContent/);
@@ -72,9 +84,9 @@ test("app.js projection strips reasoning_content at the session detail and SSE s
 });
 
 test("long-task hot paths keep message accounting incremental and resume iterative", () => {
-  const appSource = readFileSync(path.join(here, "..", "src", "app.ts"), "utf8");
+  const appSource = appCompositionSource();
   const runtimeSource = readFileSync(path.join(here, "..", "src", "conversation-usage-accounting.ts"), "utf8");
-  assert.match(appSource, /import \{ buildLongTaskRuntimeState \} from "\.\/conversation-usage-accounting\.js"/u);
+  assert.match(appSource, /import \{ buildLongTaskRuntimeState \} from "\.\.?\/conversation-usage-accounting\.js"/u);
   assert.doesNotMatch(runtimeSource, /listSessionMessages\s*\(/u);
   assert.match(runtimeSource, /prior\?\.cumulative_input_tokens/u);
   assert.match(runtimeSource, /providerTurn\?\.evidence/u);
