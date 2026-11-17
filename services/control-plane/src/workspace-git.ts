@@ -1,4 +1,5 @@
 import { execFile } from "node:child_process";
+import { spawnIsolated } from "./spawn-isolated.js";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -41,7 +42,7 @@ function isolationPaths(): { config: string; hooks: string } {
 async function git(root: string, args: string[]): Promise<string> {
   const isolation = isolationPaths();
   const safeRoot = root.replaceAll("\\", "/");
-  const { stdout } = await execFileAsync("git", [
+  const gitArgs = [
     "-c", `safe.directory=${safeRoot}`,
     "-c", "core.fsmonitor=false",
     "-c", `core.hooksPath=${isolation.hooks}`,
@@ -49,7 +50,8 @@ async function git(root: string, args: string[]): Promise<string> {
     "-c", "protocol.allow=never",
     "--no-pager",
     ...args,
-  ], {
+  ];
+  const gitOptions = {
     cwd: root,
     timeout: TIMEOUT_MS,
     maxBuffer: 8 * 1024 * 1024,
@@ -65,7 +67,14 @@ async function git(root: string, args: string[]): Promise<string> {
       GIT_PAGER: "cat",
       LC_ALL: "C",
     },
-  });
+  };
+  if (process.platform === "win32") {
+    // Trusted client binary: Job Object containment (see spawn-isolated.ts).
+    const result = await spawnIsolated("git", gitArgs, { cwd: root, env: gitOptions.env, timeoutMs: TIMEOUT_MS, maxBuffer: gitOptions.maxBuffer, clientTool: true });
+    if (result.code !== 0 || result.timedOut) throw Object.assign(new Error(result.stderr.trim() || "git failed"), { code: result.timedOut ? "ETIMEDOUT" : result.code, stderr: result.stderr });
+    return result.stdout;
+  }
+  const { stdout } = await execFileAsync("git", gitArgs, gitOptions);
   return stdout;
 }
 

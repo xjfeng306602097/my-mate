@@ -52,7 +52,123 @@ export function orderedProviderToolDefinitions(
   return definitions.sort((left, right) => order.get(left.name)! - order.get(right.name)!);
 }
 
+/**
+ * Protocol-tagged provider reasoning, stored verbatim so it can be replayed
+ * unmodified. Anthropic: `thinking` (with signature) / `redacted_thinking`.
+ * OpenAI Responses: `reasoning` items (id, summary, encrypted_content).
+ */
+export interface ReasoningBlock {
+  protocol: "anthropic-messages" | "openai-responses";
+  block: Record<string, unknown>;
+}
+
+export interface ProviderReasoningSettings {
+  /** Anthropic: `enabled` (needs budget_tokens) or `adaptive`. */
+  thinkingType?: "enabled" | "adaptive";
+  budgetTokens?: number;
+  effort?: string;
+  summary?: string;
+}
+
+/**
+ * Opt-in via connection `metadata.reasoning` (object or `true`):
+ * `{ type?: "enabled"|"adaptive", budget_tokens?: number, effort?: string, summary?: string }`.
+ */
+export function resolveReasoningSettings(
+  connection: Pick<ProviderConnectionRecord, "metadata">,
+): ProviderReasoningSettings | null {
+  const raw = isPlainObject(connection.metadata) ? connection.metadata.reasoning : undefined;
+  if (raw === true) return {};
+  if (!isPlainObject(raw)) return null;
+  const budget = typeof raw.budget_tokens === "number" && Number.isInteger(raw.budget_tokens) && raw.budget_tokens >= 1024
+    ? raw.budget_tokens : undefined;
+  return {
+    ...(raw.type === "adaptive" ? { thinkingType: "adaptive" as const } : budget ? { thinkingType: "enabled" as const } : {}),
+    ...(budget ? { budgetTokens: budget } : {}),
+    ...(typeof raw.effort === "string" && raw.effort ? { effort: raw.effort } : {}),
+    ...(typeof raw.summary === "string" && raw.summary ? { summary: raw.summary } : {}),
+  };
+}
+
+/** Anthropic `thinking` request param, or undefined when off / not satisfiable. */
+export function anthropicThinkingParam(
+  settings: ProviderReasoningSettings | null,
+  maxTokens: number,
+): Record<string, unknown> | undefined {
+  if (!settings?.thinkingType) return undefined;
+  if (settings.thinkingType === "adaptive") return { type: "adaptive" };
+  const budget = Math.min(settings.budgetTokens || 0, maxTokens - 1);
+  return budget >= 1024 ? { type: "enabled", budget_tokens: budget } : undefined;
+}
+
+/** Stateless Responses reasoning round-trip params (spread into the request body). */
+export function openAiResponsesReasoningParams(settings: ProviderReasoningSettings | null): Record<string, unknown> {
+  if (!settings) return {};
+  const reasoning = {
+    ...(settings.effort ? { effort: settings.effort } : {}),
+    ...(settings.summary ? { summary: settings.summary } : {}),
+  };
+  return {
+    store: false,
+    include: ["reasoning.encrypted_content"],
+    ...(Object.keys(reasoning).length ? { reasoning } : {}),
+  };
+}
+
+/**
+ * Anthropic rejects a thinking-enabled request whose assistant tool_use turn
+ * lacks its original thinking block (e.g. a reconstructed checkpoint turn).
+ * Such histories must be sent with thinking disabled.
+ */
+export function anthropicThinkingReplayable(messages: ProviderConversationMessage[]): boolean {
+  return messages.every((message) => message.role !== "assistant" || !("toolCalls" in message) ||
+    (message.syntheticCheckpointReplay !== true && reasoningBlocksFor(message.reasoningBlocks, "anthropic-messages").length > 0));
+}
+
+export function readAnthropicReasoningBlocks(content: unknown[]): ReasoningBlock[] {
+  const toBlock = (block: Record<string, unknown>): ReasoningBlock => ({ protocol: "anthropic-messages", block });
+  return content.flatMap((raw): ReasoningBlock[] => {
+    if (!isPlainObject(raw)) return [];
+    if (raw.type === "thinking" && typeof raw.thinking === "string") {
+      return [{ protocol: "anthropic-messages" as const, block: { type: "thinking", thinking: raw.thinking, signature: typeof raw.signature === "string" ? raw.signature : "" } }];
+    }
+    if (raw.type === "redacted_thinking" && typeof raw.data === "string") {
+      return [{ protocol: "anthropic-messages" as const, block: { type: "redacted_thinking", data: raw.data } }];
+    }
+    return [];
+  });
+}
+
+export function readOpenAiReasoningItem(raw: unknown): ReasoningBlock | null {
+  if (!isPlainObject(raw) || raw.type !== "reasoning") return null;
+  return {
+    protocol: "openai-responses",
+    block: {
+      type: "reasoning",
+      ...(typeof raw.id === "string" ? { id: raw.id } : {}),
+      summary: Array.isArray(raw.summary) ? raw.summary : [],
+      ...(typeof raw.encrypted_content === "string" ? { encrypted_content: raw.encrypted_content } : {}),
+    },
+  };
+}
+
+export function reasoningBlocksFor(
+  blocks: ReasoningBlock[] | undefined,
+  protocol: ReasoningBlock["protocol"],
+): Array<Record<string, unknown>> {
+  return (blocks || []).filter((item) => item.protocol === protocol).map((item) => item.block);
+}
+
+export function parseStoredReasoningBlocks(value: unknown): ReasoningBlock[] {
+  if (!Array.isArray(value)) return [];
+  return value.flatMap((item) => isPlainObject(item) && isPlainObject(item.block) &&
+    (item.protocol === "anthropic-messages" || item.protocol === "openai-responses")
+    ? [{ protocol: item.protocol, block: item.block } as ReasoningBlock] : []);
+}
+
 export function readAnthropicText(body: unknown): {
+  reasoningBlocks?: ReasoningBlock[];
+  reasoningContent?: string;
   text: string;
   responseModel: string | null;
   inputTokens: number | null;
@@ -85,8 +201,12 @@ export function readAnthropicText(body: unknown): {
   const usage = value.usage && typeof value.usage === "object" && !Array.isArray(value.usage)
     ? value.usage as Record<string, unknown>
     : {};
+  const reasoningBlocks = readAnthropicReasoningBlocks(content);
+  const reasoningContent = reasoningBlocks.map((item) => String(item.block.thinking || "")).join("");
   return {
     text,
+    ...(reasoningBlocks.length ? { reasoningBlocks } : {}),
+    ...(reasoningContent ? { reasoningContent } : {}),
     responseModel: typeof value.model === "string" && value.model.trim() ? value.model.trim() : null,
     inputTokens: typeof usage.input_tokens === "number" ? usage.input_tokens : null,
     outputTokens: typeof usage.output_tokens === "number" ? usage.output_tokens : null,
@@ -166,9 +286,12 @@ export function readOpenAiResponse(body: unknown): ProviderRoundResult {
   const textParts: string[] = [];
   let refusal = false;
   const toolCalls: ConversationToolCall[] = [];
+  const reasoningBlocks: ReasoningBlock[] = [];
   for (const rawItem of output) {
     if (!rawItem || typeof rawItem !== "object" || Array.isArray(rawItem)) continue;
     const item = rawItem as Record<string, unknown>;
+    const reasoningItem = readOpenAiReasoningItem(item);
+    if (reasoningItem) reasoningBlocks.push(reasoningItem);
     if (item.type === "message") {
       const content = Array.isArray(item.content) ? item.content : [];
       for (const rawPart of content) {
@@ -225,6 +348,7 @@ export function readOpenAiResponse(body: unknown): ProviderRoundResult {
     reasoningTokens: typeof outputDetails.reasoning_tokens === "number" ? outputDetails.reasoning_tokens : null,
     finishReason,
     toolCalls,
+    ...(reasoningBlocks.length ? { reasoningBlocks } : {}),
   };
 }
 
@@ -379,6 +503,8 @@ export interface ProviderRoundResult {
   cacheWriteTokens?: number | null;
   reasoningTokens?: number | null;
   reasoningContent?: string;
+  /** Protocol-tagged reasoning blocks (Anthropic thinking / Responses reasoning items), replayed verbatim. */
+  reasoningBlocks?: ReasoningBlock[];
   /** DeepSeek thinking mode rejects forced tool_choice; remember this for later rounds. */
   requiredToolChoiceOmitted?: boolean;
   /**
@@ -467,7 +593,7 @@ export function anthropicCachedRequestParts(
   return { system: system ? [{ type: "text", text: system, cache_control: ephemeral }] : [], messages: cachedMessages };
 }
 
-export function anthropicMessages(messages: ProviderConversationMessage[], imageInput: Array<Record<string, unknown>> = []): Array<Record<string, unknown>> {
+export function anthropicMessages(messages: ProviderConversationMessage[], imageInput: Array<Record<string, unknown>> = [], options: { replayThinking?: boolean } = {}): Array<Record<string, unknown>> {
   return appendProviderImageInput(messages.map((message) => {
     if (message.role === "tool_results") {
       return {
@@ -484,6 +610,9 @@ export function anthropicMessages(messages: ProviderConversationMessage[], image
       return {
         role: "assistant",
         content: [
+          // Thinking blocks must precede tool_use, unmodified, while thinking is on.
+          ...(options.replayThinking && !message.syntheticCheckpointReplay
+            ? reasoningBlocksFor(message.reasoningBlocks, "anthropic-messages") : []),
           ...(message.content ? [{ type: "text", text: message.content }] : []),
           ...message.toolCalls.map((call) => ({
             type: "tool_use",
@@ -584,7 +713,7 @@ export function openAiMessages(
 
 export function openAiResponseInput(
   messages: ProviderConversationMessage[],
-  options: { checkpointReplayAsEvidence?: boolean; imageInput?: Array<Record<string, unknown>> } = {},
+  options: { checkpointReplayAsEvidence?: boolean; imageInput?: Array<Record<string, unknown>>; replayReasoning?: boolean } = {},
 ): Array<Record<string, unknown>> {
   const result: Array<Record<string, unknown>> = [];
   for (let index = 0; index < messages.length; index += 1) {
@@ -609,6 +738,9 @@ export function openAiResponseInput(
       continue;
     }
     if (message.role === "assistant" && "toolCalls" in message) {
+      if (options.replayReasoning && !message.syntheticCheckpointReplay) {
+        result.push(...reasoningBlocksFor(message.reasoningBlocks, "openai-responses"));
+      }
       if (message.content) result.push({ type: "message", role: "assistant", content: message.content });
       result.push(...message.toolCalls.map((call) => ({
         type: "function_call",

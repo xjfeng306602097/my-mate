@@ -4,6 +4,8 @@ import { Command, CommanderError, Option } from "commander";
 import { ApiClient } from "./client.js";
 import { CliConfigError, resolveCliConfig, type CliGlobalOptions } from "./config.js";
 import { executeDoctor } from "./commands/doctor.js";
+import { executeExec, readPrompt } from "./commands/exec.js";
+import { executeApprovalDecision, executeApprovalsList } from "./commands/approvals.js";
 import { executeEvaluation } from "./commands/evaluation.js";
 import { executeRun } from "./commands/run.js";
 import { executeScorecard } from "./commands/scorecard.js";
@@ -270,6 +272,47 @@ export function buildProgram(): Command {
     .action(async (options, command) => {
       process.exitCode = await executeRun(clientFor(command), options, processIo);
     });
+
+  program
+    .command("exec")
+    .description("Run one conversation task headlessly (use global --workspace <id> to select the Workspace)")
+    .argument("[prompt]", "Task prompt; '-' or piped stdin reads it from stdin")
+    .option("--model <model>", "Model id (use with --connection)")
+    .option("--connection <id>", "Provider Connection id")
+    .addOption(new Option("--autonomy <mode>").choices(["review_first", "assisted", "autopilot"]).default("assisted"))
+    .option("--auto-approve-safe", "Approve pending actions the server classifies low-risk (needs MY_MATE_HEADLESS_APPROVALS); anything else exits 3")
+    .option("--timeout <sec>", "Overall timeout in seconds (default 1800)", (value) => Number(value))
+    .addOption(new Option("--output <format>", "Output format").choices(["text", "json", "stream-json"]).default("text"))
+    .option("--resume <conversationId>", "Continue an existing conversation")
+    .option("--max-turns <n>", "Per-turn tool-round budget (clamped to the server maximum)", (value) => Number(value))
+    .option("--max-tool-calls <n>", "Per-turn tool-call budget (clamped to the server maximum)", (value) => Number(value))
+    .option("--cwd <path>", "Bind this local folder as the task workspace (server must set MY_MATE_HEADLESS_WORKSPACE_ROOTS)")
+    .option("-q, --quiet", "Suppress progress on stderr")
+    .action(async (promptArg: string | undefined, options, command) => {
+      const prompt = await readPrompt(promptArg, process.stdin);
+      const client = clientFor(command);
+      const config = resolveCliConfig({ options: command.optsWithGlobals() as CliGlobalOptions });
+      process.exitCode = await executeExec(client, { ...options, prompt }, processIo, {
+        config,
+        onSigint: (handler) => {
+          process.once("SIGINT", handler);
+          return () => process.off("SIGINT", handler);
+        },
+      });
+    });
+
+  const approvals = program.command("approvals").description("List, approve or reject pending conversation-action approvals headlessly");
+  approvals.command("list").requiredOption("--session <id>", "Conversation/session id").option("--json", "Print JSON")
+    .action(async (options, command) => {
+      process.exitCode = await executeApprovalsList(clientFor(command), options, processIo);
+    });
+  for (const decision of ["approve", "reject"] as const) {
+    const sub = approvals.command(`${decision} <actionId>`).requiredOption("--session <id>", "Conversation/session id").option("--json", "Print JSON");
+    if (decision === "approve") sub.option("--only-if-low-risk", "Refuse unless the server classifies the action low-risk");
+    sub.action(async (actionId: string, options, command) => {
+      process.exitCode = await executeApprovalDecision(clientFor(command), decision, { ...options, action: actionId }, processIo);
+    });
+  }
 
   return program;
 }

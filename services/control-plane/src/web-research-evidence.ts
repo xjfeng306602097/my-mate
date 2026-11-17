@@ -1,12 +1,15 @@
 import { unavailableWebPage } from "./web-page-status.js";
 import { extractedHtml } from "./web-capabilities.js";
 import { withoutNegatedResearchScopes } from "./conversation-advice-intent.js";
+import { extractResearchScopes, parseQuotaCount } from "./research-scope-extraction.js";
+import { researchAcceptanceProfile, type ResearchAcceptanceProfile } from "./research-acceptance-profiles.js";
 
 type Receipt = { tool_name: string; is_error: boolean; content: Record<string, unknown> };
 const SALARY_QUOTE_FIELDS = ["raw_salary_text", "original_quote", "quote"] as const;
 const normalized = (value: unknown) => String(value ?? "").normalize("NFKC").toLowerCase().replace(/[\s,，]/gu, "");
 const urlKey = (value: unknown) => { try { const url = new URL(String(value)); url.hash = ""; return url.toString(); } catch { return ""; } };
-const researchCities = ["北京", "上海", "广州", "深圳"];
+const requestScopes = (request: string, scopes?: string[]) => scopes ?? extractResearchScopes(withoutNegatedResearchScopes(request)).scopes;
+type SampleOptions = { scopes?: string[]; profile?: ResearchAcceptanceProfile };
 const isJobDetailUrl = (value: string) => {
   const url = new URL(value);
   return /\/(?:job[-_]?detail|zpdetail|jobs?\/(?:detail|view)|jobs\/recruit\/detail|intern)\/[^/]+(?:\/ref\/[^/]+)?\/?$|\/job\/(?:\d+|[a-f\d]{24})(?:\.s?html)?\/?$|\/job\d+\.shtml$/iu.test(url.pathname)
@@ -137,12 +140,13 @@ function pastApplicationDeadline(body: string, asOf: ResearchAsOf): boolean {
   return false;
 }
 
-export function verifiedSalarySources(request: string, reply: string, receipts: Receipt[], now = new Date()): Array<{ url: string; city: string }> {
+export function verifiedSalarySources(request: string, reply: string, receipts: Receipt[], now = new Date(), scopes?: string[]): Array<{ url: string; scope: string }> {
+  const scopeList = requestScopes(request, scopes);
   const asOf = researchAsOf(request, now);
   const historical = historicalResearch(request, now.toISOString().slice(0, 10));
   const detailRequired = /(?:岗位|职位)[^。；;]{0,30}(?:详情)?页(?:面)?|job[- ]?detail/iu.test(request);
   const report = normalized(reply).replace(/[‐‑‒–—−]/gu, "-");
-  const sources = new Map<string, { url: string; city: string }>();
+  const sources = new Map<string, { url: string; scope: string }>();
   for (const receipt of receipts) {
     if (receipt.is_error || receipt.content.ok !== true || !["web_fetch", "browser_snapshot"].includes(receipt.tool_name)
       || receipt.content.evidence_kind === "link_index") continue;
@@ -153,9 +157,9 @@ export function verifiedSalarySources(request: string, reply: string, receipts: 
     if (!quote || !reply.includes(url) || !report.includes(normalized(quote).replace(/[‐‑‒–—−]/gu, "-"))
       || unavailableWebPage(String(receipt.content.title || ""), body)
       || !historical && (jobIsClosed(body) || pastApplicationDeadline(body, asOf))) continue;
-    const cities = researchCities.filter(city => body.includes(city));
-    if (cities.length > 1) continue;
-    sources.set(url, { url, city: cities[0] || "" });
+    const matched = scopeList.filter(scope => body.includes(scope));
+    if (matched.length > 1) continue;
+    sources.set(url, { url, scope: matched[0] || "" });
   }
   return [...sources.values()];
 }
@@ -197,7 +201,8 @@ export function reportedResearchGap(reply: string): string | null {
 }
 
 /** Salary-guide landing pages and search snippets are leads, not salary observations. */
-export function missingSalaryEvidence(request: string, receipts: Receipt[], reply?: string, now = new Date()): string | null {
+export function missingSalaryEvidence(request: string, receipts: Receipt[], reply?: string, now = new Date(), scopes?: string[]): string | null {
+  const scopeList = requestScopes(request, scopes);
   request = withoutNegatedResearchScopes(request);
   if (!/薪酬|薪资|工资|\bsalar(?:y|ies)\b|\bcompensation\b/iu.test(request)) return null;
   const minimum = request.match(/至少\s*(\d+)\s*条/u)?.[1];
@@ -215,13 +220,12 @@ export function missingSalaryEvidence(request: string, receipts: Receipt[], repl
   }
   // Quoted rows already prove company, role, city and pay against a retrieved
   // body. Do not reject that proof merely because a site uses another URL shape.
-  const quoted = reply ? assessQuotedResearchSamples(request, reply, receipts, now) : null;
+  const quoted = reply ? assessQuotedResearchSamples(request, reply, receipts, now, { scopes: scopeList }) : null;
   if (quoted) {
     if (!quoted.satisfied) return quoted.reason;
-    const cities = researchCities.filter(city => request.includes(city));
-    for (const city of cities.length ? cities : [""]) {
-      const count = new Set(quoted.evidence.filter(item => !city || item.city === city).map(item => item.url)).size;
-      if (count < quoted.required) return `Salary research: ${city || "sources"} has only ${count} verified source-body samples; ${quoted.required} required for each requested city.`;
+    for (const scope of scopeList.length ? scopeList : [""]) {
+      const count = new Set(quoted.evidence.filter(item => !scope || item.scope === scope).map(item => item.url)).size;
+      if (count < quoted.required) return `Salary research: ${scope || "sources"} has only ${count} verified source-body samples; ${quoted.required} required for each requested scope.`;
     }
     return null;
   }
@@ -231,8 +235,7 @@ export function missingSalaryEvidence(request: string, receipts: Receipt[], repl
   const requiresJobDetailPages = Boolean(minimum && currentRecruitment &&
     /(?:岗位|职位)[^。；;]{0,30}(?:详情)?页(?:面)?|job[- ]?detail/iu.test(request));
   if (requiresJobDetailPages) {
-    const cities = researchCities.filter(city => request.includes(city));
-    const counts = new Map((cities.length ? cities : [""]).map(city => [city, new Set<string>()]));
+    const counts = new Map((scopeList.length ? scopeList : [""]).map(scope => [scope, new Set<string>()]));
     const reportedText = normalized(reply).replace(/[‐‑‒–—−]/gu, "-");
     for (const receipt of receipts) {
       if (receipt.is_error || !["web_fetch", "browser_snapshot"].includes(receipt.tool_name) || receipt.content.ok !== true || receipt.content.evidence_kind === "link_index") continue;
@@ -243,17 +246,15 @@ export function missingSalaryEvidence(request: string, receipts: Receipt[], repl
       if (!salaryQuote || unavailableWebPage(String(receipt.content.title || ""), sourceBody) ||
         jobIsClosed(sourceBody) || pastApplicationDeadline(sourceBody, asOf)) continue;
       if (!reply || !reply.includes(url) || !reportedText.includes(normalized(salaryQuote).replace(/[‐‑‒–—−]/gu, "-"))) continue;
-      const sourceCities = researchCities.filter(city => sourceBody.includes(city));
-      const city = cities.length
-        ? sourceCities.length === 1 && cities.includes(sourceCities[0]!) ? sourceCities[0]! : null
-        : "";
-      if (city === null) continue;
-      counts.get(city)?.add(url);
+      const sourceScopes = scopeList.filter(scope => sourceBody.includes(scope));
+      const scope = scopeList.length ? sourceScopes.length === 1 ? sourceScopes[0]! : null : "";
+      if (scope === null) continue;
+      counts.get(scope)?.add(url);
     }
     const gaps = [...counts].filter(([, urls]) => urls.size < Number(minimum));
     if (gaps.length) {
-      const detail = gaps.map(([city, urls]) => `${city ? `${city} ` : ""}has only ${urls.size} distinct current job-detail page(s) with a numeric salary in the primary body and matching report quote`).join("; ");
-      return `Salary research: ${detail}; ${minimum} required for each requested city.`;
+      const detail = gaps.map(([scope, urls]) => `${scope ? `${scope} ` : ""}has only ${urls.size} distinct current job-detail page(s) with a numeric salary in the primary body and matching report quote`).join("; ");
+      return `Salary research: ${detail}; ${minimum} required for each requested scope.`;
     }
   }
   const found = receipts.some(receipt => {
@@ -270,8 +271,13 @@ export function missingSalaryEvidence(request: string, receipts: Receipt[], repl
 }
 
 /** Validate quoted, structured samples against retrieved bodies, never search snippets. */
-export function assessQuotedResearchSamples(request: string, reply: string, receipts: Receipt[], now = new Date()): { satisfied: boolean; reason: string; verified: number; required: number; evidence: Array<{ url: string; city: string }> } | null {
+export function assessQuotedResearchSamples(request: string, reply: string, receipts: Receipt[], now = new Date(), options: SampleOptions = {}): QuotedSamplesResult | null {
+  const profile = options.profile;
+  if (profile?.verifier === "quote") return assessQuoteSamples(request, reply, receipts, options.scopes ?? requestScopes(request), profile);
   if (!/(?:招聘|岗位|salary|salaries)/iu.test(request) || !/(?:样本|samples?)/iu.test(request)) return null;
+  const scopeList = requestScopes(request, options.scopes);
+  const scopeField = profile?.scope_field ?? "city";
+  const quoteFields = profile?.quote_fields ?? SALARY_QUOTE_FIELDS;
   let report: Record<string, unknown> | undefined;
   for (const candidate of [...reply.matchAll(/```(?:json)?\s*([\s\S]*?)```/gu)].map(match => match[1]!).concat(reply)) {
     try { const value = JSON.parse(candidate); if (value && Array.isArray(value.samples)) { report = value; break; } } catch { /* prose is not a structured result */ }
@@ -288,11 +294,11 @@ export function assessQuotedResearchSamples(request: string, reply: string, rece
   const allowHistorical = historicalResearch(request, today);
   let temporallyUnqualified = 0;
   let verified = 0;
-  const evidenceKeys: Array<{ url: string; city: string }> = [];
+  const evidenceKeys: Array<{ url: string; scope: string }> = [];
   for (const sample of samples) {
     if (!sample || typeof sample !== "object" || sample.verified_page_opened === false) continue;
     const url = urlKey(sample.source_url);
-    const quotations = SALARY_QUOTE_FIELDS.map(field => sample[field]).filter(value => value !== undefined);
+    const quotations = quoteFields.map(field => sample[field]).filter(value => value !== undefined);
     if (quotations.some(value => typeof value !== "string" || !normalized(value) || normalized(value) !== normalized(quotations[0]))) continue;
     const directQuote = quotations.length > 0;
     const evidence = String(quotations[0] ?? sample.page_evidence ?? "");
@@ -312,8 +318,10 @@ export function assessQuotedResearchSamples(request: string, reply: string, rece
     const body = normalized(sourceBody);
     const title = sample.title ?? sample.position;
     const identity = [sample.company, title].every(value => typeof value === "string" && normalized(value).length > 1 && body.includes(normalized(value)));
-    const city = normalized(sample.city ?? report.city);
-    if (report.city !== undefined && normalized(report.city) !== city) continue;
+    const stated = sample[scopeField] ?? report[scopeField];
+    const scopeKey = normalized(stated);
+    if (report[scopeField] !== undefined && normalized(report[scopeField]) !== scopeKey) continue;
+    const scopeRequired = scopeList.length > 0 || !profile || profile.verifier === "salary";
     const unit = normalized(sample.salary_unit);
     const range = typeof sample.salary_range === "string" ? normalized(sample.salary_range) : "";
     const declaredRange = range.match(salaryRangePattern)?.[0];
@@ -340,14 +348,48 @@ export function assessQuotedResearchSamples(request: string, reply: string, rece
     const numericMatch = !periodMismatch && !payCountMismatch && !rangeUnitMismatch && !currencyMismatch && declaredRangeMatches && bounds && bounds[0]! >= 0 && bounds[1]! >= bounds[0]! &&
       bounds.every((value, index) => value === quotedAmounts[index]);
     const key = `${url}:${normalized(sample.company)}:${normalized(title)}`;
-    if (!identity || !city || !body.includes(city) || sample.city !== undefined && normalized(sample.city) !== city || !numericMatch || seen.has(key)) continue;
+    if (!identity || scopeRequired && !scopeKey || scopeKey && !body.includes(scopeKey) || sample[scopeField] !== undefined && normalized(sample[scopeField]) !== scopeKey || !numericMatch || seen.has(key)) continue;
     seen.add(key); verified += 1;
-    evidenceKeys.push({ url, city: String(sample.city ?? report.city) });
+    evidenceKeys.push({ url, scope: stated === undefined ? "" : String(stated) });
   }
-  const countText = request.match(/至少\s*([\d一二两三四五六七八九十]+)\s*(?:条|个)/u)?.[1];
-  const words: Record<string, number> = { 一: 1, 二: 2, 两: 2, 三: 3, 四: 4, 五: 5, 六: 6, 七: 7, 八: 8, 九: 9, 十: 10 };
-  const minimum = countText ? Number(countText) || words[countText] || 1 : 1;
+  const minimum = parseQuotaCount(request.match(/至少\s*([\d一二两三四五六七八九十]+)\s*(?:条|个)/u)?.[1]) || 1;
   return { satisfied: verified >= minimum && verified === samples.length,
-    reason: `Research sample evidence: ${verified}/${samples.length} distinct samples match the primary source body quotations, company, role, city and salary; ${minimum} required.` +
+    reason: `Research sample evidence: ${verified}/${samples.length} distinct samples match the primary source body quotations, company, role, scope and salary; ${minimum} required.` +
       (temporallyUnqualified ? ` ${temporallyUnqualified} sample(s) are closed or past their application deadline and cannot support current recruitment.` : ""), verified, required: minimum, evidence: evidenceKeys };
+}
+
+type QuotedSamplesResult = { satisfied: boolean; reason: string; verified: number; required: number; evidence: Array<{ url: string; scope: string }> };
+
+/** Profile-driven verifier for non-numeric research: each row must quote text found in the opened source body. */
+function assessQuoteSamples(request: string, reply: string, receipts: Receipt[], scopes: string[], profile: ResearchAcceptanceProfile): QuotedSamplesResult | null {
+  let report: Record<string, unknown> | undefined;
+  for (const candidate of [...reply.matchAll(/```(?:json)?\s*([\s\S]*?)```/gu)].map(match => match[1]!).concat(reply)) {
+    try { const value = JSON.parse(candidate); if (value && Array.isArray(value.samples)) { report = value; break; } } catch { /* prose is not a structured result */ }
+  }
+  if (!report) return null;
+  const samples = report.samples as Array<Record<string, unknown>>;
+  const pages = receipts.filter(receipt => !receipt.is_error && ["web_fetch", "browser_snapshot"].includes(receipt.tool_name) && receipt.content.ok === true
+    && receipt.content.evidence_kind !== "link_index" && !unavailableWebPage(String(receipt.content.title || ""), primarySourceBody(receipt)));
+  const seen = new Set<string>();
+  const evidence: Array<{ url: string; scope: string }> = [];
+  for (const sample of samples) {
+    if (!sample || typeof sample !== "object" || sample.verified_page_opened === false) continue;
+    const url = urlKey(sample.source_url);
+    const quotes = profile.quote_fields.map(field => sample[field]).filter(value => value !== undefined);
+    if (!url || !quotes.length || quotes.some(value => typeof value !== "string" || normalized(value) !== normalized(quotes[0]))) continue;
+    const quote = normalized(quotes[0]);
+    const page = pages.find(receipt => urlKey(receipt.content.url) === url && quote.length >= 3 && normalized(primarySourceBody(receipt)).includes(quote));
+    if (!page) continue;
+    const body = primarySourceBody(page);
+    const stated = sample[profile.scope_field] ?? report[profile.scope_field];
+    const scopeKey = normalized(stated);
+    if (scopes.length && (!scopeKey || !scopes.some(scope => normalized(scope) === scopeKey))) continue;
+    if (scopeKey && !normalized(body).includes(scopeKey)) continue;
+    if (seen.has(url + quote)) continue;
+    seen.add(url + quote);
+    evidence.push({ url, scope: stated === undefined ? "" : String(stated) });
+  }
+  const minimum = parseQuotaCount(request.match(/(?:至少|不少于|不低于|≥|>=|at least)\s*([\d一二两三四五六七八九十]+)/iu)?.[1]) || 1;
+  return { satisfied: evidence.length >= minimum && evidence.length === samples.length, verified: evidence.length, required: minimum, evidence,
+    reason: `Research sample evidence: ${evidence.length}/${samples.length} distinct ${profile.sample_label} match the primary source body quotations; ${minimum} required.` };
 }

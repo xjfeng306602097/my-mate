@@ -41,12 +41,16 @@ import { ConversationToolError, type ConversationDesktopCapabilityRequest } from
 import { resolveProviderFirstResponseTimeoutMs } from "./conversation-provider.js";
 import { summarizeReasoningProgress } from "./reasoning-progress.js";
 import { publicConversationActionValue } from "./conversation-action-presentation.js";
+import { headlessApprovalsEnabled } from "./routes/headless-session-routes.js";
 import { getLatestTaskCheckpoint } from "./task-checkpoint-store.js";
 import {
   cancelConversationInbox, claimConversationInbox, conversationInboxHeads, conversationRequestDigest,
   enqueueConversationInbox, getConversationInbox, listConversationInbox, publicInboxItem, revalidateInboxContext, settleConversationInbox,
   type ConversationCommand, type ConversationInboxItem,
 } from "./conversation-inbox-store.js";
+
+const MAX_TURN_TOOL_ROUNDS = 128;
+const MAX_TURN_TOOL_CALLS = 1000;
 
 interface ConversationInterruptCommand {
   type: "conversation.interrupt";
@@ -57,6 +61,8 @@ interface ConversationAttachCommand {
   type: "conversation.attach";
   after_sequence?: number;
   desktop_available?: boolean;
+  /** Headless approver (CLI): counts as an approval surface only when the server enables headless approvals. */
+  headless_approver?: boolean;
 }
 
 interface ConversationStatusCommand {
@@ -178,7 +184,9 @@ function isConversationCommand(value: unknown): value is ConversationCommand {
     (command.provider_connection_id === undefined || typeof command.provider_connection_id === "string") &&
     (command.model === undefined || typeof command.model === "string") &&
       (command.target_artifact_id === undefined || typeof command.target_artifact_id === "string") &&
-      (command.queue_if_busy === undefined || typeof command.queue_if_busy === "boolean")
+      (command.queue_if_busy === undefined || typeof command.queue_if_busy === "boolean") &&
+      (command.max_tool_rounds === undefined || Number.isInteger(command.max_tool_rounds)) &&
+      (command.max_tool_calls === undefined || Number.isInteger(command.max_tool_calls))
   );
 }
 
@@ -759,7 +767,7 @@ export class ConversationWebSocketHub {
       }, this.options.desktopCapabilityDeliveryTimeoutMs ?? 5_000);
       const attestationPoll = setInterval(() => {
         const action = getConversationAction(actionSessionId, request.action_id);
-        const approved = action?.status === "running" && action.result?.approved === true && action.result?.desktop_attested === true;
+        const approved = action?.status === "running" && action.result?.approved === true && (action.result?.desktop_attested === true || action.result?.headless_approved === true);
         const terminal = action?.status === "succeeded" || action?.status === "failed";
         if (!approved && !terminal) return;
         const waiter = this.desktopCapabilityWaiters.get(capabilityRequestId);
@@ -856,6 +864,7 @@ export class ConversationWebSocketHub {
       }
       if (isConversationAttachCommand(command)) {
         if (typeof command.desktop_available === "boolean") this.desktopAvailability.set(socket, command.desktop_available);
+        if (command.headless_approver === true && headlessApprovalsEnabled()) this.desktopAvailability.set(socket, true);
         if (Number.isInteger(command.after_sequence)) {
           this.replay(sessionId, socket, Math.max(0, command.after_sequence || 0));
         }
@@ -1115,6 +1124,8 @@ export class ConversationWebSocketHub {
               providerConnectionId: command.provider_connection_id,
               model: command.model,
               targetArtifactId: command.target_artifact_id,
+              ...(command.max_tool_rounds !== undefined ? { maxToolRounds: Math.max(1, Math.min(MAX_TURN_TOOL_ROUNDS, command.max_tool_rounds)) } : {}),
+              ...(command.max_tool_calls !== undefined ? { maxToolCalls: Math.max(1, Math.min(MAX_TURN_TOOL_CALLS, command.max_tool_calls)) } : {}),
               turnLease,
               turnOwnerId: `conversation-websocket:${process.pid}:${command.request_id}`,
               turnRequestId: command.request_id,

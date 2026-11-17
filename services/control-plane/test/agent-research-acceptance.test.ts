@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { assessResearchAcceptance, compileResearchAcceptance } from "../src/agent-research-acceptance.js";
+import { assessResearchAcceptance, compileResearchAcceptance, normalizeResearchAcceptance } from "../src/agent-research-acceptance.js";
 import { taskBusinessProgressKey } from "../src/agent-task-progress.js";
 import { requiresTaskWebEvidence } from "../src/agent-task-web-contract.js";
 import { missingSalaryEvidence } from "../src/web-research-evidence.js";
@@ -34,7 +34,7 @@ test("an offline PDF regression excludes salary research without weakening a sep
 test("parent quotas apply to the selected city and count distinct verified sources", () => {
   const contract = compileResearchAcceptance(request)!;
   const first = assessResearchAcceptance(contract, "北京调研，至少1条即可", `20-30K/月 ${url}`, [page, page]);
-  assert.deepEqual(first.criteria.map(item => [item.city, item.required, item.verified]), [["北京", 2, 1]]);
+  assert.deepEqual(first.criteria.map(item => [item.scope, item.required, item.verified]), [["北京", 2, 1]]);
   assert.equal(first.satisfied, false);
   const secondUrl = url.replace("/1?", "/2?");
   assert.equal(assessResearchAcceptance(contract, "北京调研", `20-30K/月 ${url} ${secondUrl}`,
@@ -58,5 +58,68 @@ test("explicit Chinese quotas through the tens remain frozen", () => {
     const contract = compileResearchAcceptance(`调研北京上海岗位薪酬，每城至少${count}条样本。`)!;
     assert.equal(contract.minimum_samples, expected);
     assert.equal(assessResearchAcceptance(contract, "北京至少1条", `20-30K/月 ${url}`, [page]).criteria[0]!.required, expected);
+  }
+});
+
+test("scopes are enumerated from the request, not a fixed city list", () => {
+  const c = (text: string) => compileResearchAcceptance(text)!;
+  assert.deepEqual(c("调研杭州、成都和西安的Java薪资，每个城市至少5条").scopes, ["杭州", "成都", "西安"]);
+  assert.equal(c("调研杭州、成都和西安的Java薪资，每个城市至少5条").scope_dimension, "city");
+  assert.deepEqual(c("Compare salaries in Berlin, Munich and Hamburg, at least 3 samples each").scopes, ["Berlin", "Munich", "Hamburg"]);
+  assert.deepEqual(c("调研字节跳动、美团和腾讯的薪资，每家公司至少2条样本").scopes, ["字节跳动", "美团", "腾讯"]);
+  assert.equal(c("调研字节跳动、美团和腾讯的薪资，每家公司至少2条样本").scope_dimension, "company");
+  const global = c("调研Java岗位薪资，至少3条样本");
+  assert.deepEqual([global.scopes, global.scope_dimension, global.minimum_samples], [[], null, 3]);
+});
+
+test("a second profile compiles and verifies quoted samples without salary logic", () => {
+  const contract = compileResearchAcceptance("Research laptop prices in Berlin and Munich, at least 1 sample each")!;
+  assert.deepEqual([contract.profile, contract.scopes], ["price", ["Berlin", "Munich"]]);
+  const u = "https://shop.example/p/1";
+  const body = { tool_name: "web_fetch", is_error: false, content: { ok: true, url: u, content: "Berlin store: ThinkPad X1 costs 1499 EUR today" } };
+  const reply = "```json\n" + JSON.stringify({ samples: [{ source_url: u, quote: "ThinkPad X1 costs 1499 EUR", scope: "Berlin" }] }) + "\n```";
+  const result = assessResearchAcceptance(contract, "Berlin prices", reply, [body]);
+  assert.equal(result.satisfied, true);
+  assert.deepEqual(result.criteria.map(item => [item.scope, item.verified]), [["Berlin", 1]]);
+  assert.equal(assessResearchAcceptance(contract, "Munich prices", reply, [body]).satisfied, false);
+});
+
+test("persisted v1 contracts normalize to the salary v2 profile", () => {
+  const v1 = { version: 1, source_request: request, source_digest: "d", cities: ["北京", "上海"], minimum_samples: 2 };
+  assert.deepEqual(normalizeResearchAcceptance(v1), { version: 2, source_request: request, source_digest: "d", profile: "salary",
+    scope_dimension: "city", scopes: ["北京", "上海"], minimum_samples: 2 });
+  assert.equal(assessResearchAcceptance(v1 as never, "北京调研", `20-30K/月 ${url}`, [page]).criteria[0]!.scope, "北京");
+});
+
+test("non-tier-1 city scopes bucket evidence and reject multi-scope bodies", () => {
+  const contract = compileResearchAcceptance("调研杭州、成都的薪资，每个城市至少1条样本")!;
+  const hz = { ...page, content: { ...page.content, content: "杭州乙公司 后端 薪资20-30K/月 招聘" } };
+  const both = { ...page, content: { ...page.content, url: url.replace("/1?", "/9?"), content: "杭州成都 薪资20-30K/月 招聘" } };
+  const r = assessResearchAcceptance(contract, "杭州调研", `20-30K/月 ${url} ${both.content.url}`, [hz, both]);
+  assert.deepEqual(r.criteria.map(item => [item.scope, item.verified]), [["杭州", 1]]);
+});
+
+test("planner-declared scopes add precision but are bound to the original request", () => {
+  const single = "调研上海招聘岗位薪酬，至少2条样本。";
+  assert.deepEqual(compileResearchAcceptance(single)!.scopes, []);
+  const declared = compileResearchAcceptance(single, { scopes: ["上海"], scope_dimension: "city" })!;
+  assert.deepEqual([declared.scopes, declared.scope_dimension], [["上海"], "city"]);
+  assert.deepEqual(compileResearchAcceptance(single, { scopes: ["上海", "北京"] })!.scopes, ["上海"], "invented scope rejected");
+  const listed = "调研杭州、成都和西安的Java薪资，每个城市至少5条";
+  assert.deepEqual(compileResearchAcceptance(listed, { scopes: ["杭州"] })!.scopes, ["杭州", "成都", "西安"], "omitting parsed scopes cannot drop them");
+  assert.deepEqual(compileResearchAcceptance(listed, { scopes: ["杭州", "西安", "成都"] })!.scopes, ["杭州", "成都", "西安"]);
+});
+
+test("a single scope with its own dimension marker is extracted deterministically", () => {
+  const contract = compileResearchAcceptance("请在杭州市调研Java岗位薪资，至少3条样本")!;
+  assert.deepEqual([contract.scopes, contract.scope_dimension], [["杭州"], "city"]);
+  assert.deepEqual(compileResearchAcceptance("调研市场薪资，至少3条样本")!.scopes, []);
+});
+
+test("profile loading never throws and ignores an invalid override", () => {
+  const saved = process.env.RESEARCH_ACCEPTANCE_PROFILES_PATH;
+  process.env.RESEARCH_ACCEPTANCE_PROFILES_PATH = "C:/definitely/missing.json";
+  try { assert.equal(compileResearchAcceptance(request)!.profile, "salary"); } finally {
+    if (saved === undefined) delete process.env.RESEARCH_ACCEPTANCE_PROFILES_PATH; else process.env.RESEARCH_ACCEPTANCE_PROFILES_PATH = saved;
   }
 });

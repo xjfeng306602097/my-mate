@@ -1477,6 +1477,7 @@ export function compileDagProposalToAgentDag(input: {
       // Mission's research floor. Independent new proposals use their own source.
       researchSourceRequest: input.proposal.supersedes_proposal_id
         ? input.intentObjective?.trim() || input.proposal.mission_spec_contract?.objective?.trim() || undefined : undefined,
+      declaredResearchScopes: { scopes: input.proposal.metadata.acceptance_scopes, scope_dimension: input.proposal.metadata.acceptance_scope_dimension },
       idempotencyKey: `proposal:${input.proposal.proposal_id}`,
       teamId: typeof input.proposal.metadata.team_id === "string" ? input.proposal.metadata.team_id : null,
       title: definition.title,

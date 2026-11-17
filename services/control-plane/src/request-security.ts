@@ -212,6 +212,7 @@ export function requiredPermission(req: Request): WorkspacePermission {
     return "gate.resolve";
   }
   if (/^\/sessions\/[^/]+\/human-interactions\/[^/]+\/respond$/u.test(path)) return "gate.resolve";
+  if (/^\/sessions\/[^/]+\/pending-approvals\/[^/]+\/(?:approve|reject)$/u.test(path)) return "gate.resolve";
   if (/^\/runs\/[^/]+\/(scorecards|evaluations|replays|replay-plans)/.test(path)) {
     return "run.evaluate";
   }

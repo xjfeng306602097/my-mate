@@ -11,7 +11,7 @@ const MAX_PARALLEL_WIDTH = 16;
  */
 const PARALLEL_READ_TOOL_NAMES: ReadonlySet<string> = new Set([
   "web_fetch", "web_search", "web_sources_list",
-  "workspace_list", "workspace_read_text", "workspace_search", "workspace_status", "workspace_diff", "workspace_git", "workspace_repo_map", "workspace_code_intel", "workspace_service_status",
+  "workspace_list", "workspace_read_text", "workspace_search", "workspace_glob", "workspace_status", "workspace_diff", "workspace_git", "workspace_repo_map", "workspace_code_intel", "workspace_service_status",
   "tool_result_read", "agent_dependency_result_read", "agent_task_context_read",
   "dag_status", "subagent_list", "agent_list", "agent_team_list", "agent_capabilities", "provider_model_search", "schedule_list",
   "system_clock_read", "system_host_info", "system_hardware_info", "system_storage_info",

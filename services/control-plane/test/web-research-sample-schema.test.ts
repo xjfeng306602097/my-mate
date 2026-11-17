@@ -74,7 +74,7 @@ test("live proposal rows verify without a top-level city and preserve article id
     ...extractedHtml(`<html><body><header>Site navigation</header><main><header><h1>${row.position}</h1><p>${row.company}</p></header><p>地点：上海</p><section><h2>福利待遇</h2><p>${row.original_quote}</p></section></main></body></html>`, row.source_url) } }));
   const result = assessQuotedResearchSamples(request, JSON.stringify({ samples: rows }), pages)!;
   assert.equal(result.verified, 2, result.reason);
-  assert.deepEqual(result.evidence.map(item => item.city), ["上海", "上海"]);
+  assert.deepEqual(result.evidence.map(item => item.scope), ["上海", "上海"]);
   assert.doesNotMatch(pages[0]!.content.content, /Site navigation/);
   assert.equal(assessQuotedResearchSamples(request, JSON.stringify({ samples: rows.map(row => ({ ...row, city: "北京" })) }), pages)?.verified, 0);
   assert.equal(assessQuotedResearchSamples(request, JSON.stringify({ samples: rows.map(row => ({ ...row, salary_unit: "年薪" })) }), pages)?.verified, 0);

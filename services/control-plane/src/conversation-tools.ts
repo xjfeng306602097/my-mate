@@ -1,6 +1,7 @@
 import { hasAffirmativeWorkflowRequest, isAdviceOnlyRequest } from "./conversation-advice-intent.js";
 import { withBrowserFallbackSlot } from "./browser-fallback-lock.js";
 import { execFile } from "node:child_process";
+import { runWorkspaceShellClose, runWorkspaceShellExec } from "./workspace-shell-tools.js";
 import { HUMAN_DISCUSSION_TOOLS, waitForHumanInput } from "./human-input.js";
 import { createHash } from "node:crypto";
 import { normalizeWebFailureCode, WebNetworkError } from "./web-network.js";
@@ -51,6 +52,7 @@ import {
   conversationWorkspaceStatus,
   runConversationWorkspaceCommand,
   searchConversationWorkspace,
+  globConversationWorkspace,
   type WorkspaceOperation,
 } from "./conversation-coding-workspace.js";
 import {
@@ -570,15 +572,41 @@ const BUILT_IN_CONVERSATION_TOOL_DEFINITIONS = [
   },
   {
     name: "workspace_search",
-    description: "Search file names and UTF-8 text in the current Workspace transaction. Once editing starts, this reads the persistent sandbox, not the real source folder.",
+    description: "Code search in the current Workspace (sees pending sandbox edits, respects .gitignore, skips binaries, node_modules and .git). pattern is a regular expression (set literal for plain text); filter files with glob, exclude_glob, type (ts, py, go, rust, java, md, json...) or path. output_mode: content (matching lines with optional context), files_with_matches, or count. Legacy: a plain query performs a case-insensitive literal search including file names.",
     input_schema: {
       type: "object",
       properties: {
-        query: { type: "string", minLength: 1, maxLength: 500 },
+        pattern: { type: "string", minLength: 1, maxLength: 1000, description: "Regular expression (JS/Rust-compatible subset)." },
+        query: { type: "string", minLength: 1, maxLength: 500, description: "Legacy literal case-insensitive search; prefer pattern." },
+        literal: { type: "boolean" },
+        case_insensitive: { type: "boolean" },
+        glob: { anyOf: [{ type: "string" }, { type: "array", items: { type: "string" }, maxItems: 20 }], description: "Include glob(s), e.g. **/*.ts" },
+        exclude_glob: { anyOf: [{ type: "string" }, { type: "array", items: { type: "string" }, maxItems: 20 }] },
+        type: { type: "string", maxLength: 20 },
         path: { type: "string", description: "Optional relative directory. Use . for the Workspace root." },
-        max_results: { type: "integer", minimum: 1, maximum: 200 },
+        output_mode: { type: "string", enum: ["content", "files_with_matches", "count"] },
+        "-A": { type: "integer", minimum: 0, maximum: 20 },
+        "-B": { type: "integer", minimum: 0, maximum: 20 },
+        "-C": { type: "integer", minimum: 0, maximum: 20 },
+        multiline: { type: "boolean", description: "Let the pattern span lines (. matches newline)." },
+        head_limit: { type: "integer", minimum: 1, maximum: 1000 },
+        offset: { type: "integer", minimum: 0 },
+        max_results: { type: "integer", minimum: 1, maximum: 1000 },
       },
-      required: ["query"],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "workspace_glob",
+    description: "List Workspace file paths matching glob pattern(s) (e.g. src/**/*.ts), newest first, bounded. Sees pending sandbox edits and respects .gitignore.",
+    input_schema: {
+      type: "object",
+      properties: {
+        pattern: { anyOf: [{ type: "string" }, { type: "array", items: { type: "string" }, maxItems: 20 }] },
+        path: { type: "string", description: "Optional relative directory." },
+        limit: { type: "integer", minimum: 1, maximum: 500 },
+      },
+      required: ["pattern"],
       additionalProperties: false,
     },
   },
@@ -614,7 +642,7 @@ const BUILT_IN_CONVERSATION_TOOL_DEFINITIONS = [
   },
   {
     name: "workspace_run_command",
-    description: "Run one executable with structured arguments using the pinned Runtime Worker Docker image. Each call starts a fresh, non-root container with a read-only system; only authorized /workspace files and the dependency cache persist. /tmp is disposable and noexec. Install project dependencies inside your writable Workspace scope (for Python, use a workspace venv or --target directory), not globally or in /tmp. NODE_ENV defaults to development; explicit env values override it. Network defaults to none; public requires Desktop approval. POSIX shell -c scripts run with errexit; bash also enables pipefail. Use direct test executables or explicitly preserve and exit with the test status; a trailing echo must not hide a failed test. exit_code is the container process status, not a verdict on every assertion or deliberately ignored failure. Use for formatting, builds and tests with a stable idempotency_key.",
+    description: "Run one executable with structured arguments using the pinned Runtime Worker Docker image. Each call starts a fresh, non-root container with a read-only system; only authorized /workspace files and the dependency cache persist. /tmp is disposable and noexec. Install project dependencies inside your writable Workspace scope (for Python, use a workspace venv or --target directory), not globally or in /tmp. NODE_ENV defaults to development; explicit env values override it. Network defaults to none; public requires Desktop approval. The runtime image provides POSIX sh but not bash. `sh -c` scripts run with errexit; pipefail is unavailable, so preserve and exit with the status you need. Use direct test executables or explicitly preserve and exit with the test status; a trailing echo must not hide a failed test. exit_code is the container process status, not a verdict on every assertion or deliberately ignored failure. Use for formatting, builds and tests with a stable idempotency_key.",
     input_schema: {
       type: "object",
       properties: {
@@ -629,6 +657,29 @@ const BUILT_IN_CONVERSATION_TOOL_DEFINITIONS = [
       required: ["idempotency_key", "command"],
       additionalProperties: false,
     },
+  },
+  {
+    name: "workspace_shell_exec",
+    description: "Run a shell command inside a persistent, session-scoped Docker container (same hardening as workspace_run_command: non-root, read-only system, no capabilities, resource limits). The container is the sandbox: pass `command` (executed by POSIX sh -c inside it; the image has no bash) or `argv`. Working directory and exported environment persist between calls; only /workspace files and the dependency cache persist across containers. The container is reused per conversation, workspace and network policy, expires after 15 idle minutes, and is removed on timeout. Changing network creates a new container. Only for unrestricted Workspace scopes. Network defaults to none; public requires Desktop approval.",
+    input_schema: {
+      type: "object",
+      properties: {
+        idempotency_key: { type: "string", minLength: 1, maxLength: 160 },
+        command: { type: "string", minLength: 1, maxLength: 32000 },
+        argv: { type: "array", maxItems: 200, items: { type: "string", maxLength: 8000 } },
+        cwd: { type: "string" },
+        timeout_seconds: { type: "integer", minimum: 1, maximum: 900 },
+        env: { type: "object", additionalProperties: { type: "string", maxLength: 4000 } },
+        network: { type: "string", enum: ["none", "public"] },
+      },
+      required: ["idempotency_key"],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "workspace_shell_close",
+    description: "Close and remove this conversation's persistent workspace shell containers (cwd and env state is lost; Workspace files stay).",
+    input_schema: { type: "object", properties: {}, additionalProperties: false },
   },
   {
     name: "workspace_start_service",
@@ -989,6 +1040,8 @@ const BUILT_IN_CONVERSATION_TOOL_DEFINITIONS = [
         supersedes_proposal_id: { type: "string", minLength: 1, maxLength: 160, description: "When the user changes an existing unconfirmed plan, name its exact proposal_id and submit the full revised graph with a new idempotency_key. A current unreviewable draft may be repaired in the same user turn; a review-ready plan requires a newer user instruction. This creates a replacement for review, never starts execution. Confirmed, compiled or stale targets cannot be replaced." },
         template_id: { type: "string", minLength: 1, maxLength: 160 },
         team_id: { type: "string", maxLength: 160 },
+        acceptance_scopes: { type: "array", maxItems: 50, items: { type: "string", minLength: 1, maxLength: 80 }, description: "Optional. Research scopes (for example cities or companies) that each need their own evidence quota. Each must appear verbatim in the user's original request; others are ignored." },
+        acceptance_scope_dimension: { type: "string", maxLength: 40, description: "Optional. The kind of scope, such as city, company or region." },
         reason: { type: "string", maxLength: 2000 },
         risk_level: { type: "string", enum: ["low", "medium", "high"] },
         state_schema: { type: "object" },
@@ -1826,10 +1879,10 @@ function readWorkspaceText(sessionId: string, args: Record<string, unknown>, sco
 function toolRiskLevel(toolName: string, workspaceId: string): ConversationActionRiskLevel {
   if (toolName === "request_human_input" || toolName === "human_review_decide") return "T0";
   if (toolName === "desktop_application_open") return "T2";
-  if (toolName === "workspace_apply_operations" || toolName === "workspace_run_command" || toolName === "workspace_start_service" ||
+  if (toolName === "workspace_apply_operations" || toolName === "workspace_run_command" || toolName === "workspace_shell_exec" || toolName === "workspace_shell_close" || toolName === "workspace_start_service" ||
       toolName === "workspace_stop_service" || toolName === "presentation_create" ||
       toolName === "document_create" || toolName === "spreadsheet_create" || toolName === "pdf_create") return "T2";
-  if (["subagent_list", "agent_task_context_read", "tool_search", "system_clock_read", "system_host_info", "system_hardware_info", "system_storage_info", "system_recycle_bin_inspect", "workspace_list", "workspace_read_text", "workspace_search", "workspace_status", "workspace_diff", "workspace_git", "workspace_repo_map", "workspace_code_intel", "workspace_service_status", "schedule_list", "agent_list", "agent_team_list", "agent_capabilities", "provider_model_search", "workflow_recommend", "dag_status", "web_sources_list", TASK_CHECKLIST_TOOL_NAME].includes(toolName)) return "T0";
+  if (["subagent_list", "agent_task_context_read", "tool_search", "system_clock_read", "system_host_info", "system_hardware_info", "system_storage_info", "system_recycle_bin_inspect", "workspace_list", "workspace_read_text", "workspace_search", "workspace_glob", "workspace_status", "workspace_diff", "workspace_git", "workspace_repo_map", "workspace_code_intel", "workspace_service_status", "schedule_list", "agent_list", "agent_team_list", "agent_capabilities", "provider_model_search", "workflow_recommend", "dag_status", "web_sources_list", TASK_CHECKLIST_TOOL_NAME].includes(toolName)) return "T0";
   if (["schedule_create", "schedule_update", "schedule_delete", "agent_provision", "dag_propose", "dag_run", "dag_cancel", "delegate_task", "delegate_batch"].includes(toolName)) return "T1";
   if (toolName.startsWith("system_")) return "T0";
   const capabilityRisk = getCapabilityRegistry().toolRiskLevel(toolName, workspaceId);
@@ -1941,12 +1994,16 @@ function progressSummary(
         ? "Listing Workspace files"
       : toolName === "workspace_read_text"
         ? "Reading Workspace file"
+        : toolName === "workspace_glob"
+          ? "Finding Workspace files"
         : toolName === "workspace_search"
           ? "Searching Workspace"
           : toolName === "workspace_apply_operations"
             ? "Editing sandbox Workspace"
       : toolName === "workspace_run_command"
         ? "Running sandbox command"
+      : toolName === "workspace_shell_exec" || toolName === "workspace_shell_close"
+        ? "Running persistent shell command"
       : toolName === "workspace_start_service"
         ? "Starting Workspace service"
       : toolName === "workspace_service_status"
@@ -3719,6 +3776,8 @@ async function agentOrchestrationToolResult(session: SessionRecord, toolName: st
         arguments_digest: argumentsDigest,
         content_digest: contentDigest,
         team_id: typeof args.team_id === "string" ? args.team_id : null,
+        ...(Array.isArray(args.acceptance_scopes) ? { acceptance_scopes: args.acceptance_scopes.filter((item: unknown) => typeof item === "string").slice(0, 50) } : {}),
+        ...(typeof args.acceptance_scope_dimension === "string" ? { acceptance_scope_dimension: args.acceptance_scope_dimension.slice(0, 40) } : {}),
         intent_conformance: intentConformance,
         intent_conformance_evaluator_version: DAG_INTENT_CONFORMANCE_EVALUATOR_VERSION,
         ...(providerSetup ? { provider_setup_required: true, provider_setup_error: providerSetup } : {}),
@@ -4078,8 +4137,8 @@ function workspaceToolNeedsDesktopApproval(
     return !dagArtifactAuthorized && !artifactWorkspaceAuthorization(session);
   }
   if (toolName === "workspace_start_service" || toolName === "workspace_stop_service") return true;
-  if (toolName !== "workspace_apply_operations" && toolName !== "workspace_run_command") return false;
-  if (toolName === "workspace_run_command" && args.network === "public") return true;
+  if (toolName !== "workspace_apply_operations" && toolName !== "workspace_run_command" && toolName !== "workspace_shell_exec") return false;
+  if ((toolName === "workspace_run_command" || toolName === "workspace_shell_exec") && args.network === "public") return true;
   const mode = session.metadata?.autonomy_mode;
   if (mode === "review_first") return true;
   if (mode === "assisted" && toolName === "workspace_apply_operations" && Array.isArray(args.operations)) {
@@ -4252,6 +4311,7 @@ export async function executeConversationTool(input: {
     : "";
   const governedWorkspaceWorker = input.call.name === "workspace_apply_operations" ||
     input.call.name === "workspace_run_command" ||
+    input.call.name === "workspace_shell_exec" ||
     input.call.name === "workspace_start_service" ||
     input.call.name === "presentation_create" ||
     input.call.name === "document_create" ||
@@ -4740,8 +4800,17 @@ export async function executeConversationTool(input: {
     else if (input.call.name === "workspace_search") result = await (input.searchWorkspace || searchConversationWorkspace)({
       session: input.session,
       query: String(input.call.arguments.query || ""),
+      args: input.call.arguments,
       path: typeof input.call.arguments.path === "string" ? input.call.arguments.path : undefined,
       maxResults: typeof input.call.arguments.max_results === "number" ? input.call.arguments.max_results : undefined,
+      workspaceScopes,
+      signal: input.signal,
+    });
+    else if (input.call.name === "workspace_glob") result = await globConversationWorkspace({
+      session: input.session,
+      patterns: ([] as unknown[]).concat(input.call.arguments.pattern ?? []).filter((v): v is string => typeof v === "string"),
+      path: typeof input.call.arguments.path === "string" ? input.call.arguments.path : undefined,
+      limit: typeof input.call.arguments.limit === "number" ? input.call.arguments.limit : undefined,
       workspaceScopes,
       signal: input.signal,
     });
@@ -4765,6 +4834,20 @@ export async function executeConversationTool(input: {
       signal: input.signal,
       workspaceScopes,
     });
+    else if (input.call.name === "workspace_shell_exec") result = await runWorkspaceShellExec({
+      session: input.session,
+      command: typeof input.call.arguments.command === "string" ? input.call.arguments.command : undefined,
+      argv: Array.isArray(input.call.arguments.argv) ? input.call.arguments.argv as string[] : undefined,
+      cwd: typeof input.call.arguments.cwd === "string" ? input.call.arguments.cwd : undefined,
+      timeoutSeconds: typeof input.call.arguments.timeout_seconds === "number" ? input.call.arguments.timeout_seconds : undefined,
+      env: input.call.arguments.env && typeof input.call.arguments.env === "object" && !Array.isArray(input.call.arguments.env)
+        ? input.call.arguments.env as Record<string, string>
+        : undefined,
+      network: input.call.arguments.network === "public" ? "public" : "none",
+      signal: input.signal,
+      workspaceScopes,
+    });
+    else if (input.call.name === "workspace_shell_close") result = await runWorkspaceShellClose({ session: input.session });
     else if (input.call.name === "workspace_start_service") result = await startWorkspaceService({
       session: input.session,
       idempotencyKey: String(input.call.arguments.idempotency_key || ""),

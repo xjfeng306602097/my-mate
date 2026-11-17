@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { compileResearchAcceptance } from "./agent-research-acceptance.js";
+import { compileResearchAcceptance, normalizeResearchAcceptance } from "./agent-research-acceptance.js";
 import { getSession } from "./session-store.js";
 import { listSessionMessages } from "./session-message-store.js";
 import { recordSessionLifecycleMarker } from "./lifecycle-tracing.js";
@@ -186,6 +186,7 @@ function normalizeDagRecord(dag: AgentDagRecord): AgentDagRecord {
   const normalized: AgentDagRecord = {
     ...dag,
     policy: normalizeAgentTeamPolicy(dag.policy),
+    research_acceptance: dag.research_acceptance ? normalizeResearchAcceptance(dag.research_acceptance) : dag.research_acceptance,
     workspace_binding_id:
       typeof dag.workspace_binding_id === "string" && dag.workspace_binding_id.trim()
         ? dag.workspace_binding_id.trim()
@@ -452,6 +453,7 @@ export function createAgentDag(input: {
   workspaceBindingId?: string | null;
   sourceMessageId?: string | null;
   researchSourceRequest?: string;
+  declaredResearchScopes?: { scopes?: unknown; scope_dimension?: unknown } | null;
   idempotencyKey: string;
   teamId?: string | null;
   title: string;
@@ -485,7 +487,7 @@ export function createAgentDag(input: {
     objective: input.objective.trim().slice(0, 32_000),
     research_acceptance: compileResearchAcceptance(input.researchSourceRequest ?? (input.sourceMessageId
       ? String(listSessionMessages(input.sessionId).find(message => message.message_id === input.sourceMessageId && message.role === "user")?.content.text || input.objective)
-      : getSession(input.sessionId)?.current_goal || input.objective)),
+      : getSession(input.sessionId)?.current_goal || input.objective), input.declaredResearchScopes),
     execution_contract: input.executionContract || null,
     status: "draft",
     orchestrator_binding: input.orchestratorBinding,
@@ -520,7 +522,7 @@ export function saveAgentDag(dag: AgentDagRecord, options: {
   const targetFile = scopedTarget(AGENT_DAGS_DIR, normalized.workspace_id, normalized.dag_id);
   const relationalPrevious = readPrimaryAgentDag(normalized.workspace_id, normalized.dag_id);
   const previousRaw = relationalPrevious === undefined ? read<AgentDagRecord>(targetFile) : relationalPrevious;
-  if (previousRaw?.research_acceptance) normalized.research_acceptance = structuredClone(previousRaw.research_acceptance);
+  if (previousRaw?.research_acceptance) normalized.research_acceptance = normalizeResearchAcceptance(structuredClone(previousRaw.research_acceptance));
   const latestFencingToken = getAgentDagFencingToken(normalized.workspace_id, normalized.dag_id);
   const previousToken = Number(previousRaw?.lease_fencing_token || 0);
   const incomingToken = Number(normalized.lease_fencing_token || 0);

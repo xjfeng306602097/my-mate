@@ -25,6 +25,8 @@ import {
   type RuntimeWorkspaceChangeSet,
 } from "./runtime/workspace-change-set.js";
 import { getJsonStorageBackend } from "./storage-backend.js";
+import { resolveRipgrepPath } from "./workspace-search-rg.js";
+import { normalizeSearchArgs, runWorkspaceGlob, runWorkspaceSearch, SearchArgumentError } from "./workspace-search.js";
 import { unifiedDiff } from "./workspace-unified-diff.js";
 import { parseCommandDiagnostics } from "./workspace-diagnostics.js";
 import type { SessionRecord, WorkspaceBindingRecord } from "./types.js";
@@ -817,6 +819,7 @@ export async function applyConversationWorkspaceOperationsAsync(input: Workspace
 export async function searchConversationWorkspace(input: {
   session: SessionRecord;
   query: string;
+  args?: Record<string, unknown>;
   path?: string;
   maxResults?: number;
   workspaceScopes?: WorkspacePathScope[];
@@ -852,77 +855,62 @@ export async function searchConversationWorkspace(input: {
     throw new ConversationCodingError("workspace_scope_denied", `Agent Workspace read access is not allowed for ${requestedPath}.`);
   }
   const start = requestedPath !== "." ? targetPath(root, requestedPath).absolute : root;
-  const query = input.query.trim().toLowerCase();
   if (!(await fs.promises.stat(start)).isDirectory()) {
     throw new ConversationCodingError("invalid_arguments", "Workspace search path must be a directory; use workspace_read_text to inspect a single file.");
   }
-  if (!query || query.length > 500) throw new ConversationCodingError("invalid_arguments", "A bounded search query is required.");
-  const maxResults = Math.min(MAX_SEARCH_RESULTS, Math.max(1, input.maxResults || 100));
-  const maxFiles = Math.min(MAX_SEARCH_FILES, Math.max(1, input.limits?.maxFiles || MAX_SEARCH_FILES));
-  const maxDirectories = Math.min(MAX_SEARCH_DIRECTORIES, Math.max(1, input.limits?.maxDirectories || MAX_SEARCH_DIRECTORIES));
+  const searchArgs = normalizeSearchArgs({ ...(input.args || {}), query: input.query, ...(input.maxResults ? { max_results: input.maxResults } : {}) });
   const explicitlySearchingIgnoredDirectory = requestedPath !== "." && requestedPath
     .split("/")
     .some((segment) => DEFAULT_SEARCH_IGNORED_DIRECTORIES.has(segment.toLowerCase()));
-  const results: Array<{ path: string; line: number | null; preview: string }> = [];
-  const queue = [start];
-  let scanned = 0;
-  let searchedDirectories = 0;
-  let truncated = false;
-  let yieldCounter = 0;
-  search: while (queue.length && results.length < maxResults) {
-    assertSearchActive();
-    if (++searchedDirectories > maxDirectories) {
-      truncated = true;
-      break;
-    }
-    const directory = queue.pop()!;
-    const handle = await fs.promises.opendir(directory);
-    try {
-      while (results.length < maxResults) {
-        assertSearchActive();
-        const entry = await handle.read();
-        if (!entry) break;
-        if (entry.isSymbolicLink()) continue;
-        const absolute = path.join(directory, entry.name);
-        const relative = path.relative(root, absolute).split(path.sep).join("/");
-        if (entry.isDirectory()) {
-          if (!explicitlySearchingIgnoredDirectory && DEFAULT_SEARCH_IGNORED_DIRECTORIES.has(entry.name.toLowerCase())) continue;
-          if (workspacePathCanTraverse(relative, scopes)) queue.push(absolute);
-          continue;
-        }
-        if (!workspacePathAllowed(relative, "read", scopes)) continue;
-        if (!entry.isFile()) continue;
-        if (scanned >= maxFiles) {
-          truncated = true;
-          break search;
-        }
-        scanned += 1;
-        if (entry.name.toLowerCase().includes(query)) results.push({ path: relative, line: null, preview: entry.name });
-        const stat = await fs.promises.stat(absolute);
-        if (stat.size > 512 * 1024 || results.length >= maxResults) continue;
-        const buffer = await fs.promises.readFile(absolute);
-        if (buffer.includes(0)) continue;
-        const lines = buffer.toString("utf8").split(/\r?\n/u);
-        for (let index = 0; index < lines.length && results.length < maxResults; index += 1) {
-          if (lines[index]!.toLowerCase().includes(query)) results.push({ path: relative, line: index + 1, preview: lines[index]!.trim().slice(0, 500) });
-        }
-        if (++yieldCounter % 25 === 0) {
-          await new Promise<void>((resolve) => setImmediate(resolve));
-        }
-      }
-    } finally {
-      await handle.close().catch(() => {});
-    }
+  // The root is the sandbox overlay when a transaction is active, so pending edits are visible
+  // exactly as in workspace_read_text.
+  try {
+    return await runWorkspaceSearch({
+      args: searchArgs,
+      // rg cannot enforce per-path agent scopes; only use it for the unrestricted default scope.
+      rgPath: input.workspaceScopes ? null : resolveRipgrepPath(),
+      walk: {
+        root, startAbsolute: start, includeIgnored: explicitlySearchingIgnoredDirectory, tick: assertSearchActive,
+        canTraverse: (relative) => workspacePathCanTraverse(relative, scopes),
+        canRead: (relative) => workspacePathAllowed(relative, "read", scopes),
+        maxFiles: Math.min(MAX_SEARCH_FILES * 5, Math.max(1, input.limits?.maxFiles || MAX_SEARCH_FILES * 5)),
+        maxDirectories: Math.min(MAX_SEARCH_DIRECTORIES * 5, Math.max(1, input.limits?.maxDirectories || MAX_SEARCH_DIRECTORIES * 5)),
+      },
+    });
+  } catch (error) {
+    if (error instanceof SearchArgumentError) throw new ConversationCodingError("invalid_arguments", error.message);
+    throw error;
   }
-  return {
-    ok: true,
-    root: ".",
-    query: input.query,
-    scanned_files: scanned,
-    searched_directories: Math.min(searchedDirectories, maxDirectories),
-    truncated: truncated || results.length >= maxResults || scanned >= maxFiles,
-    results,
-  };
+}
+
+export async function globConversationWorkspace(input: {
+  session: SessionRecord; patterns: string[]; path?: string; limit?: number; workspaceScopes?: WorkspacePathScope[]; signal?: AbortSignal;
+}): Promise<Record<string, unknown>> {
+  const ownerSessionId = conversationWorkspaceSessionId(input.session);
+  const binding = getActiveSessionWorkspaceBinding(ownerSessionId);
+  if (!binding) throw new ConversationCodingError("workspace_not_bound", "This Session has no active Workspace.");
+  const root = conversationWorkspaceRoot(ownerSessionId, binding);
+  const scopes = input.workspaceScopes || [normalizeWorkspacePathScope(null, { read: true, write: true })];
+  const requestedPath = input.path && input.path !== "." ? relativePath(input.path) : ".";
+  if (requestedPath !== "." && !workspacePathCanTraverse(requestedPath, scopes)) {
+    throw new ConversationCodingError("workspace_scope_denied", `Agent Workspace read access is not allowed for ${requestedPath}.`);
+  }
+  const start = requestedPath !== "." ? targetPath(root, requestedPath).absolute : root;
+  const patterns = input.patterns.filter((pattern) => pattern.trim());
+  if (!patterns.length) throw new ConversationCodingError("invalid_arguments", "At least one glob pattern is required.");
+  const deadline = Date.now() + 60_000;
+  return runWorkspaceGlob({
+    patterns, limit: input.limit,
+    walk: {
+      root, startAbsolute: start, includeIgnored: false, maxFiles: MAX_SEARCH_FILES * 5, maxDirectories: MAX_SEARCH_DIRECTORIES * 5,
+      canTraverse: (relative) => workspacePathCanTraverse(relative, scopes),
+      canRead: (relative) => workspacePathAllowed(relative, "read", scopes),
+      tick: () => {
+        if (Date.now() > deadline) throw new ConversationCodingError("conversation_workspace_timed_out", "Workspace glob exceeded its time budget.");
+        if (input.signal?.aborted) throw new ConversationCodingError("conversation_workspace_interrupted", "Workspace glob was interrupted.");
+      },
+    },
+  });
 }
 
 export function conversationWorkspaceStatus(session: SessionRecord, workspaceScopes?: WorkspacePathScope[]): Record<string, unknown> {

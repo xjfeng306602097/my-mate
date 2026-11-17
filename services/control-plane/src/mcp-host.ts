@@ -1,3 +1,4 @@
+import { wrapNativeLaunch } from "./spawn-isolated.js";
 import { createHash } from "node:crypto";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
@@ -545,7 +546,14 @@ export class McpHost {
   }
 
   private stdioTransport(record: McpServerRecord): StdioClientTransport {
-    const input = { command: record.command || "", args: record.args, cwd: SERVICE_ROOT, env: mcpProcessEnvironment(record) };
+    const environment = mcpProcessEnvironment(record);
+    // Windows: start stdio servers inside a Job Object (identity on Linux/macOS).
+    // Desktop-driver servers keep their own supervisor and are not wrapped.
+    const wrapped = record.execution_scope === "desktop" || !process.platform.startsWith("win")
+      ? null : wrapNativeLaunch(record.command || "", record.args || []);
+    const input = wrapped
+      ? { command: wrapped.command, args: wrapped.args, cwd: SERVICE_ROOT, env: { ...environment, ...wrapped.env } }
+      : { command: record.command || "", args: record.args, cwd: SERVICE_ROOT, env: environment };
     return record.execution_scope === "desktop"
       ? new DesktopDriverTransport({ ...input, pauseFile: this.desktopControl.pauseMarkerPath })
       : new StdioClientTransport({ ...input, stderr: "ignore" });

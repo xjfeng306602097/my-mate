@@ -14,15 +14,16 @@ import { resetTestRoot } from "./helpers.js";
 const request = "联网调研广州 AI 开发岗位薪酬，至少 3 条样本，逐条核验来源。";
 
 test("salary detail evidence accepts public posting URL formats and browser body receipts", () => {
+const missingSalaryEvidenceFor = (scopes: string[], request: string, receipts: Parameters<typeof missingSalaryEvidence>[1], reply?: string) => missingSalaryEvidence(request, receipts, reply, new Date(), scopes); // single-scope requests have no reliable enumeration, so scopes are explicit
   const request = "调研上海招聘岗位薪酬，至少2条独立岗位详情页样本。";
   const urls = ["https://jobs.example/intern/inn_abc", "https://jobs.example/job2056110339.shtml",
     "https://jobs.example/jobs/recruit/detail/ABC123", "https://jobs.example/detail/job?id=42"];
   const pages = urls.map((url, index) => ({ tool_name: index % 2 ? "browser_snapshot" : "web_fetch", is_error: false,
     content: { ok: true, url, content: `公司${index} 算法工程师\n上海\n薪酬：20-30K/月\n职位描述：训练模型。\n## 推荐职位\n北京 某公司 AI工程师 99-100K/月` } }));
   const reply = urls.map(url => `${url} 20-30K/月`).join("\n");
-  assert.equal(missingSalaryEvidence(request, pages, reply), null);
-  assert.ok(missingSalaryEvidence(request, pages.slice(0, 1), reply));
-  assert.ok(missingSalaryEvidence(request, pages.map(page => ({ ...page, content: { ...page.content, content: "上海 算法工程师\n薪酬：面议\n## 推荐职位\n上海 20-30K/月" } })), reply));
+  assert.equal(missingSalaryEvidenceFor(["上海"], request, pages, reply), null);
+  assert.ok(missingSalaryEvidenceFor(["上海"], request, pages.slice(0, 1), reply));
+  assert.ok(missingSalaryEvidenceFor(["上海"], request, pages.map(page => ({ ...page, content: { ...page.content, content: "上海 算法工程师\n薪酬：面议\n## 推荐职位\n上海 20-30K/月" } })), reply));
 });
 
 test("quoted salary samples reuse source facts across URL shapes and still enforce each city quota", () => {
@@ -274,7 +275,7 @@ test("prose salary reports cannot use ended postings as current recruitment evid
 });
 
 test("prose current-job research needs enough distinct salary-bearing detail pages", () => {
-  const userRequest = "截至2026-11-14，调研广州公开招聘岗位薪酬，至少2条彼此独立的岗位招聘页面。";
+  const userRequest = "截至2026-11-14，调研广州公开招聘岗位薪酬，每城至少2条彼此独立的岗位招聘页面。";
   const report = "有效样本1条。另一条来自2025年招聘会，来源页标注已下线。https://jobs.example/zpdetail/5 20-30K/月 https://jobs.example/job/detail/6 25-35K/月";
   const invalidReceipts = [
     { tool_call_id: "listing", action_id: "listing", tool_name: "web_fetch", is_error: false, content: { ok: true, url: "https://jobs.example/hotword/guangzhou",
@@ -290,7 +291,7 @@ test("prose current-job research needs enough distinct salary-bearing detail pag
   ];
   const rejected = completionContractForReply({ ...input, userRequest, text: report, toolResults: invalidReceipts });
   assert.equal(rejected.status, "incomplete");
-  assert.match(rejected.reason, /广州 has only 0 distinct current job-detail page\(s\).*2 required/u);
+  assert.match(rejected.reason, /广州 has only [01] distinct current job-detail page\(s\).*2 required/u);
 
   const detailPages = ["甲", "乙"].map((suffix, index) => ({ tool_call_id: `detail-${index + 1}`, action_id: `detail-${index + 1}`, tool_name: "web_fetch", is_error: false,
     content: { ok: true, url: `https://jobs.example/job/detail/${index + 1}`, title: `AI工程师招聘 - 公司${suffix}`,

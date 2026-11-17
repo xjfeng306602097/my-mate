@@ -214,3 +214,31 @@ deterministic runtime/contract evaluation while explicitly retaining
 ## Known Limitations and Deferred Work
 
 Interactive distribution and installer packaging remain outside the CLI runtime.
+
+## Headless Run: `my-mate exec`
+
+Run one conversation task non-interactively (like `codex exec` / `claude -p`).
+It creates a session (`POST /api/sessions`) and drives the same Gateway
+conversation WebSocket as Studio (`/api/sessions/{id}/conversation`).
+
+```bash
+my-mate --workspace alpha exec --connection <id> --model <model> "Summarize the repo"
+echo "Fix the failing test" | my-mate exec --output json -
+my-mate exec --resume <conversationId> "continue"
+```
+
+Options: `--model`, `--connection`, `--autonomy review_first|assisted|autopilot`
+(default `assisted`), `--auto-approve-safe`, `--timeout <sec>` (default 1800),
+`--output text|json|stream-json`, `--resume <conversationId>`, `-q`.
+The Workspace is the global `--workspace <id>`. `--max-turns` is accepted but
+not enforced (no server support).
+
+Text mode streams assistant text to stdout and tool/phase progress to stderr.
+`json` prints one summary (conversation id, status, final message, usage,
+artifacts); `stream-json` prints NDJSON events then a `summary` line.
+
+Exit codes: 0 success, 1 failed, 2 usage error, 3 approval required/blocked,
+4 timeout, 130 SIGINT. On timeout, SIGINT, or approval-required the CLI sends
+`conversation.interrupt` first. Approvals are never auto-granted: a pending
+approval exits 3 unless `--autonomy autopilot` (server policy decides) or the
+action is low risk with `--auto-approve-safe`.

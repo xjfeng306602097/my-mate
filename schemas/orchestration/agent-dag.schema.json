@@ -52,6 +52,19 @@
       },
       "required": ["version", "source_request", "source_digest", "cities", "minimum_samples"],
       "additionalProperties": false
+    }, {
+      "type": "object",
+      "properties": {
+        "version": { "const": 2 },
+        "source_request": { "type": "string" },
+        "source_digest": { "type": "string", "pattern": "^[a-f0-9]{64}$" },
+        "profile": { "type": "string", "minLength": 1 },
+        "scope_dimension": { "type": ["string", "null"] },
+        "scopes": { "type": "array", "items": { "type": "string" }, "uniqueItems": true },
+        "minimum_samples": { "type": "integer", "minimum": 1, "maximum": 1000 }
+      },
+      "required": ["version", "source_request", "source_digest", "profile", "scope_dimension", "scopes", "minimum_samples"],
+      "additionalProperties": false
     }] },
     "status": { "enum": ["draft", "ready", "running", "waiting_human", "paused", "completed", "failed", "cancelled"] },
     "orchestrator_binding": { "$ref": "../agent/agent-binding-snapshot.schema.json" },

@@ -5,7 +5,7 @@ const REASONING_DELTA_FLUSH_MS = 1_500;
 const REASONING_DELTA_FLUSH_CHARS = 1_200;
 import { humanInputContinuation } from "./human-input.js";
 import { unavailableWebPage } from "./web-page-status.js";
-import { assessResearchAcceptance, scopedResearchRequest } from "./agent-research-acceptance.js";
+import { aggregateResearchGapMessage, assessResearchAcceptance, normalizeResearchAcceptance, scopedResearchRequest } from "./agent-research-acceptance.js";
 import { createAgentRuntimeBudget, RUNTIME_BUDGET_EXTEND_DEFAULT_SECONDS } from "./agent-runtime-budget.js";
 import { recoverableCompletionObservations, OBSERVATION_RECOVERY_INSTRUCTION, type RecoverableObservation } from "./agent-completion-recovery.js";
 import { humanReviewReworkPolicy } from "./human-review-service.js";
@@ -3036,9 +3036,9 @@ function dagCompletionIssues(dag: AgentDagRecord): string[] {
         .map(action => ({ tool_name: action.tool_name, is_error: false, content: action.result || {} }));
       const acceptance = assessResearchAcceptance(dag.research_acceptance, `${node.name}\n${node.objective}`, result.summary, receipts);
       for (const criterion of acceptance.criteria) {
-        const keys = researchEvidence.get(criterion.city) || new Set<string>();
+        const keys = researchEvidence.get(criterion.scope) || new Set<string>();
         for (const key of criterion.evidence_keys) keys.add(key);
-        researchEvidence.set(criterion.city, keys);
+        researchEvidence.set(criterion.scope, keys);
       }
     }
     if (node.reviewer_node_id && result.verification.status !== "verified") issues.push(`${node.name} has not been accepted by its Reviewer.`);
@@ -3052,10 +3052,10 @@ function dagCompletionIssues(dag: AgentDagRecord): string[] {
   const missingMissionDeliverables = missingExpectedArtifacts(missionDeliverables, allArtifacts);
   if (missingMissionDeliverables.length) issues.push(`The Mission is missing required deliverables: ${missingMissionDeliverables.join(", ")}.`);
   if (dag.research_acceptance) {
-    for (const city of dag.research_acceptance.cities.length ? dag.research_acceptance.cities : [""]) {
-      const verified = researchEvidence.get(city)?.size || 0;
-      if (verified < dag.research_acceptance.minimum_samples) issues.push(
-        `Research acceptance: ${city || "sources"} has ${verified}/${dag.research_acceptance.minimum_samples} verified salary samples across completed results.`);
+    const contract = normalizeResearchAcceptance(dag.research_acceptance)!;
+    for (const scope of contract.scopes.length ? contract.scopes : [""]) {
+      const verified = researchEvidence.get(scope)?.size || 0;
+      if (verified < contract.minimum_samples) issues.push(aggregateResearchGapMessage(contract, scope, verified));
     }
   }
   return [...new Set(issues)];

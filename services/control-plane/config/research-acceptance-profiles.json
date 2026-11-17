@@ -1,0 +1,37 @@
+{
+  "profiles": [
+    {
+      "id": "salary",
+      "trigger": "薪酬|薪资|工资|\\bsalar(?:y|ies)\\b",
+      "verifier": "salary",
+      "sample_label": "salary samples",
+      "quote_fields": ["raw_salary_text", "original_quote", "quote"],
+      "scope_field": "city",
+      "default_scope_dimension": "city",
+      "scope_gap_message": "Research acceptance: {scope} has {verified}/{required} verified salary samples matching readable source-body quotations.",
+      "aggregate_gap_message": "Research acceptance: {scope} has {verified}/{required} verified salary samples across completed results."
+    },
+    {
+      "id": "price",
+      "trigger": "价格|报价|售价|定价|\\bprices?\\b|\\bpricing\\b",
+      "verifier": "quote",
+      "sample_label": "price samples",
+      "quote_fields": ["raw_price_text", "original_quote", "quote"],
+      "scope_field": "scope",
+      "default_scope_dimension": null,
+      "scope_gap_message": "Research acceptance: {scope} has {verified}/{required} verified price samples matching readable source-body quotations.",
+      "aggregate_gap_message": "Research acceptance: {scope} has {verified}/{required} verified price samples across completed results."
+    },
+    {
+      "id": "generic",
+      "trigger": "样本|来源|\\bsamples?\\b|\\bsources?\\b",
+      "verifier": "quote",
+      "sample_label": "samples",
+      "quote_fields": ["original_quote", "quote"],
+      "scope_field": "scope",
+      "default_scope_dimension": null,
+      "scope_gap_message": "Research acceptance: {scope} has {verified}/{required} verified samples matching readable source-body quotations.",
+      "aggregate_gap_message": "Research acceptance: {scope} has {verified}/{required} verified samples across completed results."
+    }
+  ]
+}

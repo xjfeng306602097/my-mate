@@ -71,17 +71,11 @@ function normalizeSessionMessage(message: SessionMessageRecord): SessionMessageR
  */
 export function stripMessageReasoningContent(message: SessionMessageRecord): SessionMessageRecord {
   const content = message.content;
-  if (
-    !content ||
-    typeof content !== "object" ||
-    Array.isArray(content) ||
-    !Object.prototype.hasOwnProperty.call(content, "reasoning_content")
-  ) {
-    return message;
-  }
-  const { reasoning_content: _reasoningContent, ...rest } = content as Record<string, unknown> & {
-    reasoning_content?: unknown;
-  };
+  if (!content || typeof content !== "object" || Array.isArray(content)) return message;
+  const has = (key: string) => Object.prototype.hasOwnProperty.call(content, key);
+  if (!has("reasoning_content") && !has("reasoning_blocks")) return message;
+  // reasoning_blocks carry signatures / encrypted_content and must never reach UI payloads.
+  const { reasoning_content: _reasoningContent, reasoning_blocks: _reasoningBlocks, ...rest } = content as Record<string, unknown>;
   return { ...message, content: rest };
 }
 

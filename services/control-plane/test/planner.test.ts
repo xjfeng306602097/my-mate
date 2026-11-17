@@ -939,8 +939,8 @@ test("rule_based dag draft respects preferred subagent profile order for registr
   assert.equal(result.planner_context.provider_id, "rule_based_v1");
   assert.deepEqual(result.planner_context.preferred_agent_ids, ["writer-agent"]);
   assert.equal(result.registry_recommendations[0]?.agent_id, "writer-agent");
-  assert.deepEqual(result.registry_recommendations[0]?.allowed_tools, ["workspace_list", "workspace_read_text", "workspace_search", "workspace_apply_operations"]);
-  assert.deepEqual(result.draft_template.nodes[0]?.config?.allowed_tools, ["workspace_list", "workspace_read_text", "workspace_search", "workspace_apply_operations"]);
+  assert.deepEqual(result.registry_recommendations[0]?.allowed_tools, ["workspace_list", "workspace_read_text", "workspace_search", "workspace_glob", "workspace_apply_operations"]);
+  assert.deepEqual(result.draft_template.nodes[0]?.config?.allowed_tools, ["workspace_list", "workspace_read_text", "workspace_search", "workspace_glob", "workspace_apply_operations"]);
   assert.equal(result.registry_recommendations[0]?.evidence?.preferred_rank, 0);
   assert.ok((result.registry_recommendations[0]?.evidence?.profile_token_score || 0) >= 0);
 });
@@ -995,8 +995,8 @@ test("local_semantic_v1 preferred subagent does not hide a stronger single-node 
   assert.equal(result.planner_context.provider_id, "local_semantic_v1");
   assert.deepEqual(result.planner_context.preferred_agent_ids, ["writer-agent"]);
   assert.equal(result.registry_recommendations[0]?.agent_id, "research-agent");
-  assert.deepEqual(result.registry_recommendations[0]?.allowed_tools, ["workspace_list", "workspace_read_text", "workspace_search", "search"]);
-  assert.deepEqual(result.draft_template.nodes[0]?.config?.allowed_tools, ["workspace_list", "workspace_read_text", "workspace_search", "search"]);
+  assert.deepEqual(result.registry_recommendations[0]?.allowed_tools, ["workspace_list", "workspace_read_text", "workspace_search", "workspace_glob", "search"]);
+  assert.deepEqual(result.draft_template.nodes[0]?.config?.allowed_tools, ["workspace_list", "workspace_read_text", "workspace_search", "workspace_glob", "search"]);
   assert.ok(result.registry_recommendations[0]?.evidence?.matched_domains?.includes("research"));
   assert.equal(result.registry_recommendations[0]?.evidence?.preferred_rank, null);
 
@@ -1053,8 +1053,8 @@ test("local_semantic_v1 still uses a preferred subagent when it matches the inte
   assert.equal(result.planner_context.provider_id, "local_semantic_v1");
   assert.deepEqual(result.planner_context.preferred_agent_ids, ["writer-agent"]);
   assert.equal(result.registry_recommendations[0]?.agent_id, "writer-agent");
-  assert.deepEqual(result.registry_recommendations[0]?.allowed_tools, ["workspace_list", "workspace_read_text", "workspace_search", "workspace_apply_operations"]);
-  assert.deepEqual(result.draft_template.nodes[0]?.config?.allowed_tools, ["workspace_list", "workspace_read_text", "workspace_search", "workspace_apply_operations"]);
+  assert.deepEqual(result.registry_recommendations[0]?.allowed_tools, ["workspace_list", "workspace_read_text", "workspace_search", "workspace_glob", "workspace_apply_operations"]);
+  assert.deepEqual(result.draft_template.nodes[0]?.config?.allowed_tools, ["workspace_list", "workspace_read_text", "workspace_search", "workspace_glob", "workspace_apply_operations"]);
   assert.equal(result.registry_recommendations[0]?.evidence?.preferred_rank, 0);
 
   clearProviderEnv();

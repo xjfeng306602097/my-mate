@@ -9,6 +9,8 @@ import type { SessionMessageRecord, SessionRecord } from "./types.js";
 import { maintainMemoryTiers } from "./memory-tier-store.js";
 import { listAllMemories } from "./memory-store.js";
 import { TURN_CONTEXT_HEADER, TURN_DIRECTIVE_HEADER, TURN_MEMORY_HEADER } from "./context-turn-header.js";
+import { getActiveSessionWorkspaceBinding } from "./workspace-binding-store.js";
+import { loadProjectInstructionsCached } from "./project-instructions.js";
 import { applyTurnContextLog, isRealUser, nextTurnContextLog, pinBlocks, readTurnContextLog, restoreBlocks, TURN_CONTEXT_LOG_KEY } from "./context-turn-log.js";
 
 export { TURN_CONTEXT_HEADER, TURN_DIRECTIVE_HEADER };
@@ -238,6 +240,22 @@ function headTail(value: string, maxTokens: number, estimateTokens: (value: stri
   return estimateTokens(rendered) <= maxTokens ? rendered : truncate(rendered, maxTokens);
 }
 
+/**
+ * Trusted, user-bound workspace instructions (AGENTS.md etc.) as a stable-prefix
+ * segment. Stable placement: bytes only change when the instruction content
+ * hash changes, so the cached prefix survives across turns.
+ */
+function projectInstructionSegment(session: SessionRecord, existing: ContextSegment[]): ContextSegment {
+  const empty: ContextSegment = { id: "project_instructions", content: null, priority: 90, required: true, placement: "stable" };
+  if (existing.some((segment) => segment.id === "project_instructions") || process.env.MY_MATE_PROJECT_INSTRUCTIONS === "off") return empty;
+  try {
+    const owner = session.metadata?.coding_workspace_owner_session_id;
+    const binding = getActiveSessionWorkspaceBinding(typeof owner === "string" && owner.trim() ? owner.trim() : session.session_id);
+    if (!binding?.root_path) return empty;
+    return { ...empty, content: loadProjectInstructionsCached(binding.root_path).text, max_token_share: 0.15 };
+  } catch { return empty; }
+}
+
 export class DefaultContextEngine implements ContextEngine {
   ingest(session: SessionRecord, messages: SessionMessageRecord[], textOf: (message: SessionMessageRecord) => string): string {
     const recentUserTurns = messages
@@ -258,7 +276,7 @@ export class DefaultContextEngine implements ContextEngine {
     const omitted: string[] = [];
     const rendered: Array<{ content: string; placement: "stable" | "turn" | "turn_directive" | "turn_memory" }> = [];
     const layout = promptCacheLayout();
-    const populated = input.segments
+    const populated = [...input.segments, projectInstructionSegment(input.session, input.segments)]
       .filter((segment): segment is ContextSegment & { content: string } => !!segment.content?.trim())
       .sort((left, right) => Number(right.required) - Number(left.required) || right.priority - left.priority);
     const historyFloor = Math.min(Math.floor(available * 0.3), 16_384);
@@ -278,7 +296,7 @@ export class DefaultContextEngine implements ContextEngine {
         : contentTokens;
       const spendable = Math.max(0, available - overhead - (segment.required ? latestUserTokens : Math.max(historyFloor, latestUserTokens)));
       const budget = Math.min(contentTokens, maximum, spendable);
-      if (segment.required && budget <= 0) {
+      if (segment.required && budget <= 0 && segment.id !== "project_instructions") {
         throw Object.assign(new Error("Required context and the latest user message exceed the input token budget."), { code: "context_input_budget_exceeded" });
       }
       if (budget <= 0 || (!segment.required && budget < 64)) {

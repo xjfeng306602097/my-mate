@@ -18,6 +18,7 @@ import {
   reconcileConversationWorkspaceOperation,
   runConversationWorkspaceCommand,
   searchConversationWorkspace,
+  globConversationWorkspace,
 } from "../src/conversation-coding-workspace.js";
 import {
   applyRuntimeWorkspaceChangeSet,
@@ -2130,6 +2131,16 @@ test("explicit Workspace file write and readback is not routed to downloadable a
     );
   } finally {
     await server.close();
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("Workspace search and glob reject paths that escape the Workspace", async () => {
+  const { root, session } = fixture();
+  try {
+    await assert.rejects(searchConversationWorkspace({ session, path: "../..", query: "value" }), (error: unknown) => error instanceof ConversationCodingError);
+    await assert.rejects(globConversationWorkspace({ session, path: "../..", patterns: ["**/*"] }), (error: unknown) => error instanceof ConversationCodingError);
+  } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }
 });

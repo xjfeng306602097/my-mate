@@ -3,11 +3,14 @@ import { ApiError } from "./client.js";
 export interface CommandIo {
   stdout(line: string): void;
   stderr(line: string): void;
+  /** Raw stdout write without a newline (streaming text). Falls back to stdout(). */
+  write?(text: string): void;
 }
 
 export const processIo: CommandIo = {
   stdout: (line) => process.stdout.write(`${line}\n`),
   stderr: (line) => process.stderr.write(`${line}\n`),
+  write: (text) => { process.stdout.write(text); },
 };
 
 export function writeJson(io: CommandIo, value: unknown): void {

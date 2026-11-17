@@ -33,6 +33,25 @@ the process/mount boundary; the configured execution network policy supplies
 the egress boundary. See the [execution package](packages/execution-runtime/README.md)
 and [Worker README](services/runtime-worker/README.md).
 Windows/macOS native processes do not have equivalent native sandbox coverage.
+On Windows, Workspace commands, persistent shells (`workspace_shell_exec`) and
+Skill scripts run in Docker Desktop containers. Native host processes started
+through `spawnIsolated()` follow the execution profile: in production or any
+profile other than `trusted-local` they fail closed with
+`native_isolation_unavailable`; under `trusted-local` they run in a Windows Job
+Object (kill-on-close process-tree termination, active-process, memory and CPU
+caps, no breakaway, UI restrictions). A Job Object bounds resources and
+lifetime only: it provides no filesystem or network isolation, and no
+restricted or low-integrity token or AppContainer is applied. Native spawn sites routed through the Job Object wrapper: `git` (a trusted
+client binary, also wrapped outside `trusted-local`) and MCP stdio servers
+(fail closed outside `trusted-local`; Desktop-driver servers keep their own
+supervisor). Skill scripts run only in Docker. The document-extraction child
+needs an IPC channel the wrapper cannot carry, and `node-provisioner` is the
+Docker CLI client, so neither is wrapped. The hook runner is owned separately.
+The compiled helper is cached as a DLL, but each wrapped spawn still adds
+about 0.5 s of PowerShell startup. Persistent shell containers use the same hardening
+as per-command containers, are reused per conversation, Workspace and network
+policy, expire after 15 idle minutes (2 hours maximum), and are removed on
+startup recovery if orphaned.
 An approval prompt does not provide operating-system isolation.
 The native workspace boundary CI lane checks authorization and file guards on
 Linux, Windows and macOS separately. macOS guarded writes are unsupported and

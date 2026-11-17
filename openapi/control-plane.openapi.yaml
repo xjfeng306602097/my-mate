@@ -12008,6 +12008,55 @@ paths:
       responses:
         "200": { description: Capability grant revoked }
         "404": { description: Capability grant not found }
+  /api/registry/workspace-hooks:
+    get:
+      operationId: getRegistryWorkspaceHooks
+      tags: [Governance]
+      summary: Inspect the bound workspace hooks file, its content digest and approval state
+      x-contract-scope: public
+      parameters:
+        - { in: query, name: session_id, required: true, schema: { type: string } }
+      responses:
+        "200": { description: Workspace hooks status }
+        "404": { description: Session has no bound workspace }
+  /api/registry/workspace-hooks/approve:
+    post:
+      operationId: postRegistryWorkspaceHooksApprove
+      tags: [Governance]
+      summary: Approve the workspace hooks file by content digest
+      x-contract-scope: public
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [session_id, digest]
+              properties:
+                session_id: { type: string }
+                digest: { type: string }
+      responses:
+        "201": { description: Hooks approved }
+        "404": { description: Session has no bound workspace }
+        "409": { description: Digest mismatch }
+  /api/registry/workspace-hooks/revoke:
+    post:
+      operationId: postRegistryWorkspaceHooksRevoke
+      tags: [Governance]
+      summary: Revoke the approval of a workspace hooks digest
+      x-contract-scope: public
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [digest]
+              properties:
+                digest: { type: string }
+      responses:
+        "200": { description: Approval revoked }
+        "404": { description: No active approval }
   /api/runs/{runId}/artifacts/{artifactId}:
     parameters:
       - in: path
@@ -12451,6 +12500,163 @@ paths:
                     items: { type: object, additionalProperties: true }
                   has_more: { type: boolean }
                   next_before_action_id: { type: string, nullable: true }
+        "404":
+          description: Session not found
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+  /api/sessions/{sessionId}/pending-approvals:
+    parameters:
+      - in: path
+        name: sessionId
+        required: true
+        schema: { type: string }
+    get:
+      operationId: getSessionsBySessionIdPendingApprovals
+      tags: [Sessions]
+      summary: List pending Conversation Action approvals with server-side risk classification
+      x-contract-scope: public
+      responses:
+        "200":
+          description: Pending approvals
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items, headless_approvals_enabled]
+                properties:
+                  items:
+                    type: array
+                    items: { type: object, additionalProperties: true }
+                  headless_approvals_enabled: { type: boolean }
+        "404":
+          description: Session not found
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+  /api/sessions/{sessionId}/pending-approvals/{actionId}/{decision}:
+    parameters:
+      - in: path
+        name: sessionId
+        required: true
+        schema: { type: string }
+      - in: path
+        name: actionId
+        required: true
+        schema: { type: string }
+      - in: path
+        name: decision
+        required: true
+        schema: { type: string, enum: [approve, reject] }
+    post:
+      operationId: postSessionsBySessionIdPendingApprovalsByActionIdByDecision
+      tags: [Sessions]
+      summary: Approve or reject a pending Conversation Action headlessly (requires MY_MATE_HEADLESS_APPROVALS)
+      x-contract-scope: public
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                only_if_low_risk: { type: boolean }
+      responses:
+        "200":
+          description: Decision recorded
+          content:
+            application/json:
+              schema: { type: object, additionalProperties: true }
+        "403":
+          description: Headless approvals disabled, or the action is not low-risk
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "404":
+          description: Session or action not found
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "409":
+          description: Action is not pending approval
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+  /api/sessions/{sessionId}/headless-workspace:
+    parameters:
+      - in: path
+        name: sessionId
+        required: true
+        schema: { type: string }
+    post:
+      operationId: postSessionsBySessionIdHeadlessWorkspace
+      tags: [Sessions]
+      summary: Bind a local folder under MY_MATE_HEADLESS_WORKSPACE_ROOTS as the Task workspace
+      x-contract-scope: public
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [path]
+              properties:
+                path: { type: string }
+                access: { type: string, enum: [sandbox-write, snapshot-read] }
+      responses:
+        "200":
+          description: Workspace bound
+          content:
+            application/json:
+              schema: { type: object, additionalProperties: true }
+        "400":
+          description: Invalid path
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "403":
+          description: Feature disabled or path outside the allowlist
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "404":
+          description: Session not found
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+  /api/sessions/{sessionId}/exec-summary:
+    parameters:
+      - in: path
+        name: sessionId
+        required: true
+        schema: { type: string }
+    get:
+      operationId: getSessionsBySessionIdExecSummary
+      tags: [Sessions]
+      summary: Aggregate token usage and generated artifacts for a session
+      x-contract-scope: public
+      responses:
+        "200":
+          description: Usage totals and artifact list
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [session_id, usage, artifacts]
+                properties:
+                  session_id: { type: string }
+                  usage: { type: object, additionalProperties: true }
+                  artifacts:
+                    type: array
+                    items: { type: object, additionalProperties: true }
         "404":
           description: Session not found
           content:

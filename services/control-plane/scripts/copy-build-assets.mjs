@@ -20,3 +20,6 @@ const migrations = fs.readdirSync(destination, { withFileTypes: true })
 if (!migrations.length) {
   throw new Error(`Control Plane build did not stage any SQL migrations: ${destination}`);
 }
+
+const configSource = path.join(serviceRoot, "config");
+if (fs.existsSync(configSource)) fs.cpSync(configSource, path.join(serviceRoot, "dist", "config"), { recursive: true, force: true });

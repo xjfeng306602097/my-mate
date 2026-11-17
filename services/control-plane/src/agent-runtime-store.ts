@@ -65,7 +65,7 @@ const digest = (value: unknown) => createHash("sha256").update(JSON.stringify(va
 function bootstrapAgentTools(workspaceId: string): string[] {
   const defaults = new Set([
     "system_clock_read", "tool_search", "tool_result_read", "task_checklist_update",
-    "workspace_status", "workspace_diff", "workspace_git", "workspace_repo_map", "workspace_code_intel", "workspace_list", "workspace_read_text", "workspace_search",
+    "workspace_status", "workspace_diff", "workspace_git", "workspace_repo_map", "workspace_code_intel", "workspace_list", "workspace_read_text", "workspace_search", "workspace_glob",
     "workspace_apply_operations", "workspace_run_command",
     "web_search", "web_fetch", "memory_search", "skill_list", "skill_load",
     "browser_navigate", "browser_snapshot", "browser_close",
@@ -271,7 +271,7 @@ const LEGACY_SKILL_ALIASES: Record<string, string[]> = {
 };
 
 const LEGACY_TOOL_ALIASES: Record<string, string[]> = {
-  read: ["workspace_list", "workspace_read_text", "workspace_search"],
+  read: ["workspace_list", "workspace_read_text", "workspace_search", "workspace_glob"],
   write: ["workspace_apply_operations"],
   shell: ["workspace_run_command"],
   web: ["web_search", "web_fetch"],

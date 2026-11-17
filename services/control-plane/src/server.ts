@@ -26,6 +26,7 @@ import { RuntimeMemoryMonitor } from "./runtime-memory-monitor.js";
 import { applyRelationalPrimaryStartupMigrations, assertRelationalRuntimeStartupGate } from "./relational-runtime-gate.js";
 import { shouldRunStartupConversationRecovery } from "./startup-recovery-policy.js";
 import { recoverExecutionNetworks } from "./execution-network.js";
+import { getWorkspaceShellSessions, recoverWorkspaceShellContainers } from "./workspace-shell-sessions.js";
 import { reconcileWorkspaceServiceNetworks } from "./workspace-service-runner.js";
 
 export function createControlPlaneRuntimeServer() {
@@ -108,6 +109,8 @@ let agentDagSupervisorStartTimer: NodeJS.Timeout | null = null;
 
 async function startControlPlane(): Promise<void> {
   setImmediate(() => { void pruneLifecycleTraces().catch(() => {}); });
+  await recoverWorkspaceShellContainers().catch(() => undefined);
+  setInterval(() => { void getWorkspaceShellSessions().reap().catch(() => undefined); }, 60_000).unref();
   const executionNetworks = await recoverExecutionNetworks();
   reconcileWorkspaceServiceNetworks(executionNetworks.removed);
   if (executionNetworks.failed.length) throw new Error(`Execution namespace recovery failed: ${executionNetworks.failed.join(", ")}`);
@@ -323,6 +326,7 @@ async function shutdown(): Promise<void> {
   if (runtime.app.locals.productIntelligenceWatchdog) {
     clearInterval(runtime.app.locals.productIntelligenceWatchdog);
   }
+  await getWorkspaceShellSessions().closeAll().catch(() => undefined);
   await getMcpHost().shutdown();
   runtime.workerHub?.close();
   runtime.conversationHub.close();

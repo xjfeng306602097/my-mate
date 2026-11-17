@@ -8,7 +8,7 @@ import { runJsonStorageTransaction } from "./storage-backend.js";
 export const HUMAN_DISCUSSION_TOOLS = new Set([
   "request_human_input", "human_review_decide", "system_clock_read", "agent_task_context_read",
   "agent_dependency_result_read", "tool_result_read", "workspace_list", "workspace_read_text",
-  "workspace_search", "workspace_status", "workspace_diff", "workspace_git", "workspace_repo_map", "workspace_code_intel", "dag_status", "web_sources_list", "session_recall",
+  "workspace_search", "workspace_glob", "workspace_status", "workspace_diff", "workspace_git", "workspace_repo_map", "workspace_code_intel", "dag_status", "web_sources_list", "session_recall",
   "subagent_list",
 ]);
 

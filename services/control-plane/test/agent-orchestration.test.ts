@@ -3900,7 +3900,7 @@ test("proposal revision messages retain the canonical task research scope", () =
     idempotencyKey: "revision-research-scope", title: "Revised research", objective: "Research salaries", orchestratorBinding: createAgentBindingSnapshot({ agentId: "default-agent" }), createdBy: "test" });
   assert.equal(dag.source_message_id, revision.message_id, "Preserve the revision audit link");
   assert.equal(dag.research_acceptance?.source_request, request);
-  assert.deepEqual(dag.research_acceptance?.cities, ["北京", "上海", "广州", "深圳"]);
+  assert.deepEqual(dag.research_acceptance?.scopes, ["北京", "上海", "广州", "深圳"]);
   assert.equal(dag.research_acceptance?.minimum_samples, 2);
   const pdfSource = createSessionMessage({ session_id: session.session_id, role: "user", kind: "text", content: { text: "独立 PDF 工具回归，不包含薪酬研究数据。只生成 PDF。" } });
   const independent = createAgentDag({ workspaceId: "default", sessionId: session.session_id, sourceMessageId: pdfSource.message_id,

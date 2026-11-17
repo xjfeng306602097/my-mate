@@ -4,6 +4,7 @@ import { capabilityGrantSubject, getCapabilityRegistry } from "../capability-reg
 import { grantCapabilityScopes } from "../capability-grant-store.js";
 import { getActiveWorkspaceId, getRequestAuthContext } from "../request-security.js";
 import { registerCapabilityGrantRoutes } from "./capability-grant-routes.js";
+import { registerHooksRoutes } from "./hooks-routes.js";
 import { registerPluginPackageRoutes } from "./plugin-package-routes.js";
 
 export interface RegistryPluginRouteDependencies {
@@ -13,6 +14,7 @@ export interface RegistryPluginRouteDependencies {
 
 export function registerRegistryPluginRoutes(app: Express, dependencies: RegistryPluginRouteDependencies): void {
   registerCapabilityGrantRoutes(app, dependencies.getSingleParam);
+  registerHooksRoutes(app);
   registerPluginPackageRoutes(app, dependencies.pluginHost);
   app.get("/api/registry/plugins", (_req: Request, res: Response) => {
     return res.json({ items: dependencies.pluginHost.listPlugins() });

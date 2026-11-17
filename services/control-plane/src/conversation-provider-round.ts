@@ -39,6 +39,13 @@ import {
   normalizeOpenAiFinishReason,
   readAnthropicText,
   readOpenAiText,
+  resolveReasoningSettings,
+  anthropicThinkingParam,
+  anthropicThinkingReplayable,
+  readAnthropicReasoningBlocks,
+  openAiResponsesReasoningParams,
+  readOpenAiReasoningItem,
+  type ReasoningBlock,
 } from './conversation-provider-wire.js';
 
 import {
@@ -146,6 +153,7 @@ async function streamProviderRoundImpl(input: {
   let malformedSseFrames = 0;
   let reasoningActivityReported = false;
   let reasoningContent = "";
+  let reasoningBlocks: ReasoningBlock[] = [];
   let inlineToolCallMarkup: ProviderRoundResult["inlineToolCallMarkup"];
   const bufferNativeText = tools?.some(tool => tool.type === "web_search") === true;
   const inlineFilter = createInlineToolCallStreamFilter();
@@ -174,17 +182,21 @@ async function streamProviderRoundImpl(input: {
   if (input.maxOutputTokens !== undefined) modelLimits.max_output_tokens = Math.min(modelLimits.max_output_tokens, input.maxOutputTokens);
   if (input.connection.protocol === "anthropic-messages") {
     const requestUrl = providerUrl(input.connection.base_url!, "/v1/messages");
+    const thinking = input.disableThinking || !anthropicThinkingReplayable(input.history) ? undefined
+      : anthropicThinkingParam(resolveReasoningSettings(input.connection), modelLimits.max_output_tokens);
     const requestBody = (omitRequiredToolChoice = input.omitRequiredToolChoice === true) => ({
         model: input.model,
         max_tokens: modelLimits.max_output_tokens,
         stream: true,
-        ...anthropicRequestParts(input.connection, input.system, anthropicMessages(input.history, imageInput)),
+        ...(thinking ? { thinking } : {}),
+        ...anthropicRequestParts(input.connection, input.system, anthropicMessages(input.history, imageInput, { replayThinking: !!thinking })),
         tools,
-        tool_choice: input.requiredToolName && !omitRequiredToolChoice
+        // Extended thinking only allows tool_choice auto/none.
+        tool_choice: input.requiredToolName && !omitRequiredToolChoice && !thinking
           ? { type: "tool", name: input.requiredToolName }
           : undefined,
       });
-    requiredToolChoiceOmitted ||= isDeepSeekThinkingModel(input.model, input.connection.provider);
+    requiredToolChoiceOmitted ||= isDeepSeekThinkingModel(input.model, input.connection.provider) || !!thinking;
     const sendRequest = (omitRequiredToolChoice = requiredToolChoiceOmitted) => fetchProviderResponse(input.fetchImpl, requestUrl, {
       method: "POST",
       headers: {
@@ -211,6 +223,7 @@ async function streamProviderRoundImpl(input: {
       throw failure;
     }
     const toolCallParts = new Map<number, { id: string; name: string; argumentsJson: string; input: Record<string, unknown> }>();
+    const thinkingParts = new Map<number, Record<string, unknown>>();
     malformedSseFrames += await readSseEvents(response, async (event) => {
       throwIfProviderStreamError(event);
       const type = typeof event.type === "string" ? event.type : "";
@@ -232,6 +245,15 @@ async function streamProviderRoundImpl(input: {
           ? event.delta as Record<string, unknown>
           : {};
         if (delta.type === "text_delta" && typeof delta.text === "string") await emit(delta.text);
+        const thinkingIndex = typeof event.index === "number" ? event.index : 0;
+        const thinkingPart = thinkingParts.get(thinkingIndex);
+        if (thinkingPart && delta.type === "thinking_delta" && typeof delta.thinking === "string") {
+          thinkingPart.thinking = String(thinkingPart.thinking || "") + delta.thinking;
+          await observeReasoning(delta.thinking);
+        }
+        if (thinkingPart && delta.type === "signature_delta" && typeof delta.signature === "string") {
+          thinkingPart.signature = String(thinkingPart.signature || "") + delta.signature;
+        }
         if (delta.type === "input_json_delta" && typeof delta.partial_json === "string") {
           const index = typeof event.index === "number" ? event.index : 0;
           const part = toolCallParts.get(index);
@@ -243,6 +265,13 @@ async function streamProviderRoundImpl(input: {
         const block = event.content_block && typeof event.content_block === "object" && !Array.isArray(event.content_block)
           ? event.content_block as Record<string, unknown>
           : {};
+        if (block.type === "thinking") {
+          thinkingParts.set(index, { type: "thinking", thinking: typeof block.thinking === "string" ? block.thinking : "", signature: typeof block.signature === "string" ? block.signature : "" });
+          if (typeof block.thinking === "string" && block.thinking) await observeReasoning(block.thinking);
+        }
+        if (block.type === "redacted_thinking" && typeof block.data === "string") {
+          thinkingParts.set(index, { type: "redacted_thinking", data: block.data });
+        }
         if (block.type === "tool_use" && typeof block.id === "string" && typeof block.name === "string") {
           toolCallParts.set(index, {
             id: block.id,
@@ -271,7 +300,9 @@ async function streamProviderRoundImpl(input: {
       name: part.name,
       arguments: part.argumentsJson ? parseToolArguments(part.argumentsJson) : part.input,
     }));
+    reasoningBlocks = readAnthropicReasoningBlocks([...thinkingParts.entries()].sort((a, b) => a[0] - b[0]).map(([, part]) => part));
   } else if (input.connection.protocol === "openai-responses") {
+    const responsesReasoning = input.disableThinking ? null : resolveReasoningSettings(input.connection);
     response = await fetchProviderResponse(input.fetchImpl, providerUrl(input.connection.base_url!, "/v1/responses"), {
       method: "POST",
       headers: {
@@ -286,7 +317,8 @@ async function streamProviderRoundImpl(input: {
         stream: true,
         instructions: input.system,
         prompt_cache_key: openAiPromptCacheKey(input.connection, input.sessionId),
-        input: openAiResponseInput(input.history, { imageInput }),
+        ...openAiResponsesReasoningParams(responsesReasoning),
+        input: openAiResponseInput(input.history, { imageInput, replayReasoning: !!responsesReasoning }),
         tools,
         max_tool_calls: tools?.some(tool => tool.type === "web_search") ? input.maxNativeWebSearchCalls : undefined,
         tool_choice: input.requiredToolName ? { type: "function", name: input.requiredToolName } : undefined,
@@ -303,8 +335,12 @@ async function streamProviderRoundImpl(input: {
       throw failure;
     }
     const toolCallParts = new Map<number, { id: string; name: string; argumentsJson: string }>();
+    const reasoningItems = new Map<number, ReasoningBlock>();
     malformedSseFrames += await readSseEvents(response, async (event) => {
       const type = typeof event.type === "string" ? event.type : "";
+      if (type === "response.reasoning_summary_text.delta" || type === "response.reasoning_text.delta") {
+        await observeReasoning(event.delta);
+      }
       if (type === "response.failed") {
         const failed = event.response && typeof event.response === "object" && !Array.isArray(event.response)
           ? event.response as Record<string, unknown>
@@ -328,6 +364,10 @@ async function streamProviderRoundImpl(input: {
         const item = event.item && typeof event.item === "object" && !Array.isArray(event.item)
           ? event.item as Record<string, unknown>
           : {};
+        if (type === "response.output_item.done") {
+          const reasoningItem = readOpenAiReasoningItem(item);
+          if (reasoningItem) reasoningItems.set(index, reasoningItem);
+        }
         if (item.type === "function_call") {
           const existing = toolCallParts.get(index) || { id: "", name: "", argumentsJson: "" };
           if (typeof item.call_id === "string" && item.call_id.trim()) existing.id = item.call_id;
@@ -360,9 +400,13 @@ async function streamProviderRoundImpl(input: {
         reasoningTokens = parsed.reasoningTokens ?? reasoningTokens;
         finishReason = parsed.finishReason;
         if (parsed.toolCalls.length) toolCalls = parsed.toolCalls;
+        if (parsed.reasoningBlocks?.length) reasoningBlocks = parsed.reasoningBlocks;
         if (parsed.text && !text) await emit(parsed.text);
       }
     });
+    if (!reasoningBlocks.length && reasoningItems.size) {
+      reasoningBlocks = [...reasoningItems.entries()].sort((a, b) => a[0] - b[0]).map(([, item]) => item);
+    }
     if (!toolCalls.length) {
       toolCalls = [...toolCallParts.values()]
         .filter((part) => part.id && part.name)
@@ -562,6 +606,7 @@ async function streamProviderRoundImpl(input: {
     reasoningTokens,
     requiredToolChoiceOmitted,
     reasoningContent,
+    ...(reasoningBlocks.length ? { reasoningBlocks } : {}),
   };
 }
 
@@ -603,18 +648,22 @@ async function generateProviderRoundImpl(input: {
   if (input.maxOutputTokens !== undefined) modelLimits.max_output_tokens = Math.min(modelLimits.max_output_tokens, input.maxOutputTokens);
   if (input.connection.protocol === "anthropic-messages") {
     const requestUrl = providerUrl(input.connection.base_url!, "/v1/messages");
+    const maxTokens = descriptor?.max_output_tokens
+      ? Math.min(modelLimits.max_output_tokens, descriptor.max_output_tokens)
+      : modelLimits.max_output_tokens;
+    const thinking = input.disableThinking || !anthropicThinkingReplayable(input.history) ? undefined
+      : anthropicThinkingParam(resolveReasoningSettings(input.connection), maxTokens);
     const requestBody = (omitRequiredToolChoice = input.omitRequiredToolChoice === true) => ({
         model: input.model,
-        max_tokens: descriptor?.max_output_tokens
-          ? Math.min(modelLimits.max_output_tokens, descriptor.max_output_tokens)
-          : modelLimits.max_output_tokens,
-        ...anthropicRequestParts(input.connection, input.system, anthropicMessages(input.history, imageInput)),
+        max_tokens: maxTokens,
+        ...(thinking ? { thinking } : {}),
+        ...anthropicRequestParts(input.connection, input.system, anthropicMessages(input.history, imageInput, { replayThinking: !!thinking })),
         tools,
-        tool_choice: input.requiredToolName && !omitRequiredToolChoice
+        tool_choice: input.requiredToolName && !omitRequiredToolChoice && !thinking
           ? { type: "tool", name: input.requiredToolName }
           : undefined,
       });
-    let requiredToolChoiceOmitted = input.omitRequiredToolChoice === true || isDeepSeekThinkingModel(input.model, input.connection.provider);
+    let requiredToolChoiceOmitted = input.omitRequiredToolChoice === true || isDeepSeekThinkingModel(input.model, input.connection.provider) || !!thinking;
     const sendRequest = (omitRequiredToolChoice = requiredToolChoiceOmitted) => fetchProviderResponse(input.fetchImpl, requestUrl, {
       method: "POST",
       headers: {
@@ -636,6 +685,7 @@ async function generateProviderRoundImpl(input: {
     parsed = readAnthropicText(body);
     parsed.requiredToolChoiceOmitted = requiredToolChoiceOmitted;
   } else if (input.connection.protocol === "openai-responses") {
+    const responsesReasoning = input.disableThinking ? null : resolveReasoningSettings(input.connection);
     response = await fetchProviderResponse(input.fetchImpl, providerUrl(input.connection.base_url!, "/v1/responses"), {
       method: "POST",
       headers: {
@@ -646,11 +696,13 @@ async function generateProviderRoundImpl(input: {
         model: input.model,
         max_output_tokens: modelLimits.max_output_tokens,
         stream: false,
+        ...openAiResponsesReasoningParams(responsesReasoning),
         instructions: input.system,
         prompt_cache_key: openAiPromptCacheKey(input.connection, input.sessionId),
         input: openAiResponseInput(input.history, {
           checkpointReplayAsEvidence: replayCheckpointAsEvidence(input.history, input.model, input.connection.provider),
           imageInput,
+          replayReasoning: !!responsesReasoning,
         }),
         tools,
         max_tool_calls: tools?.some(tool => tool.type === "web_search") ? input.maxNativeWebSearchCalls : undefined,

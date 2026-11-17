@@ -20,6 +20,9 @@ export interface ConversationCommand {
   queue_if_busy?: boolean;
   mode?: "follow_up" | "steer";
   target_request_id?: string;
+  /** Optional per-turn budgets (headless clients); clamped to server maxima when applied. */
+  max_tool_rounds?: number;
+  max_tool_calls?: number;
 }
 export type InboxStatus = "queued" | "dispatching" | "completed" | "cancelled" | "recovery_required";
 export interface ConversationInboxItem {

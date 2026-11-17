@@ -338,3 +338,25 @@ test("World State exposes only ready browser Previews with an active Workspace B
   assert.match(buildConversationWorldState(session).text, /desktop_heartbeat_timeout/);
   assert.match(buildConversationWorldState(session).text, /no_ready_preview/);
 });
+
+test("project instructions degrade by truncation under a tiny budget and never fail the turn", () => {
+  resetTestRoot();
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "ctx-instr-"));
+  fs.writeFileSync(path.join(root, "AGENTS.md"), "RULE ".repeat(20_000));
+  const session = createSession({ initial_message: "Hi.", created_by: "instr-owner" });
+  registerWorkspaceBinding({
+    workspaceId: session.workspace_id || "default", sessionId: session.session_id, desktopInstanceId: "desktop-instr",
+    capabilityId: "workspace-capability-instr", rootPath: root, access: "snapshot-read", scope: "session",
+  });
+  const run = (maxInputTokens: number) => new DefaultContextEngine().assemble({
+    session, messages: [],
+    segments: [],
+    maxInputTokens, reservedTokens: 0, estimateTokens: estimate,
+    selectHistory: () => [{ role: "user", content: "latest user turn" }], truncate, textOf: () => "",
+  });
+  const roomy = run(20_000);
+  assert.match(roomy.system, /Project instructions from AGENTS\.md/u);
+  assert.match(roomy.system, /\[truncated: \d+ bytes omitted from AGENTS\.md\]|\[Context segment truncated\]/u);
+  for (const tiny of [30, 50, 100, 200]) assert.doesNotThrow(() => run(tiny), `budget ${tiny}`);
+  assert.equal(run(20_000).system, roomy.system);
+});

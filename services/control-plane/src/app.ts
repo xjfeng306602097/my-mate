@@ -62,6 +62,7 @@ import { buildPlanRevisionDiff } from "./plan-card-diff.js";
 import { registerWebSourceRoutes } from "./routes/web-source-routes.js";
 import { consumeHumanContinuation, humanInputContinuation } from "./human-input.js";
 import { registerHumanLoopRoutes } from "./routes/human-loop-routes.js";
+import { registerHeadlessSessionRoutes } from "./routes/headless-session-routes.js";
 import { registerDesktopConversationActionRoutes } from "./routes/desktop-conversation-action-routes.js";
 import { registerDesktopRemoteSessionRoutes } from "./routes/desktop-remote-session-routes.js";
 import { resolveConversationArtifactChangeSet } from "./conversation-artifact-review.js";
@@ -1413,6 +1414,7 @@ export interface ConversationStreamTurnInput {
   accumulatedToolRounds?: number;
   /** Internal caller ceiling used by bounded AgentDag nodes. */
   maxToolRounds?: number;
+  maxToolCalls?: number;
   /** Optional output ceiling used by bounded internal turns such as synthesis. */
   maxOutputTokens?: number;
   /** Runtime Worker transport retry policy, pinned for this turn. */
@@ -2056,6 +2058,7 @@ export function createApp(options?: {
     isDesktopAuthorized: (req) => Boolean(desktopBridgeToken && hasBearerToken(req, desktopBridgeToken)),
   });
 
+  registerHeadlessSessionRoutes(app, getSingleParam);
   registerDesktopConversationActionRoutes(app, {
     getSingleParam,
     isDesktopAuthorized: (req) => Boolean(desktopBridgeToken && hasBearerToken(req, desktopBridgeToken)),
@@ -6386,7 +6389,9 @@ export function createApp(options?: {
           : remainingToolRounds === undefined
             ? capabilityProjection.max_tool_rounds
             : Math.min(remainingToolRounds, capabilityProjection.max_tool_rounds);
-        const providerMaxToolCalls = capabilityProjection.max_tool_calls;
+        const providerMaxToolCalls = typeof input.maxToolCalls === "number"
+          ? Math.min(input.maxToolCalls, capabilityProjection.max_tool_calls ?? Number.POSITIVE_INFINITY)
+          : capabilityProjection.max_tool_calls;
         const completionContext: ConversationCompletionContext = {
           schema_version: 1,
           source_user_request: checkpointSourceUserText,

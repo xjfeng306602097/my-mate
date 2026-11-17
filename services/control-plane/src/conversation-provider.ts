@@ -1,3 +1,5 @@
+import { executeToolWithHooks, hookContextForSession, runTurnStartHooks, hookApprovalViaDesktop } from "./hooks/integration.js";
+import { runStopHooks } from "./hooks/engine.js";
 import { baseSystemPrompt, filterToolsForTaskRoute } from "./conversation-provider-policy.js";
 import { MEMORY_MANAGEMENT_TOOL_NAMES } from "./memory-tool-names.js";
 import { terminalWorkspaceInterruption, workspaceInterruptionError } from "./conversation-workspace-interruption.js";
@@ -16,12 +18,13 @@ import {
   conversationSignal,
   fetchProviderResponse,
 } from './conversation-provider-http.js';
-import type { ProviderRoundResult } from './conversation-provider-wire.js';
+import type { ProviderRoundResult, ReasoningBlock } from './conversation-provider-wire.js';
 import {
   assertSelectedModelUsed,
   readAnthropicText,
   readOpenAiText,
   readOpenAiResponse,
+  parseStoredReasoningBlocks,
 } from './conversation-provider-wire.js';
 import { streamProviderRound, generateProviderRound } from './conversation-provider-round.js';
 import { type AgentRuntimeBudget, runtimeBudgetCountdownPrompt, runtimeBudgetFinalizationPrompt, runtimeFinalizationToolAllowed } from './agent-runtime-budget.js';
@@ -191,6 +194,7 @@ export interface ConversationProviderEvidence {
   provider_compatibility_retries?: number;
   reasoning_output_characters?: number;
   reasoning_content?: string;
+  reasoning_blocks?: ReasoningBlock[];
   continuation_limit_reached: boolean;
   context_compacted: boolean;
   compaction_count: number;
@@ -710,6 +714,12 @@ function durableSubagentInstructionHistory(
     .map((content) => ({ role: "user" as const, origin: "control_plane" as const, content }));
 }
 
+function messageReasoningBlocks(message: SessionMessageRecord): ReasoningBlock[] {
+  const content = message.content;
+  if (!content || typeof content !== "object" || Array.isArray(content)) return [];
+  return parseStoredReasoningBlocks((content as Record<string, unknown>).reasoning_blocks);
+}
+
 function messageReasoningContent(message: SessionMessageRecord): string {
   const content = message.content;
   if (!content || typeof content !== "object" || Array.isArray(content)) return "";
@@ -811,6 +821,7 @@ function conversationHistory(
           role: "assistant" as const,
           content: messageText(message),
           reasoningContent: messageReasoningContent(message) || undefined,
+          ...(messageReasoningBlocks(message).length ? { reasoningBlocks: messageReasoningBlocks(message) } : {}),
         }))
     .filter((message) => !!message.content);
   const selected: typeof candidates = [];
@@ -1633,8 +1644,8 @@ export function resolvesTruncatedToolCall(sessionId: string, previous: Conversat
 
 export type ProviderConversationMessage =
   | { role: "user"; content: string; origin?: "user" | "control_plane" | "context_snapshot"; contextSnapshot?: true; turnContext?: true }
-  | { role: "assistant"; content: string; reasoningContent?: string }
-  | { role: "assistant"; content: string; toolCalls: ConversationToolCall[]; reasoningContent?: string; syntheticCheckpointReplay?: true }
+  | { role: "assistant"; content: string; reasoningContent?: string; reasoningBlocks?: ReasoningBlock[] }
+  | { role: "assistant"; content: string; toolCalls: ConversationToolCall[]; reasoningContent?: string; reasoningBlocks?: ReasoningBlock[]; syntheticCheckpointReplay?: true }
   | { role: "tool_results"; results: ConversationToolResult[] };
 
 interface LoopContextSnapshot {
@@ -2515,7 +2526,7 @@ function continuationPrompt(): string {
 
 function appendProviderContinuation(
   history: ProviderConversationMessage[],
-  round: Pick<ProviderRoundResult, "text" | "reasoningContent">,
+  round: Pick<ProviderRoundResult, "text" | "reasoningContent" | "reasoningBlocks">,
   prompt: string,
 ): void {
   if (round.text || round.reasoningContent) {
@@ -2523,6 +2534,7 @@ function appendProviderContinuation(
       role: "assistant",
       content: round.text,
       ...(round.reasoningContent ? { reasoningContent: round.reasoningContent } : {}),
+      ...(round.reasoningBlocks?.length ? { reasoningBlocks: round.reasoningBlocks } : {}),
     });
   }
   history.push({ role: "user", content: prompt, origin: "control_plane" });
@@ -3729,11 +3741,11 @@ export async function runConversationToolCalls(input: {
       });
       continue;
     }
-    const result = await traceConversationTool(call, () => (input.toolExecutor || executeConversationTool)({
+    const result = await traceConversationTool(call, () => executeToolWithHooks(input.session, call, { requestApproval: hookApprovalViaDesktop(input.session, call, input.onDesktopCapability, input.turnRequestId) }, input.signal, (hookedCall) => (input.toolExecutor || executeConversationTool)({
       humanDiscussion: input.humanDiscussion,
       humanIssueId: input.humanIssueId,
       session: input.session,
-      call,
+      call: hookedCall,
       turnRequestId: input.turnRequestId,
       reusableActionIds: input.reusableActionIds,
       toolSearchAllowedNames: input.discoverableToolNames,
@@ -3742,7 +3754,7 @@ export async function runConversationToolCalls(input: {
       onProgress: input.onProgress,
       onDesktopCapability: input.onDesktopCapability,
       webTurnState: input.webTurnState,
-    }));
+    })));
     results.push(result);
     recordWebInfrastructureFailures(input.webTurnState, [result]);
     // Infrastructure loss is a Turn boundary. Do not execute later calls from
@@ -3888,10 +3900,12 @@ async function runProviderConversation(
   let providerCompatibilityRetries = 0;
   let reasoningOutputCharacters = 0;
   let finalReasoningContent = "";
+  let finalReasoningBlocks: ReasoningBlock[] = [];
   let malformedSseFrames = 0;
   let inlineToolCallRounds = 0;
   let inlineToolCallRepairs = 0;
   let continuationRounds = 0;
+  let stopHookContinuations = 0;
   let continuationLimitReached = false;
   let toolRounds = 0;
   let executedToolCalls = 0;
@@ -3910,6 +3924,12 @@ async function runProviderConversation(
       : message),
   ];
   if (humanResume?.discussion) requestHistory.push({ role: "user", content: "Discuss the user's feedback without executing changes or dispatching work. Read only if necessary. If a decision remains open, use request_human_input to present the updated suggestion and ask what is needed. This is a business discussion, not tool authorization." });
+  if (!humanResume) {
+    const promptHooks = await runTurnStartHooks(input.session, input.messages, history.length <= 1, input.signal);
+    if (promptHooks.blocked) throw Object.assign(new Error(promptHooks.blocked), { code: "hook_prompt_blocked" });
+    if (promptHooks.additional_context) requestHistory.push({ role: "user", origin: "user", content: `Hook context:
+${promptHooks.additional_context}` });
+  }
   const instructionHistory: ProviderConversationMessage[] = [];
   let sourceMessages = input.messages;
   const steeringLease = getConversationTurnLease(input.session.workspace_id || "default", input.session.session_id);
@@ -4319,6 +4339,7 @@ async function runProviderConversation(
     // Account every completed request, including unusable paid search responses.
     const accounting = providerRoundAccounting({ responseModel, inputTokens, reportedInputTokens, estimatedInputTokens, outputTokens, cacheReadTokens, cacheWriteTokens, reasoningTokens, finishReason, providerCompatibilityRetries, reasoningOutputCharacters, finalReasoningContent, malformedSseFrames, budgetConsumedTokens, lastReportedInputTokens, activeContextTokens }, round, estimatedPressure, estimateTokens);
     ({ responseModel, inputTokens, reportedInputTokens, estimatedInputTokens, outputTokens, cacheReadTokens, cacheWriteTokens, reasoningTokens, finishReason, providerCompatibilityRetries, reasoningOutputCharacters, finalReasoningContent, malformedSseFrames, budgetConsumedTokens, lastReportedInputTokens, activeContextTokens } = accounting);
+    if (round.reasoningBlocks?.length) finalReasoningBlocks = round.reasoningBlocks;
     input.signal?.throwIfAborted();
     if (round.nativeWebSearch) {
       if (!round.nativeWebSearchOffered || !nativeWebSearchEnabled(activeRoute.connection) || maxNativeWebSearchCalls <= 0) {
@@ -4397,6 +4418,7 @@ async function runProviderConversation(
         content: round.text,
         toolCalls: round.toolCalls,
         ...(round.reasoningContent ? { reasoningContent: round.reasoningContent } : {}),
+        ...(round.reasoningBlocks?.length ? { reasoningBlocks: round.reasoningBlocks } : {}),
       });
       const toolExecutionStarted = performance.now();
       let results: ConversationToolResult[];
@@ -4579,6 +4601,13 @@ async function runProviderConversation(
         requestHistory.push({ role: "assistant", content: round.text || text });
         if (applySteering()) { text = ""; continuationRounds += 1; continue; }
         requestHistory.pop();
+        const stopHook = await runStopHooks(hookContextForSession(input.session, {}, input.signal), stopHookContinuations);
+        if (stopHook.continue) {
+          requestHistory.push({ role: "assistant", content: round.text || text },
+            { role: "user", origin: "user", content: `Stop hook feedback: ${stopHook.reason}
+Continue the task to address it.` });
+          stopHookContinuations += 1; text = ""; continuationRounds += 1; continue;
+        }
       }
       break;
     }
@@ -4706,6 +4735,7 @@ async function runProviderConversation(
       provider_compatibility_retries: providerCompatibilityRetries,
       reasoning_output_characters: reasoningOutputCharacters,
       reasoning_content: finalReasoningContent,
+      ...(finalReasoningBlocks.length ? { reasoning_blocks: finalReasoningBlocks } : {}),
       continuation_limit_reached: continuationLimitReached,
       context_compacted: contextCompacted || inLoopCompactionCount > 0,
       compaction_count: effectiveCompactionCount,
@@ -4811,6 +4841,7 @@ async function runProviderConversation(
         provider_compatibility_retries: providerCompatibilityRetries,
         reasoning_output_characters: reasoningOutputCharacters,
         reasoning_content: finalReasoningContent,
+        ...(finalReasoningBlocks.length ? { reasoning_blocks: finalReasoningBlocks } : {}),
         continuation_limit_reached: continuationLimitReached,
         context_compacted: contextCompacted || inLoopCompactionCount > 0,
         compaction_count: effectiveCompactionCount,
